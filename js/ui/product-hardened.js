@@ -1,6 +1,6 @@
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from './auto-report-view.js';
+import { groupReportRows, partialReasons, reportPreset, reportSections, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
@@ -109,9 +109,9 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
     }
     const next = page.next;
     if (next === null) {
-      const notes = result.status?.notes;
+      const { notes, coverageGaps, coverage } = result.status ?? {};
       return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0,
-        ...(notes?.length ? { notes } : null) };
+        ...(notes?.length ? { notes } : null), ...(coverageGaps ? { coverageGaps } : null), ...(coverage ? { coverage } : null) };
     }
     const expectedNext = offset + rows.length;
     if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext) {
@@ -860,14 +860,14 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         host.replaceChildren(c.root);
         return;
       }
-      const partialNote = result.unexamined > 0
+      const partialNote = [result.unexamined > 0
         ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
-        : text('解析結果は一部のみです。', 'These results are partial.');
+        : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage)].join(' ');
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
-      const stored = storedValueNote(result.notes);
+      const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps)].filter(Boolean);
       if (!claims.length) {
         // Inside the empty state: beside it, a third child breaks the two-column grid.
-        const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
+        const withStored = (state) => { for (const line of stored) state.append(h('p', 'ui-hint', line)); return state; };
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
@@ -1023,7 +1023,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }));
         host.append(notice);
       }
-      if (stored) host.append(h('p', 'ui-partial-note', stored));
+      for (const line of stored) host.append(h('p', 'ui-partial-note is-line', line));
       const sections = reportSections(text).filter(([key]) => groups[key].length).map(([key, label]) => {
         const items = groups[key];
         const more = h('details', 'auto-secondary');

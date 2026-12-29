@@ -15,7 +15,7 @@ import { boundedOffset, checkedChunkIndex, chunkLength, exactExternalInteger, re
 import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
-import { resolveMachOPointer } from '../binary/macho-dyld.js';
+import { machOPointerImport, resolveMachOPointer } from '../binary/macho-dyld.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { interpreterFilter, programStringWindow, scanUtf16Buffer } from '../binary/strings.js';
@@ -541,6 +541,7 @@ async function resolvePointer(msg, signal) {
   if (raw < 0n || raw > 0xffffffffffffffffn || (address != null && address < 0n)) return null;
   const selected = await pointerImageForSlice(msg.sliceIndex, signal);
   if (!selected) return null;
+  if (msg.importName === true) return selected.format === 'macho' ? machOPointerImport(selected, raw, { address }) : null;
   if (selected.format === 'macho') return resolveMachOPointer(selected, raw, { address });
   return selected.sectionAt?.(raw) || selected.segmentAt?.(raw) ? raw : null;
 }

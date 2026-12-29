@@ -5146,6 +5146,7 @@ export class App {
           signal:controller.signal,
           // Stale pointer results are discarded by the isCurrent() check after the build.
           resolvePointer:(raw,context)=>this.backend.resolvePointer(raw,{...context,sliceIndex:slice}),
+          resolveImport:(raw,context)=>this.backend.resolvePointerImport?.(raw,{...context,sliceIndex:slice}) ?? null,
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
@@ -5674,6 +5675,10 @@ function plainWarningText(message, summary = false) {
       return pick('解析上限に達したため、データ内のポインタ一覧（chained-fixups）は一部のみ取得しました。',
         'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
     }
+  }
+  const nameless = /^Mach-O has (\d+) indirect symbol entries without a usable LC_SYMTAB record$/.exec(m);
+  if (nameless && !summary) {
+    return pick(`名前が削除された外部関数の参照が ${Number(nameless[1]).toLocaleString()} 件あります。`, m);
   }
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';

@@ -1,6 +1,11 @@
 export const MACHO_METADATA_LIMITS = Object.freeze({
   inputBytes: 64 * 1024 * 1024,
-  records: 250_000,
+  // REG-MACHO-LARGE-IMAGE (tests/macho-large-image-metadata.test.mjs): function
+  // starts, unwind rows and pointer fixups share one budget. Three real games
+  // need 427,600 to 1,010,411 records. At 250,000 the pointer chains, read last,
+  // were cut, so Swift metadata behind those pointers was reported as invalid.
+  // Operations and estimated heap still bound a hostile file.
+  records: 1_500_000,
   objects: 500_000,
   stringBytes: 16 * 1024 * 1024,
   operations: 2_000_000,

@@ -815,6 +815,7 @@
 .product-ui-ready .ui-related .ui-list-row { min-height: 44px; padding-block: 8px; }
 @media (max-width: 759px) { .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
 .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; border: 0; padding: 6px 0; color: var(--ui-text-muted); background: none; }
+.product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note.is-line { flex-wrap: nowrap; } /* text only: keep it beside its mark */
 .product-ui-ready .sheet .ui-partial-note { margin-bottom: 12px; }
 .ui-status-notice > .ui-status-message { margin: 0; }
 .ui-partial-note::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--syntax-num); flex: none; }

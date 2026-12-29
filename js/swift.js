@@ -485,6 +485,35 @@ async function resolveAbsolutePointer(read,address,options={}) {
   return options.allowRawPointers===true ? (raw||null) : null;
 }
 
+/* Name of the import a pointer slot is bound to, or null. A host without
+   `resolveImport` keeps the older behaviour: the slot stays unresolved. */
+async function readPointerImport(read,address,options={}) {
+  if(typeof options.resolveImport!=='function')return null;
+  const pointerBytes=swiftPointerBytesFor(options); if(pointerBytes==null)return null;
+  const key=String(address),cache=options.importNames;
+  if(cache?.has(key))return cache.get(key);
+  let name=null;
+  const b=await exact(read,address,pointerBytes);
+  if(b){try{const v=await options.resolveImport(pointerBytes===4?BigInt(u32(b,0)):u64(b),{address:BigInt(address)});if(typeof v==='string'&&v)name=v;}catch(error){if(isCancellationError(error))throw error;}}
+  cache?.set(key,name);
+  return name;
+}
+
+/* 'Foundation.LocalizedError' for _$s10Foundation14LocalizedErrorMp, otherwise the symbol itself. */
+function externalProtocolName(symbol) {
+  const match=/^_?\$[sS](s|\d+)(.*)Mp$/.exec(symbol);
+  if(match){
+    const take=(text,length)=>length>0&&text.length>=length&&/^[A-Za-z_]\w*$/.test(text.slice(0,length))?text.slice(0,length):null;
+    const module=match[1]==='s'?'Swift':take(match[2],Number(match[1]));
+    const rest=match[1]==='s'?match[2]:match[2].slice(Number(match[1]));
+    const digits=/^\d+/.exec(rest)?.[0]??'';
+    const name=digits?take(rest.slice(digits.length),Number(digits)):null;
+    if(module&&name&&rest.length===digits.length+name.length)return `${module}.${name}`;
+  }
+  const decoded=demangleSwiftSymbol(symbol);
+  return decoded.parsed?decoded.demangled.replace(/^protocol descriptor for /,''):symbol;
+}
+
 async function resolveRelativeIndirectablePointer(read,fieldAddress,raw,options={}) {
   if(!raw)return null;
   const indirect=(raw&1)!==0;
@@ -497,7 +526,12 @@ export async function parseSwiftConformanceDescriptor(read,address,options={}){
   const addr=BigInt(address),b=await exact(read,addr,16);if(!b)return null;
   const rawWitness=i32(b,8),witnessTableKind=rawWitness&3,witnessTableBase=rel(addr+8n,rawWitness&~3);
   const protocol=await resolveRelativeIndirectablePointer(read,addr,i32(b,0),options), rawTypeRef=rel(addr+4n,i32(b,4)), witnessTable=witnessTableKind===0?witnessTableBase:null, flags=u32(b,12), typeReferenceKind=(flags>>>3)&7;
-  if(protocol==null||rawTypeRef==null)return null;
+  // REG-SWIFT-EXTERNAL-PROTOCOL (tests/swift-metadata-coverage.test.mjs): 2,259 of
+  // 4,048 records in one game conform to a protocol of another library, such as
+  // Swift.Error (bound to _$ss5ErrorMp). They are valid records, not broken ones.
+  // `protocol` stays null, so nothing joins them to a protocol of this file.
+  const protocolRaw=i32(b,0),protocolSymbol=protocol==null&&(protocolRaw&1)?await readPointerImport(read,addr+BigInt(protocolRaw&~1),options):null;
+  if((protocol==null&&protocolSymbol==null)||rawTypeRef==null)return null;
   let typeRef=null, objcClassName=null, objcClassReference=null;
   if(typeReferenceKind===0) typeRef=rawTypeRef;
   else if(typeReferenceKind===1) typeRef=await resolveAbsolutePointer(read,rawTypeRef,options);
@@ -534,7 +568,7 @@ export async function parseSwiftConformanceDescriptor(read,address,options={}){
       if(gb) genericWitnessInstantiator=rel(cursor+4n,i32(gb,4));
     }
   }
-  return{runtime:'swift',kind:'conformance',address:addr,protocol,typeRef,rawTypeRef,objcClassName,objcClassReference,witnessTable,witnessTableKind,witnessTableAccessor:witnessTableKind===3?null:witnessTableBase,flags,typeReferenceKind,conditionalRequirements,resilientWitnesses,resilientWitnessEntries,genericWitnessTable,genericWitnessInstantiator};
+  return{runtime:'swift',kind:'conformance',address:addr,protocol,...(protocolSymbol?{protocolSymbol,protocolName:externalProtocolName(protocolSymbol)}:null),typeRef,rawTypeRef,objcClassName,objcClassReference,witnessTable,witnessTableKind,witnessTableAccessor:witnessTableKind===3?null:witnessTableBase,flags,typeReferenceKind,conditionalRequirements,resilientWitnesses,resilientWitnessEntries,genericWitnessTable,genericWitnessInstantiator};
 }
 
 const SWIFT_CLASS_HAS_VTABLE = 1 << 15;
@@ -734,7 +768,8 @@ export async function parseSwiftWitnessTable(read,address,count,budget=4096,opti
   const resolver=pointerResolverFor(options);
   for(let i=0;i<n;i++,at+=stride){const b=await exact(read,at,pointerBytes);if(!b)break;const raw=pointerBytes===4?BigInt(u32(b,0)):u64(b);let target=null;
     if(raw){if(typeof resolver==='function'){try{const v=await resolver(raw,{address:at});target=v==null?null:BigInt(v);}catch(error){if(isCancellationError(error))throw error;target=null;}}else if(options.allowRawPointers===true)target=raw;}
-    out.push({index:i,target,rawTarget:raw||null,resolved:target!=null});
+    const importName=target==null&&raw?await readPointerImport(read,at,options):null;
+    out.push({index:i,target,rawTarget:raw||null,resolved:target!=null,...(importName?{importName}:null)});
   }return out;
 }
 
@@ -1079,6 +1114,8 @@ async function enrichSwiftStaticTypeMetadata(read, types, typesByAddress, ambigu
 export async function buildSwiftMetadataModel(read,sections,opts={}){
   const signal=opts.signal??null;
   if(signal?.aborted)return null;
+  // Many records point at the same imported protocol: ask the host once each.
+  if(typeof opts.resolveImport==='function')opts={...opts,importNames:new Map()};
   // Native pointer width is one authority for the whole model: conformance
   // indirect pointers, absolute type references and witness-table entries all
   // use the same architectural width (#8309).
@@ -1190,7 +1227,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
       }
     }
   }
-  const witnessTables=[];let witnessTablesComplete=true;
+  const witnessTables=[];let witnessTablesComplete=true,witnessGap=false,witnessTablesSkipped=0;
   const witnessSeeds=[...(opts.witnessTables||[])],seedAddresses=new Set(witnessSeeds.map((w)=>String(w.address)));
   for(const c of conformances){
     if(signal?.aborted)return null;
@@ -1203,28 +1240,38 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
         }
       }
     }
-    if((c.witnessTableKind??0)!==0){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: witness table representation is not a concrete table, so automatic projection is not proof-safe.`);continue;}
+    if((c.witnessTableKind??0)!==0){witnessTablesComplete=false;witnessTablesSkipped++;warnings.push(`Swift conformance ${c.address}: witness table representation is not a concrete table, so automatic projection is not proof-safe.`);continue;}
     if(c.witnessTable==null||seedAddresses.has(c.witnessTable.toString()))continue;
-    joinWork+=2;if(joinWork>joinBudget){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: type/protocol identity-resolution join budget exhausted, so automatic projection is not proof-safe.`);continue;}
+    joinWork+=2;if(joinWork>joinBudget){witnessTablesComplete=false;witnessGap=true;warnings.push(`Swift conformance ${c.address}: type/protocol identity-resolution join budget exhausted, so automatic projection is not proof-safe.`);continue;}
     const protocol=resolveCanonicalAddress(protocolsByAddress,ambiguousProtoAddrs,c.protocol),type=c.typeReferenceKind<=1&&c.typeRef!=null?resolveCanonicalAddress(typesByAddress,ambiguousTypeAddrs,c.typeRef):null;
-    if(pointerBytes==null){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: native pointer ABI is unknown, so witness table layout is not proof-safe for automatic projection.`);continue;}
-    if(!protocol||!type||c.conditionalRequirements!==0||c.resilientWitnesses===true||c.genericWitnessTable===true||protocol.requirementsComplete!==true){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: witness table layout is not proof-safe for automatic projection.`);continue;}
+    if(pointerBytes==null){witnessTablesComplete=false;witnessGap=true;warnings.push(`Swift conformance ${c.address}: native pointer ABI is unknown, so witness table layout is not proof-safe for automatic projection.`);continue;}
+    if(!protocol||!type||c.conditionalRequirements!==0||c.resilientWitnesses===true||c.genericWitnessTable===true||protocol.requirementsComplete!==true){witnessTablesComplete=false;witnessTablesSkipped++;warnings.push(`Swift conformance ${c.address}: witness table layout is not proof-safe for automatic projection.`);continue;}
     const requirements=protocol.requirements||[];
-    if(requirements.length!==Number(protocol.numRequirements)||requirements.some((r)=>r.witnessCallable!==true)){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: non-callable protocol requirements prevent exact witness projection.`);continue;}
+    if(requirements.length!==Number(protocol.numRequirements)||requirements.some((r)=>r.witnessCallable!==true)){witnessTablesComplete=false;witnessTablesSkipped++;warnings.push(`Swift conformance ${c.address}: non-callable protocol requirements prevent exact witness projection.`);continue;}
     if(!requirements.length)continue;
     const seed={address:c.witnessTable,count:requirements.length,entriesAddress:c.witnessTable+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes),typeAddress:type.address,typeName:type.name,protocolAddress:protocol.address,protocolName:protocol.name,source:'conformance'};
     witnessSeeds.push(seed);seedAddresses.add(c.witnessTable.toString());
   }
   for(const w of witnessSeeds){
     if(signal?.aborted)return null;
-    const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader===true&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
+    const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader===true&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;
+    // An entry bound to another library was read: _swift_deletedMethodError marks a removed method.
+    if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true&&!x.importName))witnessGap=true;
+    witnessTables.push({...w,entries});
   }
   await enrichSwiftStaticTypeMetadata(get,types,typesByAddress,ambiguousTypeAddrs,sections,opts);
   const entryPoint=await parseSwiftEntrySection(get,entrySec,opts);
   const asyncHooks=await parseSwiftAsyncHookSection(get,asyncHookSec,opts);
   const completeness={types:typeScan.completeness,protocols:protoScan.completeness,conformances:confScan.completeness,vtables:{complete:vtablesComplete},witnessTables:{complete:witnessTablesComplete},genericContexts:{complete:genericContextsComplete},captures:captures.completeness};
   completeness.complete=Object.values(completeness).every((x)=>x?.complete===true);
-  return{runtime:'swift',types,protocols,conformances,vtables,witnessTables,genericContexts,captureDescriptors:captures.descriptors,entryPoint,asyncHooks,completeness,complete:completeness.complete,warnings};
+  // REG-SWIFT-COVERAGE (tests/swift-metadata-coverage.test.mjs): `complete` is an
+  // authority for exact identities and also requires every witness table to be
+  // projected. That cannot happen while a table is generic or its protocol has
+  // associated types, so every Swift app was reported as partly read, whatever
+  // had happened. `coverage` answers the other question: was every record that
+  // the file stores read? Skipped tables are counted, never dropped silently.
+  const coverage={complete:!witnessGap&&Object.entries(completeness).every(([kind,x])=>kind==='complete'||kind==='witnessTables'||x?.complete===true),witnessTablesSkipped};
+  return{runtime:'swift',types,protocols,conformances,vtables,witnessTables,genericContexts,captureDescriptors:captures.descriptors,entryPoint,asyncHooks,completeness,coverage,complete:completeness.complete,warnings};
 }
 
 function preferredTypeName(t){return t.qualifiedName||t.fullName||(t.moduleName&&t.name?`${t.moduleName}.${t.name}`:t.name)||null;}
@@ -1259,7 +1306,7 @@ export function buildSwiftRuntimeIndex(model={}){
   finalizeUniqueNames(typeNameCandidates,typesByName,namesProven);
   for(const p of model.protocols||[]){if(p.address!=null)protocolsByAddress.set(p.address.toString(),p);if(p.name){let a=protocolsBySimpleName.get(p.name);if(!a)protocolsBySimpleName.set(p.name,a=[]);a.push(p);addNameCandidate(protocolNameCandidates,p.name,p);addNameCandidate(protocolNameCandidates,preferredProtocolName(p),p);}}
   finalizeUniqueNames(protocolNameCandidates,protocolsByName,namesProven);
-  for(const c of model.conformances||[]){const type=c.typeReferenceKind<=1&&c.typeRef!=null?typesByAddress.get(c.typeRef.toString())||null:null,proto=protocolsByAddress.get(c.protocol?.toString())||null,typeKey=canonicalTypeKey(type),protoKey=canonicalProtocolKey(proto);if(typeKey){let a=conformancesByType.get(typeKey);if(!a){a=[];conformancesByType.set(typeKey,a);}a.push({...c,typeName:preferredTypeName(type),typeIdentity:typeKey,protocolName:preferredProtocolName(proto||{}),protocolIdentity:protoKey});if(protoKey)witnessesByPair.set(`${typeKey}:${protoKey}`,c);}}
+  for(const c of model.conformances||[]){const type=c.typeReferenceKind<=1&&c.typeRef!=null?typesByAddress.get(c.typeRef.toString())||null:null,proto=protocolsByAddress.get(c.protocol?.toString())||null,typeKey=canonicalTypeKey(type),protoKey=canonicalProtocolKey(proto);if(typeKey){let a=conformancesByType.get(typeKey);if(!a){a=[];conformancesByType.set(typeKey,a);}a.push({...c,typeName:preferredTypeName(type),typeIdentity:typeKey,protocolName:proto?preferredProtocolName(proto):c.protocolName??null,protocolIdentity:protoKey});if(protoKey)witnessesByPair.set(`${typeKey}:${protoKey}`,c);}}
   for(const v of model.vtables||[]){const owner=typesByAddress.get(String(v.typeAddress))||(v.typeName?typesByName.get(v.typeName):null),key=canonicalTypeKey(owner);if(key)vtablesByType.set(key,v.methods||[]);}for(const t of model.types||[]){const key=canonicalTypeKey(t);if(key&&t.vtable?.length)vtablesByType.set(key,t.vtable);}
   const genericContextsByType=new Map(),captureDescriptorsByAddress=new Map();
   for(const context of model.genericContexts||[]){const key=String(context.typeAddress),rows=genericContextsByType.get(key)||[];rows.push(context);genericContextsByType.set(key,rows);}

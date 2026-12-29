@@ -1188,6 +1188,21 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/partial-reason.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/macho-large-image-metadata.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-metadata-coverage.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-phi.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

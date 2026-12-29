@@ -1043,6 +1043,24 @@ test('REG-DISCOVERY-REPLAY: count known starts once and still scan on a real cap
   }
 });
 
+test('REG-DISCOVERY-REPLAY: the first automatic pass replays the starts of the loader', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  // Four known starts, and a budget that leaves a share of two new ones.
+  for (const [found, ok] of [[[0x1400n], true], [[0x1400n, 0x1500n, 0x1600n], false]]) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    Object.defineProperty(app.symbols, 'functionCount', { value:399998 });
+    app.backend.guessFunctions = async (_id, limit) => {
+      const all = [...app.symbols.funcs, ...found], capped = all.length > limit;
+      return { starts:all.slice(0, limit), complete:!capped, capped, ...(capped ? { truncationReason:'function-start-cap-reached' } : null) };
+    };
+    installDemandDrivenAnalysis(app);
+    await app.ensureFunctions(null, { autoWasm:true });
+    // Three new starts exceed the share, so that list stays incomplete.
+    assert.equal(app.symbols.functionDiscovery.complete, ok);
+  }
+});
+
 test('REG-DISCOVERY-REPLAY: replay allowance cannot admit excess new starts', async t => {
   const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
   const app = createHarnessApp();
