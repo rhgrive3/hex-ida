@@ -2472,6 +2472,7 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
     return true;
   };
   if (has_pfx("sym.imp.", 8u)) start += 8u;
+  else if (has_pfx("imp___stubs__", 13u)) start += 13u;
   else if (has_pfx("imp.", 4u)) start += 4u;
   else if (has_pfx("plt.", 4u)) start += 4u;
   else if (has_pfx("__imp_", 6u)) start += 6u;
@@ -2496,6 +2497,8 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
 
   static const char* const kNoreturnNames[] = {
       "abort",
+      "abort_with_reason",
+      "abort_with_payload",
       "exit",
       "quick_exit",
       "thrd_exit",
@@ -2517,15 +2520,23 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
       "cxa_bad_typeid",
       "cxa_pure_virtual",
       "cxa_deleted_virtual",
+      "cxa_call_unexpected",
       "Unwind_Resume",
       "ZSt9terminatev",
+      "clang_call_terminate",
       "objc_exception_throw",
       "objc_exception_rethrow",
+      "objc_terminate",
+      "swift_fatalError",
+      "swift_Concurrency_fatalError",
+      "swift_abortRetainUnowned",
       "swift_stdlib_reportFatalError",
       "swift_stdlib_reportFatalErrorInFile",
       "swift_unexpectedError",
       "swift_deletedMethodError",
       "swift_errorInMain",
+      "llvm_unreachable_internal",
+      "report_fatal_error",
   };
   for (const char* k : kNoreturnNames) {
     uint32_t i = 0u;

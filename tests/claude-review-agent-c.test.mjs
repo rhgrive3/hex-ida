@@ -9,6 +9,7 @@ import { Store } from '../js/state.js';
 import { createAppAnalysisQueryAdapter } from '../js/analysis/query/app-adapter.js';
 import { AnalysisQueryAPI } from '../js/analysis/query/index.js';
 import { analyzeFunctionCached, clearAnalysisCache } from '../js/analyze.js';
+import { SymbolIndex } from '../js/symbols.js';
 import { openBinary } from './harness.mjs';
 
 function makeModel(rows, startAddr = 0x1000n, symMap = new Map()) {
@@ -539,4 +540,117 @@ test('Bug #1 real-binary TsumTsum (bainary-test): random 200 Mach-O functions ac
   console.log(`[Agent C TsumTsum 200-fn] static_complete=${staticComplete}/200 (0.0%) -> cfg_proven_complete=${provenComplete}/200 (${(rate * 100).toFixed(1)}%), trimmed=${trimmedCount}`);
   assert.equal(staticComplete, 0);
   assert.ok(rate >= 0.8, `expected >= 80% proven complete rate on TsumTsum, got ${(rate * 100).toFixed(1)}%`);
+});
+
+test('Track B3: prefix-stripped noreturn symbols and C++ noreturn parity close proveFunctionEnd', () => {
+  const cases = [
+    'sym.imp._abort',
+    'imp.___stack_chk_fail',
+    '___stack_chk_fail@PLT',
+    'j__exit',
+    'imp___stubs___objc_exception_throw',
+    'plt.__fortify_fail',
+    '___chk_fail',
+    '_thrd_exit',
+    '_longjmp_chk',
+    '___cxa_throw_bad_array_new_length',
+    '_swift_stdlib_reportFatalErrorInFile',
+    '_swift_errorInMain',
+  ];
+  for (const name of cases) {
+    const symMap = new Map([[0x9000n, name]]);
+    const model = makeModel([
+      ['mov', 'x0, #1'],
+      ['bl', '#0x9000'],
+    ], 0x1000n, symMap);
+    const symbols = { nameAt: (addr) => symMap.get(addr) ?? null };
+    const proof = proveFunctionEnd(model, makeRange(0x1000n, 0x1008n), symbols);
+    assert.deepEqual(proof, {
+      proven: true,
+      provenEnd: 0x1008n,
+      reason: null,
+      provenance: 'macho-function-starts+cfg-proven-end',
+    }, `expected proven noreturn for ${name}`);
+  }
+});
+
+test('Track B3: SymbolIndex.functionWindowBound honors explicit funcEnds table (#9203) and bounds when table absent', () => {
+  const region = { id: 'text', vmAddr: 0x1000n, size: 0x200n, exec: true };
+  // With explicit funcEnds table, null entry stays fail-closed (#9203).
+  const withEnds = new SymbolIndex({ regions: [region] });
+  withEnds.addFunctions([0x1000n, 0x1040n]);
+  withEnds.funcEnds = [0x1020n, null];
+  assert.equal(withEnds.functionWindowBound(0x1000n), 0x1020n);
+  assert.equal(withEnds.functionWindowBound(0x1040n), null);
+  // Without explicit funcEnds table (e.g. Mach-O LC_FUNCTION_STARTS), tail bounds at region end.
+  const startsOnly = new SymbolIndex({ regions: [region] });
+  startsOnly.addFunctions([0x1000n, 0x1040n]);
+  assert.equal(startsOnly.functionWindowBound(0x1000n), 0x1040n);
+  assert.equal(startsOnly.functionWindowBound(0x1040n), 0x1200n);
+});
+
+test('Track B3: app-adapter rangeFor stays fail-closed (#2409) when validatedFunctionRange and loaderWindow are absent', async () => {
+  const region = { id: 'text', vmAddr: 0x1000n, size: 0x100n, exec: true };
+  const syms = new SymbolIndex({ regions: [region] });
+  syms.addFunctions([0x1000n]);
+  syms.funcEnds = [null];
+  const store = new Store({
+    architecture: 'arm64',
+    canDisassemble: true,
+    instructionAlignment: 4,
+    regions: [region],
+    sliceIndex: 0,
+  });
+  const backend = {
+    gen: 1,
+    binaryId: 'bin_sha256_' + 'a'.repeat(64),
+    async ensureBinaryId() { return this.binaryId; },
+    async disassembleRange() {
+      return [
+        { row: 0, address: 0x1000n, mn: 'mov', ops: 'x0, #0', size: 4, bytes: new Uint8Array([0x00, 0x00, 0x80, 0xd2]) },
+        { row: 1, address: 0x1004n, mn: 'ret', ops: '', size: 4, bytes: new Uint8Array([0xc0, 0x03, 0x5f, 0xd6]) },
+      ];
+    },
+  };
+  const app = { store, symbols: syms, backend, patches: null, executableRegionFor: () => region };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const api = new AnalysisQueryAPI(adapter);
+  const snap = await api.snapshot();
+  const res = await api.function(snap, 0x1000n);
+  assert.equal(res.completeness, 'unsupported');
+  assert.equal(res.status.reason, 'function-end-unproven');
+});
+
+test('Track B3 fail-closed guard: unresolved br x8, truncated model, and external cond branch remain unproven', () => {
+  {
+    const model = makeModel([
+      ['ldr', 'x8, [x0]'],
+      ['br', 'x8'],
+    ]);
+    assert.deepEqual(proveFunctionEnd(model, makeRange(0x1000n, 0x1008n)), {
+      proven: false,
+      reason: 'function-end-unproven',
+    });
+  }
+  {
+    const model = makeModel([
+      ['mov', 'x0, #0'],
+      ['ret', ''],
+    ]);
+    model.truncated = true;
+    assert.deepEqual(proveFunctionEnd(model, makeRange(0x1000n, 0x1008n)), {
+      proven: false,
+      reason: 'function-end-unproven',
+    });
+  }
+  {
+    const model = makeModel([
+      ['cbz', 'x0, 0x2000'],
+      ['ret', ''],
+    ]);
+    assert.deepEqual(proveFunctionEnd(model, makeRange(0x1000n, 0x1008n)), {
+      proven: false,
+      reason: 'function-end-unproven',
+    });
+  }
 });

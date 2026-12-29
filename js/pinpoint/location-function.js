@@ -281,7 +281,7 @@ export async function pinpointLocation(opts) {
   const models = [];
   const orderedRanked = o.autoWasm
     ? (await import('../analysis/auto-function-wasm.js')).autoLocationSeeds(goal, ranked)
-    : ranked.filter((cand) => !vendorOwnsState(goal.id, cand.vendor));
+    : ranked.filter((cand) => !vendorOwnsState(goal.id, cand.vendor, goal.text));
   const toAnalyze = o.analyze ? (o.autoWasm ? orderedRanked : orderedRanked.slice(0, 8)) : [];
   for (const cand of toAnalyze) {
     if (cancelled() || spent(o)) break;
@@ -1480,7 +1480,7 @@ function buildFunctionCandidate(c, goal, o) {
    * 別々の文言はそれぞれ独立した観測として数える（同じ文言の重複は数えない）。
    */
   const fnRole = c.name ? numericSymbolRole(goal, c.name) : 'neutral';
-  const hasVendorConflict = !!(c.vendor && vendorConflicts(goal.id, c.vendor));
+  const hasVendorConflict = !!(c.vendor && vendorConflicts(goal.id, c.vendor, goal.text));
   const total = Math.max(50, o.functionCount || (o.symbols ? o.symbols.functionCount : 0) || 2000);
   if (total > 0 && fnRole !== 'non-value' && !hasVendorConflict) {
     const seenText = new Set();
