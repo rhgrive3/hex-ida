@@ -1,3 +1,4 @@
+import { required } from './validation.js';
 import { deepFreeze } from '../core/identity/index.js';
 import { DebugAdapterError } from '../debug/adapter.js';
 import {
@@ -9,13 +10,6 @@ import { normalizeRuntimeModuleBinding } from './module-binding.js';
 
 export const RUNTIME_FACETS = Object.freeze(['debugger', 'instrumentation', 'trace', 'emulator']);
 export const RUNTIME_SESSION_STATES = Object.freeze(['opening', 'ready', 'running', 'paused', 'degraded', 'disconnected', 'closing', 'closed', 'failed']);
-
-function required(value, code, message) {
-  if (typeof value !== 'string') throw new DebugAdapterError(code, message || code);
-  const text = value.trim();
-  if (!text) throw new DebugAdapterError(code, message || code);
-  return text;
-}
 
 // #5465: the session nonce fallback accepts the same `startedAt`
 // representations the target binding accepts — non-empty strings,

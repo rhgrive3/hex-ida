@@ -2,29 +2,9 @@ import { lossyTypeWitness, stableStringify } from '../core/identity/index.js';
 import { DebugAdapterError } from '../debug/adapter.js';
 import { DebugAdapterRuntimeProvider, createRuntimeOperationController } from './provider.js';
 import { RuntimeEventNormalizer } from './events.js';
-import { createInterventionRecord, InterventionLedger } from './evidence-bridge.js';
+import { InterventionLedger } from './evidence-bridge.js';
 import { RuntimeModuleBindingTable } from './provider-identity.js';
-import { normalizeRuntimeModuleBinding } from './module-binding.js';
-
-function moduleFields(event) {
-  const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {};
-  const module = payload.module && typeof payload.module === 'object' ? payload.module : payload;
-  return module;
-}
-
-function validateInterventionDraft(ledger, input) {
-  // Executed occurrences must be distinguishable: the ledger allocates a
-  // monotonic sequence when the draft omits one (#5327), so repeated
-  // identical target/change operations derive distinct intervention ids.
-  const record = createInterventionRecord({
-    ...input,
-    sequence: input.sequence == null ? ledger.nextSequence() : input.sequence,
-  });
-  for (const parent of record.parentInterventionIds) {
-    if (!ledger.get(parent)) throw new DebugAdapterError('runtime-intervention-parent-missing', `intervention parent not found: ${parent}`);
-  }
-  return record;
-}
+import { moduleFields, normalizeRuntimeModuleBinding } from './module-binding.js';
 
 function registerCallOptions(callOptions) {
   if (callOptions === null) {
@@ -219,7 +199,7 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
       ...originalDebugger,
       writeRegister: async (name, value, callOptions = {}) => {
         const normalizedCallOptions = registerCallOptions(callOptions);
-        const draft = validateInterventionDraft(interventions, {
+        const draft = interventions.validateDraft({
           runtimeSessionId: session.runtimeSessionId,
           providerId: session.providerId,
           kind: 'register-write',
@@ -251,7 +231,7 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
         }
       },
       writeMemory: async (address, bytes, callOptions = {}) => {
-        const draft = validateInterventionDraft(interventions, {
+        const draft = interventions.validateDraft({
           runtimeSessionId: session.runtimeSessionId,
           providerId: session.providerId,
           kind: 'memory-write',

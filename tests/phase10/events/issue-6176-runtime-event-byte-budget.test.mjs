@@ -38,3 +38,14 @@ test('#6176 does not let a heuristic preflight reject an in-budget numeric paylo
   assert.ok(normalizer.push(input));
   assert.equal(normalizer.queuedBytes, expectedBytes);
 });
+
+test('#6176 trace and event budgets count JSON escapes and lone surrogates at the byte boundary', async () => {
+  const { jsonStringByteLength } = await import('../../../js/runtime/byte-length.js');
+  for (const text of ['', '"\\', '\0\t\r\n\b\f\x1f', '€😀', '\ud800X\udc00', '\ud800\ud800\udc00']) {
+    const bytes = new TextEncoder().encode(JSON.stringify(text)).byteLength;
+    assert.equal(jsonStringByteLength(text), bytes);
+    assert.equal(jsonStringByteLength(text, bytes), bytes);
+    assert.equal(jsonStringByteLength(text, bytes - 1), bytes);
+    if (bytes > 3) assert.equal(jsonStringByteLength(text, 2), 3);
+  }
+});

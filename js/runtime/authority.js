@@ -1,3 +1,4 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes, stableStringify } from '../core/identity/index.js';
 import { DEBUG_CAPABILITIES } from '../debug/adapter.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
@@ -49,13 +50,6 @@ const OBSERVATION_FIELDS = Object.freeze([
   'loadMappingIdentity', 'sessionIdentity', 'capabilityVersion', 'commitSha',
   'treeSha', 'epoch', 'sequence', 'observedAt', 'kind', 'payload', 'authority',
 ]);
-
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 
 function optional(value, code) {
   if (value == null) return null;

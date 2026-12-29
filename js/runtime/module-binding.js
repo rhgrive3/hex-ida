@@ -1,5 +1,11 @@
 import { DebugAdapterError } from "../debug/adapter.js";
 
+export function moduleFields(event) {
+  const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {};
+  const module = payload.module && typeof payload.module === 'object' ? payload.module : payload;
+  return module;
+}
+
 function canonicalIdentity(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
