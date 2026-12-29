@@ -12,7 +12,9 @@
 - [x] T10 References to unaligned texts through data tables
 - [x] T11 Repair the probe, add `--no-js-fallback`, count fallbacks in workers
 - [x] T16 Pseudo-C: retry without guessed prototypes, long names, named rejection
-- [ ] T12 Measure before and after with the repaired probe
-- [ ] T13 Ground-truth evaluation without a regression
-- [ ] T14 Independent review: memory safety, boundary, fallback residue, overfitting
-- [ ] T15 Use the build in a browser and fix what turns up
+- [x] T12 Measure before and after with the repaired probe
+- [x] T13 Ground-truth evaluation without a regression
+- [x] T14 Independent review: memory safety, boundary, fallback residue, overfitting
+- [x] T15 Use the build in a browser and fix what turns up
+- [x] T17 Answer with the saved value and its write, in the sheet, the results page and the report
+- [x] T18 Style pass of the engine: more room, and no second pass in JavaScript

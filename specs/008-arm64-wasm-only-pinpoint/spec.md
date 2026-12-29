@@ -11,7 +11,7 @@
 | R3 | Opening a 44 MB app stays responsive | Pointer resolution crosses the worker boundary per block, not per word. One abort listener per signal |
 | R4 | A typed or preset question on ARM64 is answered by the engine | With each engine export broken in turn, the question ends in `AUTO_WASM_REQUIRED`. With a healthy engine no fallback is counted |
 | R5 | Strings, functions, references and the program index of an ARM64 file come from the engine | `AUTO_WASM_REQUIRED`, or an incomplete answer with a named reason; never a JavaScript producer |
-| R6 | An answer names the value and the instruction that writes it | `answer.offset` together with a write site wherever the analysis proves one |
+| R6 | An answer names the value and the instruction that writes it | `answer.offset` together with a write site wherever the analysis proves one. A value that the program saves under a matching name gives the place, the exact bytes and the instruction. It is never called confirmed, and only a candidate when the question names somebody else's value, a bound, or a second place fits as well |
 | R7 | References find the users of a text that is only reached through data | Class names, selectors, `@"text"`, type strings and Swift names lead to their slots, and to the code where one proven pointer is enough |
 | R8 | Pseudo-C of an ARM64 function comes from the engine | A function that it rejects shows `arm64-display-rejected` and Assembly. The JavaScript renderer needs a press of its own button |
 
@@ -21,3 +21,11 @@
 - A stack slot created below the entry SP cannot alias an argument. One above it can.
 - An abort of one waiter never cancels a producer that another waiter still uses.
 - `autoWasm:false` from a caller cannot opt an ARM64 request of the product app out of the engine.
+
+## What JavaScript still computes for an ARM64 file
+
+These are display steps. None of them decides an answer, and each is listed so that nobody takes it for part of the engine.
+
+- `classifyFunction` / `discoverSubsystems`: the kind and area labels of the function screen.
+- The text layout of a pseudo-C body with nested declarations or a state machine (`guarded-scope` in `js/decompiler/ida-style.js`). The statements come from the engine.
+- The optional re-ranking with an outside model, which needs a press.
