@@ -460,3 +460,49 @@ test('#10170: authenticated returns break nearest-line navigation in both engine
     assert.deepEqual(arm64CodeBreaks(words, 0x1000n, options), [0x1000n, 0x1004n, 0x1008n, 0x100cn]);
   }
 });
+
+test('REG-RESULT-LOSS localizes uncertain arguments and returns outside copied pseudocode', () => {
+  const dom = installMockDom();
+  try {
+    for (const [text, unknown, args, ret] of [
+      [(ja) => ja, '不明', '引数', '戻り値'],
+      [(_, en) => en, 'Unknown', 'arguments', 'return'],
+    ]) {
+      const signature = 'int sub_1000(int a1)';
+      const lines = [{ kind:'sig', text:signature }, { text:'{' }, { text:'return a1;' }, { text:'}' }];
+      const view = createDecompilerProvenanceView({
+        completeness:'partial', value:{ lines, lossReasons:['unknown-call-arguments','ambiguous-return'] },
+      }, { text });
+      const notice = view.root.querySelector('.ui-partial-note');
+      assert.ok(notice?.textContent.includes(unknown));
+      assert.ok(notice.textContent.toLowerCase().includes(args));
+      assert.ok(notice.textContent.toLowerCase().includes(ret));
+      assert.equal(notice.getAttribute('data-certainty'), 'unknown');
+      assert.equal(view.code.querySelector('.is-sig').getAttribute('data-certainty'), 'unknown');
+      assert.ok(view.getCompilableText().includes(signature));
+      assert.ok(!view.getCompilableText().includes(unknown));
+      assert.equal(view.code.querySelectorAll('.ui-pseudocode-line').length, lines.length);
+      view.destroy();
+    }
+  } finally { dom.restore(); }
+});
+
+test('REG-RESULT-LOSS an invalid lookup clears the selected address and native output is not a fallback', () => {
+  const dom = installMockDom();
+  try {
+    const lines = [
+      { kind:'sig', text:'void test(void)' }, { text:'{' },
+      { kind:'stmt', text:'return;', source:{ addresses:[12n] } }, { text:'}' },
+    ];
+    const view = createDecompilerProvenanceView({
+      completeness:'complete', value:{ semantic:false, wasmAccelerated:true, lines },
+    }, { initialAddr:12n });
+    assert.equal(view.root.querySelector('.ui-partial-note'), null);
+    assert.equal(view.selectedAddress(), 12n);
+    view.addressLookup.input.value = 'invalid';
+    view.addressLookup.button.click();
+    assert.equal(view.selectedAddress(), null);
+    assert.match(view.root.textContent, /Unknown/);
+    view.destroy();
+  } finally { dom.restore(); }
+});

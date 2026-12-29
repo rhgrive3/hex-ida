@@ -684,11 +684,17 @@ function parseThin(bytes, opts) {
   }
   const hadFunctionStarts = !!linkeditData.functionStarts;
   if (linkeditData.functionStarts) {
-    runOptionalCacheBounded(
+    const ok = runOptionalCacheBounded(
       'function-starts:source-cache-budget',
       'Mach-O LC_FUNCTION_STARTS truncated by source cache limit',
       () => { parseFunctionStarts(r, linkeditData.functionStarts, image, metadataBudget); return true; },
     );
+    // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+    // A cache miss interrupts decoding before the stream can mark itself partial.
+    if (!ok) {
+      image.metadata.functionStarts.complete = false;
+      image.metadata.functionStarts.partialReason = 'source-cache-budget';
+    }
   }
   // REG-CHAINED-IMPORTS-UNWIND-BUDGET: an app with 249,727 compact-unwind and
   // function records left none of the shared 250,000 for its 2,843 chained

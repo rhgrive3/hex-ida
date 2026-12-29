@@ -11,6 +11,7 @@ import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
+import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
@@ -905,6 +906,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const openInstruction = options.onOpenInstruction ?? options.onNavigate;
   const text = options.text ?? ((_ja, en) => en);
   const navigation = createDecompilerNavigation(query, options);
+  const uncertainty = decompilerUncertainty(query, text);
   const root = h('div', 'ui-decompiler-provenance');
   const codeId = `ui-pseudocode-${++provenanceViewSeq}`;
   const code = h('pre', 'ui-pseudocode mono');
@@ -1049,10 +1051,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
     }
+    // REG-RESULT-LOSS: an invalid lookup after a selection must also
+    // clear the address used by bookmark and assembly actions.
+    currentSelectedAddr = null;
     if (outcome.state !== 'ready') {
-      status.textContent = reasonText(outcome.reason);
+      status.setAttribute('data-certainty', 'unknown');
+      status.textContent = unknownResult(text) + ' · ' + reasonText(outcome.reason);
       return;
     }
+    status.setAttribute('data-certainty', 'confirmed');
     const recordsWithHistory = (outcome.transforms ?? EMPTY).filter(record => record.originHistory || record.suppressedRender);
     const changeHistoryPage = async offset => {
       const serial = ++action;
@@ -1187,7 +1194,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const out = [];
     for (const value of raw) {
       const big = safeBigInt(value);
-      if (big != null) out.push(big);
+      if (big != null && big >= 0n) out.push(big);
     }
     return out;
   };
@@ -1235,7 +1242,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
     }
-    if (!addrs.length) return;
+    if (!addrs.length) {
+      currentSelectedAddr = null;
+      status.setAttribute('data-certainty', 'unknown');
+      status.textContent = text('対応する命令は不明です。', 'Source instruction: Unknown.');
+      return;
+    }
     // A merged display row can expose several original addresses. Preserve
     // the exact requested origin rather than publishing its first neighbor.
     if (preferredAddress != null) {
@@ -1255,6 +1267,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
     });
+    status.setAttribute('data-certainty', 'inferred');
     status.textContent = addrs.length > 1
       ? text(`対応する命令（${addrs.length}件）`, `Source instructions (${addrs.length})`)
       : text('対応する命令', 'Source instruction');
@@ -1306,6 +1319,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return visibleNearest >= 0 ? visibleNearest : hiddenNearest;
   };
   const reportUnmapped = (address) => {
+    status.setAttribute('data-certainty', 'unknown');
     status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
     try { options.onUnmappedAddress?.(address); } catch { recordFallback('decompiler-provenance:unmapped'); }
   };
@@ -1844,6 +1858,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         }
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
         const row = h('span', rowClasses.join(' '));
+        if (isSig) row.setAttribute('data-certainty', uncertainty.uncertainReturn || uncertainty.fallback ? 'unknown' : 'inferred');
         if (matchIndices?.has(index)) {
           highlights.apply(row, index);
           if (index === highlights.indices[0]) firstMatch = row;
@@ -2055,7 +2070,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     ? text('行を選ぶと元の命令を表示します。', 'Select a line to see its instructions.')
     : sourceMap ? text('行を押すと元の命令の位置を表示します（対応は未確認）。', 'Tap a line to see its instructions (unverified mapping).')
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
-  status.textContent = statusMessage;
+  status.setAttribute('data-certainty', navigation.available ? 'confirmed' : 'unknown');
+  status.textContent = navigation.available ? statusMessage : unknownResult(text) + ' · ' + statusMessage;
   if (!navigation.available && navigation.reason) {
     status.setAttribute('data-reason', navigation.reason);
     status.title = navigation.reason;
@@ -2074,6 +2090,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
     root.append(controls, code, status, details, history);
   } else {
     root.append(controls, foldBar, code, status, details, history);
+  }
+  // Keep loss diagnostics outside the source and the transient selection
+  // status. Selecting a line must not erase them or change copied code.
+  if (uncertainty.message) {
+    const notice = h('p', 'ui-partial-note', uncertainty.message);
+    notice.setAttribute('data-certainty', 'unknown');
+    root.append(notice);
   }
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     const initAddr = safeBigInt(options.initialAddr);

@@ -3,6 +3,19 @@ import assert from 'node:assert/strict';
 import { installCanonicalProductEvidence } from '../../js/ui/product-evidence-hardened.js';
 import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../../js/analysis/query/index.js';
 import { SymbolIndex } from '../../js/symbols.js';
+import { App } from '../../js/app.js';
+import { getCanonicalCounts } from '../../js/ui/canonical-counts.js';
+import { NodeBackend } from '../harness.mjs';
+import { Backend, BACKEND_DEFAULT_ANALYSIS_ROUTE } from '../../js/backend.js';
+import { ArtifactAnalysisOrchestrator } from '../../js/cache/artifact-orchestration.js';
+import { ArtifactStore, MemoryArtifactBackend } from '../../js/core/artifacts/index.js';
+import { MemoryByteSource } from '../../js/binary/source.js';
+import { parseMachOSource } from '../../js/binary/macho-source-cache.js';
+import { SparseByteBuffer } from '../../js/binary/source-reader.js';
+import { parseMachO } from '../../js/binary/macho.js';
+import { analysisFromBinaryImage, machoSymbolTruth } from '../../js/platform/analysis-result.js';
+import { augmentAnalysisResultWithChainedImports } from '../../js/chained.js';
+import { mergeMachOAnalysisResults } from '../../js/macho-analysis-merge.js';
 
 class MiniClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -25,7 +38,7 @@ class MiniNode {
     this.childNodes = [];
     this.attrs = new Map();
     this.dataset = {};
-    this.style = { setProperty() {} };
+    this.style = { setProperty() {}, removeProperty() {} };
     this.classList = new MiniClassList(this);
     this.listeners = new Map();
     this.hidden = false;
@@ -85,6 +98,10 @@ class MiniNode {
     this.listeners.get(type).push(fn);
   }
   removeEventListener() {}
+  remove() {
+    if (this.parentElement) this.parentElement.childNodes = this.parentElement.childNodes.filter(n => n !== this);
+    this.parentElement = null;
+  }
   click() {
     for (const fn of this.listeners.get('click') || []) {
       fn({ currentTarget: this, target: this, stopPropagation() {}, preventDefault() {} });
@@ -117,7 +134,7 @@ function setupDom(lang = 'ja') {
     body: null,
     createElement: (tag) => new MiniNode(tag, doc),
     createTextNode: (t) => { const n = new MiniNode('#TEXT', doc); n._text = String(t); return n; },
-    getElementById: (id) => (id === 'app' ? appEl : id === 'ui-route-host' ? routeHost : null),
+    getElementById: (id) => (id === 'app' ? appEl : id === 'ui-route-host' ? routeHost : id === 'overlays' ? body : null),
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener: () => {},
@@ -147,10 +164,10 @@ test('Evidence tab renders pinpoint scoring reasons separately with unverified b
   const sourceAddr = 0x10001200n;
   const app = {
     analysisEpoch: 5,
-    store: { get: (k) => (k === 'fileInfo' ? { name: 'game.bin' } : null) },
+    store: { get: k => k === 'fileInfo' ? { name:'game.bin' } : k === 'sliceIndex' ? 0 : null },
     pinpointEvidence: {
       get: (addrKey) => (addrKey === targetAddr.toString() ? {
-        address: targetAddr,
+        address: targetAddr, binaryId:'game', sliceIndex:0,
         goalId: 'hp',
         query: 'HPを減らす',
         rank: 1,
@@ -168,7 +185,7 @@ test('Evidence tab renders pinpoint scoring reasons separately with unverified b
       } : null),
     },
     analysisQueries: {
-      snapshot: async () => ({ analysisEpoch: 5 }),
+      snapshot: async () => ({ binaryId:'game', analysisEpoch: 5 }),
       evidence: async () => ({ value: [], completeness: 'complete', page: { next: null } }),
     },
   };
@@ -209,10 +226,10 @@ test('Evidence tab shows stale notice when pinpoint entry epoch is older than cu
   const targetAddr = 0x2000n;
   const app = {
     analysisEpoch: 7,
-    store: { get: (k) => (k === 'fileInfo' ? { name: 'game.bin' } : null) },
+    store: { get: k => k === 'fileInfo' ? { name:'game.bin' } : k === 'sliceIndex' ? 0 : null },
     pinpointEvidence: {
       get: () => ({
-        address: targetAddr,
+        address: targetAddr, binaryId:'game', sliceIndex:0,
         goalId: null,
         query: '攻撃力',
         rank: 2,
@@ -222,7 +239,7 @@ test('Evidence tab shows stale notice when pinpoint entry epoch is older than cu
       }),
     },
     analysisQueries: {
-      snapshot: async () => ({ analysisEpoch: 7 }),
+      snapshot: async () => ({ binaryId:'game', analysisEpoch: 7 }),
       evidence: async () => ({ value: [{ title: 'engine-ev', verdict: 'likely' }], completeness: 'complete', page: { next: null } }),
     },
   };
@@ -428,4 +445,654 @@ test('Evidence retries a stale snapshot and displays newly arrived name and anal
   assert.match(panel.textContent, /New call evidence/);
   assert.doesNotMatch(panel.textContent, /Obsolete result/);
   view.dispose();
+});
+
+import { renderProductResultsRoute } from '../../js/ui/product-results.js';
+import { createAnalysisSnapshot } from '../../js/analysis/query/snapshot.js';
+import { lang, setLang, t as translate } from '../../js/i18n.js';
+import { wrapHardenedRoutes } from '../../js/ui/product-hardened.js';
+import { createProductSurfaceQueries } from '../../js/analysis/query/product-surface.js';
+import { createPinpointEvidenceStore, recordPinpointEvidence } from '../../js/analysis/pinpoint-evidence-store.js';
+import { collectReport } from '../../js/ui/investigation-report.js';
+import { showFileInfo } from '../../js/ui/panels/file.js';
+import { closeAllSheets } from '../../js/ui.js';
+import { Store } from '../../js/state.js';
+
+const rendered = () => new Promise(resolve => setImmediate(resolve));
+
+function showEvidence(app) {
+  const router = { onRoute() {}, navigate() {} };
+  installCanonicalProductEvidence(app, { router });
+  return router.onRoute({ route: { id:'function' }, params:{ address:'4096', tab:'evidence' } });
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('REG-RESULT-GAPS preserves partial evidence and distinguishes missing hops from zero ' + locale, async () => {
+    setupDom(locale);
+    const app = {
+      store: new Store(),
+      analysisQueries: {
+        snapshot: async () => ({ snapshotId:'a', binaryId:'fixture', analysisEpoch:1 }),
+        evidence: async (_, query, page) => page.offset === 0
+          ? { value:[{ title:'Function boundary', address:' ', verdict:'unverified' }], completeness:'partial', page:{ next:1 } }
+          : { value:[{ title:'Zero', address:0n, verdict:'confirmed' }], completeness:'complete', page:{ next:null } },
+      },
+      pinpointEvidence: createPinpointEvidenceStore(),
+    };
+    app.store.set({ fileInfo:{ name:'fixture' }, sliceIndex:0 });
+    app.pinpointEvidence.record({ address:4096n, binaryId:'fixture', sliceIndex:0, epoch:1, reasons:[{ kind:'store' }, { kind:'store', hop:0 }] });
+    const view = showEvidence(app);
+    await rendered();
+    const rows = view.root.querySelectorAll('.ui-list-row');
+    assert.ok(view.root.querySelector('.ui-partial-note')?.textContent.includes(unknown));
+    assert.ok(rows[0].textContent.includes(unknown));
+    assert.doesNotMatch(rows[0].textContent, /0x0/);
+    assert.equal(rows[0].querySelector('.evidence-badge').dataset.certainty, 'unknown');
+    assert.equal(rows[1].querySelector('.evidence-badge').dataset.certainty, 'confirmed');
+    assert.match(rows[1].textContent, /0x0/);
+    assert.doesNotMatch(rows[2].textContent, /hop 0/);
+    assert.ok(rows[2].textContent.includes(unknown));
+    assert.match(rows[3].textContent, /hop 0/);
+    view.dispose();
+  });
+
+  test('REG-RESULT-GAPS avoids empty negatives and synthetic confidence in finding details ' + locale, async t => {
+    setupDom(locale);
+    const previous = lang();
+    t.after(() => setLang(previous));
+    setLang(locale);
+    const snapshot = createAnalysisSnapshot({ binaryId:'results', analysisEpoch:1 });
+    const report = { truncated:true, findings:[] };
+    const app = { analysisQueries:{ snapshot:async () => snapshot }, autoReport:{ report } };
+    const open = id => renderProductResultsRoute(app, {}, { route:{ id:id ? 'finding' : 'results' }, params:{ id } });
+    for (const id of [null, 'missing']) {
+      const view = open(id);
+      await rendered();
+      assert.ok(view.root.textContent.includes(unknown));
+      assert.doesNotMatch(view.root.textContent, /No analysis results yet|Finding not found|まだ解析結果がありません|結果が見つかりません/);
+      view.dispose();
+    }
+    report.structuralLeads = [{ structuralOnly:true, addr:10n, reasons:[] }];
+    report.findings.push({ id:'real', verdict:'confirmed', confidence:0, addr:0n });
+    const lead = open('structure-0'), real = open('real');
+    await rendered();
+    assert.equal(lead.root.querySelector('.evidence-badge').dataset.certainty, 'unknown');
+    assert.ok(lead.root.querySelector('.ui-list-row-meta').textContent.includes(unknown));
+    assert.doesNotMatch(lead.root.textContent, /0\.00/);
+    assert.equal(real.root.querySelector('.evidence-badge').dataset.certainty, 'confirmed');
+    assert.match(real.root.textContent, /0\.00/);
+    lead.dispose();
+    real.dispose();
+  });
+}
+
+test('REG-RESULT-SWITCH a stale second page clears earlier claims and saved length', async () => {
+  setupDom('en');
+  let snapshot = createAnalysisSnapshot({ binaryId:'a' });
+  const app = {
+    analysisQueries:{ snapshot: async () => snapshot },
+    autoReport:{ report:{ findings:Array.from({ length:81 }, (_, i) => ({ title:'old binary ' + i })) } },
+  };
+  const view = renderProductResultsRoute(app, {}, { route:{ id:'results' } });
+  await rendered();
+  assert.match(view.root.textContent, /old binary/);
+  snapshot = createAnalysisSnapshot({ binaryId:'b' });
+  view.root.querySelector('.ui-secondary-action').click();
+  await rendered();
+  assert.doesNotMatch(view.root.textContent, /old binary/);
+  assert.equal(view.getState().loaded, 0);
+  assert.ok(view.root.querySelector('.ui-error-state'));
+  view.dispose();
+});
+
+test('REG-RESULT-SWITCH file changes invalidate mounted and pending Evidence views', async () => {
+  setupDom('en');
+  for (const pending of [true, false]) {
+    const store = new Store();
+    store.set({ fileInfo:{ name:'a' } });
+    const { promise, resolve } = Promise.withResolvers();
+    const app = { store, analysisQueries:{ snapshot:async () => ({}), evidence:() => promise } };
+    const view = showEvidence(app);
+    await rendered();
+    if (pending) store.set({ fileInfo:{ name:'b' } });
+    resolve({ value:[{ title:'previous file' }], completeness:'complete', page:{ next:null } });
+    await rendered();
+    if (!pending) {
+      assert.match(view.root.textContent, /previous file/);
+      store.set({ sliceIndex:1 });
+    }
+    assert.doesNotMatch(view.root.textContent, /previous file/);
+    assert.match(view.root.textContent, /Unknown/);
+    view.dispose();
+    assert.equal(store.listeners.size, 0);
+  }
+});
+
+test('REG-RESULT-GAPS indirect assembly calls keep operands and never link blanks to 0x0', async t => {
+  const { createAssemblyPane } = await import('../../js/ui/assembly-pane.js');
+  const prior = globalThis.ResizeObserver;
+  t.after(() => {
+    if (prior === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prior;
+  });
+  for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
+    const { doc } = setupDom(locale);
+    doc.createDocumentFragment = () => doc.createElement('fragment');
+    let load;
+    globalThis.ResizeObserver = class {
+      constructor(fn) { this.fn = fn; }
+      observe(node) { if (node.classList.contains('ui-asm-pane')) load = this.fn; }
+      disconnect() {}
+    };
+    const targets = [];
+    const pane = createAssemblyPane({
+      text:(j, e) => locale === 'ja' ? j : e,
+      load:async () => [
+        { address:' ', mnemonic:'bad' },
+        { address:4n, mnemonic:'blr', operands:'x8', isCall:true, callTarget:' ' },
+        { address:8n, mnemonic:'bl', operands:'0', isCall:true, callTarget:0n },
+        { address:12n, mnemonic:'ret' },
+      ],
+      nameAt:() => null, onOpenTarget:address => targets.push(address),
+      onClose() {}, onOpenCode() {}, onSelect() {},
+    });
+    pane.root.offsetWidth = 500;
+    load();
+    await rendered();
+    const rows = pane.root.querySelectorAll('.ui-asm-row');
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].textContent.includes(unknown));
+    assert.match(rows[0].textContent, /x8/);
+    assert.equal(rows[0].querySelector('.asm-target'), null);
+    rows[1].querySelector('.asm-target').click();
+    assert.deepEqual(targets, [0n]);
+    assert.ok(!rows[2].textContent.includes(unknown));
+    pane.destroy();
+  }
+});
+
+function hardenedFixture(locale) {
+  setupDom(locale);
+  const store = new Store();
+  store.set({ fileInfo:{ binaryId:'a' }, sliceIndex:0, symbolsReady:true });
+  const snapshot = createAnalysisSnapshot({ binaryId:'a', analysisEpoch:1 });
+  const app = { store, autoReport:{ report:{ findings:[] } }, analysisQueries:{ snapshot:async () => snapshot } };
+  const router = { onRoute(){ assert.fail('route bypassed the hardened wrapper'); }, navigate() {} };
+  wrapHardenedRoutes(app, { router });
+  const open = async (id, params = {}) => {
+    const view = router.onRoute({ route:{ id }, params });
+    await rendered();
+    return view;
+  };
+  return { app, open, snapshot, router };
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('REG-RESULT-HARDENED incomplete Results and missing Finding stay unknown ' + locale, async () => {
+    const { app, open } = hardenedFixture(locale);
+    for (const flags of [{ truncated:true }, { status:'failed' }, { complete:false }, { partial:true }, { completeness:'partial' }]) {
+      app.autoReport.report = { ...flags, findings:[] };
+      for (const id of ['results', 'finding']) {
+        const view = await open(id, id === 'finding' ? { id:'missing' } : {});
+        const title = view.root.querySelector('.ui-state-title');
+        assert.ok(title?.textContent.includes(unknown), view.root.textContent);
+        assert.equal(title.parentElement.dataset.certainty, 'unknown');
+        assert.doesNotMatch(view.root.textContent, /No matches|Finding not found|該当する結果はありません|結果が見つかりません/);
+        view.dispose();
+      }
+    }
+    app.autoReport.report = { findings:[] };
+    const view = await open('results');
+    assert.match(view.root.textContent, /No matches|該当する結果はありません/);
+    view.dispose();
+  });
+
+  test('REG-RESULT-HARDENED list and detail badges reflect producer verdicts ' + locale, async () => {
+    const { app, open } = hardenedFixture(locale);
+    app.autoReport.report = { truncated:true, findings:[
+      { id:'maybe', title:'Unresolved' }, { id:'likely', verdict:'supported' }, { id:'known', verdict:'confirmed' },
+    ] };
+    const results = await open('results');
+    const badges = results.root.querySelectorAll('.evidence-badge');
+    assert.deepEqual(badges.map(b => b.dataset.certainty), ['unknown', 'inferred', 'confirmed']);
+    assert.equal(badges[0].textContent, unknown);
+    assert.equal(badges[0].getAttribute('aria-label'), unknown);
+    assert.ok(results.root.querySelector('.ui-partial-note').textContent.includes(unknown));
+    results.dispose();
+    const detail = await open('finding', { id:'maybe' });
+    const badge = detail.root.querySelector('.evidence-badge');
+    assert.equal(badge.textContent, unknown);
+    assert.equal(badge.dataset.certainty, 'unknown');
+    detail.dispose();
+  });
+
+  test('REG-RESULT-HARDENED overview preserves absent and measured zero confidence ' + locale, async () => {
+    const { app, open, snapshot } = hardenedFixture(locale);
+    for (const record of [null, {}, { confidence:null }, { confidence:0 }, { confidence:0.4 }, { confidence:'0' }]) {
+      app.recognition = { records:record ? [{ address:4096n, ...record }] : [] };
+      const result = await createProductSurfaceQueries(app).classification(snapshot, 4096n);
+      const measured = typeof record?.confidence === 'number';
+      assert.equal(result.value.confidence, record?.confidence === '0' ? 0 : record?.confidence ?? null);
+      const view = await open('function', { address:'4096', tab:'overview' });
+      const confidence = view.root.querySelector('.ui-role-reasons')?.querySelector('span');
+      assert.ok(confidence, view.root.textContent);
+      assert.equal(confidence.dataset.certainty, measured ? 'confirmed' : 'unknown');
+      assert.ok(confidence.textContent.endsWith(measured ? record.confidence * 100 + '%' : unknown));
+      view.dispose();
+    }
+  });
+
+  test('REG-RESULT-HARDENED File Info reserves no-symbols hint for confirmed zero ' + locale, t => {
+    const { app } = hardenedFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    app.currentSlice = () => ({ info:{}, size:20n });
+    for (const [symbols, ready, expected] of [[null,true,unknown], [{ symbolCount:0 },false,unknown], [{ symbolCount:0 },true,'0'], [{ symbolCount:3 },true,'3']]) {
+      app.symbols = symbols;
+      app.store.set({ symbolsReady:ready });
+      showFileInfo(app);
+      const sheet = document.body.querySelector('.sheet');
+      const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+      assert.equal(row.querySelector('.v').textContent, expected);
+      assert.equal(row.dataset.certainty, expected === unknown ? 'unknown' : 'confirmed');
+      assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), expected === '0');
+      closeAllSheets();
+    }
+  });
+}
+
+test('REG-RESULT-HARDENED claims and export agree on incomplete report flags', async () => {
+  const { app, snapshot } = hardenedFixture('en');
+  for (const flags of [{ status:'failed' }, { partial:true }, { complete:false }, { completeness:'partial' }, { status:'timed-out' }, { stats:{ capped:true } }, {}]) {
+    app.autoReport.report = { ...flags, findings:[] };
+    const result = await createProductSurfaceQueries(app).claims(snapshot);
+    const partial = collectReport(app).partialFindings;
+    assert.equal(partial, Object.keys(flags).length > 0);
+    assert.equal(result.completeness, partial ? 'partial' : 'complete');
+    assert.equal(result.page.total, partial ? null : 0);
+  }
+});
+
+test('REG-RESULT-HARDENED producer and store preserve unknown hop distances', () => {
+  const store = createPinpointEvidenceStore();
+  for (const hop of [undefined, null, false, '', '0', -1, 0.5, NaN, Infinity, 0, 2]) {
+    const expected = hop === 0 || hop === 2 ? hop : null;
+    recordPinpointEvidence(store, { candidates:[
+      { addr:1n, pinpointReasons:[{ kind:'store', hop }] },
+      { addr:2n, evidence:[{ code:'fn-callee-match', detail:{ hop } }] },
+      { addr:3n, evidence:[{ code:'fn-string-ref', detail:{ hop } }] },
+      { addr:4n, reasons:[{ code:'store', detail:{ hop } }] },
+    ] });
+    assert.deepEqual(store.list().map(entry => entry.reasons[0].hop), Array(4).fill(expected));
+    if (expected == null) assert.doesNotMatch(store.get(2n).reasons[0].text, /hop [01]|[01]段/);
+  }
+});
+
+test('REG-RESULT-HARDENED a reopened Evidence tab cannot reuse addresses across binaries or slices', async () => {
+  for (const change of ['binary', 'slice', 'epoch']) {
+    const { app } = hardenedFixture('en');
+    app.backend = { gen:1 };
+    app.pinpointEvidence = createPinpointEvidenceStore();
+    app.analysisQueries.evidence = async () => ({ completeness:'complete', value:[], page:{ next:null } });
+    const router = { onRoute(){}, navigate() {} };
+    installCanonicalProductEvidence(app, { router });
+    app.pinpointEvidence.record({ address:4096n, epoch:1, reasons:[{ text:'Only A', sourceAddress:8192n, hop:0 }] });
+    const open = () => router.onRoute({ route:{ id:'function' }, params:{ address:'4096', tab:'evidence' } });
+    const first = open();
+    await rendered();
+    assert.match(first.root.textContent, /Only A/);
+    assert.ok(first.root.querySelector('.ui-pinpoint-source-addr'));
+    first.dispose();
+    if (change === 'binary') app.store.set({ fileInfo:{ binaryId:'b' } });
+    if (change === 'slice') app.store.set({ sliceIndex:1 });
+    if (change === 'epoch') app.backend.gen++;
+    app.analysisQueries.snapshot = async () => createAnalysisSnapshot({ binaryId:app.store.get('fileInfo').binaryId, analysisEpoch:app.backend.gen });
+    const second = open();
+    await rendered();
+    assert.doesNotMatch(second.root.textContent, /Only A|0x2000/);
+    assert.equal(second.root.querySelector('.ui-pinpoint-source-addr'), null);
+    assert.equal(second.root.querySelector('.ui-pinpoint-reason'), null);
+    second.dispose();
+  }
+});
+
+test('REG-RESULT-HARDENED mounted Results and Finding discard stale counts and badges on source change', async () => {
+  for (const id of ['results', 'finding']) {
+    const { app, open } = hardenedFixture('en');
+    app.autoReport.report = { findings:[{ id:'first', title:'Only A', verdict:'confirmed' }] };
+    const view = await open(id, id === 'finding' ? { id:'first' } : {});
+    assert.match(view.root.textContent, /Only A/);
+    app.store.set({ sliceIndex:1 });
+    assert.doesNotMatch(view.root.textContent, /Only A/);
+    assert.match(view.root.textContent, /Unknown/);
+    assert.equal(view.root.querySelector('.ui-result-count'), null);
+    assert.equal(view.root.querySelector('.evidence-badge'), null);
+    view.dispose();
+    assert.equal(app.store.listeners.size, 0);
+  }
+});
+
+test('REG-RESULT-HARDENED stale legacy cache cannot leak old reasons or source links on the first visit', async () => {
+  const { app } = hardenedFixture('en');
+  const stale = { address:4096n, epoch:0, query:'previous search', reasons:[{ text:'Only A', sourceAddress:8192n }] };
+  app.analysisQueries.evidence = async () => ({ value:[], completeness:'complete', page:{ next:null } });
+  for (const fields of [{}, { epoch:1, binaryId:'b' }, { epoch:1, sliceIndex:2 }]) {
+    app.pinpointEvidence = new Map([['4096', { ...stale, ...fields }]]);
+    const view = showEvidence(app);
+    await rendered();
+    assert.doesNotMatch(view.root.textContent, /Only A|previous search|0x2000/);
+    assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
+    view.dispose();
+  }
+});
+
+// Run App.selectSlice, applySlice and syncSymbolsStore. The surrounding
+// persistence, navigation and viewer services are unrelated to symbol loading.
+function sliceFixture(locale) {
+  const fixture = hardenedFixture(locale);
+  const { app, router } = fixture;
+  const slice = { info:{ isArm64:true }, regions:[], size:20n };
+  app.store.set({ fileInfo:{ binaryId:'a', slices:[slice] }, symbolsReady:false, patches:0, deltaRestored:null });
+  Object.assign(app, {
+    selectSlice:App.prototype.selectSlice, applySlice:App.prototype.applySlice,
+    currentSlice:App.prototype.currentSlice, syncSymbolsStore:App.prototype.syncSymbolsStore,
+    backend:{
+      gen:1, binaryId:'a', advanceEpoch(){ this.gen++; },
+      analyze:async () => ({ addrs:new BigUint64Array(0), names:[], funcs:new BigUint64Array(0) }),
+    },
+    preferredMode:'hex', viewer:{ setMode(){}, setSymbols(){} }, navigation:{ reset(){} },
+    flushDeltaSave(){}, persistAnalysisSession(){}, _clearSaveError(){}, forgetSemantics(){},
+    _resetDeltaReadiness(){}, clearUndoHistory(){}, _createPatchSet(){}, _renderIntegrityBanner(){},
+    updateModeUI(){}, pickDefaultRegion:() => null, selectRegion(){}, _applySymbolRenames(){},
+    updateChrome(){}, ensureSwift:async () => null, attachNotes:async () => null,
+    restoreAnalysisSession:async () => false, sampleOpen:true, _startV6AutoAnalysis(){},
+    pinpointEvidence:createPinpointEvidenceStore(),
+  });
+  app.analysisQueries.snapshot = async () => createAnalysisSnapshot({ binaryId:'a', analysisEpoch:app.backend.gen });
+  app.analysisQueries.evidence = async () => ({ value:[], completeness:'complete', page:{ next:null } });
+  installCanonicalProductEvidence(app, { router });
+  return fixture;
+}
+
+function assertSymbolTableRow(app, certainty, value) {
+  assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
+  showFileInfo(app);
+  const sheet = document.body.querySelector('.sheet');
+  const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+  assert.equal(row.dataset.certainty, certainty);
+  assert.equal(row.querySelector('.v').textContent, value);
+  assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), certainty === 'confirmed' && value === '0');
+  closeAllSheets();
+}
+
+for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
+  for (const id of ['results', 'finding', 'function']) {
+    test('REG-RESULT-GENERATION reselecting the same slice clears mounted ' + id + ' ' + locale, async () => {
+      const { app, open } = sliceFixture(locale);
+      app.autoReport.report = { findings:[{ id:'previous', title:'Old finding', verdict:'confirmed' }] };
+      app.pinpointEvidence.record({ address:4096n, query:'Old query', reasons:[{ text:'Old reason', sourceAddress:8192n, hop:0 }] });
+      const params = id === 'function' ? { tab:'evidence', address:'4096' } : id === 'finding' ? { id:'previous' } : {};
+      const view = await open(id, params);
+      if (id === 'function') {
+        assert.match(view.root.textContent, /Old query/);
+        assert.match(view.root.textContent, /Old reason/);
+        assert.ok(view.root.querySelector('.ui-pinpoint-source-addr'));
+      } else assert.match(view.root.textContent, /Old finding/);
+      const file = app.store.get('fileInfo');
+      app.store.set({ symbolsGen:1 });
+      assert.match(view.root.textContent, /Old /, 'unrelated symbol updates keep the active view');
+      app.store.set({ symbolsGen:0 });
+      // Symbols were already pending, so readiness need not change. The
+      // invalidation must happen at the epoch transition, before applySlice.
+      app.forgetSemantics = () => assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      const reselect = app.selectSlice(0);
+      assert.equal(app.backend.gen, 2);
+      assert.equal(app.store.get('fileInfo'), file);
+      assert.equal(app.store.get('sliceIndex'), 0);
+      assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      assert.ok(view.root.textContent.includes(unknown));
+      assert.equal(view.root.querySelector('.ui-state-title').parentElement.dataset.certainty, 'unknown');
+      assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
+      assert.equal(view.root.querySelector('.ui-result-count'), null);
+      await reselect;
+      await app.analysisResumeReady;
+      assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      view.dispose();
+      assert.equal(app.store.listeners.size, 0);
+    });
+  }
+
+  test('REG-RESULT-GENERATION unbound and incomplete legacy cache identities never expose evidence ' + locale, async () => {
+    const { app, open } = sliceFixture(locale);
+    const legacy = { epoch:1, address:4096n, query:'Old query', reasons:[{ text:'Old reason', sourceAddress:8192n }] };
+    for (const fields of [{}, { binaryId:'a' }, { sliceIndex:0 }, { binaryId:'', sliceIndex:0 },
+      { binaryId:'a', sliceIndex:'0' }, { binaryId:'a', sliceIndex:null }]) {
+      app.pinpointEvidence = new Map([['4096', { ...legacy, ...fields }]]);
+      const view = await open('function', { address:'4096', tab:'evidence' });
+      assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      assert.equal(view.root.querySelector('.ui-pinpoint-reason'), null);
+      assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
+      view.dispose();
+    }
+  });
+
+  test('REG-RESULT-GENERATION File Info distinguishes failed and successfully empty symbol reads ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    const readEmpty = app.backend.analyze;
+    for (const failed of [false, true, false]) {
+      app.backend.analyze = failed ? async () => { throw new Error('symbols unavailable'); } : readEmpty;
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, !failed);
+      assert.equal(app.store.get('symbolsReady'), true, 'loading has settled');
+      assertSymbolTableRow(app, failed ? 'unknown' : 'confirmed', failed ? unknown : '0');
+    }
+  });
+}
+
+test('REG-RESULT-GENERATION an old symbol read cannot confirm a failed replacement at the same slice', async () => {
+  const { app } = sliceFixture('en');
+  const old = Promise.withResolvers();
+  app.backend.analyze = () => old.promise;
+  await app.selectSlice(0);
+  const previous = app.analysisBaseSymbolsReady;
+  app.backend.analyze = async () => { throw new Error('failed replacement'); };
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  old.resolve({ addrs:[], names:[], funcs:[] });
+  assert.equal(await previous, false);
+  assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
+});
+
+test('REG-RESULT-GENERATION missing or malformed symbol transport cannot establish a loaded empty table', async () => {
+  const { app } = sliceFixture('en');
+  for (const result of [{ funcs:[] }, { addrs:[4096n], names:[], funcs:[] }]) {
+    app.backend.analyze = async () => result;
+    await app.selectSlice(0);
+    await app.analysisResumeReady;
+    assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
+  }
+});
+
+// REG-RESULT-SYMTAB (#8835): one LC_SYMTAB in a thin arm64 Mach-O.
+// The malformed table starts at EOF and claims a 16-byte nlist_64.
+// The control has zero entries with both table offsets inside the slice.
+function machOSymbolBytes(outOfRange, capStarts) {
+  const bytes = new Uint8Array(256);
+  const view = new DataView(bytes.buffer);
+  const header = [0xfeedfacf, 0x0100000c, 0, 2, capStarts ? 3 : 1, capStarts ? 112 : 24, 0, 0];
+  const symtab = [2, 24, outOfRange ? bytes.length : 160, outOfRange ? 1 : 0, 176, 1];
+  [...header, ...symtab].forEach((word, i) => view.setUint32(i * 4, word, true));
+  if (capStarts) {
+    // Valid __TEXT mapping, but LC_FUNCTION_STARTS points past this slice.
+    view.setUint32(56, 0x19, true);
+    view.setUint32(60, 72, true);
+    bytes.set(new TextEncoder().encode('__TEXT'), 64);
+    view.setBigUint64(80, 0x100000000n, true);
+    view.setBigUint64(88, 4096n, true);
+    view.setBigUint64(104, BigInt(bytes.length), true);
+    [0x26, 16, bytes.length, 2].forEach((word, i) => view.setUint32(128 + i * 4, word, true));
+  }
+  return bytes;
+}
+
+async function readMachOSymbols(outOfRange, capStarts) {
+  const bytes = machOSymbolBytes(outOfRange, capStarts);
+  const backend = new NodeBackend();
+  const file = new File([bytes], 'symbol-table.macho');
+  const info = await backend.open(file);
+  assert.equal(info.slices[0].info.symtab.valid, !outOfRange);
+  // Exercise the same legacy + platform merge as Backend's hybrid Mach-O path.
+  const legacy = await backend.analyze(0);
+  const image = await parseMachOSource(new MemoryByteSource(bytes));
+  if (capStarts) {
+    assert.equal(image.metadata.functionStarts.complete, false);
+    assert.equal(image.metadata.machoMetadata.complete, false, 'retain #3765 aggregate coverage');
+    assert.ok(image.metadata.machoMetadata.reasons.includes('function-starts-invalid-payload'));
+  }
+  const normalized = analysisFromBinaryImage(image);
+  const result = mergeMachOAnalysisResults(await augmentAnalysisResultWithChainedImports(file, 0, legacy), normalized);
+  assert.equal(result.capped, outOfRange || capStarts);
+  assert.equal(result.functionDiscovery.capped, capStarts);
+  assert.equal(result.symbolsCapped, outOfRange);
+  assert.equal(result.addrs.length, 0);
+  assert.equal(result.names.length, 0);
+  return { info, result, file, legacy, normalized };
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  for (const capStarts of [false, true]) {
+    test('REG-RESULT-SYMTAB File Info distinguishes invalid and empty Mach-O symbols, capped starts=' + capStarts + ' ' + locale, async t => {
+      const { app } = sliceFixture(locale);
+      const previous = lang();
+      t.after(() => { closeAllSheets(); setLang(previous); });
+      setLang(locale);
+      for (const outOfRange of [true, false]) {
+        const { info, result } = await readMachOSymbols(outOfRange, capStarts);
+        app.store.set({ fileInfo:info });
+        app.backend.analyze = async () => result;
+        await app.selectSlice(0);
+        await app.analysisResumeReady;
+        assert.equal(await app.analysisBaseSymbolsReady, true);
+        assert.equal(app.symbolTableLoaded, !outOfRange);
+        assert.equal(result.symbolTruth.complete, !outOfRange);
+        assert.equal(app.symbols.functionDiscovery.capped, capStarts);
+        assert.equal(app.symbols.capped, outOfRange);
+        assertSymbolTableRow(app, outOfRange ? 'unknown' : 'confirmed', outOfRange ? unknown : '0');
+      }
+    });
+  }
+}
+
+for (const locale of ['en', 'ja']) {
+  test('REG-RESULT-SYMTAB Backend replaces stale v1 symbol truth and reuses the corrected artifact ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    const { info, file, legacy, normalized, result } = await readMachOSymbols(false, true);
+    const runtime = new ArtifactAnalysisOrchestrator({
+      store:new ArtifactStore({ backend:new MemoryArtifactBackend({ reason:'symbol-coverage-regression' }) }),
+    });
+    const backend = new Backend({ artifactOrchestrator:runtime, analysisRoute:BACKEND_DEFAULT_ANALYSIS_ROUTE });
+    t.after(() => { backend.dispose(); closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    backend.file = file;
+    backend.formatId = 'macho';
+    backend.legacyInfo = info;
+    backend.platformInfo = { normalizedDyldTruth:true, capability:{ architecture:'arm64' } };
+    const calls = [];
+    const port = (name, payload) => ({
+      postMessage({ t:operation, id, epoch }) {
+        assert.equal(operation, 'analyze');
+        calls.push(name);
+        queueMicrotask(() => this.onmessage({ data:{ t:'ok', id, epoch, result:structuredClone(payload) } }));
+      },
+      terminate() {},
+    });
+    backend.legacyWorker = port('legacy', legacy);
+    backend.platformWorker = port('platform', normalized);
+
+    // A pre-fix artifact was fully published even though it misclassified
+    // the invalid function-start stream as missing symbol evidence.
+    const v1 = { producerVersion:'hex-current-backend-analysis-v1' };
+    const descriptor = backend._analysisArtifactDescriptor(0, { ...v1, binaryId:await backend.ensureBinaryId() });
+    await runtime.request({
+      descriptor, completeness:'complete',
+      produce:async () => ({ ...result, symbolTruth:{ ...result.symbolTruth, complete:false,
+        reasons:['metadata-budget:incomplete', 'metadata-budget:function-starts-invalid-payload'] } }),
+    });
+    assert.equal((await backend.analyze(0, v1)).symbolTruth.complete, false);
+    assert.deepEqual(calls, [], 'the old artifact is a real cache hit');
+
+    app.store.set({ fileInfo:info });
+    app.backend.analyze = index => backend.analyze(index);
+    for (const warm of [false, true]) {
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, true);
+      assert.deepEqual(calls, ['legacy', 'platform'], 'only the first default request runs both workers');
+      assert.equal(runtime.stats().warmReuses, warm ? 2 : 1);
+      assert.equal(app.symbols.symbolTruth.complete, true);
+      assertSymbolTableRow(app, 'confirmed', '0');
+    }
+  });
+}
+
+test('REG-RESULT-SYMTAB a source cache miss confined to function starts preserves symbol coverage', () => {
+  const bytes = machOSymbolBytes(false, true);
+  // The two function-start bytes are in bounds but absent from the cache.
+  const sparse = new SparseByteBuffer(bytes.length + 2);
+  sparse.add(0n, bytes);
+  const image = parseMachO(sparse, { cacheBudgetExhausted:true });
+  assert.equal(image.metadata.functionStarts.complete, false);
+  assert.equal(image.metadata.functionStarts.partialReason, 'source-cache-budget');
+  assert.equal(machoSymbolTruth(image).complete, true);
+  assert.equal(image.metadata.machoMetadata.complete, false);
+});
+
+test('REG-RESULT-SYMTAB partial function starts never mask incomplete normalized symbols or dyld metadata', () => {
+  const image = parseMachO(machOSymbolBytes(false, true));
+  const { metadata } = image;
+  const truth = updates => machoSymbolTruth({ format:'macho', metadata:{ ...metadata, ...updates } });
+  assert.equal(truth({}).complete, true);
+  assert.equal(truth({ loadCommands:0 }).complete, false);
+  assert.equal(truth({ exportTrie:{ complete:false } }).complete, false);
+  assert.equal(truth({ chainedFixups:{ complete:true, importsComplete:false } }).complete, false);
+  assert.equal(truth({ dyldBindings:{ lazy:{ complete:false } } }).complete, false);
+  assert.equal(truth({ machoMetadata:{ complete:false, reasons:['budget:function-start-record:records'] } }).complete, false);
+  const damaged = parseMachO(machOSymbolBytes(true, true));
+  assert.ok(machoSymbolTruth(damaged).reasons.includes('metadata-budget:symbol-table-truncated'));
+});
+
+test('REG-RESULT-SYMTAB incomplete symbol metadata cannot establish zero even when transport succeeded', async () => {
+  const { app } = sliceFixture('en');
+  const empty = await app.backend.analyze();
+  for (const flags of [
+    { truncated:true }, { complete:false }, { completeness:{ complete:false } }, { completeness:'partial' },
+    { symbolsComplete:false }, { symbolTruth:{ complete:true, capped:true } },
+    { capped:true }, { symbolsCapped:true }, { symbolsCapped:false, symbolTruth:{ complete:false } },
+    { symbolTruth:{ complete:false, reasons:['normalized-macho-analysis-unavailable'] } },
+    { symbolTruth:{ complete:true, symbolsComplete:false } },
+  ]) {
+    app.backend.analyze = async () => ({ ...empty, ...flags });
+    await app.selectSlice(0);
+    await app.analysisResumeReady;
+    assert.equal(app.symbolTableLoaded, false, JSON.stringify(flags));
+    assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
+  }
+  app.backend.analyze = async () => ({ ...empty, symbolTruth:{ complete:true }, functionDiscovery:{ complete:false } });
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'confirmed', 'function discovery is independent');
+  for (const flags of [{ capped:true }, { symbolTruth:{ complete:false } }]) {
+    app.symbols = new SymbolIndex({ ...empty, ...flags });
+    assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown', 'a restored index carries its own coverage');
+  }
+  app.symbols = new SymbolIndex({ capped:true, addrs:[4096n], names:['seen'] });
+  const counts = getCanonicalCounts(app).functions;
+  assert.equal(counts.symbolTable, 1, 'keep observed entries when the total is unknown');
+  assert.equal(counts.symbolTableCertainty, 'unknown');
 });

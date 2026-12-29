@@ -66,9 +66,9 @@ export function groupReportRows(rows, sourceOf = row => row) {
 
 export function reportSections(t) {
   return [
-    ['candidates', t('未確認の候補', 'Unverified candidates')],
+    ['candidates', t('未確認の候補（判定不明）', 'Unverified candidates · Verdict: Unknown')],
     ['references', t('参照のある手がかり', 'Referenced leads')],
-    ['secondary', t('参照元が未確認の手がかり', 'Leads without known references')],
+    ['secondary', t('参照元が未確認の手がかり（参照元不明）', 'Leads without known references · Source: Unknown')],
   ];
 }
 
@@ -82,8 +82,8 @@ const STRUCTURAL_REASONS = {
 // evidence from stored values was cut or missing, and no screen said so.
 /** What the notes of a ranking say about stored-value evidence, or ''. */
 export function storedValueNote(notes) {
-  return notes?.includes('state-keys-failed') ? pick('保存値からの手がかりは取得できず', 'Stored-value hints unavailable')
-    : notes?.includes('state-keys-partial') ? pick('保存値からの手がかりは一部のみ', 'Stored-value hints are partial') : '';
+  return notes?.includes('state-keys-failed') ? pick('保存値からの手がかりは取得できず、結果は不明です。', 'Stored-value hints unavailable. Result: Unknown.')
+    : notes?.includes('state-keys-partial') ? pick('保存値からの手がかりは一部のみです。残りは不明です。', 'Stored-value hints are partial. Remaining hints: Unknown.') : '';
 }
 
 export function structuralReason(code, t) {

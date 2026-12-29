@@ -4791,16 +4791,31 @@ export class App {
       toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
 
-    // 名前と関数の一覧はここで作る。失敗しても表示自体は続けられる。
+    // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+    // symbolsReady also settles on rejection. EMPTY_INDEX then contains
+    // placeholder zeros, not a successful read of an empty symbol table.
+    this.symbolTableLoaded = false;
     if (sliceIndex >= 0) {
       this.symbolsReadyEpoch = epoch;
-      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((res) => {
+      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((result) => {
         if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
         // Backend symbol results are slice-global starts, but containment needs
         // the active slice's executable region boundaries. Bind them at the
         // replacement point so every consumer (ProgramIndex, panels, Script)
         // shares the same trust boundary.
+        // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+        // The legacy aggregate cap includes LC_FUNCTION_STARTS. Persist only
+        // the symbol cap on the index when reported, retaining functionDiscovery.
+        const res = typeof result?.symbolsCapped === 'boolean'
+          ? { ...result, capped:result.symbolsCapped } : result;
         this.symbols = new SymbolIndex({ ...res, regions });
+        const incomplete = part => typeof part === 'string' ? part !== 'complete'
+          : part?.capped === true || part?.truncated === true || part?.partial === true
+            || part?.complete === false || part?.symbolsComplete === false;
+        this.symbolTableLoaded = this.symbols.symbolTransportValid
+          && (Array.isArray(res?.addrs) || ArrayBuffer.isView(res?.addrs))
+          && !incomplete(res) && !incomplete(res.completeness)
+          && (res.symbolTruth == null || (res.symbolTruth.complete === true && !incomplete(res.symbolTruth)));
         // 前回このファイルに付けた名前を戻す（元の名前より優先される）
         this._applySymbolRenames(this.notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);
@@ -5277,6 +5292,9 @@ export class App {
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
+    // REG-RESULT-GENERATION: reselecting the active architecture can
+    // leave all slice and readiness keys unchanged. Notify mounted views.
+    this.store.set({ backendGeneration:this.backend.gen });
     this.analysisResumeReady = Promise.resolve(false);
     this.forgetSemantics(true);
     this._resetDeltaReadiness();
