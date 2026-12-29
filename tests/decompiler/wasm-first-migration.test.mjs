@@ -1271,6 +1271,8 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   code[65] = 0xd2800100; // Stale file, the caller sets X0 to 8 instead of 7.
   noProof(run([section]));
   code[65] = words[1];
+  noProof(run([section], { symbolFor() { code[65] = 0xd2800100; return ''; } }));
+  code[65] = words[1];
   noProof(run([section, { ...section, fileOffset: 0 }]));
   noProof(run([{ ...section, size: 264 }]));
   noProof(run([section], { globalDataDisplay: false }));
@@ -1281,9 +1283,36 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   assert.equal(reads, 1);
 });
 
+test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forwarded X1 proof', () => {
+  const base = 0x100004000n;
+  const words = [0xa9bf7bfd, 0xd28000e0, 0x9400003e, 0xa8c17bfd, 0xd65f03c0];
+  const fileBytes = new Uint8Array(4100).subarray(4);
+  const code = new Uint32Array(fileBytes.buffer, fileBytes.byteOffset);
+  code.set([0xfeedfacf, 0x0100000c, 0, 2]);
+  code.set(words, 64);
+  const run = (size = 3840) => wasmDecompileArm64Function({
+    words, baseAddr: base, funcName: 'wrapper', fileBytes,
+    sections: [{ name: '__TEXT,__text', vmAddr: base, fileOffset: 256, size, exec: true }],
+    autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
+  });
+  for (const distance of [80, 512]) {
+    // add x0,x0,x1; cbz x0,far; ret; ...; far: ret
+    const far = 129 + distance;
+    code.set([0x8b010000, 0xb4000000 | (distance << 5), 0xd65f03c0], 128);
+    code[far] = 0xd65f03c0;
+    const mapped = run();
+    assert.match(mapped.pseudocode, /sub_100004100\(7, a2\)/);
+    assert.ok(mapped.lossReasons.includes('unknown-call-arguments'));
+    assert.match(run((far - 64) * 4).pseudocode, /sub_100004100\(7\)/);
+    // A reachable load above entry SP invalidates the register-only proof.
+    code.set([0xf94003e0, 0xd65f03c0], far);
+    assert.match(run().pseudocode, /sub_100004100\(7\)/);
+  }
+});
+
 // REG-MACHO-DELETE-BIND. One linked ARM64 text page, a constant data
 // page and a link-edit page. Offsets in this image are relative to __TEXT.
-function deleteImportFixture({weak = false, stripped = false, local = null, selector = false, forward = false} = {}) {
+function deleteImportFixture({weak = false, stripped = false, local = null, selector = false, forward = false, sends = 0, jump = false} = {}) {
   const base = 0x100000000n;
   const fileBytes = new Uint8Array(selector ? 0x10000 : 0xc000);
   const view = new DataView(fileBytes.buffer);
@@ -1316,11 +1345,14 @@ function deleteImportFixture({weak = false, stripped = false, local = null, sele
     }
     cmd += size;
   }
+  const textSize = sends ? (sends + 3) * 4 : local ? 0x200 : forward ? 36 : 8;
+  const namesAt = sends ? 0x3600 : 0x2400;
   const stubHeader = cmd + 72 + 80;
   segment('__TEXT', 0, 5, [
-    ['__text', 0x1000, local ? 0x200 : forward ? 36 : 8, 0x80000400],
+    ['__text', 0x1000, textSize, 0x80000400],
     ['__stubs', 0x2000, 12, 0x80000408, 12],
-    ...(selector ? [['__objc_stubs', 0x2200, 32, 0x80000400], ['__objc_methname', 0x2400, 10, 2]] : []),
+    ...(selector ? [['__objc_stubs', 0x2200, 32 * (sends || 1), 0x80000400],
+      ['__objc_methname', namesAt, 10, 2]] : []),
   ]);
   const gotHeader = cmd + 72;
   segment('__DATA_CONST', 0x4000, 3, [['__got', 0x4100, 16, 6]], 0x10);
@@ -1376,8 +1408,21 @@ function deleteImportFixture({weak = false, stripped = false, local = null, sele
     } else words[1] = 0x1400047f; // B __objc_stubs
     put(0x1000, words);
     put(0x2200, [0xd0000021, 0xf9408021, 0xd0000010, 0xf9408610, 0xd61f0200]);
-    ascii(0x2400, forward ? 'setItem:' : 'itemCount');
-    u64(0x8100, 0x2400);
+    if (sends) {
+      // REG-MACHO-LARGE-CALLER: each stub supplies the same selector at
+      // a distinct address. The last X1 and X16 pair may be on a new page.
+      words.splice(0, 2, 0xa9bf7bfd);
+      for (let j = 0; j < sends; ++j) {
+        const at = 0x2200 + j * 32;
+        words.push(0x94000000 | ((at - 0x1000) / 4 - words.length));
+        put(at, [at < 0x3000 ? 0xd0000021 : 0xb0000021, 0xf9408021,
+          at < 0x3000 ? 0xd0000010 : 0xb0000010, 0xf9408610, 0xd61f0200]);
+      }
+      words.push(0xa8c17bfd, jump ? 0xd61f0200 : 0xd65f03c0);
+      put(0x1000, words);
+    }
+    ascii(namesAt, forward ? 'setItem:' : 'itemCount');
+    u64(0x8100, namesAt);
     fileBytes.fill(0, fixups, fixups + 144);
     put(fixups, [0, 32, 108, 112, 1, 1, 0]);
     put(fixups + 32, [4, 0, 24, 48, 0]);
@@ -1513,5 +1558,21 @@ test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
     const rejected = f.run();
     assert.doesNotMatch(rejected.pseudocode, /itemCount/);
     assert.ok(rejected.partial);
+  }
+});
+
+// REG-MACHO-LARGE-CALLER: 33 direct targets used to lose every import.
+// Keep the whole plan or none, including the final selector across batches.
+test('REG-MACHO-LARGE-CALLER: bounded selector batches and computed branch guard', () => {
+  for (const sends of [33, 65, 128]) {
+    const result = deleteImportFixture({selector:true, sends}).run();
+    const names = new Set(result.pseudocode.match(/objc_[A-F0-9]{16}_itemCount/g));
+    assert.equal(names.size, sends);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+  for (const options of [{sends:129}, {sends:33, jump:true}]) {
+    const result = deleteImportFixture({selector:true, ...options}).run();
+    assert.doesNotMatch(result.pseudocode, /_itemCount/);
+    assert.ok(result.partial);
   }
 });

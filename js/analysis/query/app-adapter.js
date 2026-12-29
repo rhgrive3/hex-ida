@@ -15,7 +15,8 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
-import { loadDataSlots, loadObjcClassCall } from '../../decompiler/data-slots.js';
+import { countObjcMethodTypeArgs } from '../../objc-legacy.js';
+import { loadDataSlots, loadObjcClassCalls } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -2095,11 +2096,15 @@ export function objcClassCallAbi(app, owner, selector) {
   if (m.source !== 'class' || !m.classMethod || m.selector !== selector || m.imp == null) return null;
   const decl = objcDeclaration(app, m.imp);
   if (!decl?.types || decl.name !== '+[' + owner + ' ' + selector + ']' ||
-      decl.encoding !== m.types || !['bool','void'].includes(decl.returnType)) return null;
+      decl.encoding !== m.types || !['bool','void','id'].includes(decl.returnType)) return null;
   const count = decl.types.length;
   if (count < 3 || count > 8) return null;
-  const encoded = (decl.returnType === 'bool' ? 'B' : 'v') + (8 * count) + '@0:8' +
-      decl.types.slice(2).map((_, i) => '@' + (16 + i * 8)).join('');
+  // REG-OBJC-MULTI-CLASS: SEL and block objects each occupy a GP slot.
+  // Check the exact offsets and keep @? distinct from @ for consensus.
+  const args = countObjcMethodTypeArgs(m.types)?.slice(3);
+  if (args?.length !== count - 2 || args.some(t => !['@','@?',':'].includes(t))) return null;
+  const ret = decl.returnType === 'bool' ? 'B' : decl.returnType === 'id' ? '@' : 'v';
+  const encoded = ret + (8 * count) + '@0:8' + args.map((t, i) => t + (16 + i * 8)).join('');
   if (encoded !== m.types) return null;
   for (const sign of ['+:','-:']) {
     for (const table of [index.methodsBySelector, index.protocolRequirementsBySelector]) {
@@ -2111,26 +2116,39 @@ export function objcClassCallAbi(app, owner, selector) {
   return {argCount:count, returnType:decl.returnType};
 }
 
-async function linkedObjcClassCall(app, model, signal) {
-  const call = model.calls[0];
-  if (!call?.selector || call.indirect || call.name !== '_objc_msgSend$' + call.selector ||
-      typeof call.target !== 'bigint' || typeof model.startAddress !== 'bigint' ||
-      !Array.isArray(model.instructions) || model.instructions.length > 24) return null;
+async function linkedObjcClassCalls(app, model, signal) {
+  if (typeof model.startAddress !== 'bigint' || !Array.isArray(model.instructions) ||
+      model.instructions.length > 256 || !Array.isArray(model.calls)) return [];
+  const index = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
+  const candidates = new Map();
+  for (const call of model.calls) {
+    if (!call?.selector || call.indirect || call.name !== '_objc_msgSend$' + call.selector ||
+        call.args?.[0]?.value?.kind !== 'loaded' || typeof call.target !== 'bigint' ||
+        !index?.methodsBySelector?.has?.('+:' + call.selector)) continue;
+    candidates.set(call.target, call);
+    if (candidates.size > 8) return [];
+  }
+  if (!candidates.size) return [];
   const file = app?.backend?.file ?? storeValue(app, 'file');
   const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
-  if (!file?.slice || !Number.isSafeInteger(slice) || slice < 0) return null;
+  if (!file?.slice || !Number.isSafeInteger(slice) || slice < 0) return [];
   const words = extractArm64Words(model.instructions);
-  if (!words || words.length < 3) return null;
+  if (!words || words.length < 3) return [];
   try {
-    const linked = await loadObjcClassCall(file, slice, model.startAddress, call.target, words, signal);
+    const links = await loadObjcClassCalls(file, slice, model.startAddress, [...candidates.keys()], words, signal);
     throwIfAborted(signal);
-    if (!linked || linked.selector !== call.selector) return null;
-    const abi = objcClassCallAbi(app, linked.receiver, linked.selector);
-    return abi && {...abi, target:call.target, symbol:call.name, words, stub:linked.stub};
+    const calls = [];
+    for (const [target, linked] of links) {
+      const call = candidates.get(target);
+      if (linked.selector !== call.selector) continue;
+      const abi = objcClassCallAbi(app, linked.receiver, linked.selector);
+      if (abi) calls.push({...abi, target, symbol:call.name, words, stub:linked.stub});
+    }
+    return calls;
   } catch (error) {
     throwIfAborted(signal);
     if (error?.name === 'AbortError' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
-    return null;
+    return [];
   }
 }
 
@@ -3096,15 +3114,11 @@ export function createAppAnalysisQueryAdapter(app) {
       const notesKey = notesOverlayCacheKey(app?.notes);
       // REG-OBJC-CLASS-ABI: metadata may arrive after the first display.
       // Distinguish the verified signature without disabling the result cache.
-      const candidate = result.value.model.calls?.length === 1 ? result.value.model.calls[0] : null;
-      const classCall = methodDisplay && displayDeclaration?.name === methodName &&
+      const classCalls = methodDisplay && displayDeclaration?.name === methodName &&
           !startPatchSize && !options.ir && !options.fileBytes && !functionPrototype &&
-          !result.value.model.functionPrototype && requestedObjcSyntax !== 'c' &&
-          candidate?.selector && candidate.args?.[0]?.value?.kind === 'loaded' &&
-          result.value.model.instructions?.length <= 24 && formatOf(app) === 'macho'
-        ? await linkedObjcClassCall(app, result.value.model, options.signal) : null;
-      const classCallKey = classCall
-        ? [classCall.target, classCall.symbol, classCall.argCount, classCall.returnType].join('/') : '';
+          !result.value.model.functionPrototype && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
+        ? await linkedObjcClassCalls(app, result.value.model, options.signal) : [];
+      const classCallKey = classCalls.map(c => [c.target, c.symbol, c.argCount, c.returnType].join('/')).join(',');
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
         ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${classCallKey}|${postCxxKey}`
         : null;
@@ -3135,7 +3149,8 @@ export function createAppAnalysisQueryAdapter(app) {
         ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0,
            voidReceiver:displayDeclaration.encoding === 'v16@0:8'}
         : null;
-      if (objcMethod && classCall) objcMethod.classCall = classCall;
+      if (objcMethod && classCalls.length === 1) objcMethod.classCall = classCalls[0];
+      if (objcMethod && classCalls.length > 1) objcMethod.classCalls = classCalls;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence

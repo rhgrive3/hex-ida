@@ -14,12 +14,13 @@ class MachoDisplayImports {
   struct Range { uint32_t offset, size; };
   struct Row { uint64_t target; uint32_t offset, length; const char* selector; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
+  static constexpr uint32_t batch = 32, max_targets = 4 * batch;
   enum Part { Stubs, Pointers, Fixups, Symbols, Indirect, Strings, Parts };
 
   uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
                Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr) {
     *this = {};
-    if (!head || !rows || !count || count > 32 || !request || size < 32 ||
+    if (!head || !rows || !count || count > max_targets || !request || size < 32 ||
         !parse(head, size)) return 0;
 
     // REG-MACHO-MIXED-CALL (wasm-first-migration, idx 621): BL local;
@@ -59,7 +60,7 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security };
   Library libraries_[254]{};
   Range ranges_[Parts]{};
   const uint8_t* part_[Parts]{};
@@ -191,6 +192,10 @@ class MachoDisplayImports {
         if (lib == "/usr/lib/libSystem.B.dylib") libraries_[ordinal] = System;
         if (lib == "/usr/lib/swift/libswiftCore.dylib") libraries_[ordinal] = Swift;
         if (lib == "/System/Library/Frameworks/OpenAL.framework/OpenAL") libraries_[ordinal] = OpenAL;
+        if (lib == "/System/Library/Frameworks/Foundation.framework/Foundation") libraries_[ordinal] = Foundation;
+        if (lib == "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") libraries_[ordinal] = CoreFoundation;
+        if (lib == "/System/Library/Frameworks/QuartzCore.framework/QuartzCore") libraries_[ordinal] = QuartzCore;
+        if (lib == "/System/Library/Frameworks/Security.framework/Security") libraries_[ordinal] = Security;
       }
     }
     if (off != end || !stubs_ || !got_ || !link || !ranges_[Fixups].size ||
@@ -262,6 +267,37 @@ class MachoDisplayImports {
   }
 
   static Library provider(StringView name) {
+    // REG-MACHO-MEMBER-ABI (test_verified_macho_imports): match the
+    // complete overload. An append prefix alone gives no argument count.
+    if (name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" ||
+        name == "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm" ||
+        name == "__ZNSt3__119__shared_weak_count14__release_weakEv" ||
+        name == "__ZNSt3__15mutex4lockEv" || name == "__ZNSt3__15mutex6unlockEv" ||
+        name == "___cxa_allocate_exception") return Cxx;
+    if (name == "_swift_getInitializedObjCClass" || name == "_swift_getObjectType" ||
+        name == "_swift_initStaticObject" || name == "_swift_retain_n" ||
+        name == "_swift_conformsToProtocol" || name == "_swift_dynamicCast" ||
+        name == "_swift_isUniquelyReferenced_nonNull_native" ||
+        name == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") return Swift;
+    if (name == "_object_getClass" || name == "_objc_opt_class" ||
+        name == "_objc_opt_self" || name == "_objc_exception_throw") return Objc;
+    if (name == "_NSStringFromClass" || name == "_NSStringFromSelector" ||
+        name == "_NSSelectorFromString" || name == "_NSClassFromString" ||
+        name == "_NSStringFromProtocol") return Foundation;
+    if (name == "_CFRelease") return CoreFoundation;
+    if (name == "_CACurrentMediaTime") return QuartzCore;
+    if (name == "_SecRandomCopyBytes" || name == "_SecCertificateCreateWithData") return Security;
+    if (name == "_pthread_rwlock_rdlock" || name == "_pthread_rwlock_unlock" ||
+        name == "_strncmp" || name == "_strncpy" || name == "_strchr" || name == "___error" ||
+        name == "_malloc_size" || name == "_memchr" || name == "_realloc" ||
+        name == "_munmap" || name == "_time" || name == "_read" || name == "_close" ||
+        name == "_rand" || name == "_dispatch_get_global_queue" || name == "_dispatch_queue_create" ||
+        name == "___memset_chk" || name == "_gmtime_r" || name == "_send" || name == "_inet_pton")
+      return System;
     // REG-MACHO-FIXED-ABI (test_verified_macho_imports): a guard belongs
     // to libc++ but Darwin's ___cxa_atexit is bound to libSystem.
     if (replaceable_operator(name) || name == "___cxa_guard_acquire" || name == "___cxa_guard_release" ||
@@ -371,6 +407,28 @@ class MachoDisplayImports {
     row.offset = ranges_[Fixups].offset + start;
     row.length = uint32_t(name.size());
   }
+  // REG-MACHO-LARGE-CALLER (wasm-first-migration): 33 distinct sends
+  // need a second batch. Keep the 33-pair ABI. Only stop on a complete
+  // batch boundary, skipping ranges that supplied no bytes. A caller
+  // cannot resume inside a stub or a name by truncating its payload.
+  static uint32_t request_batch(const Range* plan, uint32_t count, uint32_t consumed, Range* extra) {
+    if (!extra) return 0;
+    for (uint32_t start = 0; start < count; start += batch) {
+      const uint32_t n = count - start < batch ? count - start : batch;
+      uint32_t bytes = start ? 0 : plan[0].size;
+      for (uint32_t j = 1; j <= n; ++j) bytes += plan[start + j].size;
+      if (consumed >= bytes) {
+        consumed -= bytes;
+        continue;
+      }
+      if (consumed) return 0;
+      if (!start) extra[0] = plan[0];
+      hex::mem_copy(extra + 1, plan + start + 1, n * sizeof(Range));
+      return bytes;
+    }
+    return 0;
+  }
+
   // REG-MACHO-SELECTOR-SLOT (wasm-first-migration): a B to an unnamed
   // ADRP/LDR X1, ADRP/LDR X16, BR X16 stub supplies its own selector.
   // Require two independent chains. Never use the selector as a prototype.
@@ -383,7 +441,7 @@ class MachoDisplayImports {
     const uint32_t skip = off % info.page_size;
     const uint32_t span = skip + refs_.size;
     if (span > limit) return 0;
-    Range plan[33]{};
+    Range plan[max_targets + 1]{};
     plan[0] = {refs_.offset - skip, span};
     uint32_t total = span;
     for (uint32_t i = 0; i < count; ++i) {
@@ -393,11 +451,7 @@ class MachoDisplayImports {
       total += 20;
     }
     if (total == span) return 0;
-    if (!length && extra) {
-      hex::mem_copy(extra, plan, sizeof(plan));
-      return total;
-    }
-    if (length < total) return 0;
+    if (length < total) return request_batch(plan, count, length, extra);
     uint32_t pos = span, names = 0;
     plan[0] = {};
     for (uint32_t i = 0; i < count; ++i) {
@@ -421,11 +475,7 @@ class MachoDisplayImports {
       names += plan[i+1].size;
     }
     if (names > limit - total) return 0;
-    if (extra) {
-      if (length != total) return 0;
-      hex::mem_copy(extra, plan, sizeof(plan));
-      return names;
-    }
+    if (extra) return request_batch(plan, count, length - total, extra);
     if (length != total + names) return 0;
     for (uint32_t i = 0; i < count; ++i) {
       if (!plan[i+1].size) continue;

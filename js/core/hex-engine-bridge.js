@@ -9066,6 +9066,38 @@ function arm64DisplayText(file, sections, base, words) {
   return text;
 }
 
+// REG-CALLEE-DISPLAY-RANGES (wasm-first-migration): a CBZ beyond the
+// 64-word leaf probe left the X1 read on entry unverified. Supply one
+// 256-word chunk per target, then one batch requested by the native CFG
+// analysis. Both batches borrow at most 64 KiB together until decompile.
+function mapArm64DisplayCode(ex, file, text, targets, leafBodies, wordsPtr, count, base) {
+  if (!text || file.buffer === ex.memory.buffer) return;
+  const map = target => {
+    if (target < text.start || target + 8n > text.end || (target & 3n)) return true;
+    const size = Math.min(1024, Number(text.end - target)) & ~3;
+    const ptr = allocEngineScratch(ex, size);
+    if (!ptr) return false;
+    const offset = file.byteOffset + Number(text.foff + target - text.start);
+    new Uint8Array(ex.memory.buffer, ptr, size).set(new Uint8Array(file.buffer, offset, size));
+    return ex.hex_engine_callee_code_map(Number(target & 0xffffffffn), Number(target >> 32n),
+      ptr, size / 4) === HEX_OK;
+  };
+  for (const target of targets) if (!map(target)) return;
+  if (typeof ex.hex_engine_callee_code_missing !== 'function') return;
+  const capacity = 32;
+  const out = allocEngineScratch(ex, capacity * 8);
+  if (!out) return;
+  const n = ex.hex_engine_callee_code_missing(wordsPtr, count,
+    Number(base & 0xffffffffn), Number(base >> 32n), out, capacity);
+  if (!n || n > capacity) return;
+  const requested = new DataView(ex.memory.buffer, out, n * 8);
+  const addresses = Array.from({ length: n }, (_, i) => requested.getBigUint64(i * 8, true));
+  for (const target of addresses) {
+    // Respect exclusions and prototypes already handled by the leaf probe.
+    if (!leafBodies.has(target) && !map(target)) return;
+  }
+}
+
 // REG-MACHO-DELETE-BIND (wasm-first-migration): copy bounded ranges only
 // after the engine has located the stubs. Do not copy the whole image,
 // retain views across scratch growth or run callbacks while pointers are live.
@@ -9102,7 +9134,9 @@ function machoDisplayInput(ex, file, wordsPtr, count, base) {
   }
   if (!append(6, size)) return null;
   if (typeof selectors === 'function') {
-    for (let step = 0; step < 2; ++step) {
+    // REG-MACHO-LARGE-CALLER: up to four 32-target batches per stage.
+    // The original engine returns zero after its two requests.
+    for (let step = 0; step < 8; ++step) {
       const more = selectors(wordsPtr, count, base, head, file.length, payload, pos, plan);
       if (!more) break;
       if (!append(33, more)) return null;
@@ -9117,7 +9151,7 @@ function machoDisplayInput(ex, file, wordsPtr, count, base) {
 export function wasmObjcClassCallRefs(base, target, words, stub) {
   if (getEngineMode() === 'js' || typeof base !== 'bigint' || typeof target !== 'bigint' ||
       base !== BigInt.asUintN(64, base) || target !== BigInt.asUintN(64, target) ||
-      !(words instanceof Uint32Array) || words.length < 3 || words.length > 24 ||
+      !(words instanceof Uint32Array) || words.length < 3 || words.length > 256 ||
       !(stub instanceof Uint32Array) || stub.length !== 5) return null;
   const ex = getHexEngineExportsSafe();
   if (typeof ex?.hex_engine_objc_class_call_refs !== 'function' ||
@@ -9314,9 +9348,6 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
         if (leafBodies.size >= 32) break;
       }
     }
-    const displayText = autoWasm && globalDataDisplay === true && leafBodies.size &&
-      typeof ex.hex_engine_callee_code_map === 'function' && typeof ex.hex_engine_callee_code_clear === 'function'
-      ? arm64DisplayText(fileBytes, sections, BigInt(baseAddr), words) : null;
     let nameStr = '';
     if (rawName.startsWith('-[') || rawName.startsWith('+[')) {
       nameStr = rawName;
@@ -9407,6 +9438,11 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
     }
     const roSlice = hasIndirectBranch && typeof ex.hex_engine_decompile_set_rodata_slice === 'function'
       ? findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) : null;
+    // Validate the linked caller after symbol and read callbacks, before
+    // borrowing scratch for the caller and the additional callee chunks.
+    const displayText = autoWasm && globalDataDisplay === true && leafBodies.size &&
+      typeof ex.hex_engine_callee_code_map === 'function' && typeof ex.hex_engine_callee_code_clear === 'function'
+      ? arm64DisplayText(fileBytes, sections, BigInt(baseAddr), words) : null;
     function installRodata() {
       if (roSlice && roSlice.bytes.length > 0) {
         const roPtr = allocEngineScratch(ex, roSlice.bytes.length);
@@ -9494,12 +9530,14 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               return verifiedImports.get(target) === baseSym;
             });
             if (!infer) continue;
-            // REG-OBJC-CLASS-ABI: a verified class declaration applies only
-            // to the original single send, never an alias, patch or stale model.
-            const send = nativeContext?.objcMethod?.classCall;
+            // REG-OBJC-MULTI-CLASS: WASM proved one site per admitted target.
+            // Recheck the caller and this exact stub before binding its ABI.
+            const method = nativeContext?.objcMethod;
+            const send = Array.isArray(method?.classCalls)
+              ? method.classCalls.find(c => c?.target === target) : method?.classCall;
             if (displayText && !renamed && !userNamed && !functionPrototype && send &&
                 send.target === target && send.symbol === baseSym && body?.length >= 20 &&
-                (send.returnType === 'bool' || send.returnType === 'void') &&
+                (send.returnType === 'bool' || send.returnType === 'void' || send.returnType === 'id') &&
                 Number.isInteger(send.argCount) && send.argCount >= 3 && send.argCount <= 8 &&
                 send.words instanceof Uint32Array && send.stub instanceof Uint8Array &&
                 send.words.length === count && send.words.every((w, j) => w === words[j]) &&
@@ -9509,7 +9547,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               if (kinds) {
                 new Uint8Array(ex.memory.buffer, kinds, argc).fill(4); // self, SEL, object pointers
                 const bool = send.returnType === 'bool';
-                if (ex.hex_engine_user_ctx_add_call_proto(target, argc, bool ? 8 : 1,
+                const ret = bool ? 8 : send.returnType === 'id' ? 5 : 1; // RET_UINT, RET_PTR, RET_VOID
+                if (ex.hex_engine_user_ctx_add_call_proto(target, argc, ret,
                     bool ? 8 : 0, kinds, argc) === HEX_OK) continue;
               }
             }
@@ -9537,9 +9576,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               new Uint8Array(ex.memory.buffer, bodyPtr, body.length).set(body);
               userCtxState.dirty = true;
               if (ex.hex_engine_user_ctx_infer_arm64_leaf(target, bodyPtr, body.length / 4) === HEX_OK) continue;
-              if (displayText && mappedBodies.length < 8 && target >= displayText.start &&
+              if (displayText && mappedBodies.length < 32 && target >= displayText.start &&
                   target + BigInt(body.length) <= displayText.end) {
-                mappedBodies.push({ target, body });
+                mappedBodies.push(target);
               }
             }
           }
@@ -9644,17 +9683,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
         if (imagePtr) new Uint8Array(ex.memory.buffer, imagePtr, fileBytes.length).set(fileBytes);
       }
       // REG-CALLEE-DISPLAY-MAP: bodyPtr is reused. Keep each borrowed
-      // prefix live until decompile returns, without chasing missing code.
+      // region live until decompile returns.
       if (mappedBodies.length) {
-        const ptr = allocEngineScratch(ex, mappedBodies.length * 256);
-        if (ptr) {
-          for (const [i, { target, body }] of mappedBodies.entries()) {
-            const at = ptr + i * 256;
-            new Uint8Array(ex.memory.buffer, at, body.length).set(body);
-            if (ex.hex_engine_callee_code_map(Number(target & 0xffffffffn), Number(target >> 32n),
-                at, body.length / 4) !== HEX_OK) break;
-          }
-        }
+        mapArm64DisplayCode(ex, fileBytes, displayText, mappedBodies, leafBodies, wordsPtr, count, BigInt(baseAddr));
       }
       // REG-MACHO-MIXED-CALL: local body prefixes and verified imports
       // belong to distinct targets. Keep both live through the native call.

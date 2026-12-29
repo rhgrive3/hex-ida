@@ -1803,6 +1803,16 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
   if (local_gp || (verified_library && (ret.abi_class == AbiClass::INTEGER ||
                                         ret.abi_class == AbiClass::POINTER))) {
     if (!verified_library || ret.bits != site.abi.ret.bits) return CType::unknown();
+    // REG-MACHO-BOOL-ABI (test_verified_macho_imports): a zero-extended
+    // Swift C runtime Bool must agree with the independent C declaration.
+    // A byte-sized GP result on its own is insufficient.
+    if (ret.abi_class == AbiClass::INTEGER && ret.bits == 8u && proto.ret.bytes == 1u &&
+        proto.ret.bits == 8u && proto.ret.type_name && hex::StringView(proto.ret.type_name) == "bool" &&
+        proto.ret.is_signed == hex::abi::TriBool::FALSE_VAL && !site.partial && !site.abi.partial &&
+        site.abi.gp_ret_mask == 1u && !site.abi.fp_ret_mask) {
+      const auto* sig = library_signature(site, name, site.arg_count, CType::bool_t());
+      return sig && sig->ret_type.kind == CTYPE_BOOL ? sig->ret_type : CType::unknown();
+    }
     if (ret.abi_class != AbiClass::POINTER &&
         (ret.abi_class != AbiClass::INTEGER || (ret.bits != 32u && ret.bits != 64u) ||
          proto.ret.is_signed != (site.abi.ret.is_signed ? hex::abi::TriBool::TRUE_VAL

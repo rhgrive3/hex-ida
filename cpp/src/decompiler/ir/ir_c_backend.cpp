@@ -299,6 +299,21 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType search[] = {cptr, size, cptr, size};
   static constexpr CType al_set[] = {u32, i32, i32};
   static constexpr CType al_get[] = {u32, i32, CType::ptr_to(i32)};
+  static constexpr CType append[] = {ptr, cstr, size};
+  static constexpr CType insert[] = {ptr, size, cstr, size};
+  static constexpr CType obj_count[] = {ptr, u32};
+  static constexpr CType init_static[] = {cptr, ptr};
+  static constexpr CType swift_cast[] = {ptr, ptr, cptr, cptr, size};
+  static constexpr CType random_bytes[] = {cptr, size, ptr};
+  static constexpr CType find_byte[] = {cptr, i32, size};
+  static constexpr CType checked_fill[] = {ptr, i32, size, size};
+  static constexpr CType read_args[] = {i32, ptr, size};
+  static constexpr CType send_args[] = {i32, cptr, size, i32};
+  static constexpr CType inet_args[] = {i32, cstr, ptr};
+  static constexpr CType queue_priority[] = {i64, u64};
+  static constexpr CType queue_create[] = {cstr, ptr};
+  static constexpr auto time_ptr = CType::ptr_to(i64);
+  static constexpr CType calendar[] = {[] { auto t = time_ptr; t.is_const = 1u; return t; }(), ptr};
   static constexpr CType alloc_object[] = {cptr, size, size};
   static constexpr CType dealloc_object[] = {ptr, size, size};
   static constexpr CType access[] = {ptr, ptr, CType::u(64u), ptr};
@@ -395,6 +410,44 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"__dyld_get_image_header", {cptr, &u32, 1}}, {"__dyld_image_count", {u32, nullptr, 0}},
       {"_alGetError", {i32, nullptr, 0}}, {"_alSourceStop", {CType::void_t(), &u32, 1}},
       {"_alSourcei", {CType::void_t(), al_set, 3}}, {"_alGetSourcei", {CType::void_t(), al_get, 3}},
+      // REG-MACHO-MEMBER-ABI: keep the implicit object pointer and
+      // the reference return while leaving the library layout opaque.
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc", {ptr, append, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm", {ptr, append, 3}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc", {ptr, append, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_", {ptr, copy, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm", {ptr, insert, 4}},
+      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm", {ptr, resize, 2}},
+      {"__ZNSt3__119__shared_weak_count14__release_weakEv", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__15mutex4lockEv", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__15mutex6unlockEv", {CType::void_t(), objects, 1}},
+      {"___cxa_allocate_exception", {ptr, sizes, 1}},
+      {"_swift_getInitializedObjCClass", {ptr, objects, 1}},
+      {"_swift_isUniquelyReferenced_nonNull_native", {CType::bool_t(), compare, 1}},
+      {"_swift_dynamicCast", {CType::bool_t(), swift_cast, 5}},
+      {"_swift_getObjectType", {cptr, objects, 1}},
+      {"_swift_initStaticObject", {ptr, init_static, 2}},
+      {"_swift_retain_n", {ptr, obj_count, 2}},
+      {"_swift_conformsToProtocol", {cptr, compare, 2}},
+      {"_object_getClass", {ptr, objects, 1}}, {"_objc_opt_class", {ptr, objects, 1}},
+      {"_objc_opt_self", {ptr, objects, 1}}, {"_objc_exception_throw", {CType::void_t(), objects, 1}},
+      {"_NSStringFromClass", {ptr, objects, 1}}, {"_NSStringFromSelector", {ptr, objects, 1}},
+      {"_NSSelectorFromString", {ptr, objects, 1}}, {"_NSClassFromString", {ptr, objects, 1}},
+      {"_NSStringFromProtocol", {ptr, objects, 1}}, {"_CFRelease", {CType::void_t(), compare, 1}},
+      {"_CACurrentMediaTime", {CType::f(64u), nullptr, 0}},
+      {"_SecRandomCopyBytes", {i32, random_bytes, 3}},
+      {"_SecCertificateCreateWithData", {ptr, compare, 2}},
+      {"_pthread_rwlock_rdlock", {i32, objects, 1}}, {"_pthread_rwlock_unlock", {i32, objects, 1}},
+      {"_strncmp", {i32, text, 3}}, {"_strncpy", {str, string_copy, 3}},
+      {"_strchr", {str, open_lib, 2}}, {"___error", {CType::ptr_to(i32), nullptr, 0}},
+      {"_malloc_size", {size, compare, 1}}, {"_memchr", {ptr, find_byte, 3}},
+      {"_realloc", {ptr, resize, 2}}, {"_munmap", {i32, resize, 2}},
+      {"_time", {i64, &time_ptr, 1}}, {"_read", {i64, read_args, 3}},
+      {"_close", {i32, &i32, 1}}, {"_rand", {i32, nullptr, 0}},
+      {"_dispatch_get_global_queue", {ptr, queue_priority, 2}},
+      {"_dispatch_queue_create", {ptr, queue_create, 2}},
+      {"___memset_chk", {ptr, checked_fill, 4}}, {"_gmtime_r", {ptr, calendar, 2}},
+      {"_send", {i64, send_args, 4}}, {"_inet_pton", {i32, inet_args, 3}},
   };
   for (const auto& entry : signatures) {
     if (entry.name != name) continue;
@@ -417,6 +470,10 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
     if (sig.ret_type.kind == CTYPE_FLOAT && !sig.ret_type.ptr_depth)
       return site.abi.ret.kind == Return::FP_SCALAR && !site.abi.ret.is_aggregate &&
              site.abi.ret.bits == sig.ret_type.width_bits && result.equals(sig.ret_type) ? &sig : nullptr;
+    if (sig.ret_type.kind == CTYPE_BOOL)
+      return site.abi.ret.kind == Return::GPR1 && !site.abi.ret.is_aggregate &&
+             !site.abi.ret.is_signed && site.abi.ret.bits == 8u &&
+             !result.ptr_depth && (result.kind == CTYPE_BOOL || result.kind == CTYPE_UINT) ? &sig : nullptr;
     if (site.abi.ret.kind != Return::GPR1 || site.abi.ret.is_aggregate ||
         site.abi.ret.bits != (sig.ret_type.ptr_depth ? 64u : sig.ret_type.width_bits) ||
         (!result.ptr_depth && result.kind != CTYPE_PTR && result.kind != CTYPE_UINT &&
@@ -480,7 +537,9 @@ static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite
   // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): VOID is also the
   // classifier default for an input-only mask. Forwarding X0 from such a
   // call must not emit a return expression of type void.
-  if ((site.proto_inferred || site.callee_inferred) && !site.ret_declared &&
+  // REG-SWIFT-COMPARE-ABI: an argument-only import leaves the result
+  // undeclared. Keep its raw register value, including its unknown bits.
+  if ((site.proto_inferred || site.callee_inferred || site.library_proto) && !site.ret_declared &&
       site.abi.ret.kind == Kind::VOID)
     return CType::unknown();
   switch (site.abi.ret.kind) {
@@ -4108,6 +4167,22 @@ struct LoweringCtx {
     if (need_typed_unproto_cast || has_unproto_ret_plan) {
       CExpr* callee_var = builder->make_var(direct_callee, CType::ptr_to(CType::void_t()), ins.pc, ins.block);
       return make_typed_call(callee_var);
+    }
+    // REG-SWIFT-COMPARE-ABI: zero is .equal and one is .less.
+    // Swift ABI/CallingConvention.rst leaves padding bits unspecified.
+    // Casting the whole register to C Bool would turn 2 into .less.
+    const char* swift_symbol =
+        site && site->library_proto && site->has_arg_proto() && !site->ret_declared &&
+        argc == 5u && arg_buf[4] && user_ctx ? user_ctx->lookup_name(site->target) : nullptr;
+    if (swift_symbol && !(arg_buf[4]->kind == CEXPR_CONST_INT && arg_buf[4]->int_val <= 1u) &&
+        hex::StringView(swift_symbol) ==
+            "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
+      const auto type = CType::u(64u);
+      auto* word = required_cast(type, arg_buf[4], ins.pc, ins.block);
+      auto* one = builder->make_const_int(1u, type, false, false, ins.pc, ins.block);
+      if (!word || !one) return nullptr;
+      arg_buf[4] = builder->make_binary(CBIN_BIT_AND, word, one, type, ins.pc, ins.block);
+      if (!arg_buf[4]) return nullptr;
     }
     const CType direct_ret = effective_call_ret();
     CExpr* call_e = builder->make_call(direct_callee, arg_buf, argc, direct_ret, ins.pc, ins.block);

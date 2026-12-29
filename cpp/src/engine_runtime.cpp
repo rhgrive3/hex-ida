@@ -1,4 +1,5 @@
 #include "engine_runtime.hpp"
+#include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/macho_display_imports.hpp"
 #include "core/page_broker.hpp"
 #include "decompiler/arm64_ptr_array_pass.hpp"
@@ -591,6 +592,82 @@ static bool live_display_input(const void* ptr, uint32_t size) {
   return ptr && p >= start && size <= g_scratch_arena.used() && p - start <= g_scratch_arena.used() - size;
 }
 
+// REG-OBJC-MULTI-CLASS (decompile-engine-field): a send may reload the
+// same classref page into a saved register long before moving it to X0.
+// Track addresses and loaded values separately, only in the entry block.
+// The native prototype table is target-keyed. Check the entire function
+// for duplicate sends and incoming edges before admitting a single site.
+static uint64_t objc_receiver_slot(uint64_t base, uint64_t target, const uint32_t* words, uint32_t count) {
+  using namespace hex::decompiler::ir;
+  struct Origin { uint64_t page, slot; };
+  Origin regs[32]{};
+  uint32_t site = kInvalidTargetIdx;
+  uint64_t receiver = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto pc = base + 4 * i;
+    const auto w = words[i];
+    DecInsn d{};
+    if (!decode_arm64_word(w, pc, base, count, &d) || d.kind == DEC_BR || d.kind == DEC_PAC ||
+        (d.kind == DEC_RET && d.rn != 30)) return 0;
+    if (i + 1 == count && d.kind != DEC_RET && d.kind != DEC_B_TAIL) return 0;
+    if ((d.kind >= DEC_B && d.kind <= DEC_BL) &&
+        ((d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc) ||
+         (site != kInvalidTargetIdx && (d.target_idx <= site || d.target_addr == target)))) return 0;
+    if (site != kInvalidTargetIdx) continue;
+
+    switch (d.kind) {
+      case DEC_BL:
+      case DEC_B_TAIL:
+        if (d.target_idx != kInvalidTargetIdx || (d.kind == DEC_B_TAIL && i + 1 != count)) return 0;
+        if (d.target_addr == target) {
+          site = i;
+          receiver = regs[0].slot;
+          if (!receiver) return 0;
+        } else {
+          // AAPCS64 preserves X19-X29. The link register and all argument
+          // registers must be established anew after each intervening BL.
+          for (uint32_t r = 0; r < 19; ++r) regs[r] = {};
+          regs[30] = {};
+        }
+        break;
+      case DEC_ADRP: {
+        const uint64_t page = pc & ~4095ull;
+        if (d.imm_s < 0 ? d.target_addr > page : d.target_addr < page) return 0;
+        regs[d.rd] = {d.target_addr, 0};
+        break;
+      }
+      case DEC_MEM_LOAD: {
+        if (d.addr_mode != ADDR_UNSIGNED_OFFSET) return 0;
+        if (d.flags & DEC_FLAG_FP_SIMD) break;
+        const auto page = regs[d.rn].page;
+        const auto offset = static_cast<uint64_t>(d.imm_s);
+        regs[d.rd] = page && d.aux == 8 && page <= UINT64_MAX - offset ?
+            Origin{0, page + offset} : Origin{};
+        break;
+      }
+      case DEC_LOGIC_REG:
+        if ((w & 0xffe0ffe0u) != 0xaa0003e0u) return 0; // MOV Xd,Xm
+        regs[d.rd] = regs[d.rm];
+        break;
+      case DEC_STP:
+      case DEC_MEM_STORE:
+        if (d.rn != 31) return 0; // only stack spills
+        break;
+      case DEC_FP_FROM_SP:
+      case DEC_ADD_IMM:
+        if (d.rd == 31) return 0;
+        regs[d.rd] = {};
+        break;
+      case DEC_SP_ADD_IMM:
+        break;
+      default:
+        return 0;
+    }
+    regs[31] = {}; // neither XZR nor SP carries an origin
+  }
+  return receiver;
+}
+
 // REG-OBJC-CLASS-ABI (decompile-engine-field): ADRP X8; LDR X0,[X8];
 // B objc_msgSend$... . Verify the code path independently of the label.
 // Read the caller and the five stub instructions from one bounded batch.
@@ -598,32 +675,15 @@ HEX_WASM_EXPORT("hex_engine_objc_class_call_refs")
 uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
     const uint32_t* words, uint32_t count, void* slots) {
   ensure_initialized();
-  if (count < 3 || count > 24 || ((base | target | reinterpret_cast<uintptr_t>(words)) & 3) ||
+  if (count < 3 || count > 256 || ((base | target | reinterpret_cast<uintptr_t>(words)) & 3) ||
       base > UINT64_MAX - 4 * count || target > UINT64_MAX - 20 ||
       !live_display_input(words, (count + 5) * 4) || !live_display_input(slots, 24)) return 0;
-  // Only straight-line wrappers. A second call, branch into the load
-  // pair, or store to the receiver slot invalidates the association.
-  uint32_t i = 0;
-  if (words[0] == 0xa9bf7bfdu && words[1] == 0x910003fdu) i = 2;
-  while (i < count && (words[i] & 0xffe0ffe0u) == 0xaa0003e0u) ++i; // MOV Xd,Xm
-  if (i + 3 > count) return 0;
-  const uint32_t branch = words[i + 2];
-  const uint64_t pc = base + 4 * i;
-  const int64_t jump = (int64_t((branch & 0x3ffffffu) ^ 0x2000000u) - 0x2000000) * 4;
-  const auto at = pc + 8;
-  if ((branch & 0x7c000000u) != 0x14000000u || at + jump != target ||
-      (jump < 0 ? target > at : target < at)) return 0;
-  if (branch >> 31) {
-    uint32_t k = i + 3;
-    if (k < count && words[k] == 0x52800000u) ++k; // MOV W0,#0
-    if (k < count && words[k] == 0xa8c17bfdu) ++k;
-    if (k + 1 != count || words[k] != 0xd65f03c0u) return 0;
-  } else if (i + 3 != count) return 0;
+  if (target < base + 4 * count && base < target + 20) return 0;
   const auto* stub = words + count;
   if (stub[4] != 0xd61f0200u) return 0;
   const auto load = [](uint64_t p, const uint32_t* code, uint32_t reg) -> uint64_t {
     const auto adrp = code[0], ldr = code[1], rn = adrp & 31u;
-    if (rn == 31 || (reg && rn != reg) || (adrp & 0x9f000000u) != 0x90000000u ||
+    if (rn != reg || (adrp & 0x9f000000u) != 0x90000000u ||
         (ldr & 0xffc003ffu) != (0xf9400000u | (rn << 5u) | reg)) return 0;
     const auto imm = ((adrp >> 29) & 3) | ((adrp >> 3) & 0x1ffffc);
     const int64_t disp = (int64_t(imm ^ 0x100000) - 0x100000) * 4096 + ((ldr >> 10) & 4095) * 8;
@@ -631,14 +691,15 @@ uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
     if (disp < 0 ? page + disp > page : page + disp < page) return 0;
     return page + disp;
   };
-  const uint64_t result[] = {load(pc, words + i, 0), load(target, stub, 1), load(target + 8, stub + 2, 16)};
+  const uint64_t result[] = {objc_receiver_slot(base, target, words, count),
+                             load(target, stub, 1), load(target + 8, stub + 2, 16)};
   if (!result[0] || !result[1] || !result[2]) return 0;
   hex::mem_copy(slots, result, sizeof(result));
   return 1;
 }
 
 using MachoImports = hex::decompiler::ir::MachoDisplayImports;
-static constexpr uint32_t kMachoTargets = 32;
+static constexpr uint32_t kMachoTargets = MachoImports::max_targets;
 static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uint64_t base,
                                       const uint8_t* header, uint32_t file_size, MachoImports::Row* rows) {
   const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
@@ -646,10 +707,20 @@ static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uin
       (reinterpret_cast<uintptr_t>(words) & 3) || !live_display_input(words, 4 * count) ||
       !live_display_input(header, head)) return 0;
   // REG-MACHO-MIXED-CALL: collecting only a prefix of a large switch
-  // (idx 4932) can lose mapped arms. Keep the existing target cap.
+  // (idx 4932) can lose mapped arms. Reject overflow instead of truncating.
   uint64_t targets[kMachoTargets + 1];
   const auto n = hex::decompiler::ir::collect_arm64_direct_targets(words, count, base, targets, kMachoTargets + 1);
   if (n > kMachoTargets) return 0;
+  // REG-MACHO-LARGE-CALLER (wasm-first-migration): even a complete
+  // direct list omits BR destinations. Applying prototypes in fixture
+  // 4932 drops 240 conditional branches. Keep the old limit when a
+  // computed branch can enter the middle of this larger call graph.
+  if (n > MachoImports::batch) {
+    for (uint32_t i = 0; i < count; ++i)
+      if ((words[i] & 0xfffffc1fu) == 0xd61f0000u ||
+          (words[i] & 0xfffff81fu) == 0xd61f081fu ||
+          (words[i] & 0xfffff800u) == 0xd71f0800u) return 0;
+  }
   for (uint32_t i = 0; i < n; ++i) rows[i].target = targets[i];
   return n;
 }
@@ -673,7 +744,7 @@ uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count,
     void* ranges) {
   ensure_initialized();
   MachoImports::Row rows[kMachoTargets]{};
-  MachoImports::Range plan[MachoImports::Parts]{}, extra[kMachoTargets + 1]{};
+  MachoImports::Range plan[MachoImports::Parts]{}, extra[MachoImports::batch + 1]{};
   if (!payload_size || !live_display_input(payload, payload_size) ||
       !live_display_input(ranges, sizeof(extra))) return 0;
   const auto n = macho_display_targets(words, count, base, header, file_size, rows);

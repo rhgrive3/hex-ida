@@ -1579,3 +1579,117 @@ test('REG-OBJC-CLASS-ABI: conflicting encodings, class and category overrides st
   m.className = 'Other';
   assert.equal(check(), null);
 });
+
+test('REG-OBJC-MULTI-CLASS: prove each receiver across BL and reject alternate entries or shared targets', async () => {
+  const {wasmObjcClassCallRefs} = await import('../../js/core/hex-engine-bridge.js');
+  const base = 0x1016406d8n, first = 0x101b1a220n, second = 0x101b166c0n;
+  const bl = (i, target) => 0x94000000 + Number((target - base) / 4n) - i;
+  const stubs = new Map([
+    [first, [0xb0006f61, 0xf945b421, 0xb0003dd0, 0xf943d610, 0xd61f0200]],
+    [second, [0x90006f81, 0xf9464821, 0xb0003df0, 0xf943d610, 0xd61f0200]],
+  ]);
+  // Reduced from GULAppDelegateSwizzler. X20 holds the classref page.
+  // X27 holds the second load across a call after X20 is overwritten.
+  const words = [
+    0xf0009714, 0xf9414680, 0xaa1803e2, 0xaa1503e3, bl(4, first),
+    0xf941469b, 0xaa0003f4, bl(7, 0x101ac38f8n),
+    0x910003e3, 0xaa1b03e0, 0xaa1803e2, bl(11, second),
+    0xd63f0320, 0xd65f03c0, // BLR X25 remains independent
+  ];
+  const refs = (target, w = words) =>
+    wasmObjcClassCallRefs(base, target, Uint32Array.from(w), Uint32Array.from(stubs.get(target)));
+  const firstRefs = [0x102923288n, 0x102907b68n, 0x1022d37a8n];
+  assert.deepEqual(refs(first), firstRefs);
+  assert.deepEqual(refs(second), [0x102923288n, 0x102906c90n, 0x1022d37a8n]);
+  assert.equal(refs(first, words.with(12, bl(12, first))), null);
+  assert.equal(refs(first, words.with(12, 0x17fffff8)), null); // B back into first send
+  assert.equal(refs(first, words.with(12, 0xd61f0320)), null); // BR X25
+  assert.equal(refs(first, words.with(3, 0xf9014680)), null); // non-stack store
+  assert.equal(refs(second, words.with(5, 0xf9414689).with(9, 0xaa0903e0)), null); // X9 across BL
+  const clobbered = words.with(6, 0xaa0003fb); // MOV X27,X0
+  assert.equal(refs(second, clobbered), null);
+  assert.deepEqual(refs(first, clobbered), firstRefs);
+  assert.equal(refs(second, words.with(5, 0xb941469b)), null); // LDR W27
+  assert.equal(refs(second, words.slice(0, 12)), null); // incomplete function
+});
+
+test('REG-OBJC-MULTI-CLASS: link SEL/object and SEL/block declarations independently in the interactive query', async () => {
+  const {BASE, buildObjcImage} = await import('../helpers/objc-macho-image.mjs');
+  const {bytes} = buildObjcImage({classStubs:true});
+  const start = BASE + 0x800n, first = BASE + 0x2000n, second = BASE + 0x2020n;
+  const name = '-[AppDelegate perform:action:]';
+  const symbols = new Map([[start, name], [first, '_objc_msgSend$load:object:'], [second, '_objc_msgSend$tell:callback:']]);
+  const symbolFor = addr => symbols.get(addr) ?? null;
+  bytes.set(new TextEncoder().encode('load:object:\0'), 0x1000);
+  bytes.set(new TextEncoder().encode('tell:callback:\0'), 0x1011);
+  const image = new Uint32Array(bytes.buffer, 0, 0x4000 / 4);
+  for (const [off, sel] of [[0x2000, 0xf9409821], [0x2020, 0xf9409c21]]) {
+    image.set([0xd0000001, sel, 0xd0000010, 0xf9420210, 0xd61f0200], off / 4);
+  }
+  const {model} = makeArm64Fixture([
+    {mn:'stp', ops:'x29, x30, [sp, #-48]!', word:0xa9bd7bfd},
+    {mn:'stp', ops:'x20, x21, [sp, #16]', word:0xa90157f4},
+    {mn:'stp', ops:'x27, x28, [sp, #32]', word:0xa90273fb},
+    {mn:'mov', ops:'x29, sp', word:0x910003fd},
+    {mn:'mov', ops:'x21, x2', word:0xaa0203f5},
+    {mn:'mov', ops:'x28, x3', word:0xaa0303fc},
+    {mn:'mov', ops:'x3, x0', word:0xaa0003e3},
+    {mn:'adrp', ops:'x20, #0x100004000', word:0x90000034},
+    {mn:'ldr', ops:'x0, [x20, #0x108]', word:0xf9408680},
+    {mn:'bl', ops:'#0x100002000', word:0x940005f7},
+    {mn:'ldr', ops:'x27, [x20, #0x108]', word:0xf940869b},
+    {mn:'mov', ops:'x0, x27', word:0xaa1b03e0},
+    {mn:'mov', ops:'x2, x21', word:0xaa1503e2},
+    {mn:'mov', ops:'x3, x28', word:0xaa1c03e3},
+    {mn:'bl', ops:'#0x100002020', word:0x940005fa},
+    {mn:'ldp', ops:'x27, x28, [sp, #32]', word:0xa94273fb},
+    {mn:'ldp', ops:'x20, x21, [sp, #16]', word:0xa94157f4},
+    {mn:'ldp', ops:'x29, x30, [sp], #48', word:0xa8c37bfd},
+    {mn:'ret', word:0xd65f03c0},
+  ], {baseAddr:start, name, symbolFor});
+  image.set(model.instructions.map(ins => ins.word), 0x800 / 4);
+  const methodsByIMP = new Map(), methodsBySelector = new Map();
+  const declare = (imp, selector, types, classMethod = true) => {
+    const raw = {name:(classMethod ? '+' : '-') + '[AppDelegate ' + selector + ']', implementationProven:true};
+    const m = {className:'AppDelegate', selector, types, imp, raw, source:'class', classMethod};
+    methodsByIMP.set(String(imp), [m]);
+    methodsBySelector.set((classMethod ? '+:' : '-:') + selector, [m]);
+    return m;
+  };
+  declare(start, 'perform:action:', 'v32@0:8:16@?24', false);
+  const load = declare(start + 0x100n, 'load:object:', '@32@0:8:16@24');
+  const tell = declare(start + 0x200n, 'tell:callback:', 'v32@0:8:16@?24');
+  const sections = [{addr:start, offset:0x800n, size:0x800n, exec:true}, {addr:first, offset:0x2000n, size:0x200n, exec:true}];
+  const app = {
+    engineOnly:true, store:{get:k => k === 'architecture' ? 'arm64' : null},
+    symbols:{nameAt:symbolFor, gen:1}, objcRuntime:{methodsByIMP,methodsBySelector},
+    backend:{gen:1, formatId:'macho', file:new Blob([bytes]), fileBytes:bytes, sections,
+      platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() { return {model, startAddress:start, completeness:{complete:true}}; },
+  };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const run = async () => (await adapter.decompile(null, start, {globalDataDisplay:true, autoWasm:true})).value;
+  const result = await run();
+  assert.equal(result.wasmAccelerated, true);
+  assert.ok(!result.lossReasons.includes('unknown-call-arguments'));
+  assert.match(result.pseudocode, /load:a3 object:(?:a1|self)/);
+  assert.match(result.pseudocode, /tell:a3 callback:a4/);
+  assert.equal(result.pseudocode.match(/\*\(uint64_t\*\)unk_100004108/g)?.length, 2);
+  tell.types = 'v32@0:8:16@?20'; // misaligned block argument
+  const missingBlock = await run();
+  assert.ok(missingBlock.lossReasons.includes('unknown-call-arguments'));
+  assert.match(missingBlock.pseudocode, /load:a3 object:(?:a1|self)/);
+  tell.types = 'v32@0:8:16@?24';
+  load.raw.implementationProven = false;
+  const missingLoad = await run();
+  assert.ok(missingLoad.lossReasons.includes('unknown-call-arguments'));
+  assert.match(missingLoad.pseudocode, /tell:a3 callback:a4/);
+  load.raw.implementationProven = true;
+  methodsBySelector.set('-:tell:callback:', [{...tell, types:'v32@0:8:16@24'}]);
+  assert.ok((await run()).lossReasons.includes('unknown-call-arguments'));
+  methodsBySelector.delete('-:tell:callback:');
+  image[0x2024 / 4] = 0xf9409821; // wrong selector for the second stub
+  app.backend.file = new Blob([bytes]);
+  app.backend.gen++;
+  assert.ok((await run()).lossReasons.includes('unknown-call-arguments'));
+});

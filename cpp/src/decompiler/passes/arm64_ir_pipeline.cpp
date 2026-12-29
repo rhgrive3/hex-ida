@@ -677,6 +677,27 @@ bool resolve_known_library_call_proto(
   // runtime entry swift_getWitnessTable with three pointer parameters.
   if (!ks && verified_import) {
     using namespace hex_known_sigs;
+    // REG-SWIFT-COMPARE-ABI: Swift 5.9 stdlib/public/core/{StringGuts,
+    // StringObject,StringComparison}.swift. The frozen _StringGuts holds
+    // two words on Darwin arm64. This non-generic free function takes two
+    // such values and a two-case frozen enum (docs/ABI/TypeLayout.rst).
+    // Only bit 0 of X4 carries the tag. A swiftcc i1 result does not
+    // promise C Bool zero-extension. Preserve only the argument proof.
+    if (hex::StringView(sym_name) ==
+        "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
+      if (!arg_buf || max_args < 5u) return false;
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 5u;
+      for (uint32_t i = 0; i < 4u; ++i) arg_buf[i] = make_param_type_desc(PK_UINT64);
+      arg_buf[4] = make_param_type_desc(PK_UINT);
+      arg_buf[4].bits = 8u;
+      arg_buf[4].bytes = 1u;
+      arg_buf[4].type_name = "uint8_t";
+      out->args = arg_buf;
+      return true;
+    }
     // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): Darwin
     // Libc/include/_assert.h and Swift Runtime/{HeapObject,Exclusivity}.h.
     // swift_beginAccess takes a uintptr_t flag word (ABI/MetadataValues.h).
@@ -726,6 +747,46 @@ bool resolve_known_library_call_proto(
         fixed("_alSourceStop", RET_VOID, PK_UINT),
         fixed("_alSourcei", RET_VOID, PK_UINT, PK_INT, PK_INT),
         fixed("_alGetSourcei", RET_VOID, PK_UINT, PK_INT, PK_PTR),
+        // REG-MACHO-MEMBER-ABI (test_verified_macho_imports): libc++
+        // string and ostream return *this by reference. The Itanium C++
+        // ABI passes this first and lowers references to pointers. Exclude
+        // string-valued overloads requiring an indirect result in X8.
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
+              RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm",
+              RET_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc",
+              RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_",
+              RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm",
+              RET_PTR, PK_PTR, PK_SIZE, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm", RET_PTR, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__119__shared_weak_count14__release_weakEv", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__15mutex4lockEv", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__15mutex6unlockEv", RET_VOID, PK_PTR),
+        // Swift RuntimeFunctions.def C_CC entries and HeapObject.h.
+        fixed("_swift_getInitializedObjCClass", RET_PTR, PK_PTR),
+        fixed("_swift_isUniquelyReferenced_nonNull_native", RET_UINT, PK_PTR),
+        fixed("_swift_dynamicCast", RET_UINT, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        fixed("_swift_getObjectType", RET_PTR, PK_PTR),
+        fixed("_swift_initStaticObject", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_retain_n", RET_PTR, PK_PTR, PK_UINT),
+        fixed("_swift_conformsToProtocol", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_object_getClass", RET_PTR, PK_PTR),
+        fixed("_NSStringFromClass", RET_PTR, PK_PTR),
+        fixed("_NSStringFromSelector", RET_PTR, PK_PTR),
+        fixed("_NSSelectorFromString", RET_PTR, PK_PTR),
+        fixed("_NSClassFromString", RET_PTR, PK_PTR),
+        fixed("_NSStringFromProtocol", RET_PTR, PK_PTR),
+        fixed("_CFRelease", RET_VOID, PK_PTR),
+        fixed("_CACurrentMediaTime", RET_DOUBLE),
+        fixed("_SecRandomCopyBytes", RET_INT, PK_PTR, PK_SIZE, PK_PTR),
+        fixed("_SecCertificateCreateWithData", RET_PTR, PK_PTR, PK_PTR),
+        fixed("___error", RET_PTR),
+        fixed("_malloc_size", RET_SIZE, PK_PTR),
+        fixed("_dispatch_get_global_queue", RET_PTR, PK_LONG, PK_UINT64),
+        fixed("_dispatch_queue_create", RET_PTR, PK_PTR, PK_PTR),
     };
     const hex::StringView symbol(sym_name);
     for (const auto& entry : imports) {
@@ -789,6 +850,16 @@ bool resolve_known_library_call_proto(
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(ks->ret);
+  // REG-MACHO-BOOL-ABI (test_verified_macho_imports): these C_CC entries
+  // in Swift RuntimeFunctions.def return zero-extended i1. The shared
+  // KnownSig format has no bool. Refine only the exact verified imports.
+  if (verified_import && ks->ret == hex_known_sigs::RET_UINT &&
+      (hex::StringView(sym_name) == "_swift_isUniquelyReferenced_nonNull_native" ||
+       hex::StringView(sym_name) == "_swift_dynamicCast")) {
+    out->ret.bits = 8u;
+    out->ret.bytes = 1u;
+    out->ret.type_name = "bool";
+  }
   return true;
 }
 

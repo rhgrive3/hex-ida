@@ -1101,6 +1101,64 @@ static void test_verified_macho_imports() {
       {"_alSourceStop", "void", "uint32_t"},
       {"_alSourcei", "void", "uint32_t, int32_t, int32_t"},
       {"_alGetSourcei", "void", "uint32_t, int32_t, int32_t*"},
+      // REG-MACHO-MEMBER-ABI: libc++ references and this use pointers
+      // on Darwin. EPKc and EPKcm differ by the X2 size_t argument.
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
+       "void*", "void*, const char*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm",
+       "void*", "void*, const char*, __SIZE_TYPE__"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc",
+       "void*", "void*, const char*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_",
+       "void*", "void*, const void*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm",
+       "void*", "void*, __SIZE_TYPE__, const char*, __SIZE_TYPE__"},
+      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm", "void*", "void*, __SIZE_TYPE__"},
+      {"__ZNSt3__119__shared_weak_count14__release_weakEv", "void", "void*"},
+      {"__ZNSt3__15mutex4lockEv", "void", "void*"},
+      {"__ZNSt3__15mutex6unlockEv", "void", "void*"},
+      {"___cxa_allocate_exception", "void*", "__SIZE_TYPE__"},
+      {"_swift_getInitializedObjCClass", "void*", "void*"},
+      // REG-MACHO-BOOL-ABI: C Bool is returned in W0, zero-extended.
+      {"_swift_isUniquelyReferenced_nonNull_native", "bool", "const void*"},
+      {"_swift_dynamicCast", "bool", "void*, void*, const void*, const void*, __SIZE_TYPE__"},
+      {"_swift_getObjectType", "const void*", "void*"},
+      {"_swift_initStaticObject", "void*", "const void*, void*"},
+      {"_swift_retain_n", "void*", "void*, uint32_t"},
+      {"_swift_conformsToProtocol", "const void*", "const void*, const void*"},
+      {"_object_getClass", "void*", "void*"},
+      {"_objc_opt_class", "void*", "void*"},
+      {"_objc_opt_self", "void*", "void*"},
+      {"_objc_exception_throw", "void", "void*"},
+      {"_NSStringFromClass", "void*", "void*"},
+      {"_NSStringFromSelector", "void*", "void*"},
+      {"_NSSelectorFromString", "void*", "void*"},
+      {"_NSClassFromString", "void*", "void*"},
+      {"_NSStringFromProtocol", "void*", "void*"},
+      {"_CFRelease", "void", "const void*"},
+      {"_CACurrentMediaTime", "double", "void"},
+      {"_SecRandomCopyBytes", "int32_t", "const void*, __SIZE_TYPE__, void*"},
+      {"_SecCertificateCreateWithData", "void*", "const void*, const void*"},
+      {"_pthread_rwlock_rdlock", "int32_t", "void*"},
+      {"_pthread_rwlock_unlock", "int32_t", "void*"},
+      {"_strncmp", "int32_t", "const char*, const char*, __SIZE_TYPE__"},
+      {"_strncpy", "char*", "char*, const char*, __SIZE_TYPE__", "void*"},
+      {"_strchr", "char*", "const char*, int32_t", "void*"},
+      {"___error", "int32_t*", "void", "void*"},
+      {"_malloc_size", "__SIZE_TYPE__", "const void*", "uint64_t"},
+      {"_memchr", "void*", "const void*, int32_t, __SIZE_TYPE__"},
+      {"_realloc", "void*", "void*, __SIZE_TYPE__"},
+      {"_munmap", "int32_t", "void*, __SIZE_TYPE__"},
+      {"_time", "int64_t", "int64_t*"},
+      {"_read", "int64_t", "int32_t, void*, __SIZE_TYPE__"},
+      {"_close", "int32_t", "int32_t"},
+      {"_rand", "int32_t", "void"},
+      {"_dispatch_get_global_queue", "void*", "int64_t, uint64_t"},
+      {"_dispatch_queue_create", "void*", "const char*, void*"},
+      {"___memset_chk", "void*", "void*, int32_t, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_gmtime_r", "void*", "const int64_t*, void*"},
+      {"_send", "int64_t", "int32_t, const void*, __SIZE_TYPE__, int32_t"},
+      {"_inet_pton", "int32_t", "int32_t, const char*, void*"},
   };
   constexpr uint8_t fallback = 2u, verified = fallback | 4u, label = 0xffu;
   for (const auto& c : cases) {
@@ -1146,9 +1204,53 @@ static void test_verified_macho_imports() {
           CHECK(std::strstr(body, "return _memcpy((void*)a1, (const void*)a2, a3);"));
         if (words == tail && !std::strcmp(c.name, "_swift_beginAccess"))
           CHECK(std::strstr(body, "_swift_beginAccess((void*)a1, (void*)a2, a3, (void*)a4);"));
+        if (words == tail && std::strstr(c.name, "6appendEPKcm"))
+          CHECK(std::strstr(body, "6appendEPKcm((void*)a1, (const char*)a2, a3);"));
+        if (words == tail && std::strstr(c.name, "6insertEmPKcm"))
+          CHECK(std::strstr(body, "6insertEmPKcm((void*)a1, a2, (const char*)a3, a4);"));
         const char* wrapper = c.wrapper ? c.wrapper : c.result;
         CHECK(str_contains(result.text, result.text_len, (std::string("\n") + wrapper + " wrapper(").c_str()));
         CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
+      }
+    }
+  }
+}
+
+// REG-SWIFT-COMPARE-ABI: BL _stringCompareWithSmolCheck uses X0..3
+// for the two frozen strings. X4=2 has the same tag as X4=0. A C bool
+// conversion instead of a low-bit extraction would select the other case.
+static void test_verified_swift_compare() {
+  constexpr char symbol[] =
+      "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF";
+  const uint32_t tail[] = {0x14000040u};
+  const uint32_t local[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  constexpr uint8_t inferred = 2u, verified = inferred | 4u;
+  for (uint8_t flags : {verified, inferred}) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, symbol, sizeof(symbol) - 1u) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, flags, nullptr, 0u) == HEX_OK);
+    for (const auto* words : {tail, local}) {
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, words == tail ? 1u : 4u, kBase, "wrapper", 7u) == HEX_OK);
+      const auto& result = session.result;
+      const auto* body = body_text(result.text);
+      CHECK(body && std::strstr(body, "stringCompareWithSmolCheck"));
+      CHECK(!!std::strstr(body, "(a1, a2, a3, a4, a5 & 1)") == (flags == verified));
+      if (words == tail) {
+        CHECK(result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+        CHECK(!std::strstr(body, "return "));
+      } else if (flags == verified) {
+        CHECK(!(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+        CHECK(!str_contains(result.text, result.text_len, "extern void "));
+        CHECK(!str_contains(result.text, result.text_len, "extern bool "));
       }
     }
   }
@@ -10871,6 +10973,7 @@ int main() {
   test_tail_call_return_contract();
   test_mixed_tail_returns();
   test_verified_macho_imports();
+  test_verified_swift_compare();
   test_verified_macho_frame_pointer();
   test_verified_void_exits();
   test_verified_void_sibling();
