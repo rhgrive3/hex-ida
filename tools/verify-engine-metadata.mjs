@@ -164,11 +164,17 @@ if (process.argv[3]) {
     const { runSteps } = await import('../js/core/steps.js');
     const ranges = autoXref.normalize(symbols, text.address + text.fileSize);
     const started = performance.now();
-    const conditionFlows = runSteps(conditionFlowSteps(ranges, codeBytes, text.address, image.arch, image.sections));
+    const conditionFlows = runSteps(conditionFlowSteps(ranges, codeBytes, text.address, image.arch, image.sections, rtti));
     const ms = Math.round(performance.now() - started);
     const tinyFunctions = classifyTinyFunctions({ autoWasm: true, functions: ranges, codeBytes,
       textVa: text.address, arch: image.arch });
     const withFlow = buildSemanticNames({ autoWasm: true, autoTree, cxxRtti: rtti, conditionFlows, tinyFunctions }).byFunction;
+    const coinFlow = conditionFlows.get(0x1001a5384n);
+    assert.equal(coinFlow?.callWhen, 'unequal');
+    assert.equal(coinFlow.indirect, 33);
+    assert.equal(coinFlow.virtualSites, 0);
+    assert.ok(withFlow.get(0x1001a5384n).naming.reasons.some(s => s.includes('一致しない')));
+    console.log('bainary-test Coin condition evidence', coinFlow);
     const seen = new Map();
     for (const [va, summary] of conditionFlows) {
       const before = cards.get(va)?.naming.nameEn;
