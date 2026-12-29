@@ -313,18 +313,61 @@ void called_words() {
   r = hint({1, 10, bits, 7, 2, 10, bits, kOther}, {1, 12, 9, 2, 2, 12, 9, 2});
   assert(r.kind == 1);                                                // one caller each: the word asked for stays
   assert(hint({}, {1, 12, 9, 1}).n == 0);
-  // One row per calling function; a payment is worth less than an increase.
-  Buffer b(32 + 3 * 24);
-  U* d = b.data();
-  const double points = 50;
-  d[0] = 3;
-  for (U i = 0; i < 3; ++i) { std::memcpy(d + 8 + i * 6, &points, 8); d[8 + i * 6 + 3] = i; d[8 + i * 6 + 4] = i == 2 ? 5 : 4; d[8 + i * 6 + 5] = i != 1; }
-  assert(hex_member_rank(d, b.size, 5) == 2 && d[4] == 2);
-  double kept; std::memcpy(&kept, d + 8, 8);
-  assert(kept == 40 && d[11] == 1 && !d[13] && d[18] == 5 && d[19] == 1);
-  d[12] = 9;
-  d[0] = 3;
-  assert(hex_member_rank(d, b.size, 5) == -1);
+}
+
+// REG-MEMBER-GROWS / REG-MEMBER-DELEGATE (tests/member-masked-value.test.mjs).
+void relayed_calls() {
+  // op 5: {callers, flags, word, relayed}. Only a changed value named by its callers, with few callers.
+  constexpr U kOther = 0xffffffff;
+  const U named[] = {3, 1, 0, 0,  3, 1 | 16, 2, 0,  3, 1, 1, 0,  17, 1, 2, 0,  3, 1, 2, 1,  3, 256, 2, 0,  3, 2, 2, 0,
+    3, 1 | 8, 2, 0,  3, 1 | 8 | 512, 2, 0,  3, 1, 2, 0};
+  constexpr U n = sizeof(named) / 16;
+  Buffer w(32 + sizeof(named) + 32);
+  U* d = w.data();
+  d[0] = n;
+  std::memcpy(d + 8, named, sizeof(named));
+  assert(hex_member_rank(d, w.size, 5) == 4 && d[4] == 4);
+  const U expected[] = {1, 1, 6, kOther, 7, 0, 8, kOther};
+  assert(!std::memcmp(d + 8 + n * 4, expected, sizeof(expected)));
+  d[0] = n + 1;
+  assert(hex_member_rank(d, w.size, 5) == -1);
+
+  // op 6: sixty-four direct writers, five callers of the first one.
+  constexpr U kList = 64, kCalls = 6;
+  Buffer b(32 + (kList + kCalls + kList) * 16);
+  U* m = b.data();
+  const auto fill = [&](U relayed) {
+    m[0] = kList; m[1] = kCalls; m[2] = kList;
+    for (U i = 0; i < kList; ++i) {
+      const double points = i ? 30 - i * .1 : 50;
+      std::memcpy(m + 8 + i * 4, &points, 8);
+      m[8 + i * 4 + 2] = 1000 + i; m[8 + i * 4 + 3] = i >= kList - relayed;
+    }
+    for (U i = 0; i < kCalls; ++i) { U* c = m + 8 + (kList + i) * 4; c[0] = 0; c[1] = 7; c[2] = 1 + (i < 5 ? i : 4); c[3] = i == 1; }
+    m[8 + kList * 4 + 1] |= 0x80000000u;                              // function 1 pays
+  };
+  const auto directs = [&] {
+    U count = 0;
+    double last = 1e9;
+    for (U i = 0; i < kList; ++i) {
+      const U* out = m + 8 + (kList + kCalls + i) * 4;
+      double points; std::memcpy(&points, out, 8);
+      assert(points <= last); last = points;
+      count += out[2] != kOther;
+    }
+    return count;
+  };
+  fill(0);
+  assert(hex_member_rank(m, b.size, 6) == int32_t(kList) && directs() == 60);
+  // The writer's own order: the payment last, a function with a text before it.
+  const U* calls = m + 8 + kList * 4;
+  assert(calls[2] == 3 && calls[(kCalls - 2) * 4 + 2] == 2 && calls[(kCalls - 1) * 4 + 2] == 1);
+  fill(4);
+  assert(hex_member_rank(m, b.size, 6) == int32_t(kList) && directs() == 60);
+  fill(0); m[2] = 65;
+  assert(hex_member_rank(m, b.size + 16, 6) == -1);
+  fill(0); m[8 + kList * 4] = kList;
+  assert(hex_member_rank(m, b.size, 6) == -1);
 }
 
 void ranking() {
@@ -402,6 +445,7 @@ int main() {
   context_and_caller();
   masked_loop();
   called_words();
+  relayed_calls();
   ranking();
   return 0;
 }

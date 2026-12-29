@@ -283,7 +283,7 @@ function collectFindings(app) {
       verdict: pin.verdict,
       target,
       reasons: place ? [] : Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
-      ...(place && { saved:{ key:caption(pin.top.savedAs), write:place.write } }),
+      ...(place && { saved:{ key:caption(pin.top.savedAs), write:place.write, storeCall:place.storeCall } }),
     });
   };
   const ctx = app?.lastGoalContext;
@@ -433,7 +433,8 @@ function indexSections(index, ja) {
 function L(ja, en, isJa) { return isJa ? ja : en; }
 const findingReasons = (f, ja) => !f.saved ? f.reasons : [
   f.saved.key && L(`「${f.saved.key}」として保存される値`, `Saved as "${f.saved.key}"`, ja),
-  f.saved.write && L(`書き込む命令: ${f.saved.write}`, `Writing instruction: ${f.saved.write}`, ja)].filter(Boolean);
+  f.saved.write && L(`書き込む命令: ${f.saved.write}`, `Writing instruction: ${f.saved.write}`, ja),
+  f.saved.storeCall && L(`保存する処理を呼ぶ命令: ${f.saved.storeCall}`, `Calls the code that stores it: ${f.saved.storeCall}`, ja)].filter(Boolean);
 
 function reportVerdict(verdict, ja) {
   const label = typeof verdict === 'string' && Object.hasOwn(VERDICT_TEXT, verdict)
