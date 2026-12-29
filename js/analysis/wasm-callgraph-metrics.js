@@ -6,10 +6,10 @@
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
-import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
+import { tryEnsureWasmMemoryCapacity, WASM_MAX_MEMORY_BYTES } from '../core/wasm-page-broker.js';
 
 const SCRATCH_BUDGET_BYTES = 1_500_000; // stay inside 1.5 MiB (1,572,864 B) static WASM scratch arena; route larger graphs to memory.grow
-const DEFAULT_MAX_DYNAMIC_WASM_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_DYNAMIC_WASM_BYTES = WASM_MAX_MEMORY_BYTES;
 const HARD_MAX_DYNAMIC_WASM_BYTES = 128 * 1024 * 1024;
 const WASM_PAGE_BYTES = 65536;
 const WASM32_MAX_ADDR = 0xFFFF0000;

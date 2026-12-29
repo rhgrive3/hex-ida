@@ -15,6 +15,7 @@ import {
   recordFallback,
   scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
+  wasArm64DecompileRejected,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
@@ -160,6 +161,16 @@ function detectModelArchitecture(model, opts) {
     }
   }
   return 'unknown';
+}
+
+// REG-ARM64-SCRIPT-WASM (issues-454-455-script-architecture.mjs): every
+// display entry point should request the same native producer. Explicit
+// manual JS mode and other architectures keep their own engine selection.
+export function arm64DisplayOptions(app, model = null) {
+  const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('capability')?.architecture
+    || app?.currentSlice?.()?.capability?.architecture || detectModelArchitecture(model)).trim().toLowerCase();
+  return (arch === 'arm64' || arch === 'aarch64') && getEngineMode() !== 'js'
+    ? { autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true } : {};
 }
 
 function toBigIntSafe(value) {
@@ -592,6 +603,7 @@ function tryWasmDecompile(model, opts) {
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     autoWasm: !!opts?.autoWasm,
+    engineOnly: opts?.engineOnly === true,
     words,
     baseAddr,
     funcName,
@@ -716,8 +728,12 @@ function tryWasmDecompile(model, opts) {
     }
   }
   const lossReasons = Array.isArray(wasmRes.lossReasons) ? wasmRes.lossReasons.slice() : [];
-  const partial = Boolean(wasmRes.partial);
-  const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
+  // REG-ARM64-PREFIX (wasm-first-migration.test.mjs): after 6,000
+  // instructions even a missing ADD/RET suffix can look like an empty body.
+  const capped = isArm64 && model.truncated === true;
+  if (capped) lossReasons.unshift('truncated-input');
+  const partial = capped || Boolean(wasmRes.partial);
+  const completeness = capped ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
     ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase() : reason);
@@ -828,7 +844,7 @@ export function unshownEntryBlocks(model, sourceMap, options = {}) {
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
-  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, _engine:opts?._engine };
+  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, engineOnly:opts?.engineOnly === true, _engine:opts?._engine };
   if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
   if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
   if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
@@ -1076,7 +1092,12 @@ function decompileFast(model, opts) {
     recordWasmCall('decompile_result_wasm');
     return { result: { ...wasmRes, engine: 'wasm' }, fallbackReason: null };
   }
+  // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs): the product
+  // app names the rejection and offers Assembly. The JavaScript renderer runs
+  // on ARM64 only when somebody asks for it.
   if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason);
+  // An engine that trapped or never loaded says nothing about the function.
+  if (opts?.engineOnly) autoWasmRequired('decompile', fallbackReason === 'wasm_rejected' && !wasArm64DecompileRejected() ? 'wasm_failed' : fallbackReason);
   return { result: null, fallbackReason };
 }
 

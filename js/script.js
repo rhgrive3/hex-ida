@@ -25,9 +25,9 @@
 
 import { pick } from './i18n.js';
 import { ProgramIndex } from './program.js';
-import { getEngineMode, wasmCreateArm64ProgramScanSession } from './core/hex-engine-bridge.js';
+import { engineRequired, getEngineMode, wasmCreateArm64ProgramScanSession } from './core/hex-engine-bridge.js';
 import { regionContainingAddress } from './binary/region-lookup.js';
-import { decompiledText } from './decompile.js';
+import { arm64DisplayOptions, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
 import { readableName } from './rtti.js';
 import { inferFunctionTypes, recoverStruct } from './types.js';
@@ -466,11 +466,13 @@ export function createApi(app, out, options = {}) {
         addrOfRow: (row) => row,
       };
       const out2 = await decompileOffThread(res.model, {
+        ...arm64DisplayOptions(app, res.model),
         name: api.name(a), addr:a,
         rowOfAddress: map.rowOfAddress,
         addrOfRow: map.addrOfRow,
         symbolFor: (a) => app.symbols.nameAt(a),
         notes: app.notes,
+        ...(engineRequired(app) ? { engineOnly:true } : {}),
       }, { signal });
       return decompiledText(out2);
     },

@@ -230,7 +230,7 @@ test('G-GENERATED: gen-facts --check strictly rejects stale or malformed facts',
   const repoRoot = path.resolve('.');
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-gen-facts-neg-'));
   try {
-    for (const dir of ['wasm', 'tests', 'tools']) {
+    for (const dir of ['wasm', 'cpp', 'tests', 'tools']) {
       fs.symlinkSync(path.join(repoRoot, dir), path.join(tmpRoot, dir));
     }
     const genDir = path.join(tmpRoot, 'docs/generated');

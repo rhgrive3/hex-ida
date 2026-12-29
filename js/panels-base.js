@@ -41,7 +41,7 @@ import {
 } from './narrate.js';
 import { classifyFeaturesAndEngineAsync } from './features.js';
 import { createFeatureScanner } from './analysis/auto-summary-wasm.js';
-import { getEngineMode } from './core/hex-engine-bridge.js';
+import { engineRequired, getEngineMode } from './core/hex-engine-bridge.js';
 import { SAMPLE_GUIDE } from './sample.js';
 import { GOALS, goalFromPreset, parseGoal, goalLabel } from './goals.js';
 import { rankCandidates, breakdown, reasonKind } from './rank.js';
@@ -3037,6 +3037,7 @@ function showFieldLegacy(app, className, field) {
     regionId: (app.codeRegion() || {}).id,
     offset: field.offset,
     size: field.size || 0,
+    ...(engineRequired(app) ? { autoWasm: true } : {}),
   });
   Promise.all([
     app.ensureProgram(),

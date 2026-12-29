@@ -5,10 +5,11 @@
     "gzip9Bytes": 1734744,
     "gzipVarianceNote": "±0.5% across zlib versions",
     "exports": 402,
-    "imports": 0
+    "imports": 0,
+    "maxMemoryPages": 1280
   },
   "testRegistry": {
-    "totalRegistered": 5209,
+    "totalRegistered": 5221,
     "unregisteredBaseline": 0,
     "knownFailing": 97,
     "byOwner": {
@@ -18,7 +19,7 @@
       "WO-2": 213,
       "WO-3": 65,
       "WO-4": 203,
-      "WO-5": 537,
+      "WO-5": 549,
       "x86-64-isa-oracle": 2
     }
   },

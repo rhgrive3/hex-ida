@@ -7,7 +7,7 @@
  */
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
-import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
+import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
@@ -44,7 +44,7 @@ import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
-import { appProducerAbortError, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
+import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
@@ -294,7 +294,7 @@ export async function ensureRecognitionState(app, options = {}) {
   // knowledge mutation must invalidate cached and in-flight recognition (#5723).
   const knowledgeRev = Number(app.knowledge?.revision ?? 0);
   const knowledgeIsCurrent = () => Number(app.knowledge?.revision ?? 0) === knowledgeRev;
-  const strict = options.autoWasm === true;
+  const strict = requestUsesEngine(app, options);
   if ((!strict || nativeRecognition.has(app.recognition)) && app.recognition && app.recognition.gen === sym.gen && app.recognitionKnowledgeRev === knowledgeRev) return app.recognition;
   const busy = app.recognitionBusy;
   if (busy && (!strict || busy.autoWasm) && busy.controller && app.recognitionBusyKnowledgeRev === knowledgeRev && !busy.controller.signal.aborted) {
@@ -1714,7 +1714,7 @@ export class App {
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
     const sym=this.symbols;
-    const strict = onProgress?.autoWasm === true;
+    const strict = requestUsesEngine(this, onProgress);
     if(!sym || ((!strict || sym.functionDiscovery?.autoWasm !== false) &&
       (sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)))return sym;
     if(this.functionsBusy && this.functionsBusyEpoch===epoch){
@@ -1762,7 +1762,7 @@ export class App {
         if(share<=0){reasons.push(`function-global-budget:${r.id}`);results.push({regionId:r.id,complete:false,skipped:true});remainingBytes-=size;continue;}
         try{
           let regionProgress=0;
-          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }), { autoWasm:onProgress?.autoWasm === true });
+          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }), { autoWasm:strict });
           const res = await new Promise((resolve, reject) => {
             if (fnController.signal.aborted) { try { /** @type {any} */ (guessReq)?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); } reject(appProducerAbortError(fnController.signal)); return; }
             let settled = false;
@@ -1825,7 +1825,8 @@ export class App {
 
   /** Build one global ProgramIndex from every executable region. */
   async ensureProgram(onProgress) {
-    const options = (onProgress && typeof onProgress === 'object') ? onProgress : {};
+    const requested = (onProgress && typeof onProgress === 'object') ? onProgress : {};
+    const options = requestUsesEngine(this, requested) ? { ...requested, autoWasm:true } : requested;
     const progressFn = typeof onProgress === 'function' ? onProgress : (typeof options.onProgress === 'function' ? options.onProgress : null);
     const signal = options.signal || null;
     const makeAbortError = (sig) => {
@@ -2012,17 +2013,31 @@ export class App {
    * ための土台。セクションを 1 回舐めるだけなので、18 MB でも 1 秒かからない。
    * ファイル単位でキャッシュする。
    */
-  async ensureAutoShapes(onProgress) {
-    const region = this.codeRegion();
-    if (!region) return null;
+  async ensureAutoShapes(onProgress, signal = null) {
+    const main = this.codeRegion();
+    if (!main) return null;
+    // REG-SHAPES-REGIONS (tests/arm64-engine-policy.test.mjs): code in il2cpp
+    // beside .text was not read, and the answer still said complete.
+    const regions = [main, ...this.programRegions().filter(r => r.id !== main.id)];
     const epoch = this.backend.gen;
-    const { foldAutoShapes, isAutoShapes } = await import('./analysis/auto-shapes-wasm.js');
+    if (signal?.aborted) throw appProducerAbortError(signal);
+    const { foldAutoShapes, isAutoShapes, joinShapeScans } = await import('./analysis/auto-shapes-wasm.js');
     if (epoch !== this.backend.gen) return null;
     if (isAutoShapes(this.shapes) && this.shapes.complete) return this.shapes;
-    const scan = await this.backend.valueShapes(region.id,
-      p => onProgress?.({ phase: 'shapes', done: p.done, all: p.all }), true);
-    if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
-    this.shapes = foldAutoShapes(scan);
+    const scans = [];
+    for (const [i, region] of regions.entries()) {
+      // REG-SHAPES-CANCEL (tests/arm64-engine-policy.test.mjs): three cancelled
+      // questions left three whole-section scans on the one legacy worker.
+      const request = this.backend.valueShapes(region.id,
+        p => onProgress?.({ phase: 'shapes', done: regions.length > 1 ? i + (p.all ? p.done / p.all : 0) : p.done,
+          all: regions.length > 1 ? regions.length : p.all }), true);
+      const release = signal ? onSignalAbort(signal, () => /** @type {any} */ (request)?.cancel?.()) : null;
+      let scan;
+      try { scan = await waitForAppDependency(request, signal); } finally { release?.(); }
+      if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
+      scans.push(scan);
+    }
+    this.shapes = foldAutoShapes(joinShapeScans(main, scans));
     return this.shapes;
   }
 
@@ -2124,11 +2139,22 @@ export class App {
    */
   async ensureCryptoScan(autoWasm = false) {
     if (autoWasm === true) {
-      const epoch = this.backend?.gen ?? 0;
-      const { scanBinaryRegionsCrypto } = await import('./analysis/crypto-entropy.js');
-      if (epoch !== (this.backend?.gen ?? 0)) return null;
-      const result = await scanBinaryRegionsCrypto(this.backend?.file, this.store.get('regions') || [], { autoWasm:true });
-      return epoch === (this.backend?.gen ?? 0) ? result : null;
+      // REG-CRYPTO-SHARED (tests/arm64-engine-policy.test.mjs): every typed
+      // question read and scanned the same 16 MiB again.
+      const epoch = this.backend?.gen ?? 0, regions = this.store.get('regions') || [];
+      const known = this._autoCrypto;
+      if (known?.epoch === epoch && known.regions === regions) return known.promise;
+      const entry = { epoch, regions, promise:null };
+      entry.promise = (async () => {
+        const { scanBinaryRegionsCrypto } = await import('./analysis/crypto-entropy.js');
+        if (epoch !== (this.backend?.gen ?? 0)) return null;
+        const result = await scanBinaryRegionsCrypto(this.backend?.file, regions, { autoWasm:true });
+        return epoch === (this.backend?.gen ?? 0) ? result : null;
+      })();
+      this._autoCrypto = entry;
+      const drop = () => { if (this._autoCrypto === entry) this._autoCrypto = null; };
+      entry.promise.then(result => { if (!result || result.readFailed) drop(); }, drop);
+      return entry.promise;
     }
     if (this.cryptoScan) return this.cryptoScan;
     const epoch = this.backend?.gen ?? 0;
@@ -2184,7 +2210,7 @@ export class App {
     const progressFn = typeof onProgress === 'function'
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
-    const strict = onProgress?.autoWasm === true;
+    const strict = requestUsesEngine(this, onProgress);
     const completeScan = onProgress?.completeScan === true;
     if (this.stringIndex && (!strict || this.stringIndex.__hexAutoWasm !== false)) {
       if (!completeScan || this.stringIndex.complete !== false) return this.stringIndex;
@@ -2223,7 +2249,7 @@ export class App {
       try {
         res = await scanStringBatch({
           backend: this.backend,
-          autoWasm:onProgress?.autoWasm === true,
+          autoWasm:strict,
           targets,
           table,
           cursor,
@@ -2296,7 +2322,7 @@ export class App {
     // REG-AUTO-CONTINUE (wasm-worker-strings): resuming a 4 MiB manual
     // prefix in automatic mode must restart at zero. An automatic prefix
     // stays automatic even when the next button supplies just a callback.
-    const strict = onProgress?.autoWasm === true || state?.autoWasm === true;
+    const strict = requestUsesEngine(this, onProgress) || state?.autoWasm === true;
     if (!state || (strict && !state.autoWasm) || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
       const hadPrevious = Boolean(state || this.stringIndex);
       this.stringIndex = null;
@@ -2906,6 +2932,18 @@ export class App {
       && this.store?.get?.('sliceIndex') === sliceIndex
       && (!openedFileInfo || this.store?.get?.('fileInfo') === openedFileInfo)
     );
+    // REG-AUTO-FOREGROUND (tests/ux-review-51-staged-auto-analysis.test.mjs):
+    // let an active function finish before the next index step can change
+    // its symbol snapshot. Never gate shared producers needed by a user query.
+    const canResumeIndex = async signal => {
+      if (!isCurrent() || signal?.aborted) return false;
+      try {
+        await waitForInteractive(this, signal);
+      } catch (error) {
+        if (!signal?.aborted) throw error;
+      }
+      return isCurrent() && !signal?.aborted;
+    };
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
     const cachedStagedAnalysis = stagedCacheForProgram(
       this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
@@ -3110,6 +3148,19 @@ export class App {
     const hubPrefix = isEmbedRoute ? '/' : (isDevRoot ? 'dist/' : '');
     const disableOptionalHubs = Boolean(this._isEphemeralMode?.())
       || (isDevRoot && !(typeof globalThis !== 'undefined' && globalThis.__HEX_ENABLE_DEV_HUBS__ === true));
+    // REG-IMPORT-DURING-INDEX (tests/ux-review-51-staged-auto-analysis.test.mjs):
+    // importing a project or patching a byte 3 s after opening made the scan in
+    // flight stale, and the file kept "Some indexing steps failed" for good. The
+    // same file and slice are still open, so read the new bytes. Symbol changes
+    // have their own retry in ensureCurrentProgram.
+    const onCurrentBytes = async (scan, signal) => {
+      for (let retry = 0; ; retry++) {
+        try { return await scan(); }
+        catch (error) {
+          if (retry === 3 || signal?.aborted || !isCurrent() || !error?.stale || !/^stale shared (?:strings|program)$/.test(error.message)) throw error;
+        }
+      }
+    };
     return {
       isCurrent,
       cachedStagedAnalysis,
@@ -3203,7 +3254,7 @@ export class App {
         return accepted;
       },
       recoverNames: async ({ signal, onProgress } = {}) => {
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
         const reportProgress = () => {
           const summary = this._countRecoveredNamesSummary();
           onProgress?.({ completed: summary.named, total: summary.total });
@@ -3222,7 +3273,7 @@ export class App {
             }
           } catch { recordFallback('app:catch_L2708'); /* fail-soft */ }
         }
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
         reportProgress();
 
         const hasCustomSwift = Object.prototype.hasOwnProperty.call(this, 'ensureSwift');
@@ -3231,7 +3282,7 @@ export class App {
             await this.ensureSwift?.({ priority: 'background', signal });
           } catch { recordFallback('app:catch_L2717'); /* fail-soft */ }
         }
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
 
         if (regions.length > 0 && typeof this.recoverRangeAppleMetadata === 'function' && !signal?.aborted && isCurrent()) {
           try {
@@ -3242,7 +3293,7 @@ export class App {
             recordFallback('app:catch_recover_apple_meta');
           }
         }
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
 
         try { this.viewer?.setSymbols?.(this.symbols); } catch { recordFallback('app:catch_L2721'); /* non-fatal */ }
         try { this.syncSymbolsStore?.(true); } catch { recordFallback('app:catch_L2722'); /* non-fatal */ }
@@ -3267,7 +3318,8 @@ export class App {
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
           try {
-            strings = await this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:reportStringsProgress });
+            if (!await canResumeIndex(signal)) return null;
+            strings = await onCurrentBytes(() => this.ensureStrings({ autoWasm:true, priority:'background', completeScan:true, signal, onProgress:reportStringsProgress }), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
@@ -3283,7 +3335,8 @@ export class App {
             const prevRegions = strings.scannedRegions ?? 0;
             const prevCursor = strings.cursor;
             try {
-              strings = await this.continueStrings({ autoWasm:true, signal, onProgress:reportStringsProgress });
+              if (!await canResumeIndex(signal)) return null;
+              strings = await onCurrentBytes(() => this.continueStrings({ autoWasm:true, priority:'background', signal, onProgress:reportStringsProgress }), signal);
             } catch (error) {
               if (signal?.aborted || !isCurrent()) return null;
               throw error;
@@ -3323,13 +3376,13 @@ export class App {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
             // Retry stale symbols only while the same file and slice are open.
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
-            program = await ensureCurrentProgram(this, {
+            program = await onCurrentBytes(() => ensureCurrentProgram(this, {
               autoWasm:true, signal, priority:'background',
               onProgress: (p) => {
                 if (signal?.aborted || !isCurrent()) return;
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
               },
-            }, isCurrent);
+            }, isCurrent), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
@@ -5013,6 +5066,9 @@ export class App {
             const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
             const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
             const objc = await resolveStrippedObjcMethodsFromReader({ autoWasm, reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
+            // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
+            // even if the file epoch did not change. Recheck ownership after waiting.
+            if (priority === 'background') await waitForInteractive(this, signal);
             if (!isCurrent() || this.patches?.size) return;
             const objcNames = [];
             if (objc?.methodsByIMP?.size) {
@@ -5051,6 +5107,7 @@ export class App {
     return this.ensureObjc(this.store?.get?.('sliceIndex'), options);
   }
 
+  /** @param {{priority?: string, signal?: AbortSignal|null, budget?: unknown}} [options] */
   async ensureObjc(sliceIndex, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     if (opts.signal?.aborted) throw appProducerAbortError(opts.signal);
@@ -5120,6 +5177,9 @@ export class App {
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
         const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
+        // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
+        // even if the file epoch did not change. Recheck ownership after waiting.
+        if (opts.priority === 'background') await waitForInteractive(this, producerController.signal);
         if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
         this.objcModel = model;
@@ -5254,8 +5314,7 @@ export class App {
             }
           }
           const request = capturedBackend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
-          const onAbort = () => /** @type {any} */ (request).cancel?.();
-          controller.signal.addEventListener('abort', onAbort, { once:true });
+          const release = onSignalAbort(controller.signal, () => /** @type {any} */ (request).cancel?.());
           try {
             const r = await request;
             if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
@@ -5264,15 +5323,27 @@ export class App {
             if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
             return null;
           } finally {
-            controller.signal.removeEventListener('abort', onAbort);
+            release();
           }
         };
+        const { createPointerWindowResolver } = await import('./apple/pointer-window.js');
+        const pointers = createPointerWindowResolver({
+          read,
+          resolveMany:request => this.backend.resolvePointers(request, slice),
+          resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
+          importOne:async (raw, context) => this.backend.resolvePointerImport?.(raw, { ...context, sliceIndex:slice }) ?? null,
+          boundsOf:(address) => {
+            const region = localRegions.find((r) => address >= r.vmAddr && address < r.vmEnd);
+            return region ? { start:region.vmAddr, end:region.vmEnd } : null;
+          },
+          pointerBytes:/^arm64_32$/i.test(this.store.get('architecture') || '') ? 4 : 8,
+        });
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,
           // Stale pointer results are discarded by the isCurrent() check after the build.
-          resolvePointer:(raw,context)=>this.backend.resolvePointer(raw,{...context,sliceIndex:slice}),
-          resolveImport:(raw,context)=>this.backend.resolvePointerImport?.(raw,{...context,sliceIndex:slice}) ?? null,
+          resolvePointer:pointers.resolve,
+          resolveImport:pointers.importName,
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
@@ -5295,6 +5366,9 @@ export class App {
           if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
           names = [];
         }
+        // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
+        // even if the file epoch did not change. Recheck ownership after waiting.
+        if (opts.priority === 'background') await waitForInteractive(this, controller.signal);
         if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         if (!model) return null;
         const runtime = buildSwiftRuntimeIndex(model);
@@ -5837,5 +5911,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   });
 
   const app = new App();
+  app.engineOnly = true; // REG-ARM64-ENGINE-ONLY
   window.__app = app;   // Safari の Web インスペクタ用。UI からは使っていない。
 }

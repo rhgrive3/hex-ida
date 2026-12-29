@@ -1,4 +1,5 @@
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
+import { autoWasmRequired } from '../core/wasm-telemetry.js';
 import './elf-string-window.js';
 
 export const { programStringWindow, interpreterFilter } = globalThis.HexElfStringWindows;
@@ -215,6 +216,9 @@ export function scanStrings(image, opts = {}) {
       }
     }
   }
+  // REG-QUERY-STRICT (tests/wasm-query-service.test.mjs): an automatic ARM64
+  // request ranks these rows, so a rejected batch must not be decoded in JS.
+  if (opts.autoWasm && ranges.length) autoWasmRequired('strings', 'hex_scan_strings');
   const seen = new Set();
   for(const range of ranges){
     if(out.length>=limit) break;

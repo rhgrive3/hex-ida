@@ -1606,23 +1606,31 @@ static bool resolve_call_arg_roots_v2(void* user,
       }
       // #10212 (test_objc_dispatch_display_native): a double in D0
       // can pass through unchanged. Extend only a verified all-GP IMP
-      // with one dispatch and matching selector arity. Never bind a
-      // callee prototype from this caller-side evidence.
+      // with matching selector arity. Never bind a callee prototype
+      // from this caller-side evidence.
       out->msgsend_slots = ctx->slots && name &&
           (hex::StringView(name) == "_objc_msgSend" || hex::StringView(name) == "objc_msgSend");
       const auto* fn = ctx->fn;
       const unsigned gp = (in->user_ctx->flags >> 16u) & 7u;
       if (gp && gp <= 6u && in->fold_global_addresses && !in->swift_abi &&
-          fn && fn->num_call_snaps == 1u && fn->call_snaps && fn->call_snaps[0].call_inst == call_inst_id) {
+          fn && fn->call_snaps && fn->num_call_snaps) {
         auto arity = [](hex::StringView s) {
           unsigned n = 0;
           for (size_t i = 0; i < s.size(); ++i) n += s[i] == ':';
           return n;
         };
         const auto method = objc_method_selector({in->raw_name, in->raw_name_len});
-        if (arity(method) == gp && (arity(sel) == gp ||
+        if (arity(method) != gp) return true;
+        const bool single = fn->num_call_snaps == 1u && fn->call_snaps[0].call_inst == call_inst_id;
+        // REG-OBJC-MULTICALL-FORWARD (test_objc_dispatch_display_native):
+        // a receiver factory before send:to:with: used to drop restored X3/X4.
+        // For multiple calls require the exact stub selector. forwarded_gp_end
+        // in ir_ssa checks each snapshot for unchanged X2..Xn and no FP args
+        // both before dead-code elimination and when building the final list.
+        const bool same_stub = fn->num_call_snaps > 1u && sel == method;
+        if (same_stub || (single && (arity(sel) == gp ||
             (out->msgsend_slots &&
-             objc_slot_arity(fn->insts, fn->num_insts, fn->call_snaps[0].gp[1], ctx->slots) == gp)))
+             objc_slot_arity(fn->insts, fn->num_insts, fn->call_snaps[0].gp[1], ctx->slots) == gp))))
           out->forwarded_gp_end = static_cast<uint8_t>(gp + 2u);
       }
     }
@@ -3596,6 +3604,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.display_abi_gaps = in.output_intent == IrV2OutputIntent::Display;
   backend_cfg.fold_global_addresses = in.fold_global_addresses;
   backend_cfg.display_objc_void_method = in.display_objc_void_method;
+  backend_cfg.sole_renderer = in.sole_renderer;
   backend_cfg.display_elf = in.display_elf;
   backend_cfg.printer.ambiguous_return = fn.ret_abi_ambiguous;
   backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;

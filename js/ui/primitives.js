@@ -134,6 +134,14 @@ const REASONS = {
     'この関数を最後まで疑似Cに変換できませんでした。アセンブリで確認してください。',
     'The x86_64 engine could not decompile the whole function. You can read it in Assembly.',
   ],
+  'arm64-display-rejected': [
+    'この関数は、疑似Cに正しく直せない命令や値の受け渡しを含むため、表示を止めました。アセンブリで確認できます。',
+    'This function has an instruction or a value transfer that could not be turned into correct pseudo-C. You can read it in Assembly.',
+  ],
+  'arm64-engine-failed': [
+    '解析エンジンを実行できず、疑似Cを作れませんでした。もう一度開くか、ページを再読み込みしてください。',
+    'The analysis engine could not run, so there is no pseudo-C. Open the function again or reload the page.',
+  ],
   'macho-object-relocations-unapplied': [
     'この Mach-O オブジェクトの関数にはリンク前のリロケーションがあります。アセンブリで確認するか、リンク済みのバイナリを開いてください。',
     'This Mach-O object function has unapplied relocations. Inspect it in Assembly or open the linked binary.',
@@ -236,7 +244,11 @@ export function statusCodeDetails(codes) {
   return details;
 }
 
-/** Friendly status notice for one or more internal codes, with collapsible details and optional continuation button. */
+/**
+ * Status notice with collapsible details and optional continuation button.
+ * @param {string|string[]} codes
+ * @param {{actionLabel?: string, onAction?: ()=>void, lead?: string}} [options]
+ */
 export function statusNotice(codes, { actionLabel, onAction, lead = '' } = {}) {
   const rawList = (Array.isArray(codes) ? codes : [codes])
     .map((item) => String(item ?? '').trim())

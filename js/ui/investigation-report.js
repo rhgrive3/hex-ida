@@ -5,6 +5,7 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { cachedProductStrings, canonicalClaimFields, canonicalClaimVerdict, isUnmappedFileRegion, reportHasGaps } from '../analysis/query/product-surface.js';
 import { goalLabel } from '../goals.js';
+import { savedPlace } from './auto-report-view.js';
 import { libraryInfoAt, isFoldable } from '../analysis/library-code.js';
 
 const PIN_VERDICTS = {
@@ -94,6 +95,8 @@ function targetOf(app, pin) {
   if (top.kind === 'field' && top.className && top.field) {
     return { kind: 'field', label: `${caption(top.className)}.${caption(top.field.name).replace(/^_/, '') || '?'}`, addr: null };
   }
+  const place = savedPlace(top);
+  if (place) return { kind:'location', label:place.label, addr:place.addr };
   const addr = address(top.addr ?? top.function ?? top.address ?? top.functionAddr);
   if (addr == null) return null;
   return { kind: 'function', label: top.name || nameAt(app, addr), addr };
@@ -263,12 +266,13 @@ function collectFindings(app) {
     if (out.length < FINDING_LIMIT) pins.push(identity);
     target.label = caption(target.label);
     const label = caption(goalText);
-    const reasons = pin.top.reasons || pin.reasons;
+    const reasons = pin.top.reasons || pin.reasons, place = savedPlace(pin.top);
     append({
       goal: label,
       verdict: pin.verdict,
       target,
-      reasons: Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
+      reasons: place ? [] : Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
+      ...(place && { saved:{ key:caption(pin.top.savedAs), write:place.write } }),
     });
   };
   const ctx = app?.lastGoalContext;
@@ -413,6 +417,9 @@ function indexSections(index, ja) {
 }
 
 function L(ja, en, isJa) { return isJa ? ja : en; }
+const findingReasons = (f, ja) => !f.saved ? f.reasons : [
+  f.saved.key && L(`「${f.saved.key}」として保存される値`, `Saved as "${f.saved.key}"`, ja),
+  f.saved.write && L(`書き込む命令: ${f.saved.write}`, `Writing instruction: ${f.saved.write}`, ja)].filter(Boolean);
 
 // REG-UI-EMPTY-REPORT (found by using the app: Export report on a freshly
 // opened ELF wrote only the file header and "Nothing recorded yet.", which read
@@ -454,7 +461,7 @@ export function reportMarkdown(model, opts = {}) {
     for (const f of model.findings) {
       const target = f.target.addr != null ? `${md(f.target.label)} (\`${hex(f.target.addr)}\`)` : md(f.target.label);
       const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
-      out.push(`| ${md(f.goal)} | ${target} | ${L(...verdictPair, ja)} | ${f.reasons.map(md).join(' / ')} |`);
+      out.push(`| ${md(f.goal)} | ${target} | ${L(...verdictPair, ja)} | ${findingReasons(f, ja).map(md).join(' / ')} |`);
     }
   }
   if (model.functions.length) {
@@ -509,7 +516,7 @@ export function reportHtml(model, opts = {}) {
   if (model.findings.length) {
     parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => {
       const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
-      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...verdictPair, ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`;
+      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...verdictPair, ja))}</span></td><td>${findingReasons(f, ja).map(esc).join('<br>')}</td></tr>`;
     })));
   }
   if (model.functions.length) {

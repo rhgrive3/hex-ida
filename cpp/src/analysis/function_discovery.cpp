@@ -146,6 +146,8 @@ namespace {
 // REG-DISCOVERY-POINTERS (wasm-function-discovery.test.mjs): preserve the
 // worker's unbounded address arithmetic. A base close to UINT64_MAX plus
 // an offset must never wrap to a low code address. Zero is not a pointer.
+// REG-DATA-XREF-TEXT (tests/macho-data-xref-text.test.mjs): only code has to
+// be word aligned. A query for the one address 0x1017 is about a string.
 bool pointer_in_code(uint64_t value, uint64_t base, uint32_t fmt,
                      uint64_t lo, uint64_t hi, uint64_t* resolved=nullptr) {
   if (!value) return false;
@@ -164,7 +166,7 @@ bool pointer_in_code(uint64_t value, uint64_t base, uint32_t fmt,
   if (!value || (relative && value > UINT64_MAX - base)) return false;
   const uint64_t address = relative ? base + value : value;
   if (resolved) *resolved=address;
-  return address >= lo && address < hi && !(address & 3u);
+  return address >= lo && address < hi && (hi - lo == 1u || !(address & 3u));
 }
 
 }  // namespace
@@ -181,6 +183,7 @@ int32_t hex_arm64_function_metadata(const uint32_t* words, uint32_t count,
       !valid_span(words, count * 4u) || !valid_span(offsets, count * 4u) ||
       lo >= hi || (!mode && (count & 1u)) || field_base > UINT64_MAX - count * 4u) return -1;
   uint32_t n = 0;
+  const uint64_t align = hi - lo == 1u ? 0u : 3u;
   for (uint32_t i = 0; i < count; i += mode ? 1u : 2u) {
     const uint32_t raw = words[i];
     if (!mode) {
@@ -190,7 +193,7 @@ int32_t hex_arm64_function_metadata(const uint32_t* words, uint32_t count,
     }
     if (mode >= 2u && raw <= UINT64_MAX - image_base) {
       const uint64_t address = image_base + raw;
-      if (address >= lo && address < hi && !(address & 3u)) {
+      if (address >= lo && address < hi && !(address & align)) {
         offsets[n++] = i * 4u;
         continue;
       }
@@ -200,7 +203,7 @@ int32_t hex_arm64_function_metadata(const uint32_t* words, uint32_t count,
       const int64_t delta = static_cast<int32_t>(raw);
       const uint64_t address = field + static_cast<uint64_t>(delta);
       if ((delta < 0 ? address <= field : address >= field) &&
-          address >= lo && address < hi && !(address & 3u)) offsets[n++] = i * 4u;
+          address >= lo && address < hi && !(address & align)) offsets[n++] = i * 4u;
     }
   }
   return static_cast<int32_t>(n);

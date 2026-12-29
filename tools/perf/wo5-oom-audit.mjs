@@ -366,7 +366,7 @@ function verifyTypeArenaDisjointness(wasmPath, fns) {
       rc,
       oom: rc === 2,
       memMiB,
-      within64MiB: ex.memory.buffer.byteLength <= 64 * 1024 * 1024,
+      withinCeiling: ex.memory.buffer.byteLength <= 80 * 1024 * 1024,
     });
   }
 
@@ -393,7 +393,7 @@ function verifyTypeArenaDisjointness(wasmPath, fns) {
       rc2,
       oom: rc1 === 2 || rc2 === 2,
       memMiB,
-      within64MiB: ex.memory.buffer.byteLength <= 64 * 1024 * 1024,
+      withinCeiling: ex.memory.buffer.byteLength <= 80 * 1024 * 1024,
     });
   }
 

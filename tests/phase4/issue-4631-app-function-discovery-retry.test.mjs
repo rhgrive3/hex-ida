@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { appProducerAbortError, waitForAppProducer } from '../../js/analysis/producer-wait.js';
 import { recordFallback } from '../../js/core/wasm-telemetry.js';
+import { requestUsesEngine } from '../../js/core/hex-engine-bridge.js';
 
 const appSource = await readFile(new URL('../../js/app.js', import.meta.url), 'utf8');
 const methodStart = appSource.indexOf('  async ensureFunctions(region, onProgress) {');
@@ -18,8 +19,9 @@ const Harness = new Function(
   'appProducerAbortError',
   'waitForAppProducer',
   'recordFallback',
+  'requestUsesEngine',
   `return class Harness {\n  syncSymbolsStore() {}\n${methodSource}\n}`,
-)(EMPTY_INDEX, UnusedSymbolIndex, 400_000, appProducerAbortError, waitForAppProducer, recordFallback);
+)(EMPTY_INDEX, UnusedSymbolIndex, 400_000, appProducerAbortError, waitForAppProducer, recordFallback, requestUsesEngine);
 
 function makeHarness(responses) {
   const app = new Harness();

@@ -29,13 +29,13 @@
 | Runtime profile | `HEX_MOBILE_MAX_SIG_NODES` / `HEX_DESKTOP_MAX_SIG_NODES` | `cpp/include/hex_runtime_profile.hpp` | `8192u` / `65536u` | Mobile (8 MiB) vs Desktop (48 MiB) type arena |
 | HEX-SIG caps | `kMaxPackBytes` / `kMaxIndexEntries` / `kMaxBatchReqs` / `kMaxStructInsns` | `cpp/src/analysis/hexsig_engine.cpp` | `224 KiB` / `4096u` / `256u` / `4096u` | Slot 4 / static BSS caps |
 | User context caps | `NAMES`/`VAR_RENAMES`/`VAR_TYPES`/`STRUCT_FIELDS`/`VAR_STRUCTS`/`COMMENTS` | `cpp/src/decompiler/user_context.hpp` | `64/64/64/128/32/64` | Zero-heap fixed storage, applied natively in IR naming/ObjC-Swift |
-| WASM link | `stack-size` / `max-memory` | `scripts/build-wasm.mjs` | `1 MiB` / `64 MiB` | Linear memory budgets; no file-size limit, see §3 (`--max-memory` kept at 64 MiB pending iPadOS Safari real-device proof) |
+| WASM link | `stack-size` / `max-memory` | `scripts/build-wasm.mjs` | `1 MiB` / `80 MiB` | Linear memory budgets; no file-size limit, see §3 (`--max-memory` raised from 64 MiB on 2026-12-29 by the repository owner; iPadOS Safari on a real device is still unmeasured, see §9) |
 
 ## 3. Size Ledger
 
 > The G2 file-size limits (raw <= 4 MiB, gzip <= 1.5 MiB) were removed by the repository owner on 2026-12-23: a correct
 > decompiler fix must not be blocked by them (the engine was 469 bytes below the gzip limit). The build prints both
-> sizes and warns when the engine grows by 50 KiB or more. The 64 MiB memory limit is unchanged.
+> sizes and warns when the engine grows by 50 KiB or more. The memory limit was 64 MiB at that time and is 80 MiB (1,280 pages) since 2026-12-29.
 
 > Note (WO-2 §4.5): Node gzip-9 byte counts vary by `±0.5%` across zlib versions.
 
@@ -135,7 +135,7 @@
 
 ### Out-of-Scope / Residual Blockers (Fact-Based)
 1. **`x86_64` IR Migration (sole blocker for removing `HEX_EMIT_FLAG_JS_PARITY` & `ida_style_*.cpp`)**: On ARM64, `HEX_EMIT_FLAG_JS_PARITY` is a no-op and all 45 golden functions run on the unified IR pipeline (Tier 13). Complete deletion of the `HEX_EMIT_FLAG_JS_PARITY` flag bit and `cpp/src/decompiler/ida_style_*.cpp` remains blocked solely on migrating the `x86_64` decompiler to the unified IR pipeline.
-2. **WASM `--max-memory` Ceiling (`64 MiB` / 1024 pages)**: Raising `--max-memory` above `64 MiB` remains intentionally gated on real-device iPadOS Safari `WebAssembly.Memory.prototype.grow()` stability evidence; until then, `scripts/build-wasm.mjs` preserves the `64 MiB` ceiling and `WasmPageBroker` enforces structured soft-limit errors.
+2. **WASM `--max-memory` Ceiling (`80 MiB` / 1280 pages)**: Raised from `64 MiB` on 2026-12-29 by explicit instruction of the repository owner. It superseded the former gate on real-device iPadOS Safari `WebAssembly.Memory.prototype.grow()` evidence; that measurement is still outstanding. The memory is a maximum, not an initial size: an engine that never needs the extra pages never commits them, and a refused `grow()` ends in a structured out-of-memory status (`WasmPageBroker`, `HEX_ERR_OOM`).
 3. **Remaining `cpp/src` Mutable Globals (131 across 29 files)**: Ratcheted down from 136 → 131 in Phase 6b (`arm64_general_emit.cpp` retirement) and enforced by `tools/validation/no-mutable-globals.mjs`; further reduction to zero requires migrating remaining engine-lifetime caches and BSS buffers into `HexEngineCtx` in follow-up work.
 
 ### Checkpoints (EP-030)

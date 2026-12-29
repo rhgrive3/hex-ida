@@ -1,6 +1,6 @@
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, partialReasons, reportPreset, reportSections, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
+import { groupReportRows, partialReasons, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
@@ -8,12 +8,14 @@ import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOf
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
+import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
 
 import { indexRowHeight } from './dense-rows.js';
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
-import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
+import { functionBreakdown, onFunctionIndexChange } from './canonical-counts.js';
+import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
@@ -122,7 +124,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
   }
 }
 
-export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}, resumeCursor = null) {
+export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}, resumeCursor = null, onProgress = null) {
   const value = [];
   let offset = 0;
   let pages = 0;
@@ -191,6 +193,7 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
           || cursor.acceptedInRegion > resumeCursor.acceptedInRegion)));
       if (advanced && status.canContinue === true && !status.epochReset) {
         resumeCursor = cursor;
+        onProgress?.(status);
         await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield to cancellation and rendering
         if (options.signal?.aborted) return { value, completeness:'partial', status };
         value.length = 0;
@@ -249,6 +252,14 @@ const CLASSIFICATION_LABELS = {
   LIBRARY:['ライブラリのコード', 'Library code'],
   GENERATED:['コンパイラが作ったコード', 'Compiler-generated code'],
   UNKNOWN:['まだ分類できません', 'Not classified yet'],
+};
+const STARTER_LABELS = {
+  entrypoint:['エントリポイント', 'Entry point'],
+  crypto:['暗号・ハッシュ処理または定数表参照の候補', 'Possible crypto, hashing or table lookup'],
+  obfuscated:['難読化パターン', 'Obfuscation pattern'],
+  rmw:['アトミック更新（RMW）', 'Atomic update (RMW)'],
+  library:['ライブラリ関数', 'Library function'],
+  app_logic:['アプリ固有の処理候補', 'App logic candidate'],
 };
 const EVIDENCE_LABELS = {
   'custom-objc-type':['独自の Objective-C 型を使う', 'uses an app-defined Objective-C type'],
@@ -582,6 +593,24 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
 
 function indexSummary(app) {
   const root = h('div', 'ui-stack auto-index');
+  const breakdown = h('p', 'ui-function-breakdown');
+  let controller;
+  const refreshCounts = async () => {
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    breakdown.hidden = !app.symbols?.funcs?.length;
+    if (breakdown.hidden) return;
+    breakdown.textContent = functionBreakdown(app, null, text);
+    try {
+      const library = await libraryIndexFor(app, { signal });
+      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, library, text);
+    } catch (error) {
+      if (!signal.aborted && error?.name !== 'AbortError') {
+        breakdown.textContent += text(' · 内訳不明', ' · Breakdown unavailable');
+      }
+    }
+  };
   let last = '';
   const update = (state) => {
     const staged = state?.staged;
@@ -631,7 +660,9 @@ function indexSummary(app) {
     } else if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     } else if (staged.overviewFailed && !app.autoReport) {
-      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('失敗（再実行できます）', 'Failed (you can run it again)') });
+      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: staged.overviewFailure === 'AUTO_WASM_REQUIRED'
+        ? text('失敗（必要なWASM処理が動きませんでした。ページを再読み込みしてください）', 'Failed (a required WASM operation did not run; reload the page)')
+        : text('失敗（再実行できます）', 'Failed (you can run it again)') });
     }
     const file = app.store?.get?.('fileInfo');
     const architecture = app.store?.get?.('architecture');
@@ -644,10 +675,13 @@ function indexSummary(app) {
       subtitle: [text('索引作成時の件数', 'Counts at indexing'), file?.format, architecture].filter(Boolean).join(' · '),
     });
     for (const row of rows) c.body.append(listRow(row));
-    root.replaceChildren(c.root);
+    root.replaceChildren(breakdown, c.root);
   };
   update(app.getAutoAnalysisState?.());
-  return { root, dispose:app.subscribeAutoAnalysis?.(update) };
+  void refreshCounts();
+  const stopCounts = onFunctionIndexChange(app, refreshCounts);
+  const stopUpdates = app.subscribeAutoAnalysis?.(update);
+  return { root, dispose() { controller?.abort(); stopCounts(); stopUpdates?.(); } };
 }
 
 function claimReasons(claim) {
@@ -660,6 +694,12 @@ function claimReasons(claim) {
   }
   const top = item?.top;
   if (top?.className && top.field?.name) reasons.add(top.className + '.' + top.field.name);
+  const place = savedPlace(top);
+  if (place) {
+    reasons.add(text('場所: ', 'Place: ') + place.label);
+    if (place.write) reasons.add(text('書き込む命令: ', 'Writing instruction: ') + place.write);
+    for (const entry of top.reasons || []) reasons.add(candidateReason(entry));
+  }
   const why = top?.why?.length ? top.why : top?.evidence;
   if (Array.isArray(why)) {
     for (const entry of why) reasons.add(proofText(entry));
@@ -785,12 +825,18 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const addr = safeNonNegativeBigInt(item?.vaHex ?? item?.va ?? item?.addr);
       if (addr == null) continue;
       const title = item?.name ? String(item.name) : currentFunctionName(app, addr);
-      const subtitle = [addressText(addr), item?.reason ? String(item.reason) : ''].filter(Boolean).join(' · ');
-      c.body.append(listRow({
+      // REG-RESULTS-STARTERS (tests/fe-sweep-r1-track-03.test.mjs): cached
+      // reasons can be in a previous locale. Use the category for the list
+      // and retain any unrecognized provider's explanation verbatim.
+      const reason = item.reason ? String(item.reason) : '';
+      const label = Object.hasOwn(STARTER_LABELS, item.goal) ? labelFrom(STARTER_LABELS, item.goal) : reason;
+      const row = listRow({
         title,
-        subtitle,
+        subtitle: [addressText(addr), label].filter(Boolean).join(' · '),
         onClick: () => router.navigate(functionTabPath(addr, 'pseudocode')),
-      }));
+      });
+      if (reason && reason !== label) row.title = reason;
+      c.body.append(row);
     }
     return c.body.childElementCount ? c.root : null;
   };
@@ -907,11 +953,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') }))), index.root);
         } else {
           const children = [
-            emptyState(
-              text('目的別の解析', 'Goal analysis'),
-              text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
-              run, { icon:'investigate' },
-            ),
+            emptyState(text('全体解析の結果はまだありません', 'No full-file results yet'), null, run),
             index.root,
           ];
           if (starters) children.push(starters);
@@ -1180,6 +1222,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     return row;
   };
 
+  let partialRow = null;
   const run = async (continueFrom = null) => {
     if (disposed || signalOf(meta)?.aborted) return;
     queryController?.abort('query-replaced');
@@ -1196,14 +1239,53 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     queryController = linkedController(signalOf(meta));
     const signal = queryController.signal;
     const filter = { text:search.value.trim() };
-    // T3-17: a failed/slow replacement must not leave a detached results list
-    // observing the old DOM. See tests/fe-sweep-r1-track-03.test.mjs.
-    virtual?.dispose(); virtual = null;
-    host.replaceChildren(scanStatus(loadingState(text('文字列を検索しています…', 'Searching string artifact…'))));
+    // REG-STRINGS-KEEP-ROWS (tests/fe-sweep-r1-track-03.test.mjs): keep the
+    // live list only for the same search. Replacement searches must detach it.
+    let onProgress = null;
+    if (continueFrom) {
+      const controller = queryController;
+      const row = partialRow = host.querySelector('.ui-strings-status') ?? scanStatus(h('span'));
+      const progress = h('span');
+      progress.setAttribute('role', 'status');
+      let latest = continueFrom;
+      onProgress = status => {
+        latest = status;
+        const count = status.scannedRegions + '/' + status.totalRegions;
+        progress.textContent = text('文字列を走査中 · ' + count + ' 領域', 'Scanning strings · ' + count + ' regions');
+      };
+      onProgress(continueFrom);
+      const stop = uiButton(text('中断', 'Stop'), {
+        cls:'ui-secondary-action ui-scan-stop',
+        onClick:() => {
+          if (disposed || signal.aborted || !stop.isConnected) return;
+          controller.abort('user-cancelled');
+          const retry = statusNotice([], {
+            lead:text('走査を中断しました。表示は一部の結果です。', 'Scan stopped. Results are partial.'),
+            actionLabel:text('続きを調べる', 'Continue scanning'),
+            onAction:() => {
+              if (!disposed && retry.isConnected && queryController === controller && search.value.trim() === filter.text) void run(latest);
+            },
+          });
+          row.replaceChildren(retry);
+        },
+      });
+      const bar = h('div', 'ui-strings-progress');
+      bar.append(progress, stop);
+      row.replaceChildren(bar);
+      if (!virtual) host.replaceChildren(row);
+    } else {
+      virtual?.dispose(); virtual = null;
+      host.replaceChildren(scanStatus(loadingState(text('文字列を検索しています…', 'Searching string artifact…'))));
+    }
     try {
       const loadOpts = continueFrom ? { signal, continueScan:true } : { signal };
-      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts, continueFrom?.cursor));
+      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts, continueFrom?.cursor, onProgress));
       if (disposed || signal.aborted) return;
+      if (virtual) {
+        pendingVirtualState ??= virtual.getState();
+        virtual.dispose();
+        virtual = null;
+      }
       const items = result.value || [];
       const scanned = Number(result.status?.scannedRegions || 0);
       const total = Number(result.status?.totalRegions || 0);
@@ -1211,7 +1293,13 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       const epochNote = epochReset
         ? text('解析結果が更新されたため、前回の走査位置を破棄して先頭から再走査しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
         : '';
+      // REG-STRINGS-OPEN (tests/fe-sweep-r1-track-03.test.mjs): the list of a
+      // 44 MB app stopped at 1/15 regions until a press, and the engine needs
+      // one second for the rest. Show the first rows, then finish behind them.
+      const goesOn = !continueFrom && result.completeness !== 'complete' && result.status?.canContinue !== false && engineRequired(app);
       const buildPartialNotice = () => {
+        // A press would abort the scan it asks for.
+        if (goesOn) return scanStatus(loadingState(text(`残りを調べています…（${scanned}/${total} 領域）`, `Scanning the rest… (${scanned}/${total} regions)`)));
         const lead = epochNote + text(
           `一部の結果です（${scanned}/${total} 領域を走査済み）。未走査の領域に該当項目が存在しないとは限りません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
@@ -1234,6 +1322,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         })));
       };
       if (!items.length) {
+        if (goesOn) { void run(result.status); return; } // still searching: the loading row stays
         if (result.completeness === 'complete') {
           host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), text('完全走査済みです。', 'The relevant scope was completely scanned.')));
         } else {
@@ -1288,7 +1377,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete' && !result.displayLimited) {
-        nodes.push(buildPartialNotice());
+        nodes.push(partialRow = buildPartialNotice());
       } else if (total > 0) {
         // A finished scan is not a warning: muted hint, not the amber partial note.
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
@@ -1301,8 +1390,25 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);
       if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
+      if (goesOn) void run(result.status);
     } catch (error) {
-      if (!signal.aborted && !disposed) {
+      if (signal.aborted || disposed) return;
+      if (continueFrom && !isBinaryUnboundError(error) && app.store?.get?.('fileInfo')) {
+        // The rows found so far stay. Say why the rest is missing, with a way on.
+        let pressed = false;
+        const failed = statusNotice(continueFrom?.reason || 'partial-strings', /** @type {any} */ ({
+          lead:text('残りの領域を調べられませんでした: ', 'Could not scan the remaining regions: ') + String(error?.message || error),
+          actionLabel:text('続きを調べる', 'Continue scanning'),
+          onAction:() => {
+            if (disposed || signal.aborted || pressed) return;
+            pressed = true;
+            partialRow?.replaceChildren(loadingState(text('残りを調べています…', 'Scanning the rest…')));
+            void run(continueFrom);
+          },
+        }));
+        if (partialRow?.parentElement === host) partialRow.replaceChildren(failed); else host.replaceChildren(partialRow = scanStatus(failed));
+      } else {
+        virtual?.dispose(); virtual = null;
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
         else host.replaceChildren(errorState(text('文字列を検索できませんでした', 'Could not search strings'), String(error?.message || error)));
       }

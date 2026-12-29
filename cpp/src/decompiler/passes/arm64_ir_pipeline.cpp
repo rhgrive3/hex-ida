@@ -131,7 +131,7 @@ static bool format_default_sub_name(uint64_t base_addr, char* out, uint32_t cap,
   return true;
 }
 
-static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base_addr,
+static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base_addr, bool cut_long,
                                 char* out, uint32_t cap, uint32_t* out_len) {
   if (!raw || raw_len == 0u) {
     return format_default_sub_name(base_addr, out, cap, out_len);
@@ -140,11 +140,26 @@ static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base
   // (raw name is still forwarded to ir_objc_swift for ObjC lowering).
   uint32_t start = 0u;
   while (start < raw_len && raw[start] == '_') ++start;
-  const uint32_t rem = raw_len - start;
+  uint32_t rem = raw_len - start;
+  // REG-LONG-FUNCTION-NAME (test_objc_dispatch_display_native): five selector
+  // parts, or a Swift symbol with generics, pass 128 characters easily. That
+  // rejected the whole function. The only renderer cuts the name and ends it
+  // with a hash of all of it, so that two functions stay apart. A cut name
+  // links nothing, so C for a compiler still refuses it.
+  char hash[9];
+  const bool cut = cut_long && rem > kMaxNormNameLen;
+  if (cut) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < rem; ++i) h = (h ^ static_cast<uint8_t>(raw[start + i])) * 16777619u;
+    hash[0] = '_';
+    for (uint32_t i = 0u; i < 8u; ++i) hash[i + 1u] = "0123456789abcdef"[(h >> (28u - 4u * i)) & 15u];
+    rem = kMaxNormNameLen;
+  }
   if (rem == 0u || rem > kMaxNormNameLen || rem + 1u > cap) return false;
   for (uint32_t i = 0u; i < rem; ++i) {
     out[i] = is_ident_char(raw[start + i]) ? raw[start + i] : '_';
   }
+  if (cut) for (uint32_t i = 0u; i < 9u; ++i) out[rem - 9u + i] = hash[i];
   out[rem] = '\0';
   if (is_ascii_digit(out[0])) return false;
   *out_len = rem;
@@ -332,6 +347,7 @@ static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const LibraryNam
 
 struct UserCtxProtoLookupState {
   bool display = false;
+  bool skip_guesses = false;  // See REG-GUESSED-PROTO-RETRY.
   const hex::decompiler::UserDecompileContext* uctx = nullptr;
   hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
 };
@@ -375,6 +391,9 @@ static bool resolve_user_ctx_call_proto(
     return fill_proto_from_entry(st, pe, out);
   }
 
+  const bool has_entry = pe != nullptr;
+  if (st->skip_guesses && pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence) pe = nullptr;
+
   // Known C/POSIX/ObjC/Swift library signatures override caller-inferred prototypes.
   const char* sym = st->uctx->lookup_name(target);
   if (resolve_known_library_call_proto(
@@ -383,7 +402,7 @@ static bool resolve_user_ctx_call_proto(
     // PR #10186, comment 5057967506 (test_import_tail_returns): notes.names
     // can supply a label such as strlen without any prototype entry. Keep
     // its display hint distinguishable from an independent declaration.
-    out->name_only = !pe;
+    out->name_only = !has_entry;
     return true;
   }
 
@@ -469,6 +488,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   char norm_name[kMaxNormNameLen + 1u];
   uint32_t norm_name_len = 0u;
   if (!normalize_func_name(func_name_utf8, func_name_len, base_addr,
+                           (emit_flags & (HEX_EMIT_FLAG_RECOMPILE_C | HEX_EMIT_FLAG_SOLE_RENDERER)) == HEX_EMIT_FLAG_SOLE_RENDERER,
                            norm_name, sizeof(norm_name), &norm_name_len)) {
     return HEX_ERR_UNSUPPORTED;
   }
@@ -526,6 +546,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
       ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
   v2_in.fold_global_addresses = (emit_flags & HEX_EMIT_FLAG_FOLD_GLOBALS) != 0u;
+  v2_in.sole_renderer = (emit_flags & HEX_EMIT_FLAG_SOLE_RENDERER) != 0u && proto_state.display;
   v2_in.display_objc_void_method = (emit_flags & HEX_EMIT_FLAG_OBJC_VOID_METHOD) != 0u && !is_swift;
 
   hex::decompiler::ir::ErrorTransfer transfer{};
@@ -580,24 +601,40 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
         scratch_arena->restore(scratch_mark);
       }
     }
+    const size_t reads_mark = scratch_arena->used();
     // REG-CALLEE-READS-RETRY-SCRATCH: the retry must not need room for both graphs.
     const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
-    v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-        *output, *scratch_arena, v2_in, &v2_res);
+    const auto* reads = v2_in.callee_reads;
+    const uint32_t reads_count = v2_in.callee_reads_count;
+    const auto run = [&](bool retry, bool use_reads) {
+      if (retry) {
+        output->restore(attempt_mark);
+        scratch_arena->restore(use_reads ? reads_mark : scratch_mark);
+        if (session_budget) *session_budget = budget_before;
+        v2_res = {};
+      }
+      v2_in.callee_reads = use_reads ? reads : nullptr;
+      v2_in.callee_reads_count = use_reads ? reads_count : 0u;
+      v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+          *output, *scratch_arena, v2_in, &v2_res);
+      return v2_st != HEX_ERR_UNSUPPORTED;
+    };
+    // REG-GUESSED-PROTO-RETRY (test_objc_dispatch_display_native): the bridge
+    // guesses the arguments of a named call from the registers written just
+    // before it, and always one X0 result. When a caller reads D0 or X1 of
+    // that call, or the selector needs more operands, the guess contradicts
+    // the code, and the whole function was rejected. The only renderer
+    // drops such guesses, keeps every declared prototype, and marks the open
+    // results. Elsewhere a renderer with more evidence can follow.
+    if (!run(false, reads != nullptr) && uctx_ptr && v2_in.sole_renderer) {
+      proto_state.skip_guesses = true;
+      if (!run(true, reads != nullptr)) proto_state.skip_guesses = false;
+    }
     // REG-CALLEE-READS: some Recompile transfer plans (resumable frames,
     // register-bank bridges) forward every register and start from a call that
     // is still marked unknown. They do not need the proof, so a function they
     // accept must not be lost by supplying it.
-    if ((v2_st == HEX_ERR_UNSUPPORTED || v2_st == HEX_ERR_OOM) && v2_in.callee_reads) {
-      output->restore(attempt_mark);
-      scratch_arena->restore(scratch_mark);
-      if (session_budget) *session_budget = budget_before;
-      v2_in.callee_reads = nullptr;
-      v2_in.callee_reads_count = 0u;
-      v2_res = {};
-      v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-          *output, *scratch_arena, v2_in, &v2_res);
-    }
+    if ((v2_st == HEX_ERR_UNSUPPORTED || v2_st == HEX_ERR_OOM) && reads) run(true, false);
   }
 
   if (output == &sub_out) emit_arena.restore(out_start + sub_out.used());

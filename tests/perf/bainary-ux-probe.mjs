@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { buildInitScript, attachPageCollectors } from './bainary-ux-probe/instrumentation.mjs';
+import { forbidEngineFallbacks, summarizeFallbacks } from './bainary-ux-probe/fallback-guard.mjs';
 import {
   runLoadIo,
   runFunctionsSearch,
@@ -56,9 +57,11 @@ export function parseArgs(argv) {
     seed: 1,
     durationMs: 12000,
     timeoutMs: 600000,
+    noJsFallback: false,
   };
   for (const arg of argv) {
-    if (arg.startsWith('--binary=')) opts.binary = arg.slice('--binary='.length);
+    if (arg === '--no-js-fallback') opts.noJsFallback = true;
+    else if (arg.startsWith('--binary=')) opts.binary = arg.slice('--binary='.length);
     else if (arg.startsWith('--scenario=')) opts.scenario = arg.slice('--scenario='.length);
     else if (arg.startsWith('--out=')) opts.out = arg.slice('--out='.length);
     else if (arg.startsWith('--seed=')) opts.seed = Number(arg.slice('--seed='.length)) || 1;
@@ -68,7 +71,7 @@ export function parseArgs(argv) {
   return opts;
 }
 
-export function startStaticServer(rootDir = ROOT) {
+export function startStaticServer(rootDir = ROOT, transform = null) {
   const server = http.createServer((req, res) => {
     const rawPath = (req.url || '/').split('?')[0];
     const rel = decodeURIComponent(rawPath).replace(/^\/+/, '') || 'index.html';
@@ -87,7 +90,9 @@ export function startStaticServer(rootDir = ROOT) {
       'content-type': MIME[path.extname(file)] || 'application/octet-stream',
       'cache-control': 'no-store',
     });
-    fs.createReadStream(file).pipe(res);
+    const changed = transform?.(rel, file);
+    if (changed != null) res.end(changed);
+    else fs.createReadStream(file).pipe(res);
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
@@ -145,12 +150,13 @@ export async function runProbe(opts) {
       seed: opts.seed,
       durationMs: opts.durationMs,
       timeoutMs: opts.timeoutMs,
+      noJsFallback: Boolean(opts.noJsFallback),
       scenarios: requested,
     },
     scenarios: {},
   };
 
-  const server = await startStaticServer(ROOT);
+  const server = await startStaticServer(ROOT, forbidEngineFallbacks(Boolean(opts.noJsFallback)));
   const address = server.address();
   const baseUrl = `http://hex.test:${address.port}/index.html`;
 
@@ -214,6 +220,11 @@ export async function runProbe(opts) {
         ]);
         if (timerId) clearTimeout(timerId);
         report.scenarios[scenarioName] = result;
+        result.engineFallbacks = summarizeFallbacks(await collector.getFallbacks());
+        result.browserPeakBytes = collector.getBrowserPeakBytes();
+        if (opts.noJsFallback && (result.engineFallbacks.engineTotal > 0 || result.fallbackCount > 0)) {
+          result.error = `JavaScript fallback in forbidden mode: ${JSON.stringify(result.engineFallbacks.engine)}, shown by the JavaScript renderer: ${result.fallbackCount ?? 0}`;
+        }
       } catch (err) {
         report.scenarios[scenarioName] = {
           error: String(err?.stack || err?.message || err),

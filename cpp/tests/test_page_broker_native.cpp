@@ -199,7 +199,7 @@ void test_lease_release_coalesce_and_reuse() {
 }
 
 void test_soft_limit_fail_closed() {
-  // 1. Mobile default soft limit is 64 MiB (1024 pages).
+  // 1. Mobile default soft limit is the 80 MiB engine ceiling (1280 pages).
   assert(PageBroker::default_soft_limit_for_profile(HEX_PROFILE_MOBILE) ==
          kDefaultMobileSoftLimitBytes);
   assert(PageBroker::default_soft_limit_for_profile(HEX_PROFILE_DESKTOP) ==

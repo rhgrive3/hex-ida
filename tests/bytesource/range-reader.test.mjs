@@ -199,6 +199,10 @@ test('RangeReader: ConcurrencyLimiter enforces strict concurrency cap under hand
   const results = await Promise.all(reads);
   assert.equal(results.length, 6);
   assert.ok(peakInflight <= 2, `peak concurrency ${peakInflight} must never exceed maxConcurrency=2`);
+  // One listener per signal is shared by its reads (REG-ABORT-LISTENER-CHURN),
+  // and leaves the signal on the turn after the last of them.
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(added > 0);
   assert.equal(removed, added, `all ${added} abort listeners must be cleaned up (removed=${removed})`);
 });
 

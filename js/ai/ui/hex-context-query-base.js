@@ -1,3 +1,4 @@
+import { arm64DisplayOptions } from '../../decompile.js';
 /*
  * First-party App -> AI context.
  *
@@ -445,7 +446,7 @@ export function createHexAIContext(app, getRoute = () => null) {
     value:async (address, options = {}) => {
       const opts = normalizeOptions(options);
       const result = await withFreshSnapshot(app,
-        (api, snapshot) => api.decompile(snapshot, address, { signal:opts.signal ?? null }), opts);
+        (api, snapshot) => api.decompile(snapshot, address, { ...arm64DisplayOptions(app), signal:opts.signal ?? null }), opts);
       if (queryCompleteness(result) === 'unsupported' || result?.value == null) return null;
       return typeof result.value === 'string'
         ? result.value

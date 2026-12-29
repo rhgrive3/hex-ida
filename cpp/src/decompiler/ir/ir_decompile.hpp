@@ -55,6 +55,7 @@ struct IrV2Inputs {
   void* read_mem_user = nullptr;
   IrV2OutputIntent output_intent = IrV2OutputIntent::Display;
   bool display_objc_void_method = false;
+  bool sole_renderer = false;
   bool fold_global_addresses = false;  // see IrCBackendConfig::fold_global_addresses
   hex::Span<const uint8_t> display_elf{};
   const ErrorTransfer* error_transfer = nullptr;

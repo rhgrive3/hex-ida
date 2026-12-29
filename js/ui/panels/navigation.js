@@ -617,6 +617,13 @@ const XREF_STATE_TEXT = Object.freeze({
   truncated: ['途中まで確認', 'truncated'],
   unknown: ['未確定', 'unknown'],
 });
+// REG-DATA-XREF-TEXT: the instruction names this object, not the text itself.
+const XREF_VIA = {
+  'string-object': ['文字列オブジェクト経由', 'through a string object'],
+  selector: ['セレクタ経由', 'through a selector'],
+  class: ['クラス参照経由', 'through a class reference'],
+  protocol: ['プロトコル参照経由', 'through a protocol reference'],
+};
 const XREF_KIND_TEXT = Object.freeze({
   call: ['呼び出し', 'call'],
   direct: ['呼び出し', 'call'],
@@ -764,7 +771,7 @@ export function showXrefs(app, target) {
         : ownerName;
       frag.append(tapRow(prettyName(method && row.name ? row.name : owner), {
         mono:true,
-        sub:pointer && !method ? xrefKindLabel(row.kind) : `${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
+        sub:pointer && !method ? xrefKindLabel(row.kind) : `${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}${XREF_VIA[row.via] ? ` · ${pick(...XREF_VIA[row.via])}` : ''}`,
         onTap:() => {
           sheet.close();
           const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;

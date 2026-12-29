@@ -502,12 +502,12 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN WASM-first valid C output
   try {
     const cases = [
       { name: 'reg_add_w_wasm', words: [0x0b010000, 0xd65f03c0], expectWasm: true },
-      { name: 'reg_orr_imm', words: [0xb2401fe0, 0xd65f03c0], expectFallback: true },
+      { name: 'reg_orr_imm', words: [0xb2401fe0, 0xd65f03c0], expectWasm: true },
       { name: 'reg_fmov_imm', words: [0x1e6e1000, 0xd65f03c0], expectWasm: true },
       { name: 'reg_mneg', words: [0x1b01fc00, 0xd65f03c0], expectWasm: true },
       { name: 'reg_smull', words: [0x9b217c00, 0xd65f03c0], expectWasm: true },
-      { name: 'reg_movn_w', words: [0x12800000, 0xd65f03c0], expectFallback: true },
-      { name: 'reg_movn_x', words: [0x92800000, 0xd65f03c0], expectFallback: true },
+      { name: 'reg_movn_w', words: [0x12800000, 0xd65f03c0], expectWasm: true },
+      { name: 'reg_movn_x', words: [0x92800000, 0xd65f03c0], expectWasm: true },
       { name: 'reg_movz_lsl16', words: [0xd2a24680, 0xd65f03c0] },
       { name: 'reg_add_mul_x', words: [0x8b010002, 0x9b017c40, 0xd65f03c0] },
       { name: 'reg_mov_x0_x1', words: [0xaa0103e0, 0xd65f03c0] },

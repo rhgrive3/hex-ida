@@ -1,5 +1,7 @@
+import { arm64DisplayOptions } from '../decompile.js';
 import { Sheet, copyText } from '../ui.js';
 import { pick } from '../i18n.js';
+import { engineRequired } from '../core/hex-engine-bridge.js';
 import { h, uiButton } from './primitives.js';
 import { createDecompilerProvenanceView } from './decompiler-provenance.js';
 
@@ -53,7 +55,7 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     }
     const snapshot = await api.snapshot({ signal:controller.signal });
     if (!isCurrent()) return sheet;
-    const query = await api.decompile(snapshot, address, { signal:controller.signal, globalDataDisplay:true });
+    const query = await api.decompile(snapshot, address, { ...arm64DisplayOptions(app), signal:controller.signal, globalDataDisplay:true });
     if (!isCurrent()) return sheet;
     if (query?.completeness === 'unsupported' || query?.value == null) {
       status.textContent = pick(
@@ -74,6 +76,7 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
       signal:controller.signal,
       stringAt,
       dataSlots,
+      engineOnly:engineRequired(app),
       symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
       isCurrent,
       currentSnapshot:() => api.snapshot({ signal:controller.signal }),
@@ -90,6 +93,10 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
       } }),
     );
     sheet.body.replaceChildren(toolbar, view.root);
+    if (view.styleSkipped?.()) view.root.before(h('p', 'hint', pick(
+      '整形できない関数のため、エンジンの出力をそのまま表示しています。',
+      'This function could not be formatted. Showing the original engine output.',
+    )));
   } catch (error) {
     if (isCurrent()) {
       status.textContent = pick(

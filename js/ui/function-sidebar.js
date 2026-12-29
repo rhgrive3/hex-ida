@@ -235,7 +235,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     // Discovery reports new functions many times a second; a list of a hundred
     // thousand must not spend that time rebuilding itself. The pause follows
     // the number of functions, not a measured time (G-CLOCK).
-    const pause = Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
+    // REG-SIDEBAR-FIRST-HIT: on first open the filter can already be
+    // present when 153,492 starts arrive. Don't add another 1.5 s while
+    // the reader has no result. Coalesce subsequent notifications above.
+    const pause = !rows.length && search.value.trim() ? TYPING_DELAY
+      : Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
     timer = setTimeout(() => void refresh(), pause); // clock-ok: paces redraws of the list (UI only)
   };
 

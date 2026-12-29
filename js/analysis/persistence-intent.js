@@ -20,6 +20,8 @@ const TAIL_EXCLUSION = new RegExp(
 const CONDITIONAL_START = /^\s*(?:if\b|unless\b|provided that\b|in case\b)/i;
 
 export const PERSISTENCE_INPUT_TERMS = Object.freeze([INPUT]);
+// Shared with auto_rank_text.cpp, which weighs the direction of each text.
+export const persistenceLexicon = Object.freeze([INPUT, OUTPUT, SURFACE]);
 
 /** @param {string} text */
 function maskQuotedNames(text) {

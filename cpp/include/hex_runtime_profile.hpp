@@ -8,9 +8,14 @@
 extern "C" {
 #endif
 
+// Linear-memory ceiling of the unified engine: 1,280 pages. The linker flag in
+// scripts/build-wasm.mjs and WASM_MAX_MEMORY_BYTES in js/core/wasm-page-broker.js
+// must stay equal to it (tests/wasm-memory-ceiling.test.mjs).
+#define HEX_WASM_MAX_MEMORY_BYTES (80u * 1024u * 1024u)
+
 // 2-Tier Adaptive Runtime Profile Tiers (v6 §16.1–16.2)
 enum HexRuntimeProfileTier {
-  HEX_PROFILE_MOBILE = 0u,   // 8 MiB g_type_arena (iPad Safari / 256 MB Worker Heap)
+  HEX_PROFILE_MOBILE = 0u,   // 18 MiB g_type_arena (iPad Safari / 256 MB Worker Heap)
   HEX_PROFILE_DESKTOP = 1u,  // 48 MiB g_type_arena (Desktop / Node / 1024 MB Worker Heap)
 };
 
@@ -22,12 +27,16 @@ enum HexRuntimeProfileTier {
 #define HEX_SLOT4_HSIG1_BYTES       (224u * 1024u)   // 800 .. 1024 KiB
 #define HEX_FIXED_SLOTS_TOTAL_BYTES (1024u * 1024u)  // 1 MiB
 
-// Mobile profile (8 MiB total type arena)
-#define HEX_MOBILE_TYPE_ARENA_BYTES (8u * 1024u * 1024u)
+// Mobile profile (18 MiB total type arena, committed only as far as it is used).
+// REG-STYLE-ARENA (tests/style-engine-only.test.mjs): with 4 + 2 MiB the engine
+// could not style functions of about 300 lines, and the screen did it in
+// JavaScript. The two volatile slots take 10 MiB of the 16 MiB that the raise
+// of the memory limit to 80 MiB added.
+#define HEX_MOBILE_TYPE_ARENA_BYTES (18u * 1024u * 1024u)
 #define HEX_MOBILE_SLOT5A_BYTES     (512u * 1024u)
 #define HEX_MOBILE_SLOT5B_BYTES     (512u * 1024u)
-#define HEX_MOBILE_VOLATILE_A_BYTES (4u * 1024u * 1024u)
-#define HEX_MOBILE_VOLATILE_B_BYTES (2u * 1024u * 1024u)
+#define HEX_MOBILE_VOLATILE_A_BYTES (8u * 1024u * 1024u)
+#define HEX_MOBILE_VOLATILE_B_BYTES (8u * 1024u * 1024u)
 #define HEX_MOBILE_MAX_SIG_NODES    8192u
 #define HEX_MOBILE_MAX_SIG_ITERS    6u
 
@@ -43,11 +52,11 @@ enum HexRuntimeProfileTier {
 // 32-byte POD runtime limits descriptor (zero implicit padding)
 struct alignas(4) HexRuntimeLimits {
   uint32_t profile_tier;         // +0x00: HEX_PROFILE_MOBILE (0) or HEX_PROFILE_DESKTOP (1)
-  uint32_t type_arena_max_bytes; // +0x04: 8 MiB (Mobile) / 48 MiB (Desktop)
+  uint32_t type_arena_max_bytes; // +0x04: 18 MiB (Mobile) / 48 MiB (Desktop)
   uint32_t slot5a_bytes;         // +0x08: 512 KiB (Mobile) / 3 MiB (Desktop)
   uint32_t slot5b_bytes;         // +0x0C: 512 KiB (Mobile) / 4 MiB (Desktop)
-  uint32_t volatile_a_bytes;     // +0x10: 4 MiB (Mobile) / 24 MiB (Desktop)
-  uint32_t volatile_b_bytes;     // +0x14: 2 MiB (Mobile) / 16 MiB (Desktop)
+  uint32_t volatile_a_bytes;     // +0x10: 8 MiB (Mobile) / 24 MiB (Desktop)
+  uint32_t volatile_b_bytes;     // +0x14: 8 MiB (Mobile) / 16 MiB (Desktop)
   uint32_t max_sig_prop_nodes;   // +0x18: 8192 (Mobile) / 65536 (Desktop)
   uint32_t max_sig_prop_iters;   // +0x1C: 6 (Mobile) / 16 (Desktop)
 };
@@ -97,7 +106,7 @@ static_assert(HEX_FIXED_SLOTS_TOTAL_BYTES + kMobileRuntimeLimits.slot5a_bytes +
                       kMobileRuntimeLimits.slot5b_bytes + kMobileRuntimeLimits.volatile_a_bytes +
                       kMobileRuntimeLimits.volatile_b_bytes ==
                   kMobileRuntimeLimits.type_arena_max_bytes,
-              "Mobile slot budgets must sum to 8 MiB");
+              "Mobile slot budgets must sum to 18 MiB");
 
 static_assert(HEX_FIXED_SLOTS_TOTAL_BYTES + kDesktopRuntimeLimits.slot5a_bytes +
                       kDesktopRuntimeLimits.slot5b_bytes + kDesktopRuntimeLimits.volatile_a_bytes +

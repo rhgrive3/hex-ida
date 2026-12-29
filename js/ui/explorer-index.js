@@ -489,7 +489,7 @@ function resolveAmbiguousLabel(entries, query, hexQuery) {
 export async function queryFunctionsFast(
   app,
   query,
-  { signal, offset = 0, limit = 120, sort = 'address', filterSet = null, excludeSet = null, prioritySet = null, savedSet = null, editedSet = null } = {},
+  { signal, offset = 0, limit = 120, sort = 'address', filterSet = null, excludeSet = null, excludeMatch = null, prioritySet = null, savedSet = null, editedSet = null } = {},
 ) {
   if (signal?.aborted) throw abortError();
   const q = String(query || '').trim().toLowerCase();
@@ -501,13 +501,18 @@ export async function queryFunctionsFast(
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
   const normFilter = normalizeAddrSet(filterSet);
   const normExclude = normalizeAddrSet(excludeSet);
+  // REG-FILTER-LIBRARY-MATCHES (ux-search-xref-explorer-reliability):
+  // a library match still contributes to the hidden count, never to a page.
+  const excluded = normExclude || excludeMatch
+    ? addr => normExclude?.has(addr) || excludeMatch?.(addr)
+    : null;
   const normPriority = normalizeAddrSet(prioritySet);
   const normSaved = normalizeAddrSet(savedSet);
   const normEdited = normalizeAddrSet(editedSet);
 
   const symbols = app?.symbols;
   if (!symbols || !isAddrList(symbols.funcs)) {
-    const needsPostProcess = Boolean(normFilter || normExclude || sort !== 'address' || q);
+    const needsPostProcess = Boolean(normFilter || excluded || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
     const rows = await queryFunctions(app, query, { signal, offset: fetchOffset, limit: fetchLimit });
@@ -524,7 +529,7 @@ export async function queryFunctionsFast(
       const hexLower = addr.toString(16);
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
-      if (normExclude && normExclude.has(addr)) { excludedCount++; continue; }
+      if (excluded?.(addr)) { excludedCount++; continue; }
       matched.push({ ...row, addr, name, nameLower, hexLower, sortSizeNum: sortSizeOf(row), rank });
     }
     if (needsPostProcess) {
@@ -556,7 +561,7 @@ export async function queryFunctionsFast(
     ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
   let matched;
   let excludedCount = 0;
-  if (!q && !normFilter && !normExclude) {
+  if (!q && !normFilter && !excluded) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
     matched = [];
@@ -577,7 +582,7 @@ export async function queryFunctionsFast(
         }
         if (rank < 0) continue;
       }
-      if (normExclude && normExclude.has(entry.addr)) { excludedCount++; continue; }
+      if (excluded?.(entry.addr)) { excludedCount++; continue; }
       matched.push(q ? { ...entry, rank, byInferred } : entry);
     }
   }

@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { writeSites } from '../js/pinpoint/location-function.js';
+
+const program = { functionStartOf: (addr) => addr & ~0xfffn };
+
+test('REG-LOCATION-WRITE-SITE a proven register-offset write is listed once with its function', () => {
+  const update = { store: { address: 0x1010n } };
+  const found = writeSites({ sites: [], updates: [update, update] }, program, null);
+  assert.deepEqual(found.map((s) => [s.addr, s.first, s.stores]), [[0x1000n, 0x1010n, 1]]);
+});
+
+test('REG-LOCATION-WRITE-SITE scanned writers are kept and never repeated', () => {
+  const sites = [{ addr: 0x1000n, first: 0x100cn, addrs: [0x100cn, 0x1010n], loads: 1, stores: 1 }];
+  assert.equal(writeSites({ sites, updates: [{ store: { address: 0x1010n } }] }, program, null), sites);
+  assert.deepEqual(writeSites({ sites, updates: [{ store: { address: 0x2010n } }] }, program, null).map((s) => s.addr),
+    [0x1000n, 0x2000n]);
+  // The function reads the value elsewhere: it stays one row and now writes.
+  const reader = { addr: 0x1000n, first: 0x100cn, addrs: [0x100cn], loads: 1, stores: 0 };
+  const [only, ...rest] = writeSites({ sites: [reader], updates: [{ store: { address: 0x1010n } }] }, program, null);
+  assert.deepEqual([only.stores, only.loads, only.firstStore, rest.length], [1, 1, 0x1010n, 0]);
+  assert.deepEqual(writeSites(null, program, null), []);
+});

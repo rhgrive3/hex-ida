@@ -90,8 +90,46 @@ async function exercise(width, height, lang, theme) {
     navigator.clipboard.writeText = async text => { window.copiedText = text; };
   }, { lang, theme });
 
+  const openDisplay = async () => {
+    await page.locator(width === 390 ? '.nt-title' : '#ui-function-panel-pseudocode-tab').click();
+  };
+  const toggleReading = () => page.getByRole('menuitemcheckbox', { name: /JS風に読む|JS-style view/ }).click();
+  if (width === 820) {
+    // REG-READING-LABELS: test the actual sample before injecting the fixture.
+    await page.setViewportSize({ width: 744, height });
+    await page.evaluate(() => {
+      const app = window.__app;
+      const main = app.symbols.functionList(app.codeRegion(), 50).find(fn => fn.name === '_main');
+      window.__hexUi.router.navigate('/function/' + main.addr + '/pseudocode');
+    });
+    const bar = page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first();
+    await bar.locator('.ui-prelude-fold-bar').waitFor();
+    await openFunctionMenu(page);
+    await page.getByRole('menuitemcheckbox', { name: /JS風に読む|JS-style view/ }).click();
+    const copy = bar.getByRole('button', { name: /^(Cをコピー|Copy C)$/ });
+    await copy.waitFor();
+    const top = (await copy.boundingBox()).y;
+    const notice = bar.locator('.ui-decompile-notice');
+    if (await notice.isVisible()) assert.ok(Math.abs((await notice.boundingBox()).y - top) < 12, 'warning shares the toolbar row');
+    await openDisplay();
+    await toggleReading();
+    await page.setViewportSize({ width, height });
+  }
   const { code, source } = await show(page, cHeader, 40, 0);
   await checkLayout(code);
+  if (width >= 820) {
+    // REG-UI-PRACTICE-INSET: preserve space around the label without pushing tabs offscreen.
+    const guide = page.locator('.ui-workspace-head .ui-sample-guide');
+    assert.ok(await guide.isVisible());
+    const insets = await guide.evaluate(button => {
+      const box = button.getBoundingClientRect();
+      const label = button.querySelector('span').getBoundingClientRect();
+      return [label.left - box.left, box.right - label.right];
+    });
+    assert.ok(insets.every(px => px >= 8), JSON.stringify(insets));
+    const tabs = page.locator('.ui-workspace-head [role="tablist"]');
+    assert.ok(await tabs.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
   if (width === 390 && !await code.evaluate(pane => pane.classList.contains('wrap'))) {
     // On the device-report branch the narrow layout already enables Wrap.
     await openFunctionMenu(page);
@@ -145,9 +183,31 @@ async function exercise(width, height, lang, theme) {
   await openFunctionMenu(page);
   await page.getByRole('menuitemcheckbox', { name: /JS風に読む|JS-style view/ }).click();
   await checkFold(false);
+  if (width >= 820) {
+    // REG-READING-LABELS: even the longer English label must fit beside Practice.
+    await page.setViewportSize({ width: 744, height });
+    await page.waitForFunction(() => innerWidth === 744 && document.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.endsWith('JS'));
+    const tabs = page.locator('.ui-workspace-head [role="tablist"]');
+    assert.ok(await tabs.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'JS tabs fit at 744px');
+    await page.evaluate(() => { window.copiedText = null; });
+    await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first()
+      .getByRole('button', { name: /^(Cをコピー|Copy C)$/ }).click();
+    assert.equal(await page.evaluate(() => window.copiedText), source);
+    await page.setViewportSize({ width, height });
+  }
+  // REG-READER-FRAME: the explicit copy action includes hidden locals,
+  // and a second function remembers the mode until the user switches back.
+  await openDisplay();
+  await page.getByRole('menuitem', { name:/疑似JSをコピー|Copy pseudo-JS/ }).click();
+  const copiedJs = await page.evaluate(() => window.copiedText);
+  assert.match(copiedJs, /let savedBuffer: uint8\[2\];/);
+  assert.match(copiedJs, /let local_x39: uint8\[41\];/);
   await toggle.click();
   await checkFold(true);
   await show(page, objcHeader, 9, 1);
+  await openDisplay();
+  assert.equal(await page.getByRole('menuitemcheckbox', { name: /JS風に読む|JS-style view/ }).getAttribute('aria-checked'), 'true');
+  await toggleReading();
   assert.equal(await toggle.count(), 0);
   assert.equal(await rows.count(), 9);
   assert.ok(await rows.last().isVisible());

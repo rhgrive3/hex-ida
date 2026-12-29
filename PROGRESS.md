@@ -5,7 +5,7 @@
 ## 1. 統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)
 
 - **成果物**: `wasm/hex_engine.wasm`（サイズ・gzip-9 サイズ・エクスポート数・インポート数の現在値は、`node tools/docs/gen-facts.mjs` が生成する [`docs/generated/FACTS.md`](docs/generated/FACTS.md) を参照）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
-- **ビルド構成**: Freestanding C++20（翻訳単位の一覧は `scripts/build-wasm.mjs`・0 外部インポート・線形メモリ最大 64 MiB [1024 pages]・Emscripten 不使用）
+- **ビルド構成**: Freestanding C++20（翻訳単位の一覧は `scripts/build-wasm.mjs`・0 外部インポート・線形メモリ最大 80 MiB [1280 pages]・Emscripten 不使用）
 - **ABI バージョン**: `0x00010000`（[`ABI.md`](ABI.md)）
 - **実行方針**: C++20/WASM エンジン（`wasm/hex_engine.wasm`）を唯一のプライマリ実行エンジン（WASM-first）とし、JS フォールバックおよび 0-diff パリティ制約を持たない
 

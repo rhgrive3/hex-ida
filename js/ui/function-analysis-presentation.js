@@ -850,6 +850,8 @@ function collectExplicitFieldDescriptors(fields, pinpoint, candidate) {
       raw.write || raw.writes || raw.stores > 0 || raw.access === 'write' || raw.access === 'modify' || raw.access === 'rmw'
       || raw.modifies || opsList.some((o) => o.startsWith('st') || o === 'write')
     );
+    // A place alone was shown as a read, although its sites are writes.
+    const stored = !read && !write && raw === pinpoint?.top && Array.isArray(raw.sites) && raw.sites.some((s) => s?.stores > 0);
     let op = normalizeOpKind(raw.op || raw.action || raw.arith);
     if (!op) {
       for (const o of opsList) {
@@ -859,7 +861,7 @@ function collectExplicitFieldDescriptors(fields, pinpoint, candidate) {
     }
     const access = (read && write) || raw.modifies || raw.access === 'modify' || raw.access === 'rmw'
       ? 'modify'
-      : (write ? 'write' : 'read');
+      : (write || stored ? 'write' : 'read');
 
     list.push({
       base,
@@ -1237,7 +1239,9 @@ export function findGoalHighlightLines(pseudocode, context = {}) {
             if (bi != null && shapeSet.has(bi)) targetAddrs.add(bi);
           }
         } else {
-          addAddr(item.addr ?? item.address ?? item.first);
+          // REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs): `addr` is
+          // the function. "Jump to match" stopped at its first line.
+          addAddr(item.firstStore ?? item.first ?? item.addr ?? item.address);
         }
       } else {
         const bi = normalizeAddressBigInt(item);

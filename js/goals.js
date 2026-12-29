@@ -802,6 +802,10 @@ const BATTLE_FUNDS_GOAL = {
       /課金|決済|プレミアム|会員/],
     expects: { numeric:true, store:true, compare:true },
   };
+export const BATTLE_FUNDS_CHECKS = Object.freeze([
+  /\b(?:premium|payment|billing|subscription|checkout|membership|wallet|telemetry|login|shop|analytics|ads?)\b|課金|決済|プレミアム|会員/i,
+  /\b(?:battle|combat|in[ -]match|deploy|spawn|enemy)\b|戦闘|バトル|撃破|出撃|配備/i,
+]);
 export function goalById(id) { return id === BATTLE_FUNDS_GOAL.id ? BATTLE_FUNDS_GOAL : GOALS.find((g) => g.id === id) || null; }
 
 export function goalLabel(goal) {
@@ -910,6 +914,11 @@ export function isIdentifierLikeQuery(raw) {
  * 自由入力から目的を組み立てる。
  * 既存のプリセットに強く当てはまるならそれを使い、なければ自由目的として扱う。
  */
+export function isSegmentedLabel(label) {
+  return /^[\p{L}\p{N}\p{M}]+(?:[ _-]+[\p{L}\p{N}\p{M}]+)*$/u.test(label)
+    && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(label);
+}
+
 function quotedGoal(raw) {
   const pair = /^(?:"([^"\n]+)"|「([^」\n]+)」|“([^”\n]+)”)$/u.exec(raw);
   const rawLabel = pair?.slice(1).find(Boolean)?.trim();
@@ -919,9 +928,7 @@ function quotedGoal(raw) {
   // Product or resource names must match as a unit. Let compiler separators
   // (including camelCase normalization) differ without matching a substring
   // of an unrelated identifier. Don't widen CJK/unsegmented labels into tokens.
-  const segmentedWords = /^[\p{L}\p{N}\p{M}]+(?:[ _-]+[\p{L}\p{N}\p{M}]+)*$/u.test(literalLabel)
-    && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(literalLabel);
-  const strong = segmentedWords
+  const strong = isSegmentedLabel(literalLabel)
     ? [new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '(?![\\p{L}\\p{N}\\p{M}_])','iu')]
     : [new RegExp(escape(literalLabel),'iu')];
   return { id:'free', text:raw, ja:literalLabel, en:literalLabel, literalLabel,
@@ -1010,6 +1017,13 @@ export function bindAutoGoal(goal, lookup) { autoLookups.set(goal, lookup); }
 export function lookupForAutoGoal(goal) { return autoLookups.get(goal); }
 const autoGoals = new WeakSet();
 export function isAutoGoal(goal) { return autoGoals.has(goal); }
+// A copy whose matching the engine will answer. The caller's goal stays usable
+// for the explicit JavaScript mode.
+export function autoQueryGoal(goal) {
+  const copy = { ...goal };
+  autoGoals.add(copy);
+  return copy;
+}
 
 export function goalFromPreset(id, { autoWasm = false } = {}) {
   const g = goalById(id);
@@ -1535,8 +1549,7 @@ export function matchText(goal, text, precomputed = null) {
   const s = goal.literalLabel && nonAscii ? text.normalize('NFC') : text;
   if (goal.id === 'battle-money') {
     const subject = normalizeIdentifierBoundaries(s);
-    const accountRole = /\b(?:premium|payment|billing|subscription|checkout|membership|wallet|telemetry|login|shop|analytics|ads?)\b|課金|決済|プレミアム|会員/i;
-    const encounterRole = /\b(?:battle|combat|in[ -]match|deploy|spawn|enemy)\b|戦闘|バトル|撃破|出撃|配備/i;
+    const [accountRole, encounterRole] = BATTLE_FUNDS_CHECKS;
     if(accountRole.test(subject)&&!encounterRole.test(subject))return null;
   }
   if (precomputed) {

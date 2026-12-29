@@ -229,6 +229,29 @@ function fieldPlan(list, opts, checked, final = false) {
   }
   return send(d,final ? 27 : 26,list.length,0,view=>view.slice(0,final ? 21 : 2));
 }
+// REG-QUERY-LANES. The engine picks the lane of every typed match.
+function narrowFields(list, universe, rescue) {
+  const ratios=list.map(c => (c.evidence || []).map(e => num(e?.lr))), keys=list.map(c => String(c.key ?? ''));
+  const m=ratios.reduce((total,r) => total+r.length,0), chars=keys.reduce((total,key) => total+key.length,0);
+  if (H+7*list.length+m+chars>1048576) autoWasmRequired('auto_fusion','field_count');
+  const d=new Float64Array(H+7*list.length+m+chars);
+  d.set([rescue,Math.max(0,universe || 0)]);
+  let at=H+7*list.length, pos=0;
+  for (const r of ratios) { d.set(r,at); at+=r.length; }
+  for (const [i,c] of list.entries()) {
+    d.set([flag(c.askedByName) | flag(c.askedBySpelling)<<1 | flag(c.askedByIvarSpelling)<<2 |
+      flag(c.askedBySequence)<<3 | flag(c.askedByWords)<<4 | flag(c.askedByPlural)<<5 |
+      flag(c.askedByPluralSequence)<<6 | flag(c.source==='cxx')<<7,pos,keys[i].length,ratios[i].length],H+7*i);
+    for (let j=0;j<keys[i].length;++j) d[at+pos++]=keys[i].charCodeAt(j);
+  }
+  const row=(view,i,k) => view[H+7*i+k];
+  const {lanes,order,summary}=send(d,40,list.length,m,view => ({ summary:view.slice(0,8),
+    lanes:list.map((_,i) => row(view,i,4)), order:Array.from({length:view[0]},(_,i) => row(view,i,6)) }));
+  for (const [i,c] of list.entries()) if (lanes[i]) c.recallLane=true;
+  const [,byNameCount,bySpellingCount,askedCount,lexicalRescueCount,structuralCount,narrowed,priorCount]=summary;
+  return { candidates:order.map(i => list[i]), byNameCount, bySpellingCount, askedCount, lexicalRescueCount,
+    structuralCount, narrowed:!!narrowed, priorCount };
+}
 function contenders(list, checked, opts) {
   if (!list.length) return [];
   const d = fieldPlan(list,opts,checked);
@@ -247,12 +270,13 @@ function fieldResult(list, priorCandidates, opts) {
   return { ...result,candidates:list, priorCandidates, priorStableAcrossVerification:true,
     hasUnverifiedNameRival:unverified, unverifiedContenderCount:count };
 }
-// The public automatic entry point accepts registered presets only. Literal
-// spelling/sequence rules belong to the interactive search entry point.
+// Registered presets rank in one packet. A typed request adds the literal
+// spelling, sequence and lane rules, which need the whole evidence per member.
 const kinds = ['', 'object','pointer','cstring','class','selector','block',
   'int','uint','float','double','bool','struct','union','array'];
 const typeNames = ['unknown','objc-object','pointer','primitive','struct'];
 const nameCodes = ['', 'field-name-exact','field-name-strong','field-name-weak'];
+const askedCodes = ['field-name-exact-spelling','field-name-exact-normalized','field-name-contains','field-name-words'];
 const fitId = { conflict:-1, unknown:0, fit:1 };
 const flag = v => Number(Boolean(v));
 const textFlag = value => flag(typeof value === 'string' && value.trim());
@@ -289,6 +313,11 @@ function proofDetail(r,v) {
     offset:p.offset??iv.offset,size:p.size??(cached ? iv.size : null)??null,...counts};
 }
 
+// How a member met the words the person typed. Asked in auto_fusion.cpp.
+function askedBits(hit, text) {
+  return !hit ? 0 : flag(hit.literal) | flag(hit.sequence)<<1 | flag(hit.words)<<2 |
+    flag(hit.exactTier==='spelling')<<3 | flag(hit.isPluralMatch && hit.term===text)<<4;
+}
 function putField(d,at,packed,r,lookup) {
   const {iv,ctx,accessors:a,nameHit:h,propHit:b}=r;
   const prop=iv.property;
@@ -330,12 +359,13 @@ function putField(d,at,packed,r,lookup) {
     num(iv.size),flag(a.getter),flag(a.setter),flag(iv.anonymous),flag(iv.conflict),proofFlags(proof),
     num(proof?.loads),num(proof?.stores),proofOffset(proof?.offset),flag(r.cxx)], at);
 }
-function materializeField(r,v,pointerBytes) {
+function materializeField(r,v,pointerBytes,mapAsked = false) {
   const {iv,cls,ctx,accessors:a,nameHit:h,propHit:b}=r;
   const className=cls.name, prop=iv.property, size=iv.size;
   const ev=[];
-  if (v[27]) ev.push(evidence(nameCodes[v[27]],v[28],{
-    name:v[43] ? prop.name : iv.name, term:v[43] ? b.term : h.term }));
+  const tier=v[27]===4 ? 'spelling' : v[27]===5 ? 'normalized' : null;
+  if (v[27]) ev.push(evidence(tier && mapAsked ? 'field-name-asked' : nameCodes[v[27]] ?? askedCodes[v[27]-4],v[28],{
+    name:v[43] ? prop.name : iv.name, term:v[43] ? b.term : h.term, ...(tier && {exactTier:tier}) }));
   if (b) ev.push(evidence('property-name',v[29],{name:prop.name,term:b.term,ivar:iv.name}));
   if (v[30]) ev.push(evidence(v[30]>0 ? 'type-declared':'type-conflict',1,{type:prop.type}));
   if (v[31]) ev.push(evidence(v[31]>0 ? 'type-numeric':'type-conflict',1,{type:iv.type}));
@@ -355,22 +385,26 @@ function materializeField(r,v,pointerBytes) {
   if (v[42]===2) ev.push(evidence('access-verified',1,{className,offset:iv.offset,size,
     provenance:iv.provenance,source:'cxx',loads:iv.readCount,stores:iv.writeCount}));
   return {evidence:ev,typeClass:typeNames[v[26]],accessors:a,verified:!!v[42],
-    askedByName:false,askedBySequence:false,askedByWords:false,askedByPlural:false,
-    askedByPluralSequence:false,exactTier:null};
+    askedByName:!!(v[58]&1),askedBySequence:!!(v[58]&2),askedByWords:!!(v[58]&4),askedByPlural:!!(v[58]&8),
+    askedByPluralSequence:!!(v[58]&16),exactTier:tier};
 }
 function fieldEvidence(rows, goal, opts) {
   const lookup = lookupForAutoGoal(goal);
-  if (!goal?.isPreset || !lookup) autoWasmRequired('auto_fusion','preset');
+  if (!lookup) autoWasmRequired('auto_fusion','preset');
   const result = [];
   const stride=60;
   for (let base=0; base<rows.length; base+=2048) {
     const batch=rows.slice(base,base+2048);
     const d=new Float64Array(H+stride*batch.length);
     d.set([num(opts.pointerBytes),flag(opts.legacySizeFits),flag(opts.legacyAccessVerified)]);
-    for (let i=0;i<batch.length;++i) putField(d,H+i*stride,false,batch[i],lookup);
+    for (let i=0;i<batch.length;++i) {
+      const {nameHit,propHit}=batch[i];
+      putField(d,H+i*stride,false,batch[i],lookup);
+      if (!goal.isPreset) d[H+i*stride+57]=askedBits(nameHit,goal.text) | askedBits(propHit,goal.text)<<5 | 1024;
+    }
     send(d,7,batch.length);
     for (let i=0;i<batch.length;++i) {
-      result.push(materializeField(batch[i],d.subarray(H+i*stride,H+(i+1)*stride),d[0]));
+      result.push(materializeField(batch[i],d.subarray(H+i*stride,H+(i+1)*stride),d[0],opts.mapExactTierToAsked===true));
     }
   }
   return result;
@@ -498,5 +532,18 @@ function finishFunctions(candidates, result, analyze, exhausted, inPassing = fal
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
 export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, order, explain, stars, location:locationOperations(send),
-  fieldPrior, fieldResult, contenders, fieldEvidence, rankFields, finishFunctions,
+  fieldPrior, fieldResult, narrowFields, contenders, fieldEvidence, rankFields, finishFunctions,
   score: f => meta.get(f).score, tied: f => meta.get(f).tied });
+
+/** Whether the saved value is the answer, how sure, and its writers in order (REG-SAVED-VALUE-ANSWER). */
+export function savedValueDecision({ others, points, named, asksForMore, known, knownPlace }, ranked, writes) {
+  const data = new Float64Array(H + 2 * ranked.length + 7 * writes.length);
+  data.set([+others, points ?? NaN, +named, +asksForMore, known, +knownPlace]);
+  ranked.forEach((row, i) => data.set([row.score, row.place], H + 2 * i));
+  const at = H + 2 * ranked.length;
+  writes.forEach((w, i) => data.set([+w.first, +w.serializer, w.points ?? NaN, w.at ?? 0, w.width ?? NaN, w.access ?? i], at + 7 * i));
+  send(data, 28, ranked.length, writes.length);
+  const order = new Array(data[8]);
+  writes.forEach((_, i) => { if (data[at + 7 * i + 6] >= 0) order[data[at + 7 * i + 6]] = i; });
+  return { answer:data[6] === 1, verdict:verdicts[data[7]], order };
+}

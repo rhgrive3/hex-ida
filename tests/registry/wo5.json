@@ -2,6 +2,11 @@
   "owner": "WO-5",
   "tests": [
     {
+      "path": "tests/arm64-engine-policy.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-track-r2-08-metadata-symbols.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -63,6 +68,41 @@
       "needs": [
         "fixtures:large"
       ]
+    },
+    {
+      "path": "tests/bytesource/abort-hub.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/location-write-site.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/macho-data-xref-text.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/saved-value-answer.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/style-engine-only.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-pointer-window.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-memory-ceiling.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/bytesource/range-reader.test.mjs",
@@ -1079,6 +1119,11 @@
       "needs": [
         "playwright"
       ]
+    },
+    {
+      "path": "tests/perf/fallback-guard.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/perf/large-binary-wo5.test.mjs",
@@ -2711,6 +2756,21 @@
     },
     {
       "path": "tests/wasm-objc-swift-scanner.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-query-field.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-query-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-query-service.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

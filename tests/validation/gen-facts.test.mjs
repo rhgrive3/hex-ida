@@ -33,6 +33,7 @@ test('gen-facts --check validates generated output in an isolated temp repo and 
   try {
     fs.mkdirSync(path.join(tmp, 'wasm'), { recursive: true });
     fs.symlinkSync(path.resolve('wasm/hex_engine.wasm'), path.join(tmp, 'wasm/hex_engine.wasm'));
+    fs.symlinkSync(path.resolve('cpp'), path.join(tmp, 'cpp'));
     fs.mkdirSync(path.join(tmp, 'tests/registry'), { recursive: true });
     fs.writeFileSync(
       path.join(tmp, 'tests/registry/wo2.json'),

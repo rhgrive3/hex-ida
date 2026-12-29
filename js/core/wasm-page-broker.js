@@ -7,7 +7,9 @@
  */
 
 export const WASM_PAGE_BYTES = 65536;
-export const DEFAULT_MOBILE_SOFT_LIMIT_BYTES = 64 * 1024 * 1024;
+/** Linear-memory ceiling of the unified engine (scripts/build-wasm.mjs). */
+export const WASM_MAX_MEMORY_BYTES = 80 * 1024 * 1024;
+export const DEFAULT_MOBILE_SOFT_LIMIT_BYTES = WASM_MAX_MEMORY_BYTES;
 export const DEFAULT_DESKTOP_SOFT_LIMIT_BYTES = 256 * 1024 * 1024;
 
 /**
