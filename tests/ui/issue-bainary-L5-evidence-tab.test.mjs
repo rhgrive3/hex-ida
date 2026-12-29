@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { installCanonicalProductEvidence } from '../../js/ui/product-evidence-hardened.js';
 import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../../js/analysis/query/index.js';
 import { SymbolIndex } from '../../js/symbols.js';
+import { App } from '../../js/app.js';
+import { getCanonicalCounts } from '../../js/ui/canonical-counts.js';
 
 class MiniClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -151,10 +153,10 @@ test('Evidence tab renders pinpoint scoring reasons separately with unverified b
   const sourceAddr = 0x10001200n;
   const app = {
     analysisEpoch: 5,
-    store: { get: (k) => (k === 'fileInfo' ? { name: 'game.bin' } : null) },
+    store: { get: k => k === 'fileInfo' ? { name:'game.bin' } : k === 'sliceIndex' ? 0 : null },
     pinpointEvidence: {
       get: (addrKey) => (addrKey === targetAddr.toString() ? {
-        address: targetAddr,
+        address: targetAddr, binaryId:'game', sliceIndex:0,
         goalId: 'hp',
         query: 'HPを減らす',
         rank: 1,
@@ -172,7 +174,7 @@ test('Evidence tab renders pinpoint scoring reasons separately with unverified b
       } : null),
     },
     analysisQueries: {
-      snapshot: async () => ({ analysisEpoch: 5 }),
+      snapshot: async () => ({ binaryId:'game', analysisEpoch: 5 }),
       evidence: async () => ({ value: [], completeness: 'complete', page: { next: null } }),
     },
   };
@@ -213,10 +215,10 @@ test('Evidence tab shows stale notice when pinpoint entry epoch is older than cu
   const targetAddr = 0x2000n;
   const app = {
     analysisEpoch: 7,
-    store: { get: (k) => (k === 'fileInfo' ? { name: 'game.bin' } : null) },
+    store: { get: k => k === 'fileInfo' ? { name:'game.bin' } : k === 'sliceIndex' ? 0 : null },
     pinpointEvidence: {
       get: () => ({
-        address: targetAddr,
+        address: targetAddr, binaryId:'game', sliceIndex:0,
         goalId: null,
         query: '攻撃力',
         rank: 2,
@@ -226,7 +228,7 @@ test('Evidence tab shows stale notice when pinpoint entry epoch is older than cu
       }),
     },
     analysisQueries: {
-      snapshot: async () => ({ analysisEpoch: 7 }),
+      snapshot: async () => ({ binaryId:'game', analysisEpoch: 7 }),
       evidence: async () => ({ value: [{ title: 'engine-ev', verdict: 'likely' }], completeness: 'complete', page: { next: null } }),
     },
   };
@@ -459,15 +461,15 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
     const app = {
       store: new Store(),
       analysisQueries: {
-        snapshot: async () => ({ snapshotId:'a' }),
+        snapshot: async () => ({ snapshotId:'a', binaryId:'fixture', analysisEpoch:1 }),
         evidence: async (_, query, page) => page.offset === 0
           ? { value:[{ title:'Function boundary', address:' ', verdict:'unverified' }], completeness:'partial', page:{ next:1 } }
           : { value:[{ title:'Zero', address:0n, verdict:'confirmed' }], completeness:'complete', page:{ next:null } },
       },
       pinpointEvidence: createPinpointEvidenceStore(),
     };
-    app.store.set({ fileInfo:{ name:'fixture' } });
-    app.pinpointEvidence.record({ address:4096n, reasons:[{ kind:'store' }, { kind:'store', hop:0 }] });
+    app.store.set({ fileInfo:{ name:'fixture' }, sliceIndex:0 });
+    app.pinpointEvidence.record({ address:4096n, binaryId:'fixture', sliceIndex:0, epoch:1, reasons:[{ kind:'store' }, { kind:'store', hop:0 }] });
     const view = showEvidence(app);
     await rendered();
     const rows = view.root.querySelectorAll('.ui-list-row');
@@ -611,7 +613,7 @@ function hardenedFixture(locale) {
     await rendered();
     return view;
   };
-  return { app, open, snapshot };
+  return { app, open, snapshot, router };
 }
 
 for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
@@ -771,5 +773,133 @@ test('REG-RESULT-HARDENED stale legacy cache cannot leak old reasons or source l
     assert.doesNotMatch(view.root.textContent, /Only A|previous search|0x2000/);
     assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
     view.dispose();
+  }
+});
+
+// Run App.selectSlice, applySlice and syncSymbolsStore. The surrounding
+// persistence, navigation and viewer services are unrelated to symbol loading.
+function sliceFixture(locale) {
+  const fixture = hardenedFixture(locale);
+  const { app, router } = fixture;
+  const slice = { info:{ isArm64:true }, regions:[], size:20n };
+  app.store.set({ fileInfo:{ binaryId:'a', slices:[slice] }, symbolsReady:false, patches:0, deltaRestored:null });
+  Object.assign(app, {
+    selectSlice:App.prototype.selectSlice, applySlice:App.prototype.applySlice,
+    currentSlice:App.prototype.currentSlice, syncSymbolsStore:App.prototype.syncSymbolsStore,
+    backend:{
+      gen:1, binaryId:'a', advanceEpoch(){ this.gen++; },
+      analyze:async () => ({ addrs:new BigUint64Array(0), names:[], funcs:new BigUint64Array(0) }),
+    },
+    preferredMode:'hex', viewer:{ setMode(){}, setSymbols(){} }, navigation:{ reset(){} },
+    flushDeltaSave(){}, persistAnalysisSession(){}, _clearSaveError(){}, forgetSemantics(){},
+    _resetDeltaReadiness(){}, clearUndoHistory(){}, _createPatchSet(){}, _renderIntegrityBanner(){},
+    updateModeUI(){}, pickDefaultRegion:() => null, selectRegion(){}, _applySymbolRenames(){},
+    updateChrome(){}, ensureSwift:async () => null, attachNotes:async () => null,
+    restoreAnalysisSession:async () => false, sampleOpen:true, _startV6AutoAnalysis(){},
+    pinpointEvidence:createPinpointEvidenceStore(),
+  });
+  app.analysisQueries.snapshot = async () => createAnalysisSnapshot({ binaryId:'a', analysisEpoch:app.backend.gen });
+  app.analysisQueries.evidence = async () => ({ value:[], completeness:'complete', page:{ next:null } });
+  installCanonicalProductEvidence(app, { router });
+  return fixture;
+}
+
+for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
+  for (const id of ['results', 'finding', 'function']) {
+    test('REG-RESULT-GENERATION reselecting the same slice clears mounted ' + id + ' ' + locale, async () => {
+      const { app, open } = sliceFixture(locale);
+      app.autoReport.report = { findings:[{ id:'previous', title:'Old finding', verdict:'confirmed' }] };
+      app.pinpointEvidence.record({ address:4096n, query:'Old query', reasons:[{ text:'Old reason', sourceAddress:8192n, hop:0 }] });
+      const params = id === 'function' ? { tab:'evidence', address:'4096' } : id === 'finding' ? { id:'previous' } : {};
+      const view = await open(id, params);
+      if (id === 'function') {
+        assert.match(view.root.textContent, /Old query/);
+        assert.match(view.root.textContent, /Old reason/);
+        assert.ok(view.root.querySelector('.ui-pinpoint-source-addr'));
+      } else assert.match(view.root.textContent, /Old finding/);
+      const file = app.store.get('fileInfo');
+      app.store.set({ symbolsGen:1 });
+      assert.match(view.root.textContent, /Old /, 'unrelated symbol updates keep the active view');
+      app.store.set({ symbolsGen:0 });
+      // Symbols were already pending, so readiness need not change. The
+      // invalidation must happen at the epoch transition, before applySlice.
+      app.forgetSemantics = () => assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      const reselect = app.selectSlice(0);
+      assert.equal(app.backend.gen, 2);
+      assert.equal(app.store.get('fileInfo'), file);
+      assert.equal(app.store.get('sliceIndex'), 0);
+      assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      assert.ok(view.root.textContent.includes(unknown));
+      assert.equal(view.root.querySelector('.ui-state-title').parentElement.dataset.certainty, 'unknown');
+      assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
+      assert.equal(view.root.querySelector('.ui-result-count'), null);
+      await reselect;
+      await app.analysisResumeReady;
+      assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      view.dispose();
+      assert.equal(app.store.listeners.size, 0);
+    });
+  }
+
+  test('REG-RESULT-GENERATION unbound and incomplete legacy cache identities never expose evidence ' + locale, async () => {
+    const { app, open } = sliceFixture(locale);
+    const legacy = { epoch:1, address:4096n, query:'Old query', reasons:[{ text:'Old reason', sourceAddress:8192n }] };
+    for (const fields of [{}, { binaryId:'a' }, { sliceIndex:0 }, { binaryId:'', sliceIndex:0 },
+      { binaryId:'a', sliceIndex:'0' }, { binaryId:'a', sliceIndex:null }]) {
+      app.pinpointEvidence = new Map([['4096', { ...legacy, ...fields }]]);
+      const view = await open('function', { address:'4096', tab:'evidence' });
+      assert.doesNotMatch(view.root.textContent, /Old |0x0*2000/);
+      assert.equal(view.root.querySelector('.ui-pinpoint-reason'), null);
+      assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
+      view.dispose();
+    }
+  });
+
+  test('REG-RESULT-GENERATION File Info distinguishes failed and successfully empty symbol reads ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    const readEmpty = app.backend.analyze;
+    for (const failed of [false, true, false]) {
+      app.backend.analyze = failed ? async () => { throw new Error('symbols unavailable'); } : readEmpty;
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, !failed);
+      assert.equal(app.store.get('symbolsReady'), true, 'loading has settled');
+      const certainty = failed ? 'unknown' : 'confirmed';
+      assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
+      showFileInfo(app);
+      const sheet = document.body.querySelector('.sheet');
+      const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+      assert.equal(row.dataset.certainty, certainty);
+      assert.equal(row.querySelector('.v').textContent, failed ? unknown : '0');
+      assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), !failed);
+      closeAllSheets();
+    }
+  });
+}
+
+test('REG-RESULT-GENERATION an old symbol read cannot confirm a failed replacement at the same slice', async () => {
+  const { app } = sliceFixture('en');
+  const old = Promise.withResolvers();
+  app.backend.analyze = () => old.promise;
+  await app.selectSlice(0);
+  const previous = app.analysisBaseSymbolsReady;
+  app.backend.analyze = async () => { throw new Error('failed replacement'); };
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  old.resolve({ addrs:[], names:[], funcs:[] });
+  assert.equal(await previous, false);
+  assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
+});
+
+test('REG-RESULT-GENERATION missing or malformed symbol transport cannot establish a loaded empty table', async () => {
+  const { app } = sliceFixture('en');
+  for (const result of [{ funcs:[] }, { addrs:[4096n], names:[], funcs:[] }]) {
+    app.backend.analyze = async () => result;
+    await app.selectSlice(0);
+    await app.analysisResumeReady;
+    assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
   }
 });

@@ -4791,7 +4791,10 @@ export class App {
       toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
 
-    // 名前と関数の一覧はここで作る。失敗しても表示自体は続けられる。
+    // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+    // symbolsReady also settles on rejection. EMPTY_INDEX then contains
+    // placeholder zeros, not a successful read of an empty symbol table.
+    this.symbolTableLoaded = false;
     if (sliceIndex >= 0) {
       this.symbolsReadyEpoch = epoch;
       const baseSymbolsReady = this.backend.analyze(sliceIndex).then((res) => {
@@ -4801,6 +4804,8 @@ export class App {
         // replacement point so every consumer (ProgramIndex, panels, Script)
         // shares the same trust boundary.
         this.symbols = new SymbolIndex({ ...res, regions });
+        this.symbolTableLoaded = this.symbols.symbolTransportValid
+          && (Array.isArray(res?.addrs) || ArrayBuffer.isView(res?.addrs));
         // 前回このファイルに付けた名前を戻す（元の名前より優先される）
         this._applySymbolRenames(this.notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);
@@ -5277,6 +5282,9 @@ export class App {
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
+    // REG-RESULT-GENERATION: reselecting the active architecture can
+    // leave all slice and readiness keys unchanged. Notify mounted views.
+    this.store.set({ backendGeneration:this.backend.gen });
     this.analysisResumeReady = Promise.resolve(false);
     this.forgetSemantics(true);
     this._resetDeltaReadiness();

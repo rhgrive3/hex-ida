@@ -110,14 +110,14 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
 
   const binaryId = snapshot?.binaryId ?? app.backend?.binaryId ?? app.store?.get?.('fileInfo')?.binaryId;
   const sliceIndex = app.store?.get?.('sliceIndex');
-  if ((entry.binaryId != null && entry.binaryId !== binaryId)
-      || (entry.sliceIndex != null && entry.sliceIndex !== sliceIndex)) return null;
+  // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // Two binaries can share an epoch and address. An unbound cache entry
+  // must never publish its query, reasons or links under the current file.
+  if (typeof binaryId !== 'string' || !binaryId.trim() || entry.binaryId !== binaryId
+      || !Number.isSafeInteger(sliceIndex) || sliceIndex < 0 || entry.sliceIndex !== sliceIndex) return null;
 
-  // REG-RESULT-HARDENED (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
-  // Legacy caches have only an epoch. Never carry their rows, query or
-  // navigable source addresses into a different or unverifiable generation.
   const epoch = currentAnalysisEpoch(app, snapshot);
-  if ((epoch != null && entry.epoch !== epoch) || (app.backend?.gen != null && entry.epoch !== app.backend.gen)) {
+  if (epoch == null || entry.epoch !== epoch || (app.backend?.gen != null && entry.epoch !== app.backend.gen)) {
     const stale = h('p', 'ui-partial-note ui-pinpoint-stale-note', text(
       '古い検索結果です。現在の根拠は不明です。目的検索を再実行してください。',
       'Stale search result. Current evidence: Unknown. Run goal search again.',
@@ -296,8 +296,10 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
   const unsubscribe = onResultSourceChange(app, () => {
     if (disposed || meta.signal?.aborted) return;
     disposed = true;
-    s.root.replaceChildren(errorState(text('根拠は不明です', 'Evidence: Unknown'),
-      text('ファイルが変わりました。関数を選び直してください。', 'File changed. Select a function again.')));
+    const state = errorState(text('根拠は不明です', 'Evidence: Unknown'),
+      text('解析が更新されました。関数を選び直してください。', 'Analysis changed. Select a function again.'));
+    state.dataset.certainty = 'unknown';
+    s.root.replaceChildren(state);
   });
 
   (async () => {

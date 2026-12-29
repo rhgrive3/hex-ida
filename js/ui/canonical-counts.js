@@ -111,7 +111,10 @@ export function getCanonicalCounts(app) {
   // sources cannot establish a complete zero. An explicit zero still wins.
   const count = (value, index) => value == null && hasIndexedLength(index) ? index.length : toNullableNonNegInt(value);
   const discoveredCount = count(symbols?.functionCount, symbols?.funcs);
-  const symbolCount = count(symbols?.symbolCount, symbols?.addrs);
+  // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // A rejected symbol read settles readiness but supplies no table.
+  const tableUnavailable = app?.symbolTableLoaded === false || symbols?.symbolTransportValid === false;
+  const symbolCount = tableUnavailable ? null : count(symbols?.symbolCount, symbols?.addrs);
   const discovered = discoveredCount ?? 0;
   const symbolTable = symbolCount ?? 0;
   const countState = discoveryInProgress ? 'indexing' : discoveredCount == null ? 'unknown' : partial ? 'partial'

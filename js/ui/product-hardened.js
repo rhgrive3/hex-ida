@@ -759,7 +759,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     if (disposed || signal?.aborted) return;
     disposed = true;
     resetResults();
-    const state = emptyState(unknownResult(text), text('ファイルが変わりました。結果を開き直してください。', 'File changed. Reopen Results.'));
+    const state = emptyState(unknownResult(text), text('解析が更新されました。結果を開き直してください。', 'Analysis changed. Reopen Results.'));
     state.dataset.certainty = 'unknown';
     host.replaceChildren(state);
   });

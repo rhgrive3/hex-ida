@@ -33,9 +33,13 @@ export function onResultSourceChange(app, invalidate) {
   const store = app?.store;
   const file = store?.get?.('fileInfo');
   const slice = store?.get?.('sliceIndex');
+  // REG-RESULT-GENERATION: the Sections picker resets analysis even
+  // when the new file and slice are identical to the previous ones.
+  const generation = app?.backend?.gen;
   return store?.subscribe?.((_state, patch) => {
     if (!patch) return;
-    if ((Object.hasOwn(patch, 'fileInfo') && store.get?.('fileInfo') !== file)
+    if (app?.backend?.gen !== generation
+        || (Object.hasOwn(patch, 'fileInfo') && store.get?.('fileInfo') !== file)
         || (Object.hasOwn(patch, 'sliceIndex') && store.get?.('sliceIndex') !== slice)) invalidate();
   });
 }
