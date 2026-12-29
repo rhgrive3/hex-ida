@@ -20,6 +20,7 @@ const ICONS = Object.freeze({
   'goal-money': [['circle', { cx: 9, cy: 14, r: 6 }], ['path', { d: 'M10 6a6 6 0 1 1 8 9m-9-3v4' }]],
   'goal-battle-money': [['path', { d: 'M4 7h15v13H4a1 1 0 0 1-1-1V6q0-2 2-2h12M21 11h-6v5h6z' }]],
   'goal-item': [['path', { d: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7 5l9 5' }]],
+  'goal-level': [['path', { d: 'M12 20V9m-6 6 6-6 6 6M5 4h14' }]],
   'goal-score': [['path', { d: 'M4 20v-8h4v8m2 0V4h4v16m2 0V9h4v11' }]],
   'goal-medal': [['circle', { cx: 12, cy: 9, r: 6 }], ['path', { d: 'm8 14-1 8 5-3 5 3-1-8' }]],
   'goal-ads': [['path', { d: 'M3 9h5l12-5v15L8 14H3zM6 14l2 6h3l-2-5M8 9v5' }]],

@@ -488,6 +488,32 @@ async function testEngine(browserType, engine, baseUrl) {
     }));
     check(`${engine}: landscape→portrait preserves function route/tab/selection`, state.route === 'function' && state.address === fn && state.tab === 'pseudocode' && state.selected === 2, JSON.stringify(state));
 
+    for (const viewport of [
+      { width:320, height:740 }, { width:390, height:820 },
+      { width:844, height:390 }, { width:1440, height:900 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.waitForFunction(({width,height}) => innerWidth === width && innerHeight === height, viewport);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const scope = page.locator('[data-screen="function"] .ui-workspace-head');
+      const actions = scope.getByRole('button', { name:/^(関数の操作|Function actions)$/ });
+      const box = await actions.evaluate(button => {
+        const r = button.getBoundingClientRect();
+        return { x:r.x, y:r.y, w:r.width, h:r.height,
+          hit:button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+          overflow:document.documentElement.scrollWidth - document.documentElement.clientWidth };
+      });
+      const prefix = `${engine}: ${viewport.width}×${viewport.height}`;
+      check(`${prefix}: function actions has a visible pointer target`,
+        box.hit && box.y >= 0 && box.w >= (viewport.width < 1000 ? 44 : 28) &&
+        box.h >= (viewport.width < 1000 ? 44 : 28) && box.overflow <= 1, JSON.stringify(box));
+      if (!box.hit) continue;
+      await actions.click();
+      const rename = page.locator('#overlays .menu').getByRole('menuitem', { name:/^(名前を付ける|Rename)$/ });
+      check(`${prefix}: function actions click opens the rename menu item`, await rename.isVisible());
+      await closeSheets(page);
+    }
+    await page.setViewportSize({ width:393, height:852 });
     await testKeyboardFlows(page, engine, fn);
     if (engine === 'webkit') await testTablet(browser, baseUrl);
     check(`${engine}: mobile state tests produce no page errors`, errors.length === 0, errors.slice(0, 3).join(' | '));

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Emulator, EmulatorFault } from '../js/emu-base.js';
-import { setLang, lang } from '../js/i18n.js';
+import { setLang, lang, plainWarningText, friendlyWarning } from '../js/i18n.js';
 
 const backendSrc = fs.readFileSync(new URL('../js/backend.js', import.meta.url), 'utf8');
 const appSrc = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
@@ -14,11 +14,32 @@ test('B3 [1]: legacySliceCapability and applySlice fallback support x86_64/x86_6
   assert.match(appSrc, /fallbackCanDisasm = !!\(slice\?\.info\?\.isArm64 \|\| \/\^\(arm64\|arm64e\|arm64_32\|x86_64\|x86_64h\|amd64\|x64\|riscv64\)\$\/i\.test\(fallbackArch\)\)/);
 });
 
-test('B3 [2a]: app.js plainWarningText and friendlyWarning translate unsupported format warnings in English UI', () => {
-  assert.match(appSrc, /function translateKnownWarning\(message\)/);
-  assert.match(appSrc, /Unsupported executable format \(could not detect/);
-  assert.match(appSrc, /return translateKnownWarning\(m\);/);
-  assert.match(appSrc, /const localized = translateKnownWarning\(m\);/);
+test('file warnings translate known messages across banner, file sheet and toast while preserving unknown diagnostics', () => {
+  const prev = lang();
+  try {
+    const warning = 'segment 4 uses unsupported pointer format 37';
+    const indirectWarning = (index) => `Mach-O indirect symbol index ${index} has no usable LC_SYMTAB record`;
+    const aggregate = 'Mach-O has 4176 indirect symbol entries without a usable LC_SYMTAB record';
+    const unrelated = 'Mach-O indirect symbol index 7 lies beyond the table';
+    setLang('ja');
+    assert.match(plainWarningText(warning), /セグメント 4.*ポインタ形式 37/);
+    assert.match(friendlyWarning(warning), /ポインタ形式 37/);
+    for (const index of ['0', '7', '4294967295']) {
+      const detail = `Mach-O の間接シンボル（インデックス ${index}）に対応する有効な LC_SYMTAB エントリがありません。`;
+      assert.equal(plainWarningText(indirectWarning(index)), detail);
+      assert.ok(friendlyWarning(indirectWarning(index)).endsWith(detail));
+    }
+    assert.match(plainWarningText(aggregate), /Mach-O の間接シンボル 4[,.\s]?176 件.*LC_SYMTAB/);
+    assert.equal(plainWarningText(unrelated), unrelated);
+    assert.equal(plainWarningText('unknown detail 0xbeef'), 'unknown detail 0xbeef');
+    setLang('en');
+    assert.equal(plainWarningText(warning), warning);
+    assert.equal(plainWarningText(indirectWarning('7')), indirectWarning('7'));
+    assert.equal(plainWarningText(aggregate), aggregate);
+    const unsupported = '対応していない実行ファイル形式です（Mach-O を判定できませんでした）';
+    assert.equal(plainWarningText(unsupported), 'Unsupported executable format (could not detect Mach-O).');
+    assert.match(friendlyWarning(unsupported), /Unsupported executable format/);
+  } finally { setLang(prev); }
 });
 
 test('B3 [2b]: emu-base.js Emulator errors and EmulatorFault messages are localized for English UI (e.g. brk #0)', async () => {

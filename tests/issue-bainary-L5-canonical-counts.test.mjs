@@ -473,3 +473,35 @@ test('REG-SIDEBAR-BLANK: the function list body is never empty while it waits, f
     else globalThis.ResizeObserver = originalObserver;
   }
 });
+
+test('#10247 File Info preserves distinct loader diagnostics behind localized warnings', () => {
+  const warnings = [
+    'chained-fixups: segment 4 chained page coverage exceeded the shared metadata budget',
+    'chained-fixups: shared metadata budget exhausted while decoding pointer chain',
+    'unknown detail 0xbeef',
+  ];
+  const app = makeSyntheticApp();
+  app.store.get('fileInfo').warnings = warnings;
+  try {
+    for (const lang of ['ja', 'en']) {
+      setLang(lang);
+      sheetHost.replaceChildren();
+      showFileInfo(app);
+      const rows = sheetHost.querySelectorAll('.warn');
+      assert.equal(rows.length, 3);
+      for (const [i, row] of rows.entries()) {
+        const details = row.parentElement.querySelector('details');
+        if (i === 2) {
+          assert.equal(row.textContent, warnings[i]);
+          assert.equal(details, null);
+        } else {
+          assert.match(row.textContent, lang === 'ja' ? /解析上限/ : /Analysis limit/);
+          assert.equal(details?.querySelector('code')?.textContent, warnings[i]);
+        }
+      }
+    }
+  } finally {
+    setLang('ja');
+    sheetHost.replaceChildren();
+  }
+});

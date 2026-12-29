@@ -189,6 +189,16 @@ test('REG-HELPER-BODY-PRELUDE: engine helpers with a body of their own rows stay
   assert.equal(preludeLength(helper.map(t => line(t))), 0);
 });
 
+test('REG-HELPER-BRACE-ROW: a helper whose brace is a row of its own stays in the folded definitions', () => {
+  const helper = ['static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode)', '{',
+    '    if (x != x) {', '        return 0;', '    }', '    return (uint64_t)x;', '}'];
+  const lines = [...helper.map(t => line(t, 'decl')), line('extern unsigned char unk_1012D872E[];', 'decl'), ...fn('void f(void* a1)', ['work(a1);'])];
+  assert.equal(preludeLength(lines), 8);
+  assert.equal(findSignatureLineIndex(lines), 8);
+  assert.equal(preludeLength(helper.map(t => line(t))), 0, 'alone, it is the code');
+  assert.equal(preludeLength([line('static int mine(int a)'), line('{'), line('return a;'), line('}'), ...fn('void f(void)', [])]), 0);
+});
+
 const NOTE = '/* unresolved X8 indirect result */';
 test('REG-REPEATED-LOSS-NOTE: a repeated gap is shortened but marked at every call', () => {
   const lines = fn('void f(uint64_t a1)', [`g(a1 ${NOTE});`, `h(a1 ${NOTE});`, 'k(a1 /* unresolved SIMD argument */);', `m(a1 ${NOTE});`]);
