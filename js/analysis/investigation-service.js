@@ -7,7 +7,7 @@ import { prepareBoundedIndexedBodyWindows, rankCandidates, rankRequestSteps } fr
 import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
 import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointWorkerStartup, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
-import { VERDICT, pinStrength, verdictRank } from '../evidence.js';
+import { VERDICT, pinOutranks, verdictRank } from '../evidence.js';
 import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
@@ -431,7 +431,7 @@ function beats(next, current) {
   if (current.missing?.includes('scope-unverified')) return false;
   const rank = verdictRank(next.verdict) - verdictRank(current.verdict);
   if (rank !== 0) return rank > 0;
-  return pinStrength(next) > pinStrength(current);
+  return pinOutranks(next, current);
 }
 
 function hasClassOwnerEntries(rtti) {

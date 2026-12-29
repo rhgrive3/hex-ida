@@ -513,11 +513,14 @@ function rankFields(rows,goal,opts,fuseOpts,maxCandidates) {
   return result;
 }
 
-function finishFunctions(candidates, result, analyze, exhausted, inPassing = false) {
+function finishFunctions(candidates, result, analyze, exhausted, inPassing = false, first = null) {
   const ids=new Map(), d=new Float64Array(H+candidates.length*7);
   d.set([verdicts.indexOf(result.verdict),result.top?.fusion.logOdds??-Infinity,
     result.top?.fusion.probability??0,result.margin??0,flag(analyze),flag(exhausted)]);
   d[10]=flag(inPassing);
+  d[11]=first?.name ?? 0;
+  d[12]=first ? candidates.indexOf(first.candidate) : -1;
+  d[14]=first?.change ?? 0;
   for (const [i,c] of candidates.entries()) {
     const addr=c.addr??c.address;
     d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified),
@@ -528,7 +531,7 @@ function finishFunctions(candidates, result, analyze, exhausted, inPassing = fal
   if (d[6]) missing.push('unverified-contender');
   if (d[7]) missing.push('verification-budget');
   if (d[10]) missing.push('need-text-focus');
-  return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
+  return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9], named:d[13] === 1,
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
 /** The places that may be the answer (REG-CONTAINER-HEAD in auto_fusion.cpp). */

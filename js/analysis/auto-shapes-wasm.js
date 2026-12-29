@@ -7,7 +7,7 @@ const W = 36;
 // Offsets in the response row populated by rate() in auto_shapes.cpp.
 const hintColumns = new Map([[1,1],[2,3],[4,4],[8,4],[16,5]]);
 const roleName = [null, 'resource', 'damage-source', 'ambiguous'];
-const goalMasks = new Map([['hp',1],['stamina',1],['cooldown',2],['money',4],['score',4],
+const goalMasks = new Map([['hp',1],['stamina',1],['mp',1],['ammo',1],['lives',1],['resource',8],['cooldown',2],['money',4],['score',4],
   ['item',8],['level',8],['attack',16],['damage',16]]);
 const fields = ['size','decreases','increases','clamped','crossObject','scaled',
   'decreaseCrossObject','decreaseAmountFromCall','amountFromCall','amountFromImm',

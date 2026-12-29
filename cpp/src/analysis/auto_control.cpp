@@ -39,13 +39,17 @@ double least(double x, double y) { return x < y ? x : y; }
 // p[6] marks an offset in an object that nothing identifies. flare: +0x28 at
 // 0.98 replaced the function that handles the goal, at 0.97. Such a place
 // counts as the weakest ambiguous answer, so a real function goes first.
+// REG-NAMED-VALUE-FIRST (tests/goal-more-quantities.test.mjs): 4 marks a function
+// chosen for a value changed next to its name. It goes behind a field that
+// is known by name and before a place that is not settled either.
 double strength(const double* p) {
+  if (p[6] == 4) return 0.5;
   return p[6] >= 2 ? least(p[1], 0.35) : p[1];
 }
 
 struct Pin {
   const double* p;
-  bool usable() const { return p && p[3] > 0; }
+  bool usable() const { return p && (p[3] > 0 || p[6] == 4); }
   bool multiple() const {
     return usable() && p[0] == 1 && p[4] == double(FunctionMode) && p[5] >= 2 &&
            p[2] > 0 && p[1] >= 0.99;
@@ -56,6 +60,11 @@ struct Pin {
     if (!other.usable()) return true;
     const double* q = other.p;
     if (p[0] != q[0]) return p[0] > q[0];
+    // Of 27 ambiguous places in 82 programs one was right, of the named first
+    // rows beside them three: the named one goes before any such place.
+    const bool named = p[6] == 4, other_named = q[6] == 4;
+    if (named && q[4] == double(LocationMode)) return true;
+    if (other_named && p[4] == double(LocationMode)) return false;
     const double mine = strength(p), theirs = strength(q);
     if (__builtin_fabs(mine - theirs) > 1e-12) return mine > theirs;
     if (p[2] != q[2]) return p[2] > q[2];

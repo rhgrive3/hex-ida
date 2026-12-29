@@ -250,7 +250,7 @@ const VENDOR_PREFIXES = {
 /** ゲームの数値を探しているのに、SDK の値を答えてはいけない目的。 */
 const GAME_VALUE_GOALS = new Set([
   'hp', 'attack', 'defense', 'damage', 'money', 'level', 'stamina',
-  'item', 'score', 'gacha', 'speed', 'cooldown',
+  'item', 'score', 'gacha', 'speed', 'cooldown', 'mp', 'ammo', 'lives', 'resource',
 ]);
 
 /** 広告以外の目的（自由入力を含む）で衝突とみなす SDK 種別。 */

@@ -29,7 +29,7 @@ import { rustV0Callable } from './rtti.js';
  * happened in past games. The screen that lists such lines was the answer for HP
  * and attack, and another one for damage and score.
  */
-const STATISTICS_TEXT = /(?:プレイ|バトル|ゲーム|試合|1戦)(?:あたり|での)[^\r\n]{0,80}(?:平均|最高|合計|最多)[^\r\n]{0,40}|\b(?:average|total|most|highest|best)\b[^\r\n]{0,40}\bper[\s_-]+(?:game|play|match|battle|run)\b/i;
+const STATISTICS_TEXT = /(?:プレイ|バトル|ゲーム|試合|1戦)(?:あたり|での)[^\r\n]{0,80}(?:平均|最高|合計|最多)[^\r\n]{0,40}|(?:\b|_)(?:average|total|most|highest|best)(?:\b|_)[^\r\n]{0,40}(?:\b|_)per[\s_-]+(?:game|play|match|battle|run)(?:\b|_)/i;
 
 export const GOALS = [
   {
@@ -305,6 +305,40 @@ export const GOALS = [
     ],
     expects: { call: true, compare: true, crypto: true },
   },
+  /*
+   * REG-MORE-QUANTITIES (tests/goal-more-quantities.test.mjs). Magic points,
+   * ammunition, lives and supplies are what many games are about, but the
+   * overview had no goal for them: asc and cdogs-sdl name their ammunition, and
+   * typing the word put the function first while the overview never showed it.
+   * Only words of games; the avoided ones are file formats, libraries and verbs.
+   */
+  {
+    id: 'mp', ja: 'MP・魔力', en: 'MP / mana', icon: '🔮',
+    strong: [/\bmp\b/i, /ＭＰ/, /\bmana\b/i, /\b(?:magic|spell)[\s_-]*points?\b/i, /魔力/, /マナ/],
+    weak: [],
+    avoid: [/マナー|マナティ/, /\bmp[\s_-]*(?:3|4|eg|media|movie|player|volume|now|music|remote)/i],
+    expects: { numeric: true, store: true, compare: true },
+  },
+  {
+    id: 'ammo', ja: '弾薬・残弾', en: 'Ammunition', icon: '🔫',
+    strong: [/\bammo\b/i, /\bammunition\b/i, /弾薬/, /残弾/, /弾数/],
+    weak: [/\bbullets?\b/i],
+    avoid: [/bullet[\s_-]*(?:physics|collision|dynamics|soft|3|lists?|points?)/i],
+    expects: { numeric: true, store: true, compare: true },
+  },
+  {
+    id: 'lives', ja: '残機', en: 'Lives', icon: '🕹️',
+    strong: [/\b(?:extra|remaining|bonus)[\s_-]*(?:life|lives)\b/i, /\blives\b/i, /残機/],
+    weak: [],
+    avoid: [/\blives[\s_-]+(?:in|at|on|under|here|there|inside|outside|next|with|for)\b/i, /\b(?:it|he|she|that|which|who|our|their|your|save[sd]?|human)[\s_-]+lives\b/i],
+    expects: { numeric: true, store: true, compare: true },
+  },
+  {
+    id: 'resource', ja: '資源・燃料・食料', en: 'Fuel and food', icon: '🛢️',
+    strong: [/資源/, /燃料/, /食料/, /食糧/, /\bfuel\b/i, /\bfood\b/i, /\brations?\b/i],
+    weak: [],
+    expects: { numeric: true, store: true, compare: true },
+  },
 ];
 
 /* ── 値（フィールド）の名前をあてるための語彙 ────────────────
@@ -550,6 +584,26 @@ const FIELD_VOCAB = {
     strong: [/\bitems?\b/, /\binventory\b/, /\bequip(ment)?\b/, /\bbag\b/, /アイテム/, /所持品/, /装備/],
     weak: [/\bcount\b/, /\bquantity\b/, /\bstock\b/, /\bmaterial\b/],
     type: 'any', prefer: ['plain'],
+  },
+  mp: {
+    strong: [/\bmp\b/, /\bmana\b/, /\b(?:magic|spell) ?points?\b/, /魔力/, /マナ(?!ー|ティ)/],
+    weak: [],
+    type: 'number', prefer: ['plain', 'current'],
+  },
+  ammo: {
+    strong: [/\bammo\b/, /\bammunition\b/, /弾薬/, /残弾/, /弾数/],
+    weak: [/\bbullets?\b/],
+    type: 'number', prefer: ['plain', 'current', 'count'],
+  },
+  lives: {
+    strong: [/\blives\b/, /\bextra ?(?:life|lives)\b/, /残機/],
+    weak: [],
+    type: 'number', prefer: ['plain', 'current', 'count'],
+  },
+  resource: {
+    strong: [/\bfuel\b/, /\bfoods?\b/, /\brations?\b/, /資源/, /燃料/, /食料/, /食糧/],
+    weak: [],
+    type: 'number', prefer: ['plain', 'current', 'count'],
   },
   anticheat: {
     strong: [/\bjailbreak\b/, /\bjailbroken?\b/, /\bfrida\b/, /\btamper(ed)?\b/, /\b(?:rooted|rooting|root[\s_-]*(?:detect|check|guard|jail|access|device|bypass))\b/i,

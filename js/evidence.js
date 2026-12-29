@@ -1335,8 +1335,17 @@ export function objectUnknown(place, identity) {
 const UNKNOWN_OBJECT_ODDS = Math.log(0.35 / 0.65);
 /** 決着が同じ候補を比べるときの強さ。C++ 側は auto_control.cpp の strength()。 */
 export function pinStrength(pin) {
+  if (pin?.namedValue) return 0.5; // REG-NAMED-VALUE-FIRST
   const p = Number(pin?.top?.fusion?.probability || 0);
   return pin?.top?.objectUnknown === true ? Math.min(p, 0.35) : p;
+}
+
+/** 決着が同じとき next を採るか。C++ 側は auto_control.cpp の Pin::beats()。 */
+export function pinOutranks(next, current) {
+  // REG-NAMED-VALUE-FIRST: 名前の隣の値を変える処理は、決着していない場所より先。
+  if (next?.namedValue && current?.kind === 'location') return true;
+  if (current?.namedValue && next?.kind === 'location') return false;
+  return pinStrength(next) > pinStrength(current);
 }
 
 /** 確率 → ★ の数。決着の言葉と食い違わないように、ここで一本化する。 */

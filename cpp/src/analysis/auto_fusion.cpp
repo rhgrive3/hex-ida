@@ -705,6 +705,19 @@ bool finish_functions(double* p, unsigned n) {
   // mentions the goal among many other texts: TextFocus in auto_function.cpp.
   if (p[10] && p[0]>1) p[0]=1;
   else p[10]=0;
+  // REG-NAMED-VALUE-FIRST (tests/goal-more-quantities.test.mjs). cdogs-sdl listed
+  // the function that adds ammunition first, for a value changed next to its
+  // name, and answered with one that only mentions the word. In 82 programs with
+  // known functions a first row with both a name and a visible change of the value
+  // was right 25 times of 55, the answer 5 times. A name alone (4 of 36) can be
+  // the name of a picture, as 「all_num_hp01_0_1_1」 in YWP; a change alone 2 of 24.
+  // Nothing settled gives way: a verdict above ambiguous, or several verified.
+  // Without any answer the first row was right 3 times of 12, so it is shown,
+  // as an unsettled one: endless-sky and lgeneral had none for money and experience.
+  const bool named=p[0]<=1 && ties<2 && p[12]>=0 && p[11]>=12 && p[14]>=12;
+  if (named && !index_ok(p[12],n)) return false;
+  p[13]=named;
+  if (named) p[0]=1;
   p[8]=count; p[9]=ties;
   return true;
 }

@@ -71,7 +71,7 @@ import { cxxVirtualMethods, methodCodeAddress, objcClassMethods, swiftTypeMethod
 import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
 import { pinpointField, pinpointLocation, pinpointFunction, pinpointWorkerStartup } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
-import { VERDICT, pinStrength, verdictRank } from './evidence.js';
+import { VERDICT, pinOutranks, pinStrength, verdictRank } from './evidence.js';
 import { roleFromReport, sketchRole, changesValue, stringLookup } from './role.js';
 import { describePurpose } from './purpose.js';
 import {
@@ -2253,7 +2253,7 @@ function beats(next, cur) {
   if (!cur || !cur.top) return true;
   const rank = verdictRank(next.verdict) - verdictRank(cur.verdict);
   if (rank !== 0) return rank > 0;
-  return pinStrength(next) > pinStrength(cur);
+  return pinOutranks(next, cur);
 }
 
 /*
@@ -3383,6 +3383,14 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
   host.replaceChildren(view);
 }
 
+/**
+ * REG-NAMED-VALUE-FIRST: an answer chosen for a value next to its name has no
+ * share of its own. Its rivals' shares count texts, so none is shown either.
+ */
+function pinConfidenceText(pin) {
+  return pin.namedValue ? pick('推定（値の名前と、増減のしかたから）', 'inferred from the name and the change of the value') : probabilityText(pinStrength(pin));
+}
+
 export function showPinned(app, pin) {
   if (!pin || !pin.top) return;
   const goal = pin.goal;
@@ -3398,7 +3406,7 @@ export function showPinned(app, pin) {
   body.append(verdictBadge(pin.verdict, verdictLeadFor(pin)));
   body.append(pinnedHeadline(pin, app));
   body.append(el('div', 'answer-confidence', pick('確からしさ ', 'Confidence ') +
-    probabilityText(c.fusion.probability)));
+    pinConfidenceText(pin)));
   const summary = el('section', 'answer-summary');
   summary.append(el('h4', null, pick('何をしている？', 'What does it do?')),
     para(pinnedPlainSummary(pin)));
@@ -3492,10 +3500,10 @@ export function showPinned(app, pin) {
     build: (into) => {
       into.append(pinnedHeadline(pin, app, { technical: true }));
       const ul = list();
-      ul.append(kvRow(pick('確からしさ', 'Confidence'), probabilityText(c.fusion.probability)));
+      ul.append(kvRow(pick('確からしさ', 'Confidence'), pinConfidenceText(pin)));
       ul.append(kvRow(pick('調べた値の数', 'Values considered'), pin.universe.toLocaleString()));
       if (pin.runnerUp) {
-        ul.append(kvRow(pick('2番目との差', 'Lead over runner-up'), Number.isFinite(pin.marginRatio)
+        if (!pin.namedValue) ul.append(kvRow(pick('2番目との差', 'Lead over runner-up'), Number.isFinite(pin.marginRatio)
           ? Math.round(pin.marginRatio).toLocaleString() + pick(' 倍', '×')
           : pick('比較対象なし', 'nothing to compare')));
         ul.append(kvRow(pick('2番目の候補', 'Runner-up'), pinnedName(pin.runnerUp, app)));
@@ -3547,7 +3555,7 @@ export function showPinned(app, pin) {
         const ol = list();
         for (const other of pin.candidates.slice(1)) {
           ol.append(tapRow(pinnedName(other, app), {
-            right: probabilityText(other.probability),
+            right: pin.namedValue ? '' : probabilityText(other.probability),
             onTap: () => {
               sheet.close();
               if (other.kind === 'function') showFunctionReport(app, other.addr, goal);
@@ -3632,7 +3640,7 @@ function pinnedRow(app, pin, onTap) {
     sub,
     right: pin.verdict === VERDICT.CONFIRMED ? pick('確定', 'confirmed')
       : pin.resolution === 'multiple' ? pick('複数確定', 'multiple')
-        : probabilityText(pinStrength(pin)),
+        : pinConfidenceText(pin),
     tag: vendor ? 'SDK' : (pin.verdict === VERDICT.CONFIRMED ? pick('検証済', 'verified')
       : pin.resolution === 'multiple' ? pick('複数検証済', 'multiple verified') : null),
     tagClass: vendor ? 'tag-infer' : 'tag-fact',
@@ -4462,7 +4470,7 @@ export function showCandidates(app, goal) {
       results.append(verdictBadge(pin.verdict, verdictLeadFor(pin)));
       results.append(pinnedHeadline(pin, app));
       results.append(el('div', 'answer-confidence', pick('確からしさ ', 'Confidence ') +
-        probabilityText(pinStrength(pin))));
+        pinConfidenceText(pin)));
       const answerSummary = el('section', 'answer-summary');
       answerSummary.append(el('h4', null, pick('何をしている？', 'What does it do?')),
         para(pinnedPlainSummary(pin)));

@@ -79,7 +79,9 @@ async function measure({ targets, limit, overview }) {
     const best = new Map();
     for (const row of rows) for (const g of report.goals) {
       const rank = position(g.candidates, BigInt(row.function));
-      if (rank && (!best.has(row.id) || rank < best.get(row.id).rank || g.goal.id === row.goal)) best.set(row.id, { goal:g.goal.id, rank });
+      // The list of the goal that was asked for counts, not a lucky place under another one.
+      const own = g.goal.id === row.goal, before = best.get(row.id);
+      if (rank && (own || !before || before.goal !== row.goal && rank < before.rank)) best.set(row.id, { goal:g.goal.id, rank });
     }
     automatic = { ms:overviewMs, rows:rows.map(row => ({ id:row.id, ...(best.get(row.id) || { goal:null, rank:null }) })),
       pinned:report.pinned.map(p => ({ goal:p.goal?.id ?? null, kind:p.kind, verdict:p.verdict, top:hex(p.top?.addr) })) };
