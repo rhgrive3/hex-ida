@@ -78,7 +78,9 @@ export function showFileInfo(app) {
 
     /* 名前の情報 */
     const sym = app.symbols;
-    const symCount = counts.functions.symbolTable;
+    // PR #10239 (issue-bainary-L5-evidence-tab.test.mjs): a truncated
+    // table can yield usable names but no total, even after indexing ends.
+    const symCount = sym?.symbolTruth?.complete === false ? null : counts.functions.symbolTable;
     ul.append(groupRow(t("file.group.symbols")));
     // REG-RESULT-HARDENED: the compatibility counters default to zero.
     // Positive counts during indexing represent progress, not final totals.

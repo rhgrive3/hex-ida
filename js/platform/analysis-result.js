@@ -111,6 +111,33 @@ export function machoSymbolTruth(image) {
   };
 }
 
+// PR #10239 (tests/ui/issue-bainary-L5-evidence-tab.test.mjs): a trailing
+// .dynsym byte or truncated COFF table leaves usable names, even zero names,
+// without proving a total. Keep this separate from function discovery caps.
+function binarySymbolTruth(image) {
+  if (image.format === 'macho') return machoSymbolTruth(image);
+  const metadata = image.metadata;
+  const reasons = [];
+  if (image.format === 'elf') {
+    const budget = metadata?.elfMetadata;
+    // Unwind runs after the symbol tables and can fail independently.
+    const unwindOnly = budget?.complete === false && Array.isArray(budget.reasons)
+      && budget.reasons.length > 0 && budget.reasons.every(reason => /^(?:budget:)?eh-frame-/.test(reason));
+    if (!unwindOnly) statusReasons(budget, 'elf', reasons);
+    if (metadata?.programDynamicPartial === true) reasons.push('elf:program-dynamic-incomplete');
+    if (!unwindOnly && budget?.complete !== true && !reasons.length) reasons.push('elf:symbol-metadata-unavailable');
+  } else if (image.format === 'pe') {
+    // peMetadata also covers independent directories such as exceptions.
+    const budget = metadata?.peMetadata;
+    if (budget?.complete !== false) return null;
+    for (const reason of budget.reasons || []) {
+      if (/^(?:budget:)?(?:coff[:-]|COFF symbol)/.test(reason)) reasons.push('pe:' + reason);
+    }
+    if (!reasons.length) return null;
+  } else return null;
+  return { source:'BinaryImage', normalized:true, complete:reasons.length === 0, reasons:reasons.slice(0, 64) };
+}
+
 function u64Address(value) {
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) throw new TypeError('analysis-address-unsafe-number');
@@ -1236,7 +1263,7 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     allSeedsExact, discoveryComplete, functionStartsExact: discoveryComplete && allSeedsExact,
     functionDiscovery: { complete: discoveryComplete, capped: false, reasons: discoveryComplete ? [] : ['platform-function-seeds-not-exhaustive'] },
     ...extractDwarfInfoForImage(image, dwarfSections),
-    symbolTruth: machoSymbolTruth(image),
+    symbolTruth: binarySymbolTruth(image),
     __transfer: [addrs.buffer, kinds.buffer, flags.buffer, funcs.buffer, funcEnds.buffer],
   };
 }

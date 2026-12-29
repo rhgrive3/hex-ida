@@ -267,8 +267,11 @@ export class SparseByteBuffer {
 // across misses, never an abandoned parser's image, heap or metadata budget.
 const sourceWork = new WeakMap();
 
-export function trackSourceOperations(bytes, used) {
-  const work = sourceWork.get(bytes);
+export function trackSourceOperations(bytes, used, sourceRoot = bytes) {
+  // PR #10239 (tests/chained-imports-unwind-budget.test.mjs): a direct FAT
+  // parse materializes a new subarray on every retry. Only its sparse parent
+  // owns the open's counters, even when the slice spans multiple chunks.
+  const work = sourceWork.get(sourceRoot);
   if (!work) return;
   work.replayedOperations = work.used?.operations ?? 0;
   used.operations = work.replayedOperations;

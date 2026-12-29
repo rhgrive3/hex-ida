@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { machOPointersCut } from '../js/binary/macho-budget.js';
+import { parseSourceRanges } from '../js/binary/source-reader.js';
+import { MemoryByteSource } from '../js/binary/source.js';
 import { parseMachO } from '../js/binary/macho.js';
 import { openBinary, openBinarySource, auditBinary, functionSeed, mergeFunctionSeeds } from '../js/binary/index.js';
 import { BASE, buildObjcImage } from './helpers/objc-macho-image.mjs';
@@ -153,21 +155,48 @@ test('source-backed chain decoding needs bounded passes as the page count grows'
   }
 });
 
+function fatContainer(thin, trailer = 0) {
+  const offset = 0x4000;
+  const file = new Uint8Array(offset + thin.length + trailer);
+  const view = new DataView(file.buffer);
+  [0xcafebabe, 1, 0x0100000c, 0, offset, thin.length, 14].forEach((value, i) => view.setUint32(i * 4, value));
+  file.set(thin, offset);
+  return file;
+}
+
+test('PR #10239 direct sparse FAT parsing charges work from a discarded slice', async () => {
+  const { file } = denseChains(4);
+  const fat = fatContainer(file, 1);
+  const used = parseMachO(file).metadata.machoMetadata.used.operations;
+  const image = await parseSourceRanges(new MemoryByteSource(fat), sparse => {
+    const parsed = parseMachO(sparse);
+    // Reading a trailer outside the selected slice forces one more parser pass.
+    sparse.subarray(fat.length - 1);
+    return parsed;
+  }, {}, { initial:[{ offset:0n, bytes:fat.subarray(0, -1) }] });
+  assert.ok(used > 0);
+  assert.equal(image.metadata.sourceReads.parserPasses, 2);
+  assert.equal(image.metadata.sourceReads.replayedOperations, used);
+  assert.equal(image.metadata.machoMetadata.used.operations, 2 * used);
+});
+
 // REG-MACHO-REPLAY-WORK: __DATA_CONST exceeds the cache, so staging is
 // declined. Previously 28 passes spent 561,783 checks but reported 43,148.
-for (const pages of [16, 32, 64]) {
-  test(`unstaged chained fixups share one operation limit across source restarts (${pages} pages)`, async () => {
+for (const pages of [16, 32, 64]) for (const fat of [false, true]) {
+  test(`unstaged chained fixups share one operation limit across source restarts (${pages} pages, ${fat ? 'FAT' : 'thin'})`, async () => {
     const { file } = denseChains(pages, true);
     const pageSize = 0x4000, operations = 50_000;
     const { signal } = new AbortController();
     let checks = 0;
     Object.defineProperty(signal, 'aborted', { get() { checks++; return false; } });
-    const image = await openBinarySource(file, {
+    const image = await openBinarySource(fat ? fatContainer(file) : file, {
       signal, metadataLimits: { operations },
       ranges: { pageSize, maxPageSize: pageSize, maxCachedBytes: Math.min(pages - 1, 23) * pageSize },
     });
     const { sourceReads, machoMetadata, chainedFixups } = image.metadata;
+    if (fat) assert.equal(image.metadata.fat.selected.offset, 0x4000n);
     assert.ok(sourceReads.parserPasses > 2);
+    assert.ok(sourceReads.replayedOperations > 0 && sourceReads.replayedOperations < operations);
     assert.ok(checks > 0 && checks <= operations, `${checks} checks across ${sourceReads.parserPasses} passes`);
     assert.equal(machoMetadata.used.operations, operations);
     assert.ok(machoMetadata.reasons.includes('budget:chained-pointer:operations'));

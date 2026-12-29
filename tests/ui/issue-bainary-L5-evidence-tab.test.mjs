@@ -9,6 +9,8 @@ import { NodeBackend } from '../harness.mjs';
 import { Backend, BACKEND_DEFAULT_ANALYSIS_ROUTE } from '../../js/backend.js';
 import { ArtifactAnalysisOrchestrator } from '../../js/cache/artifact-orchestration.js';
 import { ArtifactStore, MemoryArtifactBackend } from '../../js/core/artifacts/index.js';
+import { makeElf64Fixture, makePe64Fixture } from '../universal-binary.mjs';
+import { openBinarySource } from '../../js/binary/index.js';
 import { MemoryByteSource } from '../../js/binary/source.js';
 import { parseMachOSource } from '../../js/binary/macho-source-cache.js';
 import { SparseByteBuffer } from '../../js/binary/source-reader.js';
@@ -666,6 +668,23 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
     detail.dispose();
   });
 
+  test('PR #10239 confirmed finding retains partial report warning ' + locale, async () => {
+    const { app, open } = hardenedFixture(locale);
+    for (const flags of [{ truncated:true }, { completeness:'partial' }, {}]) {
+      app.autoReport.report = { ...flags, findings:[{ id:'known', verdict:'confirmed' }] };
+      const view = await open('finding', { id:'known' });
+      const detail = view.root.querySelector('.ui-finding-detail');
+      assert.equal(detail.querySelector('.evidence-badge').dataset.certainty, 'confirmed');
+      const notice = view.root.querySelector('.ui-partial-note');
+      if (flags.truncated || flags.completeness === 'partial') {
+        assert.equal(notice?.dataset.certainty, 'unknown');
+        assert.ok(notice.textContent.includes(unknown));
+        assert.equal(notice.parentElement, detail.parentElement);
+      } else assert.equal(notice, null);
+      view.dispose();
+    }
+  });
+
   test('REG-RESULT-HARDENED overview preserves absent and measured zero confidence ' + locale, async () => {
     const { app, open, snapshot } = hardenedFixture(locale);
     for (const record of [null, {}, { confidence:null }, { confidence:0 }, { confidence:0.4 }, { confidence:'0' }]) {
@@ -939,6 +958,92 @@ function machOSymbolBytes(outOfRange, capStarts) {
   }
   return bytes;
 }
+
+function elfSymbolTable(size) {
+  const bytes = makeElf64Fixture();
+  // Section 3 is .dynsym. Keep just STN_UNDEF or all three 24-byte records,
+  // optionally followed by a single trailing byte (incomplete final record).
+  new DataView(bytes.buffer).setBigUint64(0x280 + 3 * 64 + 32, BigInt(size), true);
+  return bytes;
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('PR #10239 File Info distinguishes partial ELF tables from confirmed counts ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    for (const [size, count, complete] of [[73, 1, false], [25, 0, false], [24, 0, true], [72, 1, true]]) {
+      const image = await openBinarySource(elfSymbolTable(size));
+      assert.equal(image.metadata.elfMetadata.complete, complete);
+      const result = analysisFromBinaryImage(image);
+      assert.equal(result.symbolCount, count);
+      app.backend.analyze = async () => result;
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, true);
+      assert.equal(app.symbolTableLoaded, complete);
+      assertSymbolTableRow(app, complete ? 'confirmed' : 'unknown', complete ? String(count) : unknown);
+      assert.equal(result.symbolTruth.complete, complete);
+      if (!complete) assert.ok(result.symbolTruth.reasons.some(reason => reason.includes('symbols:3:trailing-bytes')));
+    }
+  });
+}
+
+test('PR #10239 an ELF unwind cap alone does not invalidate the symbol table', async () => {
+  const image = await openBinarySource(elfSymbolTable(24));
+  const budget = image.metadata.elfMetadata;
+  budget.complete = false;
+  budget.reasons.push('budget:eh-frame-function:objects');
+  assert.equal(analysisFromBinaryImage(image).symbolTruth.complete, true);
+  budget.reasons.push('symbols:3:source-cache-budget');
+  assert.equal(analysisFromBinaryImage(image).symbolTruth.complete, false);
+});
+
+test('PR #10239 an incomplete PE COFF table cannot certify the remaining import count', async () => {
+  const bytes = makePe64Fixture();
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0x84 + 8, bytes.length - 1, true);
+  view.setUint32(0x84 + 12, 1, true);
+  const image = await openBinarySource(bytes);
+  assert.ok(image.metadata.peMetadata.reasons.includes('coff:symbol-table-span'));
+  const result = analysisFromBinaryImage(image);
+  assert.deepEqual(result.names, ['ExitProcess']);
+  assert.equal(result.symbolTruth.complete, false);
+});
+
+test('PR #10239 Backend invalidates v2 ELF artifacts without symbol coverage', async t => {
+  const bytes = elfSymbolTable(25);
+  const normalized = analysisFromBinaryImage(await openBinarySource(bytes));
+  const runtime = new ArtifactAnalysisOrchestrator({
+    store:new ArtifactStore({ backend:new MemoryArtifactBackend({ reason:'elf-symbol-coverage-regression' }) }),
+  });
+  const backend = new Backend({ artifactOrchestrator:runtime, analysisRoute:BACKEND_DEFAULT_ANALYSIS_ROUTE });
+  t.after(() => backend.dispose());
+  backend.file = new File([bytes], 'partial.elf');
+  backend.formatId = 'elf';
+  backend.platformInfo = { capability:{ architecture:'x86_64' } };
+  let calls = 0;
+  backend.platformWorker = {
+    postMessage({ t:operation, id, epoch }) {
+      assert.equal(operation, 'analyze');
+      calls++;
+      queueMicrotask(() => this.onmessage({ data:{ t:'ok', id, epoch, result:structuredClone(normalized) } }));
+    },
+    terminate() {},
+  };
+  const v2 = { producerVersion:'hex-current-backend-analysis-v2' };
+  const descriptor = backend._analysisArtifactDescriptor(0, { ...v2, binaryId:await backend.ensureBinaryId() });
+  await runtime.request({ descriptor, completeness:'complete', produce:async () => ({ ...normalized, symbolTruth:null }) });
+  assert.equal((await backend.analyze(0, v2)).symbolTruth, null);
+  assert.equal(calls, 0);
+  for (const warm of [false, true]) {
+    const result = await backend.analyze(0);
+    assert.equal(calls, 1);
+    assert.equal(result.symbolTruth.complete, false);
+    assert.equal(runtime.stats().warmReuses, warm ? 2 : 1);
+  }
+});
 
 async function readMachOSymbols(outOfRange, capStarts) {
   const bytes = machOSymbolBytes(outOfRange, capStarts);

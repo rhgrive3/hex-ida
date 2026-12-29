@@ -349,7 +349,7 @@ export function parseMachO(input, opts = {}) {
         sliceDigest: subDigest,
         sliceBytes: sub,
       },
-    });
+    }, bytes);
     image.metadata.fat = {
       slices: selected.all.map((s) => ({ arch: sliceArchName(s), cpu: s.cpu, subtype: s.subtype, offset: s.offset, size: s.size })),
       selected: { arch: sliceArchName(selected), cpu: selected.cpu, subtype: selected.subtype, offset: selected.offset, size: selected.size },
@@ -371,7 +371,7 @@ export function parseMachO(input, opts = {}) {
   });
 }
 
-function parseThin(bytes, opts) {
+function parseThin(bytes, opts, sourceRoot = undefined) {
   const kind = machoKind(bytes);
   if (!kind || kind.fat) throw new Error('not a thin Mach-O file');
   const r = new ByteView(bytes, { littleEndian: kind.littleEndian });
@@ -402,7 +402,7 @@ function parseThin(bytes, opts) {
     },
   });
   const metadataBudget = ensureMachOMetadataBudget(image, createMachOMetadataBudget(image, { signal: opts.signal, limits: opts.metadataLimits }));
-  trackSourceOperations(bytes, metadataBudget.used);
+  trackSourceOperations(r.bytes, metadataBudget.used, sourceRoot);
   Object.defineProperty(metadataBudget, '__machoResidentIdentity', {
     value: { ...residentIdentity, architecture: arch, dyldCacheBinding },
     enumerable: false,

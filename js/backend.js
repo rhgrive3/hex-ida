@@ -234,7 +234,8 @@ function configuredAnalysisRoute() {
 const BACKEND_ANALYSIS_ARTIFACT_VERSIONS = Object.freeze({
   // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
   // v1 cached incomplete symbol truth for isolated Mach-O function-start failures.
-  producer:'hex-current-backend-analysis-v2',
+  // PR #10239: v2 persisted null symbol truth for partial ELF and COFF tables.
+  producer:'hex-current-backend-analysis-v3',
   loader:'hex-current-loader-orchestration-v1',
   architectureSemantic:'hex-current-semantic-oracle-v1',
   abiSemantic:'hex-current-abi-oracle-v1',

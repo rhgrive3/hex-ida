@@ -867,11 +867,24 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       clearDisposables();
       lastHasReport = Boolean(result.hasReport);
       const claims = result.value || [];
+      const partial = result.completeness !== 'complete' || result.truncated === true;
+      const unexamined = result.unexamined ?? result.status?.unexamined ?? 0;
+      const partialNote = [unexamined > 0
+        ? text(`未調査の項目が${unexamined}件あります。`, `${unexamined} goals were not examined.`)
+        : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage ?? result.status?.coverage)].join(' ');
+      const partialNotice = () => {
+        const notice = h('p', 'ui-partial-note', partialNote + text('総件数は不明です。', ' Total: Unknown.'));
+        notice.dataset.certainty = 'unknown';
+        notice.append(uiButton(text('再解析', 'Run again'), {
+          cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),
+        }));
+        return notice;
+      };
       if (detailId) {
         const claim = claims[0];
         if (!claim) {
           // REG-RESULT-HARDENED: only a complete report can rule out a finding.
-          const missing = result.completeness === 'complete' && result.status?.hasReport === true;
+          const missing = !partial && result.status?.hasReport === true;
           const state = emptyState(missing ? text('結果が見つかりません', 'Finding not found') : unknownResult(text),
             missing ? text('一覧から選び直してください。', 'Choose a finding from the list.')
               : text('現在の解析では、この結果を確認できません。', 'The current analysis cannot verify this finding.'),
@@ -953,12 +966,12 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
         }
         if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:resultBadge('unverified', text) }));
-        host.replaceChildren(c.root);
+        // PR #10239 (issue-bainary-L5-evidence-tab.test.mjs): a confirmed
+        // finding can coexist with unknown coverage of the overall report.
+        if (partial) host.replaceChildren(partialNotice(), c.root);
+        else host.replaceChildren(c.root);
         return;
       }
-      const partialNote = [result.unexamined > 0
-        ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
-        : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage)].join(' ');
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
       const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps)].filter(Boolean);
       if (!claims.length) {
@@ -970,7 +983,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         const index = indexSummary(app);
         disposables.push(index);
         const starters = !result.hasReport ? starterFunctionsCard() : null;
-        if (result.completeness !== 'complete') {
+        if (partial) {
           const state = emptyState(unknownResult(text), partialNote, run);
           state.dataset.certainty = 'unknown';
           host.replaceChildren(index.root, withStored(state));
@@ -1112,14 +1125,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       // REG-AUTO-TIMEOUT (workbench-columns.browser.mjs): a partial
       // report can still contain usable rows. Keep them and offer the
       // same retry as an empty partial report.
-      if (result.completeness !== 'complete') {
-        const notice = h('p', 'ui-partial-note', partialNote + text('総件数は不明です。', ' Total: Unknown.'));
-        notice.dataset.certainty = 'unknown';
-        notice.append(uiButton(text('再解析', 'Run again'), {
-          cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),
-        }));
-        host.append(notice);
-      }
+      if (partial) host.append(partialNotice());
       for (const line of stored) host.append(h('p', 'ui-partial-note is-line', line));
       const sections = reportSections(text).filter(([key]) => groups[key].length).map(([key, label]) => {
         const items = groups[key];
