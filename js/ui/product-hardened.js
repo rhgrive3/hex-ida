@@ -780,7 +780,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     host.append(emptyState(
       text('ファイルを開いてください', 'Open a file to start'),
       text('見つかった結果がここに並びます。', 'Findings appear here.'),
-      noFileActions(app),
+      noFileActions(app, text),
       { icon:'results' },
     ));
     s.body.append(host);
@@ -1264,7 +1264,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       host.replaceChildren(emptyState(
         text('ファイルを開いてください', 'Open a file to start'),
         text('ファイルの中の文字列を検索できます。', 'Search the text inside the file.'),
-        noFileActions(app),
+        noFileActions(app, text),
         { icon:'open' },
       ));
       return;
