@@ -39,7 +39,7 @@ async function open(width, height) {
   return { page, close:() => context.close() };
 }
 const go = (page, route) => page.evaluate(r => window.__hexUi.router.navigate(r), route);
-const NAME = 'getCoinField_Abstruct_Shop_Inventory_v11';
+const NAME = 'getCoinField_Abstruct_Inventory_v11';
 /** Give the first function without a symbol an inferred name, as the engine would. */
 const infer = page => page.evaluate(name => {
   const app = window.__app, list = app.symbols.functionList(app.codeRegion(), 500);
@@ -59,6 +59,8 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     const row = page.locator('.ui-index-function.has-inferred');
     await row.waitFor();
     assert.equal(await row.count(), 1);
+    // The fallback font is wider than the code font, which may still be loading.
+    await page.evaluate(() => document.fonts.ready);
     const text = await row.innerText();
     assert.match(text, new RegExp('推定 ' + NAME));
     assert.match(text, new RegExp(target.hex, 'i'));

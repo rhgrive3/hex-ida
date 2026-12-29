@@ -216,6 +216,20 @@ Match classify_view_proj_name(const B* s, U len) {
     return {kEngineUnreal, kKindViewProjMatrix};
   }
 
+  // REG-3D-WORDS (auto_graphics_text.hpp): names of other engines and of the
+  // built-in matrices in a GLSL source. WorldToScreen stays a whole name
+  // (myWorldToScreenHelper in test_auto_view_proj_native.cpp).
+  static constexpr hex::graphics::Phrase kPhrases[] = {
+      {"world to viewport", kKindWorldToScreen},
+      {"view projection", kKindViewProjMatrix}, {"view proj", kKindViewProjMatrix},
+      {"mvp matrix", kKindViewProjMatrix},
+      {"projection matrix", kKindProjectionMatrix}, {"proj matrix", kKindProjectionMatrix},
+      {"projection matrices", kKindProjectionMatrix}, {"perspective matrix", kKindProjectionMatrix},
+      {"view matrix", kKindViewMatrix}, {"modelview matrix", kKindViewMatrix},
+      {"camera matrix", kKindViewMatrix},
+  };
+  if (const U kind = hex::graphics::phrase_kind(s, len, kPhrases))
+    return {is_unreal ? kEngineUnreal : is_unity ? kEngineUnity : kEngineGeneric, kind};
   return {kEngineNone, kKindNone};
 }
 
