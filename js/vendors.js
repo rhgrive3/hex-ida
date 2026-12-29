@@ -125,7 +125,10 @@ const RANK_PATTERNS = [
   /* C++ 標準ライブラリ / ABI ランタイム */
   CXX_STDLIB,
   /* 非衝突 C/C++ サードパーティライブラリ */
-  { vendor: 'Boost', kind: 'library', re: /\bboost::|_ZN5boost/ },
+  // REG-SHARED-POINTER-OWNER (tests/goal-own-code.test.mjs): the control block
+  // sp_counted_impl_p<NetRouterAdministratorLogin> is made for a class of the
+  // application. glob2's router login was listed as Boost because of it.
+  { vendor: 'Boost', kind: 'library', re: /\bboost::(?!detail::sp_counted_impl_p[da]?<)|_ZN5boost(?!6detail\d+sp_counted_impl_p)/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },
   { vendor: 'Qt', kind: 'library', re: /\b(?:QtCore|QtGui|QtWidgets|QtNetwork|QCoreApplication|QWidget|QSaveFile|QAbstract\w+|QXmlStream\w+|QIOS[A-Z][a-z]\w*|QUI[A-Z][a-z]\w*)\b|\bQtPrivate::/ },
   { vendor: 'SDL', kind: 'library', re: /^_?(?:SDL_|HIDAPI_)/ },

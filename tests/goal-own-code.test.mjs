@@ -9,7 +9,7 @@ import { goalFromPreset, matchName, matchText } from '../js/goals.js';
 import { autoPresetTextMatches, prepareRankContext, rankCandidates, rankDictionary } from '../js/rank.js';
 import { matchPresets } from '../js/analysis/auto-rank-presets.js';
 import { goalFlags } from '../js/analysis/auto-rank-score.js';
-import { rankVendorBatch, vendorConflicts, vendorInText, vendorOfSymbol, vendorYields } from '../js/vendors.js';
+import { rankVendorBatch, vendorConflicts, vendorInText, vendorOf, vendorOfSymbol, vendorYields } from '../js/vendors.js';
 import { pinpointField, pinpointLocation } from '../js/pinpoint.js';
 import { detectFieldRmwPatterns } from '../js/pinpoint/location-function.js';
 import { verifyAutoRows, wasmVerifyCandidate } from '../js/analysis/auto-verify-wasm.js';
@@ -49,6 +49,16 @@ test('REG-NAMESPACE-OWNER: a class directly inside the namespace of a library be
   }
 });
 
+test('REG-SHARED-POINTER-OWNER: the shared pointer is Boost\'s, the class in it is not', () => {
+  const owners = [['boost::detail::sp_counted_impl_p<NetRouterAdministratorLogin>', null],
+    ['boost::detail::sp_counted_impl_p<boost::thread>', 'Boost'], ['boost::detail::thread_data_base', 'Boost']];
+  const hits = rankVendorBatch(owners.map(row => row[0]), null, NAME);
+  for (const [i, [name, vendor]] of owners.entries()) {
+    assert.equal(vendorOf(name)?.vendor ?? null, vendor, name);
+    assert.equal(hits[i]?.vendor ?? null, vendor, 'engine ' + name);
+  }
+});
+
 test('REG-LIBRARY-TEXT and SDK names: libraries that were unknown are recognized', () => {
   const texts = [
     ['Polygon is concave or has a reversed winding. Consider using cpConvexHull() or CP_CONVEX_HULL().', 'Chipmunk'],
@@ -61,6 +71,7 @@ test('REG-LIBRARY-TEXT and SDK names: libraries that were unknown are recognized
     assert.equal(engine[i]?.vendor ?? null, vendor, 'engine ' + text);
   }
   const names = [['PAG_AFURLSessionManager', 'Pangle'], ['OIDAuthorizationService', 'AppAuth'],
+    ['GACAppCheckStoredToken', 'Google App Check'], ['GIDSignIn', 'Google Sign-In'], ['GIDCard', null],
     ['cpSpaceStep', 'Chipmunk'], ['OIDCard', null], ['cpuSpaceStep', null]];
   const byName = rankVendorBatch(names.map(row => row[0]), null, NAME);
   for (const [i, [name, vendor]] of names.entries()) {
