@@ -36,7 +36,16 @@ const TWO_CHAR_CORROBORATION_PATTERNS = [
     { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
     { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaigns?|Api|Config|User)/ },
   ];
-const VENDOR_PATTERNS = [
+// #10241 (tests/vendors-cpp-libs.test.mjs): std::vector<int>::push_back
+// is foldable and can influence ranking, but is not a third-party vendor.
+const CXX_STDLIB = { vendor: 'C++ std', kind: 'stdlib', re: /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/ };
+
+export function standardLibraryOf(name, owner, bareNamespace = false) {
+  if (!CXX_STDLIB.re.test(name) && !(bareNamespace && name === 'std')) return null;
+  return { vendor:CXX_STDLIB.vendor, kind:CXX_STDLIB.kind, confidence:'high', via:'name', owner };
+}
+
+const RANK_PATTERNS = [
   { vendor: 'IronSource LevelPlay', kind: 'ads', re: /levelplay|LPM_AD_FORMAT_|\bLPM[A-Z]/i },
   { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|IS_AD_UNIT_|\bIS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)[A-Z]/i },
   { vendor: 'Apple Swift/Foundation', kind: 'system', re: /^_?\$s(?:10Foundation|7SwiftUI|5UIKit|12CoreGraphics|7Combine|10ObjectiveC|8Dispatch|So\d+|ST|s\d+)/, textRe: /NSFoundation|SwiftUI/i },
@@ -108,7 +117,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'Realm', kind: 'library', re: /realmswift|rlmobject/i },
 
   /* C++ 標準ライブラリ / ABI ランタイム */
-  { vendor: 'C++ std', kind: 'stdlib', re: /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/ },
+  CXX_STDLIB,
   /* 非衝突 C/C++ サードパーティライブラリ */
   { vendor: 'Boost', kind: 'library', re: /\bboost::|_ZN5boost/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },
@@ -282,8 +291,9 @@ function buildPrefilter(patterns, forText) {
   };
 }
 
-const NAME_PREFILTER = buildPrefilter(VENDOR_PATTERNS, false);
-const TEXT_PREFILTER = buildPrefilter(VENDOR_PATTERNS, true);
+const VENDOR_PATTERNS = RANK_PATTERNS.filter(pattern => pattern !== CXX_STDLIB);
+const NAME_PREFILTER = buildPrefilter(RANK_PATTERNS, false);
+const TEXT_PREFILTER = buildPrefilter(RANK_PATTERNS, true);
 
 function prefixesOf(name) {
   if (typeof name !== 'string') return [];
@@ -319,7 +329,8 @@ function matchPattern(name, opts) {
   const forText = !!(opts && opts.forText);
   const pf = forText ? TEXT_PREFILTER : NAME_PREFILTER;
   if (pf && !(pf.ci && pf.ci.test(s)) && !(pf.cs && pf.cs.test(s))) return null;
-  for (const p of VENDOR_PATTERNS) {
+  const patterns = opts?.forRanking === true ? RANK_PATTERNS : VENDOR_PATTERNS;
+  for (const p of patterns) {
     const rx = forText && p.textRe ? p.textRe : p.re;
     if (rx.test(s)) return { vendor: p.vendor, kind: p.kind, via: 'name' };
   }
@@ -543,8 +554,8 @@ export function classFromSymbol(name) {
  * 当てるのは第 1 段階（誰が見ても分かる名前）だけ。接頭辞での推測はここではしない
  * ——「文字列の中にたまたま `IS` が入っていた」で SDK 扱いされては困るため。
  */
-export function vendorInText(text) {
-  const direct = matchPattern(text, { forText: true });
+export function vendorInText(text, forRanking = false) {
+  const direct = matchPattern(text, { forText: true, forRanking });
   return direct ? Object.assign({ confidence: 'high' }, direct) : null;
 }
 
@@ -651,7 +662,9 @@ const LEARNED = new WeakMap();
 /** クラス表（FieldIndex）から、学習済みの見分け方を取る。表が無ければ null。 */
 const AUTO_LEARNED = new WeakMap();
 export function autoVendorBatch(names, learned, mode = 5) {
-  return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
+  // Modes 6 and 7 are the text and symbol lookups in auto-rank-run.
+  const patterns = mode === 6 || mode === 7 ? RANK_PATTERNS : VENDOR_PATTERNS;
+  return vendorBatch(names, learned, mode, patterns, VENDOR_PREFIXES);
 }
 // REG-STARTER-NAMES (tests/v6-beginner-auto-guide.test.mjs). The classes in
 // this function list that belong to a bundled SDK. The class table is only
@@ -700,10 +713,10 @@ export function vendorsOf(fields, { autoWasm = false } = {}) {
  * @param {string} className
  * @param {object} [learned] learnVendors の結果（あると精度が上がる）
  */
-export function vendorOf(className, learned) {
+export function vendorOf(className, learned, forRanking = false) {
   if (typeof className !== 'string' || !className) return null;
   const name = className;
-  const direct = matchPattern(name);
+  const direct = matchPattern(name, { forRanking });
   if (direct) return Object.assign({ confidence: 'high' }, direct);
   if (learned) {
     const mod = swiftModuleOf(name);

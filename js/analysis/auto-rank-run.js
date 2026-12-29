@@ -12,6 +12,7 @@ import { PRESET_IDS, matchGoalsSteps } from './auto-rank-presets.js';
 import { ASKED, KEEP_TIES, RESTORES, SEMANTIC_ORDER, goalFlags, identitySlots, late, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
 import { increaseLeads, virtualUpdates } from './auto-operation-wasm.js';
 
+const SHAPE_ONLY = 1 << 18; // Status::ShapeOnly in auto_rank_score.cpp
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
   ['analytics', 5], ['marketing', 5], ['support', 5], ['test', 5], ['stdlib', 5],
@@ -568,7 +569,9 @@ function increases(ctx, goal, machine, resolve, kind) {
   if (events.length) {
     resolve.classify(machine.rows.slice(first), [], true);
     for (const {c, out, detail} of machine.execute(stage.late, events).emitted) {
-      c.value.structuralOnly = true;
+      // #10241: the engine also emits a smaller bonus for existing evidence.
+      // Only its ShapeOnly flag excludes a row from semantic verification.
+      if (machine.read(c).flags & SHAPE_ONLY) c.value.structuralOnly = true;
       addReason(c, 'increase-shape', out[0], detail, kind);
     }
   }

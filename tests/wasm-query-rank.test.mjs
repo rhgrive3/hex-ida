@@ -87,6 +87,12 @@ test('REG-QUERY-RANK: a request without any preset word is ranked in the engine,
   const { goal:bound, ranked } = runSteps(rankRequestSteps(input)), manual = rankCandidates(input);
   assert.deepEqual(summary(ranked.candidates), summary(manual.candidates));
   assert.deepEqual(summary(ranked.semanticCandidates), summary(manual.semanticCandidates));
+  // #10241: the shape corroborates existing value evidence; it cannot
+  // turn a semantic candidate into a shape-only result.
+  const corroborated = ranked.semanticCandidates.find(c => c.addr === at + 0x80n);
+  assert.equal(corroborated?.score, 24);
+  assert.equal(!!corroborated.structuralOnly, false);
+  assert.equal(corroborated.reasons.find(r => r.code === 'increase-shape')?.points, 4);
   assert.equal(ranked.candidates[0].addr, at);
   assert.equal(matchText(goal, 'mana_points').score, matchText(bound, 'mana_points').score);
   // The timers do not belong to this request, and nobody may add them.
