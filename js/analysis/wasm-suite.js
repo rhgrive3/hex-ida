@@ -3,6 +3,7 @@
  * Provides direct exports for every engine plus `runWasmStructuralAnalysis`
  * for whole-binary / call-graph structural scans.
  */
+import { toU8 as toU8OrNull } from './common/scanner-input.js';
 import { autoRoleCounts } from './auto-scan-merge.js';
 import { scanArm64RmwFields } from './wasm-rmw-scanner.js';
 import { scanVtables, mergeVtableRuns } from './wasm-vtable-scanner.js';
@@ -1748,15 +1749,6 @@ const HEX_FIELD_RES_FLAG = Object.freeze({
 
 function align8(n) {
   return (n + 7) & ~7;
-}
-
-function toU8OrNull(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
 }
 
 function normalizeHelperEntries(helperTable) {

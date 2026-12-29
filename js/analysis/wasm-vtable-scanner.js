@@ -2,6 +2,7 @@
  * Architecture-independent C++ Vtable / RTTI scanner (WASM-accelerated with
  * identical chunked JS fallback and strict-overlap interval merge).
  */
+import { toU8 } from './common/scanner-input.js';
 import { autoMerge, VTABLE } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -18,13 +19,6 @@ const DEFAULT_MAX_OUT = 65536;
 const PAC_MASK_48 = 0x0000ffffffffffffn;
 const U64_MAX = 0xffffffffffffffffn;
 const TARGET_MASK_36 = 0xfffffffffn;
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
 
 function encodingFromFlags(flags) {
   if ((flags & 8) !== 0) return 'relative32';

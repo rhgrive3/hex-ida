@@ -2,6 +2,7 @@
  * ARM64 Read-Modify-Write (+ Clamp) field scanner.
  * WASM-accelerated via `hex_scan_arm64_rmw_fields` with 1:1 JS fallback parity.
  */
+import { toU8, normalizeEngineOpts, popcount8 } from './common/scanner-input.js';
 import { autoMerge, RMW } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -17,27 +18,10 @@ const MAX_BISECT_DEPTH = 12;
 const DEFAULT_MAX_OUT = 65536;
 const RMW_HIT_BYTES = 20;
 
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
-
 function isArm64Arch(arch) {
   if (arch == null || arch === '') return true;
   const norm = String(arch).trim().toLowerCase();
   return norm === '' || norm === 'arm64' || norm === 'aarch64' || norm === 'arm64e' || norm === 'arm64_32';
-}
-
-function normalizeEngineOpts(opts) {
-  if (!opts || typeof opts !== 'object') return null;
-  if (opts.engine != null && opts._engine == null) {
-    return { ...opts, _engine: opts.engine };
-  }
-  return opts;
 }
 
 function resolveWasmExports(opts, engineOpts) {
@@ -76,16 +60,6 @@ function resolveChunkSize(chunkSize) {
     return Math.min(SCRATCH_CHUNK_MAX, Math.max(16, aligned));
   }
   return SCRATCH_CHUNK_MAX;
-}
-
-function popcount8(v) {
-  let x = v & 0xFF;
-  let c = 0;
-  while (x) {
-    x &= (x - 1);
-    c++;
-  }
-  return c;
 }
 
 function makeOverlapKey(loadOff, storeOff) {

@@ -644,3 +644,19 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     assert.equal(abortBatches[0].some((m) => m.vaHex === '0x2000'), false);
   });
 });
+
+it('#10241 reports early termination once, before consuming any functions', async () => {
+  for (const aborted of [true, false]) {
+    const scanner = createHexSigAutoScanner({ hexSigIndex: new HexSigIndex() });
+    const progress = [];
+    const out = await scanner.run({
+      binaryMeta: { arch: 'unsupported' },
+      functions: [{ vaHex: '0x1000' }],
+      signal: aborted ? AbortSignal.abort() : new AbortController().signal,
+      onProgress: state => progress.push(state),
+    });
+    const status = aborted ? AUTO_ANALYSIS_STATUS.ABORTED : AUTO_ANALYSIS_STATUS.UNSUPPORTED_ARCH;
+    assert.deepEqual(progress, [{ phase: 'hexsig', status, completed: 0, total: 0 }]);
+    assert.deepEqual(out, { status, scanned: 0, named: 0, skippedNamed: 0, results: [], errors: [] });
+  }
+});
