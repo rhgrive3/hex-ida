@@ -259,7 +259,7 @@ void masked_loop() {
     for (int i = 0; i < n; ++i) {
       const auto* row = b.bytes() + out + i * 48;
       if (row[8] != 7 || !(row[10] & 32)) continue;
-      assert(row[9] == 4 && row[16] == 4 && row[28] == 4 && row[32] == 1 && row[33] == 2);
+      assert(row[9] == 4 && row[16] == 4 && row[28] == 4 && row[32] == 1 && row[33] == 2 && row[34] == 1 && row[35] == 1);
       return true;
     }
     return false;

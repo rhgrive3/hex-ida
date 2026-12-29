@@ -83,6 +83,7 @@ struct Value {
     mod : 4 = 0, x0_taint : 1 = 0, address : 1 = 0, negated : 1 = 0, mixed : 1 = 0, how : 5 = 0,
     factor : 4 = 0; // one-based argument in an FP product whose other operand is a load
 };
+constexpr U kUntouched = 15; // `factor` of a RejoinedNode; arguments go to 8
 inline bool same(const Value& a, const Value& b) {
   return a.x0_taint == b.x0_taint && a.factor == b.factor && a.generation == b.generation && a.mixed == b.mixed &&
     a.kind == b.kind && a.node == b.node && a.v == b.v && a.mod == b.mod && a.address == b.address &&
@@ -107,7 +108,7 @@ static_assert(kMaxNodes <= (1 << 13) && kMaxFunctionWords < (1 << 15) && sizeof(
 constexpr uint8_t kNodeUsesX1 = 1;
 struct Node { V off; uint16_t parent, next; uint8_t kind, selector, width, flags; };
 static_assert(sizeof(Node) == 16);
-enum NodeKind : uint8_t { GlobalSpace, ArgumentNode, ResultNode, LoadNode, ElemNode, ExpressionNode, ConstantNode, GlobalArrayNode, VersionNode, WidthNode, UnknownNode, ElementNode, MaskedNode };
+enum NodeKind : uint8_t { GlobalSpace, ArgumentNode, ResultNode, LoadNode, ElemNode, ExpressionNode, ConstantNode, GlobalArrayNode, VersionNode, WidthNode, UnknownNode, ElementNode, MaskedNode, RejoinedNode };
 constexpr U kSpills = 48;
 struct Spill { Value value; int32_t at; U width; };
 struct Frame { Spill entries[kSpills]; U count; };
@@ -737,7 +738,25 @@ struct Scanner {
   // EOR of two plain loads of one object, or of a changed value with its key.
   // Always marked Other, as every EOR: the bits identify no index or pointer.
   bool masked(Value& out, const Value& a, const Value& b) {
-    if (from(b, MaskedNode) && !from(a, MaskedNode)) { out = derived(b); return true; }
+    if (from(a, MaskedNode) != from(b, MaskedNode)) {
+      const Value& sum = from(a, MaskedNode) ? a : b;
+      const Value& key = from(a, MaskedNode) ? b : a;
+      out = derived(sum);
+      // Only the key of this very pair hides the changed value again.
+      const uint8_t changed = uint8_t((sum.mod & 7) | (sum.v ? AddConst : 0));
+      if (!changed || !from(key, LoadNode) || key.mod || key.v) return true;
+      const Node pair = work.nodes[sum.node], k = work.nodes[key.node];
+      const V first = pair.off & ((V(1) << 44) - 1), second = first + V(I(pair.off) >> 44);
+      if (k.parent != pair.parent || k.width != pair.width || pair.selector || (k.off != first && k.off != second)) return true;
+      // What happened before this EOR goes into the node; the value itself starts anew, so that
+      // ((a ^ key) + 1 ^ key) + 1 is seen to change once more before its store. Every other
+      // operation clears `factor` (derived, either, uncertain).
+      if (const U id = node(RejoinedNode, sum.node, k.off == first ? second : first, uint8_t(pair.width | changed << 4))) {
+        out.node = id; out.mod = Other; out.v = 0; out.factor = kUntouched;
+        if (sum.v == ~V(0)) out.how |= MinusOne;
+      }
+      return true;
+    }
     if (!from(a, LoadNode) || !from(b, LoadNode) || a.mod || b.mod || a.v || b.v) return false;
     const Node x = work.nodes[a.node], y = work.nodes[b.node];
     if (x.parent != y.parent || x.width != y.width || x.width < 4) return false;
@@ -748,6 +767,7 @@ struct Scanner {
   }
   // The joined value goes back into one of its two places.
   Value unmasked(Value v, U parent, V off, U self) const {
+    if (from(v, RejoinedNode)) { v.mod |= work.nodes[v.node].width >> 4; v.node = work.nodes[v.node].parent; }
     const auto& n = work.nodes[v.node];
     const V first = n.off & ((V(1) << 44) - 1);
     if (n.parent == parent && self && (off == first || off == first + V(I(n.off) >> 44))) v.node = self;
@@ -1198,7 +1218,7 @@ struct Scanner {
     if (target) s.regs.v[0] = s.regs.r[0];
   }
   // A value that came out of memory or a getter, not one the caller handed in.
-  bool kept(const Value& v) const { return from(v, LoadNode) || from(v, ElementNode) || from(v, ResultNode) || from(v, MaskedNode); }
+  bool kept(const Value& v) const { return from(v, LoadNode) || from(v, ElementNode) || from(v, ResultNode) || from(v, MaskedNode) || from(v, RejoinedNode); }
   bool from(const Value& v, NodeKind kind) const { return v.kind == Field && work.nodes[v.node].kind == kind; }
   uint8_t amount(const Value& v, How how) const {
     if (!from(v, ArgumentNode) && !v.factor) return 0;
@@ -1352,16 +1372,20 @@ struct Scanner {
         } else if (m.store) {
           const U self = node(LoadNode, n, off, uint8_t(each));
           Value v = m.rmw ? atomic(self, m, i != 0) : m.vector ? s.regs.v[r] : reg(r);
-          // The joined value itself changed, and its places stay known.
-          const Value joined = v;
-          const bool rejoined = from(v, MaskedNode) && (v = unmasked(v, n, off, self)).node == self && self &&
-            (v.mod & (Add | Subtract | AddConst));
+          // REG-MEMBER-REJOINED (tests/member-masked-value.test.mjs): 10 ^ 3 joined, plus 2, stored as a plain
+          // 12 beside the key 3 is no pair any more (12 ^ 3 = 15). The two places stay known only when the
+          // changed value met its own key again and goes where the other half was. Otherwise: a plain update.
+          Value joined = v;
+          const bool rejoined = from(v, RejoinedNode) && v.mod == Other && !v.v && v.factor == kUntouched &&
+            work.nodes[v.node].off == off && (work.nodes[v.node].width & 15) == each;
+          if (rejoined) { joined.mod |= work.nodes[v.node].width >> 4; joined.node = work.nodes[v.node].parent; }
+          if (from(v, MaskedNode) || from(v, RejoinedNode)) v = unmasked(v, n, off, self);
           uint8_t mod = Unrelated;
           if (v.kind == Field && self && v.node == self) mod = v.v ? uint8_t(v.mod | AddConst) : v.mod;
           else if (v.kind == Field && v.mod) mod = Derived;
           else if (v.kind == Const) mod = Literal;
           else if (v.kind == Field && work.nodes[v.node].kind == ArgumentNode) mod = FromArg;
-          if (form && rejoined) { use(joined.node, nullptr, site, each, false); use(joined.node, &joined, site, each, false); }
+          if (form && rejoined && v.node == self && self) { use(joined.node, nullptr, site, each, false); use(joined.node, &joined, site, each, false); }
           else if (form) use(self, &v, site, each, m.vector);
           access(site, true, n, off, each, m.vector, mod);
         }
@@ -1907,6 +1931,10 @@ struct Scanner {
       r->text[8] = uint8_t(base_parameter(n.parent));
       r->text[9] = n.selector;                                         // 1: the lower half back to front, 2: the upper
       HexArm64MemAccess m;
+      // The object behind an argument, and not its first bytes: add(encrypted_int*, n) of battlecats
+      // (0x100458C7C) gets the address of the value itself, for XP, items and more. x0 + 0 is no place
+      // then, and the headline for the level became that helper (REG-MEMBER-MASKED).
+      r->text[11] = r->text[8] && masked_place(n) > 0;
       r->text[10] = !(hex_arm64_memory_access(in.code[first + u.site], &m) && m.store); // the site calls the setter
     }
 #endif

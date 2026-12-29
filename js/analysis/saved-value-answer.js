@@ -42,10 +42,9 @@ function savedPlace(candidate, items, timers) {
     // REG-MEMBER-MASKED (tests/member-masked-value.test.mjs): a value kept XORed with a key has no
     // plain store, so the search for a place answered with an unrelated counter. Where both halves
     // are is known here, and a text beside the calls of its writer names it. That is no key: never "likely".
-    // add(encrypted_int*, n) of battlecats (0x100458C7C) gets the address of the value itself, for XP, items
-    // and more: x0 + 0 is no place then, and the headline for the level became that helper.
+    // Whether the two halves are a place that can answer is the engine's word (member_scan.cpp).
     const mask = reason.code === 'value-form' && d?.text && !d.delegated && (d.adds || d.subtracts) ? d.masked : null;
-    if (mask?.parameter && mask.offset > 0n) return { item:{ key:null, mask, place:{ base:0n, register:`x${mask.parameter - 1}`, offset:mask.offset, size:mask.size, indirect:false },
+    if (mask?.place) return { item:{ key:null, mask, place:{ base:0n, register:`x${mask.parameter - 1}`, offset:mask.offset, size:mask.size, indirect:false },
       uses:[{ addr:candidate.addr, site:d.site, points:reason.points, writes:true, setter:mask.setter, serializer:false }] }, reason };
     if (reason.code !== 'state-key' || !d?.writes || d.serializer) continue;
     const item = items.find(row => row.place && row.key === d.key && row.uses.some(use => use.site === d.site));

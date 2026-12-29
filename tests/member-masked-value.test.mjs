@@ -45,7 +45,7 @@ test('REG-MEMBER-MASKED-LOOP: bytes joined with a reversed key, plus an amount, 
   const rows = await forms(p => { setter(p); earn(p); });
   assert.deepEqual(rows.map(r => r.name), ['earn']);
   assert.deepEqual([rows[0].detail.adds, rows[0].detail.subtracts], [true, false]);
-  assert.deepEqual(rows[0].detail.masked, { parameter:1, offset:4n, key:8n, size:4, reversed:2, setter:true });
+  assert.deepEqual(rows[0].detail.masked, { parameter:1, offset:4n, key:8n, size:4, reversed:2, setter:true, place:true });
 });
 
 test('REG-MEMBER-MASKED: two words of one object joined, changed and handed to its setter', async () => {
@@ -56,9 +56,32 @@ test('REG-MEMBER-MASKED: two words of one object joined, changed and handed to i
     // The same key joins the new value again.
     p.fn('inlined', code(addw(8, 8, 1), op.ldrw(9, 0, 0x48), eorw(8, 9, 8), op.strw(8, 0, 0x40), op.ret)); });
   assert.deepEqual(rows.map(r => r.name).sort(), ['inlined', 'virtual']);
-  assert.deepEqual(rows.find(r => r.name === 'virtual').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0, setter:true });
-  assert.deepEqual(rows.find(r => r.name === 'inlined').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0, setter:false });
+  assert.deepEqual(rows.find(r => r.name === 'virtual').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0, setter:true, place:true });
+  assert.deepEqual(rows.find(r => r.name === 'inlined').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0, setter:false, place:true });
   for (const row of rows) assert.equal(row.detail.adds, true, row.name);
+});
+
+test('REG-MEMBER-REJOINED: a changed value stored without its own key is a plain update', async () => {
+  const code = (...tail) => [op.ldrw(8, 0, 0x40), op.ldrw(9, 0, 0x48), eorw(8, 8, 9), addw(8, 8, 1), ...tail, op.ret];
+  const rows = await forms(p => {
+    p.fn('plain', code(op.strw(8, 0, 0x40)));                                                // 10 ^ 3 + 2 = 12, and 12 ^ 3 is 15
+    p.fn('otherKey', code(op.ldrw(9, 0, 0x50), eorw(8, 8, 9), op.strw(8, 0, 0x40)));
+    p.fn('overKey', code(eorw(8, 8, 9), op.strw(8, 0, 0x48)));                               // the key's own place
+    p.fn('again', code(eorw(8, 8, 9), addw(8, 8, 1), op.strw(8, 0, 0x40)));                  // changed after it was hidden
+    p.fn('againBy1', code(eorw(8, 8, 9), op.addw(8, 8, 1), op.strw(8, 0, 0x40)));
+    p.fn('turned', code(eorw(8, 8, 9), eorw(8, 8, 3), op.strw(8, 0, 0x40)));
+    p.fn('half', code(eorw(8, 8, 9), (0x53017c00 | 8 << 5 | 8) >>> 0, op.strw(8, 0, 0x40)));  // LSR W8,W8,#1
+    p.fn('kept', code(eorw(8, 8, 9), op.strw(8, 0, 0x40)));
+    p.fn('swapped', code(op.ldrw(10, 0, 0x40), eorw(8, 10, 8), op.strw(8, 0, 0x48)));       // the first half is the key as well
+  });
+  assert.deepEqual(rows.filter(r => r.detail.masked).map(r => r.name).sort(), ['kept', 'swapped']);
+  // Still an update of the field that is written.
+  assert.equal(rows.find(r => r.name === 'plain').detail.adds, true);
+});
+
+test('REG-MEMBER-MASKED: the address of the value itself is no place', async () => {
+  const [row] = await forms(p => { setter(p); earn(p, 'earn', { value:0, last:7 }); });
+  assert.deepEqual([row.detail.masked.offset, row.detail.masked.key, row.detail.masked.place], [0n, 4n, false]);
 });
 
 test('REG-MEMBER-MASKED: hashes, copies, comparisons and other objects are no encrypted value', async () => {
@@ -156,7 +179,7 @@ test('a masked value is the place of the answer, never a likely one, and its cal
   assert.deepEqual([savedPlace(pin.top).write, savedPlace(pin.top).storeCall], [null, call]);
   assert.equal(pin.top.masked.callers[0].addr, input.at.get('battle'));
   // The address of the value itself, shared by every encrypted number, is no place.
-  const own = [{ ...ranked[0], reasons:[{ ...ranked[0].reasons[0], detail:{ ...lead.detail, masked:{ ...lead.detail.masked, offset:0n, key:4n } } }] }];
+  const own = [{ ...ranked[0], reasons:[{ ...ranked[0].reasons[0], detail:{ ...lead.detail, masked:{ ...lead.detail.masked, offset:0n, key:4n, place:false } } }] }];
   assert.equal(preferSavedValue(counter, goal, own, {}), counter);
   // An answer that is already likely stays, and so does one without a text beside a call.
   const likely = { ...counter, verdict:VERDICT.LIKELY };

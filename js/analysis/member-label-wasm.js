@@ -65,7 +65,7 @@ export class MemberLabelIndex extends StateKeyScan {
     /** Functions with the form of a value update, best first. No text is involved. */
     this.shapes = Object.freeze([]);
     this.forms = new Rows(SHAPE);
-    /** Forms of a value kept XORed with a key: where both halves are. @type {Map<number, {parameter:number, offset:bigint, key:bigint, size:number, reversed:number, setter:boolean}>} */
+    /** Forms of a value kept XORed with a key: where both halves are. @type {Map<number, {parameter:number, offset:bigint, key:bigint, size:number, reversed:number, setter:boolean, place:boolean}>} */
     this.masks = new Map();
     /** How many functions call each function directly. */
     this.callers = new Uint32Array(0);
@@ -207,7 +207,7 @@ export class MemberLabelIndex extends StateKeyScan {
         if (forms.count >= MAX_SHAPES) { this.dropRow(); return; }
         const how = view.getUint8(at + 10), offset = view.getBigUint64(at + 16, true);
         const setter = !!view.getUint8(at + 34);
-        if (how & 32) this.masks.set(forms.count, { setter, parameter:view.getUint8(at + 32), offset, key:offset + BigInt(view.getUint32(at + 28, true)), size:view.getUint8(at + 9), reversed:view.getUint8(at + 33) });
+        if (how & 32) this.masks.set(forms.count, { setter, place:!!view.getUint8(at + 35), parameter:view.getUint8(at + 32), offset, key:offset + BigInt(view.getUint32(at + 28, true)), size:view.getUint8(at + 9), reversed:view.getUint8(at + 33) });
         const to = forms.push(), out = forms.view;
         out.setUint32(to, fn, true);
         out.setUint32(to + 4, view.getUint32(at + 4, true), true);
