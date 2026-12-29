@@ -1065,12 +1065,7 @@
     {
       "path": "tests/objc-issues-2373-2374-2375.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - \\#2374 runtime facade propagates arm64e chained-pointer decoding to categories and protocols",
-        "owner": "WO-5",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/objc-metadata.mjs",
@@ -2619,12 +2614,7 @@
     {
       "path": "tests/reopened-metadata-runtime-contracts.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Swift metadata pages must be background priority",
-        "owner": "WO-5",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/scpa/swift-generic.test.mjs",

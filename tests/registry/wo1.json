@@ -1000,32 +1000,17 @@
     {
       "path": "tests/compiler-truth/extended.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/compiler-truth/language-matrix.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/compiler-truth/run-core.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/decompile-cfg.mjs",
@@ -1800,12 +1785,7 @@
     {
       "path": "tests/v6-clean-view-ui.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: showDecompiler copy button must copy the active view text (Clean View or raw)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-mini-arm64-emu-fp-simd.test.mjs",

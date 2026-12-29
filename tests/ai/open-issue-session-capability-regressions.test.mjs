@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { AIRuntime } from '../../js/ai/runtime.js';
 import { EvidenceStore } from '../../js/ai/evidence.js';
 import { HypothesisStore } from '../../js/ai/hypothesis.js';
-import { InvestigationSessionStore } from '../../js/ai/session-core/index.js';
+import { InvestigationSessionStore, createProjectSessionPersistence } from '../../js/ai/session-core/index.js';
 import { createCapabilityCatalog } from '../../js/ai/capabilities/catalog.js';
 import { createCapabilityExecutor } from '../../js/ai/capabilities/executor.js';
 
@@ -24,7 +24,13 @@ import { createCapabilityExecutor } from '../../js/ai/capabilities/executor.js';
   };
 
   assert.equal(new EvidenceStore([savedEvidence]).get('ev_saved')?.status, 'supported');
-  const persistedSession = new InvestigationSessionStore().register(session);
+  // #8687: registration alone cannot confer verified status. Exercise
+  // the project save/load boundary before restoring confirmed findings.
+  const registered = new InvestigationSessionStore().register(session);
+  assert.equal(new EvidenceStore().restorePersistedConfirmed(registered.confirmedFindings).get('ev_saved')?.status, 'supported');
+  const persistence = createProjectSessionPersistence({});
+  await persistence.save(session);
+  const persistedSession = await new InvestigationSessionStore({ persistence }).get(session.id);
   const restoredDirect = new EvidenceStore().restorePersistedConfirmed(persistedSession.confirmedFindings);
   assert.equal(restoredDirect.get('ev_saved')?.status, 'verified');
 

@@ -15,9 +15,6 @@ globalThis.Worker=ControlledWorker;
 
 const { Backend }=await import('../js/backend.js');
 const backend=new Backend();
-const legacy=workers.find((w)=>/worker\.js/.test(w.url)&&!/platform/.test(w.url));
-const platform=workers.find((w)=>/platform\/worker\.js/.test(w.url));
-assert.ok(legacy&&platform,'backend must create legacy and platform workers');
 const tick=()=>new Promise((resolve)=>setTimeout(resolve,0));
 const find=(worker,predicate)=>worker.sent.find((m)=>predicate(m));
 
@@ -31,10 +28,16 @@ let staleA=null;
 const openA=backend.open(fileA);
 const openAObserved=openA.catch((error)=>{staleA=error;return null;});
 await tick();
-const detectA=find(platform,(m)=>m.t==='detect'&&m.file===fileA);
-assert.equal(detectA.epoch,1);
-platform.reply(detectA,{formatId:'macho'});
+// #2516: the first platform open also detects the format. Both workers
+// are lazy, and only Mach-O starts a second, legacy open.
+const platform=backend.platformWorker;
+assert.ok(platform && workers.includes(platform));
+const platformOpenA=find(platform,(m)=>m.t==='open'&&m.file===fileA);
+assert.equal(platformOpenA.epoch,1);
+platform.reply(platformOpenA,{formatId:'macho',detection:{formatId:'macho'}});
 await tick();
+const legacy=backend.legacyWorker;
+assert.ok(legacy && legacy!==platform && workers.includes(legacy));
 const legacyOpenA=find(legacy,(m)=>m.t==='open'&&m.file===fileA);
 assert.equal(legacyOpenA.epoch,1);
 
@@ -43,17 +46,14 @@ assert.equal(legacyOpenA.epoch,1);
 // epoch 2, effectively borrowing B's validity and potentially committing A last.
 const openB=backend.open(fileB);
 await tick();
-const detectB=find(platform,(m)=>m.t==='detect'&&m.file===fileB);
-assert.equal(detectB.epoch,2);
-platform.reply(detectB,{formatId:'pe'});
-await tick();
+assert.equal(platform.sent.some((m)=>m.t==='detect'),false);
 const platformOpenB=find(platform,(m)=>m.t==='open'&&m.file===fileB);
 assert.equal(platformOpenB.epoch,2);
 
 legacy.reply(legacyOpenA,{format:'Mach-O 64-bit',slices:[],raw:{id:'raw'}});
 await openAObserved;
 assert.equal(staleA?.stale,true,'superseded open must reject as stale');
-assert.equal(platform.sent.some((m)=>m.t==='open'&&m.file===fileA),false,'stale A must not dispatch another open under B epoch');
+assert.equal(platform.sent.filter((m)=>m.t==='open'&&m.file===fileA).length,1,'stale A must not dispatch another open under B epoch');
 
 platform.reply(platformOpenB,{formatId:'pe',capability:{architecture:'x86_64'},slices:[],raw:{id:'raw'}});
 const resultB=await openB;
@@ -68,7 +68,6 @@ assert.equal(backend.formatId,'pe');
 // let the old analysis return under the new epoch.
 {
   const analysisBackend=new Backend();
-  const legacyAnalysisWorker=workers[workers.length-2];
   let releaseRead=null;
   const fakeFile={
     size:8,
@@ -79,9 +78,12 @@ assert.equal(backend.formatId,'pe');
   analysisBackend.platformInfo={normalizedDyldTruth:false};
   analysisBackend.legacyInfo={platform:{}};
   let staleAnalysis=null;
-  const analysis=analysisBackend.analyze(0);
+  // The compatibility route performs the asynchronous chained-import read.
+  const analysis=analysisBackend.analyze(0,{route:'current'});
   const observed=analysis.catch((error)=>{staleAnalysis=error;return null;});
   await tick();
+  const legacyAnalysisWorker=analysisBackend.legacyWorker;
+  assert.ok(legacyAnalysisWorker);
   const request=find(legacyAnalysisWorker,(m)=>m.t==='analyze'&&m.sliceIndex===0);
   assert.ok(request);
   legacyAnalysisWorker.reply(request,{
