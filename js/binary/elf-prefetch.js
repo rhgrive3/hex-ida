@@ -59,7 +59,12 @@ function vaToOffset(segments, va, size = 1) {
   return null;
 }
 
-class PrefetchBudgetExceeded extends Error {}
+class PrefetchBudgetExceeded extends Error {
+  constructor(message, offset, length, readAhead = 0) {
+    super(message);
+    this.pending = { offset, length, readAhead };
+  }
+}
 
 export async function prefetchELFRanges(source, prefix, options = {}) {
   return (await prefetchELFMetadata(source, prefix, options)).chunks;
@@ -74,7 +79,7 @@ export async function prefetchELFMetadata(source, prefix, options = {}) {
     // REG-ELF-PREFETCH-PARTIAL (tests/performance/large-file-stability.test.mjs):
     // Four reads can fetch the ELF tables but leave no room for .shstrtab.
     // Returning the tables lets the parser spend its own reads on missing data.
-    if (error instanceof PrefetchBudgetExceeded) return { chunks: preloadedChunks, partial: true };
+    if (error instanceof PrefetchBudgetExceeded) return { chunks: preloadedChunks, partial: true, pending: error.pending };
     throw error;
   }
 }
@@ -93,13 +98,13 @@ async function collectELFRanges(source, prefix, options, preloadedChunks) {
   if (prefix && prefix.byteLength > 0 && prefix.byteLength <= maxCachedBytes) {
     preloadedChunks.push({ offset: 0n, bytes: prefix });
   }
-  const readChunk = async (off, len) => {
+  const readChunk = async (off, len, readAhead = 0) => {
     // REG-ELF-PREFETCH-READS (tests/performance/large-file-stability.test.mjs):
     // a 256 KiB table on a 64-byte source took 4096 reads against a budget
     // of four. Reserve all physical reads before allocating or starting it.
     const pages = Math.ceil(len / maxReadLimit);
-    if (pages > maxPrefetchReads - readsUsed) throw new PrefetchBudgetExceeded('ELF prefetch read budget exceeded');
-    if (len > 0 && metaBytesRead + len > maxCachedBytes) throw new PrefetchBudgetExceeded('ELF prefetch byte budget exceeded');
+    if (pages > maxPrefetchReads - readsUsed) throw new PrefetchBudgetExceeded('ELF prefetch read budget exceeded', off, len, readAhead);
+    if (len > 0 && metaBytesRead + len > maxCachedBytes) throw new PrefetchBudgetExceeded('ELF prefetch byte budget exceeded', off, len);
     readsUsed += pages;
     metaBytesRead += len;
     const bytes = await readBoundedRange(source, off, len, signal, maxReadLimit);
@@ -177,11 +182,32 @@ async function collectELFRanges(source, prefix, options, preloadedChunks) {
     shstrndx = extendedSection0.link;
   }
 
+  const GAP_MERGE_THRESHOLD = 64 * 1024;
   const segments = [];
   let programHeaderBytes = null;
+  let programReadAhead = 0;
   const phTableSize = phnum * phentsize;
+  const shTableSize = shnum * shentsize;
+  const hasSectionTable = shoff !== 0n && shentsize >= minSection && shnum > 0 && shnum <= 100000
+    && Number.isSafeInteger(shTableSize) && shTableSize > 0 && shTableSize <= maxCachedBytes
+    && shoff + BigInt(shTableSize) <= source.size;
   if (phoff !== 0n && phentsize >= minProgram && phnum > 0 && phnum <= 100000 && Number.isSafeInteger(phTableSize) && phTableSize > 0 && phTableSize <= maxCachedBytes && phoff + BigInt(phTableSize) <= source.size) {
-    programHeaderBytes = await readChunk(phoff, phTableSize);
+    // REG-ELF-READ-AHEAD (tests/performance/large-file-stability.test.mjs):
+    // .dynstr at 0x120 and .shstrtab at 0x520 cannot share a 1024-byte
+    // read. If the rest of the file won't fit in the next window, use
+    // spare space in the final prefetch read for the gap before shoff.
+    // Reserve room for the section table and never add a physical read.
+    if (hasSectionTable && readsUsed + 1 === maxPrefetchReads) {
+      const phEnd = phoff + BigInt(phTableSize);
+      const gap = shoff - phEnd;
+      const remaining = maxCachedBytes - metaBytesRead - phTableSize;
+      const spare = Math.min(maxReadLimit - phTableSize, remaining - shTableSize);
+      if (spare > 0 && gap > 0n && gap < GAP_MERGE_THRESHOLD
+        && source.size - phEnd > Math.min(maxReadLimit, remaining)) {
+        programReadAhead = Math.min(Number(gap), spare);
+      }
+    }
+    programHeaderBytes = await readChunk(phoff, phTableSize + programReadAhead);
     const pr = new ByteView(programHeaderBytes, { littleEndian });
     for (let i = 0; i < phnum; i++) {
       const p = i * phentsize;
@@ -211,9 +237,8 @@ async function collectELFRanges(source, prefix, options, preloadedChunks) {
 
   const sections = [];
   let sectionHeaderBytes = null;
-  const shTableSize = shnum * shentsize;
-  if (shoff !== 0n && shentsize >= minSection && shnum > 0 && shnum <= 100000 && Number.isSafeInteger(shTableSize) && shTableSize > 0 && shTableSize <= maxCachedBytes && shoff + BigInt(shTableSize) <= source.size) {
-    sectionHeaderBytes = await readChunk(shoff, shTableSize);
+  if (hasSectionTable) {
+    sectionHeaderBytes = await readChunk(shoff, shTableSize, programReadAhead);
     const sr = new ByteView(sectionHeaderBytes, { littleEndian });
     for (let i = 0; i < shnum; i++) {
       const p = i * shentsize;
@@ -619,7 +644,6 @@ async function collectELFRanges(source, prefix, options, preloadedChunks) {
 
   // Coalesce intervals
   // Any gap < 64 KiB should be merged!
-  const GAP_MERGE_THRESHOLD = 64 * 1024;
   const mergeSortedSpans = (left, right) => {
     if (right.length === 0) return left;
     if (left.length === 0) return right;

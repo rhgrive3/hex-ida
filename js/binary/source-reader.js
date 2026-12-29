@@ -379,16 +379,27 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           }
           if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
           let requestLimit = Math.min(desiredRead, budgetRemaining);
-          // REG-ELF-PREFIX-WINDOW (tests/performance/large-file-stability.test.mjs):
-          // With e_phoff=0xc0 the first gap ends before the program
-          // header. Align to the gap containing the section-table miss
-          // at 0x280 so a two-read budget also covers imports at 0x120.
+          // REG-ELF-PREFIX-WINDOW / REG-ELF-READ-AHEAD
+          // (tests/performance/large-file-stability.test.mjs): a four-byte
+          // section miss at 0x280 also reads ahead to .shstrtab at 0x520.
+          // Moving back to 0xf8 must not lose the end of that window.
           if (options.partialPrefetch && reads === 1) {
             const gap = sparse.missingSpanAt(cursor);
-            if (gap && span.end - gap.start <= BigInt(requestLimit)) {
-              cursor = gap.start;
-              const available = gap.end - cursor;
-              if (available < BigInt(requestLimit)) requestLimit = Number(available);
+            if (gap) {
+              // If another full window would consume the entire cache,
+              // count bytes already prefetched toward this window while
+              // still allowing room for the whole pending table.
+              const pending = options.partialPrefetch;
+              if (pending.readAhead && cursor === pending.offset && requestLimit === budgetRemaining) {
+                const needed = Math.max(wantedByParser, pending.length, desiredRead - pending.readAhead);
+                requestLimit = Math.min(requestLimit, needed);
+              }
+              const limit = BigInt(requestLimit);
+              const requestedEnd = cursor + limit < gap.end ? cursor + limit : gap.end;
+              if (gap.start + limit >= span.end) {
+                cursor = gap.start + limit >= requestedEnd ? gap.start : requestedEnd - limit;
+              }
+              requestLimit = Number(requestedEnd - cursor);
             }
           }
           // A one-byte parser miss still gets a bounded read-ahead window.

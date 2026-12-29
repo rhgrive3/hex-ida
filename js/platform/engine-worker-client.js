@@ -392,10 +392,12 @@ export function createEngineClient({
     // A DataView tagged BinaryWindow must keep its byte window. The native
     // getter ignores custom tags and returns undefined only for DataViews
     // among ArrayBuffer views, including those from other realms.
+    // REG-WORKER-FOREIGN-U8 (same test): a foreign Uint8Array can span
+    // a local buffer. Only local byte views opt into transferring it.
     const kind = ArrayBuffer.isView(bytes) ? TYPED_ARRAY_KIND.call(bytes) : null;
     const view = kind === undefined
       ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()
-      : kind === 'Uint8Array' ? bytes : new Uint8Array(bytes);
+      : kind === 'Uint8Array' && bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     // Snapshot retained bytes; the caller may later mutate or transfer its view.
     // Only the non-retained path transfers the caller's buffer to the Worker.
     const snapshot = retainForRespawn ? new Uint8Array(view) : null;

@@ -94,13 +94,13 @@ export async function parseELFSource(input, opts = {}, _prefix = null, rangeOpti
 async function parseELFSourceWithPrefix(source, opts, prefix, rangeOptions) {
   const ranges = withSignal(rangeOptions, opts.signal);
   let initial = [{ offset: 0n, bytes: prefix }];
-  let partialPrefetch = false;
+  let partialPrefetch = null;
   if (rangeOptions.prefetch !== false && opts.prefetch !== false) {
     try {
-      const { chunks, partial } = await prefetchELFMetadata(source, prefix, ranges);
+      const { chunks, pending } = await prefetchELFMetadata(source, prefix, ranges);
       if (chunks.length) {
         initial = chunks;
-        partialPrefetch = partial;
+        partialPrefetch = pending;
       }
     } catch (error) {
       // Budget exhaustion returns partial ranges. Only retry failed probes,

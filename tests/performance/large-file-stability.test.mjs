@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { asByteSource, openBinarySource } from '../../js/binary/index.js';
+import { parseSourceRanges } from '../../js/binary/source-reader.js';
 import { readBoundedRange } from '../../js/binary/source.js';
 import { prefetchELFRanges } from '../../js/binary/elf-prefetch.js';
 import { createEngineClient } from '../../js/platform/engine-worker-client.js';
@@ -61,6 +62,69 @@ for (const [maxReads, maxCachedBytes, phoff = 0x40] of [[1, 2048], [2, 2048], [3
     }
   });
 }
+
+test('REG-ELF-READ-AHEAD a partial seed cannot displace the last byte of a requested window', async () => {
+  const bytes = new Uint8Array(0x2000);
+  bytes[0x67f] = 42;
+  const source = asByteSource(bytes, { maxReadLength: 1024 });
+  const image = await parseSourceRanges(source, sparse => {
+    sparse.viewAt(0x280n, 4);
+    const last = sparse.subarray(0x67fn, 0x680n)[0];
+    return { last, metadata: {}, attachSource() {} };
+  }, {}, {
+    initial: [{ offset: 0xc0n, bytes: bytes.slice(0xc0, 0xf8) }],
+    partialPrefetch: { offset: 0x280n, length: 384, readAhead: 0 }, maxReads: 1, maxCachedBytes: 2048,
+  });
+  assert.equal(image.last, 42);
+  assert.equal(image.metadata.sourceReads.requests, 1);
+});
+
+function relocatedElfFixture(shstrtab, dynsym) {
+  const bytes = new Uint8Array(0x2000);
+  bytes.set(makeElf64Fixture());
+  const dv = new DataView(bytes.buffer);
+  bytes.copyWithin(0xc0, 0x40, 0x40 + 56);
+  bytes.fill(0, 0x40, 0x40 + 56);
+  dv.setBigUint64(32, 0xc0n, true);
+  for (const [index, offset] of [[5, shstrtab], [3, dynsym]]) {
+    const section = 0x280 + index * 64;
+    const start = Number(dv.getBigUint64(section + 24, true));
+    if (start === offset) continue;
+    const length = Number(dv.getBigUint64(section + 32, true));
+    bytes.copyWithin(offset, start, start + length);
+    bytes.fill(0, start, start + length);
+    dv.setBigUint64(section + 24, BigInt(offset), true);
+  }
+  return bytes;
+}
+
+test('REG-ELF-READ-AHEAD leaves cache for the next table after a short prefetch', async () => {
+  const image = await openBinarySource(relocatedElfFixture(0x520, 0x160), {
+    source: { maxReadLength: 800 }, ranges: { maxReads: 2, maxCachedBytes: 1024 },
+  });
+  assert.equal(image.imports[0]?.name, 'puts');
+  assert.ok(image.metadata.sourceReads.cachedBytes <= 1024);
+  assert.equal(image.metadata.sourceReads.cacheBudgetExhausted, false);
+});
+
+test('REG-ELF-READ-AHEAD preserves the section name table and distant dynamic symbols', async () => {
+  const bytes = relocatedElfFixture(0x520, 0x1000);
+  const reads = [];
+  const image = await openBinarySource({
+    size: bytes.length, maxReadLength: 1024,
+    async read(offset, length) {
+      reads.push([Number(offset), length]);
+      return bytes.slice(Number(offset), Number(offset) + length);
+    },
+  }, { ranges: { maxReads: 2, maxCachedBytes: 2048 } });
+  assert.equal(image.imports[0]?.name, 'puts');
+  const stats = image.metadata.sourceReads;
+  assert.equal(stats.cacheBudgetExhausted, false);
+  assert.ok(stats.requests <= 2 && stats.cachedBytes <= 2048);
+  assert.ok(reads.length <= 5 && reads.every(([, length]) => length <= 1024));
+  assert.ok(reads.some(([start, length]) => start <= 0x280 && start + length >= 0x520 + 42),
+    'section headers and .shstrtab must fit in one read');
+});
 
 test('REG-ELF-PREFETCH-PARTIAL preserves a split section table at EOF for the fallback parser', async () => {
   const bytes = makeElf64Fixture();
@@ -207,6 +271,23 @@ for (const [kind, tag, expected] of [
     }
   });
 }
+
+test('REG-WORKER-FOREIGN-U8 copies a foreign view spanning a local ArrayBuffer', async () => {
+  const capture = captureWorkerLoads();
+  try {
+    const buffer = Uint8Array.of(1, 2, 3, 4).buffer;
+    const input = runInNewContext('new Uint8Array(buffer)', { buffer });
+    assert.equal(input instanceof Uint8Array, false);
+    assert.equal(input.buffer, buffer);
+    assert.equal((await capture.client.loadBinary('foreign-u8', input)).ok, true);
+    assert.deepEqual([...capture.received], [1, 2, 3, 4]);
+    assert.equal(buffer.detached, false);
+    input.fill(0);
+    assert.deepEqual([...capture.received], [1, 2, 3, 4]);
+  } finally {
+    await capture.client.dispose();
+  }
+});
 
 test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching their parent', async () => {
   const capture = captureWorkerLoads();
