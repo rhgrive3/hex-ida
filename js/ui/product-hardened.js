@@ -17,6 +17,7 @@ import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
+import { inferredNameAt, inferredGrounds } from './inferred-name.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -416,6 +417,23 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
   s.body.append(content);
 
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): the overview
+  // showed neither the name the engine inferred for sub_1001A61B4 nor why.
+  let addressRow = null, inferredRows = [];
+  const syncInferredName = () => {
+    for (const node of inferredRows.splice(0)) node.remove();
+    const inferred = inferredNameAt(app, address);
+    if (!inferred || !addressRow) return;
+    const name = listRow({ title:text('推定名', 'Inferred name'), meta:inferred.name, mono:true });
+    name.classList.add('ui-inferred-fact');
+    const grounds = h('details', 'ui-raw-symbol ui-inferred-grounds');
+    grounds.append(h('summary', null, text('推定名の根拠', 'Why this name')),
+      ...inferredGrounds(inferred).map(line => h('p', null, line)));
+    inferredRows = [name, grounds];
+    addressRow.after(name, grounds);
+  };
+  document.addEventListener('hex:wasm-analysis-updated', syncInferredName);
+
   const signal = signalOf(meta);
   let overviewController = null;
   const loadOverview = async () => {
@@ -448,7 +466,9 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.root.classList.add('ui-facts');
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
-      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      addressRow = listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true });
+      facts.body.append(addressRow);
+      syncInferredName();
       // The address is in the heading; the size is what the counts leave open.
       if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
       const raw = app.symbols?.nameAt?.(address);
@@ -557,7 +577,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 function indexSummary(app) {

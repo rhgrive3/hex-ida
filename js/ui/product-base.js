@@ -80,6 +80,7 @@ import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
+import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -3179,8 +3180,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
           row.classList.add('ui-index-function');
-          row.title = [title, addressText(itemAddr), meta].filter(Boolean).join(' · ');
-          if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
+          const inferred = inferredForRow(app, item);
+          if (inferred) {
+            row.classList.add('has-inferred');
+            row.querySelector('.ui-list-row-title')?.replaceChildren(h('span', 'ui-fn-symbol', title), h('span', 'ui-inferred-name', inferredText(inferred)));
+          }
+          row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta].filter(Boolean).join(' · ');
+          if (isUnnamed(item.name)) row.classList.add('is-unnamed');
           // REG-EXPLORER-SIZE: the desktop size column and bar must use the
           // same bounded gap as the sort, including when a region ends first.
           const span = item.size ?? item.estimatedSize;
@@ -3774,6 +3780,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): said beside every view,
+  // below the symbol and never in its place. The names arrive after the screen.
+  const inferredNote = h('p', 'ui-hint ui-inferred-note');
+  const syncInferredNote = () => {
+    const inferred = inferredNameAt(app, addr);
+    inferredNote.hidden = !inferred;
+    if (!inferred) return;
+    inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
+    inferredNote.title = inferredGrounds(inferred).join('\n');
+  };
+  syncInferredNote();
+  s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
     if (next === 'assembly') {
       /* From pseudo-C, open the line the reader is on, and remember it so
@@ -3910,6 +3928,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
+  document.addEventListener('hex:wasm-analysis-updated', syncInferredNote);
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
@@ -6213,6 +6232,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
+      document.removeEventListener('hex:wasm-analysis-updated', syncInferredNote);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
@@ -8291,6 +8311,9 @@ export function installProductUI(app, { beforeStart } = {}) {
   };
   const onFunctionsChanged = () => { functionSidebar.invalidate(); fileMap.invalidate(); };
   document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
+  // The inferred names come with this event, after the list was drawn.
+  const onInferredNames = () => functionSidebar.invalidate();
+  document.addEventListener('hex:wasm-analysis-updated', onInferredNames);
   document.addEventListener('hex:source-list', syncFunctionSidebar);
   document.addEventListener('hex:notes-attached', onFunctionsChanged);
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
@@ -9439,6 +9462,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
+    document.removeEventListener('hex:wasm-analysis-updated', onInferredNames);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
     document.removeEventListener('hex:source-list', syncFunctionSidebar);

@@ -476,6 +476,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   const fnHits = [];
   const extHits = [];
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): "coin" is in about
+  // 100 inferred names of bainary-test and in 60 texts. Counted as functions,
+  // they hid the texts, so an inferred name is a hit of its own, after others.
+  const inferredHits = [];
   if (hasFile && typeof deps.matchingFunctionItems === 'function') {
     const fns = await deps.matchingFunctionItems(app, raw, { limit: 1000, signal });
     if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
@@ -485,6 +489,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
       const item = Array.isArray(fns) ? fns[i] : fns.itemAt?.(i);
       if (item?.addr != null) {
         const name = item.name || deps.functionName?.(app, item.addr) || String(item.addr);
+        if (item.inferred) {
+          inferredHits.push({ kind: 'function', badge: '', title: name, note: (ja ? '推定 ' : 'Inferred ') + item.inferred, addr: item.addr });
+          continue;
+        }
         rawFns.push({ name, addr: item.addr, score: scoreSearchMatch(name, raw) });
       }
     }
@@ -589,7 +597,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
       if (fnHits.length === 1 || ((top.score || 0) >= 200 && (top.score || 0) > nextScore)) {
         pushAddrItem(top);
       }
-    }
+    } else if (!hasAnyHit && inferredHits.length === 1) pushAddrItem(inferredHits[0]);
     if (nonAscii) {
       if (!hasAnyHit && stringsIncomplete) {
         // The string index has not reached the end of the file yet, so a miss
@@ -634,7 +642,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         ? 'data'
         : (extHits.length > 0 && fnHits.length === 0)
           ? 'external'
-          : (fnHits.length === 0 && (stringHits.length > 0 || stringsIncomplete) ? 'strings' : 'functions');
+          : (fnHits.length === 0 && (stringHits.length > 0 || (stringsIncomplete && !inferredHits.length)) ? 'strings' : 'functions');
       out.push({
         kind: 'search-all',
         badge: '⌕',
@@ -669,6 +677,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   for (const d of dataHits) {
     if (out.length >= 10) break;
     pushAddrItem(d);
+  }
+  for (const fn of inferredHits.slice(0, 4)) {
+    if (out.length >= 10) break;
+    pushAddrItem(fn);
   }
   // Show the matching strings themselves, not only a "search all" row, so a
   // word that is only in a string (an error message, a key name) can be
