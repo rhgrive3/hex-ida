@@ -598,7 +598,12 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
     const leads = isLead(candidate);
-    const same = !leads ? '' : lead.location ? pick('上のメモリ位置を使う関数', 'Uses the memory location above') : pick('上の答えと同じ関数', 'Same function as the answer above');
+    const same = !leads ? ''
+      : lead.location
+        ? lead.confirmed ? pick('上のメモリ位置を使う関数', 'Uses the memory location above')
+          : pick('上のメモリ位置候補に関連する関数', 'Associated with the candidate location above')
+        : lead.confirmed ? pick('上の答えと同じ関数', 'Same function as the answer above')
+          : pick('上の候補と同じ関数', 'Same function as the candidate above');
     const sub = [safeAddrHex(candidate.addr), same, reasons, hint].filter(Boolean).join(' · ');
     const entry = {
       preview: !!hint || (candidate.structuralOnly && !!reasons),
@@ -859,11 +864,14 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     if (hasAnswer) {
       const answer = el('section', 'answer-summary');
+      // REG-CANDIDATE-CONFIDENCE (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
+      // A likely or ambiguous match is an investigation lead, not a finding.
+      const confirmed = shown.verdict === VERDICT.CONFIRMED;
       answer.append(el('h3', null, answerField
-        ? pick('見つかったフィールド', 'Field result')
-        : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
-        : shown.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
-        : pick('最も強い答え', 'Strongest answer')));
+        ? confirmed ? pick('見つかったフィールド', 'Field result') : pick('フィールドの候補', 'Field candidate')
+        : isLocation
+          ? confirmed ? pick('見つかったメモリ位置', 'Memory location result') : pick('メモリ位置の候補', 'Memory location candidate')
+          : confirmed ? pick('最も強い答え', 'Strongest answer') : pick('関数の候補', 'Function candidate')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
@@ -950,7 +958,10 @@ export function showCandidates(app, goal, previousCount = null) {
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
-      lead:jumpAddress != null ? {address:jumpAddress, location:isLocation, reasons:Array.isArray(top.reasons) ? top.reasons : []} : null,
+      lead:jumpAddress != null ? {
+        address:jumpAddress, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
+        reasons:Array.isArray(top.reasons) ? top.reasons : [],
+      } : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
         && shown.kind !== 'field' && top.kind !== 'field'
         ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,

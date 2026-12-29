@@ -4721,6 +4721,15 @@ export class App {
     this._fileErrorController?.abort();
     this._fileErrorController = new AbortController();
     const { signal } = this._fileErrorController;
+    // A project contains edits for the original binary, not executable bytes.
+    // Do not unload that binary or apply imported edits from an ordinary open.
+    if (/\.hexproj$/i.test(file.name || '')) {
+      alertDialog(pick('プロジェクトファイルです', 'This is a project file'), pick(
+        '元のバイナリを開いた状態で、その他メニューの「プロジェクトを読み込む」を選んでください。現在のファイルは変更していません。',
+        'Open the original binary, then choose “Import project” from the More menu. Your current file has not been changed.',
+      ), { signal });
+      return;
+    }
     const fileSize = Number(file.size);
     if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
     const sampleOpen = !!(opts && opts.sample);
@@ -5796,12 +5805,12 @@ export class App {
   }
 
   /** ファイル内の位置で移動する（構造ビューから）。 */
-  goToFileOffset(offset) {
+  goToFileOffset(offset, { history = true } = {}) {
     const info = this.store.get('fileInfo');
     if (!info) return;
     this.selectRegion(info.raw, { silent: true });
     this.setMode('hex', { remember: false });
-    this.goToAddress(offset, { announce: true, label: pick('ファイル内の位置', 'File offset') });
+    this.goToAddress(offset, { announce: true, label: pick('ファイル内の位置', 'File offset'), history });
   }
 
   /** 文字列の場所へ移動する。文字列はコードではないので 16 進で見せる。 */

@@ -60,6 +60,30 @@ try {
       writes.at(-1)?.url === 'https://hex.test/app#/investigate/?url=https://example.com/a//b&encoded=%2F%2F',
     writes.at(-1)?.url,
   );
+  router.deferFileHistory();
+  history.state = { hexUi: true, depth: 0, key: 17, viewState: { selectedAddress: 123 } };
+  globalThis.window.location.hash = '#/code/123';
+  router.onPop();
+  router.onHash();
+  check('an inherited Back stays hidden while the binary identity is being verified',
+    router.current.fullPath === '/investigate/?url=https://example.com/a//b&encoded=%2F%2F');
+  router.resumeFileHistory({ replay: true });
+  check('the same binary can replay the held Back after verification', router.current.fullPath === '/code/123');
+
+  const oldState = { ...history.state };
+  router.resetFileHistory('/code');
+  check('new binary has no earlier screen entries', !router.canBack() && !router.canForward()
+    && !router.historyEntries().back.length && router.current.fullPath === '/code');
+  const newScope = history.state.hexFileScope;
+  router.navigate('/investigate?query=second');
+  check('within-file history remains usable', router.canBack() && history.state.hexFileScope === newScope);
+  // Native browser Back can reach a physical entry from the previous file.
+  globalThis.window.location.hash = '#/code/123';
+  history.state = { ...oldState, viewState: { selectedAddress: 123 } };
+  router.onPop();
+  check('native traversal cannot restore foreign file path or view state', router.current.fullPath === '/code'
+    && history.state.viewState === null && history.state.hexFileScope === newScope && !router.canBack());
+
 } finally {
   if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow;
   if (previousHistory === undefined) delete globalThis.history; else globalThis.history = previousHistory;

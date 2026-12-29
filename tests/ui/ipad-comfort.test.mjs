@@ -160,7 +160,7 @@ const { plainTextInput } = await import('../../js/ui/primitives.js');
 const { COMMANDS } = await import('../../js/ai/interaction/omnibox.js');
 const { CodeViewer } = await import('../../js/viewer.js');
 const { instructionMenu } = await import('../../js/panels-base.js');
-const { functionVarNames } = await import('../../js/ui/product-base.js');
+const { functionVarNames, savedPrototypeNotice } = await import('../../js/ui/product-base.js');
 
 test('user names reach identifiers the decompiler left behind, never strings, comments or clashes', () => {
   const lines = [
@@ -185,6 +185,19 @@ test('user names reach identifiers the decompiler left behind, never strings, co
 test('functionVarNames reads only the given function from notes', () => {
   const app = { notes: { vars: new Map([['2163164:a1_i32', 'idx'], ['2163164:a2', 'rhs'], ['99:a1_i32', 'other']]) } };
   assert.deepEqual([...functionVarNames(app, 2163164n)], [['a1_i32', 'idx'], ['a2', 'rhs']]);
+});
+
+test('REG-SAVED-PROTOTYPE-READBACK: show only the current saved declaration, never inferred or generated code', () => {
+  const dom = installFakeDom();
+  try {
+    const app = { notes:{ types:new Map([['0x1000','int f(int left, int right)'], ['8192','void g(void)'], ['12288:ret','float']]) } };
+    const row = savedPrototypeNotice(app, 4096n);
+    assert.equal(row.querySelector('code').textContent, 'int f(int left, int right)');
+    assert.equal(row.classList.contains('ui-user-prototype'), true);
+    assert.equal(savedPrototypeNotice(app, 8192n).querySelector('code').textContent, 'void g(void)');
+    assert.equal(savedPrototypeNotice(app, 12288n), null);
+    assert.equal(savedPrototypeNotice(app, 16384n), null);
+  } finally { dom.restore(); }
 });
 
 test('pseudo-C view shows the user name for a display-only local, in the code and in Copy', () => {

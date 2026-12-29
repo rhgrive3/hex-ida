@@ -1394,6 +1394,8 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .cl.comment .cl-text, .cl.note .cl-text { color: var(--code-cmt); font-size: 11.5px; }
 .cl.asm .cl-text { color: var(--code-mn-data); font-size: 11px; }
 .cl.warn .cl-text { color: var(--danger); }
+.codeview.plugin-result .plugin-error-message { white-space: pre-wrap; }
+.codeview.plugin-result .plugin-error-message .cl-text { min-width: 0; overflow-wrap: anywhere; }
 .cl.blank { height: 10px; }
 
 /* ── 逆コンパイル画面 ─────────────────────────────────────

@@ -686,3 +686,74 @@ test('REG-GLOBAL-SLOTS: Globals resolves exact initial values without reordering
     assert.equal(counts.get(String(address.cfUtf16)).refs, 20);
   } finally { closeAllSheets(); }
 });
+
+test('REG-GLOBAL-INITIAL-ID: a named, proven CFString keeps its symbol, including when the reference index is unavailable', async () => {
+  const { buildObjcImage } = await import('./helpers/objc-macho-image.mjs');
+  const { bytes, address } = buildObjcImage();
+  const file = new Blob([bytes]);
+  const name = '_named_text';
+  const region = { name: '__DATA.__cfstring', section:'__cfstring', read:true, vmAddr:address.cfUtf16, size:32n };
+  for (const program of [null, {globalReferenceStats:{counts:new Map(),complete:true}}]) {
+    closeAllSheets();
+    const app = {
+      backend:{file, gen:1}, store:new Map([['regions',[region]],['sliceIndex',0]]),
+      symbols:{symbolList:() => [{addr:address.cfUtf16,name}]}, ensureProgram:async () => program,
+    };
+    const sheet = showGlobals(app);
+    try {
+      for (let i=0; i<100 && !sheet.body.textContent.includes('設定😀'); i++) await new Promise(resolve => setTimeout(resolve,5));
+      const text=sheet.body.textContent;
+      assert.match(text, /named_text[\s\S]*(?:初期値|Initial value)[：:]\s*@"設定😀"/i);
+    } finally { closeAllSheets(); }
+  }
+});
+
+test('REG-GLOBAL-INITIAL-ID: ordinary adjacent data symbols have explicit unknown initial values, not pointer-sized guesses', async () => {
+  const region={name:'.data',section:'.data',read:true,write:true,vmAddr:0x4000n,size:8n};
+  const symbols={symbolList:()=>[{addr:0x4000n,name:'firstByte'},{addr:0x4001n,name:'secondByte'}]};
+  const sheet=showGlobals({backend:{gen:1},store:new Map([['regions',[region]],['sliceIndex',0]]),symbols,ensureProgram:async()=>null});
+  try {
+    await flushMicrotasks(8);
+    assert.match(sheet.body.textContent, /firstByte[\s\S]*?(?:初期値：不明|Initial value: unknown)[\s\S]*?secondByte[\s\S]*?(?:初期値：不明|Initial value: unknown)/i);
+  } finally { closeAllSheets(); }
+});
+
+test('REG-GLOBAL-INITIAL-ID: compiler-built int32 ELF has original file and zero-fill values, not live values', async () => {
+  // Fixture source (integers.c), clang 18.1.3, GNU ld:
+  // int sunCount=37, debt=-9, cloudyCount; int main(void){return sunCount++ + debt - cloudyCount;}
+  // clang -g -gdwarf-5 -O0 -fdebug-compilation-dir=. -fno-pic -fno-pie -nostdlib -static -Wl,-e,main,--build-id=none integers.c -o static.elf
+  // gzip -nc static.elf > global-initial-i32.elf.gz
+  const {gunzipSync} = await import('node:zlib');
+  const {readFileSync} = await import('node:fs');
+  const {parseELF} = await import('../js/binary/elf.js');
+  const {describeBinaryImage} = await import('../js/platform/describe.js');
+  const {analysisFromBinaryImage} = await import('../js/platform/analysis-result.js');
+  const {SymbolIndex} = await import('../js/symbols.js');
+  const bytes = gunzipSync(readFileSync(new URL('./fixtures/global-initial-i32.elf.gz', import.meta.url)));
+  const probe = async (adjust) => {
+    const image = parseELF(bytes);
+    const debug = Object.fromEntries(image.sections.filter(s => s.name.startsWith('.debug_')).map(s => [
+      s.name.slice(1), bytes.subarray(Number(s.fileOffset), Number(s.fileOffset+s.fileSize))]));
+    adjust?.(image, debug);
+    const slice = describeBinaryImage(image).slices[0];
+    const symbols = new SymbolIndex(analysisFromBinaryImage(image,{dwarfSections:debug}));
+    const sheet = showGlobals({
+      backend:{gen:1,file:new Blob([bytes])}, currentSlice:()=>slice, symbols,
+      store:new Map([['regions',slice.regions],['sliceIndex',0]]), ensureProgram:async()=>null
+    });
+    try {
+      for (let i=0; i<100 && !/(?:初期値|Initial value)/i.test(sheet.body.textContent); i++) await new Promise(resolve => setTimeout(resolve,5));
+      return sheet.body.textContent;
+    } finally {closeAllSheets();}
+  };
+  const value=(name,expected)=>new RegExp(name+'0x[0-9a-f]+[^·]*·[^·]*·\\s*(?:初期値|Initial value)[：:]\\s*'+expected+'(?=\\s*·)', 'i');
+  const fixed=await probe();
+  for(const [name,n] of [['sunCount','37'],['debt','-9'],['cloudyCount','0']]) assert.match(fixed,value(name,n));
+  for(const adjust of [
+    image=>{image.metadata.staticLoadHeaders=false;},
+    image=>{image.relocations.push({address:0n});},
+    image=>{image.metadata.elfMetadata.complete=false;},
+    (image,dbg)=>{delete dbg.debug_addr;},
+    image=>{image.symbols.find(s=>s.name==='sunCount').size=1n;},
+  ]) assert.match(await probe(adjust),value('sunCount','(?:不明|unknown)'));
+});

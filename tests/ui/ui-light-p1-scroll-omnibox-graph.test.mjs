@@ -603,7 +603,7 @@ test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, u
       for (const kind of ['flow', 'calls']) {
         const edges = kind === 'flow' ? bigEdges : bigNodes.slice(1).map(n => ({ from: 0, to: n.id, kind: 'call' }));
         const open = (width, height) => {
-          const wrap = renderGraph(bigNodes, edges, { viewKey: kind + ':autofit:4096' });
+          const wrap = renderGraph(bigNodes, edges, { viewKey: kind + ':autofit:4096', instructions: kind === 'flow' });
           wrap.closest = selector => selector === '.ui-graph-shell' ? {} : null;
           const [svg, tools] = wrap.children;
           tools.offsetHeight = 38;
@@ -626,6 +626,14 @@ test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, u
           return scale;
         };
         assert.ok(checkFit() < 0.2, kind + ' exercises the old zoom floor');
+        if (kind === 'flow') {
+          const read = tools.children.find(b => /Read the entry block|先頭ブロック/.test(b.getAttribute?.('aria-label') || ''));
+          assert.ok(read, 'a named control opens a legible view without guessing the percentage shortcut');
+          read.dispatch('click');
+          assert.equal(+svg.getAttribute('width'), w);
+          tools.children[3].dispatch('click');
+          checkFit();
+        }
         tools.children[0].dispatch('click');
         checkFit();
         tools.children[2].dispatch('click');

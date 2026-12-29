@@ -155,7 +155,7 @@ test('REG-RELOAD-CLASSES: class information is "being read again" until it is th
   assert.equal(app.classInfoPending(), false);
 });
 
-function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, opened = {}, restored = true } = {}) {
+function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, opened = {}, restored = true, chosenPath = null, hasNote = true } = {}) {
   const values = new Map();
   const storage = { getItem:(key) => values.get(key) ?? null, setItem:(key, value) => values.set(key, value), removeItem:(key) => values.delete(key) };
   const file = { name:'game', size:46402912 };
@@ -166,7 +166,7 @@ function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, ope
   };
   state.fileInfo = { name:'game' };
   const note = { ...captureScreenNote(app, path, { kind:'class', name:'LayerView', type:'objc' }), ...noteChange };
-  storage.setItem('hex-screen-v1', JSON.stringify(note));
+  if (hasNote) storage.setItem('hex-screen-v1', JSON.stringify(note));
   // The page is loaded again: no file, but the address bar and history survive.
   state.fileInfo = null;
   const calls = [];
@@ -174,6 +174,7 @@ function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, ope
     current:{ fullPath:path }, locationPath:() => path,
     navigate(target) { calls.push(['navigate', target]); router.current = { fullPath:target }; return true; },
     _render(target, options) { calls.push(['render', target, options.restoredState]); return true; },
+    resetFileHistory(target) { calls.push(['reset', target]); router.current = { fullPath:target }; },
   };
   globalThis.history = { state:{ hexUi:true, viewState:{ routeScroll:400 } } };
   const element = () => document.createElement('div');
@@ -182,6 +183,7 @@ function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, ope
   const restore = createScreenRestore(app, router, {
     routeHost, noteHost, storage, text:(ja) => ja, resolvePath:(target) => target, currentSheet:() => null,
     openSheet:(sheet) => calls.push(['sheet', sheet.name]), openPicker:() => calls.push(['picker']), onSettled() {},
+    didNavigate:() => chosenPath != null,
   });
   restore.begin();
   const open = async () => {
@@ -190,6 +192,7 @@ function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, ope
     if (opened.sliceIndex != null) state.sliceIndex = opened.sliceIndex;
     const held = restore.fileOpened({});
     const during = routeHost.textContent;
+    if (chosenPath) router.navigate(chosenPath);
     await new Promise((resolve) => setTimeout(resolve, 0));
     return { held, during };
   };
@@ -206,16 +209,28 @@ test('REG-RELOAD-SCREEN: the same file gets its screen, view and open class back
 
 test('REG-RELOAD-SCREEN: another file, slice or content never gets the saved screen', async () => {
   const renamed = reloadedPage({ opened:{ file:{ name:'other', size:46402912 } } });
-  assert.equal((await renamed.open()).held, false, 'another name opens as usual at once');
-  assert.deepEqual(renamed.calls, []);
+  assert.equal((await renamed.open()).held, true, 'another name is routed to fresh Code immediately');
+  assert.deepEqual(renamed.calls, [['reset', '/code']]);
   for (const opened of [{ binaryId:OTHER }, { binaryId:null }, { sliceIndex:1 }]) {
     const page = reloadedPage({ opened });
     await page.open();
-    assert.deepEqual(page.calls, [['navigate', '/code']], JSON.stringify(opened));
+    assert.deepEqual(page.calls, [['reset', '/code']], JSON.stringify(opened));
   }
   const updated = reloadedPage({ noteChange:{ version:'version-0' } });
   await updated.open();
   assert.deepEqual(updated.calls[0], ['render', '/explorer/classes?q=Layer', null], 'the screen, not view details of another version');
+});
+
+test('REG-RELOAD-SCREEN: a different identity clears inherited history without undoing explicit navigation', async () => {
+  const page = reloadedPage({ opened:{ binaryId:OTHER }, chosenPath:'/code/200' });
+  await page.open();
+  assert.deepEqual(page.calls, [['navigate', '/code/200'], ['reset', '/code/200']]);
+});
+
+test('REG-RELOAD-SCREEN: opening the first binary without a note quarantines browser history', async () => {
+  const page = reloadedPage({ hasNote:false });
+  await page.open();
+  assert.deepEqual(page.calls, [['reset', '/code']]);
 });
 
 test('REG-RELOAD-SCREEN: when the browser cannot reopen the file it says which one to choose, and then restores', async () => {

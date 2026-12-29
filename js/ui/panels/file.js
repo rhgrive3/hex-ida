@@ -2,6 +2,7 @@ import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "
 import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
+import { isUnmappedFileRegion } from "../../binary/region-lookup.js";
 import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosRow } from "./cocos2d.js";
@@ -175,7 +176,7 @@ export function sectionHint(name) {
   return h ? pick(h[0], h[1]) : "";
 }
 
-export function showSections(app) {
+export function showSections(app, { openRegion = (region) => app.selectRegion(region) } = {}) {
   const info = app.store.get("fileInfo");
   if (!info) return;
   const sheet = new Sheet(t("sections.title"));
@@ -210,8 +211,20 @@ export function showSections(app) {
     for (const [group, rows] of grouped) {
       ul.append(groupRow(group));
       for (const region of rows) {
-        const disabled = !region || region.size === 0n;
-        const extra = [addrHex(region.vmAddr) + " – " + addrHex(region.vmAddr + region.size), sizeText(region.size)];
+        // REG-SECTION-DETAIL: the file length is zero for a real mapped
+        // BSS range. Display its declared VM length, but do not open fake bytes.
+        const disabled = region.zerofill === true || !(region.size > 0n);
+        const extra = [];
+        if (isUnmappedFileRegion(region)) {
+          extra.push(pick("ファイル位置", "File offset") + ": " + addrHex(region.fileOffset));
+        } else {
+          const span = region.zerofill && region.declaredSize > 0n ? region.declaredSize : region.size;
+          extra.push(addrHex(region.vmAddr) + " – " + addrHex(region.vmAddr + span));
+        }
+        extra.push(pick("ファイル", "File") + ": " + sizeText(region.size));
+        if (!isUnmappedFileRegion(region) && region.declaredSize != null && region.declaredSize !== region.size) {
+          extra.push(pick("メモリ", "VM") + ": " + sizeText(region.declaredSize));
+        }
         if (region.zerofill) extra.push(t("sections.zerofill"));
         if (region.truncated) extra.push(t("sections.truncated"));
         const hintText = sectionHint(region.section || region.name);
@@ -222,7 +235,7 @@ export function showSections(app) {
           tagClass: region.exec ? "exec" : "",
           right: current && current.id === region.id ? "✓" : "",
           disabled,
-          onTap: () => { sheet.close(); app.selectRegion(region); },
+          onTap: () => { sheet.close(); openRegion(region); },
         }));
       }
     }
@@ -233,7 +246,7 @@ export function showSections(app) {
     sub: pick("ファイルの先頭から末尾まで、そのままのバイト列", "every byte of the file, unstructured") +
       "\n0 – " + addrHex(info.size) + "  ·  " + sizeText(info.size),
     right: current && current.id === "raw" ? "✓" : "",
-    onTap: () => { sheet.close(); app.selectRegion(info.raw); },
+    onTap: () => { sheet.close(); openRegion(info.raw); },
   }));
 
   sheet.body.append(ul);

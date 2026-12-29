@@ -381,7 +381,7 @@ export function kvRow(k, v, sub) {
 
 /**
  * @param {string} label
- * @param {{ sub?: string | null, right?: string | null, tag?: string | null, tagClass?: string | null, disabled?: boolean, indent?: boolean, mono?: boolean, onTap?: (() => void) | null }} [opts]
+ * @param {{ sub?: string | null, right?: string | null, tag?: string | null, tagClass?: string | null, disabled?: boolean, indent?: boolean, mono?: boolean, shortcut?: string | null, onTap?: ((event: MouseEvent | KeyboardEvent) => void) | null }} [opts]
  */
 export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mono, shortcut, onTap } = {}) {
   const li = el('li', disabled ? 'disabled' : 'tappable');
@@ -575,13 +575,13 @@ function touchOnly() {
   try { return typeof window !== 'undefined' && !!window.matchMedia?.('(hover: none)')?.matches; } catch { return false; }
 }
 
-export function menu(items, x, y, anchor = null) {
+export function menu(items, x, y, anchor = null, { wrapLabels = false } = {}) {
   closeMenu();
   const noKeys = touchOnly();
   const returnFocus = document.activeElement;
   const backdrop = el('div', 'backdrop');
   backdrop.style.background = 'transparent';
-  const m = el('div', 'menu');
+  const m = el('div', wrapLabels ? 'menu menu-wrap-labels' : 'menu');
   m.setAttribute('role', 'menu');
   for (const it of items) {
     if (it === '-') { m.append(el('hr')); continue; }

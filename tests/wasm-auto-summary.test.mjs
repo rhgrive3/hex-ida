@@ -491,3 +491,15 @@ test('REG-FEATURE-SOURCES: metadata is separate and the display cap does not tru
   }
   assert.deepEqual(wasm, manual);
 });
+
+test('the selector-name category requires a real method name, not section membership or spelling', async () => {
+  const {classifyFeaturesAndEngineAsync} = await import('../js/features.js');
+  const strings=['demoValue','DEMO_CONSTANT','UpperCase'].map((text,i)=>({text,addr:BigInt(i+8),section:'__objc_methname'}));
+  const opts = {methodNames:new Set(['demoValue','UpperCase'])};
+  const result = await classifyFeaturesAndEngineAsync(strings,opts);
+  assert.deepEqual(result.metadata.find(m=>m.id==='__objc_methname').items.map(s=>s.text),['demoValue','UpperCase']);
+  assert.deepEqual(result.metadata.find(m=>m.id==='__objc_methname_unverified').items.map(s=>s.text),['DEMO_CONSTANT']);
+  const without = await classifyFeaturesAndEngineAsync(strings);
+  assert.equal(without.metadata.some(m=>m.id==='__objc_methname'),false);
+  assert.equal(without.metadata.find(m=>m.id==='__objc_methname_unverified').matched,3);
+});

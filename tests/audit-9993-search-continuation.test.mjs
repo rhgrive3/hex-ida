@@ -799,6 +799,20 @@ test('REG-NUMERIC-SEARCH: a malformed input retires the previous hits and shows 
   assert.equal(status(), t('search.badNum'));
 });
 
+test('REG-NARROW-SEARCH: each mode restores its own draft, without an implicit search', async ctx => {
+  const {body,calls}=openOrchardList(ctx);
+  const input=body.querySelector('input');
+  const mode=key=>body.querySelectorAll('button').find(b=>b.textContent===t('search.kind.'+key)).click();
+  mode('hex'); assert.equal(input.value,'');
+  input.value='AA BB';
+  mode('num'); assert.equal(input.value,'');
+  input.value='42';
+  mode('hex'); assert.equal(input.value,'AA BB');
+  mode('text'); assert.equal(input.value,'orchard');
+  mode('num'); assert.equal(input.value,'42');
+  assert.equal(calls.length,0);
+});
+
 test('#10214: editing a text query retires its rows and an in-flight next page', async ctx => {
   const { body, calls, go, more, status, flush } = openOrchardList(ctx);
   const input = body.querySelector('input');

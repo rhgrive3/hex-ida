@@ -90,3 +90,76 @@ test('REG-TOOLS-I18N: detect missing English fallbacks and mismatched placeholde
   assert.ok(refs.includes('plugins.title'));
   assert.ok(refs.includes('patches.title'));
 });
+
+// REG-CLASSIC-PSEUDO-LOCALE: catalog-only checks miss direct Japanese literals.
+// Replay a small, controlled successful worker reply; leave user symbols and code verbatim.
+test('classic pseudocode sheet, line menu and symbol detail use the selected language', async () => {
+  const { registerHooks } = await import('node:module');
+  const { installSheetDom } = await import('./helpers/sheet-dom.mjs');
+  const { closeAllSheets, closeMenu } = await import('../js/ui.js');
+  const rpc = new URL('../js/platform/decompile-rpc.js', import.meta.url).href;
+  const synthetic = 'data:text/javascript,' + encodeURIComponent(`export async function decompileOffThread() {
+    return { warnings: [], ctx: { carry: { reg: 'x0', steps: 2 } }, lines: [
+      { kind: 'sig', text: 'int 入力() {' },
+      { kind: 'stmt', text: 'return f();', addr: 4096n },
+      { kind: 'brace', text: '}' }
+    ] };
+  }`);
+  const hook = registerHooks({ resolve(id, ctx, next) {
+    const res = next(id, ctx);
+    return res.url === rpc && ctx.parentURL?.endsWith('/js/tools-base.js')
+      ? { url: synthetic, shortCircuit: true } : res;
+  } });
+  const prior = lang();
+  const globals = Object.fromEntries(['document', 'window', 'requestAnimationFrame', 'localStorage'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  try {
+    const { showDecompiler } = await import('../js/tools-base.js');
+    for (const locale of ['en', 'ja']) {
+      const en = locale === 'en';
+      const overlays = installSheetDom();
+      setLang(locale);
+      const create = document.createElement;
+      const clicks = new WeakMap();
+      document.createElement = tag => {
+        const n = create(tag);
+        n.before = child => { const parent = n.parentNode; if (parent) { child.parentNode = parent; parent.children.splice(parent.children.indexOf(n), 0, child); } };
+        n.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 80 });
+        const add = n.addEventListener.bind(n);
+        n.addEventListener = (type, fn) => { if (type === 'click') clicks.set(n, fn); add(type, fn); };
+        return n;
+      };
+      const app = {store:{get:key => key === 'currentRegion' ? { id: 0 } : undefined},
+        symbols:{nameAt:()=> '_Z3fooi'}, analyzeFunctionAt:async () => ({
+          instructions:1, model:{instructions:[{ address:4096n, row:0, isCall:true, callTarget:8192n, mnemonic:'bl', operands:'0x2000' }]}
+        })};
+      await showDecompiler(app, 4096n);
+      const buttons = () => overlays.querySelectorAll('button');
+      for (const label of en ? ['Show assembly','Show annotations','View graph','Map lines to instructions'] :
+        ['アセンブリを併記','日本語の注釈','図で見る','命令との双方向対応']) {
+        assert.ok(buttons().some(b => b.textContent === label), label);
+      }
+      assert.match(overlays.textContent, en ? /Instructions: 1 → pseudocode lines: 1/ : /1 命令 → 1 行/);
+      assert.match(overlays.textContent, en ? /Result: x0 .*2/ : /result ＝ x0（2/);
+      assert.match(overlays.textContent, /int 入力\(\)/);
+      // The real event is delegated. Supply the row as the browser's closest() result.
+      const code = overlays.querySelector('.codeview');
+      const rows = code.querySelectorAll('.cl');
+      const row = rows.find(r => r.classList.contains('tappable'));
+      assert.ok(row, 'real mapped instruction row');
+      clicks.get(code)({target:{closest:()=>row}});
+      const mg = overlays.querySelector('.menu');
+      assert.ok(mg);
+      const openName = en ? 'Show original symbol name' : 'この名前の元の形を見る';
+      assert.match(mg.textContent, en ? /Go to the first corresponding instruction/ : /対応する先頭命令へ移動/);
+      assert.match(mg.textContent, en ? /Open called function/ : /呼んでいる相手を調べる/);
+      mg.querySelectorAll('button').find(b => b.textContent === openName).click();
+      assert.match(overlays.textContent, en ? /Original linker symbol/ : /リンカが残した、そのままの名前/);
+      assert.match(overlays.textContent, /_Z3fooi/);
+      if (en) assert.doesNotMatch(overlays.textContent.replaceAll('入力',''), /[\u3040-\u30ff\u4e00-\u9fff]/);
+      closeMenu(); closeAllSheets();
+    }
+  } finally {
+    closeMenu(); closeAllSheets(); hook.deregister(); setLang(prior);
+    for (const [k, desc] of Object.entries(globals)) { if (desc) Object.defineProperty(globalThis,k,desc); else delete globalThis[k]; }
+  }
+});

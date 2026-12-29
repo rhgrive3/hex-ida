@@ -222,13 +222,34 @@ export async function globalSlotLabels(app, rows, signal) {
   const file = app?.backend?.file ?? app?.store?.get?.('file');
   const slice = Number(app?.store?.get?.('sliceIndex') ?? 0);
   if (!file?.slice || !Number.isSafeInteger(slice) || slice < 0 || signal?.aborted) return labels;
+  const selectedSlice = app?.currentSlice?.();
+  if (selectedSlice?.info?.format === 'elf') {
+    if (selectedSlice.offset !== 0n && selectedSlice.offset !== 0) return labels;
+    // Only metadata proven by the ELF/DWARF producer is admissible here. Read
+    // original file bytes, not patched or live memory, for visible rows only.
+    for (const row of rows.slice(0, 300)) {
+      if (signal?.aborted) break;
+      if (typeof row.addr !== 'bigint') continue;
+      const info = app?.symbols?.dwarfGlobalAt?.(row.addr);
+      if (!info || info.indexedInt !== row.addr.toString(16) || info.byteSize !== 4 || info.cType !== 'int32_t') continue;
+      const source = info.initialIntStorage;
+      if (source === 'zero') { labels.set(row.addr, '0'); continue; }
+      if (!source || !['little', 'big'].includes(source.endian) || !Number.isSafeInteger(source.offset)
+          || source.offset < 0 || source.offset + 4 > file.size) continue;
+      const raw = await file.slice(source.offset, source.offset + 4).arrayBuffer();
+      if (raw.byteLength === 4) labels.set(row.addr, String(new DataView(raw).getInt32(0, source.endian === 'little')));
+    }
+    return labels;
+  }
   const image = await imageFor(file, slice);
   if (!image || signal?.aborted) return labels;
   image.beginBatch();
   for (const row of rows.slice(0, 300)) {
     if (signal?.aborted) break;
     const address = row.addr;
-    if (row.named || typeof address !== 'bigint') continue;
+    // REG-GLOBAL-INITIAL-ID: a symbol name identifies the slot, not its value.
+    // Named slots still require the same section, extent and fixup proof.
+    if (typeof address !== 'bigint') continue;
     const section = image.sectionAt(address);
     if (!section) continue;
     const offset = address - section.addr;
