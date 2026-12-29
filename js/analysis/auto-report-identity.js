@@ -101,12 +101,36 @@ function bindValue(app, value, currentSnapshotId = null) {
   return { value:{ ...value, snapshotId, sourceIdentity }, identity:sourceIdentity };
 }
 
+/*
+ * REG-RELOAD-REPORT (tests/reload-resume.test.mjs): a report read back from
+ * storage has no producer in this page. What proves it is the binary, the slice
+ * and the content key of its inputs, so it follows the live snapshot only while
+ * those are unchanged: rename one function and it becomes historical like any
+ * other report. The claims adapter remembers which snapshot a report object was
+ * read for, so every binding gets its own object.
+ */
+function bindRestored(app, restored, snapshotId) {
+  const live = liveIdentity(app, null);
+  if (!snapshotId || live.binaryId !== restored.binaryId || live.sliceIndex !== restored.sliceIndex
+    || live.analysisEpoch !== restored.analysisEpoch || restored.keyOf(app) !== restored.inputKey) return null;
+  const identity = Object.freeze({ ...live, snapshotId });
+  const report = { ...restored.value.report, snapshotId, sourceIdentity:identity };
+  return { value:{ ...restored.value, report, snapshotId, sourceIdentity:identity, gen:app.symbols?.gen, fromStorage:true }, identity, restored };
+}
+
+function currentBinding(app, state) {
+  if (!state.bound || sameIdentity(state.bound.identity, liveIdentity(app, state.currentSnapshotId))) return state.bound;
+  const { restored, value } = state.bound;
+  // The structural part may have been attached to the previous object.
+  const next = restored ? bindRestored(app, { ...restored, value }, state.currentSnapshotId) : null;
+  if (!next) state.stale = state.bound;
+  state.bound = next;
+  return next;
+}
+
 function updateSnapshotSubscriber(app, state, snapshotId) {
   state.currentSnapshotId = snapshotId;
-  if (state.bound && !sameIdentity(state.bound.identity, liveIdentity(app, snapshotId))) {
-    state.stale = state.bound;
-    state.bound = null;
-  }
+  currentBinding(app, state);
 }
 
 function subscribeToSnapshotOwner(app, state) {
@@ -174,13 +198,7 @@ export function installAutoReportIdentityBoundary(app) {
     configurable:true,
     enumerable:true,
     get() {
-      if (!state.bound) return null;
-      if (!sameIdentity(state.bound.identity, liveIdentity(app, state.currentSnapshotId))) {
-        state.stale = state.bound;
-        state.bound = null;
-        return null;
-      }
-      return state.bound.value;
+      return currentBinding(app, state)?.value ?? null;
     },
     set(value) {
       const bound = value == null ? null : bindValue(app, value, state.currentSnapshotId);
@@ -198,6 +216,30 @@ export function installAutoReportIdentityBoundary(app) {
   });
   Object.defineProperty(app, '__autoReportIdentityVersion', { value:INSTALL_VERSION, configurable:true });
   return app;
+}
+
+/**
+ * Makes a stored report current for the open file, or returns false.
+ * The caller has checked the binary, the slice and the app version of the
+ * record; the content key is checked here, against the snapshot it binds to.
+ */
+export async function adoptRestoredReport(app, { report, inputKey, regionId = null, originSnapshotId = null }, keyOf) {
+  const state = STATE.get(app);
+  if (!state || state.bound || !report || typeof report !== 'object' || !inputKey) return false;
+  const before = liveIdentity(app, null);
+  const snapshot = await app.analysisQueries.snapshot({});
+  const snapshotId = snapshot?.snapshotId ?? null;
+  // A report computed while the snapshot was read is newer than the stored one.
+  if (state.bound || !before.binaryId || !sameIdentity(before, liveIdentity(app, null))) return false;
+  state.currentSnapshotId = snapshotId;
+  const bound = bindRestored(app, {
+    binaryId:before.binaryId, sliceIndex:before.sliceIndex, analysisEpoch:before.analysisEpoch,
+    inputKey, keyOf, value:{ report:{ ...report, originSnapshotId }, key:regionId },
+  }, snapshotId);
+  if (!bound) return false;
+  state.bound = bound;
+  state.stale = null;
+  return true;
 }
 
 export const __autoReportIdentityInternalsForTests = Object.freeze({ liveIdentity, sameIdentity, bindValue });

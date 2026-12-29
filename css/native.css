@@ -752,6 +752,9 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-goal-suggestions > .ui-suggestion::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px; background: var(--nt-hair); }
 .app .ui-goal-suggestions > .ui-suggestion:first-child::before, .app .ui-purpose-presets > .ui-suggestion:nth-child(2)::before { content: none; }
 .app .ui-goal-suggestions > .ui-suggestion::after { display: none; }
+/* REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): 13 purposes
+   leave one over in 2, 3 and 4 columns. The last one takes the whole row. */
+.app .ui-purpose-presets > .ui-purpose-chip:nth-child(13) { grid-column: 1 / -1; }
 .app .ui-goal-suggestions > .ui-suggestion:active { background: var(--nt-fill-2); }
 .app .ui-investigate-hero .ui-section-heading { padding: 14px 2px 8px; }
 .app .ui-mission .ui-quickstart-heading { margin: 0; padding: 0 2px 8px; font: 700 13px var(--ui-sans); color: var(--nt-label); }
@@ -1160,6 +1163,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   /* content with an information column */
   .app .ui-screen[data-screen="investigate"] > .ui-screen-body:has(> .ui-mission-card) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-template-rows: auto auto 1fr; min-height: var(--nt-page); }
   .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > * { grid-column: 1; margin-inline: 28px; }
+  /* REG-RECENT-ROWS: on a tall window the last row takes the spare height, so four recent questions filled the page */
+  .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > .ui-list { align-self: start; }
   :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-investigate-hero.ui-card { margin: 24px 28px 8px; }
   :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-mission-card.ui-card { grid-area: 1 / 2 / 9 / 3; margin: 0; padding: 24px 18px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
   .app .ui-mission-step { padding: 4px 2px; } :root .app .ui-mission-step + .ui-mission-step::before { left: 34px; right: 0; }
@@ -1319,7 +1324,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); box-shadow: none; font-weight: 500; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-content { order: 2; flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; padding: 0; }
   .app .ui-explorer-content > .ui-virtual-list { flex: 1; min-height: 0; height: auto; max-height: none; border: 0; }
-  .app .ui-explorer-content > [role="status"]:not(:has(.ui-explorer-more)) { display: none; }
+  .app .ui-explorer-content > [role="status"]:not(.ui-state, :has(.ui-explorer-more)) { display: none; }
   .app .ui-explorer-content > .ui-explorer-more.is-auto { position: absolute; width: 1px; height: 1px; min-height: 0; overflow: hidden; clip-path: inset(50%); }
 
   .app .ui-screen[data-scope="functions"] .nt-columns { display: grid; grid-template-columns: minmax(0, 1fr) 92px 66px; flex: none; height: 26px; padding: 0 16px; border-bottom: 1px solid var(--nt-hair); }
@@ -1526,3 +1531,54 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 .app .ui-import-library button { flex: none; }
 .app .ui-import-library span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): a second way in beside the
+   whole-file analysis, and one block per candidate: what matched, then who
+   refers to it. */
+.app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d { margin-left: 8px; color: var(--nt-label); font-weight: 500; }
+.app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d svg { color: inherit; }
+.graphics-leads .graphics-lead { margin: 0 0 12px; }
+.graphics-leads .graphics-lead-head > div { min-width: 0; overflow-wrap: anywhere; }
+.graphics-leads .graphics-lead > li.tappable { padding-left: 28px; }
+@media (pointer: coarse), (max-width: 743.98px) {
+  .sheet .graphics-leads .disc-sum { min-height: 44px; }
+  .sheet .graphics-leads :is(.chip, .btn-primary) { min-height: 44px; }
+}
+@media (max-width: 743.98px) {
+  .app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d { margin: 8px 12px 0; }
+}
+
+/* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): an inferred name
+   reads as a remark on the symbol, never as the symbol: smaller, in the note
+   colour, and always behind the word 推定. */
+.app .ui-inferred-name { font-size: 11px; font-weight: 400; color: var(--nt-label-2); }
+.app .ui-index-function.has-inferred .ui-fn-symbol { margin-right: 12px; }
+.app .ui-function-list .ui-function-list-row.has-inferred { display: flex; align-items: center; gap: 8px; }
+.app .ui-function-list-row.has-inferred > .ui-fn-symbol { flex: none; max-width: 100%; }
+.app .ui-function-list-row.has-inferred > :is(.ui-fn-symbol, .ui-inferred-name) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app .show-inferred-names .ui-function-list-row.has-inferred { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; }
+.app .show-inferred-names .ui-function-list-row.has-inferred > * { flex: none; max-width: 100%; line-height: 1.3; }
+.app .ui-inferred-note { flex: none; margin: 0; padding: 6px 16px; overflow-wrap: anywhere; }
+.app .ui-inferred-note[hidden] { display: none; }
+/* The code pulls itself 12px up over the padding of the screen, on a phone
+   over the lower half of this line. */
+.app .ui-inferred-note:not([hidden]) + .ui-workspace-content > .ui-decompiler-provenance > .ui-pseudocode.ui-pseudocode { margin-top: 0; }
+.app .ui-list-row.ui-inferred-fact.ui-inferred-fact .ui-list-row-meta { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: right; }
+.ui-overview-grid:has(.ui-role-disclosure) .ui-raw-symbol.ui-inferred-grounds { order: 0; }
+.app .ui-inferred-grounds > p { margin: 0 0 4px; font-size: 12px; line-height: 1.6; color: var(--nt-label-2); overflow-wrap: anywhere; }
+.app .ui-command-result-main:has(> .ui-command-result-title.mono) > .ui-command-result-note { max-width: 44ch; }
+@media (pointer: coarse), (max-width: 743.98px) {
+  .app .ui-function-list .ui-function-list-row.has-inferred { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; }
+  .app .ui-function-list-row.has-inferred > * { max-width: 100%; line-height: 1.3; }
+}
+@media (max-width: 743.98px) {
+  .app .ui-inferred-grounds > p { padding-inline: 16px; }
+  .app .ui-command-result-main:has(> .ui-command-result-title.mono + .ui-command-result-note) { flex-wrap: wrap; row-gap: 0; }
+  .app .ui-command-result-title.mono + .ui-command-result-note.ui-command-result-note { flex: 1 0 100%; max-width: 100%; }
+  .app .ui-list-row.ui-inferred-fact.ui-inferred-fact .ui-list-row-meta { max-width: 24ch; }
+  /* 36px row: the symbol keeps its column, the remark takes the whole width. */
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-list-row-title.ui-list-row-title { grid-area: 1 / 1 / 2 / -1; line-height: 1.25; }
+  .app .ui-index-function.has-inferred .ui-list-row-title > * { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app .ui-index-function.has-inferred .ui-list-row-title > .ui-fn-symbol { margin: 0; max-width: calc(100% - 158px); }
+  .app .ui-explorer-content .ui-index-function.has-inferred :is(.ui-list-row-subtitle, .nt-size) { align-self: start; padding-top: 2px; }
+}

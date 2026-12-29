@@ -919,6 +919,14 @@
       ]
     },
     {
+      "path": "tests/ui/reload-resume.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/workbench-boundaries.browser.mjs",
       "runner": "node-script",
       "lane": "browser",

@@ -48,6 +48,7 @@ inline U last_scope(Text s) {
 struct Callable {
   Text leaf,owner;
   bool is_const,ctor,glue;
+  bool rust=false;
 };
 inline U skip_template(Text s,U i) {
   U depth=1;
@@ -77,7 +78,168 @@ inline U skip_template(Text s,U i) {
   }
   return depth?none:i;
 }
+// REG-RUST-V0-NAME (tests/rust-v0-goal-names.test.mjs). A v0 symbol spells
+// crate hashes next to its words. In the generated clone of
+// _RNvXsz_NtCs8xXCd10qIOL_17cryptography_x5096common... the hash alone
+// matched "cooldown" (Cd). Read one complete symbol and keep the callable
+// and its enclosing type. _RewardCoin or _RC4_set_key do not parse and stay
+// ordinary names. rustV0Callable in js/rtti.js is the same reader for manual use.
+struct RustPath { Text leaf,owner,root; };
+struct RustV0 {
+  Text s;
+  U start,i,steps=0,depth=0;
+  bool bad=false;
+  explicit RustV0(Text name):s(name),start(at(name,0,lit(u"_R"))?2:at(name,0,lit(u"__R"))?3:0),i(start) {}
+
+  bool eat(C c) { if(i<s.n && s[i]==c) { ++i;return true; } return false; }
+  RustPath fail() { bad=true;return {}; }
+  U base62() {
+    if(eat('_')) return 0;
+    U value=0;
+    while(digit(s[i]) || lower(s[i]) || upper(s[i])) {
+      const C c=s[i++];
+      // Crate hashes are 64-bit. Only small back reference offsets need a value.
+      if(value<10000000) value=value*62+(digit(c)?c-'0':lower(c)?c-'a'+10:c-'A'+36);
+    }
+    if(!eat('_')) bad=true;
+    return value+1;
+  }
+  Text word() {
+    const bool punycode=eat('u');
+    const U first=i;
+    U size=0;
+    while(digit(s[i])) {
+      size=size*10+(s[i++]-'0');
+      if(size>s.n || (i-first==1 && !size)) break;
+    }
+    if(i==first) { bad=true;return {}; }
+    eat('_');
+    if(size>s.n-i) { bad=true;return {}; }
+    Text text=s.slice(i,i+size);
+    i+=size;
+    if(punycode) {
+      U end=text.n;
+      while(end && text[end-1]!='_') --end;
+      text.n=end?end-1:0;
+    }
+    return text;
+  }
+  Text identifier() { if(eat('s')) base62(); return word(); }
+  // A back reference must point strictly before itself.
+  template<class Read> RustPath backref(Read read) {
+    const U tag=i-1,target=start+base62();
+    if(bad || target>=tag) return fail();
+    const U resume=i;
+    i=target;
+    const RustPath result=read();
+    i=resume;
+    return result;
+  }
+  bool enter() {
+    if(bad || ++steps>4096 || depth>=64) { bad=true;return false; }
+    ++depth;
+    return true;
+  }
+  RustPath leave(RustPath p) { --depth;return bad?RustPath{}:p; }
+
+  RustPath path() { return enter()?leave(read_path()):RustPath{}; }
+  RustPath read_path() {
+    const C tag=s[i];
+    ++i;
+    if(tag=='C') { const Text crate=identifier();return {crate,{},crate}; }
+    if(tag=='N') {
+      const C space=s[i];
+      ++i;
+      if(!lower(space) && !upper(space)) return fail();
+      const RustPath parent=path();
+      const Text own=identifier();
+      // Closures and compiler shims ({shim:vtable}) belong to their function.
+      return own.n && lower(space)?RustPath{own,parent.leaf,parent.root}:parent;
+    }
+    if(tag=='M' || tag=='X') {
+      if(eat('s')) base62();
+      const Text root=path().root;
+      const RustPath self=type();
+      if(tag=='X') path();
+      return {self.leaf,{},root};
+    }
+    if(tag=='Y') {
+      const RustPath self=type();
+      return {self.leaf,{},path().root};
+    }
+    if(tag=='I') {
+      const RustPath base=path();
+      while(!bad && !eat('E')) argument();
+      return base;
+    }
+    return tag=='B'?backref([this] { return path(); }):fail();
+  }
+  void argument() {
+    if(eat('L')) base62();
+    else if(eat('K')) constant();
+    else type();
+  }
+  RustPath type() { return enter()?leave(read_type()):RustPath{}; }
+  RustPath read_type() {
+    const C tag=s[i];
+    if(in(tag,lit(u"abcdefhijlmnopstuvxyz"))) { ++i;return {}; }
+    if(in(tag,lit(u"CNMXYI"))) return path();
+    ++i;
+    if(tag=='B') return backref([this] { return type(); });
+    if(tag=='S' || tag=='P' || tag=='O') return type();
+    if(tag=='A') { const RustPath item=type();constant();return item; }
+    if(tag=='R' || tag=='Q') { if(eat('L')) base62();return type(); }
+    if(tag=='T') { while(!bad && !eat('E')) type();return {}; }
+    if(tag=='F') {
+      if(eat('G')) base62();
+      eat('U');
+      if(eat('K') && !eat('C')) word();
+      while(!bad && !eat('E')) type();
+      type();
+      return {};
+    }
+    if(tag=='D') {
+      if(eat('G')) base62();
+      RustPath first{};
+      bool seen=false;
+      while(!bad && !eat('E')) {
+        const RustPath item=path();
+        if(!seen) { first=item;seen=true; }
+        while(!bad && eat('p')) { word();if(eat('K')) constant();else type(); }
+      }
+      if(!eat('L')) return fail();
+      base62();
+      return first;
+    }
+    return fail();
+  }
+  RustPath constant() { return enter()?leave(read_constant()):RustPath{}; }
+  RustPath read_constant() {
+    const C tag=s[i];
+    ++i;
+    if(tag=='p') return {};
+    if(tag=='B') return backref([this] { return constant(); });
+    if(!in(tag,lit(u"abchijlmnostxy"))) return fail();
+    eat('n');
+    while(digit(s[i]) || (s[i]>='a' && s[i]<='f')) ++i;
+    return eat('_')?RustPath{}:fail();
+  }
+  bool suffix() const { return i>=s.n || s[i]=='.' || s[i]=='$'; }
+  bool parse(RustPath& out) {
+    if(!start || !in(s[start],lit(u"NIXYM"))) return false;
+    out=path();
+    if(!bad && !suffix()) path();
+    return !bad && out.leaf.n && suffix();
+  }
+};
 inline Callable callable(Text s) {
+  if(s[0]=='_' && (s[1]=='R' || s[2]=='R')) {
+    RustPath p{};
+    if(RustV0(s).parse(p)) {
+      const bool glue=eq(p.root,lit(u"core")) || eq(p.root,lit(u"alloc")) || eq(p.root,lit(u"std"));
+      return {p.leaf,p.owner,false,false,glue,true};
+    }
+  }
   if((s[0]=='+' || s[0]=='-') && s[1]=='[' && s[s.n-1]==']') {
     U i=2;
     while(i<s.n && !space(s[i]) && s[i]!=']') ++i;

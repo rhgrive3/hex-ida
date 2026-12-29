@@ -17338,7 +17338,36 @@ function pruneDisplaySiblingBreaks(lines) {
   return out.length === lines.length ? lines : out;
 }
 
+// REG-IDA-UNICODE-NAMES (tests/ida-style-unicode-names.test.mjs): after a rename
+// to "コイン加算" the signature was not recognized, and the whole function went
+// back to the engine's uint64_t text. The passes read ASCII identifiers only, so
+// they see a stand-in for each other name, and the result gets the names back.
+const UNICODE_NAME = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*|\/\*.*?\*\/|(?<![\p{ID_Continue}\p{N}\p{M}$・･])[\p{ID_Start}_$][\p{ID_Continue}\p{N}\p{M}$・･]*/gu;
 export function idaStyleLines(lines, options = {}) {
+  if (options?.reexecutable === true || !Array.isArray(lines) || !lines.some((x) => /[^\x00-\x7f]/.test(lineText(x)))) return styleLines(lines, options);
+  const aliases = new Map(), names = new Map();
+  const map = (item, change) => {
+    const text = lineText(item), next = change(text);
+    return next === text ? item : typeof item === 'string' ? next : { ...item, text: next };
+  };
+  let prefix = 'hexname';
+  while (lines.some((x) => lineText(x).includes(prefix))) prefix += 'x';
+  const input = lines.map((item) => map(item, (text) => !/[^\x00-\x7f]/.test(text) ? text : text.replace(UNICODE_NAME, (token) => {
+    if (/^["'/]/.test(token) || !/[^\x00-\x7f]/.test(token)) return token;
+    if (!aliases.has(token)) {
+      const alias = `${prefix}_${aliases.size}_`;
+      aliases.set(token, alias);
+      names.set(alias, token);
+    }
+    return aliases.get(token);
+  })));
+  if (!aliases.size) return styleLines(lines, options);
+  const result = styleLines(input, options);
+  const back = new RegExp(`${prefix}_\\d+_`, 'g');
+  return { ...result, lines: result.lines.map((item) => map(item, (text) => text.replace(back, (alias) => names.get(alias) ?? alias))) };
+}
+
+function styleLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
   const inputLines = lines;
   try {

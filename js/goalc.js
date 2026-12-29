@@ -119,13 +119,27 @@ const OWNER_WEIGHT = 0.4;
  */
 const TIME_WORDS = String.raw`時間|タイマー|カウントダウン|\b(?:time|timer|countdown)(?:\b|(?=[\s_-]*(?:limit|left|up|over|out)\b))`;
 const TIME_STATE_RE = new RegExp(TIME_WORDS, 'i');
-const EARLY_END_RE = /(?:即|すぐに?|強制|今すぐ)\s*(?:に)?\s*(?:終了|終わ|クリア|勝利|決着)|\b(?:instant(?:ly)?|immediate(?:ly)?|force)[\s_-]*(?:finish|end|win|clear|over)\b/i;
+/* REG-EARLY-END-PHRASE (tests/state-key-rank.test.mjs): 「即終了」は正解が 1 位だが、
+ * 「即座に終了する関数」や「すぐ終わる処理」は候補なしだった。副詞と動詞の言い換え、
+ * 間に入る場面（「すぐにバトルを終わらせる」）、英語の逆順（end the game instantly）を
+ * 同じ問いとして読む。何を終えるかが別の対象なら（アプリ、セッション）、その語が
+ * 残るので時間の問いにはならない。 */
+const SCENE = String.raw`(?:ゲーム|プレイ|バトル|戦闘|ステージ|試合|ラウンド|クエスト|ミッション)`;
+const SCENE_EN = String.raw`(?:the\s+|a\s+|this\s+)?(?:game|play|battle|stage|match|round|level|quest|mission)`;
+const EARLY_END_RE = new RegExp(
+  String.raw`(?:(?:即座|即時|即刻|即|瞬時|瞬間的|強制的|強制|直ち)(?:に|で)?|(?:今)?すぐ(?:さま|に)?|一瞬で|一発で|いきなり)\s*` +
+  String.raw`(?:${SCENE}\s*[をがにで]?\s*)?` +
+  String.raw`(?:終了|終わ(?:ら(?:せ[るたて]?)?|[るりっ][たて]?)?|終え[るたて]?|クリア|勝利|勝[つちっ][たて]?|決着)(?:さ?せ[るたて]?)?` +
+  String.raw`|\b(?:instant(?:ly)?|immediate(?:ly)?|force|forcibly|quickly)[\s_-]*(?:finish|end|win|clear|over|complet)(?:s|es|ed|e|ing)?\b` +
+  String.raw`|\b(?:finish|end|win|clear|complet)(?:s|es|ed|e|ing)?\s+(?:${SCENE_EN}\s+)?(?:instantly|immediately|right\s+away|at\s+once)\b`, 'i');
 /* REG-TIME-SUBJECT (tests/state-key-rank.test.mjs): `injection time` や
  * `dispatch timer` は時刻や別の部品の名前を尋ねている。時間の語があるだけで
  * 残り時間とみなすと、共有タイマーの関数が無関係な問いの 1 位に割り込んだ。
  * 時間への操作と場面を表す語を除いて、何も残らない問いだけを対象にする。 */
 const TIME_CONTEXT_RE = new RegExp(TIME_WORDS + String.raw`|残り|制限|停止|止め[るて]?|止ま[るっ]て?|延長|延ば[すし]|増や[すし]|増加|減ら[すし]|減[るり]|減少|無限|固定|切れ` +
-  String.raw`|ゲーム|プレイ|バトル|戦闘|ステージ|試合|ラウンド|する|処理|関数|場所|[のをがはにで]` +
+  String.raw`|${SCENE}|する|処理|関数|場所|箇所|部分|ところ|どこ|コード|命令|[のをがはにで]` +
+  // "function that ends the game instantly": the first words only ask for code.
+  String.raw`|^(?:find\s+)?(?:the\s+|a\s+)?(?:function|code|routine|place)\s+(?:that|which|where|to|for)\b` +
   String.raw`|\b(?:remaining|limit|left|up|over|out|stop|freeze|pause|extend|add|infinite|unlimited|game|play|battle|stage|match|round|the|of|is|in|a|to)\b|[\s_\-・、。?？!！]+`, 'gi');
 /* REG-TIME-ELAPSED (tests/state-key-rank.test.mjs): 「処理時間」「プレイ時間」は
  * かかった時間で、0 へ減っていく残り時間ではない。ただし「プレイ時間制限」や
@@ -271,9 +285,11 @@ export function compileGoal(text, { presetId } = {}) {
     // プリセットの語彙をそのまま使う（正規表現から素の語を取り出す）
     for (const re of entityGoal.strong) pushTerm(plainWord(re));
   }
-  const timeState = !preset && !literal && !entityGoal && !event && !restoresState &&
-    (/\s/.test(raw) || !isIdentifierLikeQuery(raw));
   const endless = searchPhrase.replace(EARLY_END_RE, ' ');
+  // 「すぐに勝利する」の「勝利」は終わらせ方で、別のできごとではない。
+  const otherEvent = event && EVENTS.some((e) => e.re.test(endless));
+  const timeState = !preset && !literal && !entityGoal && !otherEvent && !restoresState &&
+    (/\s/.test(raw) || !isIdentifierLikeQuery(raw));
   const aboutTime = timeState && (!ELAPSED_RE.test(searchPhrase) || RUNS_OUT_RE.test(searchPhrase)) && !endless.replace(TIME_CONTEXT_RE, '');
   const earlyEnd = aboutTime && EARLY_END_RE.test(searchPhrase);
   const countsDown = earlyEnd || (aboutTime && TIME_STATE_RE.test(searchPhrase));

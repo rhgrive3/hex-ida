@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { methodCodeAddress } from '../js/class-methods.js';
 import fs from 'node:fs';
 
 import { createDecompilerProvenanceView } from '../js/ui/decompiler-provenance.js';
@@ -119,12 +120,14 @@ test('R2-T2-3: product-evidence-hardened renderCanonicalEvidence returns dispose
 
 // R2-T2-4: panels-base showClass safely rejects empty/boolean/NaN/negative/invalid fnVa
 test('R2-T2-4: panels-base showClass C++ RTTI branch safely normalizes fnVa without BigInt crash', () => {
-  const src = fs.readFileSync('js/panels-base.js', 'utf8');
-  assert.match(src, /if \(fnVa == null \|\| typeof fnVa === 'boolean'\) continue;/);
-  assert.match(src, /if \(typeof fnVa === 'string' && !fnVa\.trim\(\)\) continue;/);
-  assert.match(src, /if \(typeof fnVa === 'number' && !Number\.isSafeInteger\(fnVa\)\) continue;/);
-  assert.match(src, /try \{ fnBig = typeof fnVa === 'bigint' \? fnVa : BigInt\(typeof fnVa === 'string' \? fnVa\.trim\(\) : fnVa\); \} catch \{ continue; \}/);
-  assert.match(src, /if \(fnBig < 0n\) continue;/);
+  // The page takes every address from js/class-methods.js, so check the values themselves.
+  for (const fnVa of [null, undefined, true, false, '', '   ', 'not-an-address', NaN, Infinity, 1.5, 2 ** 60, -1, -1n]) {
+    assert.equal(methodCodeAddress({ fnVa }), null, String(fnVa));
+  }
+  assert.equal(methodCodeAddress({ fnVa: ' 0x1000 ' }), 0x1000n);
+  assert.equal(methodCodeAddress({ fnVa: 4096 }), 0x1000n);
+  assert.equal(methodCodeAddress({ fnVa: 0x1000n }), 0x1000n);
+  assert.match(fs.readFileSync('js/panels-base.js', 'utf8'), /const virtuals = cxxVirtualMethods\(cxxClass\);/);
 });
 
 // R2-T2-5: css/app.css removes undefined --border/--fg and keeps unified 32px .integrity-banner-close

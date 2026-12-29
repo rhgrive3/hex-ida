@@ -1,6 +1,6 @@
 // @ts-check
 import { StateKeyScan, rangesOf } from './state-key-wasm.js';
-import { QUANTITIES, UNRELATED } from './quantity-words.js';
+import { QUANTITIES, UNRELATED, UNRELATED_PAIRS } from './quantity-words.js';
 
 /* Rank hints from labels shown, saved or loaded next to a field of an object.
  *
@@ -18,12 +18,18 @@ const HEADER = 64, WORKSPACE = 1024 * 1024; // kWorkspace in member_scan.cpp
 const OFFSETS = 16384; // kOffsets
 const ROW = 48, BIND = 32, WRITE = 32, TEXT = 24, HIT = 16, RESULT = 24;
 const SHAPE = 16, LEAD = 16, HINT = 16, CALL = 16, CALLS = 65536, MAX_SHAPES = 400000, MAX_LEADS = 64;
-const EDGE = 16, MAX_EDGES = 100000, CALLER = 8;
+const EDGE = 16, MAX_EDGES = 200000, CALLER = 8;
 const PASS = 16, PASS_BATCH = 65536, PARAMETERS = 4, ROWS = 32768, BINDS = 16384;
 const WINDOW = 2 * 1024 * 1024, MAX_WORDS = 16384;
-const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 200000, MAX_TOTAL_BINDS = 16384;
+const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 1 << 20, MAX_TOTAL_BINDS = 16384;
 const MAX_LABEL_FUNCTIONS = 4096;
 const TEXT_BATCH = 8192, TEXT_BYTES = 1 << 20;
+// REG-MEMBER-PASSES (tests/member-label-scan.test.mjs): one game passes a known
+// object to 339,298 calls and has 122,120 member calls. At 200,000 and 100,000
+// rows the later functions lost their object, and with it their field labels.
+// Passed rows go to the engine in batches; only the table of functions must
+// fit one: 400,000 rows of 16 bytes and a 1 MiB batch stay below 8 MiB.
+const SCRATCH = 8 << 20, MAX_ROOT_ROWS = 400000;
 const NO_LABEL = 0xffffffff, NO_QUANTITY = 0xffffffff;
 // Unlike a saved field, an object is often reached through a pointer slot.
 const OBJECT_SECTION = /^(?:__data|__bss|__common|__const|__got|__auth_got|\.data|\.data\.rel\.ro|\.got|\.bss)$/;
@@ -88,6 +94,7 @@ export class MemberLabelIndex extends StateKeyScan {
   // Every function in `list`, packed into engine batches of whole functions.
   async scan(op, list, tables, visit, signal = this.signal) {
     const { starts } = this;
+    let partial = 0;
     for (let from = 0; from < list.length;) {
       if (from) await pause();
       signal?.throwIfAborted();
@@ -95,7 +102,7 @@ export class MemberLabelIndex extends StateKeyScan {
       let words = 0, at = from;
       for (; at < list.length && batch.length < MAX_FUNCTIONS; ++at) {
         const size = (this.end(list[at]) - starts[list[at]]) >>> 2;
-        if (size > MAX_WORDS) { this.complete = false; continue; }
+        if (size > MAX_WORDS) { this.tooLarge(list[at]); continue; }
         if (batch.length && (words + size) * 4 > WINDOW) break;
         batch.push({ function:list[at], first:words, size, index:at });
         words += size;
@@ -103,8 +110,10 @@ export class MemberLabelIndex extends StateKeyScan {
       if (!batch.length) { from = at; continue; }
       const done = this.engine(op, batch, words, tables(batch), visit);
       if (done == null) return false;
-      from = done < batch.length ? batch[done].index : at;
+      partial += done.partial;
+      from = done.next < batch.length ? batch[done.next].index : at;
     }
+    this.gaps.partial = Math.max(this.gaps.partial, partial);
     return true;
   }
   engine(op, batch, words, { texts = [], inlines = [] }, visit) {
@@ -126,7 +135,7 @@ export class MemberLabelIndex extends StateKeyScan {
         view.setUint32(at, f.first, true);
         view.setUint32(at + 4, f.first + f.size, true);
         view.setBigUint64(at + 8, this.address(start), true);
-        code.set(this.code.subarray(start, start + f.size * 4), f.first * 4);
+        code.set(this.bytes(start, f.size * 4), f.first * 4);
       });
       texts.forEach((t, i) => {
         const at = textAt + i * TEXT;
@@ -157,7 +166,7 @@ export class MemberLabelIndex extends StateKeyScan {
     if (!result) return null;
     if (result.partial) this.complete = false;
     for (let i = 0; i < result.count; ++i) visit(result.rows, i * record, batch);
-    return result.next;
+    return result;
   }
 
   /** One pass over the program, independent of the question. */
@@ -173,7 +182,7 @@ export class MemberLabelIndex extends StateKeyScan {
       const fn = batch[view.getUint32(at, true)].function, tag = view.getUint8(at + 8);
       const place = Number(view.getBigUint64(at + 16, true)), length = view.getUint32(at + 12, true);
       if (tag === Tag.write) {
-        if (this.writes.count >= MAX_WRITES) { this.complete = false; return; }
+        if (this.writes.count >= MAX_WRITES) { this.dropRow(); return; }
         if (fn !== lastWriter) { ++this.writers; lastWriter = fn; }
         const to = this.writes.push(), out = this.writes.view;
         out.setBigUint64(to, view.getBigUint64(at + 16, true), true);
@@ -185,7 +194,7 @@ export class MemberLabelIndex extends StateKeyScan {
         return;
       }
       if (tag === Tag.shape) {
-        if (forms.count >= MAX_SHAPES) { this.complete = false; return; }
+        if (forms.count >= MAX_SHAPES) { this.dropRow(); return; }
         const to = forms.push(), out = forms.view;
         out.setUint32(to, fn, true);
         out.setUint32(to + 4, view.getUint32(at + 4, true), true);
@@ -197,7 +206,7 @@ export class MemberLabelIndex extends StateKeyScan {
       if (tag === Tag.edge) {
         const callee = indexOf.get(place - textVa);
         if (callee === undefined) return;
-        if (this.edges.count >= MAX_EDGES) { this.complete = false; return; }
+        if (this.edges.count >= MAX_EDGES) { this.dropRow(); return; }
         const to = this.edges.push(), out = this.edges.view;
         out.setUint32(to, fn, true);
         out.setUint32(to + 4, callee, true);
@@ -210,7 +219,8 @@ export class MemberLabelIndex extends StateKeyScan {
       if (tag === Tag.passed) {
         const callee = indexOf.get(place - textVa);
         if (callee === undefined) return;
-        if (passes.count >= MAX_PASSES) { this.complete = false; return; }
+        const added = Number(!this.rootRows.has(fn)) + Number(callee !== fn && !this.rootRows.has(callee));
+        if (passes.count >= MAX_PASSES || this.rootRows.size + added > MAX_ROOT_ROWS) { this.dropRow(); return; }
         const address = view.getBigUint64(at + 24, true);
         let root = address ? rootIds.get(address) : 0;
         if (root === undefined) { root = this.rootAddresses.push(address) - 1; rootIds.set(address, root); }
@@ -221,7 +231,7 @@ export class MemberLabelIndex extends StateKeyScan {
         out.setUint32(to + 12, view.getUint8(at + 9) | view.getUint8(at + 32) << 8, true);
         return;
       }
-      if (this.refs.length + this.inlines.length + arguments_.length >= MAX_REFS) { this.complete = false; return; }
+      if (this.refs.length + this.inlines.length + arguments_.length >= MAX_REFS) { this.dropRow(); return; }
       const inline = () => decoder.decode(new Uint8Array(view.buffer, at + 24, length));
       if (tag === Tag.text) {
         const text = literals.get(place);
@@ -246,21 +256,26 @@ export class MemberLabelIndex extends StateKeyScan {
     for (const [place, text] of pointers) if (text !== null) this.pointees.set(place, this.textId(text));
     for (const ref of arguments_) if ((ref.indirect ? this.pointees : this.addresses).has(ref.address)) this.refs.push(ref);
     this.refs.sort((a, b) => a.function - b.function || a.address - b.address);
-    const shapes = this.lead([]);
+    const cut = { any:false }, shapes = this.lead([], cut);
     if (!shapes) return false;
+    if (cut.any) this.complete = false;
     this.shapes = shapes;
     return await this.resolve(passes) && await this.match();
   }
 
   /** Rank the update forms with both text hints and delegated writes. */
   lead(hints, cut = { any:false }) {
-    const { forms, edges } = this;
+    const { forms } = this;
     const hintAt = 32 + forms.count * SHAPE;
+    // REG-MEMBER-PASSES: 200,000 edges do not fit beside 400,000 forms.
+    const fits = Math.max(0, Math.floor((SCRATCH - hintAt - MAX_LEADS * (LEAD + CALLER)) / EDGE));
+    const edges = { count:Math.min(this.edges.count, fits) };
+    if (edges.count < this.edges.count) { cut.any = true; this.gaps.rows = Math.max(this.gaps.rows, this.edges.count - edges.count); }
     // #10229 / REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): at
     // 400,000 forms and 100,000 edges, a further 25,000 hints overflow
     // the 8 MiB batch. Keep the forms and edges, limiting just this query.
     const tail = MAX_LEADS * LEAD + edges.count * EDGE + (edges.count ? MAX_LEADS * CALLER : 0);
-    const room = Math.floor(((8 << 20) - hintAt - tail) / HINT);
+    const room = Math.floor((SCRATCH - hintAt - tail) / HINT);
     if (hints.length > room) { cut.any = true; hints = hints.slice(0, room); }
     const outAt = hintAt + hints.length * HINT, edgeAt = outAt + MAX_LEADS * LEAD;
     const callerAt = edgeAt + edges.count * EDGE, bytes = outAt + tail;
@@ -275,12 +290,12 @@ export class MemberLabelIndex extends StateKeyScan {
         view.setUint32(i * HINT + 8, h.called ? 1 : 0, true);
         view.setUint32(i * HINT + 12, h.text, true);
       });
-      new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(edges.bytes());
+      new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(this.edges.data.subarray(0, edges.count * EDGE));
       const count = run(ptr, bytes, 3);
       if (count < 0 || count > MAX_LEADS || data[4] !== count) return null;
       return {
         leads:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * LEAD)),
-        callers:this.edges.count ? new DataView(buffer.slice(ptr + callerAt, ptr + callerAt + count * CALLER)) : null,
+        callers:edges.count ? new DataView(buffer.slice(ptr + callerAt, ptr + callerAt + count * CALLER)) : null,
       };
     });
     if (!rows) return null;
@@ -374,7 +389,7 @@ export class MemberLabelIndex extends StateKeyScan {
   // Which texts name which quantity.
   async match() {
     const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })))
-      .concat(UNRELATED.map(word => ({ quantity:NO_QUANTITY, bytes:encoder.encode(word) })));
+      .concat([...UNRELATED, ...UNRELATED_PAIRS].map(word => ({ quantity:NO_QUANTITY, bytes:encoder.encode(word) })));
     for (const q of QUANTITIES) this.labels.set(q.id, []);
     for (let from = 0; from < this.texts.length;) {
       const rows = [];

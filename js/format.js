@@ -17,6 +17,20 @@ export function addrText(v, pad = 8) {
   return (n < 0n ? '-' : '') + s;
 }
 
+/** REG-MATCH-VISIBLE (tests/ui/investigation-candidate-presentation.test.mjs):
+ * `Function::LF::LayerEventCard141::visit…clearUpperLevel…` was cut at 36
+ * characters for a question about the level, so the row showed an unrelated
+ * type name as its evidence. Keep the matched word inside the visible part. */
+export function clipAround(value, max, word = '') {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (s.length <= max) return s;
+  const key = String(word ?? '').toLowerCase(), at = key ? s.toLowerCase().indexOf(key) : -1;
+  if (at < 0 || at + key.length < max) return s.slice(0, max - 1) + '…';
+  const room = max - 2, end = Math.min(s.length, Math.max(at + key.length, at + Math.ceil((room + key.length) / 2)));
+  const from = Math.max(0, end - room);
+  return '…' + s.slice(from, end) + (end < s.length ? '…' : '');
+}
+
 /** "0x10000C3B0" */
 export function addrHex(v, pad = 8) {
   return v < 0n ? '-0x' + addrText(-v, pad) : '0x' + addrText(v, pad);

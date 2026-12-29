@@ -41,7 +41,17 @@ export const UNRELATED = Object.freeze(['ライフル', 'ライフサイクル',
   'マナー', 'マナティ', 'ダイヤル', 'ダイヤグラム', 'ログレベル', 'トップレベル', '経験則',
   'エンドポイント', 'チェックポイント', 'ブレークポイント', 'ブレイクポイント', 'ウェイポイント', 'アクセスポイント', 'マウントポイント', 'エントリポイント', 'エントリーポイント',
   'タイムライン', 'タイムスタンプ', 'タイムゾーン', 'タイムアウト', 'ランタイム', 'リアルタイム']);
-const UNRELATED_RE = new RegExp(UNRELATED.join('|'), 'g');
+/* REG-MEMBER-TECH-LEVEL (tests/member-label-rank.test.mjs): BattleCats の「レベル」で、
+ * `low_level_alloc.cc` と `i < prev->levels` の隣の項目が根拠として並んだ。段階や階層を
+ * 表す技術用語で、ゲームの値ではない。goals.js の level.avoid と同じ語を、2 語の組として渡す。
+ * `clearLowerLevel` のように別の語が付く名前は対象にしない。 */
+const LEVEL_OF = ['low', 'log', 'verbosity', 'battery', 'zoom', 'compression', 'mip', 'mipmap', 'window', 'api', 'feature', 'debug', 'error',
+  'warning', 'trace', 'severity', 'nesting', 'indent', 'volume', 'audio', 'sound', 'brightness', 'detail', 'lod', 'security', 'permission',
+  'access', 'privilege', 'trust', 'isolation'];
+/* `prevLevel` や `gainOneLevel` はゲームの値なので、この 2 語は複数形（階層の数）だけを外す。 */
+const LEVELS_OF = ['prev', 'few'];
+export const UNRELATED_PAIRS = Object.freeze([...LEVEL_OF.flatMap(word => [`${word} level`, `${word} levels`]), ...LEVELS_OF.map(word => `${word} levels`)]);
+const UNRELATED_RE = new RegExp(`${UNRELATED.join('|')}|\\b(?:(?:${LEVEL_OF.join('|')})(?:[\\s_-]+|->)levels?|(?:${LEVELS_OF.join('|')})(?:[\\s_-]+|->)levels)\\b`, 'gi');
 
 /** Ids of the quantity a question names; a purpose button may cover several. */
 export function quantitiesOf(goal) {

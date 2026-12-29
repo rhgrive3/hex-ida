@@ -299,7 +299,7 @@ const STRINGS = {
     'functions.none': '関数が見つかりませんでした。',
     'functions.hintNoSymbols':
       'このファイルには関数名のシンボル情報が含まれていません（ストリップ済み）。命令列から関数の開始位置を推定して表示しています。',
-    'functions.hintSymbols': '{n} 個の関数が見つかりました。タップするとそこへ移動します。',
+    'functions.hintSymbols': 'タップするとそこへ移動します。',
     'functions.search': '名前で絞り込み',
     'functions.summaryTitle': '関数の要約',
     'functions.unnamed': '名前なしの関数',
@@ -489,7 +489,7 @@ const STRINGS = {
     /* ── 相互参照 ── */
     'xref.title': '参照元',
     'xref.scanning': '探しています…',
-    'xref.none': 'このセクションの中には見つかりませんでした。',
+    'xref.none': '参照している場所は見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
     'xref.hint': 'この位置を参照する命令やデータ内のポインタを表示します。',
     'btn.xrefs': '参照元',
@@ -807,7 +807,7 @@ const STRINGS = {
     'functions.hintNoSymbols':
       'This file has no function names (the symbols were stripped). ' +
       'Function starts below are inferred from the instruction patterns instead.',
-    'functions.hintSymbols': '{n} functions. Tap one to go there.',
+    'functions.hintSymbols': 'Tap one to go there.',
     'functions.search': 'Filter by name',
     'functions.summaryTitle': 'Function summary',
     'functions.unnamed': 'unnamed function',
@@ -991,7 +991,7 @@ const STRINGS = {
 
     'xref.title': 'Xrefs',
     'xref.scanning': 'Looking…',
-    'xref.none': 'Nothing in this section refers to it.',
+    'xref.none': 'No reference to it was found.',
     'xref.count': 'Referenced from {n} places',
     'xref.hint': 'Instructions and data pointers that reference this location.',
     'btn.xrefs': 'Xrefs',

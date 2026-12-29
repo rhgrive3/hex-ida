@@ -224,6 +224,7 @@ function makeInitialStagedState(initialStatus = AUTO_ANALYSIS_STATUS.IDLE) {
     activeStage: null,
     restoredFromCache: false,
     overviewRunning: false,
+    overviewFailed: false,
     stages: {
       names: {
         status: initialStatus,
@@ -285,6 +286,7 @@ function cloneStagedState(staged) {
     activeStage: staged.activeStage ?? null,
     restoredFromCache: Boolean(staged.restoredFromCache),
     overviewRunning: Boolean(staged.overviewRunning),
+    overviewFailed: Boolean(staged.overviewFailed),
     stages: {
       names: { ...staged.stages.names },
       strings: { ...staged.stages.strings },
@@ -1571,6 +1573,11 @@ export class V6Workbench {
 
   getCocitationClusters() {
     return this._wasmIndex?.cocitationClusters ?? this._wasmAnalysis?.cocitationClusters ?? null;
+  }
+
+  /** The whole set of inferred names; a new object when the analysis changes. */
+  getSemanticNames() {
+    return this._wasmIndex?.semanticNames ?? null;
   }
 
   getSemanticName(va) {
@@ -4157,6 +4164,10 @@ export class V6Workbench {
         await providers.runAutoOverview({ signal });
       } catch {
         recordFallback('v6-workbench:auto_overview_error');
+        // REG-OVERVIEW-FAILURE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+        // YWP failed here and Results looked as if nothing had run. A stop
+        // for a new file or by the user is not a failure.
+        if (isStillCurrent()) staged.overviewFailed = true;
       } finally {
         if (gen === this._autoGen) {
           staged.overviewRunning = false;
@@ -4197,7 +4208,7 @@ export class V6Workbench {
     }
   }
 
-  getBeginnerAutoGuide({ limit = 5, functions = null, autoWasm = false } = {}) {
+  getBeginnerAutoGuide({ limit = 5, functions = null, autoWasm = false, libraryClasses = null } = {}) {
     const progress = buildAutoAnalysisProgressModel(this.getAutoAnalysisState());
     let fnList = Array.isArray(functions) ? functions : null;
     if (!fnList) {
@@ -4225,7 +4236,7 @@ export class V6Workbench {
       for (const k of this._wasmIndex.xrefByFunc.keys()) addCandidate(k);
     }
     if (candidateVas.size < maxCandidates && fnList.length > 0) {
-      const preRanked = rankStarterFunctions(fnList, { limit: maxCandidates, autoWasm });
+      const preRanked = rankStarterFunctions(fnList, { limit: maxCandidates, autoWasm, libraryClasses });
       for (const item of preRanked) {
         if (candidateVas.size >= maxCandidates) break;
         addCandidate(item?.vaHex);
@@ -4239,7 +4250,7 @@ export class V6Workbench {
       enrichmentsByVa.set(vaHex, this.getFunctionEnrichment(vaHex));
     }
 
-    const starterFunctions = rankStarterFunctions(fnList, { limit, enrichmentsByVa, autoWasm });
+    const starterFunctions = rankStarterFunctions(fnList, { limit, enrichmentsByVa, autoWasm, libraryClasses });
     return { progress, starterFunctions };
   }
 

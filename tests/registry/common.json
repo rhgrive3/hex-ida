@@ -1168,6 +1168,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/pinpoint-evidence-table-bundle.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/member-label-scan.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1188,7 +1193,27 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/partial-reason.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/macho-large-image-metadata.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-metadata-coverage.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-phi.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rust-v0-goal-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1223,7 +1248,32 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/formula-operand.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-location-object.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-text-focus.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-check-allowance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-tree.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-large-callgraph.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1299,6 +1349,37 @@
       "path": "tests/ui/design-refresh.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-cocos-version.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/inferred-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/inferred-names.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/graphics-leads.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/graphics-leads.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/ui/fewer-clearer-screens.test.mjs",
@@ -5700,6 +5781,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/class-method-counts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reload-resume.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-bainary-L5-canonical-counts.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -7445,6 +7536,11 @@
     },
     {
       "path": "tests/patch-decompile-sync.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/debugger-dummy-source.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

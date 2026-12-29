@@ -226,6 +226,10 @@ export class Emulator {
     this.syntheticRangeGated = new Set();
     this.steps = 0;
     this._argumentOrigins = null;
+    this._slotOrigins = null;
+    this._callOrigins = null;
+    // Call site -> the value a call out of the file returns there. Empty: 0.
+    this.externalResults = new Map();
     this.faultBase = null;
     this.stopped = null;
     this.faultCode = null;
@@ -469,6 +473,16 @@ export class Emulator {
      the additive windows; an existing explicit write keeps its authority
      (mem-mask precedence mirrors byteAt()). Throws EmulatorFault when the
      byte has no write authority. */
+  /* Every byte can be written, checked before the first one changes. */
+  async _assertWritable(start, len) {
+    if (len <= 0n) return;
+    await this._ensurePageRange(start, start + len - 1n);
+    for (let i = 0n; i < len; i++) {
+      const a = BigInt.asUintN(64, start + i), p = (a / BigInt(PAGE)) * BigInt(PAGE);
+      this._assertWriteAuthority(p.toString(), Number(a - p), a);
+    }
+  }
+
   _assertWriteAuthority(key, off, address) {
     if (this.syntheticRangeGated.has(key)) {
       const w = this.mem.get(key);
@@ -490,6 +504,8 @@ export class Emulator {
 
   writeByte(addr, value) {
     const address = BigInt(addr);
+    // memset and memcpy write here: what lay in the slot is gone.
+    if (this._slotOrigins?.size) for (let a = BigInt(addr) - 7n; a <= BigInt(addr); a++) this._slotOrigins.delete(a);
     const page = pageFloor(address);
     const key = page.toString();
     const off = Number(address - page);
@@ -561,6 +577,7 @@ export class Emulator {
   async _store(addr, size, value) {
     const n = normalizeMemorySize(size);
     const start = BigInt(addr);
+    if (this._slotOrigins?.size) for (let a = start - 7n; a < start + BigInt(n); a++) this._slotOrigins.delete(a);
     if (this.exclusive) {
       const endExclusive = start + BigInt(n), monitorEnd = this.exclusive.addr + BigInt(this.exclusive.size);
       if (!(endExclusive <= this.exclusive.addr || monitorEnd <= start)) this.exclusive = null;
@@ -715,8 +732,9 @@ export class Emulator {
     // [x19,#24] after mov x19,x2 needs x2. Equal register values alone
     // cannot establish this. Only the debugger requests copy provenance.
     this.faultBase = null;
-    this._argumentOrigins = trackArguments ? Array.from({ length:31 }, (_, i) =>
-      i < Math.min(8, values.length) ? i : null) : null;
+    // Every register holds what the caller left there. x20 is `self` in Swift.
+    this._argumentOrigins = trackArguments ? Array.from({ length:31 }, (_, index) => ({ kind:'argument', index, offset:0n })) : null;
+    this._slotOrigins = trackArguments ? new Map() : null;
     this.pc = BigInt(addr);
     this.sp = stackTopForArgs;
     this.x[30] = 0n;
@@ -774,16 +792,8 @@ export class Emulator {
       this.faultDetails = err instanceof EmulatorFault && err.details?.accessStart != null
         ? Object.freeze({ ...err.details }) : null;
       if (this._argumentOrigins && this.faultDetails) {
-        const mem = parseOperands(insn.ops || '').find(op => op.k === 'mem');
-        if (mem?.base) {
-          const register = mem.base.text;
-          const value = this.get(register);
-          const base = REG_LUT[register];
-          // Indexed addressing can depend on two arguments. Do not guess.
-          const argument = !mem.index && base?.kind === 0 && !base.mask32 && value === 0n
-            ? this._argumentOrigins[base.idx] : null;
-          this.faultBase = { register, value, argument };
-        }
+        this.faultBase = this._faultBaseOf(parseOperands(insn.ops || '').find(op => op.k === 'mem'));
+        this._callOrigins = null;
       }
       return { ok: false, text, reason: this.stopped, code: this.faultCode,
         ...(this.faultDetails && { details: this.faultDetails }) };
@@ -894,17 +904,24 @@ export class Emulator {
         this.traceTruncated = true;
         this.traceDropped++;
       }
-      // REG-DEBUG-NULL-BASE: hooks can return NULL in x0 without set().
-      // Drop volatile argument copies at the call boundary, including LR.
-      if (this._argumentOrigins) {
-        this._argumentOrigins.fill(null, 0, 19);
-        this._argumentOrigins[30] = null;
-      }
+      // REG-DEBUG-NULL-BASE: hooks can return NULL in x0 without set(), so a
+      // call that leaves the file drops the volatile copies, including LR.
+      const passed = this._argumentOrigins?.slice(0, 19);
+      const forget = () => { if (this._argumentOrigins) this._argumentOrigins.fill(null, 0, 19); };
+      if (this._argumentOrigins) this._argumentOrigins[30] = null;
+      this._callOrigins = passed ?? null;
       this.x[30] = at + 4n;
       const hooked = await this.hookedCall(target);
-      if (hooked) return at + 4n;
+      this._callOrigins = null;
+      if (hooked) {
+        forget();
+        // objc_retain and its kind return their argument: still that pointer.
+        if (hooked === 'same' && passed) this._argumentOrigins[0] = passed[0];
+        return at + 4n;
+      }
       const executable = this.mapped(target);
-      if (executable === false) return this.externalReturn(at, target);
+      if (executable === false) { forget(); return this.externalReturn(at, target); }
+      // A function of this file starts with the registers as they are.
       if (executable == null) throw new EmulatorFault('unknown-executable', pick(`0x${target.toString(16)} が実行可能か確認できません`, `Cannot verify whether 0x${target.toString(16)} is executable`), { target });
       this.callStack.push({ addr: target, ret: at + 4n });
       if (this.callStack.length > 256) throw new Error(pick('呼び出しのネストが上限に達しました（無限再帰の可能性があります）。', 'Call stack too deep (possible infinite recursion).'));
@@ -972,7 +989,10 @@ export class Emulator {
       else if (mn === 'umull') r = (a & MASK32) * (b & MASK32);
       else r = ARITH_OPS[mn](a, b);
       const out = wide ? BigInt.asUintN(64, r) : BigInt.asUintN(32, r);
+      // Pointer + number is still that pointer. With two pointers, neither is.
+      const moved = (mn === 'add' || mn === 'sub') && wide && (ops[2]?.k === 'imm' || this._isDistance(ops[2])) ? this._originOf(ops[1]) : null;
       this.set(ops[0].text, out);
+      if (moved) this._setOrigin(ops[0], { ...moved, offset:BigInt.asUintN(64, mn === 'add' ? moved.offset + b : moved.offset - b) });
       if (mn.charCodeAt(mn.length - 1) === 115 && mn !== 'bics') this.setFlags(mn, a, b, out, wide);
       if (mn === 'bics' || mn === 'ands') this.setLogicFlags(out, wide);
       return null;
@@ -1104,8 +1124,86 @@ export class Emulator {
       call: label,
       note: pick('このファイルの外にある関数です。中身は動かせないので、戻り値 0 として先へ進みました。', 'External function outside this binary; stepped over with return value 0.'),
     });
-    this.set('x0', 0n);
+    const chosen = this.externalResults.get(BigInt(at).toString());
+    if (chosen != null) {
+      this.log[this.log.length - 1].note = pick(`このファイルの外にある関数です。指定された仮の領域 0x${chosen.toString(16)} を戻り値にして進みました。`,
+        `External function outside this binary; returned the chosen dummy buffer 0x${chosen.toString(16)}.`);
+    }
+    this.set('x0', chosen ?? 0n);
+    this._setOrigin({ text:'x0' }, { kind:'external', at:BigInt(at), label, offset:0n });
     return this.x[30];
+  }
+
+  /* The register behind a failed access. Only a pointer that was zero where it
+     came from is a source: with add x8,x0,#0x1000 the base is 0x1000 and x0 is
+     still the cause. */
+  _faultBaseOf(mem) {
+    const describe = (register, value, origin) => {
+      const source = origin && value === origin.offset ? origin : null;
+      return { register, value, argument:source?.kind === 'argument' && source.index < 8 ? source.index : null, source };
+    };
+    if (mem?.base) {
+      // Indexed addressing can depend on two pointers. Do not guess.
+      const indexed = mem.index && !this._isDistance(mem.index);
+      return describe(mem.base.text, this.get(mem.base.text), indexed ? null : this._originOf(mem.base));
+    }
+    // strlen, memcpy, objc_storeStrong: the pointer is one of the arguments.
+    const access = this.faultDetails?.accessStart;
+    for (let i = 0; this._callOrigins && i < 2; i++) {
+      if (this.x[i] === access) return describe('x' + i, this.x[i], this._callOrigins[i]);
+    }
+    return null;
+  }
+
+  /* A register that can only be a distance: not a value that came in from
+     outside, and too small for an address. `add x8,x0,x9` with a global's
+     address in x9 and 0 in x0 must not blame x0. */
+  _isDistance(op) {
+    const value = BigInt.asIntN(64, this.valueOf(op));
+    const origin = this._originOf(op);
+    // A field offset is often read from memory; a small non-zero one is no pointer.
+    if (origin && !(origin.kind === 'load' && value !== 0n)) return false;
+    return value > -0x10000n && value < 0x10000n;
+  }
+
+  /* Where the pointer in a 64-bit register came from, when it is known. */
+  _originOf(op) {
+    const entry = this._argumentOrigins && REG_LUT[op?.text];
+    return entry?.kind === 0 && !entry.mask32 ? this._argumentOrigins[entry.idx] : null;
+  }
+
+  _setOrigin(op, origin) {
+    const entry = this._argumentOrigins && REG_LUT[op?.text];
+    if (entry?.kind === 0 && !entry.mask32) this._argumentOrigins[entry.idx] = origin;
+  }
+
+  /* A pointer read back from memory is the value stored there: an argument
+     kept on the stack is still the argument. Otherwise the slot is the source. */
+  _loadedOrigin(op, address) {
+    if (!this._slotOrigins || isFloatReg(op) || op?.bits === 32) return;
+    const slot = BigInt.asUintN(64, BigInt(address));
+    this._setOrigin(op, this._slotOrigins.get(slot) ?? { kind:'load', slot, offset:0n });
+  }
+
+  _storedOrigin(op, address, at) {
+    if (!this._slotOrigins || isFloatReg(op) || op?.bits === 32) return;
+    this._slotOrigins.set(BigInt.asUintN(64, BigInt(address)), this._originOf(op) ?? { kind:'stored', at, offset:0n });
+  }
+
+  /** Put a pointer into memory before the function starts, as its caller would. */
+  async presetPointer(slot, value) {
+    await this.store(slot, 8, value);
+  }
+
+  /** Give [start, end) of a zero-filled section its bytes. A page it shares
+   * with file data is read first: mapped blind, that data would be hidden. */
+  async presetZeros(start, end) {
+    for (let page = pageFloor(BigInt(start)); page < end; page += BigInt(PAGE)) {
+      try { await this.ensure(page); } catch (error) {
+        if (error?.code !== 'unmapped-memory') throw error;
+      }
+    }
+    this.mapZero(start, Number(end - start), 'zerofill');
   }
 
   branchTarget(ops, expectedIndex = null) {
@@ -1208,6 +1306,7 @@ export class Emulator {
         this.effectiveAddress(mem, true);
         if (isFloatReg(ops[0])) this.setFpBits(ops[0], a); else this.set(ops[0].text, a);
         if (isFloatReg(ops[1])) this.setFpBits(ops[1], b); else this.set(ops[1].text, b);
+        if (eachA === 8 && eachB === 8) { this._loadedOrigin(ops[0], addr); this._loadedOrigin(ops[1], addr + 8n); }
       }
     } else {
       let v = await this.load(addr, size);
@@ -1215,6 +1314,7 @@ export class Emulator {
       this.effectiveAddress(mem, true);
       if (isFloatReg(ops[0])) this.setFpBits(ops[0], v);
       else this.set(ops[0].text, v);
+      if (size === 8 && !signed) this._loadedOrigin(ops[0], addr);
     }
     if (/^(ldxr|ldaxr)/.test(mn) && !pair) this.exclusive = { addr:BigInt(addr), size };
     return null;
@@ -1247,20 +1347,18 @@ export class Emulator {
       if (eachA == null || eachB == null) throw pairUnsupportedFault(mn, ops[0], ops[1]);
       const addrB = BigInt.asUintN(64, addr + BigInt(eachA));
       // Pre-validate both halves before committing either write (#7968 no-partial-commit).
-      await this._ensurePageRange(addr, addr + BigInt(eachA - 1));
-      await this._ensurePageRange(addrB, addrB + BigInt(eachB - 1));
-      for (let i = 0n; i < BigInt(eachA); i++) {
-        const a = addr + i, p = (a / BigInt(PAGE)) * BigInt(PAGE);
-        this._assertWriteAuthority(p.toString(), Number(a - p), a);
-      }
-      for (let i = 0n; i < BigInt(eachB); i++) {
-        const a = addrB + i, p = (a / BigInt(PAGE)) * BigInt(PAGE);
-        this._assertWriteAuthority(p.toString(), Number(a - p), a);
-      }
+      // REG-DEBUG-DUMMY-SOURCE: name the start of the pair. A plain error here hid
+      // the null base of `stp x1,x2,[x0]`, and no dummy buffer was offered.
+      try {
+        await this._assertWritable(addr, BigInt(eachA));
+        await this._assertWritable(addrB, BigInt(eachB));
+      } catch (error) { throw accessFault(error, addr, eachA + eachB, 'write'); }
       await this.store(addr, eachA, elementBits(this, ops[0]));
       await this.store(addrB, eachB, elementBits(this, ops[1]));
+      if (eachA === 8 && eachB === 8) { this._storedOrigin(ops[0], addr, this.pc); this._storedOrigin(ops[1], addrB, this.pc); }
     } else if (isFloatReg(ops[first])) await this.store(addr,size,this.fpBits(ops[first]));
     else await this.store(addr,size,this.get(ops[first].text));
+    if (!pair && size === 8) this._storedOrigin(ops[first], addr, this.pc);
     this.effectiveAddress(mem,true);
     return null;
   }
@@ -1539,14 +1637,13 @@ export class Emulator {
       const endExclusive = start + len, monitorEnd = this.exclusive.addr + BigInt(this.exclusive.size);
       if (!(endExclusive <= this.exclusive.addr || monitorEnd <= start)) this.exclusive = null;
     };
-    const prevalidateWriteRange = async (start, len) => {
-      if (len <= 0n) return;
-      await this._ensurePageRange(start, start + len - 1n);
-      for (let i = 0n; i < len; i++) {
-        const a = BigInt.asUintN(64, start + i);
-        const p = (a / BigInt(PAGE)) * BigInt(PAGE);
-        this._assertWriteAuthority(p.toString(), Number(a - p), a);
-      }
+    // REG-DEBUG-DUMMY-SOURCE: the fault names the pointer that was passed.
+    const prevalidateWriteRange = (start, len) =>
+      this._assertWritable(start, len).catch(error => { throw accessFault(error, start, len, 'write'); });
+    const readByte = async (start, i) => {
+      const a = BigInt.asUintN(64, start + i);
+      try { await this.ensure(a); return this.byteAt(a); }
+      catch (error) { throw accessFault(error, start, i + 1n, 'read'); }
     };
     const allocate=async(size,zero=false)=>{
       this._syncHeapBase();
@@ -1586,13 +1683,13 @@ export class Emulator {
     }
     if (/^(free|operator delete|ZdlPv|ZdaPv)$/.test(plain)) { this.log.push({call:plain,note:pick('解放は何もしません', 'No-op free')}); return true; }
     if (plain === 'strlen') {
-      const p=this.x[0]; let n=0n; while (n<4096n) { await this.ensure(p+n); if (this.byteAt(p+n)===0) { this.x[0]=n; this.log.push({call:'strlen',note:pick('長さ '+n+' を返しました', 'Returned length '+n)}); return true; } n++; }
+      const p=this.x[0]; let n=0n; while (n<4096n) { if (await readByte(p,n)===0) { this.x[0]=n; this.log.push({call:'strlen',note:pick('長さ '+n+' を返しました', 'Returned length '+n)}); return true; } n++; }
       throw new EmulatorFault('unterminated-string',pick('strlen: 4096 バイト以内に終端 NUL が見つかりません', 'strlen: no NUL terminator within 4096 bytes'),{address:p});
     }
     if (/^(memcpy|memmove)$/.test(plain)) {
       const d=this.x[0],src=this.x[1],n=this.x[2]; if (n>MAX_HOOK_BYTES) throw new EmulatorFault('hook-copy-too-large',plain+pick(': コピー長が安全上限 65,536 バイトを超えました', ': copy length exceeds 65536-byte safety limit'),{size:n});
       const snapshot=new Uint8Array(Number(n));
-      for(let i=0;i<snapshot.length;i++){const sa=BigInt.asUintN(64,src+BigInt(i));await this.ensure(sa);snapshot[i]=this.byteAt(sa);}
+      for(let i=0;i<snapshot.length;i++)snapshot[i]=await readByte(src,BigInt(i));
       await prevalidateWriteRange(d, n);
       for(let i=0n;i<n;i++){this.writeByte(BigInt.asUintN(64,d+i),snapshot[Number(i)]);}
       invalidateExclusiveRange(d, n);
@@ -1608,7 +1705,7 @@ export class Emulator {
     }
     if (/^(arc4random|rand|random)$/.test(plain)) { this.x[0]=4n; this.log.push({call:plain,note:pick('再現性を保つため、乱数は常に 4 を返します', 'Stub RNG always returns 4 (for reproducible comparison)')}); return true; }
     if (plain === 'objc_storeStrong') { await this.store(this.x[0],8,this.x[1]); this.log.push({call:plain,note:pick('strong 参照先へ新しいオブジェクトポインタを書き込みました', 'Wrote new object pointer to strong reference')}); return true; }
-    if (/^objc_(retain|release|autorelease|retainAutoreleasedReturnValue)$/.test(plain)) { this.log.push({call:plain,note:pick('参照カウント操作はスキップします', 'Reference-count operation passed through')}); return true; }
+    if (/^objc_(retain|release|autorelease|retainAutoreleasedReturnValue)$/.test(plain)) { this.log.push({call:plain,note:pick('参照カウント操作はスキップします', 'Reference-count operation passed through')}); return 'same'; }
     return false;
   }
 

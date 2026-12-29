@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   AUTO_ANALYSIS_STATUS,
 } from '../js/analysis/common/v6-auto-contracts.js';
+import { libraryClassesOf } from '../js/vendors.js';
 import { lang, setLang } from '../js/i18n.js';
 import {
   buildAutoAnalysisProgressModel,
@@ -365,5 +366,40 @@ describe('v6-beginner-auto-guide: rankStarterFunctions', () => {
     assert.deepEqual(rankStarterFunctions([{ va: 'not-an-addr', name: 'x' }]), []);
     assert.deepEqual(rankStarterFunctions([{ va: 0x1000, name: 'main' }], { limit: 0 }), []);
     assert.deepEqual(rankStarterFunctions([{ va: 0x1000, name: 'main' }], { limit: -3 }), []);
+  });
+});
+
+describe('REG-STARTER-NAMES: starting functions of a game', () => {
+  const rank = (names, options = {}) => {
+    const functions = names.map((name, i) => ({ addr: 0x100004000n + BigInt(i * 256), name, size: 128 }));
+    const manual = rankStarterFunctions(functions, { limit: 64, ...options });
+    assert.deepEqual(rankStarterFunctions(functions, { limit: 64, autoWasm: true, ...options }), manual);
+    return { functions, order: manual.map((row) => row.displayName),
+      category: new Map(manual.map((row) => [row.displayName, row.category])) };
+  };
+
+  it('reads whole words, not letters inside destruct, share or shader', () => {
+    const others = ['-[SceneDelegate .cxx_destruct]', '+[Archive unzipFileAtPath:toDestination:]',
+      '+[AudioManager sharedManager]', '-[Item description]', '_loadShader', '_SHADER_INIT', '_DESTROY',
+      '_NodesArray', '_src4', '_traversal', '_cmd5'];
+    const crypto = ['_CC_SHA256', '-[SignIn stringBySha256HashingString:]', '_ZN3AES7encryptEv', '_AESDecrypt',
+      '_kCCAlgorithmAES', '_AESCBC', '_des_ecb', '_DESKey', '_RSA_sign', '_mbedtls_md5_init', '_MD5Final',
+      '_HMACUpdate', '_isEncrypted', '_EVP_CIPHER_CTX_new'];
+    const { category } = rank([...others, ...crypto]);
+    for (const name of others) assert.equal(category.get(name), 'app_logic', name);
+    for (const name of crypto) assert.equal(category.get(name), 'crypto', name);
+  });
+
+  it('lists the game before cleanup code and before a bundled SDK', () => {
+    const { functions, order } = rank(['-[Battle .cxx_destruct]', '-[Battle dealloc]', '-[Battle startWave]']);
+    assert.equal(order[0], '-[Battle startWave]');
+    assert.equal(order.length, functions.length);
+    const names = ['-[GADRequest encryptedSignal]', '-[FBAdDataModel encryptedAdID]', '-[Battle startWave]', '_AES_encrypt'];
+    const libraryClasses = libraryClassesOf(names.map((name) => ({ name })));
+    assert.deepEqual([...libraryClasses].sort(), ['FBAdDataModel', 'GADRequest']);
+    const { order: ranked, category } = rank(names, { libraryClasses });
+    assert.deepEqual(ranked.slice(0, 2), ['_AES_encrypt', '-[Battle startWave]']);
+    assert.equal(category.get('-[GADRequest encryptedSignal]'), 'library');
+    assert.equal(libraryClassesOf([{ name: 'sub_1000' }, {}, null]).size, 0);
   });
 });

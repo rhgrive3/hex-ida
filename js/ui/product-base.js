@@ -18,7 +18,8 @@ import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
-import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
+import { createScreenRestore } from './screen-restore.js';
+import { menu, copyText, toast, closeTopSheet, closeAllSheets, openSheetTag, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
   quickPatchAt,
@@ -79,6 +80,8 @@ import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
+import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
+import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -218,6 +221,8 @@ export function parseNoteEventAddr(ev) {
 let _productPanelsPromise = null;
 let _classTreePanelPromise = null;
 function productPanels() { return _productPanelsPromise ||= import('../panels.js'); }
+const graphicsLeadsTitle = () => text('3D 関連の候補', '3D leads');
+const showGraphicsLeads = (app) => import('./panels/graphics-leads.js').then((panel) => panel.showGraphicsLeads(app));
 function lazyProductPanel(name) {
   return (...args) => productPanels().then((module) => {
     if (typeof module?.[name] === 'function') return module[name](...args);
@@ -1024,6 +1029,23 @@ export function formatBlockCount(blocks, { instructions = null, size = null } = 
   return String(blocks);
 }
 
+/** Opens the class that was open before the reload, once its data is there. */
+function reopenClassSheet(app, { name, type }) {
+  if (getClassEntities(app).some((item) => item.name === name)) { showClass(app, name, type); return; }
+  // Classes are read again in the background: Objective-C first, C++ last. A
+  // sheet that opens over something the reader has started would only disturb.
+  const epoch = app.backend?.gen;
+  const events = [['hex:auto-analysis-stage', onClasses], ['hex:wasm-analysis-updated', onClasses], ['pointerdown', stop], ['keydown', stop]];
+  function stop() { for (const [event, fn] of events) document.removeEventListener(event, fn, true); }
+  function onClasses() {
+    if (app.backend?.gen !== epoch) { stop(); return; }
+    if (!getClassEntities(app).some((item) => item.name === name)) return;
+    stop();
+    if (!document.querySelector('.sheet:not(.parked)')) showClass(app, name, type);
+  }
+  for (const [event, fn] of events) document.addEventListener(event, fn, true);
+}
+
 export function isBinaryUnboundError(error) {
   const msg = String(error?.message || error || '');
   return msg.includes('analysis-query-binary-unbound');
@@ -1483,7 +1505,7 @@ function runInvestigation(app, query) {
 const PURPOSE_GROUPS = [
   { id: 'battle', label: ['戦闘', 'Battle'], ids: ['hp', 'attack', 'damage', 'cooldown', 'speed'] },
   { id: 'goods', label: ['お金とアイテム', 'Money and items'], ids: ['money', 'battle-money', 'item', 'purchase'] },
-  { id: 'other', label: ['記録と広告', 'Records and ads'], ids: ['score', 'medal', 'ads'] },
+  { id: 'other', label: ['成長・記録と広告', 'Progress, records and ads'], ids: ['level', 'score', 'medal', 'ads'] },
 ];
 
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
@@ -1542,6 +1564,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     { id: 'money', label: text(...GOAL_BUTTON_LABELS.money), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
     { id: 'battle-money', label: text('戦闘中のお金', 'Battle funds'), query: text('戦闘中のお金を増減する処理', 'where battle funds are changed') },
     { id: 'item', label: text(...GOAL_BUTTON_LABELS.item), query: text('アイテム・所持品を増減する処理', 'where inventory items are changed') },
+    { id: 'level', label: text(...GOAL_BUTTON_LABELS.level), query: text('レベル・経験値を書き換える処理', 'where level or experience is written') },
     { id: 'score', label: text('スコア', 'Score'), query: text('スコアが増える処理', 'where score increases') },
     { id: 'medal', label: text('メダル', 'Medals'), query: text('メダルの所持数が増える処理', 'where the medal count increases') },
     { id: 'ads', label: text(...GOAL_BUTTON_LABELS.ads), query: text('広告表示を判定する処理', 'where ad display is checked') },
@@ -1652,7 +1675,11 @@ if (app.store?.get?.('fileInfo')) {
         onReport: () => { if (!disposed) router.navigate('/results'); },
       })),
     });
-    suggestions.after(overview);
+    // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
+    // analysis that produces them, not among the twelve purposes.
+    const leads = uiButton(graphicsLeadsTitle(), { cls: 'ui-primary-action ui-investigate-all ui-investigate-3d', icon: 'goal-item',
+      onClick: () => requireFile(app, () => showGraphicsLeads(app)) });
+    suggestions.after(overview, leads);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -2055,8 +2082,7 @@ function getClassEntities(app) {
       const keyPrefix = swiftBridge ? 'swift:' : 'objc:';
       if (seen.has(keyPrefix + strName)) continue;
       seen.add(keyPrefix + strName);
-      // As in showClass, the total includes both instance and class methods.
-      const methods = (info?.methods?.length || info?.methodList?.length || 0) + (info?.classMethods?.length || 0);
+      const methods = objcClassMethods(info).length;
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
       const metaParts = [swiftBridge
@@ -2091,7 +2117,7 @@ function getClassEntities(app) {
           ? text('Swift 列挙型', 'Swift Enum')
           : (bridge ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
       const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
-      const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
+      const methods = swiftTypeMethods(t, bridge?.info).length;
       const metaParts = [kindLabel];
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
       if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} field${fields === 1 ? '' : 's'}`));
@@ -2107,18 +2133,30 @@ function getClassEntities(app) {
     }
   }
 
+  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
+    ? cxxRtti.classes
+    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
+  const virtualLabel = (count) => text(`仮想関数 ${count.toLocaleString()}`, `${count.toLocaleString()} virtual function${count === 1 ? '' : 's'}`);
   if (Array.isArray(cxxClasses)) {
+    const virtuals = new Map();
+    for (const c of cxxRttiClasses) {
+      const name = c?.className || c?.name;
+      if (name && !virtuals.has(name)) virtuals.set(name, cxxVirtualCount(c));
+    }
     for (const c of cxxClasses) {
       const name = c?.name;
       if (!name || seen.has('cxx:' + name)) continue;
       seen.add('cxx:' + name);
       const metaParts = [text('C++ クラス（RTTI / vtable）', 'C++ Class (RTTI/vtable)')];
+      const mCount = virtuals.get(name) || 0;
+      if (mCount) metaParts.push(virtualLabel(mCount));
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
       else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'cxx',
+        methods: mCount,
         meta: metaParts.join(' · '),
         addr: c.vtable ?? c.typeinfo ?? c.typeName ?? null,
       });
@@ -2142,16 +2180,13 @@ function getClassEntities(app) {
     }
   }
 
-  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
-    ? cxxRtti.classes
-    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
   for (const c of cxxRttiClasses) {
     const name = c?.className || c?.name;
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
     const metaParts = [text('C++ クラス（RTTI）', 'C++ Class (RTTI)')];
-    const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
-    if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
+    const mCount = cxxVirtualCount(c);
+    if (mCount) metaParts.push(virtualLabel(mCount));
     const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
     if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
     items.push({
@@ -2814,7 +2849,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
       const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
       const label = counts ? functionCountLabel(counts.functions.countState, text, items.completeness === 'partial') : '';
-      const countSuffix = label ? ` · ${label}` : '';
+      // REG-FUNCTION-COUNT-LABEL: on a wide window this line is the only one
+      // left, so "1–200 / 128,695" next to 174,698 must say what it leaves out.
+      const left = Number(items?.hiddenCount) || 0;
+      const countSuffix = (left ? text(` · ライブラリ ${left.toLocaleString()} 件を除く`, ` · ${left.toLocaleString()} in libraries not shown`) : '') + (label ? ` · ${label}` : '');
       if (label) status.dataset.countState = label;
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
@@ -3163,8 +3201,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
           row.classList.add('ui-index-function');
-          row.title = [title, addressText(itemAddr), meta].filter(Boolean).join(' · ');
-          if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
+          const inferred = inferredForRow(app, item);
+          if (inferred) {
+            row.classList.add('has-inferred');
+            row.querySelector('.ui-list-row-title')?.replaceChildren(h('span', 'ui-fn-symbol', title), h('span', 'ui-inferred-name', inferredText(inferred)));
+          }
+          row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta].filter(Boolean).join(' · ');
+          if (isUnnamed(item.name)) row.classList.add('is-unnamed');
           // REG-EXPLORER-SIZE: the desktop size column and bar must use the
           // same bounded gap as the sort, including when a region ends first.
           const span = item.size ?? item.estimatedSize;
@@ -3320,6 +3363,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
       const items = classItems(app, q);
+      // REG-RELOAD-CLASSES (tests/reload-resume.test.mjs): right after a reload
+      // "No class information" was shown for a file with 13,000 classes.
+      const reading = app.classInfoPending?.() === true;
+      if (reading && !items.length) {
+        virtual?.dispose(); virtual = null;
+        content.replaceChildren(loadingState(text('クラスの情報を読み直しています…', 'Reading the class information again…')));
+        return;
+      }
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
@@ -3328,7 +3379,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
-      if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
+      if (reading) {
+        content.append(h('p', 'ui-hint ui-complete-note', text('C++ のクラスを読み直しています。終わると件数が増えます。', 'C++ classes are being read again. The count grows when that is done.')));
+      } else if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
         // The tree is built by the whole-app analysis. Say so, and offer it.
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
@@ -3758,6 +3811,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): said beside every view,
+  // below the symbol and never in its place. The names arrive after the screen.
+  const inferredNote = h('p', 'ui-hint ui-inferred-note');
+  const syncInferredNote = () => {
+    const inferred = inferredNameAt(app, addr);
+    inferredNote.hidden = !inferred;
+    if (!inferred) return;
+    inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
+    inferredNote.title = inferredGrounds(inferred).join('\n');
+  };
+  syncInferredNote();
+  s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
     if (next === 'assembly') {
       /* From pseudo-C, open the line the reader is on, and remember it so
@@ -3894,6 +3959,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
+  document.addEventListener('hex:wasm-analysis-updated', syncInferredNote);
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
@@ -6198,6 +6264,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
+      document.removeEventListener('hex:wasm-analysis-updated', syncInferredNote);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
@@ -6700,6 +6767,7 @@ function renderAdvanced(app) {
       { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
       { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
+      { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
       { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
@@ -8275,6 +8343,9 @@ export function installProductUI(app, { beforeStart } = {}) {
   };
   const onFunctionsChanged = () => { functionSidebar.invalidate(); fileMap.invalidate(); };
   document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
+  // The inferred names come with this event, after the list was drawn.
+  const onInferredNames = () => functionSidebar.invalidate();
+  document.addEventListener('hex:wasm-analysis-updated', onInferredNames);
   document.addEventListener('hex:source-list', syncFunctionSidebar);
   document.addEventListener('hex:notes-attached', onFunctionsChanged);
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
@@ -8669,6 +8740,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     const stamp = info.updatedAt ?? info.restoredAt ?? '';
     return `${String(gen)}:${String(key)}:${String(stamp)}:${String(count)}`;
   };
+  let screenRestore = null;
   const syncDeltaStrip = () => {
     const info = app.lastDeltaRestore ?? app.store?.get?.('deltaRestored') ?? null;
     if (!info) {
@@ -8688,7 +8760,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       lastDeltaToken = token;
       deltaDismissed = false;
     }
-    if (info.restoredRoutePath && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
+    if (info.restoredRoutePath && !screenRestore?.ownsRoute && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
       appliedDeltaRouteToken = token;
       const targetPath = resolveRestoredRoutePath(info.restoredRoutePath);
       if (targetPath && router.current?.fullPath !== targetPath) {
@@ -8729,6 +8801,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();
       syncFunctionSidebar();
+      screenRestore?.save();
+      // The saved session names the route too: a new tab has no screen note.
+      if (screenRestore) app.scheduleDeltaSave?.();
     },
     onRoute: (route, routeContext = {}) => {
       if (!routeContext.replace && !routeContext.historyNavigation && route.fullPath !== '/code') {
@@ -9245,8 +9320,18 @@ export function installProductUI(app, { beforeStart } = {}) {
   document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
+  const restore = createScreenRestore(app, router, {
+    routeHost, noteHost:deltaStrip, text,
+    resolvePath:resolveRestoredRoutePath,
+    currentSheet:openSheetTag,
+    openPicker:() => actions.run('file.open'),
+    openSheet:(sheet) => reopenClassSheet(app, sheet),
+    onSettled:() => queueMicrotask(() => { syncDeltaStrip(); tryLandOnFirstFunction(); }),
+  });
   if (typeof beforeStart === 'function') beforeStart({ router, actions });
   router.start();
+  screenRestore = restore;
+  restore.begin();
 
   /*
    * Code first. Opening a file used to land on the question screen (or behind
@@ -9308,7 +9393,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
-    router.navigate('/code');
+    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) router.navigate('/code');
     pendingLanding = {
       epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
@@ -9348,8 +9433,16 @@ export function installProductUI(app, { beforeStart } = {}) {
   };
   document.addEventListener('hex:language-changed', onLanguageChanged);
 
-  const onPageHide = () => { router.capture(); app.saveWorkspace?.(); };
+  const onPageHide = () => {
+    // The empty screen of an unfinished restore must not replace the saved one.
+    if (!screenRestore?.pending) router.capture();
+    screenRestore?.save();
+    app.saveWorkspace?.();
+  };
   window.addEventListener('pagehide', onPageHide, { passive: true });
+  // A phone may discard a hidden tab without another event.
+  const onHidden = () => { if (document.hidden) onPageHide(); };
+  document.addEventListener('visibilitychange', onHidden, { passive: true });
 
   // The assistant (and its ~60 modules) loads right after the product shell
   // is up instead of before it: the shell does not wait for code it does not
@@ -9414,6 +9507,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:file-opened', onFileOpened);
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);
+    document.removeEventListener('visibilitychange', onHidden);
+    screenRestore?.dispose();
     destroyed = true;
     if (assistant) assistant.destroy();
     else launcher?.destroy();
@@ -9423,6 +9518,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
+    document.removeEventListener('hex:wasm-analysis-updated', onInferredNames);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
     document.removeEventListener('hex:source-list', syncFunctionSidebar);

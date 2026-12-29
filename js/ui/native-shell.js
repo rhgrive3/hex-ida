@@ -20,7 +20,7 @@ import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { menu } from '../ui.js';
-import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionCountLabel, functionScopeText, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 
 
 export function installNativeShell(app, ui) {
@@ -364,10 +364,12 @@ export function installNativeShell(app, ui) {
   const countFunctions = () => {
     functions.hidden = !app.store.get('fileInfo') || !app.store.get('canDisassemble');
     if (functions.hidden) return;
-    const { discovered, countState } = getCanonicalCounts(app).functions;
+    const counts = getCanonicalCounts(app).functions;
+    const { discovered, countState } = counts;
     const total = discovered.toLocaleString();
     const label = functionCountLabel(countState, pick);
-    set(functions, [discovered || countState !== 'indexing' ? pick(`関数 ${total} 件`, `${total} functions`) : '', label].filter(Boolean).join(' · '));
+    set(functions, [discovered || countState !== 'indexing' ? pick(`全関数 ${total} 件`, `${total} functions in all`) : '', label].filter(Boolean).join(' · '));
+    functions.title = [pick('ライブラリの関数も含みます', 'Includes library functions'), functionScopeText(counts, pick)].filter(Boolean).join(pick('。', '. '));
   };
   const unsubscribeIndex = onFunctionIndexChange(app, countFunctions);
   const unsubscribeCounts = app.store.subscribe((_state, patch) => {

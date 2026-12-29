@@ -266,6 +266,21 @@ test('REG-MEMBER-COMPOUND: a word that only contains a quantity is another word'
   assert.deepEqual(await labels('points', ['エンドポイント', 'ポイント']), ['ポイント']);
 });
 
+test('REG-MEMBER-TECH-LEVEL: the level of a log or an allocator is not a level in the game', async () => {
+  const program = texts => { const p = new Objects(); texts.forEach((text, i) => p.show(`show${i}`, text, 0x20 + 4 * i)); return p; };
+  const labels = async texts => {
+    const { index } = await rankProgram(program(texts), 'level');
+    return index.labels.get('level').map(l => index.texts[l.text]).sort();
+  };
+  const real = ['Level', 'level', 'StageLv', 'PROG_clearLowerLevel', 'rhgr_level', 'Lv%d', 'low_level_alloc level', 'follow level',
+    'prevLevel', 'prev_level', 'gainOneLevel'];
+  assert.deepEqual(await labels([...real, 'low_level_alloc.cc', 'i < prev->levels', 'api_level', 'logLevel', 'too few levels in Next()',
+    'zoom level', 'LOG_LEVEL']), [...real].sort());
+  const ids = q => quantitiesOf(compileGoal(q).goal);
+  for (const [q, want] of [['log level', []], ['api level', []], ['level', ['level']], ['player level', ['level']], ['Level', ['level']]])
+    assert.deepEqual(ids(q), want, q);
+});
+
 test('REG-MEMBER-MANY: one text that names many quantities does not stop the overview', async () => {
   const text = 'HP:%d MP:%d EXP:%d Gold:%d Food:%d Ammo:%d';
   for (const automatic of [false, true]) {
@@ -421,6 +436,9 @@ test('REG-MEMBER-CUT: a question with too many labels does not mark the next one
   assert.ok(first.candidates.some(c => c.addr === input.at.get('heal') && c.reasons.some(r => r.code === 'field-label')));
   assert.ok(!first.notes.includes(PARTIAL));
   assert.ok(many.notes.includes(PARTIAL), 'the cut itself is reported');
+  // REG-PARTIAL-REASON: with the amount, and not beside a complete answer.
+  assert.equal(many.coverageGaps.storedValues.questions, 1);
+  assert.equal(first.coverageGaps, undefined);
   assert.deepEqual(again.notes, first.notes);
   // The overview asks for every purpose at once, and says so too.
   assert.ok((await service.overview()).report.notes.includes(PARTIAL));
@@ -442,8 +460,13 @@ test('an index that lost part of a function is reported by a question and by the
   const p = new Objects().show('status', 'coins', 0x40).gain('earn', 0x40).fn('draw', op.nop, op.ret)
     .gain('wide', ...Array.from({ length:1025 }, (_, i) => 0x100 + 4 * i));
   const { service } = appFor(p);
-  assert.ok((await service.investigate(compileGoal('コイン').goal, { budget:{ pinpoint:0 } })).ranked.notes.includes(PARTIAL));
-  assert.ok((await service.overview()).report.notes.includes(PARTIAL));
+  const { ranked } = await service.investigate(compileGoal('コイン').goal, { budget:{ pinpoint:0 } });
+  const { report } = await service.overview();
+  for (const result of [ranked, report]) {
+    assert.ok(result.notes.includes(PARTIAL));
+    // REG-PARTIAL-REASON (tests/partial-reason.test.mjs): one function, known in part.
+    assert.deepEqual(result.coverageGaps.storedValues, { largeFunctions:0, partialFunctions:1, codeBytes:0, rows:0, questions:0 });
+  }
 });
 
 test('a cancelled question stops inside the label index, which still serves the next one', async () => {

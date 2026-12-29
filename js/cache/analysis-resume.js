@@ -1,5 +1,6 @@
 import { SymbolIndex } from '../symbols.js';
 import { ProgramIndex } from '../program.js';
+import { stableDigest } from '../core/identity/index.js';
 import { DEPLOYMENT_COMMIT } from '../userscript/deployment-identity.generated.js';
 
 const DB_NAME = 'hex-analysis-resume-v1';
@@ -8,6 +9,7 @@ const STORE = 'kv';
 const LAST_FILE_KEY = 'last-file';
 const LAST_FILE_META_KEY = 'last-file-meta';
 const SESSION_PREFIX = 'session:';
+const OVERVIEW_PREFIX = 'overview:';
 const SESSION_SCHEMA = 2;
 // REG-DEVICE-STRING-RESUME (tests/analysis-resume-persistence.test.mjs):
 // pre-filter indexes can return .dynstr's libc.so.6 or resume at the wrong
@@ -138,6 +140,54 @@ export function captureAppAnalysisState(app, fields = null) {
   return out;
 }
 
+// REG-RELOAD-REPORT (tests/reload-resume.test.mjs): what the automatic report
+// was computed from, named by content. Generations and serials restart with the
+// page, so 174,698 functions before and after a reload never had equal snapshot
+// ids. One renamed function or one patched byte must give a different key. The
+// graph is a product of these inputs and is scanned again after a reload; its
+// totals are left out because the second scan finds 385,803 references where
+// the first, made while functions were still being discovered, had 385,667.
+export function overviewInputKey(app) {
+  const symbols = app?.symbols;
+  const program = app?.program;
+  const strings = app?.stringIndex;
+  const allStrings = strings?.complete !== false;
+  if (!symbols?.functionCount || !program || !Array.isArray(strings)) return null;
+  const names = [];
+  for (const { addr, name } of app.notes?.nameEntries?.() || []) names.push(`${addr}=${name}`);
+  const patches = [];
+  for (const patch of app.patches?.list?.() || []) {
+    patches.push(`${patch.offset}:${Array.from(patch.after || []).join(' ')}`);
+  }
+  return stableDigest([
+    String(app.store?.get?.('architecture') ?? ''),
+    Number(symbols.functionCount), Number(symbols.functionTopologyRevision || 0), Number(symbols.addrs?.length ?? 0),
+    program.completeness?.complete === true, strings.length, allStrings,
+    names.sort(), patches.sort(),
+  ]);
+}
+
+/**
+ * The part of a report that storage accepts. The class trees and the engine
+ * indexes behind them (129 MB and live functions on bainary-test) are rebuilt.
+ */
+export function storableOverview(app) {
+  const entry = app?.autoReport;
+  const report = entry?.report;
+  // Only a finished automatic report has a producer snapshot. An imported or a
+  // cancelled one must run again instead of coming back as a result.
+  if (!report || !entry.snapshotId || !Array.isArray(report.goals) || report.notes?.includes?.('cancelled')) return null;
+  const inputKey = overviewInputKey(app);
+  if (!inputKey) return null;
+  const { wasmAnalysis: _live, sourceIdentity: _identity, ...rest } = report;
+  return {
+    inputKey,
+    regionId:entry.key ?? null,
+    originSnapshotId:report.originSnapshotId ?? entry.snapshotId,
+    report:rest,
+  };
+}
+
 function prepareAnalysisState(app, snapshot) {
   if (!app || !snapshot || snapshot.schemaVersion !== SESSION_SCHEMA) return null;
   const prepared = {};
@@ -225,6 +275,8 @@ export class AnalysisResumeStore {
     this.writeChain = Promise.resolve();
     this.fileWriteChain = Promise.resolve();
     this.persistRequest = null;
+    /** Why the last load() had nothing: 'none' or 'version'. */
+    this.lastMiss = null;
   }
 
   async db() {
@@ -319,6 +371,7 @@ export class AnalysisResumeStore {
     if (!db) return false;
     const targetBinaryId = String(binaryId);
     const prefix = `${SESSION_PREFIX}${targetBinaryId}:`;
+    const overviewPrefix = `${OVERVIEW_PREFIX}${targetBinaryId}:`;
     const tx = db.transaction(STORE, 'readwrite');
     const store = tx.objectStore(STORE);
     const txPromise = txDone(tx);
@@ -334,9 +387,8 @@ export class AnalysisResumeStore {
           const key = cursor.primaryKey !== undefined ? cursor.primaryKey : cursor.key;
           // Key-only cursor (no value reads): the slice suffix must be all digits,
           // so a binary id that itself contains ':' cannot claim another's sessions.
-          const matches = key != null
-            && String(key).startsWith(prefix)
-            && /^\d+$/.test(String(key).slice(prefix.length));
+          const own = key == null ? null : [prefix, overviewPrefix].find((start) => String(key).startsWith(start));
+          const matches = own != null && /^\d+$/.test(String(key).slice(own.length));
           if (matches) {
             store.delete(key);
           }
@@ -484,10 +536,12 @@ export class AnalysisResumeStore {
       && record.binaryId === String(binaryId)
       && record.sliceIndex === sliceIndex;
     const value = await this.get(key);
+    this.lastMiss = null;
     if (isValid(value)) {
       delete value.stringIndex;
       return value;
     }
+    this.lastMiss = value?.binaryId === String(binaryId) && value.analysisIdentity !== this.analysisIdentity ? 'version' : 'none';
     if (value != null) {
       const task = async () => {
         const latest = await this.get(key);
@@ -508,6 +562,31 @@ export class AnalysisResumeStore {
       await pending.catch(() => false);
     }
     return null;
+  }
+
+  /*
+   * The automatic report has its own record. It is 10 MB on bainary-test, and
+   * save() copies the whole session on every checkpoint.
+   */
+  async saveOverview(binaryId, sliceIndex, overview) {
+    if (!binaryId || !validSliceIndex(sliceIndex) || !overview?.inputKey || !overview.report) return false;
+    const task = () => this.put(`${OVERVIEW_PREFIX}${binaryId}:${sliceIndex}`, {
+      ...overview,
+      schemaVersion:SESSION_SCHEMA,
+      analysisIdentity:this.analysisIdentity,
+      binaryId:String(binaryId),
+      sliceIndex,
+    });
+    const pending = this.writeChain.then(task, task);
+    this.writeChain = /** @type {Promise<any>} */ (pending.catch(() => false));
+    return pending;
+  }
+
+  async loadOverview(binaryId, sliceIndex) {
+    if (!binaryId || !validSliceIndex(sliceIndex)) return null;
+    const value = await this.get(`${OVERVIEW_PREFIX}${binaryId}:${sliceIndex}`);
+    return value?.schemaVersion === SESSION_SCHEMA && value.analysisIdentity === this.analysisIdentity
+      && value.binaryId === String(binaryId) && value.sliceIndex === sliceIndex ? value : null;
   }
 
   async delete(binaryId, sliceIndex) {

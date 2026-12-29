@@ -47,6 +47,117 @@ struct Formula {
     }
     return nullptr;
   }
+  // Fullwidth punctuation, letters and digits read as their ASCII forms.
+  static char16_t at(Text t, uint32_t i) {
+    const auto c=t[i];
+    return c>=0xff01 && c<=0xff5e ? char16_t(c-0xfee0) : c;
+  }
+  static bool letter(char16_t c) { return c=='_' || (preset::word(c) && !preset::digit(c)); }
+  static bool tag(char16_t c) { return c=='/' || (c!='_' && letter(c)); }
+  static uint32_t before(Text t, uint32_t i) {
+    while (i && preset::space(t[i-1])) --i;
+    return i;
+  }
+  static uint32_t after(Text t, uint32_t i) {
+    while (preset::space(t[i])) ++i;
+    return i;
+  }
+  static bool conversion(Text t, uint32_t last) {
+    const auto end=at(t,last);
+    if (end!='d' && end!='i' && end!='u' && end!='o' && end!='x' && end!='X' &&
+        end!='f' && end!='F' && end!='e' && end!='E' && end!='g' && end!='G') return false;
+    for (uint32_t k=1;k<=9 && k<=last;++k) {
+      const auto c=at(t,last-k);
+      if (c=='%') return true;
+      if (c!='-' && c!='+' && c!=' ' && c!='#' && !preset::digit(c) && c!='.' && c!='*' &&
+          c!='h' && c!='l' && c!='L' && c!='z' && c!='j' && c!='t') return false;
+    }
+    return false;
+  }
+  static bool call(Text t, uint32_t open) {
+    constexpr Text names[]={lit(u"min"),lit(u"max"),lit(u"clamp"),lit(u"floor"),lit(u"ceil"),lit(u"round"),lit(u"mod")};
+    open=before(t,open);
+    uint32_t start=open;
+    while (start && preset::word(at(t,start-1))) --start;
+    for (const auto& name : names) {
+      if (open-start!=name.n) continue;
+      uint32_t k=0;
+      while (k<name.n && (at(t,start+k)|32)==name[k]) ++k;
+      if (k==name.n) return true;
+    }
+    return false;
+  }
+  static bool infix(char16_t c) { return c==u'×' || c==u'÷' || c=='*'; }
+  // `rate /` in "atk * rate / 100": a name counts only after another operator.
+  static bool term(Text t, uint32_t sign, char16_t op) {
+    uint32_t p=before(t,sign), start=p;
+    const bool spaced=p!=sign;
+    if (op=='-' && !spaced) return false;
+    while (start && preset::word(at(t,start-1))) --start;
+    // The name begins at its first letter or underscore: "2x" is not a name.
+    if (start==p || preset::digit(at(t,start))) return false;
+    p=before(t,start);
+    if (!p) return false;
+    const auto c=at(t,p-1);
+    return infix(c) || c=='+' || (c=='=' && spaced && (op=='-' || p<start));
+  }
+  // REG-FORMULA-OPERAND (tests/formula-operand.test.mjs). A constant must be
+  // an operand of the text's formula. "AI movement speed: 0 - 10" let the
+  // newline character (10) confirm fheroes2's settings writer as the code
+  // that handles speed. Two literals joined by - or / are a range or a date,
+  // "AES-100" is a name, "<b>100</b>" is markup, and a bare % or = marks a
+  // share or a setting. Same rule as the manual query, isFormulaOperand in
+  // location-function.js, which gives the accepted forms.
+  static bool operand(Text t, uint32_t start, uint32_t end) {
+    constexpr uint32_t window=200;
+    if (start>window) { t=t.slice(start-window); end-=start-window; start=window; }
+    t.n=t.n-end>window ? end+window : t.n;
+    const uint32_t l=before(t,start);
+    end=after(t,end);
+    const auto relation=[](char16_t c){ return c=='<' || c=='>' || c=='=' || c=='!'; };
+    const char16_t a=l ? at(t,l-1) : u'\0', b=l>1 ? at(t,l-2) : u'\0', c=at(t,end), d=at(t,end+1);
+    if (infix(a) || a==u'≥' || a==u'≤' || a=='<' || (a=='=' && relation(b)) || (a=='+' && b!='+') ||
+        infix(c) || c==u'≥' || c==u'≤' || c=='>' || ((c=='=' || c=='!') && d=='=') || (c=='+' && d!='+') ||
+        (c=='<' && !tag(d))) return true;
+    if (a=='=' && (b=='-' || b=='/')) {
+      const auto p=before(t,l-2);
+      const char16_t x=p ? at(t,p-1) : u'\0';
+      if (preset::word(x) || x==')' || x==']') return true;
+    }
+    if (a=='>') {
+      uint32_t p=l-1;
+      while (p && at(t,p-1)!='<' && at(t,p-1)!='>') --p;
+      if (!p || at(t,p-1)!='<' || !tag(at(t,p))) return true;
+    }
+    if (a=='-' || a=='/') {
+      const auto p=before(t,l-1);
+      const char16_t x=p ? at(t,p-1) : u'\0';
+      const bool mark=(x>=0x2000 && x<=0x206f) || (x>=0x3000 && x<=0x303f);
+      if (x==')' || x==']' || x=='}' || (x>=128 && !mark) || (p && conversion(t,p-1)) || term(t,l-1,a)) return true;
+    }
+    if (c=='-' || c=='/') {
+      uint32_t p=after(t,end+1);
+      const auto x=at(t,p);
+      if (x=='(' || x=='[' || x=='%') return true;
+      if (letter(x)) {
+        while (preset::word(at(t,p))) ++p;
+        const auto y=at(t,after(t,p));
+        if (infix(y) || y=='+') return true;
+      }
+    }
+    uint32_t depth=0;
+    for (uint32_t i=start;i--;) {
+      const auto x=at(t,i);
+      if (x==')') ++depth;
+      else if (x=='(' && !depth--) {
+        if (call(t,i)) return true;
+        const auto p=before(t,i);
+        if (p && (preset::word(at(t,p-1)) || at(t,p-1)>=128)) return false;
+        depth=0;
+      }
+    }
+    return false;
+  }
   bool add(Text text, uint32_t id) {
     const auto t=preset::trim(text);
     if (!t.n) return true;
@@ -58,13 +169,15 @@ struct Formula {
     for (uint32_t p=0;p<t.n;) {
       if (!preset::digit(t[p])) { ++p; continue; }
       const auto left=t[p-1];
+      const uint32_t start=p;
       uint64_t v=0;
       do {
         if (v<=9007199254740991ull) v=10*v+(t[p]-'0');
         ++p;
       } while (preset::digit(t[p]));
       if (preset::word(left) || left=='.' || preset::word(t[p]) ||
-          (t[p]=='.' && preset::digit(t[p+1])) || v<10 || v>9007199254740991ull) continue;
+          (t[p]=='.' && preset::digit(t[p+1])) || v<10 || v>9007199254740991ull ||
+          !operand(t,start,p)) continue;
       auto* e=lookup(v);
       if (!e) return false;
       if (!e->value) *e={v,id,0};

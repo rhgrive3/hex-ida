@@ -2,7 +2,7 @@ import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "
 import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
-import { functionCountLabel, getCanonicalCounts } from "../canonical-counts.js";
+import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
 import { unknownResult } from "../unknown-result-display.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosRow } from "./cocos2d.js";
@@ -95,6 +95,12 @@ export function showFileInfo(app) {
     const fnSuffix = (sym?.guessed ? pick("（推定）", " (inferred)") : "")
       + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel && counts.functions.countState !== "partial" ? ` · ${stateLabel}` : "");
     countRow("l5.counts.discoveredFunctions", counts.functions.discovered, counts.functions.certainty, fnSuffix);
+    const scope = functionScopeText(counts.functions, pick);
+    if (scope) {
+      const li = el("li");
+      li.append(el("span", "sub", scope));
+      ul.append(li);
+    }
     if (counts.functions.callGraph != null) {
       countRow("l5.counts.callGraphFunctions", counts.functions.callGraph, counts.functions.callGraphCertainty,
         counts.functions.callGraphInProgress ? t("l5.counts.inProgressSuffix") : "");

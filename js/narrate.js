@@ -1893,6 +1893,12 @@ export function missingText(code) {
       return pick('この値の名前がバイナリに残っていません。場所と形までは確かめられましたが、' +
         'それが本当にこの目的の値かどうかは、名前からは裏付けられません',
       'this value has no name in the binary, so the match cannot be confirmed by name');
+    case 'need-object-identity':
+      return pick('同じ位置の値は、ほかの種類のデータにもあります。どのデータの値かは、まだ確かめられていません',
+        'other kinds of data have a value at the same offset; which one this belongs to is not established');
+    case 'need-text-focus':
+      return pick('この処理が使う文言の多くは別の話題です。目的の言葉がたまたま混ざっているだけかもしれません',
+        'most of the text this function uses is about other things, so it may only mention this in passing');
     case 'no-value-change':
       return pick('読んで計算して書き戻している場所が見つかりませんでした',
         'no read–modify–write of any value was found');

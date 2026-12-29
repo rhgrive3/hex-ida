@@ -366,6 +366,14 @@ export class Sheet {
   }
 }
 
+/** Names what the open sheet shows, so a reload can open it again. */
+export function tagOpenSheet(tag) { if (openSheet) openSheet.tag = tag; }
+/** The nearest tagged sheet from the visible one upwards, or null. */
+export function openSheetTag() {
+  for (let sheet = openSheet; sheet; sheet = sheet.parent) if (sheet.tag) return sheet.tag;
+  return null;
+}
+
 /** Esc・端末の戻る操作。1 枚だけ戻る。 */
 export function closeTopSheet() {
   if (openSheet) { openSheet.back(); return true; }

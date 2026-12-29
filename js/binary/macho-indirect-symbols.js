@@ -204,6 +204,7 @@ export function applyMachOIndirectSymbols(thinInput, image, opts={}) {
   const matchingImports = (sym) => importsByName.get(sym.name)?.get(sym.ordinal)?.get(sym.weak) || [];
   const preferredByBucket = new Map();
   const siteAddressesByBucket = new Map();
+  let nameless = 0;
 
   for (const sec of image.sections || []) {
     const type=sec.flags & 0xff;
@@ -227,7 +228,15 @@ export function applyMachOIndirectSymbols(thinInput, image, opts={}) {
       if ((raw & (INDIRECT_SYMBOL_LOCAL|INDIRECT_SYMBOL_ABS))!==0) continue;
       if (raw>=st.nsyms) { partial('symbol-index-invalid',`Mach-O indirect symbol index ${raw} exceeds LC_SYMTAB symbol count ${st.nsyms}`); continue; }
       const decoded=symbolAt(raw);
-      if (decoded.error) { if (decoded.error==='metadata-budget') { status.complete=false; status.partialReason ||= 'metadata-budget'; return image; } partial(decoded.error,`Mach-O indirect symbol index ${raw} has no usable LC_SYMTAB record`); continue; }
+      if (decoded.error) {
+        if (decoded.error==='metadata-budget') { status.complete=false; status.partialReason ||= 'metadata-budget'; return image; }
+        // REG-INDIRECT-NAMELESS (tests/macho-large-image-metadata.test.mjs): a
+        // stripped name table left thousands of entries without a name. One
+        // warning each used all 2,048 warnings, which stopped the shared budget
+        // before the remaining sections were read. Name the first, count the rest.
+        partial(decoded.error, nameless++ ? null : `Mach-O indirect symbol index ${raw} has no usable LC_SYMTAB record`);
+        continue;
+      }
       const sym=decoded.symbol;
       if (!sym) continue;
       const imports=matchingImports(sym);
@@ -254,5 +263,6 @@ export function applyMachOIndirectSymbols(thinInput, image, opts={}) {
       status.sites++;
     }
   }
+  if (nameless>1) budget.warn(`Mach-O has ${nameless} indirect symbol entries without a usable LC_SYMTAB record`);
   return image;
 }

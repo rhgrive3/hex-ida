@@ -437,8 +437,10 @@ export function normalizeStagedAutoAnalysis(raw) {
     return null;
   }
 
+  const analysisIdentity = stringOrNull(raw.analysisIdentity, 128);
   return {
     version: STAGED_AUTO_ANALYSIS_VERSION,
+    ...(analysisIdentity ? { analysisIdentity } : {}),
     updatedAt: toSafeTimestampOrNull(raw.updatedAt) ?? Date.now(),
     stages,
     recoveredNamesSummary,

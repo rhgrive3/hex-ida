@@ -683,7 +683,9 @@ function parseThin(bytes, opts) {
     );
   }
   const hadFunctionStarts = !!linkeditData.functionStarts;
-  if (linkeditData.functionStarts) {
+  // `pointersOnly` reads the pointer chains of an image that is already open.
+  const functionTables = opts.pointersOnly !== true;
+  if (linkeditData.functionStarts && functionTables) {
     const ok = runOptionalCacheBounded(
       'function-starts:source-cache-budget',
       'Mach-O LC_FUNCTION_STARTS truncated by source cache limit',
@@ -727,7 +729,7 @@ function parseThin(bytes, opts) {
       }
     }
   }
-  runOptionalCacheBounded(
+  if (functionTables) runOptionalCacheBounded(
     'compact-unwind:source-cache-budget',
     'Mach-O compact unwind table truncated by source cache limit',
     () => { parseCompactUnwind(r, image, metadataBudget); return true; },

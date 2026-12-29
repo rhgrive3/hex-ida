@@ -2,7 +2,7 @@ import { prettyName } from '../rtti.js';
 import { resultBadge } from './evidence-model.js';
 import { onResultSourceChange, unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from './auto-report-view.js';
+import { groupReportRows, partialReasons, reportPreset, reportSections, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
@@ -19,6 +19,7 @@ import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
+import { inferredNameAt, inferredGrounds } from './inferred-name.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -111,9 +112,9 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
     }
     const next = page.next;
     if (next === null) {
-      const notes = result.status?.notes;
+      const { notes, coverageGaps, coverage } = result.status ?? {};
       return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0,
-        ...(notes?.length ? { notes } : null) };
+        ...(notes?.length ? { notes } : null), ...(coverageGaps ? { coverageGaps } : null), ...(coverage ? { coverage } : null) };
     }
     const expectedNext = offset + rows.length;
     if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext) {
@@ -418,6 +419,23 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
   s.body.append(content);
 
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): the overview
+  // showed neither the name the engine inferred for sub_1001A61B4 nor why.
+  let addressRow = null, inferredRows = [];
+  const syncInferredName = () => {
+    for (const node of inferredRows.splice(0)) node.remove();
+    const inferred = inferredNameAt(app, address);
+    if (!inferred || !addressRow) return;
+    const name = listRow({ title:text('推定名', 'Inferred name'), meta:inferred.name, mono:true });
+    name.classList.add('ui-inferred-fact');
+    const grounds = h('details', 'ui-raw-symbol ui-inferred-grounds');
+    grounds.append(h('summary', null, text('推定名の根拠', 'Why this name')),
+      ...inferredGrounds(inferred).map(line => h('p', null, line)));
+    inferredRows = [name, grounds];
+    addressRow.after(name, grounds);
+  };
+  document.addEventListener('hex:wasm-analysis-updated', syncInferredName);
+
   const signal = signalOf(meta);
   let overviewController = null;
   const loadOverview = async () => {
@@ -450,7 +468,9 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.root.classList.add('ui-facts');
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? unknownResult(text)) }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:value.facts?.blocks == null ? unknownResult(text) : formatBlockCount(value.facts.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
-      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      addressRow = listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true });
+      facts.body.append(addressRow);
+      syncInferredName();
       // The address is in the heading; the size is what the counts leave open.
       if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
       const raw = app.symbols?.nameAt?.(address);
@@ -562,7 +582,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 function indexSummary(app) {
@@ -608,8 +628,15 @@ function indexSummary(app) {
       }
       rows.push({ title, meta });
     }
-    if (staged.overviewRunning) {
+    if (staged.overviewRunning && app.classInfoPending?.()) {
+      // The results themselves are back; only the class trees are read again.
+      rows.push({ title: text('クラスの情報', 'Class information'), meta: text('読み直しています…', 'Reading again…') });
+    } else if (staged.overviewFailed && app.autoReport?.fromStorage && !app.autoReport.report?.wasmAnalysis) {
+      rows.push({ title: text('クラスの情報', 'Class information'), meta: text('読み直せませんでした（再解析すると戻ります）', 'Could not be read again (run the analysis again)') });
+    } else if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
+    } else if (staged.overviewFailed && !app.autoReport) {
+      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('失敗（再実行できます）', 'Failed (you can run it again)') });
     }
     const file = app.store?.get?.('fileInfo');
     const architecture = app.store?.get?.('architecture');
@@ -883,15 +910,15 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         host.replaceChildren(c.root);
         return;
       }
-      const partialNote = result.unexamined > 0
+      const partialNote = [result.unexamined > 0
         ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
-        : text('解析結果は一部のみです。', 'These results are partial.');
+        : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage)].join(' ');
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
-      const stored = storedValueNote(result.notes);
+      const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps)].filter(Boolean);
       if (!claims.length) {
         resetResults();
         // Inside the empty state: beside it, a third child breaks the two-column grid.
-        const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
+        const withStored = (state) => { for (const line of stored) state.append(h('p', 'ui-hint', line)); return state; };
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
@@ -934,11 +961,17 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           const clue = claimReasons(claim)[0];
           if (excerpt) main?.append(excerpt);
           else if (clue && !claim.source?.structuralOnly) main?.append(h('span', 'ui-finding-clue', clue));
+        } else if (featured === 'lead') {
+          // REG-LEAD-CLUE (tests/ui/workbench-columns.browser.mjs): a bare
+          // address gives no reason to open it. BattleCats defense is the
+          // function that prints 「波動耐性:%d %d%%」.
+          const clue = claimReasons(claim)[0];
+          if (clue) row.querySelector('.ui-list-row-main')?.append(h('span', 'ui-finding-clue', clue));
         }
         const wrap = h('div', 'ui-finding-row');
         wrap.nativeDetail = () => findingDetail(claim, site);
         if (!site) {
-          if (!featured || !globalThis.matchMedia?.(WIDE_WINDOW)?.matches) return row;
+          if (featured !== true || !globalThis.matchMedia?.(WIDE_WINDOW)?.matches) return row;
           wrap.append(row);
           return wrap;
         }
@@ -952,7 +985,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       };
       // Wide windows show the chosen finding beside the list.
       const findingDetail = (claim, site) => {
-        selectedFinding = { claimId:claim.claimId, snapshotId:claim.snapshotId };
+        selectedFinding = { claimId:claim.claimId, snapshotId:claim.originSnapshotId };
         const pane = h('div', 'nt-detail');
         const head = h('div', 'nt-detail-head');
         head.append(h('h2', 'nt-detail-title', claimTitle(claim)), resultBadge(verdictBadge(claim.verdict), text));
@@ -990,13 +1023,13 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           disposables.push(list);
           parent.append(list.root);
         } else {
-          const rows = h('div', featured ? 'ui-list ui-findings' : 'ui-list');
+          const rows = h('div', featured === true ? 'ui-list ui-findings' : 'ui-list');
           items.forEach((claim, i) => {
             const entry = renderRow(claim, featured);
-            if (featured && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
+            if (featured === true && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
             rows.append(entry);
           });
-          if (featured && globalThis.matchMedia?.(WIDE_WINDOW)?.matches && rows.firstElementChild?.nativeDetail) {
+          if (featured === true && globalThis.matchMedia?.(WIDE_WINDOW)?.matches && rows.firstElementChild?.nativeDetail) {
             const split = h('div', 'nt-split');
             const pane = h('div', 'nt-split-detail');
             const choose = (entry) => {
@@ -1015,7 +1048,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             // HP and Damage both open 0x1000004AC. Back must restore the
             // chosen claim, and another file can reuse the same claim ID.
             const saved = meta?.restoredState?.selectedFinding;
-            const index = items.findIndex(claim => claim.snapshotId && claim.snapshotId === saved?.snapshotId &&
+            // The snapshot that produced the report is compared: a reload gives
+            // the same stored report a new current one.
+            const index = items.findIndex(claim => claim.originSnapshotId && claim.originSnapshotId === saved?.snapshotId &&
               claim.claimId === saved.claimId);
             choose(rows.children[index] || rows.firstElementChild);
             split.append(rows, pane);
@@ -1032,7 +1067,6 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const n = groups.main.length;
       if (n) s.heading.replaceChildren(text('解析結果', 'Findings') + ' ', h('span', 'ui-result-count', text(n + '件', String(n))));
       else s.heading.textContent = text('未確認の候補（判定不明）', 'Unverified leads · Verdict: Unknown');
-      if (n) appendRows(host, groups.main, n <= 12);
       // REG-AUTO-TIMEOUT (workbench-columns.browser.mjs): a partial
       // report can still contain usable rows. Keep them and offer the
       // same retry as an empty partial report.
@@ -1044,18 +1078,40 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }));
         host.append(notice);
       }
-      if (stored) host.append(h('p', 'ui-partial-note', stored));
-      for (const [key, label] of reportSections(text)) {
+      for (const line of stored) host.append(h('p', 'ui-partial-note is-line', line));
+      const sections = reportSections(text).filter(([key]) => groups[key].length).map(([key, label]) => {
         const items = groups[key];
-        if (!items.length) continue;
         const more = h('details', 'auto-secondary');
-        more.append(h('summary', '', label + ' (' + items.length + ')'));
-        more.addEventListener('toggle', () => {
-          if (!disposed && more.open && more.childElementCount === 1) appendRows(more, items);
-        });
-        host.append(more);
+        const summary = h('summary', '', label + ' (' + items.length + ')');
+        more.append(summary);
+        const open = () => {
+          more.open = true;
+          if (more.childElementCount === 1) appendRows(more, items, key === 'candidates' && 'lead');
+        };
+        more.addEventListener('toggle', () => { if (!disposed && more.open) open(); });
+        return { key, label, count:items.length, more, summary, open };
+      });
+      // REG-RESULT-SECTIONS (tests/ui/workbench-columns.browser.mjs): one
+      // BattleCats finding fills a wide window, so its 19 other goals sat
+      // below the fold with nothing on screen pointing at them. YWP has no
+      // finding, and its page was only a list of closed sections.
+      if (n && sections.length) {
+        const jump = h('div', 'ui-result-jump');
+        for (const part of sections) {
+          jump.append(uiButton(part.label + ' ' + part.count, {
+            cls:'ui-secondary-action',
+            onClick:() => {
+              part.open();
+              part.summary.focus({ preventScroll:true });
+              part.more.scrollIntoView({ block:'start' });
+            },
+          }));
+        }
+        host.append(jump);
       }
-      host.append(index.root);
+      if (n) appendRows(host, groups.main, n <= 12);
+      host.append(...sections.map(part => part.more), index.root);
+      if (!n && sections[0]?.key === 'candidates') sections[0].open();
     } catch (error) {
       if (isCurrentLoad()) {
         resetResults();

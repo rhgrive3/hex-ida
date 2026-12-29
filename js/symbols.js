@@ -898,6 +898,10 @@ export class SymbolIndex {
 
   /** region 内の関数数を O(log N) で返す。region が null/undefined なら全関数数。 */
   functionCountIn(region) {
+    // REG-FUNCTION-COUNT-NO-INDEX (tests/class-method-counts.test.mjs): without
+    // a function index this threw, and the function list showed "検索できませんでした".
+    // The answer is 0, as in functionCount.
+    if (!this.funcs) return 0;
     if (!region) return this.funcs.length;
     if (region.vmAddr == null || region.size == null) return 0;
     const lo = BigInt(region.vmAddr);

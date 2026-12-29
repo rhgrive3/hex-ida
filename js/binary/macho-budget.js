@@ -12,6 +12,21 @@ export const MACHO_METADATA_LIMITS = Object.freeze({
   wallClockMs: Infinity,
 });
 
+// REG-MACHO-LARGE-IMAGE (tests/macho-large-image-metadata.test.mjs): function
+// starts, unwind rows and pointer fixups share the 250,000 records above, and
+// the pointer chains are read last. Three real games need 427,600 to 1,012,405
+// records, so their chains were cut and Swift metadata behind those pointers was
+// reported as invalid. Reading everything on open costs up to 14 times the
+// bytes (benchmark gate), so only a pointer lookup that needs the chains reads
+// them, with this limit and without the function tables.
+export const MACHO_POINTER_RECORDS = 1_500_000;
+
+/** True if the shared record limit ended before all pointer chains were read. */
+export function machOPointersCut(image) {
+  return image?.format === 'macho' && image.metadata?.chainedFixups?.bindingSitesComplete === false
+    && (image.metadata.machoMetadata?.reasons || []).some(reason => /^budget:.*:records$/.test(reason));
+}
+
 function metadataOf(image) {
   image.metadata ||= {};
   return image.metadata.machoMetadata ||= { complete: true, reasons: [] };

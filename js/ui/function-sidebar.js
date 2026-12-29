@@ -10,6 +10,7 @@
  */
 import { h, uiButton, plainTextInput, VirtualList } from './primitives.js';
 import { rowHeightFor } from './dense-rows.js';
+import { inferredForRow, inferredText } from './inferred-name.js';
 import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 
 const REFRESH_DELAY = 200;
@@ -76,8 +77,8 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     collapse.title = label;
   };
 
-  const listRowHeight = () => body.classList.contains('show-method-names')
-    ? Math.max(68, rowHeightFor(4)) : rowHeightFor(4);
+  const listRowHeight = () => body.classList.contains('show-method-names') ? Math.max(68, rowHeightFor(4))
+    : body.classList.contains('show-inferred-names') ? Math.max(42, rowHeightFor(4)) : rowHeightFor(4);
 
   const rowFor = (item) => {
     const address = BigInt(item.addr);
@@ -97,8 +98,14 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       }
       row.append(owner, selector);
     } else row.textContent = label;
+    const inferred = inferredForRow(app, item);
+    if (inferred) {
+      row.classList.add('has-inferred');
+      if (!method) row.replaceChildren(h('span', 'ui-fn-symbol', label));
+      row.append(h('span', 'ui-inferred-name', inferredText(inferred)));
+    }
     row.type = 'button';
-    row.title = `${label}\n0x${address.toString(16).toUpperCase()}`;
+    row.title = [label, inferred && inferredText(inferred), `0x${address.toString(16).toUpperCase()}`].filter(Boolean).join('\n');
     row.dataset.address = address.toString();
     if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(label)) row.classList.add('is-unnamed');
     if (address === current) row.setAttribute('aria-current', 'true');
@@ -193,6 +200,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       const visibleRows = Math.ceil(body.clientHeight / rowHeightFor(4));
       const methods = search.value.trim() && rows.slice(0, Math.max(1, visibleRows)).some(item => OBJC_METHOD.test(labelOf(item)));
       body.classList.toggle('show-method-names', Boolean(methods));
+      // REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): twenty rows
+      // read "推定 getCoinField_Ab…". Matches on an inferred name get a second line.
+      body.classList.toggle('show-inferred-names', Boolean(search.value.trim() && rows.some(item => item.inferred)));
       const rowHeight = listRowHeight();
       if (list && list.rowHeight !== rowHeight) { list.dispose(); list = null; }
       if (!rows.length) {

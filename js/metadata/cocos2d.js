@@ -12,10 +12,15 @@ roots.set('cocos2d::CCLabelBMFont', 'Label');
 roots.set('cocos2d::CCObject', 'Object');
 roots.set('cocos2d::Ref', 'Object');
 
-/** @param {any[]} classes @param {any[] & {truncated?: boolean}} strings @param {string[]} symbols */
+// A string that starts like a version of the SDK but is in none of the forms
+// its version function returns: "cocos2d-x5.0.2", "cocos2d-2.1rc0-x-2.1.3".
+const LOOKALIKE = /^cocos2d[-\w]*?[- ]?v?\d+\.\d/i;
+
+/** @param {any[]} classes @param {any[] & {truncated?: boolean, complete?: boolean}} strings @param {string[]} symbols */
 export function inferCocos2d(classes = [], strings = [], symbols = []) {
-  const versions = new Set(), paths = new Set(), evidence = new Set();
-  let limited = symbols.length > 500000 || classes.length > 16384 || strings.length > 500000 || !!strings.truncated;
+  const versions = new Set(), paths = new Set(), evidence = new Set(), similar = new Set();
+  let stringsLimited = strings.length > 500000 || !!strings.truncated || strings.complete === false;
+  let limited = symbols.length > 500000 || classes.length > 16384;
   let bytes = 32 * 1024 * 1024;
   const observeTypeName = raw => {
     const rtti = /^(?:_?_ZT[ISV])?N7cocos2d(\d+)([A-Za-z_]\w*)E$/.exec(raw);
@@ -28,12 +33,17 @@ export function inferCocos2d(classes = [], strings = [], symbols = []) {
     const text = typeof item === 'string' ? item : item?.text;
     if (!text || typeof text !== 'string') continue;
     bytes -= text.length * 2;
-    if (bytes < 0) { limited = true; break; }
+    if (bytes < 0) { stringsLimited = true; break; }
     if (text.length > 1024) continue;
     // The 2.2.6 fixture also contains "cocos2d-x5.0.2". The SDK version
-    // function uses a space. Never silently pick between conflicting builds.
-    const version = /^cocos2d-x (\d+\.\d+(?:\.\d+)?)$/.exec(text);
+    // function uses a space (2.2.6, 3.0) or a hyphen (3.17.2, 4.0). Never
+    // silently pick between conflicting builds.
+    // REG-COCOS-VERSION (tests/metadata-cocos-version.test.mjs):
+    // "cocos2d-x-3.17.2" is the exact text cocos2dVersion() returns in that
+    // release, and it was reported as "version unresolved".
+    const version = /^cocos2d-x[ -](\d+\.\d+(?:\.\d+)?)$/.exec(text);
     if (version) versions.add(version[1]);
+    else if (text.length <= 64 && similar.size < 4 && LOOKALIKE.test(text)) similar.add(text);
     const path = /(?:^|[\\/])cocos2d-x-(\d+\.\d+(?:\.\d+)?)[\\/](?:cocos2dx|cocos)[\\/]/.exec(text);
     if (path) paths.add(path[1]);
     observeTypeName(text);
@@ -89,7 +99,12 @@ export function inferCocos2d(classes = [], strings = [], symbols = []) {
       if (root || name.startsWith('cocos2d::')) rows.push({ name, cls, root, role: roots.get(root) });
     }
   }
-  return { detected, evidence: [...evidence], versions: [...versions], paths: [...paths], limited, rows,
+  // REG-COCOS-VERSION: a bare "unresolved" could mean two builds in one file,
+  // no version text, or a scan that stopped early. Say which one it is.
+  const versionReason = versionsSeen.size > 1 ? 'conflict' : versionsSeen.size === 1 ? (versions.size ? 'string' : 'path')
+    : similar.size ? 'unrecognised' : 'none';
+  return { detected, evidence: [...evidence], versions: [...versions], paths: [...paths], similar: [...similar],
+    limited: limited || stringsLimited, stringsLimited, versionReason, rows,
     version: detected && versionsSeen.size === 1 ? [...versionsSeen][0] : null };
 }
 

@@ -1,10 +1,32 @@
 // @ts-check
-import { Sheet, el, list, tapRow, noteBox, para } from '../../ui.js';
+import { Sheet, el, list, tapRow, noteBox, para, disclosure } from '../../ui.js';
 import { pick } from '../../i18n.js';
 import { addrHex } from '../../format.js';
 import { collectInvestigationRtti } from '../../analysis/investigation-rtti.js';
 import { inferCocos2d, cocosVirtualTargets } from '../../metadata/cocos2d.js';
 import { layoutButton } from './engine-layouts.js';
+
+/**
+ * How the version was found, or why it was not.
+ * REG-COCOS-VERSION (tests/metadata-cocos-version.test.mjs).
+ */
+export function cocosVersionNote(report) {
+  const rest = report.stringsLimited && report.versionReason !== 'string'
+    ? pick('文字列の走査が途中なので、残りの部分に版がある可能性があります。', ' The string scan is incomplete, so the version may be in the rest.') : '';
+  const lists = [report.versions.length && pick('文字列 ', 'strings ') + report.versions.join(', '),
+    report.paths.length && pick('ビルドパス ', 'build paths ') + report.paths.join(', ')].filter(Boolean).join(' / ');
+  switch (report.versionReason) {
+    case 'string': return report.paths.length
+      ? pick('版は、エンジンが持つ版の文字列によるものです。ビルドパスとも一致します。', 'The version is from the engine version string and matches the build path.')
+      : pick('版は、エンジンが持つ版の文字列によるものです。', 'The version is from the engine version string.');
+    case 'path': return pick('版は、残っていたビルドパスによるものです。版の文字列はありません。', 'The version is from a build path. There is no version string.') + rest;
+    case 'conflict': return pick(`版が確定しない理由: 異なる版が見つかりました（${lists}）。`, `Version unresolved because different versions were found (${lists}).`) + rest;
+    case 'unrecognised': return pick(`版が確定しない理由: 似た文字列はありますが、公式の版の書き方と違います（${report.similar.join(', ')}）。`,
+      `Version unresolved because the only similar strings are not in an official form (${report.similar.join(', ')}).`) + rest;
+    default: return pick('版が確定しない理由: 版の文字列もビルドパスも見つかりませんでした。2.2.1 など番号だけを記録する版は見分けられません。',
+      'Version unresolved because no version string or build path was found. Releases that record only a number, such as 2.2.1, cannot be told apart.') + rest;
+  }
+}
 
 export function cocosRow(app, slice) {
   const title = pick('Cocos2d-x の検出とクラス推定', 'Cocos2d-x detection and classes');
@@ -34,14 +56,20 @@ export function cocosRow(app, slice) {
         if (partial || report.limited) sheet.body.append(noteBox(pick('解析範囲は一部です。', 'Partial scan.')));
         if (!report.detected) {
           status.textContent = pick('Cocos2d-x と判断できる型やバージョン情報が足りません。', 'Insufficient Cocos2d-x type or version evidence.');
+          const found = [...report.evidence, ...report.versions.map(v => 'cocos2d-x ' + v), ...report.paths.map(v => 'cocos2d-x-' + v), ...report.similar];
+          if (found.length) sheet.body.append(para(pick('見つかった手がかり ', 'Found ') + found.join(' · ')));
           return;
         }
         status.textContent = 'Cocos2d-x ' + (report.version ?? pick('版は未確定', 'version unresolved'));
-        sheet.body.append(para([
-          report.versions.length && pick('版の文字列 ', 'Version strings ') + report.versions.join(', '),
-          report.paths.length && pick('ビルドパス ', 'Build paths ') + report.paths.join(', '),
-          ...report.evidence,
-        ].filter(Boolean).join(' · ')), noteBox(pick(
+        sheet.body.append(para(cocosVersionNote(report)));
+        // REG-COCOS-VERSION: at 320px the list of fifteen class names pushed the
+        // version and its reason out of the sheet as it opened.
+        if (report.evidence.length) {
+          sheet.body.append(disclosure(pick(`根拠になった SDK の型（${report.evidence.length} 件）`, `SDK types found (${report.evidence.length})`), {
+            build: body => body.append(para(report.evidence.join(' · '))),
+          }));
+        }
+        sheet.body.append(noteBox(pick(
           '役割は C++ の基底クラスから推定しています。仮想関数には継承された実装や中継コードも含まれます。',
           'Roles are inferred from C++ bases. Virtual entries can include inherited implementations and thunks.')));
         if (!report.rows.length) return;
