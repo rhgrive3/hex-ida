@@ -2,10 +2,9 @@
  * relocation or accept a caller's address/hash as a replacement for that owner.
  */
 import { RuntimeModuleBindingTable } from './provider-identity.js';
-import { deepFreeze, stableStringify, lossyTypeWitness } from '../core/identity/index.js';
+import { deepFreeze, typedValueKey as typed } from '../core/identity/index.js';
 import { snapshotContractData, recordFields, exactString, contractFail } from '../core/identity/structured.js';
 const ISSUED = new WeakMap();
-const typed = v => stableStringify([v, lossyTypeWitness(v)]);
 const copy = v => snapshotContractData(v, { allowBigInt: true, maxNodes: 4096, maxBytes: 131072 });
 export function captureExperimentModuleBinding(context, { world, assumptions, snapshotId, debugBinding, target }) {
   if (!(context?.modules instanceof RuntimeModuleBindingTable) || typeof context.isCurrent !== 'function'

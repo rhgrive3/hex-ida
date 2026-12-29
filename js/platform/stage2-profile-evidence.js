@@ -1,3 +1,4 @@
+import { sortedStringValues as sorted } from '../core/validation.js';
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 
 export const STAGE2_PROFILE_EVIDENCE_SCHEMA = 'hex-stage2-profile-evidence/v2';
@@ -31,7 +32,6 @@ const VALID_PROFILE_VALIDATIONS = new WeakSet();
 const VALID_PROFILE_RECORDS = new WeakMap();
 const VALID_CAPABILITY_PROOFS = new WeakSet();
 
-function sorted(value) { return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort(); }
 function strictString(value, code) {
   if (value == null) return '';
   if (typeof value !== 'string') throw new TypeError(code);

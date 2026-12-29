@@ -395,14 +395,15 @@ function persistedSessionForConversation(persistence, conversationId, context) {
   return compatible.length === 1 ? String(compatible[0].id) : null;
 }
 
+function defineContextGetter(context, name, get) {
+  if (Object.prototype.hasOwnProperty.call(context, name)) return;
+  try { Object.defineProperty(context, name, { enumerable: true, configurable: false, get }); } catch { /* optional */ }
+}
+
 function exposeStableIdentityInputs(context, app) {
   // The live Backend content hash is the authority. When a new file has just
   // opened Backend intentionally clears contentHash; in that window an older
   // ProductWorkspace/project hash must not be reused for the new file.
-  const define = (name, get) => {
-    if (Object.prototype.hasOwnProperty.call(context, name)) return;
-    try { Object.defineProperty(context, name, { enumerable: true, configurable: false, get }); } catch { /* optional */ }
-  };
   const workspaceHash = () => {
     const live = app.backend?.contentHash || null;
     if (live) return String(live);
@@ -411,15 +412,15 @@ function exposeStableIdentityInputs(context, app) {
       app.activeProject?.binary?.hash || app.project?.binary?.hash || app.currentProject?.binary?.hash ||
       app.project?.binaryHash || app.currentProject?.binaryHash || null;
   };
-  define('binaryFingerprint', () => {
+  defineContextGetter(context, 'binaryFingerprint', () => {
     const liveHash = workspaceHash();
     if (liveHash) return { algorithm: 'content-hash', hash: String(liveHash) };
     // Compatibility fallback for embedding hosts that do not expose Backend.
     const stored = app.backend ? null : (app.store?.get?.('binaryFingerprint') || app.store?.get?.('contentFingerprint') || app.binaryFingerprint || null);
     return stored?.hash ? stored : null;
   });
-  define('binaryHash', () => context.binaryFingerprint?.hash || null);
-  define('binaryIdentity', () => {
+  defineContextGetter(context, 'binaryHash', () => context.binaryFingerprint?.hash || null);
+  defineContextGetter(context, 'binaryIdentity', () => {
     const fingerprint = context.binaryFingerprint;
     if (!fingerprint?.hash) return null;
     const slice = app.store?.get?.('sliceIndex');
@@ -431,10 +432,10 @@ function exposeStableIdentityInputs(context, app) {
       legacyId: context.binaryId == null ? null : String(context.binaryId),
     };
   });
-  define('projectId', () => app.project?.id || app.currentProject?.id || app.workspace?.project?.id || app.activeProject?.id || null);
-  define('sliceIndex', () => app.store?.get?.('sliceIndex') ?? null);
-  define('architecture', () => app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || null);
-  define('fileInfo', () => app.store?.get?.('fileInfo') || null);
+  defineContextGetter(context, 'projectId', () => app.project?.id || app.currentProject?.id || app.workspace?.project?.id || app.activeProject?.id || null);
+  defineContextGetter(context, 'sliceIndex', () => app.store?.get?.('sliceIndex') ?? null);
+  defineContextGetter(context, 'architecture', () => app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || null);
+  defineContextGetter(context, 'fileInfo', () => app.store?.get?.('fileInfo') || null);
 }
 
 function exposeRuntimeSessionBinding(context) {
@@ -471,12 +472,8 @@ function exposeRuntimeSessionBinding(context) {
     };
   }
 
-  const define = (name, get) => {
-    if (Object.prototype.hasOwnProperty.call(context, name)) return;
-    try { Object.defineProperty(context, name, { enumerable: true, configurable: false, get }); } catch { /* optional */ }
-  };
-  define('runtimeSessionId', () => sameBinary() ? state.sessionId : null);
-  define('runtimeSessionKnown', () => sameBinary() ? state.known : false);
+  defineContextGetter(context, 'runtimeSessionId', () => sameBinary() ? state.sessionId : null);
+  defineContextGetter(context, 'runtimeSessionKnown', () => sameBinary() ? state.known : false);
 }
 
 function isSessionBindingMismatch(error) {

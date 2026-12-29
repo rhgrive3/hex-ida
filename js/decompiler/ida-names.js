@@ -31,6 +31,7 @@ import { namesScanHexFlagsWasm, namesIsSafePtrHexWasm } from './ida-stages-wasm-
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
+import { containsIdentToken, isIdentCharCode, literalOrCommentEnd, matchParen, matchParenBackward } from './ida-style-lex.js';
 import { cStringLiteral } from './string-literals.js';
 import { knownCallSignature, normalizeExternalSymbol } from './call-prototypes.js';
 import { tidyExpressions } from './ida-expr.js';
@@ -149,13 +150,6 @@ const IF_HEAD_RE = /^if\b/;
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
 
-function isIdentCharCode(c) {
-  return (c >= 48 && c <= 57) // 0-9
-    || (c >= 65 && c <= 90)   // A-Z
-    || (c >= 97 && c <= 122)  // a-z
-    || c === 95;              // _
-}
-
 function isHexDigitCode(c) {
   return (c >= 48 && c <= 57) // 0-9
     || (c >= 65 && c <= 70)   // A-F
@@ -242,34 +236,6 @@ function scanHexFlags(code) {
     if (flags === 31) break;
   }
   return flags;
-}
-
-function containsIdentToken(code, token) {
-  const len = token.length;
-  if (len === 0) return false;
-  let pos = code.indexOf(token);
-  while (pos !== -1) {
-    const leftOk = pos === 0 || !isIdentCharCode(code.charCodeAt(pos - 1));
-    const rightPos = pos + len;
-    const rightOk = rightPos === code.length || !isIdentCharCode(code.charCodeAt(rightPos));
-    if (leftOk && rightOk) return true;
-    pos = code.indexOf(token, pos + 1);
-  }
-  return false;
-}
-
-/** Index of the `)` matching the `(` at `open`, or -1. */
-function matchParen(s, open) {
-  let depth = 0;
-  for (let i = open; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c === 40 /* ( */) depth++;
-    else if (c === 41 /* ) */) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
 }
 
 /** Splits `s[start..end)` on `sepCode` at paren/bracket/brace depth 0, returning `{ text, start, end }` spans. */
@@ -690,20 +656,6 @@ function extractDeclaredLocals(code, isDeclKind) {
   return names.length > 0 ? names : null;
 }
 
-/** Finds matching `(` for `)` at `close` by scanning backwards. O(L). */
-function matchParenBackward(s, close) {
-  let depth = 0;
-  for (let i = close; i >= 0; i--) {
-    const c = s.charCodeAt(i);
-    if (c === 41 /* ) */) depth++;
-    else if (c === 40 /* ( */) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
 /**
  * Finds the function signature record index in `recs`, if one is present
  * (either explicitly marked `kind === 'sig'` or immediately preceding the
@@ -790,48 +742,31 @@ function parseMixedArgSignature(recs, sigIdx) {
  * any undeclared/reserved `vK` identifier in `recs`. O(N).
  */
 /**
- * Single-pass O(L) identifier scanner for tokens starting with `leadCharCode`
- * that skips string/char literals, `//` line comments, and `.` / `->` / `::` member/scope accesses.
+ * Scan identifiers outside literals and comments. Callers filter member and
+ * scope accesses only after checking their own candidate names.
  */
-function collectIdentMatches(code, leadCharCode, onToken) {
+function scanIdentifiers(code, onToken) {
   const len = code.length;
   let i = 0;
   while (i < len) {
+    const end = literalOrCommentEnd(code, i);
+    if (end >= 0) { i = end + 1; continue; }
     const c = code.charCodeAt(i);
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      const quote = c;
-      i++;
-      while (i < len) {
-        const ch = code.charCodeAt(i);
-        if (ch === 92 /* \ */) {
-          i += 2;
-          continue;
-        }
-        i++;
-        if (ch === quote) break;
-      }
-      continue;
-    }
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) {
-      break;
-    }
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* * */) {
-      i += 2;
-      while (i + 1 < len && !(code.charCodeAt(i) === 42 /* * */ && code.charCodeAt(i + 1) === 47 /* / */)) i++;
-      i = i + 1 < len ? i + 2 : len;
-      continue;
-    }
     if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
       const start = i;
       i++;
       while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
-      if (c === leadCharCode && !isMemberOrScopeAccess(code, start)) {
-        onToken(code.slice(start, i));
-      }
+      onToken(c, start, i);
       continue;
     }
     i++;
   }
+}
+
+function collectIdentMatches(code, leadCharCode, onToken) {
+  scanIdentifiers(code, (c, start, end) => {
+    if (c === leadCharCode && !isMemberOrScopeAccess(code, start)) onToken(code.slice(start, end));
+  });
 }
 
 /**
@@ -993,39 +928,9 @@ function buildIdentifierRenamePlans(recs, startIdx, sigIdx) {
  * line comments, and `.` / `->` / `::` member/scope accesses.
  */
 function collectAllIdents(code, outSet) {
-  const len = code.length;
-  let i = 0;
-  while (i < len) {
-    const c = code.charCodeAt(i);
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      const quote = c;
-      i++;
-      while (i < len) {
-        const ch = code.charCodeAt(i);
-        if (ch === 92 /* \ */) { i += 2; continue; }
-        i++;
-        if (ch === quote) break;
-      }
-      continue;
-    }
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) break;
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* * */) {
-      i += 2;
-      while (i + 1 < len && !(code.charCodeAt(i) === 42 /* * */ && code.charCodeAt(i + 1) === 47 /* / */)) i++;
-      i = i + 1 < len ? i + 2 : len;
-      continue;
-    }
-    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
-      const start = i;
-      i++;
-      while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
-      if (!isMemberOrScopeAccess(code, start)) {
-        outSet.add(code.slice(start, i));
-      }
-      continue;
-    }
-    i++;
-  }
+  scanIdentifiers(code, (_, start, end) => {
+    if (!isMemberOrScopeAccess(code, start)) outSet.add(code.slice(start, end));
+  });
 }
 
 /**
@@ -1087,49 +992,16 @@ function buildRegisterLocalRenameMap(recs, startIdx, sigIdx) {
 function replaceIdentifiers(code, renameMap, firstCharCodes = null) {
   let out = '';
   let last = 0;
-  const len = code.length;
-  let i = 0;
-  while (i < len) {
-    const c = code.charCodeAt(i);
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      const quote = c;
-      i++;
-      while (i < len) {
-        const ch = code.charCodeAt(i);
-        if (ch === 92 /* \ */) {
-          i += 2;
-          continue;
-        }
-        i++;
-        if (ch === quote) break;
+  scanIdentifiers(code, (c, start, end) => {
+    if (!firstCharCodes || firstCharCodes.has(c)) {
+      const tok = code.slice(start, end);
+      const repl = renameMap.get(tok);
+      if (repl !== undefined && !isMemberOrScopeAccess(code, start)) {
+        out += code.slice(last, start) + repl;
+        last = end;
       }
-      continue;
     }
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) {
-      break;
-    }
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* * */) {
-      i += 2;
-      while (i + 1 < len && !(code.charCodeAt(i) === 42 /* * */ && code.charCodeAt(i + 1) === 47 /* / */)) i++;
-      i = i + 1 < len ? i + 2 : len;
-      continue;
-    }
-    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
-      const start = i;
-      i++;
-      while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
-      if (!firstCharCodes || firstCharCodes.has(c)) {
-        const tok = code.slice(start, i);
-        const repl = renameMap.get(tok);
-        if (repl !== undefined && !isMemberOrScopeAccess(code, start)) {
-          out += code.slice(last, start) + repl;
-          last = i;
-        }
-      }
-      continue;
-    }
-    i++;
-  }
+  });
   return last === 0 ? code : out + code.slice(last);
 }
 

@@ -1,11 +1,10 @@
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createVMEffectBundle } from '../shared/vm-effects.js';
-import { cilStackValueWidth } from './stack-width.js';
+import { CIL_FLOAT_BITS, cilStackValueWidth } from './stack-width.js';
 
 const TYPE_DEF = 0x02;
 const TYPE_REF = 0x01;
 const TYPE_SPEC = 0x1b;
-const FLOAT_BITS = Object.freeze({ r4:32, r8:64 });
 
 const LOADS = Object.freeze({
   0x90:{ mnemonic:'ldelem.i1', stackType:'int32', bits:32, primitive:'i1', byteWidth:1 },
@@ -63,7 +62,7 @@ function stackValue(type) {
 function byteWidth(value, nativePointerBits) {
   const bits = cilStackValueWidth(value);
   if (bits != null && bits % 8 === 0) return bits / 8;
-  if (value?.stackType === 'float') return FLOAT_BITS[value.primitive] == null ? null : FLOAT_BITS[value.primitive] / 8;
+  if (value?.stackType === 'float') return CIL_FLOAT_BITS[value.primitive] == null ? null : CIL_FLOAT_BITS[value.primitive] / 8;
   if (['object-ref','native-int','managed-pointer'].includes(value?.stackType)) return nativePointerBits == null ? null : nativePointerBits / 8;
   return null;
 }

@@ -1,3 +1,4 @@
+import { createProgramScanBudget } from '../core/budgets/region-scan.js';
 import { isStringCandidate } from '../binary/region-lookup.js';
 import { recordPinpointEvidence } from './pinpoint-evidence-store.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
@@ -275,11 +276,6 @@ function stringTargets(app) {
 const SMALL_TEXT_BYTES = 4n * 1024n * 1024n;
 function smallText(app) {
   return stringTargets(app).reduce((sum, r) => sum + BigInt(r.size), 0n) <= SMALL_TEXT_BYTES;
-}
-
-function splitLimit(remaining, size, remainingBytes) {
-  if (!(remaining > 0) || remainingBytes <= 0n) return 0;
-  return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
 }
 
 function programIndexComplete(program) {
@@ -1035,30 +1031,24 @@ export class InvestigationService {
       }
       abortIfNeeded(signal);
       const scans = [], failures = [];
-      let calls = limits.calls, refs = limits.refs, kinds = limits.kindWords;
-      let remainingBytes = regions.reduce((sum, region) => sum + BigInt(region.size), 0n);
+      const scanBudget = createProgramScanBudget(regions, limits);
       for (let index = 0; index < regions.length; index++) {
         abortIfNeeded(signal);
         const region = regions[index], size = BigInt(region.size);
         const request = app.backend.scanProgram(region.id, (p) => progress(options, { phase:'program', region:region.id, done:index + (p?.all ? Math.min(1, p.done / p.all) : 0), all:regions.length }), {
           ...(autoWasm ? { autoWasm:true } : {}),
-          callLimit:splitLimit(calls, size, remainingBytes),
-          refLimit:splitLimit(refs, size, remainingBytes),
-          kindLimit:splitLimit(kinds, size, remainingBytes),
+          ...scanBudget.nextRegion(size),
         });
         try {
           const scan = await requestWithSignal(request, signal);
           if (scan && !scan.cancelled) {
             scans.push(scan);
-            calls = Math.max(0, calls - Number(scan.callCount ?? scan.callFrom?.length ?? 0));
-            refs = Math.max(0, refs - Number(scan.refCount ?? scan.refFrom?.length ?? 0));
-            kinds = Math.max(0, kinds - Number(scan.kindsCovered ?? scan.kinds?.length ?? 0));
+            scanBudget.consume(scan);
           } else failures.push(`${region.id}:program-scan-cancelled`);
         } catch (error) {
           if (signal.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error;
           failures.push(`${region.id}:program-scan-failed`);
         }
-        remainingBytes -= size;
       }
       if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
       const orderOps = autoWasm ? (await import('./auto-structure-wasm.js')).scanOrderOps : null;

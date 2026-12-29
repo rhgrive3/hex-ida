@@ -1,3 +1,4 @@
+import { currentSignalAborted, externalSignalAuthority, invalidExternalSignal, isSharedArrayBuffer } from './validation.js';
 import { DebugAdapterError, boundedInteger } from '../debug/adapter.js';
 import { deepFreeze, lossyTypeWitness, stableStringify } from '../core/identity/index.js';
 import { RuntimeProviderSession, createRuntimeProviderDescriptor } from './provider.js';
@@ -105,10 +106,6 @@ function terminationAlias(raw) {
     case 'success': return 'return';
     default: return null;
   }
-}
-
-function isSharedArrayBuffer(value) {
-  return typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer;
 }
 
 // A replay recording is a trust artifact: once published/frozen and admitted
@@ -307,39 +304,6 @@ function completenessFor(termination) {
   if (termination === 'unsupported') return 'unsupported';
   if (termination === 'timeout' || termination === 'cancelled' || termination === 'exception') return 'truncated';
   return 'bounded';
-}
-
-function invalidExternalSignal() {
-  return new DebugAdapterError('invalid-signal', 'signal must be AbortSignal-compatible');
-}
-
-function externalSignalAuthority(value) {
-  if (value == null) return null;
-  if (typeof value !== 'object' && typeof value !== 'function') throw invalidExternalSignal();
-  let addEventListener;
-  let removeEventListener;
-  let aborted;
-  try {
-    addEventListener = value.addEventListener;
-    removeEventListener = value.removeEventListener;
-    aborted = value.aborted;
-  } catch {
-    throw invalidExternalSignal();
-  }
-  if (
-    typeof aborted !== 'boolean'
-    || typeof addEventListener !== 'function'
-    || typeof removeEventListener !== 'function'
-  ) throw invalidExternalSignal();
-  return { signal: value, addEventListener, removeEventListener, aborted };
-}
-
-function currentSignalAborted(authority) {
-  let aborted;
-  try { aborted = authority.signal.aborted; }
-  catch { throw invalidExternalSignal(); }
-  if (typeof aborted !== 'boolean') throw invalidExternalSignal();
-  return aborted;
 }
 
 function detachExternalSignal(authority, listener) {
@@ -641,13 +605,14 @@ export class EmulatorProvider {
       session.setState('running');
       let raw;
       let abortTermination = null;
+      const registerOperation = record => this._registerEngineOperation(record);
       try {
         if (controller.signal.aborted) raw = { stop: { kind: timeoutTriggered ? 'timeout' : 'cancelled' } };
         else if (typeof this.engine.execute === 'function') {
           const outcome = await boundedEngineOperation(
             () => this.engine.execute(input, { ...replayOptions, signal: controller.signal }),
             controller.signal,
-            (record) => this._registerEngineOperation(record),
+            registerOperation,
           );
           if (outcome.kind === 'aborted') raw = { stop: { kind: timeoutTriggered ? 'timeout' : 'cancelled' } };
           else if (outcome.kind === 'failed') throw outcome.error;
@@ -657,7 +622,7 @@ export class EmulatorProvider {
           const launch = await boundedEngineOperation(
             () => this.engine.launch(input, { signal: controller.signal }),
             controller.signal,
-            (record) => this._registerEngineOperation(record),
+            registerOperation,
           );
           if (launch.kind === 'aborted') raw = { stop: { kind: timeoutTriggered ? 'timeout' : 'cancelled' } };
           else if (launch.kind === 'failed') throw launch.error;
@@ -665,7 +630,7 @@ export class EmulatorProvider {
             const resume = await boundedEngineOperation(
               () => this.engine.resume({ ...replayOptions, signal: controller.signal }),
               controller.signal,
-              (record) => this._registerEngineOperation(record),
+              registerOperation,
             );
             if (resume.kind === 'aborted') raw = { stop: { kind: timeoutTriggered ? 'timeout' : 'cancelled' } };
             else if (resume.kind === 'failed') throw resume.error;

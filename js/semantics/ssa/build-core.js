@@ -1,4 +1,7 @@
+import { assertNotAborted, limit as budgetLimit, makeWorkCounter, DEFAULT_MAX_WORK_ITEMS } from './work.js';
+import { fail } from '../../core/validation.js';
 import { wasmPhiBlocks } from './phi-wasm.js';
+import { createLexicalMinPriorityQueue } from '../../core/min-heap.js';
 import { createValueId, deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
 import { appendTransform, createOriginSet, createTransformRecord, mergeOriginSets } from '../../core/identity/origin.js';
 import { analyzeSemanticDominance, createSemanticCfg, deterministicTraversal, dominatesBlock } from '../cfg/index.js';
@@ -17,40 +20,17 @@ import {
 export const SEMANTIC_SSA_BUILD_VERSION = '1.1.0';
 export const SEMANTIC_SSA_BUILD_DEFAULT_BUDGET = Object.freeze({
   ...SEMANTIC_SSA_DEFAULT_BUDGET,
-  maxWorkItems: 4194304,
+  maxWorkItems: DEFAULT_MAX_WORK_ITEMS,
 });
 
 const PASS_ID = 'semantic-ssa';
 const SYNTHETIC_UNKNOWN_STATE_KEY = '@unknown-state';
 
-function fail(code) { throw new TypeError(code); }
 function compareText(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-function assertNotAborted(options) {
-  if (options?.signal?.aborted) {
-    const error = new Error('semantic-ssa-cancelled');
-    error.name = 'AbortError';
-    throw error;
-  }
-}
 function limit(options, key) {
-  if (options?.budget?.[key] == null) return SEMANTIC_SSA_BUILD_DEFAULT_BUDGET[key];
-  return positiveInteger(options.budget[key], `semantic-ssa-invalid-budget-${key}`);
-}
-function makeWorkCounter(options) {
-  let used = 0;
-  const maximum = limit(options, 'maxWorkItems');
-  const tick = () => {
-    assertNotAborted(options);
-    if (++used > maximum) fail('semantic-ssa-budget-exceeded-maxWorkItems');
-  };
-  tick.remaining = () => maximum - used;
-  return tick;
+  return budgetLimit(options, key, SEMANTIC_SSA_BUILD_DEFAULT_BUDGET);
 }
 function checkCount(length, options, key) {
   if (length > limit(options, key)) fail(`semantic-ssa-budget-exceeded-${key}`);
@@ -557,52 +537,6 @@ function collectModel(ir, options, tick) {
 
   const sortedVariants = variants.sort((a, b) => compareText(a.key, b.key));
   return { values, nodes, variants: sortedVariants, variantBySemanticKey: new Map(sortedVariants.map((variant) => [variant.key, variant])), variantsByKey, eventsByBlock, seedsByVariant };
-}
-
-function createLexicalMinPriorityQueue(initialItems = []) {
-  const heap = [];
-  const push = (item) => {
-    heap.push(item);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = (index - 1) >>> 1;
-      if (heap[index] >= heap[parent]) break;
-      const tmp = heap[index];
-      heap[index] = heap[parent];
-      heap[parent] = tmp;
-      index = parent;
-    }
-  };
-  for (let i = 0; i < initialItems.length; i++) {
-    push(initialItems[i]);
-  }
-  const pop = () => {
-    if (heap.length === 0) return undefined;
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0) {
-      heap[0] = last;
-      let index = 0;
-      while (true) {
-        const left = index * 2 + 1;
-        const right = left + 1;
-        let smallest = index;
-        if (left < heap.length && heap[left] < heap[smallest]) smallest = left;
-        if (right < heap.length && heap[right] < heap[smallest]) smallest = right;
-        if (smallest === index) break;
-        const tmp = heap[index];
-        heap[index] = heap[smallest];
-        heap[smallest] = tmp;
-        index = smallest;
-      }
-    }
-    return top;
-  };
-  return {
-    push,
-    pop,
-    get size() { return heap.length; },
-  };
 }
 
 function computePhiBlocks(model, dominance, reachable, options, tick) {

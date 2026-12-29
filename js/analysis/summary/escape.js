@@ -17,6 +17,7 @@
  * the central solver (P7-INV-007).
  */
 
+import { evidenceOf } from './instruction-evidence.js';
 import { deepFreeze, stableStringify } from '../../core/identity/index.js';
 import { createSemanticMachineType } from '../../semantics/ir/types.js';
 import { createAnalysisStatus } from '../status.js';
@@ -168,21 +169,6 @@ export function classifyRootOrigin(target, { allocationRootKeys = new Set() } = 
     && target.separationClass === 'global-like') return 'global';
   if (target.rootKind === 'rooted') return 'incoming';
   return 'unknown';
-}
-
-// Escape-fact evidence follows the same canonical primitive non-empty string
-// contract as the local summary's instruction origin (#5776): a structured
-// value must never launder into an instruction evidence ID via String(), so
-// malformed evidence fails closed instead of joining escape provenance.
-function evidenceOf(node) {
-  const raw = node.origin?.instructionIds ?? [];
-  if (!Array.isArray(raw)) throw new TypeError('summary-invalid-instruction-evidence');
-  const evidenceIds = [];
-  for (const value of raw) {
-    if (typeof value !== 'string' || !value) throw new TypeError('summary-invalid-instruction-evidence');
-    if (!evidenceIds.includes(value)) evidenceIds.push(value);
-  }
-  return evidenceIds;
 }
 
 /**

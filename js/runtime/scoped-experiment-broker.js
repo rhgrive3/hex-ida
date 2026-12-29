@@ -4,14 +4,13 @@
  * no authority. Grants are private, one-use, expiring object capabilities.
  */
 import { assertWorldScope, assertAssumptionSet } from '../core/identity/world.js';
-import { deepFreeze, stableDigest, lossyTypeWitness } from '../core/identity/index.js';
+import { deepFreeze, typedValueDigest as digest } from '../core/identity/index.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, unsignedAddress, contractFail } from '../core/identity/structured.js';
 import { ScopedAnalysisWork } from '../core/budgets/scoped-work.js';
 import { captureExperimentModuleBinding, assertExperimentModuleBinding } from './experiment-module-binding.js';
 import { captureExperimentBinding, assertExperimentBinding } from './experiment-binding.js';
 const now = () => globalThis.performance?.now?.() ?? Date.now();
 const copy = value => snapshotContractData(value, { allowBigInt: true, maxNodes: 16384, maxBytes: 1048576 });
-const digest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 const SCHEMA = 'scoped-experiment-plan/v1';
 let nextBroker = 0;
 function normalizeExperiment(value, binaryHash) {

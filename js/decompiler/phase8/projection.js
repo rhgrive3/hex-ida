@@ -1,3 +1,4 @@
+import { capHistoryLimit as cap } from './contract.js';
 import { isProducerProjection, producerExpressionToken, readProducerInputExpressions, producerUsesProofOnlyRewrites } from '../pipeline.js';
 import { readExpressionHistoryConsumer, readStoreSpellingProducer, readInitialControlConsumer, readCallResultSpellingProducer,
   expressionHistoryRecordCount, readCopiedConditionalRegions, readProjectionDataObserver } from '../pipeline-core.js';
@@ -63,7 +64,6 @@ function beginRegionProjection(result, opts) {
         || prior.semanticAst !== result.semanticAst || prior.rewriteProof !== result.rewriteProof)) return null;
     const history = projected || readCopiedConditionalRegions(program, ir);
     if (!history) return null;
-    const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
     const requested = opts.phase8RegionCarrierBudget;
     const nodes = cap(requested?.maxNodes, 10000), regions = cap(requested?.maxRegions, 256);
     const references = cap(requested?.maxReferences, 40000), edges = cap(requested?.maxEdges, PROJECTION_LIMITS.edges);
@@ -223,7 +223,6 @@ export function readProjectedRegionControl(result, branch, header, originalHeade
 
 function prepareProjectionHistory(result, expressions, conditions, records, opts, reasons, proofExpressions, dataObserver) {
   const consumers = [...new Set([...expressions, ...conditions].filter(Boolean))];
-  const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
   const budget = opts.renderProvenanceBindingBudget;
   if (consumers.length > cap(budget?.maxConsumers, 4096)) {
     reasons.add('projection-history-budget');

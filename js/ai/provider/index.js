@@ -1,4 +1,5 @@
-import { AIError } from '../schema.js';
+import { AIError, aiInterruptionError } from '../schema.js';
+import { isAllowedProtocol, trackProviderRequest } from './client-request.js';
 import { readBoundedText, requestJSON } from '../transport.js';
 import { validateModelDecision } from '../validation.js';
 import { SAFE_PROVIDER_CAPABILITIES } from '../budget/wire.js';
@@ -6,17 +7,9 @@ import { getAuthContext } from '../../auth/runtime-context.js';
 
 const CAPABILITIES_MAX_RESPONSE_BYTES = 64 * 1024;
 
-function isLoopbackHostname(hostname) {
-  const value = String(hostname || '').trim().toLowerCase();
-  return value === 'localhost' || value === '127.0.0.1' || value === '[::1]' || value === '::1';
-}
-
 export function canSendCapabilityToEndpoint(endpoint, trustedOrigins = null) {
   const raw = typeof endpoint === 'string' ? endpoint.trim() : '';
   if (!raw) return false;
-  const isAllowedProtocol = (candidateUrl) =>
-    candidateUrl.protocol === 'https:' ||
-    (candidateUrl.protocol === 'http:' && isLoopbackHostname(candidateUrl.hostname));
   const pageOrigin = typeof globalThis.location?.origin === 'string' ? globalThis.location.origin : null;
   if (raw.startsWith('/')) {
     if (raw.startsWith('//') || raw.includes('\\') || /[\u0000-\u001f\u007f]/.test(raw)) return false;
@@ -124,7 +117,7 @@ export class WorkerAIProvider extends AIProvider {
 
   async prepareCapabilities(options = {}) {
     if (this.capabilitiesPrepared) return this.getCapabilities();
-    if (options.signal?.aborted) throw interruptionError(options.signal);
+    if (options.signal?.aborted) throw aiInterruptionError(options.signal?.reason);
     if (!this.capabilitiesPromise || this.capabilitiesFlight?.retired) {
       const controller = new AbortController();
       const flight = { controller, retired: false };
@@ -171,7 +164,7 @@ export class WorkerAIProvider extends AIProvider {
         const onAbort = () => {
           signal.removeEventListener('abort', onAbort);
           release(true);
-          reject(interruptionError(signal));
+          reject(aiInterruptionError(signal?.reason));
         };
         signal.addEventListener('abort', onAbort, { once: true });
         if (signal.aborted) {
@@ -200,13 +193,11 @@ export class WorkerAIProvider extends AIProvider {
   }
 
   async #loadCapabilities(options = {}) {
-    if (options.signal?.aborted) throw interruptionError(options.signal);
+    if (options.signal?.aborted) throw aiInterruptionError(options.signal?.reason);
     if (typeof this.fetchImpl !== 'function') { this.capabilitiesPrepared = true; return this.getCapabilities(); }
     const controller = new AbortController();
-    const onAbort = () => controller.abort(options.signal?.reason ?? 'cancelled');
     const timeout = setTimeout(() => controller.abort('timeout'), Math.max(1, Math.min(Number(options.timeoutMs) || 5000, 5000)));
-    if (options.signal) { options.signal.addEventListener('abort', onAbort, { once: true }); if (options.signal.aborted) onAbort(); }
-    this.controllers.add(controller);
+    const untrack = trackProviderRequest(this.controllers, controller, options);
     try {
       const response = await this.fetchImpl(this.capabilitiesEndpoint, { method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal });
       if (!response?.ok) { return this.getCapabilities(); }
@@ -235,7 +226,7 @@ export class WorkerAIProvider extends AIProvider {
           || (controller.signal.aborted
             && controller.signal.reason !== 'timeout'
             && controller.signal.reason !== 'response-too-large')) {
-        throw interruptionError(options.signal || controller.signal);
+        throw aiInterruptionError((options.signal || controller.signal).reason);
       }
       // Capability discovery must not make the provider unavailable. A failed or
       // timed-out preflight falls back to the conservative built-in budget,
@@ -243,19 +234,16 @@ export class WorkerAIProvider extends AIProvider {
       return this.getCapabilities();
     } finally {
       clearTimeout(timeout);
-      this.controllers.delete(controller);
-      if (options.signal) options.signal.removeEventListener('abort', onAbort);
+      untrack();
     }
   }
 
   async nextTurn(request, options = {}) {
-    if (options.signal?.aborted) throw interruptionError(options.signal);
+    if (options.signal?.aborted) throw aiInterruptionError(options.signal?.reason);
     const controller = new AbortController();
-    const onAbort = () => controller.abort(options.signal?.reason ?? 'cancelled');
-    if (options.signal) { options.signal.addEventListener('abort', onAbort, { once: true }); if (options.signal.aborted) onAbort(); }
-    this.controllers.add(controller);
+    const untrack = trackProviderRequest(this.controllers, controller, options);
     try {
-      if (controller.signal.aborted) throw interruptionError(options.signal || controller.signal);
+      if (controller.signal.aborted) throw aiInterruptionError((options.signal || controller.signal).reason);
       const aiAuthHeaders = canSendCapabilityToEndpoint(this.endpoint, this.trustedOrigins)
         ? await currentAIAuthHeaders()
         : null;
@@ -281,8 +269,7 @@ export class WorkerAIProvider extends AIProvider {
       if (response.capabilities && typeof response.capabilities === 'object') this.providerCapabilities = { ...this.providerCapabilities, ...response.capabilities };
       return validateModelDecision(response.decision, (request.tools || []).map((tool) => tool.name));
     } finally {
-      this.controllers.delete(controller);
-      if (options.signal) options.signal.removeEventListener('abort', onAbort);
+      untrack();
     }
   }
 
@@ -292,12 +279,4 @@ export class WorkerAIProvider extends AIProvider {
 function deriveCapabilitiesEndpoint(endpoint) {
   const value = String(endpoint || '/api/ai/turn');
   return value.endsWith('/turn') ? `${value.slice(0, -5)}/capabilities` : '/api/ai/capabilities';
-}
-
-function interruptionError(signal) {
-  const timedOut = signal?.reason === 'timeout';
-  return new AIError(
-    timedOut ? 'budget_exhausted' : 'cancelled',
-    timedOut ? 'The AI investigation timed out.' : 'AI investigation was cancelled.',
-  );
 }

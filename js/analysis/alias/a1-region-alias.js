@@ -25,7 +25,7 @@ import { sameCanonicalIdentityValue } from '../../core/identity/index.js';
 import { createAnalysisStatus } from '../status.js';
 import { FLAT_MEMORY_SPACE, provenAddressSpaceToken, provenDistinctAddressSpace as provenDistinctCanonicalSpace } from './address-space.js';
 import { createAliasResult, mayAlias, reasonCodeForStopReason, unknownAlias } from './result.js';
-import { aliasMemoryRegions } from './legacy-safety-floor.js';
+import { aliasMemoryRegions, toBigInt } from './legacy-safety-floor.js';
 import { isPreciseMemoryRegion, sameMemoryRegionIdentity } from './regions-v2.js';
 
 export const A1_ANALYZER_ID = 'phase7.alias.a1-region';
@@ -40,23 +40,6 @@ const FLAT_MEMORY_KINDS = new Set(['stack-fixed', 'global-absolute', 'rooted-off
 
 /** Region kinds that carry their own explicit, self-describing address space. */
 const EXPLICIT_SPACE_KINDS = new Set(['tls', 'io', 'physical-space']);
-
-function toBigInt(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
-  if (typeof value === 'string') {
-    const text = value.trim();
-    if (/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) {
-      const negative = text.startsWith('-');
-      const body = negative || text.startsWith('+') ? text.slice(1) : text;
-      try {
-        const mag = BigInt(body);
-        return negative ? -mag : mag;
-      } catch { return null; }
-    }
-  }
-  return null;
-}
 
 function exactWidthBits(region) {
   const bits = region?.widthBits;

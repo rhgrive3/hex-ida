@@ -1,8 +1,8 @@
 import { createOriginSet } from '../../core/identity/origin.js';
-import { createManagedExceptionRegionId, createManagedMethodId, createVMOperationId } from '../shared/identity.js';
+import { createManagedMethodId, createVMOperationId } from '../shared/identity.js';
 import { createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
 import { decodeJvmInstructionBoundary } from './instruction-boundary.js';
-import { liftJvmMethod as liftJvmMethodCore } from './lifter-core.js';
+import { jvmExceptionRegions, liftJvmMethod as liftJvmMethodCore } from './lifter-core.js';
 import { applyJvmObjectIdentitySemantics } from './object-semantics.js';
 import { applyJvmArraySemantics } from './array-semantics.js';
 
@@ -165,13 +165,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
     }],
   }, options);
 
-  const exceptionRegions = (method.code.exceptionTable || []).map((exc, idx) => ({
-    id: createManagedExceptionRegionId(methodId, idx),
-    startOffset: exc.startPc,
-    endOffset: exc.endPc,
-    handlerOffset: exc.handlerPc,
-    catchType: exc.catchType,
-  }));
+  const exceptionRegions = jvmExceptionRegions(methodId, method.code.exceptionTable);
 
   const lifted = createVMEffectFunction({
     methodId,

@@ -9,6 +9,7 @@ import { prettyName } from '../rtti.js';
  */
 
 import { pick, t } from '../i18n.js';
+import { createControllerEvents, createControllerView } from './controller-view.js';
 
 export const SLICE_DIRECTIONS = Object.freeze(['backward', 'forward']);
 
@@ -128,12 +129,7 @@ export function createSlicePanelController(options = {}) {
   });
   let state = initialState;
 
-  const listeners = new Set();
-
-  function emit() {
-    const snap = getState();
-    for (const fn of listeners) fn(snap);
-  }
+  const { emit, subscribe } = createControllerEvents(getState);
 
   function getVisibleSteps() {
     const { onlyDeobfuscated, maxDepth, search } = state.filter;
@@ -266,12 +262,6 @@ export function createSlicePanelController(options = {}) {
     return { ok: true, ...payload };
   }
 
-  function subscribe(fn) {
-    if (typeof fn !== 'function') return () => {};
-    listeners.add(fn);
-    return () => listeners.delete(fn);
-  }
-
   return {
     openSlice,
     close,
@@ -291,20 +281,7 @@ export function createSlicePanelController(options = {}) {
  * (`textContent` only; zero `innerHTML`).
  */
 export function renderSlicePanel(controller, options = {}) {
-  const doc = options.document ?? globalThis.document;
-  if (!doc || typeof doc.createElement !== 'function') {
-    throw new Error('renderSlicePanel requires a document with createElement');
-  }
-
-  const ac = new AbortController();
-  const { signal } = ac;
-
-  const el = (tag, cls, text) => {
-    const node = doc.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = String(text);
-    return node;
-  };
+  const { doc, el, signal, mount, destroy } = createControllerView(controller, options, 'renderSlicePanel');
 
   const root = el('aside', 'hex-drawer hex-slice-panel');
   root.setAttribute('role', 'complementary');
@@ -318,8 +295,6 @@ export function renderSlicePanel(controller, options = {}) {
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
   const prevFocus = doc.activeElement ?? null;
-  let destroyed = false;
-  let destroy = () => {};
   const restoreFocusIfMissing = () => {
     if (options.restoreFocus === false) return;
     const active = doc.activeElement;
@@ -483,27 +458,5 @@ export function renderSlicePanel(controller, options = {}) {
     }
   }
 
-  sync(controller.getState());
-  const unsubscribe = controller.subscribe(sync);
-  if (
-    options.container
-    && typeof options.container.appendChild === 'function'
-    && !root.isConnected
-    && root.parentNode !== options.container
-  ) {
-    options.container.appendChild(root);
-  }
-  destroy = () => {
-    if (destroyed) return;
-    destroyed = true;
-    unsubscribe();
-    ac.abort();
-    root.remove?.();
-  };
-
-  return {
-    element: root,
-    destroy,
-    sync: () => sync(controller.getState()),
-  };
+  return mount(root, sync);
 }

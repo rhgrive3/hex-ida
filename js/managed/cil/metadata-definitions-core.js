@@ -1,10 +1,11 @@
+import { fail } from '../../core/validation.js';
+import { readCompressedUnsigned } from './compressed.js';
 import { codedIndexSize, tableIndexSize, cilMetadataToken } from './metadata-layout.js';
 import { readCilMetadataBlob } from './call-signature-metadata.js';
-import { readInternedCilHeapString } from './metadata-string-cache.js';
+import { createMetadataReader } from './metadata-reader.js';
 import { parseCilMethodSignature, parseCilPropertySignature, parseCilTypeSpecSignature, cilMethodSlotElementByte, cilPropertyTypeElementByte } from './call-signature-types.js';
 import { decodeCilCustomAttributeValue } from './custom-attribute-values.js';
 import { stableStringify } from '../../core/identity/index.js';
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const utf16 = new TextDecoder('utf-16le');
 const constantValueTypes = new Map([
   [0x02, { name: 'boolean', width: 1, decode: blob => {
@@ -31,7 +32,6 @@ function decodeNullReference(blob) {
 }
 function signed64(blob) { return new DataView(blob.buffer, blob.byteOffset, blob.byteLength).getBigInt64(0, true); }
 function unsigned64(blob) { return new DataView(blob.buffer, blob.byteOffset, blob.byteLength).getBigUint64(0, true); }
-function fail(code) { throw new TypeError(code); }
 // ECMA-335 II.23.4 marshalling-descriptor constants (`NATIVE_TYPE_xxx`). The
 // value is what actually changes the managed/native call boundary, so it is
 // decoded as evidence and never replaced by a name guess.
@@ -42,27 +42,6 @@ const MARSHAL_NATIVE_INTRINSICS = new Map([
 ]);
 const MARSHAL_NATIVE_ARRAY = 0x2a;
 const MARSHAL_NATIVE_MAX = 0x50;
-
-// ECMA-335 II.23.2 compressed unsigned integer. Bounds-checked; a truncated or
-// non-minimal encoding is malformed evidence, not a value to guess at (#7557).
-function readCompressedUnsigned(bytes, offset, code) {
-  if (!(bytes instanceof Uint8Array) || !Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail(code);
-  const first = bytes[offset];
-  if ((first & 0x80) === 0) return { value: first, next: offset + 1 };
-  if ((first & 0xc0) === 0x80) {
-    if (offset + 1 >= bytes.length) fail(code);
-    const value = ((first & 0x3f) << 8) | bytes[offset + 1];
-    if (value < 0x80) fail(code);
-    return { value, next: offset + 2 };
-  }
-  if ((first & 0xe0) === 0xc0) {
-    if (offset + 3 >= bytes.length) fail(code);
-    const value = ((first & 0x1f) * 0x1000000) + (bytes[offset + 1] << 16) + (bytes[offset + 2] << 8) + bytes[offset + 3];
-    if (value < 0x4000) fail(code);
-    return { value, next: offset + 4 };
-  }
-  fail(code);
-}
 
 // II.23.4 MarshalSpec ::= NativeIntrinsic | ARRAY ArrayElemType [ParamNum [NumElem]].
 // A recognised intrinsic carries no payload, so trailing bytes are malformed; an
@@ -110,26 +89,11 @@ function formatCilGuid(bytes, offset) {
 export function readCilDefinitions(bytes, view, layout, stringsStream, blobStream = null, guidStream = null, admission = null) {
   const { rowCounts: counts, tableOffsets: offsets, rowSizes, heapSizes, valid } = layout;
   const s = heapSizes & 1 ? 4 : 2, g = heapSizes & 2 ? 4 : 2, b = heapSizes & 4 ? 4 : 2;
-  const index = (pos, width) => width === 2 ? view.getUint16(pos, true) : view.getUint32(pos, true);
-  const text = value => {
-    // Preserve legacy minimal metadata with an absent optional heap and null names.
-    if (value === 0) return null;
-    if (!stringsStream || value >= stringsStream.size) fail('cil-definition-string-index-invalid');
-    return readInternedCilHeapString(bytes, stringsStream, admission, value, utf8);
-  };
+  const { index, text, readRows } = createMetadataReader(bytes, view, layout, stringsStream, admission);
   const requiredText = (value, code) => {
     const valueText = text(value);
     if (valueText == null || valueText.length === 0) fail(code);
     return valueText;
-  };
-  const readRows = (table, decode) => {
-    // Charge the objects this table is about to allocate before allocating them.
-    if (counts[table]) admission?.chargeObjects(counts[table]);
-    return Array.from({ length: counts[table] }, (_, i) => {
-      const rid = i + 1, pos = offsets[table] + i * rowSizes[table];
-      admission?.chargeOperations(1);
-      return { rid, token: cilMetadataToken(table, rid), ...decode(pos) };
-    });
   };
   const methods = readRows(6, pos => ({
     rva: view.getUint32(pos, true), implFlags: view.getUint16(pos + 4, true),

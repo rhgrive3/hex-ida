@@ -5,7 +5,7 @@ import { recoverExactStackPhiExpressions } from './passes/stack-phi-recovery.js'
 import { recoverExactStackReturn } from './passes/stack-return-recovery.js';
 import { recoverLegacySameBlockStackSpills } from './passes/legacy-stack-recovery.js';
 import { expr, sourceOf } from './ast/nodes.js';
-import { printExpression, printProgram } from './pretty/c.js';
+import { refreshStackOutput } from './passes/stack-recovery.js';
 import { PASS_STAGES as PHASE8_ALL_STAGES, runPhase8Stage } from './phase8/index.js';
 import { applyPhase8Projection, readProjectedConditionalRegions, readProjectedProvedCondition } from './phase8/projection.js';
 import { canonicalAnalysisIdentity, boundAnalysisIdentityForIr } from './phase8/analysis-identity.js';
@@ -426,14 +426,7 @@ function reanchorRecoveredReturnSource(result, opts = {}) {
     changed = true;
   }
   if (!changed) return result;
-  const printed = printProgram(result.cAst, { columnWidth:opts.columnWidth || opts.prettyColumnWidth || 88 });
-  result.pseudocode = printed.text;
-  result.sourceMap = printed.mapping;
-  result.lines = result.cAst.body.map((node) => ({
-    kind:node.kind, indent:node.indent, text:node.text,
-    row:node.source?.rows?.[0] ?? null, addr:node.source?.addresses?.[0] ?? null,
-    note:null, source:node.source,
-  }));
+  refreshStackOutput(result, opts);
   result.metrics = { ...(result.metrics || {}), sourceMappedNodes:result.sourceMap?.length || 0 };
   return result;
 }

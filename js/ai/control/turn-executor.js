@@ -1,4 +1,4 @@
-import { aiBudget, AIError } from '../schema.js';
+import { aiBudget, AIError, aiInterruptionError } from '../schema.js';
 import { normalizeTurnRequest, validateAIResult, validateModelDecision } from '../validation.js';
 import { createTurnSnapshot, createSnapshotContext, resolveAnalysisRevision } from './snapshot.js';
 import { ScopeController } from './scope.js';
@@ -38,14 +38,6 @@ function normalizeExternalSignal(value) {
     throw new AIError('invalid_model_output', 'AI turn signal must be AbortSignal-compatible.');
   }
   return value;
-}
-
-function externalAbortError(signal) {
-  const timedOut = signal?.reason === 'timeout';
-  return new AIError(
-    timedOut ? 'budget_exhausted' : 'cancelled',
-    timedOut ? 'The AI investigation timed out.' : 'AI investigation was cancelled.',
-  );
 }
 
 function plannerBudgetError(reason) {
@@ -219,7 +211,7 @@ export async function executeTurn(input = {}, options = {}) {
     let deterministicDecisionProvenance = false;
     let wireUsage = { semanticContextBytes: 0, toolSchemaBytes: 0, historyBytes: 0, wireBytes: 0, estimatedInputTokens: 0 };
     const externalSignal = normalizeExternalSignal(options.signal ?? request.signal);
-    if (externalSignal?.aborted) throw externalAbortError(externalSignal);
+    if (externalSignal?.aborted) throw aiInterruptionError(externalSignal.reason);
     const turnController = new AbortController();
     const externalAbort = () => turnController.abort(externalSignal?.reason ?? 'cancelled');
     if (externalSignal) { externalSignal.addEventListener('abort', externalAbort, { once: true }); if (externalSignal.aborted) externalAbort(); }

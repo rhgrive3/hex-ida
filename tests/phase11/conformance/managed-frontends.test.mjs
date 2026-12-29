@@ -29,6 +29,24 @@ console.log("  testing CilFrontend conformance...");
 await runManagedFrontendContract({ Frontend: CilFrontend, fixture: cilFixture });
 console.log("    ok cil conformance passed");
 
+// Respect byteOffset and byteLength for views, including non-Uint8Array views.
+// The JVM also accepts array-like inputs through its historical constructor path.
+for (const [Frontend, fixture] of [
+  [WasmFrontend, wasmFixture], [DexFrontend, dexFixture],
+  [JvmFrontend, jvmFixture], [CilFrontend, cilFixture],
+]) {
+  const frontend = new Frontend();
+  const input = fixture.createBytes();
+  const framed = new Uint8Array(input.length + 8).fill(0xff);
+  framed.set(input, 3);
+  const expected = await frontend.probe(input);
+  assert.equal(expected.supported, true);
+  assert.deepEqual(await frontend.probe(new DataView(framed.buffer, 3, input.length)), expected);
+  assert.deepEqual(await frontend.probe(Array.from(input)), expected);
+  const arrayLike = { ...input, length: input.length };
+  assert.equal((await frontend.probe(arrayLike)).supported, Frontend === JvmFrontend);
+}
+
 // Negative contract test doubles
 console.log("  testing negative doubles...");
 

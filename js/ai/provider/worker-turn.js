@@ -1,11 +1,11 @@
 import { composePrompt } from '../prompts/compose.js';
 import { AI_TOOL_NAMES, SCOPED_AI_TOOL_NAMES } from '../tools/names.js';
-import { clientSafeCapabilities, clientToolBudget, resolveInferenceAdapter } from './worker-adapters.js';
+import { clientSafeCapabilities, clientToolBudget, positiveNumber, resolveInferenceAdapter } from './worker-adapters.js';
 import { finalResultTool, normalizeAIInteraction, normalizeAITurnRequest, promptWorkbench } from './worker-protocol.js';
 import {
   acquireDistributedQuota, byteLength, HttpError, isJsonRequest, isRetryableUpstreamFailure,
   jsonError, jsonResponse, MAX_CONTEXT_CHARS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_UPSTREAM_ATTEMPTS,
-  readLimitedText, readUpstreamFailure, releaseDistributedQuota, REQUEST_TIMEOUT_MS,
+  readLimitedText, readUpstreamFailure, startUpstreamRequest,
   upstreamError, waitForRetry,
 } from './worker-transport.js';
 
@@ -148,14 +148,7 @@ export async function handleAITurn(request, env, auth = null) {
   const quotaSid = auth?.sid ? auth.sid.trim() : payload.sessionId;
   const quota = await acquireDistributedQuota(request, env, quotaSid, auth);
   if (quota.response) return quota.response;
-  let quotaReleased = false;
-  const releaseQuota = async () => { if (quotaReleased) return; quotaReleased = true; await releaseDistributedQuota(quota.lease); };
-  const upstreamAbort = new AbortController();
-  const timeout = setTimeout(() => upstreamAbort.abort(new Error('AI turn timed out.')), REQUEST_TIMEOUT_MS);
-  const abortOnDisconnect = () => upstreamAbort.abort(new Error('Client disconnected.'));
-  request.signal.addEventListener('abort', abortOnDisconnect, { once: true });
-  if (request.signal.aborted) abortOnDisconnect();
-  const cleanup = async () => { clearTimeout(timeout); request.signal.removeEventListener('abort', abortOnDisconnect); await releaseQuota(); };
+  const { upstreamAbort, cleanup } = startUpstreamRequest(request, quota, 'AI turn timed out.');
   let interaction;
   try {
     if (upstreamAbort.signal.aborted) {
@@ -170,7 +163,7 @@ export async function handleAITurn(request, env, auth = null) {
     const tools = [...payload.tools, finalResultTool()];
     const upstreamRequest = adapter.build({ payload, systemInstruction: prompt.system, tools });
     const upstreamBody = JSON.stringify(upstreamRequest);
-    const upstreamLimit = positiveLimit(adapter.capabilities.maxRequestBytes, MAX_CONTEXT_CHARS);
+    const upstreamLimit = positiveNumber(adapter.capabilities.maxRequestBytes, MAX_CONTEXT_CHARS);
     if (byteLength(upstreamBody) > upstreamLimit) {
       return jsonError(413, 'request_too_large', 'The provider request exceeds its configured transport limit.');
     }
@@ -232,11 +225,6 @@ export async function handleAITurn(request, env, auth = null) {
   } catch (error) {
     return jsonError(502, 'invalid_model_output', error?.message || 'The model response did not follow the Hex turn protocol.');
   }
-}
-
-function positiveLimit(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 // Worker-owned transport ceiling for a single upstream response body. It is

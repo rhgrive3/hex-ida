@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { Sheet, el, list, groupRow, tapRow, noteBox, disclosure } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { pick } from '../../i18n.js';
@@ -93,9 +94,7 @@ export function showDataTables(app) {
   const host = el('div');
   sheet.body.append(status, host);
 
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   recoverSchemasForUi(app, {
     signal:controller.signal,
     priority:'interactive',

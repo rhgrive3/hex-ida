@@ -270,13 +270,15 @@ function normalizeHypothesis(raw, index, evidenceById) {
   if (id == null) return null;
   const support = schemaStringIds(raw.supportEvidenceIds);
   const contradictions = schemaStringIds(raw.contradictionEvidenceIds);
+  const resolvedEvidence = ids => ids.map(id => evidenceById.get(id)
+    || { id, title: id, status: STATUS.UNKNOWN, unresolved: true }).filter(item => !item.unresolved);
   return {
     id,
     claim: text(raw.claim || raw.title || '', 600),
     status: normalizeStatus(raw.status, raw.confidence),
     confidence: num(raw.confidence),
-    support: support.map((id) => evidenceById.get(id) || { id, title: id, status: STATUS.UNKNOWN, unresolved: true }).filter((item) => !item.unresolved),
-    contradictions: contradictions.map((id) => evidenceById.get(id) || { id, title: id, status: STATUS.UNKNOWN, unresolved: true }).filter((item) => !item.unresolved),
+    support: resolvedEvidence(support),
+    contradictions: resolvedEvidence(contradictions),
     unresolvedEvidenceIds: [...support, ...contradictions].filter((id) => !evidenceById.has(id)),
     missing: (Array.isArray(raw.missingEvidence) ? raw.missingEvidence : []).map((item) => text(item, 200)).slice(0, 8),
   };

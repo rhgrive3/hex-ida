@@ -540,7 +540,22 @@ test('[T9-P1-5] selectSlice resets patches and async tools/panels bail on epoch 
 
   const panelsSrc = fs.readFileSync(path.join(REPO_ROOT, 'js/panels-base.js'), 'utf8');
   assert.match(panelsSrc, /sliceIndex === app\.store\?\.get\?\.\('sliceIndex'\)/);
-  assert.match(panelsSrc, /reportSlice === app\.store\?\.get\?\.\('sliceIndex'\)/);
+  // #10241: verify the report uses the shared generation and slice guard
+  // before publishing analysis, then exercise both invalidation inputs.
+  const report = panelsSrc.split('export function showFunctionReport(')[1].split('\nexport function ')[0];
+  assert.match(report, /const isCurrentSlice = capturePanelSliceIndex\(app\);/);
+  assert.match(report, /const isReportCurrent = \(\) => !controller\.signal\.aborted && sheet\.root\.isConnected !== false && isCurrentSlice\(\);/);
+  assert.match(report, /if \(!isReportCurrent\(\)\) return;\s*applySemantic\(app, region, res\);/);
+  const { capturePanelSliceIndex } = await import('../js/ui/panels/binary-snapshot.js');
+  let selected = 0;
+  const backend = { gen: 7 };
+  const isCurrent = capturePanelSliceIndex({ backend, store: { get: key => key === 'sliceIndex' ? selected : null } });
+  assert.equal(isCurrent(), true);
+  selected++;
+  assert.equal(isCurrent(), false, 'reject a different slice in the same generation');
+  selected--;
+  backend.gen++;
+  assert.equal(isCurrent(), false, 'reject a different generation at the same slice index');
 
   // Runtime test: modelOf returns null if sliceIndex changes mid-flight
   const { modelOf } = await import('../js/tools-base.js');

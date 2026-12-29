@@ -6,6 +6,7 @@
  * bounds checks (`cmp` + `b.hi`/`b.hs`), indexed table loads, relative target
  * additions, and PC-relative table virtual addresses (`adrp`+`add` / `adr`).
  */
+import { toU8, popcount8 } from './common/scanner-input.js';
 import { autoMerge, JUMP } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
@@ -44,26 +45,9 @@ const FLAG_HAS_TABLE_VA = 4;
 
 const ARM64_ARCHES = new Set(['arm64', 'aarch64', 'arm64e']);
 
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
-
 function isArm64Arch(arch) {
   const norm = String(arch ?? 'arm64').trim().toLowerCase();
   return ARM64_ARCHES.has(norm);
-}
-
-function popcount8(v) {
-  let x = v & 0xFF;
-  let c = 0;
-  while (x) {
-    x &= (x - 1);
-    c++;
-  }
-  return c;
 }
 
 function resolveWasmExports(opts) {

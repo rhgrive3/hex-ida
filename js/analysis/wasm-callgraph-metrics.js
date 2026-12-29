@@ -347,6 +347,33 @@ function runMetrics(activeN, activeE, compSrc, compDst, opts) {
       const ioBytes = align8(4 * activeE) * 2 + align8(4 * activeN) * 2 + align8(activeN);
       const totalBytes = needScratch + ioBytes;
 
+      function analyze(srcPtr, dstPtr, scratchPtr, outSccPtr, outRolePtr, outScorePtr) {
+        if (activeE > 0) {
+          new Uint32Array(ex.memory.buffer, srcPtr, activeE).set(compSrc);
+          new Uint32Array(ex.memory.buffer, dstPtr, activeE).set(compDst);
+        }
+        const rc = ex.hex_analyze_callgraph(
+          activeN,
+          srcPtr,
+          dstPtr,
+          activeE,
+          scratchPtr,
+          needScratch,
+          outSccPtr,
+          outRolePtr,
+          outScorePtr
+        ) >>> 0;
+        if (rc !== activeN) {
+          recordFallback('callgraph:wasm_failed');
+        } else {
+          activeScc = new Uint32Array(ex.memory.buffer, outSccPtr, activeN).slice();
+          activeRole = new Uint8Array(ex.memory.buffer, outRolePtr, activeN).slice();
+          activeScore = new Uint32Array(ex.memory.buffer, outScorePtr, activeN).slice();
+          engine = 'wasm';
+          recordWasmCall('callgraph');
+        }
+      }
+
       if (needScratch === 0) {
         recordFallback('callgraph:exceeds_scratch');
       } else if (totalBytes <= SCRATCH_BUDGET_BYTES) {
@@ -363,30 +390,7 @@ function runMetrics(activeN, activeE, compSrc, compDst, opts) {
           if ((activeE > 0 && (!srcPtr || !dstPtr)) || !scratchPtr || !outSccPtr || !outRolePtr || !outScorePtr) {
             recordFallback('callgraph:oom');
           } else {
-            if (activeE > 0) {
-              new Uint32Array(ex.memory.buffer, srcPtr, activeE).set(compSrc);
-              new Uint32Array(ex.memory.buffer, dstPtr, activeE).set(compDst);
-            }
-            const rc = ex.hex_analyze_callgraph(
-              activeN,
-              srcPtr,
-              dstPtr,
-              activeE,
-              scratchPtr,
-              needScratch,
-              outSccPtr,
-              outRolePtr,
-              outScorePtr
-            ) >>> 0;
-            if (rc !== activeN) {
-              recordFallback('callgraph:wasm_failed');
-            } else {
-              activeScc = new Uint32Array(ex.memory.buffer, outSccPtr, activeN).slice();
-              activeRole = new Uint8Array(ex.memory.buffer, outRolePtr, activeN).slice();
-              activeScore = new Uint32Array(ex.memory.buffer, outScorePtr, activeN).slice();
-              engine = 'wasm';
-              recordWasmCall('callgraph');
-            }
+            analyze(srcPtr, dstPtr, scratchPtr, outSccPtr, outRolePtr, outScorePtr);
           }
         } finally {
           scratch.reset();
@@ -452,30 +456,7 @@ function runMetrics(activeN, activeE, compSrc, compDst, opts) {
             }
 
             if (growOk) {
-              if (activeE > 0) {
-                new Uint32Array(ex.memory.buffer, srcPtr, activeE).set(compSrc);
-                new Uint32Array(ex.memory.buffer, dstPtr, activeE).set(compDst);
-              }
-              const rc = ex.hex_analyze_callgraph(
-                activeN,
-                srcPtr,
-                dstPtr,
-                activeE,
-                scratchPtr,
-                needScratch,
-                outSccPtr,
-                outRolePtr,
-                outScorePtr
-              ) >>> 0;
-              if (rc !== activeN) {
-                recordFallback('callgraph:wasm_failed');
-              } else {
-                activeScc = new Uint32Array(ex.memory.buffer, outSccPtr, activeN).slice();
-                activeRole = new Uint8Array(ex.memory.buffer, outRolePtr, activeN).slice();
-                activeScore = new Uint32Array(ex.memory.buffer, outScorePtr, activeN).slice();
-                engine = 'wasm';
-                recordWasmCall('callgraph');
-              }
+              analyze(srcPtr, dstPtr, scratchPtr, outSccPtr, outRolePtr, outScorePtr);
             }
           }
           }

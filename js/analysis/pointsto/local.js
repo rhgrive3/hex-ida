@@ -17,6 +17,7 @@
  * boundaries stay conservative rather than being guessed from presentation.
  */
 
+import { createIndexMinHeap } from '../../core/min-heap.js';
 import { createAnalysisStatus, isCompleteStatus } from '../status.js';
 import { createPhase7ArtifactDescriptor } from '../artifact-identity.js';
 import {
@@ -136,45 +137,6 @@ const INTEGER_CONSTANT_KINDS = new Set(['bitvector', 'integer']);
 const CANONICAL_PROOF_NODE_KINDS = new Set(['state-read', 'const', 'copy', 'address', 'binary', 'intrinsic']);
 const CANONICAL_BINARY_OPS = new Set(['add', 'sub', 'add-with-carry']);
 const NON_POINTER_MACHINE_KINDS = new Set(['float', 'boolean', 'predicate', 'flags', 'void']);
-
-function createIndexMinHeap() {
-  const heap = [];
-  const push = (value) => {
-    heap.push(value);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = (index - 1) >>> 1;
-      if (heap[index] >= heap[parent]) break;
-      const tmp = heap[index];
-      heap[index] = heap[parent];
-      heap[parent] = tmp;
-      index = parent;
-    }
-  };
-  const pop = () => {
-    if (heap.length === 0) return -1;
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0) {
-      heap[0] = last;
-      let index = 0;
-      while (true) {
-        const left = index * 2 + 1;
-        const right = left + 1;
-        let smallest = index;
-        if (left < heap.length && heap[left] < heap[smallest]) smallest = left;
-        if (right < heap.length && heap[right] < heap[smallest]) smallest = right;
-        if (smallest === index) break;
-        const tmp = heap[index];
-        heap[index] = heap[smallest];
-        heap[smallest] = tmp;
-        index = smallest;
-      }
-    }
-    return top;
-  };
-  return { push, pop, get size() { return heap.length; } };
-}
 
 function parseInteger(candidate) {
   if (candidate == null) return null;

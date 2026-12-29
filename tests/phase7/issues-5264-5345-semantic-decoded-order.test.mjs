@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { parseOperands } from '../../js/arm64.js';
-import { analyzeDecodedSemanticFunction } from '../../js/analysis/semantic-function-base.js';
+import { analyzeDecodedSemanticFunction, partitionDecodedFunction as partitionBase } from '../../js/analysis/semantic-function-base.js';
+import { analyzeSemanticFunction, partitionDecodedFunction, switchTablesForPartition } from '../../js/analysis/semantic-function.js';
 import { createBinaryIdFromDigest, createInstructionId, createSliceId } from '../../js/core/identity/index.js';
 import { createX86DecodedInstruction } from '../../js/targets/architecture/x86_64/decoded-instruction.js';
 import { createCapstoneX86Session } from '../phase5/helpers/capstone-session.mjs';
@@ -66,8 +67,42 @@ const canonical = (value) => JSON.parse(JSON.stringify(value, (_key, entry) => t
 const analyzeForPermutation = (input) => analyzeDecodedSemanticFunction(input, { deterministicTransforms: true });
 
 function presentationJoinSource() {
-  return readFileSync(new URL('../../js/analysis/semantic-function-base.js', import.meta.url), 'utf8');
+  return readFileSync(new URL('../../js/analysis/semantic-function-projection.js', import.meta.url), 'utf8');
 }
+
+test('both semantic routes share the projection and partition owners', () => {
+  for (const entry of ['semantic-function-base.js', 'semantic-function.js']) {
+    const source = readFileSync(new URL(`../../js/analysis/${entry}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /function (?:pipelineSnapshot|legacyProjectionSnapshot|canonicalInstructionAddress)\(/);
+    assert.match(source, /\bpartitionCanonicalInstructions\(/);
+    assert.match(source, /\blegacyPresentationModel\(/);
+  }
+  const decoded = analyzeForPermutation(baseInput(decodedRows()));
+  const result = analyzeSemanticFunction(baseInput(decodedRows().reverse()), { _engine: 'js' });
+  assert.deepEqual(canonical(result.pipeline.legacyV1), canonical(decoded.pipeline.legacyV1));
+  assert.deepEqual(canonical(result.pipeline.cfg), canonical(decoded.pipeline.cfg));
+  assert.equal(result.decompiler.pseudocode, decoded.decompiler.pseudocode);
+  assert.equal(Object.hasOwn(result.decompiler, 'ctx'), false);
+  assert.throws(() => analyzeSemanticFunction(baseInput(decodedRows().reverse()), { canonicalProjectionOnly: true }),
+    /semantic-function-snapshot-id-required/);
+});
+
+test('only the public partition uses validated switch evidence', () => {
+  const instructions = decodedRows().reverse();
+  const table = { instructionAddress: 0x1000n, targets: [0x1008n], cases: [{ address: 0x1008n }] };
+  const plugin = {
+    classifyControlFlow: row => row.address === 0x1000n ? 'branch' : 'return',
+    resolveSwitchTables: () => [table],
+  };
+  assert.deepEqual(partitionBase(instructions, plugin)[0].successors, []);
+  const blocks = partitionDecodedFunction(instructions, plugin);
+  assert.deepEqual(blocks[0].successors, [{ to: 'block-1008', kind: 'switch-case' }]);
+  assert.equal(switchTablesForPartition(blocks)[0], blocks[0].instructions[0].switchTable);
+  table.targets = [0x1004n];
+  const invalid = partitionDecodedFunction(instructions, plugin);
+  assert.deepEqual(invalid[0].successors, []);
+  assert.deepEqual(switchTablesForPartition(invalid), []);
+});
 
 test('#5264/#5345 reversed decoded input yields the same analysis as sorted input', () => {
   const sorted = analyzeForPermutation(baseInput(decodedRows()));

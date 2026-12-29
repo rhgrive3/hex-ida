@@ -693,10 +693,9 @@ export class ScopedAnalysisService {
     if (!context) return { status: 'unsupported', reason: 'canonical-phase8-function-unavailable' };
     if (input.ownerIdentity != null) {
       const { canonicalAnalysisIdentity } = await work.await(() => import('../../decompiler/phase8/analysis-identity.js'));
-      const { stableStringify, lossyTypeWitness } = await work.await(() => import('../../core/identity/index.js'));
+      const { sameIdentityData } = await work.await(() => import('../../core/identity/index.js'));
       const identity = canonicalAnalysisIdentity(context);
-      if (!identity.valid || stableStringify(input.ownerIdentity) !== stableStringify(identity.identity)
-        || stableStringify(lossyTypeWitness(input.ownerIdentity)) !== stableStringify(lossyTypeWitness(identity.identity))) {
+      if (!identity.valid || !sameIdentityData(input.ownerIdentity, identity.identity)) {
         return { status: 'stale', reason: 'range-value-catalog-owner-changed', values: [], exact: false };
       }
       this.#assertCurrent();

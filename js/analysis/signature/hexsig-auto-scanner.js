@@ -758,56 +758,22 @@ export function createHexSigAutoScanner({
         ? runGetFunctionAnchors
         : (typeof getFunctionAnchors === 'function' ? getFunctionAnchors : null);
 
+      function finish(status, completed, total) {
+        safeInvokeCallback(onProgress, { phase: 'hexsig', status, completed, total });
+        return { status, scanned, named, skippedNamed, results, errors };
+      }
+
       if (signal?.aborted) {
-        safeInvokeCallback(onProgress, {
-          phase: 'hexsig',
-          status: AUTO_ANALYSIS_STATUS.ABORTED,
-          completed: 0,
-          total: 0,
-        });
-        return {
-          status: AUTO_ANALYSIS_STATUS.ABORTED,
-          scanned,
-          named,
-          skippedNamed,
-          results,
-          errors,
-        };
+        return finish(AUTO_ANALYSIS_STATUS.ABORTED, 0, 0);
       }
 
       if (!hexSigIndex || typeof hexSigIndex.match !== 'function') {
-        safeInvokeCallback(onProgress, {
-          phase: 'hexsig',
-          status: AUTO_ANALYSIS_STATUS.SKIPPED,
-          completed: 0,
-          total: 0,
-        });
-        return {
-          status: AUTO_ANALYSIS_STATUS.SKIPPED,
-          scanned,
-          named,
-          skippedNamed,
-          results,
-          errors,
-        };
+        return finish(AUTO_ANALYSIS_STATUS.SKIPPED, 0, 0);
       }
 
       const archId = resolveHexSigArchId(binaryMeta?.arch ?? binaryMeta?.archId);
       if (archId === HEXSIG_ARCH_NONE) {
-        safeInvokeCallback(onProgress, {
-          phase: 'hexsig',
-          status: AUTO_ANALYSIS_STATUS.UNSUPPORTED_ARCH,
-          completed: 0,
-          total: 0,
-        });
-        return {
-          status: AUTO_ANALYSIS_STATUS.UNSUPPORTED_ARCH,
-          scanned,
-          named,
-          skippedNamed,
-          results,
-          errors,
-        };
+        return finish(AUTO_ANALYSIS_STATUS.UNSUPPORTED_ARCH, 0, 0);
       }
 
       const startMs = effectiveNowFn();
@@ -841,72 +807,20 @@ export function createHexSigAutoScanner({
 
         for (const pack of selectedPacks) {
           if (signal?.aborted) {
-            safeInvokeCallback(onProgress, {
-              phase: 'hexsig',
-              status: AUTO_ANALYSIS_STATUS.ABORTED,
-              completed: 0,
-              total: totalFuncs,
-            });
-            return {
-              status: AUTO_ANALYSIS_STATUS.ABORTED,
-              scanned,
-              named,
-              skippedNamed,
-              results,
-              errors,
-            };
+            return finish(AUTO_ANALYSIS_STATUS.ABORTED, 0, totalFuncs);
           }
           if (isBudgetExceeded()) {
-            safeInvokeCallback(onProgress, {
-              phase: 'hexsig',
-              status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-              completed: 0,
-              total: totalFuncs,
-            });
-            return {
-              status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-              scanned,
-              named,
-              skippedNamed,
-              results,
-              errors,
-            };
+            return finish(AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED, 0, totalFuncs);
           }
           if (checkPackMounted(pack.packId)) continue;
 
           try {
             const loaded = await hubLoader.loadPack(pack.packId, { signal });
             if (signal?.aborted) {
-              safeInvokeCallback(onProgress, {
-                phase: 'hexsig',
-                status: AUTO_ANALYSIS_STATUS.ABORTED,
-                completed: 0,
-                total: totalFuncs,
-              });
-              return {
-                status: AUTO_ANALYSIS_STATUS.ABORTED,
-                scanned,
-                named,
-                skippedNamed,
-                results,
-                errors,
-              };
+              return finish(AUTO_ANALYSIS_STATUS.ABORTED, 0, totalFuncs);
             }
             if (isBudgetExceeded()) {
-              safeInvokeCallback(onProgress, {
-                phase: 'hexsig',
-                status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-                completed: 0,
-                total: totalFuncs,
-              });
-              return {
-                status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-                scanned,
-                named,
-                skippedNamed,
-                results,
-                errors,
-              };
+              return finish(AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED, 0, totalFuncs);
             }
 
             // A catalog hit must keep its target metadata at publication time,
@@ -922,20 +836,7 @@ export function createHexSigAutoScanner({
             if (typeof mountPack === 'function') {
               const mRes = await mountPack(loaded?.meta ? loaded : { ...loaded, meta });
               if (signal?.aborted) {
-                safeInvokeCallback(onProgress, {
-                  phase: 'hexsig',
-                  status: AUTO_ANALYSIS_STATUS.ABORTED,
-                  completed: 0,
-                  total: totalFuncs,
-                });
-                return {
-                  status: AUTO_ANALYSIS_STATUS.ABORTED,
-                  scanned,
-                  named,
-                  skippedNamed,
-                  results,
-                  errors,
-                };
+                return finish(AUTO_ANALYSIS_STATUS.ABORTED, 0, totalFuncs);
               }
               if (mRes && mRes.ok === false) {
                 errors.push({
@@ -977,20 +878,7 @@ export function createHexSigAutoScanner({
               reason: err?.message || String(err),
             });
             if (signal?.aborted) {
-              safeInvokeCallback(onProgress, {
-                phase: 'hexsig',
-                status: AUTO_ANALYSIS_STATUS.ABORTED,
-                completed: 0,
-                total: totalFuncs,
-              });
-              return {
-                status: AUTO_ANALYSIS_STATUS.ABORTED,
-                scanned,
-                named,
-                skippedNamed,
-                results,
-                errors,
-              };
+              return finish(AUTO_ANALYSIS_STATUS.ABORTED, 0, totalFuncs);
             }
           }
         }
@@ -1011,37 +899,11 @@ export function createHexSigAutoScanner({
         const status = errors.length > 0
           ? AUTO_ANALYSIS_STATUS.OFFLINE
           : AUTO_ANALYSIS_STATUS.SKIPPED;
-        safeInvokeCallback(onProgress, {
-          phase: 'hexsig',
-          status,
-          completed: 0,
-          total: totalFuncs,
-        });
-        return {
-          status,
-          scanned,
-          named,
-          skippedNamed,
-          results,
-          errors,
-        };
+        return finish(status, 0, totalFuncs);
       }
 
       if (typeof readFunctionBytes !== 'function') {
-        safeInvokeCallback(onProgress, {
-          phase: 'hexsig',
-          status: AUTO_ANALYSIS_STATUS.SKIPPED,
-          completed: 0,
-          total: totalFuncs,
-        });
-        return {
-          status: AUTO_ANALYSIS_STATUS.SKIPPED,
-          scanned,
-          named,
-          skippedNamed,
-          results,
-          errors,
-        };
+        return finish(AUTO_ANALYSIS_STATUS.SKIPPED, 0, totalFuncs);
       }
 
       // Phase 3: Chunked function scanning with WASM auto-demotion and budget enforcement.
@@ -1066,38 +928,12 @@ export function createHexSigAutoScanner({
       for (let i = 0; i < totalFuncs; i++) {
         if (signal?.aborted) {
           flushChunkBatch();
-          safeInvokeCallback(onProgress, {
-            phase: 'hexsig',
-            status: AUTO_ANALYSIS_STATUS.ABORTED,
-            completed: i,
-            total: totalFuncs,
-          });
-          return {
-            status: AUTO_ANALYSIS_STATUS.ABORTED,
-            scanned,
-            named,
-            skippedNamed,
-            results,
-            errors,
-          };
+          return finish(AUTO_ANALYSIS_STATUS.ABORTED, i, totalFuncs);
         }
 
         if (isBudgetExceeded()) {
           flushChunkBatch();
-          safeInvokeCallback(onProgress, {
-            phase: 'hexsig',
-            status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-            completed: i,
-            total: totalFuncs,
-          });
-          return {
-            status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-            scanned,
-            named,
-            skippedNamed,
-            results,
-            errors,
-          };
+          return finish(AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED, i, totalFuncs);
         }
 
         const fn = funcList[i];
@@ -1130,20 +966,7 @@ export function createHexSigAutoScanner({
 
                 if (signal?.aborted) {
                   flushChunkBatch();
-                  safeInvokeCallback(onProgress, {
-                    phase: 'hexsig',
-                    status: AUTO_ANALYSIS_STATUS.ABORTED,
-                    completed: i,
-                    total: totalFuncs,
-                  });
-                  return {
-                    status: AUTO_ANALYSIS_STATUS.ABORTED,
-                    scanned,
-                    named,
-                    skippedNamed,
-                    results,
-                    errors,
-                  };
+                  return finish(AUTO_ANALYSIS_STATUS.ABORTED, i, totalFuncs);
                 }
 
                 if (!readFailed) {
@@ -1200,20 +1023,7 @@ export function createHexSigAutoScanner({
                       }
                       if (signal?.aborted) {
                         flushChunkBatch();
-                        safeInvokeCallback(onProgress, {
-                          phase: 'hexsig',
-                          status: AUTO_ANALYSIS_STATUS.ABORTED,
-                          completed: i,
-                          total: totalFuncs,
-                        });
-                        return {
-                          status: AUTO_ANALYSIS_STATUS.ABORTED,
-                          scanned,
-                          named,
-                          skippedNamed,
-                          results,
-                          errors,
-                        };
+                        return finish(AUTO_ANALYSIS_STATUS.ABORTED, i, totalFuncs);
                       }
                     }
 
@@ -1376,56 +1186,17 @@ export function createHexSigAutoScanner({
             total: totalFuncs,
           });
           if (isBudgetExceeded()) {
-            safeInvokeCallback(onProgress, {
-              phase: 'hexsig',
-              status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-              completed: i + 1,
-              total: totalFuncs,
-            });
-            return {
-              status: AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED,
-              scanned,
-              named,
-              skippedNamed,
-              results,
-              errors,
-            };
+            return finish(AUTO_ANALYSIS_STATUS.BUDGET_EXHAUSTED, i + 1, totalFuncs);
           }
           await effectiveYieldFn();
           if (signal?.aborted) {
-            safeInvokeCallback(onProgress, {
-              phase: 'hexsig',
-              status: AUTO_ANALYSIS_STATUS.ABORTED,
-              completed: i + 1,
-              total: totalFuncs,
-            });
-            return {
-              status: AUTO_ANALYSIS_STATUS.ABORTED,
-              scanned,
-              named,
-              skippedNamed,
-              results,
-              errors,
-            };
+            return finish(AUTO_ANALYSIS_STATUS.ABORTED, i + 1, totalFuncs);
           }
         }
       }
 
       flushChunkBatch();
-      safeInvokeCallback(onProgress, {
-        phase: 'hexsig',
-        status: AUTO_ANALYSIS_STATUS.DONE,
-        completed: totalFuncs,
-        total: totalFuncs,
-      });
-      return {
-        status: AUTO_ANALYSIS_STATUS.DONE,
-        scanned,
-        named,
-        skippedNamed,
-        results,
-        errors,
-      };
+      return finish(AUTO_ANALYSIS_STATUS.DONE, totalFuncs, totalFuncs);
     },
   };
 }

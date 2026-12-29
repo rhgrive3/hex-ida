@@ -18,7 +18,7 @@
 
 import { HexDbOpfsBackend, isOpfsSyncAvailable } from './hexdb-opfs.js';
 import { HexDbIdbBackend, isIdbAvailable } from './hexdb-idb.js';
-import { HexDbMemoryBackend } from './hexdb-memory.js';
+import { HexDbMemoryBackend, enqueueWrite } from './hexdb-memory.js';
 import { HexDbConverger } from './hexdb-converger.js';
 import { detectRuntimeProfile } from '../../core/budgets/runtime-profile.js';
 import { MemoryBudget, MEMORY_CATEGORY_HEXDB } from '../../core/budgets/memory-budget.js';
@@ -80,9 +80,7 @@ export class HexDbWorkerHost {
   }
 
   _enqueueWrite(fn) {
-    const next = this._writeQueue.then(fn, fn);
-    this._writeQueue = next.then(() => {}, () => {});
-    return next;
+    return enqueueWrite(this, fn);
   }
 
   _clearEvictor() {

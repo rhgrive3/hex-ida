@@ -1,7 +1,6 @@
 import {
   createBitVectorValue,
   createIntrinsicEffectSummary,
-  createMachineEffectBundle,
   createMachineOperation,
   createMemoryAccess,
   createRegisterValue,
@@ -19,7 +18,8 @@ import {
   arm64BarrierOptionFromText,
   arm64BarrierScope,
 } from './barrier-options.js';
-import { arm64EffectIdentityContext } from './common.js';
+import { arm64EffectIdentityContext, instructionMnemonic as mnemonicOf, memoryOperands as operands } from './common.js';
+import { memoryBundle as bundle, valueOp } from './memory-common.js';
 
 const EXCLUSIVE_LOAD_RE = /^lda?xr([bh])?$/;
 const EXCLUSIVE_STORE_RE = /^stl?xr([bh])?$/;
@@ -50,24 +50,6 @@ export const ARM64_ATOMIC_INSTRUCTION_INVENTORY = Object.freeze({
   barriers:Object.freeze(['dmb','dsb','isb','ssbb','pssbb','dfb','clrex']),
 });
 
-function mnemonicOf(decoded) { if (typeof decoded?.mnemonic !== 'string') return ''; return decoded.mnemonic.trim().toLowerCase(); }
-
-function bundle(decoded, context, body) {
-  const ctx = arm64EffectIdentityContext(decoded, context);
-  return createMachineEffectBundle({
-    instructionId:ctx.instructionId,
-    architectureId:ctx.architectureId,
-    mode:ctx.mode,
-    operations:body.operations || [],
-    controlEffect:body.controlEffect || { kind:'fallthrough' },
-    possibleFaults:body.possibleFaults || [],
-    origin:ctx.origin,
-    completeness:body.completeness || 'exact',
-    ...(body.unknownEffects ? { unknownEffects:body.unknownEffects } : {}),
-    ...(body.metadata ? { metadata:body.metadata } : {}),
-  }, ctx.options);
-}
-
 function partial(decoded, context, reason, categories = ['memory','registers','faults','other']) {
   return bundle(decoded, context, {
     completeness:'partial',
@@ -77,9 +59,6 @@ function partial(decoded, context, reason, categories = ['memory','registers','f
   });
 }
 
-function operands(decoded) {
-  return Array.isArray(decoded?.ops) ? decoded.ops : Array.isArray(decoded?.operands) ? decoded.operands : [];
-}
 function registers(decoded) { return operands(decoded).map((op) => arm64RegisterOperand(op)).filter(Boolean); }
 function hasOperandShape(decoded, shape) {
   const ops = operands(decoded);
@@ -212,16 +191,6 @@ function exclusiveAddressValue(addressing) {
   return addressing.readOperations.find((operation) => operation.kind === 'register-read' && operation.register?.registerId === addressing.base.physicalId)?.value || null;
 }
 
-function valueOp(opcode, input, fromBits, toBits, id, metadata = {}) {
-  const output = arm64Temporary(id, toBits);
-  return {
-    output,
-    operation:createMachineOperation({
-      kind:'value', opcode, inputs:[input], outputs:[output],
-      metadata:{ architecture:'arm64', fromBits, toBits, ...metadata },
-    }),
-  };
-}
 function readRegister(reg, id, widthBits = reg.bits) {
   if (reg.zero) return { operations:[], value:createBitVectorValue(widthBits, 0n), registerId:null };
   if (widthBits > reg.bits) throw new TypeError('arm64-atomic-source-width-exceeds-register-view');

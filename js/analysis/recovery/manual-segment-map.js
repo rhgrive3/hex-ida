@@ -3,6 +3,8 @@
 // overlap rejection, 24B HexManualSegEntry & 40B HexManualSegment POD export to WASM Slot 5A.
 // Pure architecture-neutral core (INV-005: zero imports from js/targets/architecture/).
 
+import { toBigIntVa } from '../../core/address.js';
+
 export const MANUAL_SEG_KIND = Object.freeze({
   UNDEF: 0,
   CODE: 1,
@@ -42,13 +44,6 @@ export const MANUAL_NAME_NONE = 0xffffffff;
 export const MANUAL_SEG_ENTRY_BYTES = 24;
 export const MANUAL_SEGMENT_BYTES = 40;
 export const MAX_MANUAL_SEGMENTS = 8192;
-
-function toBigIntVa(v) {
-  if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return BigInt(Math.trunc(v));
-  if (typeof v === 'string') return BigInt(v.trim());
-  throw new TypeError(`Invalid VA: ${v}`);
-}
 
 function defaultElemSizeForKind(kind) {
   switch (kind) {

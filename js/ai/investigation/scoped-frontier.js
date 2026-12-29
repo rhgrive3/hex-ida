@@ -9,7 +9,7 @@ import { EvidenceStore } from '../evidence.js';
 import { HypothesisStore } from '../hypothesis.js';
 import { assertQualifiedJudgment } from '../../core/evidence/scoped.js';
 import { assertWorldScope, assertAssumptionSet } from '../../core/identity/world.js';
-import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, stableStringify, sameIdentityData, typedValueDigest as digest } from '../../core/identity/index.js';
 import { assertScopedAnalysisWork } from '../../core/budgets/scoped-work.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, stringSet, compareIdentity, contractFail } from '../../core/identity/structured.js';
 
@@ -20,9 +20,6 @@ const VIEWS = new WeakSet();
 const CAPABILITIES = Object.freeze(['inspect-canonical-evidence', 'inspect-byte-binding', 'inspect-world-closure',
   'inspect-call-targets', 'inspect-memory-object', 'inspect-physical-types', 'inspect-abi-placement',
   'inspect-transform-receipts', 'inspect-captured-runtime-events', 'inspect-recognition-collisions', 'owner-unavailable']);
-const digest = (value) => stableDigest({ value, typed: lossyTypeWitness(value) });
-const sameData = (a, b) => stableStringify(a) === stableStringify(b)
-  && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 const LIMITS = Object.freeze({ maxBytes: 1048576, maxNodes: 32768, maxStringLength: 8192 });
 
 function obligationRecord(raw, boundHypotheses) {
@@ -228,7 +225,7 @@ export async function describeInvestigationFrontier(request, { world, assumption
         const correct = claim.world === world.id && claim.assumptions === assumptions.id && claim.subject === obligation.id
           && claim.precision === 'exact' && claim.quantifier === 'all-admitted-executions'
           && claim.executionStatus === 'completed' && claim.obligations.length === 0
-          && sameData(claim.value, investigationDischargeProposition(obligation));
+          && sameIdentityData(claim.value, investigationDischargeProposition(obligation));
         discharge = correct ? { status: 'discharged', judgmentId: claim.id, reason: null }
           : { status: 'open', judgmentId: null, reason: 'obligation-judgment-does-not-prove-this-scoped-proposition' };
       }

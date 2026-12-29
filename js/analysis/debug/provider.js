@@ -18,6 +18,8 @@
  * hundreds of megabytes of records, and an iPad has to be able to open it.
  */
 
+import { fail, nonEmpty } from '../../core/validation.js';
+import { matchesRecordCoverage } from '../../core/evidence/record-coverage.js';
 import { deepFreeze, stableDigest } from '../../core/identity/index.js';
 import { createAnalysisStatus } from '../status.js';
 
@@ -81,22 +83,6 @@ export function resolveDebugBudget(budget) {
   });
 }
 
-function fail(code) { throw new TypeError(code); }
-
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-
-function strictNonEmptyString(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-
 function optionalSizeBytes(value) {
   if (value == null) return null;
   // Extents are parser output, not a coercion boundary. Accept only a
@@ -155,8 +141,8 @@ export function createDebugIdentity(input = {}) {
     verdict,
     providerId: nonEmpty(input.providerId, 'debug-identity-provider-required'),
     providerVersion: nonEmpty(input.providerVersion, 'debug-identity-provider-version-required'),
-    expected: input.expected == null ? null : strictNonEmptyString(input.expected, 'debug-identity-invalid-expected'),
-    observed: input.observed == null ? null : strictNonEmptyString(input.observed, 'debug-identity-invalid-observed'),
+    expected: input.expected == null ? null : nonEmpty(input.expected, 'debug-identity-invalid-expected'),
+    observed: input.observed == null ? null : nonEmpty(input.observed, 'debug-identity-invalid-observed'),
     method: nonEmpty(input.method ?? 'unavailable', 'debug-identity-method-required'),
     detail: input.detail == null ? null : String(input.detail),
     coverage: input.coverage == null ? null : Object.freeze({ ...input.coverage }),
@@ -270,47 +256,8 @@ export function isDebugRecordAuthoritative(result, record) {
   const keys = Object.keys(coverage);
   if (keys.length === 0 || keys.some((key) => !known.has(key))) return false;
 
-  let constrained = false;
-  const entityIds = coverageList(coverage.entityIds);
-  if (entityIds) {
-    constrained = true;
-    if (typeof record.entityId !== 'string' || !entityIds.has(record.entityId)) return false;
-  } else if (coverage.entityIds != null) return false;
-
-  const recordKinds = coverageList(coverage.recordKinds);
-  if (recordKinds) {
-    constrained = true;
-    if (typeof record.kind !== 'string' || !recordKinds.has(record.kind)) return false;
-  } else if (coverage.recordKinds != null) return false;
-
-  const addresses = coverageList(coverage.addresses);
-  if (addresses) {
-    constrained = true;
-    if (typeof record.address !== 'string' || !addresses.has(record.address)) return false;
-  } else if (coverage.addresses != null) return false;
-
-  const buildIdentities = coverageList(coverage.buildIdentities);
-  if (buildIdentities) {
-    constrained = true;
-    if (typeof record.buildIdentity !== 'string' || !buildIdentities.has(record.buildIdentity)) return false;
-  } else if (coverage.buildIdentities != null) return false;
-
-  const modules = coverageList(coverage.modules);
-  if (modules) {
-    constrained = true;
-    const moduleId = record.descriptor?.module ?? record.descriptor?.moduleId ?? null;
-    if (typeof moduleId !== 'string' || !modules.has(moduleId)) return false;
-  } else if (coverage.modules != null) return false;
-
-  if (coverage.module != null) {
-    constrained = true;
-    const moduleId = record.descriptor?.module ?? record.descriptor?.moduleId ?? null;
-    if (typeof coverage.module !== 'string' || !coverage.module.trim()) return false;
-    if (typeof moduleId !== 'string' || moduleId !== coverage.module.trim()) return false;
-  }
-
   // Same record-completeness gate for the matched-partial path (#5980).
-  return constrained && record.descriptor?.complete !== false;
+  return matchesRecordCoverage(coverage, record, coverageList) && record.descriptor?.complete !== false;
 }
 
 /** One record from a provider, always carrying its debug-source provenance. */
@@ -319,9 +266,9 @@ export function createDebugRecord(input = {}) {
   if (!KIND_SET.has(kind)) fail('debug-record-invalid-kind');
   return deepFreeze({
     kind,
-    entityId: strictNonEmptyString(input.entityId, 'debug-record-entity-required'),
+    entityId: nonEmpty(input.entityId, 'debug-record-entity-required'),
     name: input.name == null ? null : String(input.name),
-    address: input.address == null ? null : strictNonEmptyString(input.address, 'debug-record-invalid-address'),
+    address: input.address == null ? null : nonEmpty(input.address, 'debug-record-invalid-address'),
     sizeBytes: optionalSizeBytes(input.sizeBytes),
     descriptor: input.descriptor ?? null,
     // Provenance is not optional. A debug-derived fact that cannot say which
@@ -329,8 +276,8 @@ export function createDebugRecord(input = {}) {
     // correctly when either changes.
     providerId: nonEmpty(input.providerId, 'debug-record-provider-required'),
     providerVersion: nonEmpty(input.providerVersion, 'debug-record-provider-version-required'),
-    buildIdentity: input.buildIdentity == null ? null : strictNonEmptyString(input.buildIdentity, 'debug-record-invalid-build-identity'),
-    evidenceIds: [...new Set((input.evidenceIds ?? []).map((value) => strictNonEmptyString(value, 'debug-record-invalid-evidence-id')))].sort(),
+    buildIdentity: input.buildIdentity == null ? null : nonEmpty(input.buildIdentity, 'debug-record-invalid-build-identity'),
+    evidenceIds: [...new Set((input.evidenceIds ?? []).map((value) => nonEmpty(value, 'debug-record-invalid-evidence-id')))].sort(),
   });
 }
 
@@ -340,6 +287,21 @@ export function createDebugPage(input = {}) {
     records: deepFreeze([...(input.records ?? [])]),
     nextCursor: input.nextCursor == null ? null : String(input.nextCursor),
     truncated: input.truncated === true,
+  });
+}
+
+export function mapDebugPage(items, cursor, pageSize, map) {
+  /* A page size must make progress: pageSize 0 (or any non-positive value)
+     would otherwise return the same cursor forever, letting a normal
+     nextCursor consumer loop without advancing (#5691). */
+  const size = Number.isSafeInteger(pageSize) && pageSize > 0 ? pageSize : DEBUG_DEFAULT_PAGE_SIZE;
+  const start = cursor == null ? 0 : Number(cursor);
+  const slice = items.slice(start, start + size);
+  const next = start + slice.length;
+  return createDebugPage({
+    records: slice.map(map),
+    nextCursor: next < items.length ? String(next) : null,
+    truncated: next < items.length,
   });
 }
 

@@ -256,3 +256,49 @@ for (const Backend of [WorkerSolverBackend, TieredWorkerSolverBackend]) {
     });
   }
 }
+
+test('both backends share one worker transport and keep independent request state and budgets', async () => {
+  const workers = [new MockWorker(), new MockWorker()];
+  const sessions = [WorkerSolverBackend, TieredWorkerSolverBackend].map((Backend, index) =>
+    new Backend({ id: 'worker-test-backend', workerFactory: () => workers[index] }).createSession());
+  const [basic, tiered] = sessions;
+  try {
+    const results = await Promise.all([
+      basic.check(query('basic'), { maxAssignments: 11 }),
+      tiered.check(query('tiered'), { exhaustiveMaxAssignments: 17 }),
+    ]);
+    assert.deepEqual(results.map(result => result.status), [SOLVER_STATUS.UNSAT, SOLVER_STATUS.UNSAT]);
+    const [a, b] = workers.map(worker => worker.messages[0]);
+    assert.equal(a.requestId, '1');
+    assert.equal(b.requestId, '1');
+    assert.equal(a.options.maxAssignments, 11);
+    assert.equal(a.options.exhaustiveMaxAssignments, 11);
+    assert.equal(b.options.exhaustiveMaxAssignments, 17);
+    assert.equal(Object.hasOwn(b.options, 'maxAssignments'), false);
+    assert.notEqual(basic.pending, tiered.pending);
+    assert.equal(basic._attachWorker, tiered._attachWorker);
+    assert.equal(basic._executeCheck, tiered._executeCheck);
+    assert.equal(basic._terminateWorker, tiered._terminateWorker);
+  } finally {
+    await Promise.all(sessions.map(session => session.dispose()));
+  }
+});
+
+test('worker availability and invalid budget retain their backend-specific precedence', async () => {
+  const workerFactory = () => { throw new Error('worker unavailable'); };
+  const basic = new WorkerSolverBackend({ workerFactory }).createSession();
+  const tiered = new TieredWorkerSolverBackend({ workerFactory }).createSession();
+  const input = query('unavailable');
+  try {
+    const unavailable = await basic.check(input, { maxBvWidth: 0 });
+    assert.equal(unavailable.status, SOLVER_STATUS.PROVIDER_FAILURE);
+    assert.equal(unavailable.reason, 'worker unavailable');
+    assert.equal(unavailable.queryHash, input.queryHash);
+    const invalid = await tiered.check(input, { maxBvWidth: 0 });
+    assert.equal(invalid.status, SOLVER_STATUS.INVALID_QUERY);
+    assert.match(invalid.reason, /^invalid-budget:maxBvWidth/);
+    assert.equal(invalid.queryHash, null);
+  } finally {
+    await Promise.all([basic.dispose(), tiered.dispose()]);
+  }
+});

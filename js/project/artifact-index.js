@@ -1,15 +1,9 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { isCanonicalArtifactId } from '../core/identity/index.js';
 
 export const PROJECT_ARTIFACT_REF_VERSION = 1;
 export const PROJECT_ARTIFACT_INDEX_VERSION = 'hex-project-artifact-index-v1';
 export const MAX_PROJECT_ARTIFACT_REFS = 50_000;
-
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 
 function artifactId(value, missingCode = 'artifact-ref-id-required') {
   const text = required(value, missingCode);

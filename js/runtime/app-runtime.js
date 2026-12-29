@@ -1,3 +1,4 @@
+import { exactIntegerOrNull as strictAddress } from '../core/validation.js';
 import { emulatorImage } from '../emu.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { RuntimeAnalysisPlatform } from './index.js';
@@ -223,12 +224,6 @@ async function binaryHashOf(app, binding) {
     }
   }
   return null;
-}
-function strictAddress(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  try { return BigInt(value.trim()); } catch { return null; }
 }
 async function resolveRuntimeIdentityForApp(app) {
   let stale = null;

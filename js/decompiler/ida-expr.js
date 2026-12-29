@@ -16,6 +16,7 @@
  * it is then treated as "used in an unknown way".
  */
 
+import { containsIdentToken as hasIdent, isIdentCharCode } from './ida-style-lex.js';
 import { knownCallSignature } from './call-prototypes.js';
 import {
   parseTypeWasm,
@@ -125,24 +126,6 @@ const HEXLIT_RE = /^__hexlit\d+__$/;
 const FN_PTR_TYPE_RE = /\(\s*\*\s*\)\s*\(/;
 const FN_PTR_RET_RE = /^(.+?)\s*\(\s*\*\s*\)\s*\(/;
 const ARRAY_DECL_RE = /^((?:unsigned |signed )?[A-Za-z_][A-Za-z0-9_ ]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\[\d+\](?:\s*=\s*\{[^}]*\})?;$/;
-
-function isIdentChar(ch) {
-  const c = ch.charCodeAt(0);
-  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
-}
-
-function hasIdent(code, name) {
-  const nlen = name.length;
-  let idx = code.indexOf(name);
-  while (idx !== -1) {
-    const preOk = idx === 0 || !isIdentChar(code[idx - 1]);
-    const postIdx = idx + nlen;
-    const postOk = postIdx >= code.length || !isIdentChar(code[postIdx]);
-    if (preOk && postOk) return true;
-    idx = code.indexOf(name, idx + 1);
-  }
-  return false;
-}
 
 /** Type from its spelling: `unsigned int`, `_DWORD *`, `char`. */
 export function parseType(text) {
@@ -601,9 +584,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     let hit = false;
     let idx = code.indexOf(name);
     while (idx !== -1) {
-      const preOk = idx === 0 || !isIdentChar(code[idx - 1]);
+      const preOk = idx === 0 || !isIdentCharCode(code.charCodeAt(idx - 1));
       const postIdx = idx + nlen;
-      const postOk = postIdx >= code.length || !isIdentChar(code[postIdx]);
+      const postOk = postIdx >= code.length || !isIdentCharCode(code.charCodeAt(postIdx));
       if (preOk && postOk) {
         hit = true;
         const before = code.slice(0, idx);
@@ -4051,21 +4034,18 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
   }
   // Safe strip of provably redundant casts inside synthetic `{ ... }` flag/NEON inline blocks
+  const stripIntegerAssignmentCast = (all, lhs, rhs) => {
+    if (/^(?:0[xX]|\d)/.test(rhs)) return `${lhs} = ${rhs}`;
+    const rt = env.get(rhs);
+    return rt && isInt(rt) ? `${lhs} = ${rhs}` : all;
+  };
   for (const r of recs) {
     if (r.blank || r.removed) continue;
     const c = r.code;
     if (!c || !c.startsWith('{ ')) continue;
     let next = c;
-    next = next.replace(/\b(__ca|__cb|__el)\s*=\s*\((?:unsigned int|uint32_t)\)\s*([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*)\b/g, (all, lhs, rhs) => {
-      if (/^(?:0[xX]|\d)/.test(rhs)) return `${lhs} = ${rhs}`;
-      const rt = env.get(rhs);
-      return rt && isInt(rt) ? `${lhs} = ${rhs}` : all;
-    });
-    next = next.replace(/\b(__ca|__cb)\s*=\s*\((?:unsigned __int64|uint64_t)\)\s*([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*)\b/g, (all, lhs, rhs) => {
-      if (/^(?:0[xX]|\d)/.test(rhs)) return `${lhs} = ${rhs}`;
-      const rt = env.get(rhs);
-      return rt && isInt(rt) ? `${lhs} = ${rhs}` : all;
-    });
+    next = next.replace(/\b(__ca|__cb|__el)\s*=\s*\((?:unsigned int|uint32_t)\)\s*([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*)\b/g, stripIntegerAssignmentCast);
+    next = next.replace(/\b(__ca|__cb)\s*=\s*\((?:unsigned __int64|uint64_t)\)\s*([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*)\b/g, stripIntegerAssignmentCast);
     next = next.replace(/\b__cin\s*=\s*\(unsigned __int64\)\s*\(\(__hex_nzcv >> 1u\) & 1u\)/g, '__cin = ((__hex_nzcv >> 1u) & 1u)');
     next = next.replace(/\b(int|unsigned int|int32_t|uint32_t) (__a) = \(\1\)\(/g, '$1 $2 = (');
     next = next.replace(/\(\(unsigned int\)\(\(__cr >> 63\) & 1u\) << 3\)/g, '(((__cr >> 63) & 1u) << 3)');
@@ -4084,21 +4064,19 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   }
   // Safe strip of (unsigned __int64) before &global_XXXX when global_XXXX is 1-byte uint8_t
   if (globalTypes && globalTypes.size) {
+    const stripByteAddressCast = (all, pre, addr, gname) => {
+      const gt = globalTypes.get(gname);
+      return gt === 'unsigned __int8' || gt === 'uint8_t' ? `${pre}${addr}` : all;
+    };
     for (const r of recs) {
       if (r.blank || r.removed || !r.code.includes('&global_')) continue;
       let next = r.code.replace(
         /(\*\(\s*(?:_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|unsigned int|__int64|unsigned __int64|char|unsigned char|short|float|double)\s*\*\)\s*\()\(unsigned __int64\)\s*(&\s*(global_[0-9A-Fa-f]+))\b/g,
-        (all, pre, addr, gname) => {
-          const gt = globalTypes.get(gname);
-          return gt === 'unsigned __int8' || gt === 'uint8_t' ? `${pre}${addr}` : all;
-        },
+        stripByteAddressCast,
       );
       next = next.replace(
         /([(,]\s*)\(unsigned __int64\)\s*(&\s*(global_[0-9A-Fa-f]+))\s*(?=[,)])/g,
-        (all, pre, addr, gname) => {
-          const gt = globalTypes.get(gname);
-          return gt === 'unsigned __int8' || gt === 'uint8_t' ? `${pre}${addr}` : all;
-        },
+        stripByteAddressCast,
       );
       if (next !== r.code) { r.code = next; changed++; }
     }

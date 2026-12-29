@@ -39,6 +39,7 @@
  */
 
 import { successorEdgesOf } from './structuring.js';
+import { terminatorOf, asAddress } from './ir-access.js';
 import { readSemanticControlLineHistory, registerSemanticControlLineHistory } from '../semantic-core.js';
 import { mergeSource } from '../ast/nodes.js';
 import { expressionOriginHistory } from '../rewrite/engine.js';
@@ -126,21 +127,6 @@ const EMITTED_WHILE_TEXT = /^while\b/;
 const CONDITIONAL_TEXT = /^if\s*\(/;
 const JUMP_TEXT = /\bgoto\s+loc_[0-9a-fA-F]+\s*;/g;
 const TRAILING_JUMP_TEXT = /\bgoto\s+loc_[0-9a-fA-F]+\s*;\s*$/;
-
-function asAddress(value) {
-  if (value == null) return null;
-  try { return typeof value === 'bigint' ? value : BigInt(value); }
-  catch { return null; }
-}
-
-function terminatorOf(block) {
-  const insts = block?.insts ?? [];
-  for (let index = insts.length - 1; index >= 0; index -= 1) {
-    const op = insts[index]?.op;
-    if (op === 'cbr' || op === 'br' || op === 'ret' || op === 'switch') return insts[index];
-  }
-  return null;
-}
 
 /** Every `goto loc_XXXX;` target address in a rendered line, in order. */
 function jumpTargetsOf(text) {

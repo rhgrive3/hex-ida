@@ -371,6 +371,16 @@ async function protocolRefs(get, listAddr, opts = {}) {
   };
 }
 
+const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
+
+function pointerFieldDecoder(get, b, address) {
+  return async (offset) => {
+    const raw = readWord(get, b, offset);
+    const decoded = await decodedPointer(get, raw, address + BigInt(offset));
+    return { raw, decoded, failed: raw !== 0n && decoded == null };
+  };
+}
+
 async function parseProtocol(get, address, opts = {}) {
   if (opts?.signal?.aborted) return null;
   const L = protocolLayout(pointerBytesOf(get));
@@ -398,12 +408,7 @@ async function parseProtocol(get, address, opts = {}) {
       }
     }
   }
-  const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
-  const decodeField = async (offset) => {
-    const raw = readWord(get, b, offset);
-    const decoded = await decodedPointer(get, raw, address + BigInt(offset));
-    return { raw, decoded, failed: raw !== 0n && decoded == null };
-  };
+  const decodeField = pointerFieldDecoder(get, b, address);
   const nameField = await decodeField(L.name);
   const name = await cstring(get, nameField.decoded); if (!name) return null;
   const protocolsField = await decodeField(L.protocols);
@@ -524,12 +529,7 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   if (opts?.signal?.aborted) return null;
   const L = categoryLayout(pointerBytesOf(get));
   const b = await get(address, L.readBytes, true); if (!b || b.length < L.requiredBytes) return null;
-  const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
-  const decodeField = async (offset) => {
-    const raw = readWord(get, b, offset);
-    const decoded = await decodedPointer(get, raw, address + BigInt(offset));
-    return { raw, decoded, failed: raw !== 0n && decoded == null };
-  };
+  const decodeField = pointerFieldDecoder(get, b, address);
   const nameField = await decodeField(L.name);
   const name = await cstring(get, nameField.decoded); if (!name) return null;
   const rawClassPointer = readWord(get, b, L.cls);

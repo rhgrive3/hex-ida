@@ -360,3 +360,24 @@ for (const format of ['macho', 'elf', 'pe']) {
 const stale = await materializeRebuildTransaction(transaction, Uint8Array.from([1, 7, 3, 4]));
 assert.equal(stale.reason, 'rebuild-v2-source-identity-mismatch');
 console.log('[stage2] validated size-changing rebuild tests passed');
+
+// #10241 Both readers reject oversized inputs before materializing bytes.
+// Legacy and v2 diagnostics and byte ownership must remain distinct.
+{
+  const { createSourceReader } = await import('../../js/rebuild/source-reader.js');
+  const bytes = new Uint8Array([3, 4, 5]);
+  for (const prefix of ['', 'rebuild-v2-']) {
+    let reads = 0;
+    const reader = createSourceReader(2, source => {
+      reads++;
+      return prefix ? source.slice() : source;
+    }, { prefix });
+    await assert.rejects(reader(bytes), { code: 'SOURCE_SIZE_LIMIT', message: prefix + 'source-size-limit-exceeded: 3 > 2' });
+    await assert.rejects(reader(bytes, { signal: AbortSignal.abort() }), { name: 'AbortError', message: prefix + 'cancelled-before-read' });
+    assert.equal(reads, 0);
+    const result = await reader(bytes, { maxBytes: 3 });
+    assert.deepEqual(result, bytes);
+    assert.equal(result === bytes, prefix === '');
+    assert.equal(reads, 1);
+  }
+}
