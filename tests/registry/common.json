@@ -1356,6 +1356,26 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/rtti-closure-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/cocos-entry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/type-name-reason.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/virtual-slot-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/inferred-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

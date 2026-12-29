@@ -81,6 +81,7 @@ import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
+import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
 import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
@@ -6931,6 +6932,7 @@ function renderAdvanced(app) {
       { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
       { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
+      ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
       { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
@@ -8203,6 +8205,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       }
       return hits;
     },
+    engineEntry: cocosSearchEntry,
     recentNavEntries,
     hasVirtualTree,
     ja,
