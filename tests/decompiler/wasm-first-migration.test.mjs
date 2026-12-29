@@ -1283,7 +1283,7 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
 
 // REG-MACHO-DELETE-BIND. One linked ARM64 text page, a constant data
 // page and a link-edit page. Offsets in this image are relative to __TEXT.
-function deleteImportFixture({weak = false, stripped = false} = {}) {
+function deleteImportFixture({weak = false, stripped = false, local = null} = {}) {
   const base = 0x100000000n;
   const fileBytes = new Uint8Array(0xc000);
   const view = new DataView(fileBytes.buffer);
@@ -1318,7 +1318,7 @@ function deleteImportFixture({weak = false, stripped = false} = {}) {
   }
   const stubHeader = cmd + 72 + 80;
   segment('__TEXT', 0, 5, [
-    ['__text', 0x1000, 8, 0x80000400],
+    ['__text', 0x1000, local ? 0x200 : 8, 0x80000400],
     ['__stubs', 0x2000, 12, 0x80000408, 12],
   ]);
   const gotHeader = cmd + 72;
@@ -1346,7 +1346,10 @@ function deleteImportFixture({weak = false, stripped = false} = {}) {
   }
   put(0, [0xfeedfacf, 0x0100000c, 0, 2, weak ? 7 : 5, cmd - 32, 0xa18085]); // MH_EXECUTE, MH_TWOLEVEL
 
-  const words = [0xf9400400, 0x140003ff]; // LDR X0, [X0,#8] then B stub
+  // Optional local BL precedes the B to the imported delete stub.
+  const words = local ? [0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0x140003fd]
+    : [0xf9400400, 0x140003ff]; // LDR X0, [X0,#8] then B stub
+  if (local) put(0x1100, local);
   put(0x1000, words);
   put(0x2000, [0xd0000010, 0xf9408610, 0xd61f0200]); // ADRP X16, GOT page / LDR X16,[X16,#0x108] / BR X16
   put(fixups, [0, 32, 80, 84, 1, 1, 0]);
@@ -1380,6 +1383,21 @@ test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a sy
     assert.match(result.pseudocode, /void dispose\(uint64_t\* a1\)/);
     assert.match(result.pseudocode, /\n\s+__ZdlPv\(\(void\*\)a1\[1\]\);/);
   }
+});
+
+// REG-MACHO-MIXED-CALL: idx 621, BL local; B __ZdlPv. The local
+// target is not an import and must neither block nor inherit its prototype.
+test('REG-MACHO-MIXED-CALL: verify the stub independently of mapped callees', () => {
+  const fixture = deleteImportFixture({local:[0xd61f0200]}); // BR X16, unresolved
+  const result = fixture.run();
+  assert.match(result.pseudocode, /extern void __ZdlPv\(void\*\);/);
+  assert.match(result.pseudocode, /sub_100001100\(/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  const stale = fixture.run({symbolFor:target => target === 0x100002000n ? 'otherFunction' : null});
+  assert.doesNotMatch(stale.pseudocode, /__ZdlPv/);
+  assert.ok(stale.lossReasons.includes('unknown-call-arguments'));
+  fixture.u32(0x2008, 0xd61f0220); // BR X17
+  assert.doesNotMatch(fixture.run().pseudocode, /__ZdlPv/);
 });
 
 test('REG-MACHO-DELETE-BIND: an alias or incomplete binding cannot certify a tail call', () => {

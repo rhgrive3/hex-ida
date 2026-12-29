@@ -15,7 +15,7 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
-import { loadDataSlots } from '../../decompiler/data-slots.js';
+import { loadDataSlots, loadObjcClassCall } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -2081,6 +2081,59 @@ export async function objcSlotsForDisplay(app, model, signal) {
   }
 }
 
+// REG-OBJC-CLASS-ABI (decompile-engine-field): a mutable classref may
+// change. Use its initial owner only to locate a declaration, never to
+// replace the loaded receiver. Require consensus across all recorded
+// implementations and protocol declarations for the selector.
+export function objcClassCallAbi(app, owner, selector) {
+  const index = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
+  const entries = index?.methodsBySelector?.get?.('+:' + selector);
+  if (!Array.isArray(entries) || !entries.length || entries.length > 64) return null;
+  const matches = entries.filter(m => m.className === owner);
+  if (matches.length !== 1) return null;
+  const m = matches[0];
+  if (m.source !== 'class' || !m.classMethod || m.selector !== selector || m.imp == null) return null;
+  const decl = objcDeclaration(app, m.imp);
+  if (!decl?.types || decl.name !== '+[' + owner + ' ' + selector + ']' ||
+      decl.encoding !== m.types || !['bool','void'].includes(decl.returnType)) return null;
+  const count = decl.types.length;
+  if (count < 3 || count > 8) return null;
+  const encoded = (decl.returnType === 'bool' ? 'B' : 'v') + (8 * count) + '@0:8' +
+      decl.types.slice(2).map((_, i) => '@' + (16 + i * 8)).join('');
+  if (encoded !== m.types) return null;
+  for (const sign of ['+:','-:']) {
+    for (const table of [index.methodsBySelector, index.protocolRequirementsBySelector]) {
+      const list = table?.get?.(sign + selector);
+      if (list && (!Array.isArray(list) || list.length > 64 ||
+          list.some(entry => entry.types !== encoded || entry.selector !== selector))) return null;
+    }
+  }
+  return {argCount:count, returnType:decl.returnType};
+}
+
+async function linkedObjcClassCall(app, model, signal) {
+  const call = model.calls[0];
+  if (!call?.selector || call.indirect || call.name !== '_objc_msgSend$' + call.selector ||
+      typeof call.target !== 'bigint' || typeof model.startAddress !== 'bigint' ||
+      !Array.isArray(model.instructions) || model.instructions.length > 24) return null;
+  const file = app?.backend?.file ?? storeValue(app, 'file');
+  const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
+  if (!file?.slice || !Number.isSafeInteger(slice) || slice < 0) return null;
+  const words = extractArm64Words(model.instructions);
+  if (!words || words.length < 3) return null;
+  try {
+    const linked = await loadObjcClassCall(file, slice, model.startAddress, call.target, words, signal);
+    throwIfAborted(signal);
+    if (!linked || linked.selector !== call.selector) return null;
+    const abi = objcClassCallAbi(app, linked.receiver, linked.selector);
+    return abi && {...abi, target:call.target, symbol:call.name, words, stub:linked.stub};
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
+    return null;
+  }
+}
+
 export function createAppAnalysisQueryAdapter(app) {
   const existingFetch = typeof app?._fetchFunctionModel === 'function' ? app._fetchFunctionModel : null;
   const directFetch = existingFetch?.[QUERY_ROUTED_FETCH] ?? (existingFetch ? existingFetch.bind(app) : null);
@@ -3041,8 +3094,19 @@ export function createAppAnalysisQueryAdapter(app) {
       const postCxxKey = cxxIndexCacheKey(app, options);
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
+      // REG-OBJC-CLASS-ABI: metadata may arrive after the first display.
+      // Distinguish the verified signature without disabling the result cache.
+      const candidate = result.value.model.calls?.length === 1 ? result.value.model.calls[0] : null;
+      const classCall = methodDisplay && displayDeclaration?.name === methodName &&
+          !startPatchSize && !options.ir && !options.fileBytes && !functionPrototype &&
+          !result.value.model.functionPrototype && requestedObjcSyntax !== 'c' &&
+          candidate?.selector && candidate.args?.[0]?.value?.kind === 'loaded' &&
+          result.value.model.instructions?.length <= 24 && formatOf(app) === 'macho'
+        ? await linkedObjcClassCall(app, result.value.model, options.signal) : null;
+      const classCallKey = classCall
+        ? [classCall.target, classCall.symbol, classCall.argCount, classCall.returnType].join('/') : '';
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${classCallKey}|${postCxxKey}`
         : null;
       // #10212 (decompile-engine-field): plain Maps have no revision.
       // A cached IMP from before a rename must not hide the new spelling.
@@ -3071,6 +3135,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0,
            voidReceiver:displayDeclaration.encoding === 'v16@0:8'}
         : null;
+      if (objcMethod && classCall) objcMethod.classCall = classCall;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence

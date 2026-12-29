@@ -29,6 +29,7 @@
  */
 
 import { cStringLiteral, loadStringLiteralsForApp, stringLookup } from './string-literals.js';
+import { wasmObjcClassCallRefs } from '../core/hex-engine-bridge.js';
 import { openMachOSlots } from '../chained.js';
 import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 
@@ -181,6 +182,34 @@ function imageFor(file, sliceIndex) {
     bySlice.set(sliceIndex, image);
   }
   return image;
+}
+
+// REG-OBJC-CLASS-ABI (decompile-engine-field): a symbol callback cannot
+// prove which selector a stub loads. Require all three linked references,
+// including a zero-addend objc_msgSend import. These are initial file
+// contents only. The live receiver expression must stay in the output.
+/** @param {Blob} file @param {number} slice @param {bigint} base @param {bigint} target
+ * @param {Uint32Array} words @param {AbortSignal | undefined} signal */
+export async function loadObjcClassCall(file, slice, base, target, words, signal) {
+  const image = await imageFor(file, slice);
+  if (!image || signal?.aborted || image.sectionAt(base)?.section !== '__text' ||
+      image.sectionAt(target)?.section !== '__objc_stubs' ||
+      image.sectionAt(target + 19n) !== image.sectionAt(target) ||
+      image.sectionAt(base + BigInt(words.byteLength - 1)) !== image.sectionAt(base)) return null;
+  image.beginBatch();
+  const stub = await image.readBytes(target, 20);
+  const code = await image.readBytes(base, words.byteLength);
+  if (!stub || !code || signal?.aborted ||
+      !new Uint8Array(words.buffer, words.byteOffset, words.byteLength).every((b,i) => b === code[i])) return null;
+  const refs = wasmObjcClassCallRefs(base, target, words, new Uint32Array(stub.slice().buffer));
+  if (!refs || image.sectionAt(refs[2])?.section !== '__got') return null;
+  const dispatch = await image.readSlot(refs[2]);
+  if (dispatch?.kind !== 'import' || dispatch.name !== '_objc_msgSend') return null;
+  const receiver = await resolveSlot(image, refs[0]);
+  const selector = await resolveSlot(image, refs[1]);
+  if (signal?.aborted || receiver?.kind !== 'class' || receiver.superRef ||
+      selector?.kind !== 'selector') return null;
+  return {receiver:receiver.name, selector:selector.name, stub};
 }
 
 /**

@@ -8705,7 +8705,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   let funcNameOverride = '';
   // #10212: a verified v16@0:8 tail must still evaluate the call (decompile-engine-field).
   let retTypeOverride = (autoWasm && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
-    (method?.returnType === 'id' || method?.returnType === 'void' ? method.returnType : '');
+    // REG-OBJC-BOOL-FORWARD (decompile-engine-field): B40@0:8@16@24@32
+    // establishes the IMP's GP result even when its tail target is dynamic.
+    (method?.returnType === 'id' || method?.returnType === 'void' || method?.returnType === 'bool' ? method.returnType : '');
   const typeRows = autoWasm || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
   const syncedTypePairs = typeRows ? null : [];
   const explicitlyBoundVars = typeRows ? null : new Set();
@@ -9093,6 +9095,29 @@ function machoDisplayInput(ex, file, wordsPtr, count, base) {
   return pos === size ? { head, payload, size } : null;
 }
 
+// REG-OBJC-CLASS-ABI (decompile-engine-field): the two load pairs in
+// objc_msgSend$selector have separate roles. Decode them with the caller
+// before asking the file reader for the three initial slot values.
+export function wasmObjcClassCallRefs(base, target, words, stub) {
+  if (getEngineMode() === 'js' || typeof base !== 'bigint' || typeof target !== 'bigint' ||
+      base !== BigInt.asUintN(64, base) || target !== BigInt.asUintN(64, target) ||
+      !(words instanceof Uint32Array) || words.length < 3 || words.length > 24 ||
+      !(stub instanceof Uint32Array) || stub.length !== 5) return null;
+  const ex = getHexEngineExportsSafe();
+  if (typeof ex?.hex_engine_objc_class_call_refs !== 'function' ||
+      words.buffer === ex.memory.buffer || stub.buffer === ex.memory.buffer) return null;
+  resetEngineScratch(ex);
+  const size = words.byteLength + stub.byteLength;
+  const ptr = allocEngineScratch(ex, size + 24);
+  if (!ptr) return null;
+  const batch = new Uint32Array(ex.memory.buffer, ptr, size / 4);
+  batch.set(words);
+  batch.set(stub, words.length);
+  if (!ex.hex_engine_objc_class_call_refs(base, target, ptr, words.length, ptr + size)) return null;
+  const refs = new DataView(ex.memory.buffer, ptr + size, 24);
+  return [0, 8, 16].map(i => refs.getBigUint64(i, true));
+}
+
 function* directArm64Targets(words, base) {
   const end = base + BigInt(words.length) * 4n;
   for (let i = 0; i < words.length; ++i) {
@@ -9453,6 +9478,25 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               return verifiedImports.get(target) === baseSym;
             });
             if (!infer) continue;
+            // REG-OBJC-CLASS-ABI: a verified class declaration applies only
+            // to the original single send, never an alias, patch or stale model.
+            const send = nativeContext?.objcMethod?.classCall;
+            if (displayText && !renamed && !userNamed && !functionPrototype && send &&
+                send.target === target && send.symbol === baseSym && body?.length >= 20 &&
+                (send.returnType === 'bool' || send.returnType === 'void') &&
+                Number.isInteger(send.argCount) && send.argCount >= 3 && send.argCount <= 8 &&
+                send.words instanceof Uint32Array && send.stub instanceof Uint8Array &&
+                send.words.length === count && send.words.every((w, j) => w === words[j]) &&
+                send.stub.length === 20 && send.stub.every((byte, j) => byte === body[j])) {
+              const argc = send.argCount;
+              const kinds = allocEngineScratch(ex, argc);
+              if (kinds) {
+                new Uint8Array(ex.memory.buffer, kinds, argc).fill(4); // self, SEL, object pointers
+                const bool = send.returnType === 'bool';
+                if (ex.hex_engine_user_ctx_add_call_proto(target, argc, bool ? 8 : 1,
+                    bool ? 8 : 0, kinds, argc) === HEX_OK) continue;
+              }
+            }
           }
           // REG-DWARF-CALL-ABI: a register mask for measure("tail")
           // cannot prove W0. Supply PK_PTR and RET_INT from the verified
@@ -9596,7 +9640,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
           }
         }
       }
-      const macho = displayText && !mappedBodies.length && !renamed
+      // REG-MACHO-MIXED-CALL: local body prefixes and verified imports
+      // belong to distinct targets. Keep both live through the native call.
+      const macho = displayText && !renamed
         ? machoDisplayInput(ex, fileBytes, wordsPtr, count, BigInt(baseAddr)) : null;
       status = macho
         ? ex.hex_engine_decompile_arm64_macho_display(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len,

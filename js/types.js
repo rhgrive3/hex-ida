@@ -85,16 +85,34 @@ export function objcDisplaySignature(value, declaration) {
   // machine-width self/a2/a3/a4. Require the entire ordinal sequence,
   // keep live identifiers and leave any custom signature untouched.
   const machine = /^(?:u?int64_t|id|bool) /.exec(sig.text)?.[0];
-  const gpArgs = explicit.map((_, i) => 'uint64_t a' + (i + 3));
+  // REG-OBJC-BOOL-FORWARD (decompile-engine-field): a class load
+  // overwrites X0, leaving the unused input named a1. A delegate that
+  // only reads X3 also omits X4. Restore a trailing unused parameter
+  // only for a decoded declaration, never a hole or a conflicting name.
+  const body = value.pseudocode.replace(sig.text, '');
+  const prefix = machine + name + '(';
+  const params = sig.text.slice(prefix.length, -1).split(', ');
+  const unusedSuffix = () => {
+    if (!declaration.encoding) return false;
+    for (const [, n] of body.matchAll(/\ba([3-8])\b/g)) {
+      if (+n > params.length && +n <= types.length) return false;
+    }
+    return true;
+  };
   const gpSelector = machine && types[1] === 'SEL' && returnType !== 'void' &&
-    ['a2', '_cmd'].find(cmd => sig.text === machine + name + '(' +
-      ['uint64_t self', 'uint64_t ' + cmd, ...gpArgs].join(', ') + ')');
+    sig.text.startsWith(prefix) && sig.text.endsWith(')') &&
+    params.length >= 2 && params.length <= types.length &&
+    ['uint64_t self', 'uint64_t a1'].includes(params[0]) &&
+    ['uint64_t _cmd', 'uint64_t a2'].includes(params[1]) &&
+    params.slice(2).every((param, i) => param === 'uint64_t a' + (i + 3)) &&
+    (params.length === types.length || unusedSuffix());
   const generic = explicit.map((_,i)=>'uint64 a' + (i+3)).join(', ') || 'void';
   if (!native && !gpSelector && sig.text !== 'uint64 ' + name + '(' + generic + ')') return value;
   if (!native && returnType === 'void') return value;
   if (native && /\b(?:self|_cmd|a[3-8])\b/.test(value.pseudocode)) return value;
-  const cmd = gpSelector === 'a2' && /\b(?:a2|_cmd)\b/.test(value.pseudocode.replace(sig.text, '')) ? 'a2' : '_cmd';
-  const args = native || gpSelector ? [types[0] + ' self', 'SEL ' + cmd, ...explicit] : explicit;
+  const cmd = gpSelector && params[1] === 'uint64_t a2' && /\b(?:a2|_cmd)\b/.test(body) ? 'a2' : '_cmd';
+  const receiver = gpSelector && params[0] === 'uint64_t a1' && /\b(?:a1|self)\b/.test(body) ? 'a1' : 'self';
+  const args = native || gpSelector ? [types[0] + ' ' + receiver, 'SEL ' + cmd, ...explicit] : explicit;
   const signature = returnType + ' ' + (native ? nativeName : name) + '(' + (args.join(', ') || 'void') + ')';
   const lines = value.pseudocode.split('\n');
   const index = lines.indexOf(sig.text);

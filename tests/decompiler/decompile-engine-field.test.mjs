@@ -908,6 +908,7 @@ test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address'
 // #10212 review. These use physical forwarding, without MOV X2 or MOV X3.
 async function verifiedDispatch(selector, types, target, legacy = false, {
   unrelated = false, prepareFp = false, notes = null, loadOnly = false, warm = false, autoWasm,
+  classLoad = false, engineOnly = false,
 } = {}) {
   const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
   const {bytes, address} = buildObjcImage({chained:false});
@@ -920,12 +921,17 @@ async function verifiedDispatch(selector, types, target, legacy = false, {
     {mn:'bl',ops:'#0x100000100',word:0x9400003d},
     {mn:'ldp',ops:'x29, x30, [sp], #16',word:0xa8c17bfd},
     {mn:'ret',word:0xd65f03c0},
+  ] : classLoad ? [
+    {mn:'adrp',ops:'x8, #0x100004000',word:0x90000028},
+    {mn:'ldr',ops:'x0, [x8, #0x108]',word:0xf9408500},
+    {mn:'b',ops:'#0x100000100',word:0x1400003e},
   ] : [
     prepareFp ? {mn:'fmov',ops:'d0, #1.0',word:0x1e6e1000} : {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
     loadOnly ? {mn:'ret',word:0xd65f03c0} : {mn:'b',ops:'#0x100000100',word:0x1400003f},
   ], {baseAddr:BASE, name, symbolFor});
   if (legacy) model.addressRefs = [{addr:address.sel, load:true, row:2}];
   const app = {
+    engineOnly,
     store:{get:k => k === 'architecture' ? 'arm64' : null},
     symbols:{nameAt:symbolFor, gen:1}, readBytes:()=>null,
     objcRuntime:{methodsByIMP:new Map([[String(BASE), [{imp:BASE, selector, types,
@@ -1494,4 +1500,82 @@ test('REG-ARM64-QUERY-AUTO: a manual JS result cannot satisfy a later WASM-only 
   app.analyzeFunction = async () => ({model:missing, startAddress:0x10000n});
   await assert.rejects(read({autoWasm:true,globalDataDisplay:true}), {code:'AUTO_WASM_REQUIRED'});
   assert.ok((await read({globalDataDisplay:true})).value.pseudocode);
+});
+
+test('REG-OBJC-BOOL-FORWARD: a verified B40 IMP returns in GP while its dynamic send stays unresolved', async () => {
+  const selector = 'application:openURL:options:';
+  const target = '_objc_msgSend$' + selector;
+  const invoke = types => verifiedDispatch(selector, types, target, false, {autoWasm:true, classLoad:true, engineOnly:true});
+  const result = await invoke('B40@0:8@16@24@32');
+  assert.equal(result.wasmAccelerated, true);
+  assert.match(result.pseudocode, /bool -\[Bag application:openURL:options:\]\(id self, SEL _cmd, id a3, id a4, id a5\)/);
+  assert.match(result.pseudocode, /return \[\w+ application:a3 openURL:a4 options:a5\]/);
+  assert.doesNotMatch(result.pseudocode, /unresolved GP\/FP return/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  for (const types of ['', 'B40@0:8@16d24@32', 'B32@0:8@16@24']) {
+    const unknown = await invoke(types);
+    assert.doesNotMatch(unknown.pseudocode, /bool -\[Bag|options:a5/);
+  }
+});
+
+test('REG-OBJC-BOOL-FORWARD: restore only a verified unused suffix and keep physical arguments in scope', async () => {
+  const {objcDisplaySignature, objcDeclaration} = await import('../../js/types.js');
+  const selector = 'application:openURL:options:';
+  const name = '+[Bag ' + selector + ']';
+  const method = {imp:42n, selector, types:'B40@0:8@16@24@32', raw:{name, implementationProven:true}};
+  const declaration = objcDeclaration({store:{get:()=> 'arm64'}, objcRuntime:{methodsByIMP:new Map([['42', [method]]])}}, 42n);
+  const sig = 'bool ' + name + '(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)';
+  const project = (text, body) => objcDisplaySignature({
+    pseudocode:text + '\n{\n    ' + body + '\n}', lines:[{kind:'sig',text,row:4}],
+  }, declaration);
+  const result = project(sig, '[provider handleOpenURL:a4];');
+  assert.equal(result.signature, 'bool ' + name + '(id self, SEL _cmd, id a3, id a4, id a5)');
+  assert.equal(result.lines[0].row, 4);
+  assert.match(project(sig, 'return call(a1, a2, a4);').signature, /id a1, SEL a2/);
+  for (const custom of [sig.replace('a4', 'customer'), sig.replace('a4', 'a5'), sig.replace('a1', 'void *a1')]) {
+    assert.equal(project(custom, 'return 1;').lines[0].text, custom);
+  }
+  assert.equal(project(sig, 'int a5 = 1; return a5;').lines[0].text, sig);
+});
+
+// REG-OBJC-CLASS-ABI: +[LineSDKBridgeObjc application:openURL:options:]
+// loads the receiver through X8 and branches to a selector stub. The name
+// alone does not establish the receiver, selector, or dispatch pointer.
+test('REG-OBJC-CLASS-ABI: require a linked X0 receiver and an intact X1/X16 stub', async () => {
+  const {wasmObjcClassCallRefs} = await import('../../js/core/hex-engine-bridge.js');
+  const words = [0xb000a4a8, 0xf9410500, 0x141903c8];
+  const stub = [0xb0007121, 0xf947ec21, 0x90004030, 0xf943d610, 0xd61f0200];
+  const read = (w, s, target = 0x101acf3e0n) =>
+    wasmObjcClassCallRefs(0x10148e4b8n, target, Uint32Array.from(w), Uint32Array.from(s));
+  assert.deepEqual(read(words, stub), [0x102923208n, 0x1028f4fd8n, 0x1022d37a8n]);
+  assert.equal(read(words, stub, 0x101acf400n), null);
+  assert.equal(read([words[0], words[1] + 1, words[2]], stub), null);
+  assert.equal(read(words, [...stub.slice(0, 4), 0xd61f0220]), null);
+  assert.equal(read(words, stub.slice(0, 4)), null);
+});
+
+test('REG-OBJC-CLASS-ABI: conflicting encodings, class and category overrides stay uncertain', async () => {
+  const {objcClassCallAbi} = await import('../../js/analysis/query/app-adapter.js');
+  const owner = 'Router', selector = 'handleURL:';
+  const m = {className:owner, selector, types:'v24@0:8@16', imp:42n, classMethod:true,
+    source:'class', raw:{implementationProven:true, name:'+[' + owner + ' ' + selector + ']'}};
+  const classes = [m];
+  const index = {methodsBySelector:new Map([['+:' + selector, classes]]),
+    methodsByIMP:new Map([['42', [m]]])};
+  const check = () => objcClassCallAbi({store:{get:() => 'arm64'}, objcRuntime:index}, owner, selector);
+  assert.deepEqual(check(), {argCount:3, returnType:'void'});
+  classes.push({...m, source:'category'});
+  assert.equal(check(), null);
+  classes.pop();
+  index.methodsBySelector.set('-:' + selector, [{...m, types:'v24@0:8d16'}]);
+  assert.equal(check(), null);
+  index.methodsBySelector.delete('-:' + selector);
+  m.raw.implementationProven = false;
+  assert.equal(check(), null);
+  m.raw.implementationProven = true;
+  m.types = 'v24@0:8d16';
+  assert.equal(check(), null);
+  m.types = 'v24@0:8@16';
+  m.className = 'Other';
+  assert.equal(check(), null);
 });
