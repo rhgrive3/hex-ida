@@ -1011,6 +1011,9 @@ export function makeEmulator(app, options = {}) {
       return { mn: e.mn ? e.mn[k] : '', ops: e.ops ? e.ops[k] : '' };
     },
     isExecutable: (addr) => !!regionAt(addr),
+    // Sections the loader fills with zeros (__bss): the file holds no bytes for them.
+    zeroFillAt: (addr) => allRegions.find((r) => r.zerofill && addr >= r.vmAddr
+      && addr < r.vmAddr + (r.declaredSize > r.size ? r.declaredSize : r.size)) ?? null,
     symbolFor: (addr) => app.symbols.nameAt(addr),
     labelFor: (addr) => app.symbols.label(addr),
   });

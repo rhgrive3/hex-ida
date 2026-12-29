@@ -7512,6 +7512,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/debugger-dummy-source.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/patch-emulate-ux.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
