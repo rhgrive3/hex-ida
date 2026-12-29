@@ -3,6 +3,7 @@
  * Unified implementation supporting both v1 and v2 schemas.
  */
 
+import { fail, object as objectRecord } from '../../core/validation.js';
 import { deepFreeze, stableDigest } from '../../core/identity/index.js';
 import { createAnalysisStatus } from '../status.js';
 import { createDiscoveryEvidence, createFunctionCandidate, hasExactStart } from './candidates.js';
@@ -27,8 +28,6 @@ const REFERENCE_KINDS = new Set(['relocation-target', 'vtable-entry']);
 const INTERVAL_KINDS = new Set(['code', 'data', 'padding', 'unsupported']);
 const ISSUED_ARTIFACTS = new WeakSet();
 const ISSUED_REBUILD_BINDINGS = new WeakSet();
-
-function fail(code) { throw new TypeError(code); }
 
 function compareText(left, right) {
   const a = String(left);
@@ -72,11 +71,6 @@ function plainRecord(value, code) {
   let prototype;
   try { prototype = Object.getPrototypeOf(value); } catch { fail(code); }
   if (prototype !== Object.prototype && prototype !== null) fail(code);
-  return value;
-}
-
-function objectRecord(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
   return value;
 }
 

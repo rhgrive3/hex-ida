@@ -1,3 +1,4 @@
+import { nonEmpty as identity } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes } from '../core/identity/index.js';
 import { PatchSet } from '../patch.js';
 import { RangeReader } from '../bytesource/range-reader.js';
@@ -24,7 +25,6 @@ const BASELINE_REBUILD_VALIDATORS = Object.freeze([
   'source-precondition', 'structure', 'loader-reparse', 'unchanged-regions', 'evidence',
 ]);
 
-function identity(value, code) { if (typeof value !== 'string') throw new TypeError(code); const text = value.trim(); if (!text) throw new TypeError(code); return text; }
 function explicitBigInt(value, code) {
   if (typeof value === 'number') { if (!Number.isSafeInteger(value)) throw new TypeError(code); return BigInt(value); }
   if (typeof value === 'bigint') return value;

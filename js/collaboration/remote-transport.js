@@ -1,3 +1,4 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { stableStringify, lossyTypeWitness } from '../core/identity/index.js';
 import { containsRawBinaryBytes, createRemoteCollaborationEnvelope } from './remote-authority.js';
@@ -14,12 +15,6 @@ const DEFAULT_AUTHORIZATION_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_VERIFIED_BINDINGS = 256;
 const DEFAULT_MAX_VERIFIED_BINDING_BYTES = 4 * 1024 * 1024;
 
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 function bytes(value, code) {
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);

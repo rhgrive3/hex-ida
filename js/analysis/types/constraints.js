@@ -20,6 +20,7 @@
  * conclusion to certainty.
  */
 
+import { fail, nonEmpty as strictNonEmpty } from '../../core/validation.js';
 import { deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
 
 export const TYPE_CONSTRAINT_SCHEMA_VERSION = 1;
@@ -88,17 +89,8 @@ const SOFT_SET = new Set(SOFT_EVIDENCE_KINDS);
 const ORIGIN_SET = new Set(CONSTRAINT_ORIGINS);
 const NUMERIC_DESCRIPTOR_FIELDS = new Set(['widthBits', 'sizeBytes', 'totalSizeBytes', 'alignBytes', 'offset', 'strideBytes', 'length']);
 
-function fail(code) { throw new TypeError(code); }
-
 function nonEmpty(value, code) {
   const text = String(value ?? '').trim();
-  if (!text) fail(code);
-  return text;
-}
-
-function strictNonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
   if (!text) fail(code);
   return text;
 }

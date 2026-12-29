@@ -1,3 +1,5 @@
+import { assertNotAborted, limit as budgetLimit, makeWorkCounter, DEFAULT_MAX_WORK_ITEMS } from './work.js';
+import { fail } from '../../core/validation.js';
 import { wasmPhiBlocks } from './phi-wasm.js';
 import { createLexicalMinPriorityQueue } from '../../core/min-heap.js';
 import { createValueId, deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
@@ -18,40 +20,17 @@ import {
 export const SEMANTIC_SSA_BUILD_VERSION = '1.1.0';
 export const SEMANTIC_SSA_BUILD_DEFAULT_BUDGET = Object.freeze({
   ...SEMANTIC_SSA_DEFAULT_BUDGET,
-  maxWorkItems: 4194304,
+  maxWorkItems: DEFAULT_MAX_WORK_ITEMS,
 });
 
 const PASS_ID = 'semantic-ssa';
 const SYNTHETIC_UNKNOWN_STATE_KEY = '@unknown-state';
 
-function fail(code) { throw new TypeError(code); }
 function compareText(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-function assertNotAborted(options) {
-  if (options?.signal?.aborted) {
-    const error = new Error('semantic-ssa-cancelled');
-    error.name = 'AbortError';
-    throw error;
-  }
-}
 function limit(options, key) {
-  if (options?.budget?.[key] == null) return SEMANTIC_SSA_BUILD_DEFAULT_BUDGET[key];
-  return positiveInteger(options.budget[key], `semantic-ssa-invalid-budget-${key}`);
-}
-function makeWorkCounter(options) {
-  let used = 0;
-  const maximum = limit(options, 'maxWorkItems');
-  const tick = () => {
-    assertNotAborted(options);
-    if (++used > maximum) fail('semantic-ssa-budget-exceeded-maxWorkItems');
-  };
-  tick.remaining = () => maximum - used;
-  return tick;
+  return budgetLimit(options, key, SEMANTIC_SSA_BUILD_DEFAULT_BUDGET);
 }
 function checkCount(length, options, key) {
   if (length > limit(options, key)) fail(`semantic-ssa-budget-exceeded-${key}`);

@@ -1,3 +1,5 @@
+import { memoryInteger } from './integer.js';
+import { fail, positiveInteger } from '../../core/validation.js';
 import { wasmMemoryFlow } from './flow-wasm.js';
 import { createIndexMinHeap } from '../../core/min-heap.js';
 import {
@@ -95,17 +97,12 @@ export function canonicalMemorySsaProducerDigest(artifact) {
   return !Array.isArray(artifact) ? CanonicalMemorySsaArtifact.canonicalDigest(artifact) : null;
 }
 
-function fail(code) { throw new TypeError(code); }
 function assertNotAborted(options) {
   if (options?.signal?.aborted) {
     const error = new Error('memory-ssa-build-cancelled');
     error.name = 'AbortError';
     throw error;
   }
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
 }
 function budgetLimit(options, key, fallback = MEMORY_SSA_BUILD_DEFAULT_BUDGET[key]) {
   if (options?.budget?.[key] == null) return fallback;
@@ -121,22 +118,6 @@ function createCounter(options, key) {
 }
 function entityId(prefix, payload) {
   return `${prefix}_${stableDigest({ version: MEMORY_SSA_BUILD_VERSION, ...payload })}`;
-}
-
-function memoryInteger(value) {
-  if (value == null) return null;
-  try {
-    if (typeof value === 'bigint') return value;
-    if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-    const text = String(value).trim();
-    if (!/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
-    const negative = text.startsWith('-');
-    const body = negative || text.startsWith('+') ? text.slice(1) : text;
-    const magnitude = BigInt(body);
-    return negative ? -magnitude : magnitude;
-  } catch {
-    return null;
-  }
 }
 
 function memoryRegionDomain(region) {

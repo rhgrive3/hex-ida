@@ -1,3 +1,4 @@
+import { nonEmpty as nonEmptyString } from '../../core/validation.js';
 import { deepFreeze, jsonSafe, lossyTypeWitness, stableDigest, validateCanonicalIdentityNumbers } from "../../core/identity/index.js";
 
 export const ANALYSIS_SNAPSHOT_SCHEMA_VERSION = 1;
@@ -16,13 +17,6 @@ export class AnalysisSnapshotStaleError extends Error {
 function nonNegativeSafeInteger(value, code) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new TypeError(code);
   return value;
-}
-
-function nonEmptyString(value, code) {
-  if (typeof value !== "string") throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
 }
 
 function artifactVersionValueInvalid() {

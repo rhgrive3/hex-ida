@@ -1,3 +1,4 @@
+import { fail, nonEmpty } from '../validation.js';
 import { fnv64Text, fnv64Hex } from './fnv64.js';
 import { getEngineMode, wasmStableStringify, wasmStableDigest, wasmFeedIdentityJson, wasmDigestByteRange } from '../hex-engine-bridge.js';
 
@@ -40,17 +41,6 @@ export function withLightweightIdentity(fn) {
 export function nextLightweightId(prefix = 'lw') {
   lightweightIdentitySeq += 1;
   return `${prefix}_lw_${lightweightIdentitySeq}`;
-}
-
-function fail(code) {
-  throw new TypeError(code);
-}
-
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
 }
 
 function nonNegativeInteger(value, fallback, code) {

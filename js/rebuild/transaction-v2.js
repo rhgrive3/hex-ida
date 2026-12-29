@@ -1,3 +1,4 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes } from '../core/identity/index.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
 import {
@@ -87,13 +88,6 @@ const CANONICAL_REBUILD_V2_VALIDATIONS = new WeakSet();
 // ['elf'], {toString(){return 'elf'}} and 'elf' indistinguishable, so a
 // structured input would be minted into the canonical transactionId of a
 // publishable rebuild proposal (#3969).
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
-
 function toBytes(value) {
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));

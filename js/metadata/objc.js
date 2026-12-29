@@ -64,10 +64,10 @@ export class ObjcMetadataProvider extends LanguageMetadataProvider {
       return [key, sectionList.filter(s => sectionName(s) === name).map(sectionRange)];
     }));
     const classList = tables.classList[0];
-    const incomplete = (reason) => createLanguageMetadataResult({
+    const incomplete = (reason, verdict = this.binaryIdentity != null ? 'matched-partial' : 'identity-unavailable') => createLanguageMetadataResult({
       providerId: this.id, providerVersion: this.version, ecosystem: 'objc',
       identity: createLanguageMetadataIdentity({
-        verdict: this.binaryIdentity != null ? 'matched-partial' : 'identity-unavailable',
+        verdict,
         providerId: this.id, providerVersion: this.version,
         ecosystem: 'objc', binaryIdentity: this.binaryIdentity, architecture: this.architecture,
         platform: this.platform, method: 'objc-section-probe', detail: reason,
@@ -99,63 +99,11 @@ export class ObjcMetadataProvider extends LanguageMetadataProvider {
     }
 
     if (typeof this.readAt !== 'function') {
-      const reason = 'objc metadata sections found but no reader is available';
-      return createLanguageMetadataResult({
-        providerId: this.id,
-        providerVersion: this.version,
-        ecosystem: 'objc',
-        identity: createLanguageMetadataIdentity({
-          verdict: 'identity-unavailable',
-          providerId: this.id,
-          providerVersion: this.version,
-          ecosystem: 'objc',
-          binaryIdentity: this.binaryIdentity,
-          architecture: this.architecture,
-          platform: this.platform,
-          method: 'objc-section-probe',
-          detail: reason,
-        }),
-        sections: objcSections.map(sectionName),
-        completeness: {
-          present: true,
-          declared: 0,
-          scanned: 0,
-          parsed: 0,
-          complete: false,
-          reasons: [reason],
-        },
-        diagnostics: [reason],
-      });
+      return incomplete('objc metadata sections found but no reader is available', 'identity-unavailable');
     }
 
     if (!classList && !tables.categoryList.length && !tables.protocolList.length) {
-      const reason = 'objc metadata sections found but objc_classlist section is missing';
-      return createLanguageMetadataResult({
-        providerId: this.id,
-        providerVersion: this.version,
-        ecosystem: 'objc',
-        identity: createLanguageMetadataIdentity({
-          verdict: 'identity-unavailable',
-          providerId: this.id,
-          providerVersion: this.version,
-          ecosystem: 'objc',
-          binaryIdentity: this.binaryIdentity,
-          architecture: this.architecture,
-          platform: this.platform,
-          method: 'objc-section-probe',
-          detail: reason,
-        }),
-        sections: objcSections.map(sectionName),
-        completeness: {
-          present: true,
-          declared: 0,
-          scanned: 0,
-          parsed: 0,
-          complete: false,
-          reasons: [reason],
-        },
-        diagnostics: [reason],
-      });
+      return incomplete('objc metadata sections found but objc_classlist section is missing', 'identity-unavailable');
     }
 
     for (const [kind, ranges] of Object.entries(tables)) {

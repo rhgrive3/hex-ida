@@ -1,3 +1,4 @@
+import { fail, object, array, nonEmpty, positiveInteger, assertAllowedKeys } from '../../core/validation.js';
 import { deepFreeze, isLightweightIdentityActive, jsonSafe, stableStringify } from '../../core/identity/index.js';
 import { wasmDominance } from './dominance-wasm.js';
 
@@ -31,28 +32,6 @@ export const SEMANTIC_CFG_DEFAULT_BUDGET = Object.freeze({
 
 const EDGE_SET = new Set(SEMANTIC_CFG_EDGE_KINDS);
 
-function fail(code) { throw new TypeError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
-function assertAllowedKeys(input, allowed, code) {
-  for (const key of Object.keys(input)) if (!allowed.has(key)) fail(`${code}:${key}`);
-}
 function assertNotAborted(options) {
   if (options?.signal?.aborted) {
     const error = new Error('semantic-cfg-cancelled');

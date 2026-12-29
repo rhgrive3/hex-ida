@@ -111,3 +111,19 @@ test('matched-authoritative remains authoritative and symbol confidence is per-r
   ] });
   assert.deepEqual(debugFunctionEvidence(partial, page).map((item) => item.confidence), ['exact', 'heuristic']);
 });
+
+test('#10241 debug coverage requires every selector and rejects metadata-only selectors', () => {
+  const selectors = {
+    entityIds: ['entity-A'], recordKinds: ['type'], modules: ['module-A'],
+    buildIdentities: ['build-A-partial'], module: 'module-A',
+  };
+  const covered = record({ descriptor: { moduleId: 'module-A', claim: { kind: 'int' } } });
+  const matches = coverage => isDebugRecordAuthoritative(resultFor(createDebugIdentity({
+    verdict: 'matched-partial', providerId: 'pdb', providerVersion: '1',
+    expected: 'build-A', observed: 'build-A-partial', method: 'partial-id', coverage,
+  })), covered);
+  assert.equal(matches(selectors), true);
+  for (const override of [{ modules: [] }, { module: 'module-B' }, { ecosystem: 'objc' }, { recordKinds: ['variable'] }]) {
+    assert.equal(matches({ ...selectors, ...override }), false);
+  }
+});

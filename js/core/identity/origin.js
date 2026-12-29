@@ -1,3 +1,4 @@
+import { fail, nonEmpty as requiredString } from '../validation.js';
 import { canonicalAddress, deepFreeze, isLightweightIdentityActive, jsonSafe, stableStringify, validateCanonicalIdentityNumbers } from './index.js';
 
 export const ORIGIN_SCHEMA_VERSION = 1;
@@ -28,7 +29,6 @@ const CANONICAL_LIST_DATA = new Map();
 const LIST_ELEMENT_IDENTITIES = new WeakMap();
 let canonicalListDataUnits = 0, nextListElementIdentity = 0;
 
-function fail(code) { throw new TypeError(code); }
 function arrayList(values, code) {
   if (values == null) return [];
   if (!Array.isArray(values)) fail(code);
@@ -49,12 +49,6 @@ function stringList(values, code) {
 function stringValue(value, code) {
   if (typeof value !== 'string') fail(code);
   return value;
-}
-function requiredString(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
 }
 function compareCanonicalText(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;

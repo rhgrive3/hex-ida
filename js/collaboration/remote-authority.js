@@ -1,3 +1,4 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { deepFreeze, jsonSafe } from '../core/identity/index.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
 import { CHANGELOG_SCHEMA_VERSION, ChangeLog, IMMUTABLE_BYTES_MARKER, collaborationDigest, createProjectOperation, canonicalizeProjectOperation, isCanonicalProjectOperation } from './index.js';
@@ -14,13 +15,6 @@ const MAX_MESSAGE_ID_LENGTH = 512;
 
 function validMessageId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_MESSAGE_ID_LENGTH && value.trim().length > 0;
-}
-
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
 }
 
 function validRawIdentity(value) {

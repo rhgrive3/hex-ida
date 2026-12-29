@@ -1,3 +1,5 @@
+import { assertNotAborted, makeWorkCounter as workCounter, maxWorkItems } from './work.js';
+import { fail } from '../../core/validation.js';
 import { createLexicalMinPriorityQueue } from '../../core/min-heap.js';
 import { stableStringify } from '../../core/identity/index.js';
 import { createSemanticCfg, dominatesBlock } from '../cfg/index.js';
@@ -11,35 +13,11 @@ import {
   semanticSsaVirtualEntryPredecessor,
 } from './contract.js';
 
-const DEFAULT_MAX_WORK_ITEMS = 4194304;
 const ORDINARY_DEFINITION_KIND = 'definition';
 // Cache validated (ssa, ir, cfg) triples for deeply frozen canonical producer
 // artifacts when no custom budget or sub-options are supplied.
 const validatedCanonicalSsaCache = new WeakMap();
 
-function fail(code) { throw new TypeError(code); }
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-function maxWorkItems(options) {
-  return options?.budget?.maxWorkItems == null ? DEFAULT_MAX_WORK_ITEMS : positiveInteger(options.budget.maxWorkItems, 'semantic-ssa-invalid-budget-maxWorkItems');
-}
-function workCounter(options) {
-  let used = 0;
-  const maximum = maxWorkItems(options);
-  return () => {
-    assertNotAborted(options);
-    if (++used > maximum) fail('semantic-ssa-budget-exceeded-maxWorkItems');
-  };
-}
-function assertNotAborted(options) {
-  if (options?.signal?.aborted) {
-    const error = new Error('semantic-ssa-cancelled');
-    error.name = 'AbortError';
-    throw error;
-  }
-}
 function originHasContent(origin) {
   return origin && (origin.byteRanges?.length || origin.virtualRanges?.length || origin.instructionIds?.length
     || origin.operationIds?.length || origin.sourceLocations?.length || origin.parentEntityIds?.length || origin.transforms?.length);

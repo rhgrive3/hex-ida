@@ -1,3 +1,4 @@
+import { fail, object, array, nonEmpty, positiveInteger, enumValue, assertAllowedKeys } from '../../core/validation.js';
 import { deepFreeze, jsonSafe, stableStringify } from '../../core/identity/index.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 
@@ -96,11 +97,6 @@ const SETS = Object.freeze({
   intrinsicSymbolicDetail: new Set(INTRINSIC_SYMBOLIC_DETAIL),
   undefinedResultClasses: new Set(UNDEFINED_RESULT_CLASSES),
 });
-
-function fail(code) { throw new TypeError(code); }
-function assertAllowedKeys(input, allowed, code) {
-  for (const key of Object.keys(input)) if (!allowed.has(key)) fail(`${code}:${key}`);
-}
 
 function snapshotOwnEnumerableData(input, allowed, label, unexpectedCode) {
   if (input == null || typeof input !== 'object') fail(`machine-effects-${label}-required`);
@@ -251,35 +247,12 @@ const CANONICAL_BUNDLES = new WeakSet();
 function usesDefaultBudget(options) {
   return options?.budget == null;
 }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
 function optionalPositiveInteger(value, code) {
   return value == null ? undefined : positiveInteger(value, code);
 }
 function booleanOrUndefined(value, code) {
   if (value == null) return undefined;
   if (typeof value !== 'boolean') fail(code);
-  return value;
-}
-function enumValue(value, allowed, code) {
-  const text = nonEmpty(value, code);
-  if (!allowed.has(text)) fail(code);
-  return text;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
   return value;
 }
 function budgetLimit(options, key) {

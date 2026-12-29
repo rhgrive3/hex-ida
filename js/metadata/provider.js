@@ -10,6 +10,8 @@
  * may produce hard constraints into the canonical TypeConstraintGraph.
  */
 
+import { fail, nonEmpty } from '../core/validation.js';
+import { matchesRecordCoverage } from '../core/evidence/record-coverage.js';
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 import { createAnalysisStatus, isCompleteStatus, ANALYSIS_STATUS_SCHEMA_VERSION } from '../analysis/status.js';
 
@@ -73,22 +75,6 @@ export const METADATA_DEFAULT_BUDGET = Object.freeze({
   maxRecords: 200000,
   maxDepth: 64,
 });
-
-function fail(code) { throw new TypeError(code); }
-
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-
-function strictNonEmptyString(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 
 function optionalString(value, code) {
   if (value == null) return null;
@@ -181,12 +167,12 @@ export function createLanguageMetadataIdentity(input = {}) {
     providerId: nonEmpty(input.providerId, 'metadata-identity-provider-required'),
     providerVersion: nonEmpty(input.providerVersion, 'metadata-identity-provider-version-required'),
     ecosystem: nonEmpty(input.ecosystem, 'metadata-identity-ecosystem-required'),
-    toolchainVersion: input.toolchainVersion == null ? null : strictNonEmptyString(input.toolchainVersion, 'metadata-identity-invalid-toolchain-version'),
-    binaryIdentity: input.binaryIdentity == null ? null : strictNonEmptyString(input.binaryIdentity, 'metadata-identity-invalid-binary-identity'),
-    architecture: input.architecture == null ? null : strictNonEmptyString(input.architecture, 'metadata-identity-invalid-architecture'),
-    platform: input.platform == null ? null : strictNonEmptyString(input.platform, 'metadata-identity-invalid-platform'),
-    expected: input.expected == null ? null : strictNonEmptyString(input.expected, 'metadata-identity-invalid-expected'),
-    observed: input.observed == null ? null : strictNonEmptyString(input.observed, 'metadata-identity-invalid-observed'),
+    toolchainVersion: input.toolchainVersion == null ? null : nonEmpty(input.toolchainVersion, 'metadata-identity-invalid-toolchain-version'),
+    binaryIdentity: input.binaryIdentity == null ? null : nonEmpty(input.binaryIdentity, 'metadata-identity-invalid-binary-identity'),
+    architecture: input.architecture == null ? null : nonEmpty(input.architecture, 'metadata-identity-invalid-architecture'),
+    platform: input.platform == null ? null : nonEmpty(input.platform, 'metadata-identity-invalid-platform'),
+    expected: input.expected == null ? null : nonEmpty(input.expected, 'metadata-identity-invalid-expected'),
+    observed: input.observed == null ? null : nonEmpty(input.observed, 'metadata-identity-invalid-observed'),
     method: nonEmpty(input.method ?? 'runtime-metadata', 'metadata-identity-method-required'),
     detail: input.detail == null ? null : String(input.detail),
     coverage: input.coverage == null ? null : canonicalCoverage(input.coverage),
@@ -285,52 +271,10 @@ export function isLanguageRecordAuthoritative(result, record) {
   const keys = Object.keys(coverage);
   if (keys.length === 0 || keys.some((key) => !known.has(key))) return false;
 
-  let constrained = false;
-  const entityIds = coverageList(coverage.entityIds);
-  if (!completeRun && (!entityIds || entityIds.size === 0)) return false;
-  if (entityIds) {
-    constrained = true;
-    if (typeof record.entityId !== 'string' || !entityIds.has(record.entityId)) return false;
-  } else if (coverage.entityIds != null) return false;
-
-  const recordKinds = coverageList(coverage.recordKinds);
-  if (recordKinds) {
-    constrained = true;
-    if (typeof record.kind !== 'string' || !recordKinds.has(record.kind)) return false;
-  } else if (coverage.recordKinds != null) return false;
-
-  const addresses = coverageList(coverage.addresses);
-  if (addresses) {
-    constrained = true;
-    if (typeof record.address !== 'string' || !addresses.has(record.address)) return false;
-  } else if (coverage.addresses != null) return false;
-
-  const buildIdentities = coverageList(coverage.buildIdentities);
-  if (buildIdentities) {
-    constrained = true;
-    if (typeof record.buildIdentity !== 'string' || !buildIdentities.has(record.buildIdentity)) return false;
-  } else if (coverage.buildIdentities != null) return false;
-
-  const modules = coverageList(coverage.modules);
-  if (modules) {
-    constrained = true;
-    const moduleId = record.descriptor?.module ?? record.descriptor?.moduleId ?? null;
-    if (typeof moduleId !== 'string' || !modules.has(moduleId)) return false;
-  } else if (coverage.modules != null) return false;
-
-  if (coverage.module != null) {
-    constrained = true;
-    const moduleId = record.descriptor?.module ?? record.descriptor?.moduleId ?? null;
-    if (typeof coverage.module !== 'string' || !coverage.module.trim()) return false;
-    if (typeof moduleId !== 'string' || moduleId !== coverage.module.trim()) return false;
-  }
-
-  if (coverage.ecosystem != null) {
-    constrained = true;
-    if (typeof coverage.ecosystem !== 'string' || coverage.ecosystem.trim() !== identity.ecosystem) return false;
-  }
-
-  return constrained;
+  return matchesRecordCoverage(coverage, record, coverageList, {
+    requireEntityIds: !completeRun,
+    ecosystem: identity.ecosystem,
+  });
 }
 
 const CANONICAL_RECORDS = new WeakSet();
@@ -345,7 +289,7 @@ export function createLanguageMetadataRecord(input = {}) {
   if (!KIND_SET.has(kind)) fail('metadata-record-invalid-kind');
   const record = deepFreeze({
     kind,
-    entityId: strictNonEmptyString(input.entityId, 'metadata-record-entity-required'),
+    entityId: nonEmpty(input.entityId, 'metadata-record-entity-required'),
     name: optionalString(input.name, 'metadata-record-invalid-name'),
     address: input.address == null ? null : metadataAddress(input.address),
     sizeBytes: optionalSizeBytes(input.sizeBytes),
@@ -353,8 +297,8 @@ export function createLanguageMetadataRecord(input = {}) {
     providerId: nonEmpty(input.providerId, 'metadata-record-provider-required'),
     providerVersion: nonEmpty(input.providerVersion, 'metadata-record-provider-version-required'),
     ecosystem: nonEmpty(input.ecosystem ?? 'generic', 'metadata-record-ecosystem-required'),
-    buildIdentity: input.buildIdentity == null ? null : strictNonEmptyString(input.buildIdentity, 'metadata-record-invalid-build-identity'),
-    evidenceIds: [...new Set(arrayField(input.evidenceIds, 'metadata-record-evidence-ids-must-be-array').map((value) => strictNonEmptyString(value, 'metadata-record-invalid-evidence-id')))].sort(),
+    buildIdentity: input.buildIdentity == null ? null : nonEmpty(input.buildIdentity, 'metadata-record-invalid-build-identity'),
+    evidenceIds: [...new Set(arrayField(input.evidenceIds, 'metadata-record-evidence-ids-must-be-array').map((value) => nonEmpty(value, 'metadata-record-invalid-evidence-id')))].sort(),
   });
   CANONICAL_RECORDS.add(record);
   return record;

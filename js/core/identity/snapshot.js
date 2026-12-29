@@ -1,12 +1,6 @@
+import { fail, nonEmpty as required } from '../validation.js';
 import { deepFreeze, jsonSafe, stableDigest, validateCanonicalIdentityNumbers } from './index.js';
 
-function fail(code) { throw new TypeError(code); }
-function required(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 function exactRevision(value, fallback, code) {
   const resolved = value === undefined ? fallback : value;
   if (typeof resolved === 'number') {

@@ -14,6 +14,7 @@
  * ArtifactStore dependency validation does the invalidation work.
  */
 
+import { fail, nonEmpty } from '../core/validation.js';
 import { createArtifactDescriptor } from '../core/artifacts/contracts.js';
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 
@@ -54,15 +55,6 @@ export const PHASE7_DEPENDENCY_CLASSES = deepFreeze({
   'phase7.debug.facts': ['binary', 'debugIdentity', 'debugProvider'],
   'phase7.discovery.candidates': ['binary', 'loaderEvidence', 'debugIdentity', 'calleeSummaries', 'architecture'],
 });
-
-function fail(code) { throw new TypeError(code); }
-
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 
 function optional(value, code = 'phase7-artifact-invalid-optional-id') {
   if (value == null) return null;
