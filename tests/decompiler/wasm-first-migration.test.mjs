@@ -1461,6 +1461,28 @@ test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a sy
   }
 });
 
+test('REG-MACHO-DISPOSE-VENEER: one mapped B preserves the disposal argument and LR', () => {
+  // LDR X0,[X0,#8]; B local. The local entry branches straight to the stub.
+  const words = [0xf9400400, 0x1400003f];
+  function via(local) {
+    const fixture = deleteImportFixture({local});
+    words.forEach((w, i) => fixture.u32(0x1000 + i * 4, w));
+    return fixture;
+  }
+  const entry = 0x140003c0;
+  const f = via([entry]);
+  const linked = f.run({words});
+  assert.match(linked.pseudocode, /__ZdlPv\(\(void\*\)a1\[1\]\);/);
+  assert.equal(linked.lossFlags, 0);
+  const rejected = r => assert.doesNotMatch(r.pseudocode, /__ZdlPv/);
+  rejected(f.run({words, symbolFor: () => 'customDispose'}));
+  for (const local of [[0x940003c0], [entry + 1], [0xaa0103e0, entry - 1]]) {
+    rejected(via(local).run({words})); // BL, interior stub, transformed X0
+  }
+  f.u32(0x2008, 0xd61f0220); // stale stub
+  rejected(f.run({words}));
+});
+
 // REG-MACHO-MIXED-CALL: idx 621, BL local; B __ZdlPv. The local
 // target is not an import and must neither block nor inherit its prototype.
 test('REG-MACHO-MIXED-CALL: verify the stub independently of mapped callees', () => {

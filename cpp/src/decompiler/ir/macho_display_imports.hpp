@@ -13,7 +13,7 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
@@ -34,7 +34,9 @@ class MachoDisplayImports {
       rows[i].offset = rows[i].length = 0;
       rows[i].selector = nullptr;
       rows[i].format_arg = 0;
-      has_stub |= stub(rows[i].target) || selector_stub(rows[i].target);
+      if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
+          !stub(rows[i].veneer)) rows[i].veneer = 0;
+      has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
     }
     if (!has_stub) return 0;
     uint32_t total = 0;
@@ -52,6 +54,20 @@ class MachoDisplayImports {
     for (uint32_t i = 0; i < count; ++i) {
       auto& row = rows[i];
       has_selector |= selector_stub(row.target);
+      // REG-MACHO-DISPOSE-VENEER (wasm-first-migration): a bare B
+      // preserves every argument and LR. Reuse the full verified binding
+      // only for fixed, unary disposal functions, never a variadic name.
+      if (row.veneer) {
+        Row imported{};
+        imported.target = row.veneer;
+        resolve(imported);
+        if (imported.length && (symbol(imported) == "_free" || symbol(imported) == "__ZdlPv")) {
+          row.offset = imported.offset;
+          row.length = imported.length;
+          resolved = true;
+        }
+        continue;
+      }
       if (!stub(row.target)) continue;
       resolve(row);
       if (!row.length) continue;
@@ -80,6 +96,7 @@ class MachoDisplayImports {
   Library libraries_[254]{};
   Range ranges_[Parts]{};
   const uint8_t* part_[Parts]{};
+  uint64_t code_start_ = 0, code_end_ = 0;
   uint64_t image_ = 0, stubs_ = 0, data_ = 0, got_ = 0, got_end_ = 0;
   uint32_t stub_index_ = 0, got_index_ = 0, data_index_ = 0, segments_ = 0;
   struct Chain { uint32_t page_size, pages, starts; };
@@ -154,6 +171,18 @@ class MachoDisplayImports {
           if (text(s + 16, 16) != seg || addr < previous || !fits(addr, n, va + mem)) return false;
           previous = addr + n;
           const auto name = text(s, 16);
+          if (seg == "__TEXT" && name == "__text") {
+            if (code_start_ || !n || ((addr | n) & 3) || !fits(addr - va, n, bytes) ||
+                addr - va != u32(s + 48) || u32(s + 48) < end || u32(s + 56) ||
+                u32(s + 60) || u32(s + 64) != 0x80000400u) {
+              code_start_ = UINT64_MAX;
+              code_end_ = 0;
+            } else {
+              code_start_ = addr;
+              code_end_ = addr + n;
+            }
+            continue;
+          }
           if (seg == "__TEXT" && (name == "__cstring" || name == "__const")) {
             auto& r = name == "__cstring" ? literals_ : constants_;
             const auto pos = u32(s + 48);

@@ -722,7 +722,29 @@ static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uin
           (words[i] & 0xfffff81fu) == 0xd61f081fu ||
           (words[i] & 0xfffff800u) == 0xd71f0800u) return 0;
   }
-  for (uint32_t i = 0; i < n; ++i) rows[i].target = targets[i];
+  // REG-MACHO-DISPOSE-VENEER: only the instruction at the exact
+  // callee entry can establish a transparent B. Reject conflicting maps.
+  const auto& code = g_default_decomp_session.callee_code;
+  const auto& ctx = hex::decompiler::get_user_decompile_context();
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto va = rows[i].target = targets[i];
+    if (va - base < uint64_t(count) * 4 || ctx.lookup_name(va) || ctx.lookup_call_proto(va)) continue;
+    uint32_t word = 0;
+    bool found = false;
+    for (uint32_t j = 0; j < code.count; ++j) {
+      const auto& r = code.regions[j];
+      if (va < r.va || (va - r.va) / 4 >= r.count) continue;
+      const auto w = r.words[(va - r.va) / 4];
+      if (found && word != w) { word = 0; break; }
+      word = w;
+      found = true;
+    }
+    if ((word >> 26) != 5u) continue;
+    const int64_t delta = (int64_t((word & 0x3ffffffu) ^ 0x2000000u) - 0x2000000) * 4;
+    const uint64_t dst = va + delta;
+    if ((delta < 0 ? dst >= va : dst <= va) || ctx.lookup_name(dst) || ctx.lookup_call_proto(dst)) continue;
+    rows[i].veneer = dst;
+  }
   return n;
 }
 
