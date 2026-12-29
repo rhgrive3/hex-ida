@@ -13,7 +13,7 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false; };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
@@ -49,7 +49,8 @@ class MachoDisplayImports {
       rows[i].offset = rows[i].length = 0;
       rows[i].selector = nullptr;
       rows[i].format_arg = 0;
-      rows[i].class_argc = 0;
+      rows[i].class_argc = rows[i].instance_argc = 0;
+      rows[i].strong_objc = false;
       if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
           !stub(rows[i].veneer)) rows[i].veneer = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
@@ -101,6 +102,29 @@ class MachoDisplayImports {
     if (length != total + added) return 0;
     resolved |= has_selector ? added != 0 : format && format->length;
     return resolved ? length : 0;
+  }
+
+  // REG-OBJC-SDK-INSTANCE (test_objc_dispatch_display_native). Foundation
+  // NSArray.h declares +arrayWithCapacity: as instancetype and -addObject:
+  // as void(id). NSNotification.h gives +defaultCenter a typed object
+  // result and its three-argument post a void result. Never propagate an
+  // id result, an unverified ARC name or a partial set of BL sites.
+  void instance_methods(Row* rows, uint32_t count, Caller c, const bool* trusted) const {
+    if (count > batch || !c.words || !c.count || c.count > 256) return;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto& row = rows[i];
+      if (!trusted[i] || !row.selector || !row.strong_objc) continue;
+      const StringView sel(row.selector, row.length);
+      const bool array = sel == "addObject:";
+      if (!array && sel != "postNotificationName:object:userInfo:") continue;
+      const auto factory = array ? "arrayWithCapacity:" : "defaultCenter";
+      for (uint32_t f = 0; f < count; ++f) {
+        if (!trusted[f] || !rows[f].selector || !rows[f].strong_objc || rows[f].class_argc != (array ? 3 : 2) ||
+            StringView(rows[f].selector, rows[f].length) != StringView(factory)) continue;
+        if (instance_receiver(rows, count, trusted, c, f, i, array ? 4u : 28u))
+          row.instance_argc = array ? 3 : 5;
+      }
+    }
   }
 
   StringView symbol(const Row& row) const {
@@ -633,6 +657,7 @@ class MachoDisplayImports {
     const auto name = text(fixes + start, ranges_[Fixups].size - start);
     const auto lib = stub_id == UINT32_MAX ? (name == "_objc_msgSend" ? Objc : Other) : provider(name);
     if (lib == Other || !corroborated(stub_id, uint32_t((addr - got_) / 8), lib, name, bind & 255)) return;
+    row.strong_objc = lib == Objc && direct_library_[bind & 255];
     row.offset = ranges_[Fixups].offset + start;
     row.length = uint32_t(name.size());
   }
@@ -722,6 +747,95 @@ class MachoDisplayImports {
     return 0;
   }
 
+  // REG-OBJC-SDK-INSTANCE: class_receiver already checked the complete
+  // caller, its opcode subset and every incoming edge. Track the exact
+  // factory site through the ARC handshake, MOV Xd,Xm and callee-saved
+  // registers. Only non-overlapping forward CBZ diamonds are supported.
+  // A mismatched register at a merge may alias the object, so reject the
+  // whole target. Never recover object identity from memory.
+  bool instance_receiver(const Row* rows, uint32_t count, const bool* trusted, Caller c,
+                         uint32_t factory, uint32_t send, uint32_t required) const {
+    struct State { uint8_t source[31]; bool void_x0; };
+    State regs{}, saved{};
+    uint32_t join = 0, args = 0;
+    uint8_t pending = 0;
+    bool seen = false;
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto w = c.words[i];
+      DecInsn d{};
+      if (!decode_arm64_word(w, c.base + 4 * i, c.base, c.count, &d)) return false;
+      if (join == i && join) {
+        for (unsigned r = 0; r < 31; ++r)
+          if (regs.source[r] != saved.source[r]) return false;
+        regs.void_x0 |= saved.void_x0;
+        join = args = pending = 0;
+      }
+      if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ) {
+        if ((regs.void_x0 && d.rd == 0) || join || d.target_idx <= i || d.target_idx >= c.count) return false;
+        saved = regs;
+        join = d.target_idx;
+        pending = 0;
+        continue;
+      }
+      if (d.kind == DEC_RET) return seen && !regs.void_x0 && !join && i + 1 == c.count;
+      if (d.kind == DEC_BL) {
+        if (regs.void_x0) return false;
+        uint32_t k = 0;
+        while (k < count && rows[k].target != d.target_addr) ++k;
+        const bool linked = k < count && trusted[k] && rows[k].strong_objc;
+        if (k == send) {
+          if (!regs.source[0] || (args & required) != required) return false;
+          seen = true;
+        }
+        // Clang ARC, objc_retain and objc_retainAutoreleasedReturnValue
+        // always return their input. Accept the factory's untouched X0
+        // only through a direct, independently bound libobjc helper.
+        const auto name = linked && !rows[k].selector ? symbol(rows[k]) : StringView{};
+        const bool retain = name == "_objc_retainAutoreleasedReturnValue" || name == "_objc_retain";
+        // A release or escape through an unrelated call can invalidate
+        // every saved alias. Preserve roots only across verified dispatches
+        // with no tracked argument except this receiver.
+        bool escape = !linked || (k != send && regs.source[0]);
+        for (unsigned r = 1; r < 19; ++r) escape |= regs.source[r] != 0;
+        if (k == send && escape) return false;
+        if (escape) regs = {};
+        else {
+          for (unsigned r = 0; r < 19; ++r) regs.source[r] = 0;
+          regs.source[30] = 0;
+        }
+        if (pending && retain) regs.source[0] = pending;
+        regs.void_x0 = k == send;
+        pending = k == factory ? uint8_t(i + 1) : 0;
+        args = 0;
+        continue;
+      }
+      if (w == 0xaa1d03fdu) continue; // MOV X29,X29, ARC marker
+      pending = 0;
+      if (d.kind == DEC_STP || d.kind == DEC_LDP) {
+        if (regs.void_x0) return false;
+        regs = {};
+        args = 0;
+        continue;
+      }
+      if (d.rd >= 31) return false;
+      if (d.kind != DEC_LOGIC_REG && d.kind != DEC_MEM_LOAD && d.kind != DEC_ADD_IMM &&
+          d.kind != DEC_ADRP && d.kind != DEC_FP_FROM_SP && d.kind != DEC_MOVZ) return false;
+      const bool mov = (w & 0xffe0ffe0u) == 0xaa0003e0u;
+      const bool load = (w & 0xffc00000u) == 0xf9400000u;
+      const bool add = (w & 0xff800000u) == 0x91000000u;
+      if (!mov && d.rn < 31 && (load || d.kind == DEC_ADD_IMM) && regs.source[d.rn]) return false;
+      // Both instance methods return void. A later X0 use on either
+      // incoming edge contradicts this ABI unless X0 was redefined.
+      if (regs.void_x0 && ((mov && !d.rm) || ((load || d.kind == DEC_ADD_IMM) && !d.rn))) return false;
+      if (!d.rd) regs.void_x0 = false;
+      regs.source[d.rd] = mov && d.rm < 31 ? regs.source[d.rm] : 0;
+      const auto bit = 1u << d.rd;
+      args &= ~bit;
+      if (mov || load || add) args |= bit;
+    }
+    return false;
+  }
+
   // REG-OBJC-SDK-CLASS: iOS Foundation NSArray.h, NSDictionary.h and
   // NSNotification.h declare these three object-returning class methods.
   // Check a strong class bind independently of the selector and dispatch
@@ -808,6 +922,7 @@ class MachoDisplayImports {
       Row bind{};
       resolve_got(bind, load(pc + 8, p + 8, 16), UINT32_MAX);
       if (!bind.length || !bound(info, bytes, off - skip, uint32_t(slot - ref_segment_))) continue;
+      rows[i].strong_objc = bind.strong_objc;
       const auto word = u64(bytes + skip + (slot - ref_va_));
       const auto target = word & 0xfffffffffull;
       // DYLD_CHAINED_PTR_64_OFFSET, no bind, reserved bits or high8.

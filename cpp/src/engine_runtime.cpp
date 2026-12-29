@@ -805,6 +805,27 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   hex::decompiler::CallProtoEntry saved[kMachoTargets]{};
   uint32_t indices[kMachoTargets]{};
   constexpr uint8_t inferred = 2, verified = 4;
+  // REG-OBJC-SDK-INSTANCE: an explicit ABI or stale symbol at the
+  // factory or ARC helper also bars inference at dependent sends.
+  if (n <= MachoImports::batch && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
+    bool trusted[MachoImports::batch]{};
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& row = rows[i];
+      if (!row.length || !row.strong_objc) continue;
+      const auto* old = ctx.lookup_name(row.target);
+      const auto* p = ctx.lookup_call_proto(row.target);
+      if (p && (p->proto_flags != inferred || p->leaf_evidence)) continue;
+      if (!row.selector) trusted[i] = !old || hex::StringView(old) == imports.symbol(row);
+      else if (p && old) {
+        constexpr char prefix[] = "_objc_msgSend$";
+        const auto len = sizeof(prefix) - 1;
+        trusted[i] = hex::StringView(old).size() == len + row.length &&
+                     hex::StringView(old, len) == prefix &&
+                     hex::StringView(old + len) == hex::StringView(row.selector, row.length);
+      }
+    }
+    imports.instance_methods(rows, n, {words, count, base}, trusted);
+  }
   bool added[kMachoTargets]{};
   const auto refined = [&]() {
     uint32_t changed = 0;
@@ -830,17 +851,18 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         const auto* proto = ctx.lookup_call_proto(va);
         // REG-OBJC-SDK-CLASS: the classref and SDK declaration prove the
         // argument kinds only for this emission. Never override a user ABI.
-        if (rows[i].class_argc && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
+        if ((rows[i].class_argc || rows[i].instance_argc) && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
             old && hex::StringView(old) == hex::StringView(label, len) &&
             proto && proto->proto_flags == inferred && !proto->leaf_evidence) {
           using namespace hex_known_sigs;
-          const auto argc = rows[i].class_argc;
-          const uint8_t kinds[] = {PK_PTR, PK_PTR, argc == 3 ? PK_SIZE : PK_PTR, PK_PTR};
+          const auto instance = rows[i].instance_argc;
+          const auto argc = instance ? instance : rows[i].class_argc;
+          const uint8_t kinds[] = {PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR};
           const auto* entry = ctx.lookup_name_entry(va);
           if (!entry || argc < 2 || argc > sizeof(kinds)) continue;
           indices[changed] = uint32_t(proto - ctx.call_protos);
           saved[changed++] = *proto;
-          if (ctx.add_call_proto(va, argc, RET_PTR, 0, kinds, argc) != HEX_OK) continue;
+          if (ctx.add_call_proto(va, argc, instance ? RET_VOID : RET_PTR, 0, kinds, argc) != HEX_OK) continue;
           if (!entry->supplies_x1) {
             const auto index = uint32_t(entry - ctx.names);
             named_stubs[named_count++] = index;

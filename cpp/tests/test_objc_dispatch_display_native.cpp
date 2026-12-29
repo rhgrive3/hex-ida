@@ -43,7 +43,7 @@ void sdk_class_methods() {
     const auto* provider = array || dict ? "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" :
                                           "/System/Library/Frameworks/Foundation.framework/Foundation";
     const std::string label = std::string("_objc_msgSend$") + sel;
-    const auto run = [&](const char* change) {
+    const auto run = [&](const char* change, bool instance = false) {
       auto is = [&](const char* s) { return !std::strcmp(s, change); };
       hex_engine_user_ctx_reset();
       hex_engine_scratch_reset();
@@ -70,12 +70,12 @@ void sdk_class_methods() {
       segment("__TEXT", 0, 5, 4);
       section("__text", 0x1000, 128, 0x80000400);
       put(cmd+72, 12); section("__stubs", 0x2000, 12, 0x80000008);
-      section("__objc_stubs", 0x2200, 32, 0x80000400);
-      section("__objc_methname", 0x2400, 96, 2);
+      section("__objc_stubs", 0x2200, instance ? 64 : 32, 0x80000400);
+      section("__objc_methname", 0x2400, instance ? 192 : 96, 2);
       segment("__DATA_CONST", 0x4000, 3, 1);
-      section("__got", 0x4100, 8, 6);
+      section("__got", 0x4100, instance ? 16 : 8, 6);
       segment("__DATA", 0x8000, 3, 2);
-      section("__objc_selrefs", 0x8100, 8, 0x10000005);
+      section("__objc_selrefs", instance ? 0x80f8 : 0x8100, instance ? 16 : 8, 0x10000005);
       section("__objc_classrefs", 0x8108, 16, 0x10000000);
       segment("__LINKEDIT", 0xc000, 1, 0);
       for (const auto* lib : {"/usr/lib/libobjc.A.dylib", is("provider") ? "/usr/lib/libSystem.B.dylib" : provider}) {
@@ -90,15 +90,36 @@ void sdk_class_methods() {
         put(p, 24); put(p+4, 0x64000); put(p+8, 0x4000*(1+i)); put(p+20, 0x01000001);
       }
       put(0xc06c, 1); put(0xc070, (16u << 9) | 2u | (is("weak") ? 0x100u : 0u));
-      text(0xc074, "_objc_msgSend"); text(0xc084, is("class") ? "_OBJC_CLASS_$_NSArray" : owner);
+      const auto strings = instance ? 0xc078u : 0xc074u;
+      text(strings, "_objc_msgSend"); text(strings+16, is("class") ? "_OBJC_CLASS_$_NSArray" : owner);
       wide(0x4100, 1ull << 63); wide(0x8100, 0x2400 | (is("unchained") ? 0 : 2ull << 51));
       wide(0x8108, (1ull << 63) | (2ull << 51) | 1); wide(0x8110, (1ull << 63) | 1);
       text(0x2400, is("selector") ? "description" : sel);
       put(0x2200, 0xd0000021); put(0x2204, 0xf9408021); // X1 from 8100
       put(0x2208, 0xd0000010); put(0x220c, 0xf9408210); put(0x2210, 0xd61f0200);
+      // REG-OBJC-SDK-INSTANCE: a second sender consumes the result
+      // returned through the ARC handshake. Class, helper and instance
+      // selector each require independent evidence.
+      const char* action = array ? "addObject:" : "postNotificationName:object:userInfo:";
+      const std::string instance_name = std::string("_objc_msgSend$") + action;
+      if (instance) {
+        const auto* arc = is("retain") ? "_objc_retain" : is("helper") ? "_objc_retainBlock" : "_objc_retainAutoreleasedReturnValue";
+        put(0xc00c, 120); put(0xc010, 3); put(0xc060, 0x00f80001);
+        put(0xc074, (64u << 9) | (is("wrong-arc-owner") ? 2u : 1u) | (is("weak-arc") ? 0x100u : 0u));
+        text(strings+64, arc);
+        wide(0x4100, (1ull << 63) | (2ull << 51)); wide(0x4108, (1ull << 63) | 2);
+        wide(0x80f8, (2ull << 51) | 0x2460);
+        text(0x2460, is("action") ? "description" : action);
+        put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+        put(0x2220, 0xd0000021); put(0x2224, 0xf9407c21);
+        put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
+        bind(base+0x2000, is("rename") ? "other" : arc, 1, is("override") ? 0u : 2u);
+        bind(base+0x2220, instance_name.c_str(), 1);
+      }
       auto* words = reinterpret_cast<uint32_t*>(f + 0x1000);
       uint32_t n = 0;
       words[n++] = 0xa9be4ff4; words[n++] = 0xa9017bfd;
+      if (instance) words[n++] = 0xa9bf57f6; // STP X22,X21,[SP,#-16]!
       words[n++] = is("skip") ? 0xb4000040u : 0xaa0003f3u;
       words[n++] = 0xf0000034; // ADRP X20, 8000
       const auto send = [&]() {
@@ -123,6 +144,30 @@ void sdk_class_methods() {
         if (array) words[n++] = 0x528000a2; // W2 = 5
         if (dict) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
         send();
+        if (instance) {
+          words[n++] = is("replace") ? 0xaa1303e0u : 0xaa1d03fdu;
+          words[n] = 0x94000000 | (0x400 - n); // BL ARC helper
+          ++n;
+          words[n++] = i ? 0xaa0003f6u : 0xaa0003f5u; // X21 and X22
+        }
+      }
+      if (instance) {
+        if (is("join-write") || is("diamond")) words[n++] = 0xaa1303e0; // former X0 is dead
+        if (is("join-write")) {
+          words[n++] = 0xb4000053; // CBZ X19, skip replacement
+          words[n++] = 0xaa1303f5; // MOV X21,X19
+        }
+        for (int i = 0; i < (array ? 2 : 1); ++i) {
+          if (!i && array && is("diamond")) words[n++] = 0xb4000093; // CBZ X19, second send
+          words[n++] = is("no-setup") ? 0xaa1303e5u : is("escape") && !i ? 0xaa1503e2u : 0xaa1303e2u;
+          if (!array) { words[n++] = 0xaa1303e3; words[n++] = 0xaa1303e4; }
+          words[n++] = i && is("mixed") ? 0xaa1303e0u : i ? 0xaa1603e0u : 0xaa1503e0u;
+          words[n] = 0x94000000 | (0x488 - n); // BL instance stub
+          ++n;
+        }
+        if (is("result")) words[n++] = 0xaa0003f3u; // MOV X19,X0 reads a supposed void result
+        words[n++] = is("result") ? 0xaa1303e0u : 0x52800020u;
+        words[n++] = 0xa8c157f6;
       }
       words[n++] = 0xa9417bfd; words[n++] = 0xa8c24ff4; words[n++] = 0xd65f03c0;
       bind(base+0x2200, label.c_str(), 1);
@@ -152,6 +197,24 @@ void sdk_class_methods() {
       assert(!ctx.lookup_name_entry(base+0x2200)->supplies_x1);
       const auto loss = hex_engine_decompile_get_loss_flags();
       const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      if (instance) {
+        assert(ctx.lookup_call_proto(base+0x2220)->proto_flags == 2);
+        assert(!ctx.lookup_name_entry(base+0x2220)->supplies_x1);
+        if (is("") || is("retain") || is("diamond")) {
+          assert(loss == 0);
+          assert(c.find("*(uint64_t*)unk_100008108") != std::string::npos);
+          assert(c.find(is("retain") ? "_objc_retain(" : "_objc_retainAutoreleasedReturnValue(") != std::string::npos);
+          const auto* call = array ? " addObject:self];" : " postNotificationName:self object:self userInfo:self];";
+          const auto first = c.find(call);
+          assert(first != std::string::npos);
+          if (array) assert(c.find(call, first+1) != std::string::npos);
+          assert(c.find("__hex_unknown_post_call") == std::string::npos);
+          assert(c.find("return 1;") != std::string::npos);
+        } else {
+          assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+        }
+        return;
+      }
       if (is("") || is("join")) {
         assert(loss == 0);
         assert(c.find("*(uint64_t*)unk_100008108") != std::string::npos);
@@ -165,6 +228,12 @@ void sdk_class_methods() {
 
     };
     for (const auto* c : {"", "class", "provider", "weak", "weak-library", "unchained", "selector", "stale", "skip"}) run(c);
+    if (!dict) {
+      for (auto* c : {"", "retain", "result", "no-setup", "override", "class", "helper", "weak-arc",
+                      "wrong-arc-owner", "action", "rename", "replace", "join-write"})
+        run(c, true);
+      if (array) { run("mixed", true); run("escape", true); run("diamond", true); }
+    }
     if (array) run("different");
     if (dict) { run("join"); run("use"); }
   }
