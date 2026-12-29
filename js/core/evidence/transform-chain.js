@@ -4,7 +4,7 @@
  * It checks a bounded dependency DAG and asks the existing host checker registry
  * to replay each relation against its canonical fragments/observables.
  */
-import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../identity/index.js';
+import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness, sameIdentityData } from '../identity/index.js';
 import { assertWorldScope, assertAssumptionSet } from '../identity/world.js';
 import { snapshotContractData, recordFields, exactString, exactEnum, stringSet, contractFail } from '../identity/structured.js';
 import { assertScopedAnalysisWork } from '../budgets/scoped-work.js';
@@ -15,8 +15,6 @@ export const TRANSFORM_COMPOSITION_SCHEMA = 'scoped-transform-composition/v1';
 export const TRANSFORM_COMPOSITION_VERSION = '1.0.0';
 const SEMANTIC_CHECK_LEVELS = new Set(['derivation-checked', 'solver-validated', 'independent-proof-checked']);
 const CHECK_RANK = Object.freeze({ 'derivation-checked': 1, 'solver-validated': 2, 'independent-proof-checked': 3 });
-const equalData = (a, b) => stableStringify(a) === stableStringify(b)
-  && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 
 /** Opaque IDs refer to canonical footprint/environment artifacts, not AST text. */
 export function normalizeTransformObservables(value) {
@@ -154,8 +152,8 @@ export async function explainTransformChain(request, { world, assumptions, snaps
   const observable = chain[0]?.observable ?? null;
   for (let index = 0; index < chain.length; index++) {
     const node = chain[index];
-    if (!equalData(node.observable, observable)) remaining.add('observable-contract-changed-between-passes');
-    if (index && !equalData(chain[index - 1].after, node.before)) remaining.add('transform-fragment-chain-disconnected');
+    if (!sameIdentityData(node.observable, observable)) remaining.add('observable-contract-changed-between-passes');
+    if (index && !sameIdentityData(chain[index - 1].after, node.before)) remaining.add('transform-fragment-chain-disconnected');
     if (node.claim === 'refines') remaining.add('refinement-does-not-establish-symmetric-equivalence');
     if (node.observable.termination === 'unproved') remaining.add('termination-observable-unproved');
   }

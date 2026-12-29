@@ -9,13 +9,11 @@ import { createEscapeRecord, ESCAPE_ANALYZER_VERSION } from '../summary/escape.j
 import { assertCanonicalQueryProjection } from '../query/semantic/projection.js';
 import { assertWorldScope, assertAssumptionSet } from '../../core/identity/world.js';
 import { assertScopedAnalysisWork } from '../../core/budgets/scoped-work.js';
-import { createEntityId, deepFreeze, stableStringify, stableDigest, lossyTypeWitness } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, stableStringify, stableDigest, lossyTypeWitness, sameIdentityData } from '../../core/identity/index.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, stringSet, unsignedAddress, contractFail } from '../../core/identity/structured.js';
 
 export const SCOPED_OBJC_BLOCK_VERSION = '1.0.0';
 export const SCOPED_OBJC_BLOCK_SCHEMA = 'scoped-objc-block-capture-view/v1';
-const sameData = (a, b) => stableStringify(a) === stableStringify(b)
-  && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 const digest = (value) => stableDigest({ value, typed: lossyTypeWitness(value) });
 const PREFIX = new Map([[0, 8], [8, 4], [12, 4], [16, 8], [24, 8]]);
 
@@ -73,7 +71,7 @@ export async function queryObjcBlockCaptures(request, { world, assumptions, snap
     || binding.snapshotId !== snapshotId || binding.binaryId !== projection.inputIdentity.binaryId
     || binding.functionId !== projection.functionId || binding.projectionId !== projection.id || binding.blockValueId !== blockValueId
     || !projection.inputIdentity.producerArtifactId || binding.producerArtifactId !== projection.inputIdentity.producerArtifactId
-    || !sameData(binding.ownerDigests, projection.inputIdentity.ownerDigests)) contractFail('objc-block-canonical-source-binding');
+    || !sameIdentityData(binding.ownerDigests, projection.inputIdentity.ownerDigests)) contractFail('objc-block-canonical-source-binding');
   exactString(binding.ownerRevision, 'objc-block-owner-revision');
   if (world.profile.addressBits !== 64 || !Array.isArray(input.fields) || input.fields.length > 128
     || !Array.isArray(input.escapeRecords) || input.escapeRecords.length > 256) contractFail('objc-block-supported-profile-or-budget');
@@ -99,7 +97,7 @@ export async function queryObjcBlockCaptures(request, { world, assumptions, snap
     const id = exactString(raw.id, 'objc-block-escape-record-id');
     if (escapeIds.has(id)) contractFail('objc-block-duplicate-escape-reference'); escapeIds.add(id);
     const record = createEscapeRecord(raw.record);
-    if (!sameData(record, raw.record)) contractFail('objc-block-noncanonical-escape-record');
+    if (!sameIdentityData(record, raw.record)) contractFail('objc-block-noncanonical-escape-record');
     const siteReference = record.siteId === null ? null : projection.entityReference('semantic-ir', record.siteId);
     escapeRecords.push({ id, record, siteReference, sourceBinding: siteReference ? 'canonical-site-reference' : 'site-unavailable',
       authority: 'existing-summary-declaration-not-new-escape-proof', lifetime: 'unknown', threadOrder: 'unknown' });
@@ -152,7 +150,7 @@ export function nativeObjcBlockContext(projection, demand, blockValueId, { world
     const ids = new Set((demand.ranges?.bindings ?? []).filter(row => row.semanticValueId === valueId || row.semanticSsaValueId === valueId).map(row => row.localId));
     const facts = (demand.ranges?.values ?? []).filter(row => ids.has(row.localId) && row.completeness === 'complete'
       && !row.conditionalOn?.length && row.fact?.bits === widthBits && row.fact?.constant != null);
-    if (!facts.length || facts.some(row => !sameData(row.fact, facts[0].fact))) return null;
+    if (!facts.length || facts.some(row => !sameIdentityData(row.fact, facts[0].fact))) return null;
     const rawVal = facts[0].fact.constant.value;
     try {
       const parsed = typeof rawVal === 'bigint' ? rawVal : BigInt(rawVal);

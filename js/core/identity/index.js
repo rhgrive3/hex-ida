@@ -943,6 +943,13 @@ export function lossyTypeWitness(value, path = '', seen = null, out = null, dept
   return path === '' ? (out && out.length ? out : null) : (out ?? []);
 }
 
+// #1283: the canonical form alone can collapse e.g. 1n and '1'.
+// See tests/phase10/identity/entity-id-type-preservation.test.mjs.
+export function sameIdentityData(a, b) {
+  return stableStringify(a) === stableStringify(b)
+    && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
+}
+
 export function createEntityId(input = {}) {
   const witness = lossyTypeWitness(input.identity);
   return typedId('entity', {

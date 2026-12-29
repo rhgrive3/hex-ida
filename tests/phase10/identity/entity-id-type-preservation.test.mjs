@@ -15,10 +15,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createEntityId, lossyTypeWitness } from '../../../js/core/identity/index.js';
+import { createEntityId, lossyTypeWitness, sameIdentityData } from '../../../js/core/identity/index.js';
 
 const BASE = Object.freeze({ binaryId: `bin_sha256_${'00'.repeat(32)}`, kind: 'demo' });
 const idFor = (identity) => createEntityId({ ...BASE, identity });
+
+test('identity comparisons require both canonical content and original types', () => {
+  assert.equal(sameIdentityData({ a: 1n, b: 2 }, { b: 2, a: 1n }), true);
+  assert.equal(sameIdentityData({ a: 1n }, { a: '1' }), false);
+  assert.equal(sameIdentityData({ a: 1n }, { a: 2n }), false);
+  assert.equal(sameIdentityData(new Uint8Array([1, 2]), [1, 2]), false);
+  assert.equal(sameIdentityData([, 1], [null, 1]), false);
+});
 
 test('P10 entity identity: a BigInt never aliases its decimal string', () => {
   assert.notEqual(idFor(1n), idFor('1'), 'bigint vs string must not collide (#1283)');

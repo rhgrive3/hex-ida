@@ -9,14 +9,12 @@ import { assertSetEnvelope } from '../core/evidence/set-envelope.js';
 import { assertQualifiedJudgment } from '../core/evidence/scoped.js';
 import { assertWorldScope, assertAssumptionSet } from '../core/identity/world.js';
 import { assertScopedAnalysisWork } from '../core/budgets/scoped-work.js';
-import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../core/identity/index.js';
+import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness, sameIdentityData } from '../core/identity/index.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, stringSet, unsignedAddress, contractFail } from '../core/identity/structured.js';
 
 export const RUNTIME_RECONCILIATION_SCHEMA = 'scoped-runtime-reconciliation/v1';
 export const RUNTIME_RECONCILIATION_VERSION = '1.0.0';
 export const RUNTIME_ADDRESS_SET_DOMAIN = 'arm64-static-code-addresses/v1';
-const sameData = (a, b) => stableStringify(a) === stableStringify(b)
-  && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 
 export function scopedStaticAddress(value, world) {
   assertWorldScope(world);
@@ -57,7 +55,7 @@ function admittedObservation(judgment, observationId, proposition, world, assump
   assertQualifiedJudgment(judgment);
   return judgment.world === world.id && judgment.assumptions === assumptions.id && judgment.subject === observationId
     && judgment.quantifier === 'some-witnessed-execution' && ['exact', 'sound-underapprox'].includes(judgment.precision)
-    && judgment.executionStatus === 'completed' && judgment.obligations.length === 0 && sameData(judgment.value, proposition);
+    && judgment.executionStatus === 'completed' && judgment.obligations.length === 0 && sameIdentityData(judgment.value, proposition);
 }
 
 export async function queryRuntimeReconciliation(request, { world, assumptions, snapshotId, work,
@@ -126,7 +124,7 @@ export async function queryRuntimeReconciliation(request, { world, assumptions, 
     recordFields(supplied, ['event', 'address'], 'runtime-observation-envelope-fields');
     // Reuse the event owner, then require that normalization changed no field.
     const event = createRuntimeEvent(supplied.event);
-    if (!sameData(event, supplied.event) || event.eventId !== eventId || event.runtimeSessionId !== runtimeSessionId
+    if (!sameIdentityData(event, supplied.event) || event.eventId !== eventId || event.runtimeSessionId !== runtimeSessionId
       || event.providerId !== binding.providerId || event.providerVersion !== binding.providerVersion
       || event.sessionEpoch !== binding.sessionEpoch) contractFail('runtime-observation-event-binding');
     const address = supplied.address;
@@ -179,7 +177,7 @@ export async function queryRuntimeReconciliation(request, { world, assumptions, 
       admitted = admittedObservation(judgment, observationId, proposition, world, assumptions);
     }
     const memberId = scopedStaticAddressMemberId(staticAddress, world);
-    const subjectMatches = targetSubject !== null && subject !== null && sameData(targetSubject, subject);
+    const subjectMatches = targetSubject !== null && subject !== null && sameIdentityData(targetSubject, subject);
     const comparison = targetEnvelopeId === null ? 'not-requested' : !subjectMatches ? 'callsite-subject-not-bound-to-static-envelope'
       : upperIds === null ? 'static-upper-bound-unqualified-or-top'
       : upperIds.has(memberId) ? 'not-refuted-by-this-observation'
