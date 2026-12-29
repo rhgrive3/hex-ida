@@ -196,17 +196,20 @@ async function findings() {
         app.autoReport = { ...app.autoReport, report: { ...app.autoReport.report, strings,
           goals: goals.map(lead), pinned: [], confirmed: [] } };
       });
-      await go(page, '/results?leads');
-      await results.locator('details.auto-secondary[open] button.ui-list-row').first().waitFor();
-      assert.equal(await results.locator('.ui-result-jump').count(), 0);
-      // REG-LEAD-CLUE: the row says why, below the place and not over it.
-      const lead = results.locator('details.auto-secondary[open] button.ui-list-row').first();
-      const parts = await lead.evaluate((el) => ['title', 'subtitle'].map((n) => el.querySelector(`.ui-list-row-${n}`))
-        .concat(el.querySelector('.ui-finding-clue')).map((n) => { const r = n.getBoundingClientRect(); return [n.textContent, r.top, r.bottom]; }));
-      assert.match(parts[2][0], /波動耐性:%d %d%%/);
-      assert.ok(parts[0][2] <= parts[1][1] + 1 && parts[1][2] <= parts[2][1] + 1, JSON.stringify(parts));
-      assert.equal(await results.locator('details.auto-secondary[open]').count(), 1);
-      await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+      try {
+        await go(page, '/results?leads');
+        await results.locator('details.auto-secondary[open] button.ui-list-row').first().waitFor();
+        assert.equal(await results.locator('.ui-result-jump').count(), 0);
+        // REG-LEAD-CLUE: the row says why, below the place and not over it.
+        const lead = results.locator('details.auto-secondary[open] button.ui-list-row').first();
+        const parts = await lead.evaluate((el) => ['title', 'subtitle'].map((n) => el.querySelector(`.ui-list-row-${n}`))
+          .concat(el.querySelector('.ui-finding-clue')).map((n) => { const r = n.getBoundingClientRect(); return [n.textContent, r.top, r.bottom]; }));
+        assert.match(parts[2][0], /波動耐性:%d %d%%/);
+        assert.ok(parts[0][2] <= parts[1][1] + 1 && parts[1][2] <= parts[2][1] + 1, JSON.stringify(parts));
+        assert.equal(await results.locator('details.auto-secondary[open]').count(), 1);
+      } finally {
+        await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+      }
     });
     await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
       await page.evaluate(() => {

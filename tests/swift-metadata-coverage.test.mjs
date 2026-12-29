@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { getFallbackCount } from '../js/core/wasm-telemetry.js';
 import assert from 'node:assert/strict';
 import { machOPointerImport, parseChainedBindingSites, resolveMachOPointer } from '../js/binary/macho-dyld.js';
 import { ByteView } from '../js/binary/reader.js';
@@ -57,6 +58,7 @@ test('REG-SWIFT-EXTERNAL-PROTOCOL: a pointer without a proven import stays an in
     assert.equal(model.completeness.conformances.complete, false);
     assert.equal(model.coverage.complete, false);
   }
+  assert.ok(getFallbackCount('swift:resolve_import_error') > 0, 'a failed lookup is counted');
   await assert.rejects(swift().build({ resolveImport:async () => { throw new DOMException('stop', 'AbortError'); } }), { name:'AbortError' });
 });
 

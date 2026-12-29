@@ -3,6 +3,7 @@ import { pagedReader } from './objc-legacy.js';
 import { parseSwiftGenericContext, parseSwiftCaptureSection } from './swift-context.js';
 import { demangleSymbol } from './analysis/types/core/symbol-demangler.js';
 import { swiftInspectMetadataAccessorBatch } from './core/hex-engine-bridge.js';
+import { recordFallback } from './core/wasm-telemetry.js';
 
 const MAX_NAME = 512;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -494,7 +495,7 @@ async function readPointerImport(read,address,options={}) {
   if(cache?.has(key))return cache.get(key);
   let name=null;
   const b=await exact(read,address,pointerBytes);
-  if(b){try{const v=await options.resolveImport(pointerBytes===4?BigInt(u32(b,0)):u64(b),{address:BigInt(address)});if(typeof v==='string'&&v)name=v;}catch(error){if(isCancellationError(error))throw error;}}
+  if(b){try{const v=await options.resolveImport(pointerBytes===4?BigInt(u32(b,0)):u64(b),{address:BigInt(address)});if(typeof v==='string'&&v)name=v;}catch(error){if(isCancellationError(error))throw error;recordFallback('swift:resolve_import_error',error);}}
   cache?.set(key,name);
   return name;
 }

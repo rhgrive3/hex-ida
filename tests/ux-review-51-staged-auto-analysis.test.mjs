@@ -1580,7 +1580,7 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(finalStaged.overviewFailed, false);
 
   // REG-OVERVIEW-FAILURE: a failed overview keeps every index and is
-  // visible. A rerun clears it, and a stop for another file is no failure.
+  // visible. A rerun clears it, and a stop by the user is no failure.
   const rerun = async run => {
     const retry = app._buildV6AutoProviders(1, 0);
     retry.runAutoOverview = run;
@@ -1594,6 +1594,19 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(failed.status, 'done');
   assert.equal(failed.recoveredNamesSummary.named, 2);
   assert.equal((await rerun(async () => ({ ready: true }))).overviewFailed, false);
+  const stopped = Promise.withResolvers();
+  const stop = app._buildV6AutoProviders(1, 0);
+  stop.cachedStagedAnalysis = null;
+  stop.runAutoOverview = async ({ signal }) => {
+    const { staged } = app.v6.getAutoAnalysisState();
+    app.v6.cancelAutoAnalysis({ resetState: false });
+    setImmediate(() => stopped.resolve([signal.aborted, staged, app.v6.getAutoAnalysisState().staged]));
+    signal.throwIfAborted();
+  };
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
+  const [aborted, ...states] = await stopped.promise;
+  assert.equal(aborted, true);
+  assert.deepEqual(states.map(staged => staged.overviewFailed), [false, false]);
 
   // Sample sessions must keep overview manual (sampleOpen === true).
   app.sampleOpen = true;
