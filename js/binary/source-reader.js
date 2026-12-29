@@ -326,7 +326,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   // records. Use the ordinary miss path so every read still counts and
   // observes cancellation, source read limits and already-cached holes.
   if (options.prefetch !== false && parserOptions?.prefetch !== false) {
-    sparse.prefetchRange = (start, length) => {
+    sparse.prefetchRange = (start, length, reserveReads = 0) => {
       if (cacheBudgetExhausted || evictionCount || length <= 0n || start < 0n
           || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
       const spans = sparse.missingSpans(start, start + length);
@@ -339,7 +339,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
         bytes += size;
         requests += Math.ceil(size / readSize);
       }
-      if (bytes > maxCachedBytes - cachedBytes || requests > maxReads - reads) return false;
+      if (bytes > maxCachedBytes - cachedBytes || requests + reserveReads > maxReads - reads) return false;
       throw new SourceRangeMissingError(start, length, true);
     };
   }
@@ -456,6 +456,12 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
             if (reads === 1 && pending.readAhead && cursor === pending.offset && requestLimit === budgetRemaining) {
               const needed = Math.max(wantedByParser, pending.length, desiredRead - pending.readAhead);
               requestLimit = Math.min(requestLimit, needed);
+            }
+            // #10239 (large-file-stability): a pending 42-byte .shstrtab
+            // with zero prior read-ahead must not consume the next table's
+            // entire window. Keep the last permitted read unrestricted.
+            if (reads === 1 && reads < maxReads && !pending.readAhead && cursor === pending.offset) {
+              requestLimit = Math.min(requestLimit, Math.max(wantedByParser, pending.length, budgetRemaining - desiredRead));
             }
             // REG-ELF-WHOLE-GAP (tests/performance/large-file-stability.test.mjs):
             // With e_phoff=0x600, shifting a 1024-byte window left from

@@ -654,7 +654,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     const stamp = cached && DISCOVERY_ONLY_GRAPHS.get(cached);
     if (stamp && stamp.appId === sourceObjectId(app) && stamp.mapKey === cacheKey && app.programKey === key
         && stamp.symbols === app.symbols && stamp.discovery === discovery
-        && discovery?.attempted === true && discovery.complete === false
+        && (discovery?.attempted === true || discovery?.byteDeferred === true) && discovery.complete === false
         && discovery.discoveryKey === stamp.discoveryKey && app.symbols.functionStartsComplete !== true
         && cached.completeness?.reasons?.length === 1
         && cached.completeness.reasons[0] === 'function-discovery-incomplete'
@@ -735,7 +735,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     // pin: the next caller retries and can upgrade to complete (#5312).
     entry.retryableIncomplete = program?.completeness?.complete === false
       && program?.unsupported !== true && program?.refsCapped !== true && program?.callsCapped !== true;
-    if (discovery?.attempted === true && discovery.complete === false && discovery.discoveryKey
+    if ((discovery?.attempted === true || discovery?.byteDeferred === true) && discovery.complete === false && discovery.discoveryKey
         && failures.length === 1 && failures[0] === 'function-discovery-incomplete'
         && program.completeness?.reasons?.length === 1 && !program.unsupported
         && !program.callsCapped && !program.refsCapped && scans.length === regions.length) {

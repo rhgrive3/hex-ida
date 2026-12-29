@@ -362,7 +362,7 @@ export function autoFunctions(o, goal, ranked) {
       sources.push(source);
       // A strings getter can also edit its own reasons. Finish those first.
       if (list.length===1 && rows.length) flush();
-      return {name,details,strings:c.strings || [],vendor:encodeVendor(c.vendor),
+      return {name,details,strings:c.strings || [],vendor:encodeVendor(c.vendor,flags),
         role:details.flags,hits:[],reasons:reasons[group]};
     });
     if (rows.length) flush();
@@ -526,7 +526,7 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
 
 export function autoLocationSeeds(goal, ranked) {
   const flags = goalFlags(goal,null,presetScopeLexicon.values.has(goal.id));
-  return batch(mode.location,ranked.map(c => [encodeVendor(c?.vendor)]),[flags]).selected.map(({i}) => ranked[i]);
+  return batch(mode.location,ranked.map(c => [encodeVendor(c?.vendor,flags)]),[flags]).selected.map(({i}) => ranked[i]);
 }
 
 function windowRows(starts, anchor) {

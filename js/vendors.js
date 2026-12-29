@@ -36,7 +36,7 @@ const TWO_CHAR_CORROBORATION_PATTERNS = [
     { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
     { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaigns?|Api|Config|User)/ },
   ];
-const VENDOR_PATTERNS = [
+const RANK_PATTERNS = [
   { vendor: 'IronSource LevelPlay', kind: 'ads', re: /levelplay|LPM_AD_FORMAT_|\bLPM[A-Z]/i },
   { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|IS_AD_UNIT_|\bIS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)[A-Z]/i },
   { vendor: 'Apple Swift/Foundation', kind: 'system', re: /^_?\$s(?:10Foundation|7SwiftUI|5UIKit|12CoreGraphics|7Combine|10ObjectiveC|8Dispatch|So\d+|ST|s\d+)/, textRe: /NSFoundation|SwiftUI/i },
@@ -282,8 +282,11 @@ function buildPrefilter(patterns, forText) {
   };
 }
 
-const NAME_PREFILTER = buildPrefilter(VENDOR_PATTERNS, false);
-const TEXT_PREFILTER = buildPrefilter(VENDOR_PATTERNS, true);
+// #10244 (vendors-cpp-libs, wasm-auto-rank): std::vector is relevant
+// to ranking noise but is not a third-party SDK or a training example.
+const VENDOR_PATTERNS = RANK_PATTERNS.filter(p => p.kind !== 'stdlib');
+const NAME_PREFILTER = buildPrefilter(RANK_PATTERNS, false);
+const TEXT_PREFILTER = buildPrefilter(RANK_PATTERNS, true);
 
 function prefixesOf(name) {
   if (typeof name !== 'string') return [];
@@ -319,7 +322,7 @@ function matchPattern(name, opts) {
   const forText = !!(opts && opts.forText);
   const pf = forText ? TEXT_PREFILTER : NAME_PREFILTER;
   if (pf && !(pf.ci && pf.ci.test(s)) && !(pf.cs && pf.cs.test(s))) return null;
-  for (const p of VENDOR_PATTERNS) {
+  for (const p of opts?.ranking ? RANK_PATTERNS : VENDOR_PATTERNS) {
     const rx = forText && p.textRe ? p.textRe : p.re;
     if (rx.test(s)) return { vendor: p.vendor, kind: p.kind, via: 'name' };
   }
@@ -543,8 +546,8 @@ export function classFromSymbol(name) {
  * 当てるのは第 1 段階（誰が見ても分かる名前）だけ。接頭辞での推測はここではしない
  * ——「文字列の中にたまたま `IS` が入っていた」で SDK 扱いされては困るため。
  */
-export function vendorInText(text) {
-  const direct = matchPattern(text, { forText: true });
+export function vendorInText(text, { ranking = false } = {}) {
+  const direct = matchPattern(text, { forText: true, ranking });
   return direct ? Object.assign({ confidence: 'high' }, direct) : null;
 }
 
@@ -650,6 +653,9 @@ const LEARNED = new WeakMap();
 
 /** クラス表（FieldIndex）から、学習済みの見分け方を取る。表が無ければ null。 */
 const AUTO_LEARNED = new WeakMap();
+export function rankVendorBatch(names, learned, mode = 5) {
+  return vendorBatch(names, learned, mode, RANK_PATTERNS, VENDOR_PREFIXES);
+}
 export function autoVendorBatch(names, learned, mode = 5) {
   return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
 }
@@ -700,10 +706,10 @@ export function vendorsOf(fields, { autoWasm = false } = {}) {
  * @param {string} className
  * @param {object} [learned] learnVendors の結果（あると精度が上がる）
  */
-export function vendorOf(className, learned) {
+export function vendorOf(className, learned, { ranking = false } = {}) {
   if (typeof className !== 'string' || !className) return null;
   const name = className;
-  const direct = matchPattern(name);
+  const direct = matchPattern(name, { ranking });
   if (direct) return Object.assign({ confidence: 'high' }, direct);
   if (learned) {
     const mod = swiftModuleOf(name);

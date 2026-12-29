@@ -405,3 +405,31 @@ test('REG-DISCOVERY-REFRESH: the staged graph also retries and honors a newly ca
   assert.equal(app.program.callersOf(seeds[1]).complete, false);
   assert.deepEqual(app.program.completeness.reasons, ['text:call-budget']);
 });
+
+test('#10239 program-only checkpoints match exhaustive live starts', () => {
+  const app = seededApp(text);
+  const checkpoint = programCheckpoint('exhaustive');
+  assert.ok(applyAppAnalysisState(app, checkpoint));
+  delete checkpoint.symbols;
+  assert.ok(applyAppAnalysisState(app, checkpoint));
+  assert.equal(app.programScan.completeness.complete, true);
+  checkpoint.programScan.exhaustiveStarts[0]++;
+  assert.ok(applyAppAnalysisState(app, checkpoint));
+  assert.equal(app.programScan.completeness.complete, false);
+});
+
+test('#10239 permanent byte cap keeps one partial graph for identical requests', async () => {
+  const region = { ...text, size:128n * 1024n * 1024n };
+  let scans = 0;
+  const app = seededApp(region, {
+    guessFunctions() { assert.fail("byte cap must prevent discovery"); },
+    scanProgram() { scans++; return scannedRegion(); },
+  });
+  installDemandDrivenAnalysis(app);
+  installSharedAppArtifacts(app);
+  const first = await app.ensureProgram();
+  assert.deepEqual(first.completeness.reasons, ['function-discovery-incomplete']);
+  const second = await app.ensureProgram();
+  assert.equal(scans, 1);
+  assert.equal(first, second);
+});
