@@ -130,7 +130,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   }
   // REG-EXPLORER-SIZE: a text filter (or a discarded malformed row)
   // can hide intervening starts. Only unfiltered neighbours bound a gap.
-  estimateFunctionSizes(rows, sizeRegions(app), followingStart, !q && !invalidRows);
+  estimateFunctionSizes(rows, sizeRegions(app), app.symbols, followingStart, !q && !invalidRows);
   return attachQueryStatus(rows, result);
 }
 
@@ -241,7 +241,19 @@ function boundedFunctionSize(addr, size, regions, regionEndAt) {
   return end != null && bytes != null && bytes >= 0n && bytes <= end - addr ? size : null;
 }
 
-function estimateFunctionSizes(entries, regions, followingStart = null, allowEstimate = true) {
+// #10247: SymbolIndex rejects 0x1010..0x1110 in a section ending at
+// 0x1030. The next start at 0x1020 must not turn it into a 16-byte hint.
+// Only missing/zero ends permit an estimate (explorer-query-regressions.mjs).
+function hasDeclaredExtent(symbols, addr, index) {
+  if (!symbols?.funcEnds || !symbols.funcs) return false;
+  // Pages and sorted search rows need not line up with the full index.
+  if (symbols.funcs[index] !== addr) index = symbols._floorFuncs?.(addr);
+  if (index == null || symbols.funcs[index] !== addr) return false;
+  const end = toBigAddr(symbols.funcEnds[index]);
+  return end != null && end > addr;
+}
+
+function estimateFunctionSizes(entries, regions, symbols, followingStart = null, allowEstimate = true) {
   const regionEndAt = regionEndLookup(regions);
   const estimate = gapEstimator(regions, regionEndAt);
   let next = 1;
@@ -252,7 +264,7 @@ function estimateFunctionSizes(entries, regions, followingStart = null, allowEst
       if (row.size == null && 'sortSizeNum' in row) row.sortSizeNum = -1;
       continue;
     }
-    if (!allowEstimate) continue;
+    if (!allowEstimate || hasDeclaredExtent(symbols, row.addr, i)) continue;
     if (next <= i) next = i + 1;
     while (next < entries.length && entries[next].addr === row.addr) next++;
     const gap = estimate(row.addr, entries[next]?.addr ?? followingStart);
@@ -275,7 +287,7 @@ export function functionSizeLookup(app) {
     const start = toBigAddr(fn?.start);
     const end = toBigAddr(fn?.end);
     if (start != null && end != null && end > start) return { size:boundedFunctionSize(start, end - start, regions, regionEndAt) };
-    if (start !== addr) return { size:null };
+    if (start !== addr || hasDeclaredExtent(symbols, addr, fn.index)) return { size:null };
     // REG-EXPLORER-SIZE: functionAt may pick the first of several aliases.
     // Match the index's next distinct start, including in Saved and Edited.
     let next;
@@ -384,7 +396,7 @@ async function getFunctionSearchIndex(app, signal) {
   }
   if (namesByAddr) entries.sort(compareAddrBig);
   const regions = sizeRegions(app);
-  estimateFunctionSizes(entries, regions);
+  estimateFunctionSizes(entries, regions, symbols);
   functionSearchCache.set(symbols, { gen, entries, regions, funcs, length:n, ends });
   return entries;
 }
