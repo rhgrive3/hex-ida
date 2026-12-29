@@ -102,7 +102,9 @@ export class StateKeyScan {
     if (this.starts && this.complete) {
       const from = this.textVa + BigInt(this.size), to = textEnd(regions, this.textVa);
       const beyond = raw => { const va = big(raw); return va != null && va >= from && va < to; };
-      if (from < to && Array.prototype.some.call(symbols.funcs, beyond)) { this.complete = false; this.gaps.bytes = Number(to - from); }
+      // A tail stops at 64 MiB. The rest is a gap even if no known function
+      // starts there; up to three bytes behind the last whole word are not.
+      if (from < to && (this.tail && to - from > 3n || Array.prototype.some.call(symbols.funcs, beyond))) { this.complete = false; this.gaps.bytes = Number(to - from); }
     }
   }
   get usable() { return !!(this.starts?.length && this.shared); }

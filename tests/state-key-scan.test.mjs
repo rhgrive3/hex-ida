@@ -256,6 +256,13 @@ test('REG-STATE-KEY-TAIL: code behind the 32 MiB window is scanned, also across 
   const all = await collectStateKeys({ ...input, codeTail });
   assert.equal(all.complete, true);
   assert.ok(all.items.find(item => item.key === 'karma')?.uses.some(use => use.addr === move(own.at.get('earn')) && use.updates));
+  // The tail has a limit of its own (64 MiB). What follows it stays a gap,
+  // whether a known function starts there or not.
+  const shorter = await collectStateKeys({ ...input, codeTail:codeTail.subarray(0, earn - 4096) });
+  assert.deepEqual([shorter.complete, shorter.gaps?.bytes], [false, own.codeBytes.length - earn]);
+  const known = funcs.filter(va => va < move(own.at.get('earn')));
+  const unknown = await collectStateKeys({ ...input, codeTail:codeTail.subarray(0, earn - 4096), symbols:{ funcs:known, functionCount:known.length } });
+  assert.deepEqual([unknown.complete, unknown.gaps?.bytes], [false, own.codeBytes.length - earn]);
   // A truncated file has no usable tail, so the gap above stays.
   app.backend.file = file.slice(0, file.size - 4);
   assert.equal(await readCodeTail(app, own.textVa, MAX_CODE_BYTES), null);

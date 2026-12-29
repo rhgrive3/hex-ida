@@ -26,15 +26,25 @@ test('an analyzer that uses its whole time limit is stopped after 54 functions',
   let clock = now();
   Date.now = () => clock;
   try {
-    await run(120, async addr => { opened.add(addr); clock += 1499; return { instructions: [] }; });
+    await run(120, async addr => { opened.add(addr); clock += 1501; return { instructions: [] }; });
   } finally { Date.now = now; }
   assert.equal(opened.size, 54);
 });
 
-test('an explicit limit still counts functions, not the time others used', async () => {
+test('the speed of the machine does not decide how many functions are checked', async () => {
+  const opened = new Set(), now = Date.now;
+  let clock = now();
+  Date.now = () => clock;
+  try {
+    await run(480, async addr => { opened.add(addr); clock += 400; return { instructions: [] }; });
+  } finally { Date.now = now; }
+  assert.equal(opened.size, 480);
+});
+
+test('an explicit limit still counts functions, not the timeouts of others', async () => {
   const opened = new Set(), shapes = new Map(), now = Date.now;
   let clock = now();
-  const analyze = async addr => { opened.add(addr); clock += 1499; return { instructions: [] }; };
+  const analyze = async addr => { opened.add(addr); clock += 1501; return { instructions: [] }; };
   Date.now = () => clock;
   try {
     await run(4, analyze, shapes);
