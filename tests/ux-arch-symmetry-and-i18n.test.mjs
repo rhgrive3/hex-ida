@@ -19,12 +19,24 @@ test('file warnings translate known messages across banner, file sheet and toast
   const prev = lang();
   try {
     const warning = 'segment 4 uses unsupported pointer format 37';
+    const indirectWarning = (index) => `Mach-O indirect symbol index ${index} has no usable LC_SYMTAB record`;
+    const aggregate = 'Mach-O has 4176 indirect symbol entries without a usable LC_SYMTAB record';
+    const unrelated = 'Mach-O indirect symbol index 7 lies beyond the table';
     setLang('ja');
     assert.match(plainWarningText(warning), /セグメント 4.*ポインタ形式 37/);
     assert.match(friendlyWarning(warning), /ポインタ形式 37/);
+    for (const index of ['0', '7', '4294967295']) {
+      const detail = `Mach-O の間接シンボル（インデックス ${index}）に対応する有効な LC_SYMTAB エントリがありません。`;
+      assert.equal(plainWarningText(indirectWarning(index)), detail);
+      assert.ok(friendlyWarning(indirectWarning(index)).endsWith(detail));
+    }
+    assert.match(plainWarningText(aggregate), /Mach-O の間接シンボル 4[,.\s]?176 件.*LC_SYMTAB/);
+    assert.equal(plainWarningText(unrelated), unrelated);
     assert.equal(plainWarningText('unknown detail 0xbeef'), 'unknown detail 0xbeef');
     setLang('en');
     assert.equal(plainWarningText(warning), warning);
+    assert.equal(plainWarningText(indirectWarning('7')), indirectWarning('7'));
+    assert.equal(plainWarningText(aggregate), aggregate);
     const unsupported = '対応していない実行ファイル形式です（Mach-O を判定できませんでした）';
     assert.equal(plainWarningText(unsupported), 'Unsupported executable format (could not detect Mach-O).');
     assert.match(friendlyWarning(unsupported), /Unsupported executable format/);

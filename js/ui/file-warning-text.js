@@ -43,9 +43,13 @@ export function plainWarningText(message, summary = false) {
   if (m === 'Mach-O symbol table is truncated' && !summary) return pick('Mach-O のシンボル表は末尾が欠けています。', m);
   const partial = /^(?:chained-fixups: )?chained pointer format (\d+) is not supported; binding sites are partial$/.exec(m);
   if (partial) return summary ? pick('ポインタ補正は一部のみ', 'Partial fixups') : pick(`ポインタ形式 ${partial[1]} には対応していません。一部の参照先は未解決です。`, m);
+  const missingIndirectSymbol = /^Mach-O indirect symbol index (\d+) has no usable LC_SYMTAB record$/.exec(m);
+  if (missingIndirectSymbol && !summary) {
+    return pick(`Mach-O の間接シンボル（インデックス ${missingIndirectSymbol[1]}）に対応する有効な LC_SYMTAB エントリがありません。`, m);
+  }
   const nameless = /^Mach-O has (\d+) indirect symbol entries without a usable LC_SYMTAB record$/.exec(m);
   if (nameless && !summary) {
-    return pick(`名前が削除された外部関数の参照が ${Number(nameless[1]).toLocaleString()} 件あります。`, m);
+    return pick(`Mach-O の間接シンボル ${Number(nameless[1]).toLocaleString()} 件に対応する有効な LC_SYMTAB エントリがありません。`, m);
   }
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';

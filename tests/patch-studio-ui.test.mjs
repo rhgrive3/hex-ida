@@ -641,6 +641,69 @@ test('REG-PLUGIN-SAMPLE-BOUNDED: stock example requests one bounded page from th
   } finally { setLang('ja'); }
 });
 
+test('REG-PLUGIN-LEGACY-EXAMPLE: preview is offered only for the exact previously shipped sample', async () => {
+  const env = installDom();
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { showPlugins } = await import('../js/tools-base.js');
+  const { examplePluginSource, isLegacyBundledExample } = await import('../js/plugins.js');
+  // Exact source previews produced by the stock button before #10242.
+  const oldSource = (name, description, unit) => `hex.plugin({
+  name: ${JSON.stringify(name)},
+  description: ${JSON.stringify(description)},
+  async run(hex, print) {
+    const list = (await hex.functions())
+      .filter((f) => f.size)
+      .sort((a, b) => Number(b.size - a.size))
+      .slice(0, 30);
+    for (const f of list) {
+      print(hex.hex(f.addr), String(Number(f.size) / 4) + ${JSON.stringify(unit)}, f.name || '');
+    }
+  },
+});`;
+  const english = {
+    index:0, id:'old-en:0', origin:'Example', name:'Largest functions',
+    description:'List the 30 largest functions by instruction count.',
+  };
+  english.source = oldSource(english.name, english.description, ' instructions');
+  const japanese = {
+    index:0, id:'old-ja:0', origin:'サンプル', name:'大きい関数を並べる',
+    description:'命令数の多い関数から順に 30 個。処理の中心を探すときに。',
+  };
+  japanese.source = oldSource(japanese.name, japanese.description, ' 命令');
+  setLang('en');
+  try {
+    assert.equal(isLegacyBundledExample(english), true);
+    assert.equal(isLegacyBundledExample(japanese), true);
+    const edited = { ...english, id:'edited:0', source:english.source + '\n// customized' };
+    const imported = { ...english, id:'imported:0', origin:'saved-example.js' };
+    const current = { ...english, id:'current:0', source:examplePluginSource() };
+    for (const entry of [edited, imported, current, { ...english, index:1 }]) {
+      assert.equal(isLegacyBundledExample(entry), false);
+    }
+    const installs = [];
+    const app = { plugins:{ plugins:[english, edited, imported, current], install:(...args) => {
+      installs.push(args);
+      return { added:[] };
+    } } };
+    showPlugins(app);
+    const rows = env.overlays.querySelectorAll('.plugin-row');
+    assert.equal(rows.length, 4);
+    assert.match(rows[0].textContent, /Older bundled sample/);
+    for (const row of rows.slice(1)) assert.doesNotMatch(row.textContent, /Older bundled sample/);
+    rows[0].click();
+    env.overlays.querySelector('.menu').querySelectorAll('button')
+      .find(x => x.textContent === 'Preview current example').click();
+    const preview = env.overlays.querySelectorAll('.sheet').at(-1);
+    assert.match(preview.textContent, /hex\.functions\(256\)/);
+    assert.deepEqual(installs, []);
+    preview.querySelectorAll('button').find(x => x.textContent === 'Install this example').click();
+    await tick();
+    assert.deepEqual(installs, [[current.source, 'Example']]);
+    assert.equal(english.source, oldSource(english.name, english.description, ' instructions'));
+    assert.match(edited.source, /customized$/);
+  } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});
+
 test('REG-PLUGIN-ERROR-WRAP: only terminal plugin errors get a wrapping row', async () => {
   const env = installDom();
   const { closeAllSheets } = await import('../js/ui.js');
