@@ -1,4 +1,4 @@
-import { noFileActions } from './no-file-actions.js';
+import { noFileActions, openFilePicker } from './no-file-actions.js';
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
@@ -1033,11 +1033,6 @@ export function isBinaryUnboundError(error) {
 }
 
 export function renderBinaryUnboundCard(app, { title = null, subtitle = null } = {}) {
-  const openPicker = () => {
-    const registry = window.__hexUi?.actions;
-    if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-    else document.getElementById('file-input')?.click();
-  };
   const actions = h('div', 'ui-actions');
   const prevBtn = uiButton(text('前回のファイルを開く', 'Open previous file'), {
     cls: 'ui-primary-action ui-open-previous-btn',
@@ -1051,12 +1046,12 @@ export function renderBinaryUnboundCard(app, { title = null, subtitle = null } =
           return;
         }
       } catch { recordFallback('product-base:catch_L665'); }
-      openPicker();
+      openFilePicker();
     },
   });
   actions.append(
     prevBtn,
-    uiButton(text('ファイルを開く', 'Open file'), { cls: 'ui-secondary-action', onClick: openPicker }),
+    uiButton(text('ファイルを開く', 'Open file'), { cls: 'ui-secondary-action', onClick: openFilePicker }),
     uiButton(text('サンプルで試す', 'Try sample'), { cls: 'ui-secondary-action', onClick: () => app?.openSample?.() }),
   );
   const state = emptyState(
@@ -1649,9 +1644,7 @@ if (!app.store?.get?.('fileInfo')) {
               return;
             }
             toast(text(`「${name}」を選択すると前回の差分を自動で復元します。`, `Select "${name}" to restore its saved delta automatically.`));
-            const registry = window.__hexUi?.actions;
-            if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-            else document.getElementById('file-input')?.click();
+            openFilePicker();
           },
         }));
       }
@@ -7990,9 +7983,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
         router.navigate('/explorer/functions', { forcePush: true });
         return true;
       case 'open': {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
+        openFilePicker();
         return true;
       }
       case 'sample': app.openSample?.(); return true;
