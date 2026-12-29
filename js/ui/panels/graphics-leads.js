@@ -6,6 +6,7 @@ import { pick } from '../../i18n.js';
 import { addrHex } from '../../format.js';
 import { prettyName } from '../../rtti.js';
 import { regionContainingAddress } from '../../binary/region-lookup.js';
+import { libraryInfoAt, isFoldable } from '../../analysis/library-code.js';
 import { GRAPHICS_GROUPS, knownGraphics, runGraphics } from '../../analysis/auto-graphics-report.js';
 import { COVERAGE_LABELS } from '../auto-report-view.js';
 
@@ -51,6 +52,53 @@ function placeOf(app, addr) {
   return region?.exec && app.symbols?.isFunctionStart?.(BigInt(addr)) ? 'function' : 'other';
 }
 
+// Bundled code that is not the game. Engines and graphics libraries are not
+// here: their matrix code is what the reader looks for.
+const SDK_KINDS = new Set(['ads', 'analytics', 'marketing', 'support', 'purchase']);
+function sdkAt(app, addr) {
+  const info = addr == null ? null : libraryInfoAt(app, addr);
+  return info && isFoldable(info) && SDK_KINDS.has(info.kind) ? info.vendor : null;
+}
+/** The SDK that a lead belongs to: it is its function, or only its functions use it. */
+function sdkOf(app, hit) {
+  if (hit.role === 'function') return sdkAt(app, hit.addr);
+  if (!hit.xrefsComplete || !hit.callers?.length) return null;
+  const vendors = hit.callers.map(caller => sdkAt(app, caller.addr));
+  return vendors.every(Boolean) ? vendors[0] : null;
+}
+
+/** @type {Record<string, [string, string]>} */
+const SECTION_LABELS = {
+  code:['関数と API', 'Functions and APIs'],
+  text:['コードが使う文字列', 'Strings used by code'],
+  shader:['シェーダーのソース', 'Shader source'],
+  sdk:['広告・計測などの SDK の中', 'Inside ad and analytics SDKs'],
+  unused:['コードから直接の参照がない文字列', 'Strings without a direct code reference'],
+};
+const SECTIONS = Object.keys(SECTION_LABELS);
+/**
+ * REG-3D-SHADER-TEXT (tests/ui/graphics-leads.test.mjs): 16 of the 20 camera
+ * rows of a 2D game were texts, and they hid its functions. The engine says what
+ * each lead is (`role`); here each kind gets its own heading.
+ */
+export function graphicsSection(hit, sdk = null) {
+  if (sdk) return 'sdk';
+  if (hit.role === 'shader') return 'shader';
+  if (hit.source !== 'string') return 'code';
+  return hit.xrefsComplete && !hit.callers?.length ? 'unused' : 'text';
+}
+
+const EXCERPT = 120;
+// The string list shows control characters as `\n` and `\t`.
+const readable = text => text.replace(/(?:\\r)?\\n|\\r/g, '\n').replace(/\\t/g, '\t');
+/** One line of a long text: for a shader, the line that places the vertex. */
+export function graphicsExcerpt(text) {
+  if (text.length <= EXCERPT) return text;
+  const full = readable(text), position = /gl_Position\s*=[^;]*;/.exec(full);
+  const line = (position ? position[0] : full).replace(/\s+/g, ' ').trim();
+  return line.length > EXCERPT ? line.slice(0, EXCERPT) + '…' : line;
+}
+
 /** Matched name, where it was read, its kind and who refers to it. */
 export function graphicsEvidence(hit, place = 'other') {
   const callers = Array.isArray(hit.callers) ? hit.callers : [];
@@ -64,13 +112,21 @@ export function graphicsEvidence(hit, place = 'other') {
       : symbol ? pick(`呼び出し元 ${n} 件（ほかにもある可能性）`, `${n} caller${n === 1 ? '' : 's'} (there may be more)`)
         : pick(`参照元 ${n} 件（ほかにもある可能性）`, `${n} reference${n === 1 ? '' : 's'} (there may be more)`)
     : hit.xrefsComplete
-      ? symbol ? pick('直接の呼び出し元なし', 'No direct callers') : pick('コードからの直接の参照なし', 'No direct code references')
+      ? symbol ? pick('直接の呼び出し元なし', 'No direct callers') + (/^[-+]\[/.test(hit.name) ? pick('（セレクター経由の呼び出しは含みません）', ' (calls by selector are not included)') : '') : pick('コードからの直接の参照なし', 'No direct code references')
       : pick('参照元は未確認', 'References not checked');
   const at = hit.addr == null ? '' : ' ' + addrHex(hit.addr);
+  // REG-3D-ONE-API: the other entries of the same API, such as its pointer slot.
+  const also = Array.isArray(hit.also) ? hit.also : [];
+  const rest = also.length - 3;
+  const places = also.slice(0, 3).map(entry => (entry.source === 'string' ? pick('文字列 ', 'string ') : '') + (entry.addr == null ? '?' : addrHex(entry.addr)));
   return {
-    name:prettyName(hit.name) || hit.name,
+    name:hit.role === 'shader' ? graphicsExcerpt(hit.name) : prettyName(hit.name) || hit.name,
     kind:`${label(KIND_LABELS, hit.kind)} · ${familyLabel(hit.api ?? hit.engine)}`,
-    source:(!symbol ? pick('文字列', 'String') : place === 'import' ? pick('外部 API のシンボル名', 'Imported symbol')
+    also:places.length ? pick(`同じ名前の場所 ${places.join('、')}${rest > 0 ? ` ほか ${rest} 件` : ''}`,
+      `Same name at ${places.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}`) : '',
+    source:(hit.role === 'shader' ? pick(`シェーダーのソース（${hit.name.length} 文字）`, `Shader source (${hit.name.length} characters)`)
+      : !symbol ? pick('文字列', 'String') : hit.role === 'function' ? pick('関数', 'Function')
+      : hit.name.includes('objc_msgSend$') ? pick('Objective-C のメソッド呼び出し', 'Objective-C method call') : place === 'import' ? pick('外部 API のシンボル名', 'Imported symbol')
       : pick('シンボル名', 'Symbol')) + at,
     references, callers,
   };
@@ -86,16 +142,23 @@ function gapText(gaps) {
     `Partial scan.${names.length ? ` Incomplete: ${names.join(', ')}.` : ''} There may be more leads.`);
 }
 
-function candidateRows(app, hit, open) {
-  const place = hit.source === 'symbol' ? placeOf(app, hit.addr) : 'other';
+/** @type {Record<string, [string, string]>} */
+const SITE_LABELS = { call:['呼び出し位置 ', 'Call at '], reference:['参照位置 ', 'Reference at '],
+  pointer:['ポインターの読み取り位置 ', 'Pointer read at '], text:['名前の参照位置 ', 'Name used at '] };
+
+function candidateRows(app, hit, open, sdk = null) {
+  const place = hit.role === 'import' ? 'import' : hit.source === 'symbol' ? placeOf(app, hit.addr) : 'other';
   const evidence = graphicsEvidence(hit, place), rows = list();
   rows.classList.add('graphics-lead');
   const head = el('li', 'graphics-lead-head');
   const main = el('div');
   main.append(el('span', 'mono', evidence.name));
   // The engine matched the recorded spelling, not the demangled one.
-  if (evidence.name !== hit.name) main.append(el('span', 'sub mono', pick('一致した名前 ', 'Matched ') + hit.name));
+  if (hit.role !== 'shader' && evidence.name !== hit.name) main.append(el('span', 'sub mono', pick('一致した名前 ', 'Matched ') + hit.name));
   main.append(el('span', 'sub', evidence.kind), el('span', 'sub', evidence.source), el('span', 'sub', evidence.references));
+  if (evidence.also) main.append(el('span', 'sub', evidence.also));
+  if (sdk) main.append(el('span', 'sub', 'SDK: ' + sdk));
+  if (hit.role === 'shader') main.append(fullText(hit.name));
   head.append(main);
   rows.append(head);
   if (place === 'function') {
@@ -108,10 +171,44 @@ function candidateRows(app, hit, open) {
       : prettyName(app.symbols?.nameAt?.(caller.addr) || caller.name) || 'sub_' + BigInt(caller.addr).toString(16).toUpperCase();
     rows.append(tapRow(name, {
       mono:true, right:'›', onTap:() => open(site),
-      sub:(hit.source === 'symbol' ? pick('呼び出し位置 ', 'Call at ') : pick('参照位置 ', 'Reference at ')) + addrHex(site),
+      sub:pick(...SITE_LABELS[caller.via ?? (hit.source === 'symbol' ? 'call' : 'reference')]) + addrHex(site),
     }));
   }
   return rows;
+}
+
+function fullText(text) {
+  const more = button(pick('ソースの全文を表示', 'Show the full source'), 'chip', () => {
+    const open = more.nextElementSibling;
+    if (open) open.remove();
+    else more.after(el('pre', 'mono graphics-source', readable(text).trim()));
+    more.setAttribute('aria-expanded', String(!open));
+  });
+  more.setAttribute('aria-expanded', 'false');
+  return more;
+}
+
+/** The leads of one group by section, with the texts no code reads last. */
+function appendLeads(body, app, matches, open) {
+  const rows = matches.map(hit => { const sdk = sdkOf(app, hit); return { hit, sdk, section:graphicsSection(hit, sdk) }; });
+  const count = section => rows.filter(row => row.section === section).length;
+  const queue = SECTIONS.flatMap(section => rows.filter(row => row.section === section));
+  const unused = count('unused');
+  const append = (start, end) => {
+    for (let i = start; i < Math.min(start + PAGE, end); ++i) {
+      const { hit, sdk, section } = queue[i];
+      if (section !== queue[i - 1]?.section) body.append(el('h4', 'graphics-section', label(SECTION_LABELS, section) + pick(`（${count(section)}）`, ` (${count(section)})`)));
+      body.append(candidateRows(app, hit, open, sdk));
+    }
+    if (start + PAGE < end) {
+      const more = button(pick(`続きを表示（あと ${end - start - PAGE} 件）`, `Show more (${end - start - PAGE})`), 'chip', () => { more.remove(); append(start + PAGE, end); });
+      body.append(more);
+    } else if (end < queue.length) {
+      const more = button(pick(`コードから直接の参照がない文字列も表示（${unused} 件）`, `Show strings without a direct code reference (${unused})`), 'chip', () => { more.remove(); append(end, queue.length); });
+      body.append(more);
+    }
+  };
+  append(0, queue.length - unused || queue.length);
 }
 
 /** Everything below the status line, from a result of knownGraphics / runGraphics. */
@@ -135,16 +232,9 @@ export function renderGraphics(host, app, { groups, gaps }, open) {
           body.append(para(gaps.length ? pick('調べた範囲では見つかりませんでした。', 'Nothing found in the scanned part.') : pick('見つかりませんでした。', 'Nothing found.')));
           return;
         }
-        if (group.limited) body.append(para(pick(`参照元のあるものを優先して ${group.total} 件だけ表示しています。`,
-          `Showing ${group.total}, referenced ones first.`)));
-        const append = start => {
-          for (const hit of group.matches.slice(start, start + PAGE)) body.append(candidateRows(app, hit, open));
-          const rest = group.matches.length - start - PAGE;
-          if (rest <= 0) return;
-          const more = button(pick(`続きを表示（あと ${rest} 件）`, `Show more (${rest})`), 'chip', () => { more.remove(); append(start + PAGE); });
-          body.append(more);
-        };
-        append(0);
+        if (group.limited) body.append(para(pick(`関数と、参照元のあるものを優先して ${group.total} 件だけ表示しています。`,
+          `Showing ${group.total}, functions and referenced ones first.`)));
+        appendLeads(body, app, group.matches, open);
       },
     });
     section.dataset.group = field;

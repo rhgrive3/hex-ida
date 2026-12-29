@@ -1558,6 +1558,8 @@ html.ai-docked .nt-ins-facts { display: none; }
 .graphics-leads .graphics-lead { margin: 0 0 12px; }
 .graphics-leads .graphics-lead-head > div { min-width: 0; overflow-wrap: anywhere; }
 .graphics-leads .graphics-lead > li.tappable { padding-left: 28px; }
+.graphics-leads .graphics-section { margin: 16px 0 8px; font-size: 13px; font-weight: 600; }
+.graphics-leads .graphics-source { max-height: 50vh; margin: 8px 0; padding: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; tab-size: 2; }
 @media (pointer: coarse), (max-width: 743.98px) {
   .sheet .graphics-leads .disc-sum { min-height: 44px; }
   .sheet .graphics-leads :is(.chip, .btn-primary) { min-height: 44px; }
