@@ -384,6 +384,16 @@ class MachoDisplayImports {
     if (name == "_NSStringFromClass" || name == "_NSStringFromSelector" ||
         name == "_NSSelectorFromString" || name == "_NSClassFromString" ||
         name == "_NSStringFromProtocol") return Foundation;
+    if (name == "_strtol" || name == "_backtrace_symbols" ||
+        name == "___darwin_check_fd_set_overflow") return System;
+    if (name == "_objc_opt_new" || name == "_objc_opt_isKindOfClass" ||
+        name == "_objc_opt_respondsToSelector") return Objc;
+    if (name == "_SecTrustEvaluateWithError") return Security;
+    if (name == "_NSSearchPathForDirectoriesInDomains") return Foundation;
+    if (name == "_CFStringGetCStringPtr" || name == "_CFStringGetLength" ||
+        name == "_CFStringGetMaximumSizeForEncoding" || name == "_CFDictionaryGetCount" ||
+        name == "_CFDictionaryGetValue" || name == "_CFDictionaryGetKeysAndValues" ||
+        name == "_CFArrayGetCount" || name == "_CFNumberGetValue") return CoreFoundation;
     if (name == "_CFRelease") return CoreFoundation;
     if (name == "_CACurrentMediaTime") return QuartzCore;
     if (name == "_SecRandomCopyBytes" || name == "_SecCertificateCreateWithData") return Security;

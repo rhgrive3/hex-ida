@@ -342,6 +342,15 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType dictionary_bridge[] = {u64, cptr, cptr, cptr};
   static constexpr auto ubytes = CType::ptr_to(CType::u(8u));
   static constexpr auto gl_names = [] { auto t = CType::ptr_to(u32); t.is_const = 1u; return t; }();
+  static constexpr CType parse_long[] = {cstr, CType::ptr_to(str), i32};
+  static constexpr CType trace_symbols[] = {CType::custom("void* const", 64u, 1u), i32};
+  static constexpr CType fd_bounds[] = {i32, cptr, i32};
+  static constexpr CType trust_error[] = {ptr, out};
+  static constexpr CType search_path[] = {u64, u64, CType::bool_t()};
+  static constexpr CType string_encoding[] = {cptr, u32};
+  static constexpr CType encoding_size[] = {i64, u32};
+  static constexpr CType dictionary_slots[] = {cptr, CType::ptr_to(cptr), CType::ptr_to(cptr)};
+  static constexpr CType number_value[] = {cptr, i64, ptr};
   static constexpr CType thread_value[] = {u64, cptr};
   static constexpr CType executor[] = {ptr, u64};
   static constexpr CType report_executor[] = {cbytes, size, CType::bool_t(), size, ptr, u64};
@@ -570,6 +579,22 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_inet_ntop", {cstr, inet_ntop_args, 4}},
       {"_select", {i32, select_args, 5}},
       {"_objc_getClass", {ptr, &cstr, 1}},
+      {"_strtol", {i64, parse_long, 3}},
+      {"_backtrace_symbols", {CType::ptr_to(str), trace_symbols, 2}},
+      {"___darwin_check_fd_set_overflow", {i32, fd_bounds, 3}},
+      {"_objc_opt_new", {ptr, objects, 1}},
+      {"_objc_opt_isKindOfClass", {CType::bool_t(), objects, 2}},
+      {"_objc_opt_respondsToSelector", {CType::bool_t(), objects, 2}},
+      {"_SecTrustEvaluateWithError", {CType::bool_t(), trust_error, 2}},
+      {"_NSSearchPathForDirectoriesInDomains", {ptr, search_path, 3}},
+      {"_CFStringGetCStringPtr", {cstr, string_encoding, 2}},
+      {"_CFStringGetLength", {i64, compare, 1}},
+      {"_CFStringGetMaximumSizeForEncoding", {i64, encoding_size, 2}},
+      {"_CFDictionaryGetCount", {i64, compare, 1}},
+      {"_CFDictionaryGetValue", {cptr, compare, 2}},
+      {"_CFDictionaryGetKeysAndValues", {CType::void_t(), dictionary_slots, 3}},
+      {"_CFArrayGetCount", {i64, compare, 1}},
+      {"_CFNumberGetValue", {CType::u(8u), number_value, 3}},
       {"_CFRunLoopGetMain", {ptr, nullptr, 0}},
       {"_CFRunLoopPerformBlock", {CType::void_t(), CFRunLoopPerformBlock_args, 3}},
       {"_SecPolicyCreateBasicX509", {ptr, nullptr, 0}},

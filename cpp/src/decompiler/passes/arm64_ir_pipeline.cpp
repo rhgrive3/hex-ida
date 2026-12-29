@@ -687,6 +687,12 @@ bool resolve_known_library_call_proto(
                           hex::StringView(sym_name) == "_pthread_self" || hex::StringView(sym_name) == "_srand" ||
                           hex::StringView(sym_name) == "_pthread_setspecific"))
     ks = nullptr;
+  // REG-DARWIN-NARROW-RESULT (test_verified_macho_imports): objc4
+  // NSObject.mm returns BOOL for these helpers. ARM64 Darwin defines
+  // BOOL as bool, while the cross-platform table uses a signed int.
+  if (verified_import && (hex::StringView(sym_name) == "_objc_opt_isKindOfClass" ||
+                          hex::StringView(sym_name) == "_objc_opt_respondsToSelector"))
+    ks = nullptr;
   // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): B
   // _objc_retainBlock forwards an object in X0. Only a verified import
   // with the exact Mach-O spelling supplies the missing prototype.
@@ -883,6 +889,23 @@ bool resolve_known_library_call_proto(
         fixed("_NSSelectorFromString", RET_PTR, PK_PTR),
         fixed("_NSClassFromString", RET_PTR, PK_PTR),
         fixed("_NSStringFromProtocol", RET_PTR, PK_PTR),
+        // REG-DARWIN-NARROW-RESULT: iOS SDK 16.4 CFBase.h defines CFIndex
+        // as signed long. CFNumberType uses CFIndex. CFRange-by-value
+        // functions need aggregate handling and are deliberately excluded.
+        fixed("_backtrace_symbols", RET_PTR, PK_PTR, PK_INT),
+        fixed("___darwin_check_fd_set_overflow", RET_INT, PK_INT, PK_PTR, PK_INT),
+        fixed("_objc_opt_isKindOfClass", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_objc_opt_respondsToSelector", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_SecTrustEvaluateWithError", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_NSSearchPathForDirectoriesInDomains", RET_PTR, PK_UINT64, PK_UINT64, PK_UINT),
+        fixed("_CFStringGetCStringPtr", RET_PTR, PK_PTR, PK_UINT),
+        fixed("_CFStringGetLength", RET_LONG, PK_PTR),
+        fixed("_CFStringGetMaximumSizeForEncoding", RET_LONG, PK_LONG, PK_UINT),
+        fixed("_CFDictionaryGetCount", RET_LONG, PK_PTR),
+        fixed("_CFDictionaryGetValue", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_CFDictionaryGetKeysAndValues", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_CFArrayGetCount", RET_LONG, PK_PTR),
+        fixed("_CFNumberGetValue", RET_UINT, PK_PTR, PK_LONG, PK_PTR),
         fixed("_CFRelease", RET_VOID, PK_PTR),
         fixed("_CACurrentMediaTime", RET_DOUBLE),
         fixed("_SecRandomCopyBytes", RET_INT, PK_PTR, PK_SIZE, PK_PTR),
@@ -952,8 +975,10 @@ bool resolve_known_library_call_proto(
     }
   }
   // REG-SWIFT-EXECUTOR: fileIsASCII is a bool in W2.
-  if (verified_import && ks->param_count == 6u &&
-      hex::StringView(sym_name) == "_swift_task_reportUnexpectedExecutor") {
+  // NSPathUtilities.h likewise takes BOOL expandTilde in W2.
+  if (verified_import &&
+      ((ks->param_count == 6u && hex::StringView(sym_name) == "_swift_task_reportUnexpectedExecutor") ||
+       (ks->param_count == 3u && hex::StringView(sym_name) == "_NSSearchPathForDirectoriesInDomains"))) {
     arg_buf[2].type_name = "bool";
     arg_buf[2].bits = 8u;
     arg_buf[2].bytes = 1u;
@@ -976,18 +1001,22 @@ bool resolve_known_library_call_proto(
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(ks->ret);
-  // REG-MACHO-BOOL-ABI (test_verified_macho_imports): these C_CC entries
-  // in Swift RuntimeFunctions.def return zero-extended i1. The shared
-  // KnownSig format has no bool. Refine only the exact verified imports.
+  // REG-MACHO-BOOL-ABI (test_verified_macho_imports): refine the exact
+  // verified entries only. Unlike C bool, CFNumberGetValue returns
+  // MacTypes.h Boolean, which may carry any unsigned byte.
   if (verified_import && ks->ret == hex_known_sigs::RET_UINT &&
       (hex::StringView(sym_name) == "_swift_isUniquelyReferenced_nonNull_native" ||
        hex::StringView(sym_name) == "_swift_isEscapingClosureAtFileLocation" ||
        hex::StringView(sym_name) == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
        hex::StringView(sym_name) == "_swift_task_isCurrentExecutor" ||
+       hex::StringView(sym_name) == "_objc_opt_isKindOfClass" ||
+       hex::StringView(sym_name) == "_objc_opt_respondsToSelector" ||
+       hex::StringView(sym_name) == "_SecTrustEvaluateWithError" ||
+       hex::StringView(sym_name) == "_CFNumberGetValue" ||
        hex::StringView(sym_name) == "_swift_dynamicCast")) {
     out->ret.bits = 8u;
     out->ret.bytes = 1u;
-    out->ret.type_name = "bool";
+    out->ret.type_name = hex::StringView(sym_name) == "_CFNumberGetValue" ? "uint8_t" : "bool";
   }
   return true;
 }
