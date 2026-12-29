@@ -48,6 +48,13 @@ test('text in one script, with borrowed letters, signs and emoji, is kept', asyn
 const mixed = ['【공지】 코인 지급', '코인이 부족합니다！', '日本語・한국어・中文', 'Язык: Français', 'ภาษาไทย / Français', 'Ωmega Café',
   'مرحبا Café', 'שלום Café', 'Sign in with \uf8ff Apple', '\ue001 設定を開く', 'မြန်မာစာ', 'አማርኛ ቋንቋ', 'བོད་སྐད་ཡིག',
   '\u{1d400}\u{1d401}\u{1d402}\u{1d403} bold'];
+test('UTF-16BE text wins over its swapped reading, whose units are one script too', async () => {
+  const swapped = text => new Uint8Array(Buffer.from(text + '\0', 'utf16le').swap16());
+  for (const text of ['A画面表示', 'A画面設定'])
+    assert.deepEqual(await scan(swapped(text)), [text]);
+  assert.deepEqual(await scan(wide('一回限り')), ['一回限り']);
+});
+
 test('text in several scripts is kept, short words and emoji in __ustring too', async () => {
   for (const text of mixed) {
     assert.deepEqual(await scan(wide(text)), [text]);

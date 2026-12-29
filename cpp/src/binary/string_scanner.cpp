@@ -288,10 +288,12 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace {
 struct StreamSpan { uint32_t start, end, display; };
 struct Candidate {
-  uint32_t start, packed;
-  uint32_t size() const { return packed >> 2; }
+  uint32_t start, packed;  // size << 3 | rank << 1 | big-endian
+  uint32_t size() const { return packed >> 3; }
+  // 2: half ASCII. 1: other text. 0: the units may be in the other byte order.
+  uint32_t rank() const { return (packed >> 1) & 3u; }
   bool better(Candidate b) const {
-    if ((packed & 2) != (b.packed & 2)) return (packed & 2) != 0;
+    if (rank() != b.rank()) return rank() > b.rank();
     if (size() != b.size()) return size() > b.size();
     if ((start & 1) != (b.start & 1)) return !(start & 1);
     if (start != b.start) return start < b.start;
@@ -426,7 +428,7 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
               while (j<q && !claims[j]) ++j;
               if (j==q) {
                 if (used>=available/sizeof(Candidate)) return false;
-                heap[used++]={p, ((q-p)<<2) | (2*ascii>=chars ? 2u : 0u) | be};
+                heap[used++]={p, ((q-p)<<3) | (wrong>ascii ? 0u : 2*ascii>=chars ? 4u : 2u) | be};
               }
             }
             p=q+(chars==400 ? 0 : 2);

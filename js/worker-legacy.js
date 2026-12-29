@@ -3578,7 +3578,7 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
         const plausible = utf16 === 'only' || (wrongEndianCount <= asciiCount || 2 * wrongEndianCount < chars) && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, minLength)))
           && (signs >= changes ? 5 : 10) * changes <= chars && 3 * rare <= chars;
         if (chars >= minLength && plausible && (!excl || !u16Overlaps(excl, s, q))) {
-          const score = asciiCount * 2 >= chars ? 2 : 1;
+          const score = wrongEndianCount > asciiCount ? 0 : (asciiCount * 2 >= chars ? 2 : 1);
           candidates.push({ s, q, encoding, score });
         }
         p = Math.max(chars >= maxLength ? q : q + (q < end ? 2 : 0), p + 2);
