@@ -1369,6 +1369,13 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
               const uint32_t lw = read_u32_le(code_ptr, la);
               if (is_call_or_ret(lw) || is_uncond_branch(lw)) break;
               if (is_clamp_or_cond(lw)) {
+                // #10244: CMP W9 cannot clamp a W8 update. Mirror the
+                // pre-store reference test (wasm-auto-verify.test.mjs).
+                if (!is_cond_branch(lw)) {
+                  const RegUsage u = decode_reg_usage(lw);
+                  const uint32_t refs = mem.is_float ? (u.fp_read | u.fp_write) : (u.gp_read | u.gp_write);
+                  if (mem.rt >= 32u || !(refs & (1u << mem.rt))) continue;
+                }
                 clamped = true;
                 break;
               }

@@ -442,3 +442,16 @@ test('large sparse loaders, bounded malformed headers and WASM reopen after canc
   assert.equal(reopened.calls, 1024);
   assert.equal(reopened.bytesRead, complete.bytesRead);
 });
+
+test('#10239 zero read-ahead pending string table leaves room for ELF symbols', async () => {
+  const bytes = new Uint8Array(0x3000);
+  bytes.set(makeElf64Fixture());
+  bytes.copyWithin(0x520, 0x220, 0x220 + 42);
+  bytes.fill(0, 0x220, 0x220 + 42);
+  new DataView(bytes.buffer).setBigUint64(0x280 + 5 * 64 + 24, 0x520n, true);
+  const image = await openBinarySource(asByteSource(bytes, {maxReadLength:800}),
+    { ranges:{ maxReads:3, maxCachedBytes:1536 } });
+  assert.equal(image.imports[0]?.name, 'puts');
+  assert.ok(image.symbols.some(s => s.name === 'myfunc'));
+  assert.equal(image.metadata.sourceReads.cacheBudgetExhausted, false);
+});

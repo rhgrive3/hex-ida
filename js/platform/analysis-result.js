@@ -120,18 +120,20 @@ function binarySymbolTruth(image) {
   const reasons = [];
   if (image.format === 'elf') {
     const budget = metadata?.elfMetadata;
-    // Unwind runs after the symbol tables and can fail independently.
-    const unwindOnly = budget?.complete === false && Array.isArray(budget.reasons)
-      && budget.reasons.length > 0 && budget.reasons.every(reason => /^(?:budget:)?eh-frame-/.test(reason));
-    if (!unwindOnly) statusReasons(budget, 'elf', reasons);
+    // #10239 (issue-bainary-L5-evidence-tab): a malformed relocation
+    // or SHT_DYNAMIC entry need not affect the already decoded names.
+    // Keep PT_DYNAMIC and unknown failures conservative.
+    const independent = budget?.complete === false && Array.isArray(budget.reasons)
+      && budget.reasons.length > 0 && budget.reasons.every(reason => /^(?:budget:)?(?:eh-frame-|relocations?[:-]|dynamic-section[:-])/.test(reason));
+    if (!independent) statusReasons(budget, 'elf', reasons);
     if (metadata?.programDynamicPartial === true) reasons.push('elf:program-dynamic-incomplete');
-    if (!unwindOnly && budget?.complete !== true && !reasons.length) reasons.push('elf:symbol-metadata-unavailable');
+    if (!independent && budget?.complete !== true && !reasons.length) reasons.push('elf:symbol-metadata-unavailable');
   } else if (image.format === 'pe') {
     // peMetadata also covers independent directories such as exceptions.
     const budget = metadata?.peMetadata;
     if (budget?.complete !== false) return null;
     for (const reason of budget.reasons || []) {
-      if (/^(?:budget:)?(?:coff[:-]|COFF symbol)/.test(reason)) reasons.push('pe:' + reason);
+      if (/^(?:budget:)?(?:coff[:-]|COFF symbol|(?:delay-)?imports?[:-]|exports?[:-]|PE (?:delay )?(?:import|export))/.test(reason)) reasons.push('pe:' + reason);
     }
     if (!reasons.length) return null;
   } else return null;
