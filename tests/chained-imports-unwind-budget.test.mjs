@@ -180,19 +180,22 @@ test('PR #10239 direct sparse FAT parsing charges work from a discarded slice', 
   assert.equal(image.metadata.machoMetadata.used.operations, 2 * used);
 });
 
-for (const fat of [false, true]) {
-  test(`PR #10239 nested sparse ${fat ? 'FAT' : 'thin'} slices share only their own open's replay budget`, async () => {
+for (const fat of [false, true]) for (const nested of [false, true]) {
+  test(`PR #10239 ${nested ? 'multi-level' : 'single'} sparse ${fat ? 'FAT' : 'thin'} slices share only their own open's replay budget`, async () => {
     const { file } = denseChains(4);
     const payload = fat ? fatContainer(file) : file;
     const source = new Uint8Array(32 + payload.length + 1);
     source.set(payload, 32);
     const shared = Object.freeze(new MemoryByteSource(source));
     const used = parseMachO(payload).metadata.machoMetadata.used.operations;
+    assert.equal(used, 8_356);
     const operations = 16_711;
     assert.equal(2 * used, operations + 1, 'the second pass would exceed the limit by one');
     let retained;
     const open = (initial, limit) => parseSourceRanges(shared, (sparse, options) => {
-      const slice = sparse.subarray(32, source.length - 1);
+      const slice = nested
+        ? sparse.subarray(16, source.length - 1).subarray(16)
+        : sparse.subarray(32, source.length - 1);
       if (limit === operations) retained = slice;
       const parsed = parseMachO(slice, options);
       sparse.subarray(source.length - 1); // Force a restart after the full parse.
