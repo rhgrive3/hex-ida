@@ -1448,6 +1448,9 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-explorer-content > .ui-explorer-more:not(.is-auto) { order: 5; flex: none; }
 }
 
+/* The version, build and commit are for copying and comparing. */
+.app .ui-about-build { margin: 0; padding: 0 14px 12px; color: var(--nt-label-2); font-size: 13px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+
 @media (max-width: 743.98px) {
   /* REG-10194-SHEET: a multi-line title must contribute to the height of
      the header, with space for the grip and both history buttons. */
