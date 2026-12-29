@@ -72,7 +72,7 @@ namespace {
 enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128,NoVendorConflicts=256,
   // A typed request (REG-QUERY-RANK, tests/wasm-query-rank.test.mjs).
   Asked=512,KeepTies=1024,Restores=2048,Semantic=4096,
-  GraphicsGoal=8192,RuntimeGoal=16384 };
+  GraphicsGoal=8192,RuntimeGoal=16384,OwnCodeGoal=32768 };
 enum Name : U { Stub=16,Peripheral=32,Context=64,NonValue=128 };
 enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Library=6,Graphics=7,Low=8 };
 constexpr U none=UINT32_MAX;
@@ -86,6 +86,13 @@ bool conflicts(U goal,U v) {
   if((goal&Crypto) && v==Security) return false;
   if((goal&Purchase) && (v==Commerce || v==Advertising)) return false;
   return v==Advertising || v==OtherConflict;
+}
+// REG-OWN-CODE-FIRST (tests/goal-own-code.test.mjs). A known library may answer
+// login or network, but only after the application's own code. The answer for
+// "server communication" was PAG_AFURLSessionManager._session. A guess from a
+// name prefix (Low) is not enough. Same rule as vendorYields() in vendors.js.
+bool foreign(U goal,U v) {
+  return conflicts(goal,v) || ((goal&OwnCodeGoal) && !(goal&RuntimeGoal) && v==Library);
 }
 double decay(U n) { return n==0?1:n==1?0.6:n==2?0.35:0; }
 // The points of a field label: the most that text and a form may give together.
@@ -265,7 +272,7 @@ namespace {
 enum Status : U {
   Active=1,Strong=2,OnlyOwner=4,WeakShape=8,Scope=16,Getter=32,
   Tainted=64,Half=128,LinkedIn=256,LinkedOut=512,HasStats=1024,
-  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536,Named=131072,ShapeOnly=262144,StubSymbol=524288
+  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536,Named=131072,ShapeOnly=262144,StubSymbol=524288,Yields=1048576
 };
 struct State {
   A address;
@@ -412,12 +419,13 @@ void classify(State& c,double* x,U goal) {
   if(kind==2 && !vendor) c.flag|=PartialOwners;
   if(kind==2 && (c.flag&PartialOwners)) {
     if(c.flag&OnlyOwner) {
-      c.flag&=~(Tainted|LowVendor|OnlyOwner);
+      c.flag&=~(Tainted|Yields|LowVendor|OnlyOwner);
       c.vendor=0;
     }
   } else if(!c.vendor && vendor) {
     c.vendor=x[4];
     if(conflicts(goal,vendor)) c.flag|=Tainted;
+    else if(foreign(goal,vendor)) c.flag|=Yields;
     if(vendor&Low) c.flag|=LowVendor;
     if(kind==2) c.flag|=OnlyOwner;
   }
@@ -426,6 +434,9 @@ void classify(State& c,double* x,U goal) {
     c.flag|=Tagged;
     x[7]=c.vendor;
     if(c.flag&Tainted) x[6]=add(c,(c.flag&LowVendor)?-34*0.45:-34);
+    // A library that may still be the answer keeps a quarter of its points, so
+    // that it is listed when the application has nothing.
+    else if((c.flag&Yields) && c.score>0) x[6]=add(c,c.score*0.75<34?-c.score*0.75:-34);
   }
 }
 void expand(State& src,State& dst,double* x) {
@@ -1014,7 +1025,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     if(compact && cxx && (cls.source&64)) cls.has_name=0;
     const U first=accepted;
     cls.siblings=0;
-    cls.conflict=conflicts(goal,cls.vendor);
+    cls.conflict=foreign(goal,cls.vendor);
     cls.category_hit=!cxx && (cls.category&categories);
     cls.selectors=selector_count(methods+method,cls.methods,mask);
     for(U j=0;j<cls.members;++j) {

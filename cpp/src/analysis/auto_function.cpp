@@ -318,7 +318,7 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     sorted(order,best,unique,[&](U i,U j) { return data[i][5]>data[j][5]; });
     for(U i=0;i<unique && used<4;++i) keep(order[i]);
   } else if(stage==Location || stage==Ranked) {
-    if(!valid_count(h[0],32767)) return -1;
+    if(!valid_count(h[0],65535)) return -1;
     for(U i=0;i<count;++i) {
       if(!valid_count(data[i][0],15)) return -1;
       if(stage==Location) {

@@ -531,7 +531,17 @@ function finishFunctions(candidates, result, analyze, exhausted, inPassing = fal
   return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
-export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, order, explain, stars, location:locationOperations(send),
+/** The places that may be the answer (REG-CONTAINER-HEAD in auto_fusion.cpp). */
+function answering(list, ranked) {
+  if (!list.length) return [];
+  const d = new Float64Array(H + 4 * list.length);
+  d[0] = flag(ranked);
+  list.forEach((e, i) => d.set([e.fusion.probability, Number(e.offset),
+    flag(e.objectUnknown) | flag(e.evidence.some(x => x.code === 'loc-container-head')) << 1], H + 4 * i));
+  send(d, 41, list.length);
+  return list.filter((_, i) => d[H + 4 * i + 3] === 1);
+}
+export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, answering, order, explain, stars, location:locationOperations(send),
   fieldPrior, fieldResult, narrowFields, contenders, fieldEvidence, rankFields, finishFunctions,
   score: f => meta.get(f).score, tied: f => meta.get(f).tied });
 

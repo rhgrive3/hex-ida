@@ -430,5 +430,24 @@ test('10. post-store clamp straddling bisection boundary is preserved as clamped
   const boundaryHit = wasmRes.hits.find((h) => h.loadOff === targetLoadOff && h.storeOff === targetStoreOff);
   assert.ok(boundaryHit, 'boundary RMW hit must be present');
   assert.strictEqual(boundaryHit.clamped, true, 'post-store clamp across bisection boundary must not be lost');
-  assert.strictEqual(boundaryHit.flags, 1);
+  assert.strictEqual(boundaryHit.flags, 17, 'clamped, and moves by one (REG-NAME-UNIT-STEP)');
+});
+
+test('REG-NAME-UNIT-STEP: mark a field that only counts by one, not a changed or bounded value', () => {
+  // ldr w8,[x0,#8]; <arith>; str w8,[x0,#8]; b.ne. The first form is the
+  // release of a shared object in bainary-test 0x1009640ec.
+  const flags = (...arith) => {
+    const code = encodeWords([0xb9400808, ...arith, 0xb9000808, 0x54000041, 0xd65f03c0]);
+    const hits = [wasmOpts(), { engine: 'js' }].map(opts => scanArm64RmwFields(code, opts).hits);
+    assert.deepStrictEqual(hits[0], hits[1]);
+    assert.strictEqual(hits[0].length, 1);
+    return hits[0][0].flags;
+  };
+  assert.strictEqual(flags(0x71000508), 17, 'subs w8, w8, #1');
+  assert.strictEqual(flags(0x11000508), 17, 'add w8, w8, #1');
+  assert.strictEqual(flags(0x71000908), 1, 'subs w8, w8, #2');
+  assert.strictEqual(flags(0x71400508), 1, 'subs w8, w8, #1, lsl #12');
+  assert.strictEqual(flags(0x4b010108), 1, 'sub w8, w8, w1');
+  assert.strictEqual(flags(0x0b010108, 0x51000508), 1, 'add w8, w8, w1; sub w8, w8, #1');
+  assert.strictEqual(flags(0x11000508, 0x6b02011f, 0x1a82b108), 1, 'add #1, then min(w8, w2)');
 });

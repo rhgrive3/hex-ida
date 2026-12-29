@@ -1,7 +1,7 @@
 // @ts-check
 // Only prune a branch from the ASCII fast path when it requires non-ASCII input.
 export const NON_ASCII_RE = /[^\x00-\x7f]/;
-export const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
+export const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々Ａ-Ｚ]+$/;
 const MANDATORY_JA_OPT_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]{2,}\?$/;
 const MANDATORY_JA_GROUP_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+(?:\(\?:[^()|]+(?:\|[^()|]+)*\)[?]?)+$/;
 

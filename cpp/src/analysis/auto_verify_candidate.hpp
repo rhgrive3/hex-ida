@@ -212,6 +212,17 @@ struct Candidate {
       f[3]=clamped; f[4]=load; f[5]=store;
     }
   }
+  // REG-REFERENCE-COUNT (tests/goal-own-code.test.mjs). ldaxr x9,[x8];
+  // sub x10,x9,#1; stlxr w11,x10,[x8] releases a shared pointer. Nearly every
+  // C++ function does so, and it was reported as "changes a value with a limit"
+  // for HP, attack and damage. Only an exclusive pair that moves by exactly
+  // one is meant; an ordinary counter stays evidence.
+  bool counts_references(uint32_t load, uint32_t store) const {
+    const auto exclusive=[&](uint32_t i) { return (words[i]&0x3f000000u)==0x08000000u; };
+    if (store>=n || load>=store || !exclusive(load) || !exclusive(store)) return false;
+    for (uint32_t i=load+1;i<store;++i) if ((words[i]&0x1ffffc00u)==0x11000400u) return true;
+    return false;
+  }
   void rmw(arm64::RmwHit* hits) {
     for (uint32_t i=0;i<n;++i) {
       const auto& r=rows[i];
@@ -222,7 +233,7 @@ struct Candidate {
         const auto& t=rows[--j];
         if (t.has(Call|Ret|Unknown) || t.writes(r.base)) break;
         if (t.has(Load|Store) && same_slot(r,t)) {
-          if (t.has(Load) && (sub || add)) {
+          if (t.has(Load) && (sub || add) && !counts_references(j,i)) {
             for (uint32_t k=i+1;!clamped && k<n && k<i+4;++k) clamped=clamp(rows[k]);
             field(j,i,sub ? 1 : 2,clamped);
           }
@@ -234,7 +245,10 @@ struct Candidate {
       }
     }
     if (!out[3]) {
-      const auto count=arm64::scan_arm64_rmw_core(reinterpret_cast<const uint8_t*>(words),4*n,hits,n,nullptr);
+      const auto found=arm64::scan_arm64_rmw_core(reinterpret_cast<const uint8_t*>(words),4*n,hits,n,nullptr);
+      uint32_t count=0;
+      for (uint32_t j=0;j<found && j<n;++j)
+        if (!counts_references(hits[j].load_off/4,hits[j].store_off/4)) hits[count++]=hits[j];
       bool has_clamped=false;
       for (uint32_t j=0;j<count;++j) if (hits[j].flags&1) has_clamped=true;
       if (count && (has_clamped || !out[2])) {

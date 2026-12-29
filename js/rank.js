@@ -8,7 +8,7 @@ import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch 
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, autoQueryGoal, matchField, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
-import { vendorOfSymbol, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
+import { vendorOfSymbol, vendorInText, vendorConflicts, vendorYields, classFromSymbol } from './vendors.js';
 import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
 import { collectIncreaseCandidates, MAX_FIELDS as INCREASE_LEAD_FIELDS, MAX_SITES_PER_FIELD as INCREASE_LEAD_SITES } from './shape-increase-candidates.js';
 
@@ -431,6 +431,12 @@ function vendorOfCandidate(c, getVendor) {
   for (const s of c.strings || []) {
     const v = vendorInText(s.text, { ranking:true });
     if (v) return { ...v, where: 'string', text: s.text };
+  }
+  // REG-LIBRARY-LABEL, as in js/analysis/auto-rank-run.js.
+  for (const r of c.reasons || []) {
+    const text = r.code === REASON.FIELD_LABEL ? r.detail?.label : null;
+    const v = text ? vendorInText(text, { ranking:true }) : null;
+    if (v) return { ...v, where: 'string', text };
   }
   return null;
 }
@@ -1487,8 +1493,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     const vendor = vendorOfCandidate(c, getVendor);
     if (!vendor) return;
     c.vendor = vendor;
-    if (vendorConflicts(goal.id, vendor, goal.text)) {
-      const penalty = vendor.confidence === 'low' ? POINTS[REASON.VENDOR] * 0.45 : POINTS[REASON.VENDOR];
+    if (vendorYields(goal.id, vendor, goal.text)) {
+      // A library that may still be the answer keeps a quarter of its points, so
+      // that it is listed when the application has nothing (auto_rank_score.cpp).
+      const penalty = vendor.confidence === 'low' ? POINTS[REASON.VENDOR] * 0.45
+        : vendorConflicts(goal.id, vendor, goal.text) ? POINTS[REASON.VENDOR]
+          : Math.max(POINTS[REASON.VENDOR], -0.75 * Math.max(0, c.score));
       addReason(c, REASON.VENDOR, penalty, {
         vendor: vendor.vendor, kind: vendor.kind, where: vendor.where,
         name: vendor.name || null, text: vendor.text || null,
@@ -1585,7 +1595,10 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
 
   // REG-STATE-KEY-SEEDS: after the seeds were chosen, as auto_rank_score.cpp does.
   addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms, region: { lo, hi }, candidate, byAddr, addReason });
-  for (const c of byAddr.values()) applyVendorPenalty(c);
+  for (const c of byAddr.values()) {
+    if (!c.vendor) vendorChecked.delete(c.addr.toString());
+    applyVendorPenalty(c);
+  }
 
   const expects = goal.expects || {};
   const calculateBody = operationEvidence && goal.query.action === 'calculate';

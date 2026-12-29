@@ -15,6 +15,7 @@ import { Sheet, el, button, noteBox } from '../../ui.js';
 import { addrText } from '../../format.js';
 import { pick } from '../../i18n.js';
 import { vendorOf, learnVendors } from '../../vendors.js';
+import { isUnnamed, saysNoAction } from '../inferred-name.js';
 
 const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_SEARCH_LIMIT = 50;
@@ -658,7 +659,10 @@ export function showClassTree(app, opts = {}) {
     const symName = resolveSymbolName(app, addr);
     const addrLabel = formatAddrSafe(addr);
 
-    const primaryText = hasHighOrMedSemantic
+    // REG-NAME-NO-ACTION (tests/class-tree-filters.test.mjs): below the class
+    // ISAdapter, "a method of ISAdapter" must not stand before -[ISAdapter version].
+    const nameFirst = hasHighOrMedSemantic && (isUnnamed(symName) || !symName || !saysNoAction(naming.nameEn));
+    const primaryText = nameFirst
       ? pick(naming.labelJa || naming.nameEn, naming.nameEn || naming.labelJa)
       : (symName || addrLabel || pick('不明な関数', 'Unknown function'));
 

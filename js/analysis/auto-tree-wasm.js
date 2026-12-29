@@ -1483,7 +1483,8 @@ function readRmw(o, intervals) {
   const hits = [], addresses = [], sites = [];
   for (const source of [o.rmw, o.x86Rmw]) {
     for (const hit of (Array.isArray(source) ? source : source?.hits ?? [])) {
-      if (!hit || typeof hit !== 'object') continue;
+      // REG-NAME-UNIT-STEP: the scanner marks fields that only count by one.
+      if (!hit || typeof hit !== 'object' || (hit.flags & 16)) continue;
       const va = address(hit.fnVa ?? hit.addr ?? hit.funcVa);
       if (va == null) {
         const off = address(hit.loadOff ?? hit.storeOff ?? hit.arithOff);
@@ -1601,7 +1602,7 @@ function enqueueFolders(nodes, enqueue) {
 // REG-TREE-CARDS. Snapshot each distinct label once per packet. Keep
 // sub-batches within the matcher work limit even if every row references
 // the same pool. Only the selected siblings count on a single large row.
-function semanticCards(rows, header, totals, markers, saves, empty, rules) {
+function semanticCards(rows, header, totals, markers, purposes, empty, rules) {
   for (let base = 0; base < rows.length;) {
     const data = [rules.length], keys = new Map(), owners = new Map(), labels = [], types = dictionary();
     let end = base, units = rules.length, expanded = units;
@@ -1614,7 +1615,7 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
       if (owner) data.push(owner.mask, owner.pool.length);
       const id = data.length, group = markers.get(text) ?? empty;
       table.set(text, id);
-      data.push(group.length, group[0]?.id ?? 0, Number(saves.has(text)));
+      data.push(group.length, group[0]?.id ?? 0, purposes.get(text) ?? 0);
       for (const item of group) data.push(types.id(item.type));
       if (owner) {
         let at = data.length;
@@ -1760,9 +1761,12 @@ function* semanticSteps(o, env) {
   const pathNames = Array.from(roles.keys());
   const roleNames = transform(pathNames, 7, Array.from(dict.folderSubjects.keys()).join('|'));
   for (let i = 0; i < pathNames.length; ++i) roles.set(pathNames[i], dict.folderSubjects.get(roleNames[i]));
-  const saves = new Set(), apiTexts = Array.from(apiNames);
+  // REG-NAME-CONFIDENCE. Which actions each call shows by itself; the engine
+  // combines them with the function's texts and grades the name.
+  const purposes = new Map(), apiTexts = Array.from(apiNames);
   for (const text of apiTexts) labels.add(text);
-  for (const hit of yield* matchesSteps([dict.purposes[2]], apiTexts)) saves.add(apiTexts[hit.index]);
+  for (const hit of yield* matchesSteps(dict.purposes, apiTexts))
+    purposes.set(apiTexts[hit.index], purposes.get(apiTexts[hit.index]) | (1 << hit.id));
   const labelsList = Array.from(labels), markers = new Map();
   for (const hit of yield* matchesSteps(dict.crypto.map(x => x.re), labelsList)) {
     const text = labelsList[hit.index];
@@ -1798,11 +1802,11 @@ function* semanticSteps(o, env) {
       row.mutation = mutation;
       row.callers = callerOwners;
       input[2 * i + 1] = rec?.flags | (SOURCE.indexOf(node?.source || '') & 255) |
-        ((KIND.indexOf(node?.kind) & 255) << 8) | (Number(local) << 16) | (Number(!!mutation?.count) << 18) |
+        ((KIND.indexOf(node?.kind) & 15) << 8) | ((env.sizes.get(va) ?? 0) << 12) | (Number(local) << 16) | (Number(!!mutation?.count) << 18) |
         (Number(mutation?.clamped) << 19) | (Number(!!callerOwners.length) << 21) |
         (Number(!!roles.get(node?.fullPath)) << 22);
     }
-    semanticCards(rows, input, totals, markers, saves, empty, rules);
+    semanticCards(rows, input, totals, markers, purposes, empty, rules);
     for (let i = 0; i < n; ++i) {
       const index = base + i, va = all[index], rec = metadataRows[index];
       const node = folderNodes[index], ownerId = ownerIds[index];
