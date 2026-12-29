@@ -1,7 +1,7 @@
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
-import { getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
+import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
 import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
@@ -1362,7 +1362,9 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
   let pointers = null;
   let pointerScanFailed = false;
   try {
-    pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), cap, signal);
+    // Page two must continue page one. Slots in address order lead to code in
+    // any order, so every page starts from the same complete set of slots.
+    pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), Math.max(cap, OBJECT_REFERENCE_LIMIT), signal);
   } catch (error) {
     throwIfAborted(signal);
     if (error?.name === 'AbortError' || error?.stale || error?.name === 'AnalysisSnapshotStaleError' ||
@@ -1396,20 +1398,63 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
       methodRows.push({ kind:'objc-method', site, target:address, name:method.raw.name });
     }
   }
+  const through = objectReferences(app, program, pointers?.objects);
   const rows = [
     ...methodRows,
+    ...through.rows,
     ...Array.from(refs, x => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
     ...Array.from(calls, x => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
     // Full-width entries can also appear in the chained pointer index.
     ...Array.from(pointers?.sites || []).filter(site => !methodSites.has(site))
       .map(site => ({ kind:'data-pointer', site, target:address })),
   ].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
-  const queryLimited = refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
+  const queryLimited = through.queryLimited || refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
   const complete = !pointerScanFailed && refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
   const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
     : pointerScanFailed ? 'data-references-unavailable'
     : pointers?.complete === false ? 'data-references-incomplete' : null);
   return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null, pointerScanFailed };
+}
+
+/*
+ * REG-DATA-XREF-TEXT (tests/macho-data-xref-text.test.mjs). Code that uses
+ * @"text" names the string object, and a message send names the selector slot
+ * or its stub. Asking who uses the text itself found nobody. Follow exactly
+ * that one proven pointer, and one linker stub, to the instruction.
+ */
+const OBJECT_REFERENCE_LIMIT = 5000;
+function objectReferences(app, program, objects) {
+  const cap = OBJECT_REFERENCE_LIMIT;
+  const rows = [], seen = new Set();
+  let queryLimited = false;
+  const add = (kind, item, object) => {
+    if (seen.has(item.site) || rows.length >= cap) { queryLimited ||= !seen.has(item.site); return; }
+    seen.add(item.site);
+    rows.push({ kind, site:item.site, target:object.address, ...(kind === 'call' ? { caller:item.caller ?? null } : { refKind:item.kind ?? null }), via:object.role });
+  };
+  const stubs = app.store?.get?.('regions')?.find?.(region => region?.section === '__objc_stubs');
+  const inStubs = va => stubs && va >= BigInt(stubs.vmAddr) && va < BigInt(stubs.vmAddr) + BigInt(stubs.size);
+  // A stub has 32 bytes, or 12 with -objc_stubs_small. Only a start that is
+  // known, with the load in its first two instructions, names the stub.
+  const stubOf = site => {
+    const at = BigInt(site);
+    if (!inStubs(at)) return null;
+    const start = app.symbols?.functionStartAt?.(at) ?? program.functionStartOf?.(at) ?? null;
+    return typeof start === 'bigint' && inStubs(start) && start <= at && at - start <= 4n ? start : null;
+  };
+  for (const object of objects || []) {
+    const refs = program.refSitesTo?.(object.address, 1n, cap) || [];
+    queryLimited ||= refs.queryLimited === true;
+    for (const ref of refs) {
+      const stub = stubOf(ref.site);
+      if (stub == null) { add('reference', ref, object); continue; }
+      const calls = program.callSitesTo?.(stub, cap) || [];
+      queryLimited ||= calls.queryLimited === true;
+      if (calls.length) for (const call of calls) add('call', call, object);
+      else add('reference', ref, object);
+    }
+  }
+  return { rows, queryLimited };
 }
 
 function cumulativePageLimit(offset, limit) {
@@ -2870,6 +2915,10 @@ export function createAppAnalysisQueryAdapter(app) {
       // a DECOMPILER_QUERY_OPTION_KEYS entry: translationUnit() forwards those,
       // and its cache key must never match a display result.
       const globalDisplay = options.globalDataDisplay === true;
+      // REG-ARM64-ENGINE-ONLY: `simpleDecompiler` is the user's own choice of
+      // the JavaScript renderer for a function that the engine rejected.
+      const simpleDecompiler = options.simpleDecompiler === true;
+      const engineOnly = !simpleDecompiler && engineRequired(app);
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -2928,7 +2977,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
-        const queryOptsKey = (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
+        const queryOptsKey = (simpleDecompiler ? 'simple-decompiler|' : '') + (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
           + (objcVoidMethod ? 'objc-void|' : '') + decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
         const notesKey = notesOverlayCacheKey(app?.notes);
@@ -2974,7 +3023,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${simpleDecompiler}|${postCxxKey}`
         : null;
       // #10212 (decompile-engine-field): plain Maps have no revision.
       // A cached IMP from before a rename must not hide the new spelling.
@@ -3005,13 +3054,16 @@ export function createAppAnalysisQueryAdapter(app) {
         : null;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
-      const projection = await decompileOffThread(displayModel, {
+      let projection;
+      try {
+        projection = await decompileOffThread(displayModel, {
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
         ...(storageDisplay ? { allowLinkedStorageDisplay:true } : {}),
         ...(globalDisplay ? { globalDataDisplay:true } : {}),
+        ...(engineOnly ? { engineOnly:true } : {}),
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
@@ -3026,7 +3078,9 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
         ...(dwarfGlobals ? { dwarfGlobals } : {}),
         ...(returnsValue ? { returnsValue } : {}),
-        ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
+        // REG-ARM64-ENGINE-ONLY: `ir` asks for the JavaScript renderer. The engine
+        // lifts the function itself and takes the receiver from the evidence.
+        ...(cxxEvidence && projectionIr && !engineOnly ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
       }, {
         signal:options.signal ?? null,
@@ -3037,6 +3091,10 @@ export function createAppAnalysisQueryAdapter(app) {
         // the main thread (REG-DECOMPILE-OFFTHREAD-LOCAL-IMPORTS).
         offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },
       });
+      } catch (error) {
+        if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+        return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+      }
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
         return adapter.decompile(_snapshot, id, { ...options, _patchRetry: true });
@@ -3194,7 +3252,9 @@ export function createAppAnalysisQueryAdapter(app) {
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
           const symbolBounds = symbolBoundsForDecompile(app?.symbols);
-          producer = await decompileOffThread(result.value.model, {
+          const engineOnly = engineRequired(app);
+          try {
+            producer = await decompileOffThread(result.value.model, {
             ...imageOptions,
             ...archOptions,
             ...decompilerOptionsFromQuery(options),
@@ -3209,9 +3269,13 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
-            ...(projectionIr ? { ir:projectionIr } : {}),
+            ...(engineOnly ? { engineOnly } : projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
+          } catch (error) {
+            if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+            return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+          }
           if (cachedDecompiler && tuRebuildCacheMeta) {
             rebuiltDecompilerByCached.set(cachedDecompiler, { ...tuRebuildCacheMeta, projection: producer });
           }

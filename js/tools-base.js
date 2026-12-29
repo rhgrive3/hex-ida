@@ -28,6 +28,7 @@ import { cleanName } from './names.js';
 import { addrHex } from './format.js';
 import { decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
+import { engineRequired } from './core/hex-engine-bridge.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
@@ -144,7 +145,9 @@ export async function modelOf(app, addr) {
   if (owner?.exec && owner !== region) app.selectRegion(owner, { silent:true });
   const fn = app.symbols?.functionAt?.(addr);
   if (!fn && owner?.exec && app.backend?.guessFunctions) {
-    const res = await app.backend.guessFunctions(owner.id);
+    const res = await (engineRequired(app)
+      ? app.backend.guessFunctions(owner.id, undefined, null, { autoWasm:true })
+      : app.backend.guessFunctions(owner.id));
     if (!isAppEpochCurrent(app, snap)) return null;
     if (res?.starts?.length && app.symbols?.addFunctions) {
       app.symbols.addFunctions(res.starts);
@@ -535,8 +538,11 @@ export async function showDecompiler(app, addr) {
   } catch { imageOptions = {}; }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
-  const out = await decompileOffThread(res.model, {
+  let out;
+  try {
+    out = await decompileOffThread(res.model, {
     ...imageOptions,
+    ...(engineRequired(app) ? { engineOnly: true } : {}),
     globalDataDisplay: true,
     originalNameAt: a => app.symbols.originalExact?.(a)?.name,
     name: app.symbols.nameAt(addr),
@@ -552,6 +558,12 @@ export async function showDecompiler(app, addr) {
     objcRuntimeIndex: app.objcRuntime || null,
     notes: app.notes,
   });
+  } catch (error) {
+    if (error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+    // REG-ARM64-ENGINE-ONLY: no JavaScript stand-in for a rejected function.
+    if (isAppEpochCurrent(app, snap, sheet)) status.textContent = error.message;
+    return;
+  }
 
   /* 文字列の場所を、ファイルの中の本物の文字列に置き換えて見せるため、必要な分だけ読む。 */
   const { stringAt, slots: dataSlots } = await loadDisplayDataForApp(app, out.lines);
@@ -643,11 +655,14 @@ export async function showDecompiler(app, addr) {
         refineAppleSwift: true,
       });
       const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
-      cleanLinesCache = nameDataSlots(idaStyleLines(base, {
+      const styled = idaStyleLines(base, {
         hideCompilePrelude: true,
         stringAt,
         symbolFor: (a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
-      }).lines, dataSlots).lines;
+        engineOnly: engineRequired(app),
+      });
+      if (styled.styleSkipped) codeWrap.before(el('div', 'hint warn', '⚠ ' + pick('整形できない関数のため、エンジンの出力をそのまま表示しています。', 'This function could not be formatted. Showing the original engine output.')));
+      cleanLinesCache = nameDataSlots(styled.lines, dataSlots).lines;
     }
     return cleanLinesCache;
   }

@@ -99,6 +99,9 @@ struct Proof {
     }
     return {0,i,side,regno,Computed};
   }
+  bool incoming(uint32_t root) const {
+    return root<f.num_insts && f.insts[root].op==OP_PARAM && f.insts[root].slot<8;
+  }
   // A store to a disjoint range of the *same* proven object cannot
   // invalidate the load. Unknown writes, calls and token merges can.
   bool unchanged(const IrInst& load, const IrInst& store, const Location& loc) const {
@@ -108,6 +111,14 @@ struct Proof {
       const auto& x=f.insts[token];
       if (x.op!=OP_MEM_STORE || !x.mem_bytes) return false;
       const Location other=location(x.src0,none);
+      // REG-VERIFY-SHRINK-WRAP (tests/wasm-auto-verify.test.mjs).
+      // LDR w8,[x0,#432] / STP x20,x19,[sp,#-32]! / STR w8,[x0,#416]: slots
+      // below the entry SP did not exist when the caller formed x0.
+      if ((other.flags&IsStack) && static_cast<int64_t>(other.offset)<0 &&
+          other.offset+x.mem_bytes-1>=other.offset && incoming(loc.root)) {
+        token=x.mem_token;
+        continue;
+      }
       if (loc.root!=other.root || other.offset-loc.offset<load.mem_bytes ||
           loc.offset-other.offset<x.mem_bytes) return false;
       token=x.mem_token;

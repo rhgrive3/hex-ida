@@ -28,6 +28,7 @@ export {
   getWasmCallCount,
   getFallbackCount,
   resetAllTelemetry,
+  isWasmTrapError,
 };
 
 export const HEX_OK = 0;
@@ -37,6 +38,7 @@ export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
 const HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1 << 11;
+const HEX_EMIT_FLAG_SOLE_RENDERER = 1 << 12;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -198,6 +200,25 @@ export function getEngineMode(opts = null) {
   const norm = String(raw).trim().toLowerCase();
   if (norm === 'js' || norm === 'wasm' || norm === 'auto') return norm;
   return 'auto';
+}
+
+/**
+ * REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs).
+ * Opening Strings or References on an arm64e file used to start its own
+ * producer that could finish in JavaScript, beside the engine's producer for
+ * the same bytes. The product app sets `engineOnly`: on ARM64 the engine
+ * answers, or the request ends in AUTO_WASM_REQUIRED. HEX_ENGINE=js keeps the
+ * manual tools, and embedders with their own producers keep their choice.
+ */
+export function engineRequired(app) {
+  if (app?.engineOnly !== true || getEngineMode() === 'js') return false;
+  const architecture = app.store?.get?.('architecture');
+  return typeof architecture === 'string' && /^arm64(?:e)?$/i.test(architecture.trim());
+}
+
+/** `autoWasm:false` cannot opt an ARM64 request of the product app out of the engine. */
+export function requestUsesEngine(app, options) {
+  return options?.autoWasm === true || engineRequired(app);
 }
 
 export function isWasmEngineAvailable() {
@@ -9166,8 +9187,13 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+let arm64DecompileRejected = false;
+/** Whether the last ARM64 decompile ended because the engine ran and declined the function. */
+export function wasArm64DecompileRejected() { return arm64DecompileRejected; }
+
+export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   autoWasm ||= !!userOverlayOpts?.autoWasm;
+  arm64DecompileRejected = false;
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -9356,7 +9382,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0)
       | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0)
       | (displayGlobals && objcVoidMethod === true && !ilp32 && !functionPrototype && !userOverlayOpts
-        ? HEX_EMIT_FLAG_OBJC_VOID_METHOD : 0);
+        ? HEX_EMIT_FLAG_OBJC_VOID_METHOD : 0)
+      | (engineOnly ? HEX_EMIT_FLAG_SOLE_RENDERER : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
@@ -9580,6 +9607,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       }
     }
     if (status !== HEX_OK) {
+      arm64DecompileRejected = true;
       return noteFallback('decompile', `wasm_status_${status}`);
     }
     if (!cleanupOk) return null; // The cleanup failure is recorded above.

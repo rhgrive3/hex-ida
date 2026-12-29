@@ -38,6 +38,7 @@ import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { runSteps } from '../core/steps.js';
 import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+import { isWasmTrapError } from '../core/wasm-telemetry.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
 
@@ -2168,7 +2169,9 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       // #10194 ERR-R10-001 (tests/audit-9993-batch-report.test.mjs):
       // after a first-chunk trap, even resetting scratch would reenter
       // a retired engine. Keep successful earlier rows and fail the suffix.
-      trapped = typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
+      // REG-WASM-TRAP-STACK-CLEANUP (tests/audit-9993-batch-report.test.mjs):
+      // stack exhaustion is a RangeError and corrupts the instance as well.
+      trapped = isWasmTrapError(err);
       if (trapped) {
         invalidateHexEngineInstanceOnTrap();
         chunkEnd = normTasks.length;

@@ -65,6 +65,17 @@ export function groupReportRows(rows, sourceOf = row => row) {
   return { main, candidates, references, secondary };
 }
 
+// REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs): the place that a
+// saved value has, the instruction that writes it and the function around it.
+// The exported report left these answers out, and the result page said that no
+// explanation was recorded, because neither has an address of its own.
+export function savedPlace(top) {
+  if (top?.kind !== 'location' || !top.fromSave || top.base == null || top.offset == null) return null;
+  const site = top.sites?.[0], hex = value => typeof value === 'bigint' && value >= 0n ? `0x${value.toString(16).toUpperCase()}` : null;
+  const below = typeof top.offset === 'bigint' && top.offset < 0n, offset = hex(below ? -top.offset : top.offset);
+  return offset && { label:`${top.base} ${below ? '-' : '+'} ${offset}`, write:hex(site?.firstStore), addr:hex(site?.addr) && site.addr };
+}
+
 export function reportSections(t) {
   return [
     ['candidates', t('未確認の候補', 'Unverified candidates')],
@@ -81,8 +92,17 @@ const STRUCTURAL_REASONS = {
 
 // REG-STATE-KEY-NOTE (tests/state-key-rank.test.mjs): the service noted that the
 // evidence from stored values was cut or missing, and no screen said so.
-/** What the notes of a ranking say about stored-value evidence, or ''. */
+/** What the notes of a ranking say about the steps behind it, or ''. A failed
+ * step does not hide what another one skipped (REG-PARTIAL-REASON). */
 export function storedValueNote(notes, gaps = null) {
+  return [
+    notes?.includes('pinpoint-failed') && pick('値の特定に失敗した手順あり（もう一度お試しください）', 'A step of the value search failed (try again)'),
+    notes?.includes('threshold-shape-failed') && pick('数値の表からの手がかりは取得できず', 'Hints from number tables unavailable'),
+    stateKeyNote(notes, gaps),
+  ].filter(Boolean).join(pick('、', '; '));
+}
+
+function stateKeyNote(notes, gaps) {
   if (notes?.includes('state-keys-failed')) return pick('保存値からの手がかりは取得できず', 'Stored-value hints unavailable');
   if (!notes?.includes('state-keys-partial')) return '';
   const base = pick('保存値からの手がかりは一部のみ', 'Stored-value hints are partial');

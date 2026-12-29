@@ -1,4 +1,5 @@
 // @ts-check
+import { mergeChunkShapeScans } from '../scan-planner.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 const native = new WeakSet();
@@ -117,6 +118,16 @@ function reduce(scan, out, amount, ids, peers, plan, sites) {
     begin = end;
   }
   for (const e of rows) if (e) out.set(e.key,e);
+}
+/** The events of every code region in one scan, so that the engine groups them together. */
+export function joinShapeScans(region, scans) {
+  if (scans.length === 1) return scans[0];
+  const joined = mergeChunkShapeScans({ region, chunkResults:scans.filter(scan => scan.count > 0) });
+  return Object.assign(joined, {
+    capped:joined.capped || scans.some(scan => scan.capped),
+    complete:scans.every(scan => scan.complete !== false && scan.completeness?.complete !== false),
+    unsupported:scans.every(scan => scan.unsupported === true),
+  });
 }
 export function foldAutoShapes(scan) {
   const out = new Map();

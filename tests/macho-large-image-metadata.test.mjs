@@ -102,6 +102,9 @@ test('REG-MACHO-LARGE-IMAGE: opening leaves cut pointer chains unread, the first
     ]);
     assert.equal(target, base + 0x1000n);
     assert.deepEqual(names, ['_target', null]);
+    // REG-POINTER-ROUND-TRIPS: a block answers from the same complete chains.
+    const block = await client.request({ t:'resolvePointers', addresses:BigUint64Array.of(address, address + 8n), raws:BigUint64Array.of(words[0], words[1]) });
+    assert.deepEqual([[...block.resolved], block.targets[0], block.imports], [[1, 0], base + 0x1000n, [[1, '_target']]]);
     assert.equal((await client.request({ t:'metadata', kind:'summary' })).metadata.chainedFixups.bindingSitesComplete, false);
     assert.equal(dataReads(), 1);
   } finally { client.close(); }

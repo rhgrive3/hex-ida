@@ -211,11 +211,16 @@ test('REG-STATE-KEY-CACHE: one scan serves every goal, and a new function list i
 
 test('REG-STATE-KEY-AUTOMATIC: the overview does not reuse an index that tolerates a missing engine', async () => {
   const { svc } = service();
-  await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } });
-  const manual = svc.stateEvidence.labels;
-  assert.equal(manual.automatic, false);
+  // REG-QUERY-STRICT: a question no longer builds a tolerant index on ARM64, so
+  // put one where a session of an older version left it.
+  const mode = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = 'js';
+  try { await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } }); }
+  finally { if (mode === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = mode; }
+  const manual = svc.stateEvidence.labels = { automatic:false, value:{ leads:async () => new Map(), rank:async () => [] } };
   await svc.overview();
   const automatic = svc.stateEvidence.labels;
+  assert.equal(automatic.automatic, true);
   assert.notEqual(automatic.value, manual.value);
   const previous = globalThis.HEX_ENGINE;
   try {
@@ -266,7 +271,8 @@ test('T1-M1 automatic analysis cannot reuse the optional manual member engine', 
     const indices = Object.values(svc.stateEvidence).map(e => e.value).filter(v => v.labels);
     const automatic = indices.at(-1);
     globalThis.HEX_ENGINE = 'js';
-    assert.equal(await manual.rank(['medal']), null);
+    // REG-QUERY-STRICT: on ARM64 the index of a question is strict as well.
+    await assert.rejects(manual.rank(['medal']), { code:'AUTO_WASM_REQUIRED' });
     await assert.rejects(automatic.rank(['medal']), { code:'AUTO_WASM_REQUIRED' });
   } finally {
     if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;

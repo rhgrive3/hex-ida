@@ -1828,7 +1828,10 @@ export class Backend {
     });
   }
 
-  fieldAccess(params, onProgress) { return this.call('fieldAccess', params, null, onProgress); }
+  fieldAccess(params, onProgress) {
+    const request = this.call('fieldAccess', params, null, onProgress);
+    return params?.autoWasm ? restoreAutoWasmError(request, request, 'fieldAccess', 'フィールド参照解析用 WASM モジュールを実行できませんでした。ページを再読み込みして再試行してください。') : request;
+  }
 
   valueShapes(regionId, onProgress, autoWasm = false) {
     if (this.disposed) return rejectedDisposedRequest();
@@ -2160,6 +2163,10 @@ export class Backend {
 
   resolvePointer(raw, context = {}) {
     return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null });
+  }
+  /** Resolve a block of pointer words in one message. Null when the worker cannot. */
+  resolvePointers({ addresses, raws }, sliceIndex = null) {
+    return this._callTo('platform', 'resolvePointers', { addresses, raws, sliceIndex });
   }
   binaryMetadata(kind = 'summary', start = 0, limit = 500) {
     if (this.formatId !== 'macho') return this._callTo('platform', 'metadata', { kind, start, limit });

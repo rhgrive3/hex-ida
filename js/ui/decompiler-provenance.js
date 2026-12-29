@@ -1471,6 +1471,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   };
 
   let setStringAtImpl = null;
+  let styleSkipped = null;
   /** Slot address behind a displayed class name (`NSString`), set with the lines. */
   let slotTokens = new Map();
   let destroyed = false;
@@ -1539,8 +1540,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       return named.lines;
     };
     const styleLines = () => {
-      const styled = options.idaStyle === false ? baseClean
-        : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
+      const pass = options.idaStyle === false ? null
+        : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor, engineOnly: options.engineOnly === true });
+      styleSkipped = pass?.styleSkipped ?? null;
+      const styled = pass?.lines ?? baseClean;
       const lines = options.dwarf && options.idaStyle !== false ? debugLayoutsWasm(styled, options.dwarf) ?? styled : styled;
       return applyUserVarNames(nameSlots(lines), userVarNames);
     };
@@ -2109,6 +2112,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
     },
     getCompilableText: () => compilableText,
+    styleSkipped: () => styleSkipped,
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,

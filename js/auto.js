@@ -11,6 +11,7 @@ import { nextTurn, paceSteps } from './core/steps.js';
 import { vendorsOf } from './vendors.js';
 import { stripHeavyIrRefs } from './dataflow.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
+import { preferSavedValue } from './analysis/saved-value-answer.js';
 import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
 
@@ -661,9 +662,10 @@ export async function autoAnalyze(opts) {
         if (pin?.budgetExceeded?.length) report.truncated = true;
         task = next(pin, budget.left);
       }
-      if (task.best) {
-        report.pinned.push(task.best);
-        if (row) row.pinned = task.best;
+      const best = preferSavedValue(task.best, goal, ranked, o, symbols);
+      if (best) {
+        report.pinned.push(best);
+        if (row) row.pinned = best;
         await tick();
       }
     }

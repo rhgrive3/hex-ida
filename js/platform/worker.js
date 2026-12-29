@@ -332,6 +332,7 @@ async function handle(msg, signal) {
     case 'search': return runSearch(msg, signal);
     case 'readAt': return readAtAddress(msg, signal);
     case 'resolvePointer': return resolvePointer(msg, signal);
+    case 'resolvePointers': return resolvePointers(msg, signal);
     case 'dataReferencesTo': {
       const owner = file;
       const { openMachOSlots } = await import('../chained.js');
@@ -581,6 +582,32 @@ async function resolvePointer(msg, signal) {
   if (msg.importName === true) return selected.format === 'macho' ? machOPointerImport(selected, raw, { address }) : null;
   if (selected.format === 'macho') return resolveMachOPointer(selected, raw, { address });
   return selected.sectionAt?.(raw) || selected.segmentAt?.(raw) ? raw : null;
+}
+
+// One message per block of storage words instead of one per word.
+async function resolvePointers(msg, signal) {
+  const { addresses, raws } = msg;
+  if (!image || !(addresses instanceof BigUint64Array) || !(raws instanceof BigUint64Array)
+    || addresses.length !== raws.length || raws.length > 4096) return null;
+  const opened = await pointerImageForSlice(msg.sliceIndex, signal);
+  if (!opened || opened.format !== 'macho') return null;
+  // As in resolvePointer: a block must not answer from chains that were cut.
+  const selected = await completePointerImage(opened, msg.sliceIndex, signal);
+  const resolved = new Uint8Array(raws.length), targets = new BigUint64Array(raws.length);
+  /** @type {[number, string][]} */
+  const imports = [];
+  for (let i = 0; i < raws.length; i++) {
+    const target = resolveMachOPointer(selected, raws[i], { address: addresses[i] });
+    if (target == null) {
+      // A word bound to an import never has a target of its own.
+      const name = machOPointerImport(selected, raws[i], { address: addresses[i] });
+      if (name) imports.push([i, name]);
+      continue;
+    }
+    resolved[i] = 1;
+    targets[i] = target;
+  }
+  return { resolved, targets, imports, __transfer: [resolved.buffer, targets.buffer] };
 }
 
 function setRegions(list) {

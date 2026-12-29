@@ -32,7 +32,7 @@ constexpr U kSpills = 512;             // eight-byte slots above SP
 
 enum RangeKind : V { StringRange = 1, StateRange = 2 };
 enum SummaryFlag : U { ReturnsAddress = 1, ReturnsPointer = 2, LoadsArg = 4, StoresArg = 8, Forwards = 16 };
-enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16 };
+enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16, Part = 64 };
 
 struct Range { V kind, lo, hi; };
 struct Function { U first, last; };
@@ -48,8 +48,9 @@ struct Pair {
   uint8_t key[24];
 };
 constexpr U kMaxCells = 4096;         // as in state_key_rank.cpp
-struct Access { U function, site, cell, flags, breadth, reads; };
-struct Countdown { U function, site; V base; int32_t off; U kind, flags, pad; };
+// at: bytes from the cell to the access. width: of the access, 0 when a callee makes it.
+struct Access { U function, site, cell, flags, at, width; };
+struct Countdown { U function, site; V base; int32_t off; U kind, flags, width; };
 static_assert(sizeof(Range) == 24 && sizeof(Function) == 8 && sizeof(Summary) == 24);
 static_assert(sizeof(Cell) == 24 && sizeof(SummaryOut) == 16 && sizeof(Pair) == 64 && sizeof(Access) == 24 && sizeof(Countdown) == 32);
 
@@ -93,7 +94,8 @@ struct Work {
   // field of one function were lost while the result still called itself complete.
   U dropped;
   uint16_t order[kMaxCells], touched[kMaxCells];
-  U cell_flags[kMaxCells], cell_sites[kMaxCells];
+  U cell_flags[kMaxCells];
+  uint16_t cell_fields[kMaxCells];
 };
 // The caller lends this block at the end of the batch, so a scan owns no
 // global state. STATE_KEY_WORKSPACE in state-key-wasm.js has the same size.
@@ -362,7 +364,10 @@ struct Scanner {
         if (g.kind == f.kind && absolute(g) == absolute(f) && (f.kind == Const || g.off == f.off)) {
           // Reading, computing and storing back beats a plain overwrite.
           if ((flags & Write) && (s.field_flags[i] & Read) && !(flags & Reset)) s.field_flags[i] |= Update;
-          if ((flags & Write) && !(s.field_flags[i] & Write)) s.field_sites[i] = site;
+          if ((flags & Write) && !(s.field_flags[i] & Write)) {
+            s.field_sites[i] = site;
+            s.fields[i].span = f.span; // 0: a callee stores, of a width not known here
+          } else if ((flags & Write) && g.span && f.span > g.span) wider(site, f, flags, i);
           // Load, then clear: still only a reset until a computed store follows.
           s.field_flags[i] |= flags & (s.field_flags[i] & Write ? ~U(Reset) : ~U(0));
           if ((flags & Write) && !(flags & Reset)) s.field_flags[i] &= ~U(Reset);
@@ -381,6 +386,20 @@ struct Scanner {
       e.site = site; e.flags = uint8_t(flags); e.kind = f.kind; e.shared = f.shared; e.off = f.off; e.base = f.base;
       e.length = f.span;
     }
+  }
+  // REG-SAVED-VALUE-PARTS (tests/saved-value-answer.test.mjs): four bytes and
+  // then eight at one start. The later store also writes the second half, so it
+  // keeps a field of its own. Lookups still find the first one.
+  void wider(U site, const Field& f, U flags, U first) {
+    auto& s = work;
+    for (U i = first + 1; i < s.field_count; ++i) {
+      const auto& g = s.fields[i];
+      if (g.kind == f.kind && absolute(g) == absolute(f) && (f.kind == Const || g.off == f.off) && g.span >= f.span) return;
+    }
+    if (s.field_count == kMaxFields) { s.dropped = 1; return; }
+    s.fields[s.field_count] = f;
+    s.field_flags[s.field_count] = flags;
+    s.field_sites[s.field_count++] = site;
   }
   static V absolute(const Field& f) { return f.kind == Const ? f.base + V(int64_t(f.off)) : f.base; }
 
@@ -478,7 +497,7 @@ struct Scanner {
     return a.kind != None && a.kind != Stack && a.kind == b.kind && a.v == b.v && a.off == b.off;
   }
   // flags: 1 value written back, 2 compared with zero.
-  void countdown(U site, const Value& state, U flags) {
+  void countdown(U site, const Value& state, U flags, U width = 0) {
     auto& s = work;
     if (in.op != 3) return;
     for (U i = 0; i < s.timer_count; ++i) {
@@ -486,10 +505,11 @@ struct Scanner {
       if (t.kind == state.kind && t.base == state.v && t.off == state.off) {
         if ((flags & 1) && !(t.flags & 1)) t.site = site;
         t.flags |= flags;
+        if (!t.width) t.width = width;
         return;
       }
     }
-    if (s.timer_count < 8) s.timers[s.timer_count++] = {function, site, state.v, state.off, state.kind, flags, 0};
+    if (s.timer_count < 8) s.timers[s.timer_count++] = {function, site, state.v, state.off, state.kind, flags, width};
     else s.dropped = 1;
   }
   void scalar(U site, U w) {
@@ -562,7 +582,7 @@ struct Scanner {
       state.fresh = 0;
       if (m.store) {
         const auto& v = s.regs.v[m.reg];
-        if (v.kind == Reduced && same_state(v.from, state)) countdown(site, state, 1);
+        if (v.kind == Reduced && same_state(v.from, state)) countdown(site, state, 1, m.size);
       } else {
         Float v;
         if (state.kind != None && state.kind != Stack) { v.kind = Stored; v.from = state; }
@@ -920,16 +940,14 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
         else reinterpret_cast<Countdown*>(p)[count++] = s.timers[j];
       }
     } else {
-      U breadth = 0, reads = 0;
-      for (U j = 0; j < s.field_count; ++j) {
-        if (s.field_flags[j] & Write) ++breadth;
-        if (s.field_flags[j] & Read) ++reads;
-      }
       U touched = 0;
       for (U j = 0; j < s.field_count; ++j) cells.holding(s.fields[j], [&](U c) {
         U& flags = s.cell_flags[c];
         if (!flags) s.touched[touched++] = uint16_t(c);
-        if (!flags || ((s.field_flags[j] & Write) && !(flags & Write))) s.cell_sites[c] = s.field_sites[j];
+        // A value comes before its mask, whichever of them is stored first.
+        const auto at = [&](U k) { const Field& f = s.fields[k]; return place(f.kind, f.base, f.off).at; };
+        const bool writes = s.field_flags[j] & Write;
+        if (!flags || (writes && (!(flags & Write) || at(j) < at(s.cell_fields[c])))) s.cell_fields[c] = uint16_t(j);
         // Reset describes every write. One computed store clears it.
         const U all = flags | s.field_flags[j];
         const bool computed = ((flags & Write) && !(flags & Reset)) ||
@@ -938,10 +956,27 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
       });
       full = touched > capacity - count;
       for (U j = 0; j < touched; ++j) {
-        const U c = s.touched[j];
-        if (!full) reinterpret_cast<Access*>(p)[count++] = {i, s.cell_sites[c], c, s.cell_flags[c], breadth, reads};
+        const U c = s.touched[j], k = s.cell_fields[c];
+        // REG-STATE-KEY-MASK (tests/state-key-scan.test.mjs): a value and its
+        // mask are one cell of 8 bytes. Say which half the instruction touches.
+        const Field& f = s.fields[k];
+        const V at = place(f.kind, f.base, f.off).at - place(in.cells[c].kind, in.cells[c].base, in.cells[c].off).at;
+        if (!full) reinterpret_cast<Access*>(p)[count++] = {i, s.field_sites[k], c, s.cell_flags[c], U(at), f.span};
         s.cell_flags[c] = 0;
       }
+      // REG-SAVED-VALUE-PARTS (PR #10232, tests/saved-value-answer.test.mjs): a
+      // function that writes +0 and then +4 is listed at +0, so it was no writer
+      // of an answer at +4. A write that reaches past the listed one follows as
+      // a part of the same access. It is not another access: no vote counts it.
+      for (U j = 0; j < s.field_count && !full; ++j) if (s.field_flags[j] & Write) cells.holding(s.fields[j], [&](U c) {
+        const U k = s.cell_fields[c];
+        const Field &f = s.fields[j], &listed = s.fields[k];
+        const V at = place(f.kind, f.base, f.off).at, from = place(listed.kind, listed.base, listed.off).at;
+        if (full || j == k || !listed.span || (f.span && at - from + f.span <= listed.span)) return;
+        if (count == capacity) { full = true; return; }
+        const V cell = place(in.cells[c].kind, in.cells[c].base, in.cells[c].off).at;
+        reinterpret_cast<Access*>(p)[count++] = {i, s.field_sites[j], c, Part | Write, U(at - cell), f.span};
+      });
     }
     if (full) { count = before; break; }
     partial += s.dropped;

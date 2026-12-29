@@ -1,3 +1,4 @@
+import { requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { AnalysisQueryAPI } from './query/api.js';
 import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';
@@ -395,7 +396,7 @@ function installDemandRecognition(app) {
   const originalApplySlice = typeof app.applySlice === 'function' ? app.applySlice.bind(app) : null;
   const originalObjc = typeof app.ensureObjc === 'function' ? app.ensureObjc.bind(app) : null;
   const originalSwift = typeof app.ensureSwift === 'function' ? app.ensureSwift.bind(app) : null;
-  const bootstrapEpochs = new Map(); let acceptedKey = null;
+  const bootstrapEpochs = new Map(); let acceptedKey = null, acceptedStrict = false;
   const beginBootstrap = (epoch) => bootstrapEpochs.set(epoch, (bootstrapEpochs.get(epoch) ?? 0) + 1);
   const endBootstrap = (epoch) => { const owners = bootstrapEpochs.get(epoch) ?? 0; if (owners <= 1) bootstrapEpochs.delete(epoch); else bootstrapEpochs.set(epoch, owners - 1); };
   const invalidate = (before) => {
@@ -409,6 +410,9 @@ function installDemandRecognition(app) {
   if (originalSwift) app.ensureSwift = async function (...args) { const before = recognitionInputKey(app); try { return await originalSwift(...args); } finally { invalidate(before); } };
   app.ensureRecognition = async function demandRecognition(options = {}) {
   const epoch = demandAnalysisEpoch(app);
+  // REG-RECOGNITION-MODE (tests/arm64-engine-policy.test.mjs): opening one
+  // function published a manual result, and the automatic report reused it.
+  const strict = requestUsesEngine(app, options);
   if (bootstrapEpochs.has(epoch) && options.force !== true) return app.recognition ?? null;
   for (let attempt = 0; attempt < 2; attempt++) {
     abortIfNeeded(options.signal);
@@ -420,16 +424,17 @@ function installDemandRecognition(app) {
     if (metadata.length) await settleMetadataWithinCancellation(metadata, options.signal);
     abortIfNeeded(options.signal);
     const key = recognitionInputKey(app);
-    if (app.recognition && acceptedKey === key) return app.recognition;
+    if (app.recognition && acceptedKey === key && (acceptedStrict || !strict)) return app.recognition;
     if (app.recognition) app.recognition = null;
     acceptedKey = null;
-    const value = await originalRecognition(options);
+    const value = await originalRecognition(strict ? { ...options, autoWasm:true } : options);
     abortIfNeeded(options.signal);
     let after;
     try { after = recognitionInputKey(app); }
     catch (error) { app.recognition = null; acceptedKey = null; throw error; }
     if (value && after === key) {
       acceptedKey = key;
+      acceptedStrict = strict;
       return value;
     }
     app.recognition = null;
@@ -461,6 +466,8 @@ function installMultiRegionShapes(app) {
     const onProgress = optionalCallback(typeof progressOrOptions === 'function' ? progressOrOptions : progressOrOptions?.onProgress);
     const signal = typeof progressOrOptions === 'object' ? progressOrOptions?.signal ?? null : null;
     abortIfNeeded(signal);
+    // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs)
+    if (requestUsesEngine(app, null) && typeof app.ensureAutoShapes === 'function') return app.ensureAutoShapes(onProgress, signal);
     const epoch = demandAnalysisEpoch(app); const regions = executableRegions(app);
     if (!regions.length) return null;
     const artifact = demandArtifactIdentity(app);
@@ -548,7 +555,7 @@ function installCancellableFunctionDiscovery(app) {
       if (!unique.length) return symbols;
       const regionSetKey = unique.map((item) => item.id).join('|');
       const discoveryKey = `${epoch}:${artifact}:${regionSetKey}`;
-      const autoWasm = options.autoWasm === true;
+      const autoWasm = requestUsesEngine(app, options);
       // REG-DISCOVERY-PRIORITY (#10211, interactive-graph.test.mjs):
       // automatic foreground discovery also uses WASM. Only a background
       // producer should park its discovery and coverage pages.
@@ -786,7 +793,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
     // Calls must not join the background scan it just paused. Automatic
     // queries also cannot reuse a manual producer that may have run in JS.
     const background = options.priority === 'background';
-    const autoWasm = options.autoWasm === true;
+    const autoWasm = requestUsesEngine(app, options);
     const key = JSON.stringify([epoch, demandArtifactIdentity(app), region.id, architecture, profile, background, autoWasm]);
     let entry = regionScans.get(key);
     if (entry?.cancelled) entry = null;
@@ -830,7 +837,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
     const primaryRegion = target ?? local[0];
     const scannedRegionIds = local.map((r) => r.id);
     const unscannedRegionIds = unscanned.map((r) => r.id);
-    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds, options.autoWasm === true]);
+    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds, requestUsesEngine(app, options)]);
     const cached = localProgramCache.get(cacheKey);
     if (cached) {
       localProgramCache.delete(cacheKey);
@@ -927,7 +934,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
       // or waiting for a whole-file scan. Keep local scanning during indexing.
       const graph = app.__sharedAppArtifactsVersion && app.program?.graphCompleteness;
       const current = graph?.callsComplete && graph.refsComplete
-        ? await app.ensureProgram({ cachedOnly:true, signal:options.signal, autoWasm:options.autoWasm })
+        ? await app.ensureProgram({ cachedOnly:true, signal:options.signal, autoWasm:requestUsesEngine(app, options) })
         : null;
       const useCurrent = current != null && current === app.program;
       const { program, reason, scannedRegionIds, unscannedRegionIds } = useCurrent

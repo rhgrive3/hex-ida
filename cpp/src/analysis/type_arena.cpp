@@ -261,13 +261,16 @@ HexStatus hex_set_runtime_profile(uint32_t tier) {
   }
   const HexRuntimeLimits next_limits = hex::runtime_limits_for_tier(tier);
 #if defined(__wasm__)
-  // Default unified WASM builds cap linear memory at 64 MiB (--max-memory=67108864).
-  // Reject profile switches that cannot fit within the 64 MiB ceiling instead of
-  // returning HEX_OK and failing silently later on slot 8.
-  constexpr uint64_t kWasmMaxMemoryBytes = 64ULL * 1024ULL * 1024ULL;
+  // Reject profile switches that cannot fit within the linear memory ceiling
+  // instead of returning HEX_OK and failing silently later on slot 8.
+  // REG-MEMORY-CEILING-80 (tests/wasm-memory-ceiling.test.mjs): under 80 MiB
+  // the 48 MiB desktop arena itself fits, but it would leave no room for the
+  // 18 MiB scratch and 4 MiB emit leases of a 2,048-word function.
+  constexpr uint64_t kDecompilerReserveBytes = 22ULL * 1024ULL * 1024ULL;
+  const uint64_t reserve = tier == HEX_PROFILE_DESKTOP ? kDecompilerReserveBytes : 0ULL;
   if (static_cast<uint64_t>(g_type_arena.base_addr) +
-          static_cast<uint64_t>(next_limits.type_arena_max_bytes) >
-      kWasmMaxMemoryBytes) {
+          static_cast<uint64_t>(next_limits.type_arena_max_bytes) + reserve >
+      static_cast<uint64_t>(HEX_WASM_MAX_MEMORY_BYTES)) {
     return HEX_ERR_RESOURCE_LIMIT;
   }
 #else

@@ -438,7 +438,9 @@ test('InvestigationService.investigate() disposes pinpoint analyzer and terminat
       backend: {
         gen: 1,
         async fetchChunk() {
-          return { mn: ['ret'], ops: [''], bytes: new Uint8Array([0xc0, 0x03, 0x5f, 0xd6]) };
+          // Automatic analysis reads the instruction words, so cover the whole range.
+          return { mn: Array(4).fill('ret'), ops: Array(4).fill(''),
+            bytes: new Uint8Array(Array(4).fill([0xc0, 0x03, 0x5f, 0xd6]).flat()) };
         },
         async fieldAccessMany() { return new Map(); },
         async strings() { return [{ text: 'coins', addr: 0x2000n, xrefs: [0x1000n] }]; },

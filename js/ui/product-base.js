@@ -1,4 +1,4 @@
-import { X86_64_DECOMPILE_MAX_BYTES } from '../core/hex-engine-bridge.js';
+import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
 import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
@@ -4491,7 +4491,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         };
       }
       let active = structuredRawLines;
-      if (cleanViewOn && !out.warnings?.includes('wasm-style-skipped:work-budget')) {
+      if (cleanViewOn && !styleDeclined(out.warnings)) {
         try {
           const cleaned = formatCleanViewLines(structuredRawLines, {
             hideTypedefPrelude: false,
@@ -4503,6 +4503,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             hideCompilePrelude: false,
             stringAt,
             symbolFor,
+            engineOnly: engineRequired(app),
           });
           const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
           active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
@@ -4854,6 +4855,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => router.navigate('/explorer/functions'),
         }),
       );
+      if (reason === 'arm64-display-rejected') {
+        const link = `${functionTabPath(addr, 'pseudocode')}?simple=1`;
+        actions.append(uiButton(text('簡易版で表示', 'Show simplified version'), {
+          cls: 'ui-secondary-action',
+          onClick: () => router.navigate(link),
+        }));
+      }
       const body = reasonText(reason) || text(
         'このアドレスの関数情報を取得できませんでした。アセンブリ表示または関数一覧から確認できます。',
         'Function information could not be resolved at this address. You can inspect it in Assembly or pick a function from Explorer.',
@@ -4922,7 +4930,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
           if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
           try {
-            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true });
+            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true, simpleDecompiler: route.query?.get?.('simple') === '1' });
             break;
           } catch (err) {
             const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';
@@ -5152,7 +5160,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           hostViewMenu: true,
           // REG-LIGHTNINGCSS-STYLE (pseudocode-offthread-decompile.test):
           // do not repeat the declined whole-body pass on each string refresh.
-          idaStyle: !res.value.warnings?.includes('wasm-style-skipped:work-budget'),
+          idaStyle: !styleDeclined(res.value.warnings),
+          engineOnly: engineRequired(app),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
@@ -5215,7 +5224,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         code.before(findBar.root);
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
-        const notice = decompileNotice(res);
+        // The screen's own style pass can decline where the worker's did not.
+        const skipped = provenanceViewRef?.styleSkipped?.();
+        const notice = decompileNotice(skipped && !styleDeclined(res.value?.warnings)
+          ? { ...res, value:{ ...res.value, warnings:[...(res.value?.warnings || []), `wasm-style-skipped:${skipped}`] } } : res);
         if (notice) {
           // Sits inside the toolbar row (an ⓘ summary) so it costs no extra line.
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
@@ -6817,9 +6829,14 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
-  [/^wasm-style-skipped:work-budget$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:engine-error$/, () => ['整形の途中でエンジンが止まったため、整形前の出力を表示しています。', 'The engine stopped while formatting. Showing its output before formatting.']],
+  [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中の変数宣言を安全に整形できないため、整形前の出力を表示しています。', 'A variable declared inside a block cannot be formatted safely. Showing the output before formatting.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
+
+/** The worker's style pass declined this body, so the screen shows it as it came. */
+const styleDeclined = warnings => Array.isArray(warnings) && warnings.some(w => String(w).startsWith('wasm-style-skipped:'));
 
 function decompileNotice(res) {
   const value = res?.value || {};
@@ -6837,7 +6854,7 @@ function decompileNotice(res) {
   if (fallback) lines.push(text('簡易版の逆コンパイラを使用しました。', 'The fallback decompiler was used.'));
   const reason = res?.status?.reason;
   if (partial && reasonText(reason)) lines.push(reasonText(reason));
-  for (const warning of warnings.slice(0, 6)) {
+  for (const warning of [...new Set([...warnings.filter(w => w.startsWith('wasm-style-skipped:')), ...warnings])].slice(0, 6)) {
     const hit = DECOMPILE_WARNING_TEXT.find(([pattern]) => pattern.test(warning));
     if (hit) {
       const pair = typeof hit[1] === 'function' ? hit[1](warning.match(hit[0])) : hit[1];
@@ -8959,6 +8976,9 @@ export function installProductUI(app, { beforeStart } = {}) {
    * sheet opened on another screen, the move happened behind that screen and
    * looked like nothing happened. Bring Code forward after such a jump.
    */
+  // The older sheet behind the tools list ranks candidates by itself.
+  const originalOpenInvestigate = app.openInvestigate;
+  app.openInvestigate = () => { router.navigate('/investigate'); };
   const originalGoToAddress = typeof app.goToAddress === 'function' ? app.goToAddress : null;
   if (originalGoToAddress) {
     app.goToAddress = function goToAddressAndShowCode(addr, options = {}) {
@@ -9513,6 +9533,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
+    app.openInvestigate = originalOpenInvestigate;
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
     document.removeEventListener('hex:wasm-analysis-updated', onInferredNames);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);

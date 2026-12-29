@@ -25,6 +25,9 @@ static const uint32_t HEX_EMIT_FLAG_RECOMPILE_C = 1u << 9u;
 static const uint32_t HEX_EMIT_FLAG_FOLD_GLOBALS = 1u << 10u;
 // Verified v16@0:8 declaration for the selected IMP. Interactive display only.
 static const uint32_t HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1u << 11u;
+// Interactive display only: no other renderer takes over after a rejection.
+// Drop guesses that contradict the code and name the open operands instead.
+static const uint32_t HEX_EMIT_FLAG_SOLE_RENDERER = 1u << 12u;
 
 // C-Emitter POD IR opcodes (namespaced to avoid collision with resident_ir.hpp).
 typedef enum CEmitIrOp {

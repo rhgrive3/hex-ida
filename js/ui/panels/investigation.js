@@ -1,5 +1,5 @@
 import { prettyName } from '../../rtti.js';
-import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
+import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex, clipAround } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -233,7 +233,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
     const locationOffset = !topField && pin?.top?.offset != null ? safeAddrHex(pin.top.offset) : '';
     // className/identity can describe the accessor method, not the object being accessed.
     const locationBase = pin?.top?.base ?? (pin?.top?.fromShape && pin.top.shape?.identityKnown ? pin.top.shape.identity : null);
-    const locationName = locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '';
+    const locationName = savedPlace(pin?.top)?.label || (locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '');
     const title = pin?.top?.name
       || (topField ? fieldLabel(topField) : null)
       || locationName
@@ -558,7 +558,7 @@ function staticEvidence(candidates, top) {
     || codes.has('called-by-match') || codes.has('fn-caller-match');
   const references = candidates.some(row => Array.isArray(row.strings) && row.strings.length)
     || codes.has('string-ref') || codes.has('fn-string-ref') || codes.has('fn-string-exclusive');
-  const access = codes.has('access-proven') || codes.has('access-verified');
+  const access = codes.has('access-proven') || codes.has('access-verified') || !!top?.fromSave;
   const status = found => found ? pick('あり', 'found') : pick('未確認', 'unknown');
   return pick(`結果全体の静的な証拠 · 呼び出し元 ${status(callers)} · 文字列参照 ${status(references)} · フィールドアクセス ${status(access)}`,
     `Static evidence across results · Callers ${status(callers)} · String references ${status(references)} · Field access ${status(access)}`);
@@ -650,6 +650,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
       totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
     }
+    if (ranked.notes?.includes('query-terms-capped')) totals.push(pick('長い質問のため主な語だけで検索', 'Only the main words of this long question were used'));
     const stored = storedValueNote(ranked.notes, ranked.coverageGaps?.storedValues);
     if (stored) totals.push(stored);
   }
@@ -876,6 +877,12 @@ export function showCandidates(app, goal, previousCount = null) {
         answer.append(fieldRow);
       }
       if (jumpAddress != null) {
+        // REG-SAVED-VALUE-ANSWER: the write itself, not only its function.
+        const site = isLocation ? (top.sites || []).find(row => navigableAddress(row?.addr) === jumpAddress) : null;
+        const writeAddress = navigableAddress(site?.firstStore) ?? null;
+        if (writeAddress != null) {
+          answer.append(el('div', 'hint', pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)));
+        }
         if (isLocation) {
           answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
         }
@@ -885,13 +892,14 @@ export function showCandidates(app, goal, previousCount = null) {
         pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode'));
         const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
         asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, jumpAddress));
+        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? jumpAddress));
         const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
         patchBtn.type = 'button';
         patchBtn.addEventListener('click', () => {
           sheet.close();
-          app.goToAddress?.(BigInt(jumpAddress), { announce:true });
-          showPatchEditor(app, BigInt(jumpAddress));
+          const target = BigInt(writeAddress ?? jumpAddress);
+          app.goToAddress?.(target, { announce:true });
+          showPatchEditor(app, target);
         });
         quick.append(pseudoBtn, asmBtn, patchBtn);
         answer.append(quick);
@@ -1051,7 +1059,9 @@ export function showOverview(app, options = {}, previousCount = null) {
         const preset = address == null ? reportPreset(item) : null;
         if (preset) {
           rows.append(tapRow(label, {
-            sub:verdictLabel(verdict), right:pick('個別に調べる', 'Investigate goal'),
+            // REG-SAVED-VALUE-ANSWER: the report knows the place already, so it says so.
+            sub:[savedPlace(top)?.label, verdictLabel(verdict)].filter(Boolean).join(' · '),
+            right:pick('個別に調べる', 'Investigate goal'),
             onTap:() => {
               if (!controller.signal.aborted && isCurrentBinary()) showCandidates(app, preset);
             },

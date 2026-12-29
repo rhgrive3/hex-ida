@@ -1,3 +1,4 @@
+import { engineRequired, requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { isStringCandidate } from '../binary/region-lookup.js';
 import { globalReferenceBatches, scanOrderOps, referenceWindow } from './auto-structure-wasm.js';
 import { STRING_SCAN_BUDGET, StringCollectionBudget, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
@@ -30,11 +31,11 @@ function abortError(signal, fallback = 'Analysis consumer aborted') {
   return error;
 }
 function throwIfAborted(signal) { if (signal?.aborted) throw abortError(signal); }
-function normalizeOptions(value) {
-  if (typeof value === 'function') return { onProgress:value, signal:null, priority:'user-visible', budget:null };
+function normalizeOptions(app, value) {
+  if (typeof value === 'function') return { autoWasm:engineRequired(app), onProgress:value, signal:null, priority:'user-visible', budget:null };
   const options = value && typeof value === 'object' ? value : {};
   return {
-    autoWasm:options.autoWasm === true,
+    autoWasm:requestUsesEngine(app, options),
     signal:options.signal ?? null,
     onProgress:typeof options.onProgress === 'function' ? options.onProgress : null,
     priority:options.priority ?? 'user-visible',
@@ -530,7 +531,7 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     // Cache local budget stops until explicit continuation. Retry transient
     // backend partials even when the local budget also ran out (#5337).
     Object.defineProperties(rows, {
-      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false },
+      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false, configurable:true },
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
@@ -861,7 +862,7 @@ export function installSharedAppArtifacts(app) {
   if (!app || app.__sharedAppArtifactsVersion === INSTALL_VERSION) return app;
 
   function sharedStrings(rawOptions = {}, resume = false, maxWorkBytes = Infinity) {
-    const options = { ...normalizeOptions(rawOptions), maxWorkBytes };
+    const options = { ...normalizeOptions(app, rawOptions), maxWorkBytes };
     if (resume && rawOptions?.autoWasm == null && app.stringIndex?.__hexAutoWasm) options.autoWasm = true;
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const epoch = epochOf(app);
@@ -936,7 +937,7 @@ export function installSharedAppArtifacts(app) {
   app.continueStrings = (options) => sharedStrings(options, true);
 
   app.ensureProgram = function sharedProgram(rawOptions = {}) {
-    const options = normalizeOptions(rawOptions);
+    const options = normalizeOptions(app, rawOptions);
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const regions = executableRegions(app);
     if (!regions.length) return Promise.resolve(null);

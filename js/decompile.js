@@ -15,6 +15,7 @@ import {
   recordFallback,
   scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
+  wasArm64DecompileRejected,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
@@ -592,6 +593,7 @@ function tryWasmDecompile(model, opts) {
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     autoWasm: !!opts?.autoWasm,
+    engineOnly: opts?.engineOnly === true,
     words,
     baseAddr,
     funcName,
@@ -828,7 +830,7 @@ export function unshownEntryBlocks(model, sourceMap, options = {}) {
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
-  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, _engine:opts?._engine };
+  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, engineOnly:opts?.engineOnly === true, _engine:opts?._engine };
   if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
   if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
   if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
@@ -1076,7 +1078,12 @@ function decompileFast(model, opts) {
     recordWasmCall('decompile_result_wasm');
     return { result: { ...wasmRes, engine: 'wasm' }, fallbackReason: null };
   }
+  // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs): the product
+  // app names the rejection and offers Assembly. The JavaScript renderer runs
+  // on ARM64 only when somebody asks for it.
   if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason);
+  // An engine that trapped or never loaded says nothing about the function.
+  if (opts?.engineOnly) autoWasmRequired('decompile', fallbackReason === 'wasm_rejected' && !wasArm64DecompileRejected() ? 'wasm_failed' : fallbackReason);
   return { result: null, fallbackReason };
 }
 

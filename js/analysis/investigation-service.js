@@ -2,7 +2,7 @@ import { isStringCandidate } from '../binary/region-lookup.js';
 import { recordPinpointEvidence } from './pinpoint-evidence-store.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
-import { prepareBoundedIndexedBodyWindows, rankCandidates } from '../rank.js';
+import { prepareBoundedIndexedBodyWindows, rankCandidates, rankRequestSteps } from '../rank.js';
 import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
 import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointWorkerStartup, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
@@ -11,6 +11,7 @@ import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
 import { GOALS } from '../goals.js';
+import { preferSavedValue } from './saved-value-answer.js';
 import { asksForAmount, quantitiesOf } from './quantity-words.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
 import { buildWasmAnalysisInputs, codeBehind, MAX_CODE_BYTES, readCodeTail } from './wasm-input-builder.js';
@@ -20,12 +21,18 @@ import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { nextTurn } from '../core/steps.js';
+import { nextTurn, paceSteps } from '../core/steps.js';
+import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
 const THRESHOLD_LEAD_LIMIT = 2;
 const FORM_LEAD_LIMIT = 8; // shown in the overview; a question lists all of them
+function manualStateChecks(operationCode, { program, symbols }, candidates) {
+  const validated = prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes:32768n,allowExact:true});
+  const windowFor = addr => validated(addr, program.functionRange(addr))?.windowEnd;
+  return findConditionedStateChecks({ ...operationCode, program, windowFor, candidates });
+}
 // Same ranking weight as a body computation, distinct from semantic proof.
 const CONDITIONED_CHECK_PRIORITY = 12;
 
@@ -640,6 +647,7 @@ export class InvestigationService {
     // cache can never outlive its pin or grow unbounded.
     this.pinRequestIdentityCache = new Map();
     this.functionModelCache = new Map();
+    this.autoModelCache = new Map();
     this.cacheEpoch = epochOf(app);
     this.cacheGeneration = 0;
     this.pinSnapshotId = undefined;
@@ -665,6 +673,7 @@ export class InvestigationService {
     this.pinCache.clear();
     this.pinRequestIdentityCache.clear();
     this.functionModelCache = new Map();
+    this.autoModelCache = new Map();
     this.pinSnapshotId = undefined;
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
@@ -763,6 +772,7 @@ export class InvestigationService {
     this.pinCache.clear();
     this.pinRequestIdentityCache.clear();
     this.functionModelCache = new Map();
+    this.autoModelCache = new Map();
     this.pinSnapshotId = snapshotId;
   }
 
@@ -1085,7 +1095,7 @@ export class InvestigationService {
     }
     if (options.autoWasm) {
       if (!this.app.ensureAutoShapes) return Promise.resolve(null);
-      return this.#shared(sharedKey, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
+      return this.#shared(sharedKey, signal => this.app.ensureAutoShapes(p => progress(options, p), signal), options);
     }
     return this.#shared(sharedKey, (signal) => {
       const optionsObj = {
@@ -1154,7 +1164,10 @@ export class InvestigationService {
     const app = this.app;
     const epoch = this.#syncEpoch();
     const inputs = classOwnerInputs(app);
-    const warm = app.v6Workbench?.getCxxRtti?.()
+    // REG-QUERY-STRICT (tests/wasm-query-service.test.mjs). Owners read for a
+    // manual view may come from the JavaScript scanner, so read them again.
+    const { autoWasm = false } = options;
+    const warm = (autoWasm && options.includeCxxRtti !== false ? null : app.v6Workbench?.getCxxRtti?.())
       ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti ?? null;
     // Opting out of recovery must not discard already-published owner evidence.
     // Do not make a disabled recovery a new completeness requirement.
@@ -1171,22 +1184,22 @@ export class InvestigationService {
     const previous = this.cxxInputKey;
     if (!classOwnerInputsMatch(previous, inputs)) {
       if (previous) {
-        const entry = this.shared.get(`cxx-rtti:${epoch}:${this.cxxInputRevision}`);
+        const entry = this.shared.get(`cxx-rtti:${epoch}:${this.cxxInputRevision}:${autoWasm}`);
         if (!entry?.settled) entry?.controller.abort(abortError(null, 'C++ metadata inputs changed'));
-        this.shared.delete(`cxx-rtti:${epoch}:${this.cxxInputRevision}`);
+        this.shared.delete(`cxx-rtti:${epoch}:${this.cxxInputRevision}:${autoWasm}`);
       }
       this.cxxInputKey = inputs;
       this.cxxInputRevision++;
     }
-    const key = `cxx-rtti:${epoch}:${this.cxxInputRevision}`;
-    return this.#shared(key, (signal) => collectInvestigationRtti(app, { signal, symbols:inputs.symbols }), options)
+    const key = `cxx-rtti:${epoch}:${this.cxxInputRevision}:${autoWasm}`;
+    return this.#shared(key, (signal) => collectInvestigationRtti(app, { signal, symbols:inputs.symbols, autoWasm }), options)
       .then(({ rtti, truncated, unavailable }) => ({
         rtti:hasClassOwnerEntries(rtti) ? rtti : warm ?? rtti,
         reason:truncated || (!hasClassOwnerEntries(rtti) && warmPartial) ? 'cxx-rtti-budget-limited' : unavailable ? 'cxx-rtti-unavailable' : null,
         inputs,
       }))
       .catch((error) => {
-        if (options.signal?.aborted || error?.name === 'AbortError' || error?.stale) throw error;
+        if (options.signal?.aborted || error?.name === 'AbortError' || error?.stale || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         recordFallback('investigation-service:cxx-rtti-producer');
         return { rtti:warm, reason:'cxx-rtti-unavailable', inputs };
       });
@@ -1307,6 +1320,7 @@ export class InvestigationService {
 
   async prepareGoal(goal, options = {}) {
     abortIfNeeded(options.signal);
+    options = { ...options, autoWasm:options.autoWasm ?? this.#automatic() };
     const epoch = this.#syncEpoch();
     const sliceIndex = strictInteger(storeValue(this.app, 'sliceIndex'), -1);
     const shapeNeeded = needsShapeEvidence(goal);
@@ -1345,7 +1359,7 @@ export class InvestigationService {
         if (pending && cursor.byteOffset > 0) covered.set(pending, BigInt(cursor.byteOffset));
       }
       return searchInvestigationStrings({
-        covered, goal, rows, regions:storeValue(this.app, 'regions'),
+        covered, goal, rows, regions:storeValue(this.app, 'regions'), scoreTexts:options.scoreTexts ?? null,
         endian:backend.platformInfo?.capability?.endianness,
         read:(addr, length) => requestWithSignal(backend.readAt(addr, length, false), options.signal),
         checkCurrent,
@@ -1397,7 +1411,22 @@ export class InvestigationService {
     return Object.freeze(context);
   }
 
+  // REG-QUERY-STRICT (tests/wasm-query-service.test.mjs). On ARM64 a question is
+  // answered by the engine or not at all: AUTO_WASM_REQUIRED names the missing
+  // step. Only the explicit JavaScript mode keeps the manual matcher.
+  #automatic() {
+    return /^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? '') && getEngineMode() !== 'js';
+  }
+
   async investigate(goal, options = {}) {
+    this.#syncEpoch();
+    const automatic = this.#automatic();
+    if (automatic) {
+      const { assertAutoEngine } = await import('./auto-control-wasm.js');
+      const { requestTextScores } = await import('./auto-query.js');
+      assertAutoEngine();
+      options = { ...options, autoWasm:true, scoreTexts:requestTextScores(goal) };
+    }
     const context = await this.prepareGoal(goal, options);
     const epoch = this.#syncEpoch();
     const generation = this.cacheGeneration;
@@ -1406,13 +1435,13 @@ export class InvestigationService {
     let operationCode = null;
     if (context.program && ['set','update','check'].includes(goal.query?.fixedOperation)) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
+        const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score', automatic);
         if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
           operationCode = { bytes:input.codeBytes, textVa:input.textVa };
         }
       } catch (error) {
         abortIfNeeded(options.signal);
-        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         recordFallback('investigation:bounded-operation-input');
       }
       this.#syncEpoch();
@@ -1426,12 +1455,12 @@ export class InvestigationService {
     // an image without a data or bss section must not cost a read of its code.
     if (context.program && goal.persistenceDirection !== 'input' && await this.#hasSharedState()) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
-        stateKeys = await this.#stateEvidence(context, options, 'keys', input);
+        const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score', automatic);
+        stateKeys = await this.#stateEvidence(context, options, 'keys', input, automatic);
         stateSources.push(stateKeys);
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
-          const index = await this.#stateEvidence(context, options, 'labels', input);
+          const index = await this.#stateEvidence(context, options, 'labels', input, automatic);
           const cut = { any:false };
           if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
           valueForms = await index?.leads(quantities, options.signal, cut) ?? null;
@@ -1441,12 +1470,12 @@ export class InvestigationService {
           stateCuts = Number(cut.any);
         }
         if (goal.expects?.countdown) {
-          countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
+          countdowns = await this.#stateEvidence(context, options, 'countdowns', input, automatic);
           stateSources.push(countdowns);
         }
       } catch (error) {
         abortIfNeeded(options.signal);
-        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         recordFallback('investigation:state-keys');
         stateFailed = true;
       }
@@ -1455,14 +1484,19 @@ export class InvestigationService {
     }
     /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
      *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
-    let ranked = rankCandidates({
+    let ranked;
+    // The later steps of an automatic request match names against this copy.
+    let pinGoal = goal, engine = null;
+    const { program, symbols } = automatic
+      ? (engine = await import('./auto-query.js')).queryIndices(context) : context;
+    const input = {
       goal,
       strings:context.strings,
-      program:context.program,
-      symbols:context.symbols,
+      program,
+      symbols,
       region:context.region,
       limit:rankingLimit,
-      vendors:vendorsOf(context.fields),
+      vendors:vendorsOf(context.fields, { autoWasm:automatic }),
       cryptoConstants:context.cryptoScan?.constants || null,
       classOwners:context.cxxRtti?.byFunction ?? null,
       shapes:context.shapes,
@@ -1471,7 +1505,14 @@ export class InvestigationService {
       countdowns,
       fieldLabels,
       valueForms,
-    });
+    };
+    if (automatic) {
+      const paced = await paceSteps(rankRequestSteps(input), { isCancelled:() => !!options.signal?.aborted });
+      abortIfNeeded(options.signal);
+      this.#syncEpoch();
+      assertAnalysisBinding(this.app, context.binding);
+      ({ goal:pinGoal, ranked } = paced.value);
+    } else ranked = rankCandidates(input);
     if (stateFailed) ranked.notes.push('state-keys-failed');
     else if (!stateComplete || stateKeys?.complete === false || countdowns?.complete === false) {
       ranked.notes.push('state-keys-partial');
@@ -1479,24 +1520,24 @@ export class InvestigationService {
     }
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal);
-        const observations = await numericObservations(input, context.program, options.signal, goal.id === 'score');
+        const input = await this.#fileBackedCodeInput(options.signal, true, automatic);
+        const observations = await numericObservations(input, program, options.signal, goal.id === 'score', automatic);
         if (observations) {
           const details = goal.id === 'level' ? observations.anchors : observations.sources;
           ranked = withNumericLeads(ranked, goal, details, rankingLimit, context.symbols);
         }
       } catch (error) {
-        recordFallback('investigation:threshold-shape-failed');
         abortIfNeeded(options.signal);
-        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
+        recordFallback('investigation:threshold-shape-failed');
+        ranked.notes.push('threshold-shape-failed');
       }
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
     if (operationCode && goal.query?.fixedOperation === 'check') {
-      const validated = prepareBoundedIndexedBodyWindows(context.program, context.symbols, {maxBytes:32768n,allowExact:true});
-      const windowFor = addr => validated(addr, context.program.functionRange(addr))?.windowEnd;
-      const details = findConditionedStateChecks({ ...operationCode, program:context.program, windowFor, candidates:ranked.candidates });
+      const details = automatic ? engine.stateChecks(operationCode, program, symbols, ranked.candidates)
+        : manualStateChecks(operationCode, context, ranked.candidates);
       if (details.length) {
         const semanticCandidates = ranked.semanticCandidates ?? ranked.candidates.filter(c=>!c.structuralOnly);
         const existing = new Set(ranked.candidates.map(c=>c.addr));
@@ -1527,26 +1568,28 @@ export class InvestigationService {
     // display, preview, or unrelated writer to a verified restoration.
     if (goal.persistenceDirection === 'input') pin = null;
     if (!pin && goal.persistenceDirection !== 'input') {
-      const analyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
+      const analyzer = this.#addressAwareAnalyzer(options.signal || null,
+        automatic ? this.autoModelCache : this.functionModelCache, automatic);
       const common = {
-        goal,
+        goal:pinGoal,
         fields:context.fields,
         cxxFields:context.cxxFields,
         wasmAnalysis:/** @type {any} */ (context).wasmAnalysis || null,
         cxxRtti:context.cxxRtti ?? null,
         binaryContextPreference:true,
         shapes:context.shapes,
-        program:context.program,
-        symbols:context.symbols,
+        program,
+        symbols,
         strings:context.strings,
         region:context.region,
         map:null,
         textAt:stringLookup(context.strings || []),
         signal:options.signal || null,
         analyze:analyzer,
-        scanAccess:this.#globalAccessScanner(options.signal || null),
+        scanAccess:this.#globalAccessScanner(options.signal || null, automatic),
         budget:{ left:boundedBudget(options?.budget?.pinpoint, 48) },
         perFunctionBudgetMs:effectivePerFunctionBudgetMs(options),
+        ...(automatic && engine.pinOptions(context, program, ranked, analyzer)),
         limit:12,
         onProgress:(value) => progress(options, { phase:'pinpoint', ...value }),
       };
@@ -1555,11 +1598,14 @@ export class InvestigationService {
       // A dense field pass exhausted all 48 checks. With ranked functions,
       // save up to one four-candidate round for each remaining phase.
       const share = Math.min(4, semanticCandidates.length, Math.floor(common.budget.left / 3));
+      // A step that failed is not a value that was looked for and not found. Say
+      // so, and look again next time instead of keeping the empty answer.
+      let pinFailed = false;
       const attempt = async (fn, reserve = 0) => {
         abortIfNeeded(options.signal);
         common.budget.left -= reserve;
         try { return await fn(); }
-        catch (error) { if (options.signal?.aborted) throw error; return null; }
+        catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; pinFailed = true; recordFallback('investigation:pinpoint-failed'); return null; }
         finally { common.budget.left += reserve; }
       };
       try {
@@ -1572,14 +1618,18 @@ export class InvestigationService {
         }
         abortIfNeeded(options.signal);
         if (undecided(candidate) && (semanticCandidates.length || common.cxxRtti?.classes?.length)) {
-          const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates }));
+          const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates,
+            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, context) }) }));
           if (beats(fn, candidate)) candidate = fn;
         }
+        if (automatic) candidate = preferSavedValue(candidate, pinGoal, semanticCandidates, { stateKeys, countdowns }, symbols);
       } finally {
         analyzer.dispose?.();
       }
-      pin = candidate;
-      if (!options.signal?.aborted) {
+      // A cached answer must not keep the engine's name tables alive.
+      pin = candidate && { ...candidate, goal };
+      if (pinFailed) ranked.notes.push('pinpoint-failed');
+      if (!options.signal?.aborted && !pinFailed) {
         this.#assertPinMutationCurrent(context, epoch, generation);
         if (this.pinCache.size >= 128) {
           const oldestKey = this.pinCache.keys().next().value;

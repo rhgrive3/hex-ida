@@ -277,8 +277,8 @@ try {
     224 * KiB,
     512 * KiB,
     512 * KiB,
-    4 * MiB,
-    2 * MiB,
+    8 * MiB,
+    8 * MiB,
   ];
   let expectedOff = 0;
   const infoScratch = ex.hex_type_arena_bump_alloc(5, 64, 8);
@@ -292,16 +292,16 @@ try {
     assert.equal(view.getUint32(infoScratch + 8, true), expectedMobileCaps[s]);
     expectedOff += expectedMobileCaps[s];
   }
-  assert.equal(expectedOff, 8 * MiB);
+  assert.equal(expectedOff, 18 * MiB);
 
   const memBeforeGrow = ex.memory.buffer.byteLength;
   const volBPtr = ex.hex_type_arena_slot_ptr(8);
   assert(volBPtr !== 0);
   assert(ex.memory.buffer.byteLength > memBeforeGrow, 'Expected lazy memory.grow');
   u8()[volBPtr] = 0xaa;
-  u8()[volBPtr + 2 * MiB - 1] = 0xbb;
+  u8()[volBPtr + 8 * MiB - 1] = 0xbb;
   assert.equal(u8()[volBPtr], 0xaa);
-  assert.equal(u8()[volBPtr + 2 * MiB - 1], 0xbb);
+  assert.equal(u8()[volBPtr + 8 * MiB - 1], 0xbb);
 
   assert.equal(ex.hex_set_runtime_profile(HEX_PROFILE_DESKTOP), HEX_OK);
   assert.equal(ex.hex_get_runtime_profile(), HEX_PROFILE_DESKTOP);

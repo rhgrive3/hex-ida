@@ -557,7 +557,7 @@ const waitFor = async (get, message) => {
 
 const MiB = 1024 * 1024;
 
-function openStrings(doc, sizes, strings, q = '', currentSnapshot = null) {
+function openStrings(doc, sizes, strings, q = '', currentSnapshot = null, extra = {}) {
   const appEl = doc.createElement('div');
   appEl.id = 'app';
   const host = doc.createElement('main');
@@ -572,7 +572,8 @@ function openStrings(doc, sizes, strings, q = '', currentSnapshot = null) {
   const route = new AbortController();
   const signals = new Set();
   const app = {
-    store:{ get:key => fixture[key] },
+    ...extra,
+    store:{ get:key => fixture[key] ?? extra.fixture?.[key] },
     backend:{ gen:1, strings },
     analysisQueries:{ async snapshot({ signal }) { signals.add(signal); return currentSnapshot?.() ?? snapshot; } },
   };
@@ -650,6 +651,66 @@ test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot 
       assert.match(host.textContent, /15\/15/);
       assert.match(host.textContent, /region-14/);
       assert.equal(host.querySelector('.ui-status-action'), null);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-OPEN: with the engine the first rows show at once and the rest follows without a press', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    let release;
+    const rest = new Promise(resolve => { release = resolve; });
+    const { host, view, signals } = openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+      if (Number(regionId) >= 4) await rest;
+      return { complete:true, scannedBytes:maxBytes, results:[{ addr:BigInt((Number(regionId) + 1) * MiB), text:'row-' + regionId }] };
+    }, '', null, { engineOnly:true, fixture:{ architecture:'arm64e' } });
+    try {
+      await waitFor(() => /row-0/.test(host.textContent), 'the first rows wait for the whole file');
+      assert.match(host.querySelector('.ui-strings-status').textContent, /4\/15/);
+      assert.ok(!host.querySelector('.ui-status-action'), 'a press would abort the scan that it asks for');
+      assert.ok(!host.querySelector('.ui-complete-note'));
+      release();
+      await waitFor(() => host.querySelector('.ui-complete-note'), 'the scan still needs a press');
+      assert.match(host.textContent, /row-14/);
+      assert.equal(signals.size, 2, 'one initial query and one continuation');
+    } finally { release(); view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-OPEN: empty first regions go on by themselves, and a failed rest can be continued', async () => {
+  let broken = false;
+  const open = (doc, first) => openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+    const id = Number(regionId);
+    if (id >= 4 && broken) throw new Error('read failed');
+    return { complete:true, scannedBytes:maxBytes, results:id < first ? [] : [{ addr:BigInt((id + 1) * MiB), text:'row-' + id }] };
+  }, '', null, { engineOnly:true, fixture:{ architecture:'arm64e' } });
+  await withFakeEnv(async ({ doc }) => {
+    const { host, view } = open(doc, 4);
+    try { await waitFor(() => /row-14/.test(host.textContent), 'four empty regions stopped the scan'); } finally { view.dispose(); }
+  });
+  await withFakeEnv(async ({ doc }) => {
+    broken = true;
+    const { host, view, signals } = open(doc, 0);
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'a failed continuation left no way on');
+      const before = signals.size;
+      button.click();
+      button.click();
+      const again = await waitFor(() => host.querySelector('.ui-status-action'), 'a second failure left no way on');
+      assert.equal(signals.size, before + 1, 'two presses start one scan');
+      assert.match(host.textContent, /row-0/, 'the rows found so far stay');
+      broken = false;
+      again.click();
+      await waitFor(() => /row-14/.test(host.textContent), 'the button did nothing');
+    } finally { view.dispose(); }
+  });
+  await withFakeEnv(async ({ doc }) => {
+    broken = true;
+    const { host, view } = open(doc, 4);
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'empty first regions and a failure left no way on');
+      broken = false;
+      button.click();
+      await waitFor(() => /row-14/.test(host.textContent), 'the button did nothing');
     } finally { view.dispose(); }
   });
 });

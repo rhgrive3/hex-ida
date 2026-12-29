@@ -64,7 +64,8 @@ function overlaps(symbols) {
 }
 
 // Lookup only the index facts for ties requested by the native ranker.
-export function automaticWindows(program, symbols) {
+// With `exact`, a declared end within `maxBytes` bounds the window as well.
+export function automaticWindows(program, symbols, { maxBytes = 1024, exact = false } = {}) {
   const gen = symbols?.gen;
   let blocked;
   return entries => {
@@ -78,10 +79,13 @@ export function automaticWindows(program, symbols) {
     const input = new BigUint64Array(entries.length*4 + regions.length*3 + exec.length*2);
     let cursor=0;
     for (const {addr,range} of entries) {
-      const next = u64(addr) ? symbols.nextFunctionStart(addr) : null;
-      const flags = +!!symbols.isFunctionStart(addr) | +!!(u64(next) && symbols.isFunctionStart(next)) << 1 |
-        +blocked.has(addr) << 2 | +(range?.end != null || !u64(range?.start) || !u64(addr)) << 3;
-      input.set([u64(addr)?addr:0n, u64(next)?next:0n, u64(range?.start)?range.start:0n, BigInt(flags)],cursor);
+      const following = u64(addr) ? symbols.nextFunctionStart(addr) : null;
+      const declared = exact && u64(range?.end), next = declared ? range.end : following;
+      const bounded = declared ? following == null || following >= next : u64(next) && symbols.isFunctionStart(next);
+      const flags = +!!symbols.isFunctionStart(addr) | +!!bounded << 1 |
+        +blocked.has(addr) << 2 | +((range?.end != null && !declared) || !u64(range?.start) || !u64(addr)) << 3;
+      input.set([u64(addr)?addr:0n, u64(next)?next:0n, u64(range?.start)?range.start:0n,
+        BigInt(maxBytes) << 32n | BigInt(flags)],cursor);
       cursor+=4;
     }
     for (const r of regions) {

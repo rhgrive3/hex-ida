@@ -11,7 +11,7 @@ namespace hex {
 namespace core {
 
 static constexpr uint32_t kWasmPageBytes = 65536u;
-static constexpr uint32_t kDefaultMobileSoftLimitBytes = 64u * 1024u * 1024u;
+static constexpr uint32_t kDefaultMobileSoftLimitBytes = HEX_WASM_MAX_MEMORY_BYTES;
 static constexpr uint32_t kDefaultDesktopSoftLimitBytes = 256u * 1024u * 1024u;
 static constexpr uint32_t kMaxTrackedRegions = 128u;
 static constexpr uint32_t kMaxFreeLeaseRanges = 64u;
@@ -87,7 +87,7 @@ class PageBroker {
   constexpr PageBroker() = default;
 
   // Initialize broker over a native backing buffer (aligned up to 64 KiB internally).
-  // `soft_limit_bytes == 0` selects the profile default (64 MiB Mobile / 256 MiB Desktop).
+  // `soft_limit_bytes == 0` selects the profile default (80 MiB Mobile / 256 MiB Desktop).
   HexStatus init_native(uint8_t* backing,
                         size_t backing_bytes,
                         uint32_t profile_tier = HEX_PROFILE_MOBILE,
@@ -104,7 +104,7 @@ class PageBroker {
                          uint32_t soft_limit_bytes = 0u);
 
   // Configure runtime profile tier and optional soft limit override (bytes, >= 64 KiB).
-  // If `soft_limit_bytes == 0`, uses profile default (64 MiB Mobile / 256 MiB Desktop).
+  // If `soft_limit_bytes == 0`, uses profile default (80 MiB Mobile / 256 MiB Desktop).
   HexStatus set_profile(uint32_t profile_tier, uint32_t soft_limit_bytes = 0u);
 
   // Update soft limit in bytes (rounded down to whole 64 KiB pages; must be >= 64 KiB).

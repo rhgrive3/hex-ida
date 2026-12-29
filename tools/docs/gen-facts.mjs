@@ -16,6 +16,38 @@ const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const FACTS_JSON_REL = 'docs/generated/facts.json';
 const FACTS_MD_REL = 'docs/generated/FACTS.md';
 
+/** Limits of the first memory in a WASM binary, in 64 KiB pages. */
+export function readWasmMemoryLimits(bytes) {
+  let at = 8;
+  const u32 = () => {
+    let value = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = bytes[at++];
+      value += (byte & 127) * 2 ** shift;
+      if (!(byte & 128)) return value;
+    }
+  };
+  while (at < bytes.length) {
+    const id = bytes[at++], size = u32(), end = at + size;
+    if (id === 5) {
+      u32();
+      const bounded = u32() & 1, initial = u32();
+      return { initial, max:bounded ? u32() : null };
+    }
+    at = end;
+  }
+  throw new Error('the module declares no memory');
+}
+
+// The declared ceiling, not the one of a prebuilt artifact: a source change
+// lands before the generated engine is published.
+function declaredMemoryPages(repoRoot) {
+  const text = fs.readFileSync(path.join(repoRoot, 'cpp/include/hex_runtime_profile.hpp'), 'utf8');
+  const match = /#define HEX_WASM_MAX_MEMORY_BYTES \((\d+)u \* 1024u \* 1024u\)/.exec(text);
+  if (!match) throw new Error('HEX_WASM_MAX_MEMORY_BYTES is missing');
+  return Number(match[1]) * 16;
+}
+
 export function inspectWasmBinary(wasmPath) {
   const bytes = fs.readFileSync(wasmPath);
   const gzip9 = zlib.gzipSync(bytes, { level: 9 });
@@ -33,6 +65,7 @@ export function inspectWasmBinary(wasmPath) {
 
 export function computeRepoFacts(repoRoot = DEFAULT_ROOT) {
   const wasm = inspectWasmBinary(path.join(repoRoot, 'wasm/hex_engine.wasm'));
+  wasm.maxMemoryPages = declaredMemoryPages(repoRoot);
   const regs = loadRegistries(repoRoot);
   const registryByOwner = {};
   let totalRegistered = 0;
@@ -101,6 +134,7 @@ export function renderFactsMarkdown(facts) {
     `- Raw bytes: **${facts.wasm.rawBytes.toLocaleString('en-US')} B**`,
     `- Gzip-9 bytes (Node): **${facts.wasm.gzip9Bytes.toLocaleString('en-US')} B** (${facts.wasm.gzipVarianceNote})`,
     `- Exports: **${facts.wasm.exports}** / Imports: **${facts.wasm.imports}**`,
+    `- Linear memory ceiling: **${facts.wasm.maxMemoryPages.toLocaleString('en-US')} pages (${facts.wasm.maxMemoryPages / 16} MiB)**`,
     '',
     '## Test Registry (`G-REGISTERED`)',
     '',

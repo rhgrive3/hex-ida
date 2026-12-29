@@ -200,10 +200,12 @@ async function parseImage(file, sliceIndex) {
         const secSize = dv.getBigUint64(q + 40, true);
         const offset = BigInt(dv.getUint32(q + 48, true));
         const flags = dv.getUint32(q + 64, true);
+        // S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL have no bytes.
+        const zerofill = [0x1, 0xc, 0x12].includes(flags & 0xff);
         const reserved2 = dv.getUint32(q + 72, true);
         const stubSize = BigInt(reserved2);
         const segment = segments[segIndex];
-        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset, segFlags, initprot, maxprot });
+        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset, segFlags, initprot, maxprot, zerofill });
         if ((flags & 0xff) === S_SYMBOL_STUBS && secSize > 0n &&
             reserved2 >= 8 && reserved2 % 4 === 0 &&
             stubSize <= secSize && secSize % stubSize === 0n &&
@@ -598,7 +600,81 @@ async function readFixupPayload(file, image) {
 
 const MH_OBJECT = 1;
 const SLOT_READS_PER_BATCH = 16 * 1024 * 1024;
+const TABLE_BYTES_PER_QUESTION = 256 * 1024 * 1024;
+const MAX_RELATIVE_TABLE = 32 * 1024 * 1024;
 const SLOT_CHAIN_STEPS_PER_BATCH = 250_000;
+
+/*
+ * Which words of a table in __TEXT are signed distances to a target, and which
+ * are flags, counts or sizes: 0x000c0001 in a field descriptor is a class of
+ * 12-byte records, not a pointer 768 KiB ahead. Returns a test for one byte
+ * offset, or null when the table does not have the expected layout.
+ */
+const RELATIVE_TABLES = {
+  // Relative method lists: { entsize | flags, count } { name, types, imp } * count.
+  __objc_methlist: (view) => walkTable(view, (p) => {
+    const size = view.getUint32(p, true), count = view.getUint32(p + 4, true);
+    if (!(size & 0x80000000) || (size & 0xfffc) !== 12 || p + 8 + count * 12 > view.byteLength) return null;
+    return { end:p + 8 + count * 12, is:(o) => o >= 8 };
+  }),
+  // { type, superclass, kind | record size, count } { flags, type, name } * count.
+  __swift5_fieldmd: (view) => walkTable(view, (p) => {
+    const size = view.getUint16(p + 10, true), count = view.getUint32(p + 12, true);
+    if (size !== 12 || p + 16 + count * 12 > view.byteLength) return null;
+    return { end:p + 16 + count * 12, is:(o) => o < 8 || (o >= 16 && (o - 16) % 12 !== 0) };
+  }),
+  // { conforming type, protocol, count, record size } { name, substituted type } * count.
+  __swift5_assocty: (view) => walkTable(view, (p) => {
+    const count = view.getUint32(p + 8, true), size = view.getUint32(p + 12, true);
+    if (size !== 8 || p + 16 + count * 8 > view.byteLength) return null;
+    return { end:p + 16 + count * 8, is:(o) => o < 8 || o >= 16 };
+  }),
+  __swift5_types: () => () => true,
+  __swift5_protos: () => () => true,
+  __swift5_proto: () => () => true,
+  // Context descriptors { flags, parent, name, ... }: the name of a module,
+  // protocol, class, struct or enum. The version byte of the flags is 0.
+  __constg_swiftt: contextNames,
+  __const: contextNames,
+};
+function contextNames(view) {
+  return (i) => {
+    if (i < 8) return false;
+    const flags = view.getUint32(i - 8, true);
+    // A module has no parent. Without that, any zero word would do.
+    if (flags === 0 && view.getUint32(i - 4, true) !== 0) return false;
+    return (flags & 0xff00) === 0 && [0, 3, 16, 17, 18].includes(flags & 31) && (flags & 0x20) === 0;
+  };
+}
+function walkTable(view, entryAt) {
+  const starts = [], entries = [];
+  for (let p = 0; p + 16 <= view.byteLength;) {
+    const entry = entryAt(p);
+    // Lists are aligned to 8 bytes, so one zero word can stand between two.
+    if (!entry) {
+      if (view.getUint32(p, true) !== 0) return null;
+      p += 4;
+      continue;
+    }
+    starts.push(p); entries.push(entry);
+    p = entry.end;
+  }
+  return (i) => {
+    let lo = 0, hi = starts.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (starts[mid] <= i) lo = mid + 1; else hi = mid; }
+    return lo > 0 && i < entries[lo - 1].end && entries[lo - 1].is(i - starts[lo - 1]);
+  };
+}
+
+const SLOT_ROLES = { __objc_selrefs:'selector', __objc_classrefs:'class', __objc_superrefs:'class', __objc_protorefs:'protocol' };
+
+/** What code names when it uses this pointer slot, or null for a plain table entry. */
+function slotObject(table, site) {
+  // struct __CFString { isa, flags, characters, length }: 32 bytes each.
+  if (table.section === '__cfstring') return (site - table.addr) % 32n === 16n ? { address:site - 16n, role:'string-object' } : null;
+  const role = SLOT_ROLES[table.section];
+  return role ? { address:site, role } : null;
+}
 
 /**
  * Exact pointer reads from one Mach-O image: what dyld stores at a data slot,
@@ -636,6 +712,12 @@ export async function openMachOSlots(file, sliceIndex = 0) {
     const delta = addr - hit.s.vmaddr;
     return delta + BigInt(length) <= hit.s.filesize ? hit.s : null;
   };
+  const readMapped = async (addr, length) => {
+    const seg = inFile(addr, length);
+    if (!seg) return null;
+    const out = await bytes(file, image.base + seg.fileoff + (addr - seg.vmaddr), length);
+    return out.length === length ? out : null;
+  };
   const rebase = (target) => (target != null && inFile(target, 1) ? { kind: 'rebase', target } : null);
   return Object.freeze({
     // #10208: an oversized payload or import table is not an empty chain.
@@ -650,17 +732,29 @@ export async function openMachOSlots(file, sliceIndex = 0) {
     // A packed value like 0x100000000772f0 is only a candidate. The same
     // value outside a dyld chain proves nothing, and a verified pointer at
     // 0x102304698 is evidence of a reference, not a call instruction.
+    // REG-DATA-XREF-TEXT (tests/macho-data-xref-text.test.mjs). A class name at
+    // 0x1017 is used by __objc_const, a @"text" by __cfstring, a type string by
+    // __objc_methlist. Those tables were not read, and an odd address was even
+    // reported as completely searched with no reference.
     async dataReferencesTo(target, limit, signal) {
       signal?.throwIfAborted();
-      const sites = [];
-      if (!image.fixups || !header || typeof target !== 'bigint' || target < 0n || (target & 3n)) return { sites, complete:true };
-      if (!imports || !inFile(target, 1)) return { sites, complete:false };
+      const sites = [], objects = [];
+      const answer = (status) => ({ sites, ...(objects.length && { objects }), ...status });
+      if (typeof target !== 'bigint' || target < 0n) return answer({ complete:true });
+      // REG-DATA-XREF-TEXT: an image with older rebase opcodes holds plain
+      // pointers that this search does not follow. That is no proof of absence.
+      // Its relative tables in __TEXT need no rebase and are searched all the same.
+      const chained = !!image.fixups;
+      const unread = !chained && image.sections.some(s => !s.zerofill && s.size > 0n && /^__(?:DATA|AUTH)/.test(s.segment));
+      if (!header) return answer({ complete:!unread && !chained });
+      if ((chained && !imports) || !inFile(target, 1)) return answer({ complete:false });
       const { wasmArm64FunctionMetadata, DISCOVERY_SCAN_WORDS, getEngineMode } = await import('./core/hex-engine-bridge.js');
       const manual = getEngineMode() === 'js';
       const cap = Math.min(Number.isSafeInteger(limit) && limit > 0 ? limit : 100, 5000);
-      const tables = image.sections.filter(s => /^__(?:const|data|got|auth_ptr)$/.test(s.section)
-        && /^__(?:DATA|AUTH)(?:_CONST)?$/.test(s.segment)).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
-      let complete = true;
+      const tables = image.sections.filter(s => !s.zerofill && s.size > 0n && ((chained && /^__(?:DATA|AUTH)(?:_CONST|_DIRTY)?$/.test(s.segment))
+        || (s.segment === '__TEXT' && Object.hasOwn(RELATIVE_TABLES, s.section)))).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
+      let complete = !unread;
+      let tableLeft = TABLE_BYTES_PER_QUESTION;
       let end = 0n;
       for (const table of tables) {
         // REG-MACHO-DATA-XREF: a section claiming file offset 0x4308 for
@@ -672,22 +766,33 @@ export async function openMachOSlots(file, sliceIndex = 0) {
           continue;
         }
         end = table.addr + table.size;
-        const format = imports.formats.get(table.segIndex);
+        // Tables in __TEXT are never rebased. Their fields hold the signed
+        // distance from the field to its target.
+        const relative = table.segment === '__TEXT';
+        const format = relative ? 0 : imports.formats.get(table.segIndex);
         if (format == null) continue;
-        const stride = chainNext(0n, format)?.stride;
+        let field = null;
+        const stride = relative ? 4 : chainNext(0n, format)?.stride;
         if (!stride) { complete = false; continue; }
-        for (let pos = 0n; pos + 8n <= table.size;) {
+        for (let pos = 0n; pos + (relative ? 4n : 8n) <= table.size;) {
           signal?.throwIfAborted();
           const addr = table.addr + pos;
           const len = Math.min(DISCOVERY_SCAN_WORDS * 4, Number(table.size - pos)) & -stride;
-          const chunk = await this.readBytes(addr, len);
-          if (!chunk) return { sites, complete:false };
+          // Whole tables are read once per question. They have a limit of their
+          // own: 17 MiB of __objc_const must not hide __data behind it.
+          tableLeft -= len;
+          const chunk = tableLeft < 0 ? null : await readMapped(addr, len);
+          if (!chunk) return answer({ complete:false });
           const candidates = [];
           if (manual) {
             const view = new DataView(chunk.buffer, chunk.byteOffset, len);
-            for (let i = 0; i + 8 <= len; i += stride) {
-              if (decodeChainedPointer(view.getBigUint64(i, true), format, header.vmaddr)?.target === target) candidates.push(i);
+            for (let i = 0; i + (relative ? 4 : 8) <= len; i += stride) {
+              if (relative ? addr + BigInt(i + view.getInt32(i, true)) === target : decodeChainedPointer(view.getBigUint64(i, true), format, header.vmaddr)?.target === target) candidates.push(i);
             }
+          } else if (relative) {
+            const hits = wasmArm64FunctionMetadata(chunk, addr, header.vmaddr, target, target + 1n, 1, 0);
+            if (!hits) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), {code:'AUTO_WASM_REQUIRED'});
+            candidates.push(...hits);
           } else {
             // REG-MACHO-XREF-STRIDE (tests/issue-5388-chained-fixups-chain-membership.mjs):
             // The engine consumes 8-byte records. Format 6 also permits a
@@ -703,26 +808,39 @@ export async function openMachOSlots(file, sliceIndex = 0) {
           for (const i of candidates) {
             signal?.throwIfAborted();
             const site = addr + BigInt(i);
-            const slot = await this.readSlot(site);
-            if (work.exhausted || readLeft < 64 * 1024) return { sites, complete:false };
+            if (relative) {
+              if (site === target) continue; // A zero field is a null pointer.
+              if (!field) {
+                const whole = table.size <= BigInt(MAX_RELATIVE_TABLE) ? await readMapped(table.addr, Number(table.size) & ~3) : null;
+                field = whole && RELATIVE_TABLES[table.section](new DataView(whole.buffer, whole.byteOffset, whole.byteLength));
+                if (!field) { complete = false; field = () => false; }
+              }
+              if (!field(Number(site - table.addr))) {
+                // Only names are recognized there. A distance that fits by
+                // chance is rare, so this one may be a field of another kind.
+                if (RELATIVE_TABLES[table.section] === contextNames) complete = false;
+                continue;
+              }
+            }
+            const slot = relative ? { kind:'rebase', target } : await this.readSlot(site);
+            if (work.exhausted || readLeft < 64 * 1024) return answer({ complete:false });
             if (slot?.kind !== 'rebase' || slot.target !== target) continue;
-            if (sites.length === cap) return { sites, complete:false, queryLimited:limit < 5000 };
+            if (sites.length === cap) return answer({ complete:false, queryLimited:limit < 5000 });
             sites.push(site);
+            const object = slotObject(table, site);
+            if (object) objects.push(object);
           }
           // Carry the unfinished slot at block end - 4 into the next read.
-          pos += BigInt(len - 8 + stride);
+          pos += BigInt(relative ? len : len - 8 + stride);
         }
       }
-      return { sites, complete };
+      return answer({ complete });
     },
     sectionAt(addr) {
       return image.sections.find((s) => addr >= s.addr && addr - s.addr < s.size) ?? null;
     },
     async readBytes(addr, length) {
-      const seg = inFile(addr, length);
-      if (!seg || !take(length)) return null;
-      const out = await bytes(file, image.base + seg.fileoff + (addr - seg.vmaddr), length);
-      return out.length === length ? out : null;
+      return inFile(addr, length) && take(length) ? readMapped(addr, length) : null;
     },
     /** `{kind:'import',name}`, `{kind:'rebase',target}` or null when unproven. */
     async readSlot(addr, { rebaseOnly = false } = {}) {

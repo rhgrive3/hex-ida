@@ -444,6 +444,7 @@ export async function scanBinaryRegionsCrypto(file, regions, {
   const highEntropy = [];
   let scannedBytes = 0;
   let complete = true;
+  let readFailed = false;
 
   for (const r of live) {
     if (scannedBytes >= maxBytes) { complete = false; break; }
@@ -459,6 +460,7 @@ export async function scanBinaryRegionsCrypto(file, regions, {
       buf = new Uint8Array(await file.slice(fileOff, fileOff + take).arrayBuffer());
     } catch {
       complete = false;
+      readFailed = true;
       continue;
     }
     if (buf.length < 16) continue;
@@ -477,5 +479,6 @@ export async function scanBinaryRegionsCrypto(file, regions, {
       for (const w of wins) highEntropy.push({ ...w, section });
     }
   }
-  return { constants, highEntropy, scannedBytes, complete };
+  // `complete` is also false above maxBytes. Only a failed read is worth asking again.
+  return { constants, highEntropy, scannedBytes, complete, ...(readFailed ? { readFailed } : {}) };
 }
