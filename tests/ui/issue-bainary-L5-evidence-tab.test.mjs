@@ -5,6 +5,7 @@ import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../../js/analys
 import { SymbolIndex } from '../../js/symbols.js';
 import { App } from '../../js/app.js';
 import { getCanonicalCounts } from '../../js/ui/canonical-counts.js';
+import { NodeBackend } from '../harness.mjs';
 
 class MiniClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -902,4 +903,79 @@ test('REG-RESULT-GENERATION missing or malformed symbol transport cannot establi
     await app.analysisResumeReady;
     assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
   }
+});
+
+// REG-RESULT-SYMTAB (#8835): one LC_SYMTAB in a thin arm64 Mach-O.
+// The malformed table starts at EOF and claims a 16-byte nlist_64.
+// The control has zero entries with both table offsets inside the slice.
+async function readMachOSymbols(outOfRange) {
+  const bytes = new Uint8Array(128);
+  const view = new DataView(bytes.buffer);
+  const header = [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0];
+  const symtab = [2, 24, outOfRange ? bytes.length : 56, outOfRange ? 1 : 0, 72, 1];
+  [...header, ...symtab].forEach((word, i) => view.setUint32(i * 4, word, true));
+  const backend = new NodeBackend();
+  const info = await backend.open(new File([bytes], 'symbol-table.macho'));
+  assert.equal(info.slices[0].info.symtab.valid, !outOfRange);
+  const result = await backend.analyze(0);
+  assert.equal(result.capped, outOfRange);
+  assert.equal(result.addrs.length, 0);
+  assert.equal(result.names.length, 0);
+  return { info, result };
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('REG-RESULT-SYMTAB File Info distinguishes out-of-range Mach-O symbols from an empty table ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    for (const outOfRange of [true, false]) {
+      const { info, result } = await readMachOSymbols(outOfRange);
+      app.store.set({ fileInfo:info });
+      app.backend.analyze = async () => result;
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, true);
+      assert.equal(app.symbolTableLoaded, !outOfRange);
+      const certainty = outOfRange ? 'unknown' : 'confirmed';
+      assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
+      showFileInfo(app);
+      const sheet = document.body.querySelector('.sheet');
+      const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+      assert.equal(row.dataset.certainty, certainty);
+      assert.equal(row.querySelector('.v').textContent, outOfRange ? unknown : '0');
+      assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), !outOfRange);
+      closeAllSheets();
+    }
+  });
+}
+
+test('REG-RESULT-SYMTAB incomplete symbol metadata cannot establish zero even when transport succeeded', async () => {
+  const { app } = sliceFixture('en');
+  const empty = await app.backend.analyze();
+  for (const flags of [
+    { truncated:true }, { complete:false }, { completeness:{ complete:false } }, { completeness:'partial' },
+    { symbolsComplete:false }, { symbolTruth:{ complete:true, capped:true } },
+    { symbolTruth:{ complete:false, reasons:['normalized-macho-analysis-unavailable'] } },
+    { symbolTruth:{ complete:true, symbolsComplete:false } },
+  ]) {
+    app.backend.analyze = async () => ({ ...empty, ...flags });
+    await app.selectSlice(0);
+    await app.analysisResumeReady;
+    assert.equal(app.symbolTableLoaded, false, JSON.stringify(flags));
+    assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown');
+  }
+  app.backend.analyze = async () => ({ ...empty, symbolTruth:{ complete:true }, functionDiscovery:{ complete:false } });
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'confirmed', 'function discovery is independent');
+  for (const flags of [{ capped:true }, { symbolTruth:{ complete:false } }]) {
+    app.symbols = new SymbolIndex({ ...empty, ...flags });
+    assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, 'unknown', 'a restored index carries its own coverage');
+  }
+  app.symbols = new SymbolIndex({ capped:true, addrs:[4096n], names:['seen'] });
+  const counts = getCanonicalCounts(app).functions;
+  assert.equal(counts.symbolTable, 1, 'keep observed entries when the total is unknown');
+  assert.equal(counts.symbolTableCertainty, 'unknown');
 });

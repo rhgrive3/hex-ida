@@ -113,8 +113,13 @@ export function getCanonicalCounts(app) {
   const discoveredCount = count(symbols?.functionCount, symbols?.funcs);
   // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
   // A rejected symbol read settles readiness but supplies no table.
-  const tableUnavailable = app?.symbolTableLoaded === false || symbols?.symbolTransportValid === false;
-  const symbolCount = tableUnavailable ? null : count(symbols?.symbolCount, symbols?.addrs);
+  // REG-RESULT-SYMTAB: a restored index may have less coverage than
+  // the original load. Its capped flag and normalized metadata still apply.
+  const truth = symbols?.symbolTruth;
+  const incompleteSymbols = part => part?.capped === true || part?.symbolsComplete === false || incompleteResult(part);
+  const tableIncomplete = app?.symbolTableLoaded === false || incompleteSymbols(symbols)
+    || (truth != null && (truth.complete !== true || incompleteSymbols(truth)));
+  const symbolCount = symbols?.symbolTransportValid === false ? null : count(symbols?.symbolCount, symbols?.addrs);
   const discovered = discoveredCount ?? 0;
   const symbolTable = symbolCount ?? 0;
   const countState = discoveryInProgress ? 'indexing' : discoveredCount == null ? 'unknown' : partial ? 'partial'
@@ -148,7 +153,7 @@ export function getCanonicalCounts(app) {
       countState,
       certainty:countState === 'complete' ? 'confirmed' : 'unknown',
       total:countState === 'complete' ? discoveredCount : null,
-      symbolTableCertainty:symbolCount == null || discoveryInProgress ? 'unknown' : 'confirmed',
+      symbolTableCertainty:symbolCount == null || tableIncomplete || discoveryInProgress ? 'unknown' : 'confirmed',
       callGraphCertainty:callGraph == null || callGraphInProgress || incompleteResult(cgStage) ? 'unknown' : 'confirmed',
       callGraphInProgress,
       sources: {

@@ -4804,8 +4804,16 @@ export class App {
         // replacement point so every consumer (ProgramIndex, panels, Script)
         // shares the same trust boundary.
         this.symbols = new SymbolIndex({ ...res, regions });
+        // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+        // An out-of-range LC_SYMTAB returns valid empty arrays with capped=true.
+        // Function discovery has its own coverage and can finish separately.
+        const incomplete = part => typeof part === 'string' ? part !== 'complete'
+          : part?.capped === true || part?.truncated === true || part?.partial === true
+            || part?.complete === false || part?.symbolsComplete === false;
         this.symbolTableLoaded = this.symbols.symbolTransportValid
-          && (Array.isArray(res?.addrs) || ArrayBuffer.isView(res?.addrs));
+          && (Array.isArray(res?.addrs) || ArrayBuffer.isView(res?.addrs))
+          && !incomplete(res) && !incomplete(res.completeness)
+          && (res.symbolTruth == null || (res.symbolTruth.complete === true && !incomplete(res.symbolTruth)));
         // 前回このファイルに付けた名前を戻す（元の名前より優先される）
         this._applySymbolRenames(this.notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);
