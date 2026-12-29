@@ -571,6 +571,76 @@ bool exact_gp_operands(const DecInsn& d) {
   }
 }
 
+// REG-ARM64-ACCESSOR (test_accessor_contract): a tagged field getter
+// may return X0 + offset at its first RET and load [X0] at its second.
+// A read mask alone cannot distinguish that from a call preserving X0.
+// Prove the machine interface, never the original source type. Mapped code
+// also requires an independent whole-body bound (RET reads LR)
+// excluding other inputs and the incoming stack.
+bool is_word_accessor(const Ctx& c, uint64_t entry) {
+  constexpr unsigned limit = 32;
+  constexpr uint64_t flags = 1ull << 63;
+  constexpr uint64_t scratch = 0x3ff00u;  // X8..X17
+  if ((entry & 3u) || entry > UINT64_MAX - 4u * limit) return false;
+  uint64_t defined[limit]{};
+  uint32_t reached = 1u;
+  bool load = false, exit = false;
+  // Only forward edges. At a join, definitions must hold on every path.
+  auto merge = [&](unsigned dst, uint64_t defs) {
+    const auto bit = 1u << dst;
+    defined[dst] = (reached & bit) ? defined[dst] & defs : defs;
+    reached |= bit;
+  };
+  for (unsigned i = 0; i < limit; ++i) {
+    if (!(reached & (1u << i))) continue;
+    const uint64_t pc = entry + 4u * i;
+    uint32_t w = 0;
+    if (!fetch(c, pc, &w)) return false;
+    // Overlapping snapshots must agree, including after the first RET.
+    for (uint32_t j = 0; j < c.region_count; ++j) {
+      const auto& r = c.regions[j];
+      if (pc < r.va || (r.va & 3u)) continue;
+      const auto index = (pc - r.va) / 4u;
+      if (index < r.count && r.words[index] != w) return false;
+    }
+    if (w == 0xd65f03c0u) {
+      if (!(defined[i] & 1u)) return false;
+      exit = true;
+      continue;
+    }
+    DecInsn d{};
+    if (!decode_arm64_for_lifting(w, pc, pc, 1u, &d) ||
+        (d.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_USES_SP))) return false;
+    switch (d.kind) {
+      case DEC_MEM_LOAD:
+        if (d.rn == 31u || d.addr_mode != ADDR_UNSIGNED_OFFSET) return false;
+        load = true;
+        break;
+      case DEC_ADD_IMM: case DEC_SUB_IMM:
+        if (d.rn == 31u || (d.rd == 31u && !(d.flags & DEC_FLAG_SETS_FLAGS))) return false;
+        break;
+      case DEC_LOGIC_REG: case DEC_MOVZ: case DEC_MOVN:
+      case DEC_CBZ: case DEC_CBNZ: case DEC_TBZ: case DEC_TBNZ:
+        break;
+      case DEC_COND_SEL: case DEC_CCMP_IMM: case DEC_CCMP_REG: case DEC_B_COND:
+        if (!(defined[i] & flags)) return false;
+        break;
+      default: return false;
+    }
+    const auto e = arm64_reg_effects(w, d);
+    if (!i && e.reads != gp(0u)) return false;
+    if ((e.reads & ~(1ull | (defined[i] & scratch))) || (e.may_write & ~(scratch | 1ull))) return false;
+    const auto next = defined[i] | e.writes | ((d.flags & DEC_FLAG_SETS_FLAGS) ? flags : 0u);
+    if (is_cond_branch(d.kind)) {
+      if (d.target_addr <= pc || d.target_addr - entry >= limit * 4u) return false;
+      merge((d.target_addr - entry) / 4u, next);
+    }
+    if (i + 1u == limit) return false;
+    merge(i + 1u, next);
+  }
+  return load && exit;
+}
+
 // REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): an accessor with
 // CMN X8,#1; B.EQ ready; MOV X0,#1; BL init; ready: LDR X0,[X8]
 // replaces X0 on both paths. The BL target and the eventual tail jump
@@ -1006,6 +1076,14 @@ Arm64RegEffects arm64_reg_effects(uint32_t w, const DecInsn& d) {
   return e;
 }
 
+bool verify_arm64_word_accessor(const Arm64CodeRegion& body) {
+  if (!body.words || !body.count) return false;
+  Ctx c{};
+  c.regions = &body;
+  c.region_count = 1u;
+  return is_word_accessor(c, body.va);
+}
+
 HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
                                      const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
                                      uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count) {
@@ -1089,6 +1167,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     out[i].reads = c.nodes[n].reads;
     out[i].entry_gp_inputs = f.entry_gp_inputs;
     out[i].stack = c.nodes[n].stack_hi != 0 || c.nodes[n].abi_stack;
+    out[i].word_accessor = !out[i].stack && f.reads == (gp(30u) | gp(0u)) && f.entry_gp_inputs == 1u &&
+                           is_word_accessor(c, targets[i]);
   }
   return HEX_OK;
 }

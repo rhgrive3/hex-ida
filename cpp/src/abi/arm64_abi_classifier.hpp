@@ -183,6 +183,7 @@ struct CallPrototype {
   // Arity inferred from the caller's register setup, not a declared prototype.
   bool caller_inferred = false;
   bool callee_inferred = false;  // Scalar register use observed in the target body.
+  bool word_accessor = false;   // Independent X0 -> X0 proof for display.
   bool library_proto = false;  // Resolved by the known library signature table.
   bool name_only = false;      // User label matched the table without a declaration.
   uint8_t leaf_gp_writes = 0u;  // Possible writes to X1..X7 in an analyzed leaf.

@@ -2678,7 +2678,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
                                      bool plan_guard_copy, const ErrorTransfer* transfer,
-                                     const Arm64CalleeReads* callee_reads, uint32_t callee_reads_count) {
+                                     const Arm64CalleeReads* callee_reads, uint32_t callee_reads_count,
+                                     bool display_accessors) {
   if (!out) return HEX_ERR_INVALID_ARG;
   if (work) *work = SsaCallAbiWorkStats{};
   // #10016, test_reuse_call_table_for_leaf. Clear all per-function
@@ -3122,7 +3123,29 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
     hex::abi::CallPrototype proto{};
     const bool resolved = lookup && lookup->resolve && lookup->resolve(lookup->user, s.target, i, &proto);
-    const bool have = resolved && proto.has_args;
+    // REG-ARM64-ACCESSOR (test_accessor_contract): stale X1 = 9 is
+    // not an argument to the tagged getter. Only ordinary direct calls,
+    // without a conflicting declaration or transfer convention.
+    hex::abi::TypeDesc word{};
+    if (display_accessors && ins.op == OP_CALL && s.target && s.target != fn.base_addr) {
+      if (resolved) {
+        s.word_accessor = proto.word_accessor && proto.callee_inferred;
+      } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target);
+                 r && r->word_accessor) {
+        word.type_name = "uint64_t";
+        word.bits = 64u;
+        word.alignment = word.bytes = 8u;
+        word.is_signed = hex::abi::TriBool::FALSE_VAL;
+        proto = {};
+        proto.has_args = proto.has_return = true;
+        proto.args = &word;
+        proto.arg_count = 1u;
+        proto.fixed_param_count = -1;
+        proto.ret = word;
+        s.word_accessor = true;
+      }
+    }
+    const bool have = (resolved || s.word_accessor) && proto.has_args;
     if (!have) {
       // Guard (PR #10016 review thread 4838360598, regression
       // test_ir_decompile_native test_return_only_fp_prototype): `double
@@ -3587,7 +3610,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.has_proto = true;
     s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
-    s.callee_inferred = proto.callee_inferred;
+    s.callee_inferred = proto.callee_inferred && !s.word_accessor;
     s.leaf_gp_defined = proto.leaf_gp_defined;
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);

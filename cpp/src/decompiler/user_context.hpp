@@ -184,6 +184,7 @@ struct CallProtoEntry {
   uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
   uint8_t leaf_gp_writes;  // Bits 1..7, meaningful only with leaf_evidence.
   uint8_t leaf_gp_defined;  // Subset of leaf_gp_writes defined on all paths.
+  bool word_accessor;  // Private machine-code evidence. Cleared on prototype replacement.
   bool verified_printf;  // Private Mach-O literal proof, never set by user flags.
 };
 

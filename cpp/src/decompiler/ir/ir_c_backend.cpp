@@ -4352,6 +4352,19 @@ struct LoweringCtx {
       call_e->call_sig = direct_call_sig;
       if (site && !fail_closed_unproto_decl) {
         const auto* sig = library_signature(*site, direct_callee, argc, direct_ret);
+        // REG-ARM64-ACCESSOR (test_accessor_contract): expose the
+        // verified register width even when sub_<va> has no symbol.
+        if (!sig && site->word_accessor && !site->partial && !site->abi.partial && argc == 1u) {
+          static constexpr auto word = CType::u(64u);
+          static constexpr CFuncSig accessor{word, &word, 1};
+          static constexpr CFuncSig narrow{CType::u(32u), &word, 1};
+          sig = site->abi.ret.bits == 32u ? &narrow : &accessor;
+          auto*& arg = call_e->args[0];
+          if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
+            arg = required_cast(word, arg, ins.pc, ins.block);
+            if (!arg) return nullptr;
+          }
+        }
         // REG-OBJC-ARRAY-CLASS (sdk_class_methods): a verified compact
         // nullary selector stub has a C ABI of id(id). The entry flags
         // alone only describe the X1 reload. Require the exact binding

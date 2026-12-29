@@ -389,6 +389,7 @@ static bool fill_proto_from_entry(
     out->ret.type_name = "bool";
   }
   out->callee_inferred = inferred && pe->leaf_evidence;
+  out->word_accessor = out->callee_inferred && pe->word_accessor;
   out->caller_inferred = inferred && !out->callee_inferred;
   out->leaf_gp_writes = pe->leaf_gp_writes;
   out->leaf_gp_defined = pe->leaf_gp_defined;
@@ -1274,7 +1275,16 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
     args[count++] = fp_width == 32u ? PK_FLOAT : fp_width ? PK_DOUBLE : PK_UINT64;
   const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE :
                    has_ccmp && fn.dec[n-1u].width == 32u ? RET_UINT : RET_UINT64;
-  return ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
+  const auto status = ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
+  // REG-ARM64-ACCESSOR (test_accessor_contract): LDR; CMP; CCMP; CSET
+  // already passes scalar inference, so the host will never map this
+  // body again. Preserve separate evidence only for a complete proof.
+  if (status == HEX_OK && count == 1u && !fp_width &&
+      verify_arm64_word_accessor({addr, words, n + 1u})) {
+    if (const auto* entry = ctx.lookup_call_proto(addr))
+      ctx.call_protos[entry - ctx.call_protos].word_accessor = true;
+  }
+  return status;
 }
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {

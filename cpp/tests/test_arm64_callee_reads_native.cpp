@@ -400,6 +400,91 @@ static void test_overwritten_x0() {
   hex_engine_scratch_reset();
 }
 
+// REG-ARM64-ACCESSOR: the first RET in a tagged field getter follows
+// TBNZ. Both paths return X0 and observe only the incoming X0. Replacing
+// the load on the second path with LDR X0,[X1] invalidates that contract.
+static void test_accessor_contract() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  const std::vector<uint32_t> tagged = {
+      0xaa0003e8u, 0x91004000u, 0x39c09d08u, 0x37f80048u, ret, 0xf9400000u, ret};
+  const std::vector<uint32_t> nullable = {0xb4000060u, 0xb9400000u, ret, 0x12800000u, ret};
+  const std::vector<uint32_t> bounds = {
+      0xb9413808u, 0x51110509u, 0x7110c91fu, 0x7a5e2920u, 0x1a9f27e0u, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [&](const std::vector<uint32_t>& body, bool expected, bool recompile = false) {
+    hex_engine_scratch_reset();
+    hex_engine_user_ctx_reset();
+    hex_engine_callee_code_clear();
+    const uint32_t caller[] = {0xa9bf7bfdu, 0xd28000e0u, 0xd2800121u, bl(3, 0x100), 0xa8c17bfdu, ret};
+    const auto bytes = body.size() * sizeof(uint32_t);
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+    CHECK(p != nullptr);
+    std::memcpy(p, body.data(), bytes);
+    CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+    const uint32_t flags = recompile ? HEX_EMIT_FLAG_RECOMPILE_C :
+        HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+    CHECK(hex_engine_decompile_arm64(caller, 6, kVa, "f", 1, flags) == HEX_OK);
+    const std::string text(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == expected);
+    if (expected) {
+      CHECK(text.find("extern uint64_t sub_100400(uint64_t)") != std::string::npos);
+      CHECK(text.find("sub_100400(7)") != std::string::npos);
+    }
+  };
+  run(tagged, true);
+  run(nullable, true);
+  run(bounds, true);
+  // The bridge tries leaf inference before mapping a callee. Exercise
+  // this route, too, with the existing 32-bit comparison result.
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t direct[] = {0xa9bf7bfdu, 0xd28000e0u, 0xd2800121u, bl(3, 0x100), 0xa8c17bfdu, ret};
+  const auto target = kVa + 0x400u;
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(target, bounds.data(), bounds.size()) == HEX_OK);
+  const auto render = [&]() {
+    CHECK(hex_engine_decompile_arm64(direct, 6, kVa, "f", 1,
+          HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  CHECK(render().find("extern uint32_t sub_100400(uint64_t)") != std::string::npos);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  const uint8_t kinds[] = {hex_known_sigs::PK_UINT64, hex_known_sigs::PK_UINT64};
+  CHECK(hex_engine_user_ctx_add_call_proto(target, 2u, hex_known_sigs::RET_UINT64, 0, kinds, 2u) == HEX_OK);
+  CHECK(render().find("sub_100400(7, 9)") != std::string::npos);
+  run(tagged, false, true);
+  for (auto w : {0xf9400020u, 0xf94003e0u, 0xf9400101u, 0xf9400120u, 0xfd400000u,
+                 0xf9000000u, 0x94000001u, 0x17ffffffu, 0x54000020u, 0xd61f0100u}) {
+    auto other = tagged;
+    other[5] = w; // X1 input, SP, second output, uninitialized X9, FP, store, call, loop, flags, BR
+    run(other, false);
+  }
+  auto truncated = tagged;
+  truncated.pop_back();
+  run(truncated, false);
+  auto unchanged = nullable;
+  unchanged[3] = ret; // one path never writes X0
+  run(unchanged, false);
+  // Local flags, matching code snapshots, and a definition at each
+  // join are required even when the incoming GP mask is unchanged.
+  auto incoming_flags = bounds;
+  incoming_flags[2] = 0x51000108u;
+  CHECK(!prove(incoming_flags).word_accessor);
+  auto join = nullable;
+  join[0] = 0xb4000040u; // CBZ X0 jumps directly to RET
+  CHECK(!prove(join).word_accessor);
+  auto another = tagged;
+  another[5] = 0xf9400020u;
+  const Arm64CodeRegion overlap[] = {{kVa, tagged.data(), 7u}, {kVa + 20, &another[5], 1u}};
+  const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+  hex::Arena arena;
+  arena.init_fixed(mem.get(), 16u << 20);
+  Arm64CalleeReads result{};
+  CHECK(analyze_arm64_callee_reads(arena, overlap, 2, &kVa, 1, &result, nullptr, 0, nullptr) == HEX_OK);
+  CHECK(!result.word_accessor);
+  hex_engine_callee_code_clear();
+}
+
 static void test_map_validation() {
   hex_engine_scratch_reset();
   auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(16u));
@@ -427,6 +512,7 @@ int main() {
   test_callee_reads_resolve_unknown_arguments();
   test_forwarded_gp_inputs();
   test_overwritten_x0();
+  test_accessor_contract();
   test_map_validation();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
