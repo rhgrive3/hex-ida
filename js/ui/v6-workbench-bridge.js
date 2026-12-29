@@ -1844,9 +1844,9 @@ export class V6Workbench {
     };
     try {
       mounted = renderFn(controller, {
+        ...options,
         document: doc,
         container,
-        ...options,
         managedFocus: true,
         onClose: () => {
           const activeBeforeClose = doc.activeElement;
@@ -1861,14 +1861,10 @@ export class V6Workbench {
           restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
         },
       });
-      if (
-        mounted?.element
-        && typeof container.appendChild === 'function'
-        && !mounted.element.isConnected
-        && mounted.element.parentNode !== container
-      ) {
-        container.appendChild(mounted.element);
-      }
+      // UI-CLOSE-DURING-MOUNT (tests/fe-sweep-r2-track-07.test.mjs):
+      // The renderer owns insertion. A synchronous close during appendChild
+      // must not reattach the dialog or install handlers on the closed view.
+      if (overlayAc.signal.aborted) return { kind, controller, mounted: false };
     } catch (err) {
       teardownOverlay();
       try { mounted?.destroy?.(); } catch { recordFallback('v6-workbench-bridge:catch_mount_destroy'); }

@@ -106,6 +106,41 @@ function makeQueryApp(overrides = {}) {
 // 1. hex-context.js & hex-context-query-base.js
 // ============================================================================
 
+test('searchStrings uses the snapshot owner for the whole page and picks up a new API on the next call', async () => {
+  for (const create of [createBaseContext, createFacadeContext]) {
+    const replacement = makeQueryApp({
+      async binaryInfo(snapshot) {
+        assert.equal(snapshot.snapshotId, 'snap-1', 'snapshot from another API');
+        return { value: { regions: [] }, completeness: 'complete' };
+      },
+    });
+    const app = makeQueryApp({
+      async snapshot() {
+        app.analysisQueries = replacement.analysisQueries;
+        return { snapshotId: 'original' };
+      },
+    });
+    const context = create(app);
+    const page = await context.searchStrings('hit');
+    assert.deepEqual(page.results.map(row => row.regionId), ['r0', 'r1']);
+    assert.equal((await context.searchStrings('hit')).returned, 0);
+  }
+});
+
+test('searchStrings preserves a falsy mid-search abort reason and propagates ordinary failures', async () => {
+  const error = new Error('search failed');
+  const app = makeQueryApp({ async search() { throw error; } });
+  const context = createFacadeContext(app);
+  await assert.rejects(context.searchStrings('hit'), e => e === error);
+
+  const controller = new AbortController();
+  app.analysisQueries.search = async () => {
+    controller.abort(false);
+    throw error;
+  };
+  await assert.rejects(context.searchStrings('hit', { signal: controller.signal }), e => e === false);
+});
+
 test('hex-context & query-base: searchStrings fails closed on unsupported region when neededOffset > 0, preserves #5800 at offset 0', async () => {
   for (const [label, create] of [['facade', createFacadeContext], ['base', createBaseContext]]) {
     const app = makeQueryApp({

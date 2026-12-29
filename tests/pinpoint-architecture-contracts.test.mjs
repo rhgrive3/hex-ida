@@ -192,6 +192,14 @@ test('L6 contract: legacy duplicate helper tables do not exist in dataflow-legac
   assert.match(semanticSrc, /objc-runtime-helpers\.js/, 'dataflow-semantic.js must import objc-runtime-helpers.js');
 });
 
+test('RMW and direct writes share operation names and the sign-mask matcher', () => {
+  for (const adapter of ['dataflow-ir.js', 'dataflow-semantic.js']) {
+    const src = fs.readFileSync(path.join(ROOT, 'js', adapter), 'utf8');
+    assert.match(src, /from ['"]\.\/analysis\/dataflow\/operations\.js['"]/);
+    assert.doesNotMatch(src, /function (?:operationName|matchSignMaskClamp|unwrapMov)\b|const (?:BIN_NAME|UN_NAME)\b/);
+  }
+});
+
 /* ── L7: verify-adapter.js fail-closed & live WASM batch verification ── */
 
 test('L7 contract: verifyFieldAccessesBatch fails closed when WASM is unavailable', async () => {

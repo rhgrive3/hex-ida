@@ -1,4 +1,5 @@
 import { wasmPhiBlocks } from './phi-wasm.js';
+import { createLexicalMinPriorityQueue } from '../../core/min-heap.js';
 import { createValueId, deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
 import { appendTransform, createOriginSet, createTransformRecord, mergeOriginSets } from '../../core/identity/origin.js';
 import { analyzeSemanticDominance, createSemanticCfg, deterministicTraversal, dominatesBlock } from '../cfg/index.js';
@@ -557,52 +558,6 @@ function collectModel(ir, options, tick) {
 
   const sortedVariants = variants.sort((a, b) => compareText(a.key, b.key));
   return { values, nodes, variants: sortedVariants, variantBySemanticKey: new Map(sortedVariants.map((variant) => [variant.key, variant])), variantsByKey, eventsByBlock, seedsByVariant };
-}
-
-function createLexicalMinPriorityQueue(initialItems = []) {
-  const heap = [];
-  const push = (item) => {
-    heap.push(item);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = (index - 1) >>> 1;
-      if (heap[index] >= heap[parent]) break;
-      const tmp = heap[index];
-      heap[index] = heap[parent];
-      heap[parent] = tmp;
-      index = parent;
-    }
-  };
-  for (let i = 0; i < initialItems.length; i++) {
-    push(initialItems[i]);
-  }
-  const pop = () => {
-    if (heap.length === 0) return undefined;
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0) {
-      heap[0] = last;
-      let index = 0;
-      while (true) {
-        const left = index * 2 + 1;
-        const right = left + 1;
-        let smallest = index;
-        if (left < heap.length && heap[left] < heap[smallest]) smallest = left;
-        if (right < heap.length && heap[right] < heap[smallest]) smallest = right;
-        if (smallest === index) break;
-        const tmp = heap[index];
-        heap[index] = heap[smallest];
-        heap[smallest] = tmp;
-        index = smallest;
-      }
-    }
-    return top;
-  };
-  return {
-    push,
-    pop,
-    get size() { return heap.length; },
-  };
 }
 
 function computePhiBlocks(model, dominance, reachable, options, tick) {

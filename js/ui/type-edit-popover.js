@@ -11,6 +11,7 @@ import { bindPopoverDialogFocus } from './dialog-focus.js';
 
 import { pick } from '../i18n.js';
 import { normalizeVaHex } from '../analysis/common/v6-auto-contracts.js';
+import { createControllerEvents, createDialogView } from './controller-view.js';
 
 export const DEFAULT_UNDO_LIMIT = 50;
 export const MAX_SLOT_VALUE_LEN = 80;
@@ -502,13 +503,8 @@ export function createTypeEditPopoverController(options = {}) {
   let historyEpoch = 0;
   const undoStack = [];
   const redoStack = [];
-  const listeners = new Set();
+  const { emit, subscribe } = createControllerEvents(getState);
   let activeAbortController = null;
-
-  function emit() {
-    const snap = getState();
-    for (const fn of listeners) fn(snap);
-  }
 
   function computeDiffPreview(target, draftText, pinned) {
     if (!target) return null;
@@ -852,12 +848,6 @@ export function createTypeEditPopoverController(options = {}) {
     emit();
   }
 
-  function subscribe(fn) {
-    if (typeof fn !== 'function') return () => {};
-    listeners.add(fn);
-    return () => listeners.delete(fn);
-  }
-
   return {
     openForTarget,
     close,
@@ -882,27 +872,22 @@ export function createTypeEditPopoverController(options = {}) {
  * for headless Node testing.
  */
 export function renderTypeEditPopover(controller, options = {}) {
-  const doc = options.document ?? globalThis.document;
-  if (!doc || typeof doc.createElement !== 'function') {
-    throw new Error('renderTypeEditPopover requires a document with createElement');
-  }
+  const { doc, el, signal, mountDialog, close } = createDialogView(controller, options, 'renderTypeEditPopover', cancelDebouncedDraft);
 
   const debounceMs = Number.isFinite(options.debounceMs) && options.debounceMs >= 0
     ? Number(options.debounceMs)
     : DEFAULT_DEBOUNCE_MS;
-  const ac = new AbortController();
-  const { signal } = ac;
   let debounceTimer = null;
   let pendingDraft = null;
   let lastTargetKey = null;
   let lastHistoryKey = null;
-  const cancelDebouncedDraft = () => {
+  function cancelDebouncedDraft() {
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
     pendingDraft = null;
-  };
+  }
 
   function flushDebouncedDraft() {
     if (debounceTimer !== null) {
@@ -915,13 +900,6 @@ export function renderTypeEditPopover(controller, options = {}) {
       controller.setDraft(value);
     }
   }
-
-  const el = (tag, cls, text) => {
-    const node = doc.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = String(text);
-    return node;
-  };
 
   const root = el('div', 'hex-popover hex-type-edit-popover');
   root.setAttribute('role', 'dialog');
@@ -939,32 +917,6 @@ export function renderTypeEditPopover(controller, options = {}) {
   const closeBtn = el('button', 'hex-popover-close', '×');
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
-  let destroyed = false;
-  let closedNotified = false;
-  let wasOpen = Boolean(controller.getState().open);
-  let destroy = () => {};
-  const notifyClosed = () => {
-    if (closedNotified) return;
-    closedNotified = true;
-    destroy();
-    if (typeof options.onClose === 'function') options.onClose();
-  };
-  closeBtn.addEventListener('click', () => {
-    if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
-    pendingDraft = null;
-    controller.close();
-    notifyClosed();
-  }, { signal });
-  root.addEventListener('keydown', (ev) => {
-    if (ev?.isComposing || ev?.keyCode === 229) return;
-    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
-      if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
-      pendingDraft = null;
-      ev.preventDefault?.();
-      controller.close();
-      notifyClosed();
-    }
-  }, { signal });
   header.appendChild(titleEl);
   header.appendChild(targetBadge);
   header.appendChild(closeBtn);
@@ -1022,16 +974,14 @@ export function renderTypeEditPopover(controller, options = {}) {
   const undoBtn = el('button', 'hex-btn-undo', pick('元に戻す', 'Undo'));
   undoBtn.type = 'button';
   undoBtn.addEventListener('click', () => {
-    if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
-    pendingDraft = null;
+    cancelDebouncedDraft();
     controller.undo();
   }, { signal });
 
   const redoBtn = el('button', 'hex-btn-redo', pick('やり直し', 'Redo'));
   redoBtn.type = 'button';
   redoBtn.addEventListener('click', () => {
-    if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
-    pendingDraft = null;
+    cancelDebouncedDraft();
     controller.redo();
   }, { signal });
 
@@ -1044,8 +994,7 @@ export function renderTypeEditPopover(controller, options = {}) {
       statusEl.className = 'hex-validation-status is-invalid';
       statusEl.textContent = pick('型を保存できませんでした。もう一度お試しください。', 'Could not save the type. Try again.');
     } else if (res?.ok && options.closeOnApply !== false) {
-      controller.close();
-      notifyClosed();
+      close();
     }
   }
   applyBtn.addEventListener('click', applyDraft, { signal });
@@ -1110,44 +1059,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     undoBtn.disabled = !snap.canUndo;
     redoBtn.disabled = !snap.canRedo;
     applyBtn.disabled = !snap.validation.valid;
-    if (wasOpen && !snap.open) {
-      wasOpen = false;
-      notifyClosed();
-    } else {
-      const shouldFocus = !wasOpen && snap.open;
-      wasOpen = Boolean(snap.open);
-      if (shouldFocus) dialogFocus.open();
-    }
   }
 
-  sync(controller.getState());
-  const unsubscribe = controller.subscribe(sync);
-  if (
-    options.container
-    && typeof options.container.appendChild === 'function'
-    && !root.isConnected
-    && root.parentNode !== options.container
-  ) {
-    options.container.appendChild(root);
-  }
-  destroy = () => {
-    if (destroyed) return;
-    destroyed = true;
-    if (debounceTimer !== null) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    pendingDraft = null;
-    unsubscribe();
-    ac.abort();
-    dialogFocus.close();
-  };
-  dialogFocus.open();
-
-  return {
-    element: root,
-    destroy,
-    flushDebouncedDraft,
-    sync: () => sync(controller.getState()),
-  };
+  return { ...mountDialog(root, closeBtn, sync, dialogFocus), flushDebouncedDraft };
 }

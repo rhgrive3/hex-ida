@@ -21,6 +21,7 @@ import { canonicalRecoveryCollection } from '../cache/hexdb/session-persistence.
 
 import { pick } from '../i18n.js';
 import { prettyName } from '../rtti.js';
+import { createControllerEvents, createDialogView } from './controller-view.js';
 import {
   encodeBinExport2,
   decodeBinExport2,
@@ -1443,7 +1444,7 @@ export function createExportInteropController(options = {}) {
     importText: '',
     importStatus: null,
   };
-  const listeners = new Set();
+  const { emit, subscribe } = createControllerEvents(getState);
 
   function generatePreview(fmt, model, deltaState) {
     try {
@@ -1463,11 +1464,6 @@ export function createExportInteropController(options = {}) {
       const msg = err instanceof Error ? err.message : String(err);
       return { text: `/* Export preview failed: ${msg} */`, error: msg };
     }
-  }
-
-  function emit() {
-    const snap = getState();
-    for (const fn of listeners) fn(snap);
   }
 
   function getState() {
@@ -1553,30 +1549,11 @@ export function createExportInteropController(options = {}) {
     return res;
   }
 
-  function subscribe(fn) {
-    if (typeof fn !== 'function') return () => {};
-    listeners.add(fn);
-    return () => listeners.delete(fn);
-  }
-
   return { open, close, setFormat, setImportText, applyImport, getState, subscribe };
 }
 
 export function renderExportInteropModal(controller, options = {}) {
-  const doc = options.document ?? globalThis.document;
-  if (!doc || typeof doc.createElement !== 'function') {
-    throw new Error('renderExportInteropModal requires a document with createElement');
-  }
-
-  const ac = new AbortController();
-  const { signal } = ac;
-
-  const el = (tag, cls, text) => {
-    const node = doc.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = String(text);
-    return node;
-  };
+  const { doc, el, signal, mountDialog } = createDialogView(controller, options, 'renderExportInteropModal');
 
   const root = el('div', 'hex-modal hex-export-interop-modal');
   root.setAttribute('role', 'dialog');
@@ -1587,28 +1564,6 @@ export function renderExportInteropModal(controller, options = {}) {
   const closeBtn = el('button', 'hex-modal-close', '×');
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
-  let destroyed = false;
-  let closedNotified = false;
-  let wasOpen = Boolean(controller.getState().open);
-  let destroy = () => {};
-  const notifyClosed = () => {
-    if (closedNotified) return;
-    closedNotified = true;
-    destroy();
-    if (typeof options.onClose === 'function') options.onClose();
-  };
-  closeBtn.addEventListener('click', () => {
-    controller.close();
-    notifyClosed();
-  }, { signal });
-  root.addEventListener('keydown', (ev) => {
-    if (ev?.isComposing || ev?.keyCode === 229) return;
-    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
-      ev.preventDefault?.();
-      controller.close();
-      notifyClosed();
-    }
-  }, { signal });
   header.appendChild(closeBtn);
 
   const tabs = el('div', 'hex-export-tabs');
@@ -1747,34 +1702,7 @@ export function renderExportInteropModal(controller, options = {}) {
     } else {
       importStatusEl.textContent = pick(`インポートエラー: ${snap.importStatus.errors.join('; ')}`, `Import error: ${snap.importStatus.errors.join('; ')}`);
     }
-    if (wasOpen && !snap.open) {
-      wasOpen = false;
-      notifyClosed();
-    } else {
-      wasOpen = Boolean(snap.open);
-    }
   }
 
-  sync(controller.getState());
-  const unsubscribe = controller.subscribe(sync);
-  if (
-    options.container
-    && typeof options.container.appendChild === 'function'
-    && !root.isConnected
-    && root.parentNode !== options.container
-  ) {
-    options.container.appendChild(root);
-  }
-  destroy = () => {
-    if (destroyed) return;
-    destroyed = true;
-    unsubscribe();
-    ac.abort();
-    root.remove?.();
-  };
-  return {
-    element: root,
-    destroy,
-    sync: () => sync(controller.getState()),
-  };
+  return mountDialog(root, closeBtn, sync);
 }
