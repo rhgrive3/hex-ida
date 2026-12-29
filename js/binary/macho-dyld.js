@@ -97,78 +97,33 @@ const META_NEXT_MASK = 0xfff;
 const META_ORD_SHIFT = 23;
 const META_ORD_SENTINEL = 0x1ff;
 
-function createSiteStore(imgFileOffset, initialCap = 64) {
-  return {
+// REG-MACHO-SITE-HEAP (issue-4120-macho-chained-ptr32-rebase.test.mjs):
+// a 160-byte limit cannot hold even the first 64-slot allocation. Charge
+// each complete allocation before creating it, including replacement arrays
+// while their predecessors are still alive. The five columns are 32 B/slot.
+function allocateSiteStore(imgFileOffset, previous, budget) {
+  const capacity = previous ? previous.capacity * 2 : 64;
+  if (!budget.take({ objects: 11, estimatedHeapBytes: capacity * 32 + 1536 }, 'chained-site-storage')) return null;
+  const store = {
     imgFileOffset,
-    count: 0,
-    sortedLen: 0,
-    capacity: initialCap,
-    addresses: new BigUint64Array(initialCap),
-    sliceOffsets: new Uint32Array(initialCap),
-    raws: new BigUint64Array(initialCap),
-    targets: new BigUint64Array(initialCap),
-    packedMeta: new Uint32Array(initialCap),
-    duplicates: null,
-    specials: null,
+    count: previous?.count ?? 0,
+    capacity,
+    addresses: new BigUint64Array(capacity),
+    sliceOffsets: new Uint32Array(capacity),
+    raws: new BigUint64Array(capacity),
+    targets: new BigUint64Array(capacity),
+    packedMeta: new Uint32Array(capacity),
+    duplicates: previous?.duplicates ?? null,
+    specials: previous?.specials ?? null,
   };
-}
-
-function growSiteStore(store) {
-  const oldCap = store.capacity;
-  const newCap = oldCap < 1024 ? oldCap * 2 : oldCap + (oldCap >>> 1);
-  const addresses = new BigUint64Array(newCap);
-  addresses.set(store.addresses);
-  const sliceOffsets = new Uint32Array(newCap);
-  sliceOffsets.set(store.sliceOffsets);
-  const raws = new BigUint64Array(newCap);
-  raws.set(store.raws);
-  const targets = new BigUint64Array(newCap);
-  targets.set(store.targets);
-  const packedMeta = new Uint32Array(newCap);
-  packedMeta.set(store.packedMeta);
-  store.addresses = addresses;
-  store.sliceOffsets = sliceOffsets;
-  store.raws = raws;
-  store.targets = targets;
-  store.packedMeta = packedMeta;
-  store.capacity = newCap;
-}
-
-function sortSiteStore(store) {
-  const n = store.count;
-  if (store.sortedLen >= n) return;
-  const order = new Uint32Array(n);
-  for (let i = 0; i < n; i++) order[i] = i;
-  const addrs = store.addresses;
-  order.sort((a, b) => {
-    const va = addrs[a];
-    const vb = addrs[b];
-    return va < vb ? -1 : va > vb ? 1 : a - b;
-  });
-  const cap = store.capacity;
-  const newAddresses = new BigUint64Array(cap);
-  const newSliceOffsets = new Uint32Array(cap);
-  const newRaws = new BigUint64Array(cap);
-  const newTargets = new BigUint64Array(cap);
-  const newPackedMeta = new Uint32Array(cap);
-  const oldSlice = store.sliceOffsets;
-  const oldRaws = store.raws;
-  const oldTargets = store.targets;
-  const oldMeta = store.packedMeta;
-  for (let i = 0; i < n; i++) {
-    const srcIdx = order[i];
-    newAddresses[i] = addrs[srcIdx];
-    newSliceOffsets[i] = oldSlice[srcIdx];
-    newRaws[i] = oldRaws[srcIdx];
-    newTargets[i] = oldTargets[srcIdx];
-    newPackedMeta[i] = oldMeta[srcIdx];
+  if (previous) {
+    store.addresses.set(previous.addresses);
+    store.sliceOffsets.set(previous.sliceOffsets);
+    store.raws.set(previous.raws);
+    store.targets.set(previous.targets);
+    store.packedMeta.set(previous.packedMeta);
   }
-  store.addresses = newAddresses;
-  store.sliceOffsets = newSliceOffsets;
-  store.raws = newRaws;
-  store.targets = newTargets;
-  store.packedMeta = newPackedMeta;
-  store.sortedLen = n;
+  return store;
 }
 
 function binarySearchAddress(addresses, len, target) {
@@ -181,12 +136,11 @@ function binarySearchAddress(addresses, len, target) {
     if (v < target) lo = mid + 1;
     else hi = mid - 1;
   }
-  return -1;
+  return -lo - 1; // encode insertion position for out-of-order starts
 }
 
 function lookupSiteIndex(store, address) {
   if (!store || store.count === 0) return -1;
-  if (store.sortedLen < store.count) sortSiteStore(store);
   return binarySearchAddress(store.addresses, store.count, address);
 }
 
@@ -297,7 +251,6 @@ function cloneSiteStore(src) {
   return {
     imgFileOffset: src.imgFileOffset,
     count: n,
-    sortedLen: src.sortedLen,
     capacity: cap,
     addresses: src.addresses.slice(0, cap),
     sliceOffsets: src.sliceOffsets.slice(0, cap),
@@ -360,97 +313,72 @@ export function describeMachOPointerSite(image, rawValue, addressValue) {
 }
 
 
-function rememberChainedPointerSite(image, address, fileOffset, raw, pointerFormat, decoded) {
-  const imgOff = typeof image.fileOffset === 'bigint' ? image.fileOffset : BigInt(image.fileOffset ?? 0);
+function rememberChainedPointerSite(image, address, fileOffset, raw, pointerFormat, decoded, budget) {
   let store = CHAINED_POINTER_SITES.get(image);
-  if (!store) { store = createSiteStore(imgOff); CHAINED_POINTER_SITES.set(image, store); }
-  advancePointerMetadata(image);
-  const key = typeof address === 'bigint' ? address : BigInt(address);
-  const sliceOff = typeof fileOffset === 'bigint' ? fileOffset : BigInt(fileOffset);
-  const rawBig = typeof raw === 'bigint' ? raw : BigInt(raw);
-  const n = store.count;
-  const isSpecial = decoded.coOpted === true || sliceOff > 0xffffffffn || sliceOff < 0n;
-
-  // Fast path: strictly ascending address on sorted store (O(1), zero duplicate possible)
-  if (store.sortedLen === n && (n === 0 || key > store.addresses[n - 1])) {
-    if (n === store.capacity) growSiteStore(store);
-    store.addresses[n] = key;
-    store.sliceOffsets[n] = isSpecial ? 0 : Number(sliceOff);
-    store.raws[n] = rawBig;
-    store.targets[n] = (!decoded.bind && decoded.target != null) ? decoded.target : 0n;
-    store.packedMeta[n] = packSiteMeta(pointerFormat, decoded, isSpecial);
-    if (isSpecial) {
-      if (!store.specials) store.specials = new Map();
-      store.specials.set(key, {
-        address: key,
-        fileOffset: imgOff + sliceOff,
-        sliceFileOffset: sliceOff,
-        raw: rawBig,
-        pointerFormat,
-        decoded: { ...decoded, authentication: decoded.authentication ? { ...decoded.authentication } : null },
-      });
+  const n = store?.count ?? 0;
+  let index = n;
+  if (n && address <= store.addresses[n - 1]) {
+    const found = binarySearchAddress(store.addresses, n, address);
+    if (found >= 0) {
+      // Ambiguity is known even if the candidate snapshots do not fit.
+      store.packedMeta[found] |= META_DUP_BIT;
+      advancePointerMetadata(image);
+      let candidates = store.duplicates?.get(address);
+      if (!budget.take(candidates
+        ? { objects: 3, estimatedHeapBytes: 640 }
+        : { objects: 8, estimatedHeapBytes: 1664 }, 'chained-site-duplicate')) return null;
+      if (!candidates) {
+        candidates = [reconstructFullSiteFromSoA(store, found)];
+        store.duplicates ||= new Map();
+        store.duplicates.set(address, candidates);
+      }
+      candidates.push(snapshotSite(store, address, fileOffset, raw, pointerFormat, decoded));
+      return true;
     }
-    store.count = n + 1;
-    store.sortedLen = n + 1;
-    return false;
+    index = -found - 1;
+    // Keep the normal ascending append O(1). Bound exceptional insertions
+    // and move rows in place, avoiding all deferred sort/scratch allocations.
+    if (!budget.take({ operations: n - index }, 'chained-site-insertion')) return null;
   }
-
-  // Slow path: out-of-order or duplicate address
-  let existingIdx = -1;
-  if (store.sortedLen > 0) {
-    existingIdx = binarySearchAddress(store.addresses, store.sortedLen, key);
+  const special = decoded.coOpted === true || fileOffset > 0xffffffffn || fileOffset < 0n;
+  if (special && !budget.take({ objects: 4, estimatedHeapBytes: 896 }, 'chained-site-special')) return null;
+  if (!store || n === store.capacity) {
+    store = allocateSiteStore(BigInt(image.fileOffset ?? 0), store, budget);
+    if (!store) return null;
+    CHAINED_POINTER_SITES.set(image, store);
   }
-  if (existingIdx < 0) {
-    for (let i = store.sortedLen; i < n; i++) {
-      if (store.addresses[i] === key) { existingIdx = i; break; }
-    }
+  if (index !== n) {
+    store.addresses.copyWithin(index + 1, index, n);
+    store.sliceOffsets.copyWithin(index + 1, index, n);
+    store.raws.copyWithin(index + 1, index, n);
+    store.targets.copyWithin(index + 1, index, n);
+    store.packedMeta.copyWithin(index + 1, index, n);
   }
-  if (existingIdx >= 0) {
-    if (!store.duplicates) store.duplicates = new Map();
-    let candidates = store.duplicates.get(key);
-    if (!candidates) {
-      candidates = [reconstructFullSiteFromSoA(store, existingIdx)];
-      store.duplicates.set(key, candidates);
-      store.packedMeta[existingIdx] |= META_DUP_BIT;
-    }
-    candidates.push({
-      address: key,
-      fileOffset: imgOff + sliceOff,
-      sliceFileOffset: sliceOff,
-      raw: rawBig,
-      pointerFormat,
-      decoded: { ...decoded, authentication: decoded.authentication ? { ...decoded.authentication } : null },
-    });
-    return true;
-  }
-
-  if (n === store.capacity) growSiteStore(store);
-  store.addresses[n] = key;
-  store.sliceOffsets[n] = isSpecial ? 0 : Number(sliceOff);
-  store.raws[n] = rawBig;
-  store.targets[n] = (!decoded.bind && decoded.target != null) ? decoded.target : 0n;
-  store.packedMeta[n] = packSiteMeta(pointerFormat, decoded, isSpecial);
-  if (isSpecial) {
-    if (!store.specials) store.specials = new Map();
-    store.specials.set(key, {
-      address: key,
-      fileOffset: imgOff + sliceOff,
-      sliceFileOffset: sliceOff,
-      raw: rawBig,
-      pointerFormat,
-      decoded: { ...decoded, authentication: decoded.authentication ? { ...decoded.authentication } : null },
-    });
+  store.addresses[index] = address;
+  store.sliceOffsets[index] = special ? 0 : Number(fileOffset);
+  store.raws[index] = raw;
+  store.targets[index] = (!decoded.bind && decoded.target != null) ? decoded.target : 0n;
+  store.packedMeta[index] = packSiteMeta(pointerFormat, decoded, special);
+  if (special) {
+    store.specials ||= new Map();
+    store.specials.set(address, snapshotSite(store, address, fileOffset, raw, pointerFormat, decoded));
   }
   store.count = n + 1;
-  if (store.count - store.sortedLen >= 256) sortSiteStore(store);
+  advancePointerMetadata(image);
   return false;
+}
+
+function snapshotSite(store, address, sliceFileOffset, raw, pointerFormat, decoded) {
+  return {
+    address, fileOffset: store.imgFileOffset + sliceFileOffset, sliceFileOffset, raw, pointerFormat,
+    decoded: { ...decoded, authentication: decoded.authentication ? { ...decoded.authentication } : null },
+  };
 }
 
 /** Return immutable-value snapshots of parser-issued chained sites. */
 export function chainedPointerSites(image) {
   const store = CHAINED_POINTER_SITES.get(image);
   if (!store || store.count === 0) return [];
-  if (store.sortedLen < store.count) sortSiteStore(store);
   const out = [];
   const n = store.count;
   const imgOff = store.imgFileOffset;
@@ -462,34 +390,33 @@ export function chainedPointerSites(image) {
   for (let i = 0; i < n; i++) {
     const packed = metas[i];
     const addr = addrs[i];
-    if ((packed & META_DUP_BIT) !== 0 && store.duplicates) {
-      const candidates = store.duplicates.get(addr);
-      if (candidates) {
-        const candidateCount = candidates.length;
-        for (let ci = 0; ci < candidateCount; ci++) {
-          const site = candidates[ci];
-          out.push({
-            address: site.address,
-            fileOffset: site.fileOffset,
-            sliceFileOffset: site.sliceFileOffset,
-            raw: site.raw,
-            pointerFormat: site.pointerFormat,
-            semantics: site.decoded.bind ? 'bind' : 'rebase',
-            ordinal: site.decoded.bind ? site.decoded.ordinal : null,
-            addend: site.decoded.addend,
-            target: site.decoded.bind ? null : site.decoded.target,
-            next: site.decoded.next,
-            stride: site.decoded.stride,
-            storageWidth: site.decoded.storageWidth,
-            authenticated: site.decoded.authenticated === true,
-            authentication: site.decoded.authentication ? { ...site.decoded.authentication } : null,
-            ambiguous: candidateCount > 1,
-            candidateIndex: ci,
-            candidateCount,
-          });
-        }
-        continue;
+    if ((packed & META_DUP_BIT) !== 0) {
+      const candidates = store.duplicates?.get(addr);
+      if (!candidates) continue;
+      const candidateCount = candidates.length;
+      for (let ci = 0; ci < candidateCount; ci++) {
+        const site = candidates[ci];
+        out.push({
+          address: site.address,
+          fileOffset: site.fileOffset,
+          sliceFileOffset: site.sliceFileOffset,
+          raw: site.raw,
+          pointerFormat: site.pointerFormat,
+          semantics: site.decoded.bind ? 'bind' : 'rebase',
+          ordinal: site.decoded.bind ? site.decoded.ordinal : null,
+          addend: site.decoded.addend,
+          target: site.decoded.bind ? null : site.decoded.target,
+          next: site.decoded.next,
+          stride: site.decoded.stride,
+          storageWidth: site.decoded.storageWidth,
+          authenticated: site.decoded.authenticated === true,
+          authentication: site.decoded.authentication ? { ...site.decoded.authentication } : null,
+          ambiguous: candidateCount > 1,
+          candidateIndex: ci,
+          candidateCount,
+        });
       }
+      continue;
     }
     if ((packed & META_SPECIAL_BIT) !== 0 && store.specials) {
       const site = store.specials.get(addr);
@@ -1052,9 +979,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     const rLenBig = BigInt(r.length);
     const imgFileOffsetBig = typeof image.fileOffset === 'bigint' ? image.fileOffset : BigInt(image.fileOffset ?? 0);
     const chainedPageCost = { inputBytes: 2, records: 1, operations: 1, estimatedHeapBytes: 16 };
-    // REG-MACHO-DENSE-CHAINS: budget the retained site columns even for
-    // rebases (three uint64s and two uint32s, with 1.5x growth at scale).
-    const chainedPtrCost = { inputBytes: width, records: 1, operations: 1, estimatedHeapBytes: 48 };
+    const chainedPtrCost = { inputBytes: width, records: 1, operations: 1 };
     const chainedBindSiteCost = { objects: 1, operations: 1, estimatedHeapBytes: 112 };
     const dyldCache = image.metadata?.dyldCache ?? null;
     const binaryIdentity = internalIdentity?.dyldCacheBinding?.binaryIdentity ?? null;
@@ -1089,7 +1014,6 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     const isResidentView = r.view != null && r.bytes != null;
     const rView = r.view;
     const rLE = r.littleEndian;
-    const rByteLen = isResidentView ? r.bytes.byteLength : 0;
 
     for (let page = 0; page < pageCount; page++) {
       if (!budget.take(chainedPageCost, 'chained-page')) {
@@ -1168,6 +1092,19 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         }
       }
 
+      // Dense source-backed pages can share one cached view across all
+      // pointers. For gaps and chunk boundaries, keep the exact word reads.
+      let pageView = rView;
+      let viewBase = 0;
+      if (!isResidentView && pageLinearBacked && typeof r.bytes.cachedSpan === 'function') {
+        const startOff = segFileOffset + pageOffset;
+        const span = r.bytes.cachedSpan(startOff, segFileOffset + pageFileEnd);
+        if (span && span.byteLength === Number(pageFileEnd - pageOffset)) {
+          pageView = new DataView(span.buffer, span.byteOffset, span.byteLength);
+          viewBase = Number(startOff);
+        }
+      }
+
       for (const chainStart of starts) {
         if (!budget.take({ operations: 1 }, 'chained-start-entry')) {
           flushCompleteRun();
@@ -1208,13 +1145,22 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
             }
           }
           const offNum = Number(expectedOff);
-          const raw = isResidentView && offNum + width <= rByteLen
-            ? (width === 4 ? BigInt(rView.getUint32(offNum, rLE)) : rView.getBigUint64(offNum, rLE))
+          const viewOff = offNum - viewBase;
+          const raw = pageView && viewOff >= 0 && viewOff + width <= pageView.byteLength
+            ? (width === 4 ? BigInt(pageView.getUint32(viewOff, rLE)) : pageView.getBigUint64(viewOff, rLE))
             : (width === 4 ? BigInt(r.u32(offNum)) : r.u64(offNum));
           const ok = decodeChainedPointerInto(raw, pointerFormat, width, imageBase, maxValidPointerBig, hoistedCacheBase, scratchDecoded);
           if (!ok) { markUnsupportedChainedFormat(image, pointerFormat); fail(`segment ${segIndex} pointer format ${pointerFormat} could not be decoded`); break; }
           if (scratchDecoded.invalidReason) { fail(`segment ${segIndex} pointer format ${pointerFormat} has ${scratchDecoded.invalidReason}`); break; }
-          if (rememberChainedPointerSite(image, address, expectedOff, raw, pointerFormat, scratchDecoded)) {
+          const duplicate = rememberChainedPointerSite(image, address, expectedOff, raw, pointerFormat, scratchDecoded, budget);
+          if (duplicate === null) {
+            flushCompleteRun();
+            markSegmentsIncomplete(segments.slice(segIndex));
+            fail('shared metadata budget exhausted while storing chained pointer');
+            status.bindingSites = decoded;
+            return status;
+          }
+          if (duplicate) {
             fail(`segment ${segIndex} page ${page} has duplicate or conflicting chained site 0x${address.toString(16)}`);
           }
           if (!scratchDecoded.bind && scratchDecoded.target == null && scratchDecoded.coOpted !== true) {

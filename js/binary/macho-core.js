@@ -601,6 +601,9 @@ function parseThin(bytes, opts) {
     }
   };
 
+  if (linkeditData.chainedFixups && typeof r.bytes.prefetchRange === 'function' && !metadataBudget.stopped && !cacheBudgetExhausted) {
+    prefetchChainedMetadata(r, image, segmentOrder, linkeditData.chainedFixups, metadataBudget);
+  }
   if (linkeditData.codeSignature && codeSignatureDeclarationCount === 1) {
     runOptionalCacheBounded(
       'code-signature:source-cache-budget',
@@ -951,6 +954,41 @@ function parseThin(bytes, opts) {
   };
   ISSUED_MACHO_IMAGES.set(issued, Object.freeze(authority));
   return issued;
+}
+
+// REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs).
+// YWP took 23 parser passes, repeatedly building 293,794 function seeds before
+// the next uncached chain page. Stage bounded spans after the load commands,
+// before any large table is decoded. Only the regular parser publishes sites.
+function prefetchChainedMetadata(r, image, segments, dc, budget) {
+  if (dc.size < 28 || dc.offset + dc.size > r.length || segments.length > 64 || image.sections.length > 1024) return;
+  let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
+  const stage = (off, size) => {
+    if (size > remaining) return false;
+    remaining -= size;
+    return r.bytes.prefetchRange(off, size);
+  };
+  const link = segments.find(s => s.name === '__LINKEDIT');
+  if (!link || link.fileOffset > BigInt(dc.offset) || link.fileOffset + link.fileSize < BigInt(dc.offset + dc.size)
+      || !stage(link.fileOffset, link.fileSize)) return;
+  if (r.u32(dc.offset) !== 0) return;
+  const starts = dc.offset + r.u32(dc.offset + 4);
+  if (starts + 4 + 4 * segments.length > dc.offset + dc.size || r.u32(starts) !== segments.length) return;
+  // __init_offsets is consumed after the entire chain walk.
+  const unwind = image.sections.find(s => s.name === '__unwind_info');
+  if (unwind) stage(unwind.fileOffset, unwind.fileSize);
+  const init = image.sections.find(s => (s.flags & 0xff) === S_INIT_FUNC_OFFSETS);
+  if (init) stage(init.fileOffset, init.fileSize);
+  for (let i = 0; i < segments.length; ++i) {
+    const rel = r.u32(starts + 4 + i * 4);
+    const seg = segments[i];
+    if (!rel || seg.perms.execute || !seg.fileSize || starts + rel + 22 > dc.offset + dc.size) continue;
+    const p = starts + rel, size = r.u32(p), pageSize = r.u16(p + 4), pages = r.u16(p + 20);
+    if ((pageSize !== 4096 && pageSize !== 16384) || 22 + pages * 2 > size || p + size > dc.offset + dc.size
+        || r.u64(p + 8) !== seg.address - image.imageBase) continue;
+    const length = BigInt(pages * pageSize);
+    stage(seg.fileOffset, length < seg.fileSize ? length : seg.fileSize);
+  }
 }
 
 function validateMappedRange(label, address, size, fileOffset, fileSize, image) {

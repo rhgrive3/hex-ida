@@ -272,6 +272,29 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   let totalRequestedBytes = 0;
   let largestRead = 0;
   let cacheBudgetExhausted = false;
+  // A parser can ask for a whole metadata span before materializing its
+  // records. Use the ordinary miss path so every read still counts and
+  // observes cancellation, source read limits and already-cached holes.
+  if (options.prefetch !== false && parserOptions?.prefetch !== false) {
+    sparse.prefetchRange = (start, length) => {
+      if (cacheBudgetExhausted || evictionCount || length <= 0n || start < 0n
+          || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
+      const spans = sparse.missingSpans(start, start + length);
+      if (!spans.length) return true;
+      const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
+        ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
+      let bytes = 0, requests = 0;
+      for (const span of spans) {
+        const size = Number(span.end - span.start);
+        bytes += size;
+        requests += Math.ceil(size / readSize);
+      }
+      if (bytes > maxCachedBytes - cachedBytes || requests > maxReads - reads) return false;
+      const miss = new SourceRangeMissingError(start, length);
+      miss.prefetch = true;
+      throw miss;
+    };
+  }
   const initial = options.initial || [];
   for (const item of initial) {
     throwIfSourceAborted(options.signal);
@@ -343,7 +366,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           const wantedByParser = missing > BigInt(maxPageSize) ? maxPageSize : safeNumber(missing, 'missing source range length');
           const growthShift = Math.min(5, Math.floor(reads / 4));
           const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
-          const requested = Math.max(pageSize, adaptive, wantedByParser);
+          const requested = error.prefetch ? wantedByParser : Math.max(pageSize, adaptive, wantedByParser);
           const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
           const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
           let budgetRemaining = maxCachedBytes - cachedBytes;
