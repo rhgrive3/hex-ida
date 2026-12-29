@@ -38,7 +38,7 @@ import { ARM64_ARCHITECTURE } from './targets/architecture/index.js';
 import { resolveABIPlugin, semanticAbiAdapter } from './targets/abi/index.js';
 import { observeProjectedOperationData, projectedStateTransitionCandidates, projectedConstantTransitionCandidate,
   projectedMemoryOperandTransitionCandidate } from './semantics/compat/semantic-ir-v2-to-v1.js';
-import { createProjectionIrObserver, PROJECTION_LIMITS } from './core/identity/live-data.js';
+import { createProjectionIrObserver, createWriteListCombiner, PROJECTION_LIMITS } from './core/identity/live-data.js';
 
 const facadeConstantTransitions = new WeakMap();
 const expectedFacadeConstantTransitions = new WeakMap();
@@ -508,22 +508,7 @@ function retainFacadeArgumentWrites(fields, history) {
   }
 }
 
-const combinedWriteListCache = new WeakMap();
-function combinedWriteList(first, second) {
-  if (!second || second.length === 0) return first;
-  if (!first || first.length === 0) return second;
-  if (!Object.isFrozen(first) || !Object.isFrozen(second)) {
-    return Object.freeze([...first, ...second]);
-  }
-  let bySecond = combinedWriteListCache.get(first);
-  if (!bySecond) combinedWriteListCache.set(first, bySecond = new WeakMap());
-  let combined = bySecond.get(second);
-  if (!combined) {
-    combined = Object.freeze([...first, ...second]);
-    bySecond.set(second, combined);
-  }
-  return combined;
-}
+const combinedWriteList = createWriteListCombiner();
 
 function sealFacadeStateTransitions(projected, history) {
   if (!history?.source || history.unavailable || !history.writes.length) return;

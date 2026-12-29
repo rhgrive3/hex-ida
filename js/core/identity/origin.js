@@ -307,7 +307,7 @@ function fastUniqueStrings(values) {
   return [...new Set(values)];
 }
 
-function fastMergeStrings(origins, field) {
+function fastMergeUnique(origins, field) {
   let first = null;
   let count = 0;
   for (let i = 0; i < origins.length; i += 1) {
@@ -365,26 +365,6 @@ function fastMergeRanges(origins, field) {
   const out = [...byKey.values()];
   if (out.length > 1) out.sort((a, b) => compareCanonicalText(a.start, b.start) || compareCanonicalText(a.end, b.end));
   return out;
-}
-
-function fastMergeRefs(origins, field) {
-  let first = null;
-  let count = 0;
-  for (let i = 0; i < origins.length; i += 1) {
-    const list = origins[i][field];
-    if (list && list.length > 0) {
-      if (count === 0) first = list;
-      count += 1;
-    }
-  }
-  if (count === 0) return EMPTY_LIST;
-  if (count === 1) return first;
-  const set = new Set();
-  for (let i = 0; i < origins.length; i += 1) {
-    const list = origins[i][field];
-    for (let j = 0; j < list.length; j += 1) set.add(list[j]);
-  }
-  return [...set];
 }
 
 export function createTransformRecord(input = {}) {
@@ -500,11 +480,11 @@ export function mergeOriginSets(...sets) {
       schemaVersion: ORIGIN_SCHEMA_VERSION,
       byteRanges: fastMergeRanges(normalized, 'byteRanges'),
       virtualRanges: fastMergeRanges(normalized, 'virtualRanges'),
-      instructionIds: fastMergeStrings(normalized, 'instructionIds'),
-      operationIds: fastMergeStrings(normalized, 'operationIds'),
-      sourceLocations: fastMergeRefs(normalized, 'sourceLocations'),
-      parentEntityIds: fastMergeStrings(normalized, 'parentEntityIds'),
-      transforms: fastMergeRefs(normalized, 'transforms'),
+      instructionIds: fastMergeUnique(normalized, 'instructionIds'),
+      operationIds: fastMergeUnique(normalized, 'operationIds'),
+      sourceLocations: fastMergeUnique(normalized, 'sourceLocations'),
+      parentEntityIds: fastMergeUnique(normalized, 'parentEntityIds'),
+      transforms: fastMergeUnique(normalized, 'transforms'),
     };
     LIGHTWEIGHT_ORIGIN_SETS.add(out);
     return out;

@@ -1,3 +1,4 @@
+import { noFileActions } from './no-file-actions.js';
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
@@ -996,28 +997,9 @@ function requireFile(app, action) {
   return null;
 }
 
-function noFileActions(app) {
-  const actions = h('div', 'ui-actions');
-  actions.append(
-    uiButton(text('ファイルを開く', 'Open file'), {
-      cls: 'ui-primary-action',
-      onClick: () => {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
-      },
-    }),
-    uiButton(text('サンプルで試す', 'Try sample'), {
-      cls: 'ui-secondary-action',
-      onClick: () => app.openSample?.(),
-    }),
-  );
-  return actions;
-}
-
 /** The one "nothing is open yet" screen body: what is missing and the two ways on. */
 export function noFileState(app) {
-  return emptyState(text('ファイルを開いてください', 'Open a file to start'), '', noFileActions(app), { icon: 'open' });
+  return emptyState(text('ファイルを開いてください', 'Open a file to start'), '', noFileActions(app, text), { icon: 'open' });
 }
 
 export function formatBlockCount(blocks, { instructions = null, size = null } = {}) {

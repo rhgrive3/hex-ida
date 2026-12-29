@@ -1,3 +1,4 @@
+import { noFileActions } from './no-file-actions.js';
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, partialReasons, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
@@ -40,25 +41,6 @@ function addressText(value) {
 
 function currentFunctionName(app, address) {
   return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
-}
-
-function noFileActions(app) {
-  const actions = h('div', 'ui-actions');
-  actions.append(
-    uiButton(text('ファイルを開く', 'Open file'), {
-      cls: 'ui-primary-action',
-      onClick: () => {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
-      },
-    }),
-    uiButton(text('サンプルで試す', 'Try sample'), {
-      cls: 'ui-secondary-action',
-      onClick: () => app.openSample?.(),
-    }),
-  );
-  return actions;
 }
 
 function verdictBadge(verdict) {
@@ -808,7 +790,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     host.append(emptyState(
       text('ファイルを開いてください', 'Open a file to start'),
       text('見つかった結果がここに並びます。', 'Findings appear here.'),
-      noFileActions(app),
+      noFileActions(app, text),
       { icon:'results' },
     ));
     s.body.append(host);
@@ -1257,7 +1239,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       host.replaceChildren(emptyState(
         text('ファイルを開いてください', 'Open a file to start'),
         text('ファイルの中の文字列を検索できます。', 'Search the text inside the file.'),
-        noFileActions(app),
+        noFileActions(app, text),
         { icon:'open' },
       ));
       return;

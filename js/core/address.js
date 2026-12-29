@@ -43,3 +43,17 @@ export function toVaKey(va) {
   }
   return String(va);
 }
+
+// #5196 Query targets accept prefixed function IDs and nested address records.
+// Reject negative values after resolving any of those representations.
+/** @returns {bigint | null} */
+export function queryAddress(value) {
+  if (value && typeof value === 'object') {
+    return queryAddress(value.address ?? value.startAddress ?? value.startAddr ?? value.start ?? value.functionId ?? value.id);
+  }
+  if (typeof value === 'string') {
+    const text = value.trim().replace(/^(?:fn|function):/i, '');
+    return text ? parseNonNegative(text) : null;
+  }
+  return toNonNegativeBigInt(value);
+}

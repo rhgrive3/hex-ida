@@ -58,3 +58,12 @@ test('#5196 query adapter instructions() still serves valid non-negative starts'
   await adapter.instructions({}, { start: '0x1000', length: 4 }, {}, {});
   assert.deepEqual(calls, [0x1000n]);
 });
+
+test('#5196 shared query target resolution follows nested records without admitting signed negatives', async () => {
+  const { queryAddress } = await import('../../js/core/address.js');
+  assert.equal(queryAddress({ id: { functionId: 'Fn:0x1000' } }), 4096n);
+  assert.equal(queryAddress({ startAddress: 0, start: 9 }), 0n);
+  assert.equal(queryAddress({ address: -1n, start: 9 }), null);
+  assert.equal(queryAddress({ functionId: 'function:-1' }), null);
+  assert.equal(queryAddress('fn:  '), null);
+});
