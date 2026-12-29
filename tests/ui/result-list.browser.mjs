@@ -67,8 +67,10 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
   const scrolled = async () => body.evaluate(b => b.scrollTop);
   const left = async go => {
     await row.scrollIntoViewIfNeeded();
-    const top = await scrolled();
+    // The position at the tap: the driver may scroll the row again before it.
+    await body.evaluate(b => document.addEventListener('click', () => { window.__left = b.scrollTop; }, { capture:true, once:true }));
     await go();
+    const top = await page.evaluate(() => window.__left);
     await page.waitForFunction(() => !location.hash.includes('investigate'));
     assert.equal(await page.evaluate(() => document.querySelectorAll('#overlays .sheet .inv-candidate-count').length), 0);
     return top;
