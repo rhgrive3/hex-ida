@@ -1346,6 +1346,19 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/graphics-leads.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/graphics-leads.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/fewer-clearer-screens.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

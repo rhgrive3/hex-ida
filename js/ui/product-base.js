@@ -215,6 +215,8 @@ export function parseNoteEventAddr(ev) {
 let _productPanelsPromise = null;
 let _classTreePanelPromise = null;
 function productPanels() { return _productPanelsPromise ||= import('../panels.js'); }
+const graphicsLeadsTitle = () => text('3D 関連の候補', '3D leads');
+const showGraphicsLeads = (app) => import('./panels/graphics-leads.js').then((panel) => panel.showGraphicsLeads(app));
 function lazyProductPanel(name) {
   return (...args) => productPanels().then((module) => {
     if (typeof module?.[name] === 'function') return module[name](...args);
@@ -1650,7 +1652,11 @@ if (app.store?.get?.('fileInfo')) {
         onReport: () => { if (!disposed) router.navigate('/results'); },
       })),
     });
-    suggestions.after(overview);
+    // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
+    // analysis that produces them, not among the twelve purposes.
+    const leads = uiButton(graphicsLeadsTitle(), { cls: 'ui-primary-action ui-investigate-all ui-investigate-3d', icon: 'goal-item',
+      onClick: () => requireFile(app, () => showGraphicsLeads(app)) });
+    suggestions.after(overview, leads);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -6697,6 +6703,7 @@ function renderAdvanced(app) {
       { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
       { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
+      { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
       { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],

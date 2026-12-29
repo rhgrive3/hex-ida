@@ -1531,3 +1531,19 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 .app .ui-import-library button { flex: none; }
 .app .ui-import-library span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): a second way in beside the
+   whole-file analysis, and one block per candidate: what matched, then who
+   refers to it. */
+.app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d { margin-left: 8px; color: var(--nt-label); font-weight: 500; }
+.app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d svg { color: inherit; }
+.graphics-leads .graphics-lead { margin: 0 0 12px; }
+.graphics-leads .graphics-lead-head > div { min-width: 0; overflow-wrap: anywhere; }
+.graphics-leads .graphics-lead > li.tappable { padding-left: 28px; }
+@media (pointer: coarse), (max-width: 743.98px) {
+  .sheet .graphics-leads .disc-sum { min-height: 44px; }
+  .sheet .graphics-leads :is(.chip, .btn-primary) { min-height: 44px; }
+}
+@media (max-width: 743.98px) {
+  .app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d { margin: 8px 12px 0; }
+}

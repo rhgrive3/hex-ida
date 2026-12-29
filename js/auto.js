@@ -414,28 +414,14 @@ export async function autoAnalyze(opts) {
   report.map = autoMap({ fields, program, symbols, strings, region });
   // PR #10225: use the engine matches for the automatic report. The manual
   // findings() regexes are not a fallback for a missing native operation.
-  const [{ graphicsSteps }, ...graphics] = await Promise.all([
-    import('./analysis/auto-graphics-wasm.js'),
-    import('./analysis/auto-depth-state-wasm.js'),
-    import('./analysis/auto-bone-coords-wasm.js'),
-    import('./analysis/auto-visibility-wasm.js'),
-    import('./analysis/auto-view-proj-wasm.js'),
-    import('./analysis/auto-aim-assist-wasm.js'),
-  ]);
-  const fieldsAndSignals = [
-    ['depthState', 'depth_state'],
-    ['boneCoords', 'bone_coords'],
-    ['visibility', 'visibility_occlusion'],
-    ['viewProj', 'view_proj_matrix'],
-    ['aimAssist', 'aim_assist'],
-  ];
-  const batches = await paceSteps(graphicsSteps(graphics.map(m => m.spec), symbols, program, strings), { isCancelled:cancelled });
-  if (batches.cancelled) {
+  const { GRAPHICS_GROUPS, classifyGraphics } = await import('./analysis/auto-graphics-report.js');
+  const graphics = await classifyGraphics({ symbols, program, strings, isCancelled:cancelled });
+  if (!graphics) {
     report.notes.push('cancelled');
     return report;
   }
-  for (const [index, [field, id]] of fieldsAndSignals.entries()) {
-    report[field] = batches.value[index];
+  for (const { field, id } of GRAPHICS_GROUPS) {
+    report[field] = graphics[field];
     // Native priority has already been applied before both caps (#10225).
     for (const hit of report[field].matches.slice(0, 12)) {
       const actionable = hit.callers.length > 0;
@@ -446,7 +432,7 @@ export async function autoAnalyze(opts) {
       });
     }
   }
-  if (batches.value.some(group => group.total)) {
+  if (GRAPHICS_GROUPS.some(({ field }) => graphics[field].total)) {
     const { prioritizeFindings } = await import('./analysis/auto-summary-wasm.js');
     report.findings = prioritizeFindings(report.findings);
   }
