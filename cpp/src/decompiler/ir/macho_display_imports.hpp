@@ -778,6 +778,10 @@ class MachoDisplayImports {
       const auto pc = c.base + 4 * i;
       DecInsn d{};
       if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
+      // REG-OBJC-FACTORY-BRK (sdk_class_methods): BRK #1 at 0x100cd4c0c
+      // terminates its block in SSA and has no edge into a receiver setup.
+      // Still scan the rest of the caller, including backward branches.
+      if (d.kind == DEC_TRAP && d.subop == TRAP_BRK) continue;
       if (d.kind != DEC_BL && d.kind != DEC_B && d.kind != DEC_B_TAIL && d.kind != DEC_B_COND &&
           d.kind != DEC_CBZ && d.kind != DEC_CBNZ && d.kind != DEC_TBZ && d.kind != DEC_TBNZ) return 0;
       if (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc) return 0;
@@ -1103,7 +1107,7 @@ class MachoDisplayImports {
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
     if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
-        c.count > factory_words || count > batch || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
+        c.count > factory_words || count > max_targets || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
     const uint32_t off = uint32_t(class_va_ - class_segment_);
     const uint32_t skip = off % info.page_size;
     const auto code = 4 * c.count;
@@ -1119,10 +1123,15 @@ class MachoDisplayImports {
       const bool empty_array = sel == "array";
       const bool empty_dict = sel == "dictionary";
       const bool factory = empty_array || empty_dict || sel == "defaultCenter";
+      // REG-OBJC-FACTORY-BATCH (sdk_class_methods): +dictionary at
+      // 0x1016e4920 is one of 38 direct targets. Once all selector batches
+      // are present, the adjacent proof checks the whole caller without
+      // indexing the single-batch local method slots or tracking ARC.
+      if (count > batch && !factory) continue;
       const bool nullary = local_sections() && rows[i].strong_objc && sel.find(':') == StringView::npos;
       if (!array && !dict && !factory && !nullary) continue;
       const uint32_t argc = array ? 3 : dict ? 4 : 2;
-      const auto general = class_receiver(c, rows[i].target, argc);
+      const auto general = count <= batch ? class_receiver(c, rows[i].target, argc) : 0;
       auto slot = general;
       if (!slot && factory && rows[i].strong_objc) slot = adjacent_factory(c, rows[i].target);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
@@ -1162,7 +1171,7 @@ class MachoDisplayImports {
         else rows[i].plain_nullary = true;
       }
     }
-    if (candidate < count && !ambiguous) {
+    if (count <= batch && candidate < count && !ambiguous) {
       Pages pages{bytes + size, length - size, limit - size, extra};
       auto& row = rows[candidate];
       if (local_method(pages, info, obj, slots[candidate], selectors, StringView(row.selector, row.length)) && pages.used == length - size)

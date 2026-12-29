@@ -47,7 +47,7 @@ void sdk_class_methods() {
     const auto* provider = array || dict ? "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" :
                                           "/System/Library/Frameworks/Foundation.framework/Foundation";
     const std::string label = std::string("_objc_msgSend$") + sel;
-    const auto run = [&](const char* change, bool instance = false) {
+    const auto run = [&](const char* change, bool instance = false, unsigned preceding = 0) {
       auto is = [&](const char* s) { return !std::strcmp(s, change); };
       hex_engine_user_ctx_reset();
       hex_engine_scratch_reset();
@@ -180,6 +180,13 @@ void sdk_class_methods() {
       // REG-OBJC-ADJACENT-FACTORY: like the 395-word caller at 0x100edb6e0,
       // unrelated instructions precede a locally complete receiver setup.
       if (factory) {
+        // REG-OBJC-FACTORY-BATCH: like caller 3492, unrelated direct
+        // calls must not disable the independent +dictionary proof. Put
+        // the selector in the last slot, including beyond the first batch.
+        for (unsigned j = 0; j < preceding; ++j) {
+          words[n] = 0x94000000u | (0x300u + j - n); // distinct local BL
+          ++n;
+        }
         while (n < 380) words[n++] = 0xd503201fu;
         if (is("indirect")) words[n++] = 0xd63f0100u; // BLR X8
         if (is("tail")) { words[n] = 0x14000000u | (0x480 - n); ++n; }
@@ -237,6 +244,13 @@ void sdk_class_methods() {
         words[n++] = is("result") ? 0xaa1303e0u : 0x52800020u;
         words[n++] = 0xa8c157f6;
       }
+      // REG-OBJC-FACTORY-BRK: a separate trap does not enter a send.
+      // Continue checking instructions beyond it for backward edges.
+      if (is("trap") || is("trap-branch")) {
+        words[n++] = 0x34000053; // CBZ W19, skip BRK
+        words[n++] = 0xd4200020; // BRK #1
+        if (is("trap-branch")) words[n++] = 0x54ffffa0; // B.EQ to second BL
+      }
       if (factory && is("back-load")) words[n++] = 0x54ffffc0; // B.EQ to second LDR
       if (factory && is("back-call")) words[n++] = 0x37fffff3; // TBNZ to second BL
       words[n++] = 0xa9417bfd; words[n++] = 0xa8c24ff4;
@@ -273,6 +287,12 @@ void sdk_class_methods() {
         const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
         if (factory) {
           const bool typed = c.find("extern void* objc_0000000100002200_dictionary(void*);") != std::string::npos;
+          if (preceding) {
+            assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS); // unrelated calls
+            assert(typed == ((is("") || is("trap")) && preceding < 128));
+            if (typed) assert(c.find("_dictionary((void*)*(uint64_t*)unk_100008108)") != std::string::npos);
+            return;
+          }
           if (is("")) {
             assert(typed && !(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
             const auto* call = "_dictionary((void*)*(uint64_t*)unk_100008108)";
@@ -349,6 +369,9 @@ void sdk_class_methods() {
     for (const auto* c : {"", "class", "provider", "weak", "weak-library", "unchained", "selector", "stale", "skip"}) run(c);
     if (factory) {
       for (auto* c : {"back-load", "back-call", "tail", "indirect", "short", "wrong-base", "narrow", "gap"}) run(c);
+      for (unsigned prior : {31u, 32u, 127u, 128u}) run("", false, prior);
+      for (auto* c : {"stale", "different", "weak", "back-call", "short", "indirect", "trap", "trap-branch"})
+        run(c, false, 32);
     }
     if (empty) { run("different"); run("overwrite"); continue; }
     if (!dict) {
