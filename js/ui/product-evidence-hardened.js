@@ -1,8 +1,10 @@
 import { isStaleSnapshot as staleSnapshot } from './panels/binary-snapshot.js';
 import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
-import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, functionActionMenuItems, makeStarButton } from './product-base.js';
-import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
-import { addressText } from './product-format.js';
+import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, functionActionMenuItems, makeStarButton } from './product-base.js';
+import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
+import { onResultSourceChange, resultAddress, unknownResult } from './unknown-result-display.js';
+import { resultBadge } from './evidence-model.js';
+import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
 
@@ -22,14 +24,9 @@ const PINPOINT_REASON_KIND_LABELS = {
   'type-fit': ['型の一致', 'type-fit'],
 };
 
-function badgeVerdict(verdict) {
-  switch (typeof verdict === 'string' ? verdict.toLowerCase() : '') {
-    case 'confirmed': return 'confirmed';
-    case 'contradicted': return 'contradicted';
-    case 'supported':
-    case 'likely': return 'likely';
-    default: return 'unverified';
-  }
+function addressText(value) {
+  const address = resultAddress(value);
+  return address == null ? unknownResult(text) : addrHex(address);
 }
 
 function rowTitle(item, index) {
@@ -67,7 +64,7 @@ function rowSubtitle(item) {
   const evidence = item?.evidence ?? null;
   const bits = [];
   const address = evidenceAddress(item);
-  if (address != null) bits.push(addressText(address));
+  if (address != null || item?.kind === 'function-boundary') bits.push(addressText(address));
   const detailText = summarizeEvidenceField(item?.detail ?? evidence?.detail ?? null);
   if (detailText) bits.push(detailText);
   const sourceText = summarizeEvidenceField(item?.source ?? evidence?.source ?? null);
@@ -84,10 +81,10 @@ function functionTitle(actions, address) {
 
 function currentAnalysisEpoch(app, snapshot) {
   const candidates = [
-    app?.analysisEpoch,
-    app?.backend?.gen,
-    app?.backend?.analysisEpoch,
     snapshot?.analysisEpoch,
+    app?.backend?.gen,
+    app?.analysisEpoch,
+    app?.backend?.analysisEpoch,
     snapshot?.epoch,
     snapshot?.gen,
   ];
@@ -108,6 +105,24 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
   const reasons = Array.isArray(entry?.reasons) ? entry.reasons : [];
   if (!entry || reasons.length === 0) return null;
 
+  const binaryId = snapshot?.binaryId ?? app.backend?.binaryId ?? app.store?.get?.('fileInfo')?.binaryId;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // Two binaries can share an epoch and address. An unbound cache entry
+  // must never publish its query, reasons or links under the current file.
+  if (typeof binaryId !== 'string' || !binaryId.trim() || entry.binaryId !== binaryId
+      || !Number.isSafeInteger(sliceIndex) || sliceIndex < 0 || entry.sliceIndex !== sliceIndex) return null;
+
+  const epoch = currentAnalysisEpoch(app, snapshot);
+  if (epoch == null || entry.epoch !== epoch || (app.backend?.gen != null && entry.epoch !== app.backend.gen)) {
+    const stale = h('p', 'ui-partial-note ui-pinpoint-stale-note', text(
+      '古い検索結果です。現在の根拠は不明です。目的検索を再実行してください。',
+      'Stale search result. Current evidence: Unknown. Run goal search again.',
+    ));
+    stale.dataset.certainty = 'unknown';
+    return stale;
+  }
+
   const metaBits = [];
   if (entry.query) metaBits.push(text(`検索: 「${entry.query}」`, `Query: "${entry.query}"`));
   if (Number.isFinite(entry.rank)) metaBits.push(text(`順位 #${entry.rank}`, `Rank #${entry.rank}`));
@@ -122,27 +137,15 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
   );
   section.root.classList.add('ui-pinpoint-evidence-section');
 
-  const nowEpoch = currentAnalysisEpoch(app, snapshot);
-  const entryEpoch = entry.epoch;
-  if (nowEpoch != null && typeof entryEpoch === 'number' && Number.isFinite(entryEpoch) && entryEpoch < nowEpoch) {
-    section.body.append(h(
-      'p',
-      'ui-partial-note ui-pinpoint-stale-note',
-      text(
-        '古い検索結果です（解析が進んだため、目的検索を再実行すると最新の根拠に更新されます）。',
-        'Stale search result (analysis has advanced; re-run goal search for current results).',
-      ),
-    ));
-  }
-
   const stack = h('div', 'ui-evidence-stack ui-pinpoint-reason-list');
   reasons.forEach((reason, index) => {
     const kindRaw = String(reason?.kind ?? '');
-    const hopNum = Number.isFinite(reason?.hop) ? Math.max(0, Math.trunc(reason.hop)) : 0;
-    const hopLabel = hopNum === 0
+    // REG-RESULT-GAPS: absence of distance does not establish a direct hop.
+    const hopNum = Number.isSafeInteger(reason?.hop) && reason.hop >= 0 ? reason.hop : null;
+    const hopLabel = hopNum == null ? text('段数不明', 'Hops: Unknown') : hopNum === 0
       ? text('直接（hop 0）', 'direct (hop 0)')
       : text(`呼び出し元 ${hopNum} 段（hop ${hopNum}）`, `caller hop ${hopNum}`);
-    const srcAddr = safeNonNegativeBigInt(reason?.sourceAddress);
+    const srcAddr = resultAddress(reason?.sourceAddress);
     const kindText = pinpointKindLabel(kindRaw);
     const titleText = reason?.text
       ? `${kindText}: ${reason.text}`
@@ -171,8 +174,7 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
     const reasonRow = listRow({
       title: titleText,
       subtitle: subtitleParts.join(' · '),
-      meta: `hop ${hopNum}`,
-      badge: evidenceBadge('unverified'),
+      badge: resultBadge('unverified', text, true),
       action: actionBtn,
       onClick: navigateToSource,
     });
@@ -207,6 +209,7 @@ async function loadEvidencePages(app, address, rows, signal) {
   let offset = 0;
   let pages = 0;
   let finalResult = null;
+  let partial = false;
   while (rows.length < MAX_RENDERED_EVIDENCE && pages < MAX_EVIDENCE_PAGES) {
     pages += 1;
     const result = await app.analysisQueries.evidence(
@@ -215,19 +218,28 @@ async function loadEvidencePages(app, address, rows, signal) {
       { offset, limit:PAGE_SIZE },
       { signal },
     );
-    finalResult = result;
+    // REG-RESULT-GAPS: a complete final page cannot repair missing
+    // evidence on a previous one. A stale retry starts over with new rows.
+    if (snapshot?.snapshotId && result?.snapshotId && result.snapshotId !== snapshot.snapshotId) {
+      const error = new Error('analysis-product-snapshot-stale');
+      error.name = 'AnalysisSnapshotStaleError';
+      throw error;
+    }
+    partial ||= result?.completeness !== 'complete' || !Array.isArray(result.value);
+    finalResult = partial ? { ...result, completeness:'partial' } : result;
     if (signal?.aborted) return { finalResult, snapshot };
+    if (!result || result.completeness === 'unsupported') break;
     const pageRows = Array.isArray(result.value) ? result.value : [];
     rows.push(...pageRows);
     const next = result.page?.next;
-    if (!Number.isSafeInteger(next) || next <= offset || pageRows.length === 0) break;
+    if (!Number.isSafeInteger(next) || next !== offset + pageRows.length || pageRows.length === 0) break;
     offset = next;
   }
   return { finalResult, snapshot };
 }
 
 function renderCanonicalEvidence(app, router, route, meta, actions) {
-  const address = safeNonNegativeBigInt(route.params.address);
+  const address = resultAddress(route.params.address);
   if (address == null) {
     const invalid = screen(text('根拠', 'Evidence'), { id:'function' });
     invalid.body.append(errorState(text('関数アドレスが不正です', 'Invalid function address'), String(route.params.address || '')));
@@ -266,6 +278,14 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
   content.append(loadingState(text('根拠を集めています…', 'Collecting evidence…')));
   s.body.append(content);
   let disposed = false;
+  const unsubscribe = onResultSourceChange(app, () => {
+    if (disposed || meta.signal?.aborted) return;
+    disposed = true;
+    const state = errorState(text('根拠は不明です', 'Evidence: Unknown'),
+      text('解析が更新されました。関数を選び直してください。', 'Analysis changed. Select a function again.'));
+    state.dataset.certainty = 'unknown';
+    s.root.replaceChildren(state);
+  });
 
   (async () => {
     try {
@@ -290,7 +310,8 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       if (disposed || meta.signal?.aborted) return;
 
       const pinpointEntry = app.pinpointEvidence?.get?.(address.toString()) ?? null;
-      const pinpointSection = buildPinpointEvidenceSection(app, router, pinpointEntry, snapshot);
+      const pinpointSection = pinpointEntry?.address != null && resultAddress(pinpointEntry.address) !== address
+        ? null : buildPinpointEvidenceSection(app, router, pinpointEntry, snapshot);
 
       // REG-DEVICE-EVIDENCE-11 (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
       // opening main directly can return evidence-store-unavailable or only
@@ -302,44 +323,45 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       const investigate = () => uiButton(text('「調べる」を開く', 'Open Investigate'), {
         cls:'ui-primary-action ui-evidence-investigate', onClick:() => router.navigate('/investigate'),
       });
+      const partial = finalResult?.completeness !== 'complete' || finalResult?.page?.next != null || rows.length > MAX_RENDERED_EVIDENCE;
+      const notice = () => {
+        const note = h('p', 'ui-partial-note', text('根拠は一部のみです。総件数は不明です。', 'Only part of the evidence is shown. Total: Unknown.'));
+        note.dataset.certainty = 'unknown';
+        return note;
+      };
       if (!rows.length && !pinpointSection) {
         const reason = finalResult?.status?.reason || null;
         const actions = h('div', 'ui-actions');
         actions.append(investigate(), uiButton(text('コードで命令を読む', 'Read instructions in Code'), {
           cls:'ui-secondary-action ui-evidence-code', onClick:() => router.navigate(`/code/${address.toString()}`),
         }));
-        const empty = emptyState(text('この関数の根拠はまだありません', 'No evidence yet for this function'),
+        const empty = emptyState(partial ? text('この関数の根拠は不明です', 'Evidence for this function: Unknown')
+          : text('この関数の根拠はまだありません', 'No evidence yet for this function'),
           reason && reason !== 'evidence-store-unavailable' ? String(reason) : null);
+        if (partial) empty.dataset.certainty = 'unknown';
         empty.append(h('p', 'ui-state-text', guidance), actions);
         if (reason === 'evidence-store-unavailable') empty.append(statusCodeDetails(reason));
         content.replaceChildren(empty);
         return;
       }
 
-      const nodes = [];
+      const nodes = partial ? [notice()] : [];
       if (rows.length) {
         const stack = h('div', 'ui-evidence-stack');
         rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
           const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
-          const rowAddr = safeNonNegativeBigInt(evidenceAddress(item));
+          const rowAddr = resultAddress(evidenceAddress(item));
           const nameInference = item?.kind === 'function-name' && item?.nameInference?.method === 'signature-match'
             ? item.nameInference : null;
           stack.append(listRow({
             title:nameInference
               ? text('関数名はシグネチャ照合による推定です', 'Function name inferred by signature matching') : rowTitle(item, index),
             subtitle:[rowSubtitle(item), nameInference?.libraryName].filter(Boolean).join(' · '),
-            meta:verdict,
-            badge:evidenceBadge(badgeVerdict(verdict)),
+            badge:resultBadge(verdict, text, !!nameInference),
             ...(rowAddr != null ? { onClick:() => router.navigate(`/code/${rowAddr.toString()}`) } : {}),
           }));
         });
 
-        if (finalResult?.completeness !== 'complete' || finalResult?.page?.next != null || rows.length > MAX_RENDERED_EVIDENCE) {
-          nodes.push(h('p', 'ui-partial-note', text(
-            '一部の根拠だけを表示しています。',
-            'Only part of the evidence is shown.',
-          )));
-        }
         nodes.push(stack);
       }
 
@@ -355,17 +377,26 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     } catch (error) {
       if (!disposed && !meta.signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
-        else content.replaceChildren(errorState(text('根拠を表示できませんでした', 'Could not show evidence'), String(error?.message || error)));
+        else content.replaceChildren(errorState(text('根拠を表示できませんでした。結果は不明です', 'Could not show evidence. Result: Unknown'), String(error?.message || error)));
       }
     }
   })();
 
-  return { root:s.root, dispose:() => { disposed = true; if (typeof unsubBookmarks === 'function') unsubBookmarks(); tabbar.disposeScrollStrip?.(); } };
+  return { root:s.root, dispose:() => { disposed = true; unsubscribe?.(); if (typeof unsubBookmarks === 'function') unsubBookmarks(); tabbar.disposeScrollStrip?.(); } };
 }
 
 export function installCanonicalProductEvidence(app, installed) {
   const router = installed?.router;
   if (!router || !app?.analysisQueries) return installed;
+  app.pinpointEvidence?.bindSource?.(() => {
+    const fileInfo = app.store?.get?.('fileInfo');
+    return {
+      file:app.store?.get?.('file') ?? fileInfo,
+      binaryId:app.backend?.binaryId ?? fileInfo?.binaryId,
+      sliceIndex:app.store?.get?.('sliceIndex'),
+      generation:app.backend?.gen ?? app.analysisEpoch,
+    };
+  });
   const previousOnRoute = router.onRoute.bind(router);
   const appRoot = document.getElementById('app');
   const routeHost = document.getElementById('ui-route-host');

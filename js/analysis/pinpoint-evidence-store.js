@@ -26,12 +26,18 @@ function toAddrKey(addrKey) {
   return b != null ? b.toString() : null;
 }
 
+// REG-RESULT-HARDENED (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+// Number(null) fabricated a direct hit, and hop || 1 erased a measured 0.
+function hopCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 function normalizeReason(r) {
   if (!r || typeof r !== 'object') return null;
   const kind = String(r.kind || 'string-ref');
   const text = String(r.text || '');
   const sourceAddress = toBigIntOrNull(r.sourceAddress);
-  const hop = Number.isFinite(Number(r.hop)) ? Math.max(0, Math.trunc(Number(r.hop))) : 0;
+  const hop = hopCount(r.hop);
   const weight = Number.isFinite(Number(r.weight)) ? Number(r.weight) : 0;
   return { kind, text, sourceAddress, hop, weight };
 }
@@ -45,7 +51,7 @@ function reasonFromEvidenceItem(ev) {
   const code = String(ev.code || '');
   const d = ev.detail && typeof ev.detail === 'object' ? ev.detail : {};
   const weight = Number.isFinite(Number(ev.lr)) ? Math.round(Math.log(Math.max(0.01, Number(ev.lr))) * 100) / 100 : (Number(ev.strength) || 0);
-  const hop = Number.isFinite(Number(d.hop)) ? Math.max(0, Math.trunc(Number(d.hop))) : 0;
+  const hop = hopCount(d.hop);
   const sourceAddress = toBigIntOrNull(d.sourceAddress ?? d.site ?? d.to ?? d.addr);
 
   if (code === 'fn-string-ref' || code === 'fn-string-exclusive') {
@@ -56,7 +62,7 @@ function reasonFromEvidenceItem(ev) {
         ? pick(`文字列 "${snippet}" を参照`, `References string "${snippet}"`)
         : pick('関連する文字列を参照', 'References related string'),
       sourceAddress,
-      hop: 0,
+      hop,
       weight,
     };
   }
@@ -68,7 +74,7 @@ function reasonFromEvidenceItem(ev) {
         ? pick(`上限/下限クランプ付きの RMW 命令（${count} 件）`, `Clamped read-modify-write (${count})`)
         : pick(`フィールドの RMW 命令（${count} 件）`, `Field read-modify-write (${count})`),
       sourceAddress,
-      hop: 0,
+      hop,
       weight,
     };
   }
@@ -80,7 +86,7 @@ function reasonFromEvidenceItem(ev) {
         ? pick(`フィールド ${d.name} へ書き込み（${n} 回）`, `Writes field ${d.name} (${n})`)
         : pick(`メモリ書き込み命令を検出（${n} 回）`, `Store instruction observed (${n})`),
       sourceAddress,
-      hop: 0,
+      hop,
       weight,
     };
   }
@@ -88,19 +94,20 @@ function reasonFromEvidenceItem(ev) {
     const edgeKind = d.edgeKind || 'direct';
     const isIndirect = edgeKind !== 'direct' || code === 'fn-indirect-caller';
     const targetHex = formatHex(toBigIntOrNull(d.to));
+    const distance = hop == null ? pick('（段数不明）', ' (hops unknown)') : pick(`（${hop}段先）`, ` at hop ${hop}`);
     return {
       kind: isIndirect ? 'indirect-caller' : 'caller-hop',
       text: isIndirect
         ? pick(
-          `${hop || 1} 段先から間接呼び出し（${edgeKind}）${targetHex ? ` → ${targetHex}` : ''}`,
-          `Indirect caller (${edgeKind}) at hop ${hop || 1}${targetHex ? ` → ${targetHex}` : ''}`,
+          `間接呼び出し（${edgeKind}）${distance}${targetHex ? ` → ${targetHex}` : ''}`,
+          `Indirect caller (${edgeKind})${distance}${targetHex ? ` → ${targetHex}` : ''}`,
         )
         : pick(
-          `${hop || 1}段先から直接呼び出し${targetHex ? ` → ${targetHex}` : ''}`,
-          `Direct caller at hop ${hop || 1}${targetHex ? ` → ${targetHex}` : ''}`,
+          `直接呼び出し${distance}${targetHex ? ` → ${targetHex}` : ''}`,
+          `Direct caller${distance}${targetHex ? ` → ${targetHex}` : ''}`,
         ),
       sourceAddress,
-      hop: hop || 1,
+      hop,
       weight,
     };
   }
@@ -112,7 +119,7 @@ function reasonFromEvidenceItem(ev) {
         ? pick(`シンボル/セレクタ名一致: ${label}`, `Name/selector match: ${label}`)
         : pick('シンボル/セレクタ名が一致', 'Name/selector match'),
       sourceAddress,
-      hop: 0,
+      hop,
       weight,
     };
   }
@@ -123,7 +130,7 @@ function reasonFromEvidenceItem(ev) {
         ? pick('計算式と即値が命令に一致', 'Formula constants match instructions')
         : pick('数値・構造パターンが一致', 'Numeric/structural pattern match'),
       sourceAddress,
-      hop: 0,
+      hop,
       weight,
     };
   }
@@ -157,7 +164,7 @@ export function extractCandidateReasons(candidate) {
         kind,
         text,
         sourceAddress: toBigIntOrNull(r.detail?.addr ?? r.detail?.site),
-        hop: 0,
+        hop: hopCount(r.detail?.hop ?? r.hop),
         weight: Number(r.points) || 0,
       });
     }
@@ -167,13 +174,32 @@ export function extractCandidateReasons(candidate) {
 
 export function createPinpointEvidenceStore() {
   const entries = new Map();
+  // REG-RESULT-HARDENED: 0x1000 can recur on another file or slice.
+  // Capture the active source on record, before Evidence is first visited.
+  let readSource = null;
+  let source = null;
+  function syncSource() {
+    if (!readSource) return;
+    const current = readSource();
+    if (source && (current.file !== source.file || current.binaryId !== source.binaryId
+        || current.sliceIndex !== source.sliceIndex || current.generation !== source.generation)) {
+      entries.clear();
+    }
+    source = current;
+  }
 
   return {
+    bindSource(read) {
+      readSource = read;
+      syncSource();
+    },
     get(addrKey) {
+      syncSource();
       const key = toAddrKey(addrKey);
       return key != null ? (entries.get(key) || null) : null;
     },
     list() {
+      syncSource();
       return Array.from(entries.values()).sort((a, b) => a.rank - b.rank);
     },
     clear() {
@@ -183,14 +209,17 @@ export function createPinpointEvidenceStore() {
       if (!entry || typeof entry !== 'object') return null;
       const address = toBigIntOrNull(entry.address ?? entry.addr);
       if (address == null) return null;
+      syncSource();
       const key = address.toString();
       const normalized = {
         address,
+        binaryId:entry.binaryId ?? source?.binaryId ?? null,
+        sliceIndex:entry.sliceIndex ?? source?.sliceIndex ?? null,
         goalId: entry.goalId != null ? String(entry.goalId) : null,
         query: String(entry.query ?? ''),
         rank: Number.isFinite(Number(entry.rank)) && Number(entry.rank) >= 1 ? Math.trunc(Number(entry.rank)) : (entries.size + 1),
         score: Number.isFinite(Number(entry.score)) ? Number(entry.score) : 0,
-        epoch: Number.isFinite(Number(entry.epoch)) ? Math.trunc(Number(entry.epoch)) : 0,
+        epoch: Number.isSafeInteger(entry.epoch) ? entry.epoch : source?.generation ?? null,
         reasons: Array.isArray(entry.reasons) ? entry.reasons.map(normalizeReason).filter(Boolean) : [],
       };
       entries.set(key, normalized);
@@ -202,7 +231,9 @@ export function createPinpointEvidenceStore() {
 export function recordPinpointEvidence(store, {
   goal = null,
   query = '',
-  epoch = 0,
+  epoch = null,
+  binaryId = null,
+  sliceIndex = null,
   candidates = [],
   pinpointResult = null,
   maxEntries = 20,
@@ -247,7 +278,7 @@ export function recordPinpointEvidence(store, {
       query: queryText,
       rank: recorded.length + 1,
       score,
-      epoch,
+      epoch, binaryId, sliceIndex,
       reasons: extractCandidateReasons(candidate),
     });
     if (entry) recorded.push(entry);

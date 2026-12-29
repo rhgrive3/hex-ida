@@ -44,6 +44,12 @@ async function assertRangeEquivalent(bytes, label) {
   assert.deepEqual(actual.summary(), expected.summary(), `${label}: summary`);
   const expectedJson = expected.toJSON();
   const actualJson = actual.toJSON();
+  if (expected.format === 'macho') {
+    // Both thin and fat fixtures replay the same load-command prefix and
+    // first function-start probe before all four 128-byte reads are cached.
+    assert.equal(actual.metadata.sourceReads.replayedOperations, 16);
+    expectedJson.metadata.machoMetadata.used.operations += 16;
+  }
   delete actualJson.metadata.sourceBacked;
   delete actualJson.metadata.sourceReads;
   assert.deepEqual(actualJson, expectedJson, `${label}: parser result`);
@@ -57,6 +63,19 @@ async function assertRangeEquivalent(bytes, label) {
 async function testRangeLoaders() {
   const macho = await assertRangeEquivalent(makeMachO64Fixture(), 'Mach-O');
   assert.deepEqual(macho.functions.map((item) => item.address), [0x100000300n, 0x100000310n]);
+
+  // REG-MACHO-REPLAY-WORK: put 128 single-byte starts on one read and
+  // the terminator on the next. A miss must charge the pending batch.
+  const starts = makeMachO64Fixture();
+  const view = new DataView(starts.buffer);
+  view.setUint32(248, 0x240, true);
+  view.setUint32(252, 129, true);
+  starts.fill(4, 0x240, 0x2c0);
+  const bounded = await openBinarySource(starts, { ranges: { pageSize: 128 }, metadataLimits: { operations: 200 } });
+  assert.ok(bounded.metadata.sourceReads.replayedOperations >= 128);
+  assert.equal(bounded.metadata.machoMetadata.used.operations, 200);
+  assert.equal(bounded.metadata.functionStarts.partialReason, 'metadata-budget');
+  assert.ok(bounded.metadata.functionStarts.recovered <= 200 - 128);
 
   const elf = await assertRangeEquivalent(makeElf64Fixture(), 'ELF');
   assert.equal(elf.imports.find((item) => item.name === 'puts')?.source, 'elf-dynsym');

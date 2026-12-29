@@ -66,11 +66,20 @@ export function auditBinary(image) {
     }
   }
 
-  const functionAddresses = new Set();
+  // PR #10239 (tests/chained-imports-unwind-budget.test.mjs): avoid a
+  // second string index over YWP's 293,794 sorted BigInt addresses. Check
+  // ordering first so nonadjacent duplicates in arbitrary images still fail.
+  const sorted = Array.isArray(image.functions) && image.functions.every((f, i, rows) =>
+    typeof f.address === 'bigint' && (!i || rows[i - 1].address <= f.address));
+  const functionAddresses = sorted ? null : new Set();
+  let previous = null;
   for (const f of image.functions) {
-    const key = f.address.toString();
-    if (functionAddresses.has(key)) issues.push(issue('error', 'duplicate-function', `duplicate function at ${hex(f.address)}`));
-    functionAddresses.add(key);
+    const key = sorted ? f.address : f.address.toString();
+    if (functionAddresses ? functionAddresses.has(key) : previous === key) {
+      issues.push(issue('error', 'duplicate-function', `duplicate function at ${hex(f.address)}`));
+    }
+    functionAddresses?.add(key);
+    previous = key;
     if (isExecutableMappedExtent(image, f.address, f.size)) stats.executableFunctions++;
     else {
       stats.unmappedFunctions++;
@@ -102,7 +111,11 @@ export function auditBinary(image) {
 }
 
 export function capabilitiesOf(image) {
-  const sources = (items, field = 'source') => [...new Set((items || []).map((x) => x[field]).filter(Boolean))].sort();
+  const sources = (items) => {
+    const unique = new Set();
+    for (const item of items || []) if (item.source) unique.add(item.source);
+    return [...unique].sort();
+  };
   const importSites = image.imports.reduce((n, x) => n + (x.sites ? x.sites.length : 0), 0);
   return {
     format: image.format,

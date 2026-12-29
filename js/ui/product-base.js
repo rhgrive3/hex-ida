@@ -192,7 +192,10 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
   return Array.from(out);
 }
 
-function cachePseudocodeForApp(app, addr, text) {
+function cachePseudocodeForApp(app, addr, text, cacheEpoch) {
+  // REG-IPAD-PSEUDOCODE (tests/ui/mobile-state.mjs): pageshow lifts the
+  // suspension, but a render started before eviction still owns the old epoch.
+  if (app?.backend?.uiSuspended || app?.backend?.cacheEpoch !== cacheEpoch) return;
   if (!app?._pseudocodeCache || typeof app._pseudocodeCache.set !== 'function') return;
   if (addr == null || typeof text !== 'string' || !text.length) return;
   const va = normalizeNodeAddr(addr);
@@ -1907,7 +1910,7 @@ async function matchingFunctionItems(app, query, options = {}) {
         const total = Number.isSafeInteger(fast.total) && fast.total >= 0 ? fast.total : rows.length;
         const next = offset + rows.length < total ? offset + rows.length : null;
         Object.defineProperty(rows, 'queryPage', {
-          value: { offset, limit, returned: rows.length, total, next },
+          value: { offset, limit, returned: rows.length, total:fast.complete === false ? null : total, next },
           enumerable: false,
           configurable: true,
         });
@@ -4645,7 +4648,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     const structuredRawLines = Array.isArray(out?.lines) ? out.lines : null;
     const fallbackRawText = decompiledText(out);
-    cachePseudocodeForApp(app, addr, fallbackRawText);
+    cachePseudocodeForApp(app, addr, fallbackRawText, res.cacheEpoch);
     const fallbackRawLines = fallbackRawText.split('\n');
 
     let cleanViewOn = true;
@@ -4959,6 +4962,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   // REG-ARM64-QUERY-AUTO (v6-reactive-explorer-and-pseudocode-ux):
   // a declined native display must not silently queue a second decompiler.
   const renderPseudocodeTab = async () => {
+    const cacheEpoch = app.backend?.uiSuspended ? null : app.backend?.cacheEpoch;
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
     disposeProvenanceView();
@@ -5398,7 +5402,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           || (typeof res.value?.pseudocode === 'string' && res.value.pseudocode)
           || (Array.isArray(res.value?.lines) ? decompiledText(res.value) : '')
           || String(code?.textContent || '');
-        cachePseudocodeForApp(app, addr, cachedPseudoText);
+        cachePseudocodeForApp(app, addr, cachedPseudoText, cacheEpoch);
         const findBar = createPseudocodeFindBar(code, { lookupAddress: provenanceView.lookupAddress });
         findBarRef = findBar;
         activeFindBar = findBar;
@@ -5441,7 +5445,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
       pendingFallbackImageOptions = imageOptions && typeof imageOptions === 'object' ? imageOptions : {};
       pendingFallbackSignal = localSignal;
-      renderPseudocode(res);
+      renderPseudocode({ model: res.model, cacheEpoch });
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       if (err?.code === 'AUTO_WASM_REQUIRED' && viewCurrent()) {

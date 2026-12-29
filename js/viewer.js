@@ -8,13 +8,14 @@
  */
 import { prettyName } from './rtti.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+import { LRU } from './lru.js';
 import { CHUNK_ROWS } from './backend.js';
 import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 import { instructionCategory, instructionNote, variableInstructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
-import { VariableInstructionIndex } from './viewer/variable-instruction-index.js';
+import { VariableInstructionIndex, VARIABLE_DECODE_PAGE_BYTES } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
 const OVERSCAN = 6;
@@ -117,6 +118,7 @@ export class CodeViewer {
     this.rowsEl = opts.rows;
     this.instructionDetail = opts.instructionDetail;
     this.backend = opts.backend;
+    this.memoryProfile = opts.backend?.memoryProfile;
     this.onTopChange = opts.onTopChange || (() => {});
     this.onSelect = opts.onSelect || (() => {});
     this.onLongPress = opts.onLongPress || (() => {});
@@ -179,6 +181,11 @@ export class CodeViewer {
     this._selectionGeneration = 0;
     this._pendingAddressTarget = null;
     this.variableIndex = new VariableInstructionIndex({
+      ...(this.memoryProfile ? {
+        maxPages: this.memoryProfile.variablePages,
+        maxInstructions: this.memoryProfile.variablePages * VARIABLE_DECODE_PAGE_BYTES,
+        maxPrefetchPages: 0,
+      } : {}),
       disassembleAt:(address, options) => this.backend.disassembleAt(address, options),
       onPublish:() => this._variablePublished(),
     });
@@ -255,7 +262,7 @@ export class CodeViewer {
       ...this.variableIndex.metrics(),
       domRows:this.pool.length,
       visibleRows:this.visibleRows(),
-      overscanRows:OVERSCAN,
+      overscanRows:this.memoryProfile?.overscan ?? OVERSCAN,
       localProjectedRows:this.variableRows.length,
     });
   }
@@ -756,9 +763,10 @@ export class CodeViewer {
     // eviction without O(N_branches) re-hashing on every cache-hit row render.
     if (this._regionBranchTargets && asmEntry._regionTargetsMergedFor !== this._regionBranchTargets) {
       asmEntry._regionTargetsMergedFor = this._regionBranchTargets;
-      if (this._regionBranchTargets.size < 200000) {
+      const limit = this.memoryProfile?.branchTargets ?? 200000;
+      if (this._regionBranchTargets.size < limit) {
         for (const t of asmEntry._branchTargets) {
-          if (this._regionBranchTargets.size >= 200000) break;
+          if (this._regionBranchTargets.size >= limit) break;
           this._regionBranchTargets.add(t);
         }
       }
@@ -823,7 +831,8 @@ export class CodeViewer {
     const epoch=this._noteEpoch||0;
     let c=asm._noteCache;
     if(!c||c.viewer!==this||c.epoch!==epoch||c.ctx!==ctx||c.targets!==targets||c.size!==size||c.cfg!==this._cfgBranchTargets||c.program!==this._program||c.arch!==arch||c.style!==this.noteStyle){
-      c={viewer:this,epoch,ctx,targets,size,cfg:this._cfgBranchTargets,program:this._program,arch,style:this.noteStyle,rows:new Map()};
+      c={viewer:this,epoch,ctx,targets,size,cfg:this._cfgBranchTargets,program:this._program,arch,style:this.noteStyle,
+        rows:this.memoryProfile ? new LRU(this.memoryProfile.notesPerChunk) : new Map()};
       asm._noteCache=c;
     }
     const hit=c.rows.get(fixedCtx.idx);
@@ -979,6 +988,8 @@ export class CodeViewer {
     this.variableError = null;
     this.variablePending = true;
     this.variablePendingAddress = BigInt(address);
+    this._variableTargetOptions = { trusted, where };
+    if (this.backend?.uiSuspended) return;
     this.invalidate();
     this.variableIndex.navigate(address, { trusted, signal: controller.signal }).then((result) => {
       if (requestGeneration !== this.variableNavigation || controller.signal.aborted || this.disposed || !this.region) return;
@@ -1263,7 +1274,42 @@ export class CodeViewer {
     return out;
   }
 
-  invalidate() { if (!this.frame) this.frame=requestAnimationFrame(this._render); }
+  // REG-IPAD-DECODE: navigation owns the address and boundary evidence.
+  // Region, mode and selection changes clear pending navigation as usual.
+  resumeTransientRows() {
+    if (this.disposed || this.backend?.uiSuspended) return;
+    if (this.variablePending && this.variablePendingAddress != null) {
+      this._navigateVariable(this.variablePendingAddress, this._variableTargetOptions);
+    }
+    this.invalidate();
+  }
+
+  // REG-IPAD-PRESSURE: keep the logical window and selection for pageshow,
+  // but discard the decoded rows, note context and branch SVG together.
+  releaseTransientRows() {
+    if (this.backend?.uiSuspended) {
+      // Stop the producer before releasing its worker, even when pageshow
+      // arrives before the rejection has reached the navigation promise.
+      this._variableNavController?.abort('viewer-suspended');
+      this.variableIndex.cancelAll('viewer-suspended');
+    }
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    clearTimeout(this.idleTimer);
+    this._resetPointerGesture?.();
+    this._regionBranchTargets = this.region ? new Set() : null;
+    this._ctx = this._scrollTimeline = this._slotComments = null;
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
+    this.branches?.remove();
+    this.branches = null;
+    for (const el of this.pool) el.remove();
+    this.pool.length = 0;
+    if (!this.disposed && !this.backend?.uiSuspended) this.invalidate();
+  }
+
+  invalidate() {
+    if (!this.disposed && !this.backend?.uiSuspended && !this.frame) this.frame=requestAnimationFrame(this._render);
+  }
   _onScroll() { this.invalidate(); clearTimeout(this.idleTimer); this.idleTimer=setTimeout(() => this._rebase(), IDLE_MS); }
   _rebase() {
     const big = this._bigRows();
@@ -1417,8 +1463,10 @@ export class CodeViewer {
     this._selLo=this.selAnchor<0?-1:bigMin(this.selAnchor,this.selFocus); this._selHi=this.selAnchor<0?-1:bigMax(this.selAnchor,this.selFocus);
     const windowRows=Number.isSafeInteger(this.windowRows)?Math.max(0,this.windowRows):0;
     // One past the window is an empty interval, not its last visible row.
-    const firstLocal=Math.max(0,Math.min(windowRows,Math.floor(scrollTop/rowH)-OVERSCAN));
-    const count=Math.min(windowRows-firstLocal,Math.ceil(vpH/rowH)+OVERSCAN*2);
+    // Allow a whole hex line (four logical words) at the clipped edge.
+    const overscan = this.memoryProfile?.overscan ?? OVERSCAN;
+    const firstLocal=Math.max(0,Math.min(windowRows,Math.floor(scrollTop/rowH)-overscan));
+    const count=Math.min(windowRows-firstLocal,Math.ceil(vpH/rowH)+overscan*2);
     let startRow,endRow;
     if(this._bigRows()){
       startRow=this.pageRow+BigInt(this.baseRow+firstLocal);
@@ -1495,7 +1543,8 @@ export class CodeViewer {
     const firstChunk=big?Number(startRow/BigInt(CHUNK_ROWS)):Math.floor(startRow/CHUNK_ROWS);
     const lastChunk=big?Number((endRow-1n)/BigInt(CHUNK_ROWS)):Math.floor((endRow-1)/CHUNK_ROWS);
     const maxChunk=big?Number((this.totalRowsBig-1n)/BigInt(CHUNK_ROWS)):Math.floor((this.totalRows-1)/CHUNK_ROWS);
-    this.backend.pruneVisibleChunks?.(this.region.id,firstChunk,lastChunk,PREFETCH_CHUNKS);
+    const margin = this.memoryProfile ? 0 : PREFETCH_CHUNKS;
+    this.backend.pruneVisibleChunks?.(this.region.id,firstChunk,lastChunk,margin);
     let chunkIdx=-1,entry=null,asmEntry=null;
     for(let r=startRow,i=0;r<endRow;r++,i++){
       const el=this.pool[i],c=big?Number(r/BigInt(CHUNK_ROWS)):Math.floor(r/CHUNK_ROWS);
@@ -1506,10 +1555,12 @@ export class CodeViewer {
       const local = big ? Number(r - globalBase) : r - this.baseRow;
       this._paintFixedRow(el,r,entry,asmEntry,(local - col) * this.rowH);
     }
-    for(let c=Math.max(0,firstChunk-PREFETCH_CHUNKS);c<=Math.min(maxChunk,lastChunk+PREFETCH_CHUNKS);c++){if(c>=firstChunk&&c<=lastChunk)continue;this.backend.request(this.region.id,c,wantAsm,{priority:'prefetch'});}
+    for(let c=Math.max(0,firstChunk-margin);c<=Math.min(maxChunk,lastChunk+margin);c++){if(c>=firstChunk&&c<=lastChunk)continue;this.backend.request(this.region.id,c,wantAsm,{priority:'prefetch'});}
   }
 
   _ensurePool(n) {
+    // A landscape ASM listing should not retain a portrait hex pool.
+    if (this.memoryProfile) while (this.pool.length > n) this.pool.pop().remove();
     if (this.pool.length >= n) return;
     const needed = n - this.pool.length;
     const container = needed > 1 && typeof document.createDocumentFragment === 'function'
@@ -2041,6 +2092,12 @@ export class CodeViewer {
 
   dispose() {
     this.sizeObserver?.disconnect();
-    if(this.disposed)return;this.disposed=true;this.variableNavigation++;this._abortVariableNavigation('viewer-disposed');this.variablePending=false;this.variablePendingAddress=null;this.variableIndex.dispose();clearTimeout(this.idleTimer);if(this.frame)cancelAnimationFrame(this.frame);this.frame=0;this._resetPointerGesture?.();this._resetPointerGesture=null;this._scrubberController?.abort();this._scrubberController=null;this._listenerController?.abort();if(this._onDocKeyDown&&typeof document!=='undefined'&&typeof document.removeEventListener==='function'){document.removeEventListener('keydown',this._onDocKeyDown);this._onDocKeyDown=null;}this.__disposeDragReturnGuard?.();this.vp.removeEventListener('scroll',this._onScroll);
+    if(this.disposed)return;
+    this.disposed=true;
+    if (this.memoryProfile) {
+      this.releaseTransientRows();
+      this.variableRows = Object.freeze([]);
+    }
+    this.variableNavigation++;this._abortVariableNavigation('viewer-disposed');this.variablePending=false;this.variablePendingAddress=null;this.variableIndex.dispose();clearTimeout(this.idleTimer);if(this.frame)cancelAnimationFrame(this.frame);this.frame=0;this._resetPointerGesture?.();this._resetPointerGesture=null;this._scrubberController?.abort();this._scrubberController=null;this._listenerController?.abort();if(this._onDocKeyDown&&typeof document!=='undefined'&&typeof document.removeEventListener==='function'){document.removeEventListener('keydown',this._onDocKeyDown);this._onDocKeyDown=null;}this.__disposeDragReturnGuard?.();this.vp.removeEventListener('scroll',this._onScroll);
   }
 }

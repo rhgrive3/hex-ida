@@ -966,7 +966,15 @@ export function parseBaseRelocations(r, dir, image, machine = null, sharedBudget
 }
 
 export function parseCoffSymbols(r, ptr, count, image, sharedBudget = null) {
-  if(!ptr||!count)return;const budget=ensureBudget(image,sharedBudget);const tableBytes=count*18;
+  if (!count) return;
+  const budget = ensureBudget(image, sharedBudget);
+  // PR #10239 (tests/ui/issue-bainary-L5-evidence-tab.test.mjs): a declared
+  // symbol without a table pointer cannot certify a stripped file.
+  if (!ptr) {
+    budget.partial('coff:symbol-table-missing', 'PE declares COFF symbols without a symbol table pointer');
+    return;
+  }
+  const tableBytes = count * 18;
   if(!Number.isSafeInteger(tableBytes)||ptr+tableBytes>r.length){budget.partial('coff:symbol-table-span','PE COFF symbol table exceeds the input');return;}
   const strBase=ptr+tableBytes;if(strBase+4>r.length){budget.partial('coff:string-table-header','PE COFF string table header is missing');return;}
   const strSize=r.u32(strBase),strEnd=Math.min(r.length,strBase+Math.max(4,strSize));if(strBase+strSize>r.length)budget.partial('coff:string-table-span','PE COFF string table is truncated');

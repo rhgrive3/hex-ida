@@ -10,6 +10,10 @@
  */
 import { createRespawnController, shouldRespawnOnAbort, DEFAULT_RESPAWN_WORK_THRESHOLD } from './engine-worker-abort.js';
 
+const TYPED_ARRAY_KIND = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag,
+).get;
+
 export class MainThreadWasmForbiddenError extends Error {
   constructor(opName) {
     super(`Heavy WASM operation "${opName}" is forbidden on the main thread; route via engine-worker-client.`);
@@ -381,14 +385,32 @@ export function createEngineClient({
 
   async function loadBinary(binaryId, bytes, { retainForRespawn = false } = {}) {
     const id = String(binaryId || 'default');
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
+    // Uint16Array.of(0x1234, 0x5678) must yield [52, 120] and stay attached.
+    // The typed-array constructor converts elements into independent bytes.
+    // REG-WORKER-VIEW-BRAND (tests/performance/large-file-stability.test.mjs):
+    // A DataView tagged BinaryWindow must keep its byte window. The native
+    // getter ignores custom tags and returns undefined only for DataViews
+    // among ArrayBuffer views, including those from other realms.
+    // REG-WORKER-FOREIGN-U8 (same test): a foreign Uint8Array can span
+    // a local buffer. Only local byte views opt into transferring it.
+    const kind = ArrayBuffer.isView(bytes) ? TYPED_ARRAY_KIND.call(bytes) : null;
+    const view = kind === undefined
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()
+      : kind === 'Uint8Array' && bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     // Snapshot retained bytes; the caller may later mutate or transfer its view.
     // Only the non-retained path transfers the caller's buffer to the Worker.
     const snapshot = retainForRespawn ? new Uint8Array(view) : null;
-    const transfer = !snapshot && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
-      ? [view.buffer]
-      : [];
-    return runBinaryMutation(id, 'binary.load', { binaryId: id, bytes: snapshot ?? view }, transfer, snapshot);
+    // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
+    // structured clone copies the entire backing buffer of a subarray. Transfer
+    // an owned window instead, leaving the caller's other file ranges intact.
+    // Shared buffers cannot transfer and resizable buffers can change size.
+    const buffer = view.buffer;
+    const transferable = buffer instanceof ArrayBuffer && !('resizable' in buffer && buffer.resizable) &&
+      view.byteLength === buffer.byteLength;
+    const payload = snapshot ?? (transferable ? view : new Uint8Array(view));
+    const transfer = snapshot ? [] : [payload.buffer];
+    return runBinaryMutation(id, 'binary.load', { binaryId: id, bytes: payload }, transfer, snapshot);
   }
 
   async function releaseBinary(binaryId) {

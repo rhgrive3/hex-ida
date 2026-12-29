@@ -151,3 +151,116 @@ test('Overview basic facts separates role classification and analysis completene
   assert.match(src, /formatAnalysisStatus\(result\.completeness,\s*roleClass\)/);
   assert.ok(root);
 });
+
+import { buildBeginnerFunctionCard, buildGoalCandidateSummary } from '../../js/ui/function-analysis-presentation.js';
+import { functionCountLabel, getCanonicalCounts } from '../../js/ui/canonical-counts.js';
+import { collectReport, reportHtml, reportMarkdown } from '../../js/ui/investigation-report.js';
+import { collectResultLimitations } from '../../js/ui/limitations-panel.js';
+import { genericEvidenceStatus } from '../../js/ui/evidence-model.js';
+import { lang } from '../../js/i18n.js';
+
+for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
+  test('REG-RESULT-CARD absent instructions do not imply straight-line execution or a known signature ' + locale, t => {
+    const previous = lang();
+    t.after(() => setLang(previous));
+    setLang(locale);
+    const card = buildBeginnerFunctionCard({ model:{}, status:'timeout' });
+    assert.ok(card.headline.includes(unknown));
+    assert.ok(card.whatItDoes.join(' ').includes(unknown));
+    assert.equal(card.technicalDetails.certainty, 'unknown');
+    assert.equal(card.technicalDetails.instructionCount, null);
+    assert.equal(card.technicalDetails.blockCount, null);
+    assert.equal(card.technicalDetails.display.signature.text, unknown);
+    assert.equal(card.technicalDetails.display.boundary.text, unknown);
+    const partial = buildBeginnerFunctionCard({
+      model:{ startAddress:0n, instructions:[{ op:'ret' }], functionPrototype:{
+        returnType:'int', params:[{ type:'?' }, { type:'int' }], confirmed:true,
+      } },
+      decompiler:{ signature:'int fn(int a, int b)', lossReasons:['ambiguous-return'] },
+    });
+    const { display } = partial.technicalDetails;
+    assert.equal(display.returnType.text, unknown);
+    assert.equal(display.arguments[0].text, unknown);
+    assert.deepEqual(display.arguments[1], { text:'int', certainty:'confirmed' });
+    assert.equal(display.signature.certainty, 'unknown');
+    assert.equal(partial.technicalDetails.startAddress, '0x0');
+    const guessed = buildBeginnerFunctionCard({ model:{ instructions:[{ op:'ret' }] }, decompiler:{ signature:'int fn(void)' } });
+    assert.equal(guessed.technicalDetails.display.signature.certainty, 'inferred');
+    assert.equal(guessed.technicalDetails.display.returnType.text, unknown);
+    for (const verdict of ['unknown', 'none', ['confirmed'], { status:'confirmed' }]) {
+      const candidate = buildGoalCandidateSummary({ goal:{ text:'Goal' }, pinpoint:{ verdict, top:{ addr:123n } } });
+      assert.equal(candidate.certainty, 'unknown');
+      assert.ok(candidate.verdictLabel.includes(unknown));
+      assert.doesNotMatch(candidate.headline, /Identified|特定された|object Object/);
+    }
+    const likely = buildGoalCandidateSummary({ pinpoint:{ verdict:'likely', top:{ addr:1n } } });
+    assert.equal(likely.certainty, 'inferred');
+    assert.equal(genericEvidenceStatus({ confidence:2 }), 'unverified');
+  });
+
+  test('REG-RESULT-COUNT unknown, zero, and interrupted counts in both report formats ' + locale, () => {
+    const text = (ja, en) => locale === 'ja' ? ja : en;
+    for (const functionCount of [null, false, '', ' ', [], -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      const counts = getCanonicalCounts({ symbols:{ functionCount } }).functions;
+      assert.equal(counts.certainty, 'unknown');
+      assert.equal(functionCountLabel(counts.countState, text), unknown);
+    }
+    const zero = getCanonicalCounts({ symbols:{ functionCount:0 } }).functions;
+    assert.equal(zero.certainty, 'confirmed');
+    assert.equal(zero.discovered, 0);
+    const app = {
+      symbols:{ functionCount:100, funcs:[0n, 1n], nameAt:a => a === 0n ? 'real' : 'matched',
+        nameEvidence:a => a === 0n ? { confirmed:true } : { source:'hexsig', confirmed:false } },
+      getAutoAnalysisState:() => ({ staged:{ status:'timed-out' } }),
+      autoReport:{ report:{ status:'failed', findings:[{ title:'Pending', verdict:'unverified' }] } },
+    };
+    const counts = getCanonicalCounts(app).functions;
+    assert.equal(counts.certainty, 'unknown');
+    const model = collectReport(app);
+    assert.equal(model.partialFindings, true);
+    assert.equal(model.index.functions.partial, true);
+    assert.equal(model.index.functions.total, 100);
+    for (const render of [reportHtml, reportMarkdown]) {
+      const output = render(model, { ja:locale === 'ja' }).replaceAll('\\', '');
+      assert.match(output, new RegExp('Pending.*' + unknown));
+      assert.match(output, locale === 'ja' ? /推定名：matched/ : /inferred name: matched/);
+      assert.match(output, locale === 'ja' ? /総件数は不明/ : /Total: Unknown/);
+      assert.match(output, /0x0/);
+    }
+    assert.match(reportHtml(model), /data-certainty="unknown"/);
+  });
+}
+
+test('REG-RESULT-LOSS an absent JS fallback reason does not imply WASM rejected the function', () => {
+  const missing = collectResultLimitations({ result:{ engine:'js' } });
+  assert.equal(missing.items[0].code, 'unknown');
+  for (const result of [{ status:'timeout' }, { truncated:true }, { completeness:'partial' }, { lossReasons:['ambiguous-return'] }]) {
+    const model = collectResultLimitations({ result });
+    assert.equal(model.partial, true);
+    assert.equal(model.hasLimitations, true);
+  }
+});
+
+test('REG-RESULT-SWITCH never enrich an old function with names from a replacement binary', async () => {
+  const { installFunctionAnalysisPresentation } = await import('../../js/ui/function-analysis-presentation.js');
+  const { promise, resolve } = Promise.withResolvers();
+  const app = {
+    backend:{ gen:1 },
+    analyzeFunctionAt:() => promise,
+    getFunctionEnrichment:() => assert.fail('read replacement symbols'),
+    _scheduleV6PostAnalyzeHook:() => assert.fail('published old function'),
+  };
+  installFunctionAnalysisPresentation(app);
+  const analysis = app.analyzeFunctionAt(0n);
+  app.backend.gen++;
+  resolve({ model:{ startAddress:0n } });
+  await assert.rejects(analysis, { name:'AnalysisSnapshotStaleError' });
+});
+
+test('REG-RESULT-COUNT a missing region size leaves the total unknown, including after valid regions', () => {
+  const bytes = sizes => getCanonicalCounts({ store:{ get:key => key === 'regions'
+    ? sizes.map(size => ({ exec:true, size })) : null } }).bytes.executable;
+  assert.equal(bytes([10n, null]), null);
+  assert.equal(bytes([0n]), 0n);
+  assert.equal(bytes([10n, 20n]), 30n);
+});

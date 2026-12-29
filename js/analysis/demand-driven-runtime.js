@@ -1,5 +1,6 @@
 import { queryAddress as addressOf } from '../core/address.js';
 import { requestUsesEngine } from '../core/hex-engine-bridge.js';
+import { deferLargeDiscovery } from '../symbols.js';
 import { AnalysisQueryAPI } from './query/api.js';
 import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';
@@ -569,6 +570,7 @@ function installCancellableFunctionDiscovery(app) {
         }
       }
       if (symbols.functionDiscovery?.attempted === true && compatible && sameArtifact) return symbols;
+      if (deferLargeDiscovery(symbols, unique, architectureOf(app), { autoWasm, regionSetKey, discoveryKey })) return symbols;
       let entry = producers.get(key);
       if (entry?.cancelled || entry?.settled || entry?.symbols !== symbols) entry = null;
       if (!entry) {

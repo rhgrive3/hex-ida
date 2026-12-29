@@ -2,12 +2,13 @@ import { BinaryReadError } from './reader.js';
 import { ByteSourceLimitError, nonNegativeBigInt, safeNumber } from './source.js';
 
 export class SourceRangeMissingError extends BinaryReadError {
-  constructor(offset, length) {
+  constructor(offset, length, prefetch = false) {
     super(`source range is not cached (${length} bytes)`, offset);
     this.name = 'SourceRangeMissingError';
     this.code = 'BINARY_SOURCE_RANGE_MISSING';
     this.offset = BigInt(offset);
     this.length = BigInt(length);
+    this.prefetch = prefetch;
   }
 }
 
@@ -22,7 +23,24 @@ function throwIfSourceAborted(signal) {
 
 const EMPTY_DATA_VIEW = new DataView(new ArrayBuffer(0));
 
+// PR #10239 (tests/chained-imports-unwind-budget.test.mjs): a second
+// subarray(16) must still charge the first pass's 8,356 operations. Only
+// buffers allocated by this open are private, even with a frozen source.
+const sparseRoots = new WeakMap();
+
 export class SparseByteBuffer {
+  // A retained slice must not keep the rest of the sparse cache alive.
+  #root = new WeakRef(this);
+
+  #allocate(size) {
+    const out = new Uint8Array(size);
+    sparseRoots.set(out.buffer, this.#root);
+    return out;
+  }
+
+  /** @type {((start: bigint, length: bigint) => boolean) | undefined} */
+  prefetchRange;
+
   constructor(size, options = {}) {
     this.size = nonNegativeBigInt(size, 'binary source size');
     this.length = this.size > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(this.size);
@@ -123,7 +141,7 @@ export class SparseByteBuffer {
       if (chunk.end > mergeEnd) mergeEnd = chunk.end;
     }
     const mergedLength = safeNumber(mergeEnd - mergeStart, 'merged cached range');
-    const merged = new Uint8Array(mergedLength);
+    const merged = this.#allocate(mergedLength);
     for (const chunk of merge) merged.set(chunk.bytes, safeNumber(chunk.start - mergeStart, 'cached chunk offset'));
     merged.set(bytes, safeNumber(start - mergeStart, 'cached input offset'));
     const access = ++this._accessSeq;
@@ -184,7 +202,7 @@ export class SparseByteBuffer {
     const finish = nonNegativeBigInt(end, 'cached read end');
     if (finish < begin || finish > this.size) throw new BinaryReadError('read outside file', begin);
     const size = safeNumber(finish - begin, 'cached read length');
-    if (!size) return new Uint8Array();
+    if (!size) return this.#allocate(0);
     let fastChunk = this._lastChunk;
     if (!fastChunk || begin < fastChunk.start || finish > fastChunk.end) {
       const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
@@ -205,7 +223,7 @@ export class SparseByteBuffer {
       if (cursor === finish) break;
     }
     if (cursor !== finish) throw new SourceRangeMissingError(cursor, finish - cursor);
-    const out = new Uint8Array(size);
+    const out = this.#allocate(size);
     cursor = begin;
     const readSeq = ++this._accessSeq;
     for (let i = this.#firstChunkWithEndAfter(begin); i < this.chunks.length; i++) {
@@ -216,9 +234,20 @@ export class SparseByteBuffer {
       const to = safeNumber(takeEnd - chunk.start, 'cached chunk read end');
       out.set(chunk.bytes.subarray(from, to), safeNumber(cursor - begin, 'cached output offset'));
       cursor = takeEnd;
-      if (cursor === finish) return out;
+      if (cursor === finish) break;
     }
     return out;
+  }
+
+  // Find the uncached interval containing a miss without enumerating all
+  // earlier gaps in a sparsely prefetched file.
+  missingSpanAt(offset) {
+    const position = nonNegativeBigInt(offset, 'missing span offset');
+    if (position >= this.size) return null;
+    const index = this.#firstChunkWithEndAfter(position);
+    const next = this.chunks[index];
+    if (next && next.start <= position) return null;
+    return { start: this.chunks[index - 1]?.end ?? 0n, end: next?.start ?? this.size };
   }
 
   /**
@@ -247,6 +276,26 @@ export class SparseByteBuffer {
   }
 }
 
+// REG-MACHO-REPLAY-WORK (tests/chained-imports-unwind-budget.test.mjs).
+// A sparse backing belongs to one open. Keep only the numeric usage counters
+// across misses, never an abandoned parser's image, heap or metadata budget.
+const sourceWork = new WeakMap();
+
+function workFor(candidate) {
+  return sourceWork.get(candidate)
+    ?? (ArrayBuffer.isView(candidate) ? sourceWork.get(sparseRoots.get(candidate.buffer)?.deref()) : undefined);
+}
+
+export function trackSourceOperations(bytes, used, sourceRoot = bytes) {
+  // FAT passes its container here. Both the container and a thin image
+  // can themselves be slices rematerialized on each trailer read retry.
+  const work = workFor(sourceRoot) ?? workFor(bytes);
+  if (!work) return;
+  work.replayedOperations = work.used?.operations ?? 0;
+  used.operations = work.replayedOperations;
+  work.used = used;
+}
+
 export async function parseSourceRanges(source, parser, parserOptions = {}, options = {}) {
   const pageSize = options.pageSize ?? 256 * 1024;
   // `pageSize` historically is also a hard per-read ceiling. Keep that API
@@ -259,6 +308,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   if (!Number.isSafeInteger(maxCachedBytes) || maxCachedBytes <= 0) throw new ByteSourceLimitError('maxCachedBytes must be a positive safe integer');
   if (!Number.isSafeInteger(maxReads) || maxReads <= 0) throw new ByteSourceLimitError('maxReads must be a positive safe integer');
   const sparse = new SparseByteBuffer(source.size);
+  const work = {};
   sparse.readAheadSize = Math.min(maxPageSize, Math.max(pageSize, 128 * 1024));
   let reads = 0;
   let parserPasses = 0;
@@ -272,6 +322,27 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   let totalRequestedBytes = 0;
   let largestRead = 0;
   let cacheBudgetExhausted = false;
+  // A parser can ask for a whole metadata span before materializing its
+  // records. Use the ordinary miss path so every read still counts and
+  // observes cancellation, source read limits and already-cached holes.
+  if (options.prefetch !== false && parserOptions?.prefetch !== false) {
+    sparse.prefetchRange = (start, length) => {
+      if (cacheBudgetExhausted || evictionCount || length <= 0n || start < 0n
+          || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
+      const spans = sparse.missingSpans(start, start + length);
+      if (!spans.length) return true;
+      const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
+        ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
+      let bytes = 0, requests = 0;
+      for (const span of spans) {
+        const size = Number(span.end - span.start);
+        bytes += size;
+        requests += Math.ceil(size / readSize);
+      }
+      if (bytes > maxCachedBytes - cachedBytes || requests > maxReads - reads) return false;
+      throw new SourceRangeMissingError(start, length, true);
+    };
+  }
   const initial = options.initial || [];
   for (const item of initial) {
     throwIfSourceAborted(options.signal);
@@ -296,13 +367,22 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       const passOptions = cacheBudgetExhausted
         ? { ...parserOptions, cacheBudgetExhausted: true }
         : parserOptions;
-      const image = parser(sparse, passOptions);
+      // A retained view must not pin the sparse cache or charge a future
+      // resident parse. Resolve its owner only during synchronous parsing.
+      let image;
+      sourceWork.set(sparse, work);
+      try {
+        image = parser(sparse, passOptions);
+      } finally {
+        sourceWork.delete(sparse);
+      }
       throwIfSourceAborted(options.signal);
       image.attachSource(source, { discardBytes: true });
       image.metadata.sourceBacked = true;
       image.metadata.sourceReads = {
         requests: reads,
         parserPasses,
+        ...(work.used && { replayedOperations: work.replayedOperations }),
         cachedBytes,
         evictedBytes,
         cacheBudgetExhausted,
@@ -343,7 +423,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           const wantedByParser = missing > BigInt(maxPageSize) ? maxPageSize : safeNumber(missing, 'missing source range length');
           const growthShift = Math.min(5, Math.floor(reads / 4));
           const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
-          const requested = Math.max(pageSize, adaptive, wantedByParser);
+          const requested = error.prefetch ? wantedByParser : Math.max(pageSize, adaptive, wantedByParser);
           const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
           const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
           let budgetRemaining = maxCachedBytes - cachedBytes;
@@ -367,7 +447,27 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
             break;
           }
           if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
-          const requestLimit = Math.min(desiredRead, budgetRemaining);
+          let requestLimit = Math.min(desiredRead, budgetRemaining);
+          const pending = options.partialPrefetch;
+          if (pending) {
+            // REG-ELF-READ-AHEAD (tests/performance/large-file-stability.test.mjs):
+            // Count bytes already prefetched toward the first window when
+            // a full read would leave no cache for the next table.
+            if (reads === 1 && pending.readAhead && cursor === pending.offset && requestLimit === budgetRemaining) {
+              const needed = Math.max(wantedByParser, pending.length, desiredRead - pending.readAhead);
+              requestLimit = Math.min(requestLimit, needed);
+            }
+            // REG-ELF-WHOLE-GAP (tests/performance/large-file-stability.test.mjs):
+            // With e_phoff=0x600, shifting a 1024-byte window left from
+            // 0x280 strands the imports. Start at the miss unless the
+            // entire gap fits, then re-evaluate the gap on each later miss.
+            const gap = sparse.missingSpanAt(cursor);
+            if (gap) {
+              const limit = BigInt(requestLimit);
+              if (gap.end - gap.start <= limit) cursor = gap.start;
+              if (gap.end - cursor < limit) requestLimit = Number(gap.end - cursor);
+            }
+          }
           // A one-byte parser miss still gets a bounded read-ahead window.
           // The cache tracks the requested gap separately, so extending the
           // source read cannot change parser semantics and avoids one-read-per-byte storms.

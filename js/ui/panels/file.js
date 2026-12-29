@@ -4,6 +4,7 @@ import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
 import { isUnmappedFileRegion } from "../../binary/region-lookup.js";
 import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
+import { unknownResult } from "../unknown-result-display.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosEntry, cocosRow } from "./cocos2d.js";
 
@@ -81,14 +82,25 @@ export function showFileInfo(app) {
 
     /* 名前の情報 */
     const sym = app.symbols;
-    const symCount = counts.functions.symbolTable;
+    // PR #10239 (issue-bainary-L5-evidence-tab.test.mjs): a truncated
+    // table can yield usable names but no total, even after indexing ends.
+    const symCount = sym?.symbolTruth?.complete === false ? null : counts.functions.symbolTable;
     ul.append(groupRow(t("file.group.symbols")));
-    ul.append(kvRow(t("l5.counts.symbolTableFunctions"), symCount.toLocaleString()));
-    const fnCount = counts.functions.discovered;
+    // REG-RESULT-HARDENED: the compatibility counters default to zero.
+    // Positive counts during indexing represent progress, not final totals.
+    const countRow = (label, count, certainty, suffix = "") => {
+      const value = certainty === "confirmed" ? count.toLocaleString() + suffix
+        : count > 0 ? count.toLocaleString() + suffix + pick("（総件数は不明）", " (Total: Unknown)")
+        : unknownResult();
+      const row = kvRow(t(label), value);
+      row.dataset.certainty = certainty;
+      ul.append(row);
+    };
+    countRow("l5.counts.symbolTableFunctions", symCount, counts.functions.symbolTableCertainty);
     const stateLabel = functionCountLabel(counts.functions.countState, pick);
     const fnSuffix = (sym?.guessed ? pick("（推定）", " (inferred)") : "")
-      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel ? ` · ${stateLabel}` : "");
-    ul.append(kvRow(t("l5.counts.discoveredFunctions"), fnCount.toLocaleString() + fnSuffix));
+      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel && counts.functions.countState !== "partial" ? ` · ${stateLabel}` : "");
+    countRow("l5.counts.discoveredFunctions", counts.functions.discovered, counts.functions.certainty, fnSuffix);
     const scope = functionScopeText(counts.functions, pick);
     if (scope) {
       const li = el("li");
@@ -96,12 +108,10 @@ export function showFileInfo(app) {
       ul.append(li);
     }
     if (counts.functions.callGraph != null) {
-      ul.append(kvRow(
-        t("l5.counts.callGraphFunctions"),
-        counts.functions.callGraph.toLocaleString() + (counts.functions.callGraphInProgress ? t("l5.counts.inProgressSuffix") : ""),
-      ));
+      countRow("l5.counts.callGraphFunctions", counts.functions.callGraph, counts.functions.callGraphCertainty,
+        counts.functions.callGraphInProgress ? t("l5.counts.inProgressSuffix") : "");
     }
-    if (!symCount) {
+    if (counts.functions.symbolTableCertainty === "confirmed" && symCount === 0) {
       const li = el("li");
       li.append(el("span", "sub", t("functions.hintNoSymbols")));
       ul.append(li);

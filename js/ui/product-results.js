@@ -1,12 +1,32 @@
 import {
-  h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
+  h, uiButton, screen, card, emptyState, loadingState, errorState,
   listRow, VirtualList,
 } from './primitives.js';
+import { onResultSourceChange, resultAddress, unknownResult } from './unknown-result-display.js';
+import { resultBadge } from './evidence-model.js';
 import { pick } from '../i18n.js';
-import { addressText } from './product-format.js';
+import { addrHex } from '../format.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 
 const CLAIM_PAGE_SIZE = 80;
+
+function addressText(address) {
+  return address == null ? pick('アドレス不明', 'Address: Unknown') : addrHex(address);
+}
+
+/** @param {{ completeness: string, reason?: string | null }} status */
+function claimReason(status) {
+  return status?.reason;
+}
+
+function partialNotice(reason) {
+  const notice = h('p', 'ui-partial-note', pick(
+    '結果は一部です。未解析部分の結果は不明です。',
+    'Results are partial. Unexamined findings: Unknown.',
+  ) + (reason ? ' (' + reason + ')' : ''));
+  notice.dataset.certainty = 'unknown';
+  return notice;
+}
 
 function claimTitle(claim) {
   return String(claim?.title || pick('解析結果', 'Finding'));
@@ -16,40 +36,29 @@ function claimVerdict(claim) {
   return typeof claim?.verdict === 'string' && claim.verdict ? claim.verdict : 'unverified';
 }
 
-function claimAddress(claim) {
-  const value = claim?.address;
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(trimmed)) return null;
-  try { return BigInt(trimmed); }
-  catch { return null; }
-}
-
-function isAbort(error, signal) {
-  return !!signal?.aborted || error?.name === 'AbortError';
+function isStale(error) {
+  return error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.name === 'AnalysisSnapshotStaleError';
 }
 
 function currentQueryError(error) {
-  if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.name === 'AnalysisSnapshotStaleError') {
+  if (isStale(error)) {
     return errorState(
-      pick('解析結果が更新されました', 'Analysis results changed'),
+      pick('解析結果が更新されました。現在の結果は不明です', 'Analysis results changed. Current result: Unknown'),
       pick('現在の解析スナップショットと一致しません。結果画面を開き直してください。', 'The active analysis snapshot changed. Reopen Results to query the current snapshot.'),
     );
   }
   return errorState(
-    pick('結果を読み込めませんでした', 'Could not load results'),
+    pick('結果を読み込めませんでした。結果は不明です', 'Could not load results. Result: Unknown'),
     String(error?.message || error),
   );
 }
 
 function claimRow(claim, router) {
-  const address = claimAddress(claim);
+  const address = resultAddress(claim.address);
   return listRow({
     title: claimTitle(claim),
-    subtitle: address != null ? addressText(address) : '',
-    badge: evidenceBadge(claimVerdict(claim)),
+    subtitle: addressText(address),
+    badge: resultBadge(claimVerdict(claim)),
     onClick: () => router.navigate('/finding/' + encodeURIComponent(String(claim.claimId))),
   });
 }
@@ -66,6 +75,11 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
   const fallbackController = routeContext.signal ? null : new AbortController();
   const signal = routeContext.signal || fallbackController.signal;
   let disposed = false;
+  const unsubscribe = onResultSourceChange(app, () => {
+    if (disposed || signal.aborted) return;
+    disposed = true;
+    host.replaceChildren(currentQueryError({ code:'ANALYSIS_SNAPSHOT_STALE' }));
+  });
 
   (async () => {
     try {
@@ -81,13 +95,18 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
 
       if (result?.completeness === 'unsupported') {
         host.replaceChildren(errorState(
-          pick('この結果は現在の解析に属していません', 'Finding is not part of the current analysis'),
-          String(result?.status?.reason || 'claim-report-snapshot-mismatch'),
+          pick('現在の解析結果は不明です', 'Current finding: Unknown'),
+          String(claimReason(result?.status) || 'claim-report-snapshot-mismatch'),
         ));
         return;
       }
 
       const claim = Array.isArray(result?.value) ? result.value[0] : null;
+      const partial = result?.completeness !== 'complete';
+      if (!claim && partial) {
+        host.replaceChildren(partialNotice(claimReason(result?.status)));
+        return;
+      }
       if (!claim) {
         host.replaceChildren(emptyState(
           pick('結果が見つかりません', 'Finding not found'),
@@ -100,14 +119,19 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
         return;
       }
 
-      const address = claimAddress(claim);
-      const detail = card(claimTitle(claim), { subtitle:address != null ? addressText(address) : '' });
-      const conf = Number(claim.confidence);
-      detail.body.append(listRow({
+      const address = resultAddress(claim.address);
+      const detail = card(claimTitle(claim), { subtitle:addressText(address) });
+      // REG-RESULT-GAPS: structural leads receive a synthetic zero from
+      // the adapter. A recorded confidence of zero is still meaningful.
+      const conf = claim.source?.structuralOnly === true ? null : claim.confidence;
+      const confidence = Number.isFinite(conf) ? conf.toFixed(2) : unknownResult();
+      const verdictRow = listRow({
         title:pick('状態', 'Verdict'),
-        meta:claim.confidence != null && Number.isFinite(conf) ? `confidence ${conf.toFixed(2)}` : '',
-        badge:evidenceBadge(claimVerdict(claim)),
-      }));
+        meta:pick('信頼度 ', 'Confidence: ') + confidence,
+        badge:resultBadge(claimVerdict(claim)),
+      });
+      verdictRow.querySelector('.ui-list-row-meta')?.setAttribute('data-certainty', Number.isFinite(conf) ? 'confirmed' : 'unknown');
+      detail.body.append(verdictRow);
       detail.body.append(listRow({
         title:pick('解析スナップショット', 'Analysis snapshot'),
         meta:String(claim.snapshotId || result.snapshotId || snapshot.snapshotId),
@@ -117,21 +141,21 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
         detail.body.append(listRow({
           title:pick('根拠', 'Evidence'),
           meta:pick(`${claim.evidenceIds.length} 件`, `${claim.evidenceIds.length} items`),
-          badge:evidenceBadge(claimVerdict(claim)),
+          badge:resultBadge(claimVerdict(claim)),
         }));
       }
       if (Array.isArray(claim.contradictions) && claim.contradictions.length) {
         detail.body.append(listRow({
           title:pick('矛盾する根拠', 'Contradictions'),
           meta:String(claim.contradictions.length),
-          badge:evidenceBadge('contradicted'),
+          badge:resultBadge('contradicted'),
         }));
       }
       if (Array.isArray(claim.assumptions) && claim.assumptions.length) {
         detail.body.append(listRow({
           title:pick('前提', 'Assumptions'),
           meta:claim.assumptions.map(String).join(' · '),
-          badge:evidenceBadge('unverified'),
+          badge:resultBadge('unverified'),
         }));
       }
 
@@ -152,8 +176,9 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
       }));
       detail.body.append(actions);
       host.replaceChildren(detail.root);
+      if (partial) host.append(partialNotice(claimReason(result?.status)));
     } catch (error) {
-      if (!disposed && !isAbort(error, signal)) host.replaceChildren(currentQueryError(error));
+      if (!disposed && !signal.aborted) host.replaceChildren(currentQueryError(error));
     }
   })();
 
@@ -161,6 +186,7 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
     root:s.root,
     dispose:() => {
       disposed = true;
+      unsubscribe?.();
       fallbackController?.abort('product-finding-route-disposed');
     },
   };
@@ -187,12 +213,29 @@ function renderClaimList(app, router, routeContext = {}) {
   let virtual = null;
   let pendingVirtualState = routeContext?.restoredState?.virtual ?? null;
 
+  const invalidate = (error) => {
+    virtual?.dispose();
+    virtual = null;
+    claims.length = 0;
+    nextOffset = null;
+    host.replaceChildren(currentQueryError(error));
+  };
+  const unsubscribe = onResultSourceChange(app, () => {
+    if (disposed || signal.aborted) return;
+    disposed = true;
+    invalidate({ code:'ANALYSIS_SNAPSHOT_STALE' });
+  });
+
   const paint = () => {
     const preservedScrollTop = virtual ? Number(virtual.root?.scrollTop) || 0 : 0;
     virtual?.dispose();
     virtual = null;
     host.replaceChildren();
 
+    if (lastCompleteness !== 'complete') {
+      host.append(partialNotice(lastReason));
+      if (!claims.length && nextOffset == null) return;
+    }
     if (!claims.length && nextOffset == null) {
       host.append(emptyState(
         pick('まだ解析結果がありません', 'No analysis results yet'),
@@ -203,17 +246,6 @@ function renderClaimList(app, router, routeContext = {}) {
         }),
       ));
       return;
-    }
-
-    if (lastCompleteness !== 'complete') {
-      host.append(h(
-        'p',
-        'ui-partial-note',
-        pick(
-          `結果は一部です${lastReason ? `: ${lastReason}` : ''}。未解析部分を「該当なし」とは扱いません。`,
-          `Results are partial${lastReason ? `: ${lastReason}` : ''}; unanalysed data is not treated as negative evidence.`,
-        ),
-      ));
     }
 
     const renderRow = (claim) => claimRow(claim, router);
@@ -259,29 +291,23 @@ function renderClaimList(app, router, routeContext = {}) {
       );
       if (disposed || signal.aborted) return;
       if (result?.completeness === 'unsupported') {
-        virtual?.dispose();
-        virtual = null;
-        host.replaceChildren(errorState(
-          pick('結果のスナップショットが一致しません', 'Results snapshot mismatch'),
-          String(result?.status?.reason || 'claim-report-snapshot-mismatch'),
-        ));
-        nextOffset = null;
+        invalidate({ code:'ANALYSIS_SNAPSHOT_STALE' });
         return;
       }
       const currentOffset = nextOffset;
       const pageClaims = Array.isArray(result?.value) ? result.value : [];
       claims.push(...pageClaims);
-      lastCompleteness = result?.completeness || result?.status?.completeness || 'partial';
-      lastReason = result?.status?.reason || null;
+      if (result?.completeness !== 'complete') {
+        lastCompleteness = 'partial';
+        lastReason ||= claimReason(result?.status);
+      }
       const rawNext = result?.page?.next;
       nextOffset = Number.isSafeInteger(rawNext) && rawNext > currentOffset ? rawNext : null;
       paint();
     } catch (error) {
-      if (!disposed && !isAbort(error, signal)) {
-        if (claims.length === 0) {
-          virtual?.dispose();
-          virtual = null;
-          host.replaceChildren(currentQueryError(error));
+      if (!disposed && !signal.aborted) {
+        if (isStale(error) || claims.length === 0) {
+          invalidate(error);
         } else {
           const prevErr = host.querySelector?.('.ui-page-error');
           prevErr?.remove?.();
@@ -306,6 +332,7 @@ function renderClaimList(app, router, routeContext = {}) {
     },
     dispose:() => {
       disposed = true;
+      unsubscribe?.();
       virtual?.dispose();
       fallbackController?.abort('product-results-route-disposed');
     },
