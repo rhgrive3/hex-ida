@@ -1931,6 +1931,22 @@
       ]
     },
     {
+      "path": "cpp/tests/test_auto_graphics_leads_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-graphics-lead-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
       "path": "tests/analysis/auto-graphics-words.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",

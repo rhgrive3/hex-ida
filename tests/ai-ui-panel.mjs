@@ -60,6 +60,14 @@ await run(async ({ browser }) => {
       await new Promise((resolve) => setTimeout(resolve, 80));
       const irrelevantUpdates = updates;
 
+      // The function screen has no listing, so the selection left behind there
+      // is not its context (js/ai/ui/workbench.js, selectionOf). It counts on
+      // the code screen, where the reader sees it.
+      const functionHash = location.hash;
+      const chipOnFunction = document.querySelector('.ai-context-chip')?.textContent || '';
+      window.__hexUi.router.navigate('/code');
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      updates = 0;
       const beforeContext = document.querySelector('.ai-context-chip')?.textContent || '';
       const total = app.viewer.totalRows;
       const selected = app.viewer.selectedRow;
@@ -70,11 +78,17 @@ await run(async ({ browser }) => {
       app.viewer.select(target, false);
       app.store.set({ selectedRow: target });
       await new Promise((resolve) => setTimeout(resolve, 80));
+      const contextUpdates = updates;
+      const afterContext = document.querySelector('.ai-context-chip')?.textContent || '';
+      window.__hexUi.router.navigate(functionHash.slice(1));
+      await new Promise((resolve) => setTimeout(resolve, 500));
       const result = {
+        chipOnFunction,
+        backOnFunction: document.querySelector('.ai-context-chip')?.textContent || '',
         irrelevantUpdates,
-        contextUpdates: updates,
+        contextUpdates,
         beforeContext,
-        afterContext: document.querySelector('.ai-context-chip')?.textContent || '',
+        afterContext,
       };
       if (originalViewerSelected >= 0) app.viewer.select(originalViewerSelected, false);
       else app.viewer.deselect();
@@ -91,6 +105,8 @@ await run(async ({ browser }) => {
   check('a real selection Store change refreshes the context chip',
     storeFilter.contextUpdates >= 1 && storeFilter.afterContext !== storeFilter.beforeContext,
     JSON.stringify(storeFilter));
+  check('a hidden listing selection does not replace the function on its own screen',
+    storeFilter.chipOnFunction === '_main' && storeFilter.backOnFunction === '_main', JSON.stringify(storeFilter));
 
   const real = await page.evaluate(() => {
     const region = window.__app.codeRegion();

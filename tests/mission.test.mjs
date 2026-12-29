@@ -240,3 +240,49 @@ test('mission section updates immediately on hex:mission (goal confirmation & ed
   const productBaseSrc = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
   assert.match(productBaseSrc, /showCandidates\(app,\s*\{\s*\.\.\.goal,\s*query:\s*compiled\s*\}\);\s*\n\s*notifyMission\(\);/);
 });
+
+test('REG-MISSION-NOT-PROGRESS: the checklist does not read as analysis progress, and the analysis state stands by it', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const env = makeDomEnv();
+  globalThis.document = env.doc;
+  globalThis.window = env.win;
+  const { setLang, lang } = await import('../js/i18n.js');
+  const before = lang();
+  try {
+    const app = fakeApp();
+    const values = { fileInfo:{ name:'bainary-test' } };
+    const subs = new Set();
+    app.store = { get:key => values[key], subscribe:fn => { subs.add(fn); return () => subs.delete(fn); } };
+    const publish = model => { values.autoAnalysisStatus = model; for (const fn of subs) fn(values, { autoAnalysisStatus:model }); };
+    for (const [code, heading, states] of [
+      ['ja', '調べ方の手順 0 / 6', ['解析: 実行中', '解析: 索引は一部のみです（途中まで: 文字列の参照）', '解析: 完了']],
+      ['en', 'Guide: step 0 / 6', ['Analysis: running', 'Analysis: Partial index (unfinished: string references)', 'Analysis: finished']],
+    ]) {
+      setLang(code);
+      values.autoAnalysisStatus = undefined;
+      const wrap = buildMissionSection(app, {});
+      wrap.isConnected = true;
+      await Promise.resolve();
+      const line = cls => wrap.children.find(node => node.className.includes(cls)).textContent;
+      assert.equal(line('ui-quickstart-heading'), heading);
+      assert.doesNotMatch(wrap.textContent, /進捗|Progress/);
+      publish({ running:true, text:'…' });
+      assert.equal(line('ui-mission-analysis'), states[0]);
+      const same = wrap.children[0];
+      publish({ running:true, text:'the next tick' });
+      assert.equal(wrap.children[0], same, 'a progress tick does not rebuild the checklist');
+      publish({ partial:true, text:states[1].replace(/^.*?: /, '') });
+      assert.equal(line('ui-mission-analysis'), states[1]);
+      publish({ done:true, text:'' });
+      assert.equal(line('ui-mission-analysis'), states[2]);
+      assert.equal(line('ui-quickstart-heading'), heading, 'a finished analysis does not advance the checklist');
+      wrap._cleanupMission();
+      assert.equal(subs.size, 0);
+    }
+  } finally {
+    setLang(before);
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+  }
+});

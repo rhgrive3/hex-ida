@@ -264,6 +264,20 @@ test('automatic ranking preserves duplicate string decay, graph propagation, ven
   domains.forEach((d,i) => assert.ok(getWasmCallCount(d)>before[i], d));
 });
 
+// REG-SCRAMBLED-LABEL: the first text is stored at 0x101eef600 of a real game
+// and was reported as a text about stamina because it holds "Ap".
+test('scrambled printable data is not a label, a type, address or format still is', () => mode('auto', () => {
+  const scrambled = ['<k?CC:;;C:ooo@A<<=pl>;=pAlkACm;l>kBm>lCkkoCommB@pAAB:<<k@Ap:n<o', ':;<=>?@Stamina'];
+  const kept = ['Stamina:Max', 'std::vector<Stamina>', 'Stamina>=Max?', 'https://a.example/?stamina=1&b=<c>;d@e:f',
+    'stamina: <b>%d</b>; max=%d?', '<Stamina>=?; @max', 'Stamina=a;b:c<d>'];
+  const texts = [...scrambled, ...kept], hits = autoPresetTextMatches(texts).get('stamina');
+  const goal = goalFromPreset('stamina');
+  for (const [i, text] of texts.entries()) {
+    assert.equal(!!hits.get(i), i >= scrambled.length, text);
+    assert.equal(!!matchText(goal, text), i >= scrambled.length, text + ' (manual)');
+  }
+}));
+
 test('automatic vendor prefixes and RTTI method scores use native decisions', () => mode('auto', () => {
   const names = ['MABanner','MARewarded','MAThird','_TtC12VungleAdsSDK14FirstPartyData','Coin','ns::Medal',
     'std::__shared_ptr_emplace<Coin>', 'GADBannerAd','Coin::lambda','Damage','Box<Score>','Attack',

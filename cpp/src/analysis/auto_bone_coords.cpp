@@ -52,7 +52,7 @@ bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   if (nlen == 0 || nlen > len) return false;
   for (U i = 0; i <= len - nlen; ++i) {
     if (!hex::graphics::equal_bytes(s + i, needle, nlen)) continue;
-    const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]);
+    const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]) || hex::graphics::after_escape(s, len, i);
     const bool right_ok = (i + nlen == len) || !is_ident_char(s[i + nlen]);
     if (left_ok && right_ok) return true;
   }

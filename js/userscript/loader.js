@@ -8,6 +8,9 @@ const RAW_HEX_ORIGIN = '__HEX_ORIGIN__';
 const HEX_ORIGIN = RAW_HEX_ORIGIN === '__HEX_RUNTIME_ORIGIN__' ? RUNTIME_HOST_LOCATION.origin : RAW_HEX_ORIGIN;
 const LOADER_VERSION = '__HEX_LOADER_VERSION__';
 const EXPECTED_BUILD = '__HEX_BUILD_ID__';
+// REG-VERSION-SAME-ACROSS-BUILDS (tests/ui/app-version.test.mjs): the version
+// alone was the same for three deployments in a row.
+const LOADER_LABEL = `${LOADER_VERSION} (${EXPECTED_BUILD.slice(0, 8)})`;
 const EXPECTED_CONTENT_HASH = '__HEX_CONTENT_HASH__';
 const EXPECTED_RUNTIME_VERSION = '__HEX_RUNTIME_VERSION__';
 const EXPECTED_RUNTIME_BYTE_LENGTH_TEXT = '__HEX_RUNTIME_BYTE_LENGTH__';
@@ -69,7 +72,7 @@ function isAllowedEmbedFrame() {
 async function boot() {
   await waitForDocumentElement();
   if (!globalThis.crypto?.subtle) throw new Error('WebCrypto is required to start Hex.');
-  const status = launcher(`Loading Hex ${LOADER_VERSION}…`, true);
+  const status = launcher(`Loading Hex ${LOADER_LABEL}…`, true);
   let error = null;
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
     try { await loadRuntime(); status.remove(); return; }
@@ -294,14 +297,14 @@ function showFailure(error) {
   const message = String(error?.message || error || 'Unknown startup error.');
   const isWrongBuild = error?.status === 409 || error?.code === 'wrong-build' || /\(409\)|wrong-build/i.test(message);
   if (isWrongBuild) {
-    const button = launcher(`Hex ${LOADER_VERSION} outdated — update required · ${message.slice(0, 100)}`, false);
+    const button = launcher(`Hex ${LOADER_LABEL} outdated — update required · ${message.slice(0, 100)}`, false);
     button.title = message;
     button.onclick = () => {
       try { globalThis.location?.reload?.(); } catch {}
     };
     return;
   }
-  const button = launcher(`Hex ${LOADER_VERSION} failed — retry · ${message.slice(0, 120)}`, false);
+  const button = launcher(`Hex ${LOADER_LABEL} failed — retry · ${message.slice(0, 120)}`, false);
   button.title = message;
   button.onclick = () => { button.remove(); boot().catch(showFailure); };
 }

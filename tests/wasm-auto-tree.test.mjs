@@ -2000,3 +2000,20 @@ test('REG-BODY-ACTION: name complete virtual method bodies without guessing the 
   byFunction.get(base).isShared = true;
   assert.notEqual(checkNames(input).byFunction.get(base).naming.nameEn, expected[0]);
 });
+
+test('REG-RET-ONLY-NAME: a body that only returns gets no action name from its siblings', async () => {
+  const { classifyTinyFunctions } = await import('../js/analysis/tiny-func-classifier.js');
+  // -[AppController applicationWillTerminate:] is `ret`; a sibling method holds
+  // "/_TitleMst.save", and the empty one was called saveAppController.
+  const codeBytes = Uint8Array.from(Buffer.from('c0035fd6' + '1f2003d5' + 'c0035fd6'.repeat(2), 'hex'));
+  const functions = [{ addr: base, size: 4 }, { addr: base + 8n, size: 8 }];
+  const methodsByFn = new Map(functions.map(({ addr }) => [addr, { className: 'AppController', kind: 'objc' }]));
+  const tinyFunctions = classifyTinyFunctions({ ...wasm, functions: functions.slice(0, 1), codeBytes, textVa: base, arch: 'arm64' });
+  assert.equal(tinyFunctions.byAddress.get(base)?.kind, 'ret-only');
+  const input = { unifiedMetadata: { methodsByFn }, stringsByFunc: new Map([[base + 8n, ['/_TitleMst.save']]]) };
+  assert.equal(checkNames(input).byFunction.get(base).naming.nameEn, 'saveAppController', 'the borrowed name without the body');
+  const names = checkNames({ ...input, tinyFunctions }).byFunction;
+  assert.equal(names.get(base).naming.nameEn, null);
+  assert.equal(names.get(base).naming.confidence, 'low');
+  assert.equal(names.get(base + 8n).naming.nameEn, 'saveAppController');
+});

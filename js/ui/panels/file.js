@@ -4,7 +4,7 @@ import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
 import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
 import { metadataRow } from "./file-metadata.js";
-import { cocosRow } from "./cocos2d.js";
+import { cocosEntry, cocosRow } from "./cocos2d.js";
 
 export function showFileInfo(app) {
   const info = app.store.get("fileInfo");
@@ -25,6 +25,9 @@ export function showFileInfo(app) {
     ul.append(kvRow(t("l5.counts.executableSize"), sizeText(counts.bytes.executable) + " (" + counts.bytes.executable.toString() + " bytes)"));
   }
   ul.append(kvRow(t("file.format"), info.format));
+  // REG-COCOS-ENTRY: the engine belongs to what the file is, not after its symbols.
+  const engine = cocosEntry(app);
+  if (engine) ul.append(tapRow(engine.title, { sub: engine.subtitle, onTap: engine.open }));
 
   const slice = app.currentSlice();
   if (slice && slice.info) {
@@ -103,7 +106,7 @@ export function showFileInfo(app) {
       ul.append(li);
     }
 
-    if (["macho", "elf", "pe"].includes(descriptor.formatId)) ul.append(metadataRow(app, slice, "unreal"), cocosRow(app, slice));
+    if (["macho", "elf", "pe"].includes(descriptor.formatId)) ul.append(metadataRow(app, slice, "unreal"), ...(engine ? [] : [cocosRow(app, slice)]));
 
     /* リンクしているライブラリ */
     if (descriptor.dependencies.length) {

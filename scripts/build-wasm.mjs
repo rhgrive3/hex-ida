@@ -162,6 +162,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_visibility.cpp',
   'cpp/src/analysis/auto_view_proj.cpp',
   'cpp/src/analysis/auto_aim_assist.cpp',
+  'cpp/src/analysis/auto_graphics_leads.cpp',
   'cpp/src/analysis/auto_structure.cpp',
   'cpp/src/analysis/auto_tree.cpp',
   'cpp/src/analysis/auto_xref.cpp',

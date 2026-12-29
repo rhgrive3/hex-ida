@@ -65,7 +65,7 @@ test('a C++ class with more slots than one page, and a pure virtual one, keeps i
   const { listed, shown, sheet } = bothCounts(app, 'LayerSpriteInformation', 'cxx');
   assert.deepEqual([listed, shown], [167, 167]);
   assert.match(sheet.textContent, /純粋仮想/);
-  const rows = () => sheet.querySelectorAll('li').filter((li) => /vslot\[/.test(li.textContent)).length;
+  const rows = () => sheet.querySelectorAll('li').filter((li) => /仮想関数 \d+番/.test(li.textContent)).length;
   assert.equal(rows(), 80);
   for (let more; (more = sheet.querySelectorAll('.tappable').find((n) => /続きを表示/.test(n.textContent)));) more.click();
   assert.equal(rows(), 167, 'every counted slot can be reached');
