@@ -5741,6 +5741,63 @@ function irV2UnkExtentsJs(text) {
   return unkMap;
 }
 
+// REG-IR-LIVE-RO-OBJECT: a bare address can escape to a routine which reads
+// across an entire object, e.g. Huffbench's memcmp of 500 bytes. The extent
+// pass alone sees a pointer, not the read length. Preserve the exact immutable
+// ELF object where the file/VA mappings agree; do not infer a libc signature
+// from the callee's name. Existing relocation validation still runs afterwards.
+function linkedReadOnlyObjectSizes(fileBytes, elf, wanted) {
+  const result = new Map();
+  if (!wanted.size || wanted.size > 32) return result;
+  const loads = parseElf64LoadSegments(fileBytes, true);
+  if (!loads?.length || elf.secs.some(s => [4, 9, 19].includes(s.type))) return result;
+  const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  if (dv.getUint16(16, true) !== 2 || dv.getUint16(18, true) !== 183) return result;
+  const objectsBySection = new Map();
+  const matchedSections = new Map();
+  let budget = 65536;
+  for (const table of elf.secs) {
+    if (table.type !== 2) continue;
+    if (table.entsize !== 24 || table.size % 24n !== 0n ||
+        table.offset + table.size > BigInt(fileBytes.length) || table.size / 24n > BigInt(budget)) return new Map();
+    budget -= Number(table.size / 24n);
+    for (let p = Number(table.offset), end = p + Number(table.size); p < end; p += 24) {
+      if ((dv.getUint8(p + 4) & 15) !== 1) continue; // STT_OBJECT
+      const va = dv.getBigUint64(p + 8, true);
+      const size = dv.getBigUint64(p + 16, true), endVa = va + size;
+      const index = dv.getUint16(p + 6, true), sec = elf.secs[index];
+      const ro = sec?.type === 1 && (sec.flags & 0x407n) === 2n && /^\.rodata(?:\.|$)/.test(sec.name);
+      if (ro && size > 0n) {
+        let ranges = objectsBySection.get(index);
+        if (!ranges) objectsBySection.set(index, ranges = []);
+        ranges.push([va, endVa]);
+      }
+      if (!wanted.has(va) || !ro) continue;
+      let valid = false;
+      if (size > 0n && size <= 65536n && va >= sec.addr && endVa <= sec.addr + sec.size &&
+          !elf.secs.some(s => s !== sec && (s.flags & 2n) && s.addr < endVa && s.addr + s.size > va)) {
+        const mappings = loads.filter(seg => seg.vaddr < endVa && seg.vaddr + seg.memsz > va);
+        if (mappings.length === 1) {
+          const [seg] = mappings;
+          valid = (seg.flags & 7) === 4 && seg.vaddr <= va && endVa <= seg.vaddr + seg.filesz &&
+            seg.filesz <= seg.memsz && seg.offset + endVa - seg.vaddr <= BigInt(fileBytes.length) &&
+            seg.offset + va - seg.vaddr === sec.offset + va - sec.addr;
+        }
+      }
+      const length = valid ? Number(size) : 0;
+      result.set(va, result.has(va) && result.get(va) !== length ? 0 : length);
+      matchedSections.set(va, index);
+    }
+  }
+  for (const [va, length] of result) {
+    if (!length) continue;
+    const end = va + BigInt(length);
+    if (objectsBySection.get(matchedSections.get(va)).some(([lo, hi]) =>
+      lo < end && hi > va && (lo !== va || hi !== end))) result.set(va, 0);
+  }
+  return result;
+}
+
 function materializeIrV2UnkGlobalsCore(inputText, options) {
   const { fileBytes, sections, readBytes, signal } = options;
   if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
@@ -6020,6 +6077,14 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
     return null;
   };
 
+  const bareObjectUses = new Set();
+  if (options.linkedImageStorage === true && elfInfo?.dataSyms.size) {
+    for (const use of unkMap.values()) {
+      if (!use.defined && use.allUses === 1 && use.accessUses === 0 && !use.hasDynamicAccess &&
+          !use.scaled && !use.rawOffsets.length && elfInfo.dataSyms.has(use.pageVa)) bareObjectUses.add(use.pageVa);
+    }
+  }
+  const objectSizes = linkedReadOnlyObjectSizes(fileBytes, elfInfo, bareObjectUses);
   let unresolvedUnkCount = 0;
   const candidates = [];
   for (const [ident, use] of unkMap) {
@@ -6032,8 +6097,13 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
       unresolvedUnkCount++;
       continue;
     }
-    let maxExactNeeded = Math.max(use.exact, maskedEnd);
-    let maxConstNeeded = Math.max(use.padded, maskedEnd);
+    if (objectSizes.get(pageVa) === 0) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+    const objectSize = objectSizes.get(pageVa) ?? 0;
+    let maxExactNeeded = Math.max(use.exact, maskedEnd, objectSize);
+    let maxConstNeeded = Math.max(use.padded, maskedEnd, objectSize);
     for (const off of use.rawOffsets) {
       let strTail = 1;
       let foundNul = false;
@@ -6118,6 +6188,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
       pageVa,
       endVa: pageVa + BigInt(cappedLen),
       cappedLen,
+      requiredEnd: pageVa + BigInt(Math.max(1, maxExactNeeded, dynSpan)),
       isWritable: rangeIsWritable(pageVa, cappedLen),
     });
   }
@@ -6140,12 +6211,56 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
       groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: c.isWritable });
     }
   }
+  // REG-IR-LIVE-ELF-GLOBAL: when exporting a linked image, a file initializer
+  // is not current process memory (Embench N-body's caller updates the array).
+  // An address-keyed external binding also works for local or stripped symbols.
+  // Standalone materializer callers can still explicitly model a cold snapshot.
+  const linkedImage = options.linkedImageStorage === true && loadSegs?.length > 0 &&
+    [2, 3].includes(new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength).getUint16(16, true));
+  const existingLiveNames = linkedImage ? new Set(text.match(/\b__hex_live_[0-9a-f]+\b/g)) : null;
+  const tlsRanges = [];
+  if (linkedImage && groups.some(g => g.isWritable)) {
+    // The ELF TLS template is not the current thread's instance. The validated
+    // program headers remain available even when the section table is stripped.
+    const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+    const ph = Number(dv.getBigUint64(32, true)), stride = dv.getUint16(54, true);
+    for (let i = 0, count = dv.getUint16(56, true); i < count; ++i) {
+      const p = ph + i * stride;
+      if (dv.getUint32(p, true) !== 7) continue; // PT_TLS
+      const lo = dv.getBigUint64(p + 16, true), hi = lo + dv.getBigUint64(p + 40, true);
+      if (hi > lo) tlsRanges.push([lo, hi]);
+    }
+    for (const sec of elfInfo?.secs ?? []) {
+      if ((sec.flags & 0x400n) && sec.size > 0n) tlsRanges.push([sec.addr, sec.addr + sec.size]);
+    }
+    // Prefix-max endpoints let each lookup stay logarithmic on many sections.
+    tlsRanges.sort((a,b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+    for (let i = 1; i < tlsRanges.length; ++i) {
+      if (tlsRanges[i - 1][1] > tlsRanges[i][1]) tlsRanges[i][1] = tlsRanges[i - 1][1];
+    }
+  }
+  const overlapsTls = (m) => {
+    let lo = 0, hi = tlsRanges.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (tlsRanges[mid][0] < m.requiredEnd) lo = mid + 1; else hi = mid;
+    }
+    return lo > 0 && tlsRanges[lo - 1][1] > m.pageVa;
+  };
   for (let i = 0; i < groups.length; i += 1) {
     const g = groups[i];
     const pfx = g.isWritable ? '__hex_unk_seg_' : '__hex_unk_ro_';
     g.prefix = Number(g.startVa & 15n);
     g.backingIdent = g.members.length > 1 || g.prefix
       ? `${pfx}${g.startVa.toString(16)}` : g.members[0].ident;
+    g.liveStorage = linkedImage && g.isWritable;
+    if (g.liveStorage) {
+      g.prefix = 0; // bind the true start address, without a synthetic alignment prefix
+      g.backingIdent = `__hex_live_${g.startVa.toString(16)}`;
+      if (existingLiveNames.has(g.backingIdent) || g.members.some(overlapsTls)) {
+        return { text:inputText, addedLines:0, unresolvedRelocations:false, unresolvedUnkCount:1 };
+      }
+    }
     g.alive = true;
     g.relocPatches = [];
   }
@@ -6262,7 +6377,7 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
   const usedStrIdents = new Set();
   for (let gi = 0; gi < groups.length; gi += 1) {
     const g = groups[gi];
-    if (!g.alive) continue;
+    if (!g.alive || g.liveStorage) continue;
     for (let pi = 0; pi < g.relocPatches.length; pi += 1) {
       if (g.relocPatches[pi].kind === 'dedup_str') {
         usedStrIdents.add(g.relocPatches[pi].strIdent);
@@ -6279,6 +6394,17 @@ function materializeIrV2UnkGlobalsCore(inputText, options) {
   for (let gi = 0; gi < groups.length; gi += 1) {
     const g = groups[gi];
     if (!g.alive) continue;
+    if (g.liveStorage) {
+      // Do not run generated relocation constructors over the live mapping.
+      // GNU asm labels preserve the VA anchor when the display resolver renames
+      // an identifier (including a translation-unit-local source symbol).
+      const va = g.startVa.toString(16);
+      declLines.push(`extern unsigned char ${g.backingIdent}[] __asm__("unk_${va}"); /* single-image link: bind VA 0x${va} to live storage */`);
+      for (const member of g.members) {
+        declLines.push(`#define ${member.ident} (${g.backingIdent} + ${Number(member.pageVa - g.startVa)})`);
+      }
+      continue;
+    }
     const segLen = Number(g.endVa - g.startVa);
     const { buf, anyMapped, hasUnmapped } = readRangeBytes(g.startVa, segLen);
     if (!anyMapped || hasUnmapped) {
@@ -9606,7 +9732,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
     let linkedStorageTypeUnproven = false;
     if (resident && post.text.includes('unk_')) {
       const mat = displayGlobals ? rewriteIrV2StackGuardGotLoads(post.text, fileBytes)
-        : materializeIrV2UnkGlobals(post.text, { autoWasm: requireNative, fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals });
+        : materializeIrV2UnkGlobals(post.text, { autoWasm: requireNative, fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals, linkedImageStorage: true });
       if (mat?.unresolvedRelocations || mat?.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       linkedStorageTypeUnproven = mat?.linkedStorageTypeUnproven === true;
       const emission = packed && displayGlobals && !rawPseudocode.includes('*(void**)')

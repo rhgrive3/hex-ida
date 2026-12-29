@@ -551,6 +551,37 @@ test('Type-Edit Popover: #9993 pin change during a pending draft survives the sy
   }
 });
 
+test('#10241 type edits wait for a save receipt and ignore late replies after teardown', async () => {
+  for (const destroyBeforeSave of [false, true]) {
+    const commits = [];
+    let closed = 0;
+    let receipt = Promise.withResolvers();
+    const ctrl = createTypeEditPopoverController({ onCommit: tx => commits.push(tx) });
+    ctrl.openForTarget({ kind: 'local', name: 'count', va: '0x1000', currentType: 'int' });
+    const view = renderTypeEditPopover(ctrl, {
+      document: createStrictMockDocument(), onClose: () => closed++, confirmSave: () => receipt.promise,
+    });
+    ctrl.setDraft('long');
+    const apply = view.element.findAll(n => n.className === 'hex-btn-apply')[0];
+    apply.click();
+    assert.equal(ctrl.getState().open, true);
+    assert.equal(apply.disabled, true);
+    receipt.resolve('failed');
+    await receipt.promise;
+    assert.equal(ctrl.getState().open, true);
+    assert.equal(apply.disabled, false);
+    receipt = Promise.withResolvers();
+    apply.click();
+    assert.equal(commits.length, 1, 'retry must not duplicate the edit');
+    if (destroyBeforeSave) view.destroy();
+    receipt.resolve('saved');
+    await receipt.promise;
+    assert.equal(ctrl.getState().open, destroyBeforeSave);
+    assert.equal(closed, destroyBeforeSave ? 0 : 1);
+    view.destroy();
+  }
+});
+
 test('Type-Edit Popover: #9993 saving may close the view without reopening it or replacing another draft', () => {
   const ctrl = createTypeEditPopoverController({ onCommit: () => ctrl.close() });
   const target = { kind: 'local', va: 4096, name: 'count', notesKey: '4096:a', currentType: 'int' };

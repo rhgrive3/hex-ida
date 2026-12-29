@@ -245,11 +245,11 @@ test('real ARM64 binaries const_param and call_weak_fn compile standalone with G
   const manifestPath = path.resolve('benchmarks/public/codefuse-arm64/manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const targets = [
-    ['2/2_clang_O2_g', 'const_param', /int const_param\(const int \* p\)/],
-    ['1/1_clang_O0_g', 'call_weak_fn', /#define global_13FD0 \(\((?:uint64\)\()?uintptr_t\)&__gmon_start__\)/],
+    ['2/2_clang_O2_g', 'const_param'],
+    ['1/1_clang_O0_g', 'call_weak_fn'],
   ];
 
-  for (const [caseId, fnName, expectedPattern] of targets) {
+  for (const [caseId, fnName] of targets) {
     const entry = manifest.cases.find((c) => c.id === caseId);
     const product = await openProduct(path.resolve('benchmarks/public/codefuse-arm64', entry.binary));
     try {
@@ -259,7 +259,24 @@ test('real ARM64 binaries const_param and call_weak_fn compile standalone with G
       assert.ok(fn, `Missing ${caseId}::${fnName}`);
       const resp = await product.query.decompile(await product.query.snapshot(), fn.address);
       const code = resp?.value?.pseudocode ?? '';
-      assert.match(code, expectedPattern, `${caseId}::${fnName} missing expected closure declaration`);
+      // REG-EDIT-SOURCE-SIGNATURE: the symbol index owns the DWARF spelling.
+      // Check it separately from the inferred standalone C (v6-wiring-integration).
+      if (fnName === 'const_param') {
+        assert.equal(product.app.symbols.functionPrototypeAt(fn.address)?.signature, 'int const_param(const int * p)');
+        assert.match(code, /^int const_param\(uint32_t\* a1\)\s*\{\s*return \*a1 \+ 10;\s*\}/m);
+      } else {
+        // REG-GOT-SLOT-NAME (#10074): keep the slot distinct from its target. Verify
+        // the real symbol, slot load and guarded call without supplying externs.
+        assert.equal(product.app.symbols.nameAt(0x13fd0n), '__gmon_start__');
+        assert.match(code, /^static uint64 global_13FD0 = 0;$/m);
+        assert.match(code, /^uint64 gmon_start__ \(__HEX_ANY_ARGS\);$/m);
+        assert.match(code, /^uint64 call_weak_fn\(void\)\s*\{/m);
+        const guard = /uint64 (\w+);\s*\1 = global_13FD0;\s*if \(!\(\1 == 0\)\) \{/.exec(code);
+        assert.ok(guard, 'guard must test the value loaded from the weak slot');
+        const branch = code.slice(guard.index + guard[0].length).trim();
+        assert.ok(branch.startsWith('return gmon_start__(/* arguments unknown */);'));
+        assert.equal(branch.split('}')[1].trim(), `return ${guard[1]};`);
+      }
       const chk = cSyntaxOk(code);
       assert.equal(chk.ok, true, `${caseId}::${fnName} failed standalone GCC:\n${code}\n${chk.stderr}`);
     } finally {

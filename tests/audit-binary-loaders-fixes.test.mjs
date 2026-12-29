@@ -220,7 +220,7 @@ function makeCHPEFixture({ bits = 64, imageBase = 0x140000000n, chpePointerVa })
   // Load config at file offset 0x1000 (RVA 0x1000)
   const loadConfigOff = 0x1000;
   const declared = bits === 64 ? 208 : 144;
-  const chpeOffset = bits === 64 ? 200 : 140;
+  const chpeOffset = bits === 64 ? 200 : 124;
   dv.setUint32(loadConfigOff, declared, true);
   if (bits === 64) {
     dv.setBigUint64(loadConfigOff + chpeOffset, chpePointerVa, true);
@@ -403,7 +403,7 @@ function referenceConsolidate(candidateRanges, maxCachedBytes) {
     }
     const additional = item.size - Number(overlap);
     if (additional <= 0) continue;
-    if (currentBudgetUsed + additional > maxCachedBytes) break;
+    if (currentBudgetUsed + additional > maxCachedBytes) continue;
     currentBudgetUsed += additional;
     admittedSpans.push({ start, end });
     admittedSpans.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
@@ -484,6 +484,12 @@ test('ELF prefetchELFRanges produces exact same merged spans and respects tight 
   for (const maxCachedBytes of [64 * 1024 * 1024, 0x9000, 0x8500, 0x4200, 1024]) {
     const actual = await prefetchELFRanges(source, prefix, { maxCachedBytes });
     const expectedSpans = referenceConsolidate(expectedCandidates, maxCachedBytes);
+    // The section table is preloaded. It must remain a separate buffer
+    // adjacent to the header so that no metadata is read a second time.
+    assert.deepEqual(expectedSpans.shift(), { start: 0n, end: BigInt(shoff + shTableSize) });
+    expectedSpans.unshift({ start: 0n, end: BigInt(shoff) },
+      { start: BigInt(shoff), end: BigInt(shoff + shTableSize) });
+    assert.ok(actual.reduce((sum, r) => sum + r.bytes.byteLength, 0) <= maxCachedBytes);
     assert.deepEqual(
       actual.map((r) => ({ start: r.offset, end: r.offset + BigInt(r.bytes.byteLength) })),
       expectedSpans,
@@ -518,9 +524,14 @@ test('ELF prefetchELFRanges scales in O(N log N) for thousands of non-contiguous
   });
   const elapsedMs = performance.now() - t0;
 
-  // 1 consolidated header+shTable span + 4000 distinct SHT_NOTE spans
-  assert.equal(ranges.length, sectionCount + 1);
-  assert.equal(ranges[1].offset, BigInt(baseOffset));
-  assert.equal(ranges[sectionCount].offset, BigInt(baseOffset + (sectionCount - 1) * stride));
+  assert.equal(ranges.length, sectionCount + 2);
+  assert.equal(ranges[0].offset, 0n);
+  assert.equal(ranges[0].bytes.byteLength, 64);
+  assert.equal(ranges[1].offset, 64n);
+  assert.equal(ranges[1].bytes.byteLength, sections.length * 64);
+  for (let i = 0; i < sectionCount; i++) {
+    assert.equal(ranges[i + 2].offset, BigInt(baseOffset + i * stride));
+    assert.equal(ranges[i + 2].bytes.byteLength, 64);
+  }
   assert.ok(elapsedMs < 3000, `Expected O(N log N) prefetch planning, took ${elapsedMs.toFixed(1)}ms`);
 });

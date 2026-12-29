@@ -21,3 +21,13 @@ test('REG-LOCATION-WRITE-SITE scanned writers are kept and never repeated', () =
   assert.deepEqual([only.stores, only.loads, only.firstStore, rest.length], [1, 1, 0x1010n, 0]);
   assert.deepEqual(writeSites(null, program, null), []);
 });
+
+test('REG-LOCATION-RANGE-ONLY keeps distinct writes without guessing their function', () => {
+  const updates = [0x1010n, 0x1014n].map((address) => ({ store: { address } }));
+  const ranges = { functionRange: (start) => ({ start, end: start + 0x40n }) };
+  const sites = writeSites({ updates }, ranges, null);
+  assert.deepEqual(sites.map((s) => [s.addr, s.firstStore, s.stores]),
+    [[null, 0x1010n, 1], [null, 0x1014n, 1]]);
+  const broken = { functionStartOf() { throw new Error('lookup failed'); } };
+  assert.throws(() => writeSites({ updates }, broken, null), /lookup failed/);
+});

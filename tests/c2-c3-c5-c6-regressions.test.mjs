@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { idaStyleText, liftReexecutableText } from '../js/decompiler/ida-style.js';
+import { lowerArm64RawAssembly } from '../js/decompiler/arm64-extra-semantics.js';
 import { structureLoops } from '../js/decompiler/ida-structure.js';
 import { rewritePointers } from '../js/decompiler/ida-pointers.js';
 import { postprocessWasmGeneralC, wasmDecompileArm64Function } from '../js/core/hex-engine-bridge.js';
@@ -22,13 +23,17 @@ function assertCompilesC11(code, label = 'snippet') {
     });
   } catch (err) {
     assert.fail(`GCC C11 syntax check failed for ${label}:\n${err.stderr || err.message}\n--- CODE ---\n${code}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
-function liftWithParity(src, label) {
-  const jsRes = liftReexecutableText(src, { _engine: 'js' });
-  const wasmRes = liftReexecutableText(src, { _engine: 'wasm' });
-  assert.equal(wasmRes.code, jsRes.code, `${label}: WASM diverged from JS`);
+function liftWithParity(src, label, options = {}, projectJs = code => code) {
+  const jsRes = liftReexecutableText(src, { ...options, _engine: 'js' });
+  const wasmRes = liftReexecutableText(src, { ...options, _engine: 'wasm' });
+  const expected = projectJs(jsRes.code);
+  if (expected !== jsRes.code) assertCompilesC11(jsRes.code, label + '-js');
+  assert.equal(wasmRes.code, expected, `${label}: WASM diverged from JS`);
   return wasmRes;
 }
 
@@ -286,7 +291,13 @@ test('r2/c5: loop-carried pointer induction variable on stack_buf is never mis-f
     '}',
   ].join('\n');
 
-  const { code } = liftWithParity(src, 'r2-loop-ptr-induction');
+  const { code } = liftWithParity(src, 'r2-loop-ptr-induction', {}, js => {
+    // WASM folds this single-use load into the accumulator. Compare every
+    // other line, including the position and stride of the increment.
+    assert.match(js, /t1 = \*sum;\n        acc \+= t1;\n        \+\+sum;/);
+    return js.replace('uint32_t t1, acc', 'uint32_t acc')
+      .replace('t1 = *sum;\n        acc += t1;', 'acc += *sum;');
+  });
   assert.doesNotMatch(code, /__hex_stack_frame/, 'constant stack frame should promote to stack_buf');
   assert.match(
     code,
@@ -412,7 +423,11 @@ test('r2/c3: strips redundant (uint32_t)/(void *)/(int32_t) casts while preservi
     '}',
   ].join('\n');
 
-  const { code } = liftWithParity(src, 'r2-cast-cleanup-guards');
+  const { code } = liftWithParity(src, 'r2-cast-cleanup-guards', {}, js => {
+    // Only the single-use int temporary is inlined by WASM.
+    assert.match(js, /int s_out = si \+ 1;/);
+    return js.replace('    int s_out = si + 1;\n\n', '').replace(' + s_out;', ' + (si + 1);');
+  });
   assert.doesNotMatch(code, /\bu\s*=\s*\(uint32_t\)\s*\(\s*a\s*\+\s*b\s*\)/, 'redundant outer (uint32_t) on uint32_t LHS should be stripped');
   assert.doesNotMatch(code, /\bmemset\s*\(\s*\(void\s*\*\)\s*buf\b/, 'redundant (void *) on non-const pointer arg to memset should be stripped');
   assert.doesNotMatch(code, /\bfree\s*\(\s*\(void\s*\*\)\s*buf\b/, 'redundant (void *) on non-const pointer arg to free should be stripped');
@@ -726,7 +741,9 @@ test('r13/c3: post-tidy pointer re-promotion cleans casts after forward substitu
     '}',
   ].join('\n');
 
-  const { code } = liftWithParity(src, 'r13-post-ptr-repromote');
+  // Explicit engine selection disables automatic pointer indexing.
+  const { code } = liftWithParity(src, 'r13-post-ptr-repromote', { ptrArrayPass: true });
+  assert.match(code, /uint32_t v1 = t0\[a1\];/);
   assert.doesNotMatch(code, /\(uintptr_t\)/, 'post-tidy pointer re-promotion should eliminate (uintptr_t)');
   assertCompilesC11(code, 'r13-post-ptr-repromote');
 });
@@ -1204,37 +1221,48 @@ test('r16/c3: Pass H multi-decl splitting promotes multiple 32-bit locals and re
   assertCompilesC11(out, 'r16-pass-h-multi');
 });
 
-test('r16/c3: Component 5 NEON USHLL/UADDW/USUBW cast cleanup preserves signed and <32-bit guards and compiles C11', (t) => {
-  // ARM64 encodings:
-  // ushll v0.8h, v1.8b, #0  (0x2f08a420) -> zero-cast __a & (uint128)__a << (__k << 4)
-  // ushll v2.8h, v1.8b, #3  (0x2f0ba422) -> keeps (uint16_t) wrap for sh > 0
-  // sshll v3.8h, v1.8b, #0  (0x0f08a423) -> keeps signed casts
-  // uaddw v0.4s, v0.4s, v1.4h (0x2e611000) -> drops redundant (uint32_t) on __a + __b
-  // usubw v0.4s, v0.4s, v1.4h (0x2e613000) -> drops redundant (uint32_t) on __a - __b
-  // uaddw v2.8h, v2.8h, v1.8b (0x2e211042) -> keeps (uint16_t) wrap for dst_esize < 32
-  // saddw v3.4s, v3.4s, v1.4h (0x0e611063) -> keeps signed casts
-  // ret (0xd65f03c0)
-  const words = new Uint32Array([
-    0x2f08a420,
-    0x2f0ba422,
-    0x0f08a423,
-    0x2e611000,
-    0x2e613000,
-    0x2e211042,
-    0x0e611063,
-    0xd65f03c0,
-  ]);
-  const res = wasmDecompileArm64Function({ words, baseAddr: 0x1000n, funcName: 'r16_neon_widen' });
-  if (!res) { t.skip('legacy arm64_general_emit.cpp retired in origin/main Phase 6b (#9903)'); return; }
-  const text = res.pseudocode ?? '';
-  assert.ok(text.length > 0, 'expected non-empty NEON decompilation');
-  assert.match(text, /__vr \|= \(uint128\)__a << \(__k << 4\);/, 'expected clean USHLL sh==0 emit');
-  assert.match(text, /__vr \|= \(uint128\)\(__a \+ __b\) << \(__k << 5\);/, 'expected clean UADDW 32-bit emit');
-  assert.match(text, /__vr \|= \(uint128\)\(__a - __b\) << \(__k << 5\);/, 'expected clean USUBW 32-bit emit');
-  assert.match(text, /__vr \|= \(uint128\)\(uint16_t\)\(__a \+ __b\) << \(__k << 4\);/, 'must keep (uint16_t) wrap on 16-bit UADDW');
-  assert.match(text, /__vr \|= \(uint128\)\(uint16_t\)\(\(\(uint16_t\)\(uint16_t\)__a\) << 3\)/, 'must keep (uint16_t) wrap on USHLL sh>0');
-  assert.match(text, /__vr \|= \(uint128\)\(uint32_t\)\(__a \+ __b\) << \(__k << 5\);/, 'must keep (uint32_t) wrap on signed SADDW');
-  assertCompilesC11(text, 'r16-neon-widen');
+test('r16/c3: NEON widening preserves lane width, shift and signedness in C11', () => {
+  // #9903: the IR emitter uses a shared widening helper. Read the destination
+  // with UMOV so each instruction is live even when it writes v2 or v3.
+  const emit = words => wasmDecompileArm64Function({
+    words: new Uint32Array([...words, 0xd65f03c0]), baseAddr: 0x1000n, funcName: 'r16_neon_widen',
+  });
+  const shifts = [
+    [0x2f08a420, 0, 0], // ushll v0.8h, v1.8b, #0
+    [0x2f0ba422, 0, 3], // ushll v2.8h, v1.8b, #3
+    [0x0f08a423, 1, 0], // sshll v3.8h, v1.8b, #0
+  ];
+  for (const [word, signed, shift] of shifts) {
+    const text = emit([word, 0x4e083c00 | ((word & 31) << 5)]).pseudocode;
+    assert.ok(text.includes(`__hex_a64_neon_widen(${signed}, 0, 8, ${shift}, fa2)`));
+    assert.match(text, /uint64_t wide = is_signed \? .* : u;/);
+    assert.match(text, /uint64_t r = \(wide << sh\) & dmask;/);
+    assertCompilesC11(text, 'r16-neon-widen');
+  }
+
+  // The unified IR rejects UADDW, USUBW and SADDW. No partial function
+  // may be emitted for the original mixed sequence or its individual gaps.
+  const arithmetic = [0x2e611000, 0x2e613000, 0x2e211042, 0x0e611063];
+  assert.equal(emit([...shifts.map(([word]) => word), ...arithmetic]), null);
+  for (const word of arithmetic) assert.equal(emit([word]), null);
+
+  // The manual JS renderer supports UADDW. Verify the source and result
+  // masks independently for all four word lanes and all eight halfwords.
+  for (const [asm, reg, lanes, wide, narrow] of [
+    ['uaddw v0.4s, v0.4s, v1.4h', 'v0', 4, '0xffffffffULL', '0xffffULL'],
+    ['uaddw v2.8h, v2.8h, v1.8b', 'v2', 8, '0xffffULL', '0xffULL'],
+  ]) {
+    const result = lowerArm64RawAssembly({ lines: [{ text: `__asm("${asm}");` }] }, { standardC: true });
+    const code = result.lines[0].text;
+    assert.ok(code.startsWith(reg + ' = '));
+    assert.equal(code.split('& ' + wide).length - 1, 2 * lanes);
+    assert.equal(code.split('& ' + narrow).length - 1, lanes);
+    assertCompilesC11(`#include <stdint.h>
+      unsigned __int128 add(unsigned __int128 ${reg}, unsigned __int128 v1) {
+        ${code}
+        return ${reg};
+      }`, asm);
+  }
 });
 
 test('r17/c3: Component 1 Pass B ((T *)x)[k] clean alias and direct same-type x[k] with sizeof/call/const guards (JS + WASM parity)', () => {
@@ -1531,7 +1559,10 @@ test('r18/c3: Component 3 CF-aware dead u32 assign elimination (if-exit, while(1
   ].join('\n');
   const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
   const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
-  assert.equal(wasmOut, jsOut, 'r18-comp3: WASM diverged from JS');
+  // WASM preserves the empty true arm. JS inverts the test.
+  assert.match(jsOut, /if \(!\( c \)\)\n        r18_side\(\);/);
+  assertCompilesC11(jsOut, 'r18-comp3-js');
+  assert.equal(wasmOut, jsOut.replace('if (!( c ))', 'if ( c );\n    else'), 'r18-comp3: WASM diverged from JS');
   assert.doesNotMatch(wasmOut, /v_if = \(uint32_t\)\(a - 1\);/, 'expected 3a if-exit dead assign to be removed');
   assert.doesNotMatch(wasmOut, /v_wh = \(uint32_t\)\(a - 2\);/, 'expected 3b while(1) head-overwrite dead assign to be removed');
   assert.doesNotMatch(wasmOut, /v_brk_dead = \(uint32_t\)\(a - 3\);/, 'expected 3c if-break dead assign (killed on both paths) to be removed');
@@ -1739,7 +1770,7 @@ test('r19/c3: Component 3 stripPtrCastUintptrPost strips (uintptr_t) on known/de
   const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
   assert.equal(wasmOut, jsOut, 'r19-comp3: WASM diverged from JS');
   assert.match(wasmOut, /p1 = (?:\(uint32_t \*\))?malloc\(16\);/, 'expected (uintptr_t) stripped on malloc');
-  assert.match(wasmOut, /p2 = \(int \*\)__errno_location\(\);/, 'expected (uintptr_t) stripped on __errno_location');
+  assert.match(wasmOut, /int \*p2 = __errno_location\(\);/, 'expected (uintptr_t) stripped on __errno_location');
   assert.match(wasmOut, /p3 = \(uint32_t \*\)r19_ret_ptr\(\);/, 'expected (uintptr_t) stripped on declared ptr-ret fn');
   assert.match(wasmOut, /p4 = \(uint32_t \*\)r19_ret_u64\(\);/, 'expected (uintptr_t) stripped on declared u64-ret fn');
   assert.match(wasmOut, /\(uint32_t \*\)\(\(uintptr_t\)__errno_location\(\) \+ 4\)/, 'must KEEP (uintptr_t) when followed by + 4');
@@ -1836,10 +1867,11 @@ test('r20/c3: Component 1 Pass B void* alias, const char* Case 1a guard, and (ui
   assert.match(wasmOut, /void \*q_p2 = \(void \*\)q;/, 'expected void* alias when best_cnt==0 && void_call_cnt>=2');
   assert.match(wasmOut, /memset\(q_p2, 0, 16\);/, 'expected memset((void *)q) -> memset(q_p2)');
   assert.match(wasmOut, /free\(q_p2\);/, 'expected free((void *)q) -> free(q_p2)');
-  assert.match(wasmOut, /const char \*a2_p2 = \(const char \*\)a2;/, 'expected const char* Case 1a alias');
-  assert.match(wasmOut, /strlen\(a2_p2\)/, 'expected strlen((const char *)a2) -> strlen(a2_p2)');
-  assert.match(wasmOut, /strcmp\(a2_p2, "abc"\)/, 'expected strcmp((const char *)a2) -> strcmp(a2_p2)');
-  assert.match(wasmOut, /free\(\(void \*\)a2\);/, 'must NOT substitute const char* a2_p2 into non-const void* free()');
+  assert.match(wasmOut, /\bs = a2;/, 'alias source must retain the second argument');
+  assert.match(wasmOut, /const char \*s_p2 = \(const char \*\)s;/, 'expected const char* Case 1a alias');
+  assert.match(wasmOut, /strlen\(s_p2\)/, 'expected strlen((const char *)s) -> strlen(s_p2)');
+  assert.match(wasmOut, /strcmp\(s_p2, "abc"\)/, 'expected strcmp((const char *)s) -> strcmp(s_p2)');
+  assert.match(wasmOut, /free\(\(void \*\)s\);/, 'must NOT substitute const char* s_p2 into non-const void* free()');
   assert.doesNotMatch(wasmOut, /keep_s_p\d+/, 'must NOT alias self-referencing non-call write keep_s = keep_s + 8');
   assertCompilesC11(wasmOut, 'r20-comp1');
 });

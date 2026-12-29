@@ -6,9 +6,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { SymbolIndex, SYM_STUB } from '../js/symbols.js';
+import { SymbolIndex, SYM_STUB, SYM_POINTER } from '../js/symbols.js';
 import { ProgramIndex } from '../js/program.js';
-import { importList, exportList, findGlobals } from '../js/linkage.js';
+import { importList, importInventory, exportList, findGlobals } from '../js/linkage.js';
 
 const STRUCTURED = ['1', '4000', ['1'], [2], true, false, {}, [], NaN, Infinity, -Infinity];
 
@@ -91,4 +91,38 @@ test('#4823 malformed minRefs stays a fallback threshold', () => {
   for (const bad of THRESHOLDS) {
     assert.equal(findGlobals(null, program, [dataRegion], { minRefs: bad }).length, 1, `minRefs ${String(bad)} must fall back to 2`);
   }
+});
+
+test('REG-IMPORT-LIMIT-LABEL: never asks for more rows and does not confuse 4,000 complete rows with a capped read', () => {
+  const stub = i => ({ name: `ordinary_${i}`, addr: BigInt(0x1000 + i * 4) });
+  const entries = Array.from({ length: 4_002 }, (_, i) => stub(i));
+  const make = (stubs, pointers = []) => {
+    const reads = [];
+    return {
+      reads,
+      symbolCount: stubs.length + pointers.length,
+      symbolList({ kind, max }) {
+        reads.push([kind, max]);
+        return (kind === SYM_STUB ? stubs : pointers).slice(0, max);
+      },
+    };
+  };
+  const expected = [[SYM_STUB, 4_000], [SYM_POINTER, 4_000]];
+  const exact = make(entries.slice(0, 4_000));
+  const exactResult = importInventory(exact, null);
+  assert.equal(exactResult.imports.length, 4_000);
+  assert.equal(exactResult.mayBeLimited, false);
+  assert.deepEqual(exact.reads, expected);
+
+  const capped = make(entries);
+  const cappedResult = importInventory(capped, null);
+  assert.equal(cappedResult.imports.length, 4_000);
+  assert.equal(cappedResult.mayBeLimited, true);
+  assert.deepEqual(capped.reads, expected);
+
+  const combined = make(entries.slice(0, 3_000), entries.slice(3_000));
+  const combinedResult = importInventory(combined, null);
+  assert.equal(combinedResult.imports.length, 4_000);
+  assert.equal(combinedResult.mayBeLimited, true, 'the merged cap omitted entries without either individual scan reaching 4,000');
+  assert.deepEqual(combined.reads, expected);
 });

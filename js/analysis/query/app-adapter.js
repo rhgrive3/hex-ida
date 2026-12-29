@@ -5,7 +5,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -2797,6 +2797,8 @@ export function createAppAnalysisQueryAdapter(app) {
     },
 
     async decompile(_snapshot, id, options = {}) {
+      const displayNotes = app?.notes, displayGeneration = app?.backend?.gen;
+      const displayFile = app?.store?.get?.('fileInfo'), displaySlice = app?.store?.get?.('sliceIndex');
       const objectScope = objectFunctionRelocations(app, id);
       let localProjection = null;
       if (objectScope) {
@@ -2812,6 +2814,15 @@ export function createAppAnalysisQueryAdapter(app) {
       // ARM64 decompiler cannot drift apart.
       let displayDeclaration = null;
       const publish = (value, completeness = null, status = {}) => {
+        // Include projections returned directly by app.getDecompile as well as
+        // cached models. Export/translation-unit callers never opt into display.
+        if (options.globalDataDisplay === true && displayNotes && app?.notes === displayNotes
+            && app?.backend?.gen === displayGeneration && app?.store?.get?.('fileInfo') === displayFile
+            && app?.store?.get?.('sliceIndex') === displaySlice && !options.signal?.aborted) {
+          const displayAddr = addressOf(id);
+          if (displayAddr != null) value = displayCachedFunctionName(value, displayAddr,
+            app.notes, app?.symbols?.originalExact?.(displayAddr)?.name);
+        }
         const { value:published, withheld, unexpected } = publicDecompilerProjection(
           displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : value,
         );

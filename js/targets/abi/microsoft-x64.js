@@ -217,7 +217,10 @@ export function microsoftX64AggregateReturnDecision(descriptor, prototype, optio
       pieces:[{ pieceIndex:0, order:0, reg:'rax', abiClass:'integer-aggregate', bits, bytes, byteOffset:0 }],
     };
   }
-  if (nonTrivial || (bitsProven && !physicalPadding && ((physicalBytes != null && physicalBytes > 8) || bits > 64 || ![8,16,32,64].includes(bits)))) {
+  // P1-S15-023 (tests/review-923-shard-06.test.mjs): 96 bits cannot fit
+  // RAX even before padding to 16 bytes. Padding alone on <=64 data bits
+  // remains insufficient to classify a return (#5590).
+  if (nonTrivial || (bitsProven && (bits > 64 || (!physicalPadding && ![8,16,32,64].includes(bits))))) {
     return {
       kind:'indirect', bits:64, aggregate:true,
       pointeeBits:bitsProven ? bits : null,

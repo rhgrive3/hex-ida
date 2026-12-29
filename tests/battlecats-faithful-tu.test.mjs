@@ -219,9 +219,14 @@ test('§1.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, r
   const structUnit = buildCTranslationUnit([makeFn(structSource)]);
   assert.equal(structUnit.functions[0].syntaxOnly, true);
   const u128Idx = structUnit.source.indexOf('typedef unsigned __int128 uint128;');
-  const structIdx = structUnit.source.indexOf('typedef struct { uint128 field_0; } hex_struct_a1;');
+  assert.ok(structUnit.unresolved.some((u) => u.subject === 'sample' && u.reason === 'goto-syntax-unavailable'));
+  const structIdx = structUnit.source.indexOf('typedef struct hex_struct_a1 hex_struct_a1;');
+  const definitionIdx = structUnit.source.indexOf('struct hex_struct_a1 { uint128 field_0; };');
   assert.ok(u128Idx >= 0, 'uint128 typedef should be emitted');
   assert.ok(structIdx > u128Idx, 'uint128 typedef must precede synthesized struct typedef');
+  assert.ok(definitionIdx > structIdx, 'tagged definition must follow its forward declaration');
+  const compiled = compileWithGcc(structUnit.source);
+  assert.equal(compiled.ok, true, compiled.stderr);
 });
 
 test('§1.2 hoists 7-line __HEX_ANY_ARGS guard immediately after includes and before declaredPrototypes, plus NULL/true/false/NAN/INFINITY headers', () => {

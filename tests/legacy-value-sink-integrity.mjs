@@ -52,10 +52,16 @@ for (const [name, lines, expected] of [
 }
 
 {
-  const { text } = fixture(['add x8, x0, #16', 'mov x9, #7', 'mov x10, #8', 'stp x9, x10, [x8]', 'mov x0, #0', 'ret']);
-  assert.match(text, /a1 \+ 16/, text);
-  assert.match(text, /a1 \+ 16 \+ 8/, text);
-  assert.doesNotMatch(text, /\(x8(?: \+ 8)?\)/, text);
+  const { model, text } = fixture(['add x8, x0, #16', 'mov x9, #7', 'mov x10, #8', 'stp x9, x10, [x8]', 'mov x0, #0', 'ret']);
+  // #9414: a shared address can be materialized, but neither STP lane may
+  // consume a stale x8. Check the reaching expression and both emitted uses.
+  const writes = buildValues(model).memWrites;
+  assert.deepEqual(writes.map(w => [renderExpr(w.base), w.disp, w.size, renderExpr(w.value)]), [
+    ['a1 + 16', null, 8, '7'],
+    ['a1 + 16', 8n, 8, '8'],
+  ]);
+  assert.match(text, /\buint64 x8;\s+x8 = a1 \+ 16;\s+\*\(uint64 \*\)\(x8\) = 7;\s+\*\(uint64 \*\)\(x8 \+ 8\) = 8;/, text);
+  assert.equal(text.match(/\bx8\b/g)?.length, 4, text);
 }
 
 {
@@ -92,11 +98,24 @@ for (const [name, lines, expected] of [
 {
   const fieldFor = (_reg, off) => off === 16 ? { name: 'a', type: 'uint64' } : off === 24 ? { name: 'b', type: 'uint64' } : null;
   const { text: loadText } = fixture(['ldp x9, x10, [x0, #16]', 'add x0, x9, x10', 'ret'], { fieldFor });
-  assert.match(loadText, /x9 = a1->a;\s+x10 = a1->b;/, loadText);
-  assert.doesNotMatch(loadText, /x9 = a1->a;\s+x10 = a1->a;/, loadText);
+  // REG-PAIR-MEMBER-BASE: a1 is a void pointer. The C projection must cast both lanes to
+  // the same synthesized struct while retaining their distinct members.
+  const memberBase = '((hex_struct_a1 *)(uintptr_t)(a1))->';
+  function checkMembers(text) {
+    assert.match(text, /typedef struct hex_struct_a1 \{ uint64 a; uint64 b; \} hex_struct_a1;/, text);
+    assert.match(text, /sub_1000\(void \* a1\)/, text);
+    assert.doesNotMatch(text, /\ba1->/, text);
+    return text.replaceAll(memberBase, 'a1->');
+  }
+  const load = checkMembers(loadText);
+  assert.ok(loadText.includes('x9 = ' + memberBase + 'a;'), loadText);
+  assert.match(load, /x9 = a1->a;\s+x10 = a1->b;/, loadText);
+  assert.doesNotMatch(load, /x9 = a1->a;\s+x10 = a1->a;/, loadText);
   const { text: storeText } = fixture(['mov x9, #1', 'mov x10, #2', 'stp x9, x10, [x0, #16]', 'mov x0, #0', 'ret'], { fieldFor });
-  assert.match(storeText, /a1->a = 1;\s+a1->b = 2;/, storeText);
-  assert.doesNotMatch(storeText, /a1->a = 1;\s+a1->a = 2;/, storeText);
+  const store = checkMembers(storeText);
+  assert.ok(storeText.includes(memberBase + 'b = 2;'), storeText);
+  assert.match(store, /a1->a = 1;\s+a1->b = 2;/, storeText);
+  assert.doesNotMatch(store, /a1->a = 1;\s+a1->a = 2;/, storeText);
 }
 
 {

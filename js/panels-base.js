@@ -661,7 +661,7 @@ export function showFeatures(app) {
       'A nearby word does not prove what the function is for — treat this as a place to start looking.'), 'sub'));
   };
 
-  if (app.featureIndex && app.featureIndex.source === app.stringIndex && !app.featureIndex.partial) {
+  if (app.featureIndex && app.featureIndex.source === app.stringIndex && app.featureIndex.methodSource === app.fields && !app.featureIndex.partial) {
     render(app.featureIndex);
     return;
   }
@@ -677,7 +677,14 @@ export function showFeatures(app) {
   req.then(async (strings) => {
     if (activeRequest === req) activeRequest = null;
     if (!isCurrent()) return;
-    const index = await classifyFeaturesAndEngineAsync(strings, {
+    // A section name describes storage, not the purpose of every literal.
+    // Match exact selector spellings from the file's decoded method table.
+    const methodSource = app.fields;
+    const methodNames = new Set();
+    for (const owners of methodSource?.methodOwner?.values?.() || []) {
+      for (const owner of owners) if (owner.sel) methodNames.add(owner.sel);
+    }
+    const index = await classifyFeaturesAndEngineAsync(strings, { methodNames,
       scanner: getEngineMode() === 'js' ? null : createFeatureScanner(),
       signal: controller.signal,
       onProgress: (done, all) => {
@@ -686,7 +693,7 @@ export function showFeatures(app) {
     });
     if (!isCurrent()) return;
     index.partial = strings?.complete === false || !!strings?.truncated;
-    if (strings === app.stringIndex) app.featureIndex = { ...index, source: strings };
+    if (strings === app.stringIndex) app.featureIndex = { ...index, source: strings, methodSource };
     render(index);
   }).catch((err) => {
     if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
@@ -703,7 +710,7 @@ function collectStrings(app, onProgress) { return app.ensureStrings(onProgress);
 function showFeatureWords(app, feature) {
   const sheet = new Sheet(feature.label);
   if (feature.matched != null) sheet.body.append(el('div', 'hint', featureCount(feature)));
-  if (feature.id?.startsWith('__objc_')) sheet.body.append(para(feature.id));
+  if (feature.id?.startsWith('__objc_')) sheet.body.append(para(feature.id === '__objc_methname_unverified' ? '__objc_methname' : feature.id));
   else sheet.body.append(el('div', 'hint', pick(
     'この機能に関係のありそうな言葉です。上にあるものほど手がかりとして濃いものです。\n' +
     '言葉を選ぶと、それを使っている場所を探します。',

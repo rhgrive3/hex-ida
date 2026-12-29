@@ -8996,6 +8996,9 @@ function idaStyleCore(lines, options, plan = null) {
         if (arrTypes.has(id)) return true;
         const t = types.get(id) ?? '';
         if (!t || FLOAT_TYPES.has(t)) return false;
+        // REG-VOID-OFFSET (wasm-refine-metrics.test.mjs, Lane 1): void*
+        // arithmetic such as vp + 8 has no C11 element size. Keep uintptr_t.
+        if (/^void\s*\*$/.test(stripQualPrefix(t))) return false;
         return t.includes('*') || intInfo(stripQualPrefix(t)) != null;
       };
       const isSafeParenExpr = (inner, depthRec = 0) => {

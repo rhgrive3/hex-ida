@@ -25,7 +25,7 @@ import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
   quickPatchAt,
 } from '../tools.js';
-import { findGlobals, importList } from '../linkage.js';
+import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
@@ -251,7 +251,7 @@ const { addrHex, parseAddress, sizeText } = formatMod;
 function isExplicitAddressOrExpr(q) {
   const s = String(q || '').trim();
   if (!s) return false;
-  if (/^0x[0-9a-f]+$/i.test(s) || /^sub_[0-9a-f]+$/i.test(s)) return true;
+  if (/^(?:#\d+|\d+d)$/i.test(s) || /^0x[0-9a-f]+$/i.test(s) || /^sub_[0-9a-f]+$/i.test(s)) return true;
   if (/^[0-9a-f]{6,16}$/i.test(s) && /[0-9]/.test(s)) return true;
   if (/[+-]/.test(s) && /^(?:(?:0x[0-9a-f]+|[0-9a-f]{6,16})\s*[+-]\s*(?:0x[0-9a-f]+|\d+)|[A-Za-z_$][\w$]*(?:(?:::|\.|->)[\w$]+)*\s*(?:\+\s*(?:0x[0-9a-f]+|\d+)|-\s*0x[0-9a-f]+))$/i.test(s)) return true;
   return false;
@@ -641,6 +641,19 @@ export function functionVarNames(app, funcAddr) {
     if (typeof k === 'string' && k.startsWith(prefix) && v) out.set(k.slice(prefix.length), String(v));
   }
   return out;
+}
+
+// REG-SAVED-PROTOTYPE-READBACK (ipad-comfort): a saved "int f(int x)"
+// may legitimately be rendered with ABI variable a1. Show the actual user
+// annotation separately; replacing identifiers in generated code could rename
+// a struct member, a helper parameter or a different local.
+export function savedPrototypeNotice(app, addr) {
+  const proto = resolveUserFunctionPrototype(app?.notes?.types, addr, null);
+  if (!proto?.signature) return null;
+  const row = h('p', 'ui-user-prototype');
+  row.append(h('span', null, text('保存した宣言：', 'Saved declaration: ')),
+    h('code', null, proto.signature));
+  return row;
 }
 
 // REG-DEVICE-DWARF (dwarf-and-rename-wiring): pass only the current
@@ -1434,14 +1447,24 @@ function installViewportBridge() {
 }
 
 function recentQueriesKey(app) {
-  const file = app?.store?.get?.('fileInfo');
-  const id = file?.name || file?.path || 'global';
-  return `hex.ui.recentQueries:${String(id).slice(0, 80)}`;
+  const id = app?.backend?.binaryId;
+  return id ? `hex.ui.recentQueries:v2:${id}` : null;
 }
 
+// Before the content identity is ready, keep queries on the File object only.
+const pendingQueries = new WeakMap();
 function recentQueries(app) {
   try {
-    const parsed = JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]');
+    const key = recentQueriesKey(app);
+    const file = app?.store?.get?.('file');
+    const pending = file && pendingQueries.get(file);
+    if (!key) return pending || [];
+    let parsed = JSON.parse(sessionStorage.getItem(key) || '[]');
+    if (pending) {
+      parsed = [...pending, ...(Array.isArray(parsed) ? parsed : []).filter(q => !pending.some(p => p.query === q?.query && p.id === q?.id))].slice(0, 6);
+      sessionStorage.setItem(key, JSON.stringify(parsed));
+      pendingQueries.delete(file);
+    }
     return Array.isArray(parsed)
       ? parsed.map(normalizeInvestigation).filter((item) => item.query)
       : [];
@@ -1461,7 +1484,10 @@ function rememberQuery(query, app) {
   const dedupKey = (item) => `${item.id ?? ''}\0${item.query}`;
   const key = dedupKey(investigation);
   const next = [investigation, ...recentQueries(app).filter((item) => dedupKey(item) !== key)].slice(0, 6);
-  try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
+  const storageKey = recentQueriesKey(app);
+  const file = app?.store?.get?.('file');
+  if (!storageKey) { if (file && typeof file === 'object') pendingQueries.set(file, next); return; }
+  try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
 }
 
 function goalPresetButton(preset, cls, onClick) {
@@ -2652,19 +2678,23 @@ function getExternalEntities(app) {
   if (Array.isArray(symbols?.imports)) {
     for (const imp of symbols.imports) addImport(imp, true);
   }
-  if (symbols?.symbolCount && typeof symbols.symbolList === 'function') {
-    for (const imp of importList(symbols, typeof program?.callCountOf === 'function' ? program : null)) addImport(imp, true);
-  }
+  const inventory = symbols?.symbolCount && typeof symbols.symbolList === 'function'
+    ? importInventory(symbols, typeof program?.callCountOf === 'function' ? program : null)
+    : null;
+  for (const imp of inventory?.imports ?? []) addImport(imp, true);
   cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, imports:symbols?.imports,
     importsSnap:snapshotCollection(symbols?.imports), descriptorImports,
     descriptorSnap:snapshotCollection(descriptorImports), program, isJapanese };
-  cachedExternalItems = items;
-  return items;
+  cachedExternalItems = { items, indexMayBeLimited: !!inventory?.mayBeLimited };
+  return cachedExternalItems;
 }
 
 export function externalItems(app, query, library = null) {
+  return filterExternalItems(getExternalEntities(app).items, query, library);
+}
+
+function filterExternalItems(all, query, library) {
   const q = String(query || '').trim().toLowerCase();
-  const all = getExternalEntities(app);
   if (library != null) return all.filter(item => item.library === library && item.normalizedName.includes(q));
   if (!q) return all;
   const list = [];
@@ -2835,6 +2865,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
     filterBar.append(allChip, savedChip, editedChip, libraryChip, sortSelect);
     controls.append(filterBar);
   }
+  // Do not eagerly read file bytes while scrolling the virtual index.
+  if (scope === 'data') controls.append(uiButton(text('初期値を見る', 'Show initial values'), {
+    cls:'ui-secondary-action', onClick:() => requireFile(app, () => showGlobals(app)),
+  }));
   s.body.append(controls);
   const content = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(content);
@@ -3031,7 +3065,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     pendingVirtualState = null;
     void update();
   }, 25);
-  const update = async () => {
+  if (scope === 'functions') search.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || indexSearch.composing || filterMode !== 'all') return;
+    const submitted = search.value.trim();
+    if (!submitted) return;
+    event.preventDefault();
+    indexSearch.cancel();
+    queryOffset = 0; pageLimit = pageSize; pendingVirtualState = null;
+    void update(submitted);
+  });
+  const update = async (submitted = null) => {
     if (disposed) return;
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
@@ -3205,6 +3248,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
         const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, excludeSet });
         if (!current()) return;
+        // Never open an earlier query if the user typed while the index yielded.
+        if (submitted === q && search.value.trim() === q && items.length === 1
+            && items.queryPage?.total === 1 && items.queryPage.offset === 0 && items[0]?.addr != null) {
+          openAddressTarget(app, router, items[0].addr);
+          return;
+        }
         let hiddenCount = Number(items?.hiddenCount || 0);
         const libraryLabel = (addrBig) => {
           const info = library?.byAddr?.get(addrBig.toString());
@@ -3316,7 +3365,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     };
     if (scope === 'external') {
       const library = route.query.get('library');
-      const items = externalItems(app, q, library);
+      const external = getExternalEntities(app);
+      const items = filterExternalItems(external.items, q, library);
       // On a narrow table every system library would read "/System/Library/…":
       // the folder is its own span so the file name can stand alone there.
       const namedPath = (row, name) => {
@@ -3354,6 +3404,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
         header.append(back, label);
         content.prepend(header);
       }
+      // REG-IMPORT-LIMIT-LABEL: descriptor rows are not capped here; the
+      // supplementary symbol-index pass is bounded and may have missed rows.
+      if (external.indexMayBeLimited) content.prepend(h('p', 'ui-sub ui-import-limit', text(
+        '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
+        'The supplemental import index reached a limit. Some imports may be missing.',
+      )));
       return;
     }
     if (scope === 'strings') {
@@ -4883,7 +4939,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     markMission(app, 'read-pseudo');
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
       initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
-    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, foldBar, code);
+    const savedProto = savedPrototypeNotice(app, addr);
+    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, ...(savedProto ? [savedProto] : []), foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
@@ -5349,7 +5406,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
-        code.before(findBar.root);
+        const savedProto = savedPrototypeNotice(app, addr);
+        code.before(findBar.root, ...(savedProto ? [savedProto] : []));
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
         // The screen's own style pass can decline where the worker's did not.
@@ -6904,7 +6962,29 @@ function renderDiff(app,router,routeContext = {}) {
   return {root:s.root,dispose:()=>{disposeVirtual();compareScope.abort('diff-route-disposed');fallbackRouteController?.abort('diff-route-disposed');}};
 }
 
-function renderAdvanced(app) {
+// REG-SECTION-DETAIL: selecting a region only updates the legacy viewer.
+// Advanced is a separate Product screen; open its Code route as well.
+export function openProductSection(app, router, region) {
+  if (!region || region.zerofill === true || !(region.size > 0n)) return false;
+  if (region.id === 'raw' || isUnmappedFileRegion(region)) {
+    const offset = region.id === 'raw' ? 0n : safeNonNegativeBigInt(region.fileOffset);
+    if (offset == null) return false;
+    const raw = app.store?.get?.('fileInfo')?.raw;
+    if (!raw || !(offset < raw.size)) return false;
+    const opened = router.navigate('/code');
+    if (!opened && router.current?.route?.id !== 'code') return false;
+    // The Code route is already open. A history-producing App jump would
+    // reinterpret this file offset as a VA when the numbers happen to overlap.
+    app.goToFileOffset(offset, { history: false });
+    return true;
+  }
+  const address = safeNonNegativeBigInt(region.vmAddr);
+  if (!regionHasFileBackedBytesAt(region, address)) return false;
+  app.selectRegion(region, { silent: true });
+  return router.navigate('/code/' + address.toString());
+}
+
+function renderAdvanced(app, router) {
   const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced' });
   if (!app.store?.get?.('fileInfo')) {
     s.body.append(noFileState(app));
@@ -6914,7 +6994,7 @@ function renderAdvanced(app) {
   const groups = [
     [text('ファイル', 'File'), [
       { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
-      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
+      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
       { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
       ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
@@ -7089,11 +7169,26 @@ export function pickLandingFunction(app, { sample = false } = {}) {
  */
 const menuIcon = (name) => uiIcon(name, { size: 18, cls: 'menu-icon' });
 
-function addressIsMapped(app, addr) {
-  try {
-    const target = BigInt(addr);
-    return (app.store.get('regions') || []).some((r) => r.size > 0n && target >= r.vmAddr && target < r.vmAddr + r.size);
-  } catch { return false; }
+function byteRegionForJump(app, addr) {
+  const current = app.store.get('currentRegion');
+  return regionHasFileBackedBytesAt(current, addr) ? current
+    : fileBackedRegionForAddress(app.store.get('regions') || [], addr);
+}
+
+export function instructionStartForMisalignedJump(app, region, addr, mode) {
+  if (mode !== 'asm' || !region?.exec || region.disasm === false) return null;
+  const cap = region.capability ?? app.backend?.platformInfo?.capability ?? app.backend?.legacyInfo?.capability;
+  const width = cap && Object.hasOwn(cap, 'fixedInstructionSize') ? cap.fixedInstructionSize
+    : app.store.get('currentRegion')?.id === region.id ? app.viewer?.fixedInstructionSize?.() : null;
+  if (!Number.isSafeInteger(width) || width < 2) return null;
+  const offset = addr - BigInt(region.vmAddr);
+  if (offset < 0n || offset >= BigInt(region.size)) return null;
+  const delta = offset % BigInt(width);
+  return delta === 0n ? null : addr - delta;
+}
+function explainInstructionStart(start) {
+  toast(text(`命令の途中です。先頭は ${addressText(start)} です。バイト位置は16進表示で開けます。`,
+    `Inside an instruction starting at ${addressText(start)}. Use Hex for the exact byte.`));
 }
 
 /*
@@ -9071,6 +9166,9 @@ export function installProductUI(app, { beforeStart } = {}) {
                 app.viewer?.selectAddressWhenReady?.(target, {
                   onApplied: (row) => app.store.set({ selectedRow: row }),
                 });
+              } else {
+                const start = instructionStartForMisalignedJump(app, region, target, app.viewer?.mode);
+                if (start != null) explainInstructionStart(start);
               }
             }
           } catch { recordFallback('product-base:catch_L6042'); } finally { routingCodeAddress = false; }
@@ -9095,7 +9193,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       else if (route.route.id === 'function') view = renderFunctionWorkspace(app, router, route, routeContext);
       else if (route.route.id === 'results' || route.route.id === 'finding') view = renderResults(app, router, route);
       else if (route.route.id === 'diff') view = renderDiff(app, router, routeContext);
-      else if (route.route.id === 'advanced') view = renderAdvanced(app);
+      else if (route.route.id === 'advanced') view = renderAdvanced(app, router);
       else view = renderSecondaryRoute(app, router, route, routeContext);
       routeHost.append(view.root);
       updateScreenTitle(view.root);
@@ -9167,9 +9265,16 @@ export function installProductUI(app, { beforeStart } = {}) {
     app.goToAddress = function goToAddressAndShowCode(addr, options = {}) {
       // Route user-requested jumps through ProductRouter even when already on /code
       // so browser Back/Forward and App.navigation stay unified.
-      if (options?.history !== false && !routingCodeAddress && router.current && addressIsMapped(app, addr)) {
+      const region = options?.history !== false && !routingCodeAddress && router.current && byteRegionForJump(app, addr);
+      if (region) {
         try {
           const targetBig = BigInt(addr);
+          const sameRegion = app.store.get('currentRegion')?.id === region.id;
+          // Generic /code jumps restore the saved mode after a forced Assembly tab
+          // or automatic Hex data landing. Validate the view the router will open.
+          const mode = sameRegion && !autoAsmForRoute && !autoHexForData ? app.viewer?.mode : app.preferredMode;
+          const start = !options?.preferPseudocode && instructionStartForMisalignedJump(app, region, targetBig, mode);
+          if (typeof start === 'bigint') { explainInstructionStart(start); return false; }
           if (options?.preferPseudocode) {
             if (openAddressInPseudocode(app, router, targetBig, { functionStart: options.functionStart ?? null })) {
               if (options?.announce) this.flash?.(targetBig);
@@ -9237,6 +9342,11 @@ export function installProductUI(app, { beforeStart } = {}) {
   actions.register('navigate.results', () => router.navigate('/results'));
   actions.register('function.label', (addr) => functionName(app, BigInt(addr)));
   actions.register('function.open', (addr, tab) => openAddressTarget(app, router, addr, { preferTab: tab }));
+  actions.register('function.visible-target', (owner) => {
+    const route = router.current;
+    if (owner !== app || (route?.route?.id !== 'function' && route?.route?.id !== 'code')) return undefined;
+    return commandFunctionTarget(app, route);
+  });
 
   const cleanupViewport = installViewportBridge();
   const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
@@ -9275,6 +9385,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     }
     const activeSheetEl = overlaysRoot()?.querySelector?.('.sheet:not(.parked)') || null;
     if (event.key === 'Escape' && activeSheetEl && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      // REG-NARROW-TOOLS: a menu over the inspector owns the first Escape.
+      if (event.defaultPrevented) return;
+      if (closeMenu()) { event.preventDefault(); return; }
       if (closeTopSheet()) {
         event.preventDefault();
         scheduleFocusRestore();
@@ -9356,7 +9469,11 @@ export function installProductUI(app, { beforeStart } = {}) {
       actions.run('command.focus');
       return;
     }
-    if (interactiveControl) return;
+    // A pointer click on the Flow/Pseudocode tab leaves that tab focused.
+    // B still bookmarks this function; retain native text and control keys elsewhere.
+    const bookmarkFromTab = key === 'b' && !event.shiftKey
+      && target?.closest?.('[data-screen="function"] [role="tab"]');
+    if (interactiveControl && !bookmarkFromTab) return;
     const curRoute = router.current;
     const routeId = curRoute?.route?.id;
     if (routeId !== 'code' && routeId !== 'function') return;
@@ -9525,6 +9642,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     currentSheet:openSheetTag,
     openPicker:() => actions.run('file.open'),
     openSheet:(sheet) => reopenClassSheet(app, sheet),
+    didNavigate:() => userNavigatedSinceFileOpen,
     onSettled:() => queueMicrotask(() => { syncDeltaStrip(); tryLandOnFirstFunction(); }),
   });
   if (typeof beforeStart === 'function') beforeStart({ router, actions });
@@ -9581,7 +9699,11 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubLandingStore = app.store?.subscribe?.((_state, patch) => {
     if (pendingLanding && patch && ('symbolsReady' in patch || 'symbolsGen' in patch)) tryLandOnFirstFunction();
   }) || null;
+  let openedFile = null;
   const onFileOpened = (event) => {
+    const file = app.store.get('file');
+    const switched = file !== openedFile;
+    openedFile = file;
     closeAllSheets();
     autoHexForData = false;
     autoAsmForRoute = false;
@@ -9592,7 +9714,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
-    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) router.navigate('/code');
+    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) {
+      if (switched) router.resetFileHistory('/code');
+      else router.navigate('/code');
+    }
     pendingLanding = {
       epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),

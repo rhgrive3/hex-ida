@@ -360,7 +360,8 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
 
   const metadata = [
     { id: '__objc_classname', label: pick('Objective-C クラス名', 'Objective-C class names'), items: [], matched: 0 },
-    { id: '__objc_methname', label: pick('Objective-C メソッド名', 'Objective-C method names'), items: [], matched: 0 },
+    { id: '__objc_methname', label: pick('メソッド表に同名のセレクタあり', 'Selector names found in method metadata'), items: [], matched: 0 },
+    { id: '__objc_methname_unverified', label: pick('__objc_methname のその他の文字列（用途未確認）', 'Other __objc_methname strings (unverified)'), items: [], matched: 0 },
   ];
   const counts = FEATURES.map(() => 0);
   const scanner = options.scanner;
@@ -381,7 +382,8 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
     if (scanner) batch.push(null);
     if (typeof s?.text !== 'string') continue;
     const section = s.region?.section ?? s.section;
-    const group = section === metadata[0].id ? metadata[0] : section === metadata[1].id ? metadata[1] : null;
+    const group = section === metadata[0].id ? metadata[0] : section === metadata[1].id
+      ? (options.methodNames?.has(s.text) ? metadata[1] : metadata[2]) : null;
     if (group) {
       group.matched++;
       if (group.items.length < limit) group.items.push({ text: s.text, addr: s.addr });

@@ -107,9 +107,14 @@ function abortError(){const e=new Error('aborted');e.name='AbortError';return e;
 
 // #2540: route cancellation owns baseline task; App bridge carries options; compact set is O(1) wrt per-function objects on main realm.
 {
-  const product=source('js/ui/product.js'); const workspace=source('js/workspace.js'); const app=source('js/app.js');
+  const wrapper=source('js/ui/product.js');
+  assert.match(wrapper,/installProductUI as installBaseProductUI.*from '\.\/product-base\.js'/);
+  assert.match(wrapper,/const ui = installBaseProductUI\(app,/);
+  const product=source('js/ui/product-base.js'); const workspace=source('js/workspace.js'); const app=source('js/app.js');
   assert.match(product,/createChildTaskScope\(routeSignal\)/); assert.match(product,/compareScope\.spawn\('diff-baseline-replaced'\)/); assert.match(product,/compareScope\.abort\('diff-route-disposed'\)/);
-  assert.match(workspace,/signal\?\.addEventListener\('abort',onAbort/); assert.match(workspace,/if\(ownedBackend\)other\?\.dispose\?\.\(\)/);
+  assert.match(workspace,/if\(signal\)\{listenerRegistered=true;signal\.addEventListener\('abort',onAbort/);
+  assert.match(workspace,/const disposeOwned=\(\)=>\{if\(ownedBackend&&!disposed\)\{disposed=true;other\?\.dispose\?\.\(\)/);
+  assert.match(workspace,/const onAbort=disposeOwned;/);
   assert.match(app,/async loadDiffBaseline\(file, options=\{\}\)\{return this\.workspace\.loadBaseline\(file, options\);\}/);
   const funcs=Array.from({length:350000},(_,i)=>BigInt(i*4)); const symbols={funcs,addrs:funcs,names:[],functionStartsComplete:true};
   const set=createCompactFunctionSet(symbols,'arm64',350000); assert.notEqual(set.functionAddresses,funcs);assert.deepEqual([...set.functionAddresses],[...funcs]); assert.equal(set.count,350000); assert.equal(Object.prototype.hasOwnProperty.call(set,'functions'),false,'main realm must not allocate 350k function objects');

@@ -6,12 +6,26 @@ const unknown=classifyCallArguments({callTarget:0x1000n},{});
 assert.equal(unknown.srcs.filter(x=>x.reg?.startsWith('x')).length,8);
 assert.equal(unknown.srcs.filter(x=>x.reg?.startsWith('v')).length,8);
 assert.equal(unknown.stackArgsUnknown,true);
-assert.equal(unknown.stackArgsMayContainPointers,false);
+// #526: the legacy classifier tracked only known pointers. The public ABI
+// now also marks unknown prototypes as possible pointer carriers.
+const legacy = await import('../js/architecture/compat/ir-core-arm64-aapcs64-v1.js');
+assert.equal(legacy.classifyCallArguments({callTarget:0x1000n},{}).stackArgsMayContainPointers,false);
+assert.equal(unknown.stackArgsMayContainPointers,true);
+assert.equal(unknown.partial,true);
+const nineInts=classifyCallArguments({callPrototype:{args:Array.from({length:9},()=>({type:'int',bits:32,abiClass:'integer'}))}},{});
+assert.equal(nineInts.stackArguments.length,1);
+assert.equal(nineInts.stackArgsUnknown,false);
+assert.equal(nineInts.stackArgsMayContainPointers,false);
 const ninePtrs=classifyCallArguments({callTarget:0x1000n,callPrototype:{args:Array.from({length:9},()=>({type:'void *'}))}},{});
 assert.equal(ninePtrs.stackArguments.length,1);
 assert.equal(ninePtrs.stackArguments[0].pointer,true);
 assert.equal(ninePtrs.stackArgsMayContainPointers,true);
-const hfa=classifyCallArguments({callPrototype:{args:[{abiClass:'hfa',members:4,bits:32}]}},{});
+// C3-02 requires the member layout before issuing physical register claims.
+const unproven = {callPrototype:{args:[{abiClass:'hfa',members:4,bits:32}]}};
+assert.deepEqual(legacy.classifyCallArguments(unproven,{}).arguments[0].regs,['v0','v1','v2','v3']);
+assert.equal(classifyCallArguments(unproven,{}).arguments[0].reason,'homogeneous-aggregate-member-layout-not-proven');
+const members = Array.from({length:4},(_,i)=>({type:'float',bits:32,bytes:4,byteOffset:i*4}));
+const hfa=classifyCallArguments({callPrototype:{args:[{type:'HFA32x4',aggregate:true,hfa:true,elementBits:32,bits:128,bytes:16,members}]}},{});
 assert.deepEqual(hfa.arguments[0].regs,['v0','v1','v2','v3']);
 const s1={id:1,op:'store'},s2={id:2,op:'store'},s3={id:3,op:'store'},cl={id:4,op:'call'};
 const nested={kind:'phi',incoming:[{node:{kind:'store',inst:s1}},{node:{kind:'phi',incoming:[{node:{kind:'store',inst:s2}},{node:{kind:'phi',incoming:[{node:{kind:'store',inst:s3}},{node:{kind:'clobber',inst:cl}}]}}]}}]};
@@ -25,9 +39,12 @@ const sl=backwardSlice({instructions:[s1,s2,s3,cl,load]},load,{throughMemory:tru
 assert.equal(sl.memoryAmbiguous,true); assert.ok(sl.instructions.includes(s2)&&sl.instructions.includes(s3)&&sl.instructions.includes(cl));
 const inter=fs.readFileSync('js/interproc.js','utf8');
 assert.match(inter,/hasContextSensitiveSummaryInputs/);
-assert.match(inter,/delete next\.returnEvidence/);
-assert.match(inter,/delete next\.returnsValue/);
+const keys = inter.match(/const FUNCTION_LOCAL_SUMMARY_OPTION_KEYS = Object\.freeze\(\[([^\]]+)\]/)[1];
+assert.match(keys,/'returnEvidence'/);
+assert.match(keys,/'returnsValue'/);
+assert.match(inter,/for \(const key of FUNCTION_LOCAL_SUMMARY_OPTION_KEYS\) delete next\[key\]/);
+assert.match(inter,/const nextOpts = calleeOptions\(opts, depth \+ 1\)/);
 assert.match(inter,/cacheScopeOf\(this\.context\)/);
-const core=fs.readFileSync('js/ir-core.js','utf8');
+const core=fs.readFileSync('js/architecture/compat/ir-core-arm64-aapcs64-v1.js','utf8');
 assert.doesNotMatch(core,/inst\.stackArgsUnknown \|\| inst\.stackArgsMayContainPointers/);
 console.log('issues #526 #537 #538 #539 regressions passed');

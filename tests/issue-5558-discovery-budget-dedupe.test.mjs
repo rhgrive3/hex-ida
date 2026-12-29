@@ -84,3 +84,24 @@ test('5558: genuinely new discoveries still debit the budget', async () => {
   assert.equal(out.functionDiscovery.regions[1].skipped, true, 'text-b is skipped once the budget is truly exhausted');
   assert.ok(out.functionDiscovery.reasons.some((reason) => reason.includes('function-global-budget')));
 });
+
+test('symmetric workspace: exact metadata starts do not hide an import stub discovered by the current region scan', async () => {
+  const f = fixture({functionStartsComplete:true, functionCount:6});
+  f.backend.guessFunctions = async (id) => ({
+    starts:BigUint64Array.of(id === 'text-a' ? 0x1234n : 0x253cn),
+    discoveryComplete:true,
+  });
+  const out = await __symmetricWorkspaceInternalsForTests.discoverBaselineFunctions(f.baseline, {scanSeededRegions:true});
+  assert.deepEqual(f.addedCalls, [[0x1234n], [0x253cn]]);
+  assert.equal(out.functionDiscovery.complete, true);
+  assert.equal(out.functionDiscovery.regions.length, 2);
+});
+
+test('symmetric workspace: malformed buffers are not accepted as a completed address scan', async () => {
+  const f = fixture({functionStartsComplete:true, functionCount:6});
+  f.backend.guessFunctions = async () => ({starts:new Uint8Array([1]), discoveryComplete:true});
+  const out = await __symmetricWorkspaceInternalsForTests.discoverBaselineFunctions(f.baseline, {scanSeededRegions:true});
+  assert.equal(out.functionDiscovery.complete, false);
+  assert.ok(out.functionDiscovery.regions.every((row) => row.malformed));
+  assert.deepEqual(f.addedCalls, []);
+});

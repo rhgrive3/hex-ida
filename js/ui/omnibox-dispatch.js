@@ -801,6 +801,8 @@ export function dispatchOmniboxItem(item, ctx) {
         if (typeof router?.navigate === 'function') router.navigate('/code/' + addr.toString());
         return true;
       }
+      // App.goToAddress owns failure feedback (including unmapped ranges).
+      if (typeof app?.goToAddress === 'function') return false;
       ctx.toast?.(ja ? `範囲外のアドレスです: 0x${addr.toString(16).toUpperCase()}` : `Address out of range: 0x${addr.toString(16).toUpperCase()}`);
       return false;
     }

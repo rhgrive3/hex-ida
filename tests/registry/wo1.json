@@ -960,12 +960,7 @@
     {
       "path": "tests/audit-10parallel-decompiler-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/codefuse-functionality/artifact-hygiene.test.mjs",
@@ -1000,32 +995,17 @@
     {
       "path": "tests/compiler-truth/extended.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/compiler-truth/language-matrix.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/compiler-truth/run-core.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/decompile-cfg.mjs",
@@ -1098,13 +1078,7 @@
     {
       "path": "tests/decompiler/audit-memberbase-global-closure.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "#10090 (baseline 39f0a3eaa): The TU emits a tagged struct with a forward declaration and the native IR signature loses DWARF const qualification and parameter name. #10201 recheck 2026-12-27: main d514c069a and PR reproduce 12/16 passing, same four failures and 131 unique snapshot mismatches across 45 functions. Seven-day extension only.",
-        "owner": "WO-1",
-        "expires": "2027-01-02",
-        "firstError": "Cases 6 and 8: merged struct declaration mismatch and int const_param(uint32_t* a1) instead of int const_param(const int * p)"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/avoidable-goto-closure.test.mjs",
@@ -1304,13 +1278,7 @@
     {
       "path": "tests/decompiler/ir-shadow-gate.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "#10090 (baseline 39f0a3eaa): Both snapshot verifications diverge from the committed 45-function manifest. Compare native output and shadow metadata before any baseline decision. #10201 recheck 2026-12-27: main d514c069a and PR reproduce 12/16 passing, same four failures and 131 unique snapshot mismatches across 45 functions. Seven-day extension only.",
-        "owner": "WO-1",
-        "expires": "2027-01-02",
-        "firstError": "Cases 2 and 3: p00_simple_01_ret_only expected 52 bytes, got 71. All 45 output hashes differ on 39f0a3eaa."
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/landing-pad-registers.test.mjs",
@@ -1610,12 +1578,7 @@
     {
       "path": "tests/issues-decompiler-ir-open-1.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /succ\\.length !== 2/. Input:",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/pass3-track-c-decompiler.test.mjs",
@@ -1800,12 +1763,7 @@
     {
       "path": "tests/v6-clean-view-ui.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: showDecompiler copy button must copy the active view text (Clean View or raw)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-mini-arm64-emu-fp-simd.test.mjs",

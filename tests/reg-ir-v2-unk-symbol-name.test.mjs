@@ -63,11 +63,12 @@ function decompileGetArr(symbolFor) {
 test('REG-IR-V2-UNK-SYMBOL-NAME: the WASM path names a global array after its symbol', async () => {
   await initHexEngineWasmAsync();
   const unnamed = decompileGetArr(null).pseudocode;
-  assert.match(unnamed, /^#define unk_220368 \(__hex_unk_seg_220368 \+ 8\)$/m, 'negative control: no symbol keeps unk_');
+  assert.match(unnamed, /^#define unk_220368 \(__hex_live_220368 \+ 0\)$/m, 'negative control: no symbol keeps unk_');
   const res = decompileGetArr((a) => (BigInt(a) === 0x220368n ? 'garr' : null));
   const code = res.pseudocode;
-  assert.doesNotMatch(code, /\bunk_220368\b/, code);
-  assert.match(code, /^#define garr \(__hex_unk_seg_220368 \+ 8\)$/m, code);
+  assert.match(code, /extern unsigned char __hex_live_220368\[\] __asm__\("unk_220368"\)/, 'link label retains VA, independent of the visible name');
+  assert.doesNotMatch(code.replace('"unk_220368"', '""'), /\bunk_220368\b/, code);
+  assert.match(code, /^#define garr \(__hex_live_220368 \+ 0\)$/m, code);
   assert.match(code, /\(uint64_t\)garr \+/, code);
   // Pure renaming: same number of lines, so the line/source map is unchanged.
   assert.equal(code.split('\n').length, unnamed.split('\n').length);

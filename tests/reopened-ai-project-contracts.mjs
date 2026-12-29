@@ -10,10 +10,14 @@ import fs from 'node:fs';
 
 // #2612: recent verified extraction must not require EvidenceStore.all().
 const evidence = new EvidenceStore();
-const persistedConfirmedSession = new InvestigationSessionStore().register({
+// #8687: only the project persistence adapter restores verified findings.
+const projectionPersistence = createProjectSessionPersistence({});
+await projectionPersistence.save({
   id: 'reopened-verified-projection',
   confirmedFindings: Array.from({ length: 80 }, (_, i) => ({ id:`v${i}`, kind:'test', status:'verified', title:`E${i}` })),
 });
+const projectionStore = new InvestigationSessionStore({ persistence: projectionPersistence });
+const persistedConfirmedSession = await projectionStore.get('reopened-verified-projection');
 evidence.restorePersistedConfirmed(persistedConfirmedSession.confirmedFindings);
 const originalAll = evidence.all.bind(evidence);
 evidence.all = () => { throw new Error('full-store-scan'); };

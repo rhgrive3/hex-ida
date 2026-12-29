@@ -7,7 +7,7 @@ import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
 import { reasonText } from '../js/ui/primitives.js';
 import { appendCompleteness, showCandidates, showOverview } from '../js/ui/panels/investigation.js';
 import { investigationServiceFor } from '../js/analysis/investigation-service.js';
-import { setLang } from '../js/i18n.js';
+import { lang, setLang } from '../js/i18n.js';
 import { makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
 
 function createMockElement(tagName = 'div') {
@@ -309,7 +309,7 @@ test('A5-3c: field answer (address == null) links to field accesses, not to the 
     await new Promise((r) => setTimeout(r, 20));
     const deepText = (n) => `${n.textContent || ''} ${(n.children || []).map(deepText).join(' ')}`;
     const text = deepText(body);
-    assert.match(text, /Field result/, 'field answer must be labelled as a field result');
+    assert.match(text, /Field candidate/, 'an unconfirmed field must be labelled as a candidate');
     assert.match(text, /Where this field is used/, 'field answer must link to the field accesses');
     assert.equal(body.querySelector('.inv-actions-row'), null,
       'a field answer must not jump to an unrelated rank-1 function');
@@ -678,4 +678,58 @@ test('REG-GOAL-SCAN-STOP: an empty list must not hide the canonical string resul
     assert.doesNotMatch(notice.querySelector('.ui-status-message').textContent, /display limit/);
     assert.equal(notice.querySelector('.ui-status-action').textContent, 'Continue scanning');
   });
+});
+
+
+test('REG-CANDIDATE-CONFIDENCE: generic result headings distinguish candidates from confirmed findings', async (t) => {
+  const previousLang = lang();
+  t.after(() => setLang(previousLang));
+  const target = 0x20n;
+  const cases = [
+    ['function', { addr:target }, 'Function candidate', '関数の候補', 'Strongest answer', '最も強い答え'],
+    ['field', { kind:'field', className:'Display', field:{name:'brightness', offset:0, size:4} },
+      'Field candidate', 'フィールドの候補', 'Field result', '見つかったフィールド'],
+    ['location', { kind:'location', base:'x19', offset:8n, functions:[{addr:target}] },
+      'Memory location candidate', 'メモリ位置の候補', 'Memory location result', '見つかったメモリ位置'],
+  ];
+  for (const [kind, top, enCandidate, jaCandidate, enConfirmed, jaConfirmed] of cases) {
+    for (const verdict of ['likely', 'ambiguous', 'confirmed']) {
+      for (const lang of ['en', 'ja']) {
+        setLang(lang);
+        await withMockDom(async ({ body }) => {
+          const app = { backend:{gen:1}, symbols:{nameAt:() => 'display_brightness'} };
+          investigationServiceFor(app).investigate = async () => ({
+            completeness:{complete:true,reasons:[]},
+            ranked:{candidates:[{addr:target,reasons:[{code:'name-match'}]}], matchedStrings:[]},
+            pin:{kind, verdict, top},
+          });
+          const sheet = showCandidates(app, { en:'Brightness', ja:'明るさ', text:'brightness' });
+          try {
+            await new Promise(resolve => setImmediate(resolve));
+            const summary = body.querySelector('.answer-summary');
+            assert.ok(summary, `missing summary for ${kind}/${verdict}/${lang}`);
+            const expected = verdict === 'confirmed'
+              ? (lang === 'ja' ? jaConfirmed : enConfirmed)
+              : (lang === 'ja' ? jaCandidate : enCandidate);
+            assert.equal(summary.querySelector('h3')?.textContent, expected, [kind,verdict,lang].join('/'));
+            const status = {
+              likely:lang === 'ja' ? '可能性が高い' : 'Likely',
+              ambiguous:lang === 'ja' ? '候補あり' : 'Ambiguous',
+              confirmed:lang === 'ja' ? '確認済み' : 'Confirmed',
+            }[verdict];
+            assert.ok(summary.querySelector('.hint').textContent.startsWith(status),
+              `verdict must stay visible for ${kind}/${verdict}/${lang}`);
+            if (lang === 'en' && verdict !== 'confirmed' && kind !== 'field') {
+              const deepText = (n) => `${n.textContent || ''} ${(n.children || []).map(deepText).join(' ')}`;
+              assert.match(deepText(body), kind === 'location'
+                ? /Associated with the candidate location above/
+                : /Same function as the candidate above/);
+            }
+          } finally {
+            sheet.destroy();
+          }
+        });
+      }
+    }
+  }
 });

@@ -69,14 +69,25 @@ export function frameworkOf(name) {
  * @param {object} program ProgramIndex（あれば呼ばれた回数も数える）
  */
 export function importList(symbols, program, limit = 4000) {
-  if (!symbols || !symbols.symbolCount) return [];
+  return importInventory(symbols, program, limit).imports;
+}
+
+// REG-IMPORT-LIMIT-LABEL (#4823 regression suite): retain the two bounded
+// reads, but distinguish observed omissions and a potentially capped read
+// from a complete in-budget listing. A saturated read need not have omitted
+// rows; only the whole index count can rule out omissions at that boundary.
+export function importInventory(symbols, program, limit = 4000) {
+  if (!symbols || !symbols.symbolCount) return { imports: [], mayBeLimited: false };
   limit = finiteOr(limit, 4000);
   const seen = new Map();
+  let mayBeLimited = limit <= 0;
   for (const kind of [SYM_STUB, SYM_POINTER]) {
-    for (const s of symbols.symbolList({ kind, max: limit })) {
+    const rows = symbols.symbolList({ kind, max: limit });
+    if (Number.isSafeInteger(limit) && rows.length === limit && rows.length < symbols.symbolCount) mayBeLimited = true;
+    for (const s of rows) {
       const key = s.name;
       if (!seen.has(key)) {
-        if (seen.size >= limit) continue;
+        if (seen.size >= limit) { mayBeLimited = true; continue; }
         const fw = frameworkOf(s.name);
         seen.set(key, {
           name: s.name,
@@ -94,7 +105,8 @@ export function importList(symbols, program, limit = 4000) {
       if (kind === SYM_STUB) { e.addr = s.addr; e.stub = true; }
     }
   }
-  return Array.from(seen.values()).sort((a, b) => b.calls - a.calls || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const imports = Array.from(seen.values()).sort((a, b) => b.calls - a.calls || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { imports, mayBeLimited };
 }
 
 /** 借りている先を framework ごとにまとめる（アプリの性格が見える）。 */

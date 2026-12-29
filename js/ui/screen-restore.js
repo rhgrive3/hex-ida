@@ -64,7 +64,7 @@ export function captureScreenNote(app, path, sheet = null) {
  * @param {any} router
  * @param {{ routeHost:HTMLElement, noteHost:HTMLElement, text:(ja:string, en:string) => string,
  *   resolvePath:(path:string) => string|null, currentSheet:() => any, openSheet:(sheet:any) => void,
- *   openPicker:() => void, onSettled:() => void, storage?:Storage|null }} ui
+ *   openPicker:() => void, onSettled:() => void, didNavigate?:() => boolean, storage?:Storage|null }} ui
  */
 export function createScreenRestore(app, router, ui) {
   const { text } = ui;
@@ -78,6 +78,7 @@ export function createScreenRestore(app, router, ui) {
   let phase = note ? 'opening' : 'done';
   let heldPath = here;
   let disposed = false;
+  let firstFileOpened = true;
   /** @type {number|null} */
   let shownEpoch = null;
 
@@ -135,11 +136,18 @@ export function createScreenRestore(app, router, ui) {
   const check = async (epoch) => {
     await Promise.resolve(app.analysisResumeReady).catch(() => false);
     if (disposed || phase !== 'checking' || epoch !== app.backend?.gen) return;
-    // The reader has chosen another screen in the meantime.
-    if (router.current?.fullPath !== heldPath) { settle(true); return; }
     const same = app.backend.binaryId === note.binaryId && app.store.get('sliceIndex') === note.sliceIndex;
-    if (!same) settle(false);
-    else if (show()) return;
+    if (!same) {
+      // An explicit navigation can belong to the new file. Native Back is
+      // not proof that a saved route or view belongs to it.
+      const target = ui.didNavigate?.() ? router.current?.fullPath : null;
+      settle(false);
+      router.resetFileHistory(target || '/code');
+      return;
+    }
+    router.resumeFileHistory?.({ replay: true });
+    if (router.current?.fullPath !== heldPath) { settle(true); return; }
+    if (show()) return;
     if (router.current?.fullPath === heldPath) router.navigate('/code', { replace:true });
   };
 
@@ -161,24 +169,34 @@ export function createScreenRestore(app, router, ui) {
     },
     /** Returns true when the saved screen may belong to this file, so /code must not replace it. */
     fileOpened({ sample = false } = {}) {
-      if (phase === 'done') return false;
+      const firstOpen = firstFileOpened;
+      firstFileOpened = false;
+      if (phase === 'done') {
+        if (!firstOpen) return false;
+        // Missing, incompatible or unreadable screen notes cannot authorize
+        // inherited history from whichever binary previously used this tab.
+        router.resetFileHistory('/code');
+        return true;
+      }
       const file = app.backend?.file ?? app.store.get('file');
       if (sample || phase === 'checking' || file?.name !== note.name || Number(file?.size) !== note.size) {
         settle(false);
-        return false;
+        router.resetFileHistory('/code');
+        return true;
       }
       phase = 'checking';
       banner.hidden = true;
       heldPath = router.current?.fullPath ?? here;
+      router.deferFileHistory?.();
       hold();
       void check(app.backend.gen);
-      return holds();
+      return true;
     },
     save() {
       // An unfinished restore keeps its note, so a second reload still works.
       if (phase !== 'done') return;
       writeScreenNote(ui.storage, captureScreenNote(app, router.current?.fullPath ?? null, ui.currentSheet()));
     },
-    dispose() { disposed = true; banner.remove(); },
+    dispose() { disposed = true; router.resumeFileHistory?.(); banner.remove(); },
   };
 }
