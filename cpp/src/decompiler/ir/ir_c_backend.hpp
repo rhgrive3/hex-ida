@@ -22,6 +22,7 @@ namespace hex::decompiler::ir {
 // does not establish the signedness of a library return value.
 const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
                                   uint32_t argc, const CType& result);
+bool matches_library_pointer_return(const UserDecompileContext* ctx, const CType& result);
 
 inline bool user_declares_void_return(const hex::decompiler::UserDecompileContext* ctx) {
   if (!ctx || !ctx->has_ret_type()) return false;

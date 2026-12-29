@@ -4,7 +4,7 @@ import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
-import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
+import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
 import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
@@ -18,7 +18,7 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
-import { loadDataSlots } from '../../decompiler/data-slots.js';
+import { loadDataSlots, loadObjcClassCalls } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -2061,6 +2061,72 @@ export async function objcSlotsForDisplay(app, model, signal) {
   }
 }
 
+// REG-OBJC-CLASS-ABI (decompile-engine-field): a mutable classref may
+// change. Use its initial owner only to locate a declaration, never to
+// replace the loaded receiver. Require consensus across all recorded
+// implementations and protocol declarations for the selector.
+export function objcClassCallAbi(app, owner, selector) {
+  const index = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
+  const entries = index?.methodsBySelector?.get?.('+:' + selector);
+  if (!Array.isArray(entries) || !entries.length || entries.length > 64) return null;
+  const matches = entries.filter(m => m.className === owner);
+  if (matches.length !== 1) return null;
+  const m = matches[0];
+  if (m.source !== 'class' || !m.classMethod || m.selector !== selector || m.imp == null) return null;
+  // PR #10250, review 5089299723: gather the linked IMP and all
+  // selector records for the engine. Only WASM decides their ABI.
+  const imps = index.methodsByIMP?.get?.(String(m.imp));
+  if (!['arm64','arm64e','aarch64'].includes(app?.store?.get?.('architecture')) ||
+      !Array.isArray(imps) || imps.length !== 1 || imps[0]?.raw?.implementationProven !== true ||
+      String(imps[0].imp) !== String(m.imp) || imps[0].raw.name !== '+[' + owner + ' ' + selector + ']') return null;
+  const records = [];
+  for (const sign of ['+:','-:']) {
+    for (const table of [index.methodsBySelector, index.protocolRequirementsBySelector]) {
+      const list = table?.get?.(sign + selector);
+      if (list == null) continue;
+      if (!Array.isArray(list) || list.length > 64) return null;
+      records.push(...list);
+    }
+  }
+  return wasmObjcClassCallAbi(selector, imps[0].types, records);
+}
+
+async function linkedObjcClassCalls(app, model, signal) {
+  if (typeof model.startAddress !== 'bigint' || !Array.isArray(model.instructions) ||
+      model.instructions.length > 256 || !Array.isArray(model.calls)) return [];
+  const index = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
+  const candidates = new Map();
+  for (const call of model.calls) {
+    if (!call?.selector || call.indirect || call.name !== '_objc_msgSend$' + call.selector ||
+        call.args?.[0]?.value?.kind !== 'loaded' || typeof call.target !== 'bigint' ||
+        !index?.methodsBySelector?.has?.('+:' + call.selector)) continue;
+    candidates.set(call.target, call);
+    if (candidates.size > 8) return [];
+  }
+  if (!candidates.size) return [];
+  const file = app?.backend?.file ?? storeValue(app, 'file');
+  const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
+  if (!file?.slice || !Number.isSafeInteger(slice) || slice < 0) return [];
+  const words = extractArm64Words(model.instructions);
+  if (!words || words.length < 3) return [];
+  try {
+    const links = await loadObjcClassCalls(file, slice, model.startAddress, [...candidates.keys()], words, signal);
+    throwIfAborted(signal);
+    const calls = [];
+    for (const [target, linked] of links) {
+      const call = candidates.get(target);
+      if (linked.selector !== call.selector) continue;
+      const abi = objcClassCallAbi(app, linked.receiver, linked.selector);
+      if (abi) calls.push({...abi, target, symbol:call.name, words, stub:linked.stub});
+    }
+    return calls;
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
+    return [];
+  }
+}
+
 export function createAppAnalysisQueryAdapter(app) {
   const existingFetch = typeof app?._fetchFunctionModel === 'function' ? app._fetchFunctionModel : null;
   const directFetch = existingFetch?.[QUERY_ROUTED_FETCH] ?? (existingFetch ? existingFetch.bind(app) : null);
@@ -3045,8 +3111,15 @@ export function createAppAnalysisQueryAdapter(app) {
       const postCxxKey = cxxIndexCacheKey(app, options);
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
+      // REG-OBJC-CLASS-ABI: metadata may arrive after the first display.
+      // Distinguish the verified signature without disabling the result cache.
+      const classCalls = methodDisplay && displayDeclaration?.name === methodName &&
+          !startPatchSize && !options.ir && !options.fileBytes && !functionPrototype &&
+          !result.value.model.functionPrototype && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
+        ? await linkedObjcClassCalls(app, result.value.model, options.signal) : [];
+      const classCallKey = classCalls.map(c => [c.target, c.symbol, c.argCount, c.returnType].join('/')).join(',');
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${classCallKey}|${postCxxKey}`
         : null;
       // #10212 (decompile-engine-field): plain Maps have no revision.
       // A cached IMP from before a rename must not hide the new spelling.
@@ -3076,6 +3149,8 @@ export function createAppAnalysisQueryAdapter(app) {
         ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0,
            voidReceiver:displayDeclaration.encoding === 'v16@0:8'}
         : null;
+      if (objcMethod && classCalls.length === 1) objcMethod.classCall = classCalls[0];
+      if (objcMethod && classCalls.length > 1) objcMethod.classCalls = classCalls;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence

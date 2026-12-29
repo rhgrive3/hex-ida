@@ -101,6 +101,7 @@ struct SsaCallSite {
   uint32_t call_inst_id;
   uint64_t target;                     // 0 for OP_ICALL
   bool has_proto;
+  bool word_accessor;                  // Display-only X0 -> X0 machine contract.
   bool callee_inferred;                // target body supplied the scalar ABI, still an estimate
   uint8_t leaf_gp_defined;             // inferred leaf writes on every return path
   bool proto_inferred;                 // has_proto from a caller-inferred arity (a guess)
@@ -290,7 +291,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      bool plan_guard_copy = true,
                                      const ErrorTransfer* transfer = nullptr,
                                      const Arm64CalleeReads* callee_reads = nullptr,
-                                     uint32_t callee_reads_count = 0u);
+                                     uint32_t callee_reads_count = 0u, bool display_accessors = false);
 
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
 // with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved

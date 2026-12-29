@@ -1484,7 +1484,27 @@ static bool fpsr_depends_on_fp_ops(const SsaFunction& fn, const uint32_t* words)
 // register residue. When every reachable RET only forwards such proven void
 // call results (directly or through a shared epilogue PHI of proven void calls),
 // the function is void, and `return voidcall();` is not valid C.
-static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table) {
+static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table,
+                                         const IrV2Inputs& in) {
+  // REG-MACHO-VOID-EXIT (test_verified_void_exits): the optional BL
+  // __ZdlPv leaves no return value. Its common RET may merge the residue
+  // with untouched X0 from the skip edge. Require a verified void call
+  // in that same merge, and reject any conflicting sibling exit.
+  bool allow_skip = in.output_intent == IrV2OutputIntent::Display && in.user_ctx &&
+      !fn.ret_abi_ambiguous && !fn.hfa_count && fn.ret_gp_x1 == kNoVal;
+  auto verified_void = [&](const SsaCallSite& site) {
+    if (!site.library_proto || site.partial || site.abi.partial) return false;
+    const char* name = in.user_ctx->lookup_name(site.target);
+    return name && !is_known_noreturn_symbol(name, 0u) &&
+        library_signature(site, hex::StringView(name), site.arg_count, CType::void_t());
+  };
+  for (uint32_t i = 0u; allow_skip && i < table.count; ++i) {
+    const auto& site = table.sites[i];
+    const auto& call = fn.insts[site.call_inst_id];
+    if (call.op == OP_TAILCALL && fn.cfg.reachable_mask[call.block] &&
+        (call.subop != 0u || !verified_void(site))) allow_skip = false;
+  }
+  bool saw_skip = false;
   auto is_proven_void_call = [&](uint32_t inst_id) -> bool {
     if (inst_id >= fn.num_insts || fn.insts[inst_id].dead || fn.insts[inst_id].op != OP_CALL) {
       return false;
@@ -1492,6 +1512,7 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
     for (uint32_t i = 0u; i < table.count; ++i) {
       const SsaCallSite& site = table.sites[i];
       if (site.call_inst_id == inst_id) {
+        if (allow_skip && !verified_void(site)) allow_skip = false;
         // Guard (PR #10016 review thread 4838360586, regression
         // test_ir_decompile_native test_undeclared_return_is_not_void): a
         // resolver may know the arguments but not the return
@@ -1546,16 +1567,22 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
         if (!any_reachable_arm) return false;
         continue;
       }
+      if (allow_skip && ins.op == OP_PARAM && ins.reg_class == REG_CLASS_GP &&
+          ins.imm == 0u && ins.width == 64u) {
+        saw_skip = true;
+        continue;
+      }
       if (!is_proven_void_call(id)) return false;
       saw_void_leaf = true;
     }
     if (!saw_void_leaf) return false;
     any = true;
   }
-  return any;
+  return any && (!saw_skip || allow_skip);
 }
 
 struct CallArgRootCtx {
+  const IrV2Inputs* mapped = nullptr;
   const IrV2Inputs* display = nullptr;
   const SsaFunction* fn = nullptr;
   const ObjcSelectorTable* slots = nullptr;
@@ -1577,6 +1604,9 @@ static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64
 
   // Bits 0..30 = x0..x30 (x0..x8 + E13 Swift x20..x22), bits 32..39 = v0..v7.
   uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+  // REG-SWIFT-SELF-IMPORT: keep the X20 definition live even in
+  // a Darwin caller without a function-wide Swift ABI.
+  if (proto.library_proto) gp_bits |= mat.gp_arg_mask & (1u << 20);
   if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
     gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
   }
@@ -1592,14 +1622,40 @@ static bool resolve_call_arg_roots_v2(void* user,
   if (!out) return false;
   *out = SsaBuildOptions::SsaCallArgRootInfo{};
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
-  if (!ctx || !ctx->protos || !ctx->protos->resolve) return true;
+  if (!ctx) return true;
 
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+  if (!ctx->protos || !ctx->protos->resolve ||
+      !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+    // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): an observed
+    // X0,X1 pair can extend MOV X0,#7; BL add. Require agreement with
+    // every possible input except LR. A hole, X8, Vn or stack read does
+    // not prove a GP prefix. Keep the call unprototyped and its loss flag.
+    const auto* map = ctx->mapped;
+    if (map && target && target != map->base_addr) {
+      const auto* r = find_callee_reads(map->callee_reads, map->callee_reads_count, target);
+      if (r && ctx->display) {
+        out->replaces_x0 = r->replaces_x0;
+        out->overwrites_void_x0 = r->overwrites_void_x0;
+      }
+      if (r && !r->stack) {
+        uint32_t mask = r->entry_gp_inputs;
+        if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {
+          for (; mask; mask >>= 1u) ++out->callee_gp_end;
+        }
+      }
+    }
+    if (!ctx->protos || !ctx->protos->resolve) return true;
     // #10201, test_objc_dispatch_display_native: the stub supplies X1.
     const auto* in = ctx->display;
     if (in && in->user_ctx && target && target != in->base_addr) {
-      const char* name = in->user_ctx->lookup_name(target);
+      const auto* entry = in->user_ctx->lookup_name_entry(target);
+      if (entry && entry->supplies_x1) {
+        out->compact_selector = out->selector_stub = true;
+        out->nullary_stub = entry->nullary_selector;
+        return true;
+      }
+      const char* name = entry ? entry->name : nullptr;
       const auto sel = name ? objc_msgsend_stub_selector(name) : hex::StringView{};
       if (!sel.empty()) {
         out->selector_stub = true;
@@ -1647,12 +1703,21 @@ static bool resolve_call_arg_roots_v2(void* user,
     out->is_variadic = proto.variadic;
 
     uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+    if (proto.library_proto) gp_bits |= mat.gp_arg_mask & (1u << 20);
     if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
       gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
     }
     const uint64_t fp_bits =
         static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
     out->reg_mask = gp_bits | fp_bits;
+    // REG-OBJC-STUB-X1: X1 is defined inside a verified dispatch stub.
+    const auto* in = ctx->display;
+    if (in && in->fold_global_addresses && in->user_ctx && !in->user_ctx->objc_c_syntax &&
+        !in->swift_abi && !proto.caller_inferred && !proto.callee_inferred && !proto.variadic &&
+        target && target != in->base_addr && !mat.partial && !mat.uses_x8_sret && !fp_bits) {
+      const auto* entry = in->user_ctx->lookup_name_entry(target);
+      if (entry && entry->supplies_x1) out->selector_stub = true;
+    }
     out->leaf_preserves_arg_tail = proto.callee_inferred;
     out->leaf_gp_writes = proto.leaf_gp_writes;
   }
@@ -1722,8 +1787,13 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
   // B target strlen cannot prove that the wrapper forwards X0.
   if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
       !proto.has_return || proto.name_only) return CType::unknown();
-  const bool verified_library = site.library_proto && site.ret_declared && proto.library_proto &&
-      !site.proto_inferred && !site.callee_inferred && !proto.caller_inferred && !proto.callee_inferred;
+  // REG-MIXED-TAIL-RETURN (test_explicit_direct_tail_return_only):
+  // B target with a guessed int32_t result is still unknown, even when
+  // the resolver supplies an argument list and no user context exists.
+  if (!site.ret_declared || site.proto_inferred || site.callee_inferred ||
+      proto.caller_inferred || proto.callee_inferred || site.library_proto != proto.library_proto)
+    return CType::unknown();
+  const bool verified_library = site.library_proto;
   if (!verified_library && in.user_ctx) {
     // #10090, tests/decompiler/arm64-signature-recovery.test.mjs: b memcmp@plt
     // forwards signed W0 and b strlen@plt forwards unsigned X0. The bridge
@@ -1749,6 +1819,28 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
   if (local_gp || (verified_library && (ret.abi_class == AbiClass::INTEGER ||
                                         ret.abi_class == AbiClass::POINTER))) {
     if (!verified_library || ret.bits != site.abi.ret.bits) return CType::unknown();
+    // REG-DARWIN-NARROW-RESULT (test_verified_macho_imports):
+    // CFNumberGetValue returns MacTypes Boolean, an unsigned byte.
+    // Preserve all eight bits only when both declarations agree on
+    // uint8_t and the complete call binding proves a single W0 result.
+    if (ret.abi_class == AbiClass::INTEGER && ret.bits == 8u && proto.ret.bytes == 1u &&
+        proto.ret.bits == 8u && proto.ret.type_name && hex::StringView(proto.ret.type_name) == "uint8_t" &&
+        proto.ret.is_signed == hex::abi::TriBool::FALSE_VAL && !site.abi.ret.is_signed &&
+        !site.partial && !site.abi.partial && site.abi.gp_ret_mask == 1u && !site.abi.fp_ret_mask) {
+      const auto byte = CType::u(8u);
+      const auto* sig = library_signature(site, name, site.arg_count, byte);
+      return sig && sig->ret_type.equals(byte) ? byte : CType::unknown();
+    }
+    // REG-MACHO-BOOL-ABI (test_verified_macho_imports): a zero-extended
+    // Swift C runtime Bool must agree with the independent C declaration.
+    // A byte-sized GP result on its own is insufficient.
+    if (ret.abi_class == AbiClass::INTEGER && ret.bits == 8u && proto.ret.bytes == 1u &&
+        proto.ret.bits == 8u && proto.ret.type_name && hex::StringView(proto.ret.type_name) == "bool" &&
+        proto.ret.is_signed == hex::abi::TriBool::FALSE_VAL && !site.partial && !site.abi.partial &&
+        site.abi.gp_ret_mask == 1u && !site.abi.fp_ret_mask) {
+      const auto* sig = library_signature(site, name, site.arg_count, CType::bool_t());
+      return sig && sig->ret_type.kind == CTYPE_BOOL ? sig->ret_type : CType::unknown();
+    }
     if (ret.abi_class != AbiClass::POINTER &&
         (ret.abi_class != AbiClass::INTEGER || (ret.bits != 32u && ret.bits != 64u) ||
          proto.ret.is_signed != (site.abi.ret.is_signed ? hex::abi::TriBool::TRUE_VAL
@@ -1760,6 +1852,14 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
     const auto* sig = library_signature(site, name, site.arg_count, candidate);
     if (!sig || (pointer ? !sig->ret_type.ptr_depth : sig->ret_type.kind != candidate.kind))
       return CType::unknown();
+    // REG-TAIL-POINTER (test_mixed_tail_returns): match an explicit
+    // pointee against the library declaration. A void wrapper discards
+    // malloc and strcpy alike, so retain their common pointer shape.
+    // REG-MACHO-IMPORT-RETURN: the witness table remains const when
+    // forwarded unchanged. A plain void* wrapper drops this qualifier.
+    if (pointer && (sig->ret_type.is_const ||
+                    (in.user_ctx && in.user_ctx->has_ret_type() && !user_declares_void_return(in.user_ctx))))
+      return sig->ret_type;
     return candidate;
   }
   if (ret.is_void) return CType::void_t();
@@ -1772,13 +1872,26 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
   if ((ret.abi_class == AbiClass::INTEGER || ret.abi_class == AbiClass::WIDE_INTEGER) &&
       (ret.bits == 8u || ret.bits == 16u || ret.bits == 32u || ret.bits == 64u || ret.bits == 128u)) {
     const uint8_t bits = static_cast<uint8_t>(ret.bits);
+    // REG-OBJC-BOOL-TAIL (test_objc_dispatch_display_native): the
+    // B40@0:8@16@24@32 class send returns a Boolean in W0. Preserve
+    // that declaration across the sibling branch. An unsigned-byte
+    // result alone cannot establish the Boolean value domain.
+    if (in.output_intent == IrV2OutputIntent::Display && in.user_ctx && in.user_ctx->has_ret_type() &&
+        site.target && site.target != in.base_addr && site.has_arg_proto() && !site.partial &&
+        ret.abi_class == AbiClass::INTEGER && bits == 8u && proto.ret.type_name &&
+        hex::StringView(proto.ret.type_name) == "bool" && proto.ret.bits == 8u && proto.ret.bytes == 1u &&
+        proto.ret.is_signed == hex::abi::TriBool::FALSE_VAL &&
+        site.abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 && !site.abi.ret.is_signed &&
+        site.abi.ret.bits == 8u && site.abi.gp_ret_mask == 1u && !site.abi.fp_ret_mask)
+      return CType::bool_t();
     return site.abi.ret.is_signed ? CType::i(bits) : CType::u(bits);
   }
   return CType::unknown();
 }
 
 static bool same_return_type(const CType& a, const CType& b) {
-  return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth;
+  return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth &&
+         a.is_const == b.is_const;
 }
 
 // PR #10186, test_verified_bl_returns: BL memcmp; LDP X29,X30,[SP],#16;
@@ -1943,6 +2056,12 @@ static bool explicit_tail_return_matches(
            alias_bits == callee.width_bits;
   }
   if (declared.bit_width != callee.width_bits) return false;
+  // REG-OBJC-BOOL-TAIL: parse_c_type represents bool and uint8_t as
+  // UINT_N(8). Require a Boolean spelling on the wrapper independently.
+  if (callee.kind == CTYPE_BOOL) {
+    const hex::StringView wrapper(ctx->ret_type, ctx->ret_type_len);
+    return wrapper == "bool" || wrapper == "_Bool";
+  }
   switch (declared.kind) {
     case TypeKind::INT_N: return callee.kind == CTYPE_INT;
     // G9: an 8-bit unsigned ABI shape alone does not distinguish _Bool,
@@ -2222,6 +2341,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (in.output_intent == IrV2OutputIntent::Display) root_ctx.display = &in;
   root_ctx.abi_variant = in.abi_variant;
   root_ctx.protos = in.protos;
+  if (in.callee_reads && in.callee_reads_count && !in.swift_abi &&
+      (in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 ||
+       in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64))
+    root_ctx.mapped = &in;
 
   SsaBuildOptions ssa_opts{};
   ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
@@ -2504,7 +2627,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const HexStatus abi_st =
       materialize_ssa_call_sites(fn, in.abi_variant, root_ctx.protos, scratch_arena, &table, nullptr,
                                  in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer,
-                                 in.callee_reads, in.callee_reads_count);
+                                 in.callee_reads, in.callee_reads_count,
+                                 in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
+                                 !in.swift_abi);
   if (abi_st != HEX_OK) {
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
@@ -2843,7 +2968,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   if (fn.has_ret_val && !fn.ret_is_fp && !(in.user_ctx && in.user_ctx->has_ret_type()) &&
-      !joined_replaces_x0 && (joined_result || every_ret_forwards_void_call(fn, table))) {
+      !joined_replaces_x0 && (joined_result || every_ret_forwards_void_call(fn, table, in))) {
     // Drop the residue return root (including cyclic loop PHIs and wide DAGs)
     // before type propagation and C lowering, keeping use_count exact.
     fn.has_ret_val = false;
@@ -3430,6 +3555,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
   }
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
+  CType forwarded_gp = CType::unknown();
 
   if (fn.has_ret_val) {
     const uint8_t rw =
@@ -3442,13 +3568,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                ? CType::custom(hex::StringView("hex_vec128_t", 12u), 128u)
                            : fn.ret_is_fp ? CType::f(rw)
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
-    if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
-      const auto forwarded = forwarded_library_gp_type(in, fn, table, local_returns,
-                                                        callee_names, callee_name_lens);
-      if (forwarded.is_known()) {
-        backend_cfg.ret_type = forwarded;
-        backend_cfg.forwards_library_gp = true;
-      } else if (rw == 64u) {
+    if (!explicit_return && !fn.ret_is_fp && has_local_return) {
+      // REG-MIXED-TAIL-RETURN (test_mixed_tail_returns): BL memcmp; RET
+      // and B strcmp both forward signed W0. Compare the verified local
+      // type with each sibling exit before committing it to the wrapper.
+      forwarded_gp = forwarded_library_gp_type(in, fn, table, local_returns,
+                                                callee_names, callee_name_lens);
+      if (!forwarded_gp.is_known() && !has_reachable_tailcall && rw == 64u) {
         CAstBuilder ret_builder(&scratch_arena);
         bool all_ptr = true;
         bool saw_ptr = false;
@@ -3577,10 +3703,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       }
     }
     if (!type.is_known() ||
-        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
+        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant) &&
+         !(site.library_proto && matches_library_pointer_return(in.user_ctx, type)))) {
       unproven_tail_return = true;
     } else if (!explicit_return && has_local_return &&
-               !same_return_type(backend_cfg.ret_type, type)) {
+               !same_return_type(forwarded_gp.is_known() ? forwarded_gp : backend_cfg.ret_type, type)) {
       unproven_tail_return = true;
     } else if (!inferred_tail_type.is_known()) {
       inferred_tail_type = type;
@@ -3588,8 +3715,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       unproven_tail_return = true;
     }
   }
-  if (!explicit_return && !has_local_return &&
-      !unproven_tail_return && inferred_tail_type.is_known()) {
+  if (!unproven_tail_return && forwarded_gp.is_known()) {
+    backend_cfg.ret_type = forwarded_gp;
+    backend_cfg.forwards_library_gp = true;
+  } else if (!explicit_return && !has_local_return &&
+             !unproven_tail_return && inferred_tail_type.is_known()) {
     backend_cfg.ret_type = inferred_tail_type;
   }
   // #10201 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; B
@@ -3632,6 +3762,18 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
   backend_cfg.printer.group_scalar_locals = backend_cfg.display_abi_gaps && in.fold_global_addresses;
+  // REG-OBJC-THUNK-FORWARD (test_objc_dispatch_display_native): the two
+  // loads in a selector thunk only write X1 and X16. BR X16 forwards the
+  // remaining machine inputs. Report that fact beside the sole indirect
+  // call without inferring a signature from the initial selector string.
+  if (backend_cfg.display_abi_gaps && in.fold_global_addresses && in.word_count == 5u &&
+      table.count == 1u && !table.sites[0].has_arg_proto()) {
+    const auto* w = in.words;
+    backend_cfg.printer.display_forwarded_tail_inputs =
+        (w[0] & 0x9f00001fu) == 0x90000001u && (w[1] & 0xffc003ffu) == 0xf9400021u &&
+        (w[2] & 0x9f00001fu) == 0x90000010u && (w[3] & 0xffc003ffu) == 0xf9400210u &&
+        w[4] == 0xd61f0200u;
+  }
   if (display_tail) backend_cfg.printer.ambiguous_return = true;
   if (void_dispatch) backend_cfg.printer.ambiguous_return = false;
   if (backend_cfg.display_abi_gaps && in.fold_global_addresses && in.user_ctx &&

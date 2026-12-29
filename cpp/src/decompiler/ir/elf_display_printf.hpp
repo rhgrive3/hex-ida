@@ -79,8 +79,14 @@ struct ElfDisplayPrintf {
   }
 
   const Format* format(uint64_t target, uint32_t id) {
-    if (!fn.call_snaps || !fn.insts || fn.num_call_snaps > 128u || id >= fn.num_insts ||
-        fn.insts[id].op != OP_CALL || fn.insts[id].imm != target) return nullptr;
+    if (!fn.call_snaps || !fn.insts || fn.num_call_snaps > 128u || id >= fn.num_insts) return nullptr;
+    const auto& call = fn.insts[id];
+    // REG-MCP-ELF-PRINTF-TAIL: short_print in the shared AArch64 string fixture
+    // moves W0 into W1 and branches directly to the verified printf import.
+    // A sibling B uses the same argument banks. An indirect tail has no
+    // exact target, so it cannot borrow this immutable-format evidence.
+    const bool direct_tail = call.op == OP_TAILCALL && call.subop == 0u;
+    if ((call.op != OP_CALL && !direct_tail) || call.imm != target) return nullptr;
     uint64_t addr = 0;
     for (uint32_t i = 0; i < fn.num_call_snaps; ++i) {
       if (fn.call_snaps[i].call_inst == id) {

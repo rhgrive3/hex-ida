@@ -24,6 +24,13 @@ struct Arm64CalleeReads {
   uint64_t target = 0u;
   uint64_t reads = ~0ULL;
   bool stack = true;
+  // X0..X7 witnessed as operands in the straight-line entry prefix, before
+  // any possible write. Unlike reads, a set bit here is positive evidence.
+  uint8_t entry_gp_inputs = 0u;
+  // A display-only prefix proof, independent of reads and stack.
+  bool replaces_x0 = false;
+  bool overwrites_void_x0 = false;
+  bool word_accessor = false;  // Exact machine input X0 and a fresh X0 at every RET.
 
   bool never_reads_gp(uint32_t r) const { return r < 31u && ((reads >> r) & 1ULL) == 0ULL; }
   bool never_reads_vec_args() const { return (reads & (0xFFULL << 32u)) == 0ULL; }
@@ -38,6 +45,10 @@ struct Arm64RegEffects {
   uint64_t may_write = 0u;
 };
 Arm64RegEffects arm64_reg_effects(uint32_t word, const DecInsn& d);
+
+// Also check the contiguous body supplied to leaf inference before
+// the caller decides whether to request interprocedural analysis.
+bool verify_arm64_word_accessor(const Arm64CodeRegion& body);
 
 // Resolves `targets` interprocedurally over `regions`. Unmapped code, an
 // undecodable instruction or an exhausted limit yields "may read everything".

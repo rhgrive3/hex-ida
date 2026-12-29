@@ -47,6 +47,7 @@ struct CPrinterOptions {
   bool strict_int_to_ptr = false;
   bool compact_zero_tests = false;
   bool group_scalar_locals = false;
+  bool display_forwarded_tail_inputs = false;
   const UserDecompileContext* objc_slots = nullptr;
   bool ambiguous_return = false;
   bool forward_stack_receiver = false;  // Materialize X20 at the original SP.

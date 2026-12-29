@@ -110,6 +110,26 @@ static void check_printf_calls(uint8_t (&file)[512]) {
          (loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
   assert(has(code, "puts((const char*)a1)") && has(code, "variadic arguments not fully verified"));
   assert(run("trace: marker", true, code, loss, independent_effect, 9) != HEX_OK);
+  uint32_t direct_tail[] = { 0x2a0003e1, 0xf0ffffe0, 0x91002000, 0x140003fd };
+  // MOV W1,W0; materialize the immutable format; B to the exact import.
+  assert(run("greeting: %d", false, code, loss, direct_tail, 4) == HEX_OK && !loss);
+  // Its synthesized argument type is uint32_t; preserve a signed int32_t
+  // argument for %d instead of relying on the two types sharing a register.
+  assert(has(code, "return printf(") && has(code, ", (int32_t)a1)") &&
+         lacks(code, "variadic arguments not fully verified"));
+  for (const char* unrecognized : {"greeting: %lld", "greeting: %g"}) {
+    assert(run(unrecognized, false, code, loss, direct_tail, 4) == HEX_OK &&
+           (loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+    assert(has(code, "variadic arguments not fully verified"));
+    assert(run(unrecognized, true, code, loss, direct_tail, 4) != HEX_OK);
+  }
+  // Leaving the variadic argument register untouched is not equivalent to
+  // forwarding an observed incoming parameter.
+  direct_tail[0] = 0xd503201fu;
+  assert(run("greeting: %d", false, code, loss, direct_tail, 4) == HEX_OK &&
+         (loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  assert(has(code, "variadic arguments not fully verified"));
+  assert(run("greeting: %d", true, code, loss, direct_tail, 4) != HEX_OK);
   // Unknown format pointer X0, only W1 explicitly prepared: X/V live-ins
   // could also be forwarded. Preserve existing values, never assert arity.
   words[2] = words[3] = words[4] = 0xd503201fu;

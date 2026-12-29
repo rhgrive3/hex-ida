@@ -12,7 +12,7 @@ const name16 = (s) => { const b = new Uint8Array(16); b.set(enc.encode(s)); retu
  * `mutate(fixups, words, raw)` may edit the fixup list and the plain data words
  * before the image is written. `unwindPages` adds an __unwind_info section.
  */
-export function buildObjcImage({ mutate = null, chained = true, unwindPages = 0, importAddends = null, dataSegment = '__DATA', dataProt = 3, dataFlags = 0 } = {}) {
+export function buildObjcImage({ mutate = null, chained = true, classStubs = false, unwindPages = 0, importAddends = null, dataSegment = '__DATA', dataProt = 3, dataFlags = 0 } = {}) {
   const file = new Uint8Array(0x10000);
   const dv = new DataView(file.buffer);
   const imports = ['_OBJC_CLASS_$_NSString', '___CFConstantStringClassReference', '_OBJC_CLASS_$_NSFileManager', '_NSNotAClass'];
@@ -76,6 +76,11 @@ export function buildObjcImage({ mutate = null, chained = true, unwindPages = 0,
     [slot.cfLatin + 8, 0x7c8], [slot.cfLatin + 24, 2], [slot.cfLone + 8, 0x7d0], [slot.cfLone + 24, 2],
     [slot.cfShort + 8, 0x7c8], [slot.cfShort + 24, 8], [slot.ro, 0], [slot.roMeta, 1],
   ]);
+  if (classStubs) {
+    text.__objc_stubs = [0x2000, 0x200];
+    layout.__got = [0x4400, 8];
+    fixups.set(0x4400, {bind:imports.push('_objc_msgSend') - 1});
+  }
   mutate?.(fixups, words, slot);
   for (const [a, v] of words) dv.setBigUint64(a, BigInt(v), true);
   const order = [...fixups.keys()].sort((a, b) => a - b);
