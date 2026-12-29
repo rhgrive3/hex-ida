@@ -285,7 +285,7 @@ test('menu / shortcut helpers: quickPatchAt and revertPatchAt', async () => {
   } finally { setLang('ja'); env.restore(); }
 });
 
-test('inline editor: type on the row, Enter stages and moves to the next row, Esc closes', async () => {
+test('inline editor: type on the row, Enter stages and moves to the next row, Esc closes', async (t) => {
   const env = installDom();
   const prevRaf = globalThis.requestAnimationFrame;
   globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
@@ -296,6 +296,14 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     const { app } = makeApp();
     const rows = [0x1000n, 0x1004n, 0x1008n, 0x100cn];
     const rowsEl = new Node('div');
+    // REG-INLINE-ROW-FRAMES: moving closes the old editor before the new
+    // one opens after two frames. At 16 ms per frame a 30 ms sleep can
+    // still see no input. Wait for a replacement, then check its value.
+    const nextInput = (previous) => t.waitFor(() => {
+      const current = rowsEl.querySelector('.inline-patch-input');
+      assert.ok(current && current !== previous, 'navigation must open a new row editor');
+      return current;
+    }, { interval: 5, timeout: 2000 });
     const vp = new Node('div');
     globalThis.document.body.append(vp);
     vp.append(rowsEl);
@@ -321,12 +329,10 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     let input = rowsEl.querySelector('.inline-patch-input');
     assert.equal(input.value, 'mov w0, #0', 'seeded with the current instruction');
     input.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
-    await tick(30);
-    input = rowsEl.querySelector('.inline-patch-input');
+    input = await nextInput(input);
     assert.equal(input.value, 'bl #0x2000');
     input.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
-    await tick(30);
-    input = rowsEl.querySelector('.inline-patch-input');
+    input = await nextInput(input);
     assert.equal(input.value, 'mov w0, #0');
     assert.equal(app.patches.size, 0, 'arrow navigation does not stage');
     input.value = 'cs';
@@ -340,10 +346,9 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     assert.match(rowsEl.querySelector('.inline-patch-status').textContent, /✓ E0 17 9F 1A/);
     assert.match(rowsEl.querySelector('.inline-patch-hint').textContent, /等しいとき/, 'explains the new instruction in Japanese');
     input.dispatchEvent({ type: 'keydown', key: 'Enter' });
-    await tick(30);
+    input = await nextInput(input);
     assert.equal(app.patches.size, 1);
     assert.deepEqual(app.patches.list()[0].lines, ['cset w0, eq']);
-    input = rowsEl.querySelector('.inline-patch-input');
     assert.equal(input.value, 'ret', 'Enter moves to the next row');
     input.value = 'add x0, x1, #0x1001';
     input.dispatchEvent({ type: 'input' });
@@ -585,3 +590,76 @@ for (const locale of ['en', 'ja']) {
     } finally { closeAllSheets(); setLang('ja'); env.restore(); }
   });
 }
+
+test('REG-PLUGIN-SAMPLE-BOUNDED: stock example requests one bounded page from the real API', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { examplePluginSource } = await import('../js/plugins.js');
+  const { createApi } = await import('../js/script.js');
+  const { SANDBOX_EXECUTION_CONTEXT } = await import('../js/sandbox.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const n = 100000;
+  const addrs = BigUint64Array.from({ length:n }, (_, i) => 0x1000n + BigInt(i) * 8n);
+  const ends = BigUint64Array.from(addrs, a => a + 4n);
+  ends[255] = addrs[255] + 7n;
+  ends[256] = addrs[256] + 8n; // larger, but outside the advertised 256-row prefix
+  const region = { id:'code', vmAddr:0x1000n, size:8n * BigInt(n), exec:true };
+  const names = Array.from({ length:n }, (_, i) => 'name_' + i + '_' + 'x'.repeat(170));
+  const symbols = new SymbolIndex({ addrs, names, funcs:addrs, funcEnds:ends, regions:[region], discoveryComplete:true, allSeedsExact:true });
+  const original = symbols.functionList.bind(symbols);
+  const counts = [];
+  symbols.functionList = (r, cap) => {
+    const rows = original(r, cap);
+    counts.push({ cap, size:rows.length });
+    return rows;
+  };
+  const app = { symbols, store:{ get:(key) => key === 'regions' ? [region] : null } };
+  const { api, print } = createApi(app, line => output.push(line));
+  const context = Object.freeze({ [SANDBOX_EXECUTION_CONTEXT]:true, signal:new AbortController().signal });
+  // Run only our own shipped, reviewed fixture, not any installed or user script.
+  const output = [];
+  let stock;
+  setLang('en');
+  try {
+    runInNewContext(examplePluginSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
+    await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
+    assert.deepEqual(counts, [{ cap:256, size:256 }]);
+    assert.equal(output.length, 31);
+    assert.match(output[0], /first 256 indexed functions/);
+    assert.match(output[1], /7 B name_255_/);
+    assert.ok(output.every(line => !line.includes('name_256_')));
+    output.length = 0;
+    symbols.funcEnds = null;
+    await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
+    assert.match(output[1], /sizes are unknown/);
+    assert.equal(output.length, 12);
+    assert.match(output[2], /name_0_/);
+    output.length = 0;
+    symbols.funcs = new BigUint64Array(0);
+    await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
+    assert.match(output[1], /No functions are indexed yet/);
+    assert.equal(output.length, 2);
+  } finally { setLang('ja'); }
+});
+
+test('REG-PLUGIN-ERROR-WRAP: only terminal plugin errors get a wrapping row', async () => {
+  const env = installDom();
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { showPlugins } = await import('../js/tools-base.js');
+  const detail = 'The response reached the existing RPC limit. ' + 'LongWord'.repeat(90);
+  setLang('en');
+  try {
+    const app = { plugins:{
+      plugins:[{ id:'local', name:'Sample', description:'Example', origin:'local' }],
+      run: async (_id, out) => { out('Address      Size'); return { error:detail }; },
+    } };
+    showPlugins(app);
+    env.overlays.querySelector('.plugin-row').click();
+    env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === 'Run').click();
+    await tick();
+    const output = env.overlays.querySelector('.plugin-result');
+    assert.ok(output);
+    const normal = output.querySelectorAll('.cl').find(x => x.textContent === 'Address      Size');
+    assert.ok(normal && !normal.classList.contains('plugin-error-message'));
+    assert.equal(output.querySelector('.plugin-error-message').textContent, '⚠ ' + detail);
+  } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});

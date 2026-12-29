@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { postprocessWasmGeneralC, wasmDecompileArm64Function } from '../js/core/hex-engine-bridge.js';
+import { postprocessWasmGeneralC } from '../js/core/hex-engine-bridge.js';
+import { liftReexecutableText } from '../js/decompiler/ida-style.js';
 import { decompile } from '../js/decompile.js';
 
 /**
@@ -145,7 +146,9 @@ test('postprocessWasmGeneralC: inlines small static helper (<= 64 insns) and cap
   });
 
   // Small helper should still be inlined as static sub_1000
-  assert.match(res.text, /^static\s+(?:uint64|int)\s+sub_1000\(/m, 'small helper should be inlined');
+  assert.match(res.text, /^static int64_t sub_1000\(uint64_t a1\)\n\{\n    return a1 \+ 1;\n\}/m, 'small helper should be inlined');
+  assert.match(res.text, /x0 = \(uint64\)sub_1000\(x0\);\n    x0 = huge_helper\(x0\);/);
+  assert.doesNotMatch(res.text, /^static\s+\S+\s+huge_helper\(/m);
   // Huge helper (> 64 insns) must NOT be inlined; should emit clean extern prototype instead
   assert.doesNotMatch(res.text, /^static\s+\S+\s+sub_1008\(/m, 'huge helper must not be inlined');
   assert.match(res.text, /^extern\s+uint64\s+huge_helper\(uint64\);$/m, 'huge helper should get extern prototype');
@@ -232,7 +235,7 @@ test('applyFunctionPrototypeToC: supports K&R single-line `{` headers and ignore
   assert.match(resConst.text, /return 90;/);
 });
 
-test('decompile: runs liftReexecutableLines on simple K&R functions without uint64 xN declarations', () => {
+test('decompile: preserves SXTH in IR v2 and lifts typed K&R functions without uint64 xN declarations', () => {
   // ARM64: add w0, w1, w0; sxth w0, w0; ret
   const insns = [
     { address: 0x7ecn, word: 0x0b000020, mnemonic: 'add', opStr: 'w0, w1, w0' },
@@ -255,7 +258,20 @@ test('decompile: runs liftReexecutableLines on simple K&R functions without uint
   };
   const out = decompile(model);
   assert.ok(out && typeof out.pseudocode === 'string');
-  assert.match(out.pseudocode, /^short process_short\(short a, short b\)\n\{/m, 'K&R header should be lifted to Allman style with DWARF short prototype');
+  // #9903: IR v2 bypasses legacy prototype substitution. An unverified
+  // model annotation cannot change the native ABI or discard the SXTH.
+  assert.equal(out.engine, 'wasm');
+  assert.match(out.pseudocode, /^uint32_t process_short\(uint64_t a1, uint64_t a2\)\n\{\n    return \(int16_t\)\(a2 \+ a1\);/m);
+  const typed = decompile(model, { functionPrototype: model.functionPrototype });
+  assert.match(typed.pseudocode, /^short process_short\(uint64_t a1, uint64_t a2\)\n\{\n    return \(int16_t\)\(a2 \+ a1\);/m);
+
+  const legacy = postprocessWasmGeneralC('int32 process_short(uint64 a1, uint64 a2) {\n  return a2 + a1;\n}', {
+    functionPrototype: model.functionPrototype,
+  });
+  const { code } = liftReexecutableText(legacy.text);
+  assert.match(code, /^short process_short\(short a, short b\)\n\{/m, 'K&R header should be lifted to Allman style with DWARF short prototype');
+  assert.match(code, /return b \+ a;/);
+  assert.doesNotMatch(code, /int32 process_short/);
   assert.doesNotMatch(out.pseudocode, /int32 process_short/, 'stale int32 signature must be replaced');
 });
 

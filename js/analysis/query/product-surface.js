@@ -282,7 +282,7 @@ function waitForShared(entry, signal) {
   });
 }
 
-async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRING_SCAN_BUDGET.inputBytes) {
+async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRING_SCAN_BUDGET.inputBytes, filteredPage = null) {
   if (!state.canContinue || state.batchExhausted) return false;
   if (!state.inFlight) {
     const controller = new AbortController();
@@ -304,6 +304,7 @@ async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRI
       table,
       cursor,
       priorGaps:state.gaps,
+      filteredPage,
       autoWasm:state.autoWasm,
       maxWorkBytes:options.completeScan ? maxWorkBytes : Infinity,
       batchConfig: state.batchConfig,
@@ -326,7 +327,7 @@ async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRI
         || state.cursor.acceptedInRegion > before.acceptedInRegion;
       state.canContinue = advanced && !res.retentionLimited && !res.stalled && state.cursor.regionIndex < state.targets.length;
       state.truncationReason = res.truncationReason;
-      state.batchExhausted = !res.complete;
+      state.batchExhausted = !res.complete && res.truncationReason !== 'page-full';
     }).finally(() => {
       entry.settled = true;
       if (state.inFlight === entry) state.inFlight = null;
@@ -550,7 +551,9 @@ export function createProductSurfaceQueries(app) {
           const prevCount = state.table.length;
           const prevRegion = state.cursor.regionIndex;
           const prevByte = state.cursor.byteOffset;
-          const progressed = await scanNextStringBatch(app, state, options);
+          const filteredPage = needle && !options.completeScan
+            ? { needle, remaining: offset + limit - totalMatches } : null;
+          const progressed = await scanNextStringBatch(app, state, options, undefined, filteredPage);
           if (progressed === false || (state.table.length === prevCount && state.cursor.regionIndex === prevRegion && state.cursor.byteOffset === prevByte)) break;
         }
       }
@@ -597,6 +600,8 @@ export function createProductSurfaceQueries(app) {
         totalRegions:state.totalRegions,
         scannedBytes:state.scannedBytes,
         scannedCount:state.table.length,
+        // Hits so far. `total` stays null until every region was read.
+        matchedCount:totalMatches,
         canContinue:state.canContinue,
         estimatedHeapBytes:state.table.estimatedHeapBytes,
         cursor:{ ...state.cursor },

@@ -1236,6 +1236,9 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px) { .nt-wrapped-lines > span { padding-left: 3ch; text-indent: -3ch; } }
 .nt-wrapped-lines > span + span { margin-top: 4px; }
 
+.menu.menu-wrap-labels { box-sizing: border-box; min-width: min(230px, calc(100% - 16px)); max-width: calc(100% - 16px); }
+.menu.menu-wrap-labels button { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+
 /* 解析: a plain menu. The function's name sits on the group it applies to, and each row says one short line. */
 .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
 .nt-tools-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--nt-label); }
@@ -1339,7 +1342,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); box-shadow: none; font-weight: 500; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-content { order: 2; flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; padding: 0; }
   .app .ui-explorer-content > .ui-virtual-list { flex: 1; min-height: 0; height: auto; max-height: none; border: 0; }
-  .app .ui-explorer-content > [role="status"]:not(.ui-state, :has(.ui-explorer-more)) { display: none; }
+  .app .ui-explorer-content > [role="status"]:not(.ui-state, .ui-index-count, :has(.ui-explorer-more)) { display: none; }
   .app .ui-explorer-content > .ui-explorer-more.is-auto { position: absolute; width: 1px; height: 1px; min-height: 0; overflow: hidden; clip-path: inset(50%); }
 
   .app .ui-screen[data-scope="functions"] .nt-columns { display: grid; grid-template-columns: minmax(0, 1fr) 92px 66px; flex: none; height: 26px; padding: 0 16px; border-bottom: 1px solid var(--nt-hair); }
@@ -1448,7 +1451,24 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-explorer-content > .ui-explorer-more:not(.is-auto) { order: 5; flex: none; }
 }
 
+/* The version, build and commit are for copying and comparing. */
+.app .ui-about-build { margin: 0; padding: 0 14px 12px; color: var(--nt-label-2); font-size: 13px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+
 @media (max-width: 743.98px) {
+  /* Long symbols are content, not a badge: give them their own line instead
+     of competing with the inspector group heading. */
+  .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: grid; gap: 2px; }
+  .sheet.nt-tools .nt-tools-name { white-space: normal; overflow-wrap: anywhere; }
+
+  /* REG-NARROW-TOOLS: the native segmented control is a single clipped row.
+     Search needs all six modes visible, including the active one, without a swipe. */
+  .sheet .search-kind-controls > .chips:has(> .chip[aria-pressed]) {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    flex: 1 1 100%; height: auto; min-width: 0; gap: 2px;
+  }
+  .sheet .search-kind-controls > .chips > .chip[aria-pressed] {
+    min-width: 0; height: auto; min-height: 36px; padding: 4px; white-space: normal; overflow-wrap: anywhere;
+  }
   /* REG-10194-SHEET: a multi-line title must contribute to the height of
      the header, with space for the grip and both history buttons. */
   .sheet .sheet-head {
@@ -1555,6 +1575,8 @@ html.ai-docked .nt-ins-facts { display: none; }
 .graphics-leads .graphics-lead { margin: 0 0 12px; }
 .graphics-leads .graphics-lead-head > div { min-width: 0; overflow-wrap: anywhere; }
 .graphics-leads .graphics-lead > li.tappable { padding-left: 28px; }
+.graphics-leads .graphics-section { margin: 16px 0 8px; font-size: 13px; font-weight: 600; }
+.graphics-leads .graphics-source { max-height: 50vh; margin: 8px 0; padding: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; tab-size: 2; }
 @media (pointer: coarse), (max-width: 743.98px) {
   .sheet .graphics-leads .disc-sum { min-height: 44px; }
   .sheet .graphics-leads :is(.chip, .btn-primary) { min-height: 44px; }
@@ -1624,4 +1646,22 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-index-function .ui-list-row-tail { display: flex; justify-content: flex-end; }
   .app .ui-index-function .ui-list-row-tail > :not(.ui-row-actions) { display: none; }
   .app .ui-index-function .ui-row-actions > :not(.ui-row-pseudocode) { display: none; }
+}
+
+/* REG-MISSION-NOT-PROGRESS: what the analysis does, apart from the checklist.
+   On a phone both share the row under the purposes, the state on the left. */
+.app .ui-mission-analysis { margin: 0; padding: 0 2px 6px; font: 400 12px/1.4 var(--ui-sans); color: var(--nt-label-2); }
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-mission-card .ui-mission-analysis { flex: 1 1 0; min-width: 0; max-height: 40px; padding: 0; overflow: hidden; font-size: 11px; line-height: 13px; }
+  .app .ui-mission-card .ui-mission > :is(.ui-mission-steps, .ui-quickstart-heading) { flex: none; }
+}
+
+/* REG-OMNIBOX-DISMISS: the list hangs from the field, wherever the field is.
+   On a phone a position measured before the title gave way could cover it; on a
+   wide window it starts below the toolbar, not over its last six pixels. */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-command-center:focus-within .ui-command-results.ui-command-results { position: absolute; inset: calc(100% + 6px) 0 auto; }
+}
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app .ui-command-center .ui-command-results.ui-command-results { top: calc(100% + 12px); }
 }

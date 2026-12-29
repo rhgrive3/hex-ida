@@ -312,7 +312,7 @@ export function classifyOmnibox(input) {
     return { kind: 'invalid-address', value, raw, reason: 'invalid-file-offset' };
   }
 
-  if (/^0[xX][0-9a-fA-F]+$/.test(value) || (/^[0-9a-fA-F]{6,16}$/.test(value) && /[0-9]/.test(value)) || ADDR_EXPR.test(value)) {
+  if (/^(?:#\d+|\d+d)$/i.test(value) || /^0[xX][0-9a-fA-F]+$/.test(value) || (/^[0-9a-fA-F]{6,16}$/.test(value) && /[0-9]/.test(value)) || ADDR_EXPR.test(value)) {
     return { kind: 'address', value, raw };
   }
   if (/^0[xX]/.test(value)) {

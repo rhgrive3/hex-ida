@@ -17,7 +17,10 @@ assert.equal(result.truncated,false);assert.equal(posted.before.length,32);asser
 let abortTerminated=0;class HangingWorker{postMessage(){}terminate(){abortTerminated++;}}
 const abortController=new AbortController();const pending=runDiffInWorker(before,after,{signal:abortController.signal,workerFactory:()=>new HangingWorker()});abortController.abort('navigate-away');await assert.rejects(pending,(e)=>e?.name==='AbortError'||e?.code==='ABORT_ERR');assert.equal(abortTerminated,1);
 
-const product=fs.readFileSync(new URL('../js/ui/product.js',import.meta.url),'utf8');
+const wrapper=fs.readFileSync(new URL('../js/ui/product.js',import.meta.url),'utf8');
+assert.match(wrapper,/installProductUI as installBaseProductUI.*from '\.\/product-base\.js'/);
+assert.match(wrapper,/const ui = installBaseProductUI\(app,/);
+const product=fs.readFileSync(new URL('../js/ui/product-base.js',import.meta.url),'utf8');
 const workspace=fs.readFileSync(new URL('../js/workspace.js',import.meta.url),'utf8');
 assert.match(product,/onRoute: \(route, routeContext = \{\}\) =>/);
 assert.match(product,/renderExplorer\(app, router, route, routeContext\)/);

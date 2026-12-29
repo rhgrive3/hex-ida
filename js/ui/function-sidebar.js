@@ -77,6 +77,15 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     collapse.title = label;
   };
 
+  // REG-SIDEBAR-BLANK (tests/issue-bainary-L5-canonical-counts.test.mjs): opened
+  // right after the file, the list was an empty column for 1.6 s while the
+  // library index was built. The body always says what it is waiting for.
+  const showLoading = () => {
+    const hint = h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('関数を読み込んでいます…', 'Loading functions…'));
+    hint.setAttribute('role', 'status');
+    body.replaceChildren(hint);
+  };
+
   const listRowHeight = () => body.classList.contains('show-method-names') ? Math.max(68, rowHeightFor(4))
     : body.classList.contains('show-inferred-names') ? Math.max(42, rowHeightFor(4)) : rowHeightFor(4);
 
@@ -182,6 +191,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     if (destroyed) return;
     if (!displayed || collapsed || app.backend?.uiSuspended) { stale = true; return; }
     stale = false;
+    if (!list) showLoading();
     controller?.abort('function-list-replaced');
     const own = controller = new AbortController();
     try {
@@ -208,7 +218,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       if (!rows.length) {
         list?.dispose();
         list = null;
-        body.replaceChildren(h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('該当する関数はありません', 'No matching functions')));
+        if (isBusy()) showLoading();
+        else body.replaceChildren(h('p', 'ui-hint', search.value.trim() ? text('該当する関数はありません', 'No matching functions')
+          : found?.hiddenCount > 0 ? text('ライブラリ以外の関数はありません', 'Only library functions were found')
+            : text('関数は見つかりませんでした', 'No functions were found')));
       } else {
         if (list) list.setItems(rows);
         else {
@@ -225,11 +238,16 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
     } catch (error) {
-      if (own.signal.aborted || destroyed || error?.name === 'AbortError') return;
+      if (own.signal.aborted || destroyed || (list && error?.name === 'AbortError')) return;
       list?.dispose();
       list = null;
+      rows = [];
       foot.replaceChildren();
-      body.replaceChildren(h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions')));
+      // An abort that is not ours (the library index was replaced) leaves
+      // nothing on its way, so waiting text would never go away.
+      const failed = h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions'));
+      failed.setAttribute('role', 'alert');
+      body.replaceChildren(failed, uiButton(text('もう一度読み込む', 'Try again'), { cls: 'ui-secondary-action', onClick: () => void refresh() }));
     }
   }
 
@@ -303,6 +321,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
 
   root.classList.toggle('is-collapsed', collapsed);
   setLabels();
+  showLoading();
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
     const now = root.offsetWidth > 0;
     if (now === displayed) return;
@@ -380,13 +399,14 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       search.value = '';
       showLibraries = app.uiResume?.explorerHideLibrary === false;
       delete body.dataset.query;
-      body.replaceChildren();
+      showLoading();
       foot.replaceChildren();
       invalidate();
     },
     refreshLanguage() {
       setLabels();
       list?.root.setAttribute('aria-label', text('関数一覧', 'Functions'));
+      if (!list) showLoading();
       invalidate();
     },
     destroy() {

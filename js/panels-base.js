@@ -78,6 +78,7 @@ import {
   quickPatchAt, revertPatchAt,
 } from './tools.js';
 import { inlinePatchRow } from './ui/inline-patch-entry.js';
+import { virtualSlotWords } from './ui/inferred-name.js';
 import { purposeText, changeText } from './narrate.js';
 import { comprehensionHeadline, stepNote, sinkText } from './narrate.js';
 import { stepText } from './comprehend.js';
@@ -655,7 +656,7 @@ export function showFeatures(app) {
       'A nearby word does not prove what the function is for — treat this as a place to start looking.'), 'sub'));
   };
 
-  if (app.featureIndex && app.featureIndex.source === app.stringIndex && !app.featureIndex.partial) {
+  if (app.featureIndex && app.featureIndex.source === app.stringIndex && app.featureIndex.methodSource === app.fields && !app.featureIndex.partial) {
     render(app.featureIndex);
     return;
   }
@@ -675,7 +676,14 @@ export function showFeatures(app) {
   req.then(async (strings) => {
     if (activeRequest === req) activeRequest = null;
     if (!isCurrent()) return;
-    const index = await classifyFeaturesAndEngineAsync(strings, {
+    // A section name describes storage, not the purpose of every literal.
+    // Match exact selector spellings from the file's decoded method table.
+    const methodSource = app.fields;
+    const methodNames = new Set();
+    for (const owners of methodSource?.methodOwner?.values?.() || []) {
+      for (const owner of owners) if (owner.sel) methodNames.add(owner.sel);
+    }
+    const index = await classifyFeaturesAndEngineAsync(strings, { methodNames,
       scanner: getEngineMode() === 'js' ? null : createFeatureScanner(),
       signal: controller.signal,
       onProgress: (done, all) => {
@@ -684,7 +692,7 @@ export function showFeatures(app) {
     });
     if (!isCurrent()) return;
     index.partial = strings?.complete === false || !!strings?.truncated;
-    if (strings === app.stringIndex) app.featureIndex = { ...index, source: strings };
+    if (strings === app.stringIndex) app.featureIndex = { ...index, source: strings, methodSource };
     render(index);
   }).catch((err) => {
     if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
@@ -701,7 +709,7 @@ function collectStrings(app, onProgress) { return app.ensureStrings(onProgress);
 function showFeatureWords(app, feature) {
   const sheet = new Sheet(feature.label);
   if (feature.matched != null) sheet.body.append(el('div', 'hint', featureCount(feature)));
-  if (feature.id?.startsWith('__objc_')) sheet.body.append(para(feature.id));
+  if (feature.id?.startsWith('__objc_')) sheet.body.append(para(feature.id === '__objc_methname_unverified' ? '__objc_methname' : feature.id));
   else sheet.body.append(el('div', 'hint', pick(
     'この機能に関係のありそうな言葉です。上にあるものほど手がかりとして濃いものです。\n' +
     '言葉を選ぶと、それを使っている場所を探します。',
@@ -2709,12 +2717,16 @@ function appendClassMethodSection(app, sheet, ownerName, title, methods) {
 }
 
 function classMethodRow(app, sheet, ownerName, m) {
-  const slot = m.slot == null ? (m.kind === 'virtual' ? 'vmethod' : 'method') : `${m.kind === 'virtual' ? 'vslot' : 'vtable'}[${m.slot}]`;
-  const symName = m.kind === 'objc' ? null : (m.name || (m.addr == null ? null : app.symbols?.nameAt?.(m.addr)));
+  const known = m.kind === 'objc' ? null : (m.name || (m.addr == null ? null : app.symbols?.nameAt?.(m.addr)));
+  // REG-VSLOT-NAME (tests/ui/virtual-slot-names.test.mjs)
+  const virtual = m.kind === 'virtual' ? virtualSlotWords(app, { addr:m.addr, slot:m.slot, name:known }, ownerName) : null;
+  const symName = virtual ? virtual.real : known;
+  const slot = virtual ? virtual.number : m.slot == null ? 'method' : `vtable[${m.slot}]`;
   const title = m.kind === 'objc' ? m.name
     : symName ? shortName(symName, { keepNamespace:true })
-      : `${ownerName}${m.kind === 'virtual' ? '::' : '.'}${slot}`;
-  const parts = m.kind === 'objc' ? [] : [slot];
+      : virtual ? slot : `${ownerName}.${slot}`;
+  const parts = m.kind === 'objc' || title === slot ? [] : [slot];
+  if (virtual) parts.push(...virtual.details);
   if (m.addr != null) parts.push(addrHex(m.addr));
   else parts.push(m.pure ? pick('純粋仮想（コードなし）', 'pure virtual (no code)') : pick('コード不明', 'code not found'));
   if (m.async) parts.push('async');

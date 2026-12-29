@@ -137,10 +137,11 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
   const rowsList = list();
   for (const global of rows.slice(0, 300)) {
     const initial = labels?.get(global.addr);
-    rowsList.append(tapRow(initial || global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
+    rowsList.append(tapRow(global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
       mono:true,
       sub:addrHex(global.addr) + '  ·  ' + (global.region || '')
-        + (initial ? pick('  ·  初期値', '  ·  initial value') : '')
+        + (initial != null ? pick('  ·  初期値：', '  ·  Initial value: ') + initial
+          : pending ? '' : pick('  ·  初期値：不明', '  ·  Initial value: unknown'))
         + (pending
           ? pick('  ·  参照数を集計中', '  ·  counting references')
           : (global.refs != null
@@ -172,13 +173,13 @@ export function showGlobals(app) {
     try {
       const program = await app.ensureProgram?.({ signal:controller.signal, priority:'user-visible' });
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-      if (!program) {
-        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:pick('索引がまだ準備されていません。', 'ProgramIndex not ready') });
-        return;
-      }
-      const stats = await globalReferenceStats(program, regions, { signal:controller.signal });
+      const stats = program
+        ? await globalReferenceStats(program, regions, { signal:controller.signal })
+        : { complete:false, reason:pick('索引がまだ準備されていません。', 'ProgramIndex not ready') };
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-      const rows = mergeGlobals(named, stats);
+      // REG-GLOBAL-INITIAL-ID: file-backed initial contents are independent
+      // of reference counts. A missing program must not hide a known value.
+      const rows = program ? mergeGlobals(named, stats) : named;
       const labels = await globalSlotLabels(app, rows, controller.signal).catch(error => {
         recordFallback('globals:slot-read', error);
         return null;

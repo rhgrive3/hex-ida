@@ -45,15 +45,56 @@ const baselineBackend={
   async ensureContentHash(){return 'hash-old';},
   async analyze(){return {addrs:BigUint64Array.from([0x1000n,0x1100n]),kinds:Uint8Array.from([0,0]),flags:Uint8Array.from([0,0]),names:['foo','bar'],funcs:BigUint64Array.from([0x1000n,0x1100n]),functionStartsComplete:true,allSeedsExact:true};},
 };
-const diffApp=fakeApp();const dws=new ProductWorkspace(diffApp,{storage:new Storage(),backendFactory:()=>baselineBackend});diffApp.workspace=dws;await dws.bind();await dws.loadBaseline(new Blob([new Uint8Array(32)]));const diff=await dws.diff({matchBudget:{maxCandidateEvaluations:10000,maxEdges:10000}});assert.equal(diff.provenance.baselineHash,'hash-old');assert.equal(diff.provenance.currentHash,'hash-a');assert.equal(diff.completeness.complete,true);assert.ok(diff.changes.length>=2);
+// #547/#548: Node lacks the browser Worker API. Run the actual diff worker
+// in a separate thread with only its message transport adapted.
+const { Worker: Thread } = await import('node:worker_threads');
+const previousWorker = globalThis.Worker;
+class DiffWorker {
+  constructor(url) {
+    assert.equal(url.href, new URL('../js/diff/worker.js', import.meta.url).href);
+    this.thread = new Thread("const { parentPort, workerData } = require('node:worker_threads');" +
+      "globalThis.self = {postMessage:data=>parentPort.postMessage(data)};" +
+      "import(workerData).then(()=>parentPort.on('message',data=>self.onmessage({data})));",
+      {eval:true, workerData:url.href});
+    this.thread.on('message',data=>this.onmessage({data}));
+    this.thread.on('error',error=>this.onerror({error}));
+  }
+  postMessage(data) { this.thread.postMessage(data); }
+  terminate() { return this.thread.terminate(); }
+}
+globalThis.Worker = DiffWorker;
+try {
+  const diffApp = fakeApp();
+  const dws = new ProductWorkspace(diffApp,{storage:new Storage(),backendFactory:()=>baselineBackend});
+  diffApp.workspace = dws;
+  await dws.bind();
+  await dws.loadBaseline(new Blob([new Uint8Array(32)]));
+  const diff = await dws.diff({matchBudget:{maxCandidateEvaluations:10000,maxEdges:10000}});
+  assert.equal(diff.provenance.baselineHash,'hash-old');
+  assert.equal(diff.provenance.currentHash,'hash-a');
+  // #2706: exhaustive input lists cannot establish full semantic coverage
+  // for a symmetric symbol-only comparison.
+  assert.equal(diff.provenance.functionSetsComplete,true);
+  for (const input of [diff.completeness.baseline,diff.completeness.current]) {
+    assert.equal(input.complete,true);
+    assert.equal(input.total,2);
+    assert.equal(input.scanned,2);
+  }
+  assert.equal(diff.completeness.complete,false);
+  assert.deepEqual(diff.completeness.reasons,['low-information-symmetric-profile']);
+  assert.ok(diff.changes.length>=2);
+} finally {
+  if (previousWorker === undefined) delete globalThis.Worker;
+  else globalThis.Worker = previousWorker;
+}
 
 const mismatchBackend={...baselineBackend,async open(){return {name:'x86.bin',slices:[{info:{architecture:'x86_64'},capability:{architecture:'x86_64'},regions:[region]}]};}};
 const mismatchWs=new ProductWorkspace(fakeApp(),{storage:new Storage(),backendFactory:()=>mismatchBackend});await mismatchWs.bind();let archMismatch=false;try{await mismatchWs.loadBaseline(new Blob([1]));}catch(e){archMismatch=e.code==='DIFF_ARCH_MISMATCH';}assert.equal(archMismatch,true);
 
 const appSrc=fs.readFileSync(new URL('../js/app.js',import.meta.url),'utf8');
-const uiSrc=fs.readFileSync(new URL('../js/ui/product.js',import.meta.url),'utf8');
+const uiSrc=fs.readFileSync(new URL('../js/ui/product-base.js',import.meta.url),'utf8');
 const registrySrc=fs.readFileSync(new URL('../js/ui/registry.js',import.meta.url),'utf8');
-const aiSrc=fs.readFileSync(new URL('../js/ai/ui/hex-context.js',import.meta.url),'utf8');
+const aiSrc=fs.readFileSync(new URL('../js/ai/ui/hex-context-legacy.js',import.meta.url),'utf8');
 assert.match(appSrc,/new ProductWorkspace\(this\)/);assert.match(appSrc,/workspace\?\.autosave\(\)/);assert.match(appSrc,/exportProjectFile/);assert.match(appSrc,/loadDiffBaseline/);
 assert.match(registrySrc,/id: 'diff', pattern: '\/diff'/);assert.match(uiSrc,/function renderDiff/);assert.match(uiSrc,/プロジェクトを書き出す/);assert.match(uiSrc,/importProjectFromProduct/);
 assert.match(aiSrc,/getBinaryDiff/);assert.match(aiSrc,/app\.workspace\?\.project/);

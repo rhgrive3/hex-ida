@@ -14,7 +14,10 @@ assert(!app.slice(applyStart, applyEnd).includes('ensureRecognition('));
 assert(!/from ['"]\.\/panels\.js['"]/.test(app));
 assert(app.includes("import('./panels.js')"));
 
-const product = src('js/ui/product.js');
+const wrapper = src('js/ui/product.js');
+assert(!/from ['"]\.\.\/panels\.js['"]/.test(wrapper));
+assert(wrapper.includes('installBaseProductUI(app,'));
+const product = src('js/ui/product-base.js');
 assert(!/from ['"]\.\.\/panels\.js['"]/.test(product));
 assert(product.includes("import('../panels.js')"));
 assert(product.includes('createChildTaskScope(routeSignal)'));
@@ -31,7 +34,8 @@ const reportEnd = panels.indexOf('/** Gemini', reportStart);
 const reportBody = panels.slice(reportStart, reportEnd);
 assert(reportStart >= 0 && reportEnd > reportStart);
 assert(!/Promise\.all\(\[\s*analyzeFunctionCached[\s\S]*?app\.ensureProgram\(\)/.test(reportBody));
-assert(reportBody.includes('render(null);'));
+assert(reportBody.includes('program:null,'));
+assert.match(reportBody, /renderInitial\(\);[\s\S]*?return app\.ensureProgram\(\);/);
 assert(reportBody.includes('relationship enrichment is optional'));
 
 const backend = src('js/backend.js');

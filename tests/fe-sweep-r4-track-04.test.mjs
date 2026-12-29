@@ -5,8 +5,10 @@ import { showPinned, showAccuracyNotes, showFunctionReport } from '../js/panels-
 import { showGlobals, showLinkage, showIl2cpp, showTypes as showArmTypes } from '../js/tools-base.js';
 import { showTools, showTypes, showStructRecover, parseDebuggerArgument } from '../js/tools.js';
 import { closeAllSheets } from '../js/ui.js';
-import { sectionIndexRow } from '../js/ui/product-base.js';
+import { sectionIndexRow, openProductSection } from '../js/ui/product-base.js';
 import { setLang } from '../js/i18n.js';
+import { showSections } from '../js/ui/panels/file.js';
+import { App } from '../js/app.js';
 
 function installMiniDom(lang = 'ja') {
   const prev = {
@@ -470,4 +472,59 @@ describe('Explorer section sizes', () => {
     const huge = sectionIndexRow({ ...item, region:{ zerofill:true, declaredSize:9007199254740993n } }, () => {});
     assert.match(huge.querySelector('.ui-section-size-pair').title, /9007199254740993 B/);
   });
+});
+
+it('REG-SECTION-DETAIL: Product row opens Code, zero-fill displays VM bytes but cannot jump', () => {
+  env = installMiniDom('en');
+  const code = { id:'code', name:'__TEXT.__text', section:'__text', vmAddr:0x1000n, fileOffset:0x80n, size:64n, declaredSize:64n, exec:true };
+  const bss = { id:'bss', name:'__DATA.__bss', section:'__bss', vmAddr:0x2000n, fileOffset:0n, size:0n, declaredSize:2048n, zerofill:true };
+  const unmapped = { id:'strings', name:'.shstrtab', vmAddr:0n, fileOffset:0x100n, size:32n, declaredSize:32n, mapped:false };
+  const raw = { id:'raw', vmAddr:0n, fileOffset:0n, size:0x200n, declaredSize:0x200n };
+  const slice = { regions:[code, bss, unmapped] };
+  const info = { size:raw.size, raw, slices:[slice] };
+  const called = [];
+  const app = {
+    store:{ get: (key) => key === 'fileInfo' ? info : null },
+    currentSlice: () => slice,
+    selectRegion: (r, opts) => called.push(['select', r.id, opts?.silent ?? null]),
+    goToFileOffset: App.prototype.goToFileOffset,
+    setMode: (mode, opts) => called.push(['mode', mode, opts.remember]),
+    goToAddress: (offset, opts) => {
+      called.push(['offset', offset, opts.history]);
+      // Model the Product jump's VA route for the same number, which could
+      // select mapped data instead of retaining the explicitly selected raw file.
+      if (offset === unmapped.fileOffset && opts.history !== false) called.push(['wrong-mapped-section']);
+    },
+  };
+  const router = { navigate: (path) => (called.push(['route', path]), true) };
+  const open = () => showSections(app, { openRegion: (r) => openProductSection(app, router, r) });
+  const row = (text) => env.overlays.querySelectorAll('li').find((r) => r.textContent.startsWith(text));
+  open();
+  assert.match(row('__bss').textContent, /File: 0 bytes.+VM: 2\.00 KB/);
+  assert.equal(row('__bss').getAttribute('role'), null);
+  row('__bss').click();
+  assert.deepEqual(called, []);
+  row('__text').click();
+  assert.deepEqual(called, [['select','code',true],['route','/code/4096']]);
+  closeAllSheets(); called.length = 0;
+  open();
+  assert.match(row('.shstrtab').textContent, /File offset: 0x00000100/i);
+  row('.shstrtab').click();
+  assert.deepEqual(called, [['route','/code'],['select','raw',true],['mode','hex',false],['offset',0x100n,false]]);
+  closeAllSheets(); called.length = 0;
+  open();
+  row('Whole file').click();
+  const wholeFile = [['route','/code'],['select','raw',true],['mode','hex',false],['offset',0n,false]];
+  assert.deepEqual(called, wholeFile);
+  assert.equal(openProductSection(app, router, { ...unmapped, fileOffset:raw.size }), false);
+  assert.equal(openProductSection(app, router, bss), false);
+  assert.deepEqual(called, wholeFile);
+  called.length = 0;
+  app.goToFileOffset(0x84n);
+  assert.deepEqual(called, [['select','raw',true],['mode','hex',false],['offset',0x84n,true]],
+    'legacy caller still initializes raw mode and records its original history entry');
+  closeAllSheets(); called.length = 0;
+  showSections(app);
+  row('__text').click();
+  assert.deepEqual(called, [['select','code',null]], 'legacy caller still selects without Product routing');
 });

@@ -1003,6 +1003,13 @@ bool pass_flatten_early_return_else(StructCtx& ctx, const AVec<WorkRec>& rs, AVe
 // Pass 15b: bare backward-goto loop structurer (`do-while`, `while(1)`, `while(c)`)
 // ============================================================================
 bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  // REG-LOOP-BRACELESS (wasm-refine-metrics.test.mjs, Lane 3): in
+  // "if (flag)\nif (x < 10) goto L;" the first if owns the second
+  // regardless of indentation. Moving it to a loop test leaves a dangling if.
+  const auto has_parent = [&](uint32_t idx) {
+    while (idx && rs[idx - 1u].blank) --idx;
+    return idx && is_braceless_ctrl(rs[idx - 1u].code);
+  };
   AVec<LabelRefCount> refs;
   collect_goto_ref_counts(ctx.arena, rs, refs);
 
@@ -1019,11 +1026,11 @@ bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
     uint8_t ind = first.indent;
     uint8_t lbl_ind = rs[i].indent;
     if (!(lbl_ind == ind || (lbl_ind == 0u && ind == ctx.min_ind))) continue;
-    if (is_preceded_by_braceless_parent(rs.data, i)) continue;
+    if (has_parent(i)) continue;
 
     // Pattern C: `L: if (c) { <body> goto L; }` (NO trailing else) -> `while (c) { <body> }`
     if (starts_with_if_paren(first.code) && first.code.p[first.code.n - 1u] == '{' &&
-        !is_preceded_by_braceless_parent(rs.data, body_start)) {
+        !has_parent(body_start)) {
       int32_t close = find_block_close(rs.data, rs.len, body_start);
       if (close > static_cast<int32_t>(body_start) + 1) {
         uint32_t uclose = static_cast<uint32_t>(close);
@@ -1038,7 +1045,7 @@ bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
           if (last_stmt > static_cast<int32_t>(body_start) &&
               rs[last_stmt].indent == static_cast<uint8_t>(ind + 1u) &&
               match_goto_stmt(rs[last_stmt].code, &gl) && gl.eq(lbl) &&
-              !is_preceded_by_braceless_parent(rs.data, static_cast<uint32_t>(last_stmt))) {
+              !has_parent(static_cast<uint32_t>(last_stmt))) {
             uint32_t ulast = static_cast<uint32_t>(last_stmt);
             bool safe = !has_uncaptured_break_or_continue(rs.data, body_start + 1u, ulast, true, true) &&
                         !has_external_entry_into_range(rs.data, rs.len, body_start + 1u, ulast);
@@ -1093,7 +1100,7 @@ bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
       if (bd == 0 && rs[j].indent == ind && j > body_start) {
         IfJumpMatch ij;
         if (match_if_goto(rs.data, rs.len, j, ind, &ij) && ij.target.eq(lbl) &&
-            !is_preceded_by_braceless_parent(rs.data, j)) {
+            !has_parent(j)) {
           uint32_t after_ij = ij.end_idx + 1u;
           while (after_ij < rs.len && rs[after_ij].blank) ++after_ij;
           if (after_ij < rs.len && starts_with_kw(rs[after_ij].code, "else")) {
@@ -1107,7 +1114,7 @@ bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
           break;
         }
         Str gl;
-        if (match_goto_stmt(c, &gl) && gl.eq(lbl) && !is_preceded_by_braceless_parent(rs.data, j)) {
+        if (match_goto_stmt(c, &gl) && gl.eq(lbl) && !has_parent(j)) {
           match_idx = static_cast<int32_t>(j);
           match_end = j;
           is_do_while = false;

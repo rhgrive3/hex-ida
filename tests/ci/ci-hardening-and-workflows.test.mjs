@@ -154,6 +154,11 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   const reg = read('.github/workflows/test-registry.yml');
   assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
   assert.match(reg, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+  const fullJob = reg.split(/^  pr-full:$/m)[1]?.split(/^  \S/m)[0];
+  assert.ok(fullJob, 'the pr-full registry job must exist');
+  assert.match(fullJob, /command -v wasm-opt[\s\S]*?install .*binaryen/);
+  assert.match(fullJob, /HEX_CI_WASM_INVENTORY:[\s\S]*?node scripts\/build-wasm\.mjs[\s\S]*?run-registry\.mjs --lane pr-full/,
+    'REG-PR-FULL-WASM: source changes must run against rebuilt WASM before the generated train lands');
   const browserJob = reg.split(/^  browser:$/m)[1]?.split(/^  \S/m)[0];
   assert.ok(browserJob, 'the browser registry job must exist');
   assert.match(browserJob, /^        run: npm run userscript:build\n[\s\S]*?^        run: node tools\/validation\/run-registry\.mjs --lane browser\b/m,

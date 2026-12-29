@@ -24,7 +24,7 @@ import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
   quickPatchAt,
 } from '../tools.js';
-import { findGlobals, importList } from '../linkage.js';
+import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
@@ -60,7 +60,7 @@ import * as explorerIndex from './explorer-index.js';
 import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
-import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIndexChange, resultCountText } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import {
   probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
@@ -81,6 +81,7 @@ import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
+import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
 import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
@@ -252,7 +253,7 @@ const { addrHex, parseAddress, sizeText } = formatMod;
 function isExplicitAddressOrExpr(q) {
   const s = String(q || '').trim();
   if (!s) return false;
-  if (/^0x[0-9a-f]+$/i.test(s) || /^sub_[0-9a-f]+$/i.test(s)) return true;
+  if (/^(?:#\d+|\d+d)$/i.test(s) || /^0x[0-9a-f]+$/i.test(s) || /^sub_[0-9a-f]+$/i.test(s)) return true;
   if (/^[0-9a-f]{6,16}$/i.test(s) && /[0-9]/.test(s)) return true;
   if (/[+-]/.test(s) && /^(?:(?:0x[0-9a-f]+|[0-9a-f]{6,16})\s*[+-]\s*(?:0x[0-9a-f]+|\d+)|[A-Za-z_$][\w$]*(?:(?:::|\.|->)[\w$]+)*\s*(?:\+\s*(?:0x[0-9a-f]+|\d+)|-\s*0x[0-9a-f]+))$/i.test(s)) return true;
   return false;
@@ -514,6 +515,7 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
   if (!routeContext?.replace && !routeContext?.historyNavigation && route.fullPath !== '/code') {
     router?._onUserNavigation?.();
   }
+  if (!routeContext?.replace) router?._onScreenChange?.();
   if (id === 'code') {
     if (route.params?.address) {
       navAddr = safeNonNegativeBigInt(route.params.address);
@@ -641,6 +643,19 @@ export function functionVarNames(app, funcAddr) {
     if (typeof k === 'string' && k.startsWith(prefix) && v) out.set(k.slice(prefix.length), String(v));
   }
   return out;
+}
+
+// REG-SAVED-PROTOTYPE-READBACK (ipad-comfort): a saved "int f(int x)"
+// may legitimately be rendered with ABI variable a1. Show the actual user
+// annotation separately; replacing identifiers in generated code could rename
+// a struct member, a helper parameter or a different local.
+export function savedPrototypeNotice(app, addr) {
+  const proto = resolveUserFunctionPrototype(app?.notes?.types, addr, null);
+  if (!proto?.signature) return null;
+  const row = h('p', 'ui-user-prototype');
+  row.append(h('span', null, text('保存した宣言：', 'Saved declaration: ')),
+    h('code', null, proto.signature));
+  return row;
 }
 
 // REG-DEVICE-DWARF (dwarf-and-rename-wiring): pass only the current
@@ -1134,8 +1149,25 @@ function collectFrequentFunctions(app, limit = 5) {
   return out.slice(0, limit);
 }
 
+/*
+ * What the automatic analysis itself is doing, in one line.
+ * REG-MISSION-NOT-PROGRESS (tests/mission.test.mjs): on a phone the checklist
+ * stood where the progress bar had been and read "進捗 1 / 6", so a finished
+ * analysis looked stuck. The checklist names itself and this line stands by it.
+ */
+export function analysisStateText(app) {
+  const model = app?.store?.get?.('autoAnalysisStatus');
+  if (model?.running) return text('解析: 実行中', 'Analysis: running');
+  // The reason ("途中まで: 文字列の参照") is already worded by the model.
+  if (model?.partial || model?.failed) return text('解析: ', 'Analysis: ') + model.text;
+  if (model?.cancelled) return text('解析: 停止しました', 'Analysis: stopped');
+  if (model?.done) return text('解析: 完了', 'Analysis: finished');
+  return text('解析: まだ始まっていません', 'Analysis: not started');
+}
+
 export function buildMissionSection(app, router, { signal = null } = {}) {
   const wrap = h('div', 'ui-quickstart-section ui-mission');
+  let shownState = '';
   const render = () => {
     const steps = missionSteps(app);
     // A direct visit starts from the file. Don't ask for a goal retroactively
@@ -1147,7 +1179,8 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
       Object.assign(open, { ja: '関数を開く', en: 'Open a function' });
     }
     const doneCount = steps.filter((x) => x.done).length;
-    const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
+    const heading = h('h3', 'ui-quickstart-heading', text(`調べ方の手順 ${doneCount} / ${steps.length}`, `Guide: step ${doneCount} / ${steps.length}`));
+    const state = h('p', 'ui-mission-analysis', shownState = analysisStateText(app));
     const list = h('ul', 'ui-mission-steps');
     const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
@@ -1168,7 +1201,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
         : h('span', 'ui-mission-label', label));
       list.append(li);
     }
-    wrap.replaceChildren(heading, list);
+    wrap.replaceChildren(state, heading, list);
   };
   render();
   let mounted = false;
@@ -1195,6 +1228,10 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   };
   bindNotesSub();
   const unsubBookmarks = app?.bookmarks?.subscribe?.(refresh) || null;
+  // The model is new on every progress tick; its one line is not.
+  const unsubAnalysis = app?.store?.subscribe?.((_state, patch) => {
+    if (patch && 'autoAnalysisStatus' in patch && analysisStateText(app) !== shownState) refresh();
+  }) || null;
   const onNotesAttached = () => {
     if (cleaned) return;
     bindNotesSub();
@@ -1210,6 +1247,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     win?.removeEventListener?.('hashchange', refresh);
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
     if (typeof unsubBookmarks === 'function') unsubBookmarks();
+    if (typeof unsubAnalysis === 'function') unsubAnalysis();
   };
   doc?.addEventListener?.('hex:mission', refresh);
   doc?.addEventListener?.('hex:notes-attached', onNotesAttached);
@@ -1435,14 +1473,24 @@ function installViewportBridge() {
 }
 
 function recentQueriesKey(app) {
-  const file = app?.store?.get?.('fileInfo');
-  const id = file?.name || file?.path || 'global';
-  return `hex.ui.recentQueries:${String(id).slice(0, 80)}`;
+  const id = app?.backend?.binaryId;
+  return id ? `hex.ui.recentQueries:v2:${id}` : null;
 }
 
+// Before the content identity is ready, keep queries on the File object only.
+const pendingQueries = new WeakMap();
 function recentQueries(app) {
   try {
-    const parsed = JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]');
+    const key = recentQueriesKey(app);
+    const file = app?.store?.get?.('file');
+    const pending = file && pendingQueries.get(file);
+    if (!key) return pending || [];
+    let parsed = JSON.parse(sessionStorage.getItem(key) || '[]');
+    if (pending) {
+      parsed = [...pending, ...(Array.isArray(parsed) ? parsed : []).filter(q => !pending.some(p => p.query === q?.query && p.id === q?.id))].slice(0, 6);
+      sessionStorage.setItem(key, JSON.stringify(parsed));
+      pendingQueries.delete(file);
+    }
     return Array.isArray(parsed)
       ? parsed.map(normalizeInvestigation).filter((item) => item.query)
       : [];
@@ -1462,7 +1510,10 @@ function rememberQuery(query, app) {
   const dedupKey = (item) => `${item.id ?? ''}\0${item.query}`;
   const key = dedupKey(investigation);
   const next = [investigation, ...recentQueries(app).filter((item) => dedupKey(item) !== key)].slice(0, 6);
-  try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
+  const storageKey = recentQueriesKey(app);
+  const file = app?.store?.get?.('file');
+  if (!storageKey) { if (file && typeof file === 'object') pendingQueries.set(file, next); return; }
+  try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
 }
 
 function goalPresetButton(preset, cls, onClick) {
@@ -2351,7 +2402,19 @@ export function classItems(app, query) {
   return list;
 }
 
+/**
+ * True while the class list can be missing rows, so that its length is a floor.
+ * REG-INDEX-RESULT-COUNT (tests/issue-bainary-L5-canonical-counts.test.mjs):
+ * C++ classes join when the automatic analysis ends, and a list cut at the
+ * limit of the RTTI reader (50,000 classes) stays cut afterwards.
+ */
+export function classesIncomplete(app) {
+  if (app.getAutoAnalysisState?.()?.staged?.status === 'running') return true;
+  try { return app.v6Workbench?.getCxxRtti?.()?.truncated === true; } catch { return true; }
+}
+
 const EMPTY_DATA_LIST = Object.freeze([]);
+const DATA_GLOBAL_LIMIT = 400;
 let cachedDataRef = null;
 let cachedDataEntities = null;
 
@@ -2387,7 +2450,8 @@ function getDataEntities(app) {
 
   if (app.symbols) {
     try {
-      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: 400 });
+      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: DATA_GLOBAL_LIMIT });
+      if (globals.length >= DATA_GLOBAL_LIMIT) Object.defineProperty(items, 'atLeast', { value: true });
       for (const g of globals) {
         if (!g) continue;
         const name = g.readable || (g.addr != null ? addressText(g.addr) : 'global');
@@ -2545,6 +2609,7 @@ export function dataItems(app, query) {
   const all = getDataEntities(app);
   if (!q) return all;
   const list = [];
+  if (all.atLeast) Object.defineProperty(list, 'atLeast', { value: true });
   const seenGlobalAddrs = new Set();
   for (const item of all) {
     if (item.normalizedName.includes(q)) {
@@ -2641,19 +2706,23 @@ function getExternalEntities(app) {
   if (Array.isArray(symbols?.imports)) {
     for (const imp of symbols.imports) addImport(imp, true);
   }
-  if (symbols?.symbolCount && typeof symbols.symbolList === 'function') {
-    for (const imp of importList(symbols, typeof program?.callCountOf === 'function' ? program : null)) addImport(imp, true);
-  }
+  const inventory = symbols?.symbolCount && typeof symbols.symbolList === 'function'
+    ? importInventory(symbols, typeof program?.callCountOf === 'function' ? program : null)
+    : null;
+  for (const imp of inventory?.imports ?? []) addImport(imp, true);
   cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, imports:symbols?.imports,
     importsSnap:snapshotCollection(symbols?.imports), descriptorImports,
     descriptorSnap:snapshotCollection(descriptorImports), program, isJapanese };
-  cachedExternalItems = items;
-  return items;
+  cachedExternalItems = { items, indexMayBeLimited: !!inventory?.mayBeLimited };
+  return cachedExternalItems;
 }
 
 export function externalItems(app, query, library = null) {
+  return filterExternalItems(getExternalEntities(app).items, query, library);
+}
+
+function filterExternalItems(all, query, library) {
   const q = String(query || '').trim().toLowerCase();
-  const all = getExternalEntities(app);
   if (library != null) return all.filter(item => item.library === library && item.normalizedName.includes(q));
   if (!q) return all;
   const list = [];
@@ -2824,6 +2893,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
     filterBar.append(allChip, savedChip, editedChip, libraryChip, sortSelect);
     controls.append(filterBar);
   }
+  // Do not eagerly read file bytes while scrolling the virtual index.
+  if (scope === 'data') controls.append(uiButton(text('初期値を見る', 'Show initial values'), {
+    cls:'ui-secondary-action', onClick:() => requireFile(app, () => showGlobals(app)),
+  }));
   s.body.append(controls);
   const content = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(content);
@@ -2954,6 +3027,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
       content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
       return;
     }
+    // REG-INDEX-RESULT-COUNT (tests/ui/phone-status.browser.mjs): a class
+    // search for "Layer" listed its hits without saying how many. Functions
+    // state the total in the pager line, so only a search repeats it here.
+    const query = search.value.trim();
+    const counted = page ? (query && Number.isSafeInteger(page.total) ? page.total : null) : items.length;
+    if (counted != null) {
+      const atLeast = items.atLeast === true || (page != null && getCanonicalCounts(app).functions.countState !== 'complete');
+      const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
+      note.setAttribute('role', 'status');
+      if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
+      content.append(note);
+    }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     if (scope === 'functions') {
       // Column titles sort the table, like any list with columns.
@@ -3008,7 +3093,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     pendingVirtualState = null;
     void update();
   }, 25);
-  const update = async () => {
+  if (scope === 'functions') search.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || indexSearch.composing || filterMode !== 'all') return;
+    const submitted = search.value.trim();
+    if (!submitted) return;
+    event.preventDefault();
+    indexSearch.cancel();
+    queryOffset = 0; pageLimit = pageSize; pendingVirtualState = null;
+    void update(submitted);
+  });
+  const update = async (submitted = null) => {
     if (disposed) return;
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
@@ -3182,6 +3276,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
         const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, excludeSet });
         if (!current()) return;
+        // Never open an earlier query if the user typed while the index yielded.
+        if (submitted === q && search.value.trim() === q && items.length === 1
+            && items.queryPage?.total === 1 && items.queryPage.offset === 0 && items[0]?.addr != null) {
+          openAddressTarget(app, router, items[0].addr);
+          return;
+        }
         let hiddenCount = Number(items?.hiddenCount || 0);
         const libraryLabel = (addrBig) => {
           const info = library?.byAddr?.get(addrBig.toString());
@@ -3293,7 +3393,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     };
     if (scope === 'external') {
       const library = route.query.get('library');
-      const items = externalItems(app, q, library);
+      const external = getExternalEntities(app);
+      const items = filterExternalItems(external.items, q, library);
       // On a narrow table every system library would read "/System/Library/…":
       // the folder is its own span so the file name can stand alone there.
       const namedPath = (row, name) => {
@@ -3331,6 +3432,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
         header.append(back, label);
         content.prepend(header);
       }
+      // REG-IMPORT-LIMIT-LABEL: descriptor rows are not capped here; the
+      // supplementary symbol-index pass is bounded and may have missed rows.
+      if (external.indexMayBeLimited) content.prepend(h('p', 'ui-sub ui-import-limit', text(
+        '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
+        'The supplemental import index reached a limit. Some imports may be missing.',
+      )));
       return;
     }
     if (scope === 'strings') {
@@ -3380,7 +3487,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'classes') {
       try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
-      const items = classItems(app, q);
+      let items = classItems(app, q);
       // REG-RELOAD-CLASSES (tests/reload-resume.test.mjs): right after a reload
       // "No class information" was shown for a file with 13,000 classes.
       const reading = app.classInfoPending?.() === true;
@@ -3389,6 +3496,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         content.replaceChildren(loadingState(text('クラスの情報を読み直しています…', 'Reading the class information again…')));
         return;
       }
+      if (reading || classesIncomplete(app)) items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
@@ -3497,7 +3605,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     void update();
   };
   document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
-  const unsubIndex = scope === 'functions' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
+  const unsubIndex = scope === 'functions' || scope === 'classes' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external' || scope === 'strings';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
@@ -4859,7 +4967,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     markMission(app, 'read-pseudo');
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
       initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
-    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, foldBar, code);
+    const savedProto = savedPrototypeNotice(app, addr);
+    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, ...(savedProto ? [savedProto] : []), foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
@@ -5326,7 +5435,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
-        code.before(findBar.root);
+        const savedProto = savedPrototypeNotice(app, addr);
+        code.before(findBar.root, ...(savedProto ? [savedProto] : []));
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
         // The screen's own style pass can decline where the worker's did not.
@@ -6881,7 +6991,29 @@ function renderDiff(app,router,routeContext = {}) {
   return {root:s.root,dispose:()=>{disposeVirtual();compareScope.abort('diff-route-disposed');fallbackRouteController?.abort('diff-route-disposed');}};
 }
 
-function renderAdvanced(app) {
+// REG-SECTION-DETAIL: selecting a region only updates the legacy viewer.
+// Advanced is a separate Product screen; open its Code route as well.
+export function openProductSection(app, router, region) {
+  if (!region || region.zerofill === true || !(region.size > 0n)) return false;
+  if (region.id === 'raw' || isUnmappedFileRegion(region)) {
+    const offset = region.id === 'raw' ? 0n : safeNonNegativeBigInt(region.fileOffset);
+    if (offset == null) return false;
+    const raw = app.store?.get?.('fileInfo')?.raw;
+    if (!raw || !(offset < raw.size)) return false;
+    const opened = router.navigate('/code');
+    if (!opened && router.current?.route?.id !== 'code') return false;
+    // The Code route is already open. A history-producing App jump would
+    // reinterpret this file offset as a VA when the numbers happen to overlap.
+    app.goToFileOffset(offset, { history: false });
+    return true;
+  }
+  const address = safeNonNegativeBigInt(region.vmAddr);
+  if (!regionHasFileBackedBytesAt(region, address)) return false;
+  app.selectRegion(region, { silent: true });
+  return router.navigate('/code/' + address.toString());
+}
+
+function renderAdvanced(app, router) {
   const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced' });
   if (!app.store?.get?.('fileInfo')) {
     s.body.append(noFileState(app));
@@ -6891,9 +7023,10 @@ function renderAdvanced(app) {
   const groups = [
     [text('ファイル', 'File'), [
       { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
-      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
+      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
       { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
+      ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
       { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
@@ -6948,7 +7081,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
-  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力を表示しています（不要な型変換だけ省いています）。', 'Formatting exceeded its work budget. Showing the original engine output. Only redundant casts are removed.']],
   [/^wasm-style-skipped:engine-error$/, () => ['整形の途中でエンジンが止まったため、整形前の出力を表示しています。', 'The engine stopped while formatting. Showing its output before formatting.']],
   [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中の変数宣言を安全に整形できないため、整形前の出力を表示しています。', 'A variable declared inside a block cannot be formatted safely. Showing the output before formatting.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
@@ -7065,11 +7198,26 @@ export function pickLandingFunction(app, { sample = false } = {}) {
  */
 const menuIcon = (name) => uiIcon(name, { size: 18, cls: 'menu-icon' });
 
-function addressIsMapped(app, addr) {
-  try {
-    const target = BigInt(addr);
-    return (app.store.get('regions') || []).some((r) => r.size > 0n && target >= r.vmAddr && target < r.vmAddr + r.size);
-  } catch { return false; }
+function byteRegionForJump(app, addr) {
+  const current = app.store.get('currentRegion');
+  return regionHasFileBackedBytesAt(current, addr) ? current
+    : fileBackedRegionForAddress(app.store.get('regions') || [], addr);
+}
+
+export function instructionStartForMisalignedJump(app, region, addr, mode) {
+  if (mode !== 'asm' || !region?.exec || region.disasm === false) return null;
+  const cap = region.capability ?? app.backend?.platformInfo?.capability ?? app.backend?.legacyInfo?.capability;
+  const width = cap && Object.hasOwn(cap, 'fixedInstructionSize') ? cap.fixedInstructionSize
+    : app.store.get('currentRegion')?.id === region.id ? app.viewer?.fixedInstructionSize?.() : null;
+  if (!Number.isSafeInteger(width) || width < 2) return null;
+  const offset = addr - BigInt(region.vmAddr);
+  if (offset < 0n || offset >= BigInt(region.size)) return null;
+  const delta = offset % BigInt(width);
+  return delta === 0n ? null : addr - delta;
+}
+function explainInstructionStart(start) {
+  toast(text(`命令の途中です。先頭は ${addressText(start)} です。バイト位置は16進表示で開けます。`,
+    `Inside an instruction starting at ${addressText(start)}. Use Hex for the exact byte.`));
 }
 
 /*
@@ -8166,6 +8314,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       }
       return hits;
     },
+    engineEntry: cocosSearchEntry,
     recentNavEntries,
     hasVirtualTree,
     ja,
@@ -8214,10 +8363,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     go.textContent = goLabel(kind);
     form.dataset.intent = kind;
   };
+  // REG-OMNIBOX-DISMISS (tests/ui/issue-bainary-L3-omnibox.test.mjs): Escape
+  // during IME composition was ignored, and the emptied field then opened the
+  // recent places. The list stays closed until that key press is over.
+  let escaping = false;
+  input.addEventListener('keyup', () => { escaping = false; });
+  input.addEventListener('compositionstart', () => { escaping = false; });
   input.addEventListener('input', () => {
     dropdownSerial++;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
+    if (escaping) { hideResults(); refreshHint(); return; }
     // Keep the previous results on screen (marked stale) until the debounced
     // refresh replaces them: clearing them on every keystroke made the list
     // blink and re-laid it out twice per key. A stale list is not actionable
@@ -8247,16 +8403,32 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
     if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
   });
-  input.addEventListener('focus', () => { scheduleDropdown(); });
+  // Coming back to the window restores the focus, not the wish for the list.
+  let leftWindow = false;
+  input.addEventListener('focus', () => {
+    escaping = false;
+    if (leftWindow) { leftWindow = false; return; }
+    scheduleDropdown();
+  });
+  input.addEventListener('click', () => { if (results.hidden) scheduleDropdown(); });
   // Keep the selected row until submit, just as option clicks keep focus.
   // Any other blur (including iPad Done) must clear even a fresh list.
   go.addEventListener('mousedown', (event) => { event.preventDefault(); });
   input.addEventListener('blur', hideResults);
+  input.addEventListener('blur', () => { leftWindow = document.hasFocus?.() === false; });
   input.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229) {
+      // The key also cancels the composition: leave that to the browser.
+      if (event.key === 'Escape' || event.code === 'Escape') { hideResults(); escaping = true; }
+      return;
+    }
+    escaping = false;
     if (event.key === 'Escape') {
+      const editing = !results.hidden && input.value.trim();
       if (!results.hidden) { event.preventDefault(); hideResults(); }
-      else { input.blur(); }
+      // On a phone the focused field covers the title. With nothing typed
+      // there is nothing to go on editing, so one press gives it back.
+      if (!editing) input.blur();
       return;
     }
     if (event.key === 'Tab') {
@@ -8273,9 +8445,14 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
   });
   const onDocPointerDown = (event) => {
-    if (!form.contains(event.target)) hideResults();
+    if (form.contains(event.target)) return;
+    hideResults();
+    // iOS keeps the focus in a field when plain text is tapped, and with it
+    // the field over the title.
+    if (document.activeElement === input) input.blur();
   };
-  document.addEventListener('pointerdown', onDocPointerDown);
+  // Capture: a surface that stops the event is outside all the same.
+  document.addEventListener('pointerdown', onDocPointerDown, true);
 
   let submitSerial = 0;
   let submitController = null;
@@ -8331,7 +8508,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     cancelPendingSubmit();
     unsubscribeSearch?.();
     hideResults();
-    document.removeEventListener('pointerdown', onDocPointerDown);
+    document.removeEventListener('pointerdown', onDocPointerDown, true);
     window.removeEventListener('resize', onViewportOmniboxSync);
     window.removeEventListener('scroll', onViewportOmniboxSync);
     window.removeEventListener('orientationchange', onViewportOmniboxSync);
@@ -8340,7 +8517,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     narrow?.removeEventListener?.('change', setPlaceholder);
     form.remove();
   };
-  return { input, refreshLanguage, destroy };
+  // REG-OMNIBOX-DISMISS: Back or a link to Code left the list over the new
+  // screen (Code takes no focus), and an Enter still being resolved could
+  // move the reader away from the screen they had chosen meanwhile.
+  const dismiss = () => {
+    cancelPendingSubmit();
+    hideResults();
+    if (document.activeElement === input) input.blur();
+  };
+  return { input, refreshLanguage, dismiss, destroy };
 }
 
 /**
@@ -9012,6 +9197,9 @@ export function installProductUI(app, { beforeStart } = {}) {
                 app.viewer?.selectAddressWhenReady?.(target, {
                   onApplied: (row) => app.store.set({ selectedRow: row }),
                 });
+              } else {
+                const start = instructionStartForMisalignedJump(app, region, target, app.viewer?.mode);
+                if (start != null) explainInstructionStart(start);
               }
             }
           } catch { recordFallback('product-base:catch_L6042'); } finally { routingCodeAddress = false; }
@@ -9036,7 +9224,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       else if (route.route.id === 'function') view = renderFunctionWorkspace(app, router, route, routeContext);
       else if (route.route.id === 'results' || route.route.id === 'finding') view = renderResults(app, router, route);
       else if (route.route.id === 'diff') view = renderDiff(app, router, routeContext);
-      else if (route.route.id === 'advanced') view = renderAdvanced(app);
+      else if (route.route.id === 'advanced') view = renderAdvanced(app, router);
       else view = renderSecondaryRoute(app, router, route, routeContext);
       routeHost.append(view.root);
       updateScreenTitle(view.root);
@@ -9051,6 +9239,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     },
   });
   router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };
+  // Assigned after the router starts; the first screen has nothing to dismiss.
+  let commandCenter = null;
+  router._onScreenChange = () => commandCenter?.dismiss();
   const saveErrorBadge = h('span', 'ui-chrome-save-error status-save-error');
   saveErrorBadge.setAttribute('role', 'status');
   saveErrorBadge.setAttribute('aria-live', 'polite');
@@ -9110,9 +9301,16 @@ export function installProductUI(app, { beforeStart } = {}) {
     app.goToAddress = function goToAddressAndShowCode(addr, options = {}) {
       // Route user-requested jumps through ProductRouter even when already on /code
       // so browser Back/Forward and App.navigation stay unified.
-      if (options?.history !== false && !routingCodeAddress && router.current && addressIsMapped(app, addr)) {
+      const region = options?.history !== false && !routingCodeAddress && router.current && byteRegionForJump(app, addr);
+      if (region) {
         try {
           const targetBig = BigInt(addr);
+          const sameRegion = app.store.get('currentRegion')?.id === region.id;
+          // Generic /code jumps restore the saved mode after a forced Assembly tab
+          // or automatic Hex data landing. Validate the view the router will open.
+          const mode = sameRegion && !autoAsmForRoute && !autoHexForData ? app.viewer?.mode : app.preferredMode;
+          const start = !options?.preferPseudocode && instructionStartForMisalignedJump(app, region, targetBig, mode);
+          if (typeof start === 'bigint') { explainInstructionStart(start); return false; }
           if (options?.preferPseudocode) {
             if (openAddressInPseudocode(app, router, targetBig, { functionStart: options.functionStart ?? null })) {
               if (options?.announce) this.flash?.(targetBig);
@@ -9128,7 +9326,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       return originalGoToAddress.call(this, addr, options);
     };
   }
-  const commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
+  commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
   const more = uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
     let hasVirtualTree = false;
@@ -9180,6 +9378,11 @@ export function installProductUI(app, { beforeStart } = {}) {
   actions.register('navigate.results', () => router.navigate('/results'));
   actions.register('function.label', (addr) => functionName(app, BigInt(addr)));
   actions.register('function.open', (addr, tab) => openAddressTarget(app, router, addr, { preferTab: tab }));
+  actions.register('function.visible-target', (owner) => {
+    const route = router.current;
+    if (owner !== app || (route?.route?.id !== 'function' && route?.route?.id !== 'code')) return undefined;
+    return commandFunctionTarget(app, route);
+  });
 
   const cleanupViewport = installViewportBridge();
   const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
@@ -9218,6 +9421,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     }
     const activeSheetEl = overlaysRoot()?.querySelector?.('.sheet:not(.parked)') || null;
     if (event.key === 'Escape' && activeSheetEl && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      // REG-NARROW-TOOLS: a menu over the inspector owns the first Escape.
+      if (event.defaultPrevented) return;
+      if (closeMenu()) { event.preventDefault(); return; }
       if (closeTopSheet()) {
         event.preventDefault();
         scheduleFocusRestore();
@@ -9299,7 +9505,11 @@ export function installProductUI(app, { beforeStart } = {}) {
       actions.run('command.focus');
       return;
     }
-    if (interactiveControl) return;
+    // A pointer click on the Flow/Pseudocode tab leaves that tab focused.
+    // B still bookmarks this function; retain native text and control keys elsewhere.
+    const bookmarkFromTab = key === 'b' && !event.shiftKey
+      && target?.closest?.('[data-screen="function"] [role="tab"]');
+    if (interactiveControl && !bookmarkFromTab) return;
     const curRoute = router.current;
     const routeId = curRoute?.route?.id;
     if (routeId !== 'code' && routeId !== 'function') return;
@@ -9468,6 +9678,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     currentSheet:openSheetTag,
     openPicker:() => actions.run('file.open'),
     openSheet:(sheet) => reopenClassSheet(app, sheet),
+    didNavigate:() => userNavigatedSinceFileOpen,
     onSettled:() => queueMicrotask(() => { syncDeltaStrip(); tryLandOnFirstFunction(); }),
   });
   if (typeof beforeStart === 'function') beforeStart({ router, actions });
@@ -9524,7 +9735,11 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubLandingStore = app.store?.subscribe?.((_state, patch) => {
     if (pendingLanding && patch && ('symbolsReady' in patch || 'symbolsGen' in patch)) tryLandOnFirstFunction();
   }) || null;
+  let openedFile = null;
   const onFileOpened = (event) => {
+    const file = app.store.get('file');
+    const switched = file !== openedFile;
+    openedFile = file;
     closeAllSheets();
     autoHexForData = false;
     autoAsmForRoute = false;
@@ -9535,7 +9750,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
-    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) router.navigate('/code');
+    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) {
+      if (switched) router.resetFileHistory('/code');
+      else router.navigate('/code');
+    }
     pendingLanding = {
       epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),

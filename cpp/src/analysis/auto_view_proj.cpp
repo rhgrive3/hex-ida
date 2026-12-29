@@ -54,7 +54,7 @@ bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   if (nlen == 0 || nlen > len) return false;
   for (U i = 0; i <= len - nlen; ++i) {
     if (!hex::graphics::equal_bytes(s + i, needle, nlen)) continue;
-    const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]);
+    const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]) || hex::graphics::after_escape(s, len, i);
     const bool right_ok = (i + nlen == len) || !is_ident_char(s[i + nlen]);
     if (left_ok && right_ok) return true;
   }
@@ -219,9 +219,13 @@ Match classify_view_proj_name(const B* s, U len) {
   // REG-3D-WORDS (auto_graphics_text.hpp): names of other engines and of the
   // built-in matrices in a GLSL source. WorldToScreen stays a whole name
   // (myWorldToScreenHelper in test_auto_view_proj_native.cpp).
+  // REG-3D-PROSE (auto-graphics-words.test.mjs): without the word "matrix" these
+  // are everyday words, and an option text says "Choose the view projection of
+  // the map". They count only as a name (ViewProj), not with spaces.
   static constexpr hex::graphics::Phrase kPhrases[] = {
-      {"world to viewport", kKindWorldToScreen},
-      {"view projection", kKindViewProjMatrix}, {"view proj", kKindViewProjMatrix},
+      {"world.to.viewport", kKindWorldToScreen},
+      {"view projection matrix", kKindViewProjMatrix}, {"view proj matrix", kKindViewProjMatrix},
+      {"view.projection", kKindViewProjMatrix}, {"view.proj", kKindViewProjMatrix},
       {"mvp matrix", kKindViewProjMatrix},
       {"projection matrix", kKindProjectionMatrix}, {"proj matrix", kKindProjectionMatrix},
       {"projection matrices", kKindProjectionMatrix}, {"perspective matrix", kKindProjectionMatrix},

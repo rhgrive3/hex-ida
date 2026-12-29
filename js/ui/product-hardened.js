@@ -16,7 +16,7 @@ import { menu, toast } from '../ui.js';
 import { indexRowHeight } from './dense-rows.js';
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
-import { functionBreakdown, onFunctionIndexChange } from './canonical-counts.js';
+import { functionBreakdown, getCanonicalCounts, onFunctionIndexChange, resultCountText } from './canonical-counts.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
@@ -132,9 +132,10 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
   let pages = 0;
   let completeness = 'complete';
   let status = null;
+  let lastPage = null;
   while (true) {
     if (pages >= MAX_CANONICAL_PAGES || value.length >= MAX_CANONICAL_ITEMS) {
-      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status, displayLimited:completeness === 'complete' };
+      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status, page:lastPage, displayLimited:completeness === 'complete' };
     }
     const pageOptions = options?.continueScan === true
       ? (offset === 0 ? options : { ...options, continueScan:false })
@@ -203,8 +204,9 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
       }
     }
     pages += 1;
+    lastPage = page;
     if (result.completeness !== 'complete') completeness = 'partial';
-    if (next === null) return { value, completeness, status };
+    if (next === null) return { value, completeness, status, page };
     offset = next;
   }
 }
@@ -600,6 +602,7 @@ function indexSummary(app) {
   const root = h('div', 'ui-stack auto-index');
   const breakdown = h('p', 'ui-function-breakdown');
   let controller;
+  let split = null;
   const refreshCounts = async () => {
     controller?.abort();
     controller = new AbortController();
@@ -609,7 +612,7 @@ function indexSummary(app) {
     breakdown.textContent = functionBreakdown(app, null, text);
     try {
       const library = await libraryIndexFor(app, { signal });
-      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, library, text);
+      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, split = library, text);
     } catch (error) {
       if (!signal.aborted && error?.name !== 'AbortError') {
         breakdown.textContent += text(' · 内訳不明', ' · Breakdown unavailable');
@@ -621,6 +624,7 @@ function indexSummary(app) {
     const staged = state?.staged;
     const stages = staged?.stages;
     root.hidden = !stages || staged.status === 'idle';
+    const functions = getCanonicalCounts(app).functions;
     if (root.hidden) { last = ''; return; }
     if (staged.status === 'error' || Object.values(stages).some(stage => stage?.status === 'error')) {
       if (last !== 'error') root.replaceChildren(
@@ -649,7 +653,9 @@ function indexSummary(app) {
       let meta = progress[stage.status] || text('待機中', 'Waiting');
       if (stage.status === 'done' && Number.isFinite(count)) {
         meta = count.toLocaleString();
-        if (id === 'names' && stage.total) {
+        // REG-COUNT-GROWING: no share of a total that is still growing, and
+        // no second total beside the one above when functions came later.
+        if (id === 'names' && stage.total && !functions.inProgress && (!functions.discovered || functions.discovered === stage.total)) {
           const pct = Math.round((count / stage.total) * 100);
           meta += ` / ${stage.total.toLocaleString()} (${pct}%)`;
         }
@@ -686,7 +692,18 @@ function indexSummary(app) {
   void refreshCounts();
   const stopCounts = onFunctionIndexChange(app, refreshCounts);
   const stopUpdates = app.subscribeAutoAnalysis?.(update);
-  return { root, dispose() { controller?.abort(); stopCounts(); stopUpdates?.(); } };
+  // REG-COUNT-GROWING: the call graph added 21,206 functions within one stage,
+  // and this card said 153,492 for three seconds beside 174,698 elsewhere. The
+  // library split is not recomputed for a step that the next one replaces.
+  const stopSymbols = app.store?.subscribe?.((_state, patch) => {
+    if (!patch || !('symbolsGen' in patch || 'symbolsReady' in patch)) return;
+    if (!breakdown.hidden && getCanonicalCounts(app).functions.inProgress) {
+      controller?.abort();
+      breakdown.textContent = functionBreakdown(app, split, text);
+    } else void refreshCounts();
+    update(app.getAutoAnalysisState?.());
+  });
+  return { root, dispose() { controller?.abort(); stopCounts(); stopUpdates?.(); stopSymbols?.(); } };
 }
 
 function claimReasons(claim) {
@@ -1261,6 +1278,15 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     row.append(notice);
     return row;
   };
+  // REG-INDEX-RESULT-COUNT (tests/fe-sweep-r1-track-03.test.mjs): 12/12
+  // regions were read, but neither 142,505 strings nor the hits for "Layer"
+  // were stated. The filter that fills the page already counts them.
+  const countOf = (result, query) => {
+    const count = result.page?.total ?? result.status?.matchedCount;
+    if (!Number.isSafeInteger(count)) return null;
+    const atLeast = result.page?.total == null;
+    return { full:resultCountText(count, text, { query, atLeast }), short:resultCountText(count, text, { atLeast }) };
+  };
 
   let partialRow = null;
   const run = async (continueFrom = null) => {
@@ -1336,11 +1362,12 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       // REG-STRINGS-OPEN (tests/fe-sweep-r1-track-03.test.mjs): the list of a
       // 44 MB app stopped at 1/15 regions until a press, and the engine needs
       // one second for the rest. Show the first rows, then finish behind them.
+      const counted = countOf(result, filter.text);
       const goesOn = !continueFrom && result.completeness !== 'complete' && result.status?.canContinue !== false && engineRequired(app);
       const buildPartialNotice = () => {
         // A press would abort the scan it asks for.
         if (goesOn) return scanStatus(loadingState(text(`残りを調べています…（${scanned}/${total} 領域）`, `Scanning the rest… (${scanned}/${total} regions)`)));
-        const lead = epochNote + text(
+        const lead = epochNote + (counted ? counted.full + text('。', '. ') : '') + text(
           `一部の結果です（${scanned}/${total} 領域を走査済み）。未走査の領域に該当項目が存在しないとは限りません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
         );
@@ -1418,6 +1445,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       const nodes = [];
       if (result.completeness !== 'complete' && !result.displayLimited) {
         nodes.push(partialRow = buildPartialNotice());
+        if (counted) partialRow.dataset.resultCount = counted.short;
       } else if (total > 0) {
         // A finished scan is not a warning: muted hint, not the amber partial note.
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
@@ -1425,7 +1453,9 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         const limitNote = result.displayLimited
           ? text(` 最初の ${items.length} 件のみ表示しています。`, ` Showing only the first ${items.length} matches.`)
           : '';
-        nodes.push(h('p', doneNote.className, doneNote.text + limitNote));
+        const note = h('p', doneNote.className, (counted ? counted.full + ' · ' : '') + doneNote.text + limitNote);
+        if (counted) note.dataset.resultCount = counted.short;
+        nodes.push(note);
       }
       nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);

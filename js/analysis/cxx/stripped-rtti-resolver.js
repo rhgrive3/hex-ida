@@ -7,7 +7,8 @@
  * cache on 10,000+ class binaries.
  */
 
-import { orderSections, planSlots, typeReader, packedSlotWriter, slotReader, indexSlots, projectSlots, projectRankSlots, SLOT_PAGE_SIZE, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
+import { orderSections, planSlots, typeReader, packedSlotWriter, slotReader, indexSlots, projectSlots, projectRankSlots, SLOT_PAGE_SIZE, reindexSlots, compactOwners, generalOwners, closureName } from './auto-rtti-wasm.js';
+import { getEngineMode } from '../../core/hex-engine-bridge.js';
 import { demangleCxx } from '../../rtti.js';
 
 const DEFAULT_MAX_CLASSES = 50000;
@@ -279,6 +280,8 @@ function fastDemangleSimpleZts(clean) {
   return null;
 }
 
+const ITANIUM_NUMBER = /S[0-9A-Z]*_|T\d*_|E\d+_|[CD][0-5]E|L[a-z]n?\d+E/y;
+
 function fallbackExtractItaniumZts(clean) {
   const len = clean.length;
   if (len === 0) return null;
@@ -301,6 +304,15 @@ function fallbackExtractItaniumZts(clean) {
   let steps = 0;
   let hasSpecial = false;
   while (i < len && steps++ < 128 && parts.length < 12) {
+    // REG-RTTI-CLOSURE-NAME (tests/rtti-closure-names.test.mjs): S1_, T0_, E1_,
+    // C2E and Lj4E hold numbers that are not lengths. "...ES1_S3_E3$_0" gave
+    // the components "_", "_" and "_E3" instead of "$_0".
+    ITANIUM_NUMBER.lastIndex = i;
+    const number = ITANIUM_NUMBER.exec(clean);
+    if (number) {
+      i += number[0].length;
+      continue;
+    }
     const ch = clean.charCodeAt(i);
     if (ch >= 49 && ch <= 57) {
       let n = 0;
@@ -686,7 +698,7 @@ function demangleZtsRecord(rawZts, localCache) {
   if (result !== null) return result;
 
   const likelyUnsupported = clean.indexOf('IF') >= 0
-    || clean.indexOf('IZN') >= 0
+    || clean.indexOf('ZN') >= 0
     || clean.indexOf('$_') >= 0
     || clean.indexOf('Ul') >= 0;
 
@@ -699,6 +711,17 @@ function demangleZtsRecord(rawZts, localCache) {
       : demangleCxx(`_Z${clean}`);
     if (typeof demangled === 'string' && demangled.length > 0) {
       result = makeDemangledRecord(demangled, null, true, true);
+      localCache.set(rawZts, result);
+      return result;
+    }
+  }
+
+  // REG-RTTI-CLOSURE-NAME: demangleCxx cannot read a type inside a function.
+  // The engine can, and a manual tool must show the same class name.
+  if (likelyUnsupported && getEngineMode() !== 'js') {
+    const spelled = closureName(rawZts);
+    if (spelled !== null) {
+      result = { ...spelled, shared: true };
       localCache.set(rawZts, result);
       return result;
     }

@@ -20,7 +20,10 @@ test('R5-T05-1: TST with bitwise & preserves parentheses and 32-bit width', () =
   const out = idaStyleText(src).code;
   assert.doesNotMatch(out, /__hex_nzcv/);
   assert.doesNotMatch(out, /a1\s*&\s*0xff\s*==\s*0/, 'must not emit unparenthesized bitwise-& before ==');
-  assert.match(out, /if\s*\(\s*\(unsigned int\)\(a1 & 0xff\)\s*==\s*0\s*\)/);
+  // R5-T05-1: the formatter now folds boolean returns and carries the
+  // unsigned word width on the parameter instead of a redundant cast.
+  assert.match(out, /^unsigned __int64 f\(unsigned int a1\)$/m);
+  assert.match(out, /^    return \(a1 & 0xff\) == 0;$/m);
 });
 
 test('R5-T05-1: 32-bit SUB on 64-bit variables preserves 32-bit truncation when vars stay 64-bit', () => {
@@ -38,7 +41,7 @@ test('R5-T05-1: 32-bit SUB on 64-bit variables preserves 32-bit truncation when 
   const out = idaStyleText(src).code;
   assert.doesNotMatch(out, /__hex_nzcv/);
   assert.match(out, /unsigned __int64 g\(unsigned __int64 a1, unsigned __int64 a2\)/);
-  assert.match(out, /if\s*\(\s*\(unsigned int\)a1\s*==\s*\(unsigned int\)a2\s*\)/);
+  assert.match(out, /^    return \(unsigned int\)a1 == \(unsigned int\)a2 \? a1 : a2;$/m);
 });
 
 test('R5-T05-1: 64-bit SUB/ADD compound operands preserve C operator precedence', () => {
@@ -55,7 +58,8 @@ test('R5-T05-1: 64-bit SUB/ADD compound operands preserve C operator precedence'
 }`;
   const subEqOut = idaStyleText(subEqSrc).code;
   assert.doesNotMatch(subEqOut, /__hex_nzcv/);
-  assert.match(subEqOut, /if\s*\(\s*\(a1 \+ 1\)\s*==\s*\(a2 & 0xf\)\s*\)/);
+  assert.match(subEqOut, /^unsigned __int64 h\(unsigned __int64 a1, unsigned int a2\)$/m);
+  assert.match(subEqOut, /^    return a1 \+ 1 == \(a2 & 0xf\);$/m);
 
   const subMiSrc = `uint64_t m(uint64_t a1, uint64_t a2, uint64_t a3)
 {
@@ -86,7 +90,8 @@ test('R5-T05-1: 64-bit SUB/ADD compound operands preserve C operator precedence'
 }`;
   const addEqOut = idaStyleText(addEqSrc).code;
   assert.doesNotMatch(addEqOut, /__hex_nzcv/);
-  assert.match(addEqOut, /\(unsigned int\)\(a1 & 0xf\)\s*\+\s*\(unsigned int\)\(a2 \| 1\)/);
+  assert.match(addEqOut, /^unsigned __int64 p\(unsigned int a1, unsigned int a2\)$/m);
+  assert.match(addEqOut, /^    return \(a1 & 0xf\) \+ \(a2 \| 1\) == 0;$/m);
 });
 
 // ---------------------------------------------------------------------------

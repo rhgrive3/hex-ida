@@ -6,6 +6,7 @@ import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
+import { closureName } from '../../analysis/cxx/auto-rtti-wasm.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
 import { reasonText as candidateReason, valueForm } from '../../narrate.js';
@@ -64,6 +65,16 @@ function reasonLabel(code) {
   return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
 }
 
+// REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
+// stored as text too, and HP quoted "ZN9EventGame7Capsule16attachLifeEffect…E3$_0"
+// as if the game showed it. Say what it is, spelled like the class names.
+const TYPE_TEXT = /^(?:Z+N|N)K?(?:S[t\d]_?)?\d+[A-Za-z_]\w.*E/;
+function referencedType(text) {
+  if (typeof text !== 'string' || !TYPE_TEXT.test(text)) return null;
+  const name = closureName(text)?.className;
+  return name && name !== text ? name : null;
+}
+
 export function formatCandidateReason(reason) {
   if (!reason) return '';
   if (typeof reason === 'string') return reasonLabel(reason);
@@ -77,10 +88,13 @@ export function formatCandidateReason(reason) {
   const algoName = clipDetail(d.name ?? d.algo ?? reason.algo ?? '');
 
   switch (code) {
-    case 'string-ref':
+    case 'string-ref': {
+      const type = referencedType(d.text);
+      if (type) return pick(`型の名前「${clipDetail(type, 36, d.term)}」を参照`, `Refers to the type name “${clipDetail(type, 36, d.term)}”`);
       return strText
         ? pick(`"${strText}" を参照`, `Refers to "${strText}"`)
         : reasonLabel(code);
+    }
     case 'name-match': {
       const target = symName || clipDetail(d.term ?? '');
       return target
@@ -598,7 +612,12 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
     const leads = isLead(candidate);
-    const same = !leads ? '' : lead.location ? pick('上のメモリ位置を使う関数', 'Uses the memory location above') : pick('上の答えと同じ関数', 'Same function as the answer above');
+    const same = !leads ? ''
+      : lead.location
+        ? lead.confirmed ? pick('上のメモリ位置を使う関数', 'Uses the memory location above')
+          : pick('上のメモリ位置候補に関連する関数', 'Associated with the candidate location above')
+        : lead.confirmed ? pick('上の答えと同じ関数', 'Same function as the answer above')
+          : pick('上の候補と同じ関数', 'Same function as the candidate above');
     const sub = [safeAddrHex(candidate.addr), same, reasons, hint].filter(Boolean).join(' · ');
     const entry = {
       preview: !!hint || (candidate.structuralOnly && !!reasons),
@@ -859,11 +878,14 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     if (hasAnswer) {
       const answer = el('section', 'answer-summary');
+      // REG-CANDIDATE-CONFIDENCE (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
+      // A likely or ambiguous match is an investigation lead, not a finding.
+      const confirmed = shown.verdict === VERDICT.CONFIRMED;
       answer.append(el('h3', null, answerField
-        ? pick('見つかったフィールド', 'Field result')
-        : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
-        : shown.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
-        : pick('最も強い答え', 'Strongest answer')));
+        ? confirmed ? pick('見つかったフィールド', 'Field result') : pick('フィールドの候補', 'Field candidate')
+        : isLocation
+          ? confirmed ? pick('見つかったメモリ位置', 'Memory location result') : pick('メモリ位置の候補', 'Memory location candidate')
+          : confirmed ? pick('最も強い答え', 'Strongest answer') : pick('関数の候補', 'Function candidate')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
@@ -950,7 +972,10 @@ export function showCandidates(app, goal, previousCount = null) {
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
-      lead:jumpAddress != null ? {address:jumpAddress, location:isLocation, reasons:Array.isArray(top.reasons) ? top.reasons : []} : null,
+      lead:jumpAddress != null ? {
+        address:jumpAddress, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
+        reasons:Array.isArray(top.reasons) ? top.reasons : [],
+      } : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
         && shown.kind !== 'field' && top.kind !== 'field'
         ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,

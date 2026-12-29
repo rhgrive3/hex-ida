@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
-import { brief, categoryOf } from '../js/arm64.js';
+import { brief, categoryOf, isReturn } from '../js/arm64.js';
 import { arm64ePointerAuthenticationMnemonics } from '../js/targets/architecture/arm64e/effects.js';
 
-const control = new Set(['braa','brab','braaz','brabz','blraa','blrab','blraaz','blrabz','retaa','retab']);
+const returns = ['retaa','retab','retaasppc','retabsppc','retaasppcr','retabsppcr'];
+const control = new Set(['braa','brab','braaz','brabz','blraa','blrab','blraaz','blrabz',...returns]);
+for (const mnemonic of returns) {
+  assert.equal(isReturn(mnemonic), true, mnemonic);
+  assert.equal(categoryOf(mnemonic), 'flow', mnemonic);
+}
 for (const mnemonic of arm64ePointerAuthenticationMnemonics()) {
   assert.equal(categoryOf(mnemonic), control.has(mnemonic) ? 'flow' : 'system', mnemonic + ': presentation category must cover canonical PAuth inventory');
 }

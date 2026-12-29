@@ -68,6 +68,8 @@ test('Sample Mach-O ARM64 _apply_damage, _greet, and _main decompile with string
       words,
       baseAddr: BigInt(fn.address),
       funcName: name,
+      // REG-GLOBAL-DISPLAY-STRING: keep linked Mach-O string addresses for the display pass.
+      globalDataDisplay: true,
       symbolFor: (a) => symByAddr.get(BigInt(a)) ?? null,
       fileBytes: bytes,
       sections: res.sections,
@@ -86,8 +88,10 @@ test('Sample Mach-O ARM64 _apply_damage, _greet, and _main decompile with string
   assert.match(greet, /Hello from the sample binary!/, '_greet must resolve greeting string');
 
   const mainOut = decompFn('_main');
-  assert.match(mainOut, /var_8\s*=\s*(?:_add|sub_100000440)\s*\(\s*3\s*,\s*4\s*\)/, '_main must call _add(3, 4)');
-  assert.doesNotMatch(mainOut, /var_8\s*=\s*x1_1/, '_main must not read uninitialized x1_1 into var_8');
+  assert.match(mainOut, /frame\.local_10\s*=\s*_add\(3, 4\);/, '_main must call _add(3, 4)');
+  assert.doesNotMatch(mainOut, /\bx1_1\b/, '_main must not read an uninitialized x1_1');
+  assert.match(mainOut, /\b(v\d+) = _sum_to\(10\);\s+(v\d+) = frame\.local_10;\s+(v\d+) = \1 \+ \2;\s+frame\.local_c = \3;/);
+  assert.match(mainOut, /return frame\.local_c;/);
 });
 
 test('WASM idaStyleText preserves string literals on forward_substitute, avoids __hexlit collisions, and keeps -> intact', async () => {
