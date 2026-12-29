@@ -8,7 +8,7 @@ const families = Object.values(FAMILY);
 const groups = [null, ...Object.values(GROUP)];
 const verdicts = ['none', 'ambiguous', 'likely', 'confirmed'];
 const missing = ['need-name-evidence', 'need-verification', 'need-independent-evidence',
-  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate'];
+  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate', 'need-object-identity'];
 // Dictionary order is the stable wire ID for a code, including when
 // different factories share the same observation.
 const codes = new Map([...Object.keys(EVIDENCE), ...Object.keys(ADAPTER_EVIDENCE)].sort().map((key,i) => [key,i]));
@@ -142,6 +142,7 @@ function decide(list, opts = {}) {
   const f = top?.fusion, details = meta.get(f);
   const d = new Float64Array(H);
   d[16] = Number(!top);
+  d[17] = Number(opts.objectUnknown === true);
   if (top) d.set([f.logOdds, Number(!!runnerUp), runnerUp?.fusion.logOdds ?? 0, f.probability, f.identifying,
     f.verified, details.mask, Number(opts.allowTrustedTwoGroup === true), Number(opts.hasUnverifiedNameRival === true),
     verdicts.indexOf(opts.maxVerdict), details.unknown]);
@@ -161,7 +162,7 @@ function orderPacket(list, field, preset = false) {
   for (let i=0;i<list.length;++i) {
     const c=list[i], key=keys[i], at=H+9*i;
     if (!preset) {
-      d[at]=Number(!!c.recallLane);
+      d[at]=Number(!!(field ? c.recallLane : c.objectUnknown));
       d[at+1]=c.fusion.logOdds;
       d[at+2]=c.fusion.rawLogOdds;
       d[at+3]=Number(!!c.askedBySpelling);
@@ -512,10 +513,11 @@ function rankFields(rows,goal,opts,fuseOpts,maxCandidates) {
   return result;
 }
 
-function finishFunctions(candidates, result, analyze, exhausted) {
+function finishFunctions(candidates, result, analyze, exhausted, inPassing = false) {
   const ids=new Map(), d=new Float64Array(H+candidates.length*7);
   d.set([verdicts.indexOf(result.verdict),result.top?.fusion.logOdds??-Infinity,
     result.top?.fusion.probability??0,result.margin??0,flag(analyze),flag(exhausted)]);
+  d[10]=flag(inPassing);
   for (const [i,c] of candidates.entries()) {
     const addr=c.addr??c.address;
     d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified),
@@ -525,6 +527,7 @@ function finishFunctions(candidates, result, analyze, exhausted) {
   const missing=result.missing.slice();
   if (d[6]) missing.push('unverified-contender');
   if (d[7]) missing.push('verification-budget');
+  if (d[10]) missing.push('need-text-focus');
   return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }

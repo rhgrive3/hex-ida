@@ -156,6 +156,20 @@ test('REG-MEMBER-ROOT-ROWS: half a million functions fit the scratch limit', asy
   assert.equal(index.rootOf(1, 1), BigInt(STATE) + BigInt(PLAYER));
 });
 
+test('REG-MEMBER-PASSES: the function behind 339,298 passed objects still knows its object', async () => {
+  const count = 339298, each = 1000;
+  const { index, at } = await scan(p => {
+    p.fn('busy', op.ret);
+    for (let from = 0; from < count; from += each) {
+      p.fn(`caller${from}`, Array.from({ length:Math.min(each, count - from) }, () => [global(0, PLAYER), op.bl('busy')]), op.ret);
+    }
+    p.fn('last', global(0, ENEMY), op.bl('target'), op.ret).fn('target', gain(0x30), op.ret);
+  }, { automatic:true });
+  assert.equal(index.complete, true);
+  assert.equal(index.gaps.rows, 0);
+  assert.equal(index.rootOf(index.starts.indexOf(Number(at('target') - index.textVa)), 1), STATE + BigInt(ENEMY));
+});
+
 test('REG-MEMBER-BOUNDARY: the next label ends the reach of a label', async () => {
   const build = second => p => show(p, ['Gold', 0x30], [second, 0x40])
     .fn('earn', gain(0x30), op.ret).fn('eat', gain(0x40), op.ret);

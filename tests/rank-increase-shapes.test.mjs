@@ -125,12 +125,19 @@ test('a capped lead sample leaves the confirmed-match scan complete and consiste
   }
 });
 
+test('REG-SWIFT-COVERAGE: tables that cannot be projected do not make read metadata partial', async () => {
+  const result = await investigateCappedLeads('custom', { swiftResult:{ complete:false, coverage:{ complete:true, witnessTablesSkipped:514 } } });
+  assert.deepEqual(result.completeness, { complete:true, reasons:[], lanes:[] });
+});
+
 test('capped leads stay available but cannot hide missing or incomplete required metadata', async () => {
   for (const id of ['score', 'custom']) {
     for (const [input, reason] of [
       [{ omitMetadata:true }, 'metadata-unavailable'],
       [{ swiftResult:null }, 'swift-metadata-unavailable'],
       [{ swiftResult:{ complete:false } }, 'swift-metadata-incomplete'],
+      // REG-SWIFT-COVERAGE: an unread record stays a gap.
+      [{ swiftResult:{ complete:false, coverage:{ complete:false } } }, 'swift-metadata-incomplete'],
     ]) {
       const label = id + ':' + reason;
       const result = await investigateCappedLeads(id, input);

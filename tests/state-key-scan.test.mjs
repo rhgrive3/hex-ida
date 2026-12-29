@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectCountdowns, collectStateKeys, hasSharedState } from '../js/analysis/state-key-wasm.js';
+import { StateKeyScan, collectCountdowns, collectStateKeys, hasSharedState } from '../js/analysis/state-key-wasm.js';
+import { MAX_CODE_BYTES, codeBehind, readCodeTail } from '../js/analysis/wasm-input-builder.js';
 import { runAutoBatch } from '../js/core/wasm-auto-batch.js';
 import { FILLER, Program, REGIONS, STATE, helper, op } from './helpers/state-key-program.mjs';
 
@@ -228,6 +229,68 @@ test('REG-STATE-KEY-CUT: functions behind the 32 MiB window make the result part
   // A function of another section is not missing code.
   const text = REGIONS.map(r => r.id === 'text' ? { ...r, size:BigInt(last) } : r);
   assert.equal((await collectStateKeys({ ...input, codeBytes:input.codeBytes.subarray(0, last), regions:text })).complete, true);
+});
+
+test('REG-STATE-KEY-TAIL: code behind the 32 MiB window is scanned, also across its edge', async () => {
+  // The program starts one page before the edge, and `save` lies across it.
+  const at = MAX_CODE_BYTES - 4096, move = va => va + BigInt(at);
+  const own = program(p => p.fn('pad', ...Array.from({ length:1000 }, () => op.nop), op.ret)
+    .saver('save', [...FILLER, ['karma', 0x180]]).bump('earn', 0x180));
+  const save = Number(own.at.get('save') - own.textVa), earn = Number(own.at.get('earn') - own.textVa);
+  assert.ok(save < 4096 && earn > 4096, `${save} ${earn}`);
+  const text = new Uint8Array(at + own.codeBytes.length);
+  new Uint32Array(text.buffer, 0, at / 4).fill(op.ret);
+  text.set(own.codeBytes, at);
+  const filler = Array.from({ length:512 }, (_, i) => own.textVa + BigInt(i * 65536)).filter(va => va < move(own.textVa));
+  const funcs = BigUint64Array.from([...filler, ...Array.from(own.symbols.funcs, move)]);
+  const regions = REGIONS.map(r => r.id === 'text' ? { ...r, size:BigInt(text.length) } : { ...r, vmAddr:move(r.vmAddr) });
+  const input = { codeBytes:text.subarray(0, MAX_CODE_BYTES), textVa:own.textVa, regions, automatic:true,
+    strings:own.strings.map(s => ({ ...s, addr:move(s.addr) })), symbols:{ funcs, functionCount:funcs.length } };
+  const cut = await collectStateKeys(input);
+  assert.equal(cut.complete, false);
+  assert.equal(cut.gaps.bytes, text.length - MAX_CODE_BYTES);
+  const file = new Blob([new Uint8Array(16), text]);
+  const app = { backend:{ file }, store:{ get:key => key === 'regions' ? regions.map(r => r.exec ? { ...r, fileOffset:16n } : r) : null } };
+  assert.equal(codeBehind(app, own.textVa, MAX_CODE_BYTES), text.length - MAX_CODE_BYTES);
+  const codeTail = await readCodeTail(app, own.textVa, MAX_CODE_BYTES);
+  const all = await collectStateKeys({ ...input, codeTail });
+  assert.equal(all.complete, true);
+  assert.ok(all.items.find(item => item.key === 'karma')?.uses.some(use => use.addr === move(own.at.get('earn')) && use.updates));
+  // The tail has a limit of its own (64 MiB). What follows it stays a gap,
+  // whether a known function starts there or not.
+  const shorter = await collectStateKeys({ ...input, codeTail:codeTail.subarray(0, earn - 4096) });
+  assert.deepEqual([shorter.complete, shorter.gaps?.bytes], [false, own.codeBytes.length - earn]);
+  const known = funcs.filter(va => va < move(own.at.get('earn')));
+  const unknown = await collectStateKeys({ ...input, codeTail:codeTail.subarray(0, earn - 4096), symbols:{ funcs:known, functionCount:known.length } });
+  assert.deepEqual([unknown.complete, unknown.gaps?.bytes], [false, own.codeBytes.length - earn]);
+  // A truncated file has no usable tail, so the gap above stays.
+  app.backend.file = file.slice(0, file.size - 4);
+  assert.equal(await readCodeTail(app, own.textVa, MAX_CODE_BYTES), null);
+  const stop = new AbortController(); stop.abort();
+  app.backend.file = file;
+  assert.equal(await readCodeTail(app, own.textVa, MAX_CODE_BYTES, stop.signal), null);
+});
+
+test('REG-STATE-KEY-ACCESSORS: a field reached through a late accessor keeps its key', async () => {
+  const state = [op.adrp(0, STATE), op.add(0, 0, 0), op.ret];
+  const build = count => p => {
+    p.fn('save', op.subSp(0x40), [...FILLER, ['karma', 0x180]].map(([key, off]) => [
+      op.bl('state'), op.ldrw(9, 0, off), p.literalKey(key), op.bl('helper'),
+    ]), op.addSp(0x40), op.ret).bump('earn', 0x180);
+    for (let i = 0; i < count; ++i) p.fn(`a${i}`, state);
+    p.fn('state', state);
+  };
+  const many = await scan(build(175834), { automatic:true });
+  assert.equal(many.result.complete, true);
+  assert.equal(many.uses('karma').earn?.updates, true);
+  // Beyond the table the rest is counted, once.
+  const over = await scan(build(240010), { automatic:true });
+  assert.equal(over.result.complete, false);
+  const table = new StateKeyScan(over.input);
+  assert.equal(await table.summarize(), true);
+  assert.equal(table.summaries.length, 240000);
+  assert.equal(over.result.gaps.rows, table.gaps.rows);
+  assert.ok(table.gaps.rows >= 11 && table.gaps.rows < 20, String(table.gaps.rows));
 });
 
 test('REG-STATE-KEY-BATCH: a text made of tiny functions stays inside the scratch limit', async () => {

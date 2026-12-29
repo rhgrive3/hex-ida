@@ -23,7 +23,7 @@ import {
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
 } from './wasm-objc-swift-scanner.js';
-import { autoIndices } from './auto-structure-wasm.js';
+import { autoIndices, CALL_GRAPH_NODE_LIMIT } from './auto-structure-wasm.js';
 import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
@@ -462,8 +462,10 @@ export function linkWasmStructuralHints(opts = {}) {
 
 // REG-AUTO-RANGES. Complete all provider calls before leasing scratch.
 const CALL_ADDRESS_LIMIT = 1n << 64n;
+// The shared scratch arena. CALL_GRAPH_NODE_LIMIT leaves room for a window.
+const CALL_LEASE_BYTES = 8388608;
 // REG-CALL-NODE-LIMIT (tests/wasm-auto-links.test.mjs): of 332,144 functions
-// only 262,144 become nodes. Without `successor`, the last node took every
+// only 262,144 became nodes. Without `successor`, the last node took every
 // remaining call as its own, and more than 65,536 of them stopped the overview
 // with AUTO_WASM_REQUIRED. It ends where the first function left out begins.
 function automaticEnds(nodes, program, successor = 0n) {
@@ -535,7 +537,9 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
   const capacity = Math.min(98304, n * (indexed ? n : CALLEE_LIMIT));
   const marks = indexed ? 2*n : 0;
   const fixed = 16 * n + 8 * capacity + 16 + marks + (high ? n : 0);
-  const width = Math.min(callLen, 65536), stride = kind ? 17 : 16;
+  const stride = kind ? 17 : 16;
+  const width = Math.min(callLen, 65536, Math.floor((CALL_LEASE_BYTES - fixed) / stride));
+  if (width <= 0) return null;
   const blocks = [];
   let total = 0;
   const bytes = fixed + stride * width;
@@ -728,11 +732,10 @@ function graphTargetWriter(nodes, src, dst) {
 export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false, engine = null, wasmExports = null, autoWasm = false } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   if (autoWasm) ({ program, symbols } = autoIndices(program,symbols));
-  const limit = 262144;
+  const limit = CALL_GRAPH_NODE_LIMIT;
   let nodes = null;
   let nodesMatchSymbolsFuncs = false;
   let funcsU32 = null;
-  let successor = 0n;
 
   if (symbols && symbols.funcs && typeof symbols.funcs.length === 'number') {
     // Production SymbolIndex stores sorted function addresses in BigUint64Array `symbols.funcs`.
@@ -743,8 +746,6 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
         : Array.from(funcs).slice(0,n).map(toBigIntOrNull).filter(a => a != null);
       if (!values.length) return null;
       nodes = automaticNodes(values);
-      const next = toBigIntOrNull(funcs[n]);
-      if (next != null && next > nodes[nodes.length - 1]) successor = next;
     } else if (funcs instanceof BigUint64Array) {
       if (n === 0) return null;
       let sortedUnique = true;
@@ -820,6 +821,12 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
 
   const numNodes = nodes.length;
   if (numNodes === 0) return null;
+  // REG-LARGE-GAME-GRAPH (tests/wasm-large-callgraph.test.mjs). YWP has
+  // 319,499 functions. The last retained one ended at the end of __text,
+  // claimed 174,813 calls of the omitted functions and no window could hold
+  // it, so AUTO_WASM_REQUIRED discarded the whole automatic report.
+  const omitted = symbols?.funcs?.length > limit ? toBigIntOrNull(symbols.funcs[limit]) : null;
+  const successor = omitted != null && omitted > nodes[numNodes - 1] ? omitted : null;
 
   // Fast 1-pass 2-pointer merge for ProgramIndex with sorted BigUint64Array callFrom/callTo.
   const callFrom = program.callFrom;
@@ -906,7 +913,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       }
 
       if (end == null || end <= start) {
-        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+        const nextStart = u + 1 < numNodes ? nodes[u + 1] : successor;
         if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
           end = nextStart;
         } else if (regEnd != null && regEnd > start) {
@@ -922,7 +929,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
         Number.isSafeInteger(callLen) && callLen > 0 &&
         (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
         (autoWasm || isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false))) {
-      cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null, successor) : new Array(numNodes);
+      cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null, successor ?? 0n) : new Array(numNodes);
       if (!autoWasm) for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
       const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch, allIndexedCallees);
       if (merged) return {numNodes, nodes, ...merged};
@@ -973,6 +980,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       && funcsU32 !== null
       && IS_LITTLE_ENDIAN
       && !hasExplicitEnds
+      && successor === null
       && (!progSym || directSymMatch)
       && regLen <= 1
       && (b0 === null || (b0.vmAddr >= 0n && b0.vmEnd <= MAX_SAFE_BI))
@@ -1032,7 +1040,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
   const srcList = [];
   const dstList = [];
   const nativeEdges = autoWasm ? graphTargetWriter(nodes, srcList, dstList) : null;
-  const resolved = autoWasm ? automaticEnds(nodes, program, successor) : null;
+  const resolved = autoWasm ? automaticEnds(nodes, program, successor ?? 0n) : null;
   for (let u = 0; u < numNodes; u++) {
     let end;
     if (resolved) end = resolved.top[u] ? CALL_ADDRESS_LIMIT : resolved.values[u];
@@ -1043,7 +1051,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       const regSize = toBigIntOrNull(range?.region?.size);
       const regEnd = regStart != null && regSize != null && regSize > 0n ? regStart + regSize : null;
       if (end == null || end <= nodes[u]) {
-        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+        const nextStart = u + 1 < numNodes ? nodes[u + 1] : successor;
         if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
           end = nextStart;
         } else if (regEnd != null && regEnd > nodes[u]) {

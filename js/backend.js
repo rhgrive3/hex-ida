@@ -2156,6 +2156,11 @@ export class Backend {
     return awaitCancellableProducer(this._callTo('platform', 'dataReferencesTo', { target, sliceIndex, limit }), signal);
   }
 
+  /** Name of the imported symbol a pointer is bound to, or null. */
+  resolvePointerImport(raw, context = {}) {
+    return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null, importName: true });
+  }
+
   resolvePointer(raw, context = {}) {
     return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null });
   }

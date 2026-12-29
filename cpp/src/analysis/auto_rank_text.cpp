@@ -1297,9 +1297,13 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     if(out.selectors) out.selectors[row]=mask;
     return;
   }
+  // REG-RUST-V0-NAME. Search the words of a complete v0 symbol, never its
+  // mangled spelling. As display text such a symbol is not a label at all.
+  // The vendor and role rules above and below still see the original name.
+  const Callable info=callable(s);
+  const Text spelling=info.rust?normalized_callable(info,mem,d.vm.failed):s;
   if(mode==FunctionSymbol) {
     const auto& goal=d.goals[column];
-    const auto info=callable(s);
     auto matches=[&](Text text,Memory local) {
       auto raw=d.prepare(text,local);
       if(d.match(column,raw,local,false).score) return true;
@@ -1310,7 +1314,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     };
     const U role=d.role(goal,info,mem);
     bool exact=false;
-    if(matches(s,mem) || (info.leaf.n && matches(info.leaf,mem))) {
+    if(matches(spelling,mem) || (info.leaf.n && matches(info.leaf,mem))) {
       Text base=info.leaf;
       if(!base.n) {
         base=s;
@@ -1334,7 +1338,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     return;
   }
   if(mode==Role) {
-    out.push(row,column,d.role(d.goals[column],callable(s),mem),0);
+    out.push(row,column,d.role(d.goals[column],info,mem),0);
     return;
   }
   if(mode==OwnerScopes) {
@@ -1385,7 +1389,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     return;
   }
   if(mode==Fields || mode==FieldDetails) {
-    Text field=normalize(s,mem,d.vm.failed,true);
+    Text field=normalize(spelling,mem,d.vm.failed,true);
     FieldRules rules{};
     const auto possible=d.candidates(field,&rules);
     U role=0;
@@ -1425,11 +1429,10 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
   if(mode>=VendorName && mode<=TrimmedFirstMatch) { vendor(d,s,mem,mode,row,out);return; }
   const bool name=mode==SelectorMasks || mode==RawName || mode==OwnerNames || mode==Names || mode==SymbolDetails || mode==OwnerDetails;
   const bool detail=mode==SymbolDetails || mode==OwnerDetails;
-  auto raw=d.prepare(s,mem);
-  Callable info{};
+  if(info.rust && !name) return;
+  auto raw=d.prepare(spelling,mem);
   Subject normalized{};
-  if(name) {
-    info=callable(s);
+  if(name && !info.rust) {
     const auto norm=normalized_callable(info,mem,d.vm.failed);
     if(norm.n && !eq(norm,s)) normalized=d.prepare(norm,mem);
   }

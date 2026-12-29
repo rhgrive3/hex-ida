@@ -62,6 +62,7 @@ import {
 import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workbench-bridge.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
+import { libraryClassesOf } from './vendors.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 
 
@@ -3366,7 +3367,8 @@ export class App {
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true });
+        const libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({
           vaHex: normalizeVaHex(item?.vaHex ?? item?.va ?? item?.addr ?? item?.start) || '',
@@ -5192,6 +5194,7 @@ export class App {
             },
             pointerBytes:/^arm64_32$/i.test(this.store.get('architecture') || '') ? 4 : 8,
           }),
+          resolveImport:(raw,context)=>this.backend.resolvePointerImport?.(raw,{...context,sliceIndex:slice}) ?? null,
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
@@ -5720,6 +5723,10 @@ function plainWarningText(message, summary = false) {
       return pick('解析上限に達したため、データ内のポインタ一覧（chained-fixups）は一部のみ取得しました。',
         'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
     }
+  }
+  const nameless = /^Mach-O has (\d+) indirect symbol entries without a usable LC_SYMTAB record$/.exec(m);
+  if (nameless && !summary) {
+    return pick(`名前が削除された外部関数の参照が ${Number(nameless[1]).toLocaleString()} 件あります。`, m);
   }
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';

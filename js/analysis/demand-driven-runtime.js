@@ -636,11 +636,12 @@ function installCancellableFunctionDiscovery(app) {
               ? Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)))
               : 0;
             // REG-DISCOVERY-REPLAY (ux-review-51-staged-auto-analysis.test.mjs):
-            // the worker counts old and new starts together. For a strict
-            // retry, allow replay of this region without raising the number
-            // of new starts that can be admitted.
-            const replay = autoWasm && sameArtifact && wasComplete
-              ? symbols.functionCountIn?.(item) ?? 0 : 0;
+            // the worker counts old and new starts together. For automatic
+            // analysis, allow replay of this region without raising the number
+            // of new starts that can be admitted. This also applies to the first
+            // pass: with 293,793 loader starts and a share of 104,153, the worker
+            // stopped at known starts and a finished list was called incomplete.
+            const replay = autoWasm ? symbols.functionCountIn?.(item) ?? 0 : 0;
             const limit = Math.min(400_000, share + replay);
             if (limit <= 0) {
               results.push({ regionId:item.id, complete:false, skipped:true });

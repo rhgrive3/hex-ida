@@ -314,9 +314,15 @@ bool rank(double* p, unsigned n, unsigned chars, bool field) {
     const double* a = row(i);
     if (!index_ok(a[6], chars+1) || !index_ok(a[7], chars+1) || a[6]+a[7] > chars) return false;
   }
+  // REG-LOCATION-OBJECT (tests/pinpoint-location-object.test.mjs): slot 0 of a
+  // place marks an unidentified object. It counts as at most 0.35, so "+0x28"
+  // of anything (0.996) does not hide "+0x30" of Fighter (0.994).
+  const double unknown = log(0.35/0.65);
+  const auto odds = [&](const double* a){ return a[0] && a[1]>unknown ? unknown : a[1]; };
   const auto before = [&](unsigned i, unsigned j) {
     const double *a = row(i), *b = row(j);
     if (field && a[0] != b[0]) return a[0] < b[0];
+    if (!field && odds(a) != odds(b)) return odds(a) > odds(b);
     if (a[1] != b[1]) return a[1] > b[1];
     if (!field) return i < j;
     for (unsigned k = 2; k <= 4; ++k) if (a[k] != b[k]) return a[k] > b[k];
@@ -695,6 +701,10 @@ bool finish_functions(double* p, unsigned n) {
     p[0]=p[2]>=0.85 && p[3]>=log(4) ? 2 : 1;
     p[6]=1; p[7]=p[5];
   }
+  // REG-TEXT-FOCUS (tests/pinpoint-text-focus.test.mjs). The function
+  // mentions the goal among many other texts: TextFocus in auto_function.cpp.
+  if (p[10] && p[0]>1) p[0]=1;
+  else p[10]=0;
   p[8]=count; p[9]=ties;
   return true;
 }
@@ -802,7 +812,15 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
   if ((cmd == 1 || cmd == 6) && bytes == H*8 && index_ok(p[6], 256) && (p[9] == -1 || index_ok(p[9], 4))) {
     if (p[16]) {
       p[0]=0; p[1]=0; p[2]=1; p[3]=0; p[4]=2048; // no candidate
-    } else if (cmd == 6) field_decision(p); else decide(p);
+    } else if (cmd == 6) field_decision(p);
+    else {
+      // REG-LOCATION-OBJECT (tests/pinpoint-location-object.test.mjs). An
+      // offset in an unidentified object is not one place: flare's +0x28 at
+      // 0.98 was "likely" for attack, damage, item and cooldown at once, and
+      // is the size of a std::map. Keep it as an ambiguous candidate.
+      decide(p);
+      if (p[17] && p[0]) { p[0] = min(p[0],1); p[4] += 4096; }
+    }
     return HEX_OK;
   }
   return HEX_ERR_INVALID_ARG;
