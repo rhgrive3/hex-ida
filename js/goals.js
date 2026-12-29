@@ -1652,7 +1652,7 @@ function findExtraTermMatches(s, lower, word) {
 const ACCESSOR_PREFIX_RE = /^(?:get|set|calc|calculate|compute|estimate|base|current|cur|total|effective|final|raw|actual|real|mod|modify|update|add|sub|subtract|inc|increment|dec|decrement|apply|consume|spend|earn|gain|take|give|grant|award|deduct|battle)\s+/;
 const PREDICATE_HEAD_RE = /^(?:is|can|has|should|was)$/;
 const UI_LOG_TEST_HEAD_RE = /^(?:format|render|draw|show|paint|print|log|dump|debug|trace|visit|serialize|deserialize|animate|layout)$/;
-const NON_VALUE_ROLE_TOKEN_RE = /^(?:animation|animator|animate|panel|dialog|window|icon|tooltip|label|widget|controller|keyboard|visitor|hex|hexes|direction|projectile|climax|frame|swipe|cursor|click|log|logger|logging|logcat|configurator|hud|bar|gauge|button|sprite|shader|audio|sound|test|tests|mock|debug|serializer|deserializer|serialization|layout)$/;
+const NON_VALUE_ROLE_TOKEN_RE = /^(?:animation|animator|animate|panel|dialog|window|icon|tooltip|label|widget|controller|keyboard|visitor|hex|hexes|direction|projectile|climax|frame|swipe|cursor|click|log|logger|logging|logcat|configurator|hud|bar|gauge|button|sprite|shader|vertex|fragment|mesh|texture|material|uniform|viewport|framebuffer|swapchain|pipeline|raster|drawable|allocator|arena|freelist|slab|hashtable|rbtree|btree|audio|sound|test|tests|mock|debug|serializer|deserializer|serialization|layout)$/;
 const MUTATOR_HEAD_RE = /^(?:set|add|sub|subtract|inc|increment|dec|decrement|apply|consume|spend|earn|gain|take|modify|mod|update|give|grant|award|deduct|change|reset|restore|refill|charge)$/;
 const GETTER_HEAD_RE = /^(?:get|read|fetch|peek|query|current|cur)$/;
 const DIAGNOSTIC_PREFIX_RE = /^(?:error|warning|warn|assert|assertion|fatal|debug|info|trace|undefined|invalid|failed|cannot|unable)\b/i;
@@ -1989,3 +1989,20 @@ export const presetRankLexicon = {
     ACCESSOR_PREFIX_RE, PREDICATE_HEAD_RE, UI_LOG_TEST_HEAD_RE, NON_VALUE_ROLE_TOKEN_RE, MUTATOR_HEAD_RE,
   ],
 };
+
+const GRAPHICS_GOAL_IDS = new Set([
+  'depth_state', 'bone_coords', 'visibility_occlusion', 'view_proj_matrix', 'aim_assist',
+]);
+const GRAPHICS_SCOPE_RE = /\b(?:camera|3d|matrix|projection|viewproj|fov|viewport|depth|visibility|bone|skeleton|mesh|texture|shader|pipeline|render(?:ing)?|graphics|metal|vulkan|opengl|draw)\b|描画|カメラ|行列|投影|ボーン|シェーダー/;
+const RUNTIME_SCOPE_RE = /\b(?:stdlib|libc|malloc|alloc(?:ator)?|runtime|library)\b|ライブラリ|アロケータ|ランタイム/i;
+
+export function isGraphicsGoal(text, goalId = null) {
+  if (typeof goalId === 'string' && GRAPHICS_GOAL_IDS.has(goalId)) return true;
+  if (typeof text !== 'string' || !text) return false;
+  return GRAPHICS_SCOPE_RE.test(normalizeIdentifierBoundaries(text).toLowerCase());
+}
+
+export function isRuntimeGoal(text, goalId = null) {
+  if (typeof text !== 'string' || !text) return false;
+  return RUNTIME_SCOPE_RE.test(text);
+}

@@ -389,10 +389,15 @@ uint32_t hex_infer_arm64_abi_v2(
     }
   }
 
-  if (popcount_u32(gp_saved_to_stack) >= 4u) {
+  auto has_contiguous_4 = [](uint32_t mask) -> bool {
+    return (mask & (mask >> 1u) & (mask >> 2u) & (mask >> 3u)) != 0u;
+  };
+  if (popcount_u32(gp_saved_to_stack) >= 4u &&
+      (has_contiguous_4(gp_saved_to_stack) || (variadic_evidence & 0x01u) != 0u)) {
     variadic_evidence |= 0x02u;
   }
-  if (popcount_u32(fp_saved_to_stack) >= 4u) {
+  if (popcount_u32(fp_saved_to_stack) >= 4u &&
+      (has_contiguous_4(fp_saved_to_stack) || (variadic_evidence & 0x01u) != 0u)) {
     variadic_evidence |= 0x04u;
   }
 

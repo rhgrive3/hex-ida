@@ -71,13 +71,16 @@ int32_t hex_auto_rank_vendors(uint8_t* block,U bytes,U events,U groups,U vendors
 namespace {
 enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128,NoVendorConflicts=256,
   // A typed request (REG-QUERY-RANK, tests/wasm-query-rank.test.mjs).
-  Asked=512,KeepTies=1024,Restores=2048,Semantic=4096 };
+  Asked=512,KeepTies=1024,Restores=2048,Semantic=4096,
+  GraphicsGoal=8192,RuntimeGoal=16384 };
 enum Name : U { Stub=16,Peripheral=32,Context=64,NonValue=128 };
-enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Low=8 };
+enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Library=6,Graphics=7,Low=8 };
 constexpr U none=UINT32_MAX;
 bool conflicts(U goal,U v) {
   v&=7;
-  if(!v) return false;
+  if(!v || (goal&NoVendorConflicts)) return false;
+  if(v==Graphics) return !(goal&GraphicsGoal);
+  if(v==Library) return !(goal&RuntimeGoal);
   if(v==System || (goal&Game)) return true;
   if(goal&Ads) return false;
   if((goal&Crypto) && v==Security) return false;
@@ -262,7 +265,7 @@ namespace {
 enum Status : U {
   Active=1,Strong=2,OnlyOwner=4,WeakShape=8,Scope=16,Getter=32,
   Tainted=64,Half=128,LinkedIn=256,LinkedOut=512,HasStats=1024,
-  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536,Named=131072,ShapeOnly=262144
+  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536,Named=131072,ShapeOnly=262144,StubSymbol=524288
 };
 struct State {
   A address;
@@ -384,7 +387,8 @@ double late(State& c,const double* x) {
   }
   if(kind==OwnTimer) return (c.flag&Active)?add(c,8):0;
   if(kind==IncreaseShape) {
-    if((c.flag&(WeakShape|Tainted)) || ((c.flag&Active) && c.score>0)) return 0;
+    if(c.flag&(WeakShape|Tainted)) return 0;
+    if((c.flag&Active) && c.score>0) return add(c,x[2]?4:2);
     c.flag|=ShapeOnly;
     return add(c,x[2]?8:4);
   }
@@ -400,7 +404,8 @@ void classify(State& c,double* x,U goal) {
   const U features=x[1],owner=x[2],vendor=x[3],kind=x[5];
   if((features|owner)&Peripheral) c.flag|=Scope;
   if(features&Peripheral) c.flag|=SymbolScope;
-  if((c.flag&(Scope|WeakName)) || (features&NonValue)) c.flag|=WeakShape;
+  if((c.flag&(Scope|WeakName)) || (features&(NonValue|Stub))) c.flag|=WeakShape;
+  if(features&Stub) c.flag|=StubSymbol;
   if(!(features&12)) c.flag|=Getter;
   if(kind==2 && !vendor) c.flag|=PartialOwners;
   if(kind==2 && (c.flag&PartialOwners)) {
@@ -442,8 +447,9 @@ void expand(State& src,State& dst,double* x) {
 }
 void body(State& c,double* x,U goal) {
   const double calls=x[1],total=x[2],numeric=x[3],store=x[4],cmp=x[5];
-  const double factor=(c.flag&WeakShape)?0.25:1;
-  x[6]=calls>=3?add(c,(c.flag&Getter) || !(c.flag&Strong)?2:5):0;
+  double factor=(c.flag&WeakShape)?0.25:1;
+  if((c.flag&(Tainted|StubSymbol)) && !(c.flag&LowVendor)) factor*=0.5;
+  x[6]=calls>=3?add(c,factor*((c.flag&Getter) || !(c.flag&Strong)?2:5)):0;
   x[7]=x[8]=x[9]=x[10]=0;
   if(!total) return;
   c.flag|=HasStats;
