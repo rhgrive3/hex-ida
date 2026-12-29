@@ -2169,11 +2169,13 @@ static void test_wave2_stack_args_and_x8_sret() {
   //    (store_bytes == 8 > expected_bytes == 4) using DARWIN_ARM64 where an int32_t/uint32_t
   //    stack arg has expected_bytes == 4.
   //    (a) Positive: explicit OP_SEXT (LDR W8 + SXTW X8, W8) stored via STR X8, [sp, #0] at rel_off == 0.
-  {
+  // #10244: SXTB, SXTH, UXTB and UXTH only preserve part of the low word.
+  const uint32_t extensions[] = {0x93407D08u, 0x93401D08u, 0x93403D08u, 0xD3401D08u, 0xD3403D08u};
+  for (const uint32_t ext : extensions) {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
         0xB9400008u,           // ldr w8, [x0, #0] (32-bit GP value)
-        0x93407D08u,           // sxtw x8, w8 (OP_SEXT 64 <- 32)
+        ext,
         enc_str_x_sp(8u, 0u),  // 8-byte store covering [sp, #0..7]
         enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
         enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
@@ -2204,6 +2206,11 @@ static void test_wave2_stack_args_and_x8_sret() {
     CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 15u, kBase, &opts, &fn) == HEX_OK);
     SsaCallAbiTable table{};
     CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, site_arena, &table) == HEX_OK);
+    if (ext != 0x93407D08u) {
+      CHECK(table.count == 1u && table.sites[0].partial);
+      CHECK(table.sites[0].arg_value_ids[8] == kNoVal);
+      continue;
+    }
     CHECK(table.count == 1u && !table.sites[0].partial);
     CHECK(table.sites[0].abi.args[8].bytes == 4u);
     const uint32_t sv_id = table.sites[0].arg_value_ids[8];

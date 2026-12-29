@@ -388,7 +388,9 @@ double late(State& c,const double* x) {
   if(kind==OwnTimer) return (c.flag&Active)?add(c,8):0;
   if(kind==IncreaseShape) {
     if(c.flag&(WeakShape|Tainted)) return 0;
-    if((c.flag&Active) && c.score>0) return add(c,x[2]?4:2);
+    // #10244 (wasm-query-rank): the weak shape supplement must not turn
+    // a scored value-form match into a structural-only lead or score it twice.
+    if((c.flag&Active) && c.score>0) return 0;
     c.flag|=ShapeOnly;
     return add(c,x[2]?8:4);
   }

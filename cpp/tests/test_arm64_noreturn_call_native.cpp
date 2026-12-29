@@ -90,7 +90,7 @@ int main() {
   // A callee that may return keeps its fall-through. The call is modeled as
   // returning the x0/x1 pair, so the epilogue reads the x1 the callee left,
   // as the binary does; the call is never treated as an exit.
-  const char* const returning_names[] = {"puts", "my_abort", "exit_handler", "abort_hook", "stack_chk_fail_x", nullptr};
+  const char* const returning_names[] = {"puts", "my_abort", "exit_handler", "abort_hook", "stack_chk_fail_x", "report_fatal_error", nullptr};
   for (const char* name : returning_names) {
     IrV2Result r{};
     const HexStatus st = run(words, 5, name, &r);

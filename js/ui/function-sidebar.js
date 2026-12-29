@@ -66,6 +66,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   let destroyed = false;
   let mounted = false;
   let scrollTop = 0;
+  let suspendedView = null;
 
   const setLabels = () => {
     root.setAttribute('aria-label', text('関数一覧', 'Functions'));
@@ -201,7 +202,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       // REG-SIDEBAR-ANCHOR: discovery inserts functions above the reader's
       // place. Keep the row they are looking at, not the pixel offset: with
       // 40,000 new rows the same offset is a different part of the file.
-      const anchor = sameQuery ? visibleAnchor() : null;
+      // #10239 (mobile-state.mjs): preserve both a zero scroll offset
+      // and the row visible before suspension if discovery inserted rows.
+      const saved = sameQuery ? suspendedView : null;
+      const anchor = sameQuery ? visibleAnchor() ?? saved?.anchor : null;
+      suspendedView = null;
       rows = found || [];
       body.dataset.query = search.value;
       // REG-10194-NAMES (workbench-columns): the same long selector can
@@ -229,7 +234,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
           body.replaceChildren(list.root);
         }
         // Names arriving in the background must not throw the reader back to the top.
-        const restored = profile && sameQuery && scrollTop > 0;
+        const restored = saved != null;
         if (anchor) restoreAnchor(anchor);
         else if (restored) { list.root.scrollTop = scrollTop; list.render(); }
         scrollTop = 0;
@@ -335,7 +340,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     clearTimeout(timer);
     timer = 0;
     controller?.abort('function-list-hidden');
-    if (list) scrollTop = list.root.scrollTop;
+    if (list) {
+      scrollTop = list.root.scrollTop;
+      suspendedView = { anchor:visibleAnchor() };
+    }
     list?.dispose();
     list = null;
     rows = [];
@@ -395,6 +403,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       rows = [];
       current = null;
       landing = null;
+      suspendedView = null;
       scrollTop = 0;
       search.value = '';
       showLibraries = app.uiResume?.explorerHideLibrary === false;

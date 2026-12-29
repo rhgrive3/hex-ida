@@ -32,6 +32,11 @@ parentPort.on('message', message => {
   Promise.resolve().then(async () => {
     if (typeof globalThis.onmessage === 'function') await globalThis.onmessage(event);
     for (const listener of listeners) await listener(event);
-  }).catch(error => parentPort.postMessage({kind:'error',message:String(error?.stack ?? error)}));
+  }).catch(error => parentPort.postMessage({
+    kind:'error', message:String(error?.stack ?? error),
+    // #10239: structured clone drops the RuntimeError prototype.
+    wasmTrap:error instanceof WebAssembly.RuntimeError,
+    name:String(error?.name ?? 'Error'), detail:String(error?.message ?? error), code:typeof error?.code === 'string' ? error.code : undefined,
+  }));
 });
 parentPort.postMessage({kind:'ready'});

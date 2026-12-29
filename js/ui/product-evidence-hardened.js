@@ -240,7 +240,11 @@ async function loadEvidencePages(app, address, rows, signal) {
       error.name = 'AnalysisSnapshotStaleError';
       throw error;
     }
-    partial ||= result?.completeness !== 'complete' || !Array.isArray(result.value);
+    // #10239: the adapter also marks a complete source partial while
+    // pagination is pending. Only an uninterrupted continuation clears it.
+    const pagination = result?.completeness === 'partial' && result.status?.reason === 'upstream-evidence-pagination'
+      && Array.isArray(result.value) && result.value.length > 0 && result.page?.next === offset + result.value.length;
+    partial ||= !pagination && (result?.completeness !== 'complete' || !Array.isArray(result.value));
     finalResult = partial ? { ...result, completeness:'partial' } : result;
     if (signal?.aborted) return { finalResult, snapshot };
     if (!result || result.completeness === 'unsupported') break;

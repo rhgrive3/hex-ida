@@ -80,7 +80,7 @@ function instruction(a, p, f, fields, index, row, address, word, mn, operands) {
     push(f&LOAD ? dst : x);
     if (f&PAIR) push(f&LOAD ? dst2 : y);
     const mode=f&PRE ? 'pre' : f&POST ? 'post' : 'offset', disp=signed(fields,index);
-    memory = { kind:f&LOAD ? 'load' : 'store', base:reg(base), disp, size, stack:!!(f&STACK),
+    memory = { kind:(f&(LOAD|STORE))===(LOAD|STORE) ? 'rmw' : f&LOAD ? 'load' : 'store', base:reg(base), disp, size, stack:!!(f&STACK),
       indexed:!!(f&INDEXED), index:reg(z), indexAddr:null, mode, writebackDisp:null };
     ops.push({ k:'mem', base:register(base,64), disp:imm(disp), addressDisp:imm(disp), mode, index:register(z,64) });
   } else {
@@ -312,12 +312,13 @@ export function wasmAutoFieldUse(model, want, selfOnly, accessor=null, max=0) {
     if (scan(ptr,bytes,n,count,want,+selfOnly,max)!==0) return null;
     // REG-FIELD-SNAPSHOT (wasm-auto-verify.test.mjs). The gap between
     // the hit and RMW columns contains stale scratch, even for zero hits.
-    const hits=data[pos]+data[pos+1], updates=data[pos+7];
-    if (hits>n || updates>count) return null;
+    // #10244: old engines emit only the Self bit and disjoint sites.
+    const hits=(data[pos+2]>>>1) || (data[pos]+data[pos+1]), updates=data[pos+7];
+    if (hits>n || data[pos]>hits || data[pos+1]>hits || hits>data[pos]+data[pos+1] || updates>count) return null;
     if (!accessor && updates) rmw=data.slice(pos+8+n,pos+8+n+updates);
     return data.slice(pos,pos+8+(accessor ? Math.min(1,hits) : hits));
   });
-  use.loads=result[0]; use.stores=result[1]; use.self=!!result[2];
+  use.loads=result[0]; use.stores=result[1]; use.self=!!(result[2]&1);
   if (accessor) {
     if (!(result[0]+result[1])) return accessor;
     const t=model.instructions[result[8]];
@@ -331,7 +332,7 @@ export function wasmAutoFieldUse(model, want, selfOnly, accessor=null, max=0) {
     if (accessor.setter) accessor.fromArgument=!!result[6];
     return accessor;
   }
-  for (let k=0;k<result[0]+result[1];++k) {
+  for (let k=0;k<result.length-8;++k) {
     const i=result[8+k], { row, address, memory }=model.instructions[i];
     use.sites.push({ row, address, kind:memory.kind, base:memory.base, size:memory.size, self:!!(rows[4*i+2]&SELF) });
     if (model._autoGuards[i]) use.compares.push(model._autoGuards[i]);
