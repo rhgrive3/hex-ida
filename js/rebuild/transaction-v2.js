@@ -1,4 +1,4 @@
-import { nonEmpty as required } from '../core/validation.js';
+import { nonEmpty as required, sortedStringValues as sorted } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes } from '../core/identity/index.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
 import {
@@ -109,10 +109,6 @@ function clone(value) {
 
 function hashBytes(value) {
   return `bytes:${stableDigestBytes(toBytes(value))}`;
-}
-
-function sorted(value) {
-  return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort();
 }
 
 function canonicalHash(value, code = 'rebuild-v2-source-hash-invalid') {

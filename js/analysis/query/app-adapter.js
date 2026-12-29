@@ -1,3 +1,4 @@
+import { isPlainObject } from '../../core/validation.js';
 import { queryAddress as addressOf } from '../../core/address.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
@@ -1516,12 +1517,6 @@ function paged(values, page, completeness = 'complete', status = {}) {
     },
     status:{ ...status, completeness, paged:true },
   };
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function artifactVersions(app) {

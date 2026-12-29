@@ -1,3 +1,4 @@
+import { exactIntegerOrNull as strictBigIntOrNull } from '../core/validation.js';
 import { inRange } from './reader.js';
 
 export function sectionHasMappedAddress(sec) {
@@ -26,13 +27,6 @@ function canonicalMappingBigInt(value, fallback, field) {
     return BigInt(value.trim());
   }
   throw new TypeError(`${field} must be an exact integer`);
-}
-
-function strictBigIntOrNull(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  try { return BigInt(value.trim()); } catch { return null; }
 }
 
 function finiteConfidence(value, fallback = 0.5) {

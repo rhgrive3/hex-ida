@@ -67,3 +67,16 @@ test('#5196 shared query target resolution follows nested records without admitt
   assert.equal(queryAddress({ functionId: 'function:-1' }), null);
   assert.equal(queryAddress('fn:  '), null);
 });
+
+test('#10241 signed machine integers stay distinct from non-negative query addresses', async () => {
+  const { exactIntegerOrNull } = await import('../../js/core/validation.js');
+  for (const value of [-1, -1n, ' -1 ']) {
+    assert.equal(exactIntegerOrNull(value), -1n);
+    assert.equal(addressOf(value), null);
+  }
+  for (const value of [true, ' ', 0.25, 2 ** 53, [16], { valueOf: () => 16 }]) {
+    assert.equal(exactIntegerOrNull(value), null);
+  }
+  assert.equal(exactIntegerOrNull(' 0x10000000000000000 '), 1n << 64n);
+  assert.equal(exactIntegerOrNull('0b11'), 3n);
+});

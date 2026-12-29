@@ -1,3 +1,4 @@
+import { isStaleSnapshot as staleSnapshot } from './panels/binary-snapshot.js';
 import { noFileActions } from './no-file-actions.js';
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
@@ -8,7 +9,7 @@ import { installProductUI as installBaseProductUI, functionActionMenuItems, make
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText } from './primitives.js';
-import { addrHex } from '../format.js';
+import { addressText } from './product-format.js';
 import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
 
@@ -33,11 +34,6 @@ const ja = () => {
 const text = (j, e) => ja() ? j : e;
 const CLAIM_PAGE_SIZE = 500;
 const STRING_PAGE_SIZE = 200;
-
-function addressText(value) {
-  try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); }
-  catch { return String(value ?? '—'); }
-}
 
 function currentFunctionName(app, address) {
   return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
@@ -206,10 +202,6 @@ function claimTitle(claim) {
 function inCodeRegion(app, address) {
   const region = regionContainingAddress(app.store?.get?.('regions') || [], address);
   return !!region?.exec;
-}
-
-function staleSnapshot(error) {
-  return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
 }
 
 /*

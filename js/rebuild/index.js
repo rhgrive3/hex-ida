@@ -1,4 +1,4 @@
-import { nonEmpty as identity } from '../core/validation.js';
+import { nonEmpty as identity, sortedStringValues as sortedStrings } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes } from '../core/identity/index.js';
 import { PatchSet } from '../patch.js';
 import { createSourceReader } from './source-reader.js';
@@ -33,7 +33,6 @@ function explicitBigInt(value, code) {
 function bytes(value) { if (value instanceof Uint8Array) return value; if (value instanceof ArrayBuffer) return new Uint8Array(value); if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength); if (Array.isArray(value)) { for (const byte of value) { if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 0xff) throw new TypeError('rebuild-byte-invalid'); } return Uint8Array.from(value); } throw new TypeError('rebuild-bytes-required'); }
 function hashBytes(value) { return `bytes:${stableDigestBytes(bytes(value))}`; }
 function clone(value) { if (typeof structuredClone === 'function') return structuredClone(value); if (Array.isArray(value)) return value.map(clone); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clone(item)])); return value; }
-function sortedStrings(value) { return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort(); }
 function impactValidators(impact) {
   const validators = new Set(BASELINE_REBUILD_VALIDATORS);
   if (impact?.layoutMoving) validators.add('layout');

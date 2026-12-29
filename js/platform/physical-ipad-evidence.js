@@ -1,3 +1,7 @@
+import { nonEmpty as required } from '../core/validation.js';
+// Identity-authority fields enter the evidence digest. Structured values
+// (arrays, {toString} holders, booleans, numbers) must not launder into the
+// canonical text via String() coercion — fail closed instead (#5385).
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 
 export const PHYSICAL_IPAD_EVIDENCE_SCHEMA = 'hex-physical-ipad-evidence/v2';
@@ -15,16 +19,6 @@ export const REQUIRED_IPAD_CHECKS = Object.freeze([
   'phase12UiPath',
 ]);
 const ARTIFACT_IDENTITY = /^artifact:[^@]+@sha256:[0-9a-f]{64}$/;
-
-function required(value, code) {
-  // Identity-authority fields enter the evidence digest. Structured values
-  // (arrays, {toString} holders, booleans, numbers) must not launder into the
-  // canonical text via String() coercion — fail closed instead (#5385).
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 
 function profileCollection(value, code) {
   if (value == null) return Object.freeze([]);

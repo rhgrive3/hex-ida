@@ -14,7 +14,7 @@
  * ArtifactStore dependency validation does the invalidation work.
  */
 
-import { fail, nonEmpty } from '../core/validation.js';
+import { fail, sortedIds, nonEmpty } from '../core/validation.js';
 import { createArtifactDescriptor } from '../core/artifacts/contracts.js';
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 
@@ -62,12 +62,6 @@ function optional(value, code = 'phase7-artifact-invalid-optional-id') {
   const text = value.trim();
   if (!text) fail(code);
   return text;
-}
-
-function sortedIds(values, code) {
-  if (values == null) return [];
-  if (!Array.isArray(values)) fail(code);
-  return [...new Set(values.map((value) => nonEmpty(value, code)))].sort();
 }
 
 export function dependencyClassFor(kind) {

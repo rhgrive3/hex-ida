@@ -57,3 +57,13 @@ export function queryAddress(value) {
   }
   return toNonNegativeBigInt(value);
 }
+
+// Manual recovery records permit signed offsets and truncate numeric inputs.
+// Invalid inputs throw rather than becoming an absent address.
+/** @param {unknown} v */
+export function toBigIntVa(v) {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') return BigInt(Math.trunc(v));
+  if (typeof v === 'string') return BigInt(v.trim());
+  throw new TypeError(`Invalid VA: ${v}`);
+}

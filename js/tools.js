@@ -1,3 +1,4 @@
+import { capturePanelSliceIndex, isStaleSnapshot as stale } from './ui/panels/binary-snapshot.js';
 import { prettyName } from './rtti.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, noteBox } from './ui.js';
@@ -39,11 +40,6 @@ function labelFor(app, address) {
   return app?.symbols?.nameAt?.(address)
     ?? app?.symbols?.label?.(address)
     ?? `sub_${address.toString(16).toUpperCase()}`;
-}
-
-function stale(error) {
-  return error?.name === 'AnalysisSnapshotStaleError'
-    || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
 }
 
 function throwIfAborted(signal) {
@@ -250,8 +246,7 @@ export async function showTypes(app, addr, ...args) {
   const result = route.route === 'canonical' ? { presentationProjection: { canonical: true, analysisAuthority: 'AnalysisQueryAPI' } } : null;
   if (!isCanonicalPresentation(result)) return base.showTypes(app, addr, ...args);
 
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
   const controller = new AbortController();
   let closed = false;
   const sheet = new Sheet(pick('引数・戻り値・変数', 'Types & variables'), {
@@ -261,8 +256,7 @@ export async function showTypes(app, addr, ...args) {
       controller.abort('types-sheet-closed');
     },
   });
-  const isCurrent = () => !closed && !controller.signal.aborted && sheet.root.isConnected !== false
-    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
+  const isCurrent = () => !closed && !controller.signal.aborted && sheet.root.isConnected !== false && isCurrentSlice();
   const status = el('div', 'hint', pick('型情報を同じ解析スナップショットから確認しています…', 'Checking type information from the analysis snapshot…'));
   sheet.body.append(status);
   try {
@@ -391,8 +385,7 @@ export async function buildQueryCallGraph(app, center, depth, options = {}) {
 }
 
 export async function showCallGraphPanel(app, addr) {
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
   let drawController = null;
   let currentGraph = null;
   let closed = false;
@@ -408,8 +401,7 @@ export async function showCallGraphPanel(app, addr) {
       disposeCurrentGraph();
     },
   });
-  const isCurrent = () => !closed && sheet.root.isConnected !== false
-    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
+  const isCurrent = () => !closed && sheet.root.isConnected !== false && isCurrentSlice();
   const status = el('div', 'hint', pick('解析データから呼び出し関係を集計しています…', 'Collecting call relationships from AnalysisQueryAPI…'));
   const host = el('div', 'graph-host');
   // REG-10194-GRAPH-SHEET: a content-sized host left the lower node

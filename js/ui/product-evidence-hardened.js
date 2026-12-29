@@ -1,7 +1,8 @@
+import { isStaleSnapshot as staleSnapshot } from './panels/binary-snapshot.js';
 import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
 import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, functionActionMenuItems, makeStarButton } from './product-base.js';
 import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
-import { addrHex } from '../format.js';
+import { addressText } from './product-format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
 
@@ -20,11 +21,6 @@ const PINPOINT_REASON_KIND_LABELS = {
   'field-name': ['フィールド名', 'field-name'],
   'type-fit': ['型の一致', 'type-fit'],
 };
-
-function addressText(value) {
-  try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); }
-  catch { return String(value ?? '—'); }
-}
 
 function badgeVerdict(verdict) {
   switch (typeof verdict === 'string' ? verdict.toLowerCase() : '') {
@@ -84,10 +80,6 @@ function rowSubtitle(item) {
 function functionTitle(actions, address) {
   const label = actions?.has?.('function.label') ? actions.run('function.label', address) : null;
   return label || `sub_${BigInt(address).toString(16).toUpperCase()}`;
-}
-
-function staleSnapshot(error) {
-  return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
 }
 
 function currentAnalysisEpoch(app, snapshot) {

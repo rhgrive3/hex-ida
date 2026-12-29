@@ -1,4 +1,5 @@
 // @ts-check
+import { capturePanelFile } from './binary-snapshot.js';
 import { Sheet, el, list, tapRow, noteBox, para, codeBlock, button, copyText } from '../../ui.js';
 import { pick } from '../../i18n.js';
 import { parseMetadataFileInWorker } from '../../il2cpp-runtime.js';
@@ -7,8 +8,8 @@ import { engineTypes, unityRegistration, unityLayout } from '../../metadata/engi
 const title = () => pick('フィールド・型レイアウト', 'Fields and type layouts');
 
 export function layoutButton(app, source) {
-  const slice = app.currentSlice(), file = app.store.get('file'), epoch = app.backend?.gen;
-  const current = () => app.currentSlice() === slice && app.store.get('file') === file && app.backend?.gen === epoch;
+  const slice = app.currentSlice();
+  const { file, isCurrentFile: current } = capturePanelFile(app, slice);
   return button(title(), 'chip', () => {
     if (!current()) return;
     const controller = new AbortController();

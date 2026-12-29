@@ -131,6 +131,16 @@ function attach(entry, options) {
     entry.promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
   });
 }
+function finishOnce(signal, onAbort) {
+  let settled = false;
+  return (fn, value) => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener?.('abort', onAbort);
+    fn(value);
+  };
+}
+
 function requestWithSignal(request, signal) {
   if (signal?.aborted) {
     if (request && typeof request.then === 'function') Promise.resolve(request).catch(() => {});
@@ -141,17 +151,11 @@ function requestWithSignal(request, signal) {
   const settledRequest = Promise.resolve(request);
   settledRequest.catch(() => {});
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener?.('abort', onAbort);
-      fn(value);
-    };
     const onAbort = () => {
       try { request.cancel?.(); } catch { /* best effort */ }
       finish(reject, abortError(signal));
     };
+    const finish = finishOnce(signal, onAbort);
     if (signal?.aborted) { onAbort(); return; }
     signal?.addEventListener?.('abort', onAbort, { once:true });
     if (signal?.aborted) { onAbort(); return; }
@@ -161,14 +165,8 @@ function requestWithSignal(request, signal) {
 function yieldMainRealm(signal) {
   throwIfAborted(signal);
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener?.('abort', onAbort);
-      fn(value);
-    };
     const onAbort = () => finish(reject, abortError(signal));
+    const finish = finishOnce(signal, onAbort);
     signal?.addEventListener?.('abort', onAbort, { once:true });
     if (signal?.aborted) { onAbort(); return; }
     setTimeout(() => finish(resolve), 0);

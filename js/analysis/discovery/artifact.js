@@ -427,7 +427,7 @@ function resourceStateV1(ok, reason, budget, counts, collisionChecks = 0) {
   return deepFreeze({ ok, reason, budget, observed: deepFreeze({ ...counts, collisionChecks }) });
 }
 
-function issueArtifactV1(payload) {
+function issueArtifact(payload) {
   const artifact = deepFreeze({ artifactId: `discovery-artifact:${stableDigest(payload)}`, ...payload });
   ISSUED_ARTIFACTS.add(artifact);
   return artifact;
@@ -443,7 +443,7 @@ function artifactIdentityValidV1(artifact) {
 
 
 function withheldArtifactV1({ binding, status, producerRuns, resource, reason }) {
-  return issueArtifactV1({
+  return issueArtifact({
     schemaVersion: DISCOVERY_ARTIFACT_SCHEMA_V1,
     binding,
     producerRuns,
@@ -591,7 +591,7 @@ function createDiscoveryArtifactV1(input = {}) {
     collisionSets: collisionResult.collisions,
     references,
   };
-  return issueArtifactV1(payload);
+  return issueArtifact(payload);
 }
 
 function discoveryDataIntervalsFromImage(image, maxIntervals) {
@@ -882,15 +882,6 @@ export function discoveryReferencesFromImage(image = {}, { maxReferences = DISCO
 }
 
 // === V2 (T016) SUBSYSTEM ===
-function own(value, key, code) {
-  let descriptor;
-  try { descriptor = Object.getOwnPropertyDescriptor(value, key); }
-  catch { fail(code); }
-  if (descriptor == null) return undefined;
-  if (!Object.hasOwn(descriptor, 'value')) fail(code);
-  return descriptor.value;
-}
-
 function record(value, code) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
   const proto = Object.getPrototypeOf(value);
@@ -918,10 +909,10 @@ function optionalToken(value, code) {
 function normalizeBindingV2(input = {}) {
   const value = record(input, 'discovery-artifact-binding-invalid');
   return deepFreeze({
-    binaryId: optionalToken(own(value, 'binaryId', 'discovery-artifact-binary-id-invalid'), 'discovery-artifact-binary-id-invalid'),
-    sourceHash: optionalToken(own(value, 'sourceHash', 'discovery-artifact-source-hash-invalid'), 'discovery-artifact-source-hash-invalid'),
-    snapshotId: optionalToken(own(value, 'snapshotId', 'discovery-artifact-snapshot-id-invalid'), 'discovery-artifact-snapshot-id-invalid'),
-    architectureId: optionalToken(own(value, 'architectureId', 'discovery-artifact-architecture-id-invalid'), 'discovery-artifact-architecture-id-invalid'),
+    binaryId: optionalToken(ownData(value, 'binaryId', 'discovery-artifact-binary-id-invalid'), 'discovery-artifact-binary-id-invalid'),
+    sourceHash: optionalToken(ownData(value, 'sourceHash', 'discovery-artifact-source-hash-invalid'), 'discovery-artifact-source-hash-invalid'),
+    snapshotId: optionalToken(ownData(value, 'snapshotId', 'discovery-artifact-snapshot-id-invalid'), 'discovery-artifact-snapshot-id-invalid'),
+    architectureId: optionalToken(ownData(value, 'architectureId', 'discovery-artifact-architecture-id-invalid'), 'discovery-artifact-architecture-id-invalid'),
   });
 }
 
@@ -937,7 +928,7 @@ function normalizeBudgetV2(input = {}) {
   const value = record(input, 'discovery-artifact-budget-invalid');
   const result = {};
   for (const [name, fallback] of Object.entries(DISCOVERY_ARTIFACT_DEFAULT_BUDGET)) {
-    result[name] = budgetValueV2(own(value, name, `discovery-artifact-budget-${name}-invalid`), fallback, name);
+    result[name] = budgetValueV2(ownData(value, name, `discovery-artifact-budget-${name}-invalid`), fallback, name);
   }
   return deepFreeze(result);
 }
@@ -954,7 +945,7 @@ function normalizeFusionBudgetV2(input) {
   const value = record(input, 'discovery-artifact-fusion-budget-invalid');
   const result = {};
   for (const name of ['maxCandidates', 'maxEvidencePerCandidate']) {
-    const raw = own(value, name, `discovery-artifact-fusion-budget-${name}-invalid`);
+    const raw = ownData(value, name, `discovery-artifact-fusion-budget-${name}-invalid`);
     if (raw == null) continue;
     if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
       fail(`discovery-artifact-fusion-budget-${name}-invalid`);
@@ -967,9 +958,9 @@ function normalizeFusionBudgetV2(input) {
 function normalizeProducerStatusV2(input) {
   if (input === undefined) return undefined;
   const value = record(input, 'discovery-artifact-producer-status-invalid');
-  const truncated = own(value, 'truncated', 'discovery-artifact-producer-status-invalid');
+  const truncated = ownData(value, 'truncated', 'discovery-artifact-producer-status-invalid');
   if (typeof truncated !== 'boolean') fail('discovery-artifact-producer-status-invalid');
-  const stopReason = own(value, 'stopReason', 'discovery-artifact-producer-status-invalid') ?? null;
+  const stopReason = ownData(value, 'stopReason', 'discovery-artifact-producer-status-invalid') ?? null;
   if (truncated) {
     if (typeof stopReason !== 'string' || !PRODUCER_STATUS_STOP_REASONS_V2.has(stopReason)) {
       fail('discovery-artifact-producer-status-invalid');
@@ -983,30 +974,30 @@ function normalizeProducerStatusV2(input) {
 function normalizeStatusV2(input) {
   const value = record(input, 'discovery-artifact-status-invalid');
   return createAnalysisStatus({
-    completeness: own(value, 'completeness', 'discovery-artifact-status-completeness-invalid'),
-    stopReason: own(value, 'stopReason', 'discovery-artifact-status-stop-invalid'),
-    budgetClass: own(value, 'budgetClass', 'discovery-artifact-status-budget-invalid'),
-    snapshotId: own(value, 'snapshotId', 'discovery-artifact-status-snapshot-invalid'),
-    analyzerId: own(value, 'analyzerId', 'discovery-artifact-status-analyzer-invalid'),
-    analyzerVersion: own(value, 'analyzerVersion', 'discovery-artifact-status-version-invalid'),
-    evidenceIds: own(value, 'evidenceIds', 'discovery-artifact-status-evidence-invalid'),
-    dependencyIds: own(value, 'dependencyIds', 'discovery-artifact-status-dependency-invalid'),
+    completeness: ownData(value, 'completeness', 'discovery-artifact-status-completeness-invalid'),
+    stopReason: ownData(value, 'stopReason', 'discovery-artifact-status-stop-invalid'),
+    budgetClass: ownData(value, 'budgetClass', 'discovery-artifact-status-budget-invalid'),
+    snapshotId: ownData(value, 'snapshotId', 'discovery-artifact-status-snapshot-invalid'),
+    analyzerId: ownData(value, 'analyzerId', 'discovery-artifact-status-analyzer-invalid'),
+    analyzerVersion: ownData(value, 'analyzerVersion', 'discovery-artifact-status-version-invalid'),
+    evidenceIds: ownData(value, 'evidenceIds', 'discovery-artifact-status-evidence-invalid'),
+    dependencyIds: ownData(value, 'dependencyIds', 'discovery-artifact-status-dependency-invalid'),
   });
 }
 
 function normalizeProducerRunV2(input) {
   const value = record(input, 'discovery-artifact-producer-run-invalid');
-  const id = optionalToken(own(value, 'id', 'discovery-artifact-producer-id-invalid'), 'discovery-artifact-producer-id-invalid');
-  const version = optionalToken(own(value, 'version', 'discovery-artifact-producer-version-invalid'), 'discovery-artifact-producer-version-invalid');
+  const id = optionalToken(ownData(value, 'id', 'discovery-artifact-producer-id-invalid'), 'discovery-artifact-producer-id-invalid');
+  const version = optionalToken(ownData(value, 'version', 'discovery-artifact-producer-version-invalid'), 'discovery-artifact-producer-version-invalid');
   if (id == null || version == null) fail('discovery-artifact-producer-identity-required');
-  const completeness = own(value, 'completeness', 'discovery-artifact-producer-completeness-invalid') ?? 'complete';
+  const completeness = ownData(value, 'completeness', 'discovery-artifact-producer-completeness-invalid') ?? 'complete';
   if (!['complete', 'partial', 'truncated', 'bounded', 'unsupported'].includes(completeness)) {
     fail('discovery-artifact-producer-completeness-invalid');
   }
-  const stopReason = optionalToken(own(value, 'stopReason', 'discovery-artifact-producer-stop-invalid'), 'discovery-artifact-producer-stop-invalid');
-  const evidenceCount = own(value, 'evidenceCount', 'discovery-artifact-producer-count-invalid') ?? 0;
+  const stopReason = optionalToken(ownData(value, 'stopReason', 'discovery-artifact-producer-stop-invalid'), 'discovery-artifact-producer-stop-invalid');
+  const evidenceCount = ownData(value, 'evidenceCount', 'discovery-artifact-producer-count-invalid') ?? 0;
   if (!Number.isSafeInteger(evidenceCount) || evidenceCount < 0) fail('discovery-artifact-producer-count-invalid');
-  const authorityClass = own(value, 'authorityClass', 'discovery-artifact-producer-authority-invalid') ?? 'external';
+  const authorityClass = ownData(value, 'authorityClass', 'discovery-artifact-producer-authority-invalid') ?? 'external';
   if (authorityClass !== 'canonical' && authorityClass !== 'external') fail('discovery-artifact-producer-authority-invalid');
   return deepFreeze({ id, version, completeness, stopReason, evidenceCount, authorityClass });
 }
@@ -1115,18 +1106,12 @@ function artifactIdentityValidV2(artifact) {
     && artifact.artifactId === `discovery-artifact:${stableDigest(artifactPayloadV2(artifact))}`;
 }
 
-function issueArtifactV2(payload) {
-  const artifact = deepFreeze({ artifactId: `discovery-artifact:${stableDigest(payload)}`, ...payload });
-  ISSUED_ARTIFACTS.add(artifact);
-  return artifact;
-}
-
 export function createDiscoveryArtifact(input = {}) {
   const value = record(input, 'discovery-artifact-input-invalid');
-  const budget = normalizeBudgetV2(own(value, 'budget', 'discovery-artifact-budget-invalid') ?? {});
-  const rawEvidence = own(value, 'evidence', 'discovery-artifact-evidence-invalid') ?? [];
-  const rawCandidates = own(value, 'candidates', 'discovery-artifact-candidates-invalid') ?? [];
-  const rawRuns = own(value, 'producerRuns', 'discovery-artifact-producer-runs-invalid') ?? [];
+  const budget = normalizeBudgetV2(ownData(value, 'budget', 'discovery-artifact-budget-invalid') ?? {});
+  const rawEvidence = ownData(value, 'evidence', 'discovery-artifact-evidence-invalid') ?? [];
+  const rawCandidates = ownData(value, 'candidates', 'discovery-artifact-candidates-invalid') ?? [];
+  const rawRuns = ownData(value, 'producerRuns', 'discovery-artifact-producer-runs-invalid') ?? [];
   if (!Array.isArray(rawEvidence) || !Array.isArray(rawCandidates) || !Array.isArray(rawRuns)) {
     fail('discovery-artifact-array-invalid');
   }
@@ -1134,13 +1119,13 @@ export function createDiscoveryArtifact(input = {}) {
     fail('discovery-artifact-budget-exhausted');
   }
 
-  const status = normalizeStatusV2(own(value, 'status', 'discovery-artifact-status-invalid'));
-  const fusionBudget = normalizeFusionBudgetV2(own(value, 'fusionBudget', 'discovery-artifact-fusion-budget-invalid'));
-  const producerStatus = normalizeProducerStatusV2(own(value, 'producerStatus', 'discovery-artifact-producer-status-invalid'));
+  const status = normalizeStatusV2(ownData(value, 'status', 'discovery-artifact-status-invalid'));
+  const fusionBudget = normalizeFusionBudgetV2(ownData(value, 'fusionBudget', 'discovery-artifact-fusion-budget-invalid'));
+  const producerStatus = normalizeProducerStatusV2(ownData(value, 'producerStatus', 'discovery-artifact-producer-status-invalid'));
   if (producerStatus?.truncated === true && status.completeness === 'complete') {
     fail('discovery-artifact-producer-status-mismatch');
   }
-  const binding = normalizeBindingV2(own(value, 'binding', 'discovery-artifact-binding-invalid') ?? {});
+  const binding = normalizeBindingV2(ownData(value, 'binding', 'discovery-artifact-binding-invalid') ?? {});
   if (binding.snapshotId != null && status.snapshotId !== binding.snapshotId) {
     fail('discovery-artifact-status-snapshot-mismatch');
   }
@@ -1193,7 +1178,7 @@ export function createDiscoveryArtifact(input = {}) {
   }));
 
   const publication = deepFreeze(publicationStateV2({ status, binding, producerRuns, evidence }));
-  return issueArtifactV2({
+  return issueArtifact({
     schemaVersion: DISCOVERY_ARTIFACT_SCHEMA,
     binding,
     status,

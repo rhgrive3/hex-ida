@@ -783,13 +783,14 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
       semantic: { op: 'control-render', ir: term.id, expression: null },
     };
 
-    const indentedIfStmts = ifArmStmts.map(n => {
+    const indentArmStatement = n => {
       const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
       const history = readSemanticControlLineHistory(n, result.ir);
       if (history) registerSemanticControlLineHistory(copy, history);
       carryNodeExpressionHistory(n, copy, result.ir);
       return copy;
-    });
+    };
+    const indentedIfStmts = ifArmStmts.map(indentArmStatement);
 
     let middleNodes = [];
     if (!isOneSided) {
@@ -802,13 +803,7 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
         source: headerNode.source,
         semantic: { op: 'control-render', ir: term.id, expression: null },
       };
-      const indentedElseStmts = elseArmStmts.map(n => {
-        const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
-        const history = readSemanticControlLineHistory(n, result.ir);
-        if (history) registerSemanticControlLineHistory(copy, history);
-        carryNodeExpressionHistory(n, copy, result.ir);
-        return copy;
-      });
+      const indentedElseStmts = elseArmStmts.map(indentArmStatement);
       middleNodes = [separatorNode, ...indentedElseStmts];
     }
 

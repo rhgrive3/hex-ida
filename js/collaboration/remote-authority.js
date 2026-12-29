@@ -1,4 +1,4 @@
-import { nonEmpty as required } from '../core/validation.js';
+import { nonEmpty as required, sortedStringValues as list } from '../core/validation.js';
 import { deepFreeze, jsonSafe } from '../core/identity/index.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
 import { CHANGELOG_SCHEMA_VERSION, ChangeLog, IMMUTABLE_BYTES_MARKER, collaborationDigest, createProjectOperation, canonicalizeProjectOperation, isCanonicalProjectOperation } from './index.js';
@@ -29,10 +29,6 @@ function positive(value, fallback, max, code) {
 
 function validSequence(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function list(value) {
-  return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort();
 }
 
 function identityList(value, code) {

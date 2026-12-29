@@ -1,4 +1,4 @@
-import { capturePanelBinary } from './binary-snapshot.js';
+import { capturePanelBinary, isStaleSnapshot as stale } from './binary-snapshot.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError, noteBox, codeBlock } from '../../ui.js';
 import { statusNotice } from '../primitives.js';
 import { addrHex, sizeText } from '../../format.js';
@@ -28,11 +28,6 @@ function completenessLabel(value) {
 
 function functionName(value, address) {
   return prettyName(value?.name) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
-}
-
-function stale(error) {
-  return error?.name === 'AnalysisSnapshotStaleError'
-    || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
 }
 
 function abortErrorOf(signal) {

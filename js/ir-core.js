@@ -61,6 +61,16 @@ export function abiAdapterForIr(ir) {
   return ir && typeof ir === 'object' ? (irAbiAdapters.get(ir) ?? null) : null;
 }
 
+function preparedBindings(records, checks, workItems, contextCurrent) {
+  return Object.freeze({ status:'prepared', size:records.size, observationCount:checks.length, workItems,
+    get:source => records.get(source) ?? null,
+    isCurrent() {
+      try { return contextCurrent() && checks.every(check => check())
+        && [...records.values()].every(record => record.bindingCurrent()); }
+      catch { return false; }
+    } });
+}
+
 /** Canonical bundle membership only. No predicate is discharged by this API. */
 export function prepareCanonicalReturnFaultBindings(projected, identity) {
   const unavailable = Object.freeze({ status:'unavailable' });
@@ -76,13 +86,7 @@ export function prepareCanonicalReturnFaultBindings(projected, identity) {
   const workItems = records.size * 16 + obligations.length * 2 + checks.reduce((sum, check) => sum + check.workItems, 0);
   if (!Number.isSafeInteger(workItems)) return unavailable;
   try { if (!contextCurrent()) return unavailable; } catch { return unavailable; }
-  return Object.freeze({ status:'prepared', size:records.size, observationCount:checks.length, workItems,
-    get:source => records.get(source) ?? null,
-    isCurrent() {
-      try { return contextCurrent() && checks.every(check => check())
-        && [...records.values()].every(record => record.bindingCurrent()); }
-      catch { return false; }
-    } });
+  return preparedBindings(records, checks, workItems, contextCurrent);
 }
 
 /** Local canonical register assignment only; not a fault or region proof. */
@@ -113,13 +117,7 @@ export function prepareCanonicalRegisterStateBindings(projected, identity) {
   const checks = [...new Set([...records.values()].map(record => record.isCurrent))];
   const workItems = records.size * 16 + obligations.length * 2 + checks.reduce((sum, check) => sum + check.workItems, 0);
   if (!Number.isSafeInteger(workItems)) return unavailable;
-  return Object.freeze({ status:'prepared', size:records.size, observationCount:checks.length, workItems,
-    get:source => records.get(source) ?? null,
-    isCurrent() {
-      try { return contextCurrent() && checks.every(check => check())
-        && [...records.values()].every(record => record.bindingCurrent()); }
-      catch { return false; }
-    } });
+  return preparedBindings(records, checks, workItems, contextCurrent);
 }
 const canonicalComparisonCarrierBindings = new WeakMap();
 

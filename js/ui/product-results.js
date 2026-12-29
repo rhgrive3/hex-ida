@@ -3,16 +3,10 @@ import {
   listRow, VirtualList,
 } from './primitives.js';
 import { pick } from '../i18n.js';
-import { addrHex } from '../format.js';
+import { addressText } from './product-format.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 
 const CLAIM_PAGE_SIZE = 80;
-
-function addressText(value) {
-  if (value == null) return '';
-  try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); }
-  catch { return String(value); }
-}
 
 function claimTitle(claim) {
   return String(claim?.title || pick('解析結果', 'Finding'));

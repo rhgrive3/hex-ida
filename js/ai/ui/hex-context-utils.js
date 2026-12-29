@@ -22,10 +22,7 @@ export function queryReason(result) {
   return result?.status?.reason ?? result?.reason ?? null;
 }
 
-export function isStale(error) {
-  return error?.name === 'AnalysisSnapshotStaleError'
-    || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
-}
+export { isStaleSnapshot as isStale } from '../../ui/panels/binary-snapshot.js';
 
 export function abortIfNeeded(signal) {
   if (!signal?.aborted) return;

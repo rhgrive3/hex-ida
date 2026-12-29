@@ -77,6 +77,17 @@ function isExactStart(program, addr) {
   return program.functionStartOf(addr) === addr;
 }
 
+function highFanInFilter(program, fanInThreshold, excludedHighFanInMap) {
+  return (va) => {
+    const cnt = program.callCountOf(va);
+    if (cnt >= fanInThreshold) {
+      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
+      return true;
+    }
+    return false;
+  };
+}
+
 function processHubRefEntry(program, rttiByFn, minHubBytes, isHighFanIn, hubMap, rawFrom, rawTarget) {
   const target = (rawTarget & 1n) === 1n && !isExactStart(program, rawTarget)
     ? (rawTarget & ~1n)
@@ -260,14 +271,7 @@ function runCocitationSyncOrStep({
   const excludedHighFanInMap = new Map();
   let budgetExhausted = false;
 
-  const isHighFanIn = (va) => {
-    const cnt = program.callCountOf(va);
-    if (cnt >= fanInThreshold) {
-      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
-      return true;
-    }
-    return false;
-  };
+  const isHighFanIn = highFanInFilter(program, fanInThreshold, excludedHighFanInMap);
 
   // Step 1: Identify callback-registered hub functions referenced by RTTI-named functions
   const hubMap = new Map();
@@ -347,14 +351,7 @@ export async function discoverCocitationHubClustersAsync({
 
   const fanInThreshold = computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute);
   const excludedHighFanInMap = new Map();
-  const isHighFanIn = (va) => {
-    const cnt = program.callCountOf(va);
-    if (cnt >= fanInThreshold) {
-      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
-      return true;
-    }
-    return false;
-  };
+  const isHighFanIn = highFanInFilter(program, fanInThreshold, excludedHighFanInMap);
 
   // Scan refFrom/refTo in bounded chunks, yielding between slices so main thread never blocks.
   // Each ref is charged to WorkBudget exactly once and partial hub/fan-in discoveries are preserved.

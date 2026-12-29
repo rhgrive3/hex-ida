@@ -49,7 +49,8 @@ function nonNegativeInteger(value, fallback, code) {
   return value;
 }
 
-function sortedStrings(value, code) {
+// Do not silently drop whitespace-only dependency IDs from snapshots.
+export function sortedStrings(value, code) {
   if (value == null) return [];
   if (!Array.isArray(value)) fail(code);
   const out = [];
@@ -91,7 +92,7 @@ function sortKeysIfNeeded(keys) {
   return keys;
 }
 
-function isArrayIndexKey(key) {
+export function isArrayIndexKey(key) {
   const len = key.length;
   if (len === 0 || len > 10) return false;
   const c0 = key.charCodeAt(0);
@@ -704,37 +705,17 @@ export function stableDigestBytes(bytes, start = 0, end = bytes == null ? 0 : by
     const digest = wasmDigestByteRange(bytes, start, end, maskStart, maskEnd);
     if (digest !== null) return digest;
   }
-  let aLow = FNV_OFFSET_LOW; let aHigh = FNV_OFFSET_HIGH;
-  let bLow = FNV_OFFSET_HIGH; let bHigh = FNV_OFFSET_LOW;
-  const feed = (code) => {
-    aLow ^= code;
-    const aCarry = ((aLow >>> 16) * 0x1b3 + (((aLow & 0xffff) * 0x1b3) >>> 16)) >>> 16;
-    aHigh = (Math.imul(aHigh, 0x1b3) + (aLow << 8) + aCarry) | 0;
-    aLow = Math.imul(aLow, 0x1b3);
-    bLow ^= code;
-    const bCarry = ((bLow >>> 16) * 0x1b3 + (((bLow & 0xffff) * 0x1b3) >>> 16)) >>> 16;
-    bHigh = (Math.imul(bHigh, 0x1b3) + (bLow << 8) + bCarry) | 0;
-    bLow = Math.imul(bLow, 0x1b3);
-  };
-  feed(0x5b); // '['
+  const { feedCode, feedByte, finish } = jsDigestWriter();
+  feedCode(0x5b); // '['
   const last = end - 1;
   for (let index = start; index < end; index += 1) {
     const byte = (index >= maskStart && index < maskEnd) ? 0 : bytes[index];
     if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 255) fail('identity-byte-invalid');
-    if (byte >= 100) {
-      feed(0x30 + ((byte / 100) | 0));
-      feed(0x30 + (((byte / 10) | 0) % 10));
-      feed(0x30 + (byte % 10));
-    } else if (byte >= 10) {
-      feed(0x30 + ((byte / 10) | 0));
-      feed(0x30 + (byte % 10));
-    } else {
-      feed(0x30 + byte);
-    }
-    if (index !== last) feed(0x2c); // ','
+    feedByte(byte);
+    if (index !== last) feedCode(0x2c); // ','
   }
-  feed(0x5d); // ']'
-  return fnv64Hex(aLow, aHigh) + fnv64Hex(bLow, bHigh);
+  feedCode(0x5d); // ']'
+  return finish();
 }
 
 function canonicalWitnessParts(value, seen = new WeakSet(), depth = 0) {
