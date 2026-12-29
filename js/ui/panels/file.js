@@ -154,7 +154,17 @@ export function showFileInfo(app) {
     ul.append(groupRow(t("file.group.notes")));
     for (const w of info.warnings) {
       const li = el("li");
-      li.append(el("span", "sub warn", plainWarningText(w)));
+      const message = plainWarningText(w);
+      li.append(el("span", "sub warn", message));
+      // #10247: segment 4 coverage and pointer-chain decoding can produce
+      // the same budget summary. Keep each original diagnostic accessible
+      // in File Info (tests/issue-bainary-L5-canonical-counts.test.mjs).
+      const original = String(w ?? "");
+      if (original && message !== original) {
+        const details = el("details", "sub");
+        details.append(el("summary", "", pick("警告の原文", "Original warning")), el("code", "", original));
+        li.append(details);
+      }
       ul.append(li);
     }
   }
