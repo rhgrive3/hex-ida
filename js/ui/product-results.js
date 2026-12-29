@@ -14,6 +14,11 @@ function addressText(address) {
   return address == null ? pick('アドレス不明', 'Address: Unknown') : addrHex(address);
 }
 
+/** @param {{ completeness: string, reason?: string | null }} status */
+function claimReason(status) {
+  return status?.reason;
+}
+
 function partialNotice(reason) {
   const notice = h('p', 'ui-partial-note', pick(
     '結果は一部です。未解析部分の結果は不明です。',
@@ -91,7 +96,7 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
       if (result?.completeness === 'unsupported') {
         host.replaceChildren(errorState(
           pick('現在の解析結果は不明です', 'Current finding: Unknown'),
-          String(result?.status?.reason || 'claim-report-snapshot-mismatch'),
+          String(claimReason(result?.status) || 'claim-report-snapshot-mismatch'),
         ));
         return;
       }
@@ -99,7 +104,7 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
       const claim = Array.isArray(result?.value) ? result.value[0] : null;
       const partial = result?.completeness !== 'complete';
       if (!claim && partial) {
-        host.replaceChildren(partialNotice(result?.status?.reason));
+        host.replaceChildren(partialNotice(claimReason(result?.status)));
         return;
       }
       if (!claim) {
@@ -171,7 +176,7 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
       }));
       detail.body.append(actions);
       host.replaceChildren(detail.root);
-      if (partial) host.append(partialNotice(result?.status?.reason));
+      if (partial) host.append(partialNotice(claimReason(result?.status)));
     } catch (error) {
       if (!disposed && !signal.aborted) host.replaceChildren(currentQueryError(error));
     }
@@ -294,7 +299,7 @@ function renderClaimList(app, router, routeContext = {}) {
       claims.push(...pageClaims);
       if (result?.completeness !== 'complete') {
         lastCompleteness = 'partial';
-        lastReason ||= result?.status?.reason;
+        lastReason ||= claimReason(result?.status);
       }
       const rawNext = result?.page?.next;
       nextOffset = Number.isSafeInteger(rawNext) && rawNext > currentOffset ? rawNext : null;
