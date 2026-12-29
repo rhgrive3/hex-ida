@@ -532,6 +532,22 @@ export function classFromSymbol(name) {
   return demangledCxxOwnerOf(name);
 }
 
+/** `-[UIView(FBAdUtils) level]` → `FBAdUtils`. Null for any other form. */
+export function categoryFromSymbol(name) {
+  return typeof name === 'string' ? /^[-+]\s*\[\s*[^\s\](]+\(([^\s\]]+)\)[\s\]]/.exec(name)?.[1] ?? null : null;
+}
+
+/**
+ * The library that a function name belongs to, or null.
+ * REG-IMPORTED-CATEGORY-VENDOR (tests/objc-imported-category-names.test.mjs):
+ * -[UIView(FBViewpointOcclusionDetectingTrackable) vp_level] extends a class of
+ * the system. Only its category says that the code belongs to an SDK. Same rule
+ * as VendorSymbol in cpp/src/analysis/auto_rank_text.cpp.
+ */
+export function vendorOfSymbol(name, learned) {
+  return vendorOf(classFromSymbol(name) || name, learned) || vendorOf(categoryFromSymbol(name), learned);
+}
+
 /**
  * 名前でも文字列でもいいから、SDK の名前が中に出てくるか。
  *
@@ -654,16 +670,19 @@ export function autoVendorBatch(names, learned, mode = 5) {
 // this function list that belong to a bundled SDK. The class table is only
 // there for Objective-C files, so train on the listed names without it.
 export function libraryClassesOf(functions, fields = null) {
-  const names = new Set();
+  const categories = new Map();
   for (const fn of functions) {
     const owner = classFromSymbol(fn?.name);
-    if (owner) names.add(owner);
+    if (owner) categories.set(owner, categoryFromSymbol(fn.name));
   }
-  const list = [...names];
+  const list = [...categories.keys()];
   if (!list.length) return new Set();
   const table = fields?.classes?.size ? fields : { classes: new Map(list.map(name => [name, null])) };
-  const hits = autoVendorBatch(list, vendorsOf(table, { autoWasm: true }));
-  return new Set(list.filter((_, i) => hits[i]));
+  const learned = vendorsOf(table, { autoWasm: true });
+  const hits = autoVendorBatch(list, learned);
+  const extensions = list.filter((owner, i) => !hits[i] && categories.get(owner));
+  const more = autoVendorBatch(extensions.map(owner => categories.get(owner)), learned);
+  return new Set([...list.filter((_, i) => hits[i]), ...extensions.filter((_, i) => more[i])]);
 }
 export function vendorsOf(fields, { autoWasm = false } = {}) {
   if (!fields || !fields.classes) return null;

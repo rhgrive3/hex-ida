@@ -1099,9 +1099,20 @@ const Rule* vendor_rule(Dictionary& d,Text name,U kind) {
 }
 void vendor(Dictionary& d,Text name,Memory mem,U mode,U row,Output& out) {
   if(mode==VendorSymbol) {
+    const bool objc=name[0]=='-' || name[0]=='+';
     Buf b(mem,name.n*3+8,d.vm.failed);
     auto owner=owner_of(name,b);
     if(owner.n) name=owner;
+    // REG-IMPORTED-CATEGORY-VENDOR (tests/objc-imported-category-names.test.mjs):
+    // -[UIView(FBViewpointOcclusionDetectingTrackable) vp_level] extends a class
+    // of the system. Only its category says that the code belongs to an SDK.
+    const U open=objc?find(owner,lit(u"(")):none;
+    if(open<owner.n && open && open+2<owner.n && owner[owner.n-1]==')') {
+      const U before=out.used;
+      vendor(d,owner,mem,VendorName,row,out);
+      if(out.used==before) vendor(d,owner.slice(open+1,owner.n-1),mem,VendorName,row,out);
+      return;
+    }
   }
   auto direct=vendor_rule(d,name,7);
   if(direct) out.push(row,direct->id,7,0);

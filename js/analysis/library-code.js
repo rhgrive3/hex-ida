@@ -6,7 +6,7 @@
  * classified (no guessing). User-renamed functions are never folded.
  */
 import { EMPTY_FIELDS } from '../fields.js';
-import { vendorsOf, vendorOf, classFromSymbol } from '../vendors.js';
+import { vendorsOf, vendorOf, vendorOfSymbol, classFromSymbol } from '../vendors.js';
 
 const STD_RE = /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/;
 const STUB_RE = /^(?:j_|_?objc_msgSend\$)/;
@@ -79,7 +79,7 @@ function classifyName(name, learned) {
     if (STD_RE.test(owner) || owner === 'std' || owner.startsWith('std::')) {
       return { vendor: 'C++ std', kind: 'stdlib', confidence: 'high', via: 'name', owner };
     }
-    const byOwner = vendorOf(owner, learned);
+    const byOwner = vendorOfSymbol(name, learned);
     if (byOwner) return { vendor: byOwner.vendor, kind: byOwner.kind, confidence: byOwner.confidence || 'high', via: byOwner.via || 'name', owner };
     const extra = EXTRA_CLASSES.find((x) => x.re.test(owner));
     if (extra) return { vendor: extra.vendor, kind: extra.kind, confidence: 'high', via: 'name', owner };
