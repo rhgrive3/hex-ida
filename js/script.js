@@ -1101,4 +1101,11 @@ for (const s of hits) {
   print(JSON.stringify(s.text).slice(0, 40), '${pick('→ 参照', '→ References')}', refs.length, '${pick('件', '')}');
 }`; },
   },
+  {
+    get title() { return pick('タイマーを待って出力する', 'Wait for a timer and print'); },
+    get why() { return pick('待ち時間も実行時間に含まれます。キャンセルすれば以降の出力はありません。', 'Waiting counts toward the run timeout. Cancelling stops further output.'); },
+    code: `print('start');
+await new Promise(resolve => setTimeout(resolve, 100));
+print('done');`,
+  },
 ];

@@ -47,7 +47,7 @@ import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
-import { examplePluginSource, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { examplePluginSource, isLegacyBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { layoutButton } from './ui/panels/engine-layouts.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
@@ -3212,8 +3212,8 @@ export function showScript(app) {
     },
   });
   sheet.body.append(el('div', 'hint',
-    pick('JavaScript で繰り返し作業を自動化します。hex. で解析結果を参照し、print(…) で下に出力します。',
-      'Automate tasks with JavaScript. Use hex. to read analysis results and print(…) to display them below.')));
+    pick('hex. で解析結果を参照し、print(…) で出力します。タイマーなど非同期の処理は await してください。スクリプト終了後の出力は表示されません。',
+      'Use hex. to read results and print(…) for output. Await asynchronous work such as timers: output after the script finishes is not displayed.')));
 
   const ta = textArea(SAMPLES[0].code, 10);
   sheet.body.append(ta);
@@ -3352,11 +3352,14 @@ export function showPlugins(app) {
     l.append(groupRow(t('plugins.count', { n: app.plugins.plugins.length })));
     if (!app.plugins.plugins.length) l.append(tapRow(t('plugins.empty'), { disabled: true }));
     for (const p of app.plugins.plugins) {
+      const legacyExample = isLegacyBundledExample(p);
       const pluginRow = tapRow(p.name, {
-        sub: (p.description || '') + '\n' + t('plugins.origin', { origin: p.origin }),
+        sub: [p.description, t('plugins.origin', { origin: p.origin }),
+          legacyExample && t('plugins.legacyExampleNotice')].filter(Boolean).join('\n'),
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
+            ...(legacyExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
             { label: t('plugins.run'), action: () => runPlugin(p) },
             { label: t('plugins.view'), action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
             { label: t('plugins.remove'), action: () => { app.plugins.remove(p.id); render(); toast(t('plugins.removed')); } },
@@ -3411,31 +3414,33 @@ export function showPlugins(app) {
         }
       }));
     }));
-    chips.append(button(t('plugins.example'), 'chip', () => {
-      const s = new Sheet(t('plugins.exampleTitle'));
-      s.body.append(para(t('plugins.exampleHint')));
-      const example = examplePluginSource();
-      s.body.append(codeBlock(example));
-      const installExampleBtn = button(t('plugins.installExample'), 'tb-btn strong', async () => {
-        if (installExampleBtn.disabled) return;
-        installExampleBtn.disabled = true;
-        try {
-          const res = await app.plugins.install(example, t('plugins.exampleOrigin'));
-          if (!s.root.isConnected) return;
-          if (res?.error) { alertDialog(t('plugins.installError'), res.error); return; }
-          closeChildSheet(s);
-          render();
-          toast(t('plugins.installed'));
-        } catch (err) {
-          if (s.root.isConnected) alertDialog(t('plugins.installError'), userError(err, t('plugins.installFailed')));
-        } finally {
-          installExampleBtn.disabled = false;
-        }
-      });
-      s.body.append(installExampleBtn);
-    }));
+    chips.append(button(t('plugins.example'), 'chip', showExample));
     body.append(chips);
   };
+
+  function showExample() {
+    const s = new Sheet(t('plugins.exampleTitle'));
+    s.body.append(para(t('plugins.exampleHint')));
+    const example = examplePluginSource();
+    s.body.append(codeBlock(example));
+    const installExampleBtn = button(t('plugins.installExample'), 'tb-btn strong', async () => {
+      if (installExampleBtn.disabled) return;
+      installExampleBtn.disabled = true;
+      try {
+        const res = await app.plugins.install(example, t('plugins.exampleOrigin'));
+        if (!s.root.isConnected) return;
+        if (res?.error) { alertDialog(t('plugins.installError'), res.error); return; }
+        closeChildSheet(s);
+        render();
+        toast(t('plugins.installed'));
+      } catch (err) {
+        if (s.root.isConnected) alertDialog(t('plugins.installError'), userError(err, t('plugins.installFailed')));
+      } finally {
+        installExampleBtn.disabled = false;
+      }
+    });
+    s.body.append(installExampleBtn);
+  }
 
   function confirmInstall(text, origin) {
     const s = new Sheet(t('plugins.confirm'));

@@ -2938,10 +2938,19 @@ export function createAppAnalysisQueryAdapter(app) {
       // REG-OBJC-VOID-IMP (global-data-display.test.mjs): a cached integer
       // signature can predate the method index. Only a unique, verified IMP
       // matching the selected function may supply this display-only ABI.
+      // A display alias is not the identity of a verified IMP. Keep the name
+      // selected before the user override for compilation, then apply only the
+      // display label in publish(). Do not infer a method from an alias.
+      const selectedName = address == null ? null : app?.symbols?.nameAt?.(address);
+      const names = app?.notes?.names;
+      const displayAlias = !!(displayDeclaration && selectedName && names instanceof Map && names.get(String(address)) === selectedName);
+      const analysisName = displayAlias
+        ? app?.symbols?.recoveredNames?.get(address) || app?.symbols?.originalExact?.(address)?.name : selectedName;
+      const renamedIMP = displayAlias && analysisName === displayDeclaration.name;
       const objcVoidMethod = displayDeclaration?.encoding === 'v16@0:8'
         && typeof displayDeclaration.name === 'string' && /^[-+]\[[^\s\[\]]+ [A-Za-z_$][\w$]*\]$/.test(displayDeclaration.name)
         && result?.value?.model?.startAddress === address
-        && displayDeclaration.name === app?.symbols?.nameAt?.(address)
+        && displayDeclaration.name === analysisName
         && !hasUserFuncNotesOverlay(app?.notes, address);
       let rebuildCacheMeta = null;
       // REG-OBJC-DISPATCH: an earlier machine-width projection may
@@ -2951,7 +2960,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // while respecting explicit type overrides.
       const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
         result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay({types:app?.notes?.types}, address)
-        ? app?.symbols?.nameAt?.(address) : null;
+        ? analysisName : null;
       const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types?.length === 2;
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
@@ -3066,6 +3075,12 @@ export function createAppAnalysisQueryAdapter(app) {
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence
         ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
       if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
+      let analysisNotes = app?.notes;
+      if (renamedIMP && objcMethod) {
+        const remaining = new Map(names);
+        remaining.delete(String(address));
+        analysisNotes = Object.create(analysisNotes, {names:{value:remaining, enumerable:true}});
+      }
       let projection;
       try {
         projection = await decompileOffThread(displayModel, {
@@ -3080,12 +3095,12 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
-        name:address == null ? null : app?.symbols?.nameAt?.(address),
+        name:renamedIMP && objcMethod ? analysisName : selectedName,
         addr:address,
         symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
-        ...(app?.notes ? { notes: app.notes } : {}),
+        ...(analysisNotes ? { notes:analysisNotes } : {}),
         ...(functionPrototype ? { functionPrototype } : {}),
         ...(dwarfTypes ? { dwarfTypes } : {}),
         ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
