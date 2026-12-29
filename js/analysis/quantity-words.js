@@ -15,7 +15,7 @@ export const QUANTITIES = Object.freeze([
   { id:'money', asks:/所持金|お金|資金|通貨|コイン|ゴールド|\bcoins?\b|money|gold|wallet|cash|credits?/i, words:['money', 'gold', 'coin', 'coins', 'cash', 'credit', 'credits', 'fund', 'funds', 'currency', 'wallet', 'balance', 'cashback', 'cash back', 'キャッシュバック', '所持金', 'お金', '資金', 'コイン', 'ゴールド', '通貨'], goal:'money' },
   { id:'food', asks:/食料|食糧|満腹度|空腹|\bfood\b|\bhunger\b/i, words:['food', 'foods', 'ration', 'rations', 'hunger', 'satiety', '食料', '食糧', '満腹度', '空腹'], goal:'resource' },
   { id:'reputation', asks:/評判|名声|reputation|\bfame\b/i, words:['reputation', 'fame', 'renown', '評判', '名声'] },
-  { id:'ammo', asks:/弾薬|弾数|残弾|\bammo\b/i, words:['ammo', 'ammunition', 'bullet', 'bullets', 'shells', '弾薬', '残弾', '弾数'], goal:'ammo' },
+  { id:'ammo', asks:/弾薬|弾数|残弾|\bammo\b|\bammunition\b/i, words:['ammo', 'ammunition', 'bullet', 'bullets', 'shells', '弾薬', '残弾', '弾数'], goal:'ammo' },
   { id:'lives', asks:/残機|\blives\b/i, words:['lives', 'extra life', 'extra lives', '残機'], goal:'lives' },
   { id:'armor', asks:/アーマー|防具|装甲|\barmou?r\b/i, words:['armor', 'armour', 'アーマー', '防具', '装甲'], goal:'defense' },
   { id:'shield', asks:/シールド|\bshields?\b/i, words:['shield', 'shields', 'シールド'], goal:'defense' },

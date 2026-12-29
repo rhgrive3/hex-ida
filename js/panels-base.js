@@ -71,7 +71,7 @@ import { cxxVirtualMethods, methodCodeAddress, objcClassMethods, swiftTypeMethod
 import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
 import { pinpointField, pinpointLocation, pinpointFunction, pinpointWorkerStartup } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
-import { VERDICT, pinOutranks, pinStrength, verdictRank } from './evidence.js';
+import { VERDICT, pickWithFunction, pinStrength, verdictRank } from './evidence.js';
 import { roleFromReport, sketchRole, changesValue, stringLookup } from './role.js';
 import { describePurpose } from './purpose.js';
 import {
@@ -2183,6 +2183,7 @@ async function pinnedFor(app, goal, ctx) {
         if (app.fields?.classCount || cxxFields?.fieldCount) {
           pin = await attempt(() => pinpointField(common));
         }
+        const field = pin;
         const undecided = (p) => !p || !p.top ||
           verdictRank(p.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
         if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || (common.shapes && common.shapes.size))) {
@@ -2191,7 +2192,7 @@ async function pinnedFor(app, goal, ctx) {
         }
         if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction(Object.assign({}, common, { ranked: ctx.ranked })));
-          if (beats(fn, pin)) pin = fn;
+          pin = pickWithFunction(beats, fn, field, pin);
         }
         return pin;
       } finally {
@@ -2253,7 +2254,7 @@ function beats(next, cur) {
   if (!cur || !cur.top) return true;
   const rank = verdictRank(next.verdict) - verdictRank(cur.verdict);
   if (rank !== 0) return rank > 0;
-  return pinOutranks(next, cur);
+  return pinStrength(next) > pinStrength(cur);
 }
 
 /*

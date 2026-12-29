@@ -1340,12 +1340,15 @@ export function pinStrength(pin) {
   return pin?.top?.objectUnknown === true ? Math.min(p, 0.35) : p;
 }
 
-/** 決着が同じとき next を採るか。C++ 側は auto_control.cpp の Pin::beats()。 */
-export function pinOutranks(next, current) {
-  // REG-NAMED-VALUE-FIRST: 名前の隣の値を変える処理は、決着していない場所より先。
-  if (next?.namedValue && current?.kind === 'location') return true;
-  if (current?.namedValue && next?.kind === 'location') return false;
-  return pinStrength(next) > pinStrength(current);
+/**
+ * 値の名前 (field)・場所を比べた答え current と、処理 fn のどちらを採るか。C++ 側は auto_control.cpp の step()。
+ * REG-NAMED-VALUE-FIRST: 名前の隣の値を変える処理があれば、決着していない場所は競わせない。
+ * 場所 0.97 が値 0.6 に勝ち、処理 0.5 がその場所に勝つと、処理に勝つはずの値が消えていた。
+ */
+export function pickWithFunction(beats, fn, field, current) {
+  const place = fn?.namedValue && current?.kind === 'location' && verdictRank(current.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
+  const rival = place ? field ?? null : current;
+  return beats(fn, rival) ? fn : rival;
 }
 
 /** 確率 → ★ の数。決着の言葉と食い違わないように、ここで一本化する。 */

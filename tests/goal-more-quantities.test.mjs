@@ -10,7 +10,9 @@ import { autoPresetTextMatches, prepareRankContext, rankCandidates } from '../js
 import { QUANTITIES, quantitiesOf } from '../js/analysis/quantity-words.js';
 import { autoEvidence } from '../js/analysis/auto-fusion-wasm.js';
 import { pinpointFunction } from '../js/pinpoint.js';
-import { VERDICT, pinOutranks, pinStrength } from '../js/evidence.js';
+import { VERDICT, pickWithFunction, pinStrength } from '../js/evidence.js';
+import { compileGoal } from '../js/goalc.js';
+import { __investigationInternalsForTests } from '../js/analysis/investigation-service.js';
 import { createAutoControl } from '../js/analysis/auto-control-wasm.js';
 
 const MORE = ['mp', 'ammo', 'lives', 'resource'];
@@ -22,6 +24,9 @@ test('REG-MORE-QUANTITIES: the overview has a goal for each, with its words', ()
   }
   assert.deepEqual(quantitiesOf(goalFromPreset('resource')), ['food', 'fuel', 'resource']);
   assert.deepEqual(quantitiesOf(goalFromPreset('defense')), ['armor', 'shield']);
+  for (const word of ['Ammunition', 'ammo', 'MP', 'mana', 'Lives', 'fuel', 'food', '弾薬', '残機', '魔力', '食料']) {
+    assert.ok(quantitiesOf(compileGoal(word).goal).length, `typed ${word}`);
+  }
   // Every goal named by a quantity exists, and a typed word opens the same one.
   for (const quantity of QUANTITIES) if (quantity.goal) assert.ok(goalFromPreset(quantity.goal), quantity.id);
   for (const [text, id] of [['弾薬', 'ammo'], ['残機', 'lives'], ['魔力', 'mp'], ['燃料', 'resource']]) {
@@ -119,19 +124,29 @@ test('REG-NAMED-VALUE-FIRST: the named value goes before an unsettled place, not
   const pin = (kind, probability, extra = {}) => ({ kind, verdict:'ambiguous', ...extra, top:{ fusion:{ identifying:1, verified:1, probability } } });
   const named = pin('function', 0.001, { namedValue:true });
   named.top.fusion.identifying = 0;
-  const best = place => {
-    const control = createAutoControl({ analyze() {} }, 1);
+  // The overview (engine) and the manual search compare the three answers in the same order.
+  const { beats } = __investigationInternalsForTests;
+  const best = (place, field = null) => {
+    const control = createAutoControl({ analyze() {}, fields:{ classCount:+!!field } }, 1);
     control.order([], { goals:[], stats:{} });
     const next = control.begin([1]);
-    next();
-    next(place, 0);
-    return next(named, 0).best;
+    let task = next();
+    for (const pin of [...(field ? [field] : []), place]) {
+      assert.equal(task.mode, pin.kind);
+      task = next(pin, 0);
+    }
+    assert.equal(task.mode, 'function');
+    const automatic = next(named, 0).best.kind;
+    const manual = pickWithFunction(beats, named, field, beats(place, field) ? place : field).kind;
+    assert.equal(automatic, manual);
+    return automatic;
   };
   const place = pin('location', 0.97), settled = pin('location', 0.9, { verdict:'likely' });
-  assert.equal(best(place).kind, 'function');
-  assert.equal(best(settled).kind, 'location');
-  assert.equal(pinOutranks(named, place), true);
-  assert.equal(pinOutranks(place, named), false);
-  assert.equal(pinOutranks(named, pin('field', 0.6)), false);
-  assert.equal(pinOutranks(named, pin('field', 0.4)), true);
+  assert.equal(best(place), 'function');
+  assert.equal(best(settled), 'location');
+  // The place beats the field and the function the place: the field was lost.
+  assert.equal(best(place, pin('field', 0.6)), 'field');
+  assert.equal(best(place, pin('field', 0.4)), 'function');
+  assert.equal(best(settled, pin('field', 0.6)), 'location');
+  assert.equal(pickWithFunction(beats, null, null, place), place);
 });

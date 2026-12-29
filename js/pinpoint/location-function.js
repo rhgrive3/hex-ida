@@ -1157,7 +1157,12 @@ export async function pinpointFunction(opts) {
   if (named) {
     const others = dedupedCandidates.filter(c => c !== first.candidate);
     dedupedCandidates.splice(0, dedupedCandidates.length, first.candidate, ...others);
-    result = { ...result, verdict:VERDICT.AMBIGUOUS, top:first.candidate, runnerUp:others[0] ?? null, margin:0, marginRatio:1 };
+    // The reasons are about the answer: that the texts of the function replaced here
+    // are about something else (need-text-focus) says nothing about this one.
+    const missing = result.top === first.candidate ? result.missing : [...decide([first.candidate, ...others.slice(0, 1)]).missing,
+      ...result.missing.filter(m => m === 'verification-budget')];
+    // "Nothing ties this to the goal" is not true of a value next to its name.
+    result = { ...result, missing:missing.filter(m => m !== 'need-name-evidence'), verdict:VERDICT.AMBIGUOUS, top:first.candidate, runnerUp:others[0] ?? null, margin:0, marginRatio:1 };
     first.candidate.stars = stars(first.candidate.fusion, result.verdict);
   }
   const finalCandidates = dedupedCandidates.slice(0, resultLimit(o.limit, 12));

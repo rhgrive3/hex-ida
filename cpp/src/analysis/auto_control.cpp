@@ -60,11 +60,6 @@ struct Pin {
     if (!other.usable()) return true;
     const double* q = other.p;
     if (p[0] != q[0]) return p[0] > q[0];
-    // Of 27 ambiguous places in 82 programs one was right, of the named first
-    // rows beside them three: the named one goes before any such place.
-    const bool named = p[6] == 4, other_named = q[6] == 4;
-    if (named && q[4] == double(LocationMode)) return true;
-    if (other_named && p[4] == double(LocationMode)) return false;
     const double mine = strength(p), theirs = strength(q);
     if (__builtin_fabs(mine - theirs) > 1e-12) return mine > theirs;
     if (p[2] != q[2]) return p[2] > q[2];
@@ -80,7 +75,14 @@ void step(double* s, unsigned last) {
   }
   const Pin pins[] = {{nullptr}, {s + PinBase}, {s + PinBase + kPinSize}, {s + PinBase + 2*kPinSize}};
   unsigned best = 0;
-  for (unsigned i = 1; i <= last; ++i) if (pins[i].beats(pins[best])) best = i;
+  // REG-NAMED-VALUE-FIRST: of 27 ambiguous places in 82 programs one was right,
+  // of the named first rows beside them three. Such a place does not compete, so
+  // that a field at 0.6 still wins over a named value when a place has 0.97.
+  const bool named = last == FunctionMode && pins[FunctionMode].p[6] == 4;
+  for (unsigned i = 1; i <= last; ++i) {
+    if (named && i == LocationMode && pins[i].p[0] <= 1) continue;
+    if (pins[i].beats(pins[best])) best = i;
+  }
   s[Next] = s[Hint] = s[Best] = 0;
   const bool confirmed_field = best && pins[best].p[0] == 3 && pins[best].p[4] == double(FieldMode);
   const bool locate = s[Shapes] || s[HasRanked];
