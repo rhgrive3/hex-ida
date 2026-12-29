@@ -364,7 +364,9 @@ function displayVirtualName(naming, owner, slot, summary) {
     if (summary.callWhen) flowReasons.push(summary.callWhen === 'equal'
       ? '比較した値が一致すると共通処理を呼び出す' : '比較した値が一致しないと共通処理を呼び出す');
     if (summary.depth) flowReasons.push(`判定結果の返却を最大${summary.depth}段先まで追跡`);
-    if (summary.indirect) flowReasons.push(
+    if (summary.undecided) flowReasons.push(
+      `仮想関数表の行数が上限を超えたため、到達可能な間接呼び出し${summary.indirect}か所の呼び出し先は未確認`);
+    else if (summary.indirect) flowReasons.push(
       `到達可能な間接呼び出し${summary.indirect}か所のうち、RTTI から共通処理の判定に結び付いたものは${summary.virtualSites}か所`);
     if (!subject && flowReasons.length) return { ...naming, reasons: [...naming.reasons, ...flowReasons] };
   }

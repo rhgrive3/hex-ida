@@ -770,6 +770,75 @@ test('REG-DEEP-CONDITION: join an exact ARM64 vtable load to a forwarded predica
   assert.equal(scan(rtti), undefined, 'wrong slot');
 });
 
+test('REG-CALL-WHEN-ALL-SITES: a handler that runs on both outcomes gets no condition', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { syn, fn2, call, write } = conditionFixture();
+  const range = (i, end) => ({ start: fn2 + BigInt(4*i), end: fn2 + BigInt(4*end) });
+  write(-7, 0x1a9f17e0); // cset w0, eq, like the other two predicates
+  // Third predicate: cmp w0, #0; cset w0, eq; ret.
+  write(40, 0x7100001f); write(41, 0x1a9f17e0); write(42, 0xd65f03c0);
+  syn.functions.push(range(40, 43));
+  write(8, 0xd503201f); // the first two sites fall through to a third one
+  call(9, 40);
+  call(11, 32);
+  write(12, 0xd65f03c0);
+  syn.functions[3].end = fn2 + 52n;
+  const scan = () => runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64')).get(fn2);
+  write(10, 0x35000040); // cbnz: all three run the handler when unequal
+  assert.deepEqual(scan(), { kind: 'condition-check', predicates: 3, sites: 3, callWhen: 'unequal' });
+  write(10, 0x34000040); // cbz: the third one runs it when equal
+  assert.deepEqual(scan(), { kind: 'condition-check', predicates: 2, sites: 2 });
+  write(41, 0x1a9f07e0); // cset w0, ne + cbz means unequal again
+  assert.equal(scan().callWhen, 'unequal');
+  write(40, 0x7200001f); // tst: the meaning of the third site is unknown
+  assert.equal(scan().callWhen, undefined);
+});
+
+test('REG-DEEP-CONDITION: a function without a return is neither a predicate nor a caller', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  for (const last of [0xd61f0100, 0x14000000, 0xd4200000]) { // br x8, b ., brk
+    const { syn, fn2, write } = conditionFixture();
+    const scan = () => runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64')).size;
+    assert.equal(scan(), 1);
+    write(-6, last); // one of the two predicates no longer returns
+    assert.equal(scan(), 0, last.toString(16));
+    write(-6, 0xd65f03c0);
+    write(8, last); // the caller no longer returns
+    assert.equal(scan(), 0, last.toString(16));
+    assert.ok(fn2);
+  }
+});
+
+test('REG-VTABLE-ROW-LIMIT: too many vtable rows leave indirect calls undecided, not unmatched', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { buildSemanticNames } = await import('../js/analysis/semantic-namer.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { syn, fn2, write, call } = conditionFixture();
+  // Two direct checks, then one through a vtable slot, as in the join test.
+  write(8, 0x90000048); write(9, 0x91040108); write(10, 0xf9000008);
+  write(11, 0xf9400009); write(12, 0xf9400529); write(13, 0xd63f0120);
+  write(14, 0x35000040); call(15, 32); write(16, 0xd65f03c0);
+  syn.functions[3].end = fn2 + 68n;
+  syn.functions.splice(4, 1);
+  const vt = syn.dataVa + 0x100n;
+  const cls = count => ({ vtableVas: [{ va: vt, slotStride: 8 }],
+    methods: Array.from({ length: count }, (_, i) => ({ vtableVa: vt, slotIndex: i % 4096, fnVa: syn.addrs.fn1 })) });
+  const flows = rtti => runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64', null, rtti));
+  assert.equal(flows({ classes: [] }).get(fn2).virtualSites, 0);
+  assert.equal(flows({ classes: [cls(131072)] }).get(fn2).undecided, undefined);
+  const limited = flows({ classes: [cls(131073)] });
+  assert.equal(limited.get(fn2).virtualSites, null);
+  assert.equal(limited.get(fn2).undecided, 'vtable-row-limit');
+  const byFunction = new Map([[fn2, { primaryOwner: 'Form', slotIndex: 0, isShared: false }]]);
+  const reasons = buildSemanticNames({ cxxRtti: { byFunction }, autoWasm: true, autoTree, conditionFlows: limited })
+    .byFunction.get(fn2).naming.reasons.join('\n');
+  assert.match(reasons, /上限を超えたため/);
+  assert.doesNotMatch(reasons, /結び付いたものは/);
+});
+
 test('REG-DEEP-CONDITION: Clang 18 Form predicates returned through bool wrappers preserve the low bit', async () => {
   const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
   const { runSteps } = await import('../js/core/steps.js');

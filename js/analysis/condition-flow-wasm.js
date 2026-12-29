@@ -26,6 +26,9 @@ function callSpan(code, hi, sections) {
 // REG-DEEP-CONDITION (wasm-rtti-xref-pipeline.test.mjs). Only supply
 // address points with pointer-sized slots. Never reinterpret relative32
 // tables as LDR Xn slots. Conflicts are resolved in the native lookup.
+// REG-VTABLE-ROW-LIMIT (wasm-rtti-xref-pipeline.test.mjs), found in the review
+// of PR #10230: 131073 rows returned the empty array that also means "no RTTI",
+// and the result said that 0 of the indirect calls matched. null is undecided.
 function* slotRows(classes, base, hi) {
   const rows = [];
   let count = 0;
@@ -39,7 +42,7 @@ function* slotRows(classes, base, hi) {
     for (const m of cls.methods ?? []) {
       if (++count % MAX_BATCH === 0) yield;
       if (!tables.has(m.vtableVa) || !Number.isInteger(m.slotIndex) || m.slotIndex < 0 || m.slotIndex > 4095) continue;
-      if (rows.length >= 4 * 131072) return new Uint32Array();
+      if (rows.length >= 4 * 131072) return null;
       const off = typeof m.fnVa === 'bigint' && m.fnVa >= base && m.fnVa < hi ? Number(m.fnVa - base) : 0xffffffff;
       rows.push(Number(m.vtableVa & 0xffffffffn), Number(m.vtableVa >> 32n), m.slotIndex, off);
     }
@@ -83,7 +86,7 @@ export function* conditionFlowSteps(functions, code, base, arch, sections = null
   const keys = [], candidates = [];
   const hi = base + BigInt(code.length);
   const span = callSpan(code, hi, sections);
-  let previous = null, needsSlots = false;
+  let previous = null, needsSlots = false, slotLimit = false;
   let slots = new Uint32Array();
   for (let pass = 0; pass < 2; pass++) {
     const source = pass ? candidates : functions;
@@ -125,7 +128,8 @@ export function* conditionFlowSteps(functions, code, base, arch, sections = null
               kind: 'condition-check', predicates: flags >>> 16, sites: flags & 65535,
               ...((detail & 3) ? { callWhen: (detail & 3) === 1 ? 'equal' : 'unequal' } : {}),
               ...(depth > 1 ? { depth } : {}),
-              ...(indirect ? { indirect, virtualSites: (detail >>> 5) & 127 } : {}),
+              ...(!indirect ? {} : slotLimit ? { indirect, virtualSites: null, undecided: 'vtable-row-limit' }
+                : { indirect, virtualSites: (detail >>> 5) & 127 }),
             });
           }
         }
@@ -133,8 +137,11 @@ export function* conditionFlowSteps(functions, code, base, arch, sections = null
       yield;
     }
     if (!keys.length || !candidates.length) break;
-    if (!pass && needsSlots && Array.isArray(rtti?.classes))
-      slots = yield* slotRows(rtti.classes, base, hi);
+    if (!pass && needsSlots && Array.isArray(rtti?.classes)) {
+      const rows = yield* slotRows(rtti.classes, base, hi);
+      slotLimit = rows == null;
+      slots = rows ?? slots;
+    }
   }
   return result;
 }

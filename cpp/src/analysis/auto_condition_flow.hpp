@@ -274,13 +274,27 @@ inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Contex
   // REG-CONDITION-FLOW: repeated calls to one predicate, opposite senses
   // and unrelated guarded callees do not establish distinct common checks.
   U best = 0, detail = 0;
+  // REG-CALL-WHEN-ALL-SITES (tests/wasm-rtti-xref-pipeline.test.mjs), found in
+  // the review of PR #10230. Two CBNZ and one CBZ skip the same BL after CMP +
+  // CSET EQ: the handler runs on equality and on inequality. The group below
+  // holds only one branch direction, so it said "unequal". Every guarded call
+  // of the handler must agree before a condition is reported; 0 is undecided.
+  auto when = [&](U handler) {
+    U all = 3;
+    for (U k = 0; k < used; ++k) {
+      if (sites[k].handler != handler) continue;
+      const U r = sites[k].relation;
+      // TBNZ/CBNZ skips the handler for a true predicate.
+      all &= r != Equal && r != Unequal ? 0 : (r == Equal) != bool(sites[k].polarity) ? 1 : 2;
+    }
+    return all;
+  };
   for (U i = 0; i < used; ++i) {
     U distinct = 0, total = 0, keys[64];
-    U relation = Equal | Unequal, depth = 0, virtualSites = 0;
+    U depth = 0, virtualSites = 0;
     for (U j = i; j < used; ++j) {
       if (sites[i].handler != sites[j].handler || sites[i].polarity != sites[j].polarity) continue;
       ++total;
-      relation &= sites[j].relation;
       if (sites[j].depth > depth) depth = sites[j].depth;
       virtualSites += sites[j].indirect;
       U k = 0;
@@ -290,9 +304,7 @@ inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Contex
     const U score = (distinct << 16) | total;
     if (distinct >= 2 && score > best) {
       best = score;
-      // TBNZ/CBNZ skips the handler for a true predicate.
-      const U when = !relation ? 0 : (relation == Equal) != bool(sites[i].polarity) ? 1 : 2;
-      detail = when | (depth << 2) | (virtualSites << 5) | (indirectCalls << 12);
+      detail = when(sites[i].handler) | (depth << 2) | (virtualSites << 5) | (indirectCalls << 12);
     } else if (score == best) detail = 0; // ambiguous common group
   }
   if (ctx) ctx->extra = detail;
