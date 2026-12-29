@@ -748,29 +748,103 @@ int32_t called_hints(U* data, U size) {
   return int32_t(count);
 }
 
-// ---- op 5: where a named value grows ----
-struct Relay { double points; U lead, site, function, negative; };
-static_assert(sizeof(Relay) == 24);
+// ---- ops 5 and 6: where a named value grows ----
 // REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): earn(money, n) is found
 // through the bonus texts, but a battle calls it every frame without any text.
-// That caller is the place a player asks for, so it follows the writer. The
-// rows ascend by function; a function counts once, with its first call that does
-// not hand over a negative amount. [0] rows. Returns the rows kept.
-int32_t relays(U* data, U size) {
+// That caller is the place a player asks for, so it follows the writer.
+enum FormFlag : U { Adds = 1, Subtracts = 2, AmountFirst = 8, AmountSecond = 16, Real = 512 };
+// op 5: the leads whose callers are worth a row. word: HintKind + 1, 0 without one.
+// relayed: the lead itself only calls the writer.
+struct Named { U callers, flags, word, relayed; };
+struct Writer { U row, amount; };                       // amount: its register, or kOther
+static_assert(sizeof(Named) == 16 && sizeof(Writer) == 8);
+constexpr U kWriters = 4, kMostCallers = 16;
+int32_t writers(U* data, U size) {
   const U n = data[0];
-  if (32 + V(n) * sizeof(Relay) != size) return -1;
-  auto* r = reinterpret_cast<Relay*>(data + 8);
-  for (U i = 1; i < n; ++i) if (r[i].function < r[i - 1].function) return -1;
+  if (32 + V(n) * sizeof(Named) + kWriters * sizeof(Writer) != size) return -1;
+  const auto* r = reinterpret_cast<const Named*>(data + 8);
+  auto* out = reinterpret_cast<Writer*>(const_cast<Named*>(r + n));
   U count = 0;
-  for (U i = 0; i < n;) {
-    Relay best = r[i];
-    const auto worth = [](const Relay& x) { return x.points * (x.negative ? .6 : .8); };
-    for (const U function = r[i].function; i < n && r[i].function == function; ++i) if (worth(r[i]) > worth(best)) best = r[i];
-    best.points = worth(best);
-    r[count++] = best;
+  for (U i = 0; i < n && count < kWriters; ++i) {
+    const auto& x = r[i];
+    if (x.word != CallerText + 1 || x.relayed || !(x.flags & (Adds | Subtracts)) || x.callers > kMostCallers) continue;
+    // REG-MEMBER-PAYMENT: only these two registers are recorded. A real number
+    // is in S0, not X0.
+    const U by = x.flags & (AmountFirst | AmountSecond | Real);
+    out[count++] = {i, by == AmountFirst ? 0u : by == AmountSecond ? 1u : kOther};
   }
   data[4] = count;
   return int32_t(count);
+}
+
+// op 6: [0] leads, best first, [1] calls of the writers among them, ascending by
+// function, [2] capacity of the list. The calls are sorted in place, as the
+// writer lists them: without a text of their own first, payments last. Then
+// `capacity` Merged rows: an old lead, or the function that makes a call.
+struct Listed { double points; U function, relayed; };
+struct Handed { U lead, site, function, own; };         // site: with the two bits of CallRow
+struct Merged { double points; U lead, call; };
+static_assert(sizeof(Listed) == 16 && sizeof(Handed) == 16 && sizeof(Merged) == 16);
+constexpr U kNegative = 0x80000000u;
+int32_t relays(U* data, U size) {
+  const U n = data[0], calls = data[1], capacity = data[2];
+  if (capacity > 64 || n > capacity || 32 + (V(n) + calls + capacity) * 16 != size) return -1;
+  const auto* r = reinterpret_cast<const Listed*>(data + 8);
+  auto* c = reinterpret_cast<Handed*>(const_cast<Listed*>(r + n));
+  auto* out = reinterpret_cast<Merged*>(c + calls);
+  for (U i = 0; i < n; ++i) if (!(r[i].points >= 0) || (i && r[i].points > r[i - 1].points)) return -1;
+  for (U i = 0; i < calls; ++i) if (c[i].lead >= n || (i && c[i].function < c[i - 1].function)) return -1;
+  const auto before = [&](const Handed& a, const Handed& b) {
+    if (a.lead != b.lead) return a.lead < b.lead;
+    if ((a.site ^ b.site) & kNegative) return !(a.site & kNegative);
+    if (!a.own != !b.own) return !a.own;
+    return a.function != b.function ? a.function < b.function : a.site < b.site;
+  };
+  const auto sink = [&](U root, U end) {
+    for (;;) {
+      U child = root * 2 + 1;
+      if (child >= end) return;
+      if (child + 1 < end && before(c[child], c[child + 1])) ++child;
+      if (!before(c[root], c[child])) return;
+      const Handed x = c[root]; c[root] = c[child]; c[child] = x; root = child;
+    }
+  };
+  for (U i = calls / 2; i--;) sink(i, calls);
+  for (U end = calls; end > 1;) { const Handed x = c[0]; c[0] = c[--end]; c[end] = x; sink(0, end); }
+  U used = n;
+  bool writer[64] = {};
+  for (U i = 0; i < n; ++i) out[i] = {r[i].points, i, kOther};
+  for (U i = 0; i < calls; ++i) writer[c[i].lead] = true;
+  const auto function = [&](const Merged& m) { return m.call == kOther ? r[m.lead].function : c[m.call].function; };
+  const auto direct = [&](const Merged& m) { return m.lead != kOther && !r[m.lead].relayed; };
+  for (U i = 0; i < calls; ++i) {
+    // A function counts once, and one with a text of its own is listed by that.
+    if (c[i].own) continue;
+    const double points = r[c[i].lead].points * (c[i].site & kNegative ? .6 : .8);
+    U at = 0;
+    while (at < used && function(out[at]) != c[i].function) ++at;
+    Merged next{points, kOther, i};
+    if (at < used) {
+      // Another writer, or the row of leads() for the same call, which knows
+      // neither the text nor the sign. A function that also changes a value
+      // itself keeps its place as a direct one.
+      if ((out[at].lead != kOther && writer[out[at].lead]) || (out[at].points >= points && (direct(out[at]) || out[at].call != kOther))) continue;
+      next.lead = out[at].lead;
+    } else if (used < capacity) ++used;
+    else {
+      // REG-MEMBER-DELEGATE (tests/pinpoint-3d-generic.test.mjs): callers never
+      // take more than 1/16 of a full list from functions that change the value.
+      U directs = 0, weakest = used;
+      for (U k = 0; k < used; ++k) if (direct(out[k])) ++directs; else weakest = k;
+      at = directs > capacity - capacity / 16 ? used - 1 : weakest;
+      if (at == used || points <= out[at].points) continue;
+    }
+    for (; at && points > out[at - 1].points; --at) out[at] = out[at - 1];
+    for (; at + 1 < used && points < out[at + 1].points; ++at) out[at] = out[at + 1];
+    out[at] = next;
+  }
+  data[4] = used;
+  return int32_t(used);
 }
 }  // namespace
 
@@ -779,6 +853,6 @@ HEX_WASM_EXPORT("hex_member_rank")
 int32_t hex_member_rank(uint32_t* data, uint32_t size, uint32_t op) {
   if (!data || (reinterpret_cast<uintptr_t>(data) & 7) || size < 32) return -1;
   return op == 0 ? match(data, size) : op == 1 ? rank(data, size) : op == 2 ? resolve(data, size) : op == 3 ? leads(data, size) :
-    op == 4 ? called_hints(data, size) : op == 5 ? relays(data, size) : -1;
+    op == 4 ? called_hints(data, size) : op == 5 ? writers(data, size) : op == 6 ? relays(data, size) : -1;
 }
 }

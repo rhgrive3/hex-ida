@@ -235,11 +235,13 @@ struct Output {
 struct CallRow { U function, site; V target; };
 static_assert(sizeof(CallRow) == 16);
 constexpr U kNegative = 0x80000000u;     // CallRow.site: the callee receives a negative amount
+constexpr U kNoAmount = 0x40000000u;     // CallRow.site: which register holds the amount is not known
 // REG-MEMBER-PAYMENT (tests/member-masked-value.test.mjs): pay() is
 // add(money, -price). Both callers of add() change the money, but only the
-// other one is where it grows. Follow X1 back over plain instructions.
-bool negative_amount(const Input& in, U first, U at) {
-  U r = 1;
+// other one is where it grows. Follow the register with the amount (Text.item)
+// back over plain instructions. add(table, 0, -10) takes the amount in W2: the
+// W1 before it says nothing.
+bool negative_amount(const Input& in, U first, U at, U r) {
   for (U steps = 0; at > first && steps < 12; ++steps) {
     const U w = in.code[--at];
     I delta;
@@ -265,8 +267,9 @@ void calls_of(const Input& in, Output& out, U f) {
     const I to = I(at) + sext(w & 0x03ffffffu, 26);
     if (is_jump(w) && to >= I(fn.first) && to < I(fn.last)) continue;
     const V target = fn.va + V(to - I(fn.first)) * 4;
-    if (in.text_count && !find_text(in, target)) continue;
-    const U sign = in.text_count && negative_amount(in, fn.first, at) ? kNegative : 0;
+    const Text* t = in.text_count ? find_text(in, target) : nullptr;
+    if (in.text_count && !t) continue;
+    const U sign = !t ? 0 : t->item < 0 || t->item > 7 ? kNoAmount : negative_amount(in, fn.first, at, U(t->item)) ? kNegative : 0;
     if (auto* r = out.next<CallRow>()) *r = {f, (at - fn.first) | sign, target}; else return;
   }
 }
@@ -1349,13 +1352,17 @@ struct Scanner {
         } else if (m.store) {
           const U self = node(LoadNode, n, off, uint8_t(each));
           Value v = m.rmw ? atomic(self, m, i != 0) : m.vector ? s.regs.v[r] : reg(r);
-          if (from(v, MaskedNode)) v = unmasked(v, n, off, self);
+          // The joined value itself changed, and its places stay known.
+          const Value joined = v;
+          const bool rejoined = from(v, MaskedNode) && (v = unmasked(v, n, off, self)).node == self && self &&
+            (v.mod & (Add | Subtract | AddConst));
           uint8_t mod = Unrelated;
           if (v.kind == Field && self && v.node == self) mod = v.v ? uint8_t(v.mod | AddConst) : v.mod;
           else if (v.kind == Field && v.mod) mod = Derived;
           else if (v.kind == Const) mod = Literal;
           else if (v.kind == Field && work.nodes[v.node].kind == ArgumentNode) mod = FromArg;
-          if (form) use(self, &v, site, each, m.vector);
+          if (form && rejoined) { use(joined.node, nullptr, site, each, false); use(joined.node, &joined, site, each, false); }
+          else if (form) use(self, &v, site, each, m.vector);
           access(site, true, n, off, each, m.vector, mod);
         }
       }
@@ -1899,6 +1906,8 @@ struct Scanner {
       __builtin_memcpy(r->text + 4, &apart, 4);
       r->text[8] = uint8_t(base_parameter(n.parent));
       r->text[9] = n.selector;                                         // 1: the lower half back to front, 2: the upper
+      HexArm64MemAccess m;
+      r->text[10] = !(hex_arm64_memory_access(in.code[first + u.site], &m) && m.store); // the site calls the setter
     }
 #endif
   }

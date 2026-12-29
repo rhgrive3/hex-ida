@@ -684,15 +684,16 @@ function staticEvidence(candidates, top) {
 function maskedValue({ offset, key, size, reversed, callers }, open) {
   const rows = list(), at = (value, bit) => '+0x' + value.toString(16).toUpperCase()
     + (reversed & bit ? pick(`（${size}バイトを逆順に並べる）`, ` (its ${size} bytes in reverse order)`) : '');
-  for (const { addr, site, adds } of callers.slice(0, 8)) {
-    rows.append(tapRow((adds ? pick('増やす場所 ', 'Raised at ') : pick('減らす場所 ', 'Lowered at ')) + safeAddrHex(site), {
+  for (const { addr, site, adds, subtracts } of callers.slice(0, 8)) {
+    const where = adds === subtracts ? pick('変える場所 ', 'Changed at ') : adds ? pick('増やす場所 ', 'Raised at ') : pick('減らす場所 ', 'Lowered at ');
+    rows.append(tapRow(where + safeAddrHex(site), {
       sub:pick('関数 ', 'Function ') + safeAddrHex(addr), right:'›', onTap:() => open(addr),
     }));
   }
   const more = callers.length - 8;
   return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)}を XOR すると元の数値になる（どの数値かは推定）`,
     `Encrypted value: ${at(offset, 1)} XOR ${at(key, 2)} gives the number (which one is inferred)`)),
-  ...(callers.length ? [rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
+  ...(callers.length ? [el('div', 'hint', pick('増減の向きは、呼び出し元が渡す量からの推定です。', 'Whether it rises or falls is inferred from the amount each caller passes.')), rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
 }
 
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
@@ -1076,6 +1077,11 @@ export function showCandidates(app, goal, previousCount = null) {
         if (writeAddress != null) {
           answer.append(el('div', 'hint', pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)));
         }
+        // REG-MEMBER-MASKED: a call that gets the value stored is a place to read, not one to patch.
+        const storeCall = navigableAddress(site?.storeCall) ?? null;
+        if (storeCall != null) {
+          answer.append(el('div', 'hint', pick('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + safeAddrHex(storeCall)));
+        }
         if (isLocation) {
           answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
         }
@@ -1086,7 +1092,7 @@ export function showCandidates(app, goal, previousCount = null) {
         pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode'));
         const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
         asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? jumpAddress, isCurrentBinary));
+        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? storeCall ?? jumpAddress, isCurrentBinary));
         const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
         patchBtn.type = 'button';
         patchBtn.addEventListener('click', () => {
