@@ -15,13 +15,13 @@ const { showDebugger } = await import('../js/tools-base.js');
 
 const TEXT = 0x1000n;
 const BSS = 0x9000n;
-function app(lines, { bss = false } = {}) {
+function app(lines, { bss = false, call = null } = {}) {
   const rows = lines.map((line) => { const [mn, ...ops] = line.split(' '); return { mn, ops:ops.join(' ') }; });
   const region = { id:'text', name:'__text', vmAddr:TEXT, fileOffset:0n, size:0x200n, exec:true };
   const regions = bss ? [region, { id:'bss', name:'__DATA,__bss', section:'__bss', vmAddr:BSS, size:0n, declaredSize:0x100n, zerofill:true, exec:false }] : [region];
   return {
     store:{ get:(key) => (key === 'architecture' ? 'arm64' : key === 'regions' ? regions : null) },
-    symbols:{ nameAt:() => null, label:(a) => (a === 0x8000n ? '_objc_msgSend' : null), functionAt:() => null },
+    symbols:{ nameAt:(a) => (a === 0x8000n ? call : null), label:(a) => (a === 0x8000n ? call ?? '_objc_msgSend' : null), functionAt:() => null },
     backend:{ readAt:async () => ({ found:false, bytes:null }), fetchChunk:async () => ({ mn:rows.map((r) => r.mn), ops:rows.map((r) => r.ops) }) },
   };
 }
@@ -122,4 +122,21 @@ test('a slot that the run clears again is not offered a second time', async () =
   await d.press('読み出し元にダミー領域をセット');
   assert.match(await d.run(), /実行中に 0 へ戻されました。ダミー領域では直りません/);
   assert.deepEqual(d.offered(), []);
+});
+
+test('a pair store and the memory functions name the pointer they were given', async () => {
+  const around = ['mov x19, x30', 'bl #0x8000', 'mov x30, x19', 'ret'];
+  for (const [lines, call, x] of [
+    [['stp xzr, xzr, [x0]', 'ret'], undefined, 'x0'],
+    [['stp x2, x3, [x1, #0x10]', 'ret'], undefined, 'x1'],
+    [around, '_strlen', 'x0'],
+    [['mov x2, #8', ...around], '_memset', 'x0'],
+    [['mov x2, #8', 'add x1, sp, #0', ...around], '_memcpy', 'x0'],
+    [['mov x2, #8', 'add x0, sp, #0', ...around], '_memmove', 'x1'],
+  ]) {
+    const d = debuggerFor(lines, call && { call });
+    assert.match(await d.run(), new RegExp(`引数 ${x} が 0 です`), `${call} ${lines[0]}`);
+    await d.press(`ダミー領域を引数にセット (${x})`);
+    assert.match(await d.run(), /関数が正常に終了/, `${call} ${lines[0]}`);
+  }
 });

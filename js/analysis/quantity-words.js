@@ -47,9 +47,11 @@ export const UNRELATED = Object.freeze(['ライフル', 'ライフサイクル',
  * `clearLowerLevel` のように別の語が付く名前は対象にしない。 */
 const LEVEL_OF = ['low', 'log', 'verbosity', 'battery', 'zoom', 'compression', 'mip', 'mipmap', 'window', 'api', 'feature', 'debug', 'error',
   'warning', 'trace', 'severity', 'nesting', 'indent', 'volume', 'audio', 'sound', 'brightness', 'detail', 'lod', 'security', 'permission',
-  'access', 'privilege', 'trust', 'isolation', 'prev', 'few', 'one'];
-export const UNRELATED_PAIRS = Object.freeze(LEVEL_OF.flatMap(word => [`${word} level`, `${word} levels`]));
-const UNRELATED_RE = new RegExp(`${UNRELATED.join('|')}|\\b(?:${LEVEL_OF.join('|')})(?:[\\s_-]+|->)levels?\\b`, 'gi');
+  'access', 'privilege', 'trust', 'isolation'];
+/* `prevLevel` や `gainOneLevel` はゲームの値なので、この 2 語は複数形（階層の数）だけを外す。 */
+const LEVELS_OF = ['prev', 'few'];
+export const UNRELATED_PAIRS = Object.freeze([...LEVEL_OF.flatMap(word => [`${word} level`, `${word} levels`]), ...LEVELS_OF.map(word => `${word} levels`)]);
+const UNRELATED_RE = new RegExp(`${UNRELATED.join('|')}|\\b(?:(?:${LEVEL_OF.join('|')})(?:[\\s_-]+|->)levels?|(?:${LEVELS_OF.join('|')})(?:[\\s_-]+|->)levels)\\b`, 'gi');
 
 /** Ids of the quantity a question names; a purpose button may cover several. */
 export function quantitiesOf(goal) {

@@ -473,6 +473,16 @@ export class Emulator {
      the additive windows; an existing explicit write keeps its authority
      (mem-mask precedence mirrors byteAt()). Throws EmulatorFault when the
      byte has no write authority. */
+  /* Every byte can be written, checked before the first one changes. */
+  async _assertWritable(start, len) {
+    if (len <= 0n) return;
+    await this._ensurePageRange(start, start + len - 1n);
+    for (let i = 0n; i < len; i++) {
+      const a = BigInt.asUintN(64, start + i), p = (a / BigInt(PAGE)) * BigInt(PAGE);
+      this._assertWriteAuthority(p.toString(), Number(a - p), a);
+    }
+  }
+
   _assertWriteAuthority(key, off, address) {
     if (this.syntheticRangeGated.has(key)) {
       const w = this.mem.get(key);
@@ -1337,16 +1347,12 @@ export class Emulator {
       if (eachA == null || eachB == null) throw pairUnsupportedFault(mn, ops[0], ops[1]);
       const addrB = BigInt.asUintN(64, addr + BigInt(eachA));
       // Pre-validate both halves before committing either write (#7968 no-partial-commit).
-      await this._ensurePageRange(addr, addr + BigInt(eachA - 1));
-      await this._ensurePageRange(addrB, addrB + BigInt(eachB - 1));
-      for (let i = 0n; i < BigInt(eachA); i++) {
-        const a = addr + i, p = (a / BigInt(PAGE)) * BigInt(PAGE);
-        this._assertWriteAuthority(p.toString(), Number(a - p), a);
-      }
-      for (let i = 0n; i < BigInt(eachB); i++) {
-        const a = addrB + i, p = (a / BigInt(PAGE)) * BigInt(PAGE);
-        this._assertWriteAuthority(p.toString(), Number(a - p), a);
-      }
+      // REG-DEBUG-DUMMY-SOURCE: name the start of the pair. A plain error here hid
+      // the null base of `stp x1,x2,[x0]`, and no dummy buffer was offered.
+      try {
+        await this._assertWritable(addr, BigInt(eachA));
+        await this._assertWritable(addrB, BigInt(eachB));
+      } catch (error) { throw accessFault(error, addr, eachA + eachB, 'write'); }
       await this.store(addr, eachA, elementBits(this, ops[0]));
       await this.store(addrB, eachB, elementBits(this, ops[1]));
       if (eachA === 8 && eachB === 8) { this._storedOrigin(ops[0], addr, this.pc); this._storedOrigin(ops[1], addrB, this.pc); }
@@ -1631,14 +1637,13 @@ export class Emulator {
       const endExclusive = start + len, monitorEnd = this.exclusive.addr + BigInt(this.exclusive.size);
       if (!(endExclusive <= this.exclusive.addr || monitorEnd <= start)) this.exclusive = null;
     };
-    const prevalidateWriteRange = async (start, len) => {
-      if (len <= 0n) return;
-      await this._ensurePageRange(start, start + len - 1n);
-      for (let i = 0n; i < len; i++) {
-        const a = BigInt.asUintN(64, start + i);
-        const p = (a / BigInt(PAGE)) * BigInt(PAGE);
-        this._assertWriteAuthority(p.toString(), Number(a - p), a);
-      }
+    // REG-DEBUG-DUMMY-SOURCE: the fault names the pointer that was passed.
+    const prevalidateWriteRange = (start, len) =>
+      this._assertWritable(start, len).catch(error => { throw accessFault(error, start, len, 'write'); });
+    const readByte = async (start, i) => {
+      const a = BigInt.asUintN(64, start + i);
+      try { await this.ensure(a); return this.byteAt(a); }
+      catch (error) { throw accessFault(error, start, i + 1n, 'read'); }
     };
     const allocate=async(size,zero=false)=>{
       this._syncHeapBase();
@@ -1678,13 +1683,13 @@ export class Emulator {
     }
     if (/^(free|operator delete|ZdlPv|ZdaPv)$/.test(plain)) { this.log.push({call:plain,note:pick('解放は何もしません', 'No-op free')}); return true; }
     if (plain === 'strlen') {
-      const p=this.x[0]; let n=0n; while (n<4096n) { await this.ensure(p+n); if (this.byteAt(p+n)===0) { this.x[0]=n; this.log.push({call:'strlen',note:pick('長さ '+n+' を返しました', 'Returned length '+n)}); return true; } n++; }
+      const p=this.x[0]; let n=0n; while (n<4096n) { if (await readByte(p,n)===0) { this.x[0]=n; this.log.push({call:'strlen',note:pick('長さ '+n+' を返しました', 'Returned length '+n)}); return true; } n++; }
       throw new EmulatorFault('unterminated-string',pick('strlen: 4096 バイト以内に終端 NUL が見つかりません', 'strlen: no NUL terminator within 4096 bytes'),{address:p});
     }
     if (/^(memcpy|memmove)$/.test(plain)) {
       const d=this.x[0],src=this.x[1],n=this.x[2]; if (n>MAX_HOOK_BYTES) throw new EmulatorFault('hook-copy-too-large',plain+pick(': コピー長が安全上限 65,536 バイトを超えました', ': copy length exceeds 65536-byte safety limit'),{size:n});
       const snapshot=new Uint8Array(Number(n));
-      for(let i=0;i<snapshot.length;i++){const sa=BigInt.asUintN(64,src+BigInt(i));await this.ensure(sa);snapshot[i]=this.byteAt(sa);}
+      for(let i=0;i<snapshot.length;i++)snapshot[i]=await readByte(src,BigInt(i));
       await prevalidateWriteRange(d, n);
       for(let i=0n;i<n;i++){this.writeByte(BigInt.asUintN(64,d+i),snapshot[Number(i)]);}
       invalidateExclusiveRange(d, n);
