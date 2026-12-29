@@ -15,7 +15,8 @@ import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
 import { t, setLang, detectLang, lang, isJa, pick } from './i18n.js';
-import { SymbolIndex, EMPTY_INDEX } from './symbols.js';
+import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
+import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
 import { clearAnalysisCache, analyzeFunctionCached, supportsArm64SemanticAnalysis } from './analyze.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-proof.js';
@@ -46,7 +47,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -537,6 +538,22 @@ export class App {
     });
 
     this.backend = new Backend();
+    const profile = this.backend.memoryProfile;
+    if (profile) {
+      this.__hexDecompileCache = new LRU(profile.decompilations);
+      this.backend.onMemoryPressure = () => {
+        this._listingWindow?.controller.abort();
+        this._listingWindow = null;
+        this.__hexDecompileCache.clear();
+        // In-flight queries still hold the old cache until they settle.
+        this.__hexDecompileCache = new LRU(profile.decompilations);
+        /** @type {any} */ (this)._pseudocodeCache?.clear();
+        clearBriefCache();
+        clearAnalysisCache();
+        this.viewer.releaseTransientRows();
+      };
+      this.backend.onMemoryResume = () => this.viewer.resumeTransientRows();
+    }
     this.backend.onChunk = (regionId, chunk) => {
       this.viewer.chunkArrived(regionId, chunk);
       if (this.detailRefresh) this.detailRefresh();
@@ -903,6 +920,7 @@ export class App {
     this.v6?.dispose?.();
     this.viewer?.dispose?.();
     this.backend?.dispose?.();
+    if (this.backend?.memoryProfile) this.store?.set?.({ file: null, fileInfo: null });
   }
 
   onKey(e) {
@@ -1567,6 +1585,11 @@ export class App {
     this._listingWindow = null;
     this.semantic = null;
     if (dropCache) {
+      if (this.backend?.memoryProfile) {
+        this.viewer?.releaseTransientRows?.();
+        clearBriefCache();
+        this.__hexDecompileCache = new LRU(this.backend.memoryProfile.decompilations);
+      }
       this._clearV6AutoDeferTimer();
       this.v6?.detach?.();
       this._lastIngestedWasmAnalysis = null;
@@ -1727,16 +1750,14 @@ export class App {
       }
       return waitForAppDependency(this.functionsBusy, signal);
     }
+    // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
+    // Even 500 exact seeds in 256 KiB cannot establish that no starts are
+    // missing. A budget deferral below must keep the index partial.
     const targets=this.programRegions();
-    const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
-    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
-      sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
-      sym.functionStartsComplete = true;
-      return sym;
-    }
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
+    if (deferLargeDiscovery(sym, targets, this.store.get('architecture'), { autoWasm:strict, regionSetKey })) return sym;
     const fnController = new AbortController();
     const fnControl = { autoWasm:strict, controller: fnController, waiters: 0, settled: false, promise: null };
     const onFnProducerAbort = () => {
@@ -1846,8 +1867,18 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if (this.programKey === key) {
+      if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
+          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
+      const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
+      if (scan) {
+        this.program = new ProgramIndex(scan, this.symbols, primary);
+        this.programScan = scan;
+        this.viewer?.setProgram?.(this.program);
+        return this.program;
+      }
+    }
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
         await waitForAppDependency(this.programBusy, signal);
@@ -1945,6 +1976,9 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
+      // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+      // even complete region scans cannot account for undiscovered callers.
+      if (this.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS,autoWasm:options.autoWasm === true},
         options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
@@ -3370,7 +3404,8 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program) ? this.program : null;
+        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
@@ -4981,16 +5016,31 @@ export class App {
       toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
 
-    // 名前と関数の一覧はここで作る。失敗しても表示自体は続けられる。
+    // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+    // symbolsReady also settles on rejection. EMPTY_INDEX then contains
+    // placeholder zeros, not a successful read of an empty symbol table.
+    this.symbolTableLoaded = false;
     if (sliceIndex >= 0) {
       this.symbolsReadyEpoch = epoch;
-      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((res) => {
+      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((result) => {
         if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
         // Backend symbol results are slice-global starts, but containment needs
         // the active slice's executable region boundaries. Bind them at the
         // replacement point so every consumer (ProgramIndex, panels, Script)
         // shares the same trust boundary.
+        // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+        // The legacy aggregate cap includes LC_FUNCTION_STARTS. Persist only
+        // the symbol cap on the index when reported, retaining functionDiscovery.
+        const res = typeof result?.symbolsCapped === 'boolean'
+          ? { ...result, capped:result.symbolsCapped } : result;
         this.symbols = new SymbolIndex({ ...res, regions });
+        const incomplete = part => typeof part === 'string' ? part !== 'complete'
+          : part?.capped === true || part?.truncated === true || part?.partial === true
+            || part?.complete === false || part?.symbolsComplete === false;
+        this.symbolTableLoaded = this.symbols.symbolTransportValid
+          && (Array.isArray(res?.addrs) || ArrayBuffer.isView(res?.addrs))
+          && !incomplete(res) && !incomplete(res.completeness)
+          && (res.symbolTruth == null || (res.symbolTruth.complete === true && !incomplete(res.symbolTruth)));
         // 前回このファイルに付けた名前を戻す（元の名前より優先される）
         this._applySymbolRenames(this.notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);
@@ -5489,6 +5539,9 @@ export class App {
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
+    // REG-RESULT-GENERATION: reselecting the active architecture can
+    // leave all slice and readiness keys unchanged. Notify mounted views.
+    this.store.set({ backendGeneration:this.backend.gen });
     this.analysisResumeReady = Promise.resolve(false);
     this.forgetSemantics(true);
     this._resetDeltaReadiness();

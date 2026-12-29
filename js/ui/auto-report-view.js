@@ -78,9 +78,9 @@ export function savedPlace(top) {
 
 export function reportSections(t) {
   return [
-    ['candidates', t('未確認の候補', 'Unverified candidates')],
+    ['candidates', t('未確認の候補（判定不明）', 'Unverified candidates · Verdict: Unknown')],
     ['references', t('参照のある手がかり', 'Referenced leads')],
-    ['secondary', t('参照元が未確認の手がかり', 'Leads without known references')],
+    ['secondary', t('参照元が未確認の手がかり（参照元不明）', 'Leads without known references · Source: Unknown')],
   ];
 }
 
@@ -103,9 +103,9 @@ export function storedValueNote(notes, gaps = null) {
 }
 
 function stateKeyNote(notes, gaps) {
-  if (notes?.includes('state-keys-failed')) return pick('保存値からの手がかりは取得できず', 'Stored-value hints unavailable');
+  if (notes?.includes('state-keys-failed')) return pick('保存値からの手がかりは取得できず、結果は不明です。', 'Stored-value hints unavailable. Result: Unknown.');
   if (!notes?.includes('state-keys-partial')) return '';
-  const base = pick('保存値からの手がかりは一部のみ', 'Stored-value hints are partial');
+  const base = pick('保存値からの手がかりは一部のみです。残りは不明です。', 'Stored-value hints are partial. Remaining hints: Unknown.');
   const parts = [], n = value => value.toLocaleString();
   const { largeFunctions = 0, partialFunctions = 0, codeBytes = 0, rows = 0, questions = 0 } = gaps ?? {};
   if (largeFunctions) parts.push(pick(`64 KBを超える関数${n(largeFunctions)}個は対象外`, `${n(largeFunctions)} functions over 64 KB were skipped`));

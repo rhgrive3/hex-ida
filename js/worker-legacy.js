@@ -904,7 +904,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
   if (!slice || !slice.info) {
     return {
       addrs: new BigUint64Array(0), kinds: new Uint8Array(0), names: [], nameProvenance: [],
-      funcs: new BigUint64Array(0), symbolCount: 0, funcCount: 0, capped: false,
+      funcs: new BigUint64Array(0), symbolCount: 0, funcCount: 0, capped: false, symbolsComplete: false,
       allSeedsExact: false, discoveryComplete: false, functionStartsExact: false,
       functionDiscovery: { complete:false, capped:false, reasons:['no-authoritative-function-starts'] },
       __transfer: [],
@@ -913,7 +913,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
   const info = slice.info;
   const sliceRelativeRange = sliceRangeGate(slice);
   let capped = false;
-  if (info.loadCommandStringsCapped) capped = true;
+  if (info.loadCommandStringsCapped || info.symtab?.valid === false) capped = true;
   let sym = null;
 
   if (info.symtab && info.symtab.nsyms > 0) {
@@ -934,9 +934,10 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     } else {
       const symBuf = await readRange(symStart, nsyms * entry);
       const strBuf = await readRange(strStart, strLen);
+      if (symBuf.length < nsyms * entry || strBuf.length < strLen || !strBuf.length) capped = true;
       if (symBuf.length >= entry && strBuf.length) {
-        try { sym = MachO.parseSymbols(symBuf, strBuf, info.is64); } catch { sym = null; }
-        if (sym && sym.capped) capped = true;
+        try { sym = MachO.parseSymbols(symBuf, strBuf, info.is64); } catch { capped = true; }
+        if (sym?.capped) capped = true;
       }
     }
   }
@@ -1037,6 +1038,10 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     n++;
   }
 
+  // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // Preserve symbol coverage before data-in-code and function starts can
+  // raise the aggregate cap independently of a valid empty LC_SYMTAB.
+  const symbolsCapped = capped;
   let funcs = new BigUint64Array(0);
   let functionStartsExact = false;
   let functionStartsPartialReason = null;
@@ -1151,6 +1156,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     nameProvenance: nameProvenance.slice(0, n),
     funcs,
     symbolCount: n,
+    symbolsCapped,
     funcCount: funcs.length,
     allSeedsExact: funcs.length > 0,
     discoveryComplete: functionStartsExact,

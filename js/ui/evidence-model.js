@@ -1,3 +1,18 @@
+import { pick } from '../i18n.js';
+import { evidenceBadge } from './primitives.js';
+import { unknownResult, verdictCertainty } from './unknown-result-display.js';
+
+export function resultBadge(verdict, text = pick, inferred = false) {
+  const status = verdict === 'supported' ? 'likely' : verdict;
+  const badge = evidenceBadge(status, { ja:text('ja', 'en') === 'ja' });
+  badge.dataset.certainty = inferred ? 'inferred' : verdictCertainty(status);
+  if (badge.dataset.evidence === 'unverified') {
+    badge.textContent = unknownResult(text);
+    badge.setAttribute('aria-label', badge.textContent);
+  }
+  return badge;
+}
+
 // UI evidence state is a conservative projection of upstream authority (#5817).
 // Only primitive strings may act as a verdict and only primitive finite numbers
 // may act as a confidence: structured values, booleans, and numeric strings
@@ -8,7 +23,7 @@ function canonicalVerdictText(value) {
 }
 
 function canonicalConfidence(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? value : NaN;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : NaN;
 }
 
 function isVerdictObject(value) {

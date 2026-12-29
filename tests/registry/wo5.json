@@ -1144,6 +1144,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/performance/large-file-stability.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/performance/memoryssa-stack-escape-indexing.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

@@ -7,6 +7,7 @@
  * `engine: 'js'` / `fallbackReason` / `loss_flags` into a single bilingual
  * (ja/en) panel with normalized deduplication.
  */
+import { incompleteResult, unknownResult } from './unknown-result-display.js';
 import { getFallbackCounts } from '../core/wasm-telemetry.js';
 
 export const LIMITATION_REASON_CATALOG = Object.freeze({
@@ -51,11 +52,11 @@ export const LIMITATION_REASON_CATALOG = Object.freeze({
 export function describeLimitationReason(code, lang = 'ja') {
   const key = String(code || '').trim();
   const locale = lang === 'en' ? 'en' : 'ja';
-  if (LIMITATION_REASON_CATALOG[key]) {
+  if (Object.hasOwn(LIMITATION_REASON_CATALOG, key)) {
     return LIMITATION_REASON_CATALOG[key][locale];
   }
   const suffix = key.includes(':') ? key.slice(key.lastIndexOf(':') + 1) : key;
-  if (LIMITATION_REASON_CATALOG[suffix]) {
+  if (Object.hasOwn(LIMITATION_REASON_CATALOG, suffix)) {
     return LIMITATION_REASON_CATALOG[suffix][locale];
   }
   return LIMITATION_REASON_CATALOG.default[locale];
@@ -112,13 +113,14 @@ export function collectResultLimitations({
   }
 
   if (result && typeof result === 'object') {
-    if (result.engine === 'js') {
-      const fb = result.fallbackReason || 'wasm_rejected';
+    // REG-RESULT-LOSS: JS alone does not prove a WASM rejection.
+    if (result.engine === 'js' || result.fallbackReason) {
+      const fb = result.fallbackReason || 'unknown';
       addItem({
         code: fb,
         feature: 'decompile',
-        engine: 'js',
-        detail: `engine=js (${fb})`,
+        engine: result.engine ?? null,
+        detail: result.engine ? `engine=${result.engine}` : null,
       });
     }
     const lossFlags = Number(result.loss_flags ?? result.lossFlags ?? 0) || 0;
@@ -129,6 +131,11 @@ export function collectResultLimitations({
         engine: result.engine ?? null,
         detail: `loss_flags=0x${lossFlags.toString(16)}`,
       });
+    }
+    for (const reasons of [result.lossReasons, result.status?.lossReasons]) {
+      if (Array.isArray(reasons)) for (const code of reasons) {
+        if (typeof code === 'string') addItem({ code, feature:'decompile' });
+      }
     }
     if (Array.isArray(result.reasons)) {
       for (const r of result.reasons) {
@@ -145,6 +152,10 @@ export function collectResultLimitations({
         }
       }
     }
+  }
+
+  if (!items.length && incompleteResult(result)) {
+    addItem({ code:result?.status?.reason || result?.reason || 'incomplete' });
   }
 
   const fbSource = fallbacks || (includeTelemetry === true ? getFallbackCounts() : null);
@@ -183,6 +194,7 @@ export function renderLimitationsPanel(model, { documentImpl = null } = {}) {
   section.className = 'ui-result-limitations';
   section.dataset.hasLimitations = model.hasLimitations ? 'true' : 'false';
   section.dataset.partial = model.partial ? 'true' : 'false';
+  if (model.partial) section.dataset.certainty = 'unknown';
 
   const details = doc.createElement('details');
   details.className = 'ui-result-limitations-details';
@@ -195,6 +207,13 @@ export function renderLimitationsPanel(model, { documentImpl = null } = {}) {
 
   const list = doc.createElement('ul');
   list.className = 'ui-result-limitations-list';
+  const label = unknownResult((ja, en) => model.lang === 'ja' ? ja : en);
+  section.appendChild(details);
+  if (model.partial) {
+    const note = doc.createElement('p');
+    note.textContent = model.lang === 'ja' ? '未確認部分の結果は' + label + 'です。' : 'Unverified results: ' + label;
+    section.appendChild(note);
+  }
   for (const item of model.items) {
     const li = doc.createElement('li');
     li.className = 'ui-result-limitations-item';
@@ -206,6 +225,5 @@ export function renderLimitationsPanel(model, { documentImpl = null } = {}) {
     list.appendChild(li);
   }
   details.appendChild(list);
-  section.appendChild(details);
   return section;
 }

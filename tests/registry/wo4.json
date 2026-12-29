@@ -923,6 +923,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/quality-metrics/quality.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
       "path": "tests/query/issue-3940-reward-action-classification.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

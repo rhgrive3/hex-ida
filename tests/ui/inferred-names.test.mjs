@@ -10,8 +10,8 @@ import { V6Workbench } from '../../js/ui/v6-workbench-bridge.js';
 import { SymbolIndex } from '../../js/symbols.js';
 
 const card = (nameEn, confidence = 'medium') => ({ naming:{ nameEn, labelJa:'x', confidence, reasons:['所属クラス: Coin'] } });
-function appWith(cards) {
-  const symbols = new SymbolIndex({ funcs:[0x1000n, 0x2000n, 0x3000n, 0x4000n], names:['getCoinCount', 'plain_helper'], addrs:[0x3000n, 0x4000n], regions:[] });
+function appWith(cards, discoveryComplete = false) {
+  const symbols = new SymbolIndex({ discoveryComplete, funcs:[0x1000n, 0x2000n, 0x3000n, 0x4000n], names:['getCoinCount', 'plain_helper'], addrs:[0x3000n, 0x4000n], regions:[] });
   const app = { symbols, store:{ get:key => key === 'fileInfo' ? { name:'app' } : null, subscribe:() => () => {} } };
   const workbench = new V6Workbench(app, { document:null });
   workbench.ingestWasmAnalysis({ semanticNames:{ byFunction:new Map(cards) } });
@@ -40,13 +40,27 @@ test('an address, a real name and an empty query do not change', async () => {
 });
 
 test('a new analysis replaces the names that the search kept', async () => {
-  const app = appWith(CARDS);
+  // A zero total requires exhaustive discovery and a finished analysis.
+  const app = appWith(CARDS, true);
+  app.getAutoAnalysisState = () => ({ staged:{ status:'done' } });
   assert.equal((await queryFunctionsFast(app, 'addCoin')).total, 1);
   app.v6Workbench.ingestWasmAnalysis({ semanticNames:{ byFunction:new Map([[0x2000n, card('saveMedal')]]) } });
   assert.equal((await queryFunctionsFast(app, 'addCoin')).total, 0);
   assert.equal((await queryFunctionsFast(app, 'saveMedal')).items[0].addr, 0x2000n);
   app.v6Workbench.ingestWasmAnalysis(null);
   assert.equal((await queryFunctionsFast(app, 'saveMedal')).total, 0);
+});
+
+test('replaced inferred names disappear even when the total is unknown', async () => {
+  const app = appWith(CARDS);
+  assert.equal((await queryFunctionsFast(app, 'addCoin')).items[0].addr, 0x4000n);
+  app.v6Workbench.ingestWasmAnalysis({ semanticNames:{ byFunction:new Map([[0x2000n, card('saveMedal')]]) } });
+  const miss = await queryFunctionsFast(app, 'addCoin');
+  assert.deepEqual(miss.items, []);
+  assert.equal(miss.complete, false);
+  assert.equal(miss.total, null);
+  assert.equal(miss.reason, 'function-discovery-incomplete');
+  assert.equal((await queryFunctionsFast(app, 'saveMedal')).items[0].addr, 0x2000n);
 });
 
 test('a row shows the inferred name beside a missing symbol only', () => {

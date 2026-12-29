@@ -8,15 +8,12 @@
  */
 import { h, uiButton, VirtualList } from './primitives.js';
 import { rowHeightFor } from './dense-rows.js';
+import { resultAddress as toBig, unknownResult } from './unknown-result-display.js';
 import { mnemonicClass } from '../format.js';
 
 const TOKEN_RE = /(#?-?0x[0-9a-f]+|#-?\d+(?:\.\d+)?)|\b(?:([xwvqdshb]\d{1,2}|sp|wsp|xzr|wzr|fp|lr|pc))\b/gi;
 
 function hex(address) { return address.toString(16).toUpperCase(); }
-
-function toBig(value) {
-  try { return value == null ? null : BigInt(value); } catch { return null; }
-}
 
 /** Operands with registers and numbers marked, in one element. */
 function operandsNode(text) {
@@ -107,8 +104,14 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
     const kind = mnemonicClass(mnemonic);
     row.append(h('span', 'asm-addr', hex(address)), h('span', 'asm-mn' + (kind ? ' ' + kind : ''), mnemonic));
     const target = toBig(instruction.callTarget) ?? toBig(instruction.branchTarget);
-    if (target == null) row.append(operandsNode(operands));
-    else {
+    if (target == null) {
+      const node = operandsNode(operands);
+      if (instruction.isCall === true) {
+        node.dataset.certainty = 'unknown';
+        node.append(text(' （呼び出し先不明）', ' (target: Unknown)'));
+      }
+      row.append(node);
+    } else {
       const name = nameAt(target);
       const local = indexByAddress.has(target.toString());
       // "x0, #0x4AC": keep what precedes the target, link the target itself.
@@ -117,6 +120,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
       if (cut) node.append(' ');
       const link = h('button', 'asm-target', name && !local ? name : hex(target));
       link.type = 'button';
+      link.dataset.certainty = 'confirmed';
       link.title = `${name ? name + '\n' : ''}0x${hex(target)}`;
       link.addEventListener('click', (event) => {
         event.stopPropagation();
@@ -176,7 +180,9 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
     if (destroyed) return;
     instructions = (loaded || []).filter((instruction) => toBig(instruction?.address) != null);
     if (!instructions.length) {
-      body.replaceChildren(h('p', 'ui-hint', text('命令を表示できません', 'Could not show instructions')));
+      const message = h('p', 'ui-hint', unknownResult(text) + ' · ' + text('命令を表示できません', 'Could not show instructions'));
+      message.dataset.certainty = 'unknown';
+      body.replaceChildren(message);
       return;
     }
     indexByAddress = new Map(instructions.map((instruction, index) => [BigInt(instruction.address).toString(), index]));

@@ -72,9 +72,18 @@ export function clearBinaryStore() {
 }
 
 function storeBinaryBounded(id, bytes) {
-  if (bytes.byteLength > MAX_BINARY_STORE_BYTES) {
+  const length = bytes.byteLength;
+  if (length > MAX_BINARY_STORE_BYTES) {
     recordFallback('engine_worker:binary_store_size_limit');
-    throw new RangeError(`binary.load payload (${bytes.byteLength} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
+    throw new RangeError(`binary.load payload (${length} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
+  }
+  // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
+  // direct RPC callers can also supply a 3-byte window into a large file.
+  // Own exactly the charged bytes before replacing any existing entry.
+  // A growable shared view could otherwise grow from 5 to 1024 bytes after
+  // admission. Pin the copy to the length that passed the size check.
+  if (!(bytes.buffer instanceof ArrayBuffer) || bytes.buffer.resizable || bytes.buffer.byteLength !== length) {
+    bytes = new Uint8Array(new Uint8Array(bytes.buffer, bytes.byteOffset, length));
   }
   const existing = binaryStore.get(id);
   if (existing) {
@@ -94,7 +103,10 @@ function storeBinaryBounded(id, bytes) {
   }
   binaryStore.set(id, bytes);
   binaryStoreBytes += bytes.byteLength;
-  return evicted;
+  // REG-WORKER-LOAD-ACK (tests/performance/large-file-stability.test.mjs):
+  // The caller's shared view can grow from 5 to 1024 during the copy.
+  // Acknowledge exactly the bytes committed and charged above.
+  return { byteLength: bytes.byteLength, evicted };
 }
 
 export function getCompiledWasmModule() {
@@ -131,8 +143,8 @@ registerHandler('binary.load', async (args, { budget }) => {
   } else {
     throw new TypeError('binary.load requires Uint8Array, ArrayBuffer, TypedArray, or Blob');
   }
-  const evicted = storeBinaryBounded(id, bytes);
-  return { binaryId: id, byteLength: bytes.byteLength, ...(evicted.length > 0 ? { evicted } : {}) };
+  const { byteLength, evicted } = storeBinaryBounded(id, bytes);
+  return { binaryId: id, byteLength, ...(evicted.length > 0 ? { evicted } : {}) };
 });
 
 registerHandler('binary.release', async (args, { budget }) => {
