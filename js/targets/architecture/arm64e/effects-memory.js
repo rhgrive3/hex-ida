@@ -1,3 +1,4 @@
+import { mnemonicOf, encodingOperands as operandList } from './operands.js';
 import {
   createBitVectorValue,
   createIntrinsicEffectSummary,
@@ -50,19 +51,6 @@ function signedIntegerText(text) {
   } catch {
     return null;
   }
-}
-
-function mnemonicOf(decoded) {
-  const raw = typeof decoded?.mnemonic === 'string' ? decoded.mnemonic : typeof decoded?.opcode === 'string' ? decoded.opcode : null;
-  return raw ? raw.trim().toLowerCase() : '';
-}
-
-function operandList(decoded) {
-  if (Array.isArray(decoded?.operands) && decoded.operands.length > 0) return decoded.operands;
-  if (Array.isArray(decoded?.ops)) return decoded.ops;
-  if (Array.isArray(decoded?.operands)) return decoded.operands;
-  const text = decoded?.operands ?? decoded?.opStr ?? decoded?.op_str ?? decoded?.operandString ?? decoded?.args;
-  return String(text || '').split(',').map((part) => part.trim()).filter(Boolean);
 }
 
 function pointerDestinationRegister(operand) {

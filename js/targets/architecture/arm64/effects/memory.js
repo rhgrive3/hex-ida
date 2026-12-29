@@ -1,7 +1,6 @@
 import {
   createBitVectorValue,
   createIntrinsicEffectSummary,
-  createMachineEffectBundle,
   createMachineOperation,
   createMemoryAccess,
 } from '../../../../semantics/effects/index.js';
@@ -17,7 +16,8 @@ import {
 } from './addressing.js';
 import { ARM64_ATOMIC_EFFECT_MNEMONICS, isArm64AtomicInstruction, liftArm64AtomicEffects } from './atomic.js';
 import { arm64DecodedEncodingWord } from '../encoding-word.js';
-import { arm64EffectIdentityContext } from './common.js';
+import { arm64EffectIdentityContext, instructionMnemonic as mnemonicOf, memoryOperands as operands } from './common.js';
+import { memoryBundle as bundle, valueOp } from './memory-common.js';
 import { isArm64StructureMemoryInstruction, liftArm64StructureMemoryEffects } from './structure-memory.js';
 
 export const LEGACY_ARM64_MEMORY_INVENTORY = Object.freeze({
@@ -59,24 +59,6 @@ const WIDTH_OVERRIDE = Object.freeze({
   ldrsw:32, ldursw:32, ldpsw:32, ldapursw:32,
 });
 
-function mnemonicOf(decoded) { if (typeof decoded?.mnemonic !== 'string') return ''; return decoded.mnemonic.trim().toLowerCase(); }
-
-function bundle(decoded, context, body) {
-  const ctx = arm64EffectIdentityContext(decoded, context);
-  return createMachineEffectBundle({
-    instructionId:ctx.instructionId,
-    architectureId:ctx.architectureId,
-    mode:ctx.mode,
-    operations:body.operations || [],
-    controlEffect:body.controlEffect || { kind:'fallthrough' },
-    possibleFaults:body.possibleFaults || [],
-    origin:ctx.origin,
-    completeness:body.completeness || 'exact',
-    ...(body.unknownEffects ? { unknownEffects:body.unknownEffects } : {}),
-    ...(body.metadata ? { metadata:body.metadata } : {}),
-  }, ctx.options);
-}
-
 function partial(decoded, context, reason, categories = ['memory','registers','faults']) {
   return bundle(decoded, context, {
     completeness:'partial',
@@ -86,9 +68,6 @@ function partial(decoded, context, reason, categories = ['memory','registers','f
   });
 }
 
-function operands(decoded) {
-  return Array.isArray(decoded?.ops) ? decoded.ops : Array.isArray(decoded?.operands) ? decoded.operands : [];
-}
 function dataRegisters(decoded) { return operands(decoded).map((operand) => arm64RegisterOperand(operand)).filter(Boolean); }
 function memoryOperand(decoded) { return operands(decoded).find((operand) => operand?.k === 'mem' || operand?.kind === 'memory') || null; }
 function immediateOperand(decoded) { return operands(decoded).find((operand, index) => index > 0 && (operand?.k === 'imm' || operand?.kind === 'immediate')) || null; }
@@ -193,17 +172,6 @@ function normalizedDataRegister(regInput) {
   }
   return arm64RegisterOperand(regInput);
 }
-function valueOp(opcode, input, fromBits, toBits, id, metadata = {}) {
-  const output = arm64Temporary(id, toBits);
-  return {
-    output,
-    operation:createMachineOperation({
-      kind:'value', opcode, inputs:[input], outputs:[output],
-      metadata:{ architecture:'arm64', fromBits, toBits, ...metadata },
-    }),
-  };
-}
-
 function loadedValueToRegister(regInput, rawValue, memoryBits, { signed = false, idPrefix = 'load' } = {}) {
   const reg = normalizedDataRegister(regInput);
   if (!reg) throw new TypeError('arm64-load-destination-register-required');
