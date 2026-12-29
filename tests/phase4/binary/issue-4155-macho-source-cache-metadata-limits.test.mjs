@@ -24,6 +24,14 @@ class StaticByteSource {
 const ranges = { pageSize:128, maxPageSize:128, maxCachedBytes:2 * 1024 * 1024 };
 const key = (metadataLimits) => __machoSourceCacheForTests.cacheKey({ sliceIndex:0, metadataLimits, ranges });
 
+// REG-MACHO-DENSE-CHAINS: an earlier successful prefetch must not bypass
+// a subsequent caller's stricter pass limit or disabled read-ahead.
+for (const policy of [{ maxParserPasses: 1 }, { prefetch: false }]) {
+  assert.notEqual(key({}), __machoSourceCacheForTests.cacheKey({
+    sliceIndex: 0, metadataLimits: {}, ranges: { ...ranges, ...policy },
+  }));
+}
+
 assert.deepEqual(
   Object.keys(JSON.parse(key({})).metadataLimits),
   Object.keys(MACHO_METADATA_LIMITS),

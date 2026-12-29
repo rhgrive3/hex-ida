@@ -1,6 +1,11 @@
 export const MACHO_METADATA_LIMITS = Object.freeze({
   inputBytes: 64 * 1024 * 1024,
-  records: 250_000,
+  // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs).
+  // Each function start, unwind entry and chained rebase spends a record.
+  // 250k stopped battlecats before its __DATA binds and YWP within its
+  // 293,794 function starts. The three large ARM64 fixtures use up to
+  // 1,010,411 records. Keep the independent object, heap and work limits.
+  records: 1_048_576,
   objects: 500_000,
   stringBytes: 16 * 1024 * 1024,
   operations: 2_000_000,
@@ -12,19 +17,17 @@ export const MACHO_METADATA_LIMITS = Object.freeze({
   wallClockMs: Infinity,
 });
 
-// REG-MACHO-LARGE-IMAGE (tests/macho-large-image-metadata.test.mjs): function
-// starts, unwind rows and pointer fixups share the 250,000 records above, and
-// the pointer chains are read last. Three real games need 427,600 to 1,012,405
-// records, so their chains were cut and Swift metadata behind those pointers was
-// reported as invalid. Reading everything on open costs up to 14 times the
-// bytes (benchmark gate), so only a pointer lookup that needs the chains reads
-// them, with this limit and without the function tables.
+// REG-MACHO-LARGE-IMAGE (tests/macho-large-image-metadata.test.mjs):
+// A pointer lookup can retry cut chains without function tables. With the
+// denser record limit, a million one-byte starts now exhaust the 500,000
+// objects first. Retry that cut too, leaving the original image partial.
 export const MACHO_POINTER_RECORDS = 1_500_000;
 
-/** True if the shared record limit ended before all pointer chains were read. */
+/** True if the shared budget cut chains that a pointer-only pass can recover. */
 export function machOPointersCut(image) {
   return image?.format === 'macho' && image.metadata?.chainedFixups?.bindingSitesComplete === false
-    && (image.metadata.machoMetadata?.reasons || []).some(reason => /^budget:.*:records$/.test(reason));
+    && (image.metadata.machoMetadata?.reasons || []).some(reason =>
+      /^budget:.*:records$/.test(reason) || reason === 'budget:function-start-output:objects');
 }
 
 function metadataOf(image) {

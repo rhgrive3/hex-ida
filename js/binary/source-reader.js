@@ -2,12 +2,13 @@ import { BinaryReadError } from './reader.js';
 import { ByteSourceLimitError, nonNegativeBigInt, safeNumber } from './source.js';
 
 export class SourceRangeMissingError extends BinaryReadError {
-  constructor(offset, length) {
+  constructor(offset, length, prefetch = false) {
     super(`source range is not cached (${length} bytes)`, offset);
     this.name = 'SourceRangeMissingError';
     this.code = 'BINARY_SOURCE_RANGE_MISSING';
     this.offset = BigInt(offset);
     this.length = BigInt(length);
+    this.prefetch = prefetch;
   }
 }
 
@@ -23,6 +24,9 @@ function throwIfSourceAborted(signal) {
 const EMPTY_DATA_VIEW = new DataView(new ArrayBuffer(0));
 
 export class SparseByteBuffer {
+  /** @type {((start: bigint, length: bigint) => boolean) | undefined} */
+  prefetchRange;
+
   constructor(size, options = {}) {
     this.size = nonNegativeBigInt(size, 'binary source size');
     this.length = this.size > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(this.size);
@@ -258,6 +262,19 @@ export class SparseByteBuffer {
   }
 }
 
+// REG-MACHO-REPLAY-WORK (tests/chained-imports-unwind-budget.test.mjs).
+// A sparse backing belongs to one open. Keep only the numeric usage counters
+// across misses, never an abandoned parser's image, heap or metadata budget.
+const sourceWork = new WeakMap();
+
+export function trackSourceOperations(bytes, used) {
+  const work = sourceWork.get(bytes);
+  if (!work) return;
+  work.replayedOperations = work.used?.operations ?? 0;
+  used.operations = work.replayedOperations;
+  work.used = used;
+}
+
 export async function parseSourceRanges(source, parser, parserOptions = {}, options = {}) {
   const pageSize = options.pageSize ?? 256 * 1024;
   // `pageSize` historically is also a hard per-read ceiling. Keep that API
@@ -270,6 +287,8 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   if (!Number.isSafeInteger(maxCachedBytes) || maxCachedBytes <= 0) throw new ByteSourceLimitError('maxCachedBytes must be a positive safe integer');
   if (!Number.isSafeInteger(maxReads) || maxReads <= 0) throw new ByteSourceLimitError('maxReads must be a positive safe integer');
   const sparse = new SparseByteBuffer(source.size);
+  const work = {};
+  sourceWork.set(sparse, work);
   sparse.readAheadSize = Math.min(maxPageSize, Math.max(pageSize, 128 * 1024));
   let reads = 0;
   let parserPasses = 0;
@@ -283,6 +302,27 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   let totalRequestedBytes = 0;
   let largestRead = 0;
   let cacheBudgetExhausted = false;
+  // A parser can ask for a whole metadata span before materializing its
+  // records. Use the ordinary miss path so every read still counts and
+  // observes cancellation, source read limits and already-cached holes.
+  if (options.prefetch !== false && parserOptions?.prefetch !== false) {
+    sparse.prefetchRange = (start, length) => {
+      if (cacheBudgetExhausted || evictionCount || length <= 0n || start < 0n
+          || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
+      const spans = sparse.missingSpans(start, start + length);
+      if (!spans.length) return true;
+      const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
+        ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
+      let bytes = 0, requests = 0;
+      for (const span of spans) {
+        const size = Number(span.end - span.start);
+        bytes += size;
+        requests += Math.ceil(size / readSize);
+      }
+      if (bytes > maxCachedBytes - cachedBytes || requests > maxReads - reads) return false;
+      throw new SourceRangeMissingError(start, length, true);
+    };
+  }
   const initial = options.initial || [];
   for (const item of initial) {
     throwIfSourceAborted(options.signal);
@@ -314,6 +354,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       image.metadata.sourceReads = {
         requests: reads,
         parserPasses,
+        ...(work.used && { replayedOperations: work.replayedOperations }),
         cachedBytes,
         evictedBytes,
         cacheBudgetExhausted,
@@ -354,7 +395,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           const wantedByParser = missing > BigInt(maxPageSize) ? maxPageSize : safeNumber(missing, 'missing source range length');
           const growthShift = Math.min(5, Math.floor(reads / 4));
           const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
-          const requested = Math.max(pageSize, adaptive, wantedByParser);
+          const requested = error.prefetch ? wantedByParser : Math.max(pageSize, adaptive, wantedByParser);
           const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
           const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
           let budgetRemaining = maxCachedBytes - cachedBytes;
