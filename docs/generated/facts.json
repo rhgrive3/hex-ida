@@ -11,7 +11,7 @@
   "testRegistry": {
     "totalRegistered": 5221,
     "unregisteredBaseline": 0,
-    "knownFailing": 59,
+    "knownFailing": 24,
     "byOwner": {
       "COMMON": 3881,
       "independent-verify": 1,
