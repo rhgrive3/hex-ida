@@ -72,14 +72,19 @@ export function clearBinaryStore() {
 }
 
 function storeBinaryBounded(id, bytes) {
-  if (bytes.byteLength > MAX_BINARY_STORE_BYTES) {
+  const length = bytes.byteLength;
+  if (length > MAX_BINARY_STORE_BYTES) {
     recordFallback('engine_worker:binary_store_size_limit');
-    throw new RangeError(`binary.load payload (${bytes.byteLength} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
+    throw new RangeError(`binary.load payload (${length} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
   }
   // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
   // direct RPC callers can also supply a 3-byte window into a large file.
   // Own exactly the charged bytes before replacing any existing entry.
-  if (bytes.buffer.byteLength !== bytes.byteLength) bytes = new Uint8Array(bytes);
+  // A growable shared view could otherwise grow from 5 to 1024 bytes after
+  // admission. Pin the copy to the length that passed the size check.
+  if (!(bytes.buffer instanceof ArrayBuffer) || bytes.buffer.resizable || bytes.buffer.byteLength !== length) {
+    bytes = new Uint8Array(new Uint8Array(bytes.buffer, bytes.byteOffset, length));
+  }
   const existing = binaryStore.get(id);
   if (existing) {
     binaryStoreBytes = Math.max(0, binaryStoreBytes - existing.byteLength);

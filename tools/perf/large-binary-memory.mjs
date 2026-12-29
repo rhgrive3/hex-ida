@@ -16,7 +16,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { open, stat, writeFile, mkdir, readFile } from 'node:fs/promises';
+import { open, stat, writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import v8 from 'node:v8';
@@ -261,7 +261,7 @@ async function profileBinary(label, filePath) {
       rssRatio: Number((peakRss / size).toFixed(2)),
       firstScreenMs: Number((openMs + descMs).toFixed(1)),
       b1LimitMiB: Number((mb(size) + 256).toFixed(2)),
-      b1Pass: mb(peakRss) <= mb(size) + 256,
+      b1Pass: peakRss <= size + 256 * MIB,
       b2Pass: (openMs + descMs) <= 10_000,
       readerStats: reader.stats(),
       stages,
@@ -396,7 +396,7 @@ function sparseReader(size, parts, sample) {
   }, { maxCachedBytes: 4 * MIB });
 }
 
-function denseMachO(header, size, count) {
+function denseMachO(header, size, count, dataSize = 2 * MIB) {
   // Extend the test fixture's executable section. Replace LC_FUNCTION_STARTS
   // and LC_MAIN with LC_SYMTAB and a non-executable string segment near EOF.
   const dv = new DataView(header.buffer);
@@ -407,7 +407,7 @@ function denseMachO(header, size, count) {
   const names = new Uint8Array(1 + count * 16);
   const table = new DataView(symbols.buffer);
   const encoder = new TextEncoder();
-  const namesOff = size - 2 * MIB;
+  const namesOff = size - dataSize;
   const symOff = namesOff - symbols.length;
   for (let i = 0; i < count; i++) {
     code[2 * i] = 0x94000000; // BL to the function itself
@@ -429,12 +429,12 @@ function denseMachO(header, size, count) {
   const dataVA = 0x100000000n + BigInt(namesOff);
   u32(seg, 0x19); u32(seg + 4, 152);
   header.set(encoder.encode('__DATA'), seg + 8);
-  u64(seg + 24, dataVA); u64(seg + 32, 2 * MIB);
-  u64(seg + 40, namesOff); u64(seg + 48, 2 * MIB);
+  u64(seg + 24, dataVA); u64(seg + 32, dataSize);
+  u64(seg + 40, namesOff); u64(seg + 48, dataSize);
   u32(seg + 56, 3); u32(seg + 60, 3); u32(seg + 64, 1);
   header.set(encoder.encode('__cstring'), sec);
   header.set(encoder.encode('__DATA'), sec + 16);
-  u64(sec + 32, dataVA); u64(sec + 40, 2 * MIB);
+  u64(sec + 32, dataVA); u64(sec + 40, dataSize);
   u32(sec + 48, namesOff); u32(sec + 64, 2);
   return [[0, header.subarray(0, 0x300)], [0x300, new Uint8Array(code.buffer)],
     [symOff, symbols], [namesOff, names]];
@@ -582,16 +582,73 @@ export async function stressLargeFiles({ count = 32768, cycles = 12 } = {}) {
     sampledPeakHeapBytes: peakHeap, sampledPeakArrayBuffersBytes: peakBuffers, elapsedMs: performance.now() - started };
 }
 
+// REG-PROFILE-RSS: the 170 MiB sample previously inherited the allocator
+// footprint of three real fixtures. Measure the OS high-water mark once
+// per process. Heap and ArrayBuffer values remain stage samples.
+function profileInChild(label, filePath) {
+  return JSON.parse(execFileSync(process.execPath,
+    ['--expose-gc', '--no-concurrent-array-buffer-sweeping', fileURLToPath(import.meta.url),
+      '--profile-child', label, filePath], { encoding: 'utf8', timeout: 180_000 }));
+}
+
+async function stressFileBackedMachO() {
+  const { makeMachO64Fixture } = await import('../../tests/universal-binary.mjs');
+  const size = 128 * MIB, count = 32768, dataSize = 72 * MIB;
+  const cache = path.join(ROOT, '.cache');
+  await mkdir(cache, { recursive: true });
+  const dir = await mkdtemp(path.join(cache, 'stress-'));
+  try {
+    const filePath = path.join(dir, 'large.macho');
+    const fh = await open(filePath, 'wx');
+    try {
+      // Materialize the entire file. Scanning __cstring must cross the
+      // 64 MiB file reader cache boundary even on a zero-filled fixture.
+      const block = new Uint8Array(MIB);
+      for (let offset = 0; offset < size; offset += MIB) await fh.writeFile(block);
+      for (const [offset, bytes] of denseMachO(makeMachO64Fixture(), size, count, dataSize)) {
+        const { bytesWritten } = await fh.write(bytes, 0, bytes.length, offset);
+        assert.equal(bytesWritten, bytes.length);
+      }
+    } finally {
+      await fh.close();
+    }
+    const profile = profileInChild('Mach-O file-backed', filePath);
+    const { label, sizeBytes, elapsedMs, peakRssBytes, sampledPeakHeapBytes, sampledPeakArrayBuffersBytes,
+      firstScreenMs, b1Pass, b2Pass, readerStats, stages } = profile;
+    assert.equal(sizeBytes, size);
+    assert.equal(stages[1].functions, count);
+    assert.equal(stages[1].symbols, count);
+    assert.ok(stages[3].strings >= count && !stages[3].capped && !stages[3].cancelled);
+    assert.ok(readerStats.bytesRead >= dataSize);
+    assert.ok(b1Pass, `B1 peak RSS ${peakRssBytes} exceeded ${size + 256 * MIB} bytes`);
+    assert.ok(b2Pass, `B2 first screen ${firstScreenMs} exceeded 10000 ms`);
+    return { label, size, bytesRead: readerStats.bytesRead, cachedBytes: readerStats.cachedBytes,
+      functions: stages[1].functions, symbols: stages[1].symbols, strings: stages[3].strings,
+      ms: elapsedMs, peakRssBytes, sampledPeakHeapBytes, sampledPeakArrayBuffersBytes,
+      firstScreenMs, b1Pass, b2Pass };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args[0] === '--stress') {
+    const started = performance.now();
     // A separate process bounds even synchronous hangs and isolates OS maxRSS.
     // V8 normally releases ArrayBuffers on a background thread after gc()
     // returns. Finish sweeping before sampling the retained window count.
     const output = execFileSync(process.execPath, ['--expose-gc', '--no-concurrent-array-buffer-sweeping',
       '--max-old-space-size=256',
       fileURLToPath(import.meta.url), '--stress-child'], { timeout: 240_000, encoding: 'utf8' });
-    process.stdout.write(output);
+    const result = JSON.parse(output);
+    const fileCase = await stressFileBackedMachO();
+    result.cases.push(fileCase);
+    for (const metric of ['peakRssBytes', 'sampledPeakHeapBytes', 'sampledPeakArrayBuffersBytes']) {
+      result[metric] = Math.max(result[metric], fileCase[metric]);
+    }
+    result.elapsedMs = performance.now() - started;
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (args[0] === '--stress-child') {
@@ -626,12 +683,7 @@ async function main() {
     targets.push({ label: 'synthetic-170MiB-macho', filePath: synthPath });
   }
 
-  // REG-PROFILE-RSS: the 170 MiB sample previously inherited the allocator
-  // footprint of three real fixtures. Measure the OS high-water mark once
-  // per process. Heap and ArrayBuffer values remain stage samples.
-  const results = targets.map(({ label, filePath }) => JSON.parse(execFileSync(process.execPath,
-    ['--expose-gc', '--no-concurrent-array-buffer-sweeping', fileURLToPath(import.meta.url),
-      '--profile-child', label, filePath], { encoding: 'utf8', timeout: 180_000 })));
+  const results = targets.map(({ label, filePath }) => profileInChild(label, filePath));
 
   if (asJson) {
     console.log(JSON.stringify({ measuredAt: new Date().toISOString(), nodeVersion: process.version, results }, null, 2));

@@ -98,8 +98,10 @@ async function parseELFSourceWithPrefix(source, opts, prefix, rangeOptions) {
     try {
       const prefetched = await prefetchELFRanges(source, prefix, ranges);
       if (prefetched.length > 0) initial = prefetched;
-    } catch {
-      // prefetch is best-effort optimization; fall back to normal miss/restart loop
+    } catch (error) {
+      // Budget exhaustion returns partial ranges. Only retry failed probes,
+      // never an explicitly cancelled load.
+      if (ranges.signal?.aborted || error?.name === 'AbortError') throw error;
     }
   }
   const rangesWithInitial = { ...ranges, initial };

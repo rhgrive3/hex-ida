@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { asByteSource, openBinarySource } from '../../js/binary/index.js';
+import { readBoundedRange } from '../../js/binary/source.js';
 import { prefetchELFRanges } from '../../js/binary/elf-prefetch.js';
 import { createEngineClient } from '../../js/platform/engine-worker-client.js';
 import {
@@ -22,14 +23,61 @@ test('REG-ELF-PREFETCH-READS counts physical reads before fetching a split table
       return block;
     },
   });
-  await assert.rejects(prefetchELFRanges(source, bytes.subarray(0, 16), { maxReads: 4 }),
-    /ELF prefetch read budget exceeded/);
+  const partial = await prefetchELFRanges(source, bytes.subarray(0, 16), { maxReads: 4 });
+  assert.deepEqual(partial.map(r => [r.offset, r.bytes.length]), [[0n, 16], [0n, 64], [64n, 56]]);
   assert.equal(reads, 2, 'header and program table fit, the 4096-page section table must not start');
   const image = await openBinarySource(makeElf64Fixture(), { source: { maxReadLength: 32 } });
   assert.equal(image.imports[0].name, 'puts', 'valid split metadata must still decode');
 });
 
-test('REG-ELF-DYNAMIC prefetch ignores unrelated tags and preserves the first DT_STRTAB', async () => {
+test('REG-ELF-PREFETCH-PARTIAL preserves a split section table at EOF for the fallback parser', async () => {
+  const bytes = makeElf64Fixture();
+  const size = 128n << 20n;
+  const table = size - 384n;
+  new DataView(bytes.buffer).setBigUint64(40, table, true);
+  const reads = [];
+  const source = asByteSource({
+    size, maxReadLength: 256,
+    async read(offset, length) {
+      reads.push([offset, length]);
+      const block = new Uint8Array(length);
+      if (offset < 0x280n) block.set(bytes.subarray(Number(offset), Math.min(0x280, Number(offset) + length)));
+      if (offset + BigInt(length) > table) {
+        const delta = Number(offset - table);
+        block.set(bytes.subarray(0x280 + Math.max(0, delta), 0x280 + delta + length), Math.max(0, -delta));
+      }
+      return block;
+    },
+  });
+  const partial = await prefetchELFRanges(source, bytes.subarray(0, 16), { maxReads: 4 });
+  assert.deepEqual(reads, [[0n, 64], [64n, 56], [table, 256], [table + 256n, 128]]);
+  assert.deepEqual(partial.at(-1), { offset: table, bytes: bytes.slice(0x280, 0x280 + 384) });
+  reads.length = 0;
+  const image = await openBinarySource(source, { ranges: { maxReads: 4 } });
+  assert.equal(image.imports[0].name, 'puts');
+  assert.ok(image.metadata.sourceReads.requests <= 4);
+  assert.equal(reads.filter(([off]) => off >= table).length, 2, 'no second fetch of the section table');
+});
+
+test('REG-SPLIT-RANGE validates numeric offsets, lengths and EOF before any page read', async () => {
+  const reads = [];
+  const source = asByteSource({
+    size: 4n, maxReadLength: 2,
+    async read(offset, length) {
+      reads.push([offset, length]);
+      return Uint8Array.of(1, 2, 3, 4).slice(Number(offset), Number(offset) + length);
+    },
+  });
+  for (const [offset, length] of [[0n, 2.5], [1n, 4], [0n, 2 ** 40], [-1, 4], [0.5, 3]]) {
+    await assert.rejects(readBoundedRange(source, offset, length), { code: 'BYTE_SOURCE_RANGE_ERROR' });
+    assert.deepEqual(reads, []);
+  }
+  assert.deepEqual(await readBoundedRange(source, 0, 4), Uint8Array.of(1, 2, 3, 4));
+  assert.deepEqual(reads, [[0n, 2], [2n, 2]]);
+  assert.deepEqual(await readBoundedRange(source, 1n, 3n), Uint8Array.of(2, 3, 4));
+});
+
+test('REG-ELF-DYNAMIC prefetch ignores unrelated tags and preserves the first DT_STRTAB', async t => {
   const bytes = new Uint8Array(2 ** 20);
   bytes.set(makeElf64Fixture().subarray(0, 120));
   const dv = new DataView(bytes.buffer);
@@ -51,10 +99,43 @@ test('REG-ELF-DYNAMIC prefetch ignores unrelated tags and preserves the first DT
     dv.setBigUint64(pos + 8, value, true);
     pos += 16;
   }
-  const ranges = await prefetchELFRanges(asByteSource(bytes), bytes.subarray(0, 16));
+  // Observe the peak entries of the BigInt-keyed dynamic table, independently
+  // of the returned ranges (which were identical with 32,766 retained tags).
+  const set = Map.prototype.set;
+  let peak = 0;
+  const spy = t.mock.method(Map.prototype, 'set', function (key, value) {
+    set.call(this, key, value);
+    if (typeof key === 'bigint') peak = Math.max(peak, this.size);
+    return this;
+  });
+  let ranges;
+  try {
+    ranges = await prefetchELFRanges(asByteSource(bytes), bytes.subarray(0, 16));
+  } finally {
+    spy.mock.restore();
+  }
+  assert.equal(peak, 2, 'only DT_STRTAB and DT_STRSZ should be retained');
   assert.ok(ranges.some(r => r.offset === BigInt(strings) && r.bytes.length === 12));
   assert.ok(!ranges.some(r => r.offset === BigInt(strings + 64)));
 });
+
+function variableOrSharedViews() {
+  return [
+    new Uint8Array(new SharedArrayBuffer(5)),
+    new Uint8Array(new SharedArrayBuffer(5, { maxByteLength: 1024 })),
+    new Uint8Array(new ArrayBuffer(5, { maxByteLength: 1024 })),
+  ];
+}
+
+function checkWorkerSnapshot(view, stored) {
+  view.fill(0);
+  if (view.buffer.growable) view.buffer.grow(1024);
+  if (view.buffer.resizable) view.buffer.resize(1024);
+  assert.ok(stored.buffer instanceof ArrayBuffer);
+  assert.equal(stored.buffer.resizable, false);
+  assert.equal(stored.buffer.byteLength, 5);
+  assert.deepEqual([...stored], [7, 7, 7, 7, 7]);
+}
 
 test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching their parent', async () => {
   let received;
@@ -71,6 +152,14 @@ test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching
     };
   } });
   try {
+    for (const view of variableOrSharedViews()) {
+      assert.equal((await client.loadBinary('shared', view.fill(7))).ok, true);
+      checkWorkerSnapshot(view, received);
+    }
+    const whole = Uint8Array.of(4, 5);
+    assert.equal((await client.loadBinary('whole', whole)).ok, true);
+    assert.equal(whole.buffer.detached, true);
+    assert.deepEqual([...received], [4, 5]);
     const parent = new Uint8Array(1024 * 1024);
     parent.set([7, 8, 9], 100);
     for (const offset of [100, 0]) {
@@ -101,6 +190,13 @@ test('REG-WORKER-BYTE-WINDOW direct loads cannot pin unaccounted backing stores'
     const whole = Uint8Array.of(4, 5);
     await dispatcher.handleMessage({ type: 'call', id: 2, method: 'binary.load', args: { bytes: whole } });
     assert.equal(getStoredBinary('default').buffer, whole.buffer, 'whole buffers stay zero-copy');
+    for (const view of variableOrSharedViews()) {
+      await dispatcher.handleMessage({ type: 'call', id: replies.length + 1, method: 'binary.load',
+        args: { bytes: view.fill(7) } });
+      assert.equal(replies.at(-1).ok, true);
+      checkWorkerSnapshot(view, getStoredBinary('default'));
+      assert.equal(getBinaryStoreStats().bytes, 5);
+    }
   } finally {
     clearBinaryStore();
   }

@@ -381,14 +381,20 @@ export function createEngineClient({
 
   async function loadBinary(binaryId, bytes, { retainForRespawn = false } = {}) {
     const id = String(binaryId || 'default');
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const view = ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes);
     // Snapshot retained bytes; the caller may later mutate or transfer its view.
     // Only the non-retained path transfers the caller's buffer to the Worker.
     const snapshot = retainForRespawn ? new Uint8Array(view) : null;
     // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
     // structured clone copies the entire backing buffer of a subarray. Transfer
     // an owned window instead, leaving the caller's other file ranges intact.
-    const payload = snapshot ?? (view.byteLength === view.buffer.byteLength ? view : new Uint8Array(view));
+    // Shared buffers cannot transfer and resizable buffers can change size.
+    const buffer = view.buffer;
+    const transferable = buffer instanceof ArrayBuffer && !('resizable' in buffer && buffer.resizable) &&
+      view.byteLength === buffer.byteLength;
+    const payload = snapshot ?? (transferable ? view : new Uint8Array(view));
     const transfer = snapshot ? [] : [payload.buffer];
     return runBinaryMutation(id, 'binary.load', { binaryId: id, bytes: payload }, transfer, snapshot);
   }

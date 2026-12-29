@@ -59,7 +59,22 @@ function vaToOffset(segments, va, size = 1) {
   return null;
 }
 
+class PrefetchBudgetExceeded extends Error {}
+
 export async function prefetchELFRanges(source, prefix, options = {}) {
+  const preloadedChunks = [];
+  try {
+    return await collectELFRanges(source, prefix, options, preloadedChunks);
+  } catch (error) {
+    // REG-ELF-PREFETCH-PARTIAL (tests/performance/large-file-stability.test.mjs):
+    // Four reads can fetch the ELF tables but leave no room for .shstrtab.
+    // Returning the tables lets the parser spend its own reads on missing data.
+    if (error instanceof PrefetchBudgetExceeded) return preloadedChunks;
+    throw error;
+  }
+}
+
+async function collectELFRanges(source, prefix, options, preloadedChunks) {
   const signal = options.signal;
   const maxCachedBytes = options.maxCachedBytes ?? 64 * 1024 * 1024;
   const configuredPage = options.maxPageSize ?? options.pageSize;
@@ -70,21 +85,20 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
   const maxPrefetchReads = Number.isSafeInteger(options.maxReads) && options.maxReads > 0 ? options.maxReads : 4096;
   let readsUsed = 0;
   let metaBytesRead = 0;
-  const preloadedChunks = [];
   if (prefix && prefix.byteLength > 0 && prefix.byteLength <= maxCachedBytes) {
     preloadedChunks.push({ offset: 0n, bytes: prefix });
   }
-  const readChunk = async (off, len, { recordPreload = true } = {}) => {
+  const readChunk = async (off, len) => {
     // REG-ELF-PREFETCH-READS (tests/performance/large-file-stability.test.mjs):
     // a 256 KiB table on a 64-byte source took 4096 reads against a budget
     // of four. Reserve all physical reads before allocating or starting it.
     const pages = Math.ceil(len / maxReadLimit);
-    if (pages > maxPrefetchReads - readsUsed) throw new Error('ELF prefetch read budget exceeded');
-    if (len > 0 && metaBytesRead + len > maxCachedBytes) throw new Error('ELF prefetch byte budget exceeded');
+    if (pages > maxPrefetchReads - readsUsed) throw new PrefetchBudgetExceeded('ELF prefetch read budget exceeded');
+    if (len > 0 && metaBytesRead + len > maxCachedBytes) throw new PrefetchBudgetExceeded('ELF prefetch byte budget exceeded');
     readsUsed += pages;
     metaBytesRead += len;
     const bytes = await readBoundedRange(source, off, len, signal, maxReadLimit);
-    if (recordPreload && bytes.byteLength > 0) {
+    if (bytes.byteLength > 0) {
       preloadedChunks.push({ offset: BigInt(off), bytes });
     }
     return bytes;
@@ -757,23 +771,21 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
 
   // Now execute reads respecting source.maxReadLength, maxPageSize, and return array of { offset, bytes }
   const maxReads = options.maxReads ?? 4096;
-  const result = preloadedChunks.map((chunk) => ({ offset: chunk.offset, bytes: chunk.bytes }));
   for (const span of toReadSpans) {
     let cursor = span.start;
     while (cursor < span.end) {
-      if (readsUsed >= maxPrefetchReads || result.length >= maxReads) break;
+      if (readsUsed >= maxPrefetchReads || preloadedChunks.length >= maxReads) break;
       const remainingByteBudget = maxCachedBytes - metaBytesRead;
       if (remainingByteBudget <= 0) break;
       const spanRem = span.end - cursor;
       const take = Number(spanRem > BigInt(maxReadLimit) ? BigInt(maxReadLimit) : spanRem);
       const boundedTake = Math.min(take, remainingByteBudget);
       if (boundedTake <= 0) break;
-      const bytes = await readChunk(cursor, boundedTake, { recordPreload: false });
-      result.push({ offset: cursor, bytes });
+      const bytes = await readChunk(cursor, boundedTake);
       cursor += BigInt(bytes.byteLength);
     }
-    if (readsUsed >= maxPrefetchReads || result.length >= maxReads || metaBytesRead >= maxCachedBytes) break;
+    if (readsUsed >= maxPrefetchReads || preloadedChunks.length >= maxReads || metaBytesRead >= maxCachedBytes) break;
   }
 
-  return result;
+  return preloadedChunks;
 }
