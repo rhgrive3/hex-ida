@@ -7,12 +7,11 @@ import { goalFromPreset } from '../js/goals.js';
 
 const goal = goalFromPreset('damage');
 /** Asks for `count` different functions, four per goal, as an automatic run does. */
-async function run(count, analyze) {
-  const shapes = new Map();
+async function run(count, analyze, shapes = new Map(), options = {}) {
   for (let at = 0; at < count; at += 4) {
     const ranked = Array.from({ length: 4 }, (_, i) => ({ addr: BigInt(0x1000 + 64 * (at + i)), name: null,
       reasons: [{ code: 'string-ref', points: 20 }], strings: [{ text: 'damage', addr: 0x9000n, users: 1, score: 1 }] }));
-    await pinpointFunction({ goal, ranked, shapes, analyze, budget: { left: 12 }, functionCount: 1000 });
+    await pinpointFunction({ goal, ranked, shapes, analyze, budget: { left: 12 }, functionCount: 1000, ...options });
   }
 }
 
@@ -30,4 +29,17 @@ test('an analyzer that uses its whole time limit is stopped after 54 functions',
     await run(120, async addr => { opened.add(addr); clock += 1499; return { instructions: [] }; });
   } finally { Date.now = now; }
   assert.equal(opened.size, 54);
+});
+
+test('an explicit limit still counts functions, not the time others used', async () => {
+  const opened = new Set(), shapes = new Map(), now = Date.now;
+  let clock = now();
+  const analyze = async addr => { opened.add(addr); clock += 1499; return { instructions: [] }; };
+  Date.now = () => clock;
+  try {
+    await run(4, analyze, shapes);
+    assert.equal(opened.size, 4);
+    await run(40, analyze, shapes, { maxPinpointAnalyses: 20 });
+  } finally { Date.now = now; }
+  assert.equal(opened.size, 20);
 });

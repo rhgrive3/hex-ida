@@ -46,7 +46,8 @@ const MAX_ACCESS_SCAN_TIMEOUT_MS = 120_000;
  * goals, so the function that applies damage (0x100036588) was never opened,
  * although a check takes 6 ms there. Now a check costs one unit, plus one for
  * each full 187 ms, so 480 quick checks fit. A stuck analyzer uses 9 units per
- * 1.5 s timeout: it stops after 54 functions, or 80 s (72 s before). */
+ * 1.5 s timeout: it stops after 54 functions, or 80 s (72 s before). The worst
+ * case is 480 checks of just under 187 ms, 90 s. */
 const AUTO_ANALYSIS_UNITS = 480;
 const ANALYSIS_UNIT_MS = 187;
 const MAX_AUTO_UNIQUE_ANALYSES = 256;
@@ -522,7 +523,7 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
     callCount++;
     const key = analysisKey(args);
     if (!state.uniqueKeys.has(key)) {
-      if (state.uniqueKeys.size + state.slowUnits >= uniqueLimit) throw analysisBudgetError(uniqueLimit);
+      if (state.uniqueKeys.size + (timedShare ? state.slowUnits : 0) >= uniqueLimit) throw analysisBudgetError(uniqueLimit);
       state.uniqueKeys.add(key);
     }
     // Start only on a real cache miss that has passed the function budget.

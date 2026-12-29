@@ -1325,12 +1325,14 @@ export function decide(ranked, opts) {
  * だから持ち主が分かるまでは有力と言わず、候補として残す。「書き換わる」(loc-rmw)
  * だけでは足りない。減らす量や上限の組まで命令で読めた場所 (loc-drain-verified など、
  * 目的に結びつく確認) は、その 1 か所を開いて見せられるので対象にしない。
+ * 持ち主の分かる場所に、分からない場所の証拠が混ざったもの (ownerMixed) も同じ扱い。
  */
 export function objectUnknown(place, identity) {
-  return identity == null && !(place?.evidence || []).some((e) =>
+  return (identity == null || place?.ownerMixed === true) && !(place?.evidence || []).some((e) =>
     Object.hasOwn(EVIDENCE, e.code) && EVIDENCE[e.code].kind === 'verified' && EVIDENCE[e.code].id === true);
 }
 
+const UNKNOWN_OBJECT_ODDS = Math.log(0.35 / 0.65);
 /** 決着が同じ候補を比べるときの強さ。C++ 側は auto_control.cpp の strength()。 */
 export function pinStrength(pin) {
   const p = Number(pin?.top?.fusion?.probability || 0);
@@ -1671,5 +1673,9 @@ export const manualEvidence = Object.freeze({
   fuse, decide, explain,
   stars: (fusion, verdict) => starsOf(fusion.probability, verdict),
   score: fusion => Math.round(fusion.logOdds * 100) / 100,
-  order: (rows) => rows.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds),
+  // 持ち主不明の場所は 0.35 として並べる (REG-LOCATION-OBJECT)。
+  order: (rows) => {
+    const odds = (r) => r.objectUnknown ? Math.min(r.fusion.logOdds, UNKNOWN_OBJECT_ODDS) : r.fusion.logOdds;
+    return rows.sort((a, b) => odds(b) - odds(a) || b.fusion.logOdds - a.fusion.logOdds);
+  },
 });

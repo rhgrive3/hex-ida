@@ -314,9 +314,15 @@ bool rank(double* p, unsigned n, unsigned chars, bool field) {
     const double* a = row(i);
     if (!index_ok(a[6], chars+1) || !index_ok(a[7], chars+1) || a[6]+a[7] > chars) return false;
   }
+  // REG-LOCATION-OBJECT (tests/pinpoint-location-object.test.mjs): slot 0 of a
+  // place marks an unidentified object. It counts as at most 0.35, so "+0x28"
+  // of anything (0.996) does not hide "+0x30" of Fighter (0.994).
+  const double unknown = log(0.35/0.65);
+  const auto odds = [&](const double* a){ return a[0] && a[1]>unknown ? unknown : a[1]; };
   const auto before = [&](unsigned i, unsigned j) {
     const double *a = row(i), *b = row(j);
     if (field && a[0] != b[0]) return a[0] < b[0];
+    if (!field && odds(a) != odds(b)) return odds(a) > odds(b);
     if (a[1] != b[1]) return a[1] > b[1];
     if (!field) return i < j;
     for (unsigned k = 2; k <= 4; ++k) if (a[k] != b[k]) return a[k] > b[k];

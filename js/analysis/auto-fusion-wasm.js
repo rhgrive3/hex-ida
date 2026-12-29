@@ -162,7 +162,7 @@ function orderPacket(list, field, preset = false) {
   for (let i=0;i<list.length;++i) {
     const c=list[i], key=keys[i], at=H+9*i;
     if (!preset) {
-      d[at]=Number(!!c.recallLane);
+      d[at]=Number(!!(field ? c.recallLane : c.objectUnknown));
       d[at+1]=c.fusion.logOdds;
       d[at+2]=c.fusion.rawLogOdds;
       d[at+3]=Number(!!c.askedBySpelling);

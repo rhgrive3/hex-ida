@@ -276,12 +276,15 @@ export async function pinpointLocation(opts) {
       const loc = u.location;
       // スタックの一時置き場は「アプリが持っている値」ではないので採らない
       if (loc.stack || loc.key == null) continue;
-      const locIdentity = loc.identity != null ? String(loc.identity) : (ownerClass || null);
+      // REG-LOCATION-OBJECT: メソッドのクラスが持ち主なのは self を通したときだけ。
+      // Fighter のメソッドが引数の +0x28 を書いても、Fighter の値とは限らない。
+      const owned = loc.self === true ? ownerClass : null;
+      const locIdentity = loc.identity != null ? String(loc.identity) : (owned || null);
       const key = (locIdentity != null ? locIdentity + ':' : '') + loc.base + '@' + loc.disp.toString();
       if (!byKey.has(key)) {
         byKey.set(key, {
           key, kind: 'location',
-          className: ownerClass, identity: locIdentity,
+          className: owned, identity: locIdentity,
           base: loc.base, offset: loc.disp, size: loc.size,
           functions: [], updates: [], compares: [],
           goalStringRefs: 0, evidence: [], verifications: [],
@@ -486,13 +489,13 @@ export async function pinpointLocation(opts) {
    */
   if (o.autoWasm) o.autoEvidence.fuseBatch(list, { candidates: list.length, absent: 12 });
   else for (const e of list) e.fusion = fuse(e.evidence, { candidates: list.length, absent: 12 });
+  for (const e of list) e.objectUnknown = objectUnknown(e, locationIdentityOf(e));
   order(list);
 
   /*
    * 名前が読めない以上、「確定」とは呼ばない。
    * 位置と形は確かめられても、それが HP であることの裏付けにはならないため。
    */
-  for (const e of list) e.objectUnknown = objectUnknown(e, locationIdentityOf(e));
   const result = decide(list, { maxVerdict: VERDICT.LIKELY, objectUnknown: list[0]?.objectUnknown });
   for (const e of list) {
     e.probability = e.fusion.probability;
@@ -1273,6 +1276,13 @@ function locationIdentityOf(e) {
   return null;
 }
 
+/* 持ち主の分かる場所と分からない場所を 1 つにまとめると、証拠の一部は別の物の
+ * ものかもしれない。REG-LOCATION-OBJECT ではこれも持ち主不明として扱う。 */
+function mixesOwners(a, b) {
+  return a.ownerMixed === true || b.ownerMixed === true ||
+    (locationIdentityOf(a) == null) !== (locationIdentityOf(b) == null);
+}
+
 function mergeByOffset(list) {
   const byOffset = new Map();
   const out = [];
@@ -1298,6 +1308,7 @@ function mergeByOffset(list) {
       out.push(e);
       continue;
     }
+    if (mixesOwners(hit, e)) hit.ownerMixed = true;
     if (!hit.className && e.className) hit.className = e.className;
     if (hit.identity == null && e.identity != null) hit.identity = e.identity;
     // 大きさは、実際に開いて数えたほうを優先する（見出しと裏取りを食い違わせない）
@@ -1487,20 +1498,41 @@ function isFormulaString(text) {
  * 文言が式に見えても、中の数字が計算に使われるとは限らない。fheroes2 の設定
  * 「# AI movement speed: 0 - 10」の 10 が改行文字 (10) と一致し、設定を書き出す
  * だけの関数が「移動速度の処理」として確定になっていた。演算子の相手か
- * min/max などの引数だけを数える。「0 - 10」「1/40」のように数字どうしを - と /
- * で結んだものは範囲や日付で、%・= だけが隣にある数字は割合や設定値とみなす。
+ * min/max などの引数だけを数える。
+ *  - 「0 - 10」「1/40」のように数字どうしを - と / で結んだものは範囲や日付。
+ *  - 「AES-100」「images/100」の名前は値ではない。英字の名前は、別の演算子に続く
+ *    とき (atk * rate / 100) だけ - と / の相手になる。
+ *  - 「<b>100</b>」の < と > は書式。「= 100」「100%」は設定値や割合。
+ * 全角の記号は半角と同じに読む。数字の前後 200 文字だけを見る。
  * C++ 側は auto_verify_candidate.hpp の operand()。
  */
+const FORMULA_WINDOW = 200;
 const FORMULA_CALL_RE = /(?:^|[^A-Za-z0-9_])(?:min|max|clamp|floor|ceil|round|mod)\s*$/i;
-const FORMULA_LEFT_RE = /(?:[)\]}\u0080-\uffff]|%[-+0 #\d.*hlLzjt]{0,8}[diuoxXfFeEgG])\s*[-/]\s*$/;
+const FORMULA_LEFT_RE = new RegExp([
+  String.raw`(?:[×÷*≥≤]|[<>=!]=|(?:^|[^+])\+|<)\s*$`,
+  String.raw`[A-Za-z0-9_)\]]\s*[-/]=\s*$`,
+  String.raw`(?:[)\]}]|(?![\s\u2000-\u206f\u3000-\u303f])[\u0080-\uffff]|%[-+0 #\d.*hlLzjt]{0,8}[diuoxXfFeEgG])\s*[-/]\s*$`,
+  String.raw`[×÷*+]\s*[A-Za-z_]\w*\s*/\s*$`,
+  String.raw`=\s+[A-Za-z_]\w*\s+/\s*$`,
+  String.raw`[×÷*+=]\s*[A-Za-z_]\w*\s+-\s*$`,
+].join('|'));
+const FORMULA_RIGHT_RE = /^\s*(?:[×÷*≥≤>]|[<=!]=|\+(?!\+)|<(?![A-Za-z/])|[-/]\s*[([%]|[-/]\s*[A-Za-z_]\w*\s*[×÷*+])/;
 export function isFormulaOperand(text, start, end) {
-  const left = text.slice(0, start), right = text.slice(end);
-  if (/(?:[×÷*≥≤]|[<>=!]=|(?:^|[^+])\+|[<>])\s*$/.test(left) || /^\s*(?:[×÷*≥≤]|[<>=!]=|\+(?!\+))/.test(right)) return true;
-  if (FORMULA_LEFT_RE.test(left) || /^\s*[-/]\s*[(\[%]/.test(right)) return true;
+  const ascii = (s) => s.replace(/[\uff01-\uff5e]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const left = ascii(text.slice(Math.max(0, start - FORMULA_WINDOW), start));
+  const right = ascii(text.slice(end, end + FORMULA_WINDOW));
+  if (FORMULA_LEFT_RE.test(left) || FORMULA_RIGHT_RE.test(right)) return true;
+  if (/>\s*$/.test(left) && !/<[A-Za-z/][^<>]*>\s*$/.test(left)) return true;
   let depth = 0;
-  for (let i = start - 1; i >= 0; i--) {
-    if (text[i] === ')') depth++;
-    else if (text[i] === '(' && depth-- === 0) return FORMULA_CALL_RE.test(left.slice(0, i));
+  for (let i = left.length - 1; i >= 0; i--) {
+    if (left[i] === ')') depth++;
+    else if (left[i] === '(' && depth-- === 0) {
+      const before = left.slice(0, i);
+      if (FORMULA_CALL_RE.test(before)) return true;
+      // min(x, (100)) の内側の括弧はまとめているだけ。printf(100) は別の関数。
+      if (/(?!\s)[A-Za-z0-9_\u0080-\uffff]\s*$/.test(before)) return false;
+      depth = 0;
+    }
   }
   return false;
 }
