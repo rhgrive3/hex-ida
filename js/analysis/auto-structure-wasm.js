@@ -2,6 +2,11 @@
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { autoWasmRequired, queryOwnerTable, requireAutoBatch, withOwnerTable } from '../core/wasm-auto-batch.js';
 
+// REG-LARGE-GAME-GRAPH. Address columns (17 bytes per function), 98304
+// edges and a call window of more than 48K rows share the 8 MiB scratch.
+// kGraphNodes in auto_links.cpp and auto_tree.cpp is the same bound.
+export const CALL_GRAPH_NODE_LIMIT = 393216;
+
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return columns(op,n,m,flags,[input],data=>data.slice(0,length));
 }

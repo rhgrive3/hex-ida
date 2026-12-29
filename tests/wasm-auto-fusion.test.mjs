@@ -134,8 +134,8 @@ import { FieldIndex } from '../js/fields.js';
 test('location identity distinguishes overlapping owners and exact 64-bit addresses',()=>{
   const {gather,merge}=autoEvidence.location;
   const cand={addr:1n,strings:['coins']};
-  const update=(base,disp,stack=false)=>({kind:'read-modify-write',
-    location:{base,disp,size:4,stack,key:'k'},steps:[{op:'add'}],store:{address:1n}});
+  const update=(base,disp,stack=false,self=true)=>({kind:'read-modify-write',
+    location:{base,disp,size:4,stack,key:'k',self},steps:[{op:'add'}],store:{address:1n}});
   const models=['A','B'].map(ownerClass=>({cand,ownerClass,model:{_precomputedEngine:'wasm-arm64',
     _autoVisible:[update('x1',8n),update('x2',8n),update('sp',8n,true),update('x1',8n)],
     _autoScoped:[{value:42}]}}));
@@ -148,6 +148,9 @@ test('location identity distinguishes overlapping owners and exact 64-bit addres
   assert.equal(combined[0].goalStringRefs,1);
   assert.equal(combined[0].compares.length,2);
   assert.equal(combined[2].updates.length,0);
+  // REG-LOCATION-OBJECT: a method's class does not own what its arguments point to.
+  for (const m of models) m.model._autoVisible=[update('x1',8n,false,false)];
+  assert.deepEqual(gather(models,[]).map(e=>[e.className,e.identity]),[[null,null]]);
 });
 
 test('site priority, independent stores, cyclic class metadata and 40-function bound',()=>{

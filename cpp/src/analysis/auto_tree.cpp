@@ -411,8 +411,10 @@ bool vote(U* p, U words, U n, U edges,U scoped) {
 // exceed four destination windows. Chain the incoming edges once, in
 // reverse, so each target sees its original stream, including duplicates.
 // Links are built here from bounded indices, never supplied by the host.
+// REG-LARGE-GAME-GRAPH: same bound as CALL_GRAPH_NODE_LIMIT in wasm-suite.js.
+constexpr U kGraphNodes=393216;
 bool incoming_votes(U* p,U words,U nodes,U edges) {
-  if (!nodes || nodes>262144 || 2ull*nodes+2ull*edges!=words) return false;
+  if (!nodes || nodes>kGraphNodes || 2ull*nodes+2ull*edges!=words) return false;
   const U* labels=p;
   U* heads=p+nodes;
   const U* src=heads+nodes;
@@ -443,7 +445,7 @@ bool incoming_votes(U* p,U words,U nodes,U edges) {
 }
 
 bool incoming_owners(U* p,U words,U nodes,U edges) {
-  if (!nodes || nodes>262144 || 3ull*nodes+3ull*edges!=words) return false;
+  if (!nodes || nodes>kGraphNodes || 3ull*nodes+3ull*edges!=words) return false;
   const U* alias=p;
   const U* labels=alias+nodes;
   U* heads=p+2*nodes;
@@ -501,7 +503,7 @@ bool incoming_owners(U* p,U words,U nodes,U edges) {
 }
 
 bool csr_vote(U* p,U words,U nodes,U edges,U flags) {
-  if (words<2 || nodes>262144 || nodes>words-2 || flags>3) return false;
+  if (words<2 || nodes>kGraphNodes || nodes>words-2 || flags>3) return false;
   const U first=p[0],count=p[1];
   if (first>nodes || count>nodes-first || count>(words-2-nodes)/17) return false;
   const U header=2+nodes+17*count;

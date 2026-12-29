@@ -678,6 +678,31 @@ export function resolveMachOPointer(image, rawValue, options = {}) {
   return image.sectionAt?.(raw) || image.segmentAt?.(raw) ? raw : null;
 }
 
+const CHAINED_IMPORT_NAMES = new WeakMap(); // image -> Map(storage address -> name)
+/** Name of the imported symbol that the loader writes at `address`, or null.
+ * REG-SWIFT-EXTERNAL-PROTOCOL (tests/swift-metadata-coverage.test.mjs): such a
+ * pointer has no target inside this image, so resolveMachOPointer returns null.
+ * That null also stands for a damaged pointer. Only an exact, recorded bind to
+ * a parsed import, without an addend, is named here.
+ */
+export function machOPointerImport(image, rawValue, options = {}) {
+  if (!image || options.address == null) return null;
+  const site = describeMachOPointerSite(image, canonicalPointerScalar(rawValue), canonicalPointerScalar(options.address));
+  if (site?.status !== 'recorded-site' || site.decoded?.bind !== true || BigInt(site.decoded.addend ?? 0) !== 0n) return null;
+  // Loading merges an import into its symbol-table row, so its ordinal in the
+  // chained table can be gone. The recorded storage address stays.
+  let names = CHAINED_IMPORT_NAMES.get(image);
+  if (!names) {
+    names = new Map();
+    for (const imp of image.imports || []) for (const bound of imp.sites || []) {
+      if (bound.kind !== 'chained-bind') continue;
+      names.set(bound.address, names.has(bound.address) && names.get(bound.address) !== imp.name ? null : imp.name);
+    }
+    CHAINED_IMPORT_NAMES.set(image, names);
+  }
+  return names.get(site.storageAddress) || null;
+}
+
 export function parseChainedImports(r,dc,image,sharedBudget=null){
   const budget=ensureMachOMetadataBudget(image,sharedBudget);
   if (!dc?.size || dc.offset + dc.size > r.length || dc.size < 28) {
@@ -992,7 +1017,11 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     if (BigInt(pageCount) > maxPages) {
       markSegmentIncomplete(); fail(`segment ${segIndex} page_count exceeds segment VM range`); continue;
     }
-    if (BigInt(pageCount) < maxPages) {
+    // REG-CHAINED-ZERO-FILL (tests/macho-large-image-metadata.test.mjs): __DATA of
+    // 0x6cc000 VM bytes with 0x1ec000 file bytes lists 123 pages, exactly its
+    // file-backed part. A zero-filled page has no stored word, so it cannot
+    // hold a fixup. An omitted page with file bytes still leaves a gap.
+    if (BigInt(pageCount) < maxPages && BigInt(pageCount) * pageSizeBig < segFileSize) {
       const omittedStart = segAddress + BigInt(pageCount) * pageSizeBig;
       if (omittedStart < segAddress + segSize) rememberChainedPointerCoverage(image, omittedStart, segAddress + segSize);
       fail(`segment ${segIndex} page_count does not cover segment VM range`);

@@ -8,6 +8,7 @@ const u16 = (b, at) => b[at] | b[at + 1] << 8;
 const u32 = (b, at = 0) => (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0;
 const rel = (at, raw) => raw ? at + BigInt(raw | 0) : null;
 const bounded = value => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? Math.min(value, 256) : 128;
+const captureLimit = value => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? Math.min(value, 100_000) : 128;
 function abortReason(signal) {
   if (signal?.reason !== undefined) return signal.reason;
   const error = new Error('Swift metadata parsing was aborted');
@@ -99,7 +100,11 @@ export async function parseSwiftCaptureSection(read, range, options = {}) {
   if (range.invalid || typeof range.addr !== 'bigint' || typeof range.size !== 'bigint'
     || range.addr < 0n || range.size < 0n || range.addr + range.size > (1n << 64n)) return finish('capture-section-range-invalid');
   let at = range.addr;
-  const end = at + range.size, limit = bounded(options.budget);
+  // REG-SWIFT-CAPTURES (tests/swift-metadata-coverage.test.mjs): the limit for one
+  // generic context (256 records) also ended this whole-section scan, after
+  // 100 descriptors and 1,820 of 23,820 bytes in one game. Follow the caller's
+  // record budget here. The section's own size bounds the records in it.
+  const end = at + range.size, limit = captureLimit(options.budget);
   let remaining = limit;
   while (at < end) {
     if (descriptors.length >= limit) return finish('capture-descriptor-count-budget');

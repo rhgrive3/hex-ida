@@ -384,6 +384,13 @@ export function reportHasGaps(report) {
     || (Array.isArray(report?.unexamined) && report.unexamined.length > 0);
 }
 
+/** Which parts of the main analysis are missing, for the screens (REG-PARTIAL-REASON). */
+export function reportCoverage(report) {
+  const lanes = Array.isArray(report?.completeness?.lanes) ? report.completeness.lanes : [];
+  return { lanes, truncated:report?.truncated === true,
+    statsCapped:report?.stats?.capped === true || report?.stats?.statsComplete === false };
+}
+
 function claimRows(report, snapshot) {
   const structured = [
     ...(Array.isArray(report?.confirmed) ? report.confirmed : []),
@@ -621,6 +628,8 @@ export function createProductSurfaceQueries(app) {
       return queryEnvelope(snapshot, value, incomplete ? 'partial' : 'complete', {
         hasReport:true, unexamined,
         ...(Array.isArray(report.notes) && report.notes.length ? { notes:report.notes.filter(n => typeof n === 'string') } : null),
+        ...(report.coverageGaps ? { coverageGaps:report.coverageGaps } : null),
+        ...(reportIncomplete ? { coverage:reportCoverage(report) } : null),
         reason:reportIncomplete ? 'auto-report-incomplete' : sourceInvalid ? 'claim-source-invalid' : null,
         producer:'canonical-claim-adapter/v1',
       }, { offset, limit, returned:value.length, total:incomplete ? null : rows.length, next:offset + value.length < rows.length ? offset + value.length : null });

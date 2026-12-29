@@ -1,5 +1,5 @@
 import { prettyName } from '../../rtti.js';
-import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from '../auto-report-view.js';
+import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -398,24 +398,6 @@ function isAutoDiscoveryComplete(app) {
   return false;
 }
 
-const COVERAGE_LABELS = {
-  strings: ['文字列走査', 'String scanning'],
-  'string-reads': ['文字列の追加読み取り', 'Supplemental string reads'],
-  program: ['呼び出し・参照の解析', 'Call and reference analysis'],
-  shapes: ['値の使われ方の解析', 'Value-shape analysis'],
-  metadata: ['型・クラス情報', 'Type and class metadata'],
-  cxx: ['C++のクラス情報', 'C++ class metadata'],
-};
-
-function coverageReason(reason) {
-  if (reason === 'result-limit' || reason.endsWith(':result-limit')) {
-    return pick('走査の件数上限に達しました。', 'This scan reached its result limit.');
-  }
-  if (reason.endsWith('-unavailable')) return pick('結果を取得できませんでした。', 'No result was available.');
-  if (reason.endsWith('-source-capped')) return pick('解析に取り込む件数の上限に達しました。', 'The analysis reached its input limit.');
-  return reasonText(reason) || pick('まだ確認できていない範囲があります。', 'Some coverage is still missing.');
-}
-
 export function investigationNoticeCoverage(result, { discoveryDone = false } = {}) {
   const strings = result?.context?.strings;
   const lanes = result?.completeness?.lanes;
@@ -651,7 +633,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
       totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
     }
-    const stored = storedValueNote(ranked.notes);
+    const stored = storedValueNote(ranked.notes, ranked.coverageGaps?.storedValues);
     if (stored) totals.push(stored);
   }
   let filtered = null;
@@ -908,7 +890,7 @@ export function showCandidates(app, goal, previousCount = null) {
           ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
-      const stored = storedValueNote(result.ranked?.notes);
+      const stored = storedValueNote(result.ranked?.notes, result.ranked?.coverageGaps?.storedValues);
       if (stored) host.append(el('p', 'hint', stored));
       return;
     }
@@ -988,8 +970,9 @@ export function showOverview(app, options = {}, previousCount = null) {
     summary.append(tapRow(pick('文字列', 'Strings'), { right:Number(report?.stats?.strings ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('呼び出し', 'Calls'), { right:Number(report?.stats?.calls ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('参照', 'References'), { right:Number(report?.stats?.refs ?? 0).toLocaleString(), disabled:true }));
-    const stored = storedValueNote(report?.notes);
+    const stored = storedValueNote(report?.notes, report?.coverageGaps?.storedValues);
     if (stored) summary.append(tapRow(stored, { disabled:true }));
+    for (const line of supportingGapNotes(report?.coverageGaps)) summary.append(tapRow(line, { disabled:true }));
     if (report.unexamined?.length) {
       summary.append(tapRow(pick('未調査の項目', 'Goals not examined'), { right:String(report.unexamined.length), disabled:true }));
     }
