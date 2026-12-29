@@ -1603,6 +1603,9 @@ static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64
 
   // Bits 0..30 = x0..x30 (x0..x8 + E13 Swift x20..x22), bits 32..39 = v0..v7.
   uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+  // REG-SWIFT-SELF-IMPORT: keep the X20 definition live even in
+  // a Darwin caller without a function-wide Swift ABI.
+  if (proto.library_proto) gp_bits |= mat.gp_arg_mask & (1u << 20);
   if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
     gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
   }
@@ -1699,6 +1702,7 @@ static bool resolve_call_arg_roots_v2(void* user,
     out->is_variadic = proto.variadic;
 
     uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+    if (proto.library_proto) gp_bits |= mat.gp_arg_mask & (1u << 20);
     if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
       gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
     }

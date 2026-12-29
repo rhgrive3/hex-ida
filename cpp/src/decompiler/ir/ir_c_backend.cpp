@@ -340,6 +340,11 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType dealloc_object[] = {ptr, size, size};
   static constexpr CType access[] = {ptr, ptr, CType::u(64u), ptr};
   static constexpr CType dictionary_bridge[] = {u64, cptr, cptr, cptr};
+  static constexpr CType string_append[] = {u64, u64, ptr};
+  static constexpr CType string_grow[] = {i64, ptr};
+  static constexpr CType hasher_combine[] = {u64, ptr};
+  if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
+    name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
   // Forwarded-return validation sees the loader spelling. Expression
   // lowering sees the C identifier. Both require the verified prototype.
   if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF")
@@ -453,6 +458,13 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_swift_isUniquelyReferenced_nonNull_native", {CType::bool_t(), compare, 1}},
       {"_swift_dynamicCast", {CType::bool_t(), swift_cast, 5}},
       {"_swift_getObjectType", {cptr, objects, 1}},
+      {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
+      {"__sSS6appendyySSF",
+       {.ret_type = CType::void_t(), .param_types = string_append, .param_count = 3, .swift_context_last = true}},
+      {"__ss11_StringGutsV4growyySiF",
+       {.ret_type = CType::void_t(), .param_types = string_grow, .param_count = 2, .swift_context_last = true}},
+      {"__ss6HasherV8_combineyySuF",
+       {.ret_type = CType::void_t(), .param_types = hasher_combine, .param_count = 2, .swift_context_last = true}},
       // REG-SWIFT-DICTIONARY-BRIDGE: the renderer maps '$' to '_'
       // after the verified import lookup. Keep the raw bridge word opaque.
       {"__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF", {ptr, dictionary_bridge, 4}},
@@ -533,8 +545,13 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
     for (uint32_t i = 0; i < sig.param_count; ++i) {
       const auto& arg = site.abi.args[i];
       const auto& type = sig.param_types[i];
+      // REG-SWIFT-SELF-IMPORT: an ordinary C void* would read X1 or X2.
+      const bool context = sig.swift_context_last && i + 1u == sig.param_count;
+      if (context && (arg.reg_count != 1u || arg.regs[0].bank != hex::abi::RegBank::GP ||
+                      arg.regs[0].index != 20u || arg.swift_role != hex::abi::SwiftParamRole::SWIFT_SELF))
+        return nullptr;
       if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate || arg.is_variadic_anonymous ||
-          arg.abi_class != (type.ptr_depth ? Class::POINTER : Class::INTEGER) ||
+          arg.abi_class != (context ? Class::SWIFT_SELF : type.ptr_depth ? Class::POINTER : Class::INTEGER) ||
           arg.bits != (type.ptr_depth ? 64u : type.width_bits)) return nullptr;
     }
     if (sig.ret_type.equals(CType::void_t()))

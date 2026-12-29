@@ -322,6 +322,9 @@ class MachoDisplayImports {
   }
 
   static Library provider(StringView name) {
+    if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF") return SwiftFoundation;
+    if (name == "_$sSS6appendyySSF" || name == "_$ss11_StringGutsV4growyySiF" ||
+        name == "_$ss6HasherV8_combineyySuF") return Swift;
     // REG-SWIFT-DICTIONARY-BRIDGE (test_verified_swift_dictionary_bridge):
     // the Swift overlay and the Objective-C Foundation framework are distinct.
     if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF") return SwiftFoundation;

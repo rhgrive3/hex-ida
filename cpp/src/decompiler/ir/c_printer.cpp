@@ -249,6 +249,7 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
   if (!a || !b) return false;
   if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
       a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout ||
+      a->swift_context_last != b->swift_context_last ||
       a->bridge_gp_results != b->bridge_gp_results) return false;
   if (!same_decl_type(a->ret_type, b->ret_type)) return false;
   for (uint32_t i = 0u; i < a->param_count; ++i) {
@@ -260,7 +261,7 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
 
 static bool sig_requires_proto(const CFuncSig* sig) {
   if (!sig) return false;
-  if (sig->is_variadic || sig->indirect_result_x8 || sig->x8_vector_inout) return true;
+  if (sig->is_variadic || sig->indirect_result_x8 || sig->x8_vector_inout || sig->swift_context_last) return true;
   for (uint32_t i = 0u; sig->param_types && i < sig->param_count; ++i) {
     const CType& pt = sig->param_types[i];
     if (pt.ptr_depth == 0u && pt.kind == CTYPE_FLOAT && pt.width_bits == 32u) return true;
@@ -6765,7 +6766,7 @@ typedef struct {
       if (set.sigs[i] && (set.state[i] == CallExternState::DirectAgreed ||
                           (!set.has_unproto_void[i] && set.sigs[i]->x8_vector_inout))) {
         const CFuncSig* sig = set.sigs[i];
-        if (sig->indirect_result_x8) emit_c("__attribute__((swiftcall)) ");
+        if (sig->indirect_result_x8 || sig->swift_context_last) emit_c("__attribute__((swiftcall)) ");
         emit_type(sig->ret_type);
         emit_ch(' ');
         emit_sv(set.names[i]);
@@ -6777,6 +6778,8 @@ typedef struct {
             if (p > 0u) emit_c(", ");
             emit_type(sig->param_types[p]);
             if (!p && sig->indirect_result_x8) emit_c(" __attribute__((swift_indirect_result))");
+            if (p + 1u == sig->param_count && sig->swift_context_last)
+              emit_c(" __attribute__((swift_context))");
           }
           if (sig->is_variadic) {
             emit_c(", ...");

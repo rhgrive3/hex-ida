@@ -813,6 +813,13 @@ bool resolve_known_library_call_proto(
         fixed("_swift_isUniquelyReferenced_nonNull_native", RET_UINT, PK_PTR),
         fixed("_swift_dynamicCast", RET_UINT, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
+        // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
+        // is two GP words. Mutating methods take an additional inout
+        // receiver in swiftself, never the next available GP register.
+        fixed("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", RET_PTR, PK_UINT64, PK_UINT64),
+        fixed("_$sSS6appendyySSF", RET_VOID, PK_UINT64, PK_UINT64, PK_PTR),
+        fixed("_$ss11_StringGutsV4growyySiF", RET_VOID, PK_LONG, PK_PTR),
+        fixed("_$ss6HasherV8_combineyySuF", RET_VOID, PK_UINT64, PK_PTR),
         // REG-SWIFT-DICTIONARY-BRIDGE: Swift 5.9 stdlib/public/core/
         // {Dictionary,DictionaryVariant,BridgeStorage}.swift freeze the
         // value to one BridgeObject word. IRGen/{GenCall,GenProto}.cpp
@@ -897,6 +904,11 @@ bool resolve_known_library_call_proto(
         arg_buf[i].type_name = "float *";
     }
   }
+  if (verified_import && ks->param_count &&
+      (hex::StringView(sym_name) == "_$sSS6appendyySSF" ||
+       hex::StringView(sym_name) == "_$ss11_StringGutsV4growyySiF" ||
+       hex::StringView(sym_name) == "_$ss6HasherV8_combineyySuF"))
+    arg_buf[ks->param_count - 1u].swift_role = hex::abi::SwiftParamRole::SWIFT_SELF;
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(ks->ret);

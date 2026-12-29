@@ -107,6 +107,7 @@ struct CFuncSig {
   bool indirect_result_x8 = false;
   bool x8_vector_inout = false;
   uint8_t bridge_gp_results = 0u;  // X0..Xn saved by the call bridge, never an HFA.
+  bool swift_context_last = false;  // Last argument is the mutating Swift self in X20.
 };
 
 inline bool CType::equals(const CType& o) const {
@@ -125,6 +126,7 @@ inline bool CType::equals(const CType& o) const {
     if (func_sig->is_variadic != o.func_sig->is_variadic ||
         func_sig->indirect_result_x8 != o.func_sig->indirect_result_x8 ||
         func_sig->x8_vector_inout != o.func_sig->x8_vector_inout ||
+        func_sig->swift_context_last != o.func_sig->swift_context_last ||
         func_sig->bridge_gp_results != o.func_sig->bridge_gp_results) return false;
     if (!func_sig->ret_type.equals(o.func_sig->ret_type)) return false;
     for (uint32_t i = 0u; i < func_sig->param_count; ++i) {

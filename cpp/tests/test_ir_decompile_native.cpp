@@ -1262,6 +1262,51 @@ static void test_verified_macho_imports() {
   }
 }
 
+// REG-SWIFT-SELF-IMPORT: MOV X20,X3 before BL makes a4 the receiver.
+// A plain C declaration would read stale X1 or X2 instead.
+static void test_swift_self_import() {
+  const uint32_t words[] = {0xa9be4ff4u, 0xa9017bfdu, 0xaa0303f4u, enc_bl(61),
+                            0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+  const struct { const char* name; const char* expected; } cases[] = {
+      {"_$sSS6appendyySSF", "__sSS6appendyySSF(a1, a2, (void*)a4)"},
+      {"_$ss11_StringGutsV4growyySiF", "__ss11_StringGutsV4growyySiF(a1, (void*)a4)"},
+      {"_$ss6HasherV8_combineyySuF", "__ss6HasherV8_combineyySuF(a1, (void*)a4)"},
+      {"_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
+       "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF(a1, a2)"},
+  };
+  for (const auto& c : cases) {
+    for (bool verified : {true, false}) {
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      user->reset();
+      CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, verified ? 6u : 2u, nullptr, 0u) == HEX_OK);
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, 7u, kBase, "wrapper", 7u);
+      const auto& result = session.result;
+      CHECK(status == HEX_OK);
+      const bool context = verified && !std::strstr(c.name, "NSString");
+      CHECK(!!std::strstr(result.text, " __attribute__((swift_context))") == context);
+      CHECK(!!std::strstr(result.text, "__attribute__((swiftcall)) ") == context);
+      if (verified) {
+        CHECK(!(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+        CHECK(std::strstr(body_text(result.text), c.expected));
+        const bool mutating = !std::strstr(c.name, "bridgeToObjectiveC");
+        CHECK(!!std::strstr(result.text, "__attribute__((swiftcall))") == mutating);
+        CHECK(!!std::strstr(result.text, "void* __attribute__((swift_context)))") == mutating);
+      } else {
+        CHECK(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+      }
+    }
+  }
+}
+
 // REG-SWIFT-DICTIONARY-BRIDGE: X0 is the bridge word, X1/X2 are
 // metadata and X3 is a witness. A label alone cannot bind these inputs.
 static void test_verified_swift_dictionary_bridge() {
@@ -11058,6 +11103,7 @@ int main() {
   test_tail_call_return_contract();
   test_mixed_tail_returns();
   test_verified_macho_imports();
+  test_swift_self_import();
   test_verified_swift_dictionary_bridge();
   test_verified_swift_compare();
   test_verified_macho_frame_pointer();
