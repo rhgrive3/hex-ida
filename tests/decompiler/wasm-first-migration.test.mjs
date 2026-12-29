@@ -1662,3 +1662,35 @@ test('REG-MACHO-FP-RETRY: a compatible scalar use keeps both verified prototypes
   assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
   assert.deepEqual(result.lossReasons, []);
 });
+
+// REG-MACHO-POST-GP: the scalar result of retain and the void result
+// of release cannot define X1..X3. An actual MOV after BL can.
+test('REG-MACHO-POST-GP: preserve verified imports across unknown caller-saved reads', () => {
+  for (const symbol of ['_objc_retain', '_objc_release']) {
+    for (const reg of [1, 2, 3]) {
+      const render = (reset, linked = true) => {
+        const f = deleteImportFixture({local:[0xd65f03c0]});
+        if (linked) f.ascii(f.dylib, '/usr/lib/libobjc.A.dylib');
+        f.ascii(f.fixups + 85, symbol);
+        const words = [
+          0xa9be53f3, 0xa9017bfd, 0xaa0103f3, 0x940003fd, // X19 = X1, BL stub
+          reset ? (0xd2800540 | reg) : 0xd503201f, // MOV Xn,#42 or NOP
+          0xf9000260 | reg, 0x52800000, 0xa9417bfd, 0xa8c253f3, 0xd65f03c0,
+        ];
+        words.forEach((word, i) => f.u32(0x1000 + 4*i, word));
+        return f.run({words});
+      };
+      const read = render(false);
+      assert.ok(read.pseudocode.includes(symbol + '((void*)a1)'));
+      assert.ok(read.pseudocode.includes(`__hex_unknown_post_call_x(0x10000100C, ${reg})`));
+      assert.deepEqual(read.lossReasons, ['unresolved-post-call-value']);
+      const defined = render(true);
+      assert.match(defined.pseudocode, /\*a2 = 42;/);
+      assert.doesNotMatch(defined.pseudocode, /__hex_unknown_post_call_x/);
+      assert.deepEqual(defined.lossReasons, []);
+      const wrong = render(false, false);
+      assert.ok(!wrong.pseudocode.includes(symbol));
+      assert.ok(wrong.lossReasons.includes('unknown-call-arguments'));
+    }
+  }
+});

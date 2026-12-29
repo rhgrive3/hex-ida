@@ -11085,7 +11085,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             dwr && dwr->proto_inferred && !dwr->callee_inferred &&
             !dwr->library_proto && dwr->ret_value_count == 1u &&
             dwr->abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1;
-        if (dwr && dwr->has_proto && !guessed_scalar) {
+        // REG-MACHO-POST-GP (wasm-first-migration): a verified scalar
+        // or void import followed by a read of X1..X3 (fixture 3357,
+        // X2 after objc_retain) used an undeclared local and rejected
+        // every import. Snapshot the unknown register at this call.
+        // Never replace a declared result piece or an inferred return.
+        using Return = hex::decomp::ir::CallReturnKind;
+        const bool library_scratch = dwr && dwr->library_proto && dwr->has_arg_proto() &&
+            dwr->ret_declared && !dwr->proto_inferred && !dwr->callee_inferred &&
+            !dwr->partial && !dwr->abi.partial && !dwr->abi.uses_x8_sret &&
+            !dwr->abi.fp_ret_mask && input.insts[v.src0].op == OP_CALL &&
+            ((dwr->abi.ret.kind == Return::VOID && !dwr->abi.gp_ret_mask && !dwr->ret_value_count) ||
+             (dwr->abi.ret.kind == Return::GPR1 && dwr->abi.gp_ret_mask == 1u &&
+              dwr->ret_value_count == 1u && dwr->ret_value_ids[0] != i));
+        if (dwr && dwr->has_proto && !guessed_scalar && !library_scratch) {
           annotate_clobber[i] = 0u;
           continue;
         }
