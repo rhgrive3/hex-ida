@@ -79,6 +79,7 @@ import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
+import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -2059,8 +2060,7 @@ function getClassEntities(app) {
       const keyPrefix = swiftBridge ? 'swift:' : 'objc:';
       if (seen.has(keyPrefix + strName)) continue;
       seen.add(keyPrefix + strName);
-      // As in showClass, the total includes both instance and class methods.
-      const methods = (info?.methods?.length || info?.methodList?.length || 0) + (info?.classMethods?.length || 0);
+      const methods = objcClassMethods(info).length;
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
       const metaParts = [swiftBridge
@@ -2095,7 +2095,7 @@ function getClassEntities(app) {
           ? text('Swift 列挙型', 'Swift Enum')
           : (bridge ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
       const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
-      const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
+      const methods = swiftTypeMethods(t, bridge?.info).length;
       const metaParts = [kindLabel];
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
       if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} field${fields === 1 ? '' : 's'}`));
@@ -2111,18 +2111,30 @@ function getClassEntities(app) {
     }
   }
 
+  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
+    ? cxxRtti.classes
+    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
+  const virtualLabel = (count) => text(`仮想関数 ${count.toLocaleString()}`, `${count.toLocaleString()} virtual function${count === 1 ? '' : 's'}`);
   if (Array.isArray(cxxClasses)) {
+    const virtuals = new Map();
+    for (const c of cxxRttiClasses) {
+      const name = c?.className || c?.name;
+      if (name && !virtuals.has(name)) virtuals.set(name, cxxVirtualCount(c));
+    }
     for (const c of cxxClasses) {
       const name = c?.name;
       if (!name || seen.has('cxx:' + name)) continue;
       seen.add('cxx:' + name);
       const metaParts = [text('C++ クラス（RTTI / vtable）', 'C++ Class (RTTI/vtable)')];
+      const mCount = virtuals.get(name) || 0;
+      if (mCount) metaParts.push(virtualLabel(mCount));
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
       else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'cxx',
+        methods: mCount,
         meta: metaParts.join(' · '),
         addr: c.vtable ?? c.typeinfo ?? c.typeName ?? null,
       });
@@ -2146,16 +2158,13 @@ function getClassEntities(app) {
     }
   }
 
-  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
-    ? cxxRtti.classes
-    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
   for (const c of cxxRttiClasses) {
     const name = c?.className || c?.name;
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
     const metaParts = [text('C++ クラス（RTTI）', 'C++ Class (RTTI)')];
-    const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
-    if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
+    const mCount = cxxVirtualCount(c);
+    if (mCount) metaParts.push(virtualLabel(mCount));
     const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
     if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
     items.push({
@@ -2818,7 +2827,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
       const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
       const label = counts ? functionCountLabel(counts.functions.countState, text, items.completeness === 'partial') : '';
-      const countSuffix = label ? ` · ${label}` : '';
+      // REG-FUNCTION-COUNT-LABEL: on a wide window this line is the only one
+      // left, so "1–200 / 128,695" next to 174,698 must say what it leaves out.
+      const left = Number(items?.hiddenCount) || 0;
+      const countSuffix = (left ? text(` · ライブラリ ${left.toLocaleString()} 件を除く`, ` · ${left.toLocaleString()} in libraries not shown`) : '') + (label ? ` · ${label}` : '');
       if (label) status.dataset.countState = label;
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)

@@ -65,6 +65,7 @@ import {
 import { autoAnalyze, autoNextSteps } from './auto.js';
 import { buildWasmAnalysisInputs } from './analysis/wasm-input-builder.js';
 import { plainFieldName, ivarDisplayName } from './fields.js';
+import { cxxVirtualMethods, methodCodeAddress, objcClassMethods, swiftTypeMethods } from './class-methods.js';
 import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
 import { pinpointField, pinpointLocation, pinpointFunction, pinpointWorkerStartup } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
@@ -183,9 +184,13 @@ export function showFunctions(app) {
     if (sym.functionCount > 0) {
       setAll(sym.functionList(region));
       fill.style.width = '100%';
-      status.textContent = sym.guessed
-        ? t('functions.hintNoSymbols')
-        : t('functions.hintSymbols', { n: all.length.toLocaleString() });
+      // REG-FUNCTION-COUNT-LABEL (tests/class-method-counts.test.mjs): this
+      // list holds one section and at most 50,000 rows. Without the words, its
+      // length read as the function count of the file.
+      const inRegion = Math.max(all.length, Number(sym.functionCountIn?.(region)) || 0);
+      const scope = pick(`「${region.name || addrHex(region.vmAddr)}」の関数 ${inRegion.toLocaleString()} 個`, `${inRegion.toLocaleString()} functions in ${region.name || addrHex(region.vmAddr)}`)
+        + (inRegion > all.length ? pick(`（先頭 ${all.length.toLocaleString()} 個を表示）`, ` (first ${all.length.toLocaleString()} listed)`) : '');
+      status.textContent = scope + pick('。', '. ') + (sym.guessed ? t('functions.hintNoSymbols') : t('functions.hintSymbols'));
       render();
       return;
     }
@@ -2671,45 +2676,57 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
     body.append(para(pick('この型のフィールド情報は取得できませんでした。', 'No field metadata was recovered for this type.')));
   }
 
-  // Methods / VTable
-  const vtable = Array.isArray(swiftType.vtable) && swiftType.vtable.length
-    ? swiftType.vtable
-    : (Array.isArray(swiftType.methods) ? swiftType.methods : []);
-  const methodRows = [];
-  const seenMethodAddr = new Set();
-  for (const m of vtable) {
-    const fnBig = toBigIntAddr(m?.impl ?? m?.address ?? m?.addr);
-    if (fnBig == null || seenMethodAddr.has(fnBig.toString())) continue;
-    seenMethodAddr.add(fnBig.toString());
-    const symName = m?.name || app.symbols?.nameAt?.(fnBig);
-    const slotText = Number.isSafeInteger(m?.index) ? `vtable[${m.index}]` : 'method';
-    const title = symName ? shortName(symName, { keepNamespace: true }) : `${swiftName}.${slotText}`;
-    const subParts = [slotText, addrHex(fnBig)];
-    if (m?.async) subParts.push('async');
-    if (m?.throws) subParts.push('throws');
-    methodRows.push({ title, sub: subParts.join('  ·  '), addr: fnBig });
+  appendClassMethodSection(app, sheet, swiftName, pick('メソッド / vtable', 'Methods / VTable'), swiftTypeMethods(swiftType, bridgeInfo));
+}
+
+const CLASS_METHOD_PAGE = 80;
+
+/** One section of class methods. The title is the count the class list shows;
+ * rows whose code was not found stay in it and say so. */
+function appendClassMethodSection(app, sheet, ownerName, title, methods) {
+  if (!methods.length) return;
+  const body = sheet.body;
+  const count = methods.length.toLocaleString();
+  body.append(el('div', 'sec-title', pick(`${title}（${count}）`, `${title}  (${count})`)));
+  const missing = methods.reduce((sum, m) => sum + (m.addr == null ? 1 : 0), 0);
+  if (missing) {
+    body.append(para(pick(
+      `このうち ${missing.toLocaleString()} 件は、処理のコードがファイルから読み取れませんでした。`,
+      `The code of ${missing.toLocaleString()} of these could not be read from the file.`), 'sub'));
   }
-  for (const m of (bridgeInfo?.methods || []).concat(bridgeInfo?.classMethods || [])) {
-    const fnBig = toBigIntAddr(m?.addr);
-    if (fnBig == null || seenMethodAddr.has(fnBig.toString())) continue;
-    seenMethodAddr.add(fnBig.toString());
-    methodRows.push({ title: `${m.kind || '-'} ${m.sel || '?'}`, sub: addrHex(fnBig), addr: fnBig });
-  }
-  if (methodRows.length) {
-    body.append(el('div', 'sec-title', pick('メソッド / vtable（' + methodRows.length + '）', 'Methods / VTable  (' + methodRows.length + ')')));
-    const ul = list();
-    for (const mr of methodRows.slice(0, 80)) {
-      ul.append(tapRow(mr.title, {
-        sub: mr.sub,
-        right: '›',
-        onTap: () => navigateToClassMethod(app, sheet, mr.addr),
-      }));
-    }
-    body.append(ul);
-    if (methodRows.length > 80) {
-      body.append(para(pick('※ 先頭 80 件のみ表示しています。', 'Showing the first 80 only.'), 'sub'));
-    }
-  }
+  const ul = list();
+  body.append(ul);
+  let shown = 0;
+  const showMore = () => {
+    for (const m of methods.slice(shown, shown + CLASS_METHOD_PAGE)) ul.append(classMethodRow(app, sheet, ownerName, m));
+    shown = Math.min(methods.length, shown + CLASS_METHOD_PAGE);
+    if (shown >= methods.length) return;
+    const left = (methods.length - shown).toLocaleString();
+    const more = tapRow(pick(`続きを表示（残り ${left} 件）`, `Show more (${left} left)`), { onTap:() => { more.remove(); showMore(); } });
+    ul.append(more);
+  };
+  showMore();
+}
+
+function classMethodRow(app, sheet, ownerName, m) {
+  const slot = m.slot == null ? (m.kind === 'virtual' ? 'vmethod' : 'method') : `${m.kind === 'virtual' ? 'vslot' : 'vtable'}[${m.slot}]`;
+  const symName = m.kind === 'objc' ? null : (m.name || (m.addr == null ? null : app.symbols?.nameAt?.(m.addr)));
+  const title = m.kind === 'objc' ? m.name
+    : symName ? shortName(symName, { keepNamespace:true })
+      : `${ownerName}${m.kind === 'virtual' ? '::' : '.'}${slot}`;
+  const parts = m.kind === 'objc' ? [] : [slot];
+  if (m.addr != null) parts.push(addrHex(m.addr));
+  else parts.push(m.pure ? pick('純粋仮想（コードなし）', 'pure virtual (no code)') : pick('コード不明', 'code not found'));
+  if (m.async) parts.push('async');
+  if (m.throws) parts.push('throws');
+  const full = m.kind === 'virtual' && symName ? readableName(symName) : null;
+  if (full && full !== title && full !== symName) parts.push(full);
+  return tapRow(title, {
+    sub:parts.join('  ·  '),
+    right:m.addr == null ? '' : '›',
+    disabled:m.addr == null,
+    onTap:m.addr == null ? undefined : () => navigateToClassMethod(app, sheet, m.addr),
+  });
 }
 
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
@@ -2745,11 +2762,13 @@ export function showClass(app, className, kind = null) {
 
   if (!info) {
     const cxxRtti = app.v6Workbench?.getCxxRtti?.() ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti ?? null;
-    const cxxClass = Array.isArray(cxxRtti?.classes)
-      ? cxxRtti.classes.find((c) => c && (c.className === className || c.shortClassName === className)) || null
-      : null;
     const cxxSymList = app.symbols ? findCxxClasses(app.symbols) : [];
     const cxxSymClass = cxxSymList.find((c) => c && c.name === className) || null;
+    const rttiClasses = Array.isArray(cxxRtti?.classes) ? cxxRtti.classes : [];
+    // The short name is only a guess for a name no list row has: with the
+    // symbol class `Foo` open, the slots of `Ns::Foo` are another class's.
+    const cxxClass = rttiClasses.find((c) => c && (c.className || c.name) === className)
+      || (cxxSymClass ? null : rttiClasses.find((c) => c && c.shortClassName === className)) || null;
     const resolvedName = cxxClass?.className || cxxSymClass?.name || className;
     const classLayout = app.v6Workbench?.getClassFields?.(resolvedName)
       ?? (resolvedName !== className ? app.v6Workbench?.getClassFields?.(className) : null)
@@ -2776,6 +2795,10 @@ export function showClass(app, className, kind = null) {
       body.append(head);
       const uAddr = toBigIntAddr(unifiedEntry.addr ?? unifiedEntry.address ?? unifiedEntry.vtableVa ?? unifiedEntry.vtable);
       if (uAddr != null) body.append(list().append(kvRow(pick('アドレス', 'Address'), addrHex(uAddr))));
+      // The class list counts these, so the page has to show them.
+      appendClassMethodSection(app, sheet, resolvedName, pick('メソッド', 'Methods'), (unifiedEntry.methods || []).filter(Boolean).map((m) => ({
+        addr:methodCodeAddress(m), slot:Number.isSafeInteger(m.slotIndex) ? m.slotIndex : null, name:m.methodName || m.name || null, kind:'method',
+      })));
       return;
     }
 
@@ -2854,46 +2877,20 @@ export function showClass(app, className, kind = null) {
         'No inferred fields have been recovered for this class yet.')));
     }
 
-    const seenAddrs = new Set();
-    const methodRows = [];
-    const vMethods = Array.isArray(cxxClass?.methods) ? cxxClass.methods : [];
-    for (const m of vMethods.slice(0, 80)) {
-      const fnVa = m?.fnVa ?? m?.va ?? m?.addr ?? null;
-      if (fnVa == null || typeof fnVa === 'boolean') continue;
-      if (typeof fnVa === 'string' && !fnVa.trim()) continue;
-      if (typeof fnVa === 'number' && !Number.isSafeInteger(fnVa)) continue;
-      let fnBig = null;
-      try { fnBig = typeof fnVa === 'bigint' ? fnVa : BigInt(typeof fnVa === 'string' ? fnVa.trim() : fnVa); } catch { continue; }
-      if (fnBig < 0n) continue;
-      seenAddrs.add(fnBig.toString());
-      const slotText = Number.isSafeInteger(m?.slotIndex) ? `vslot[${m.slotIndex}]` : 'vmethod';
-      const symName = app.symbols?.nameAt?.(fnBig);
-      const title = symName ? shortName(symName, { keepNamespace: true }) : `${resolvedName}::${slotText}`;
-      const fullSig = symName ? readableName(symName) : null;
-      const subParts = [slotText, addrHex(fnBig)];
-      if (fullSig && fullSig !== title && fullSig !== symName) subParts.push(fullSig);
-      methodRows.push({ title, sub: subParts.join('  ·  '), addr: fnBig });
-    }
+    const virtuals = cxxVirtualMethods(cxxClass);
+    const seenAddrs = new Set(virtuals.filter((m) => m.addr != null).map((m) => m.addr.toString()));
+    appendClassMethodSection(app, sheet, resolvedName, pick('仮想関数', 'Virtual functions'), virtuals);
+    // Found by name, not in the vtable: a second section, so the first keeps the count of the class list.
     const symMethods = findCxxSymbolMethods(app, resolvedName, seenAddrs);
-    for (const sm of symMethods) {
-      const subParts = [addrHex(sm.addr)];
-      if (sm.readable && sm.readable !== sm.title && sm.readable !== sm.raw) subParts.push(sm.readable);
-      methodRows.push({ title: sm.title, sub: subParts.join('  ·  '), addr: sm.addr });
-    }
-    if (methodRows.length) {
-      body.append(el('div', 'sec-title', pick('メソッド（' + methodRows.length + '）', 'Methods  (' + methodRows.length + ')')));
+    if (symMethods.length) {
+      body.append(el('div', 'sec-title', pick(`名前から見つけたメソッド（${symMethods.length}）`, `Methods found by name  (${symMethods.length})`)));
       const ul = list();
-      for (const mr of methodRows.slice(0, 80)) {
-        ul.append(tapRow(mr.title, {
-          sub: mr.sub,
-          right: '›',
-          onTap: () => navigateToClassMethod(app, sheet, mr.addr),
-        }));
+      for (const sm of symMethods) {
+        const subParts = [addrHex(sm.addr)];
+        if (sm.readable && sm.readable !== sm.title && sm.readable !== sm.raw) subParts.push(sm.readable);
+        ul.append(tapRow(sm.title, { sub:subParts.join('  ·  '), right:'›', onTap:() => navigateToClassMethod(app, sheet, sm.addr) }));
       }
       body.append(ul);
-      if (methodRows.length > 80) {
-        body.append(para(pick('※ 先頭 80 件のみ表示しています。', 'Showing the first 80 only.'), 'sub'));
-      }
     }
     return;
   }
@@ -2962,23 +2959,7 @@ export function showClass(app, className, kind = null) {
   }
 
   /* 2. メソッド */
-  const methods = (info.methods || []).concat(info.classMethods || []);
-  if (methods.length) {
-    body.append(el('div', 'sec-title',
-      pick('このクラスのメソッド（' + methods.length + '）', 'Methods  (' + methods.length + ')')));
-    const ul = list();
-    for (const m of methods.slice(0, 80)) {
-      ul.append(tapRow((m.kind || '-') + ' ' + (m.sel || '?'), {
-        sub: addrHex(m.addr),
-        right: '›',
-        onTap: () => navigateToClassMethod(app, sheet, m.addr),
-      }));
-    }
-    body.append(ul);
-    if (methods.length > 80) {
-      body.append(para(pick('※ 先頭 80 件のみ表示しています。', 'Showing the first 80 only.'), 'sub'));
-    }
-  }
+  appendClassMethodSection(app, sheet, displayTitle, pick('このクラスのメソッド', 'Methods'), objcClassMethods(info));
 
   /* 3. カテゴリ（ObjC 拡張メタデータ） */
   const allCategories = Array.isArray(app.objcModel?.categories) ? app.objcModel.categories : [];
@@ -3655,6 +3636,9 @@ function pinnedRow(app, pin, onTap) {
  * 「16 個中いくつ決まったか」「決まらなかったのはなぜか」を先に言う。
  * これが無いと、下に並ぶ候補の一覧が答えのように読まれてしまう。
  */
+/** Every function start of the file, as the status bar counts them. */
+const functionTotal = (app, report) => Number(app?.symbols?.functionCount ?? report?.stats?.functions) || 0;
+
 function autoSummary(app, report) {
   const wrap = el('div', 'autosum');
   const settled = report.settled || report.confirmed || [];
@@ -3690,12 +3674,12 @@ function autoSummary(app, report) {
 
   const stats = report.stats || {};
   wrap.append(el('div', 'autosum-stats', [
-    pick('関数 ' + (stats.functions || 0).toLocaleString() + ' 本',
-      (stats.functions || 0).toLocaleString() + ' functions'),
+    pick('関数 ' + functionTotal(app, report).toLocaleString() + ' 本',
+      functionTotal(app, report).toLocaleString() + ' functions'),
     pick('文字列 ' + (stats.strings || 0).toLocaleString() + ' 本',
       (stats.strings || 0).toLocaleString() + ' strings'),
-    stats.classes ? pick('クラス ' + stats.classes.toLocaleString() + ' 個',
-      stats.classes.toLocaleString() + ' classes') : null,
+    stats.classes ? pick('Objective-C のクラス ' + stats.classes.toLocaleString() + ' 個',
+      stats.classes.toLocaleString() + ' Objective-C classes') : null,
     stats.pinpointUsed != null ? pick('中身を読んだ関数 ' + stats.pinpointUsed + ' 本',
       stats.pinpointUsed + ' functions read') : null,
   ].filter(Boolean).join('  ·  ')));
@@ -3847,7 +3831,7 @@ export function showAccuracyNotes(app, report) {
       settled.length + ' / ' + ((report.goals || []).length || 16)));
     sl.append(kvRow(pick('名前の読める値', 'Values with names'),
       stats.classes
-        ? pick((stats.fields || 0).toLocaleString() + ' 個（クラス ' + stats.classes.toLocaleString() + ' 個）',
+        ? pick((stats.fields || 0).toLocaleString() + ' 個（Objective-C のクラス ' + stats.classes.toLocaleString() + ' 個）',
           (stats.fields || 0).toLocaleString() + ' fields')
         : pick('0 個（クラス表がありません）', 'none — no class table')));
     sl.append(kvRow(pick('中身まで読んだ関数', 'Functions read in full'),
@@ -3955,10 +3939,10 @@ function renderAutoReport(app, sheet, body, report, region) {
         'No class table here, so this grouping comes from text alone — a rough map.'), 'sub'));
     } else {
       body.append(para(pick(
-        'クラス ' + (report.stats.classes || 0).toLocaleString() + ' 個、' +
+        'Objective-C のクラス ' + (report.stats.classes || 0).toLocaleString() + ' 個、' +
         'その中の値 ' + (report.stats.fields || 0).toLocaleString() + ' 個の名前が読めました。' +
         'クラスを開くと、そのクラスが持っている値（HP や所持数）まで名前で分かります。',
-        (report.stats.classes || 0).toLocaleString() + ' classes and ' +
+        (report.stats.classes || 0).toLocaleString() + ' Objective-C classes and ' +
         (report.stats.fields || 0).toLocaleString() + ' of their fields have readable names.'), 'sub'));
     }
   }
@@ -4109,15 +4093,15 @@ function renderAutoReport(app, sheet, body, report, region) {
     '自動解析の範囲: 文字列 ' + report.stats.strings.toLocaleString() + ' 本、' +
     '呼び出しの辺 ' + report.stats.calls.toLocaleString() + ' 本、' +
     'データ参照 ' + report.stats.refs.toLocaleString() + ' 件、' +
-    '関数 ' + report.stats.functions.toLocaleString() + ' 個。' +
-    'このうち ' + report.deep.length + ' 個の関数は、実際に命令まで読んでいます。' +
+    '関数 ' + functionTotal(app, report).toLocaleString() + ' 個。' +
+    (report.stats.pinpointUsed != null ? '候補を絞るために ' + report.stats.pinpointUsed.toLocaleString() + ' 個の中身を読み、' : 'このうち ') + report.deep.length + ' 個は値の流れまで調べています。' +
     (report.stats.statsComplete ? '' : ' ※ セクションが大きいため、命令の統計は一部だけです。') +
     (report.stats.capped ? ' ※ 索引が上限に達したため、後半の呼び出し・参照は入っていません。' : ''),
     'Scope: ' + report.stats.strings.toLocaleString() + ' strings, ' +
     report.stats.calls.toLocaleString() + ' call edges, ' +
     report.stats.refs.toLocaleString() + ' data references, ' +
-    report.stats.functions.toLocaleString() + ' functions; ' +
-    report.deep.length + ' of them were read instruction by instruction.'), 'sub'));
+    functionTotal(app, report).toLocaleString() + ' functions; ' +
+    (report.stats.pinpointUsed != null ? report.stats.pinpointUsed.toLocaleString() + ' were read to narrow the candidates, and ' : '') + report.deep.length + ' were followed value by value.'), 'sub'));
   body.append(para(pick(
     '※ ここに出ているのは候補です。★ や点数は「関連度」であって、正解の証明ではありません。' +
     'それぞれを開けば、なぜそう言えるのかを 1 点ずつ確認できます。',

@@ -299,7 +299,7 @@ const STRINGS = {
     'functions.none': '関数が見つかりませんでした。',
     'functions.hintNoSymbols':
       'このファイルには関数名のシンボル情報が含まれていません（ストリップ済み）。命令列から関数の開始位置を推定して表示しています。',
-    'functions.hintSymbols': '{n} 個の関数が見つかりました。タップするとそこへ移動します。',
+    'functions.hintSymbols': 'タップするとそこへ移動します。',
     'functions.search': '名前で絞り込み',
     'functions.summaryTitle': '関数の要約',
     'functions.unnamed': '名前なしの関数',
@@ -807,7 +807,7 @@ const STRINGS = {
     'functions.hintNoSymbols':
       'This file has no function names (the symbols were stripped). ' +
       'Function starts below are inferred from the instruction patterns instead.',
-    'functions.hintSymbols': '{n} functions. Tap one to go there.',
+    'functions.hintSymbols': 'Tap one to go there.',
     'functions.search': 'Filter by name',
     'functions.summaryTitle': 'Function summary',
     'functions.unnamed': 'unnamed function',

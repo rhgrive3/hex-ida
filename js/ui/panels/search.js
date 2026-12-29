@@ -5,6 +5,7 @@ import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
 import { showField } from './field-access.js';
+import { cxxVirtualCount } from '../../class-methods.js';
 import { showClassTree } from './class-tree.js';
 import { asmQueryShape, looksLikeHexBytes } from '../query-shape.js';
 import {
@@ -282,10 +283,10 @@ function collectClassesAndFields(app, inferredClasses) {
           : (typeof cls.name === 'string' && cls.name ? cls.name : null);
         if (!name) continue;
         const repAddr = cls.vtableVas?.[0]?.va ?? cls.rttiVa ?? cls.methods?.[0]?.fnVa ?? null;
-        const methodCount = typeof cls.methodCount === 'number'
-          ? cls.methodCount
-          : (Array.isArray(cls.methods) ? cls.methods.length : 0);
-        const sub = methodCount > 0 ? `C++ RTTI · ${methodCount} methods` : 'C++ RTTI';
+        const methodCount = cxxVirtualCount(cls);
+        const sub = methodCount > 0
+          ? pick(`C++ RTTI · 仮想関数 ${methodCount.toLocaleString()}`, `C++ RTTI · ${methodCount.toLocaleString()} virtual functions`)
+          : 'C++ RTTI';
         pushClass(name, repAddr, sub);
       }
     }

@@ -2,7 +2,7 @@ import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "
 import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
-import { functionCountLabel, getCanonicalCounts } from "../canonical-counts.js";
+import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosRow } from "./cocos2d.js";
 
@@ -85,6 +85,12 @@ export function showFileInfo(app) {
     const fnSuffix = (sym?.guessed ? pick("（推定）", " (inferred)") : "")
       + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel ? ` · ${stateLabel}` : "");
     ul.append(kvRow(t("l5.counts.discoveredFunctions"), fnCount.toLocaleString() + fnSuffix));
+    const scope = functionScopeText(counts.functions, pick);
+    if (scope) {
+      const li = el("li");
+      li.append(el("span", "sub", scope));
+      ul.append(li);
+    }
     if (counts.functions.callGraph != null) {
       ul.append(kvRow(
         t("l5.counts.callGraphFunctions"),

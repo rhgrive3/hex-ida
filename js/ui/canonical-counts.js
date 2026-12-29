@@ -7,6 +7,12 @@
  * and every label can state the exact kind of quantity being shown.
  */
 
+/** What the total holds, in words, for a file whose total includes stubs. */
+export function functionScopeText(functions, text) {
+  const stubs = functions?.stubs || 0;
+  return stubs ? text(`うち外部呼び出しの中継 ${stubs.toLocaleString()} 件`, `${stubs.toLocaleString()} of them call stubs`) : '';
+}
+
 export function functionCountLabel(state, text, partial = false) {
   if (state === 'indexing') return text('索引作成中…', 'Indexing…');
   if (state === 'partial' || partial) return text('一部の結果', 'Partial');
@@ -115,6 +121,13 @@ export function getCanonicalCounts(app) {
     ? toNonNegInt(symbols.functionCount)
     : (hasIndexedLength(symbols?.funcs) ? symbols.funcs.length : 0);
 
+  // Starts inside stub sections: counted in `discovered`, and the reason the
+  // total grows from 153,492 to 174,698 while bainary-test is indexed.
+  let stubs = 0;
+  if (typeof symbols?.functionCountIn === 'function') {
+    for (const r of regions) if (r?.exec !== false && /stubs?\b|^\.plt/i.test(String(r?.name || ''))) stubs += toNonNegInt(symbols.functionCountIn(r));
+  }
+
   const symbolTable = symbols?.symbolCount != null
     ? toNonNegInt(symbols.symbolCount)
     : (hasIndexedLength(symbols?.addrs) ? symbols.addrs.length : 0);
@@ -139,6 +152,7 @@ export function getCanonicalCounts(app) {
   return {
     functions: {
       discovered,
+      stubs,
       symbolTable,
       callGraph,
       inProgress: discoveryInProgress,
