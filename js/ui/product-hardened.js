@@ -17,6 +17,7 @@ import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
+import { inferredNameAt, inferredGrounds } from './inferred-name.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -416,6 +417,23 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
   s.body.append(content);
 
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): the overview
+  // showed neither the name the engine inferred for sub_1001A61B4 nor why.
+  let addressRow = null, inferredRows = [];
+  const syncInferredName = () => {
+    for (const node of inferredRows.splice(0)) node.remove();
+    const inferred = inferredNameAt(app, address);
+    if (!inferred || !addressRow) return;
+    const name = listRow({ title:text('推定名', 'Inferred name'), meta:inferred.name, mono:true });
+    name.classList.add('ui-inferred-fact');
+    const grounds = h('details', 'ui-raw-symbol ui-inferred-grounds');
+    grounds.append(h('summary', null, text('推定名の根拠', 'Why this name')),
+      ...inferredGrounds(inferred).map(line => h('p', null, line)));
+    inferredRows = [name, grounds];
+    addressRow.after(name, grounds);
+  };
+  document.addEventListener('hex:wasm-analysis-updated', syncInferredName);
+
   const signal = signalOf(meta);
   let overviewController = null;
   const loadOverview = async () => {
@@ -448,7 +466,9 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.root.classList.add('ui-facts');
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
-      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      addressRow = listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true });
+      facts.body.append(addressRow);
+      syncInferredName();
       // The address is in the heading; the size is what the counts leave open.
       if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
       const raw = app.symbols?.nameAt?.(address);
@@ -557,7 +577,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 function indexSummary(app) {
@@ -603,7 +623,12 @@ function indexSummary(app) {
       }
       rows.push({ title, meta });
     }
-    if (staged.overviewRunning) {
+    if (staged.overviewRunning && app.classInfoPending?.()) {
+      // The results themselves are back; only the class trees are read again.
+      rows.push({ title: text('クラスの情報', 'Class information'), meta: text('読み直しています…', 'Reading again…') });
+    } else if (staged.overviewFailed && app.autoReport?.fromStorage && !app.autoReport.report?.wasmAnalysis) {
+      rows.push({ title: text('クラスの情報', 'Class information'), meta: text('読み直せませんでした（再解析すると戻ります）', 'Could not be read again (run the analysis again)') });
+    } else if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     } else if (staged.overviewFailed && !app.autoReport) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('失敗（再実行できます）', 'Failed (you can run it again)') });
@@ -933,7 +958,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       };
       // Wide windows show the chosen finding beside the list.
       const findingDetail = (claim, site) => {
-        selectedFinding = { claimId:claim.claimId, snapshotId:claim.snapshotId };
+        selectedFinding = { claimId:claim.claimId, snapshotId:claim.originSnapshotId };
         const pane = h('div', 'nt-detail');
         const head = h('div', 'nt-detail-head');
         head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
@@ -996,7 +1021,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             // HP and Damage both open 0x1000004AC. Back must restore the
             // chosen claim, and another file can reuse the same claim ID.
             const saved = meta?.restoredState?.selectedFinding;
-            const index = items.findIndex(claim => claim.snapshotId && claim.snapshotId === saved?.snapshotId &&
+            // The snapshot that produced the report is compared: a reload gives
+            // the same stored report a new current one.
+            const index = items.findIndex(claim => claim.originSnapshotId && claim.originSnapshotId === saved?.snapshotId &&
               claim.claimId === saved.claimId);
             choose(rows.children[index] || rows.firstElementChild);
             split.append(rows, pane);

@@ -503,8 +503,8 @@ export function showClassTree(app, opts = {}) {
       'span',
       'class-tree-summary-text',
       pick(
-        `フォルダ ${folderCount.toLocaleString()} / 関数 ${fnCount.toLocaleString()}`,
-        `${folderCount.toLocaleString()} folders / ${fnCount.toLocaleString()} functions`,
+        `フォルダ ${folderCount.toLocaleString()} / 全関数 ${fnCount.toLocaleString()}`,
+        `${folderCount.toLocaleString()} folders / ${fnCount.toLocaleString()} functions in all`,
       ),
     ),
   );

@@ -266,6 +266,21 @@ test('REG-MEMBER-COMPOUND: a word that only contains a quantity is another word'
   assert.deepEqual(await labels('points', ['エンドポイント', 'ポイント']), ['ポイント']);
 });
 
+test('REG-MEMBER-TECH-LEVEL: the level of a log or an allocator is not a level in the game', async () => {
+  const program = texts => { const p = new Objects(); texts.forEach((text, i) => p.show(`show${i}`, text, 0x20 + 4 * i)); return p; };
+  const labels = async texts => {
+    const { index } = await rankProgram(program(texts), 'level');
+    return index.labels.get('level').map(l => index.texts[l.text]).sort();
+  };
+  const real = ['Level', 'level', 'StageLv', 'PROG_clearLowerLevel', 'rhgr_level', 'Lv%d', 'low_level_alloc level', 'follow level',
+    'prevLevel', 'prev_level', 'gainOneLevel'];
+  assert.deepEqual(await labels([...real, 'low_level_alloc.cc', 'i < prev->levels', 'api_level', 'logLevel', 'too few levels in Next()',
+    'zoom level', 'LOG_LEVEL']), [...real].sort());
+  const ids = q => quantitiesOf(compileGoal(q).goal);
+  for (const [q, want] of [['log level', []], ['api level', []], ['level', ['level']], ['player level', ['level']], ['Level', ['level']]])
+    assert.deepEqual(ids(q), want, q);
+});
+
 test('REG-MEMBER-MANY: one text that names many quantities does not stop the overview', async () => {
   const text = 'HP:%d MP:%d EXP:%d Gold:%d Food:%d Ammo:%d';
   for (const automatic of [false, true]) {

@@ -438,6 +438,8 @@ function claimRows(report, snapshot) {
       assumptions:Array.isArray(item?.assumptions) ? item.assumptions : [],
       summary:item?.summary || item?.description || item?.detail || null,
       snapshotId:snapshot.snapshotId,
+      // The same after a reload, which gives a stored report a new snapshot.
+      originSnapshotId:report?.originSnapshotId ?? snapshot.snapshotId,
       source:item,
     });
   }
@@ -456,6 +458,7 @@ function claimRows(report, snapshot) {
       rows.push({
         claimId, address, title:'Structural lead', verdict:'unverified', confidence:0,
         evidenceIds:[], contradictions:[], assumptions:[], summary:null, snapshotId:snapshot.snapshotId,
+        originSnapshotId:report.originSnapshotId ?? snapshot.snapshotId,
         source:{ addr:address, structuralOnly:true, reasons:lead.reasons },
       });
     }

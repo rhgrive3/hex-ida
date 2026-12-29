@@ -1575,6 +1575,11 @@ export class V6Workbench {
     return this._wasmIndex?.cocitationClusters ?? this._wasmAnalysis?.cocitationClusters ?? null;
   }
 
+  /** The whole set of inferred names; a new object when the analysis changes. */
+  getSemanticNames() {
+    return this._wasmIndex?.semanticNames ?? null;
+  }
+
   getSemanticName(va) {
     const idx = this._wasmIndex;
     if (!idx || va == null) return null;

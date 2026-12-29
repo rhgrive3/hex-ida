@@ -841,6 +841,7 @@
   font-size: var(--ui-font-sm);
 }
 .product-ui-ready .ui-delta-strip[hidden] { display: none; }
+.product-ui-ready .ui-delta-strip.ui-resume-note { flex-flow: column; align-items: flex-start; }
 .product-ui-ready .ui-delta-strip-text { font-weight: 600; color: var(--ui-text); }
 .product-ui-ready .ui-delta-strip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); }
 .product-ui-ready .ui-delta-btn { min-height: 28px; padding: 4px 10px; font-size: var(--ui-font-xs); }

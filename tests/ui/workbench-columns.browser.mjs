@@ -836,7 +836,8 @@ async function controls() {
       if (name === 'phone') {
         // One column under three headings: every goal starts at the same edge and nothing stands beside it.
         const rows = await page.locator('.ui-purpose-presets .ui-suggestion').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect()).map(({ left, right, top, bottom }) => ({ left, right, top, bottom })).sort((a, b) => a.top - b.top));
-        assert.equal(rows.length, 12);
+        assert.equal(rows.length, 13);
+        assert.equal(await page.getByRole('button', { name: 'レベル・経験値' }).count() + await page.getByRole('button', { name: 'Level / EXP' }).count(), 1);
         assert.equal(await page.locator('.ui-purpose-group:visible').count(), 3);
         assert.ok(rows.every((row, i) => row.left === rows[0].left && row.right >= width - 24 && (!i || row.top >= rows[i - 1].bottom - 1)), JSON.stringify(rows));
         return;
@@ -847,7 +848,7 @@ async function controls() {
       }));
       assert.equal(holes.length, 3);
       for (const hole of holes) assert.ok(hole <= 2, JSON.stringify(holes));
-      assert.equal(await page.locator('.ui-purpose-presets .ui-suggestion').count(), 12);
+      assert.equal(await page.locator('.ui-purpose-presets .ui-suggestion').count(), 13);
     });
     await check(`${name}: REG-CONTROL-LANGUAGE: controls are flat, an index row fits its height`, async () => {
       await go(page, '/explorer/functions');

@@ -1931,6 +1931,14 @@
       ]
     },
     {
+      "path": "tests/analysis/auto-graphics-words.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
       "path": "tests/analysis/auto-visibility-wasm.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",

@@ -1,6 +1,7 @@
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
 const YIELD_EVERY = 4096;
@@ -425,8 +426,8 @@ export function functionSizePriority(item) {
   return span > 0 ? Math.min(200, Math.log2(1 + span) * 10) : 0;
 }
 
-function functionItem({ addr, name, size, estimatedSize }) {
-  return estimatedSize == null ? { addr, name, size } : { addr, name, size, estimatedSize };
+function functionItem({ addr, name, size, estimatedSize, inferred }) {
+  return { addr, name, size, ...(estimatedSize != null && { estimatedSize }), ...(inferred && { inferred }) };
 }
 
 function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, editedSet }) {
@@ -548,6 +549,11 @@ export async function queryFunctionsFast(
   const indexed = await getFunctionSearchIndex(app, signal);
   if (signal?.aborted) throw abortError();
   const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): "getCoinField"
+  // found nothing although the engine had inferred that name. An address or a
+  // sub_ label cannot match one, and a narrowed list is answered already.
+  const inferred = q && hexQuery == null && entries === indexed
+    ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
   let matched;
   let excludedCount = 0;
   if (!q && !normFilter && !normExclude) {
@@ -557,24 +563,30 @@ export async function queryFunctionsFast(
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (normFilter && !normFilter.has(entry.addr)) continue;
-      let rank = 0;
+      let rank = 0, byInferred = false;
       if (q) {
         rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
         if (entry.demangledLower) {
           const dmRank = matchRank(entry.demangledLower, entry.hexLower, q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
         }
+        if (rank < 0 && inferred?.[i]) {
+          const inferredRank = matchRank(inferred[i], '', q, null);
+          // After every match on a real name: 0-3 become 4-7.
+          if (inferredRank >= 0) { rank = inferredRank + 4; byInferred = true; }
+        }
         if (rank < 0) continue;
       }
       if (normExclude && normExclude.has(entry.addr)) { excludedCount++; continue; }
-      matched.push(q ? { ...entry, rank } : entry);
+      matched.push(q ? { ...entry, rank, byInferred } : entry);
     }
   }
 
   sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
 
   const total = matched.length;
-  const items = matched.slice(start, start + count).map(functionItem);
+  const items = matched.slice(start, start + count).map(entry => functionItem(entry.byInferred
+    ? { ...entry, inferred:inferredNameAt(app, entry.addr)?.name } : entry));
   return { items, total, excludedCount, complete: true };
 }
 

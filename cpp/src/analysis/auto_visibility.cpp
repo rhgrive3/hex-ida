@@ -297,6 +297,23 @@ Match classify_visibility_name(const B* s, U len) {
     return {is_unreal ? kEngineUnreal : kEngineGeneric, kKindLineOfSight};
   }
 
+  // REG-3D-WORDS (auto_graphics_text.hpp): names of other engines. "Ambient
+  // occlusion" is a shading effect and must not match.
+  static constexpr hex::graphics::Phrase kPhrases[] = {
+      {"occlusion query", kKindOcclusionQuery}, {"occlusion queries", kKindOcclusionQuery},
+      {"occlusion cull", kKindOcclusionQuery}, {"occlusion culling", kKindOcclusionQuery},
+      {"occlusion culled", kKindOcclusionQuery}, {"occlusion culler", kKindOcclusionQuery},
+      {"occlusion test", kKindOcclusionQuery}, {"occlusion callback", kKindOcclusionQuery},
+      {"cull occluders", kKindOcclusionQuery},
+      {"frustum cull", kKindFrustumCull}, {"frustum culling", kKindFrustumCull},
+      {"frustum culled", kKindFrustumCull}, {"frustum culler", kKindFrustumCull},
+      {"frustum plane", kKindFrustumCull}, {"frustum planes", kKindFrustumCull},
+      {"frustum test", kKindFrustumCull}, {"in frustum", kKindFrustumCull},
+      {"view frustum", kKindFrustumCull}, {"cull frustum", kKindFrustumCull},
+      {"line.of.sight", kKindLineOfSight},
+  };
+  if (const U kind = hex::graphics::phrase_kind(s, len, kPhrases))
+    return {is_unreal ? kEngineUnreal : is_unity ? kEngineUnity : kEngineGeneric, kind};
   return {kEngineNone, kKindNone};
 }
 

@@ -1,0 +1,184 @@
+// @ts-check
+/*
+ * The screen after a reload.
+ *
+ * The address bar and history.state survive a reload, but they do not say which
+ * file the screen belonged to. This keeps a small note of that per tab
+ * (sessionStorage) and shows the screen again only once the opened file has the
+ * same content id and the same slice. Until then the screen says that it is
+ * being restored. A different file opens as usual.
+ *
+ * REG-RELOAD-SCREEN (tests/reload-resume.test.mjs): reload on /results showed
+ * /code for 4.7 s first, and /explorer/classes?q=Layer never came back, because
+ * opening the file always moved to /code and the last saved route was older.
+ */
+import { recordFallback } from '../core/wasm-telemetry.js';
+import { h, uiButton, loadingState } from './primitives.js';
+
+const KEY = 'hex-screen-v1';
+const VERSION = 1;
+
+function storageOf(storage) {
+  if (storage !== undefined) return storage;
+  try { return globalThis.sessionStorage ?? null; } catch { return null; }
+}
+
+export function readScreenNote(storage) {
+  try {
+    const note = JSON.parse(storageOf(storage)?.getItem(KEY) || 'null');
+    return note?.v === VERSION && typeof note.path === 'string' && note.path.startsWith('/')
+      && typeof note.binaryId === 'string' && note.binaryId && Number.isSafeInteger(note.sliceIndex) ? note : null;
+  } catch { recordFallback('screen-restore:read'); return null; }
+}
+
+function writeScreenNote(storage, note) {
+  try {
+    if (note) storageOf(storage)?.setItem(KEY, JSON.stringify(note));
+    else storageOf(storage)?.removeItem(KEY);
+  } catch { recordFallback('screen-restore:write'); }
+}
+
+/**
+ * What identifies the open file and screen, or null when there is nothing to come back to.
+ * @param {any} app @param {string|null} path @param {any} [sheet]
+ */
+export function captureScreenNote(app, path, sheet = null) {
+  const info = app.store?.get?.('fileInfo');
+  const binaryId = app.backend?.binaryId;
+  if (!info || !binaryId || !path || app.sampleOpen || app._isEphemeralMode?.()) return null;
+  const file = app.backend?.file ?? app.store.get('file');
+  return {
+    v:VERSION,
+    path,
+    binaryId,
+    sliceIndex:app.store.get('sliceIndex') ?? -1,
+    name:String(file?.name ?? info.name ?? ''),
+    size:Number(file?.size ?? 0),
+    version:app.analysisResume?.analysisIdentity ?? null,
+    sheet:sheet?.kind === 'class' && sheet.name ? { kind:'class', name:String(sheet.name), type:sheet.type ?? null } : null,
+  };
+}
+
+/**
+ * @param {any} app
+ * @param {any} router
+ * @param {{ routeHost:HTMLElement, noteHost:HTMLElement, text:(ja:string, en:string) => string,
+ *   resolvePath:(path:string) => string|null, currentSheet:() => any, openSheet:(sheet:any) => void,
+ *   openPicker:() => void, onSettled:() => void, storage?:Storage|null }} ui
+ */
+export function createScreenRestore(app, router, ui) {
+  const { text } = ui;
+  const here = router.locationPath();
+  const saved = readScreenNote(ui.storage);
+  let note = saved?.path === here ? saved : null;
+  // Read before router.start() draws the empty screen over it.
+  const raw = globalThis.history?.state;
+  const viewState = note && raw?.hexUi ? raw.viewState ?? null : null;
+  /** @type {string} 'opening', 'checking', 'missing' or 'done' */
+  let phase = note ? 'opening' : 'done';
+  let heldPath = here;
+  let disposed = false;
+  /** @type {number|null} */
+  let shownEpoch = null;
+
+  const banner = h('div', 'ui-delta-strip ui-resume-note');
+  banner.setAttribute('role', 'status');
+  banner.hidden = true;
+  ui.noteHost.after(banner);
+
+  const holds = () => note != null && note.path !== '/code';
+  const hold = () => {
+    if (!holds()) return;
+    ui.routeHost.hidden = false;
+    const state = loadingState(text('前回の画面を戻しています…', 'Restoring your last screen…'));
+    state.classList.add('ui-screen-restoring');
+    ui.routeHost.replaceChildren(state);
+  };
+  const settle = (shown) => {
+    phase = 'done';
+    note = null;
+    banner.hidden = true;
+    if (shown) shownEpoch = app.backend?.gen ?? null;
+    ui.onSettled();
+  };
+  const showMissing = () => {
+    phase = 'missing';
+    if (holds() && router.current) router._render(router.current.fullPath, { replace:true, historyNavigation:true, restoredState:null });
+    const actions = h('div', 'ui-delta-strip-actions');
+    actions.append(uiButton(text('ファイルを選ぶ', 'Choose file'), { cls:'ui-primary-action', onClick:ui.openPicker }));
+    banner.replaceChildren(
+      h('span', 'ui-delta-strip-text', text(
+        `「${note.name}」をもう一度選んでください。ブラウザーがファイルを自動で開けませんでした。同じファイルを選ぶと、前回の続きに戻ります。`,
+        `Choose "${note.name}" again. The browser could not reopen it by itself. With the same file you continue where you were.`,
+      )),
+      actions,
+    );
+    banner.hidden = false;
+  };
+
+  const show = () => {
+    const { path, sheet, version } = note;
+    const target = ui.resolvePath(path);
+    // View details of another app version may have another shape; the screen
+    // itself is still the right one.
+    const state = version === (app.analysisResume?.analysisIdentity ?? null) ? viewState : null;
+    let shown = false;
+    if (path === '/code') shown = true;
+    else if (target === router.current?.fullPath) {
+      shown = router._render(target, { replace:true, historyNavigation:true, restoredState:state }) !== false;
+    } else if (target) shown = router.navigate(target, { replace:true }) !== false;
+    settle(shown);
+    if (shown && sheet) ui.openSheet(sheet);
+    return shown;
+  };
+
+  const check = async (epoch) => {
+    await Promise.resolve(app.analysisResumeReady).catch(() => false);
+    if (disposed || phase !== 'checking' || epoch !== app.backend?.gen) return;
+    // The reader has chosen another screen in the meantime.
+    if (router.current?.fullPath !== heldPath) { settle(true); return; }
+    const same = app.backend.binaryId === note.binaryId && app.store.get('sliceIndex') === note.sliceIndex;
+    if (!same) settle(false);
+    else if (show()) return;
+    if (router.current?.fullPath === heldPath) router.navigate('/code', { replace:true });
+  };
+
+  return {
+    /** True while the saved screen waits for its file. */
+    get pending() { return phase !== 'done'; },
+    /** True when the route of the older saved session must not move the screen. */
+    get ownsRoute() { return phase !== 'done' || (shownEpoch != null && shownEpoch === app.backend?.gen); },
+    /** Call after router.start(). */
+    begin() {
+      if (phase !== 'opening') return;
+      hold();
+      Promise.resolve(app.startupRestoreReady).catch(() => false).then(() => {
+        if (disposed || phase !== 'opening') return;
+        // A file that is still opening reports itself through fileOpened().
+        if (app.store.get('fileInfo') || app.store.get('fileLoading')) return;
+        showMissing();
+      });
+    },
+    /** Returns true when the saved screen may belong to this file, so /code must not replace it. */
+    fileOpened({ sample = false } = {}) {
+      if (phase === 'done') return false;
+      const file = app.backend?.file ?? app.store.get('file');
+      if (sample || phase === 'checking' || file?.name !== note.name || Number(file?.size) !== note.size) {
+        settle(false);
+        return false;
+      }
+      phase = 'checking';
+      banner.hidden = true;
+      heldPath = router.current?.fullPath ?? here;
+      hold();
+      void check(app.backend.gen);
+      return holds();
+    },
+    save() {
+      // An unfinished restore keeps its note, so a second reload still works.
+      if (phase !== 'done') return;
+      writeScreenNote(ui.storage, captureScreenNote(app, router.current?.fullPath ?? null, ui.currentSheet()));
+    },
+    dispose() { disposed = true; banner.remove(); },
+  };
+}

@@ -104,7 +104,7 @@ const counts = values => Object.fromEntries(values.slice(1).map(v => [v, 0]));
 export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
   const maxItems = Number.isSafeInteger(options.maxItems) && options.maxItems > 0 ? options.maxItems : Infinity;
   const limit = Number.isSafeInteger(options.maxMatches) && options.maxMatches > 0 ? options.maxMatches : 64;
-  const groups = specs.map(spec => ({spec, kept:new Map()}));
+  const groups = specs.map(spec => ({spec, kept:new Map(), limited:false}));
   for (const page of pages(symbols, strings, maxItems)) {
     for (const group of groups) {
       const {spec} = group;
@@ -129,6 +129,9 @@ export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
         }
         pending.clear();
         const ranked = prioritizeFindings(Array.from(group.kept.values()));
+        // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): 70 uses of
+        // glDepthMask read as "64 found". Record that the limit dropped some.
+        if (ranked.length > limit) group.limited = true;
         group.kept = new Map(ranked.slice(0, limit).map(row => [row.key, row]));
       }
       for (let i = 0; i < page.items.length; ++i) {
@@ -147,14 +150,14 @@ export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
       yield;
     }
   }
-  return groups.map(({spec, kept}) => {
+  return groups.map(({spec, kept, limited}) => {
     const matches = Array.from(kept.values(), row => row.hit);
     const byFamily = counts(spec.names), byKind = counts(spec.kinds);
     for (const match of matches) {
       byFamily[match[spec.label]]++;
       byKind[match.kind]++;
     }
-    return {total:matches.length, [spec.countKey]:byFamily, byKind, matches};
+    return {total:matches.length, [spec.countKey]:byFamily, byKind, matches, ...(limited && {limited})};
   });
 }
 

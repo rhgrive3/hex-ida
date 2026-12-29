@@ -175,14 +175,98 @@ export function parseDebuggerArgument(value) {
   } catch { return { ok: false, value: null, error: pick('整数として読み取れません。', 'Could not parse as an integer.') }; }
 }
 
-function suggestedArgument(emu) {
-  const i = emu?.faultBase?.argument;
-  const address = emu?.faultDetails?.accessStart;
-  return emu?.faultCode === 'unmapped-memory' && address != null && address < 0x1000n
-    && Number.isInteger(i) && i >= 0 && i < 4 ? i : null;
+/** Zeroed space for one missing pointer. A game object is easily larger than
+ * a page, so 4 KiB made the next field fail outside the buffer. */
+const DUMMY_BYTES = 0x10000;
+/** C++ thunks and Swift metadata read in front of the pointer they are given. */
+const DUMMY_BEFORE = 0x4000;
+const ZERO_PAGE = 0x4000n;
+
+/**
+ * What a zeroed buffer can do about the current stop.
+ *
+ * REG-DEBUG-DUMMY-SOURCE (tests/debugger-dummy-source.test.mjs). Failing input:
+ * `ldr x8,[x0]` then `ldr x9,[x8,#0x18]` with a buffer in x0: x8 is NULL from
+ * that buffer, so the button was disabled although this is the usual second
+ * stop of a method. The same held for `add x8,x0,#0x1,lsl #12` and for a call
+ * out of the file that returned 0. Expected: the button supplies the pointer
+ * where it was missing. A zero that the function itself wrote, an address made
+ * of two registers and an unknown source are not offered a buffer.
+ *
+ * @returns {{kind:'argument', index:number}|{kind:'load', slot:bigint}|{kind:'external', at:bigint, label:string}
+ *   |{kind:'zerofill', start:bigint, end:bigint, name:string}|{kind:'none', reason:string, source:any}|null} null when this is no such stop
+ */
+export function dummyTarget(emu, supplied = null) {
+  const access = emu?.faultDetails?.accessStart;
+  if (emu?.faultCode !== 'unmapped-memory' || access == null) return null;
+  const base = emu.faultBase;
+  const source = base?.source;
+  const none = (reason) => ({ kind:'none', reason, source });
+  if (!source) {
+    const zero = emu.io?.zeroFillAt?.(access);
+    if (!zero) return none('unknown');
+    const size = zero.declaredSize > zero.size ? zero.declaredSize : zero.size;
+    const page = access / ZERO_PAGE * ZERO_PAGE;
+    const last = zero.vmAddr + size;
+    return { kind:'zerofill', start:page > zero.vmAddr ? page : zero.vmAddr, end:page + ZERO_PAGE < last ? page + ZERO_PAGE : last,
+      name:zero.section || zero.name || '__bss' };
+  }
+  const distance = BigInt.asIntN(64, access);
+  if (distance < -BigInt(DUMMY_BEFORE) || distance >= BigInt(DUMMY_BYTES)) return none('too-far');
+  if (source.kind === 'argument') return { kind:'argument', index:source.index };
+  if (source.kind === 'load') return supplied?.pointers?.has(source.slot) ? none('overwritten') : { kind:'load', slot:source.slot };
+  if (source.kind === 'external') return { kind:'external', at:source.at, label:source.label };
+  return none(source.kind === 'stored' ? 'stored' : 'unknown');
 }
 
-export function explainEmulatorFault(code, message, emu = null) {
+const dummyLabel = (target) => (target.kind === 'argument'
+  ? pick('ダミー領域を引数にセット', 'Set dummy buffer as arg') + ` (x${target.index})`
+  : target.kind === 'zerofill' ? pick('この区画を 0 で埋めて使う', 'Fill this section with zeros')
+  : target.kind === 'load' ? pick('読み出し元にダミー領域をセット', 'Put dummy buffer where it was read')
+    : pick('戻り値にダミー領域をセット', 'Return a dummy buffer'));
+
+/** Why the run stopped here, in terms of the missing pointer, and what to do next. */
+function dummyAdvice(emu, target) {
+  const reg = emu.faultBase?.register;
+  const hex = (value) => '0x' + value.toString(16);
+  if (target?.kind === 'argument' && target.index > 7) {
+    return pick(`${reg} の元になった x${target.index} は、呼び出し元が値を入れておくレジスタで、0 のままです${target.index === 20 ? '（Swift では self）' : ''}。「ダミー領域を引数にセット」で x${target.index} に仮の領域を割り当ててから、再実行できます。`,
+      `x${target.index}, which ${reg} came from, is filled in by the caller${target.index === 20 ? ' (self in Swift)' : ''} and is still 0. Use “Set dummy buffer as arg” for x${target.index}, then rerun.`);
+  }
+  if (target?.kind === 'zerofill') {
+    return pick(`ここは ${target.name} です。起動時に 0 で始まる区画で、ファイルに中身がありません。「この区画を 0 で埋めて使う」を押すと、起動直後と同じ状態で再実行できます。`,
+      `This is ${target.name}, a section that starts as zeros and has no bytes in the file. Use “Fill this section with zeros” to rerun with the state right after launch.`);
+  }
+  if (target?.kind === 'argument') {
+    return pick(`引数 x${target.index} が 0 です。「ダミー領域を引数にセット」で x${target.index} に仮の領域を割り当ててから、再実行できます。`,
+      `Argument x${target.index} is zero. Use “Set dummy buffer as arg” for x${target.index}, then rerun.`);
+  }
+  if (target?.kind === 'load') {
+    return pick(`${reg} は ${hex(target.slot)} から読んだポインタで、そこが 0 です。引数の値ではありません。「読み出し元にダミー領域をセット」で仮の領域を割り当ててから、再実行できます。`,
+      `${reg} is a pointer read from ${hex(target.slot)}, which holds 0. It is not an argument. Use “Put dummy buffer where it was read”, then rerun.`);
+  }
+  if (target?.kind === 'external') {
+    return pick(`${reg} は外部関数 ${target.label} の戻り値 0 です。引数の値ではありません。「戻り値にダミー領域をセット」で仮の領域を返すようにしてから、再実行できます。`,
+      `${reg} is the 0 returned by the external function ${target.label}. It is not an argument. Use “Return a dummy buffer”, then rerun.`);
+  }
+  const source = target?.source;
+  if (target?.reason === 'stored') {
+    return pick(`${reg} は、この関数が ${hex(source.at)} で書き込んだ 0 です。ダミー領域では直りません。${hex(source.at)} にブレークポイントを置き、0 になる理由を確認してください。`,
+      `${reg} is a 0 this function wrote at ${hex(source.at)}. A dummy buffer cannot help. Set a breakpoint at ${hex(source.at)} to see why it is 0.`);
+  }
+  if (target?.reason === 'overwritten') {
+    return pick(`${hex(source.slot)} には仮の領域を置きましたが、実行中に 0 へ戻されました。ダミー領域では直りません。「直近の命令」で、そこへ書き込む命令を確認してください。`,
+      `A dummy buffer was placed at ${hex(source.slot)}, but the run set it back to 0. A dummy buffer cannot help. Check the recent instructions for the one that writes there.`);
+  }
+  if (target?.reason === 'too-far') {
+    return pick(`${source.kind === 'argument' ? `引数 x${source.index}` : reg} が 0 ですが、先頭から離れすぎていて、仮の領域（64 KiB）に収まりません。正しいアドレスを引数に入力してください。`,
+      `${source.kind === 'argument' ? `Argument x${source.index}` : reg} is zero, but the access is past the end of a dummy buffer (64 KiB). Enter the real address as an argument.`);
+  }
+  return pick('引数との対応は確認できません。通った命令とメモで、ポインタの読み出し元や外部関数の戻り値を確認してください。引数が原因と分かったときだけ、その欄を選んで仮の領域をセットできます。',
+    'No input argument could be identified. Check the trace and notes for a loaded pointer or external return value. Only if an argument turns out to be the cause, select its field to set a dummy buffer.');
+}
+
+export function explainEmulatorFault(code, message, emu = null, supplied = null) {
   const c = String(code || '').toLowerCase();
   const msg = String(message || '');
   const low = msg.toLowerCase();
@@ -196,8 +280,8 @@ export function explainEmulatorFault(code, message, emu = null) {
     );
   }
   if (c === 'unresolved-fixup') {
-    return pick(`外部参照などのポインタを解決できず停止しました（${msg}）。引数の変更ではこのポインタを補えません。`,
-      `Stopped at an unresolved image pointer (${msg}). Changing an argument cannot supply the missing pointer.`);
+    return pick(`外部参照などのポインタを解決できず停止しました（${msg}）。引数の変更ではこのポインタを補えません。\n次の手順: この命令の手前にブレークポイントを置いて途中の値を確認するか、この命令をパッチで nop に置き換えてください。`,
+      `Stopped at an unresolved image pointer (${msg}). Changing an argument cannot supply the missing pointer.\nNext: set a breakpoint before this instruction to inspect the values, or patch it to nop.`);
   }
   if (c === 'unmapped-memory' || c === 'memory-read-failed'
       || low.includes('no backing memory') || low.includes('outside backed memory')
@@ -214,12 +298,7 @@ export function explainEmulatorFault(code, message, emu = null) {
       const write = emu.faultDetails?.access === 'write';
       const reason = pick(`${where} で ${address} への${write ? '書き込み' : '読み取り'}に失敗しました。`,
         `${where} could not ${write ? 'write to' : 'read from'} ${address}.`);
-      const target = suggestedArgument(emu);
-      return reason + '\n' + (target != null
-        ? pick(`引数 x${target} が 0 です。「ダミー領域を引数にセット」で x${target} に仮の領域を割り当ててから、再実行できます。`,
-          `Argument x${target} is zero. Use “Set dummy buffer as arg” for x${target}, then rerun.`)
-        : pick('引数との対応は確認できません。通った命令とメモで、ポインタの読み出し元や外部関数の戻り値を確認してください。',
-          'No input argument could be identified. Check the trace and notes for a loaded pointer or external return value.'));
+      return reason + '\n' + dummyAdvice(emu, dummyTarget(emu, supplied));
     }
     if (faultAddr != null && faultAddr < 0x1000n) {
       return pick(
@@ -2595,6 +2674,11 @@ export function showDebugger(app, addr) {
   let lastArgsKey = '';
   let focusedArgIndex = 0;
   const dummyArguments = new Set();
+  // What the reader put in for a missing pointer. Each value is a buffer number.
+  const supplied = { registers:new Map(), pointers:new Map(), externals:new Map(), zeros:new Map() };
+  const suppliedCount = () => supplied.registers.size + supplied.pointers.size + supplied.externals.size;
+  let pointersPlaced = false;
+  const explain = (code, message) => explainEmulatorFault(code, message, emu, supplied);
 
   sheet.body.append(el('div', 'hint',
     fnName(app, addr) + '\n' +
@@ -2622,24 +2706,62 @@ export function showDebugger(app, addr) {
     argWrap.append(field);
   }
   const argPresetBar = el('div', 'chips');
-  // Separate zeroed pages outside the bump allocator, recreated on reset.
-  const bufferAt = i => emu.heapBase + emu.heapSize + BigInt(i) * 4096n;
-  const preset = button('', 'chip', () => {
-    const targetIdx = focusedArgIndex;
-    if (targetIdx == null) return;
-    const dummyAddr = '0x' + bufferAt(targetIdx).toString(16);
-    dummyArguments.add(targetIdx);
-    argInputs[targetIdx].value = dummyAddr;
+  // Separate zeroed areas outside the bump allocator, recreated on reset. The
+  // gap between two of them keeps an overrun from reading the next one.
+  const bufferAt = i => emu.heapBase + emu.heapSize + BigInt(i) * BigInt(DUMMY_BYTES) * 2n + BigInt(DUMMY_BEFORE);
+  const mapBuffer = (at) => emu.mapZero(at - BigInt(DUMMY_BEFORE), DUMMY_BEFORE + DUMMY_BYTES, 'argument');
+  const nextBuffer = () => 4 + suppliedCount();
+  const atStop = () => dummyTarget(emu, supplied);
+  const fixesElsewhere = (target) => !!target && target.kind !== 'none' && !(target.kind === 'argument' && target.index < argInputs.length);
+  const supply = (target) => {
+    let where;
+    if (target.kind === 'argument' && target.index >= argInputs.length) {
+      supplied.registers.set(target.index, nextBuffer());
+      where = 'x' + target.index;
+    } else if (target.kind === 'argument') {
+      dummyArguments.add(target.index);
+      argInputs[target.index].value = '0x' + bufferAt(target.index).toString(16);
+      where = 'x' + target.index;
+    } else if (target.kind === 'load') {
+      supplied.pointers.set(target.slot, nextBuffer());
+      where = '0x' + target.slot.toString(16);
+    } else if (target.kind === 'zerofill') {
+      supplied.zeros.set(target.start, target.end);
+      where = target.name;
+    } else {
+      supplied.externals.set(target.at.toString(), nextBuffer());
+      where = pick(`${target.label} の戻り値`, `the result of ${target.label}`);
+    }
     if (!start()) return;
-    toast(pick(`x${targetIdx} にダミー領域（${dummyAddr}）をセットしました`, `Set x${targetIdx} to dummy buffer (${dummyAddr})`));
+    status.textContent = pick(`${where} に仮の領域をセットしました。「最後まで実行」か「1 命令進む」で、最初から実行し直します。`,
+      `Dummy buffer set for ${where}. Choose “Run to end” or “Step 1” to run again from the start.`);
+    toast(pick(`${where} に仮の領域をセットしました`, `Dummy buffer set for ${where}`));
+  };
+  const preset = button('', 'chip', () => { if (focusedArgIndex != null) supply({ kind:'argument', index:focusedArgIndex }); });
+  // Shown only when the pointer that was missing came from memory or from a call.
+  const presetSource = button('', 'chip', () => {
+    const target = atStop();
+    if (fixesElsewhere(target)) supply(target);
+  });
+  const clearSupplied = button('', 'chip', () => {
+    for (const kind of Object.values(supplied)) kind.clear();
+    start();
   });
   function updatePreset() {
+    const target = atStop();
+    const elsewhere = fixesElsewhere(target);
+    presetSource.hidden = !elsewhere;
+    if (elsewhere) presetSource.textContent = dummyLabel(target);
     preset.disabled = focusedArgIndex == null;
+    preset.hidden = elsewhere && preset.disabled;
     preset.textContent = preset.disabled
       ? pick('引数の欄を選択してダミー領域をセット', 'Select an argument to set a dummy buffer')
-      : pick('ダミー領域を引数にセット', 'Set dummy buffer as arg') + ' (x' + focusedArgIndex + ')';
+      : dummyLabel({ kind:'argument', index:focusedArgIndex });
+    const count = suppliedCount() + supplied.zeros.size;
+    clearSupplied.hidden = !count;
+    clearSupplied.textContent = pick(`追加した仮の領域を外す（${count}）`, `Remove the other dummy buffers (${count})`);
   }
-  argPresetBar.append(preset);
+  argPresetBar.append(presetSource, preset, clearSupplied);
   sheet.body.append(heading(pick('引数（x0〜x3）', 'Arguments (x0–x3)')), argWrap, argPresetBar);
 
   if (stagedPatchCount() > 0) {
@@ -2701,9 +2823,13 @@ export function showDebugger(app, addr) {
     emu.reset();
     emu.breakpoints = keep;
     for (const i of dummyArguments) {
-      if (args[i] === bufferAt(i)) emu.mapZero(args[i], 4096, 'argument');
+      if (args[i] === bufferAt(i)) mapBuffer(args[i]);
     }
+    for (const number of [...supplied.registers.values(), ...supplied.pointers.values(), ...supplied.externals.values()]) mapBuffer(bufferAt(number));
+    for (const [at, number] of supplied.externals) emu.externalResults.set(at, bufferAt(number));
+    pointersPlaced = false;
     emu.setup(addr, args, { trackArguments:true });
+    for (const [index, number] of supplied.registers) emu.x[index] = bufferAt(number);
     status.textContent = pick('準備が完了しました。「1 命令進む」または「最後まで実行」を押してください。', 'Ready. Choose "Step 1" or "Run to end".');
     render();
     return true;
@@ -2719,6 +2845,15 @@ export function showDebugger(app, addr) {
     return true;
   };
 
+  /* Pointers go in before the first instruction, and count for nothing in the
+     origin of a value: they are what the caller would have left there. */
+  const placePointers = async () => {
+    if (pointersPlaced) return;
+    pointersPlaced = true;
+    for (const [from, to] of supplied.zeros) await emu.presetZeros(from, to);
+    for (const [slot, number] of supplied.pointers) await emu.presetPointer(slot, bufferAt(number));
+  };
+
   chips.append(button(pick('はじめから', 'Reset'), 'chip', start));
   chips.append(button(pick('1 命令進む', 'Step 1'), 'chip', async () => {
     if (!ensureReadyForRun()) return;
@@ -2726,11 +2861,12 @@ export function showDebugger(app, addr) {
     const controller = new AbortController();
     activeRun = controller;
     try {
+      await placePointers();
       const r = await emu.step({ signal: controller.signal });
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       status.textContent = r.text ? (pick('実行: ', 'Executed: ') + r.text) : '';
       if (r.reason || emu.stopped) {
-        const explained = explainEmulatorFault(r.code || emu.faultCode || emu.stopCode, r.reason || emu.stopped, emu);
+        const explained = explain(r.code || emu.faultCode || emu.stopCode, r.reason || emu.stopped);
         status.textContent = status.textContent ? (status.textContent + '\n' + explained) : explained;
       }
       render();
@@ -2748,13 +2884,14 @@ export function showDebugger(app, addr) {
     const controller = new AbortController();
     activeRun = controller;
     try {
+      await placePointers();
       for (let i = 0; i < 10 && !emu.stopped; i++) {
         if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
         await emu.step({ signal: controller.signal });
       }
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       status.textContent = emu.stopped
-        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped, emu)
+        ? explain(emu.faultCode || emu.stopCode, emu.stopped)
         : pick(emu.steps + ' 命令まで進みました。', 'Stepped to ' + emu.steps + ' instructions.');
       render();
     } catch (error) {
@@ -2772,17 +2909,20 @@ export function showDebugger(app, addr) {
     activeRun = controller;
     status.textContent = pick('走らせています…', 'Running…');
     try {
+      await placePointers();
       await emu.run(50000, (n) => {
         if (!controller.signal.aborted && sheet.root.isConnected) status.textContent = pick(n + ' 命令…', n + ' instructions…');
       }, { signal:controller.signal });
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       const summary = emu.stopped
-        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped, emu)
+        ? explain(emu.faultCode || emu.stopCode, emu.stopped)
         : pick('ブレークポイントで止まりました。', 'Stopped at a breakpoint.');
+      // A run that failed halfway has no return value: x0 is only what was in it.
+      const result = emu.stopCode === 'program-return' ? pick('戻り値 x0', 'return x0') : pick('停止時の x0', 'x0 at the stop');
       status.textContent = summary +
         pick(
-          '\n合計 ' + emu.steps + ' 命令、戻り値 x0 = ' + hexBig(emu.x[0]) + '（10 進で ' + emu.x[0].toString() + '）',
-          '\nTotal ' + emu.steps + ' instructions, return x0 = ' + hexBig(emu.x[0]) + ' (decimal ' + emu.x[0].toString() + ')',
+          '\n合計 ' + emu.steps + ' 命令、' + result + ' = ' + hexBig(emu.x[0]) + '（10 進で ' + emu.x[0].toString() + '）',
+          '\nTotal ' + emu.steps + ' instructions, ' + result + ' = ' + hexBig(emu.x[0]) + ' (decimal ' + emu.x[0].toString() + ')',
         );
       render();
     } catch (error) {
@@ -2865,7 +3005,10 @@ export function showDebugger(app, addr) {
   memWrap.append(memOut);
 
   function render() {
-    if (emu.faultCode) focusedArgIndex = suggestedArgument(emu);
+    if (emu.faultCode) {
+      const target = atStop();
+      focusedArgIndex = target?.kind === 'argument' && target.index < argInputs.length ? target.index : null;
+    }
     updatePreset();
     regTable.replaceChildren();
     const regs = emu.registerList();

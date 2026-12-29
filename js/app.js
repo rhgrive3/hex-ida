@@ -46,7 +46,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -122,6 +122,29 @@ function stagedCacheForProgram(cache, program) {
     ...cache,
     stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
     goalCandidatesSummary: [],
+  };
+}
+
+// REG-RELOAD-STAGES (tests/reload-resume.test.mjs): the edit record outlives an
+// app update and a failed checkpoint. Its "174,698 functions named, 1.2 million
+// calls" then described data that was not there, or that another version had
+// computed. A finished stage counts only when this version saved it and its
+// data came back; otherwise it runs again.
+function provenStagedCache(cache, app) {
+  if (!cache) return cache;
+  const restored = app._analysisRestore?.restored === true
+    && cache.analysisIdentity === app.analysisResume?.analysisIdentity;
+  const kept = {
+    names:restored && !!app.symbols?.functionCount,
+    strings:restored && Array.isArray(app.stringIndex),
+    callgraph:restored && !!app.program,
+  };
+  if (kept.names && kept.strings && kept.callgraph) return cache;
+  const stages = { ...cache.stages, goals:{ completed:false } };
+  for (const id of ['names', 'strings', 'callgraph']) if (!kept[id]) stages[id] = { completed:false };
+  return {
+    ...cache, stages, goalCandidatesSummary:[],
+    recoveredNamesSummary:kept.names ? cache.recoveredNamesSummary : null,
   };
 }
 
@@ -621,6 +644,7 @@ export class App {
     this.updateChrome();
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
+    this.startupRestoreReady = startupRestore;
     // REG-UI-GUIDE-ON-DEMAND (tests/ui/design-refresh.browser.mjs): on a fresh
     // profile the delayed sheet covered Open. Only Settings requests a replay.
     if (this.prefs.guideSeen === false) {
@@ -3349,7 +3373,13 @@ export class App {
         // for real binaries once staged indexing finishes, without opening a modal sheet.
         // Keep built-in sample sessions manual so sample UX/browser tests can drive
         // the explicit "Run automatic analysis" button cleanly.
-        if (!isCurrent() || signal?.aborted || this.sampleOpen || this.autoReport) return null;
+        if (!isCurrent() || signal?.aborted || this.sampleOpen) return null;
+        if (this.autoReport) {
+          if (!this.autoReport.fromStorage || this.autoReport.report?.wasmAnalysis) return null;
+          await this._rebuildRestoredStructure(isCurrent, signal);
+          // Withdrawn on the way: its inputs changed, so the whole report runs again.
+          if (!isCurrent() || signal?.aborted || this.autoReport) return null;
+        }
         const regions = this.store?.get?.('regions') || [];
         const file = this.backend?.file ?? this.store?.get?.('file') ?? null;
         if (!regions.length || !this.store?.get?.('fileInfo') || !file || typeof this.backend?.scanProgram !== 'function') return null;
@@ -3391,12 +3421,78 @@ export class App {
             }));
           } catch { recordFallback('app:catch_L2803'); /* non-fatal */ }
         }
-        try { this.scheduleDeltaSave?.(); } catch { recordFallback('app:catch_L2805'); /* non-fatal */ }
+        // REG-RELOAD-STAGES (tests/ui/reload-resume.browser.mjs): a reload within
+        // the 400 ms delay after the last stage lost the record of all four.
+        try { if (stageId === 'goals') void this.flushDeltaSave?.(); else this.scheduleDeltaSave?.(); } catch { recordFallback('app:catch_L2805'); /* non-fatal */ }
         if (stageId === 'names' || stageId === 'goals') {
           try { void this.persistAnalysisSession?.(); } catch { recordFallback('app:catch_L2807'); /* non-fatal */ }
         }
       },
     };
+  }
+
+  /** True while the class information behind a restored report is still being read again. */
+  classInfoPending() {
+    const entry = this.autoReport;
+    const staged = this.getAutoAnalysisState?.()?.staged;
+    return !!entry?.fromStorage && !entry.report?.wasmAnalysis
+      && staged?.overviewFailed !== true && staged?.status !== 'aborted';
+  }
+
+  /** Class trees for a report that came from storage. See restored-structure.js. */
+  async _rebuildRestoredStructure(isCurrent, signal) {
+    const announce = (name, detail) => {
+      if (typeof document !== 'undefined' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent(name, { detail }));
+    };
+    const stopped = () => !isCurrent() || signal?.aborted;
+    try {
+      const { rebuildReportStructure } = await import('./analysis/restored-structure.js');
+      if (stopped()) return;
+      // Objective-C and Swift classes take a second, the C++ trees about ten.
+      await this.ensureObjcIndex?.({ priority:'background', signal });
+      if (stopped()) return;
+      await this.ensureSwift?.({ priority:'background', signal });
+      if (stopped()) return;
+      announce('hex:auto-analysis-stage', { stage:'names', restored:true });
+      const wasmAnalysis = await rebuildReportStructure(this, { signal });
+      if (stopped() || !this.autoReport?.fromStorage) return;
+      this.autoReport.report.wasmAnalysis = wasmAnalysis;
+      this._syncAutoReportWasmAnalysis();
+    } catch (error) {
+      // The screens stop waiting once the pipeline has recorded the failure.
+      setTimeout(() => { if (isCurrent()) announce('hex:wasm-analysis-updated'); }, 0);
+      throw error;
+    }
+  }
+
+  /** Brings back the automatic report of the same binary, slice, app version and inputs. */
+  async restoreOverviewReport(binaryId, sliceIndex, epoch = this.backend.gen) {
+    const current = () => epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex;
+    if (this._analysisRestore?.restored !== true || this.autoReport || !current()) return false;
+    try {
+      const stored = await this.analysisResume.loadOverview(binaryId, sliceIndex);
+      if (!stored || !current() || stored.inputKey !== overviewInputKey(this)) return false;
+      const { adoptRestoredReport } = await import('./analysis/auto-report-identity.js');
+      if (!await adoptRestoredReport(this, stored, overviewInputKey)) return false;
+      this._savedOverviewStats = this.autoReport?.report?.stats ?? null;
+      if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('hex:auto-report-updated', {
+          detail: { snapshotId: this.autoReport?.snapshotId ?? null, automatic: true, restored: true },
+        }));
+      }
+      return true;
+    } catch {
+      recordFallback('app:restore_overview');
+      return false;
+    }
+  }
+
+  async _persistOverview(binaryId, sliceIndex) {
+    const stats = this.autoReport?.report?.stats;
+    // `stats` survives rebinding, so it says whether this report is already saved.
+    if (!stats || stats === this._savedOverviewStats) return;
+    const overview = storableOverview(this);
+    if (overview && await this.analysisResume.saveOverview?.(binaryId, sliceIndex, overview)) this._savedOverviewStats = stats;
   }
 
   _startV6AutoAnalysis(epoch, sliceIndex) {
@@ -3453,6 +3549,7 @@ export class App {
     }
     if (!binaryId || epoch !== this.backend?.gen || this.store.get('fileInfo') !== fileInfo || this.store.get('sliceIndex') !== sliceIndex) return false;
     try {
+      if (!fields || fields.includes('autoReport')) void this._persistOverview(binaryId, sliceIndex).catch(() => recordFallback('app:persist_overview'));
       return await this.analysisResume.save(binaryId, sliceIndex, captureAppAnalysisState(this, fields));
     } catch {
       return false;
@@ -3460,6 +3557,13 @@ export class App {
   }
 
   async restoreAnalysisSession(binaryId, sliceIndex, epoch = this.backend.gen) {
+    const outcome = this._analysisRestore = { epoch, sliceIndex, restored:false, reason:null };
+    outcome.restored = await this._restoreAnalysisState(binaryId, sliceIndex, epoch);
+    if (!outcome.restored) outcome.reason = this.analysisResume?.lastMiss ?? null;
+    return outcome.restored;
+  }
+
+  async _restoreAnalysisState(binaryId, sliceIndex, epoch) {
     if (Boolean(this._isEphemeralMode?.()) || !binaryId || !Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return false;
     try {
       const snapshot = await this.analysisResume.load(binaryId, sliceIndex);
@@ -3471,6 +3575,20 @@ export class App {
     } catch {
       await this.analysisResume.delete(binaryId, sliceIndex).catch(() => false);
       return false;
+    }
+  }
+
+  /** Says what came back, so redone or unfinished analysis is not taken for a finished one. */
+  _announceAnalysisRestore(restored) {
+    if (restored) {
+      const stages = this.getAutoAnalysisState()?.staged?.stages;
+      const finished = !!stages && Object.values(stages).every(stage => stage.status === 'done');
+      toast(finished
+        ? pick('前回の解析結果を復元しました', 'Restored the previous analysis results')
+        : pick('前回の解析の続きから始めます', 'Continuing the previous analysis'));
+    } else if (this._analysisRestore?.reason === 'version') {
+      toast(pick('アプリが更新されたので、解析をやり直します。名前やメモは残っています。',
+        'The app was updated, so the analysis runs again. Your names and notes are kept.'));
     }
   }
 
@@ -3486,7 +3604,7 @@ export class App {
     try {
       const saved = await this.analysisResume.loadLastFile();
       if (!saved?.file || blocked()) return false;
-      await this.openFile(saved.file, { restored:true });
+      await this.openFile(saved.file, { restored:true, sliceIndex:saved.sliceIndex });
       return !!this.store.get('fileInfo');
     } catch {
       return false;
@@ -3894,6 +4012,7 @@ export class App {
       || this.router?.currentPath
       || (typeof window !== 'undefined' && window.location?.hash ? window.location.hash.replace(/^#/, '') : null)
       || null;
+    const staged = this.v6?.exportStagedAutoAnalysisCache?.() ?? null;
     const resume = {
       lastAddress: currentAddress,
       lastFunction: currentFn,
@@ -3908,7 +4027,7 @@ export class App {
       explorerSort: this.uiResume?.explorerSort || 'address',
       explorerHideLibrary: this.uiResume?.explorerHideLibrary !== false,
       lastFunctionTab: this.uiResume?.lastFunctionTab ?? null,
-      stagedAutoAnalysis: this.v6?.exportStagedAutoAnalysisCache?.() ?? null,
+      stagedAutoAnalysis: staged ? { ...staged, analysisIdentity:this.analysisResume?.analysisIdentity ?? null } : null,
     };
     return {
       format: 'hex-delta-session',
@@ -4229,7 +4348,9 @@ export class App {
       // once, but warn before editing and keep pagehide from overwriting it.
       if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
       if (!saved) return null;
-      const stagedAutoAnalysis = stagedCacheForProgram(saved.resume?.stagedAutoAnalysis, this.program);
+      const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
+      const stagedAutoAnalysis = stagedCacheForProgram(
+        opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
       const record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
@@ -4589,7 +4710,10 @@ export class App {
       if (info.slices.length) {
         sliceIndex=info.slices.findIndex((entry)=>entry.info && entry.info.isArm64);
         if (sliceIndex < 0) sliceIndex=info.slices.findIndex((entry)=>entry.info);
+        // A reload of a fat binary must not move the reader to another slice.
+        if (restoredOpen && Number.isSafeInteger(opts.sliceIndex) && info.slices[opts.sliceIndex]?.info) sliceIndex = opts.sliceIndex;
       }
+      this._analysisRestore = null;
       this._resetDeltaReadiness();
       this.noteAttachController?.abort();
       this.clearUndoHistory();
@@ -4658,9 +4782,11 @@ export class App {
         try { await this.restoreDeltaSession(openEpoch, sliceIndex); } catch (error) { this._reportRestoreError(error); }
       }
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
+      if (!sampleOpen && restored) await this.restoreOverviewReport?.(binaryId, sliceIndex, openEpoch);
+      if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       this._startV6AutoAnalysis(openEpoch, sliceIndex);
       if (!restored && !sampleOpen && !ephemeralMode) void this.persistAnalysisSession(['symbols']);
-      if (restored && restoredOpen) toast(pick('前回の解析結果を復元しました', 'Restored the previous analysis results'));
+      if (!sampleOpen) this._announceAnalysisRestore(restored);
       return restored;
     }).catch(() => false);
     if (info.warnings && info.warnings.length) toast(friendlyWarning(info.warnings[0]));
@@ -5330,9 +5456,12 @@ export class App {
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
       let restored = false;
       try { restored = await this.restoreAnalysisSession(binaryId, index, epoch); } catch { recordFallback('app:catch_L4433'); /* non-fatal */ }
+      if (!this.sampleOpen && !this._isEphemeralMode?.()) void this.analysisResume.updateLastFileMeta?.({ sliceIndex:index }).catch(() => {});
       if (!this.sampleOpen) {
         try { await this.restoreDeltaSession(epoch, index); } catch { recordFallback('app:catch_L4435'); /* non-fatal */ }
       }
+      if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
+      if (!this.sampleOpen && restored) await this.restoreOverviewReport?.(binaryId, index, epoch);
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
       this._startV6AutoAnalysis(epoch, index);
       if (!restored) void this.persistAnalysisSession(['symbols']);
