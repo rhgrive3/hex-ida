@@ -1,4 +1,3 @@
-import { toBigIntAddress as toBigIntOrNull } from '../core/address.js';
 /**
  * Evidence-card aggregator and semantic function namer (Track T4).
  *
@@ -25,6 +24,8 @@ const MAX_CRYPTO_TYPES = 12;
 const MAX_CALLER_OWNERS = 8;
 const MAX_CALLERS_PER_CALLEE = 32;
 
+const HEX_VA_RE = /^0[xX][0-9a-fA-F]+$/;
+const DEC_VA_RE = /^[0-9]+$/;
 
 const LOW_CONFIDENCE_LABEL_JA = '役割未確定の処理';
 const EMPTY_ARR = Object.freeze([]);
@@ -563,6 +564,25 @@ const SINGLETON_WRITE_TAGS = new Set([
   'rmw_field',
   'rmw_write',
 ]);
+
+function toBigIntOrNull(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return null;
+    if (!HEX_VA_RE.test(s) && !DEC_VA_RE.test(s)) return null;
+    try {
+      const b = BigInt(s);
+      return b >= 0n ? b : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 function nowMs() {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
