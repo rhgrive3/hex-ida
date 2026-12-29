@@ -502,6 +502,12 @@ const GENERIC_CLASS_SEGMENTS = new Set([
 const SUBJECT_PREFILTER_RE = /(?:coin|gem|diamond|crystal|jewel|stone|orb|gold|money|currency|wallet|cash|credit|stamina|energy|vitality|actionpoint|hp|health|hitpoint|life|mp|mana|magicpoint|damage|attack|atk|combat|weapon|skill|defense|def|armor|shield|score|point|exp|experience|level|rank|gacha|lottery|summon|loot|drop|reward|bonus|present|gift|shop|store|purchase|iap|billing|receipt|payment|product|item|inventory|bag|equip|deck|card|unit|character|chara|hero|quest|stage|mission|battle|dungeon|event|raid|arena|pvp|player|user|account|profile|member|save|storage|pref|cache|database|sqlite|archive|file|crypto|cipher|aes|sha|hmac|hash|key|token|auth|session|login|oauth|jwt|cheat|tamper|integrity|jailbreak|rootcheck|detect|guard|protect|network|http|socket|packet|request|response|api|server|sync|download|upload|audio|sound|bgm|voice|music|mixer|ui|view|window|dialog|popup|modal|button|menu|screen|hud|scene|canvas|render|ad|admob|applovin|ironsource|unityads|analytics|telemetry|tracking|firebase|adjust|appsflyer)/i;
 const CRYPTO_PREFILTER_RE = /(?:crypto|aes|sha|hmac|md5|chacha|pbkdf|rsa|cccrypt|evp_|seckey|crc32|checksum|iv1,|cd1,)/i;
 
+// REG-NAME-LOOSE-TOPIC (tests/wasm-auto-tree.test.mjs): bainary-test 0x100468ea8
+// (SkillRhgr) counts a timer down and was updateCombatDamage with high
+// confidence; battlecats ADJUserDefaults was savePlayer. The words of a `loose`
+// row have other meanings in a class name (skill, store, user, session), so its
+// topic is a guess and the name at most medium. loose_topics in auto_tree.cpp
+// is the same set.
 const SUBJECT_DICTIONARY = [
   { re: /\bcoin(?:s)?\b/i, ja: 'コイン', en: 'Coin' },
   { re: /\b(?:gem|gems|diamond|crystal|jewel|stone|orb)(?:s)?\b/i, ja: '課金石', en: 'Gem' },
@@ -509,21 +515,21 @@ const SUBJECT_DICTIONARY = [
   { re: /\b(?:stamina|energy|vitality|actionpoint)\b/i, ja: 'スタミナ', en: 'Stamina' },
   { re: /\b(?:hp|health|hitpoint|life)\b/i, ja: '体力', en: 'Health' },
   { re: /\b(?:mp|mana|magicpoint)\b/i, ja: 'MP', en: 'Mana' },
-  { re: /\b(?:damage|attack|atk|combat|weapon|skill)\b/i, ja: '戦闘・ダメージ', en: 'CombatDamage' },
-  { re: /\b(?:defense|def|armor|shield)\b/i, ja: '防御ステータス', en: 'Defense' },
-  { re: /\b(?:score|point|points|exp|experience|level|rank)\b/i, ja: 'スコア・成長値', en: 'Score' },
-  { re: /\b(?:gacha|lottery|summon|loot|drop|reward|bonus|present|gift)\b/i, ja: 'ガチャ・報酬', en: 'Reward' },
-  { re: /\b(?:shop|store|purchase|iap|billing|receipt|payment|product)\b/i, ja: '課金・ショップ', en: 'Purchase' },
-  { re: /\b(?:item|inventory|bag|equip|equipment|deck|card|unit|character|chara|hero)\b/i, ja: 'アイテム・編成', en: 'Inventory' },
-  { re: /\b(?:quest|stage|mission|battle|dungeon|event|raid|arena|pvp)\b/i, ja: 'クエスト・バトル', en: 'Battle' },
-  { re: /\b(?:player|user|account|profile|member)\b/i, ja: 'プレイヤー情報', en: 'Player' },
-  { re: /\b(?:save|savedata|storage|pref|prefs|preference|cache|database|sqlite|archive|file)\b/i, ja: 'セーブデータ', en: 'SaveData' },
-  { re: /\b(?:crypto|cipher|aes|sha|hmac|hash|key|token|auth|session|login|oauth|jwt)\b/i, ja: '暗号・認証データ', en: 'CryptoAuth' },
-  { re: /\b(?:cheat|anticheat|tamper|integrity|jailbreak|rootcheck|detect|guard|protect)\b/i, ja: '改ざん検知', en: 'Integrity' },
-  { re: /\b(?:network|http|https|socket|packet|request|response|api|server|sync|download|upload)\b/i, ja: '通信データ', en: 'Network' },
+  { re: /\b(?:damage|attack|atk|combat|weapon|skill)\b/i, ja: '戦闘・ダメージ', en: 'CombatDamage', loose: true },
+  { re: /\b(?:defense|def|armor|shield)\b/i, ja: '防御ステータス', en: 'Defense', loose: true },
+  { re: /\b(?:score|point|points|exp|experience|level|rank)\b/i, ja: 'スコア・成長値', en: 'Score', loose: true },
+  { re: /\b(?:gacha|lottery|summon|loot|drop|reward|bonus|present|gift)\b/i, ja: 'ガチャ・報酬', en: 'Reward', loose: true },
+  { re: /\b(?:shop|store|purchase|iap|billing|receipt|payment|product)\b/i, ja: '課金・ショップ', en: 'Purchase', loose: true },
+  { re: /\b(?:item|inventory|bag|equip|equipment|deck|card|unit|character|chara|hero)\b/i, ja: 'アイテム・編成', en: 'Inventory', loose: true },
+  { re: /\b(?:quest|stage|mission|battle|dungeon|event|raid|arena|pvp)\b/i, ja: 'クエスト・バトル', en: 'Battle', loose: true },
+  { re: /\b(?:player|user|account|profile|member)\b/i, ja: 'プレイヤー情報', en: 'Player', loose: true },
+  { re: /\b(?:save|savedata|storage|pref|prefs|preference|cache|database|sqlite|archive|file)\b/i, ja: 'セーブデータ', en: 'SaveData', loose: true },
+  { re: /\b(?:crypto|cipher|aes|sha|hmac|hash|key|token|auth|session|login|oauth|jwt)\b/i, ja: '暗号・認証データ', en: 'CryptoAuth', loose: true },
+  { re: /\b(?:cheat|anticheat|tamper|integrity|jailbreak|rootcheck|detect|guard|protect)\b/i, ja: '改ざん検知', en: 'Integrity', loose: true },
+  { re: /\b(?:network|http|https|socket|packet|request|response|api|server|sync|download|upload)\b/i, ja: '通信データ', en: 'Network', loose: true },
   { re: /\b(?:audio|sound|bgm|voice|music|mixer)\b/i, ja: '音声', en: 'Audio' },
-  { re: /\b(?:ui|view|window|dialog|popup|modal|button|menu|screen|hud|scene|canvas|render)\b/i, ja: '画面UI', en: 'UiView' },
-  { re: /\b(?:ad|ads|admob|applovin|ironsource|unityads|analytics|telemetry|tracking|firebase|adjust|appsflyer)\b/i, ja: '広告・計測SDK', en: 'Analytics' },
+  { re: /\b(?:ui|view|window|dialog|popup|modal|button|menu|screen|hud|scene|canvas|render)\b/i, ja: '画面UI', en: 'UiView', loose: true },
+  { re: /\b(?:ad|ads|admob|applovin|ironsource|unityads|analytics|telemetry|tracking|firebase|adjust|appsflyer)\b/i, ja: '広告・計測SDK', en: 'Analytics', loose: true },
 ];
 
 const ROLE_FOLDER_SUBJECTS = new Map([
@@ -1226,7 +1232,7 @@ function extractSubject(ownerClass, folderPath, ownStrings, apiCalls, large = fa
           .replace(/[_-]+/g, ' ');
         for (let j = 0; j < SUBJECT_DICTIONARY.length; j += 1) {
           if (SUBJECT_DICTIONARY[j].re.test(tokenized)) {
-            return { ja: SUBJECT_DICTIONARY[j].ja, en: SUBJECT_DICTIONARY[j].en, raw: seg };
+            return { ja: SUBJECT_DICTIONARY[j].ja, en: SUBJECT_DICTIONARY[j].en, raw: seg, loose: SUBJECT_DICTIONARY[j].loose };
           }
         }
       }
@@ -1355,11 +1361,15 @@ function decideActions(ownStrings, apiCalls, cryptoTypes, ownCrypto, hinted, wri
   if (inText(PURCHASE_RE)) emit(ACTION_PURCHASE, inCalls(PURCHASE_RE));
   if (verify) emit(ACTION_VERIFY, ownCrypto || inCalls(VERIFY_RE));
   if (cryptoTypes.length && ownCrypto && ((!save && !verify) || inText(ENCRYPT_RE)))
-    emit(ACTION_CRYPTO, hinted || inCalls(ENCRYPT_RE));
+    emit(ACTION_CRYPTO, hinted || inCalls(ENCRYPT_RE)
+      || extractCryptoTypes(null, null, EMPTY_ARR, EMPTY_ARR, apiCalls).length > 0);
   if (save) emit(ACTION_SAVE, inCalls(SAVE_RE));
   else {
-    if ((!large && (changed || writes)) || inText(MUTATE_RE))
-      emit(rmwInfo?.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE, rmwInfo?.clamped || inCalls(MUTATE_RE));
+    const state = changed || writes, told = inText(MUTATE_RE);
+    // A changed value and a text that names the change agree.
+    if ((!large && state) || told)
+      emit(rmwInfo?.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE,
+        rmwInfo?.clamped || inCalls(MUTATE_RE) || (state && told));
     if (inText(LOAD_RE)) emit(ACTION_LOAD, inCalls(LOAD_RE));
   }
   if (inText(NETWORK_RE)) emit(ACTION_NETWORK, inCalls(NETWORK_RE));
@@ -1983,7 +1993,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
       ? getOwnerSubject(ownerClass)
       : extractSubject(ownerClass, folderPath, ownStrings, apiCalls, large);
     let confidence;
-    if (ownerClass && strong) {
+    if (ownerClass && strong && !subject.loose) {
       confidence = 'high';
       highCount += 1;
     } else if (known && (ownerClass || actions.length || subject !== DEFAULT_DATA_SUBJECT)) {

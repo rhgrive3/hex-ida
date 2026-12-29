@@ -2105,11 +2105,27 @@ test('REG-NAME-CONFIDENCE: a large function is not named after one of its subjec
     { rmw: [{ clamped: true }] }, { rmw: [{ clamped: true }], size: 0x9000n },
     { apis: ['_fwrite'], size: 0x9000n }, { apis: ['_fwrite'], size: 0xfffn },
     { owner: null, strings: ['hp', 'battle', 'coin'] },
+    { rmw: [{}], strings: ['wallet_add_coins'] }, { strings: ['wallet_add_coins'] }, { apis: ['CC_SHA256'] },
   ]).map(brief);
   assert.deepEqual(names[0], [null, 'low']);
   assert.equal(names[1][1], 'medium', 'without a class the subject is only suggested');
   assert.deepEqual(names.slice(2), [['updateCurrency', 'high'], ['methodOfWallet', 'medium'],
-    ['saveCurrency', 'medium'], ['saveCurrency', 'high'], [null, 'low']]);
+    ['saveCurrency', 'medium'], ['saveCurrency', 'high'], [null, 'low'],
+    ['updateCurrency', 'high'], ['updateCurrency', 'medium'], ['transformCryptoCurrency', 'high']],
+  'a text and a change that agree, the text alone, a call');
+});
+
+test('REG-NAME-LOOSE-TOPIC: a topic guessed from a class word is not high', () => {
+  // SkillRhgr853 counts a timer down (bainary-test 0x100468ea8), ADJUserDefaults
+  // holds SDK settings, UICKeyChainStore is no shop. One word for each topic row.
+  const loose = ['SkillRhgr853', 'ShieldBox', 'LevelLabel', 'DropShadow', 'UICKeyChainStore', 'CardCell', 'EventBus',
+    'ADJUserDefaults', 'FileLock', 'NetworkURLSession', 'LayoutGuard', 'RequestBuilder', 'ViewModel', 'AdBreak'];
+  const exact = ['CoinBox', 'GemBox', 'WalletBox', 'StaminaBox', 'HpBox', 'ManaBox', 'SoundBox', 'BossDondoro'];
+  const names = namesOf([...loose, ...exact].map(owner => ({ owner, rmw: [{ clamped: true }] }))).map(brief);
+  for (const [i, [name, confidence]] of names.entries()) {
+    assert.match(name, /^update/);
+    assert.equal(confidence, i < loose.length ? 'medium' : 'high', [...loose, ...exact][i]);
+  }
 });
 
 test('REG-NAME-UNIT-STEP: releasing a shared object is not an update', () => {

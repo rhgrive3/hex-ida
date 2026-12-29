@@ -764,6 +764,9 @@ struct Proof {
 // function's own calls match, then two marks for direct crypto evidence.
 constexpr U own_crypto=1u<<16, hinted_crypto=1u<<17;
 constexpr U large_function=4; // KiB, about 1,000 instructions
+// REG-NAME-LOOSE-TOPIC: the `loose` rows of SUBJECT_DICTIONARY, whose topic is
+// a guess (SkillRhgr counts a timer, it was updateCombatDamage).
+constexpr U loose_topics=0x1bffc0;
 static_assert(sizeof(Proof)==96);
 bool decide(U* p,U words,U n) {
   if (words<4 || n>(words-4)/24) return false;
@@ -808,7 +811,9 @@ bool decide(U* p,U words,U n) {
         emit(3,calls&(16|hinted_crypto));
       if (save) emit(4,calls&4);
       else {
-        if ((state && !large) || (mask&512)) emit(r.clamped ? 5 : 6,r.clamped || (calls&512));
+        // A changed value and a text that names the change agree.
+        if ((state && !large) || (mask&512))
+          emit(r.clamped ? 5 : 6,r.clamped || (calls&512) || (state && (mask&512)));
         if (mask&8) emit(7,calls&8);
       }
       if (mask&32) emit(8,calls&32);
@@ -818,7 +823,8 @@ bool decide(U* p,U words,U n) {
     const bool strong=used[1];
     r.first=actions[strong][0];
     r.second=actions[strong][1];
-    r.confidence=!first && !named && !role ? 0 : r.owner && strong ? 2 :
+    r.confidence=!first && !named && !role ? 0 :
+      r.owner && strong && !(r.subject_id && (loose_topics>>(r.subject_id-1)&1)) ? 2 :
       r.owner || r.first || r.subject_id || r.subject_source==2 ? 1 : 0;
     ++p[r.confidence];
     r.direct=!empty?0:r.owner && r.confidence==1?2:1;
@@ -978,7 +984,8 @@ bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids,bool shar
         pool=data+start;
       }
       if (j>r.strings) direct|=data[id+2]&0x3ff;
-      if (j && data[id]) direct|=own_crypto;
+      // A call with a crypto marker (CC_SHA256) shows that action itself.
+      if (j && data[id]) direct|=j>r.strings ? own_crypto|16u : own_crypto;
       for (U k=0;k<data[id];++k) add(data[id+3+k]);
     }
     for (U j=0;j<r.pool && r.siblings<12;++j) {
