@@ -92,10 +92,17 @@ const STRUCTURAL_REASONS = {
 
 // REG-STATE-KEY-NOTE (tests/state-key-rank.test.mjs): the service noted that the
 // evidence from stored values was cut or missing, and no screen said so.
-/** What the notes of a ranking say about stored-value evidence, or ''. */
+/** What the notes of a ranking say about the steps behind it, or ''. A failed
+ * step does not hide what another one skipped (REG-PARTIAL-REASON). */
 export function storedValueNote(notes, gaps = null) {
-  if (notes?.includes('pinpoint-failed')) return pick('値の特定に失敗した手順あり（もう一度お試しください）', 'A step of the value search failed (try again)');
-  if (notes?.includes('threshold-shape-failed')) return pick('数値の表からの手がかりは取得できず', 'Hints from number tables unavailable');
+  return [
+    notes?.includes('pinpoint-failed') && pick('値の特定に失敗した手順あり（もう一度お試しください）', 'A step of the value search failed (try again)'),
+    notes?.includes('threshold-shape-failed') && pick('数値の表からの手がかりは取得できず', 'Hints from number tables unavailable'),
+    stateKeyNote(notes, gaps),
+  ].filter(Boolean).join(pick('、', '; '));
+}
+
+function stateKeyNote(notes, gaps) {
   if (notes?.includes('state-keys-failed')) return pick('保存値からの手がかりは取得できず', 'Stored-value hints unavailable');
   if (!notes?.includes('state-keys-partial')) return '';
   const base = pick('保存値からの手がかりは一部のみ', 'Stored-value hints are partial');

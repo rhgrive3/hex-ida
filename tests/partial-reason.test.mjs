@@ -25,6 +25,11 @@ test('REG-PARTIAL-REASON: the stored-value note states each amount that was left
     // Gaps alone cannot turn a finished scan into a partial one, or hide a failed one.
     assert.equal(storedValueNote([], { rows:9 }), '');
     assert.equal(storedValueNote(['state-keys-failed'], { rows:9 }), storedValueNote(['state-keys-failed']));
+    // A failed step does not hide the amounts another one skipped.
+    for (const failure of ['pinpoint-failed', 'threshold-shape-failed']) {
+      const both = storedValueNote([failure, ...NOTES], { rows:971 });
+      assert.ok(both.startsWith(storedValueNote([failure])) && both.endsWith(storedValueNote(NOTES, { rows:971 })), both);
+    }
   });
 });
 

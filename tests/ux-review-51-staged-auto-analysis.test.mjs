@@ -1622,6 +1622,7 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   };
   const failed = await rerun(async () => { throw Object.assign(new Error('auto_merge_calls'), { code: 'AUTO_WASM_REQUIRED' }); });
   assert.equal(failed.overviewFailed, true);
+  assert.equal(failed.overviewFailure, 'AUTO_WASM_REQUIRED');
   assert.equal(failed.overviewRunning, false);
   assert.equal(failed.status, 'done');
   assert.equal(failed.recoveredNamesSummary.named, 2);

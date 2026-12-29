@@ -5180,21 +5180,23 @@ export class App {
           }
         };
         const { createPointerWindowResolver } = await import('./apple/pointer-window.js');
+        const pointers = createPointerWindowResolver({
+          read,
+          resolveMany:request => this.backend.resolvePointers(request, slice),
+          resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
+          importOne:async (raw, context) => this.backend.resolvePointerImport?.(raw, { ...context, sliceIndex:slice }) ?? null,
+          boundsOf:(address) => {
+            const region = localRegions.find((r) => address >= r.vmAddr && address < r.vmEnd);
+            return region ? { start:region.vmAddr, end:region.vmEnd } : null;
+          },
+          pointerBytes:/^arm64_32$/i.test(this.store.get('architecture') || '') ? 4 : 8,
+        });
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,
           // Stale pointer results are discarded by the isCurrent() check after the build.
-          resolvePointer:createPointerWindowResolver({
-            read,
-            resolveMany:request => this.backend.resolvePointers(request, slice),
-            resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
-            boundsOf:(address) => {
-              const region = localRegions.find((r) => address >= r.vmAddr && address < r.vmEnd);
-              return region ? { start:region.vmAddr, end:region.vmEnd } : null;
-            },
-            pointerBytes:/^arm64_32$/i.test(this.store.get('architecture') || '') ? 4 : 8,
-          }),
-          resolveImport:(raw,context)=>this.backend.resolvePointerImport?.(raw,{...context,sliceIndex:slice}) ?? null,
+          resolvePointer:pointers.resolve,
+          resolveImport:pointers.importName,
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),

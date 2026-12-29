@@ -607,7 +607,9 @@ function indexSummary(app) {
     if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     } else if (staged.overviewFailed && !app.autoReport) {
-      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('失敗（再実行できます）', 'Failed (you can run it again)') });
+      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: staged.overviewFailure === 'AUTO_WASM_REQUIRED'
+        ? text('失敗（必要なWASM処理が動きませんでした。ページを再読み込みしてください）', 'Failed (a required WASM operation did not run; reload the page)')
+        : text('失敗（再実行できます）', 'Failed (you can run it again)') });
     }
     const file = app.store?.get?.('fileInfo');
     const architecture = app.store?.get?.('architecture');

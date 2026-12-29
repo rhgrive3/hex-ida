@@ -589,16 +589,25 @@ async function resolvePointers(msg, signal) {
   const { addresses, raws } = msg;
   if (!image || !(addresses instanceof BigUint64Array) || !(raws instanceof BigUint64Array)
     || addresses.length !== raws.length || raws.length > 4096) return null;
-  const selected = await pointerImageForSlice(msg.sliceIndex, signal);
-  if (!selected || selected.format !== 'macho') return null;
+  const opened = await pointerImageForSlice(msg.sliceIndex, signal);
+  if (!opened || opened.format !== 'macho') return null;
+  // As in resolvePointer: a block must not answer from chains that were cut.
+  const selected = await completePointerImage(opened, msg.sliceIndex, signal);
   const resolved = new Uint8Array(raws.length), targets = new BigUint64Array(raws.length);
+  /** @type {[number, string][]} */
+  const imports = [];
   for (let i = 0; i < raws.length; i++) {
     const target = resolveMachOPointer(selected, raws[i], { address: addresses[i] });
-    if (target == null) continue;
+    if (target == null) {
+      // A word bound to an import never has a target of its own.
+      const name = machOPointerImport(selected, raws[i], { address: addresses[i] });
+      if (name) imports.push([i, name]);
+      continue;
+    }
     resolved[i] = 1;
     targets[i] = target;
   }
-  return { resolved, targets, __transfer: [resolved.buffer, targets.buffer] };
+  return { resolved, targets, imports, __transfer: [resolved.buffer, targets.buffer] };
 }
 
 function setRegions(list) {

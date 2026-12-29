@@ -225,6 +225,7 @@ function makeInitialStagedState(initialStatus = AUTO_ANALYSIS_STATUS.IDLE) {
     restoredFromCache: false,
     overviewRunning: false,
     overviewFailed: false,
+    overviewFailure: null,
     stages: {
       names: {
         status: initialStatus,
@@ -287,6 +288,7 @@ function cloneStagedState(staged) {
     restoredFromCache: Boolean(staged.restoredFromCache),
     overviewRunning: Boolean(staged.overviewRunning),
     overviewFailed: Boolean(staged.overviewFailed),
+    overviewFailure: staged.overviewFailure ?? null,
     stages: {
       names: { ...staged.stages.names },
       strings: { ...staged.stages.strings },
@@ -4157,12 +4159,15 @@ export class V6Workbench {
       this._emitAutoAnalysisUpdate();
       try {
         await providers.runAutoOverview({ signal });
-      } catch {
-        recordFallback('v6-workbench:auto_overview_error');
+      } catch (error) {
+        recordFallback('v6-workbench:auto_overview_error', error);
         // REG-OVERVIEW-FAILURE (tests/ux-review-51-staged-auto-analysis.test.mjs):
         // YWP failed here and Results looked as if nothing had run. A stop
         // for a new file or by the user is not a failure.
-        if (isStillCurrent()) staged.overviewFailed = true;
+        if (isStillCurrent()) {
+          staged.overviewFailed = true;
+          staged.overviewFailure = String(error?.code ?? error?.reason ?? error?.name ?? 'unknown').slice(0, 80);
+        }
       } finally {
         if (gen === this._autoGen) {
           staged.overviewRunning = false;
