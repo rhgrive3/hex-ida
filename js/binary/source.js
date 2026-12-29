@@ -203,6 +203,22 @@ export function asByteSource(input, options = {}) {
   throw new TypeError('Expected bytes, Blob/File, or an object with size and async read(offset, length)');
 }
 
+// #5896, #6129 and REG-ELF-PREFETCH-READS (tests/performance/large-file-stability.test.mjs).
+// A table may span thousands of pages. Copy each directly into the result so
+// assembling the last page never requires retaining all previous inputs.
+export async function readBoundedRange(source, offset, length, signal, limit = source.maxReadLength) {
+  if (!Number.isSafeInteger(limit) || limit <= 0 || length <= limit) {
+    return source.readExactly(offset, length, { signal });
+  }
+  throwIfAborted(signal);
+  const out = new Uint8Array(length);
+  for (let done = 0; done < length; done += limit) {
+    const take = Math.min(limit, length - done);
+    out.set(await source.readExactly(offset + BigInt(done), take, { signal }), done);
+  }
+  return out;
+}
+
 export async function readExactly(source, offset, length, options = {}) {
   return asByteSource(source).readExactly(offset, length, options);
 }

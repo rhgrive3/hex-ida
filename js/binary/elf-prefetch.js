@@ -1,3 +1,4 @@
+import { readBoundedRange } from './source.js';
 import { ByteView } from './reader.js';
 
 const SHT_SYMTAB = 2;
@@ -58,27 +59,6 @@ function vaToOffset(segments, va, size = 1) {
   return null;
 }
 
-async function readBoundedRange(source, offset, length, signal, maxChunk = null) {
-  let limit = Number(source.maxReadLength);
-  if (maxChunk != null && Number.isSafeInteger(maxChunk) && maxChunk > 0) {
-    limit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, maxChunk) : maxChunk;
-  }
-  if (!Number.isSafeInteger(limit) || limit <= 0 || length <= limit) {
-    return source.readExactly(offset, length, { signal });
-  }
-  const chunks = [];
-  let done = 0;
-  while (done < length) {
-    const take = Math.min(limit, length - done);
-    chunks.push(await source.readExactly(offset + BigInt(done), take, { signal }));
-    done += take;
-  }
-  const out = new Uint8Array(length);
-  let at = 0;
-  for (const chunk of chunks) { out.set(chunk, at); at += chunk.byteLength; }
-  return out;
-}
-
 export async function prefetchELFRanges(source, prefix, options = {}) {
   const signal = options.signal;
   const maxCachedBytes = options.maxCachedBytes ?? 64 * 1024 * 1024;
@@ -95,9 +75,13 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     preloadedChunks.push({ offset: 0n, bytes: prefix });
   }
   const readChunk = async (off, len, { recordPreload = true } = {}) => {
-    if (readsUsed >= maxPrefetchReads) throw new Error('ELF prefetch read budget exceeded');
+    // REG-ELF-PREFETCH-READS (tests/performance/large-file-stability.test.mjs):
+    // a 256 KiB table on a 64-byte source took 4096 reads against a budget
+    // of four. Reserve all physical reads before allocating or starting it.
+    const pages = Math.ceil(len / maxReadLimit);
+    if (pages > maxPrefetchReads - readsUsed) throw new Error('ELF prefetch read budget exceeded');
     if (len > 0 && metaBytesRead + len > maxCachedBytes) throw new Error('ELF prefetch byte budget exceeded');
-    readsUsed++;
+    readsUsed += pages;
     metaBytesRead += len;
     const bytes = await readBoundedRange(source, off, len, signal, maxReadLimit);
     if (recordPreload && bytes.byteLength > 0) {
@@ -288,6 +272,12 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
   // Parse PT_DYNAMIC if present
   let dynamicSegment = segments.find((s) => s.type === PT_DYNAMIC && s.filesz > 0n);
   let dynamicBytes = null;
+  // REG-ELF-DYNAMIC (tests/performance/large-file-stability.test.mjs):
+  // Prefetch uses only the first occurrence of these tags. Even a 10 MiB
+  // dynamic table with every tag distinct needs only this many entries.
+  const wantedTags = new Set([DT_GNU_HASH, DT_HASH, DT_SYMTAB, DT_STRTAB, DT_STRSZ,
+    DT_RELA, DT_RELASZ, DT_REL, DT_RELSZ, DT_JMPREL, DT_PLTRELSZ, DT_RELR, DT_RELRSZ,
+    DT_VERSYM, DT_VERNEED, DT_VERDEF]);
   const tags = new Map();
   if (dynamicSegment && dynamicSegment.offset + dynamicSegment.filesz <= source.size) {
     const dynSize = toSafeNumber(dynamicSegment.filesz);
@@ -297,15 +287,15 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
       const entSize = bits === 64 ? 16 : 8;
       for (let p = 0; p + entSize <= dynSize; p += entSize) {
         const tag = bits === 64 ? dr.i64(p) : BigInt(dr.i32(p));
-        const val = bits === 64 ? dr.u64(p + 8) : BigInt(dr.u32(p + 4));
-        if (tag === DT_NULL) break;
-        if (!tags.has(tag)) tags.set(tag, []);
-        tags.get(tag).push(val);
+        if (tag === DT_NULL || !wantedTags.size) break;
+        if (wantedTags.delete(tag)) {
+          tags.set(tag, bits === 64 ? dr.u64(p + 8) : BigInt(dr.u32(p + 4)));
+        }
       }
     }
   }
 
-  const one = (tag) => tags.get(tag)?.[0] ?? null;
+  const one = (tag) => tags.get(tag) ?? null;
 
   // Collect candidate file ranges with priority
   // Priority order:

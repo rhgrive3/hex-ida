@@ -76,6 +76,10 @@ function storeBinaryBounded(id, bytes) {
     recordFallback('engine_worker:binary_store_size_limit');
     throw new RangeError(`binary.load payload (${bytes.byteLength} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
   }
+  // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
+  // direct RPC callers can also supply a 3-byte window into a large file.
+  // Own exactly the charged bytes before replacing any existing entry.
+  if (bytes.buffer.byteLength !== bytes.byteLength) bytes = new Uint8Array(bytes);
   const existing = binaryStore.get(id);
   if (existing) {
     binaryStoreBytes = Math.max(0, binaryStoreBytes - existing.byteLength);

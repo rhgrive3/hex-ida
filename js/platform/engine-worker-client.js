@@ -385,10 +385,12 @@ export function createEngineClient({
     // Snapshot retained bytes; the caller may later mutate or transfer its view.
     // Only the non-retained path transfers the caller's buffer to the Worker.
     const snapshot = retainForRespawn ? new Uint8Array(view) : null;
-    const transfer = !snapshot && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
-      ? [view.buffer]
-      : [];
-    return runBinaryMutation(id, 'binary.load', { binaryId: id, bytes: snapshot ?? view }, transfer, snapshot);
+    // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
+    // structured clone copies the entire backing buffer of a subarray. Transfer
+    // an owned window instead, leaving the caller's other file ranges intact.
+    const payload = snapshot ?? (view.byteLength === view.buffer.byteLength ? view : new Uint8Array(view));
+    const transfer = snapshot ? [] : [payload.buffer];
+    return runBinaryMutation(id, 'binary.load', { binaryId: id, bytes: payload }, transfer, snapshot);
   }
 
   async function releaseBinary(binaryId) {
