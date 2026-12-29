@@ -4,7 +4,7 @@ import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
-import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
+import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
 import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
@@ -2072,26 +2072,22 @@ export function objcClassCallAbi(app, owner, selector) {
   if (matches.length !== 1) return null;
   const m = matches[0];
   if (m.source !== 'class' || !m.classMethod || m.selector !== selector || m.imp == null) return null;
-  const decl = objcDeclaration(app, m.imp, {includeParamEncodings:true});
-  if (!decl?.types || decl.name !== '+[' + owner + ' ' + selector + ']' ||
-      decl.encoding !== m.types || !['bool','void','id'].includes(decl.returnType)) return null;
-  const count = decl.types.length;
-  if (count < 3 || count > 8) return null;
-  // REG-OBJC-MULTI-CLASS: SEL and block objects each occupy a GP slot.
-  // Check the exact offsets and keep @? distinct from @ for consensus.
-  const args = decl.paramEncodings?.slice(2);
-  if (args?.length !== count - 2 || args.some(t => !['@','@?',':'].includes(t))) return null;
-  const ret = decl.returnType === 'bool' ? 'B' : decl.returnType === 'id' ? '@' : 'v';
-  const encoded = ret + (8 * count) + '@0:8' + args.map((t, i) => t + (16 + i * 8)).join('');
-  if (encoded !== m.types) return null;
+  // PR #10250, review 5089299723: gather the linked IMP and all
+  // selector records for the engine. Only WASM decides their ABI.
+  const imps = index.methodsByIMP?.get?.(String(m.imp));
+  if (!['arm64','arm64e','aarch64'].includes(app?.store?.get?.('architecture')) ||
+      !Array.isArray(imps) || imps.length !== 1 || imps[0]?.raw?.implementationProven !== true ||
+      String(imps[0].imp) !== String(m.imp) || imps[0].raw.name !== '+[' + owner + ' ' + selector + ']') return null;
+  const records = [];
   for (const sign of ['+:','-:']) {
     for (const table of [index.methodsBySelector, index.protocolRequirementsBySelector]) {
       const list = table?.get?.(sign + selector);
-      if (list && (!Array.isArray(list) || list.length > 64 ||
-          list.some(entry => entry.types !== encoded || entry.selector !== selector))) return null;
+      if (list == null) continue;
+      if (!Array.isArray(list) || list.length > 64) return null;
+      records.push(...list);
     }
   }
-  return {argCount:count, returnType:decl.returnType};
+  return wasmObjcClassCallAbi(selector, imps[0].types, records);
 }
 
 async function linkedObjcClassCalls(app, model, signal) {

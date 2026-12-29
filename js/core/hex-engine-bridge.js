@@ -9219,9 +9219,14 @@ function mapArm64DisplayCode(ex, file, text, targets, leafBodies, wordsPtr, coun
 // after the engine has located the stubs. Do not copy the whole image,
 // retain views across scratch growth or run callbacks while pointers are live.
 function machoDisplayInput(ex, file, wordsPtr, count, base) {
-  if (typeof ex.hex_engine_macho_display_ranges !== 'function' ||
-      typeof ex.hex_engine_decompile_arm64_macho_display !== 'function' ||
-      file.length > 0xffffffff || file.buffer === ex.memory.buffer) return null;
+  // PR #10250, review 5089299737 (REG-MACHO-REQUIRED): the
+  // automatic display path already validated this linked Mach-O.
+  // A missing export is not a negative lookup in that image.
+  for (const op of ['hex_engine_macho_display_ranges', 'hex_engine_decompile_arm64_macho_display',
+                    'hex_engine_macho_selector_ranges']) {
+    if (typeof ex[op] !== 'function') autoWasmRequired('decompile', op);
+  }
+  if (file.length > 0xffffffff || file.buffer === ex.memory.buffer) return null;
   const headBytes = Math.min(file.length, 65536);
   const head = allocEngineScratch(ex, headBytes);
   const selectors = ex.hex_engine_macho_selector_ranges;
@@ -9231,8 +9236,8 @@ function machoDisplayInput(ex, file, wordsPtr, count, base) {
   const size = ex.hex_engine_macho_display_ranges(wordsPtr, count, base, head, file.length, plan);
   if (!(size > 0 && size <= 1024 * 1024)) return null;
   // REG-MACHO-SELECTOR-SLOT: the engine requests only the needed pages,
-  // stubs and names. Keep the original six ranges usable by older builds.
-  const payload = allocEngineScratch(ex, typeof selectors === 'function' ? 1024 * 1024 : size);
+  // stubs and names.
+  const payload = allocEngineScratch(ex, 1024 * 1024);
   if (!payload) return null;
   let pos = 0;
   function append(count, bytes) {
@@ -9250,16 +9255,44 @@ function machoDisplayInput(ex, file, wordsPtr, count, base) {
     return pos === end;
   }
   if (!append(6, size)) return null;
-  if (typeof selectors === 'function') {
-    // REG-MACHO-LARGE-CALLER: up to four 32-target batches per stage.
-    // The original engine returns zero after its two requests.
-    for (let step = 0; step < 8; ++step) {
-      const more = selectors(wordsPtr, count, base, head, file.length, payload, pos, plan);
-      if (!more) break;
-      if (!append(33, more)) return null;
-    }
+  // REG-MACHO-LARGE-CALLER: up to four 32-target batches per stage.
+  for (let step = 0; step < 8; ++step) {
+    const more = selectors(wordsPtr, count, base, head, file.length, payload, pos, plan);
+    if (!more) break;
+    if (!append(33, more)) return null;
   }
   return { head, payload, size:pos };
+}
+
+// PR #10250, review 5089299723: one bounded, length-prefixed batch
+// per linked selector. No pointers survive this synchronous operation.
+export function wasmObjcClassCallAbi(selector, encoding, records) {
+  if (getEngineMode() === 'js' || !Array.isArray(records) || !records.length || records.length > 256) return null;
+  const ex = getHexEngineExportsSafe();
+  if (typeof ex?.hex_engine_objc_class_call_abi !== 'function')
+    autoWasmRequired('decompile', 'hex_engine_objc_class_call_abi');
+  const batch = new Uint8Array((records.length + 1) * (255 + 64 + 2));
+  let used = 0;
+  function put(value, limit) {
+    if (typeof value !== 'string' || !value.length || value.length > limit) return false;
+    const bytes = textEncoder.encode(value);
+    if (bytes.length > limit) return false;
+    batch[used++] = bytes.length;
+    batch.set(bytes, used);
+    used += bytes.length;
+    return true;
+  }
+  if (!put(selector, 255) || !put(encoding, 64)) return null;
+  for (const record of records) {
+    if (!put(record?.selector, 255) || !put(record?.types, 64)) return null;
+  }
+  resetEngineScratch(ex);
+  const ptr = allocEngineScratch(ex, used);
+  if (!ptr) autoWasmRequired('decompile', 'hex_engine_objc_class_call_abi');
+  new Uint8Array(ex.memory.buffer, ptr, used).set(batch.subarray(0, used));
+  const abi = ex.hex_engine_objc_class_call_abi(ptr, used);
+  const returnType = {v:'void', B:'bool', '@':'id'}[String.fromCharCode(abi >>> 8)];
+  return returnType ? {argCount:abi & 255, returnType} : null;
 }
 
 // REG-OBJC-CLASS-ABI (decompile-engine-field): the two load pairs in
@@ -9271,8 +9304,9 @@ export function wasmObjcClassCallRefs(base, target, words, stub) {
       !(words instanceof Uint32Array) || words.length < 3 || words.length > 256 ||
       !(stub instanceof Uint32Array) || stub.length !== 5) return null;
   const ex = getHexEngineExportsSafe();
-  if (typeof ex?.hex_engine_objc_class_call_refs !== 'function' ||
-      words.buffer === ex.memory.buffer || stub.buffer === ex.memory.buffer) return null;
+  if (typeof ex?.hex_engine_objc_class_call_refs !== 'function')
+    autoWasmRequired('decompile', 'hex_engine_objc_class_call_refs');
+  if (words.buffer === ex.memory.buffer || stub.buffer === ex.memory.buffer) return null;
   resetEngineScratch(ex);
   const size = words.byteLength + stub.byteLength;
   const ptr = allocEngineScratch(ex, size + 24);
@@ -9557,9 +9591,13 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       ? findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) : null;
     // Validate the linked caller after symbol and read callbacks, before
     // borrowing scratch for the caller and the additional callee chunks.
-    const displayText = autoWasm && globalDataDisplay === true && leafBodies.size &&
-      typeof ex.hex_engine_callee_code_map === 'function' && typeof ex.hex_engine_callee_code_clear === 'function'
+    const displayText = autoWasm && globalDataDisplay === true && leafBodies.size
       ? arm64DisplayText(fileBytes, sections, BigInt(baseAddr), words) : null;
+    if (displayText) {
+      for (const op of ['hex_engine_callee_code_map', 'hex_engine_callee_code_clear']) {
+        if (typeof ex[op] !== 'function') autoWasmRequired('decompile', op);
+      }
+    }
     function installRodata() {
       if (roSlice && roSlice.bytes.length > 0) {
         const roPtr = allocEngineScratch(ex, roSlice.bytes.length);
@@ -9836,7 +9874,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
           : false;
       }
     } catch (err) {
-      if (err?.name === 'AbortError') throw err;
+      if (err?.code === 'AUTO_WASM_REQUIRED' || err?.name === 'AbortError') throw err;
       return noteWasmFailure('decompile', ex, err);
     } finally {
       if (mappedBodies.length) {

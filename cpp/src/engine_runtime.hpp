@@ -116,6 +116,10 @@ HexStatus hex_engine_decompile_arm64(
     uint32_t func_name_len,
     uint32_t emit_flags);
 
+// Bounded batch of length-prefixed selector/encoding pairs.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_abi")
+uint32_t hex_engine_objc_class_call_abi(const uint8_t* bytes, uint32_t size);
+
 // Scratch holds count caller words followed by five stub words.
 HEX_WASM_EXPORT("hex_engine_objc_class_call_refs")
 uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,

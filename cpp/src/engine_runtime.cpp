@@ -594,6 +594,58 @@ static bool live_display_input(const void* ptr, uint32_t size) {
   return ptr && p >= start && size <= g_scratch_arena.used() && p - start <= g_scratch_arena.used() - size;
 }
 
+// PR #10250, review 5089299723 (REG-OBJC-CLASS-ABI): @? and @
+// occupy one register but are different declarations. Compare every
+// recorded method and protocol entry against the linked declaration
+// before accepting its exact Darwin offsets. Each pair is two strings
+// with one-byte lengths, first selector and then method encoding.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_abi")
+uint32_t hex_engine_objc_class_call_abi(const uint8_t* bytes, uint32_t size) {
+  ensure_initialized();
+  if (size > 257u * (255u + 64u + 2u) || !live_display_input(bytes, size)) return 0;
+  uint32_t pos = 0;
+  const auto read = [&](uint32_t limit) -> hex::StringView {
+    if (pos >= size) return {};
+    const uint32_t n = bytes[pos++];
+    if (!n || n > limit || n > size - pos) return {};
+    auto* s = reinterpret_cast<const char*>(bytes + pos);
+    pos += n;
+    return {s, n};
+  };
+  const auto selector = read(255);
+  const auto encoding = read(64);
+  if (selector.empty() || encoding.empty()) return 0;
+  uint32_t argc = 2;
+  for (size_t i = 0; i < selector.size(); ++i) {
+    if (!selector[i]) return 0;
+    if (selector[i] == ':') ++argc;
+  }
+  if (argc < 3 || argc > 8 || selector[selector.size() - 1] != ':') return 0;
+  const char ret = encoding[0];
+  if (ret != 'v' && ret != '@' && ret != 'B') return 0;
+  size_t cursor = 1;
+  const auto consume = [&](char token) {
+    if (cursor == encoding.size() || encoding[cursor] != token) return false;
+    ++cursor;
+    return true;
+  };
+  const auto decimal = [&](uint32_t n) {
+    return (n < 10 || consume(char('0' + n / 10))) && consume(char('0' + n % 10));
+  };
+  if (!decimal(argc * 8) || !consume('@') || !consume('0') || !consume(':') || !consume('8')) return 0;
+  for (uint32_t i = 2; i < argc; ++i) {
+    if (consume('@')) consume('?');
+    else if (!consume(':')) return 0;
+    if (!decimal(i * 8)) return 0;
+  }
+  if (cursor != encoding.size()) return 0;
+  uint32_t records = 0;
+  while (pos < size) {
+    if (++records > 256 || read(255) != selector || read(64) != encoding) return 0;
+  }
+  return records ? (uint32_t(ret) << 8) | argc : 0;
+}
+
 // REG-OBJC-MULTI-CLASS (decompile-engine-field): a send may reload the
 // same classref page into a saved register long before moving it to X0.
 // Track addresses and loaded values separately, only in the entry block.
@@ -603,6 +655,9 @@ static uint64_t objc_receiver_slot(uint64_t base, uint64_t target, const uint32_
   using namespace hex::decompiler::ir;
   struct Origin { uint64_t page, slot; };
   Origin regs[32]{};
+  bool prologue = true;
+  uint32_t frame = 0, saved = 0;
+  uint64_t pairs = 0;
   uint32_t site = kInvalidTargetIdx;
   uint64_t receiver = 0;
   for (uint32_t i = 0; i < count; ++i) {
@@ -617,6 +672,11 @@ static uint64_t objc_receiver_slot(uint64_t base, uint64_t target, const uint32_
          (site != kInvalidTargetIdx && (d.target_idx <= site || d.target_addr == target)))) return 0;
     if (site != kInvalidTargetIdx) continue;
 
+    // PR #10250, review 5089299709 (REG-OBJC-CLASS-ABI):
+    // +format:,... has the same type encoding as +format:. Reject
+    // possible stack arguments, including STP. Allow only disjoint
+    // saves of untouched nonvolatile pairs in the initial frame.
+    if (d.kind != DEC_STP && !(i == 0 && d.kind == DEC_SP_ADD_IMM)) prologue = false;
     switch (d.kind) {
       case DEC_BL:
       case DEC_B_TAIL:
@@ -651,16 +711,31 @@ static uint64_t objc_receiver_slot(uint64_t base, uint64_t target, const uint32_
         if ((w & 0xffe0ffe0u) != 0xaa0003e0u) return 0; // MOV Xd,Xm
         regs[d.rd] = regs[d.rm];
         break;
-      case DEC_STP:
-      case DEC_MEM_STORE:
-        if (d.rn != 31) return 0; // only stack spills
+      case DEC_STP: {
+        const uint32_t a = w & 31u, b = (w >> 10u) & 31u;
+        if (!prologue || d.rn != 31 || a < 19 || b < 19 || a == 31 || b == 31 || a == b) return 0;
+        const uint32_t mask = (1u << a) | (1u << b);
+        if (mask & saved) return 0;
+        saved |= mask;
+        int64_t off = d.imm_s;
+        if (!i && (w & 0xffc00000u) == 0xa9800000u && off < 0) {
+          frame = uint32_t(-off);
+          off = 0;
+        } else if ((w & 0xffc00000u) != 0xa9000000u) return 0;
+        if (off < 0 || (off & 15) || off + 16 > frame || off >= 1024) return 0;
+        const uint64_t bit = 1ull << (off / 16);
+        if (pairs & bit) return 0;
+        pairs |= bit;
         break;
+      }
       case DEC_FP_FROM_SP:
       case DEC_ADD_IMM:
         if (d.rd == 31) return 0;
         regs[d.rd] = {};
         break;
       case DEC_SP_ADD_IMM:
+        if (i != 0 || d.imm_s >= 0 || d.imm_s < -1024 || (d.imm_s & 15)) return 0;
+        frame = uint32_t(-d.imm_s);
         break;
       default:
         return 0;

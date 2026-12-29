@@ -1809,3 +1809,19 @@ test('REG-MACHO-POST-GP: preserve verified imports across unknown caller-saved r
     }
   }
 });
+
+// PR #10250, review 5089299737: missing operations must be distinct
+// from an engine which examined the image and found no linked receiver.
+for (const operation of ['hex_engine_macho_display_ranges', 'hex_engine_decompile_arm64_macho_display',
+    'hex_engine_macho_selector_ranges', 'hex_engine_objc_class_call_refs', 'hex_engine_objc_class_call_abi']) {
+  test('REG-MACHO-REQUIRED: automatic display requires ' + operation, async t => {
+    await wrapNativeEngine(t, () => ({[operation]:undefined}));
+    const {wasmObjcClassCallRefs, wasmObjcClassCallAbi} = await import('../../js/core/hex-engine-bridge.js');
+    const run = operation === 'hex_engine_objc_class_call_refs'
+      ? () => wasmObjcClassCallRefs(0x1000n, 0x2000n, new Uint32Array(3), new Uint32Array(5))
+      : operation === 'hex_engine_objc_class_call_abi'
+        ? () => wasmObjcClassCallAbi('item:', 'v24@0:8@16', [{selector:'item:', types:'v24@0:8@16'}])
+        : deleteImportFixture().run;
+    assert.throws(run, {code:'AUTO_WASM_REQUIRED', operation});
+  });
+}

@@ -1625,6 +1625,11 @@ test('REG-OBJC-CLASS-ABI: require a linked X0 receiver and an intact X1/X16 stub
   const stub = [0xb0007121, 0xf947ec21, 0x90004030, 0xf943d610, 0xd61f0200];
   const read = (w, s, target = 0x101acf3e0n) =>
     wasmObjcClassCallRefs(0x10148e4b8n, target, Uint32Array.from(w), Uint32Array.from(s));
+  // PR #10250, review 5089299709: format: and format:,... share
+  // @24@0:8@16. A stack argument prevents a fixed-arity binding.
+  for (const store of [0xf90003e2, 0xa9000fe2, 0xf90007e2, 0xfd0003e0]) {
+    assert.equal(read([words[0], words[1], store, words[2] - 1], stub), null);
+  }
   assert.deepEqual(read(words, stub), [0x102923208n, 0x1028f4fd8n, 0x1022d37a8n]);
   assert.equal(read(words, stub, 0x101acf400n), null);
   assert.equal(read([words[0], words[1] + 1, words[2]], stub), null);
@@ -1642,6 +1647,14 @@ test('REG-OBJC-CLASS-ABI: conflicting encodings, class and category overrides st
     methodsByIMP:new Map([['42', [m]]])};
   const check = () => objcClassCallAbi({store:{get:() => 'arm64'}, objcRuntime:index}, owner, selector);
   assert.deepEqual(check(), {argCount:3, returnType:'void'});
+  for (const invalid of ['v24@0:8@24', 'v24@0:8@?16@24', 'v24@0:8@16...', 'v24@0:8@16\0', 'v32@0:8@16@24']) {
+    m.types = invalid;
+    assert.equal(check(), null);
+  }
+  m.types = 'v24@0:8@16';
+  index.protocolRequirementsBySelector = new Map([['+:' + selector, [{selector, types:'v24@0:8@?16'}]]]);
+  assert.equal(check(), null);
+  index.protocolRequirementsBySelector.clear();
   classes.push({...m, source:'category'});
   assert.equal(check(), null);
   classes.pop();

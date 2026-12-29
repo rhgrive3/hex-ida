@@ -27,7 +27,7 @@ function registerType(encoding) {
 // REG-10194-OBJC (issue-5660-types-legacy-register-text-strict): an
 // unused x2 does not remove the argument in v24@0:8@16. Only project
 // unambiguous, verified declarations fitting the GP register bank.
-export function objcDeclaration(app, address, { allowReturnOnly = false, includeParamEncodings = false } = {}) {
+export function objcDeclaration(app, address, { allowReturnOnly = false } = {}) {
   const arch = app?.store?.get?.('architecture');
   if (!['arm64','arm64e','aarch64'].includes(arch)) return null;
   const runtime = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
@@ -48,10 +48,7 @@ export function objcDeclaration(app, address, { allowReturnOnly = false, include
   // argument lists out of type inference and signature projection.
   const allGP = arity.argCount <= 6 && types.every(Boolean);
   if (!allGP && !(allowReturnOnly && (returnType === 'void' || returnType === 'id'))) return null;
-  // REG-OBJC-MULTI-CLASS (decompile-engine-field): @ and @? both
-  // project to id. Share the original parsed tokens for exact comparison.
-  return {types:allGP ? types : null, returnType, encoding:method.types, name:method.raw.name,
-    ...(includeParamEncodings && allGP ? {paramEncodings:params} : {})};
+  return {types:allGP ? types : null, returnType, encoding:method.types, name:method.raw.name};
 }
 
 export function inferFunctionTypes(app, model) {

@@ -704,7 +704,10 @@ bool replaces_x0_before_call(const Ctx& c, uint64_t entry, bool& overwrites_void
   // MOV W2,#0; BL init kills the entire inline X0..X2 guess before
   // even a mapped child can consume it. Never infer the wrapper's arity.
   overwrites_void_x0 = call && all_inline_replaced;
-  return call && exit && !mapped;
+  // PR #10250, review 5089299698 (test_overwritten_x0): an
+  // unmapped initializer may still observe the original X1 or X2.
+  // Both SSA passes drop the entire inline triple on this proof.
+  return call && exit && !mapped && all_inline_replaced;
 }
 
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
