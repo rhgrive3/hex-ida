@@ -107,7 +107,7 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency };
   Library libraries_[254]{};
   Range ranges_[Parts]{};
   const uint8_t* part_[Parts]{};
@@ -259,8 +259,11 @@ class MachoDisplayImports {
         if (lib == "/usr/lib/libc++.1.dylib") libraries_[ordinal] = Cxx;
         if (lib == "/usr/lib/libobjc.A.dylib") libraries_[ordinal] = Objc;
         if (lib == "/usr/lib/libSystem.B.dylib") libraries_[ordinal] = System;
+        if (lib == "/usr/lib/swift/libswift_Concurrency.dylib") libraries_[ordinal] = SwiftConcurrency;
         if (lib == "/usr/lib/swift/libswiftCore.dylib") libraries_[ordinal] = Swift;
         if (lib == "/usr/lib/swift/libswiftFoundation.dylib") libraries_[ordinal] = SwiftFoundation;
+        if (lib == "/System/Library/Frameworks/OpenGLES.framework/OpenGLES") libraries_[ordinal] = OpenGLES;
+        if (lib == "/System/Library/Frameworks/CoreVideo.framework/CoreVideo") libraries_[ordinal] = CoreVideo;
         if (lib == "/System/Library/Frameworks/OpenAL.framework/OpenAL") libraries_[ordinal] = OpenAL;
         if (lib == "/System/Library/Frameworks/Foundation.framework/Foundation") libraries_[ordinal] = Foundation;
         if (lib == "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") libraries_[ordinal] = CoreFoundation;
@@ -337,6 +340,16 @@ class MachoDisplayImports {
   }
 
   static Library provider(StringView name) {
+    if (name == "_swift_task_isCurrentExecutor" ||
+        name == "_swift_task_reportUnexpectedExecutor") return SwiftConcurrency;
+    if (name == "_pthread_self" || name == "_pthread_setspecific" || name == "_srand") return System;
+    if (name == "_glDeleteFramebuffers" || name == "_glDeleteRenderbuffers") return OpenGLES;
+    if (name == "_CVPixelBufferGetWidth" || name == "_CVPixelBufferGetHeight") return CoreVideo;
+    if (name == "__Unwind_GetIP" || name == "_strerror_r" ||
+        name == "_CC_SHA1" || name == "_CC_SHA256") return System;
+    if (name == "__ZNSt3__119__thread_local_dataEv") return Cxx;
+    if (name == "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm") return Cxx;
+    if (name == "__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi") return Cxx;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||

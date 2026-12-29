@@ -1132,6 +1132,20 @@ static void test_verified_macho_imports() {
       {"_swift_unknownObjectWeakAssign", "void*", "void*, void*"},
       {"_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", "bool", "uint64_t"},
       {"_swift_isEscapingClosureAtFileLocation", "bool", "const void*, const uint8_t*, int32_t, int32_t, int32_t, uint32_t"},
+      {"_pthread_self", "void*", "void"},
+      {"_pthread_setspecific", "int32_t", "uint64_t, const void*"},
+      {"_srand", "void", "uint32_t"},
+      {"__Unwind_GetIP", "uint64_t", "void*"},
+      {"_strerror_r", "int32_t", "int32_t, char*, __SIZE_TYPE__"},
+      {"_CC_SHA1", "uint8_t*", "const void*, uint32_t, uint8_t*", "void*"},
+      {"_CC_SHA256", "uint8_t*", "const void*, uint32_t, uint8_t*", "void*"},
+      {"_CVPixelBufferGetWidth", "__SIZE_TYPE__", "void*", "uint64_t"},
+      {"_CVPixelBufferGetHeight", "__SIZE_TYPE__", "void*", "uint64_t"},
+      {"_glDeleteFramebuffers", "void", "int32_t, const uint32_t*"},
+      {"_glDeleteRenderbuffers", "void", "int32_t, const uint32_t*"},
+      {"__ZNSt3__119__thread_local_dataEv", "void*", "void"},
+      {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", "int32_t", "const void*, __SIZE_TYPE__, __SIZE_TYPE__, const char*, __SIZE_TYPE__"},
+      {"__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", "int32_t", "const void*, __SIZE_TYPE__*, int32_t"},
       {"_swift_getObjectType", "const void*", "void*"},
       {"_swift_initStaticObject", "void*", "const void*, void*"},
       {"_swift_retain_n", "void*", "void*, uint32_t"},
@@ -1268,6 +1282,56 @@ static void test_verified_macho_imports() {
         CHECK(str_contains(result.text, result.text_len, (std::string("\n") + wrapper + " wrapper(").c_str()));
         CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
       }
+    }
+  }
+}
+
+// REG-SWIFT-EXECUTOR: the producer is unknown, but both words of its
+// executor are consumed twice. The first use passes X0/X1 unchanged,
+// and the second uses the saved X19/X20 as X4/X5 after the check.
+static void test_verified_swift_executor() {
+  const uint32_t words[] = {
+      0xa9be4ff4u, 0xa9017bfdu, enc_bl(62), 0xaa0003f3u, 0xaa0103f4u,
+      enc_bl(123), 0x37000100u, enc_movz_x(0, 837), enc_movz_w(1, 38),
+      enc_movz_w(2, 1), enc_movz_w(3, 88), 0xaa1303e4u, 0xaa1403e5u,
+      enc_bl(179), enc_movz_w(0, 1), 0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+  for (bool verified : {true, false}) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, "producer", 8u) == HEX_OK);
+    const auto add = [&](uint64_t offset, const char* symbol) {
+      CHECK(user->add_name(kBase + offset, symbol, std::strlen(symbol)) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + offset, 0u, 9u, verified ? 6u : 2u, nullptr, 0u) == HEX_OK);
+    };
+    add(0x200u, "_swift_task_isCurrentExecutor");
+    add(0x300u, "_swift_task_reportUnexpectedExecutor");
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 18u, kBase, "wrapper", 7u);
+    const auto& res = session.result;
+    CHECK(status == HEX_OK);
+    CHECK(res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    CHECK(res.uncertain_call_pc == kBase + 8u);
+    const auto* body = body_text(res.text);
+    CHECK(body);
+    if (verified) {
+      CHECK(std::strstr(body, "hex_ret_gp2_t "));
+      CHECK(std::strstr(body, ".r0;"));
+      CHECK(std::strstr(body, ".r1;"));
+      CHECK(std::strstr(body, "_swift_task_isCurrentExecutor((void*)v5, v6)"));
+      CHECK(std::strstr(body, "_swift_task_reportUnexpectedExecutor((const uint8_t*)837, 38, 1, 88, (void*)v5, v6)"));
+      CHECK(std::strstr(res.text, "extern uint8_t _swift_task_isCurrentExecutor("));
+      CHECK(std::strstr(res.text, "extern void _swift_task_reportUnexpectedExecutor("));
+    } else {
+      CHECK(!std::strstr(body, "hex_ret_gp2_t "));
+      CHECK(!std::strstr(res.text, "extern uint8_t _swift_task_isCurrentExecutor("));
+      CHECK(!std::strstr(res.text, "extern void _swift_task_reportUnexpectedExecutor("));
     }
   }
 }
@@ -11119,6 +11183,7 @@ int main() {
   test_tail_call_return_contract();
   test_mixed_tail_returns();
   test_verified_macho_imports();
+  test_verified_swift_executor();
   test_swift_self_import();
   test_verified_swift_dictionary_bridge();
   test_verified_swift_compare();

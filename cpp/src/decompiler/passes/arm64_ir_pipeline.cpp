@@ -679,9 +679,13 @@ bool resolve_known_library_call_proto(
   const LibraryName name = normalize_library_name(sym_name);
   const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(name);
   // REG-DARWIN-SCALAR-IMPORTS: generic socket prototypes model lengths
-  // as signed int. Use the exact Darwin declaration for verified binds.
+  // as signed int. On Darwin pthread_t is an opaque pointer, pthread_key_t
+  // is unsigned long, and srand takes unsigned int. Override only after
+  // the Darwin provider and spelling are both verified.
   if (verified_import && (hex::StringView(sym_name) == "_bind" || hex::StringView(sym_name) == "_connect" ||
-                          hex::StringView(sym_name) == "_setsockopt" || hex::StringView(sym_name) == "_inet_ntop"))
+                          hex::StringView(sym_name) == "_setsockopt" || hex::StringView(sym_name) == "_inet_ntop" ||
+                          hex::StringView(sym_name) == "_pthread_self" || hex::StringView(sym_name) == "_srand" ||
+                          hex::StringView(sym_name) == "_pthread_setspecific"))
     ks = nullptr;
   // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): B
   // _objc_retainBlock forwards an object in X0. Only a verified import
@@ -828,6 +832,24 @@ bool resolve_known_library_call_proto(
         fixed("_swift_unknownObjectWeakAssign", RET_PTR, PK_PTR, PK_PTR),
         fixed("_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", RET_UINT, PK_UINT64),
         fixed("_swift_isEscapingClosureAtFileLocation", RET_UINT, PK_PTR, PK_PTR, PK_INT, PK_INT, PK_INT, PK_UINT),
+        // REG-DARWIN-GP-IMPORT (test_verified_macho_imports): iOS SDK
+        // CVPixelBuffer.h, ES2/gl.h, CommonDigest.h, _string.h and LLVM
+        // 17 unwind_itanium.h. libc++ string references
+        // pass as pointers. compare also takes the implicit this in X0.
+        fixed("_pthread_self", RET_PTR),
+        fixed("_pthread_setspecific", RET_INT, PK_UINT64, PK_PTR),
+        fixed("_srand", RET_VOID, PK_UINT),
+        fixed("__Unwind_GetIP", RET_UINT64, PK_PTR),
+        fixed("_strerror_r", RET_INT, PK_INT, PK_PTR, PK_SIZE),
+        fixed("_CC_SHA1", RET_PTR, PK_PTR, PK_UINT, PK_PTR),
+        fixed("_CC_SHA256", RET_PTR, PK_PTR, PK_UINT, PK_PTR),
+        fixed("_CVPixelBufferGetWidth", RET_SIZE, PK_PTR),
+        fixed("_CVPixelBufferGetHeight", RET_SIZE, PK_PTR),
+        fixed("_glDeleteFramebuffers", RET_VOID, PK_INT, PK_PTR),
+        fixed("_glDeleteRenderbuffers", RET_VOID, PK_INT, PK_PTR),
+        fixed("__ZNSt3__119__thread_local_dataEv", RET_PTR),
+        fixed("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", RET_INT, PK_PTR, PK_SIZE, PK_SIZE, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", RET_INT, PK_PTR, PK_PTR, PK_INT),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
         // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
         // is two GP words. Mutating methods take an additional inout
@@ -845,6 +867,13 @@ bool resolve_known_library_call_proto(
         // Key: Hashable witness. The NSDictionary result is an object.
         fixed("_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF", RET_PTR,
               PK_UINT64, PK_PTR, PK_PTR, PK_PTR),
+        // REG-SWIFT-EXECUTOR (test_verified_swift_executor): Swift 6.0
+        // Runtime/Concurrency.h and ABI/Executor.h pass SerialExecutorRef
+        // as {HeapObject*, uintptr_t}. After BL, MOV X19,X0 and MOV X20,X1
+        // preserve both lanes for report. A single word loses X1 and X5.
+        fixed("_swift_task_isCurrentExecutor", RET_UINT, PK_PTR, PK_UINT64),
+        fixed("_swift_task_reportUnexpectedExecutor", RET_VOID,
+              PK_PTR, PK_SIZE, PK_UINT, PK_SIZE, PK_PTR, PK_UINT64),
         fixed("_swift_initStaticObject", RET_PTR, PK_PTR, PK_PTR),
         fixed("_swift_retain_n", RET_PTR, PK_PTR, PK_UINT),
         fixed("_swift_conformsToProtocol", RET_PTR, PK_PTR, PK_PTR),
@@ -922,6 +951,13 @@ bool resolve_known_library_call_proto(
         arg_buf[i].type_name = "float *";
     }
   }
+  // REG-SWIFT-EXECUTOR: fileIsASCII is a bool in W2.
+  if (verified_import && ks->param_count == 6u &&
+      hex::StringView(sym_name) == "_swift_task_reportUnexpectedExecutor") {
+    arg_buf[2].type_name = "bool";
+    arg_buf[2].bits = 8u;
+    arg_buf[2].bytes = 1u;
+  }
   // REG-SWIFT-SELF-IMPORT: Hasher.swift overloads take UInt8 or UInt64.
   // KnownSig has no unsigned byte. Narrow only this exact verified overload.
   if (verified_import && ks->param_count == 2u &&
@@ -947,6 +983,7 @@ bool resolve_known_library_call_proto(
       (hex::StringView(sym_name) == "_swift_isUniquelyReferenced_nonNull_native" ||
        hex::StringView(sym_name) == "_swift_isEscapingClosureAtFileLocation" ||
        hex::StringView(sym_name) == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
+       hex::StringView(sym_name) == "_swift_task_isCurrentExecutor" ||
        hex::StringView(sym_name) == "_swift_dynamicCast")) {
     out->ret.bits = 8u;
     out->ret.bytes = 1u;

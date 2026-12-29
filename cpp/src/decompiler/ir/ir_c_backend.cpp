@@ -340,6 +340,16 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType dealloc_object[] = {ptr, size, size};
   static constexpr CType access[] = {ptr, ptr, CType::u(64u), ptr};
   static constexpr CType dictionary_bridge[] = {u64, cptr, cptr, cptr};
+  static constexpr auto ubytes = CType::ptr_to(CType::u(8u));
+  static constexpr auto gl_names = [] { auto t = CType::ptr_to(u32); t.is_const = 1u; return t; }();
+  static constexpr CType thread_value[] = {u64, cptr};
+  static constexpr CType executor[] = {ptr, u64};
+  static constexpr CType report_executor[] = {cbytes, size, CType::bool_t(), size, ptr, u64};
+  static constexpr CType gl_delete[] = {i32, gl_names};
+  static constexpr CType error_text[] = {i32, str, size};
+  static constexpr CType digest[] = {cptr, u32, ubytes};
+  static constexpr CType str_compare[] = {cptr, size, size, cstr, size};
+  static constexpr CType str_to_int[] = {cptr, CType::ptr_to(size), i32};
   static constexpr CType array_destroy[] = {ptr, size, cptr};
   static constexpr CType get_error[] = {ptr, out, ptr};
   static constexpr CType closure_check[] = {cptr, cbytes, i32, i32, i32, u32};
@@ -471,6 +481,23 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_swift_unknownObjectWeakAssign", {ptr, objects, 2}},
       {"_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", {CType::bool_t(), &u64, 1}},
       {"_swift_isEscapingClosureAtFileLocation", {CType::bool_t(), closure_check, 6}},
+      {"_pthread_self", {ptr, nullptr, 0}},
+      {"_pthread_setspecific", {i32, thread_value, 2}},
+      {"_srand", {CType::void_t(), &u32, 1}},
+      // Keep the explicit low-bit test on the Swift i1 return.
+      {"_swift_task_isCurrentExecutor", {CType::u(8u), executor, 2}},
+      {"_swift_task_reportUnexpectedExecutor", {CType::void_t(), report_executor, 6}},
+      {"__Unwind_GetIP", {u64, objects, 1}},
+      {"_strerror_r", {i32, error_text, 3}},
+      {"_CC_SHA1", {ubytes, digest, 3}},
+      {"_CC_SHA256", {ubytes, digest, 3}},
+      {"_CVPixelBufferGetWidth", {size, objects, 1}},
+      {"_CVPixelBufferGetHeight", {size, objects, 1}},
+      {"_glDeleteFramebuffers", {CType::void_t(), gl_delete, 2}},
+      {"_glDeleteRenderbuffers", {CType::void_t(), gl_delete, 2}},
+      {"__ZNSt3__119__thread_local_dataEv", {ptr, nullptr, 0}},
+      {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", {i32, str_compare, 5}},
+      {"__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", {i32, str_to_int, 3}},
       {"_swift_getObjectType", {cptr, objects, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",
