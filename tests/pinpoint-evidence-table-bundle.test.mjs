@@ -33,3 +33,33 @@ for (const [name, fetch] of [
     assert.equal(JSON.stringify(table.familyLogCaps), JSON.stringify(expected.familyLogCaps));
   });
 }
+
+test('the published build asks no host for the table', async () => {
+  const { outputFiles: [published] } = await build({
+    entryPoints: [entry], bundle: true, minify: true, write: false, platform: 'browser',
+    format: 'iife', globalName: 'rankCore', logLevel: 'silent',
+    define: { 'import.meta.url': '"https://hex.invalid/js/pinpoint/rank-core.js"' },
+  });
+  const requests = [];
+  const context = vm.createContext({ TextEncoder, TextDecoder, URL,
+    fetch: async (url) => { requests.push(String(url)); throw new TypeError('Failed to fetch'); } });
+  vm.runInContext(`${published.text}\n;globalThis.rankCore = rankCore;`, context);
+  assert.ok(await context.rankCore.ensureDefaultEvidenceTableV2());
+  assert.deepEqual(requests, []);
+});
+
+test('a module that fetches a data file next to it also imports that file', () => {
+  const root = new URL('../js/', import.meta.url);
+  const missing = [];
+  let seen = 0;
+  for (const name of fs.readdirSync(root, { recursive: true })) {
+    if (!name.endsWith('.js')) continue;
+    const text = fs.readFileSync(new URL(name, root), 'utf8');
+    for (const [, file] of text.matchAll(/new URL\(\s*['"](\.[^'"]+\.(?!m?js['"])[a-z0-9]+)['"]\s*,\s*import\.meta\.url/g)) {
+      seen += 1;
+      if (!text.includes(`import('${file}')`)) missing.push(`${name}: ${file}`);
+    }
+  }
+  assert.ok(seen > 0, 'the scan must see the evidence table');
+  assert.deepEqual(missing, [], 'the published app is bundled, so these files are missing there');
+});

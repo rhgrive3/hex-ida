@@ -100,7 +100,10 @@ export async function ensureDefaultEvidenceTableV2() {
 
 async function fetchEvidenceTableV2() {
   try {
-    const resp = await fetch(new URL('./evidence-table.v2.json', import.meta.url));
+    const url = new URL('./evidence-table.v2.json', import.meta.url);
+    // The published build gives modules an address that no host answers.
+    if (url.hostname.endsWith('.invalid')) return null;
+    const resp = await fetch(url);
     return resp?.ok ? await resp.json() : null;
   } catch {
     return null; // A bundle has no such file, or its host answers with a page.
