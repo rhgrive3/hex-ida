@@ -10937,7 +10937,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             // Do not remove an explicit X1 setup or any independent use.
             if (i == 1u && info.selector_stub && sn.gp[i] < ni) {
               const auto& x1 = fn.insts[sn.gp[i]];
-              if (x1.op == OP_CALL_CLOBBER && x1.reg_class == REG_CLASS_GP && x1.imm == 1u) continue;
+              if (x1.op == OP_CALL_CLOBBER && x1.reg_class == REG_CLASS_GP && x1.imm == 1u &&
+                  !(x1.call_arg_flags & IR_CALL_CLOBBER_RET_VAL)) continue;
             }
             if (info.reg_mask & (1ULL << i)) mark_live(sn.gp[i]);
           }

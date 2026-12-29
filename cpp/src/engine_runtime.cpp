@@ -825,13 +825,17 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           // declaration describes the method *after* the stub loads X1.
           // Preserve the original name and prototype. Only the chained
           // X1 and X16 loads establish the stub's own selector input.
-          if (!old || !proto || hex::StringView(old) != hex::StringView(label, len) ||
-              (proto->proto_flags != 0 && proto->proto_flags != 8u) || proto->leaf_evidence) continue;
+          if (!old || !proto || proto->leaf_evidence ||
+              hex::StringView(old) != hex::StringView(label, len)) continue;
+          using namespace hex_known_sigs;
+          const bool boolean = proto->proto_flags == 8u && proto->ret_kind == RET_UINT;
+          if (!boolean && (proto->proto_flags || (proto->ret_kind != RET_PTR && proto->ret_kind != RET_VOID)))
+            continue;
           uint32_t argc = 2;
           for (size_t k = 0; k < sel.size(); ++k) argc += sel[k] == ':';
           if (argc != proto->arg_count || argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
           bool pointers = true;
-          for (uint32_t k = 0; k < argc; ++k) pointers &= proto->arg_kinds[k] == hex_known_sigs::PK_PTR;
+          for (uint32_t k = 0; k < argc; ++k) pointers &= proto->arg_kinds[k] == PK_PTR;
           if (!pointers) continue;
           const auto* entry = ctx.lookup_name_entry(va);
           if (entry && !entry->supplies_x1) {
