@@ -2675,6 +2675,10 @@ test('PINPOINT: 自動解析に組み込まれ、決着したものが先に出�
   ok(steps.every((s) => autoStepText(s).length > 0), '文にできない案内がある');
 });
 
+// REG-PINPOINT-RUNNER: under CPU contention, unrelated callbacks consumed
+// the sample's 1.5 s budget and downgraded BattleManager.hp to likely.
+// Isolate the real-class verification just like the shape-only case above.
+await Promise.all(pending);
 test('PINPOINT: 本物のクラス表（練習用サンプル）から、アクセサ無しでも確定できる', async () => {
   const model = await buildObjcModel(sampleReader(), SAMPLE_CLASSLIST);
   const fields = new FieldIndex(model);
@@ -2716,6 +2720,8 @@ test('PINPOINT: 本物のクラス表（練習用サンプル）から、アク�
   // 攻撃力の方は、HP としては上に来ない
   ok(res.top.plain !== 'attack');
 });
+
+await Promise.all(pending);
 
 test('NARRATE: 特定まわりの言葉に、言い漏らしがない', () => {
   for (const v of ['confirmed', 'likely', 'ambiguous', 'none']) {
