@@ -25,6 +25,17 @@ async function closeAnyOverlays(page) {
   });
 }
 
+// A question that was sent while the file was still being read opens its sheet
+// late, over the next step. Close it as a user would, and go on.
+async function focusCommand(page, timeoutMs) {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    try { return await page.click('.ui-global-command', { timeout: 1000 }); }
+    catch (error) { if (Date.now() > until) throw error; }
+    await closeAnyOverlays(page);
+  }
+}
+
 async function captureDestination(page) {
   return page.evaluate(() => {
     const hash = window.location.hash.replace(/^#/, '') || '/';
@@ -131,7 +142,7 @@ export async function runOmniboxMatrix({ page, baseUrl, binaryPath, seed, timeou
     await page.evaluate(() => { window.__hexUi?.router?.navigate('/investigate'); });
     await page.waitForSelector('.ui-global-command', { timeout: timeoutMs });
 
-    await page.click('.ui-global-command');
+    await focusCommand(page, timeoutMs);
     await page.fill('.ui-global-command', spec.query);
     await page.waitForTimeout(300);
 
@@ -153,7 +164,7 @@ export async function runOmniboxMatrix({ page, baseUrl, binaryPath, seed, timeou
     await page.evaluate(() => { window.__hexUi?.router?.navigate('/investigate'); });
     await page.waitForSelector('.ui-global-command', { timeout: timeoutMs });
 
-    await page.click('.ui-global-command');
+    await focusCommand(page, timeoutMs);
     await page.fill('.ui-global-command', spec.query);
     await page.waitForTimeout(300);
     // Wide and narrow layouts hide this button. Submit its form instead, so the

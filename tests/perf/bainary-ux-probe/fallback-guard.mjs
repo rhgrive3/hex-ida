@@ -16,7 +16,10 @@ export const FALLBACK_CHANNEL = 'hex-probe-fallbacks';
  * place such as `hexsig-wasm-runner:catch_L306`: an unknown reason must fail
  * the run instead of passing unseen. */
 export const NOT_ENGINE = /^(?:ui|app|router|session|session-persistence|delta-session|workspace|notes-idb|product-base|navigation|export-interop|viewer|panels-base|tools-base|page-inspector|class-tree|v6-workbench-bridge|assistant-host|chatgpt-[a-z-]+|gemini|planner|plugins|plugin-api-core|remote-[a-z]+|client|iframe-worker-pool|parent-worker-runtime):/i;
-export const isEngineFallback = (key) => !NOT_ENGINE.test(key);
+/* The engine rejected a function. The screen then says so and offers Assembly;
+ * the scenario fails when it shows the JavaScript renderer instead. */
+export const REFUSAL = /^decompile:wasm_status_\d+$/;
+export const isEngineFallback = (key) => !NOT_ENGINE.test(key) && !REFUSAL.test(key);
 
 export function forbidEngineFallbacks(forbid) {
   return (rel, file) => {
@@ -26,10 +29,10 @@ export function forbidEngineFallbacks(forbid) {
     return source.replace(HEAD, `${HEAD}
   __probeFallback(String(reasonCode || 'UNKNOWN'));`) + `
 const __probeChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('${FALLBACK_CHANNEL}') : null;
-const __probeOther = ${NOT_ENGINE};
+const __probeOther = ${NOT_ENGINE}, __probeRefusal = ${REFUSAL};
 function __probeFallback(key) {
   __probeChannel?.postMessage(key);
-  if (${forbid} && !__probeOther.test(key)) {
+  if (${forbid} && !__probeOther.test(key) && !__probeRefusal.test(key)) {
     throw Object.assign(new Error('JS_FALLBACK_FORBIDDEN: ' + key), { code: 'JS_FALLBACK_FORBIDDEN' });
   }
 }
@@ -38,8 +41,8 @@ function __probeFallback(key) {
 }
 
 export function summarizeFallbacks(counts) {
-  const engine = {}, other = {};
-  for (const [key, count] of Object.entries(counts || {})) (isEngineFallback(key) ? engine : other)[key] = count;
+  const engine = {}, other = {}, refusals = {};
+  for (const [key, count] of Object.entries(counts || {})) (REFUSAL.test(key) ? refusals : isEngineFallback(key) ? engine : other)[key] = count;
   const total = (record) => Object.values(record).reduce((sum, count) => sum + count, 0);
-  return { engine, other, engineTotal: total(engine), otherTotal: total(other) };
+  return { engine, other, refusals, engineTotal: total(engine), otherTotal: total(other) };
 }

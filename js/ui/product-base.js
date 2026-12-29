@@ -1,4 +1,4 @@
-import { X86_64_DECOMPILE_MAX_BYTES } from '../core/hex-engine-bridge.js';
+import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
 import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
@@ -5094,6 +5094,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           // REG-LIGHTNINGCSS-STYLE (pseudocode-offthread-decompile.test):
           // do not repeat the declined whole-body pass on each string refresh.
           idaStyle: !res.value.warnings?.includes('wasm-style-skipped:work-budget'),
+          engineOnly: engineRequired(app),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
@@ -6756,7 +6757,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
-  [/^wasm-style-skipped:work-budget$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
 

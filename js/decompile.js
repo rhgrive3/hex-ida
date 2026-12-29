@@ -830,7 +830,7 @@ export function unshownEntryBlocks(model, sourceMap, options = {}) {
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
-  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, _engine:opts?._engine };
+  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, engineOnly:opts?.engineOnly === true, _engine:opts?._engine };
   if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
   if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
   if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;

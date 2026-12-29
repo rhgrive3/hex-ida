@@ -9,7 +9,7 @@ test('every reason that a bridge gives counts, places of the screen do not', () 
     assert.equal(isEngineFallback(key), true, key);
   for (const key of ['app:catch_L1770', 'ui:catch_L9', 'router:hash_rollback', 'product-base:calls-draw'])
     assert.equal(isEngineFallback(key), false, key);
-  assert.deepEqual(summarizeFallbacks({ 'x:oom':2, 'app:catch_L1':1 }), { engine:{ 'x:oom':2 }, other:{ 'app:catch_L1':1 }, engineTotal:2, otherTotal:1 });
+  assert.deepEqual(summarizeFallbacks({ 'x:oom':2, 'app:catch_L1':1, 'decompile:wasm_status_4':3 }), { engine:{ 'x:oom':2 }, other:{ 'app:catch_L1':1 }, refusals:{ 'decompile:wasm_status_4':3 }, engineTotal:2, otherTotal:1 });
 });
 
 test('the served telemetry reports each event, and throws only in forbidden mode', async () => {
@@ -17,6 +17,7 @@ test('the served telemetry reports each event, and throws only in forbidden mode
     const source = forbidEngineFallbacks(forbid)('js/core/wasm-telemetry.js', new URL('../../js/core/wasm-telemetry.js', import.meta.url).pathname);
     const served = await import('data:text/javascript;base64,' + Buffer.from(source.replace(/new BroadcastChannel\([^)]*\)/, 'null')).toString('base64') + '#' + forbid);
     served.recordFallback('app:catch_L12');
+    served.recordFallback('decompile:wasm_status_4');
     if (forbid) assert.throws(() => served.recordFallback('strings:oom'), { code:'JS_FALLBACK_FORBIDDEN' });
     else served.recordFallback('strings:oom');
     assert.equal(served.getFallbackCounts()['app:catch_L12'], 1);

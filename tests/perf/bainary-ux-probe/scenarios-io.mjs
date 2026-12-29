@@ -237,6 +237,7 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
 
   const rounds = [];
   let continueButtonEffective = false;
+  let continuesByItself = false;
 
   const readRoundState = async () => page.evaluate(async () => {
     const host = document.querySelector('.ui-explorer-content');
@@ -288,7 +289,15 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
     ) {
       break;
     }
-    if (!state.hasContinueButton) break;
+    if (!state.hasContinueButton) {
+      // The list goes on without a press while it says that it is scanning.
+      const scanning = () => page.evaluate(() => !!document.querySelector('.ui-explorer-content .ui-strings-status .ui-loading-state'));
+      const until = Date.now() + Math.min(timeoutMs, 120000);
+      const goesOn = await scanning();
+      while (await scanning() && Date.now() < until) await page.waitForTimeout(100);
+      if (goesOn || (await readRoundState()).scannedRegions > state.scannedRegions) { continuesByItself = true; continueButtonEffective = true; continue; }
+      break;
+    }
 
     const clicked = await page.evaluate(() => {
       const host = document.querySelector('.ui-explorer-content');
@@ -330,6 +339,7 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
     finalTotal: last.totalRegions,
     complete: finalState.complete,
     continueButtonEffective,
+    continuesByItself,
     heapPeakBytes: collector.getHeapPeakBytes(),
   };
 }

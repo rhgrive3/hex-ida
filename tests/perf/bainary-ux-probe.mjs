@@ -222,8 +222,8 @@ export async function runProbe(opts) {
         report.scenarios[scenarioName] = result;
         result.engineFallbacks = summarizeFallbacks(await collector.getFallbacks());
         result.browserPeakBytes = collector.getBrowserPeakBytes();
-        if (opts.noJsFallback && result.engineFallbacks.engineTotal > 0) {
-          result.error = `JavaScript fallback in forbidden mode: ${JSON.stringify(result.engineFallbacks.engine)}`;
+        if (opts.noJsFallback && (result.engineFallbacks.engineTotal > 0 || result.fallbackCount > 0)) {
+          result.error = `JavaScript fallback in forbidden mode: ${JSON.stringify(result.engineFallbacks.engine)}, shown by the JavaScript renderer: ${result.fallbackCount ?? 0}`;
         }
       } catch (err) {
         report.scenarios[scenarioName] = {

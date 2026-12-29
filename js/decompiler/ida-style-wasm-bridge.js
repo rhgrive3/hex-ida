@@ -698,6 +698,14 @@ function invokeStyleCoreOnce(ex, params) {
   }
 }
 
+// REG-STYLE-ENGINE-ONLY (tests/style-engine-only.test.mjs): on ARM64 the
+// screen styled one of 200 functions of a 44 MB app again in JavaScript,
+// because the engine had run out of space for it. It now shows the engine's
+// own text, as the worker already did.
+function declineStyle(options, reason) {
+  if (options?.engineOnly === true || (options?.autoWasm && reason === 'ida_style_full:rc_-2')) throw new NativeStyleDeclined('arena-limit');
+}
+
 /**
  * Full-body WASM execution of idaStyleCore(lines, options) with optional 2-phase
  * handoff for JS `stringAt` / `annotateNames` callbacks.
@@ -818,9 +826,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   if (res1.status === 'failed') return undefined;
   if (res1.status === 'fallback') {
-    if (options?.autoWasm && res1.reason === 'ida_style_full:rc_-2') {
-      throw new NativeStyleDeclined('arena-limit');
-    }
+    declineStyle(options, res1.reason);
     recordFallback(res1.reason);
     return undefined;
   }
@@ -981,9 +987,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   if (res2.status === 'failed') return undefined;
   if (res2.status === 'fallback') {
-    if (options?.autoWasm && res2.reason === 'ida_style_full:rc_-2') {
-      throw new NativeStyleDeclined('arena-limit');
-    }
+    declineStyle(options, res2.reason);
     recordFallback(res2.reason);
     return undefined;
   }

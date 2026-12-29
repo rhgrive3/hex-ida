@@ -63,12 +63,12 @@ export function renderProbeSummaryMarkdown(report) {
   lines.push('');
   lines.push(`JavaScript fallback: ${report.meta?.noJsFallback ? 'forbidden' : 'allowed'}`);
   lines.push('');
-  lines.push('| Scenario | Engine fallbacks | Other recovered errors | Browser private peak |');
-  lines.push('|---|---|---|---|');
+  lines.push('| Scenario | Engine fallbacks | Functions the engine rejected | Other recovered errors | Browser private peak |');
+  lines.push('|---|---|---|---|---|');
   for (const [name, data] of Object.entries(report.scenarios || {})) {
     if (!data?.engineFallbacks) continue;
     const cell = (record) => (Object.keys(record).length ? `\`${JSON.stringify(record).replace(/\|/g, '\\|')}\`` : '0');
-    lines.push(`| \`${name}\` | ${cell(data.engineFallbacks.engine)} | ${cell(data.engineFallbacks.other)} | ${fmtMb(data.browserPeakBytes)} |`);
+    lines.push(`| \`${name}\` | ${cell(data.engineFallbacks.engine)} | ${cell(data.engineFallbacks.refusals)} | ${cell(data.engineFallbacks.other)} | ${fmtMb(data.browserPeakBytes)} |`);
   }
 
   const loadIo = report.scenarios?.['load-io'];

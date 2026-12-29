@@ -343,8 +343,8 @@ enum HexTypeArenaSlotId {
   HEX_ARENA_SLOT_HSIG1       = 4u,  // 800 .. 1024 KiB
   HEX_ARENA_SLOT_MANUAL_5A   = 5u,  // Mobile 512 KiB / Desktop 3 MiB
   HEX_ARENA_SLOT_ASM_WEB_5B  = 6u,  // Mobile 512 KiB / Desktop 4 MiB
-  HEX_ARENA_SLOT_VOLATILE_A  = 7u,  // Mobile 4 MiB / Desktop 24 MiB
-  HEX_ARENA_SLOT_VOLATILE_B  = 8u,  // Mobile 2 MiB / Desktop 16 MiB
+  HEX_ARENA_SLOT_VOLATILE_A  = 7u,  // Mobile 8 MiB / Desktop 24 MiB
+  HEX_ARENA_SLOT_VOLATILE_B  = 8u,  // Mobile 8 MiB / Desktop 16 MiB
   HEX_ARENA_SLOT_COUNT       = 9u,
 };
 

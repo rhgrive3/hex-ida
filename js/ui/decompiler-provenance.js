@@ -1540,7 +1540,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     };
     const styleLines = () => {
       const styled = options.idaStyle === false ? baseClean
-        : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
+        : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor, engineOnly: options.engineOnly === true }).lines;
       const lines = options.dwarf && options.idaStyle !== false ? debugLayoutsWasm(styled, options.dwarf) ?? styled : styled;
       return applyUserVarNames(nameSlots(lines), userVarNames);
     };
