@@ -569,12 +569,7 @@
     {
       "path": "tests/battlecats-zero-errors-closure.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - RC \\#1: bitwise ops wrap pointer and float operands while preserving string literals",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/battlecats-zero-errors-semantic.test.mjs",
@@ -622,12 +617,7 @@
     {
       "path": "tests/c2-c3-c5-c6-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/cache-consolidated-regressions.test.mjs",
@@ -787,22 +777,12 @@
     {
       "path": "tests/deep-audit-r16.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R16-T03-1: rejects unallocated GPR Load/Store, PRFM variants, reg-offset bit14==0, and FP unprivileged",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r17.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R17-T09-1: A4 cross-block NZCV elimination preserves __hex_nzcv for unfused intra-block consumers while still eliminating NZCV on",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r18.test.mjs",
@@ -812,12 +792,7 @@
     {
       "path": "tests/deep-audit-r19.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R19-T05-1: huge SUB SP allocation saturates to 16 MiB instead of wrapping to __hex_stack_frame[0]",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r2-track-01.test.mjs",
@@ -887,22 +862,12 @@
     {
       "path": "tests/deep-audit-r24.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R24: consumed bare ADRP page base in x0 does not override double return (he-032-O2/O3)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r25.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r3-track-05.test.mjs",
@@ -942,12 +907,7 @@
     {
       "path": "tests/deep-audit-r5-group-b.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R5-T05-1: TST with bitwise & preserves parentheses and 32-bit width",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r6-group-a.test.mjs",
@@ -1040,12 +1000,7 @@
     {
       "path": "tests/deep-audit-wasm-10swarm.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - WS-1: ARM64 general emitter \u2014 LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/delta-session.mjs",
@@ -1763,12 +1718,7 @@
     {
       "path": "tests/ida-supremacy-completeness.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - wasmDecompileArm64Function: resolved libc call clears stale rawLossFlags bit 2 and reports complete",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-differential.test.mjs",
@@ -1783,32 +1733,17 @@
     {
       "path": "tests/ida-supremacy-expr-names.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - tidyExpressions in reexecutable mode removes redundant casts while preserving ABI, standard C types, and (uint64)(uintptr_t)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-frame.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - promotes compound sp -= / += adjustments and paren-free ((uintptr_t)sp + C) dereferences",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-helper-cap.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - postprocessWasmGeneralC: inlines small static helper (<= 64 insns) and caps huge helper (> 64 insns) to extern",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-structure.test.mjs",
@@ -19050,12 +18985,7 @@
     {
       "path": "tests/v6-track08-sig-slice-deobf.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "FAIL: Value Slicing: Intra-SSA, Cross-Func inner branchFactor/edge_budget, & ARM64 dstPort kill",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-track09-hexdb-budgets.test.mjs",
@@ -19085,22 +19015,12 @@
     {
       "path": "tests/w-port-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/w12-w13-selective-port.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-abi-scanner.test.mjs",
@@ -19120,12 +19040,7 @@
     {
       "path": "tests/wasm-c2-c3-c5-perfection.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-callgraph-metrics.test.mjs",
@@ -19240,12 +19155,7 @@
     {
       "path": "tests/wasm-refine-metrics.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-rmw-scanner.test.mjs",
@@ -19310,12 +19220,7 @@
     {
       "path": "tests/wave1-track-3.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - W1-T3-4: ccmp fails closed and findCompare stops at NZCV clobbers",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave1-track-4.test.mjs",
@@ -19370,12 +19275,7 @@
     {
       "path": "tests/wave2-area-e.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 8 - [E-8 P2] recognizeClamp excludes non-clamp min(x, max(x, y)) and uses sameExpr",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave2-area-f.test.mjs",

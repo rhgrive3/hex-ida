@@ -2,29 +2,6 @@
   "schemaVersion": 1,
   "description": "I-03: existing waivers only. Remove a path after its regression is green; adding it to this file does not authorize a new waiver.",
   "remaining": [
-    "tests/audit-10parallel-decompiler-regressions.test.mjs",
-    "tests/battlecats-zero-errors-closure.test.mjs",
-    "tests/c2-c3-c5-c6-regressions.test.mjs",
-    "tests/claude-review-agent-e.test.mjs",
-    "tests/decompiler/ir-shadow-gate.test.mjs",
-    "tests/deep-audit-r16.test.mjs",
-    "tests/deep-audit-r17.test.mjs",
-    "tests/deep-audit-r19.test.mjs",
-    "tests/deep-audit-r24.test.mjs",
-    "tests/deep-audit-r25.test.mjs",
-    "tests/deep-audit-r5-group-b.test.mjs",
-    "tests/deep-audit-wasm-10swarm.test.mjs",
-    "tests/ida-supremacy-completeness.test.mjs",
-    "tests/ida-supremacy-expr-names.test.mjs",
-    "tests/ida-supremacy-frame.test.mjs",
-    "tests/ida-supremacy-helper-cap.test.mjs",
-    "tests/issues-decompiler-ir-open-1.mjs",
-    "tests/v6-track08-sig-slice-deobf.test.mjs",
-    "tests/w-port-regressions.test.mjs",
-    "tests/w12-w13-selective-port.test.mjs",
-    "tests/wasm-c2-c3-c5-perfection.test.mjs",
-    "tests/wasm-refine-metrics.test.mjs",
-    "tests/wave1-track-3.test.mjs",
-    "tests/wave2-area-e.test.mjs"
+    "tests/decompiler/ir-shadow-gate.test.mjs"
   ]
 }

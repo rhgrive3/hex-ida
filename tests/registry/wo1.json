@@ -960,12 +960,7 @@
     {
       "path": "tests/audit-10parallel-decompiler-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/codefuse-functionality/artifact-hygiene.test.mjs",
@@ -1589,12 +1584,7 @@
     {
       "path": "tests/issues-decompiler-ir-open-1.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /succ\\.length !== 2/. Input:",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/pass3-track-c-decompiler.test.mjs",
