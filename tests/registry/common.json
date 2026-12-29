@@ -19929,6 +19929,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/x86-64-analysis-completion.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
       "path": "tests/audit-track-07-managed-sandbox.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

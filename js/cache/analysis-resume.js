@@ -113,6 +113,28 @@ export function noProgramRegionsRead(scan) {
   return coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
 }
 
+function exhaustiveDiscovery(symbols) {
+  return symbols?.functionStartsComplete === true && symbols.functionDiscovery?.complete === true
+    && !symbols.functionStartsCapped && !symbols.functionDiscovery.capped;
+}
+
+// REG-DISCOVERY-REFRESH (tests/x86-64-analysis-completion.test.mjs):
+// confirming existing starts can finish discovery without changing gen.
+export function hasStaleDiscoveryReason(program, symbols) {
+  const reasons = program?.completeness?.reasons;
+  return exhaustiveDiscovery(symbols) && Array.isArray(reasons) && reasons.includes('function-discovery-incomplete');
+}
+
+export function reusableProgramScan(scan, symbols) {
+  if (!scan || noProgramRegionsRead(scan)) return null;
+  if (!hasStaleDiscoveryReason(scan, symbols)) return scan;
+  const reasons = scan.completeness.reasons.filter(reason => reason !== 'function-discovery-incomplete');
+  // Only another scan can prove completion. If independent limits remain,
+  // retain the observed edges and remove only the obsolete diagnostic.
+  if (!reasons.length && !scan.unsupported && !scan.callsCapped && !scan.refsCapped && !scan.callKindIncomplete) return null;
+  return { ...scan, completeness:{ ...scan.completeness, complete:false, reasons } };
+}
+
 function hasLiveTree(autoReport) {
   const tree = autoReport?.report?.wasmAnalysis?.virtualTree;
   return !!tree && typeof tree === 'object' && Object.values(tree).some(value => typeof value === 'function');
@@ -226,9 +248,24 @@ function prepareAnalysisState(app, snapshot) {
   if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null
       && !noProgramRegionsRead(snapshot.programScan)) {
     const primary = app.codeRegion?.() || null;
-    prepared.programScan = snapshot.programScan;
+    // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+    // old skippedLargeExactSeeds snapshots also persisted a complete graph.
+    // Keep observed edges but downgrade both the scan cache and live index.
+    const scan = snapshot.programScan;
+    const exhaustive = exhaustiveDiscovery(prepared.symbols) && !snapshot.symbols.functionStartsCapped;
+    const reasons = Array.isArray(scan.completeness?.reasons) ? scan.completeness.reasons : [];
+    // A partial legacy scan may have no diagnostic of its own. Keep its
+    // independent limitation even after the discovery reason is resolved.
+    const unnamedLimit = !reasons.length && (scan.completeness?.complete === false || scan.complete === false || scan.truncated);
+    prepared.programScan = exhaustive ? scan : {
+      ...scan, complete:false, truncated:true,
+      completeness:{
+        ...scan.completeness, complete:false,
+        reasons:[...new Set([...(unnamedLimit ? ['program-analysis-incomplete'] : reasons), 'function-discovery-incomplete'])],
+      },
+    };
     prepared.programKey = Object.prototype.hasOwnProperty.call(snapshot, 'programKey') ? snapshot.programKey : null;
-    prepared.program = new ProgramIndex(snapshot.programScan, symbols, primary);
+    prepared.program = new ProgramIndex(prepared.programScan, symbols, primary);
   }
 
   if (snapshot.shapes?.entries) {

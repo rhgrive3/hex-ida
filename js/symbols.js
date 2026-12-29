@@ -135,14 +135,19 @@ export class SymbolIndex {
     /* Exactness and exhaustiveness are independent. `functionStartsExact` is
        retained as the legacy name for an authoritative complete start set;
        `allSeedsExact` only describes the starts currently present. */
-    const discoveryComplete = r.discoveryComplete === true || r.functionStartsComplete === true || r.functionStartsExact === true;
+    // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
+    // Old checkpoints marked 500 seeds in 256 KiB complete without a scan.
+    // Keep the seeds but discard both cached claims so discovery can retry.
+    const skippedDiscovery = r.functionDiscovery?.skippedLargeExactSeeds === true;
+    const discoveryComplete = !skippedDiscovery &&
+      (r.discoveryComplete === true || r.functionStartsComplete === true || r.functionStartsExact === true);
     const seedExactness = r.allSeedsExact != null
       ? r.allSeedsExact === true
       : (r.functionStartsExact != null ? r.functionStartsExact === true : null);
     this.allSeedsExact = seedExactness === true;
     this.functionStartsComplete = discoveryComplete;
     this.functionStartsExact = discoveryComplete && (seedExactness == null || seedExactness);
-    this.functionDiscovery = r.functionDiscovery || {
+    this.functionDiscovery = (!skippedDiscovery && r.functionDiscovery) || {
       complete: discoveryComplete,
       capped: !!r.functionStartsCapped,
       reasons: discoveryComplete ? [] : ['function-discovery-incomplete'],

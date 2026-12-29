@@ -5,6 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
+import { deferLargeDiscovery } from './analysis/discovery/function-discovery.js';
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
@@ -47,7 +48,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -1750,16 +1751,14 @@ export class App {
       }
       return waitForAppDependency(this.functionsBusy, signal);
     }
+    // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
+    // Even 500 exact seeds in 256 KiB cannot establish that no starts are
+    // missing. A budget deferral below must keep the index partial.
     const targets=this.programRegions();
-    const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
-    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
-      sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
-      sym.functionStartsComplete = true;
-      return sym;
-    }
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
+    if (deferLargeDiscovery(sym, targets, this.store.get('architecture'), { autoWasm:strict, regionSetKey })) return sym;
     const fnController = new AbortController();
     const fnControl = { autoWasm:strict, controller: fnController, waiters: 0, settled: false, promise: null };
     const onFnProducerAbort = () => {
@@ -1869,8 +1868,18 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if (this.programKey === key) {
+      if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
+          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
+      const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
+      if (scan) {
+        this.program = new ProgramIndex(scan, this.symbols, primary);
+        this.programScan = scan;
+        this.viewer?.setProgram?.(this.program);
+        return this.program;
+      }
+    }
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
         await waitForAppDependency(this.programBusy, signal);
@@ -1968,6 +1977,9 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
+      // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+      // even complete region scans cannot account for undiscovered callers.
+      if (this.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS,autoWasm:options.autoWasm === true},
         options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
@@ -3393,7 +3405,8 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program) ? this.program : null;
+        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
