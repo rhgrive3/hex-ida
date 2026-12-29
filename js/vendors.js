@@ -585,12 +585,16 @@ export function vendorOfSymbol(name, learned, options) {
  * REG-NAMESPACE-OWNER (tests/goal-own-code.test.mjs): the owner of the class
  * CryptoPP::BlockPaddingSchemeDef is the bare namespace, and `CryptoPP::` does
  * not occur in "CryptoPP". That class was listed for defence. A name with ::
- * therefore also matches the patterns as `CryptoPP::`.
+ * therefore also matches the patterns as `CryptoPP::`. boost::shared_ptr<Game>
+ * lost its exception that way (REG-SHARED-POINTER-OWNER): the namespace with the
+ * class name has to match as well.
  */
 function namespaceVendor(name, owner, options) {
   if (!owner || !name.includes('::') || /^[-+]/.test(name)) return null;
-  const hit = matchPattern(owner + '::', options);
-  return hit ? Object.assign({ confidence: 'high' }, hit) : null;
+  const space = owner + '::', at = name.indexOf(space);
+  const leaf = at < 0 ? '' : /^\w*/.exec(name.slice(at + space.length))[0];
+  const hit = matchPattern(space, options);
+  return hit && matchPattern(space + leaf, options) ? Object.assign({ confidence: 'high' }, hit) : null;
 }
 
 /**

@@ -51,7 +51,9 @@ test('REG-NAMESPACE-OWNER: a class directly inside the namespace of a library be
 
 test('REG-SHARED-POINTER-OWNER: a smart pointer of Boost does not make the application Boost code', () => {
   const owners = [['boost::detail::sp_counted_impl_p<NetRouterAdministratorLogin>', null],
-    ['boost::asio::io_context', 'Boost'], ['boost::filesystem::path', 'Boost']];
+    ['boost::asio::io_context', 'Boost'], ['boost::filesystem::path', 'Boost'],
+    ['boost::shared_ptr<Game>', null], ['boost::weak_ptr<Game::Unit>', null], ['boost::intrusive_ptr<Game>', null],
+    ['boost::scoped_ptr<Game>', null], ['boost::shared_mutex', 'Boost'], ['boost::any', 'Boost']];
   const hits = rankVendorBatch(owners.map(row => row[0]), null, SYMBOL);
   for (const [i, [name, vendor]] of owners.entries()) {
     assert.equal(vendorOfSymbol(name, null, { ranking:true })?.vendor ?? null, vendor, name);
@@ -170,6 +172,28 @@ for (const autoWasm of [false, true]) {
     assert.ok(pin.missing.includes('need-object-identity'));
     assert.equal((await locate(40, false, null)).top.offset, 40n);
     assert.equal((await locate(8, true, 'Fighter')).top.className, 'Fighter');
+  });
+}
+
+for (const autoWasm of [false, true]) {
+  test(`REG-ANSWER-FIRST: the answer leads the list and the place left out follows (${autoWasm ? 'automatic' : 'manual'})`, async () => {
+    const { handlePinpointWorkerMessage } = await import('../js/analysis/pinpoint-worker.js');
+    const row = (mn, ops, word) => ({ mn, ops, word }), first = 0x100001000n;
+    const both = shapes(8, true, autoWasm);
+    const locate = limit => pinpointLocation({ goal:goalFromPreset('damage'), autoWasm, autoEvidence, limit,
+      ranked:[0, 1, 2].map(i => ({ addr:first + BigInt(i) * 0x1000n, name:null, reasons:[], strings:[{ text:'damage', addr:0x9000n, users:1, score:1 }] })),
+      fields:{ ownerOf:() => null, ownersOf:() => [], classInfo:() => null }, ...both,
+      ...(autoWasm ? { shapeIndex:{ byGoal:() => [], evidence:offset => Number(offset) === 8 ? both.shapeIndex.evidence() : null } } : null),
+      analyze:async addr => {
+        const disp = addr === first + 0x2000n ? 40 : 8;
+        return (await handlePinpointWorkerMessage({ id:1, addr, options:{ autoVerify:autoWasm }, rows:[
+          row('ldr', `w8, [x0, #${disp}]`, 0xb9400008 + disp / 4 * 1024), row('add', 'w8, w8, #1', 0x11000508),
+          row('str', `w8, [x0, #${disp}]`, 0xb9000008 + disp / 4 * 1024), row('cmp', 'w8, #50', 0x7100c91f), row('ret', '', 0xd65f03c0)] })).result.model;
+      } });
+    const pin = await locate(10);
+    assert.equal(pin.top.offset, 40n);
+    assert.deepEqual(pin.candidates.map(row => row.offset), [40n, 8n]);
+    assert.equal((await locate(1)).candidates[0].offset, 40n);
   });
 }
 

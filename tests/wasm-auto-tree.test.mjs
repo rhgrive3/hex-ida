@@ -2021,15 +2021,14 @@ test('REG-RET-ONLY-NAME: a body that only returns gets no action name from its s
 
 const NAME_OWNER = 'Game::System::Coin::Wallet';
 /** One function per row, named by the manual path and by the engine alike. */
-function namesOf(rows, { owner = NAME_OWNER, size = 64n } = {}) {
+function namesOf(rows, { owner = NAME_OWNER, size = 64n, hit = true } = {}) {
   const at = i => base + BigInt(i) * 0x10000n;
   const functions = rows.map((row, i) => ({ start: at(i), end: at(i) + (row.size ?? size) }));
   const of = key => new Map(rows.flatMap((row, i) => row[key] ? [[at(i), row[key]]] : []));
   const byFunction = new Map(rows.flatMap((row, i) => row.owner === null ? []
     : [[at(i), { primaryOwner: row.owner ?? owner, isShared: false }]]));
-  // One hit of another function keeps the sizes known for rows without any.
   const hits = rows.flatMap((row, i) => (row.rmw ?? []).map(hit => ({ fnVa: at(i), ...hit })));
-  hits.push({ fnVa: base - 4n });
+  if (hit) hits.push({ fnVa: base - 4n });
   const cards = checkNames({ functions, cxxRtti: { byFunction }, stringsByFunc: of('strings'),
     apisByFunc: of('apis'), rmw: { hits } }).byFunction;
   return rows.map((_, i) => cards.get(at(i)).naming);
@@ -2059,7 +2058,10 @@ test('REG-NAME-SAVE: a changed field is an update, and only a lasting write is s
   assert.equal(names[0].labelJa, '通貨の値の更新');
   assert.deepEqual(names.slice(5).map(brief), [
     ['saveCurrency', 'medium'], // the receiver of setObject: is only likely
-    ...Array(6).fill(['saveCurrency', 'high']),
+    ...Array(4).fill(['saveCurrency', 'high']),
+    // Bytes in memory are not saved yet: the only call left names no action.
+    ['methodOfWallet', 'medium'],
+    ['saveCurrency', 'high'],
     ['saveCurrency', 'medium']], 'a word in a text suggests saving, a call shows it');
 });
 
@@ -2075,6 +2077,11 @@ test('REG-NAME-NO-ACTION: a known class alone names the class, not a process', (
   assert.deepEqual(brief(text), ['relatedToBattle', 'medium']);
   assert.equal(text.labelJa, 'クエスト・バトルに関わる処理（内容は未確定）');
   assert.deepEqual(brief(nothing), [null, 'low'], 'neither a class, a topic nor an action');
+});
+
+test('REG-NAME-SIZE: the size of a function counts without any RMW hit in the program', () => {
+  const names = namesOf([{ apis: ['_fwrite'], size: 0x9000n }, { apis: ['_fwrite'] }], { hit: false });
+  assert.deepEqual(names.map(brief), [['saveCurrency', 'medium'], ['saveCurrency', 'high']]);
 });
 
 test('REG-NAME-RUNTIME: runtime helpers and siblings show no action', () => {

@@ -1121,7 +1121,15 @@ void vendor(Dictionary& d,Text name,Memory mem,U mode,U row,Output& out) {
       Buf space(mem,owner.n+2,d.vm.failed);
       space.append(owner);
       space.append(lit(u"::"));
-      vendor(d,space.text(),mem,VendorText,row,out);
+      // REG-SHARED-POINTER-OWNER (same test): boost::shared_ptr<Game> is an
+      // exception of the pattern, so the namespace with the class has to match too.
+      const U found=find(name,space.text()), begin=found==none?name.n:found+space.text().n;
+      U end=begin;
+      while(end<name.n && word(name[end])) ++end;
+      Buf typed(mem,owner.n+2+end-begin,d.vm.failed);
+      typed.append(space.text());
+      typed.append(name.slice(begin,end));
+      if(vendor_rule(d,typed.text(),7)) vendor(d,space.text(),mem,VendorText,row,out);
       return;
     }
     if(owner.n) name=owner;

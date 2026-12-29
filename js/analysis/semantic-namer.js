@@ -568,8 +568,9 @@ const VERIFY_RE = /(?:^|[^A-Za-z0-9])(?:iv1,|cd1,|ne$|verify|valid(?:ate|ation)?
 // names from a changed field, and battlecats 636 more from _objc_storeStrong or
 // a dictionary's setObject:forKey:. Saving means data that outlives the process:
 // a word of its own (save, not saver or saved), or a call that writes a file,
-// the user defaults, the keychain, a database or an archive.
-const SAVE_RE = /(?:save|Save|SAVE)(?![a-z0-9])|save(?:data|file|game)|(?:persist|Persist)(?![a-z])|(?:^|[^a-z])serialize(?![a-z])|Serialize(?![a-z])|archivedDataWith|archiveRootObject|encodeWithCoder|encode[A-Z][A-Za-z0-9]*:forKey:|SecItem(?:Add|Update)|sqlite3_(?:step|exec)|fwrite|(?:^|[^A-Za-z0-9])_p?write(?![A-Za-z_])|writeTo(?:File|URL)|writeData:|createFileAtPath:|basic_ofstream|CFPreferencesSet|(?:^|[^A-Za-z:])set(?:Bool|Integer|Float|Double|URL):forKey:|(?:standardUserDefaults|initWithSuiteName:).*(?:set(?:Object|Value):forKey:|\$synchronize(?![A-Za-z:]))|UserDefault\d*set[A-Z][a-z]*ForKey/;
+// the user defaults, the keychain or a database. archivedDataWithRootObject:,
+// encodeWithCoder: and serialize only make bytes in memory.
+const SAVE_RE = /(?:save|Save|SAVE)(?![a-z0-9])|save(?:data|file|game)|(?:persist|Persist)(?![a-z])|archiveRootObject|SecItem(?:Add|Update)|sqlite3_(?:step|exec)|fwrite|(?:^|[^A-Za-z0-9])_p?write(?![A-Za-z_])|writeTo(?:File|URL)|writeData:|createFileAtPath:|basic_ofstream|CFPreferencesSet|(?:^|[^A-Za-z:])set(?:Bool|Integer|Float|Double|URL):forKey:|(?:standardUserDefaults|initWithSuiteName:).*(?:set(?:Object|Value):forKey:|\$synchronize(?![A-Za-z:]))|UserDefault\d*set[A-Z][a-z]*ForKey/;
 // REG-NAME-RUNTIME: _objc_msgSend is not "send", _objc_loadWeakRetained not
 // "load", objectForKeyedSubscript: not "sub". Match whole words of a name.
 const LOAD_RE = /(?:^|[^A-Za-z])(?:load|read|restore|deserialize|decode|parse|fetch)(?![a-z]|Weak)|[a-z](?:Load|Read|Restore|Deserialize|Decode|Parse|Fetch)(?![a-z])|fread|fopen|sqlite3_column|SecItemCopyMatching|unarchive|initWithCoder|(?:data|string|array|dictionary|init)WithContentsOf|contentsAtPath|(?:standardUserDefaults|initWithSuiteName:).*(?:object|string|bool|integer|float|double|array|dictionary|data|URL)ForKey:/;
@@ -606,8 +607,12 @@ const UNIT_STEP = 16;
 /** Sizes in KiB, at most 15, of the functions of at least one KiB. */
 function functionSizes(intervals) {
   const sizes = new Map();
-  for (const { start, end } of intervals) {
-    if (typeof end !== 'bigint' || end - start < 1024n) continue;
+  // Nothing follows the last function, so its end may be the 0x1000 filled in
+  // by the normalization. A size nobody measured must not count as large.
+  const last = intervals.length - 1;
+  for (let i = 0; i <= last; ++i) {
+    const { start, end } = intervals[i];
+    if (typeof end !== 'bigint' || end - start < 1024n || (i === last && end - start === 0x1000n)) continue;
     const kib = (end - start) >> 10n;
     sizes.set(start, kib > 15n ? 15 : Number(kib));
   }
@@ -1582,7 +1587,11 @@ export function* buildSemanticNamesSteps(opts = {}) {
   const native = o.autoWasm ? o.autoTree : null;
   if (o.autoWasm && (!native?.semanticSteps || !native.evidenceLists))
     throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（semantic names）'), { code: 'AUTO_WASM_REQUIRED' });
-  const intervals = !hasRmwInput ? [] : native && o.functions?.[Symbol.for('hex.normalizedFunctions')]
+  // REG-NAME-SIZE (tests/wasm-auto-tree.test.mjs): a 0x9000 byte function that
+  // calls _fwrite was "saveCurrency", high, when the program had no RMW hit at
+  // all, because the sizes were dropped with the hits. A functionList callback
+  // is read once, below, and gives no sizes (REG-TREE-QUEUE-PREFIX).
+  const intervals = !hasRmwInput && typeof o.functions?.functionList === 'function' ? [] : native && o.functions?.[Symbol.for('hex.normalizedFunctions')]
     ? o.functions : normalizeFunctionsToIntervals(o.functions, native);
   const stringsMap = native ? native.evidenceLists(nativeEvidenceInput(o.stringsByFunc))
     : normalizeFuncMap(o.stringsByFunc, normalizeStringItems);

@@ -516,6 +516,11 @@ export async function pinpointLocation(opts) {
     e.why = explain(e.fusion);
   }
 
+  // REG-ANSWER-FIRST (tests/goal-own-code.test.mjs): with +8 left out as an
+  // answer and +40 chosen, the list still began with +8. The panel shows the
+  // answer and then every row but the first: +40 twice and +8 nowhere.
+  const listed = result.top ? [result.top, ...list.filter(e => e !== result.top)] : list;
+
   return {
     goal, kind: 'location',
     verdict: result.verdict,
@@ -524,7 +529,7 @@ export async function pinpointLocation(opts) {
     margin: result.margin,
     marginRatio: result.marginRatio,
     missing: result.missing,
-    candidates: list.slice(0, resultLimit(o.limit, 10)),
+    candidates: listed.slice(0, resultLimit(o.limit, 10)),
     universe: list.length,
     checked,
     changeSites: writeSites(result.top, program, o.fields),
