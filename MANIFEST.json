@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-29T19:12:10.000Z",
-  "baseCommit": "a9e48106064e",
+  "generatedAt": "2026-12-29T19:50:26.000Z",
+  "baseCommit": "20ae9c095de8",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "85e63e89c5627edbd0687c5ec3d4a07c65f10d42095c67cde13098bc6d539aed",
+    "sourceFingerprint": "3d0ec8352442e4b18697eacf0274181764d671be6caa2d43239ad69fbcffd38c",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "5e86d43413ef4e02b91827ade5e5e914ef9d4ec8",
-      "js/core/hex-engine-wasm.js": "eb1ea3f059047692534e42dbaec2dd85e4ebc7b6",
-      "userscript/hex.user.template.js": "9ffb8aee18676b4bb36410048093fde7d1c8c7be",
-      "userscript/release-version.json": "48f643e9b2e08ef9e436e6b3a06de84f1e8836f5"
+      "wasm/hex_engine.wasm": "7c36f8f79506417e90cd420a2d38237b3498b9d3",
+      "js/core/hex-engine-wasm.js": "a31dcbaaeb47441cdaa0e4b047290ba0f06ffddc",
+      "userscript/hex.user.template.js": "bc08df06635f37dcb7ff7b4d6b8a83e5b94c938d",
+      "userscript/release-version.json": "e00932428e1c6d0ea0734a80611a7705214ada3e"
     }
   },
   "summary": {
     "totalFiles": 1373,
-    "totalLines": 643626,
-    "totalFunctions": 16829,
+    "totalLines": 643743,
+    "totalFunctions": 16832,
     "totalClasses": 327,
-    "totalConstants": 8192,
-    "totalExports": 8184,
+    "totalConstants": 8194,
+    "totalExports": 8185,
     "totalGlobals": 253,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 117,
-        "lines": 105253,
-        "functions": 2358,
+        "lines": 105336,
+        "functions": 2360,
         "classes": 25
       },
       "agent": {
@@ -54,7 +54,7 @@
       },
       "analysis": {
         "files": 277,
-        "lines": 127080,
+        "lines": 127084,
         "functions": 3012,
         "classes": 64
       },
@@ -168,8 +168,8 @@
       },
       "pinpoint": {
         "files": 5,
-        "lines": 5459,
-        "functions": 110,
+        "lines": 5489,
+        "functions": 111,
         "classes": 0
       },
       "platform": {
@@ -6550,7 +6550,7 @@
       "path": "js/analysis/auto-fusion-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 560,
+      "lines": 563,
       "dependencies": [
         "js/analysis/auto-location-wasm.js",
         "js/core/wasm-auto-batch.js",
@@ -10961,7 +10961,7 @@
       "path": "js/analysis/investigation-service.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1853,
+      "lines": 1854,
       "dependencies": [
         "js/analysis/conditioned-state-check.js",
         "js/analysis/investigation-rtti.js",
@@ -35138,7 +35138,7 @@
       "path": "js/evidence.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1682,
+      "lines": 1694,
       "dependencies": [],
       "functions": [
         "groupOf",
@@ -35172,6 +35172,7 @@
         "decide",
         "objectUnknown",
         "pinStrength",
+        "pickWithFunction",
         "starsOf",
         "explain",
         "validCalibrationPoints",
@@ -35250,6 +35251,7 @@
         "decide",
         "objectUnknown",
         "pinStrength",
+        "pickWithFunction",
         "starsOf",
         "explain",
         "calibrateProbability",
@@ -35721,7 +35723,7 @@
       "path": "js/goalc.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 501,
+      "lines": 505,
       "dependencies": [
         "js/analysis/persistence-intent.js",
         "js/goals.js",
@@ -35777,7 +35779,7 @@
       "path": "js/goals.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1989,
+      "lines": 2043,
       "dependencies": [
         "js/analysis/common/regex-source.js",
         "js/i18n.js",
@@ -41289,7 +41291,7 @@
       "path": "js/panels-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6258,
+      "lines": 6267,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/analysis/auto-summary-wasm.js",
@@ -41427,6 +41429,7 @@
         "appendNumberFlow",
         "captureFlowHost",
         "attachIrFlow",
+        "pinConfidenceText",
         "showPinned",
         "vendorNoteFor",
         "pinnedRow",
@@ -42251,7 +42254,7 @@
       "path": "js/pinpoint/candidates.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 1078,
+      "lines": 1082,
       "dependencies": [
         "js/analysis/auto-rank-fields.js",
         "js/analysis/cxx/member-index.js",
@@ -42364,7 +42367,7 @@
       "path": "js/pinpoint/location-function.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 2130,
+      "lines": 2156,
       "dependencies": [
         "js/analysis/auto-control-wasm.js",
         "js/analysis/auto-purpose-wasm.js",
@@ -42418,6 +42421,7 @@
         "mixesOwners",
         "mergeByOffset",
         "shapeMatchCount",
+        "namedValue",
         "buildFunctionCandidate",
         "isFormulaString",
         "isFormulaOperand",
@@ -49453,7 +49457,7 @@
       "path": "js/shapes.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 480,
+      "lines": 484,
       "dependencies": [],
       "functions": [
         "boundedLimit",
@@ -49498,7 +49502,9 @@
         "BIG_RATIO",
         "ROLE_MARGIN",
         "EMPTY_ENTRIES",
-        "FOLDED_INDEX_CACHE"
+        "FOLDED_INDEX_CACHE",
+        "DRAINED_GOALS",
+        "OWNED_GOALS"
       ],
       "exports": [
         "SHAPE",
