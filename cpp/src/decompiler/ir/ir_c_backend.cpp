@@ -1,3 +1,4 @@
+#include "decompiler/known_call_sigs_table.hpp"
 #include "decompiler/ir/ir_subscript.hpp"
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_c_display_fold.hpp"
@@ -4350,7 +4351,31 @@ struct LoweringCtx {
     if (call_e) {
       call_e->call_sig = direct_call_sig;
       if (site && !fail_closed_unproto_decl) {
-        if (const auto* sig = library_signature(*site, direct_callee, argc, direct_ret)) {
+        const auto* sig = library_signature(*site, direct_callee, argc, direct_ret);
+        // REG-OBJC-ARRAY-CLASS (sdk_class_methods): a verified compact
+        // nullary selector stub has a C ABI of id(id). The entry flags
+        // alone only describe the X1 reload. Require the exact binding
+        // and its independent object-returning prototype as well.
+        if (!sig && !direct_call_sig && user_ctx && display_abi_gaps && argc == 1u &&
+            site->has_arg_proto() && site->ret_declared && !site->is_variadic &&
+            !site->proto_inferred && !site->callee_inferred && site->arg_count == 1u &&
+            !site->partial && !site->abi.partial && !site->abi.uses_x8_sret &&
+            site->abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 &&
+            site->abi.ret.bits == 64u && !site->abi.ret.is_aggregate) {
+          const auto* entry = user_ctx->lookup_name_entry(site->target);
+          const auto* proto = user_ctx->lookup_call_proto(site->target);
+          const auto& a = site->abi.args[0];
+          if (entry && entry->supplies_x1 && entry->nullary_selector &&
+              direct_callee == hex::StringView(entry->name) && proto && !proto->proto_flags &&
+              proto->ret_kind == hex_known_sigs::RET_PTR && proto->arg_count == 1u &&
+              proto->arg_kinds[0] == hex_known_sigs::PK_PTR && a.abi_class == hex::abi::AbiClass::POINTER &&
+              a.bits == 64u && a.reg_count == 1u && a.regs[0].bank == hex::abi::RegBank::GP && !a.regs[0].index) {
+            static constexpr auto object = CType::ptr_to(CType::void_t());
+            static constexpr CFuncSig stub{object, &object, 1};
+            sig = &stub;
+          }
+        }
+        if (sig) {
           call_e->call_sig = sig;
           // REG-DARWIN-PRINTF-SLOTS (test_verified_darwin_printf_slots):
           // only the verified %s,%s and %s,%d calls use this spelling.

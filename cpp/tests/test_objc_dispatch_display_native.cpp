@@ -207,9 +207,10 @@ void sdk_class_methods() {
         const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
         if (is("")) {
           assert(!loss);
-          const auto first = c.find("_array(*(uint64_t*)unk_100008108)");
+          assert(c.find("extern void* objc_0000000100002200_array(void*);") != std::string::npos);
+          const auto first = c.find("_array((void*)*(uint64_t*)unk_100008108)");
           assert(first != std::string::npos);
-          assert(c.find("_array(*(uint64_t*)unk_100008108)", first + 1) != std::string::npos);
+          assert(c.find("_array((void*)*(uint64_t*)unk_100008108)", first + 1) != std::string::npos);
         } else assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
         return;
       }
