@@ -1057,21 +1057,25 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   // particular a call, stack access or a second result register requires
   // information this summary cannot convey.
   bool flags_defined = false;
-  bool writes_result = false;
+  bool writes_result = false, has_ccmp = false;
   uint8_t fp_width = 0u;
   for (uint32_t i = 0; i < n; ++i) {
     const auto& op = fn.dec[i];
     if (op.kind == DEC_NOP) continue;
     if (op.flags & DEC_FLAG_USES_SP) return HEX_ERR_UNSUPPORTED;
+    // REG-ARM64-LEAF-CCMP (test_leaf_memory_inputs): CMP; CCMP; CSET
+    // is self-contained. CCMP consumes NZCV and produces only NZCV.
+    if (op.kind == DEC_CCMP_IMM || op.kind == DEC_CCMP_REG) {
+      if (!flags_defined || fn.ret_is_fp) return HEX_ERR_UNSUPPORTED;
+      has_ccmp = true;
+      continue;
+    }
     if (op.rd > 0u && op.rd < 8u) return HEX_ERR_UNSUPPORTED;
     if (op.rd == 0u) writes_result = true;
     // #10016: CSINV W0,W0,WZR,CC in isolation depends on incoming
     // NZCV. In a leaf with CMP W8,#30 the condition is internal
     // (test_leaf_call_evidence). Never synthesize a flag parameter.
-    // REG-ARM64-LEAF-CCMP (test_leaf_memory_inputs): CMP; CCMP; CSET
-    // is self-contained. CCMP itself also reads the previous flags.
-    if ((op.kind == DEC_COND_SEL || op.kind == DEC_CCMP_IMM || op.kind == DEC_CCMP_REG) &&
-        !flags_defined) return HEX_ERR_UNSUPPORTED;
+    if (op.kind == DEC_COND_SEL && !flags_defined) return HEX_ERR_UNSUPPORTED;
     if (op.flags & DEC_FLAG_SETS_FLAGS) flags_defined = true;
     // #10016: ldr x0,[x1],#8 also defines X1. A scalar result
     // summary cannot represent a possible second return (test_leaf_call_evidence).
@@ -1087,13 +1091,23 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_MADD: case DEC_MSUB:
       case DEC_UDIV: case DEC_SDIV: case DEC_SHIFTV: case DEC_BITOP:
       case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK: case DEC_MEM_LOAD:
-      case DEC_COND_SEL: case DEC_CCMP_IMM: case DEC_CCMP_REG:
+      case DEC_COND_SEL:
         if (fn.ret_is_fp || (op.flags & DEC_FLAG_FP_SIMD)) return HEX_ERR_UNSUPPORTED;
         break;
       default: return HEX_ERR_UNSUPPORTED;
     }
   }
   if (!writes_result) return HEX_ERR_UNSUPPORTED;
+  if (has_ccmp) {
+    // Restrict the extension to scalar conditional results. Avoid
+    // clobbers of platform, preserved and link registers and non-NOP hints.
+    if (fn.dec[n-1u].kind != DEC_COND_SEL || fn.dec[n-1u].rd != 0u) return HEX_ERR_UNSUPPORTED;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& op = fn.dec[i];
+      if ((op.rd >= 18u && op.rd < 31u) || (op.kind == DEC_NOP && words[i] != 0xd503201fu))
+        return HEX_ERR_UNSUPPORTED;
+    }
+  }
   uint32_t mask = 0u;
   for (uint32_t i = 0; i < fn.num_insts; ++i) {
     const auto& ins = fn.insts[i];
@@ -1115,7 +1129,8 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   uint32_t count = 0;
   for (; mask; mask >>= 1u)
     args[count++] = fp_width == 32u ? PK_FLOAT : fp_width ? PK_DOUBLE : PK_UINT64;
-  const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE : RET_UINT64;
+  const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE :
+                   has_ccmp && fn.dec[n-1u].width == 32u ? RET_UINT : RET_UINT64;
   return ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
 }
 

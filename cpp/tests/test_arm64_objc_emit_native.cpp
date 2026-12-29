@@ -229,6 +229,11 @@ void test_leaf_memory_inputs() {
   assert(bind(test, 6u) == HEX_OK);
   auto* proto = ctx.lookup_call_proto(target);
   assert(proto && proto->leaf_evidence && proto->arg_count == 1u);
+  assert(proto->ret_kind == RET_UINT);
+  test[1] = 0x51000513u;  // W19 clobber, even when the comparison itself uses only W8.
+  test[3] = 0x7a5e2900u;
+  assert(bind(test, 6u) == HEX_ERR_UNSUPPORTED);
+  test[1] = 0x51000509u;
   test[3] = 0x7a412120u;  // CCMP W9,W1,#0,HS
   assert(bind(test, 6u) == HEX_OK);
   assert(ctx.lookup_call_proto(target)->arg_count == 2u);
