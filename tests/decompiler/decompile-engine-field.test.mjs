@@ -1426,6 +1426,27 @@ test('REG-VOID-SUPER-SELREF verified void IMP retains selector reads and dispatc
     assert.doesNotMatch(shown.pseudocode, /return [^;]/);
     assert.ok(shown.lossReasons.includes('unknown-call-arguments'));
   }
+  const baseline = (await view({})).pseudocode;
+  const notes = app.notes = new NoteStore(null);
+  app.symbols.originalExact = a => a === BASE ? {name} : null;
+  app.symbols.nameAt = a => notes.nameOf(a) || symbolFor(a);
+  for (const alias of ['displayName', '表示名']) {
+    notes.setName(BASE, alias, {save:false});
+    app.symbols.gen++;
+    const renamed = (await view({})).pseudocode;
+    assert.match(renamed, /\[super open\]/, renamed);
+    assert.ok(renamed.includes(alias), renamed);
+    assert.equal(renamed.slice(renamed.indexOf('\n{')), baseline.slice(baseline.indexOf('\n{')));
+  }
+  app.symbols.originalExact = () => null;
+  app.symbols.gen++;
+  assert.doesNotMatch((await view({})).pseudocode, /\[super open\]/);
+  app.symbols.recoveredNames = new Map([[BASE, name]]);
+  app.symbols.gen++;
+  assert.match((await view({})).pseudocode, /\[super open\]/);
+  notes.setName(BASE, '', {save:false});
+  app.symbols.gen++;
+  assert.equal((await view({})).pseudocode, baseline);
   assert.doesNotMatch((await view({objcSyntax:'c'})).pseudocode, /\[super open\]/);
   // A regular message can embed parameter names. Preserve the typed IMP
   // and runtime operands rather than replacing it with opaque text.

@@ -417,8 +417,31 @@ async function explorerSizes(page) {
     const cells = await rows.first().evaluate(row => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, .nt-size')]
       .map(n => getComputedStyle(n).whiteSpace === 'nowrap' && n.clientHeight > 0 && n.scrollHeight <= n.clientHeight + 1));
     assert.deepEqual(cells, [true,true,true]);
+    for (const width of [320, 390]) {
+      await page.setViewportSize({width, height:844});
+      await settle(page);
+      const fits = await rows.first().evaluate(row => {
+        const rect = s => row.querySelector(s).getBoundingClientRect();
+        const size = rect('.nt-size'), open = rect('.ui-row-pseudocode'), star = rect('.ui-row-star');
+        return size.right <= open.left && open.right <= star.left && star.right <= row.getBoundingClientRect().right;
+      });
+      assert.ok(fits, 'size, Pseudo-C and bookmark must have separate hit areas at ' + width);
+    }
     assert.ok(await rows.first().locator('.ui-row-pseudocode').isVisible());
     assert.equal(await rows.first().locator('.ui-list-row-meta').isVisible(), false);
+    await rows.first().locator('.ui-row-pseudocode').click();
+    await page.locator('.nt-inspector .nt-ins-action:visible').first().waitFor();
+    const clearance = await page.evaluate(async () => {
+      const {store} = window.__app, before = store.get('deltaRestored');
+      try {
+        store.set({deltaRestored:{deltaKey:'narrow-pseudocode-notice', savedCount:5, updatedAt:42}});
+        await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+        const strip = document.querySelector('.ui-delta-strip').getBoundingClientRect();
+        const ins = document.querySelector('.nt-inspector').getBoundingClientRect();
+        return strip.height > 0 && ins.height > 0 && ins.bottom <= strip.top + 0.5;
+      } finally { store.set({deltaRestored:before}); }
+    });
+    assert.ok(clearance, 'restore notice must not occlude any part of function actions');
     await page.setViewportSize(viewport);
     await settle(page);
   }

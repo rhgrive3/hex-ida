@@ -5,6 +5,7 @@ import { productDescriptor } from "../../platform/product-descriptor.js";
 import { isUnmappedFileRegion } from "../../binary/region-lookup.js";
 import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
 import { unknownResult } from "../unknown-result-display.js";
+import { plainWarningText } from "../file-warning-text.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosEntry, cocosRow } from "./cocos2d.js";
 
@@ -153,7 +154,7 @@ export function showFileInfo(app) {
     ul.append(groupRow(t("file.group.notes")));
     for (const w of info.warnings) {
       const li = el("li");
-      li.append(el("span", "sub warn", w));
+      li.append(el("span", "sub warn", plainWarningText(w)));
       ul.append(li);
     }
   }

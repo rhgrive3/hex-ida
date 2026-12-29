@@ -14,11 +14,21 @@ test('B3 [1]: legacySliceCapability and applySlice fallback support x86_64/x86_6
   assert.match(appSrc, /fallbackCanDisasm = !!\(slice\?\.info\?\.isArm64 \|\| \/\^\(arm64\|arm64e\|arm64_32\|x86_64\|x86_64h\|amd64\|x64\|riscv64\)\$\/i\.test\(fallbackArch\)\)/);
 });
 
-test('B3 [2a]: app.js plainWarningText and friendlyWarning translate unsupported format warnings in English UI', () => {
-  assert.match(appSrc, /function translateKnownWarning\(message\)/);
-  assert.match(appSrc, /Unsupported executable format \(could not detect/);
-  assert.match(appSrc, /return translateKnownWarning\(m\);/);
-  assert.match(appSrc, /const localized = translateKnownWarning\(m\);/);
+test('file warnings translate known messages across banner, file sheet and toast while preserving unknown diagnostics', async () => {
+  const { plainWarningText, friendlyWarning } = await import('../js/ui/file-warning-text.js');
+  const prev = lang();
+  try {
+    const warning = 'segment 4 uses unsupported pointer format 37';
+    setLang('ja');
+    assert.match(plainWarningText(warning), /セグメント 4.*ポインタ形式 37/);
+    assert.match(friendlyWarning(warning), /ポインタ形式 37/);
+    assert.equal(plainWarningText('unknown detail 0xbeef'), 'unknown detail 0xbeef');
+    setLang('en');
+    assert.equal(plainWarningText(warning), warning);
+    const unsupported = '対応していない実行ファイル形式です（Mach-O を判定できませんでした）';
+    assert.equal(plainWarningText(unsupported), 'Unsupported executable format (could not detect Mach-O).');
+    assert.match(friendlyWarning(unsupported), /Unsupported executable format/);
+  } finally { setLang(prev); }
 });
 
 test('B3 [2b]: emu-base.js Emulator errors and EmulatorFault messages are localized for English UI (e.g. brk #0)', async () => {

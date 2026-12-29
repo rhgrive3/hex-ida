@@ -1640,8 +1640,21 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-scope="functions"] .nt-columns { grid-template-columns: minmax(0, 1fr) 130px 90px var(--fn-actions); }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-screen[data-scope="functions"] .nt-columns { padding-right: 76px; }
-  .app .ui-explorer-content .ui-list-row.ui-index-function.ui-index-function { display: grid; grid-template-columns: minmax(0, 1fr) 68px; gap: 0; padding-right: 8px; }
+  /* Both visible touch targets (Pseudo-C and bookmark) occupy the tail. */
+  .app .ui-screen[data-scope="functions"] { --fn-actions: 118px; }
+  /* Use the last grid row after the inspector. A floating restore notice
+     at bottom:64px obscured the top part of the inspector buttons, and
+     taller / translated notices could cover their entire hit area. */
+  .app[data-at="function"] > .ui-delta-strip:not([hidden]) {
+    grid-area: 9 / 1 / 10 / -1;
+    position: static;
+    justify-self: stretch;
+    width: auto;
+    max-width: none;
+    margin: 0;
+  }
+  .app .ui-screen[data-scope="functions"] .nt-columns { padding-right: calc(8px + var(--fn-actions)); }
+  .app .ui-explorer-content .ui-list-row.ui-index-function.ui-index-function { display: grid; grid-template-columns: minmax(0, 1fr) var(--fn-actions); gap: 0; padding-right: 8px; }
   .app .auto-index .ui-function-breakdown { padding-inline: 16px; }
   .app .ui-index-function .ui-list-row-tail { display: flex; justify-content: flex-end; }
   .app .ui-index-function .ui-list-row-tail > :not(.ui-row-actions) { display: none; }

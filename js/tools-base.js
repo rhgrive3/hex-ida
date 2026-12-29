@@ -3212,8 +3212,8 @@ export function showScript(app) {
     },
   });
   sheet.body.append(el('div', 'hint',
-    pick('JavaScript で繰り返し作業を自動化します。hex. で解析結果を参照し、print(…) で下に出力します。',
-      'Automate tasks with JavaScript. Use hex. to read analysis results and print(…) to display them below.')));
+    pick('hex. で解析結果を参照し、print(…) で出力します。タイマーなど非同期の処理は await してください。スクリプト終了後の出力は表示されません。',
+      'Use hex. to read results and print(…) for output. Await asynchronous work such as timers: output after the script finishes is not displayed.')));
 
   const ta = textArea(SAMPLES[0].code, 10);
   sheet.body.append(ta);
