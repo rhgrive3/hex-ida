@@ -18,14 +18,25 @@ export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow 
   const limit = Number.isFinite(thresholdMs) && thresholdMs >= 0 ? thresholdMs : 50;
   const cap = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 200;
 
-  function record(label, durationMs, meta, completed) {
-    // Quality telemetry needs failed and fast stages too. Keep observer
-    // failures isolated from the measured operation and its original error.
-    if (typeof onMeasure === 'function') {
-      try { onMeasure({ label, durationMs, completed }); } catch (err) {
-        console.warn('[slow-report] measurement observer error:', err);
-      }
+  // REG-QUALITY-OBSERVER (quality.test.mjs). Neither a thrown observer
+  // nor its rejected promise may replace the original result or error.
+  function observerError(error) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[slow-report] observer error:', error);
     }
+  }
+
+  function notify(observer, entry) {
+    try {
+      const result = observer(entry);
+      if (result?.then) Promise.resolve(result).catch(observerError);
+    } catch (error) {
+      observerError(error);
+    }
+  }
+
+  function record(label, durationMs, meta, completed) {
+    if (typeof onMeasure === 'function') notify(onMeasure, { label, durationMs, completed });
     if (durationMs < limit) return null;
     const entry = {
       label: String(label || 'unnamed'),
@@ -35,13 +46,7 @@ export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow 
     };
     reports.push(entry);
     if (reports.length > cap) reports.shift();
-    if (typeof onSlow === 'function') {
-      try { onSlow(entry); } catch (err) {
-        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-          console.warn('[slow-report] observer error:', err);
-        }
-      }
-    }
+    if (typeof onSlow === 'function') notify(onSlow, entry);
     return entry;
   }
 

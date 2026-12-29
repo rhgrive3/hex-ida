@@ -15,7 +15,9 @@ const ms = value => value == null ? '—' : value.toFixed(2) + ' ms';
 const mib = value => value == null ? '—' : (value / 1048576).toFixed(2) + ' MiB';
 
 export function formatMarkdown({ snapshot: s, thresholds: t, gates }) {
-  const duration = s.analysisDurationMs, memory = s.memoryUsageBytes;
+  const { valid, rejected } = s.durationByOutcomeMs;
+  const memory = s.memoryUsageBytes;
+  const timing = stats => `p50 ${ms(stats.p50)}, p95 ${ms(stats.p95)}`;
   const row = (key, value, target) => {
     const check = gates.checks[key];
     const status = check.pass ? 'PASS' : 'FAIL';
@@ -25,17 +27,20 @@ export function formatMarkdown({ snapshot: s, thresholds: t, gates }) {
     `# 品質指標 / Quality — ${gates.pass ? 'PASS' : 'FAIL'}`, '',
     '| KPI | Measured | Target | Verdict |', '| --- | --- | --- | --- |',
     row('crashRate', `${percent(s.crashRate)} (${s.crashedRuns}/${s.totalRuns})`, `≤ ${percent(t.maxCrashRate)}`),
-    row('completionRate', `${percent(s.completionRate)} (${s.completedRuns}/${s.totalRuns})`, `≥ ${percent(t.minCompletionRate)}`),
-    row('analysisDurationMs', `p50 ${ms(duration.p50)}, p95 ${ms(duration.p95)}`, `p95 ≤ ${ms(t.maxP95Ms)}`),
+    row('completionRate', `${percent(s.completionRate)} (${s.completedRuns}/${s.validRuns} valid)`, `≥ ${percent(t.minCompletionRate)}`),
+    row('analysisDurationMs', `valid ${timing(valid)}`, `p95 ≤ ${ms(t.maxP95Ms)}`),
     row('memoryUsageBytes', `sampled peak ${mib(memory.peakBytes)}, retained ${mib(memory.postDisposeRetainedBytes)}`,
       `≤ ${mib(t.maxPeakBytes)}, ≤ ${mib(t.maxPostDisposeRetainedBytes)}`),
     row('misjudgmentRate', `${percent(s.misjudgmentRate)} (${s.falseJudgments}/${s.evaluatedAssertions})`, `≤ ${percent(t.maxMisjudgmentRate)}`),
     '', `不明 / Unknown ${s.unknownAbstentions}/${s.evaluatedAssertions} (${percent(s.unknownRate)}, limit ${percent(t.maxUnknownRate)}). Coverage ${percent(s.coverageRate)}.`,
-    `Partial ${s.partialRuns}, aborted ${s.abortedRuns}, failed ${s.failedRuns} (including handled rejections and crashes).`,
-    `Cache peak ${mib(memory.trackedCacheBytes)}, WASM peak ${mib(memory.wasmLinearMemoryBytes)}. Retained includes the shared WASM arena after cache disposal.`,
-    '', '| Case | Outcome | Duration | Incorrect or unknown assertions |', '| --- | --- | --- | --- |',
+    `Valid inputs — partial ${s.partialRuns}, aborted ${s.abortedRuns}, failed ${s.failedRuns}.`,
+    `Expected rejections ${s.expectedRejectedRuns}/${s.rejectionCases} (${percent(s.expectedRejectionRate)}). Rejected ${timing(rejected)}. Overall ${timing(s.analysisDurationMs)}.`,
+    `Recovered WASM traps ${s.recoveredWasmTraps}, fallback events ${s.fallbackCount}, engine verification failures ${s.enginePathFailures}.`,
+    `Cache peak ${mib(memory.trackedCacheBytes)}, WASM peak ${mib(memory.wasmLinearMemoryBytes)}. Missing counters in ${memory.missingCounterRuns} runs. Retained includes the case process WASM arena after worker disposal.`,
+    '', '| Case | Outcome | Duration | Incomplete stages or assertions |', '| --- | --- | --- | --- |',
     ...s.runs.map(run => {
       const details = run.assertions.filter(a => a.verdict !== 'correct').map(a => `${a.kind}/${a.id} (${a.verdict})`);
+      details.push(...run.incompleteStages, ...run.engine.missingCalls);
       return `| ${run.id} | ${run.crashCategory ?? run.outcome} | ${ms(run.durationMs)} | ${details.join(', ') || '—'} |`;
     }), '',
   ].join('\n');

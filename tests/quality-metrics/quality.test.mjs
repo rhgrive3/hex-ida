@@ -7,6 +7,9 @@ import test from 'node:test';
 import {
   classifyQualityCrash, createQualityMetrics, evaluateQualityThresholds, sampleQualityMemory,
 } from '../../js/platform/quality-metrics.js';
+import { corpus } from '../../tools/validation/quality-metrics/corpus.mjs';
+import { checkUpdate } from '../../tools/validation/quality-metrics/oracle.mjs';
+import { superviseCase } from '../../tools/validation/quality-metrics/supervise.mjs';
 import { createSlowReporter } from '../../js/platform/slow-report.js';
 import { formatJSON, formatMarkdown } from '../../tools/validation/quality-metrics/scorecard.mjs';
 
@@ -27,6 +30,8 @@ test('empty batch has no fabricated measurements, rates or passing gates', () =>
 
 test('crashes are a subset of failed runs, including worker, WASM, memory and unexpected failures', () => {
   const metrics = createQualityMetrics();
+  assert.equal(classifyQualityCrash({ code: 'WORKER_FAILED', workerName: 'legacy' }), 'worker_crash');
+  assert.equal(classifyQualityCrash({ workerName: 'platform' }), 'worker_crash');
   assert.equal(classifyQualityCrash({ code: 'WASM_MEMORY_SOFT_LIMIT' }), 'oom_budget');
   for (const [error, category] of [
     [new Error('worker-exited:1'), 'worker_crash'],
@@ -160,18 +165,43 @@ test('CLI runs the fixed corpus, exports JSON and exits nonzero on a real memory
     assert.match(labels.crashRate, /クラッシュ率/);
     assert.equal(gates.pass, false);
     assert.equal(gates.checks.memoryUsageBytes.pass, false);
-    assert.equal(evaluateQualityThresholds(s, thresholds).pass, true);
+    const baseline = evaluateQualityThresholds(s, thresholds);
+    assert.equal(baseline.checks.memoryUsageBytes.pass, true);
+    assert.equal(baseline.checks.crashRate.pass, true);
+    assert.equal(baseline.checks.misjudgmentRate.pass, true);
+    assert.equal(baseline.checks.completionRate.pass, s.completedRuns === s.validRuns);
     assert.equal(s.totalRuns, 7);
     assert.equal(s.crashedRuns, 0);
-    assert.equal(s.completedRuns, 5);
-    assert.deepEqual(s.runs.filter(r => r.outcome === 'failed').map(r => r.id), ['truncated-pe', 'malformed-macho']);
+    assert.equal(s.validRuns, 5);
+    assert.equal(s.expectedRejectionRate, 1);
+    assert.equal(s.durationByOutcomeMs.valid.count, 5);
+    assert.equal(s.durationByOutcomeMs.rejected.count, 2);
+    assert.deepEqual(s.runs.filter(r => r.outcome === 'rejected').map(r => r.id), ['truncated-pe', 'malformed-macho']);
+    for (const stage of ['workerOpen', 'workerAnalysis', 'functionDiscovery', 'programAnalysis']) {
+      assert.equal(s.stages[stage].attempts, 5);
+    }
+    for (const run of s.runs.filter(r => !r.expectRejection)) {
+      const complete = run.stages.every(stage => stage.completed);
+      assert.equal(run.outcome, complete ? 'completed' : 'partial');
+      if (!run.id.endsWith('x64')) assert.equal(run.outcome, 'completed');
+      const [active, cleanup] = run.workerMemory;
+      assert.ok(active.workers.platform.trackedCacheBytes > 0);
+      assert.equal(cleanup.workers.platform.trackedCacheBytes, 0);
+      assert.ok(Object.values(active.workers).some(w => w.wasmLinearMemoryBytes > 0));
+      assert.ok(Object.values(cleanup.workers).some(w => w.wasmLinearMemoryBytes > 0));
+      assert.equal(run.engine.verified, true);
+    }
+    const scale = s.runs.find(r => r.id === 'large-macho');
+    assert.ok(scale.engine.calls['main/strings'] > 0);
+    assert.ok(scale.engine.calls['legacy/program_scan'] > 0);
+    assert.ok(scale.workerMemory[0].workers.legacy.trackedCacheBytes > 0);
     assert.equal(s.stages.open.attempts, 7);
     assert.equal(s.stages.open.completed, 5);
-    for (const stage of ['strings', 'workerAnalysis', 'decompile', 'pinpoint']) assert.equal(s.stages[stage].completed, 1);
+    for (const stage of ['strings', 'decompile', 'pinpoint']) assert.equal(s.stages[stage].completed, 1);
     assert.equal(s.analysisDurationMs.count, 7);
-    assert.equal(s.memoryUsageBytes.trackedCacheBytes, 8 * 1024 * 1024);
+    assert.ok(s.memoryUsageBytes.trackedCacheBytes > 8 * 1024 * 1024);
     assert.ok(s.memoryUsageBytes.wasmLinearMemoryBytes > 0);
-    assert.equal(s.memoryUsageBytes.postDisposeRetainedBytes, s.memoryUsageBytes.wasmLinearMemoryBytes);
+    assert.ok(s.memoryUsageBytes.postDisposeRetainedBytes < s.memoryUsageBytes.wasmLinearMemoryBytes);
     assert.equal(s.evaluatedAssertions, 29);
     assert.equal(s.falseJudgments, 0);
     // A future correct Pinpoint answer is an improvement. No other assertion
@@ -179,8 +209,115 @@ test('CLI runs the fixed corpus, exports JSON and exits nonzero on a real memory
     const judgments = s.runs.flatMap(r => r.assertions);
     const health = judgments.find(a => a.kind === 'pinpoint' && a.id === 'health');
     assert.ok(['correct', 'unknown'].includes(health.verdict));
+    if (health.verdict === 'unknown') assert.equal(health.certainty, 'unknown');
+    assert.ok(judgments.some(a => a.certainty === 'confirmed'));
     assert.equal(s.unknownAbstentions, Number(health.verdict === 'unknown'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('REG-QUALITY-OBSERVER: unavailable logging and rejected promises preserve results and errors', async () => {
+  const warn = console.warn;
+  const original = new Error('operation');
+  try {
+    console.warn = undefined;
+    for (const observer of [() => { throw new Error('observer'); }, async () => { throw new Error('async observer'); }]) {
+      const reporter = createSlowReporter({ thresholdMs: 0, onMeasure: observer, onSlow: observer });
+      assert.equal(reporter.measure('a', () => 1), 1);
+      assert.equal(await reporter.measureAsync('b', async () => 2), 2);
+      assert.throws(() => reporter.measure('c', () => { throw original; }), e => e === original);
+      await assert.rejects(reporter.measureAsync('d', async () => { throw original; }), e => e === original);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    console.warn = warn;
+  }
+});
+
+test('REG-QUALITY-MEMORY: a missing arena is not zero and cannot hide behind another good sample', () => {
+  const sample = sampleQualityMemory({ trackedCacheBytes: 0 }, { performance: {} });
+  assert.equal(sample.trackedBytes, null);
+  assert.equal(sample.peakBytes, null);
+  const complete = sampleQualityMemory({ trackedCacheBytes: 0, wasmLinearMemoryBytes: 10 }, {});
+  const metrics = createQualityMetrics();
+  metrics.recordRun({ id: 'missing', outcome: 'completed', memorySamples: [sample, complete], postDispose: complete });
+  const s = metrics.snapshot();
+  assert.equal(s.memoryUsageBytes.missingCounterRuns, 1);
+  assert.deepEqual(s.runs[0].memoryUsageBytes.missingCounters, ['wasmLinearMemoryBytes']);
+  assert.equal(evaluateQualityThresholds(s, thresholds).checks.memoryUsageBytes.pass, false);
+});
+
+test('REG-QUALITY-DENOMINATOR: rejects cannot mask a valid partial or distort valid p95', () => {
+  const metrics = createQualityMetrics();
+  for (let id = 1; id <= 5; id++) metrics.recordRun({ id, outcome: 'completed', durationMs: 10 });
+  metrics.recordRun({ id: 'partial', outcome: 'partial', durationMs: 10 });
+  metrics.recordRun({ id: 'expected', expectRejection: true, outcome: 'rejected', durationMs: 1 });
+  const s = metrics.snapshot();
+  assert.equal(s.completionRate, 5 / 6);
+  assert.equal(s.expectedRejectedRuns, 1);
+  assert.equal(s.expectedRejectionRate, 1);
+  assert.equal(s.durationByOutcomeMs.valid.min, 10);
+  assert.equal(s.durationByOutcomeMs.rejected.max, 1);
+  assert.equal(s.analysisDurationMs.min, 1);
+  assert.equal(evaluateQualityThresholds(s, thresholds).checks.completionRate.pass, false);
+  metrics.recordRun({ id: 'accepted', expectRejection: true, outcome: 'completed', durationMs: 30 });
+  assert.equal(metrics.snapshot().completionRate, 5 / 6);
+  assert.equal(metrics.snapshot().expectedRejectionRate, 0.5);
+});
+
+test('REG-QUALITY-RETURN: only executable accesses in the update sum count', () => {
+  const check = body => checkUpdate('int32 ZNK5Thing6updateEi(Thing * this, uint64 a2) { ' + body + ' }');
+  const sum = 'this->field_0x8 + (uint32_t)a2 + this->field_0xC';
+  assert.equal(check('return ' + sum + ';')['decompiler:health'], true);
+  for (const body of [
+    'return 0; /* this->field_0x8 + (uint32_t)a2 + this->field_0xC */',
+    'return 0; // ' + sum + '\n', 'return "' + sum + '";',
+    'return this->field_0x8 - a2 + this->field_0xC;', 'return this->field_0x8 + this->field_0xC;',
+  ]) {
+    assert.equal(check(body)['decompiler:health'], false);
+    assert.equal(check(body)['decompiler:power'], false);
+  }
+});
+
+const inject = source => ['--import', 'data:text/javascript,' + encodeURIComponent(source)];
+
+test('REG-QUALITY-EXIT: a fatal process exit and OOM still contribute to the scorecard', async () => {
+  const fixture = corpus().next().value;
+  const metrics = createQualityMetrics();
+  metrics.recordRun(await superviseCase(fixture, inject('process.exit(23)')));
+  metrics.recordRun(await superviseCase(fixture, inject('console.error("FATAL ERROR: heap out of memory"); process.exit(134)')));
+  const s = metrics.snapshot();
+  assert.equal(s.crashedRuns, 2);
+  assert.equal(s.crashesByCategory.worker_crash, 1);
+  assert.equal(s.crashesByCategory.oom_budget, 1);
+  assert.equal(s.evaluatedAssertions, 2 * Object.keys(fixture.expected).length);
+  assert.equal(s.falseJudgments, s.evaluatedAssertions);
+});
+
+test('REG-QUALITY-TRAP: recovered string scan traps are visible and fail engine verification', async () => {
+  const fixture = [...corpus()].find(f => f.id === 'large-macho');
+  const run = await superviseCase(fixture, inject(`
+    import { isMainThread } from 'node:worker_threads';
+    if (isMainThread) {
+      const Native = WebAssembly.Instance;
+      WebAssembly.Instance = function(module, imports) {
+        const instance = new Native(module, imports);
+        return { exports: { ...instance.exports,
+          hex_string_scan_ranges() { throw new WebAssembly.RuntimeError('injected'); }
+        } };
+      };
+    }
+  `));
+  assert.equal(run.crashCategory, null);
+  assert.equal(run.engine.fallbacks['main/strings:wasm_exception'], 1);
+  assert.ok(run.engine.missingCalls.includes('main/strings'));
+  assert.equal(run.engine.verified, false);
+  const metrics = createQualityMetrics();
+  metrics.recordRun(run);
+  const s = metrics.snapshot();
+  assert.equal(s.crashedRuns, 0);
+  assert.equal(s.recoveredWasmTraps, 1);
+  assert.equal(s.enginePathFailures, 1);
+  assert.equal(evaluateQualityThresholds(s, { ...thresholds, minRuns: 1 }).checks.crashRate.pass, false);
 });

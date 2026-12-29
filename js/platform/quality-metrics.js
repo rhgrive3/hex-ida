@@ -13,7 +13,7 @@ export function classifyQualityCrash(error) {
   if (isWasmTrapError(error)) return 'wasm_trap';
   const description = [error?.code, error?.name, error?.message].join(' ');
   if (/\boom\b|_oom|out.of.memory|memory.(?:soft.)?limit|memory.budget|allocation failed/i.test(description)) return 'oom_budget';
-  if (/worker[_ -]?(?:crash|exited|error|boot|terminated)/i.test(description)) return 'worker_crash';
+  if (error?.code === 'WORKER_FAILED' || error?.workerName || /worker[_ -]?(?:crash|exited|error|boot|terminated)/i.test(description)) return 'worker_crash';
   return 'uncaught_error';
 }
 
@@ -42,7 +42,7 @@ export function sampleQualityMemory({ trackedCacheBytes = null, wasmLinearMemory
   const usedJSHeapSize = nonnegative(browser?.usedJSHeapSize);
   const cache = nonnegative(trackedCacheBytes);
   const wasm = nonnegative(wasmLinearMemoryBytes);
-  const trackedBytes = cache === null && wasm === null ? null : (cache ?? 0) + (wasm ?? 0);
+  const trackedBytes = cache === null || wasm === null ? null : cache + wasm;
   return {
     rss, heapUsed: nonnegative(node?.heapUsed), external: nonnegative(node?.external),
     arrayBuffers: nonnegative(node?.arrayBuffers), usedJSHeapSize,
@@ -84,7 +84,9 @@ function evaluateAssertion({ kind, id, actual, expected, certainty }) {
     throw new TypeError('A scalar ground truth is required');
   }
   const abstain = unknown(certainty) || unknown(actual);
-  return { kind: String(kind), id: String(id), verdict: abstain ? 'unknown' : actual === expected ? 'correct' : 'false' };
+  return { kind: String(kind), id: String(id),
+    certainty: abstain ? 'unknown' : ['confirmed', 'inferred'].includes(certainty) ? certainty : null,
+    verdict: abstain ? 'unknown' : actual === expected ? 'correct' : 'false' };
 }
 
 function ratio(n, total) {
@@ -93,7 +95,12 @@ function ratio(n, total) {
 
 function summarize(runs) {
   const totalRuns = runs.length;
-  const count = outcome => runs.filter(run => run.outcome === outcome).length;
+  const valid = runs.filter(run => !run.expectRejection);
+  const rejected = runs.filter(run => run.outcome === 'rejected');
+  const validRuns = valid.length;
+  const rejectionCases = totalRuns - validRuns;
+  const durations = group => statistics(group.map(run => run.durationMs));
+  const count = outcome => valid.filter(run => run.outcome === outcome).length;
   const completedRuns = count('completed'), partialRuns = count('partial');
   const abortedRuns = count('aborted'), failedRuns = count('failed');
   const crashedRuns = runs.filter(run => run.crashCategory).length;
@@ -112,14 +119,22 @@ function summarize(runs) {
   const falseJudgments = assertions.filter(a => a.verdict === 'false').length;
   return {
     totalRuns, crashedRuns, crashesByCategory, crashRate: ratio(crashedRuns, totalRuns),
-    completedRuns, partialRuns, abortedRuns, failedRuns, completionRate: ratio(completedRuns, totalRuns),
-    partialRate: ratio(partialRuns, totalRuns), abortedRate: ratio(abortedRuns, totalRuns), failedRate: ratio(failedRuns, totalRuns),
-    analysisDurationMs: statistics(runs.map(run => run.durationMs)),
+    recoveredWasmTraps: runs.reduce((sum, run) => sum + run.engine.traps.length, 0),
+    fallbackCount: runs.reduce((n, run) => n + Object.values(run.engine.fallbacks).reduce((a, b) => a + Number(b), 0), 0),
+    enginePathFailures: runs.filter(run => run.engine.verified === false).length,
+    validRuns, rejectionCases, expectedRejectedRuns: rejected.length, expectedRejectionRate: ratio(rejected.length, rejectionCases),
+    completedRuns, partialRuns, abortedRuns, failedRuns, completionRate: ratio(completedRuns, validRuns),
+    partialRate: ratio(partialRuns, validRuns), abortedRate: ratio(abortedRuns, validRuns), failedRate: ratio(failedRuns, validRuns),
+    analysisDurationMs: durations(runs),
+    durationByOutcomeMs: { valid: durations(valid), rejected: durations(rejected) },
     stages: Object.fromEntries([...stages].map(([label, observations]) => [label, {
       attempts: observations.length, completed: observations.filter(stage => stage.completed).length,
       durationMs: statistics(observations.map(stage => stage.durationMs)),
     }])),
-    memoryUsageBytes: memorySummary(runs.map(run => run.memoryUsageBytes)),
+    memoryUsageBytes: {
+      ...memorySummary(runs.map(run => run.memoryUsageBytes)),
+      missingCounterRuns: runs.filter(run => run.memoryUsageBytes.missingCounters.length > 0).length,
+    },
     // Fixed denominator, including abstentions. Coverage is gated independently.
     evaluatedAssertions, falseJudgments, unknownAbstentions,
     misjudgmentRate: ratio(falseJudgments, evaluatedAssertions),
@@ -132,8 +147,10 @@ function summarize(runs) {
 export function createQualityMetrics() {
   const runs = [];
   return {
-    recordRun({ id, outcome, crashCategory = null, durationMs = null, stages = [], memorySamples = [], postDispose = null, assertions = [] }) {
-      if (!['completed', 'partial', 'aborted', 'failed'].includes(outcome)) throw new TypeError('Invalid run outcome');
+    recordRun({ id, outcome, crashCategory = null, durationMs = null, stages = [], memorySamples = [],
+      postDispose = null, assertions = [], expectRejection = false, engine = null, workerMemory = [], incompleteStages = [] }) {
+      if (!['completed', 'partial', 'aborted', 'failed', 'rejected'].includes(outcome)) throw new TypeError('Invalid run outcome');
+      if (outcome === 'rejected' && !expectRejection) throw new TypeError('Unexpected rejection');
       if (crashCategory !== null && (outcome !== 'failed' || !CRASHES.includes(crashCategory))) {
         throw new TypeError('Crashes must be categorized failed runs');
       }
@@ -141,7 +158,16 @@ export function createQualityMetrics() {
       // Absolute bytes still owned by tracked resources after cleanup, including
       // any shared WASM arena. Process RSS is not a per-run leak measurement.
       memoryUsageBytes.postDisposeRetainedBytes = nonnegative(postDispose?.trackedBytes);
+      // Check each boundary separately. A later zero must not hide a missing
+      // active counter (REG-QUALITY-MEMORY, quality.test.mjs).
+      memoryUsageBytes.missingCounters = ['trackedCacheBytes', 'wasmLinearMemoryBytes'].filter(key =>
+        !memorySamples.length || memorySamples.some(sample => nonnegative(sample[key]) === null)
+        || nonnegative(postDispose?.[key]) === null);
       runs.push({
+        expectRejection, incompleteStages: incompleteStages.map(String),
+        engine: { verified: engine?.verified ?? null, missingCalls: [...(engine?.missingCalls ?? [])], traps: [...(engine?.traps ?? [])],
+          fallbacks: { ...engine?.fallbacks }, calls: { ...engine?.calls } },
+        workerMemory: structuredClone(workerMemory),
         id: String(id), outcome, crashCategory, durationMs: nonnegative(durationMs), memoryUsageBytes,
         stages: stages.map(stage => ({
           label: String(stage.label), completed: stage.completed === true, durationMs: nonnegative(stage.durationMs),
@@ -160,11 +186,14 @@ export function evaluateQualityThresholds(snapshot, thresholds) {
   const atMost = (value, max) => nonnegative(value) !== null && nonnegative(max) !== null && value <= max;
   const atLeast = (value, min) => atMost(min, value);
   const checks = {
-    crashRate: { pass: atLeast(s.totalRuns, t.minRuns) && atMost(s.crashRate, t.maxCrashRate) },
-    completionRate: { pass: atLeast(s.completionRate, t.minCompletionRate) },
+    crashRate: { pass: atLeast(s.totalRuns, t.minRuns) && atMost(s.crashRate, t.maxCrashRate)
+      && s.recoveredWasmTraps === 0 && s.enginePathFailures === 0 },
+    completionRate: { pass: atLeast(s.completionRate, t.minCompletionRate)
+      && (s.rejectionCases === 0 || s.expectedRejectionRate === 1) },
     // G-CLOCK: only display this diagnostic. Never block analysis or CI on elapsed time.
-    analysisDurationMs: { pass: atMost(s.analysisDurationMs.p95, t.maxP95Ms), advisory: true },
-    memoryUsageBytes: { pass: atMost(s.memoryUsageBytes.peakBytes, t.maxPeakBytes)
+    analysisDurationMs: { pass: atMost(s.durationByOutcomeMs.valid.p95, t.maxP95Ms), advisory: true },
+    memoryUsageBytes: { pass: s.memoryUsageBytes.missingCounterRuns === 0
+      && atMost(s.memoryUsageBytes.peakBytes, t.maxPeakBytes)
       && atMost(s.memoryUsageBytes.postDisposeRetainedBytes, t.maxPostDisposeRetainedBytes) },
     misjudgmentRate: { pass: atLeast(s.evaluatedAssertions, t.minAssertions)
       && atMost(s.misjudgmentRate, t.maxMisjudgmentRate) && atMost(s.unknownRate, t.maxUnknownRate)
