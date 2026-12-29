@@ -13,7 +13,7 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false, local_nullary = false; };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
@@ -50,7 +50,7 @@ class MachoDisplayImports {
       rows[i].selector = nullptr;
       rows[i].format_arg = 0;
       rows[i].class_argc = rows[i].instance_argc = 0;
-      rows[i].strong_objc = false;
+      rows[i].strong_objc = rows[i].local_nullary = false;
       if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
           !stub(rows[i].veneer)) rows[i].veneer = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
@@ -143,6 +143,57 @@ class MachoDisplayImports {
   struct Chain { uint32_t page_size, pages, starts; };
   Chain got_chain_{};
   uint32_t imports_ = 0, names_ = 0, count_ = 0;
+  // REG-OBJC-LOCAL-CLASS (sdk_class_methods): keep local, on-disk class
+  // metadata separate from imported SDK declarations. Restrict it to
+  // direct image offsets, plain class records and relative method lists.
+  Range lists_{}, cats_{}, nlCats_{}, objects_{}, ro_{}, classNames_{}, methodLists_{}, types_{};
+  bool local_invalid_ = false, have_local_data_ = false;
+  bool local_sections() const {
+    return !local_invalid_ && ref_va_ >= image_ && ref_va_ - image_ == refs_.offset &&
+           class_va_ >= image_ && class_va_ - image_ == classes_.offset &&
+           lists_.size && objects_.size && ro_.size && classNames_.size &&
+           methodLists_.size && types_.size && lists_.size <= 32768 && cats_.size <= 512 &&
+           nlCats_.size <= 512;
+  }
+
+  // A failed optional lookup must leave independently established SDK
+  // declarations intact. Recompute the same immutable plan on each pass.
+  struct Pages {
+    const uint8_t* bytes;
+    uint32_t length, limit;
+    Range* extra;
+    Range plan[48]{};
+    uint32_t num = 0, end = 0, used = 0, start = 0, request = 0;
+    bool add(uint32_t pos, uint32_t size) {
+      for (unsigned i = 0; i < num; ++i)
+        if (plan[i].offset == pos && plan[i].size == size) return true;
+      if (!size || num >= 48 || num - start >= batch + 1 || size > limit - end) return false;
+      plan[num++] = {pos, size};
+      end += size;
+      return true;
+    }
+    bool ready() {
+      if (length < end) {
+        if (extra && length == used) {
+          hex::mem_copy(extra, plan + start, (num - start) * sizeof(Range));
+          request = end - used;
+        }
+        return false;
+      }
+      start = num;
+      used = end;
+      return true;
+    }
+    const uint8_t* at(uint32_t pos, uint32_t width = 1) const {
+      uint32_t cursor = 0;
+      for (unsigned i = 0; i < start; ++i) {
+        if (pos >= plan[i].offset && fits(pos - plan[i].offset, width, plan[i].size))
+          return bytes + cursor + (pos - plan[i].offset);
+        cursor += plan[i].size;
+      }
+      return nullptr;
+    }
+  };
   Range classes_{};
   uint64_t class_va_ = 0, class_segment_ = 0;
   Range sends_{}, refs_{}, methods_{}, literals_{}, constants_{};
@@ -205,6 +256,10 @@ class MachoDisplayImports {
           link = file;
           link_end = file + bytes;
         }
+        if (seg == "__DATA") {
+          local_invalid_ |= have_local_data_ || u32(c + 60) != 3;
+          have_local_data_ = true;
+        }
         ++segments_;
         if (seg != "__TEXT" && seg != "__DATA_CONST" && seg != "__DATA") continue;
         uint64_t previous = va;
@@ -214,6 +269,28 @@ class MachoDisplayImports {
           if (text(s + 16, 16) != seg || addr < previous || !fits(addr, n, va + mem)) return false;
           previous = addr + n;
           const auto name = text(s, 16);
+          // Full-width section names such as __objc_classlist are not NUL terminated.
+          const auto section = name.empty() ? StringView(reinterpret_cast<const char*>(s), 16) : name;
+          if (section == "__objc_catlist2") local_invalid_ = true;
+          Range* r = section == "__objc_classlist" ? &lists_ :
+                     section == "__objc_catlist" ? &cats_ : section == "__objc_nlcatlist" ? &nlCats_ :
+                     section == "__objc_data" ? &objects_ : section == "__objc_const" ? &ro_ :
+                     section == "__objc_classname" ? &classNames_ :
+                     section == "__objc_methlist" ? &methodLists_ : section == "__objc_methtype" ? &types_ : nullptr;
+          if (r) {
+            const bool table = r == &lists_ || r == &cats_ || r == &nlCats_;
+            const bool records = r == &objects_ || r == &ro_;
+            const uint32_t flags = table ? 0x10000000u : records || r == &methodLists_ ? 0u : 2u;
+            if (r->size || !n || !have_text || !fits(addr - va, n, bytes) || addr < image_ ||
+                file + (addr - va) != u32(s + 48) || addr - image_ != u32(s + 48) || u32(s+48) < end ||
+                u32(s+56) || u32(s+60) || u32(s+64) != flags ||
+                ((table || records) && ((addr | n) & 7)) ||
+                seg != (table ? "__DATA_CONST" : records ? "__DATA" : "__TEXT"))
+              local_invalid_ = true;
+            else *r = {u32(s+48), uint32_t(n)};
+            continue;
+          }
+
           if (seg == "__TEXT" && name == "__text") {
             if (code_start_ || !n || ((addr | n) & 3) || !fits(addr - va, n, bytes) ||
                 addr - va != u32(s + 48) || u32(s + 48) < end || u32(s + 56) ||
@@ -839,11 +916,141 @@ class MachoDisplayImports {
     return false;
   }
 
+  // REG-OBJC-LOCAL-CLASS: unary Objective-C selectors cannot declare
+  // a trailing variadic argument. Require the exact object encoding,
+  // the stub's own selref, a unique implementation and no category on
+  // the class. Never promote an instance method or a protocol entry.
+  bool local_method(Pages& p, const Chain& data, uint32_t obj, uint32_t wanted,
+                    const uint8_t* selectors, StringView selector) const {
+    const auto contains = [](Range r, uint32_t pos, uint32_t size) {
+      return pos >= r.offset && fits(pos - r.offset, size, r.size);
+    };
+    const uint32_t segment = uint32_t(ref_segment_ - image_);
+    const uint32_t constant = uint32_t(data_ - image_);
+    const auto page = [](uint32_t pos, uint32_t start, const Chain& c) {
+      return pos - (pos - start) % c.page_size;
+    };
+    auto record = [&](Range r, uint32_t pos, uint32_t size) {
+      if ((pos & 7) || !contains(r, pos, size) || pos < segment) return false;
+      const auto first = page(pos, segment, data);
+      const auto n = r.offset + r.size - first;
+      return fits(pos - first, size, data.page_size) && p.add(first, n < data.page_size ? n : data.page_size);
+    };
+    auto word = [&](uint32_t pos, bool table = false) -> uint64_t {
+      const auto& chain = table ? got_chain_ : data;
+      const auto start = table ? constant : segment;
+      const auto first = page(pos, start, chain);
+      const auto* bytes = p.at(first, pos-first+8);
+      if (!bytes || !bound(chain, bytes, first - start, pos - start)) return 0;
+      return u64(bytes + pos - first);
+    };
+    auto local = [&](uint32_t pos, bool table = false) {
+      const auto w = word(pos, table);
+      return w & 0x8007ffff00000000ull ? 0u : uint32_t(w);
+    };
+    // Read the exact pages up to each list's last element. Keep the
+    // class table separate from DATA's object and category records.
+    if (!record(objects_, obj, 40) || lists_.offset < constant) return false;
+    uint32_t last = lists_.offset + lists_.size;
+    const Range tables[] = {cats_, nlCats_};
+    for (const auto r : tables) {
+      if (!r.size) continue;
+      if (r.offset < last) return false;
+      last = r.offset + r.size;
+    }
+    const auto first = page(lists_.offset, constant, got_chain_);
+    if (last - first > 65536 || !p.add(first, last - first) || !p.ready()) return false;
+    bool member = false;
+    for (uint32_t i = lists_.offset; i < lists_.offset + lists_.size; i += 8) {
+      if (uint32_t(u64(p.at(i))) != obj) continue;
+      if (member || local(i, true) != obj) return false;
+      member = true;
+    }
+    const auto meta = local(obj);
+    if (!member || meta == obj || !record(objects_, meta, 40)) return false;
+    uint32_t category[64]{};
+    for (uint32_t i = 0; i < cats_.size / 8; ++i) {
+      category[i] = local(cats_.offset + i * 8, true);
+      if (!record(ro_, category[i], 16)) return false;
+    }
+    for (uint32_t i = 0; i < nlCats_.size / 8; ++i) {
+      const auto addr = local(nlCats_.offset + i * 8, true);
+      bool listed = false;
+      for (uint32_t j = 0; j < cats_.size / 8; ++j) listed |= addr == category[j];
+      if (!listed) return false;
+    }
+    if (!p.ready()) return false;
+    const auto cls = local(obj+32), metaclass = local(meta+32);
+    if (!record(ro_, cls, 72) || !record(ro_, metaclass, 72) || !p.ready()) return false;
+    if (u32(p.at(cls)) != 0x80 || u32(p.at(metaclass)) != 0x81) return false;
+    const auto name = local(cls+24), list = local(metaclass+32);
+    if (!contains(classNames_, name, 1) || name != local(metaclass+24) ||
+        (list & 3) || !contains(methodLists_, list, 20)) return false;
+    const auto left = methodLists_.offset + methodLists_.size - list;
+    const auto names = classNames_.offset + classNames_.size - name;
+    if (!p.add(name, names < 96 ? names : 96) || !p.add(list, left < 248 ? left : 248) || !p.ready()) return false;
+    const auto owner = text(p.at(name, names < 96 ? names : 96), names < 96 ? names : 96);
+    if (owner.empty()) return false;
+    // Reject every local category. A weak import on a different
+    // class resolves to that other class or nil. Check the full name,
+    // direct library ordinal and zero addend even for that exclusion.
+    for (uint32_t i = 0; i < cats_.size / 8; ++i) {
+      const auto w = word(category[i]+8);
+      const auto idx = uint32_t(w & 0xffffff);
+      if (!(w >> 63) || (w & 0x0007ffffff000000ull) || idx >= count_) return false;
+      const auto* fixes = part_[Fixups];
+      const auto bind = u32(fixes + imports_ + 4 * idx), ordinal = bind & 255;
+      const auto pos = names_ + (bind >> 9);
+      if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || pos >= ranges_[Fixups].size) return false;
+      constexpr char prefix[] = "_OBJC_CLASS_$_";
+      const auto n = text(fixes + pos, ranges_[Fixups].size - pos);
+      if (n.size() <= sizeof(prefix)-1 || StringView(n.data(), sizeof(prefix)-1) != prefix ||
+          StringView(n.data()+sizeof(prefix)-1, n.size()-(sizeof(prefix)-1)) == owner) return false;
+    }
+    const auto* m = p.at(list, left < 248 ? left : 248);
+    const uint32_t count = u32(m+4);
+    if (u32(m) != 0x8000000c || count == 0 || count > 20 || 8+12*count > left) return false;
+    uint32_t type = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t delta = 8 + 12*i;
+      const auto rel = [&](uint32_t field) -> uint32_t {
+        const auto dest = int64_t(list + delta + field) + int32_t(u32(m + delta + field));
+        return dest < 0 || dest > UINT32_MAX ? 0u : uint32_t(dest);
+      };
+      const auto slot = rel(0);
+      if ((slot & 7) || slot < ref_va_ - image_ || slot - (ref_va_ - image_) >= refs_.size) return false;
+      if (slot != wanted) {
+        // Require all other method names to differ, including aliases
+        // using a different selref to the same selector.
+        const uint32_t first_ref = page(uint32_t(ref_va_ - image_), segment, data);
+        if (!bound(data, selectors, first_ref - segment, slot - segment)) return false;
+        const auto w = u64(selectors + slot - first_ref);
+        if ((w & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(w), 1)) return false;
+        const auto len = methods_.offset + methods_.size - uint32_t(w);
+        if (!p.add(uint32_t(w), len < 96 ? len : 96)) return false;
+        continue;
+      }
+      const auto imp = rel(8);
+      if (type || !imp || (imp & 3) || imp < code_start_ - image_ || imp >= code_end_ - image_) return false;
+      type = rel(4);
+      if (!contains(types_, type, 8)) return false;
+    }
+    if (!type || !p.add(type, 8) || !p.ready()) return false;
+    for (unsigned i = 0; i < p.num; ++i) {
+      const auto r = p.plan[i];
+      if (!contains(methods_, r.offset, r.size)) continue;
+      const auto other = text(p.at(r.offset, r.size), r.size);
+      if (other.empty() || other == selector) return false;
+    }
+    return text(p.at(type, 8), 8) == "@16@0:8";
+  }
+
   // REG-OBJC-SDK-CLASS: iOS Foundation NSArray.h, NSDictionary.h and
   // NSNotification.h declare these object-returning class methods.
   // Check a strong class bind independently of the selector and dispatch
   // binds. Use its declaration only, never replace the mutable X0 load.
   uint32_t class_methods(Row* rows, uint32_t count, Caller c, const Chain& info,
+                         const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
     if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
         c.count > 256 || count > batch || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
@@ -852,14 +1059,16 @@ class MachoDisplayImports {
     const auto code = 4 * c.count;
     if (classes_.size > 65536 || code + skip + classes_.size > limit) return 0;
     const auto size = code + skip + classes_.size;
-    bool requested = false;
+    uint32_t candidate = count, obj = 0;
+    bool requested = false, ambiguous = false;
     for (uint32_t i = 0; i < count; ++i) {
       if (!rows[i].selector) continue;
       const StringView sel(rows[i].selector, rows[i].length);
       const bool array = sel == "arrayWithCapacity:";
       const bool dict = sel == "dictionaryWithObjects:forKeys:";
       const bool empty_array = sel == "array";
-      if (!array && !empty_array && !dict && sel != "defaultCenter") continue;
+      const bool nullary = local_sections() && rows[i].strong_objc && sel.find(':') == StringView::npos;
+      if (!array && !empty_array && !dict && sel != "defaultCenter" && !nullary) continue;
       const uint32_t argc = array ? 3 : dict ? 4 : 2;
       const auto slot = class_receiver(c, rows[i].target, argc);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
@@ -868,13 +1077,19 @@ class MachoDisplayImports {
         extra[1] = {classes_.offset - skip, skip + classes_.size};
         return size;
       }
-      if (extra || length != size) return 0;
+      if (length < size) return 0;
       if (!requested) {
-        for (uint32_t j = 0; j < c.count; ++j) if (u32(bytes + j * 4) != c.words[j]) return size;
+        for (uint32_t j = 0; j < c.count; ++j) if (u32(bytes + j * 4) != c.words[j]) return extra ? 0 : size;
         requested = true;
       }
       if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
       const auto word = u64(bytes + code + skip + (slot - class_va_));
+      if (nullary && word && !(word & 0x8007ffff00000000ull)) {
+        ambiguous |= candidate != count;
+        candidate = i;
+        obj = uint32_t(word);
+        continue;
+      }
       const auto index = uint32_t(word & 0xffffff);
       if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) continue;
       const auto* f = part_[Fixups];
@@ -888,7 +1103,14 @@ class MachoDisplayImports {
           (sel == "defaultCenter" && owner == "_OBJC_CLASS_$_NSNotificationCenter"))
         rows[i].class_argc = uint8_t(argc);
     }
-    return requested ? size : 0;
+    if (candidate < count && !ambiguous) {
+      Pages pages{bytes + size, length - size, limit - size, extra};
+      auto& row = rows[candidate];
+      if (local_method(pages, info, obj, slots[candidate], selectors, StringView(row.selector, row.length)) && pages.used == length - size)
+        row.local_nullary = true;
+      return extra ? pages.request : length;
+    }
+    return requested && !extra ? size : 0;
   }
 
   // REG-MACHO-SELECTOR-SLOT (wasm-first-migration): a B to an unnamed
@@ -914,6 +1136,7 @@ class MachoDisplayImports {
     }
     if (total == span) return 0;
     if (length < total) return request_batch(plan, count, length, extra);
+    uint32_t slots[batch]{};
     uint32_t pos = span, names = 0;
     plan[0] = {};
     for (uint32_t i = 0; i < count; ++i) {
@@ -927,6 +1150,7 @@ class MachoDisplayImports {
       resolve_got(bind, load(pc + 8, p + 8, 16), UINT32_MAX);
       if (!bind.length || !bound(info, bytes, off - skip, uint32_t(slot - ref_segment_))) continue;
       rows[i].strong_objc = bind.strong_objc;
+      if (i < batch) slots[i] = uint32_t(slot - image_);
       const auto word = u64(bytes + skip + (slot - ref_va_));
       const auto target = word & 0xfffffffffull;
       // DYLD_CHAINED_PTR_64_OFFSET, no bind, reserved bits or high8.
@@ -947,7 +1171,7 @@ class MachoDisplayImports {
       rows[i].selector = sel.data();
       rows[i].length = uint32_t(sel.size());
     }
-    const auto classes = class_methods(rows, count, caller, info, bytes + total, length - total,
+    const auto classes = class_methods(rows, count, caller, info, bytes, slots, bytes + total, length - total,
                                        limit - total, extra);
     return extra ? classes : total + classes;
   }

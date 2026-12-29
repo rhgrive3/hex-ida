@@ -36,8 +36,9 @@ std::string emit(const char* method, std::initializer_list<uint32_t> words, uint
 void sdk_class_methods() {
   constexpr uint64_t base = 0x100000000ull;
   constexpr uint32_t size = 0x10000;
-  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array"}) {
-    const bool empty = !std::strcmp(sel, "array");
+  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble"}) {
+    const bool local = !std::strcmp(sel, "assemble");
+    const bool empty = local || !std::strcmp(sel, "array");
     const bool array = sel[0] == 'a', dict = sel[1] == 'i';
     const auto* owner = array ? "_OBJC_CLASS_$_NSMutableArray" :
                         dict ? "_OBJC_CLASS_$_NSDictionary" : "_OBJC_CLASS_$_NSNotificationCenter";
@@ -68,16 +69,30 @@ void sdk_class_methods() {
         text(cmd, name); wide(cmd+32, base+at); put(cmd+40, n); put(cmd+48, at); put(cmd+64, flags);
         cmd += 80;
       };
-      segment("__TEXT", 0, 5, 4);
+      const bool alias = is("alias") || is("other") || is("unterminated");
+      segment("__TEXT", 0, 5, local ? 7 : 4);
       section("__text", 0x1000, 128, 0x80000400);
       put(cmd+72, 12); section("__stubs", 0x2000, 12, 0x80000008);
       section("__objc_stubs", 0x2200, instance ? 64 : 32, 0x80000400);
-      section("__objc_methname", 0x2400, instance ? 192 : 96, 2);
-      segment("__DATA_CONST", 0x4000, 3, 1);
+      section("__objc_methname", 0x2400, instance || alias ? 192 : 96, 2);
+      if (local) {
+        section("__objc_methlist", 0x2500, 96, 0);
+        section("__objc_classname", 0x2600, 96, 2);
+        section("__objc_methtype", 0x2680, 32, 2);
+      }
+      segment("__DATA_CONST", 0x4000, 3, local ? 3 : 1);
       section("__got", 0x4100, instance ? 16 : 8, 6);
-      segment("__DATA", 0x8000, 3, 2);
-      section("__objc_selrefs", instance ? 0x80f8 : 0x8100, instance ? 16 : 8, 0x10000005);
+      if (local) {
+        section("__objc_classlist", 0x4200, 8, 0x10000000);
+        section("__objc_catlist", 0x4208, 8, 0x10000000);
+      }
+      segment("__DATA", 0x8000, 3, local ? 4 : 2);
+      section("__objc_selrefs", instance || alias ? 0x80f8 : 0x8100, instance || alias ? 16 : 8, 0x10000005);
       section("__objc_classrefs", 0x8108, 16, 0x10000000);
+      if (local) {
+        section("__objc_data", 0x8200, 80, 0);
+        section("__objc_const", 0x8300, 0x110, 0);
+      }
       segment("__LINKEDIT", 0xc000, 1, 0);
       for (const auto* lib : {"/usr/lib/libobjc.A.dylib", is("provider") ? "/usr/lib/libSystem.B.dylib" : provider}) {
         put(cmd, is("weak-library") && lib == provider ? 0x80000018u : 12u); put(cmd+4, 112); put(cmd+8, 24); text(cmd+24, lib); cmd += 112;
@@ -116,6 +131,42 @@ void sdk_class_methods() {
         put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
         bind(base+0x2000, is("rename") ? "other" : arc, 1, is("override") ? 0u : 2u);
         bind(base+0x2220, instance_name.c_str(), 1);
+      }
+      // REG-OBJC-LOCAL-CLASS: a local class and metaclass with one
+      // object-returning factory. The sole category is for another class.
+      if (local) {
+        const auto link = [&](uint32_t slot, uint64_t value, uint32_t next) {
+          wide(slot, value | (uint64_t((next - slot) / 4) << 51));
+        };
+        link(0x4100, 1ull << 63, 0x4200);
+        link(0x4200, is("unlisted") ? 0x8228 : 0x8200, 0x4208);
+        wide(0x4208, 0x8400);
+        link(0x8108, 0x8200, 0x8110);
+        link(0x8110, 0x8200, 0x8200);
+        link(0x8200, is("isa") ? 0x8200 : 0x8228, 0x8220);
+        link(0x8220, 0x8300, 0x8248);
+        link(0x8248, 0x8350, 0x8318);
+        link(0x8318, 0x2600, 0x8368);
+        link(0x8368, 0x2600, is("gap") ? 0x8408 : 0x8370);
+        link(0x8370, 0x2500, 0x8408);
+        wide(0x8408, is("category") ? 0x8200 : (1ull << 63) | 1);
+        if (is("ordinal")) put(0xc070, (16u << 9) | 3);
+        put(0x8300, 0x80); put(0x8350, is("instance") ? 0x80 : 0x81);
+        text(0x2600, is("collision") ? "NSMutableArray" : "Sample");
+        text(0x2680, is("scalar") ? "B16@0:8" : "@16@0:8");
+        put(0x2500, 0x8000000c); put(0x2504, is("duplicate") || alias ? 2 : 1);
+        if (is("overflow")) put(0x2504, UINT32_MAX);
+        if (alias) {
+          put(0xc060, 0x00f80001);
+          link(0x80f8, 0x2420, 0x8100);
+          text(0x2420, is("other") ? "another" : sel);
+          if (is("unterminated")) std::memset(f + 0x2420, 'a', 96);
+        }
+        for (unsigned e : {0x2508u, 0x2514u}) {
+          put(e, (is("wrong-ref") ? 0x8108u : alias && e == 0x2514u ? 0x80f8u : 0x8100u) - e);
+          put(e+4, 0x2680u - (e+4));
+          put(e+8, (is("bad-imp") ? 0x2200u : 0x1070u) - (e+8));
+        }
       }
       auto* words = reinterpret_cast<uint32_t*>(f + 0x1000);
       uint32_t n = 0;
@@ -182,7 +233,7 @@ void sdk_class_methods() {
       auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
       assert(data && plan);
       uint32_t used = 0;
-      for (unsigned i = 0; i < 8; ++i) {
+      for (unsigned i = 0; i <= 8; ++i) {
         const auto more = i ? hex_engine_macho_selector_ranges(words, n, base+0x1000, f, size, data, used, plan)
                             : hex_engine_macho_display_ranges(words, n, base+0x1000, f, size, plan);
         if (!more) break;
@@ -196,6 +247,7 @@ void sdk_class_methods() {
         }
         assert(used == end);
       }
+      if (is("short")) --used;
       const char* method = empty ? "fixture" : "-[Wrapper make]";
       assert(hex_engine_decompile_arm64_macho_display(words, n, base+0x1000, method, std::strlen(method),
           display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
@@ -205,6 +257,19 @@ void sdk_class_methods() {
         assert(!ctx.lookup_name_entry(base+0x2200));
         const auto loss = hex_engine_decompile_get_loss_flags();
         const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+        if (local) {
+          constexpr auto decl = "extern void* objc_0000000100002200_assemble(void*);";
+          if (is("") || is("other")) {
+            assert(!loss && c.find(decl) != std::string::npos);
+            constexpr auto call = "_assemble((void*)*(uint64_t*)unk_100008108)";
+            const auto first = c.find(call);
+            assert(first != std::string::npos && c.find(call, first+1) != std::string::npos);
+          } else {
+            assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+            assert(c.find(decl) == std::string::npos);
+          }
+          return;
+        }
         if (is("")) {
           assert(!loss);
           assert(c.find("extern void* objc_0000000100002200_array(void*);") != std::string::npos);
@@ -248,6 +313,13 @@ void sdk_class_methods() {
       }
 
     };
+    if (local) {
+      for (auto* c : {"", "unlisted", "isa", "gap", "category", "ordinal", "collision", "scalar",
+                      "instance", "duplicate", "wrong-ref", "bad-imp", "short", "stale", "skip", "different",
+                      "alias", "other", "unterminated", "overflow"})
+        run(c);
+      continue;
+    }
     for (const auto* c : {"", "class", "provider", "weak", "weak-library", "unchained", "selector", "stale", "skip"}) run(c);
     if (empty) { run("different"); run("overwrite"); continue; }
     if (!dict) {
