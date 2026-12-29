@@ -1,4 +1,5 @@
-import { trapDialogFocus } from './ui/dialog-focus.js';
+import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
+import { trapDialogFocus, visibleDialogTabStops } from './ui/dialog-focus.js';
 /*
  * UI primitives: sheets, menus, dialogs, toasts.
  * Everything is built with createElement + textContent — no innerHTML anywhere,
@@ -6,7 +7,6 @@ import { trapDialogFocus } from './ui/dialog-focus.js';
  */
 
 import { recordFallback } from './core/wasm-telemetry.js';
-import { icon } from './ui/icons.js';
 import { t } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 
@@ -92,10 +92,20 @@ export class Sheet {
     /* A sheet opened from an inspector stays beside the code as well. */
     if (!size && !anchor && this.parent?.root?.classList?.contains?.('sheet-inspector')) this.root.classList.add('sheet-inspector');
     /* 深くなりすぎたら、いちばん古いものから捨てる。 */
+    const maxDepth = ipadMemoryProfile()?.sheetDepth ?? MAX_DEPTH;
     let depth = 0;
     for (let p = this.parent; p; p = p.parent) {
       depth++;
-      if (depth >= MAX_DEPTH && p.parent) { p.parent.destroyChain(); p.parent = null; break; }
+      if (depth >= maxDepth && p.parent) {
+        // REG-IPAD-SHEETS (tests/ui/ipad-comfort.test.mjs): the retained
+        // breadcrumb callbacks and focus target otherwise pin evicted sheets.
+        const discarded = p.parent;
+        p.parent = null;
+        p.returnFocus = discarded.returnFocus;
+        discarded.destroyChain();
+        for (let kept = this.parent; kept; kept = kept.parent) kept.updateHistoryChrome();
+        break;
+      }
     }
 
     const head = el('div', 'sheet-head');
@@ -104,10 +114,15 @@ export class Sheet {
     this.backBtn.setAttribute('aria-label', pickUi('戻る', 'Back'));
     this.forwardBtn = button('→', 'tb-btn sheet-nav-btn forward', () => this.goForward());
     this.forwardBtn.setAttribute('aria-label', pickUi('進む', 'Forward'));
-    for (const [button, name] of [[this.backBtn, 'back'], [this.forwardBtn, 'forward']]) {
-      const arrow = icon(name);
-      if (arrow) button.replaceChildren(arrow);
-    }
+    // REG-STARTUP-GRAPH (tests/issue-2622-startup-module-graph.mjs):
+    // use the labelled arrows immediately, load the icon catalog on demand.
+    void import('./ui/icons.js').then(({ icon }) => {
+      if (!this.root.isConnected) return;
+      for (const [button, name] of [[this.backBtn, 'back'], [this.forwardBtn, 'forward']]) {
+        const arrow = icon(name);
+        if (arrow) button.replaceChildren(arrow);
+      }
+    }).catch(() => recordFallback('ui:sheet-history-icons'));
     nav.append(this.backBtn, this.forwardBtn);
     this.titleEl = el('div', 'sheet-title', title);
     this.titleEl.id = 'sheet-title-' + (++sheetSerial);
@@ -129,8 +144,9 @@ export class Sheet {
     uiRoot()?.classList.add('sheet-open');
     requestAnimationFrame(() => {
       if (!this.root.isConnected || openSheet !== this) return;
+      if (this.root.contains?.(this.root.ownerDocument?.activeElement) || openMenu) return;
       const first = this.body.dataset.focus === 'start' ? null
-        : this.root.querySelector('input:not([disabled]), textarea:not([disabled])');
+        : visibleDialogTabStops(this.body, 'input:not([disabled]), textarea:not([disabled])')[0];
       try { (first || this.root).focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L113'); }
     });
   }
@@ -193,6 +209,7 @@ export class Sheet {
   armSwipe(head) {
     let start = null;
     head.addEventListener('pointerdown', (e) => {
+      if (e.isPrimary === false) { start = null; return; }
       if (e.pointerType !== 'touch' || e.target.closest('button')) return;
       start = { id: e.pointerId, x: e.clientX, y: e.clientY };
     });
@@ -201,7 +218,7 @@ export class Sheet {
       const dx = Math.abs(e.clientX - start.x);
       const dy = e.clientY - start.y;
       start = null;
-      if (dy > 72 && dx < 80) this.back();
+      if (dy > 72 && dy > dx * 1.5 && openSheet === this) this.back();
     });
     head.addEventListener('pointercancel', () => { start = null; });
   }
@@ -213,6 +230,10 @@ export class Sheet {
 
   /** 表示から外すだけ。中身も onClose も生かしたまま。 */
   park() {
+    if (openSheet === this) {
+      const active = document.activeElement;
+      this.parkedFocus = this.root.contains?.(active) ? active : null;
+    }
     this.root.classList.add('parked');
     this.backdrop.classList.add('parked');
     this.root.setAttribute('inert', '');
@@ -229,8 +250,15 @@ export class Sheet {
     openSheet = this;
     this.updateHistoryChrome();
     requestAnimationFrame(() => {
-      if (openSheet === this) {
-        try { this.root.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
+      if (openSheet === this && !this.root.contains?.(this.root.ownerDocument?.activeElement) && !openMenu) {
+        const target = this.parkedFocus?.isConnected ? this.parkedFocus : this.root;
+        this.parkedFocus = null;
+        try { target.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
+        // A connected control can have become hidden or disabled while parked.
+        if (target !== this.root && openSheet === this && !openMenu &&
+            !this.root.contains?.(this.root.ownerDocument?.activeElement)) {
+          this.root.focus({ preventScroll: true });
+        }
       }
     });
   }
@@ -570,7 +598,7 @@ function touchOnly() {
 export function menu(items, x, y, anchor = null) {
   closeMenu();
   const noKeys = touchOnly();
-  const returnFocus = document.activeElement;
+  const returnFocus = anchor?.isConnected && anchor.focus ? anchor : document.activeElement;
   const backdrop = el('div', 'backdrop');
   backdrop.style.background = 'transparent';
   const m = el('div', 'menu');
@@ -612,9 +640,11 @@ export function menu(items, x, y, anchor = null) {
   }
   overlays().append(backdrop, m);
 
-  const r = m.getBoundingClientRect();
   const vv = viewportRect();
   const pad = 8;
+  m.style.maxHeight = Math.max(0, vv.height - 2 * pad) + 'px';
+  m.style.maxWidth = Math.max(0, vv.width - 2 * pad) + 'px';
+  const r = m.getBoundingClientRect();
   const maxLeft = vv.left + vv.width - r.width - pad;
   const maxTop = vv.top + vv.height - r.height - pad;
   const safeX = Number.isFinite(x) ? x : (vv.left + vv.width / 2);

@@ -16,6 +16,7 @@ import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } fr
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
 import { t, setLang, detectLang, lang, isJa, pick } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX } from './symbols.js';
+import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
 import { clearAnalysisCache, analyzeFunctionCached, supportsArm64SemanticAnalysis } from './analyze.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-proof.js';
@@ -513,6 +514,22 @@ export class App {
     });
 
     this.backend = new Backend();
+    const profile = this.backend.memoryProfile;
+    if (profile) {
+      this.__hexDecompileCache = new LRU(profile.decompilations);
+      this.backend.onMemoryPressure = () => {
+        this._listingWindow?.controller.abort();
+        this._listingWindow = null;
+        this.__hexDecompileCache.clear();
+        // In-flight queries still hold the old cache until they settle.
+        this.__hexDecompileCache = new LRU(profile.decompilations);
+        /** @type {any} */ (this)._pseudocodeCache?.clear();
+        clearBriefCache();
+        clearAnalysisCache();
+        this.viewer.releaseTransientRows();
+      };
+      this.backend.onMemoryResume = () => this.viewer.resumeTransientRows();
+    }
     this.backend.onChunk = (regionId, chunk) => {
       this.viewer.chunkArrived(regionId, chunk);
       if (this.detailRefresh) this.detailRefresh();
@@ -878,6 +895,7 @@ export class App {
     this.v6?.dispose?.();
     this.viewer?.dispose?.();
     this.backend?.dispose?.();
+    if (this.backend?.memoryProfile) this.store?.set?.({ file: null, fileInfo: null });
   }
 
   onKey(e) {
@@ -1542,6 +1560,11 @@ export class App {
     this._listingWindow = null;
     this.semantic = null;
     if (dropCache) {
+      if (this.backend?.memoryProfile) {
+        this.viewer?.releaseTransientRows?.();
+        clearBriefCache();
+        this.__hexDecompileCache = new LRU(this.backend.memoryProfile.decompilations);
+      }
       this._clearV6AutoDeferTimer();
       this.v6?.detach?.();
       this._lastIngestedWasmAnalysis = null;

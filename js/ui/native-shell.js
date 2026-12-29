@@ -14,6 +14,8 @@
  */
 import { pick } from '../i18n.js';
 import { uiRoot } from '../ui-root.js';
+import { bindFlowSelection } from '../graphview.js';
+import { nodeIndexForAddress, syncAddressFor } from './view-sync.js';
 import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
@@ -30,6 +32,40 @@ export function installNativeShell(app, ui) {
   const wide = window.matchMedia(WIDE_WINDOW);
   const abort = new AbortController();
   const { signal } = abort;
+  if (app.backend?.memoryProfile) {
+    app._pseudocodeCache?.resize(app.backend.memoryProfile.pseudocode);
+    bindFlowSelection(root, (viewKey, nodes) => {
+      // Match the per-function view key used by both Flow render paths.
+      const prefix = `flow:${app.backend.gen}:`;
+      if (!viewKey?.startsWith(prefix)) return null;
+      const address = syncAddressFor(app, viewKey.slice(prefix.length));
+      return nodes[nodeIndexForAddress(nodes, address)]?.id;
+    }, signal);
+    const syncGraphs = (event) => {
+      const suspended = document.hidden || event.type === 'pagehide';
+      for (const graph of root.querySelectorAll('.graph-pages')) {
+        if (suspended) graph.releaseGraph();
+        else graph.restoreGraph();
+      }
+    };
+    document.addEventListener('visibilitychange', syncGraphs, { signal });
+    window.addEventListener('pagehide', syncGraphs, { signal });
+    window.addEventListener('pageshow', syncGraphs, { signal });
+  }
+
+  // REG-IPAD-KEYBOARD (tests/ui/mobile-state.mjs): the existing viewport
+  // bridge publishes height and bottom inset. Safari also pans the visible
+  // origin during keyboard animation. Leave pinch zoom under user control.
+  const viewport = window.visualViewport;
+  if (viewport) {
+    const syncOrigin = () => {
+      const top = viewport.scale === 1 ? Math.max(0, viewport.offsetTop) : 0;
+      root.style.setProperty('--ui-visual-top', top + 'px');
+    };
+    syncOrigin();
+    for (const type of ['scroll', 'resize']) viewport.addEventListener(type, syncOrigin, { passive: true, signal });
+    signal.addEventListener('abort', () => root.style.removeProperty('--ui-visual-top'), { once: true });
+  }
 
   /** @type {(selector: string) => HTMLElement | null} */
   const one = (selector) => shell.querySelector(selector);
@@ -270,7 +306,14 @@ export function installNativeShell(app, ui) {
     // Choosing something in the list closes it; its own controls do not.
     if (sideOpen && /** @type {Element | null} */ (event.target)?.closest?.('.ui-nav-item, .ai-launcher, .ui-function-list-row, .titlebar button')) setSide(false, { focus: false });
   }, { signal });
-  document.addEventListener('keydown', (event) => { if (sideOpen && event.key === 'Escape') { event.stopPropagation(); setSide(false); } }, { signal, capture: true });
+  document.addEventListener('keydown', (event) => {
+    if (!sideOpen || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    if (document.querySelector('.menu, .sheet:not(.parked), .dialog, [aria-modal="true"][data-open="true"]')) return;
+    if (event.target instanceof HTMLInputElement && event.target.value) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setSide(false);
+  }, { signal, capture: true });
   window.addEventListener('hashchange', () => setSide(false, { focus: false }), { signal });
 
   labelInspector();
@@ -280,6 +323,7 @@ export function installNativeShell(app, ui) {
 
   /* ── arrangement ────────────────────────────────────────────────────── */
   const place = () => {
+    if (signal.aborted) return;
     const launcher = document.getElementById('ai-launcher');
     // REG-LAUNCHER-FOCUS (pseudocode-layout.browser): moving the focused
     // button from the open phone list to the iPad toolbar loses focus on
@@ -293,7 +337,7 @@ export function installNativeShell(app, ui) {
     } else {
       if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
-      if (focused && !sideOpen) sideButton.focus({ preventScroll: true });
+      if (!sideOpen && (focused || sideParts().some(part => part?.contains(document.activeElement)))) sideButton.focus({ preventScroll: true });
     }
     for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
       if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
@@ -368,7 +412,7 @@ export function installNativeShell(app, ui) {
     }
   };
   let queued = false;
-  const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; sync(); }); } };
+  const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (!signal.aborted) sync(); }); } };
   const observer = new MutationObserver(later);
   const host = document.getElementById('ui-route-host');
   if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-pressed'] });

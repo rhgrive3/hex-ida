@@ -40,6 +40,7 @@ export function addNameBreaks(node) {
  * }} options
  */
 export function createFunctionSidebar({ app, text, query, labelOf, currentFunction, open, isBusy, mount }) {
+  const profile = app.backend?.memoryProfile;
   const root = h('aside', 'ui-function-list');
   const head = h('div', 'ui-function-list-head');
   const search = h('input', 'ui-function-filter');
@@ -172,7 +173,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     clearTimeout(timer);
     timer = 0;
     if (destroyed) return;
-    if (!displayed || collapsed) { stale = true; return; }
+    if (!displayed || collapsed || app.backend?.uiSuspended) { stale = true; return; }
     stale = false;
     controller?.abort('function-list-replaced');
     const own = controller = new AbortController();
@@ -201,13 +202,16 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       } else {
         if (list) list.setItems(rows);
         else {
-          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
+          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: profile?.sidebarOverscan ?? 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
           body.replaceChildren(list.root);
         }
         // Names arriving in the background must not throw the reader back to the top.
+        const restored = profile && sameQuery && scrollTop > 0;
         if (anchor) restoreAnchor(anchor);
+        else if (restored) { list.root.scrollTop = scrollTop; list.render(); }
+        scrollTop = 0;
         current = null;
-        markCurrent({ reveal: !anchor });
+        markCurrent({ reveal: !anchor && !restored });
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
     } catch (error) {
@@ -293,6 +297,29 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   }) : null;
   observer?.observe(root);
 
+  const releaseRows = () => {
+    if (!profile) return;
+    clearTimeout(timer);
+    timer = 0;
+    controller?.abort('function-list-hidden');
+    if (list) scrollTop = list.root.scrollTop;
+    list?.dispose();
+    list = null;
+    rows = [];
+    current = null;
+    body.replaceChildren();
+    stale = true;
+  };
+  const resume = () => {
+    if (mounted && displayed && stale && !destroyed && !document.hidden) void refresh();
+  };
+  const visibility = () => document.hidden ? releaseRows() : resume();
+  if (profile) {
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', releaseRows);
+    window.addEventListener('pageshow', resume);
+  }
+
   const onUiResumeChanged = () => {
     if (destroyed) return;
     const next = app.uiResume?.explorerHideLibrary === false;
@@ -314,11 +341,13 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         mount(root);
         if (list) { list.root.scrollTop = scrollTop; list.render(); }
       } else if (!visible && mounted) {
-        scrollTop = list?.root.scrollTop || 0;
+        scrollTop = list?.root.scrollTop ?? scrollTop;
+        releaseRows();
         root.remove();
       }
       mounted = visible;
       if (!visible) return;
+      if (profile && !list && stale) resume();
       if (list && list.rowHeight !== listRowHeight()) invalidate();
       markCurrent();
     },
@@ -352,6 +381,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       controller?.abort('function-list-destroyed');
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
+      }
+      if (profile) {
+        document.removeEventListener('visibilitychange', visibility);
+        window.removeEventListener('pagehide', releaseRows);
+        window.removeEventListener('pageshow', resume);
       }
       unsubscribeIndex?.();
       observer?.disconnect();

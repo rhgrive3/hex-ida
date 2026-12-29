@@ -1,4 +1,5 @@
 /* Format-neutral backend facade. Legacy ARM64/Mach-O worker remains a compatibility engine. */
+import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
 import { LRU } from './lru.js';
 import { markMachOSymbolTruthIncomplete, mergeMachOAnalysisResults } from './macho-analysis-merge.js';
 import { AnalysisCache } from './cache/analysis-cache.js';
@@ -375,7 +376,13 @@ export class Backend {
     this._opening = null;
     this._scanEpoch = 0;
     this.pending = new Map();
-    this.cache = new LRU(CHUNK_CACHE);
+    this.memoryProfile = ipadMemoryProfile(options.navigator);
+    this.cache = new LRU(this.memoryProfile?.chunks ?? CHUNK_CACHE);
+    this.cacheEpoch = 0;
+    this.uiSuspended = false;
+    this._platformPurgePending = false;
+    this.onMemoryPressure = null;
+    this.onMemoryResume = null;
     this.inflight = new Map();
     this.queue = [];
     this.file = null;
@@ -411,11 +418,22 @@ export class Backend {
     this._scanPool = null;
 
     if (typeof document !== 'undefined') {
-      this._memoryPressureHandler = () => {
-        if (!document.hidden) return;
-        this.dropQueued();
-        this.cleanupMemory().catch(() => {});
+      this._memoryPressureHandler = (event) => {
+        if (!document.hidden && event?.type !== 'pagehide') {
+          if (this.uiSuspended) {
+            this.uiSuspended = false;
+            this.onMemoryResume?.();
+          }
+          return;
+        }
+        if (this.uiSuspended) return;
+        this.uiSuspended = !!this.memoryProfile;
+        this.cleanupMemory().catch(() => recordFallback('backend:memory-pressure'));
       };
+      if (this.memoryProfile && typeof window !== 'undefined') {
+        window.addEventListener('pagehide', this._memoryPressureHandler, { passive: true });
+        window.addEventListener('pageshow', this._memoryPressureHandler, { passive: true });
+      }
       document.addEventListener('visibilitychange', this._memoryPressureHandler, { passive: true });
     }
   }
@@ -507,7 +525,10 @@ export class Backend {
       try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
     }
     if (workerName === 'legacy') this._legacyWorker = null;
-    else if (workerName === 'platform') this._platformWorker = null;
+    else if (workerName === 'platform') {
+      this._platformWorker = null;
+      this._platformPurgePending = false;
+    }
   }
 
   _rejectWorkerPending(workerName, error) {
@@ -548,6 +569,7 @@ export class Backend {
     const pending = this.pending.get(message.id);
     if (!pending || pending.workerName !== workerName) return;
     this.pending.delete(message.id);
+    if (this._platformPurgePending && workerName === 'platform') this._flushPlatformPurge();
     if (pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) {
       pending.reject(new StaleRequestError());
       return;
@@ -649,6 +671,7 @@ export class Backend {
   advanceEpoch(commitOpen = false) {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
+    this._platformPurgePending = false;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
     this._cancelTransport(this.transportEpoch, commitOpen ? 'commit' : null);
@@ -681,6 +704,7 @@ export class Backend {
     const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
+    this._platformPurgePending = false;
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const [id, pending] of [...this.pending.entries()]) {
@@ -983,6 +1007,7 @@ export class Backend {
       try { this._worker(pending.workerName).postMessage({ t: 'cancel', requestId, epoch: pending.transportEpoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
     }
     pending.reject(cancelledRequestError());
+    if (this._platformPurgePending && pending.workerName === 'platform') this._flushPlatformPurge();
     return true;
   }
 
@@ -2066,8 +2091,10 @@ export class Backend {
           p.cancel = () => {};
           return p;
         }
-        const blockSize = 262144;
-        const blockBase = (at / BigInt(blockSize)) * BigInt(blockSize);
+        // REG-IPAD-BUDGET: a single surviving 64 KiB subarray otherwise
+        // keeps the whole 256 KiB read alive. Ask for exactly one page.
+        const blockSize = this.memoryProfile ? len : 262144;
+        const blockBase = this.memoryProfile ? at : (at / BigInt(blockSize)) * BigInt(blockSize);
         const blockKey = blockBase.toString();
         let shared = cache.inflight.get(blockKey);
         if (!shared) {
@@ -2111,6 +2138,7 @@ export class Backend {
               fileOffset: offsetAt(offset),
               bytes: res.bytes.subarray(offset, sliceEnd),
             };
+            if (this._readAtAhead !== cache || this.uiSuspended) return out;
             for (let off = 0; off < res.bytes.length; off += len) {
               const k = (blockBase + BigInt(off)).toString();
               const end = Math.min(off + len, res.bytes.length);
@@ -2121,7 +2149,7 @@ export class Backend {
                 bytes: res.bytes.subarray(off, end),
               });
             }
-            while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
+            while (cache.entries.size > (this.memoryProfile?.readAheadPages ?? 64)) cache.entries.delete(cache.entries.keys().next().value);
             return out;
           }).then(
             value => {
@@ -2316,12 +2344,31 @@ export class Backend {
     return this.analysisCache.put(hash, data, { artifactId:options.artifactId });
   }
   memoryStats() { return this._callTo('platform', 'memoryStats', {}); }
+  // REG-IPAD-READ: platform cleanup clears the RangeReader and aborts
+  // its producers. Evict at the next idle boundary, before handing the last
+  // reply back to its consumer. Main-thread caches are invalidated immediately.
+  _platformBusy() {
+    for (const request of this.pending.values()) if (request.workerName === 'platform') return true;
+    return false;
+  }
+
+  _flushPlatformPurge() {
+    if (this._platformBusy()) return;
+    this._platformPurgePending = false;
+    if (!this._platformWorker || this.disposed) return;
+    this._callTo('platform', 'cleanupMemory', {}, null, null, { trackLastRequest: false })
+      .catch(() => recordFallback('backend:deferred-platform-purge'));
+  }
+
   cleanupMemory() {
     if (this.disposed) return rejectedDisposedRequest();
     this.resetCache();
-    this._releaseDisassembly(new Error('disassembly worker released for memory pressure'));
+    this.onMemoryPressure?.();
+    this._releaseDisassembly(this.uiSuspended ? cancelledRequestError('viewer suspended')
+      : new Error('disassembly worker released for memory pressure'));
     this._scanPool?.onMemoryPressure();
-    if (!this._platformWorker) {
+    this._platformPurgePending = !!(this.memoryProfile && this._platformWorker && this._platformBusy());
+    if (!this._platformWorker || this._platformPurgePending) {
       const promise = /** @type {any} */ (Promise.resolve(null));
       promise.requestId = null;
       promise.cancel = () => false;
@@ -2338,6 +2385,9 @@ export class Backend {
     this._binaryIdFlight?.controller.abort(cancelledRequestError('Backend disposed.'));
     this.binaryId = null; this._binaryIdPromise = null; this._binaryIdFlight = null;
     this.resetCache();
+    this.file = null;
+    this.platformInfo = this.legacyInfo = null;
+    this.onMemoryPressure = this.onMemoryResume = null;
     this._releaseDisassembly(failure);
     this._archProbeFinish?.({ ok:false, error:failure.message, support:{ arm64:false, x86_64:false } });
     this._archProbeFinish = null; this._archProbeWorker = null; this._archProbeResult = null;
@@ -2359,11 +2409,16 @@ export class Backend {
     this._artifactOrchestrator?.close?.().catch?.(() => {});
     if (typeof document !== 'undefined' && this._memoryPressureHandler) {
       document.removeEventListener('visibilitychange', this._memoryPressureHandler);
+      if (this.memoryProfile && typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', this._memoryPressureHandler);
+        window.removeEventListener('pageshow', this._memoryPressureHandler);
+      }
       this._memoryPressureHandler = null;
     }
   }
 
   resetCache() {
+    this.cacheEpoch++;
     this.cache.clear();
     this.inflight.clear();
     this.queue.length = 0;
@@ -2398,6 +2453,7 @@ export class Backend {
       return p;
     }
     const gen = this.gen;
+    const cacheEpoch = this.cacheEpoch;
     const request = this.call('chunk', { regionId, chunk, wantAsm });
     let onAbort = null;
     if (signal && typeof signal.addEventListener === 'function') {
@@ -2405,8 +2461,8 @@ export class Backend {
       signal.addEventListener('abort', onAbort, { once: true });
     }
     const mapped = request.then((res) => {
-      const entry = normalizeChunk(res);
-      if (gen === this.gen) this.cache.set(key, entry);
+      const entry = normalizeChunk(res, this.memoryProfile);
+      if (gen === this.gen && cacheEpoch === this.cacheEpoch && !this.uiSuspended) this.cache.set(key, entry);
       return entry;
     }).finally(() => {
       if (onAbort && signal && typeof signal.removeEventListener === 'function') {
@@ -2417,6 +2473,7 @@ export class Backend {
   }
 
   request(regionId, chunk, wantAsm, options = {}) {
+    if (this.uiSuspended) return;
     const priority = options?.priority ?? 'visible';
     const key = this.key(regionId, chunk);
     const inflight = this.inflight.get(key);
@@ -2439,7 +2496,7 @@ export class Backend {
     const job = { regionId, chunk, wantAsm: !!wantAsm, priority, key, gen: this.gen, dispatchedWantAsm: null };
     this.inflight.set(key, job);
     const dispatched = this.inflight.size - this.queue.length;
-    if (dispatched > MAX_INFLIGHT) {
+    if (dispatched > (this.memoryProfile?.concurrentChunks ?? MAX_INFLIGHT)) {
       if (priority === 'visible') {
         const insertIdx = this.queue.findIndex((j) => j.priority === 'prefetch');
         if (insertIdx >= 0) this.queue.splice(insertIdx, 0, job);
@@ -2458,6 +2515,9 @@ export class Backend {
   }
 
   _finishChunk(job, result, error = null) {
+    // REG-IPAD-PRESSURE (tests/ui/ipad-comfort.test.mjs): a reset followed
+    // by the same visible key must not let the old reply retire the new job.
+    if (this.inflight.get(job.key) !== job) return;
     this.inflight.delete(job.key);
     if (job.gen !== this.gen || error?.stale) {
       this._drainChunkQueue();
@@ -2471,7 +2531,7 @@ export class Backend {
     }
 
     try {
-      const entry = normalizeChunk(result);
+      const entry = normalizeChunk(result, this.memoryProfile);
       this.cache.set(job.key, entry);
       this.onChunk?.(job.regionId, job.chunk);
 
@@ -2524,8 +2584,12 @@ export class Backend {
   }
 }
 
-function normalizeChunk(res) {
-  return { bytes: res.bytes, rows: res.rows, mn: res.mn ? res.mn.split('\n') : null, ops: res.ops ? res.ops.split('\n') : null };
+function normalizeChunk(res, profile) {
+  // Retain transferred, dedicated bytes as-is. A view onto a larger binary
+  // must not keep the entire backing buffer alive in the listing LRU.
+  const bytes = profile && res.bytes?.buffer && res.bytes.buffer.byteLength > res.bytes.byteLength
+    ? new Uint8Array(res.bytes) : res.bytes;
+  return { bytes, rows: res.rows, mn: res.mn ? res.mn.split('\n') : null, ops: res.ops ? res.ops.split('\n') : null };
 }
 
 function legacyFallbackFormatId(legacy) {

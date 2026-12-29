@@ -1,10 +1,9 @@
 // @ts-check
 // Keep the keyboard inside a modal without mistaking fixed controls for hidden
 // ones (fixed controls can have no offsetParent).
-export function visibleDialogTabStops(root) {
-  return [...(root.querySelectorAll?.(
-    'a[href], summary, button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]',
-  ) ?? [])].filter(node => {
+const tabStops = 'a[href], summary, button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]';
+export function visibleDialogTabStops(root, selector = tabStops) {
+  return [...(root.querySelectorAll?.(selector) ?? [])].filter(node => {
     if (node.tabIndex < 0 || node.closest?.('[hidden], [inert]')) return false;
     const style = node.ownerDocument?.defaultView?.getComputedStyle?.(node);
     if (style?.visibility === 'hidden' || style?.visibility === 'collapse') return false;
