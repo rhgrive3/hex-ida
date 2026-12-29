@@ -493,7 +493,11 @@ export function projectElfStringDisplay(code, { image, bytes, strings, textConsu
     const rewriteExact = (lo, hi, literal) => {
       const expr = line.slice(lo, hi);
       const i = INTEGER_ADDRESS.exec(expr);
-      const p = i ? null : EXACT_ADDRESS.exec(expr);
+      // REG-ELF-PRINTF-CONST (tests/hex-ida-mcp.test.mjs): a typed
+      // printf now receives (const char *)((uint64_t)unk_0 + 941).
+      // Only unwrap that single cast for a known text parameter.
+      const addressExpr = literal ? expr.replace(/^\s*\(const char\s*\*\)(?=\s*(?:unk_|\(\(uint64_t\)))/, '') : expr;
+      const p = i ? null : EXACT_ADDRESS.exec(addressExpr);
       const b = i || p ? null : BYTE_ADDRESS.exec(expr);
       const ident = i?.[1] ?? p?.[1] ?? p?.[2] ?? b?.[1];
       if (!ident) return expr;

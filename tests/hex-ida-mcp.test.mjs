@@ -562,6 +562,13 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
     const simple = code(`inspect(${ident});`);
     assert.match(projectElfStringDisplay(simple, { image, bytes, strings:image.strings }), /: "nine"/);
 
+    // REG-ELF-PRINTF-CONST: the cast alone does not make a function
+    // a text consumer. The existing shared ELF test covers imported printf.
+    const typed = code(`inspect((const char *)((uint64_t)${ident} + 0));`);
+    const lookup = {image, bytes, strings:image.strings};
+    assert.equal(projectElfStringDisplay(typed, lookup), typed);
+    assert.match(projectElfStringDisplay(typed, {...lookup, textConsumers:new Set(['inspect'])}),
+      /inspect\("nine"\); \/\/ string @ 0x/);
     const corrupt = bytes.slice();
     corrupt[Number(nine.fileOffset) + 4] = 1; // no NUL after printable bytes
     const ro = image.sections.find(s => s.name === '.rodata');
