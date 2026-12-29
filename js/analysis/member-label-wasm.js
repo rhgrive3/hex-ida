@@ -447,9 +447,9 @@ export class MemberLabelIndex extends StateKeyScan {
       // A row of leads() for the same call knows neither the text nor the sign.
       const known = out.get(addr);
       if (known && !known.detail.delegated && known.points >= points) continue;
-      const { adds, subtracts, text, masked } = lead.detail, negative = !!kept.getUint32(at + 20, true);
+      const { adds, subtracts, text } = lead.detail, negative = !!kept.getUint32(at + 20, true);
       out.set(addr, Object.freeze({ addr, site, points, detail:Object.freeze({ site, adds:negative ? subtracts : adds, subtracts:negative ? adds : subtracts,
-        assigns:false, ...(masked ? { masked } : null), text, where:'caller', delegated:true, gives:true, writer:lead.addr }) }));
+        assigns:false, text, where:'caller', delegated:true, gives:true, writer:lead.addr }) }));
     }
     return Object.freeze([...out.values()].sort((a, b) => b.points - a.points).slice(0, MAX_LEADS));
   }

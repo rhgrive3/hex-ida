@@ -590,7 +590,7 @@ function maskedValue({ offset, key, size, reversed, callers }, open) {
     }));
   }
   const more = callers.length - 8;
-  return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)} を XOR すると元の数値になる（どの数値かは推定）`,
+  return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)}を XOR すると元の数値になる（どの数値かは推定）`,
     `Encrypted value: ${at(offset, 1)} XOR ${at(key, 2)} gives the number (which one is inferred)`)),
   ...(callers.length ? [rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
 }
