@@ -155,6 +155,11 @@ void contradicted_guesses() {
   bind(0x4100, "_objc_msgSend$setPosition:", 0);
   const auto saved = emit("-[View show]", {0xa9bf7bfd, 0x3dc00400, 0x3d800800, 0xd28000e2, 0x9400003c, 0xa8c17bfd, 0xd65f03c0});
   assert(saved.find("[self setPosition:__unknown_gp]") != std::string::npos);
+  // movi v0.2d,#0; str q0,[x0,#32]: a zero that goes to the object may be the operand too.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$setPosition:", 0);
+  const auto zero = emit("-[View show]", {0xa9bf7bfd, 0x6f00e400, 0x3d800800, 0xd28000e2, 0x9400003c, 0xa8c17bfd, 0xd65f03c0});
+  assert(zero.find("[self setPosition:__unknown_gp]") != std::string::npos);
   // fmov d0,#1.0 before load:error: may be an operand. The other one shows.
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$load:error:", 0);

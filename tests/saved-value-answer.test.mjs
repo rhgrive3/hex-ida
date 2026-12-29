@@ -40,6 +40,29 @@ test('a rival place and an unnamed shared timer stay undecided', () => {
   assert.equal(prefer(null, ranked, { countdowns:{ rows:[{ ...timer, writes:false }] } }), null);
 });
 
+test('a key with punctuation is taken as it is', () => {
+  for (const key of ['high_score', 'coin.v2', 'a+b (c)', 'x/y-[1]']) {
+    const own = [item(key, 24, [use(0x100n)])], ask = text => ({ ...goal, text });
+    assert.equal(prefer(null, [row(0x100n, 60, key)], { stateKeys:{ items:own } }, ask(key)).verdict, VERDICT.LIKELY, key);
+    assert.equal(prefer(null, [row(0x100n, 60, key)], { stateKeys:{ items:own } }, ask(`enemy ${key}`)).verdict, VERDICT.AMBIGUOUS, key);
+  }
+});
+
+test('a write to another part of the saved cell is not a write of the answer', () => {
+  const cell = [item('coin', 0x180, [use(0x100n, { at:0, width:4 }), use(0x200n, { at:4, width:4, points:90 }), use(0x300n, { at:0, width:8, points:10 }), use(0x400n, { at:2, width:2, points:40 }), use(0x500n, { points:5 })], { size:8 })];
+  const pin = prefer(null, [row(0x100n, 60, 'coin')], { stateKeys:{ items:cell } });
+  assert.deepEqual([pin.top.offset, pin.top.size], [0x180n, 4]);
+  assert.deepEqual(pin.changeSites.map(site => site.addr), [0x100n, 0x400n, 0x300n, 0x500n]);
+});
+
+test('the engine decides, and without it there is no answer', () => {
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => prefer(null, [row(0x100n, 60, 'coin')]), { code:'AUTO_WASM_REQUIRED' });
+  } finally { if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous; }
+});
+
 test('what is proven or named stays, and a routine is not answered with a value', () => {
   const ranked = [row(0x100n, 60, 'coin')];
   for (const pin of [field(VERDICT.LIKELY), field(VERDICT.CONFIRMED), { kind:'location', verdict:VERDICT.CONFIRMED, top:{} }, { kind:'function', verdict:VERDICT.LIKELY, top:{} }])

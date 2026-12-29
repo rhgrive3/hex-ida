@@ -2844,18 +2844,24 @@ struct LoweringCtx {
   }
 
   // Whether the value is the zero that a frame is cleared with: MOVI V0, STR Q0.
-  // Any other vector can be stored and passed on. The search is bounded.
+  // Any other vector can be stored and passed on, and so can a zero that also
+  // goes to an object. The search is bounded.
   bool is_stored_zero(uint32_t id, uint32_t call) const {
     if (id >= call || call >= inst_count || call - id > 4096u) return false;
     if (insts[id].op != OP_NEON_INTRINSIC || insts[id].subop != IR_NEON_MOVI || insts[id].imm != 0u) return false;
+    bool cleared = false;
     for (uint32_t i = id + 1u; i < call; ++i) {
       const auto& ins = insts[i];
       if (ins.op == OP_CALL) continue;
       if ((ins.src0 < inst_count && follow_copies(insts, inst_count, ins.src0) == id) ||
           (ins.src1 < inst_count && follow_copies(insts, inst_count, ins.src1) == id) ||
-          (ins.src2 < inst_count && follow_copies(insts, inst_count, ins.src2) == id)) return true;
+          (ins.src2 < inst_count && follow_copies(insts, inst_count, ins.src2) == id)) {
+        const uint32_t to = ins.op == OP_MEM_STORE ? follow_copies(insts, inst_count, ins.src0) : kNoVal;
+        if (!has_sp_off || to >= inst_count || has_sp_off[to] == 0u) return false;
+        cleared = true;
+      }
     }
-    return false;
+    return cleared;
   }
   // An argument that exists, but whose value nothing in the function proves.
   CExpr* unknown_gp_operand(const IrInst& ins) const {

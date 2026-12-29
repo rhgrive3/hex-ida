@@ -743,14 +743,17 @@ export async function openMachOSlots(file, sliceIndex = 0) {
       if (typeof target !== 'bigint' || target < 0n) return answer({ complete:true });
       // REG-DATA-XREF-TEXT: an image with older rebase opcodes holds plain
       // pointers that this search does not follow. That is no proof of absence.
-      if (!image.fixups || !header) return answer({ complete:!image.sections.some(s => !s.zerofill && s.size > 0n && /^__(?:DATA|AUTH)/.test(s.segment)) });
-      if (!imports || !inFile(target, 1)) return answer({ complete:false });
+      // Its relative tables in __TEXT need no rebase and are searched all the same.
+      const chained = !!image.fixups;
+      const unread = !chained && image.sections.some(s => !s.zerofill && s.size > 0n && /^__(?:DATA|AUTH)/.test(s.segment));
+      if (!header) return answer({ complete:!unread && !chained });
+      if ((chained && !imports) || !inFile(target, 1)) return answer({ complete:false });
       const { wasmArm64FunctionMetadata, DISCOVERY_SCAN_WORDS, getEngineMode } = await import('./core/hex-engine-bridge.js');
       const manual = getEngineMode() === 'js';
       const cap = Math.min(Number.isSafeInteger(limit) && limit > 0 ? limit : 100, 5000);
-      const tables = image.sections.filter(s => !s.zerofill && s.size > 0n && (/^__(?:DATA|AUTH)(?:_CONST|_DIRTY)?$/.test(s.segment)
+      const tables = image.sections.filter(s => !s.zerofill && s.size > 0n && ((chained && /^__(?:DATA|AUTH)(?:_CONST|_DIRTY)?$/.test(s.segment))
         || (s.segment === '__TEXT' && Object.hasOwn(RELATIVE_TABLES, s.section)))).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
-      let complete = true;
+      let complete = !unread;
       let tableLeft = TABLE_BYTES_PER_QUESTION;
       let end = 0n;
       for (const table of tables) {

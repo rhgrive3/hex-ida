@@ -13,7 +13,7 @@ const BASE = 0x100000000n, DATA = 0x4000, FIXUPS = 0x8000;
 const at = offset => BASE + BigInt(offset);
 
 /** One __TEXT and one __DATA_CONST segment; `slots` maps a data offset to its target, in one format-6 chain. */
-function image({ sections, slots = {}, words = {} }) {
+function image({ sections, slots = {}, words = {}, chained = true }) {
   const file = new Uint8Array(0x9000), dv = new DataView(file.buffer);
   const put32 = (p, ...values) => values.forEach((v, i) => dv.setUint32(p + i * 4, v, true));
   const put64 = (p, ...values) => values.forEach((v, i) => dv.setBigUint64(p + i * 8, BigInt(v), true));
@@ -33,7 +33,7 @@ function image({ sections, slots = {}, words = {} }) {
     });
     p += size;
   }
-  put32(p, 0x80000034, 16, FIXUPS, 0x80);
+  put32(p, chained ? 0x80000034 : 0x26, 16, FIXUPS, 0x80);
   put32(20, p + 16 - 32);
   put32(FIXUPS, 0, 28, 80, 80, 0, 1, 0, 2, 0, 24);
   const S = FIXUPS + 52, offsets = Object.keys(slots).map(Number).sort((a, b) => a - b);
@@ -80,6 +80,20 @@ test('REG-DATA-XREF-TEXT: string objects, selector slots, class data and method 
     // A neighbour one byte further keeps its own references.
     assert.deepEqual((await slots.dataReferencesTo(odd + 1n, 10)).sites, [at(0x2018), at(DATA + 48)], mode);
     assert.deepEqual(await slots.dataReferencesTo(odd + 2n, 10), { sites:[], complete:true }, mode);
+  });
+});
+
+test('REG-DATA-XREF-TEXT: relative tables of an image without chained fixups are searched too', async () => {
+  const list = { segment:'__TEXT', name:'__objc_methlist', start:0x2000, size:32 };
+  const words = { 0x2000:0x8000000c | 0, 0x2004:2, 0x200c:0x1017 - 0x200c, 0x2018:0x1018 - 0x2018 };
+  const file = extra => image({ sections:[list, ...extra], words, chained:false });
+  await inBothModes(async mode => {
+    // Pointers in __DATA are rebased by older opcodes, which this search does not follow.
+    const some = await openMachOSlots(file([{ segment:'__DATA_CONST', name:'__objc_const', start:DATA, size:32 }]));
+    assert.deepEqual(await some.dataReferencesTo(odd, 10), { sites:[at(0x200c)], complete:false }, mode);
+    const all = await openMachOSlots(file([]));
+    assert.deepEqual(await all.dataReferencesTo(odd, 10), { sites:[at(0x200c)], complete:true }, mode);
+    assert.deepEqual(await all.dataReferencesTo(odd + 2n, 10), { sites:[], complete:true }, mode);
   });
 });
 

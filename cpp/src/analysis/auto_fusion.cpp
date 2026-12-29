@@ -698,6 +698,53 @@ bool finish_functions(double* p, unsigned n) {
   p[8]=count; p[9]=ties;
   return true;
 }
+// REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs): the value that the
+// program saves under a matching name against the answer found so far.
+// In: 0 another key fits the same function, 1 points of the best reason (NaN:
+// none), 2 the place has a key, 3 the question asks for more than the value,
+// 4 verdict so far (-1: no answer), 5 that answer is a place too.
+// Out: 6 the saved value is the answer, 7 its verdict, 8 number of its writers.
+// n ranked functions: score, place (0: none, 1: the place of the first).
+// m writes: by the first function, only copies the save, points, first byte,
+// bytes (NaN: all), out: position in the answer or -1.
+bool saved_value(double* p, unsigned n, unsigned m) {
+  constexpr unsigned Write=6;
+  double* rows=p+H;
+  double* writes=rows+2*n;
+  bool rival=p[0]!=0;
+  for (unsigned i=1;i<n;++i) rival|=rows[2*i+1]>1 && rows[2*i]>=0.85*rows[0];
+  const auto before=[&](const double* a,const double* b) {
+    if (a[0]!=b[0]) return a[0]>b[0];
+    if (a[1]!=b[1]) return a[1]<b[1];
+    return a[2]>b[2];
+  };
+  const double* first=writes;
+  for (unsigned i=1;i<m;++i) if (before(writes+Write*i,first)) first=writes+Write*i;
+  // Another part of the same saved cell is another value.
+  const auto same=[&](const double* w) {
+    return __builtin_isnan(w[4]) || __builtin_isnan(first[4]) || (w[3]<first[3]+first[4] && first[3]<w[3]+w[4]);
+  };
+  unsigned count=0;
+  for (unsigned i=0;i<m;++i) {
+    double* w=writes+Write*i;
+    w[5]=-1;
+    if (!same(w)) continue;
+    ++count;
+    w[5]=0;
+    for (unsigned j=0;j<m;++j) {
+      const double* o=writes+Write*j;
+      if (j!=i && same(o) && (before(o,w) || (j<i && !before(w,o)))) ++w[5];
+    }
+  }
+  // Fewer points than a plain reset: dozens of functions write the place, so it
+  // singles out nobody. A key is a name, no proof of a meaning: never confirmed.
+  const bool telling=__builtin_isnan(p[1]) || p[1]>=18;
+  const bool likely=p[2] && !rival && telling && !p[3];
+  p[6]=p[4]<=1 || (p[4]==2 && p[5] && likely);
+  p[7]=likely ? 2 : 1;
+  p[8]=count;
+  return true;
+}
 #include "auto_location.hpp"
 } // namespace
 
@@ -715,6 +762,8 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
   if (cmd == 40 && n<=140000 && m<=1048576)
     return narrow_fields(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 21) return compact_fusion(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 28 && n && n<=4096 && m && m<=4096 && bytes==8*(H+2*n+6*m))
+    return saved_value(p,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
