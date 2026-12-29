@@ -955,6 +955,45 @@ static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* de
   return count;
 }
 
+// REG-ARM64-LEAF-COPY (test_leaf_memory_inputs): LDRH W9,[X2];
+// STRH W9,[X0] can consume an untouched X2 after a caller prepared X0
+// and X1. Accept straight-line integer copies with scratch-only writes.
+// Each pointer is an incoming GP or that GP plus a local constant.
+static uint32_t copy_leaf_inputs(const hex::decompiler::ir::DecInsn* dec, uint32_t n) {
+  using namespace hex::decompiler::ir;
+  uint32_t address = 0xffu, constant = 0u, loaded = 0u, inputs = 0u;
+  bool stored = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto& op = dec[i];
+    if (op.flags || op.rd < 8u || op.rd > 17u) return 0u;
+    const uint32_t dest = 1u << op.rd;
+    const bool memory = op.kind == DEC_MEM_LOAD || op.kind == DEC_MEM_STORE;
+    if (memory || op.kind == DEC_ADD_REG) {
+      if (op.rn >= 18u || !(address & (1u << op.rn))) return 0u;
+      if (op.rn < 8u) inputs |= 1u << op.rn;
+      if (memory && op.addr_mode != ADDR_UNSIGNED_OFFSET) return 0u;
+    }
+    if (op.kind == DEC_MEM_STORE) {
+      if (!(loaded & dest)) return 0u;
+      stored = true;
+      continue;
+    }
+    if (op.kind == DEC_ADD_REG &&
+        (op.width != 64u || op.rm >= 18u || !(constant & (1u << op.rm)))) return 0u;
+    constant &= ~dest;
+    loaded &= ~dest;
+    address &= ~dest;
+    if (op.kind == DEC_MEM_LOAD) loaded |= dest;
+    else if (op.kind == DEC_ADD_REG) address |= dest;
+    else if (op.kind == DEC_MOVZ) constant |= dest;
+    else return 0u;
+  }
+  if (!stored || !inputs || (inputs & (inputs + 1u))) return 0u;
+  uint32_t count = 0u;
+  for (; inputs; inputs >>= 1u) ++count;
+  return count;
+}
+
 // #10016, test_leaf_call_evidence. A caller may only set X0 before
 // BL while the target reads X0 and the incoming X1. Collect actual entry
 // uses before DCE, including addresses, rather than counting destinations
@@ -989,6 +1028,12 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   opts.run_optimize = false;
   const auto st = build_arm64_ssa(scratch, words, n + 1u, addr, &opts, &fn);
   if (st != HEX_OK) return st;
+  if (const auto count = copy_leaf_inputs(fn.dec, n)) {
+    uint8_t args[8]{};
+    for (uint32_t i = 0; i < count; ++i) args[i] = PK_PTR;
+    // X0 was never written. A store does not establish a void return.
+    return ctx.add_call_proto(addr, count, RET_NONE, kCallProtoInferred, args, count, true);
+  }
   // Limit this refinement to the named-call argument scan.
   const bool diamond = fn.num_blocks == 4u && n <= 32u && ctx.lookup_name(addr);
   if ((!diamond && fn.num_blocks != 1u) || fn.terms[fn.num_blocks - 1u].op != TERM_RET ||
@@ -1023,7 +1068,10 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
     // #10016: CSINV W0,W0,WZR,CC in isolation depends on incoming
     // NZCV. In a leaf with CMP W8,#30 the condition is internal
     // (test_leaf_call_evidence). Never synthesize a flag parameter.
-    if (op.kind == DEC_COND_SEL && !flags_defined) return HEX_ERR_UNSUPPORTED;
+    // REG-ARM64-LEAF-CCMP (test_leaf_memory_inputs): CMP; CCMP; CSET
+    // is self-contained. CCMP itself also reads the previous flags.
+    if ((op.kind == DEC_COND_SEL || op.kind == DEC_CCMP_IMM || op.kind == DEC_CCMP_REG) &&
+        !flags_defined) return HEX_ERR_UNSUPPORTED;
     if (op.flags & DEC_FLAG_SETS_FLAGS) flags_defined = true;
     // #10016: ldr x0,[x1],#8 also defines X1. A scalar result
     // summary cannot represent a possible second return (test_leaf_call_evidence).
@@ -1039,7 +1087,7 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_MADD: case DEC_MSUB:
       case DEC_UDIV: case DEC_SDIV: case DEC_SHIFTV: case DEC_BITOP:
       case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK: case DEC_MEM_LOAD:
-      case DEC_COND_SEL:
+      case DEC_COND_SEL: case DEC_CCMP_IMM: case DEC_CCMP_REG:
         if (fn.ret_is_fp || (op.flags & DEC_FLAG_FP_SIMD)) return HEX_ERR_UNSUPPORTED;
         break;
       default: return HEX_ERR_UNSUPPORTED;
