@@ -1574,16 +1574,19 @@ test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
 // conversion. A computed jump into the ADD or BL invalidates the proof.
 test('REG-MACHO-PRINTF: require exact literal, slot pair and intact control flow', () => {
   function render(format, {table = false, entry = 0, bypass = false, twice = false} = {}) {
-    const words = [0xd10083ff, 0xa9017bfd, 0x910043fd]; // 32-byte frame
+    const words = table ? [0xd100c3ff, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0xb4000260]
+      : [0xd10083ff, 0xa9017bfd, 0x910043fd];
     if (table) words.push(
-      0x71000c3f, 0x54000108, 0xaa0003f3, 0x2a0103e8, // CMP W1,#3 / B.HI default
+      0x71000c3f, 0x54000148, 0xaa0003f3, 0x2a0103e8, // CMP W1,#3 / B.HI default
       0xb0000009, 0x910c0129, 0x1000008a, 0x3868692b, // X9 = table, X10 = BR + 4
-      0x8b0b094a, 0xd61f0140, 0xd503201f);
+      0x8b0b094a, 0xd61f0140, 0x14000008, // ADD; BR; case 0 branches to epilogue
+      0xb0000008, 0x91110108); // default path loads X8
     if (bypass) words.push(0xb4000061); // CBZ X1 into ADD
-    words.push(0xa90007e0, 0xb0000000, 0x91100000); // STP X0,X1,[SP]; X0 = format
+    words.push(table ? 0xa90007e8 : 0xa90007e0, 0xb0000000, 0x91100000); // STP; X0 = format
     words.push(0x94000000 | (0x400 - words.length));
     if (twice) words.push(0x94000000 | (0x400 - words.length));
-    words.push(0x52800000, 0xa9417bfd, 0x910083ff, 0xd65f03c0);
+    if (table) words.push(0x52800000, 0xa9427bfd, 0xa9414ff4, 0x9100c3ff, 0xd65f03c0);
+    else words.push(0x52800000, 0xa9417bfd, 0x910083ff, 0xd65f03c0);
     return deleteImportFixture({print:{words, format, entry}}).run().pseudocode;
   }
   for (const [format, table] of [['%% %s %s', false], ['%s: %d', true]]) {
