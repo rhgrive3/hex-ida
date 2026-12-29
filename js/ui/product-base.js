@@ -6763,7 +6763,7 @@ const DECOMPILE_WARNING_TEXT = [
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
   [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
   [/^wasm-style-skipped:engine-error$/, () => ['整形の途中でエンジンが止まったため、整形前の出力を表示しています。', 'The engine stopped while formatting. Showing its output before formatting.']],
-  [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中に同じ名前の変数があるため、整形前の出力を表示しています。', 'A block declares a variable of the same name. Showing the output before formatting.']],
+  [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中の変数宣言を安全に整形できないため、整形前の出力を表示しています。', 'A variable declared inside a block cannot be formatted safely. Showing the output before formatting.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
 
@@ -6786,7 +6786,7 @@ function decompileNotice(res) {
   if (fallback) lines.push(text('簡易版の逆コンパイラを使用しました。', 'The fallback decompiler was used.'));
   const reason = res?.status?.reason;
   if (partial && reasonText(reason)) lines.push(reasonText(reason));
-  for (const warning of warnings.slice(0, 6)) {
+  for (const warning of [...new Set([...warnings.filter(w => w.startsWith('wasm-style-skipped:')), ...warnings])].slice(0, 6)) {
     const hit = DECOMPILE_WARNING_TEXT.find(([pattern]) => pattern.test(warning));
     if (hit) {
       const pair = typeof hit[1] === 'function' ? hit[1](warning.match(hit[0])) : hit[1];

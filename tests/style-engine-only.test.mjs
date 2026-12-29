@@ -16,7 +16,7 @@ WebAssembly.Instance = function (module, imports) {
 };
 
 // More text than the engine's scratch budget holds.
-const big = ['uint64_t huge(uint64_t a1)', '{', ...Array.from({ length:1200 }, (_, i) => `    *(uint32_t*)((uintptr_t)a1 + ${i * 4}) = (uint32_t)(a1 + ${i}) ^ 0x12345678u;`), '    return a1;', '}'];
+const big = ['uint64_t huge(uint64_t a1)', '{', ...Array.from({ length:9000 }, (_, i) => `    *(uint32_t*)((uintptr_t)a1 + ${i * 4}) = (uint32_t)(a1 + ${i}) ^ 0x12345678u;`), '    return a1;', '}'];
 
 test('the engine\'s own text stays when the style pass has no room', () => {
   resetAllTelemetry();
@@ -63,10 +63,32 @@ test('REG-STYLE-INLINE-UNION: members of an inline union are not local variables
   }
 });
 
+test('a call through a pointer and the members of a local struct are no declarations', () => {
+  const call = ['uint64_t f(uint64_t* a1)', '{', '    if (a1 != 0) {', '        sub_10(*a1);', '    }', '    return 1;', '}'];
+  const frame = ['uint64_t f(uint64_t a1)', '{', '    struct stack_frame {', '        uint8_t local_10[16];', '    } frame;', '    sub_10(&frame, a1);', '    return 1;', '}'];
+  for (const lines of [call, frame]) for (const options of [{ engineOnly:true }, { autoWasm:true, reexecutable:true }]) {
+    const out = idaStyleLines(lines, options);
+    assert.equal(out.styleSkipped, undefined, lines[2]);
+    assert.equal(out.applied, true);
+    assert.ok(out.lines.some(line => line.includes(lines === call ? 'sub_10(*a1)' : 'local_10[16]')));
+  }
+  const pointer = ['uint64_t f(uint64_t a1)', '{', '    if (a1) {', '        void (*a1)(void) = 0;', '        a1();', '    }', '    return 1;', '}'];
+  assert.equal(idaStyleLines(pointer, { autoWasm:true, reexecutable:true }).styleSkipped, 'guarded-scope');
+});
+
+test('REG-STYLE-ENGINE-ONLY: a lost note about arguments is not repaired in JavaScript', () => {
+  const lines = ['extern uint64_t sub_10(/* arguments unknown */);', 'uint64_t f(uint64_t a1)', '{', '    uint64_t t1 = sub_10(a1);', '    return t1;', '}'];
+  resetAllTelemetry();
+  idaStyleLines(lines, { engineOnly:true, hideCompilePrelude:true });
+  assert.deepEqual(getFallbackCounts(), {});
+});
+
 test('a declaration that shadows another one keeps the engine\'s text', () => {
   const inline = [...shadow.slice(0, 3), '    if (a1 != 0) { uint64_t v1 = a1 * 3; sub_10(v1); }', ...shadow.slice(7)];
   const typed = [...shadow.slice(0, 3), '    if (a1 != 0) { union { uint64_t a; double b; } v1 = { a1 }; sub_10(v1.a); }', ...shadow.slice(7)];
-  for (const lines of [shadow, inline, typed]) for (const options of [{ engineOnly:true }, { autoWasm:true, reexecutable:true }]) {
+  const plain = [...shadow.slice(0, 4), '        union { uint64_t a; double b; } v1 = { a1 };', '        sub_10(v1.a);', ...shadow.slice(6)];
+  const quoted = [...shadow.slice(0, 3), '    if (a1 != 0) { puts("union {"); uint64_t v1 = a1 * 3; sub_10(v1); }', ...shadow.slice(7)];
+  for (const lines of [shadow, inline, typed, plain, quoted]) for (const options of [{ engineOnly:true }, { autoWasm:true, reexecutable:true }]) {
     const out = idaStyleLines(lines, options);
     assert.equal(out.styleSkipped, 'guarded-scope');
     assert.deepEqual(out.lines, lines);
@@ -107,5 +129,5 @@ test('the ARM64 screen asks for the engine only', () => {
   assert.match(read('../js/ui/product-base.js'), /engineOnly: engineRequired\(app\)/);
   assert.match(read('../js/ui/decompiler-provenance.js'), /engineOnly: options\.engineOnly === true/);
   assert.match(read('../js/ui/decompiler-provenance-sheet.js'), /engineOnly:engineRequired\(app\)/);
-  assert.match(read('../js/tools-base.js'), /engineOnly: engineRequired\(app\),\n\s*\}\)\.lines/);
+  assert.match(read('../js/tools-base.js'), /engineOnly: engineRequired\(app\),\n\s*\}\);\n\s*if \(styled\.styleSkipped\)/);
 });

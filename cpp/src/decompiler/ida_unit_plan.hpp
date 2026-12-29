@@ -22,7 +22,9 @@ bool unitDecl(Str code) {
   Str type=c.id();
   if (!type.n || badType(type) || any(type,"break continue asm __asm__")) return false;
   bool spaced=c.space();
-  if (c.take("(*")) return c.id().n && c.take(')');
+  // `sub_10(*a1);` is a call: a declarator has a space before it and
+  // parameters behind it (tests/style-engine-only.test.mjs).
+  if (spaced && c.take("(*")) return c.id().n && c.take(')') && (c.space(), c.at()=='(');
   if (!spaced && c.at()!='*') return false;
   while (c.take('*')) c.space();
   if (!c.id().n) return false;
@@ -104,6 +106,7 @@ bool inspectBody(Arena& a,Row* rows,Chunk chunk,PlanRow* plan) {
   U lp=findChar(sig,'('),rp=matching(sig,lp);
   if (lp<rp && rp<sig.n) declarationNames(sub(sig,lp+1,rp),[&](Str name){symbols.add(name,1);});
   U prev=chunk.open;
+  U members=0;  // the depth inside a `struct name {` that spans lines
   for (U i=chunk.open+1;i<chunk.close;++i) {
     Str t=rows[i].text;
     if (!t.n || *t.p=='#') continue;
@@ -125,9 +128,16 @@ bool inspectBody(Arena& a,Row* rows,Chunk chunk,PlanRow* plan) {
       else if (!is_ws(ch)) prefix=false;
     }
     U level=depth>leading?depth-leading:0;
-    bool decl=level && ends(t,';') && unitDecl(t);
+    // `union { ... } v1 = x;` declares v1. The stand-in text stays in the arena
+    // until the end, since the table keeps names out of it.
+    Str plain=open?withoutMemberLists(a,t):t;
+    if (members && depth<members) members=0;
+    const bool member=members && level>=members;
+    if (!members && open>close && ends(t,'{') && Cursor{t}.one("struct union typedef") &&
+        findChar(t,'(')==t.n && findChar(t,'=')==t.n) members=depth+1;
+    bool decl=!member && level && ends(t,';') && (unitDecl(t) || (plain.n!=t.n && unitDecl(plain)));
     if (decl) {
-      declarationNames(t,[&](Str id) {
+      declarationNames(plain,[&](Str id) {
         auto* entry=symbols.find(id,true);
         if (!entry) return;
         if (entry->bits && (level>=2 || (entry->bits&2))) guard=true;
@@ -142,14 +152,11 @@ bool inspectBody(Arena& a,Row* rows,Chunk chunk,PlanRow* plan) {
     if (open && depth+open>=2 && findChar(t,';')<t.n) {
       // REG-STYLE-INLINE-UNION (tests/style-engine-only.test.mjs):
       // `((union { uint32_t from; float to; }){ .from = v }).to` names members.
-      const U text=a.pos;
-      Str inline_=withoutMemberLists(a,t);
-      U start=findChar(inline_,'{')+1;
-      for (U j=start;j<inline_.n;++j) if (inline_.p[j]==';') {
-        if (unitDecl(str_trim(sub(inline_,start,j+1)))) guard=true;
+      U start=findChar(plain,'{')+1;
+      for (U j=start;j<plain.n;++j) if (plain.p[j]==';') {
+        if (unitDecl(str_trim(sub(plain,start,j+1)))) guard=true;
         start=j+1;
       }
-      a.pos=text;
     }
     if ((rows[i].flags&4) && !(decl && level==1 && open==close &&
           (!open || (!leading && findChar(t,'=')<t.n)))) {

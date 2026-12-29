@@ -4266,6 +4266,7 @@ function idaStyleCore(lines, options, plan = null) {
   const hasNestedBodyDecl = plan?.guard ?? (() => {
     const lex = { inBlockComment: false, inString: '' };
     let depth = 0;
+    let members = 0; // the depth inside a `struct name {` that spans lines
     let seenSig = false;
     const declNamesOf = (code) => {
       const body = stripLineCommentsForDeclCheck(code).replace(/;\s*$/, '');
@@ -4295,7 +4296,7 @@ function idaStyleCore(lines, options, plan = null) {
       if (open > 0 && prevDepth + open >= 2 && trimmed.includes(';')) {
         // REG-STYLE-INLINE-UNION: `((union { uint32_t from; float to; }){ .from = v }).to`
         // names members, not variables of the function.
-        const block = trimmed.replace(/\b(?:union|struct)\b\s*(?:[A-Za-z_]\w*\s*)?\{[^{}]*\}/g, 'union_t');
+        const block = stripLineCommentsForDeclCheck(trimmed).replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\b(?:union|struct)\b\s*(?:[A-Za-z_]\w*\s*)?\{[^{}]*\}/g, 'union_t');
         const firstOpen = block.indexOf('{');
         const innerSlice = firstOpen >= 0 ? block.slice(firstOpen + 1) : '';
         const stripped = innerSlice.replace(/\}\s*$/, '');
@@ -4304,8 +4305,11 @@ function idaStyleCore(lines, options, plan = null) {
           if (st && looksLikeBodyDeclLine(`${st};`)) return true;
         }
       }
+      if (members && prevDepth < members) members = 0;
+      const member = members > 0 && effDepth >= members;
+      if (!members && open > close && /^(?:typedef\s+)?(?:struct|union)\b[^(=]*\{$/.test(trimmed)) members = prevDepth + 1;
       let decl = null;
-      if (effDepth >= 1 && looksLikeBodyDeclLine(trimmed)) {
+      if (!member && effDepth >= 1 && looksLikeBodyDeclLine(trimmed)) {
         decl = declNamesOf(trimmed);
         for (const n of decl) bump(n);
       } else if (effDepth === 0 && !trimmed.endsWith(";") && (open > 0 || /\)\s*$/.test(trimmed))) {
@@ -17432,7 +17436,7 @@ export function idaStyleLines(lines, options = {}) {
             return [...originalNotes].some(([note, count]) => (notes.get(note) ?? 0) < count);
           };
           if (losesNotes(done)) {
-            done = chunkOpts.autoWasm || chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
+            done = chunkOpts.autoWasm || engineOnlyStyle(chunkOpts) || chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
             if (done && losesNotes(done)) done = null;
           }
         }

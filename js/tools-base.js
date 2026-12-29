@@ -576,12 +576,14 @@ export async function showDecompiler(app, addr) {
         refineAppleSwift: true,
       });
       const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
-      cleanLinesCache = nameDataSlots(idaStyleLines(base, {
+      const styled = idaStyleLines(base, {
         hideCompilePrelude: true,
         stringAt,
         symbolFor: (a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
         engineOnly: engineRequired(app),
-      }).lines, dataSlots).lines;
+      });
+      if (styled.styleSkipped) codeWrap.before(el('div', 'hint warn', '⚠ ' + pick('整形できない関数のため、エンジンの出力をそのまま表示しています。', 'This function could not be formatted. Showing the original engine output.')));
+      cleanLinesCache = nameDataSlots(styled.lines, dataSlots).lines;
     }
     return cleanLinesCache;
   }

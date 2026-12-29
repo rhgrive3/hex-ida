@@ -92,6 +92,10 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
       } }),
     );
     sheet.body.replaceChildren(toolbar, view.root);
+    if (view.styleSkipped?.()) view.root.before(h('p', 'hint', pick(
+      '整形できない関数のため、エンジンの出力をそのまま表示しています。',
+      'This function could not be formatted. Showing the original engine output.',
+    )));
   } catch (error) {
     if (isCurrent()) {
       status.textContent = pick(

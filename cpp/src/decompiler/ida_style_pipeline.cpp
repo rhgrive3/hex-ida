@@ -1365,7 +1365,7 @@ static bool write_lits_to_out(const HexStyleArgs* args, const StyleCtx& ctx,
 }
 
 
-// Compact VOLATILE_B via temporary VOLATILE_A staging whenever >50% full.
+// Compact VOLATILE_B via temporary VOLATILE_A staging whenever >25% full.
 // Prevents VOLATILE_B OOM (-2) on >600-line functions across multi-stage chains.
 static bool compact_doc_if_needed(StyleCtx& ctx,
                                   AVec<StyleRec>& prelude,
@@ -1379,7 +1379,7 @@ static bool compact_doc_if_needed(StyleCtx& ctx,
                                   StrSet& renamed_float_names) {
   uint32_t cap = hex_type_arena_slot_cap(HEX_ARENA_SLOT_VOLATILE_B);
   uint32_t used = hex_type_arena_slot_used(HEX_ARENA_SLOT_VOLATILE_B);
-  if (cap == 0u || used <= cap / 2u) return true;
+  if (cap == 0u || used <= cap / 4u) return true;
 
   VolatileArena tmp(HEX_ARENA_SLOT_VOLATILE_A);
   AVec<Str> tmp_lits{};
