@@ -173,7 +173,7 @@ async function findings() {
     await check(`${name}: REG-RESULT-SECTIONS: folded leads are named on the first screen and open from there`, async () => {
       await go(page, '/results?sections');
       const results = page.locator('[data-screen="results"]');
-      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり 1' });
+      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり（参照元不明） 1' });
       await jump.waitFor();
       const box = await jump.boundingBox();
       assert.ok(box.y >= 0 && box.y + box.height <= height, JSON.stringify(box));

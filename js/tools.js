@@ -196,7 +196,9 @@ export function showTools(app) {
   }
   perFunction.append(functionGroup);
   const functionRow = rowIn(perFunction);
-  functionRow(pick('引数・戻り値・変数の型', 'Types & variables'), pick('使い方から推定した型の一覧。変数名は疑似Cで対象の変数を右クリックまたは長押しして変更できます。', 'Inferred types. To rename a variable, right-click or long-press its name in Pseudocode.'), withFn((a) => showTypes(app, a)));
+  // REG-UI-TOOLS-MENU (tests/ui/design-refresh.browser.mjs): every row in the
+  // analysis sheet stays on one short line on phone viewports.
+  functionRow(pick('引数・戻り値・変数の型', 'Types & variables'), pick('使い方から推定した型の一覧', 'Types worked out from how values are used.'), withFn((a) => showTypes(app, a)));
   functionRow(pick('構造体を推定', 'Recover struct layout'), pick('メモリの読み書きから中身を推定', 'Rebuild fields from accesses such as [x0, #0x20].'), withFn((a) => showStructRecover(app, a)));
   const debuggerTarget = () => analysisToolsFunctionAddr(app, { requireVisible:true });
   functionRow(pick('デバッガ（ステップ実行）', 'Step through (debugger)'), debuggerTarget() == null

@@ -1356,19 +1356,35 @@ export class Backend {
   async _analyzeArtifact(sliceIndex, options = {}) {
     if (!Object.hasOwn(options, 'completeness')) throw new TypeError('analysis-artifact-completeness-required');
     const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
+    const isCurrent = () => uiEpoch === this.gen && transportEpoch === this.transportEpoch && file === this.file;
     const descriptor = this._analysisArtifactDescriptor(sliceIndex, options);
-    if (uiEpoch !== this.gen || transportEpoch !== this.transportEpoch || file !== this.file) throw new StaleRequestError();
-    const result = await this._artifactRuntime().request({
-      descriptor,
-      signal:options.signal ?? null,
-      budget:options.budget ?? null,
-      priority:options.priority ?? 'current',
-      completeness:options.completeness,
-      validate:options.validate ?? null,
-      creation:{ backend:'Backend', formatId:this.formatId, sliceIndex:Number(sliceIndex) },
-      produce:({ signal }) => this._analyzeCurrent(sliceIndex, { ...options, route:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT, signal }),
-    });
-    if (uiEpoch !== this.gen || transportEpoch !== this.transportEpoch || file !== this.file) {
+    if (!isCurrent()) throw new StaleRequestError();
+    // REG-ARTIFACT-REOPEN-STALE (tests/phase4/integration/backend-open-race-current-oracle.test.mjs):
+    // Rapidly reopening the same binary shares descriptor.artifactId in the
+    // orchestrator. If the newer open joins the prior epoch's in-flight producer,
+    // the prior producer's StaleRequestError rejects the shared flight even
+    // though the newer open is still current (leaving symbols empty). Retry
+    // while this open remains current and un-aborted.
+    let result;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        result = await this._artifactRuntime().request({
+          descriptor,
+          signal:options.signal ?? null,
+          budget:options.budget ?? null,
+          priority:options.priority ?? 'current',
+          completeness:options.completeness,
+          validate:options.validate ?? null,
+          creation:{ backend:'Backend', formatId:this.formatId, sliceIndex:Number(sliceIndex) },
+          produce:({ signal }) => this._analyzeCurrent(sliceIndex, { ...options, route:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT, signal }),
+        });
+        break;
+      } catch (error) {
+        if (attempt < 3 && error?.stale && isCurrent() && !options.signal?.aborted) continue;
+        throw error;
+      }
+    }
+    if (!isCurrent()) {
       await this._artifactRuntime().store.delete(descriptor.artifactId).catch(() => {});
       throw new StaleRequestError();
     }

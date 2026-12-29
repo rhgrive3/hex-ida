@@ -78,4 +78,48 @@ assert.equal(backend.file,fileB);
   assert.equal(staleAnalysis?.stale,true);
 }
 
+// REG-ARTIFACT-REOPEN-STALE: reopening the same binaryId shares one
+// descriptor.artifactId in ArtifactAnalysisOrchestrator. If the newer open
+// joins the superseded epoch's in-flight producer, the prior producer's
+// StaleRequestError must not leave the current open with empty symbols.
+{
+  const { MemoryArtifactBackend } = await import('../../../js/core/artifacts/index.js');
+  const reopenBackend = new Backend({ artifactStoreOptions: { backend: new MemoryArtifactBackend() } });
+  const sameFile = { name: 'sample.bin', size: 16 };
+  reopenBackend.formatId = 'elf';
+  reopenBackend.file = sameFile;
+  const canonicalId = 'bin_sha256_' + 'a'.repeat(64);
+  reopenBackend.binaryId = canonicalId;
+  reopenBackend.ensureBinaryId = async () => canonicalId;
+  reopenBackend.platformInfo = { capability: { architecture: 'arm64' }, slices: [{ capability: { architecture: 'arm64' } }] };
+  let calls = 0;
+  let releaseFirst = null;
+  reopenBackend._analyzeCurrent = async () => {
+    const attempt = ++calls;
+    const epoch = reopenBackend.gen;
+    if (attempt === 1) {
+      await new Promise((resolve) => { releaseFirst = resolve; });
+      if (epoch !== reopenBackend.gen) {
+        const err = new Error('stale');
+        err.stale = true;
+        throw err;
+      }
+    }
+    return { addrs: new BigUint64Array([0x1000n]), kinds: new Uint8Array([1]), flags: new Uint8Array([0]), names: ['_main'], funcs: new BigUint64Array([0x1000n]) };
+  };
+  let firstErr = null;
+  const first = reopenBackend.analyze(0).catch((err) => { firstErr = err; return null; });
+  for (let i = 0; i < 10 && !releaseFirst; i++) await tick();
+  assert.ok(releaseFirst, 'first artifact producer must be in flight');
+  reopenBackend.advanceEpoch();
+  const second = reopenBackend.analyze(0);
+  await tick();
+  releaseFirst();
+  await first;
+  const secondResult = await second;
+  assert.equal(firstErr?.stale, true, 'superseded open must still observe StaleRequestError');
+  assert.equal(calls, 2, 'current open must retry after shared stale flight rejects');
+  assert.deepEqual(Array.from(secondResult.funcs), [0x1000n]);
+}
+
 console.log('phase4 backend open-race/current compatibility oracle: PASS');
