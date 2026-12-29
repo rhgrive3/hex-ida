@@ -692,9 +692,14 @@ try {
       window.__hexUi.assistant.close();
       window.__hexUi.router.navigate('/code/' + main);
     }, main);
+    // #10239 REG-IPAD-BUDGET (css/ux.css) uses 44px rows at 507px and
+    // 678px. Waiting for the former 24px size prevented the anchor checks
+    // below from running. Check both the rendered and virtual row height.
+    const narrowHeight = 44;
     const changeWidth = async (width, expectedHeight) => {
       await page.setViewportSize({width, height:494});
       await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
+      assert.equal(await page.locator('#viewport .row').first().evaluate(row => row.getBoundingClientRect().height), expectedHeight);
       await settle(page);
       await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
     };
@@ -712,7 +717,7 @@ try {
         await settle(page);
         const before = await position();
         assert.equal(before[1], inset);
-        await changeWidth(narrow, 24);
+        await changeWidth(narrow, narrowHeight);
         assert.deepEqual(await position(), before);
         await changeWidth(wide, 22);
         assert.deepEqual(await position(), before);
@@ -724,7 +729,7 @@ try {
     // At row 46 this may also hit the genuine new-height canvas limit:
     // only that final physical clamp is allowed.
     await page.evaluate(() => window.__app.viewer.goToRow(46, 'top', 10));
-    await changeWidth(678, 24);
+    await changeWidth(678, narrowHeight);
     const [actualNearEnd, expectedNearEnd] = await page.evaluate(() => {
       const v = window.__app.viewer;
       return [v.vp.scrollTop, Math.min(46 * v.rowH + 10, v.vp.scrollHeight - v.vp.clientHeight)];
@@ -732,14 +737,20 @@ try {
     assert.equal(actualNearEnd, expectedNearEnd);
     await changeWidth(1366, 22);
 
-    // At the physical end the same logical top may not fit in the next
-    // viewport. Let the scroller clamp it, without changing selected VA.
-    await page.evaluate(() => {
+    // #10239: 44px touch rows fit fewer lines than 22px desktop rows.
+    // The wide view's last top row still fits on narrowing. In the reverse
+    // direction the last touch row must clamp at the desktop scroll limit.
+    const scrollToEnd = () => page.evaluate(() => {
       const v = window.__app.viewer;
       v.goToRow(v.totalRows - 1, 'top');
     });
+    await scrollToEnd();
+    const wideEnd = await position();
+    await changeWidth(678, narrowHeight);
+    assert.deepEqual(await position(), wideEnd);
+    await scrollToEnd();
     const selectedAtEnd = (await position())[2];
-    await changeWidth(678, 24);
+    await changeWidth(1366, 22);
     assert.equal(await page.evaluate(() => {
       const { vp } = window.__app.viewer;
       return Math.abs(vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 1;
