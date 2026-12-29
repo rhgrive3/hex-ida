@@ -1160,6 +1160,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   /* content with an information column */
   .app .ui-screen[data-screen="investigate"] > .ui-screen-body:has(> .ui-mission-card) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-template-rows: auto auto 1fr; min-height: var(--nt-page); }
   .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > * { grid-column: 1; margin-inline: 28px; }
+  /* REG-RECENT-ROWS: on a tall window the last row takes the spare height, so four recent questions filled the page */
+  .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > .ui-list { align-self: start; }
   :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-investigate-hero.ui-card { margin: 24px 28px 8px; }
   :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-mission-card.ui-card { grid-area: 1 / 2 / 9 / 3; margin: 0; padding: 24px 18px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
   .app .ui-mission-step { padding: 4px 2px; } :root .app .ui-mission-step + .ui-mission-step::before { left: 34px; right: 0; }

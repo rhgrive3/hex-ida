@@ -557,7 +557,11 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   // here is then not a real miss, so "Search all" opens the Strings list,
   // which keeps scanning.
   let stringsIncomplete = false;
-  if (hasFile && typeof deps.queryStrings === 'function' && (nonAscii || !hasPrimaryAction)) {
+  // REG-GOAL-STRINGS (tests/ui/omnibox-goal-strings.test.mjs): "coin" named a
+  // preset, so the list held that one row, although 60 texts contain the word.
+  const onlyGoal = out.length > 0 && out.every((item) => item.kind === 'investigate')
+    && !fnHits.length && !extHits.length && !dataHits.length && !bookmarkHits.length;
+  if (hasFile && typeof deps.queryStrings === 'function' && (nonAscii || !hasPrimaryAction || onlyGoal)) {
     try {
       const strRes = await deps.queryStrings(app, raw, { limit: 10, signal });
       if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
@@ -642,6 +646,18 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
+  if (onlyGoal && (stringHits.length || stringsIncomplete)) {
+    const count = stringHits.length < 10 ? stringHits.length : '10+';
+    out.push({
+      kind: 'search-strings',
+      badge: 'Aa',
+      title: stringsIncomplete
+        ? (ja ? `「${raw}」を文字列から検索（未読み込みの部分も探す）` : `Search strings for "${raw}" (keeps scanning)`)
+        : (ja ? `「${raw}」を文字列から検索（${count} 件）` : `Search strings for "${raw}" (${count})`),
+      subtitle: ja ? '文字列' : 'Strings',
+      query: raw,
+    });
+  }
   for (const bm of bookmarkHits) {
     if (out.length >= 10) break;
     pushAddrItem(bm);

@@ -9,7 +9,7 @@
     "maxMemoryPages": 1280
   },
   "testRegistry": {
-    "totalRegistered": 5207,
+    "totalRegistered": 5210,
     "unregisteredBaseline": 0,
     "knownFailing": 97,
     "byOwner": {
@@ -17,7 +17,7 @@
       "independent-verify": 1,
       "WO-1": 306,
       "WO-2": 212,
-      "WO-3": 62,
+      "WO-3": 65,
       "WO-4": 203,
       "WO-5": 549,
       "x86-64-isa-oracle": 2
