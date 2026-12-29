@@ -623,7 +623,12 @@ function indexSummary(app) {
       }
       rows.push({ title, meta });
     }
-    if (staged.overviewRunning) {
+    if (staged.overviewRunning && app.classInfoPending?.()) {
+      // The results themselves are back; only the class trees are read again.
+      rows.push({ title: text('クラスの情報', 'Class information'), meta: text('読み直しています…', 'Reading again…') });
+    } else if (staged.overviewFailed && app.autoReport?.fromStorage && !app.autoReport.report?.wasmAnalysis) {
+      rows.push({ title: text('クラスの情報', 'Class information'), meta: text('読み直せませんでした（再解析すると戻ります）', 'Could not be read again (run the analysis again)') });
+    } else if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     } else if (staged.overviewFailed && !app.autoReport) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('失敗（再実行できます）', 'Failed (you can run it again)') });
@@ -953,7 +958,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       };
       // Wide windows show the chosen finding beside the list.
       const findingDetail = (claim, site) => {
-        selectedFinding = { claimId:claim.claimId, snapshotId:claim.snapshotId };
+        selectedFinding = { claimId:claim.claimId, snapshotId:claim.originSnapshotId };
         const pane = h('div', 'nt-detail');
         const head = h('div', 'nt-detail-head');
         head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
@@ -1016,7 +1021,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             // HP and Damage both open 0x1000004AC. Back must restore the
             // chosen claim, and another file can reuse the same claim ID.
             const saved = meta?.restoredState?.selectedFinding;
-            const index = items.findIndex(claim => claim.snapshotId && claim.snapshotId === saved?.snapshotId &&
+            // The snapshot that produced the report is compared: a reload gives
+            // the same stored report a new current one.
+            const index = items.findIndex(claim => claim.originSnapshotId && claim.originSnapshotId === saved?.snapshotId &&
               claim.claimId === saved.claimId);
             choose(rows.children[index] || rows.firstElementChild);
             split.append(rows, pane);

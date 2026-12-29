@@ -18,7 +18,8 @@ import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
-import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
+import { createScreenRestore } from './screen-restore.js';
+import { menu, copyText, toast, closeTopSheet, closeAllSheets, openSheetTag, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
   quickPatchAt,
@@ -1023,6 +1024,23 @@ export function formatBlockCount(blocks, { instructions = null, size = null } = 
   const n = Number(blocks);
   if (Number.isFinite(n) && n === 0 && hasCode) return text('計算中', 'Computing...');
   return String(blocks);
+}
+
+/** Opens the class that was open before the reload, once its data is there. */
+function reopenClassSheet(app, { name, type }) {
+  if (getClassEntities(app).some((item) => item.name === name)) { showClass(app, name, type); return; }
+  // Classes are read again in the background: Objective-C first, C++ last. A
+  // sheet that opens over something the reader has started would only disturb.
+  const epoch = app.backend?.gen;
+  const events = [['hex:auto-analysis-stage', onClasses], ['hex:wasm-analysis-updated', onClasses], ['pointerdown', stop], ['keydown', stop]];
+  function stop() { for (const [event, fn] of events) document.removeEventListener(event, fn, true); }
+  function onClasses() {
+    if (app.backend?.gen !== epoch) { stop(); return; }
+    if (!getClassEntities(app).some((item) => item.name === name)) return;
+    stop();
+    if (!document.querySelector('.sheet:not(.parked)')) showClass(app, name, type);
+  }
+  for (const [event, fn] of events) document.addEventListener(event, fn, true);
 }
 
 export function isBinaryUnboundError(error) {
@@ -3342,6 +3360,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
       const items = classItems(app, q);
+      // REG-RELOAD-CLASSES (tests/reload-resume.test.mjs): right after a reload
+      // "No class information" was shown for a file with 13,000 classes.
+      const reading = app.classInfoPending?.() === true;
+      if (reading && !items.length) {
+        virtual?.dispose(); virtual = null;
+        content.replaceChildren(loadingState(text('クラスの情報を読み直しています…', 'Reading the class information again…')));
+        return;
+      }
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
@@ -3350,7 +3376,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
-      if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
+      if (reading) {
+        content.append(h('p', 'ui-hint ui-complete-note', text('C++ のクラスを読み直しています。終わると件数が増えます。', 'C++ classes are being read again. The count grows when that is done.')));
+      } else if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
         // The tree is built by the whole-app analysis. Say so, and offer it.
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
@@ -8708,6 +8736,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     const stamp = info.updatedAt ?? info.restoredAt ?? '';
     return `${String(gen)}:${String(key)}:${String(stamp)}:${String(count)}`;
   };
+  let screenRestore = null;
   const syncDeltaStrip = () => {
     const info = app.lastDeltaRestore ?? app.store?.get?.('deltaRestored') ?? null;
     if (!info) {
@@ -8727,7 +8756,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       lastDeltaToken = token;
       deltaDismissed = false;
     }
-    if (info.restoredRoutePath && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
+    if (info.restoredRoutePath && !screenRestore?.ownsRoute && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
       appliedDeltaRouteToken = token;
       const targetPath = resolveRestoredRoutePath(info.restoredRoutePath);
       if (targetPath && router.current?.fullPath !== targetPath) {
@@ -8768,6 +8797,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();
       syncFunctionSidebar();
+      screenRestore?.save();
+      // The saved session names the route too: a new tab has no screen note.
+      if (screenRestore) app.scheduleDeltaSave?.();
     },
     onRoute: (route, routeContext = {}) => {
       if (!routeContext.replace && !routeContext.historyNavigation && route.fullPath !== '/code') {
@@ -9284,8 +9316,18 @@ export function installProductUI(app, { beforeStart } = {}) {
   document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
+  const restore = createScreenRestore(app, router, {
+    routeHost, noteHost:deltaStrip, text,
+    resolvePath:resolveRestoredRoutePath,
+    currentSheet:openSheetTag,
+    openPicker:() => actions.run('file.open'),
+    openSheet:(sheet) => reopenClassSheet(app, sheet),
+    onSettled:() => queueMicrotask(() => { syncDeltaStrip(); tryLandOnFirstFunction(); }),
+  });
   if (typeof beforeStart === 'function') beforeStart({ router, actions });
   router.start();
+  screenRestore = restore;
+  restore.begin();
 
   /*
    * Code first. Opening a file used to land on the question screen (or behind
@@ -9347,7 +9389,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
-    router.navigate('/code');
+    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) router.navigate('/code');
     pendingLanding = {
       epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
@@ -9387,8 +9429,16 @@ export function installProductUI(app, { beforeStart } = {}) {
   };
   document.addEventListener('hex:language-changed', onLanguageChanged);
 
-  const onPageHide = () => { router.capture(); app.saveWorkspace?.(); };
+  const onPageHide = () => {
+    // The empty screen of an unfinished restore must not replace the saved one.
+    if (!screenRestore?.pending) router.capture();
+    screenRestore?.save();
+    app.saveWorkspace?.();
+  };
   window.addEventListener('pagehide', onPageHide, { passive: true });
+  // A phone may discard a hidden tab without another event.
+  const onHidden = () => { if (document.hidden) onPageHide(); };
+  document.addEventListener('visibilitychange', onHidden, { passive: true });
 
   // The assistant (and its ~60 modules) loads right after the product shell
   // is up instead of before it: the shell does not wait for code it does not
@@ -9453,6 +9503,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:file-opened', onFileOpened);
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);
+    document.removeEventListener('visibilitychange', onHidden);
+    screenRestore?.dispose();
     destroyed = true;
     if (assistant) assistant.destroy();
     else launcher?.destroy();

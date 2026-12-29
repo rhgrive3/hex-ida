@@ -1324,7 +1324,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); box-shadow: none; font-weight: 500; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-content { order: 2; flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; padding: 0; }
   .app .ui-explorer-content > .ui-virtual-list { flex: 1; min-height: 0; height: auto; max-height: none; border: 0; }
-  .app .ui-explorer-content > [role="status"]:not(:has(.ui-explorer-more)) { display: none; }
+  .app .ui-explorer-content > [role="status"]:not(.ui-state, :has(.ui-explorer-more)) { display: none; }
   .app .ui-explorer-content > .ui-explorer-more.is-auto { position: absolute; width: 1px; height: 1px; min-height: 0; overflow: hidden; clip-path: inset(50%); }
 
   .app .ui-screen[data-scope="functions"] .nt-columns { display: grid; grid-template-columns: minmax(0, 1fr) 92px 66px; flex: none; height: 26px; padding: 0 16px; border-bottom: 1px solid var(--nt-hair); }

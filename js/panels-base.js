@@ -15,7 +15,7 @@ import { lruGet, lruSet } from './cache/lru.js';
 import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
-  Sheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
+  Sheet, tagOpenSheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
 } from './ui.js';
 import { addrHex, addrText, sizeText, parseAddress, parseHexPattern } from './format.js';
@@ -2731,6 +2731,10 @@ function classMethodRow(app, sheet, ownerName, m) {
 
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
 export function showClass(app, className, kind = null) {
+  if (openClassSheet(app, className, kind) !== false) tagOpenSheet({ kind:'class', name:className, type:kind });
+}
+
+function openClassSheet(app, className, kind) {
   const def = kind === 'dwarf' ? app.symbols?.dwarfTypeByName?.(className) : null;
   if (def) {
     const sheet = new Sheet(className);
@@ -2785,7 +2789,7 @@ export function showClass(app, className, kind = null) {
       }
       if (!unifiedEntry) {
         toast(pick('このクラスの情報がありません。', 'No information for this class.'));
-        return;
+        return false;
       }
       const sheet = new Sheet(resolvedName);
       const body = sheet.body;

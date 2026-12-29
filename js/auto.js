@@ -351,6 +351,109 @@ export function findings(strings, program, symbols, limit = 50) {
   return out.slice(0, limit);
 }
 
+/**
+ * Class trees, vtables, virtual calls and semantic names: the part of the
+ * automatic analysis that storage cannot keep (it holds live indexes). A report
+ * restored after a reload runs only this part again.
+ */
+export async function autoStructuralAnalysis(o, { program, symbols, strings, cancelled, diagnose }) {
+  const [{ autoStringsByFunction }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-structure-wasm.js'),
+    import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
+  ]);
+  let stringsByFunc=o.stringsByFunc ?? null;
+  let wasmAnalysis = null;
+  try {
+    const codeBytes = o.codeBytes
+      || (o.region && o.region.bytes instanceof Uint8Array ? o.region.bytes : null)
+      || (program && typeof program.textBytes === 'function' ? program.textBytes() : null);
+    const dataBytes = o.dataBytes
+      || (program && typeof program.dataBytes === 'function' ? program.dataBytes() : null);
+    const dataSections = Array.isArray(o.dataSections) && o.dataSections.length
+      ? o.dataSections
+      : autoStructure.constSections(o.image);
+    const imageBase = o.imageBase ?? o.image?.imageBase ?? null;
+    const hasWasmBinaryInputs = Boolean(
+      codeBytes
+      || dataBytes
+      || (dataSections && dataSections.length > 0)
+      || o.textConstBytes
+      || o.image
+      || o.objcModel
+      || o.swiftModel
+    );
+    if ((hasWasmBinaryInputs || program) && cancelled()) {
+      return { cancelled:true, wasmAnalysis:null, stringsByFunc };
+    }
+    if (hasWasmBinaryInputs || program) {
+      let imgTextLo = null;
+      let imgTextHi = null;
+      if (Array.isArray(o.image?.sections)) {
+        for (const s of o.image.sections) {
+          if (!s || typeof s !== 'object') continue;
+          const sName = String(s.name || '');
+          const segName = String(s.segment || s.segname || '');
+          if (sName === '__text' || sName === '.text' || (segName === '__TEXT' && sName === '__text')) {
+            const addr = toBigIntAddress(s.address ?? s.vaddr ?? s.addr ?? s.vmAddr ?? s.va);
+            const size = toBigIntAddress(s.size ?? s.byteLength ?? s.fileSize);
+            if (addr != null && size != null && size > 0n) {
+              imgTextLo = addr;
+              imgTextHi = imgTextLo + size;
+              break;
+            }
+          }
+        }
+      }
+      const textVa = o.textVa ?? (o.region?.vmAddr != null ? o.region.vmAddr : (imgTextLo ?? 0n));
+      const textLo = o.textLo ?? (o.region?.vmAddr != null ? o.region.vmAddr : imgTextLo);
+      const textHi = o.textHi ?? (o.region?.vmAddr != null && o.region?.size != null
+        ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
+        : imgTextHi);
+      stringsByFunc ??= autoStringsByFunction(program,strings);
+      const paced = await paceSteps(wasmStructuralSteps({
+        autoWasm: true, autoStructure, autoTree, autoXref, autoObjc, codeBytes,
+        dataBytes,
+        dataSections,
+        image: o.image,
+        textConstBytes: o.textConstBytes,
+        textConstVa: o.textConstVa,
+        dataVa: o.dataVa,
+        imageBase,
+        textVa,
+        textLo,
+        textHi,
+        arch: o.architecture || o.arch || program?.architecture || program?.arch || 'arm64',
+        ptrSize: o.ptrSize ?? 8,
+        pointerFormat: o.pointerFormat ?? o.image?.pointerFormat ?? null,
+        onError: (stage, err) => diagnose(`wasm-analysis:${stage}`, err),
+        resolveBindSymbol: typeof o.resolveBindSymbol === 'function' ? o.resolveBindSymbol : null,
+        stringsByFunc,
+        apisByFunc: o.apisByFunc ?? null,
+        cryptoHints: o.cryptoHints ?? null,
+        objcModel: o.objcModel ?? null,
+        swiftModel: o.swiftModel ?? null,
+        accessesByFunc: o.accessesByFunc ?? null,
+        program,
+        symbols,
+      }), { isCancelled: cancelled });
+      if (paced.cancelled) {
+        return { cancelled:true, wasmAnalysis:null, stringsByFunc };
+      }
+      const wa = paced.value;
+      if (
+        wa.rmw || wa.x86Rmw || wa.vtables || wa.jumpTables || wa.constTables
+        || wa.callgraph || wa.objcSwift || wa.xrefLinks
+        || wa.cxxRtti || wa.vtableRefOwners || wa.objcMethods || wa.unifiedMetadata || wa.virtualTree || wa.semanticNames || wa.classFields
+      ) {
+        wasmAnalysis = wa;
+      }
+    }
+  } catch (error) {
+    diagnose('wasm-analysis', error);
+  }
+  return { cancelled:false, wasmAnalysis, stringsByFunc };
+}
+
 export async function autoAnalyze(opts) {
   const o = opts || {};
   const { strings = [], region = null } = o;
@@ -361,11 +464,11 @@ export async function autoAnalyze(opts) {
   const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
   const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
   const control = createAutoControl(o, GOALS.length);
-  const [{ autoStringSummarySteps, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure, autoIndices }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+  const [{ autoStringSummarySteps, autoNotable, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoIndices }] = await Promise.all([
     import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
     import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
     import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
-    import('./analysis/auto-structure-wasm.js'), import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
+    import('./analysis/auto-structure-wasm.js'),
   ]);
 
   const { program, symbols } = autoIndices(o.program ?? null, o.symbols ?? null);
@@ -440,97 +543,13 @@ export async function autoAnalyze(opts) {
   report.stats.fields = fields ? fields.fieldCount : 0;
   await tick();
 
-  let stringsByFunc=o.stringsByFunc ?? null;
-  try {
-    const codeBytes = o.codeBytes
-      || (o.region && o.region.bytes instanceof Uint8Array ? o.region.bytes : null)
-      || (program && typeof program.textBytes === 'function' ? program.textBytes() : null);
-    const dataBytes = o.dataBytes
-      || (program && typeof program.dataBytes === 'function' ? program.dataBytes() : null);
-    const dataSections = Array.isArray(o.dataSections) && o.dataSections.length
-      ? o.dataSections
-      : autoStructure.constSections(o.image);
-    const imageBase = o.imageBase ?? o.image?.imageBase ?? null;
-    const hasWasmBinaryInputs = Boolean(
-      codeBytes
-      || dataBytes
-      || (dataSections && dataSections.length > 0)
-      || o.textConstBytes
-      || o.image
-      || o.objcModel
-      || o.swiftModel
-    );
-    if ((hasWasmBinaryInputs || program) && cancelled()) {
-      report.notes.push('cancelled');
-      return report;
-    }
-    if (hasWasmBinaryInputs || program) {
-      let imgTextLo = null;
-      let imgTextHi = null;
-      if (Array.isArray(o.image?.sections)) {
-        for (const s of o.image.sections) {
-          if (!s || typeof s !== 'object') continue;
-          const sName = String(s.name || '');
-          const segName = String(s.segment || s.segname || '');
-          if (sName === '__text' || sName === '.text' || (segName === '__TEXT' && sName === '__text')) {
-            const addr = toBigIntAddress(s.address ?? s.vaddr ?? s.addr ?? s.vmAddr ?? s.va);
-            const size = toBigIntAddress(s.size ?? s.byteLength ?? s.fileSize);
-            if (addr != null && size != null && size > 0n) {
-              imgTextLo = addr;
-              imgTextHi = imgTextLo + size;
-              break;
-            }
-          }
-        }
-      }
-      const textVa = o.textVa ?? (o.region?.vmAddr != null ? o.region.vmAddr : (imgTextLo ?? 0n));
-      const textLo = o.textLo ?? (o.region?.vmAddr != null ? o.region.vmAddr : imgTextLo);
-      const textHi = o.textHi ?? (o.region?.vmAddr != null && o.region?.size != null
-        ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
-        : imgTextHi);
-      stringsByFunc ??= autoStringsByFunction(program,strings);
-      const paced = await paceSteps(wasmStructuralSteps({
-        autoWasm: true, autoStructure, autoTree, autoXref, autoObjc, codeBytes,
-        dataBytes,
-        dataSections,
-        image: o.image,
-        textConstBytes: o.textConstBytes,
-        textConstVa: o.textConstVa,
-        dataVa: o.dataVa,
-        imageBase,
-        textVa,
-        textLo,
-        textHi,
-        arch: o.architecture || o.arch || program?.architecture || program?.arch || 'arm64',
-        ptrSize: o.ptrSize ?? 8,
-        pointerFormat: o.pointerFormat ?? o.image?.pointerFormat ?? null,
-        onError: (stage, err) => diagnose(`wasm-analysis:${stage}`, err),
-        resolveBindSymbol: typeof o.resolveBindSymbol === 'function' ? o.resolveBindSymbol : null,
-        stringsByFunc,
-        apisByFunc: o.apisByFunc ?? null,
-        cryptoHints: o.cryptoHints ?? null,
-        objcModel: o.objcModel ?? null,
-        swiftModel: o.swiftModel ?? null,
-        accessesByFunc: o.accessesByFunc ?? null,
-        program,
-        symbols,
-      }), { isCancelled: cancelled });
-      if (paced.cancelled) {
-        report.notes.push('cancelled');
-        return report;
-      }
-      const wa = paced.value;
-      if (
-        wa.rmw || wa.x86Rmw || wa.vtables || wa.jumpTables || wa.constTables
-        || wa.callgraph || wa.objcSwift || wa.xrefLinks
-        || wa.cxxRtti || wa.vtableRefOwners || wa.objcMethods || wa.unifiedMetadata || wa.virtualTree || wa.semanticNames || wa.classFields
-      ) {
-        report.wasmAnalysis = wa;
-      }
-    }
-  } catch (error) {
-    diagnose('wasm-analysis', error);
+  const structural = await autoStructuralAnalysis(o, { program, symbols, strings, cancelled, diagnose });
+  if (structural.cancelled) {
+    report.notes.push('cancelled');
+    return report;
   }
+  report.wasmAnalysis = structural.wasmAnalysis;
+  const { stringsByFunc } = structural;
 
   const all = GOALS.length;
   const rankedByGoal = new Map();
