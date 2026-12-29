@@ -412,10 +412,19 @@ class SemanticCard {
     this.folderPath = folderPath;
     this.slotIndex = slotIndex;
     this.evidence = evidence;
-    this.naming = ownerClass && ownerClass === slotOwner
-      ? displayVirtualName(naming, ownerClass, slotIndex, bodies?.get(addr)) : naming;
+    const body = bodies?.get(addr);
+    const shown = ownerClass && ownerClass === slotOwner
+      ? displayVirtualName(naming, ownerClass, slotIndex, body) : naming;
+    this.naming = shown === naming && body?.kind === 'ret-only' ? RETURN_ONLY_NAMING : shown;
   }
 }
+
+// REG-RET-ONLY-NAME (tests/wasm-auto-tree.test.mjs): bainary-test 0x10056a320,
+// -[AppController applicationWillTerminate:], is one `ret`. It was called
+// saveAppController because a sibling method holds "/_TitleMst.save". A body
+// without an action has no action name, whatever its neighbours do.
+const RETURN_ONLY_NAMING = Object.freeze({ labelJa:'何もせずに戻る処理', nameEn:null, confidence:'low',
+  reasons:Object.freeze(['関数本体: リターンのみ']) });
 
 const GENERIC_CLASS_SEGMENTS = new Set([
   'game',

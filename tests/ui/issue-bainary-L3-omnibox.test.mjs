@@ -453,6 +453,61 @@ test('REG-OMNIBOX-SWITCH: file changes retire the active option and a pending su
   }
 });
 
+test('REG-OMNIBOX-DISMISS: Escape, an outside tap and a screen change close the list for good', async (t) => {
+  const dom = setupMockDom();
+  try {
+    const { installCommandCenter } = await import('../../js/ui/product-base.js');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const host = new MockElement();
+    const routes = [];
+    const cc = installCommandCenter(createSyntheticApp([]), { navigate: url => routes.push(url) }, { register() {} }, host, () => null);
+    const list = host.querySelector('.ui-command-results');
+    const key = (extra) => cc.input.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, ...extra });
+    const type = async (value) => { cc.input.value = value; await cc.input.dispatchEvent('input'); t.mock.timers.tick(80); };
+    const open = async () => { cc.input.focus(); await type('> settings'); assert.equal(list.hidden, false); };
+
+    // The composition ends after the key press and empties the field.
+    await open();
+    await key({ isComposing: true });
+    assert.equal(list.hidden, true, 'during composition');
+    await type('');
+    assert.equal(list.hidden, true, 'the cancelled composition does not open the recent places');
+    await cc.input.dispatchEvent('keyup');
+    await type('> settings');
+    assert.equal(list.hidden, false, 'typing on opens it again');
+    await key({ key: 'Process', code: 'Escape', keyCode: 229 });
+    assert.equal(list.hidden, true, 'an input method that hides the key name');
+
+    // Text stays for editing after one press; the second leaves the field.
+    await cc.input.dispatchEvent('keyup');
+    await open();
+    await key();
+    assert.equal(list.hidden, true);
+    assert.equal(document.activeElement, cc.input);
+    await key();
+    assert.notEqual(document.activeElement, cc.input);
+    cc.input.focus();
+    await type('');
+    await key();
+    assert.notEqual(document.activeElement, cc.input, 'nothing typed: one press gives the title back');
+
+    await open();
+    cc.dismiss();
+    assert.equal(list.hidden, true, 'another screen');
+    assert.notEqual(document.activeElement, cc.input);
+
+    // Enter is still being resolved when the reader opens another screen.
+    cc.input.value = 'nothing named so';
+    const pending = host.querySelector('.ui-command-center').dispatchEvent('submit');
+    cc.dismiss();
+    await pending;
+    assert.deepEqual(routes, []);
+    cc.destroy();
+  } finally {
+    dom.restore();
+  }
+});
+
 test('REG-OMNIBOX-LOADING: a pending jump retires before or after the replacement file arrives', async () => {
   const dom = setupMockDom();
   try {

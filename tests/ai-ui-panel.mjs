@@ -39,7 +39,7 @@ await run(async ({ browser }) => {
 
   // #10223: a listing selection must leave _main intact in pseudocode.
   // Exercise the same Store change with the listing visible in Code.
-  const changeSelection = () => page.evaluate(async () => {
+  const changeSelection = (returnHash = null) => page.evaluate(async (returnHash) => {
     const panel = window.__hexAi.panel;
     const originalUpdate = panel.update;
     let updates = 0;
@@ -80,6 +80,14 @@ await run(async ({ browser }) => {
         afterContext: chip(),
         targetAddress: '0x' + app.viewer.rowAddress(target).toString(16).toUpperCase(),
       };
+      if (returnHash) {
+        // #10240: navigate back while the listing selection is still live.
+        // The function's own context must take over before restoring the store.
+        window.__hexUi.router.navigate(returnHash.slice(1));
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        result.backOnFunction = chip();
+        result.backHash = location.hash;
+      }
       if (originalViewerSelected >= 0) app.viewer.select(originalViewerSelected, false);
       else app.viewer.deselect();
       app.store.set({ selectedRow: storedSelected });
@@ -90,21 +98,21 @@ await run(async ({ browser }) => {
       panel.update = originalUpdate;
       window.__hexAi.close();
     }
-  });
+  }, returnHash);
   const inFunction = await changeSelection();
   check('a hidden listing selection keeps the function context',
     inFunction.beforeContext === '_main' && inFunction.afterContext === '_main', JSON.stringify(inFunction));
   await page.evaluate(() => window.__hexUi.router.navigate('/code'));
   await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'code');
-  const storeFilter = await changeSelection();
+  const storeFilter = await changeSelection(base.hash);
   check('unrelated Store changes do not rerender the AI panel',
     inFunction.irrelevantUpdates === 0 && storeFilter.irrelevantUpdates === 0, JSON.stringify({ inFunction, storeFilter }));
   check('a real selection Store change refreshes the context chip',
     storeFilter.contextUpdates >= 1 && storeFilter.afterContext !== storeFilter.beforeContext &&
       storeFilter.afterContext.split(' · ')[0] === storeFilter.targetAddress,
     JSON.stringify(storeFilter));
-  await page.evaluate((hash) => window.__hexUi.router.navigate(hash.slice(1)), base.hash);
-  await page.waitForFunction((hash) => location.hash === hash, base.hash);
+  check('returning to the function restores its context with a listing selection still active',
+    storeFilter.backHash === base.hash && storeFilter.backOnFunction === '_main', JSON.stringify(storeFilter));
 
   const real = await page.evaluate(() => {
     const region = window.__app.codeRegion();

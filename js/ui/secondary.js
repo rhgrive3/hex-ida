@@ -6,6 +6,7 @@ import { plainInstructionStyleHint } from '../viewer/architecture-presentation.j
 import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
+import { appVersionText } from './app-version.js';
 
 function list() { return h('div', 'ui-list'); }
 
@@ -131,7 +132,7 @@ function renderSettings(app, router) {
       meta: 'Capstone ' + (app.capstoneVersion || '5'),
     });
     version.classList.add('ui-about-version');
-    about.body.append(version);
+    about.body.append(version, h('p', 'ui-about-build', appVersionText(pick)));
     const aboutActions = h('div', 'ui-actions');
     aboutActions.append(uiButton(pick('初回ガイドをもう一度表示', 'Show onboarding again'), {
       cls: 'ui-secondary-action',

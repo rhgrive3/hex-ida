@@ -711,11 +711,182 @@ bool contains(const uint8_t* s,U len,const char* pattern) {
   for(U i=0;i<len;++i) if(prefix(s+i,len-i,pattern)) return true;
   return false;
 }
+// The length of a substitution, template parameter, closure ordinal,
+// constructor or literal. Its digits do not start a name.
+U code(const uint8_t* s,U i,U n) {
+  U p=i+1;
+  auto digits=[&] { while(p<n && digit(s[p])) ++p; };
+  if(s[i]=='S' || s[i]=='T') {
+    while(p<n && (digit(s[p]) || (s[i]=='S' && s[p]>='A' && s[p]<='Z'))) ++p;
+    return p<n && s[p]=='_' ? p+1-i : 0;
+  }
+  if(s[i]=='E' && p<n && digit(s[p])) {
+    digits();
+    return p<n && s[p]=='_' ? p+1-i : 0;
+  }
+  if((s[i]=='C' || s[i]=='D') && p+1<n && s[p]>='0' && s[p]<='5' && s[p+1]=='E') return 2;
+  if(s[i]=='L' && p<n && s[p]>='a' && s[p]<='z') {
+    if(++p<n && s[p]=='n') ++p;
+    const U first=p;
+    digits();
+    return p>first && p<n && s[p]=='E' ? p+1-i : 0;
+  }
+  return 0;
+}
+
+// REG-RTTI-CLOSURE-NAME (tests/rtti-closure-names.test.mjs). The class of a
+// closure is a wrapper template around a function-local type, and its whole
+// C++ spelling holds the signature and the allocator too. Keep the path of the
+// scopes that own it: Function<void ()>::LF<Shop::open(int)::$_0> becomes
+// Function::LF::Shop::open::$_0. Parameters, template arguments beside the
+// closure and std's private wrappers are types it uses, not scopes it is in.
+struct ScopePath {
+  const uint8_t* s;
+  uint8_t* out;
+  U limit,used=0;
+  bool fits(U n) const { return n<=limit-used; }
+  static bool word(uint8_t c) { return alpha(c) || digit(c) || c=='$'; }
+  U operator_name(U i,U end) const {
+    if(!prefix(s+i,end-i,"operator") || (i && word(s[i-1])) || (i+8<end && word(s[i+8]))) return 0;
+    U n=8;
+    while(i+n<end && s[i+n]==' ') ++n;
+    if(prefix(s+i+n,end-i-n,"()") || prefix(s+i+n,end-i-n,"[]")) return n+2;
+    while(i+n<end && (s[i+n]=='<' || s[i+n]=='>' || s[i+n]=='=' || s[i+n]=='-' || s[i+n]=='+' || s[i+n]=='*' ||
+        s[i+n]=='/' || s[i+n]=='%' || s[i+n]=='^' || s[i+n]=='&' || s[i+n]=='|' || s[i+n]=='~' ||
+        s[i+n]=='!' || s[i+n]==',')) ++n;
+    return n;
+  }
+  // "-[Shop buy:with:]": the space and the colons are part of the name.
+  U objc_method(U i,U end) const {
+    if((s[i]!='-' && s[i]!='+') || i+1>=end || s[i+1]!='[') return 0;
+    for(U p=i+2;p<end;++p) if(s[p]==']') return p+1-i;
+    return 0;
+  }
+  // The index behind the bracket that closes the one at i.
+  U closing(U i,U end) const {
+    U depth=0;
+    while(i<end) {
+      if(const U n=operator_name(i,end)) { i+=n;continue; }
+      const auto c=s[i++];
+      if(c=='<' || c=='(') ++depth;
+      else if((c=='>' || c==')') && !--depth) break;
+    }
+    return i;
+  }
+  // Does the text name a type that lives inside a function?
+  bool local(U i,U end) const {
+    while(i<end) {
+      if(prefix(s+i,end-i,"(anonymous namespace)")) { i+=21;continue; }
+      if(const U n=objc_method(i,end)) { i+=n;continue; }
+      if((s[i]=='$' && i+2<end && s[i+1]=='_' && digit(s[i+2])) ||
+         prefix(s+i,end-i,"'lambda") || prefix(s+i,end-i,"'unnamed")) return true;
+      if(s[i]==')') {
+        U j=i+1;
+        if(prefix(s+j,end-j," const")) j+=6;
+        while(j<end && (s[j]==' ' || s[j]=='&')) ++j;
+        if(prefix(s+j,end-j,"::")) return true;
+      }
+      ++i;
+    }
+    return false;
+  }
+  bool closure_tail() const {
+    U i=used;
+    while(i && out[i-1]!=':') --i;
+    return prefix(out+i,used-i,"lambda") || prefix(out+i,used-i,"$_");
+  }
+  void append(const uint8_t* text,U n) {
+    if(!fits(n+2)) return;
+    if(used) { out[used++]=':';out[used++]=':'; }
+    __builtin_memcpy(out+used,text,n);
+    used+=n;
+  }
+  void walk(U i,U end,U depth=0) {
+    const U origin=used;
+    U scope=i;
+    while(i<end) {
+      const U start=i;
+      U stop=i,args=0,args_end=0;
+      bool quoted=false,restart=false;
+      while(i<end && !prefix(s+i,end-i,"::")) {
+        if(prefix(s+i,end-i,"(anonymous namespace)")) { i+=21;stop=i;continue; }
+        if(const U n=objc_method(i,end)) { i+=n;stop=i;continue; }
+        if(const U n=operator_name(i,end)) {
+          i+=n;
+          // A conversion operator is named by a type, which can hold spaces.
+          if(i<end && s[i-1]==' ') while(i<end && s[i]!='(') i=s[i]=='<'?closing(i,end):i+1;
+          stop=i;
+          continue;
+        }
+        const auto c=s[i];
+        if(c=='<') {
+          args=i+1;
+          i=closing(i,end);
+          args_end=i-1;
+          if(args_end<args || s[args_end]!='>') args=0;
+          continue;
+        }
+        if(c=='(') {  // a parameter list ends the component
+          i=closing(i,end);
+          while(i<end && !prefix(s+i,end-i,"::")) ++i;
+          break;
+        }
+        // A template function is printed behind its return type.
+        if(c==' ') { ++i;restart=true;break; }
+        if(c=='\'') quoted=true;
+        ++i;
+        if(c=='&' || c=='*') continue;
+        if(!args) stop=i;
+      }
+      if(restart) { used=origin;scope=i;continue; }
+      if(quoted && stop>start+2) {
+        // 'lambda' is the first closure of the scope, 'lambda0' the second.
+        U p=start+1;
+        while(p<stop && alpha(s[p])) ++p;
+        append(s+start+1,p-start-1);
+        U ordinal=0;
+        const bool numbered=p<stop && digit(s[p]);
+        while(p<stop && digit(s[p]) && ordinal<100000) ordinal=ordinal*10+s[p++]-'0';
+        if(numbered) {
+          uint8_t text[8];
+          U n=8;
+          for(ordinal+=2;ordinal;ordinal/=10) text[--n]='0'+ordinal%10;
+          if(fits(9-n)) {
+            out[used++]='#';
+            __builtin_memcpy(out+used,text+n,8-n);
+            used+=8-n;
+          }
+        }
+      } else if(!(stop-start==10 && prefix(s+start,10,"operator()") && closure_tail())) {
+        U inner=0,inner_end=0;
+        if(args && depth<16) for(U p=args,q=args;q<=args_end && !inner_end;) {
+          if(q==args_end || s[q]==',') {
+            if(local(p,q)) { inner=p;inner_end=q; }
+            p=++q;
+          } else if(const U n=operator_name(q,args_end)) q+=n;
+          else q=s[q]=='<' || s[q]=='(' ? closing(q,args_end) : q+1;
+        }
+        const bool hidden=prefix(s+start,stop-start,"__");
+        // std::__1::__function::__func<closure, ...> adds nothing to the path.
+        if(hidden && inner_end && prefix(s+scope,end-scope,"std::")) used=origin;
+        if(!hidden) append(s+start,stop-start);
+        if(inner_end) {
+          while(inner<inner_end && s[inner]==' ') ++inner;
+          walk(inner,inner_end,depth+1);
+        } else if(args && !hidden && !contains(s+args,args_end-args,"(") && fits(args_end-args+2)) {
+          __builtin_memcpy(out+used,s+args-1,args_end-args+2);
+          used+=args_end-args+2;
+        }
+      }
+      if(i<end) i+=2;
+    }
+  }
+};
 } // namespace
 
 // Parse an ASCII _ZTS spelling. Simple names avoid a demangler allocation.
-// LLVM handles templates and substitutions; local closure spellings retain
-// the bounded component recovery used for incomplete metadata.
+// LLVM handles templates, substitutions and local scopes. The bounded reader
+// below serves native tools and the few spellings that LLVM rejects.
 static int32_t parse_name(uint8_t* block,U length) {
   auto* out=block+304;
   auto* parts=reinterpret_cast<U*>(block+16704);
@@ -752,10 +923,16 @@ static int32_t parse_name(uint8_t* block,U length) {
   // The freestanding LLVM demangler belongs to the unified WASM link.
   // Native tools omit *_wasm.cpp and use the bounded component reader below.
 #if defined(HEX_UNIFIED_WASM)
-  if(!used && !contains(s,n,"IF") && !contains(s,n,"IZN") && !contains(s,n,"$_") && !contains(s,n,"Ul")) {
+  if(!used) {
     const U pad=prefix(s,n,"_Z") || prefix(s,n,"__Z")?0:2;
     if(pad) { block[skip]='_';block[skip+1]='Z'; }
     if(hex_demangle_symbol(s-pad,n+pad,out,16384,&used)) used=0;
+    if(used && used<8192 && ScopePath{out,nullptr,0}.local(0,used)) {
+      __builtin_memcpy(out+8192,out,used);
+      ScopePath path{out+8192,out,8192};
+      path.walk(0,used);
+      used=path.used;
+    }
   }
 #endif
   if(!used) {
@@ -765,7 +942,10 @@ static int32_t parse_name(uint8_t* block,U length) {
       i=st?2:!digit(s[0]);
       U count=st;
       for(U step=0;step<128 && count<12 && i<n;++step) {
-        if(digit(s[i]) && s[i]!='0') {
+        // REG-RTTI-CLOSURE-NAME: S1_, T0_, E1_, C2E and Lj4E hold numbers that
+        // are not lengths. "...ES1_S3_E3$_0" gave the components _, _ and _E3.
+        if(const U number=code(s,i,n)) i+=number;
+        else if(digit(s[i]) && s[i]!='0') {
           const U start=i;
           U len=0;
           while(i<n && digit(s[i]) && len<=n) len=len*10+s[i++]-'0';

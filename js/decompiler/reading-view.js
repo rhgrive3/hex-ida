@@ -126,10 +126,16 @@ export function readingLine(content, isSignature = false) {
 // generated fixed layout qualifies. A VLA such as local_40[fn()] can have
 // effects, so never translate or fold a partial match.
 const FRAME_FIELD = /^(?:u?int(?:8|16|32|64)_t|(?:unsigned )?__int(?:8|16|32|64)) (?:local_[a-fA-F0-9]+|gap_[a-fA-F0-9]+|saved_regs|saved_x\d+)(?:\[\d+\]|(?:, (?:local_[a-fA-F0-9]+|saved_x\d+))*);$/;
-export function stackFrameEnd(at, start) {
+// REG-FRAME-FIELD-TYPES (same test file): sub_1009CBEC4 of bainary-test holds
+// `unsigned __int64 * local_c8;` and `unsigned int local_d8;`, so none of its 20
+// field rows was recognised. A frame may hold any scalar, vector or pointer the
+// engine prints. The reading mode cannot spell all of these; it keeps C there.
+const ANY_FRAME_FIELD = /^(?:(?:unsigned |signed )?(?:__int(?:8|16|32|64|128)|int|char|short)|u?int(?:8|16|32|64)_t|float|double|bool|_Bool|void(?= ?\*)|hex_vec128_t) ?(?:\* ?)*(?:(?<=[ *])local_[a-fA-F0-9]+|(?<=[ *])gap_[a-fA-F0-9]+|(?<=[ *])saved_(?:regs|[xdvq]\d+))(?:\[\d+\]|(?:, \**(?:local_[a-fA-F0-9]+|saved_[xdvq]\d+))*);$/;
+export function stackFrameEnd(at, start, anyType = false) {
   if (at(start) !== 'struct stack_frame {') return start;
+  const field = anyType ? ANY_FRAME_FIELD : FRAME_FIELD;
   let i = start + 1;
-  while (FRAME_FIELD.test(at(i))) i++;
+  while (field.test(at(i))) i++;
   return i > start + 1 && at(i) === '} frame;' ? i + 1 : start;
 }
 

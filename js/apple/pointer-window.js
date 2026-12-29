@@ -80,11 +80,15 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
   }
 
   return {
+    /** @param {bigint} rawValue @param {any} context */
     async resolve(rawValue, context = {}) {
       const row = await rowFor(rawValue, context);
       return row ? row.target : resolveOne(rawValue, context);
     },
-    /** Name of the import the storage word is bound to, or null. */
+    /**
+     * Name of the import the storage word is bound to, or null.
+     * @param {bigint} rawValue @param {any} context
+     */
     async importName(rawValue, context = {}) {
       const row = await rowFor(rawValue, context);
       return row && row.name !== undefined ? row.name : importOne(rawValue, context);

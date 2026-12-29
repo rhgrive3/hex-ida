@@ -22,9 +22,17 @@ inline bool equal_bytes(const uint8_t* text, const char* token, size_t count) {
 inline uint8_t lower(uint8_t c) { return c >= 'A' && c <= 'Z' ? uint8_t(c + 32) : c; }
 inline bool letter(uint8_t c) { c = lower(c); return c >= 'a' && c <= 'z'; }
 inline bool capital(uint8_t c) { return c >= 'A' && c <= 'Z'; }
+// REG-3D-ESCAPED-SPACE (tests/analysis/auto-graphics-words.test.mjs). The string
+// list shows a line break as the two characters `\n`. In the shader line
+// "\nprojectionMatrix * v" the name read as "nprojectionMatrix", so a matrix at
+// the start of a line was no match.
+inline bool escaped_space(const uint8_t* s, uint32_t len, uint32_t i) {
+  return i + 1 < len && s[i] == '\\' && (s[i + 1] == 'n' || s[i + 1] == 't' || s[i + 1] == 'r');
+}
+inline bool after_escape(const uint8_t* s, uint32_t len, uint32_t i) { return i >= 2 && escaped_space(s, len, i - 2); }
 inline bool word_start(const uint8_t* s, uint32_t len, uint32_t i) {
   if (!letter(s[i])) return false;
-  if (!i || !letter(s[i - 1])) return true;
+  if (!i || !letter(s[i - 1]) || after_escape(s, len, i)) return true;
   return capital(s[i]) && (!capital(s[i - 1]) || (i + 1 < len && letter(s[i + 1]) && !capital(s[i + 1])));
 }
 // `words` is in lower case with single spaces. In the text the words may stand

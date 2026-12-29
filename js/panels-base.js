@@ -78,6 +78,7 @@ import {
   quickPatchAt, revertPatchAt,
 } from './tools.js';
 import { inlinePatchRow } from './ui/inline-patch-entry.js';
+import { virtualSlotWords } from './ui/inferred-name.js';
 import { purposeText, changeText } from './narrate.js';
 import { comprehensionHeadline, stepNote, sinkText } from './narrate.js';
 import { stepText } from './comprehend.js';
@@ -2709,12 +2710,16 @@ function appendClassMethodSection(app, sheet, ownerName, title, methods) {
 }
 
 function classMethodRow(app, sheet, ownerName, m) {
-  const slot = m.slot == null ? (m.kind === 'virtual' ? 'vmethod' : 'method') : `${m.kind === 'virtual' ? 'vslot' : 'vtable'}[${m.slot}]`;
-  const symName = m.kind === 'objc' ? null : (m.name || (m.addr == null ? null : app.symbols?.nameAt?.(m.addr)));
+  const known = m.kind === 'objc' ? null : (m.name || (m.addr == null ? null : app.symbols?.nameAt?.(m.addr)));
+  // REG-VSLOT-NAME (tests/ui/virtual-slot-names.test.mjs)
+  const virtual = m.kind === 'virtual' ? virtualSlotWords(app, { addr:m.addr, slot:m.slot, name:known }, ownerName) : null;
+  const symName = virtual ? virtual.real : known;
+  const slot = virtual ? virtual.number : m.slot == null ? 'method' : `vtable[${m.slot}]`;
   const title = m.kind === 'objc' ? m.name
     : symName ? shortName(symName, { keepNamespace:true })
-      : `${ownerName}${m.kind === 'virtual' ? '::' : '.'}${slot}`;
-  const parts = m.kind === 'objc' ? [] : [slot];
+      : virtual ? slot : `${ownerName}.${slot}`;
+  const parts = m.kind === 'objc' || title === slot ? [] : [slot];
+  if (virtual) parts.push(...virtual.details);
   if (m.addr != null) parts.push(addrHex(m.addr));
   else parts.push(m.pure ? pick('純粋仮想（コードなし）', 'pure virtual (no code)') : pick('コード不明', 'code not found'));
   if (m.async) parts.push('async');

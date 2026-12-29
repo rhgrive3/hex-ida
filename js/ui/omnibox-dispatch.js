@@ -710,6 +710,11 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
+  // REG-COCOS-ENTRY (tests/ui/cocos-entry.test.mjs): the screen of the engine
+  // that the word names, below the row that Enter opens.
+  const engine = hasFile ? deps.engineEntry?.(app, raw) : null;
+  if (engine) out.splice(Math.min(1, out.length), 0, { kind: 'panel', badge: '', title: engine.title, note: engine.subtitle, open: engine.open });
+
   // Display-only matches must not displace existing results or win duplicate IDs.
   for (const bm of paddedBookmarkHits) {
     if (out.length >= 10) break;
@@ -735,6 +740,10 @@ export function dispatchOmniboxItem(item, ctx) {
   switch (item.kind) {
     case 'command':
       return Boolean(ctx.runCommand?.({ kind: 'command', command: item.command, value: item.command }));
+    case 'panel':
+      if (typeof item.open !== 'function') return false;
+      item.open();
+      return true;
     case 'unknown-command':
       ctx.toast?.(ja ? `不明なコマンドです: >${item.value}` : `Unknown command: >${item.value}`);
       return true;

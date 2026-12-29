@@ -591,6 +591,8 @@ export function createProductSurfaceQueries(app) {
         totalRegions:state.totalRegions,
         scannedBytes:state.scannedBytes,
         scannedCount:state.table.length,
+        // Hits so far. `total` stays null until every region was read.
+        matchedCount:totalMatches,
         canContinue:state.canContinue,
         estimatedHeapBytes:state.table.estimatedHeapBytes,
         cursor:{ ...state.cursor },
