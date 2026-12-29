@@ -1063,6 +1063,10 @@ static void test_verified_void_exits() {
   const uint32_t tail[] = {0xb4000041u, ret, 0x1400003eu};
   const uint32_t both[] = {0xb40000c1u, 0xb4000082u, save, enc_bl(61), restore, ret, 0x1400003au};
   const uint32_t joined[] = {save, 0xb4000041u, enc_bl(62), restore, ret};
+  // REG-MACHO-VOID-EXIT: STR Q0,[X0,#16]; TBZ X19,#63,join; BL __ZdlPv;
+  // CMP X19,X20; B.NE fail; RET; BL ___stack_chk_fail (idx 3220, reduced).
+  const uint32_t pointer_skip[] = {0x3d800400u, 0xb6f80053u, enc_bl(62), 0xeb14027fu,
+                                   0x54000041u, ret, enc_bl(122)};
   const uint32_t assigned[] = {save, 0xb4000061u, enc_bl(62), enc_movz_x(0u, 7u), restore, ret};
   const struct {
     const uint32_t* words;
@@ -1071,6 +1075,7 @@ static void test_verified_void_exits() {
     uint8_t flags;
     bool is_void;
   } cases[] = {
+      {pointer_skip, 7u, "__ZdlPv", 6u, true},
       {both, 7u, "__ZdlPv", 6u, true},
       {tail, 3u, "__ZdlPv", 6u, true},
       {joined, 5u, "__ZdaPv", 6u, true},
@@ -1086,6 +1091,10 @@ static void test_verified_void_exits() {
     user->reset();
     CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
     CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, c.flags, nullptr, 0u) == HEX_OK);
+    if (c.words == pointer_skip) {
+      CHECK(user->add_name(kBase + 0x200u, "___stack_chk_fail", 17u) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 0x200u, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+    }
     hex::decompiler::DecompSession session{};
     session.emit = &emit;
     session.scratch = &scratch;
@@ -1096,6 +1105,8 @@ static void test_verified_void_exits() {
     const auto* body = body_text(res.text);
     CHECK(body && std::strstr(body, c.name));
     CHECK(str_contains(res.text, res.text_len, "\nvoid wrapper(") == c.is_void);
+    if (c.words == pointer_skip)
+      CHECK(str_contains(res.text, res.text_len, "extern void __ZdlPv(void*);"));
     if (c.is_void) {
       CHECK(res.loss_flags == HEX_DECOMP_LOSS_NONE);
       CHECK(!std::strstr(body, "return "));

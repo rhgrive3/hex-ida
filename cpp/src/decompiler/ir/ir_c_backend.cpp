@@ -245,6 +245,11 @@ bool matches_library_pointer_return(const UserDecompileContext* ctx, const CType
          (result.kind == CTYPE_CUSTOM && pointee == result.custom_name);
 }
 
+static bool verified_void_library_call(const SsaCallSite* site) {
+  return site && site->library_proto && site->ret_declared && !site->proto_inferred &&
+         !site->callee_inferred && site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+}
+
 // REG-IR-LIBC-PROTOTYPES (test_known_c_library_declarations): malloc's
 // X0 can be used as either a pointer or an integer. The C declaration is
 // void *malloc(size_t) in both cases. A symbol spelling alone, a user
@@ -2891,6 +2896,11 @@ struct LoweringCtx {
         (call_ret_plans && call_ret_plans->get(idx).kind != kRetPlanNone
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
+    // REG-MACHO-VOID-EXIT (test_verified_void_exits, idx 3220): a TBZ
+    // skips BL __ZdlPv and carries a pointer in X0 to the join. That
+    // inferred pointer cannot override the verified void declaration.
+    if (!self_call && ins.op == OP_CALL && verified_void_library_call(site))
+      ret_ty = CType::void_t();
     // A direct-tail return-only declaration supplies neither arguments
     // nor a local SSA result.
     const bool declared_return_only_tail =
@@ -11364,8 +11374,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // _objc_release; B _objc_autoreleaseReturnValue reads unknown X0.
     // Keep the side effect and never assign the void call to a temporary.
     const auto* site = find_call_site(input.call_abi, id);
-    return site && site->library_proto && site->ret_declared && !site->proto_inferred &&
-           !site->callee_inferred && site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+    return verified_void_library_call(site);
   };
   uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!sblocks || !blk_stmt_counts) {
