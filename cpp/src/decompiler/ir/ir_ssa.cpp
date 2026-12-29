@@ -11398,6 +11398,20 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
       const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
       if (end > gp_count) gp_count = end;
+      // REG-CALLEE-UNREAD-FP (test_forwarded_gp_inputs, fixture 3124):
+      // LDR D0,[X1]; STR D0,[X0] consumes two pointers, not the FP
+      // temporaries left by the caller. resolve_call_arg_roots_v2 sets
+      // callee_gp_end only for an exact GP-only read set. Require a
+      // complete matching GP list so no missing position changes bank.
+      if (!self_call && fp_count && gp_count && gp_count == info.callee_gp_end &&
+          !info.selector_stub && !info.msgsend_slots) {
+        bool complete = true;
+        for (uint32_t r = 0u; r < gp_count; ++r) {
+          if (unproto_arg_source_fails(fn, sn.gp[r], false, ms_arg, nullptr, call_fp_ret_used))
+            complete = false;
+        }
+        if (complete) fp_count = 0u;
+      }
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.

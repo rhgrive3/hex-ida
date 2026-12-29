@@ -46,6 +46,23 @@ void tail() {
   }
 }
 
+// REG-OBJC-THUNK-FORWARD: an indirect BR carries every untouched argument
+// register, even when only X0 and the selector appear as explicit operands.
+void indirect_forwarding() {
+  hex_engine_user_ctx_reset();
+  const auto words = {0xb0007121u, 0xf947ec21u, 0x90004030u, 0xf943d610u, 0xd61f0200u};
+  const char* note = "tail branch forwards X2-X8, V0-V7 and stack unchanged";
+  const auto c = emit("forward", words);
+  assert(c.find(note) != std::string::npos);
+  assert(c.find("a1, *(uint64_t*)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+  // LDR X2,[X1] destroys an incoming argument. A symbol cannot fix it.
+  assert(emit("objc_msgSend_update_", {0xb0007121, 0xf947ec22, 0x90004030, 0xf943d610, 0xd61f0200})
+             .find(note) == std::string::npos);
+  assert(emit("forward", words, 0u).find(note) == std::string::npos);
+}
+
 void forwarded() {
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$objectAtIndex:", 1);
@@ -566,6 +583,7 @@ void selrefs() {
 int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
+  indirect_forwarding();
   forwarded();
   forwarded_after_call();
   inferred_post_call_gp();

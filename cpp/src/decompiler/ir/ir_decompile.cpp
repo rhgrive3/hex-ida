@@ -3678,6 +3678,18 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
   backend_cfg.printer.group_scalar_locals = backend_cfg.display_abi_gaps && in.fold_global_addresses;
+  // REG-OBJC-THUNK-FORWARD (test_objc_dispatch_display_native): the two
+  // loads in a selector thunk only write X1 and X16. BR X16 forwards the
+  // remaining machine inputs. Report that fact beside the sole indirect
+  // call without inferring a signature from the initial selector string.
+  if (backend_cfg.display_abi_gaps && in.fold_global_addresses && in.word_count == 5u &&
+      table.count == 1u && !table.sites[0].has_arg_proto()) {
+    const auto* w = in.words;
+    backend_cfg.printer.display_forwarded_tail_inputs =
+        (w[0] & 0x9f00001fu) == 0x90000001u && (w[1] & 0xffc003ffu) == 0xf9400021u &&
+        (w[2] & 0x9f00001fu) == 0x90000010u && (w[3] & 0xffc003ffu) == 0xf9400210u &&
+        w[4] == 0xd61f0200u;
+  }
   if (display_tail) backend_cfg.printer.ambiguous_return = true;
   if (void_dispatch) backend_cfg.printer.ambiguous_return = false;
   if (backend_cfg.display_abi_gaps && in.fold_global_addresses && in.user_ctx &&

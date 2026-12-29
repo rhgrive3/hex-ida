@@ -21,10 +21,15 @@ class MachoDisplayImports {
     if (!head || !rows || !count || count > 32 || !request || size < 32 ||
         !parse(head, size)) return 0;
 
+    // REG-MACHO-MIXED-CALL (wasm-first-migration, idx 621): BL local;
+    // B __ZdlPv. Only the second target is a stub. Validate each import
+    // separately, keeping the image and chain checks common to all rows.
+    bool has_stub = false;
     for (uint32_t i = 0; i < count; ++i) {
       rows[i].offset = rows[i].length = 0;
-      if (!stub(rows[i].target)) return 0;
+      has_stub |= stub(rows[i].target);
     }
+    if (!has_stub) return 0;
     uint32_t total = 0;
     for (uint32_t i = 0; i < Parts; ++i) {
       const Range r = ranges_[i];
@@ -35,11 +40,13 @@ class MachoDisplayImports {
     }
     if (!bytes) return total;
     if (length != total || !parse_chains()) return 0;
+    bool resolved = false;
     for (uint32_t i = 0; i < count; ++i) {
+      if (!stub(rows[i].target)) continue;
       resolve(rows[i]);
-      if (!rows[i].length) return 0;
+      resolved |= rows[i].length != 0;
     }
-    return total;
+    return resolved ? total : 0;
   }
 
   StringView symbol(const Row& row) const {
@@ -212,11 +219,26 @@ class MachoDisplayImports {
 
   static Library provider(StringView name) {
     if (name == "__ZdlPv" || name == "__ZdaPv" || name == "__Znwm" || name == "__Znam") return Cxx;
+    // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): BL _memcpy
+    // needs X0..X2 from libSystem. Neither the same name in another dylib
+    // nor an arbitrary objc_ or swift_ prefix establishes a prototype.
     if (name == "_objc_storeStrong" || name == "_objc_loadWeakRetained" ||
-        name == "_objc_release" || name == "_objc_retain" ||
-        name == "_objc_retainBlock" || name == "_objc_autoreleaseReturnValue") return Objc;
-    if (name == "_swift_getWitnessTable" || name == "_swift_bridgeObjectRelease") return Swift;
-    if (name == "___stack_chk_fail") return System;
+        name == "_objc_release" || name == "_objc_retain" || name == "_objc_alloc" ||
+        name == "_objc_retainBlock" || name == "_objc_autoreleaseReturnValue" ||
+        name == "_objc_retainAutoreleasedReturnValue" || name == "_objc_retainAutorelease" ||
+        name == "_objc_autorelease" || name == "_objc_enumerationMutation" ||
+        name == "_objc_copyWeak" || name == "_objc_initWeak" || name == "_objc_storeWeak" ||
+        name == "_objc_destroyWeak" || name == "_objc_sync_enter" || name == "_objc_sync_exit") return Objc;
+    if (name == "_swift_getWitnessTable" || name == "_swift_bridgeObjectRelease" ||
+        name == "_swift_bridgeObjectRetain" || name == "_swift_retain" || name == "_swift_release" ||
+        name == "_swift_unknownObjectRetain" || name == "_swift_unknownObjectRelease" ||
+        name == "_swift_allocObject" || name == "_swift_deallocObject" ||
+        name == "_swift_deallocClassInstance" || name == "_swift_beginAccess" ||
+        name == "_swift_endAccess") return Swift;
+    if (name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
+        name == "_dispatch_async" || name == "_malloc" || name == "_calloc" || name == "_free" ||
+        name == "_bzero" || name == "_memcpy" || name == "_memmove" || name == "_memset" ||
+        name == "_memcmp" || name == "_strcmp" || name == "_strlen") return System;
     return Other;
   }
 

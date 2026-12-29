@@ -277,6 +277,12 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType fill[] = {ptr, i32, size};
   static constexpr CType string_copy[] = {str, cstr, size};
   static constexpr CType object_slot[] = {CType::ptr_to(ptr), ptr};
+  static constexpr CType weak_copy[] = {CType::ptr_to(ptr), CType::ptr_to(ptr)};
+  static constexpr CType objects[] = {ptr, ptr};
+  static constexpr CType alloc_object[] = {cptr, size, size};
+  static constexpr CType dealloc_object[] = {ptr, size, size};
+  static constexpr CType access[] = {ptr, ptr, CType::u(64u), ptr};
+  static constexpr CType assertion[] = {cstr, cstr, i32, cstr};
   static constexpr CType witness[] = {cptr, cptr, CType::custom("const void* const", 64u, 1u)};
   static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
       {"malloc", {ptr, sizes, 1}}, {"calloc", {ptr, sizes, 2}},
@@ -298,8 +304,35 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_objc_release", {CType::void_t(), resize, 1}},
       {"_objc_retain", {ptr, resize, 1}}, {"_objc_retainBlock", {ptr, resize, 1}},
       {"_objc_autoreleaseReturnValue", {ptr, resize, 1}},
+      // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): keep the
+      // Mach-O spelling and the declared signedness and pointer depth.
+      {"_objc_alloc", {ptr, objects, 1}},
+      {"_objc_retainAutoreleasedReturnValue", {ptr, objects, 1}},
+      {"_objc_retainAutorelease", {ptr, objects, 1}}, {"_objc_autorelease", {ptr, objects, 1}},
+      {"_objc_enumerationMutation", {CType::void_t(), objects, 1}},
+      {"_objc_copyWeak", {CType::void_t(), weak_copy, 2}},
+      {"_objc_destroyWeak", {CType::void_t(), object_slot, 1}},
+      {"_objc_initWeak", {ptr, object_slot, 2}}, {"_objc_storeWeak", {ptr, object_slot, 2}},
+      {"_objc_sync_enter", {i32, objects, 1}}, {"_objc_sync_exit", {i32, objects, 1}},
       {"___stack_chk_fail", {CType::void_t(), nullptr, 0}},
-      {"_swift_bridgeObjectRelease", {CType::void_t(), resize, 1}},
+      {"___assert_rtn", {CType::void_t(), assertion, 4}},
+      {"__Unwind_Resume", {CType::void_t(), objects, 1}},
+      {"_dispatch_async", {CType::void_t(), objects, 2}},
+      {"_malloc", {ptr, sizes, 1}}, {"_calloc", {ptr, sizes, 2}},
+      {"_free", {CType::void_t(), resize, 1}}, {"_bzero", {CType::void_t(), resize, 2}},
+      {"_memcpy", {ptr, copy, 3}}, {"_memmove", {ptr, copy, 3}},
+      {"_memset", {ptr, fill, 3}}, {"_memcmp", {i32, compare, 3}},
+      {"_strcmp", {i32, text, 2}}, {"_strlen", {size, text, 1}},
+      {"_swift_bridgeObjectRelease", {CType::void_t(), objects, 1}},
+      {"_swift_bridgeObjectRetain", {ptr, objects, 1}},
+      {"_swift_retain", {ptr, objects, 1}}, {"_swift_release", {CType::void_t(), objects, 1}},
+      {"_swift_unknownObjectRetain", {ptr, objects, 1}},
+      {"_swift_unknownObjectRelease", {CType::void_t(), objects, 1}},
+      {"_swift_allocObject", {ptr, alloc_object, 3}},
+      {"_swift_deallocObject", {CType::void_t(), dealloc_object, 3}},
+      {"_swift_deallocClassInstance", {CType::void_t(), dealloc_object, 3}},
+      {"_swift_beginAccess", {CType::void_t(), access, 4}},
+      {"_swift_endAccess", {CType::void_t(), objects, 1}},
       {"_swift_getWitnessTable", {cptr, witness, 3}},
   };
   for (const auto& entry : signatures) {
@@ -4013,6 +4046,20 @@ struct LoweringCtx {
       if (site && !fail_closed_unproto_decl) {
         if (const auto* sig = library_signature(*site, direct_callee, argc, direct_ret)) {
           call_e->call_sig = sig;
+          // REG-MACHO-FRAME-PTR (test_verified_macho_frame_pointer):
+          // an escaped SP+8 byte array passed to _objc_initWeak needs
+          // void**, not the ABI's generic void*. Keep the exact pointer
+          // through frame naming. Integer arguments use the printer's
+          // existing width-aware conversions.
+          for (uint32_t i = 0; i < sig->param_count; ++i) {
+            const auto& target = sig->param_types[i];
+            auto*& arg = call_e->args[i];
+            if (!target.ptr_depth || (target.kind == CTYPE_VOID && target.ptr_depth == 1u) ||
+                !arg || (!arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) ||
+                target.equals(arg->type)) continue;
+            arg = required_cast(target, arg, ins.pc, ins.block);
+            if (!arg) return nullptr;
+          }
           // #10090, test_import_tail_returns: b memcmp@plt forwards int32_t
           // directly. A tail branch has no local unsigned GP use that would
           // justify converting the library result to uint32_t and back.

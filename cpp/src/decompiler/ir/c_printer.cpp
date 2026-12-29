@@ -8127,6 +8127,8 @@ typedef struct {
         if (e->flags & kCExprFlagUnknownIndirectResult) emit_c(" /* unresolved X8 indirect result */");
         if (e->flags & kCExprFlagUnknownSimdArg) emit_c(" /* unresolved SIMD argument */");
         if (e->flags & kCExprFlagUnknownStackArgs) emit_c(" /* unresolved stack arguments */");
+        if (opts_.display_forwarded_tail_inputs && e->lhs)
+          emit_c(" /* tail branch forwards X2-X8, V0-V7 and stack unchanged, arity unknown */");
         emit_ch(')');
         if (site_cast) emit_ch(')');
         break;

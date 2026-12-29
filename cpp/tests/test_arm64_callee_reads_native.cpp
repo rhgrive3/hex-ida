@@ -250,6 +250,19 @@ static void test_forwarded_gp_inputs() {
   for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
     CHECK(run(caller, {}, flags).find("sub_100400(7)") != std::string::npos);
     CHECK(run(caller, pair, flags).find("sub_100400(7, a2)") != std::string::npos);
+    // REG-CALLEE-UNREAD-FP (fixture 3124): D0 loaded from [X1]
+    // overwrites the apparent FP argument before storing it to [X0].
+    const std::vector<uint32_t> mixed = {
+        0xA9BF7BFDu, 0xD28000E0u, 0xD2800121u, 0x1E6E1000u, bl(4u, 0x100u), 0xD2800260u, 0xA8C17BFDu, ret};
+    const std::vector<uint32_t> copy = {0xFD400020u, 0xFD000000u, ret};
+    CHECK(run(mixed, copy, flags).find("sub_100400(7, 9)") != std::string::npos);
+    for (const auto& unproven : std::vector<std::vector<uint32_t>>{
+             {},                                   // no callee map
+             {copy[0], copy[1]},                   // missing RET
+             {copy[1], copy[0], ret},              // stores the incoming D0
+             {copy[0], copy[1], 0xF94003E0u, ret}}) { // reads [SP]
+      CHECK(run(mixed, unproven, flags).find("7, 9, 1.0") != std::string::npos);
+    }
     // X3 and later are outside the legacy inline operands. Exercise DCE
     // for every possible suffix ending in X2..X7, and for a plain B.
     std::vector<uint32_t> body = pair;

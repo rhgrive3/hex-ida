@@ -212,6 +212,46 @@ void test_spilled_word_leaf() {
   hex_engine_user_ctx_reset();
 }
 
+void test_leaf_address_inputs() {
+  using namespace hex_known_sigs;
+  constexpr uint64_t target = 0x4100;
+  constexpr uint32_t ret = 0xd65f03c0u;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  auto bind = [&](const uint32_t* body, uint32_t n) {
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_add_name(target, "helper", 6u) == HEX_OK);
+    return hex_engine_user_ctx_infer_arm64_leaf(target, body, n);
+  };
+  // REG-ARM64-LEAF-ADDRESS: ADRP X0; ADD X0,X0,#1304; MOV X1,#0.
+  // A caller may use both result words. Neither was an input.
+  const uint32_t address[] = {0xf0009a00u, 0x91146000u, 0xd2800001u, ret};
+  assert(bind(address, 4u) == HEX_OK);
+  const auto* proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->leaf_evidence && !proto->arg_count && proto->ret_kind == RET_NONE);
+  assert(proto->leaf_gp_writes == 2u && proto->leaf_gp_defined == 2u);
+  const uint32_t pair[] = {0xa9bf7bfdu, 0x9400003fu, 0x8b010000u, 0xa8c17bfdu, ret};
+  const auto use = decompile_ir(pair, 5u, 0x4000, "parent");
+  assert(use.find("hex_ret_gp2_t") != std::string::npos);
+  assert(use.find(".r0") != std::string::npos && use.find(".r1") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  const uint32_t prepared[] = {0xa9bf7bfdu, 0xd2800000u, 0x9400003eu, 0xa8c17bfdu, ret};
+  assert(decompile_ir(prepared, 5u, 0x4000, "parent").find("return helper();") != std::string::npos);
+  const uint32_t single[] = {address[0], address[1], ret};
+  assert(bind(single, 3u) == HEX_OK);
+  proto = ctx.lookup_call_proto(target);
+  assert(proto && !proto->arg_count && !proto->leaf_gp_writes && !proto->leaf_gp_defined);
+  for (const uint32_t last : {0xf2800001u,  // MOVK reads the old X1
+                              0xd2800002u,  // writes a different register
+                              0x94000001u}) {  // nested call
+    const uint32_t other[] = {address[0], address[1], last, ret};
+    assert(bind(other, 4u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+  }
+  const uint32_t incoming[] = {address[0], 0x91146020u, address[2], ret};  // ADD X0,X1,#1304
+  assert(bind(incoming, 4u) == HEX_ERR_UNSUPPORTED);
+  hex_engine_user_ctx_reset();
+}
+
 // PR #10016: a caller writes only register zero. The callee consumes
 // the next incoming register too, which a scan of caller writes misses.
 void test_leaf_call_evidence() {
@@ -475,6 +515,7 @@ int main() {
   }
   hex_engine_user_ctx_reset();
   test_leaf_call_evidence();
+  test_leaf_address_inputs();
   test_spilled_word_leaf();
   test_word_diamond();
   test_void_method_display();

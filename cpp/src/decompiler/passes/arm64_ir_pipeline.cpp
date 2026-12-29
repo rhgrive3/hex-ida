@@ -373,6 +373,13 @@ static bool fill_proto_from_entry(
   const bool inferred = (pe->proto_flags & kCallProtoInferred) != 0u;
   out->has_return = !inferred || pe->ret_kind != hex_known_sigs::RET_NONE;
   if (out->has_return) out->ret = make_ret_type_desc(pe->ret_kind);
+  // REG-OBJC-CLASS-ABI (decompile-engine-field): B40@0:8@16@24@32
+  // declares an unsigned byte in W0, not an arbitrary full-width UINT.
+  if (st->display && pe->proto_flags == 8u && pe->ret_kind == hex_known_sigs::RET_UINT) {
+    out->ret.bits = 8u;
+    out->ret.bytes = 1u;
+    out->ret.type_name = "bool";
+  }
   out->callee_inferred = inferred && pe->leaf_evidence;
   out->caller_inferred = inferred && !out->callee_inferred;
   out->leaf_gp_writes = pe->leaf_gp_writes;
@@ -670,11 +677,28 @@ bool resolve_known_library_call_proto(
   // runtime entry swift_getWitnessTable with three pointer parameters.
   if (!ks && verified_import) {
     using namespace hex_known_sigs;
-    static constexpr KnownSig block{"objc_retainBlock", 16u, RET_PTR, 2u, 1u, {PK_PTR}};
-    static constexpr KnownSig witness{"swift_getWitnessTable", 21u, RET_PTR, 2u, 3u, {PK_PTR, PK_PTR, PK_PTR}};
+    // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): Darwin
+    // Libc/include/_assert.h and Swift Runtime/{HeapObject,Exclusivity}.h.
+    // swift_beginAccess takes a uintptr_t flag word (ABI/MetadataValues.h).
+    // Match the exact import spelling, including Darwin's leading '_'.
+    static constexpr KnownSig imports[] = {
+        {"_objc_retainBlock", 17u, RET_PTR, 2u, 1u, {PK_PTR}},
+        {"_swift_getWitnessTable", 22u, RET_PTR, 2u, 3u, {PK_PTR, PK_PTR, PK_PTR}},
+        {"_swift_allocObject", 18u, RET_PTR, 2u, 3u, {PK_PTR, PK_SIZE, PK_SIZE}},
+        {"_swift_deallocClassInstance", 27u, RET_VOID, 2u, 3u, {PK_PTR, PK_SIZE, PK_SIZE}},
+        {"_swift_unknownObjectRetain", 26u, RET_PTR, 2u, 1u, {PK_PTR}},
+        {"_swift_unknownObjectRelease", 27u, RET_VOID, 2u, 1u, {PK_PTR}},
+        {"_swift_beginAccess", 18u, RET_VOID, 2u, 4u, {PK_PTR, PK_PTR, PK_UINT64, PK_PTR}},
+        {"_swift_endAccess", 16u, RET_VOID, 2u, 1u, {PK_PTR}},
+        {"___assert_rtn", 13u, RET_VOID, 2u, 4u, {PK_PTR, PK_PTR, PK_INT, PK_PTR}},
+    };
     const hex::StringView symbol(sym_name);
-    if (symbol == hex::StringView("_objc_retainBlock")) ks = &block;
-    if (symbol == hex::StringView("_swift_getWitnessTable")) ks = &witness;
+    for (const auto& entry : imports) {
+      if (symbol == hex::StringView(entry.name, entry.name_len)) {
+        ks = &entry;
+        break;
+      }
+    }
   }
   if (!ks) {
     if (!name.decorated && !verified_import) return false;
@@ -830,6 +854,14 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       (words[0] & 0x9f000000u) == 0x90000000u &&
       (words[1] & 0xffc003ffu) == (0xf9400000u | (tmp << 5u))) {
     return ctx.add_call_proto(addr, 0u, RET_UINT64, kCallProtoInferred, nullptr, 0u, true);
+  }
+  // REG-ARM64-LEAF-ADDRESS (test_leaf_address_inputs): ADRP X0; ADD
+  // X0,X0,#1304; MOV X1,#0; RET. Both words are defined locally.
+  // Keep X1 as a possible second result and leave the result type open.
+  if ((n == 2u || (n == 3u && (words[2] & 0xff80001fu) == 0xd2800001u)) &&
+      (words[0] & 0x9f00001fu) == 0x90000000u && (words[1] & 0xff8003ffu) == 0x91000000u) {
+    const uint8_t writes = n == 3u ? 2u : 0u;
+    return ctx.add_call_proto(addr, 0u, RET_NONE, kCallProtoInferred, nullptr, 0u, true, writes, writes);
   }
   SsaFunction fn{};
   SsaBuildOptions opts{};

@@ -591,6 +591,52 @@ static bool live_display_input(const void* ptr, uint32_t size) {
   return ptr && p >= start && size <= g_scratch_arena.used() && p - start <= g_scratch_arena.used() - size;
 }
 
+// REG-OBJC-CLASS-ABI (decompile-engine-field): ADRP X8; LDR X0,[X8];
+// B objc_msgSend$... . Verify the code path independently of the label.
+// Read the caller and the five stub instructions from one bounded batch.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_refs")
+uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
+    const uint32_t* words, uint32_t count, void* slots) {
+  ensure_initialized();
+  if (count < 3 || count > 24 || ((base | target | reinterpret_cast<uintptr_t>(words)) & 3) ||
+      base > UINT64_MAX - 4 * count || target > UINT64_MAX - 20 ||
+      !live_display_input(words, (count + 5) * 4) || !live_display_input(slots, 24)) return 0;
+  // Only straight-line wrappers. A second call, branch into the load
+  // pair, or store to the receiver slot invalidates the association.
+  uint32_t i = 0;
+  if (words[0] == 0xa9bf7bfdu && words[1] == 0x910003fdu) i = 2;
+  while (i < count && (words[i] & 0xffe0ffe0u) == 0xaa0003e0u) ++i; // MOV Xd,Xm
+  if (i + 3 > count) return 0;
+  const uint32_t branch = words[i + 2];
+  const uint64_t pc = base + 4 * i;
+  const int64_t jump = (int64_t((branch & 0x3ffffffu) ^ 0x2000000u) - 0x2000000) * 4;
+  const auto at = pc + 8;
+  if ((branch & 0x7c000000u) != 0x14000000u || at + jump != target ||
+      (jump < 0 ? target > at : target < at)) return 0;
+  if (branch >> 31) {
+    uint32_t k = i + 3;
+    if (k < count && words[k] == 0x52800000u) ++k; // MOV W0,#0
+    if (k < count && words[k] == 0xa8c17bfdu) ++k;
+    if (k + 1 != count || words[k] != 0xd65f03c0u) return 0;
+  } else if (i + 3 != count) return 0;
+  const auto* stub = words + count;
+  if (stub[4] != 0xd61f0200u) return 0;
+  const auto load = [](uint64_t p, const uint32_t* code, uint32_t reg) -> uint64_t {
+    const auto adrp = code[0], ldr = code[1], rn = adrp & 31u;
+    if (rn == 31 || (reg && rn != reg) || (adrp & 0x9f000000u) != 0x90000000u ||
+        (ldr & 0xffc003ffu) != (0xf9400000u | (rn << 5u) | reg)) return 0;
+    const auto imm = ((adrp >> 29) & 3) | ((adrp >> 3) & 0x1ffffc);
+    const int64_t disp = (int64_t(imm ^ 0x100000) - 0x100000) * 4096 + ((ldr >> 10) & 4095) * 8;
+    const uint64_t page = p & ~4095ull;
+    if (disp < 0 ? page + disp > page : page + disp < page) return 0;
+    return page + disp;
+  };
+  const uint64_t result[] = {load(pc, words + i, 0), load(target, stub, 1), load(target + 8, stub + 2, 16)};
+  if (!result[0] || !result[1] || !result[2]) return 0;
+  hex::mem_copy(slots, result, sizeof(result));
+  return 1;
+}
+
 using MachoImports = hex::decompiler::ir::MachoDisplayImports;
 static constexpr uint32_t kMachoTargets = 32;
 static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uint64_t base,
@@ -599,6 +645,8 @@ static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uin
   if (!count || count > HEX_ENGINE_MAX_DECOMP_WORDS || (base & 3) ||
       (reinterpret_cast<uintptr_t>(words) & 3) || !live_display_input(words, 4 * count) ||
       !live_display_input(header, head)) return 0;
+  // REG-MACHO-MIXED-CALL: collecting only a prefix of a large switch
+  // (idx 4932) can lose mapped arms. Keep the existing target cap.
   uint64_t targets[kMachoTargets + 1];
   const auto n = hex::decompiler::ir::collect_arm64_direct_targets(words, count, base, targets, kMachoTargets + 1);
   if (n > kMachoTargets) return 0;
@@ -640,20 +688,21 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   hex::decompiler::CallProtoEntry saved[kMachoTargets]{};
   uint32_t indices[kMachoTargets]{}, changed = 0;
   constexpr uint8_t inferred = 2, verified = 4;
+  bool installed = true;
   for (uint32_t i = 0; i < n; ++i) {
-    const auto* old = ctx.lookup_name(rows[i].target);
-    if (old && hex::StringView(old) != imports.symbol(rows[i])) return emit();
-    if (const auto* p = ctx.lookup_call_proto(rows[i].target)) {
-      if (p->proto_flags != inferred || p->leaf_evidence) return emit();
+    // REG-MACHO-MIXED-CALL (wasm-first-migration): a local function
+    // or a stub with missing evidence must retain its own call context.
+    if (!rows[i].length) continue;
+    const auto sym = imports.symbol(rows[i]);
+    const auto va = rows[i].target;
+    const auto* old = ctx.lookup_name(va);
+    if (old && hex::StringView(old) != sym) continue;
+    if (const auto* p = ctx.lookup_call_proto(va)) {
+      if (p->proto_flags != inferred || p->leaf_evidence) continue;
       indices[changed] = uint32_t(p - ctx.call_protos);
       saved[changed++] = *p;
     }
-  }
-  bool installed = true;
-  for (uint32_t i = 0; i < n; ++i) {
-    const auto sym = imports.symbol(rows[i]);
-    const auto va = rows[i].target;
-    if ((!ctx.lookup_name(va) && ctx.add_name(va, sym.data(), sym.size()) != HEX_OK) ||
+    if ((!old && ctx.add_name(va, sym.data(), sym.size()) != HEX_OK) ||
         ctx.add_call_proto(va, 0, 9, inferred | verified, nullptr, 0) != HEX_OK) {
       installed = false;
       break;

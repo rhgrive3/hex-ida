@@ -994,6 +994,7 @@ static void test_verified_macho_imports() {
     const char* name;
     const char* result;
     const char* params;
+    const char* wrapper = nullptr;
   } cases[] = {
       {"__ZdlPv", "void", "void*"},
       {"__ZdaPv", "void", "void*"},
@@ -1008,6 +1009,43 @@ static void test_verified_macho_imports() {
       {"___stack_chk_fail", "void", "void"},
       {"_swift_bridgeObjectRelease", "void", "void*"},
       {"_swift_getWitnessTable", "const void*", "const void*, const void*, const void* const*"},
+      // REG-MACHO-RUNTIME-ARGS: X0 alone is insufficient for memcpy,
+      // swift_allocObject and weak copies. Exercise the real ABI lookup,
+      // C declaration and forwarded result with and without import proof.
+      {"_objc_alloc", "void*", "void*"},
+      {"_objc_retainAutoreleasedReturnValue", "void*", "void*"},
+      {"_objc_retainAutorelease", "void*", "void*"},
+      {"_objc_autorelease", "void*", "void*"},
+      {"_objc_enumerationMutation", "void", "void*"},
+      {"_objc_copyWeak", "void", "void**, void**"},
+      {"_objc_initWeak", "void*", "void**, void*"},
+      {"_objc_storeWeak", "void*", "void**, void*"},
+      {"_objc_destroyWeak", "void", "void**"},
+      {"_objc_sync_enter", "int32_t", "void*"},
+      {"_objc_sync_exit", "int32_t", "void*"},
+      {"_swift_bridgeObjectRetain", "void*", "void*"},
+      {"_swift_retain", "void*", "void*"},
+      {"_swift_release", "void", "void*"},
+      {"_swift_unknownObjectRetain", "void*", "void*"},
+      {"_swift_unknownObjectRelease", "void", "void*"},
+      {"_swift_allocObject", "void*", "const void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_swift_deallocObject", "void", "void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_swift_deallocClassInstance", "void", "void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_swift_beginAccess", "void", "void*, void*, uint64_t, void*"},
+      {"_swift_endAccess", "void", "void*"},
+      {"__Unwind_Resume", "void", "void*"},
+      {"___assert_rtn", "void", "const char*, const char*, int32_t, const char*"},
+      {"_dispatch_async", "void", "void*, void*"},
+      {"_malloc", "void*", "__SIZE_TYPE__"},
+      {"_calloc", "void*", "__SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_free", "void", "void*"},
+      {"_bzero", "void", "void*, __SIZE_TYPE__"},
+      {"_memcpy", "void*", "void*, const void*, __SIZE_TYPE__"},
+      {"_memmove", "void*", "void*, const void*, __SIZE_TYPE__"},
+      {"_memset", "void*", "void*, int32_t, __SIZE_TYPE__"},
+      {"_memcmp", "int32_t", "const void*, const void*, __SIZE_TYPE__"},
+      {"_strcmp", "int32_t", "const char*, const char*"},
+      {"_strlen", "__SIZE_TYPE__", "const char*", "uint64_t"},
   };
   constexpr uint8_t fallback = 2u, verified = fallback | 4u, label = 0xffu;
   for (const auto& c : cases) {
@@ -1049,11 +1087,41 @@ static void test_verified_macho_imports() {
           continue;
         }
         CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
-        CHECK(str_contains(result.text, result.text_len, (std::string("\n") + c.result + " wrapper(").c_str()));
+        if (words == tail && !std::strcmp(c.name, "_memcpy"))
+          CHECK(std::strstr(body, "return _memcpy((void*)a1, (const void*)a2, a3);"));
+        if (words == tail && !std::strcmp(c.name, "_swift_beginAccess"))
+          CHECK(std::strstr(body, "_swift_beginAccess((void*)a1, (void*)a2, a3, (void*)a4);"));
+        const char* wrapper = c.wrapper ? c.wrapper : c.result;
+        CHECK(str_contains(result.text, result.text_len, (std::string("\n") + wrapper + " wrapper(").c_str()));
         CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
       }
     }
   }
+}
+
+// REG-MACHO-FRAME-PTR: idx 1779, ADD X0,SP,#8 followed by BL
+// _objc_initWeak. A byte array address is valid for void* but a weak
+// destination takes void**. Keep the type when naming frame objects.
+static void test_verified_macho_frame_pointer() {
+  const uint32_t words[] = {0xd10083ffu, 0xa9017bfdu, 0xaa0003e1u, 0x910023e0u,
+                            enc_bl(60), 0xa9417bfdu, 0x910083ffu, enc_ret()};
+  hex::Arena emit, scratch;
+  emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+  user->reset();
+  constexpr char name[] = "_objc_initWeak";
+  CHECK(user->add_name(kBase + 0x100u, name, sizeof(name) - 1u) == HEX_OK);
+  CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+  hex::decompiler::DecompSession session{};
+  session.emit = &emit;
+  session.scratch = &scratch;
+  session.uctx = user.get();
+  CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+      session, words, 8u, kBase, "wrapper", 7u) == HEX_OK);
+  const auto& result = session.result;
+  CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+  CHECK(str_contains(result.text, result.text_len, "_objc_initWeak((void**)frame.local_18, (void*)a1)"));
 }
 
 // REG-MACHO-VOID-EXIT: CBZ X1 skips a delete call. The other exit
@@ -10709,6 +10777,7 @@ int main() {
   test_tail_call_return_contract();
   test_mixed_tail_returns();
   test_verified_macho_imports();
+  test_verified_macho_frame_pointer();
   test_verified_void_exits();
   test_import_tail_returns();
   test_explicit_direct_tail_return_only();

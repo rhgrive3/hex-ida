@@ -116,6 +116,11 @@ HexStatus hex_engine_decompile_arm64(
     uint32_t func_name_len,
     uint32_t emit_flags);
 
+// Scratch holds count caller words followed by five stub words.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_refs")
+uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
+    const uint32_t* words, uint32_t count, void* slots);
+
 // Bounded two-pass import evidence for ARM64 display. Six offset/size
 // pairs in file order of the request (not necessarily physical file order).
 HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
