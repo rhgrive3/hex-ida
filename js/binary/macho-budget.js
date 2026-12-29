@@ -1,6 +1,11 @@
 export const MACHO_METADATA_LIMITS = Object.freeze({
   inputBytes: 64 * 1024 * 1024,
-  records: 250_000,
+  // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs).
+  // Each function start, unwind entry and chained rebase spends a record.
+  // 250k stopped battlecats before its __DATA binds and YWP within its
+  // 293,794 function starts. The three large ARM64 fixtures use up to
+  // 1,010,411 records. Keep the independent object, heap and work limits.
+  records: 1_048_576,
   objects: 500_000,
   stringBytes: 16 * 1024 * 1024,
   operations: 2_000_000,

@@ -1052,7 +1052,9 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     const rLenBig = BigInt(r.length);
     const imgFileOffsetBig = typeof image.fileOffset === 'bigint' ? image.fileOffset : BigInt(image.fileOffset ?? 0);
     const chainedPageCost = { inputBytes: 2, records: 1, operations: 1, estimatedHeapBytes: 16 };
-    const chainedPtrCost = { inputBytes: width, records: 1, operations: 1, estimatedHeapBytes: 16 };
+    // REG-MACHO-DENSE-CHAINS: budget the retained site columns even for
+    // rebases (three uint64s and two uint32s, with 1.5x growth at scale).
+    const chainedPtrCost = { inputBytes: width, records: 1, operations: 1, estimatedHeapBytes: 48 };
     const chainedBindSiteCost = { objects: 1, operations: 1, estimatedHeapBytes: 112 };
     const dyldCache = image.metadata?.dyldCache ?? null;
     const binaryIdentity = internalIdentity?.dyldCacheBinding?.binaryIdentity ?? null;
