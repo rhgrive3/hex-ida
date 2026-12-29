@@ -1483,7 +1483,27 @@ static bool fpsr_depends_on_fp_ops(const SsaFunction& fn, const uint32_t* words)
 // register residue. When every reachable RET only forwards such proven void
 // call results (directly or through a shared epilogue PHI of proven void calls),
 // the function is void, and `return voidcall();` is not valid C.
-static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table) {
+static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table,
+                                         const IrV2Inputs& in) {
+  // REG-MACHO-VOID-EXIT (test_verified_void_exits): the optional BL
+  // __ZdlPv leaves no return value. Its common RET may merge the residue
+  // with untouched X0 from the skip edge. Require a verified void call
+  // in that same merge, and reject any conflicting sibling exit.
+  bool allow_skip = in.output_intent == IrV2OutputIntent::Display && in.user_ctx &&
+      !fn.ret_abi_ambiguous && !fn.hfa_count && fn.ret_gp_x1 == kNoVal;
+  auto verified_void = [&](const SsaCallSite& site) {
+    if (!site.library_proto || site.partial || site.abi.partial) return false;
+    const char* name = in.user_ctx->lookup_name(site.target);
+    return name && !is_known_noreturn_symbol(name, 0u) &&
+        library_signature(site, hex::StringView(name), site.arg_count, CType::void_t());
+  };
+  for (uint32_t i = 0u; allow_skip && i < table.count; ++i) {
+    const auto& site = table.sites[i];
+    const auto& call = fn.insts[site.call_inst_id];
+    if (call.op == OP_TAILCALL && fn.cfg.reachable_mask[call.block] &&
+        (call.subop != 0u || !verified_void(site))) allow_skip = false;
+  }
+  bool saw_skip = false;
   auto is_proven_void_call = [&](uint32_t inst_id) -> bool {
     if (inst_id >= fn.num_insts || fn.insts[inst_id].dead || fn.insts[inst_id].op != OP_CALL) {
       return false;
@@ -1491,6 +1511,7 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
     for (uint32_t i = 0u; i < table.count; ++i) {
       const SsaCallSite& site = table.sites[i];
       if (site.call_inst_id == inst_id) {
+        if (allow_skip && !verified_void(site)) allow_skip = false;
         // Guard (PR #10016 review thread 4838360586, regression
         // test_ir_decompile_native test_undeclared_return_is_not_void): a
         // resolver may know the arguments but not the return
@@ -1545,13 +1566,18 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
         if (!any_reachable_arm) return false;
         continue;
       }
+      if (allow_skip && ins.op == OP_PARAM && ins.reg_class == REG_CLASS_GP &&
+          ins.imm == 0u && ins.width == 64u) {
+        saw_skip = true;
+        continue;
+      }
       if (!is_proven_void_call(id)) return false;
       saw_void_leaf = true;
     }
     if (!saw_void_leaf) return false;
     any = true;
   }
-  return any;
+  return any && (!saw_skip || allow_skip);
 }
 
 struct CallArgRootCtx {
@@ -1784,7 +1810,10 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
     // REG-TAIL-POINTER (test_mixed_tail_returns): match an explicit
     // pointee against the library declaration. A void wrapper discards
     // malloc and strcpy alike, so retain their common pointer shape.
-    if (pointer && in.user_ctx && in.user_ctx->has_ret_type() && !user_declares_void_return(in.user_ctx))
+    // REG-MACHO-IMPORT-RETURN: the witness table remains const when
+    // forwarded unchanged. A plain void* wrapper drops this qualifier.
+    if (pointer && (sig->ret_type.is_const ||
+                    (in.user_ctx && in.user_ctx->has_ret_type() && !user_declares_void_return(in.user_ctx))))
       return sig->ret_type;
     return candidate;
   }
@@ -1804,7 +1833,8 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
 }
 
 static bool same_return_type(const CType& a, const CType& b) {
-  return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth;
+  return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth &&
+         a.is_const == b.is_const;
 }
 
 // PR #10186, test_verified_bl_returns: BL memcmp; LDP X29,X30,[SP],#16;
@@ -2854,7 +2884,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   if (fn.has_ret_val && !fn.ret_is_fp && !(in.user_ctx && in.user_ctx->has_ret_type()) &&
-      !joined_replaces_x0 && (joined_result || every_ret_forwards_void_call(fn, table))) {
+      !joined_replaces_x0 && (joined_result || every_ret_forwards_void_call(fn, table, in))) {
     // Drop the residue return root (including cyclic loop PHIs and wide DAGs)
     // before type propagation and C lowering, keeping use_count exact.
     fn.has_ret_val = false;

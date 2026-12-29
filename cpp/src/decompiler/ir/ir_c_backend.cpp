@@ -271,6 +271,8 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType copy[] = {ptr, cptr, size};
   static constexpr CType fill[] = {ptr, i32, size};
   static constexpr CType string_copy[] = {str, cstr, size};
+  static constexpr CType object_slot[] = {CType::ptr_to(ptr), ptr};
+  static constexpr CType witness[] = {cptr, cptr, CType::custom("const void* const", 64u, 1u)};
   static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
       {"malloc", {ptr, sizes, 1}}, {"calloc", {ptr, sizes, 2}},
       {"aligned_alloc", {ptr, sizes, 2}}, {"realloc", {ptr, resize, 2}},
@@ -281,6 +283,19 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"memcmp", {i32, compare, 3}}, {"memcpy", {ptr, copy, 3}},
       {"memmove", {ptr, copy, 3}}, {"memset", {ptr, fill, 3}},
       {"strcpy", {str, string_copy, 2}}, {"strncpy", {str, string_copy, 3}},
+      // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): a verified
+      // B __Znwm returns a pointer. Keep the object and metadata types
+      // opaque, preserving the extra indirection of weak/strong slots.
+      {"__ZdlPv", {CType::void_t(), resize, 1}}, {"__ZdaPv", {CType::void_t(), resize, 1}},
+      {"__Znwm", {ptr, sizes, 1}}, {"__Znam", {ptr, sizes, 1}},
+      {"_objc_storeStrong", {CType::void_t(), object_slot, 2}},
+      {"_objc_loadWeakRetained", {ptr, object_slot, 1}},
+      {"_objc_release", {CType::void_t(), resize, 1}},
+      {"_objc_retain", {ptr, resize, 1}}, {"_objc_retainBlock", {ptr, resize, 1}},
+      {"_objc_autoreleaseReturnValue", {ptr, resize, 1}},
+      {"___stack_chk_fail", {CType::void_t(), nullptr, 0}},
+      {"_swift_bridgeObjectRelease", {CType::void_t(), resize, 1}},
+      {"_swift_getWitnessTable", {cptr, witness, 3}},
   };
   for (const auto& entry : signatures) {
     if (entry.name != name) continue;
@@ -11340,11 +11355,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // #10016, idx 3253, test_recursive_void_gp_use: BL self; B external
   // consumes X0 after a void call. Preserve the call once, then label its
   // unknown register state. Assigning a void expression produces invalid C.
-  auto void_self_gp_use = [&](uint32_t id) {
+  auto void_call_gp_use = [&](uint32_t id) {
     const IrInst& call = input.insts[id];
-    return call.op == OP_CALL && call.reg_class == REG_CLASS_GP && lctx.self_addr_known &&
-           call.imm == lctx.self_addr && materialized[id] && use_counts[id] &&
-           function_returns_void(input, config);
+    if (call.op != OP_CALL || call.reg_class != REG_CLASS_GP || !materialized[id] || !use_counts[id])
+      return false;
+    if (lctx.self_addr_known && call.imm == lctx.self_addr) return function_returns_void(input, config);
+    // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): BL
+    // _objc_release; B _objc_autoreleaseReturnValue reads unknown X0.
+    // Keep the side effect and never assign the void call to a temporary.
+    const auto* site = find_call_site(input.call_abi, id);
+    return site && site->library_proto && site->ret_declared && !site->proto_inferred &&
+           !site->callee_inferred && site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
   };
   uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!sblocks || !blk_stmt_counts) {
@@ -11373,7 +11394,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                call_ret_plans->get(i).kind != kRetPlanSingleFp &&
                call_ret_plans->get(i).kind != kRetPlanVec128) {
       blk_stmt_counts[ins.block] += 1u + static_cast<uint32_t>(call_ret_plans->get(i).piece_count);
-    } else if (void_self_gp_use(i)) {
+    } else if (void_call_gp_use(i)) {
       blk_stmt_counts[ins.block] += 2u;
     } else {
       ++blk_stmt_counts[ins.block];
@@ -11910,7 +11931,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           call_e->type = type;
         }
         CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
-        if (void_self_gp_use(i)) {
+        if (void_call_gp_use(i)) {
           blk_stmts[b][blk_stmt_written[b]++] = builder.make_expr_stmt(call_e, ins.pc, b);
           call_e = lctx.unknown_post_call_gp(ins.pc, 0u, ins.pc, b);
         }

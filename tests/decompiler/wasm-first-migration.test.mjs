@@ -1280,3 +1280,159 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   noProof(run([])); // A raw callback alone cannot establish the image mapping.
   assert.equal(reads, 1);
 });
+
+// REG-MACHO-DELETE-BIND. One linked ARM64 text page, a constant data
+// page and a link-edit page. Offsets in this image are relative to __TEXT.
+function deleteImportFixture({weak = false, stripped = false} = {}) {
+  const base = 0x100000000n;
+  const fileBytes = new Uint8Array(0xc000);
+  const view = new DataView(fileBytes.buffer);
+  const u16 = (p, n) => view.setUint16(p, n, true);
+  const u32 = (p, n) => view.setUint32(p, n, true);
+  const u64 = (p, n) => view.setBigUint64(p, BigInt(n), true);
+  const ascii = (p, s) => fileBytes.set(Buffer.from(s + '\0'), p);
+  const put = (p, values) => values.forEach((v, i) => u32(p + 4 * i, v));
+  const sections = [];
+  let cmd = 32;
+  function segment(name, offset, prot, entries, flags = 0) {
+    const size = 72 + 80 * entries.length;
+    put(cmd, [0x19, size]); // LC_SEGMENT_64
+    ascii(cmd + 8, name);
+    u64(cmd + 24, base + BigInt(offset));
+    u64(cmd + 32, 0x4000);
+    u64(cmd + 40, offset);
+    u64(cmd + 48, 0x4000);
+    put(cmd + 56, [prot, prot, entries.length, flags]);
+    let p = cmd + 72;
+    for (const [section, fileOffset, length, attr, stride = 0] of entries) {
+      const vmAddr = base + BigInt(fileOffset);
+      ascii(p, section);
+      ascii(p + 16, name);
+      u64(p + 32, vmAddr);
+      u64(p + 40, length);
+      put(p + 48, [fileOffset, prot === 5 ? 2 : 3, 0, 0, attr, 0, stride]);
+      sections.push({name:name + ',' + section, vmAddr, fileOffset, size:length, exec:prot === 5});
+      p += 80;
+    }
+    cmd += size;
+  }
+  const stubHeader = cmd + 72 + 80;
+  segment('__TEXT', 0, 5, [
+    ['__text', 0x1000, 8, 0x80000400],
+    ['__stubs', 0x2000, 12, 0x80000408, 12],
+  ]);
+  const gotHeader = cmd + 72;
+  segment('__DATA_CONST', 0x4000, 3, [['__got', 0x4100, 16, 6]], 0x10);
+  u32(gotHeader + 68, 1); // reserved1, first indirect symbol index for __got
+  segment('__LINKEDIT', 0x8000, 1, []);
+  const dylib = cmd + 24;
+  put(cmd, [0xc, 56, 24]); // LC_LOAD_DYLIB, ordinal 1
+  ascii(dylib, '/usr/lib/libc++.1.dylib');
+  cmd += 56;
+  const fixups = 0x8000;
+  put(cmd, [0x80000034, 16, fixups, 96]); // LC_DYLD_CHAINED_FIXUPS
+  cmd += 16;
+  const symtab = cmd, dysymtab = cmd + 24;
+  const nlist = 0x8100, strings = 0x8140, indirect = 0x8180;
+  if (weak) {
+    put(cmd, [2, 24, nlist, 1, strings, 16]); // LC_SYMTAB
+    cmd += 24;
+    put(cmd, [0xb, 80, 0, 0, 0, 0, 0, 1]); // LC_DYSYMTAB, one undefined symbol
+    put(cmd + 56, [indirect, 3]);
+    cmd += 80;
+    put(nlist, [1, 0x01000001]); // N_UNDF | N_EXT, library ordinal 1
+    if (!stripped) ascii(strings + 1, '__ZdlPv');
+    put(indirect, [0, 0x80000000, 0]); // stub, local GOT entry, imported GOT entry
+  }
+  put(0, [0xfeedfacf, 0x0100000c, 0, 2, weak ? 7 : 5, cmd - 32, 0xa18085]); // MH_EXECUTE, MH_TWOLEVEL
+
+  const words = [0xf9400400, 0x140003ff]; // LDR X0, [X0,#8] then B stub
+  put(0x1000, words);
+  put(0x2000, [0xd0000010, 0xf9408610, 0xd61f0200]); // ADRP X16, GOT page / LDR X16,[X16,#0x108] / BR X16
+  put(fixups, [0, 32, 80, 84, 1, 1, 0]);
+  put(fixups + 32, [3, 0, 16, 0]); // segment 1 has chained fixups
+  const start = fixups + 48;
+  u32(start, 24);
+  u16(start + 4, 0x4000);
+  u16(start + 6, 6); // DYLD_CHAINED_PTR_64_OFFSET
+  u64(start + 8, 0x4000);
+  u16(start + 20, 1);
+  u16(start + 22, 0x100);
+  u64(0x4100, (2n << 51n) | 0x1000n); // next = 2 four-byte strides
+  u64(0x4108, 1n << 63n); // bind to import 0
+  u32(fixups + 80, (1 << 9) | (weak ? 0xfd : 1)); // symbol pool offset 1, weak lookup or library ordinal 1
+  ascii(fixups + 85, '__ZdlPv');
+  const run = extra => wasmDecompileArm64Function({
+    words, baseAddr:base + 0x1000n, funcName:'dispose', fileBytes, sections,
+    autoWasm:true, engineOnly:true, globalDataDisplay:true, allowGeneralObjcWasm:true, ...extra,
+  });
+  return {run, u16, u32, u64, ascii, dylib, fixups, start, stubHeader, gotHeader, symtab, dysymtab, nlist, strings, indirect};
+}
+
+test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a symbol callback', () => {
+  for (const options of [{}, {weak:true}, {weak:true, stripped:true}]) {
+    const result = deleteImportFixture(options).run();
+    assert.equal(result.partial, false, JSON.stringify(options));
+    assert.equal(result.completeness, 'complete');
+    assert.equal(result.lossFlags, 0);
+    assert.deepEqual(result.lossReasons, []);
+    assert.match(result.pseudocode, /extern void __ZdlPv\(void\*\);/);
+    assert.match(result.pseudocode, /void dispose\(uint64_t\* a1\)/);
+    assert.match(result.pseudocode, /\n\s+__ZdlPv\(\(void\*\)a1\[1\]\);/);
+  }
+});
+
+test('REG-MACHO-DELETE-BIND: an alias or incomplete binding cannot certify a tail call', () => {
+  const {run} = deleteImportFixture();
+  const named = run({userOverlayOpts:{notes:{names:new Map([['0x100002000', 'customRelease']])}}});
+  assert.match(named.pseudocode, /customRelease\(a1\[1\]\);/);
+  assert.equal(named.partial, true);
+  assert.equal(run({symbolFor:() => 'otherFunction'}).partial, true);
+  for (const [reason, mutate] of [
+    ['flat namespace', f => f.u32(24, 0xa18005)],
+    ['stale caller bytes', f => f.u32(0x1000, 0xf9400800)],
+    ['weak lookup without symbol tables', f => f.u32(f.fixups + 80, (1 << 9) | 0xfd)],
+    ['different library', f => f.ascii(f.dylib, '/usr/lib/other.dylib')],
+    ['wrong library ordinal', f => f.u32(f.fixups + 80, (1 << 9) | 2)],
+    ['wrong import ordinal', f => f.u64(0x4108, (1n << 63n) | 1n)],
+    ['binding addend', f => f.u64(0x4108, (1n << 63n) | (1n << 24n))],
+    ['reserved bit', f => f.u64(0x4108, (1n << 63n) | (1n << 32n))],
+    ['rebase instead of bind', f => f.u64(0x4108, 0x1000n)],
+    ['unrelated symbol', f => f.ascii(f.fixups + 85, '__ZdlPvx')],
+    ['not a stub section', f => f.u32(f.stubHeader + 64, 0x80000400)],
+    ['not a GOT section', f => f.u32(f.gotHeader + 64, 0)],
+    ['wrong branch register', f => f.u32(0x2008, 0xd61f0220)],
+    ['unreachable GOT slot', f => f.u64(0x4100, 0x1000n)],
+    ['no fixups on page', f => f.u16(f.start + 22, 0xffff)],
+    ['chain escapes page', f => f.u64(0x4108, (1n << 63n) | (0xfffn << 51n))],
+  ]) {
+    const fixture = deleteImportFixture();
+    mutate(fixture);
+    const result = fixture.run();
+    assert.equal(result.partial, true, reason);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'), reason);
+  }
+});
+
+test('REG-MACHO-DELETE-BIND: weak lookup requires matching indirect symbols and an undefined libc++ import', () => {
+  for (const [reason, mutate] of [
+    ['flat lookup ordinal', f => f.u32(f.fixups + 80, (1 << 9) | 0xfe)],
+    ['local stub', f => f.u32(f.indirect, 0x80000000)],
+    ['local GOT slot', f => f.u32(f.indirect + 8, 0x80000000)],
+    ['distinct indirect symbols with identical names', f => {
+      f.u32(f.symtab + 12, 2);
+      f.u32(f.dysymtab + 28, 2);
+      f.u32(f.nlist + 16, 1);
+      f.u32(f.nlist + 20, 0x01000001);
+      f.u32(f.indirect + 8, 1);
+    }],
+    ['wrong GOT start index', f => f.u32(f.gotHeader + 68, 0)],
+    ['defined in image', f => f.u32(f.nlist + 4, 0x0100010f)],
+    ['wrong library ordinal', f => f.u16(f.nlist + 6, 0x0200)],
+    ['conflicting nlist name', f => f.ascii(f.strings + 1, '__ZdaPv')],
+  ]) {
+    const fixture = deleteImportFixture({weak:true});
+    mutate(fixture);
+    assert.equal(fixture.run().partial, true, reason);
+  }
+});

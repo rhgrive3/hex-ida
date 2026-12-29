@@ -984,6 +984,130 @@ static void test_import_tail_returns() {
   }
 }
 
+// REG-MACHO-IMPORT-RETURN: a verified Mach-O symbol supplies the ABI for
+// BL and B. A caller's fallback arity or the same user label cannot do so.
+static void test_verified_macho_imports() {
+  const uint32_t tail[] = {0x14000040u};
+  const uint32_t local[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  const uint32_t chain[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, 0x1400007du};
+  const struct {
+    const char* name;
+    const char* result;
+    const char* params;
+  } cases[] = {
+      {"__ZdlPv", "void", "void*"},
+      {"__ZdaPv", "void", "void*"},
+      {"__Znwm", "void*", "__SIZE_TYPE__"},
+      {"__Znam", "void*", "__SIZE_TYPE__"},
+      {"_objc_storeStrong", "void", "void**, void*"},
+      {"_objc_retain", "void*", "void*"},
+      {"_objc_release", "void", "void*"},
+      {"_objc_loadWeakRetained", "void*", "void**"},
+      {"_objc_autoreleaseReturnValue", "void*", "void*"},
+      {"_objc_retainBlock", "void*", "void*"},
+      {"___stack_chk_fail", "void", "void"},
+      {"_swift_bridgeObjectRelease", "void", "void*"},
+      {"_swift_getWitnessTable", "const void*", "const void*, const void*, const void* const*"},
+  };
+  constexpr uint8_t fallback = 2u, verified = fallback | 4u, label = 0xffu;
+  for (const auto& c : cases) {
+    for (uint8_t flags : {verified, fallback, label}) {
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      user->reset();
+      CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+      if (flags != label) CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, flags, nullptr, 0u) == HEX_OK);
+      constexpr char follow[] = "_objc_autoreleaseReturnValue";
+      CHECK(user->add_name(kBase + 0x200u, follow, sizeof(follow) - 1u) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 0x200u, 0u, 9u, verified, nullptr, 0u) == HEX_OK);
+      for (const auto* words : {tail, local, chain}) {
+        if (flags != verified && words != tail) continue;
+        if (words == chain && std::strcmp(c.name, "_objc_retainBlock") &&
+            std::strcmp(c.name, "_objc_release")) continue;
+        hex::Arena emit, scratch;
+        emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+        scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+        hex::decompiler::DecompSession session{};
+        session.emit = &emit;
+        session.scratch = &scratch;
+        session.uctx = user.get();
+        CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+            session, words, words == tail ? 1u : 4u, kBase, "wrapper", 7u) == HEX_OK);
+        const auto& result = session.result;
+        const auto* body = body_text(result.text);
+        CHECK(body && std::strstr(body, c.name));
+        if (flags != verified) {
+          CHECK(result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+          CHECK(!std::strstr(body, "return "));
+          continue;
+        }
+        const auto decl = std::string("extern ") + c.result + " " + c.name + "(" + c.params + ");";
+        CHECK(str_contains(result.text, result.text_len, decl.c_str()));
+        if (words == chain && !std::strcmp(c.name, "_objc_release")) {
+          // X0 after a void call is unknown. Do not cast void to a pointer.
+          CHECK(result.loss_flags & HEX_DECOMP_LOSS_POST_CALL_VALUE);
+          CHECK(std::strstr(body, "__hex_unknown_post_call_x("));
+          continue;
+        }
+        CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+        CHECK(str_contains(result.text, result.text_len, (std::string("\n") + c.result + " wrapper(").c_str()));
+        CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
+      }
+    }
+  }
+}
+
+// REG-MACHO-VOID-EXIT: CBZ X1 skips a delete call. The other exit
+// leaves X0 untouched, or merges it with the residue of BL delete.
+static void test_verified_void_exits() {
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu, ret = 0xd65f03c0u;
+  const uint32_t tail[] = {0xb4000041u, ret, 0x1400003eu};
+  const uint32_t both[] = {0xb40000c1u, 0xb4000082u, save, enc_bl(61), restore, ret, 0x1400003au};
+  const uint32_t joined[] = {save, 0xb4000041u, enc_bl(62), restore, ret};
+  const uint32_t assigned[] = {save, 0xb4000061u, enc_bl(62), enc_movz_x(0u, 7u), restore, ret};
+  const struct {
+    const uint32_t* words;
+    uint32_t count;
+    const char* name;
+    uint8_t flags;
+    bool is_void;
+  } cases[] = {
+      {both, 7u, "__ZdlPv", 6u, true},
+      {tail, 3u, "__ZdlPv", 6u, true},
+      {joined, 5u, "__ZdaPv", 6u, true},
+      {joined, 5u, "__ZdlPv", 2u, false},
+      {joined, 5u, "__Znwm", 6u, false},
+      {assigned, 6u, "__ZdaPv", 6u, false},
+  };
+  for (const auto& c : cases) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, c.flags, nullptr, 0u) == HEX_OK);
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& res = session.result;
+    const auto* body = body_text(res.text);
+    CHECK(body && std::strstr(body, c.name));
+    CHECK(str_contains(res.text, res.text_len, "\nvoid wrapper(") == c.is_void);
+    if (c.is_void) {
+      CHECK(res.loss_flags == HEX_DECOMP_LOSS_NONE);
+      CHECK(!std::strstr(body, "return "));
+      CHECK(!std::strstr(body, "__hex_unknown_post_call_x"));
+    } else if (c.words == assigned) {
+      CHECK(std::strstr(body, " = 7;"));
+    } else {
+      CHECK(std::strstr(body, "return "));
+    }
+  }
+}
+
 // REG-MIXED-TAIL-RETURN: CBZ X3 selects a local BL + epilogue + RET or
 // an external B. All exits must agree before replacing the X0 carrier.
 static void test_mixed_tail_returns() {
@@ -10573,6 +10697,8 @@ int main() {
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
   test_mixed_tail_returns();
+  test_verified_macho_imports();
+  test_verified_void_exits();
   test_import_tail_returns();
   test_explicit_direct_tail_return_only();
   test_verified_bl_returns();

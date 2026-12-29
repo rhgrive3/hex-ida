@@ -1,4 +1,5 @@
 #include "engine_runtime.hpp"
+#include "decompiler/ir/macho_display_imports.hpp"
 #include "core/page_broker.hpp"
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/decomp_session.hpp"
@@ -588,6 +589,83 @@ static bool live_display_input(const void* ptr, uint32_t size) {
   const uintptr_t start = reinterpret_cast<uintptr_t>(g_scratch_arena.base());
   const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
   return ptr && p >= start && size <= g_scratch_arena.used() && p - start <= g_scratch_arena.used() - size;
+}
+
+using MachoImports = hex::decompiler::ir::MachoDisplayImports;
+static constexpr uint32_t kMachoTargets = 32;
+static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uint64_t base,
+                                      const uint8_t* header, uint32_t file_size, MachoImports::Row* rows) {
+  const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
+  if (!count || count > HEX_ENGINE_MAX_DECOMP_WORDS || (base & 3) ||
+      (reinterpret_cast<uintptr_t>(words) & 3) || !live_display_input(words, 4 * count) ||
+      !live_display_input(header, head)) return 0;
+  uint64_t targets[kMachoTargets + 1];
+  const auto n = hex::decompiler::ir::collect_arm64_direct_targets(words, count, base, targets, kMachoTargets + 1);
+  if (n > kMachoTargets) return 0;
+  for (uint32_t i = 0; i < n; ++i) rows[i].target = targets[i];
+  return n;
+}
+
+HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
+uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, void* ranges) {
+  ensure_initialized();
+  MachoImports::Row rows[kMachoTargets]{};
+  MachoImports::Range plan[MachoImports::Parts]{};
+  if (!live_display_input(ranges, sizeof(plan))) return 0;
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  const auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  if (size) hex::mem_copy(ranges, plan, sizeof(plan));
+  return size;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_macho_display")
+HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32_t count, uint64_t base,
+    const char* name, uint32_t name_len, uint32_t flags, const uint8_t* header, uint32_t file_size,
+    const uint8_t* payload, uint32_t payload_size) {
+  ensure_initialized();
+  const auto emit = [&]() { return hex_engine_decompile_arm64(words, count, base, name, name_len, flags); };
+  if (flags & (HEX_EMIT_FLAG_RECOMPILE_C | HEX_EMIT_FLAG_SWIFT_ABI) ||
+      !payload_size || !live_display_input(payload, payload_size)) return emit();
+  MachoImports imports;
+  MachoImports::Row rows[kMachoTargets]{};
+  MachoImports::Range plan[MachoImports::Parts]{};
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size)) return emit();
+
+  // REG-MACHO-DELETE-BIND: neither a user alias nor a stale symbol callback
+  // may inherit an import's type. Never replace a declared prototype.
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  const auto names = ctx.name_count, protos = ctx.call_proto_count;
+  hex::decompiler::CallProtoEntry saved[kMachoTargets]{};
+  uint32_t indices[kMachoTargets]{}, changed = 0;
+  constexpr uint8_t inferred = 2, verified = 4;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto* old = ctx.lookup_name(rows[i].target);
+    if (old && hex::StringView(old) != imports.symbol(rows[i])) return emit();
+    if (const auto* p = ctx.lookup_call_proto(rows[i].target)) {
+      if (p->proto_flags != inferred || p->leaf_evidence) return emit();
+      indices[changed] = uint32_t(p - ctx.call_protos);
+      saved[changed++] = *p;
+    }
+  }
+  bool installed = true;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto sym = imports.symbol(rows[i]);
+    const auto va = rows[i].target;
+    if ((!ctx.lookup_name(va) && ctx.add_name(va, sym.data(), sym.size()) != HEX_OK) ||
+        ctx.add_call_proto(va, 0, 9, inferred | verified, nullptr, 0) != HEX_OK) {
+      installed = false;
+      break;
+    }
+  }
+  // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
+  // A rejected refinement must leave the original partial display intact.
+  const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
+  ctx.name_count = names;
+  ctx.call_proto_count = protos;
+  for (uint32_t i = 0; i < changed; ++i) ctx.call_protos[indices[i]] = saved[i];
+  return status == HEX_OK ? status : emit();
 }
 
 // Filter provisional (VA, byte count including NUL) pairs against whole

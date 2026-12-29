@@ -116,6 +116,17 @@ HexStatus hex_engine_decompile_arm64(
     uint32_t func_name_len,
     uint32_t emit_flags);
 
+// Bounded two-pass import evidence for ARM64 display. Six offset/size
+// pairs in file order of the request (not necessarily physical file order).
+HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
+uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, void* ranges);
+
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_macho_display")
+HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32_t count, uint64_t base,
+    const char* name, uint32_t name_len, uint32_t flags, const uint8_t* header, uint32_t file_size,
+    const uint8_t* payload, uint32_t payload_size);
+
 // Filter provisional (VA, byte count including NUL) pairs against whole
 // records of one symbol or relocation table. Zero length means rejected.
 HEX_WASM_EXPORT("hex_engine_elf_display_filter")

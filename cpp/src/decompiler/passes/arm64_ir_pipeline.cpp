@@ -663,6 +663,19 @@ bool resolve_known_library_call_proto(
   if (!sym_name || sym_name[0] == '\0' || !out) return false;
   const LibraryName name = normalize_library_name(sym_name);
   const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(name);
+  // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): B
+  // _objc_retainBlock forwards an object in X0. Only a verified import
+  // with the exact Mach-O spelling supplies the missing prototype.
+  // swiftlang/swift include/swift/Runtime/Metadata.h declares the C
+  // runtime entry swift_getWitnessTable with three pointer parameters.
+  if (!ks && verified_import) {
+    using namespace hex_known_sigs;
+    static constexpr KnownSig block{"objc_retainBlock", 16u, RET_PTR, 2u, 1u, {PK_PTR}};
+    static constexpr KnownSig witness{"swift_getWitnessTable", 21u, RET_PTR, 2u, 3u, {PK_PTR, PK_PTR, PK_PTR}};
+    const hex::StringView symbol(sym_name);
+    if (symbol == hex::StringView("_objc_retainBlock")) ks = &block;
+    if (symbol == hex::StringView("_swift_getWitnessTable")) ks = &witness;
+  }
   if (!ks) {
     if (!name.decorated && !verified_import) return false;
     auto equals = [&](const char* expected, uint32_t len) {

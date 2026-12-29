@@ -9064,6 +9064,35 @@ function arm64DisplayText(file, sections, base, words) {
   return text;
 }
 
+// REG-MACHO-DELETE-BIND (wasm-first-migration): copy bounded ranges only
+// after the engine has located the stubs. Do not copy the whole image,
+// retain views across scratch growth or run callbacks while pointers are live.
+function machoDisplayInput(ex, file, wordsPtr, count, base) {
+  if (typeof ex.hex_engine_macho_display_ranges !== 'function' ||
+      typeof ex.hex_engine_decompile_arm64_macho_display !== 'function' ||
+      file.length > 0xffffffff || file.buffer === ex.memory.buffer) return null;
+  const headBytes = Math.min(file.length, 65536);
+  const head = allocEngineScratch(ex, headBytes);
+  const plan = allocEngineScratch(ex, 6 * 8);
+  if (!head || !plan) return null;
+  new Uint8Array(ex.memory.buffer, head, headBytes).set(file.subarray(0, headBytes));
+  const size = ex.hex_engine_macho_display_ranges(wordsPtr, count, base, head, file.length, plan);
+  if (!(size > 0 && size <= 1024 * 1024)) return null;
+  const payload = allocEngineScratch(ex, size);
+  if (!payload) return null;
+  const data = new Uint8Array(ex.memory.buffer, payload, size);
+  const ranges = new DataView(ex.memory.buffer, plan, 6 * 8);
+  let pos = 0;
+  for (let i = 0; i < ranges.byteLength; i += 8) {
+    const offset = ranges.getUint32(i, true);
+    const bytes = ranges.getUint32(i + 4, true);
+    if (offset + bytes > file.length || pos + bytes > size) return null;
+    data.set(file.subarray(offset, offset + bytes), pos);
+    pos += bytes;
+  }
+  return pos === size ? { head, payload, size } : null;
+}
+
 function* directArm64Targets(words, base) {
   const end = base + BigInt(words.length) * 4n;
   for (let i = 0; i < words.length; ++i) {
@@ -9567,9 +9596,14 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
           }
         }
       }
-      status = imagePtr
-        ? ex.hex_engine_decompile_arm64_elf_display(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags, imagePtr, fileBytes.length)
-        : ex.hex_engine_decompile_arm64(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags);
+      const macho = displayText && !mappedBodies.length && !renamed
+        ? machoDisplayInput(ex, fileBytes, wordsPtr, count, BigInt(baseAddr)) : null;
+      status = macho
+        ? ex.hex_engine_decompile_arm64_macho_display(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len,
+            emitFlags, macho.head, fileBytes.length, macho.payload, macho.size)
+        : imagePtr
+          ? ex.hex_engine_decompile_arm64_elf_display(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags, imagePtr, fileBytes.length)
+          : ex.hex_engine_decompile_arm64(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags);
       // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): 8193 words
       // exceed the engine limit. Preserve its failure without trying a JS alias.
       if (status !== HEX_OK && !autoWasm && allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
