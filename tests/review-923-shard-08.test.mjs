@@ -229,6 +229,8 @@ test('P1-S04-016: candidate-authority fails closed on null completeness, NaN una
 test('P1-S10-009: routeIntent matches Japanese SOV prompts', () => {
   assert.equal(routeIntent('ダメージ計算の関数を探して'), 'find-function');
   assert.equal(routeIntent('HPを増やす処理を特定して'), 'find-behaviour');
+  assert.equal(routeIntent('HPを増やすメソッドを特定して'), 'find-function');
+  assert.equal(routeIntent('関数内でHPを増やす処理を探して'), 'find-behaviour');
 });
 
 test('P1-S13-020: materializeCompactFunctionSet handles mixed string/BigInt addresses', () => {
@@ -251,10 +253,15 @@ test('P1-S14-022: RuntimeMemoryMap.loadAll is atomic on overlap and createSandbo
   ]));
   assert.equal(map.regions.length, 1);
 
-  assert.throws(() => createSandboxMemoryMap({
-    maxRegions: 3,
-    globals: [{ start: 0x300000000000n, size: 0x100, permissions: 'rw' }],
-  }));
+  // #8983 bounds caller regions separately. The finished map counts the
+  // three built-ins as well, including when globals and mappings are mixed.
+  const globals = [{ start: 0x300000000000n, size: 0x100, permissions: 'rw' }];
+  const mappings = [1n, 2n, 3n].map(i => ({ ...globals[0], start: globals[0].start + i * 0x100n }));
+  const sandbox = createSandboxMemoryMap({ maxRegions: 3, globals, mappings: mappings.slice(0, 2) });
+  assert.equal(sandbox.regions.length, 6);
+  assert.equal(sandbox.maxRegions, 6);
+  assert.throws(() => sandbox.loadAll([new MemoryRegion(mappings[2])]), { code: 'region-limit' });
+  assert.throws(() => createSandboxMemoryMap({ maxRegions: 3, globals, mappings }), { code: 'region-limit' });
 });
 
 test('P1-S02-032: ScanWorkerPool.cancelEpoch(NaN) throws TypeError', () => {

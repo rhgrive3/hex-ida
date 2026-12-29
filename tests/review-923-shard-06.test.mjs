@@ -208,6 +208,10 @@ test('P2-S15-004 & P1-S15-023: Win64 conservative args unique indices, >8B padde
     { trivialForCalls: true },
   );
   assert.equal(paddedReturn.kind, 'indirect');
+  assert.equal(paddedReturn.pointeeBits, 96);
+  assert.equal(microsoftX64AggregateReturnDecision(
+    { bits: 64, layout: { bytes: 16 } }, { trivialForCalls: true },
+  ).kind, 'unknown');
 
   const nonStr = microsoftX64Abi.classifyEntryRegister(12345);
   assert.deepEqual(nonStr, { kind: 'incoming-register-state', reg: '' });

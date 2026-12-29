@@ -165,10 +165,10 @@ export function groupSites(list, program, fields, className) {
   const byFunc = new Map();
 
   for (const s of list || []) {
-    // REG-PINPOINT-PARTIAL-PROGRAM (tests/run.js, "形から場所を特定できる"): a
-    // caller may supply only functionRange. An unknown owner keeps the write
-    // as its own row; it must not end the whole search.
-    const fn = program?.functionStartOf?.(s.addr) ?? null;
+    // REG-LOCATION-RANGE-ONLY (tests/location-write-site.test.mjs): a range
+    // for a known start cannot identify the function containing 0x1010.
+    // Keep each site separate when the caller only supplies functionRange.
+    const fn = typeof program?.functionStartOf === 'function' ? program.functionStartOf(s.addr) : null;
     const key = fn != null ? fn.toString() : 's' + s.addr.toString();
     if (!byFunc.has(key)) {
       const owner = fn != null && fields ? fields.ownerOf(fn) : null;

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 import {
@@ -624,7 +627,9 @@ test('Lane 5: arm64_ptr_array_pass stack_buf[N] element-typed indexing positive 
     '    uint32_t v4 = *(uint32_t *)((uintptr_t)stack_buf + (idx << 2));',
     '    uint64 v5 = *(uint64 *)((uintptr_t)stack_buf + ((a & 7) << 3));',
     '    uint32_t v6 = *(uint32_t *)((uintptr_t)stack_buf + ((a & 7) << 3));',
-    '    return (uint64)v0 + v1 + (uint64)v2 + (uint64)v3 + (uint64)v4 + v5 + (uint64)v6;',
+    '    uint64 v7 = *(uint64 *)((uintptr_t)stack_buf + ((uint64)(a & 7) << 3));',
+    '    uint32_t v8 = *(uint32_t *)((uintptr_t)stack_buf + ((uint64)(a & 7) << 3));',
+    '    return (uint64)v0 + v1 + (uint64)v2 + (uint64)v3 + (uint64)v4 + v5 + (uint64)v6 + v7 + (uint64)v8;',
     '}',
   ].join('\n');
 
@@ -635,8 +640,13 @@ test('Lane 5: arm64_ptr_array_pass stack_buf[N] element-typed indexing positive 
   assert.match(outPos, /\(\(int64_t \*\)stack_buf\)\[1\]/, 'int64_t must preserve ((int64_t *)stack_buf)[1] cast');
   assert.match(outPos, /\(\(uint32_t \*\)stack_buf\)\[3\]/, '*(uint32_t *)((uintptr_t)stack_buf + 12) -> ((uint32_t *)stack_buf)[3]');
   assert.match(outPos, /\(\(uint32_t \*\)stack_buf\)\[idx\]/, '*(uint32_t *)((uintptr_t)stack_buf + (idx << 2)) -> ((uint32_t *)stack_buf)[idx]');
-  assert.match(outPos, /stack_buf\[\(a & 7\)\]|stack_buf\[a & 7\]/, '((a & 7) << 3) must preserve operator precedence');
-  assert.match(outPos, /\(\(uint32_t \*\)stack_buf\)\[\(a & 7\) << 1\]/, 'rem=1 shift MUST parenthesize (a & 7) << 1');
+  // #9993: compound indices lack the width provenance required for
+  // rescaling. The original byte address must retain the mask before shift.
+  assert.match(outPos, /uint64 v5 = \*\(uint64 \*\)\(\(uintptr_t\)stack_buf \+ \(\(a & 7\) << 3\)\);/);
+  assert.match(outPos, /uint32_t v6 = \*\(uint32_t \*\)\(\(uintptr_t\)stack_buf \+ \(\(a & 7\) << 3\)\);/);
+  // Explicit wide operands admit both forms, including the residual shift.
+  assert.match(outPos, /v7 = stack_buf\[\(uint64\)\(a & 7\)\];/);
+  assert.match(outPos, /v8 = \(\(uint32_t \*\)stack_buf\)\[\(\(uint64\)\(a & 7\)\) << 1\];/);
   compiledSnippets.push({
     label: 'lane5_pos',
     code: `#include <stdint.h>\ntypedef uint64_t uint64;\n${outPos}`,
@@ -683,7 +693,15 @@ test('Lane 6: dead pre-call store elimination positive & negative cases with C++
     '    return (int)t3;',
     '}',
   ];
-  const posOut = assertStyleParity('lane6_pos', posLines, { reexecutable: true });
+  // WASM inlines the single-use return temporary. Check the exact
+  // assignment chain before comparing the full result across engines.
+  const jsOut = idaStyleLines(posLines, { reexecutable: true, _engine: 'js' });
+  resetAllTelemetry();
+  const posOut = idaStyleLines(posLines, { reexecutable: true, _engine: 'wasm' });
+  assert.deepEqual(Object.keys(getFallbackCounts()).filter(k => k.startsWith('ida_style')), []);
+  assert.deepEqual(jsOut.lines.slice(4), ['    int r;', '', '    r = sink_call(a, 16);', '    return r;', '}']);
+  assert.deepEqual(posOut, { ...jsOut, lines: [...jsOut.lines.slice(0, 4), '    return sink_call(a, 16);', '}'] });
+  compiledSnippets.push({ label: 'lane6_pos_js', code: jsOut.lines.join('\n') });
   const posText = posOut.lines.join('\n');
   assert.doesNotMatch(posText, /\bt2\s*=\s*16\s*;/, 'zero-read pre-call store t2 = 16 must be eliminated');
   assert.doesNotMatch(posText, /\bt3\s*=\s*1\s*;/, 'straight-line overwritten pre-call store t3 = 1 must be eliminated');
@@ -743,8 +761,8 @@ test('Lane 6: dead pre-call store elimination positive & negative cases with C++
 // ---------------------------------------------------------------------------
 // Lane 7: Multi-line conditional tail-call epilogue emission
 // ---------------------------------------------------------------------------
-test('Lane 7: conditional tail-call epilogue emits sp restore on its own line and allows frame promotion', () => {
-  // ARM64 function hitting arm64_general_emit try_rule5 with __hex_stack_frame + conditional tail-call epilogue:
+test('Lane 7: conditional tail-call epilogue preserves the promoted frame slot', () => {
+  // #9903: the IR emitter represents the frame directly without raw SP updates.
   const baseAddr = 0x1000n;
   const words = [
     0xD100C3FF, // 0x1000: sub sp, sp, #48
@@ -770,16 +788,9 @@ test('Lane 7: conditional tail-call epilogue emits sp restore on its own line an
   });
   assert.ok(res && typeof res.pseudocode === 'string', 'expected WASM decompile output');
   const rawLines = res.pseudocode.split('\n');
-  assert.match(res.pseudocode, /__hex_stack_frame/, 'raw emitter output must exercise __hex_stack_frame');
-  // Single-line { ...; return ...; } blocks stay expandable by expand_one_liners;
-  // only unclosed multi-line glued `if (...) { ... sp = sp + 48; ...\nreturn 0; }` is forbidden:
-  for (const line of rawLines) {
-    assert.doesNotMatch(
-      line,
-      /\bif\s*\([^)]*\)\s*\{[^}]*\bsp\s*=\s*sp\s*\+\s*48\s*;[^}]*$/,
-      `sp restore must not be glued onto an unclosed multi-line if-header: ${line}`,
-    );
-  }
+  assert.match(res.pseudocode, /struct stack_frame \{[\s\S]*uint64_t local_20;/);
+  assert.match(res.pseudocode, /frame\.local_20 = a1;\s+if \(helper_fn\(&frame\.local_20\) == 0\) \{\n +return tail_target\(1\);\n +\}\s+return frame\.local_20;/);
+  assert.doesNotMatch(res.pseudocode, /\b(?:sp|__hex_stack_frame)\b/);
   const styled = assertStyleParity('lane7_cond_tail_epilogue', rawLines, { reexecutable: true });
   const styledText = styled.lines.join('\n');
   assert.doesNotMatch(styledText, /\blocal_buf\b/, 'never disguise stack buffer as local_buf');
@@ -819,9 +830,42 @@ test('Lane 7: conditional tail-call epilogue emits sp restore on its own line an
     '    }',
     '}',
   ];
-  const smStyled = assertStyleParity('lane7_sm_heap_shape', smLines, { reexecutable: true });
+  // Isolate promotion from the JS-only state-machine reduction.
+  const smStyled = assertStyleParity('lane7_sm_heap_shape', smLines, { reexecutable: true, structure: false });
   const smText = smStyled.lines.join('\n');
   assert.doesNotMatch(smText, /__hex_stack_frame/, 'state-machine multi-line conditional tail-call epilogue must promote frame');
+
+  // The full JS pipeline collapses the switch while WASM retains it. Run
+  // both outputs against the same return-value and side-effect oracle.
+  const dir = mkdtempSync(join(tmpdir(), 'hex-epilogue-'));
+  try {
+    const exe = join(dir, 'epilogue');
+    for (const _engine of ['js', 'wasm']) {
+      resetAllTelemetry();
+      const { lines } = idaStyleLines(smLines, { reexecutable: true, _engine });
+      const source = lines.join('\n');
+      assert.doesNotMatch(source, /__hex_stack_frame|\blocal_buf\b/);
+      assert.deepEqual(Object.keys(getFallbackCounts()).filter(k => k.startsWith('ida_style')), _engine === 'js' ? ['ida_style_full:wasm_disabled'] : []);
+      const test = `
+        #include <stdint.h>
+        #include <string.h>
+        static unsigned calls;
+        #define perror report_error
+        ${source}
+        void report_error(const char *s) { calls += strcmp(s, "err") ? 2 : 1; }
+        int main(void) {
+          if (lane7_sm_heap_shape(0) != 0 || calls != 1) return 1;
+          if (lane7_sm_heap_shape(UINT64_MAX) != UINT64_MAX || calls != 1) return 2;
+          return 0;
+        }`;
+      const build = spawnSync(findCCompiler(), ['-std=c11', '-Werror=int-conversion', '-xc', '-', '-o', exe],
+        { input: test, encoding: 'utf8' });
+      assert.equal(build.status, 0, build.stderr);
+      assert.equal(spawnSync(exe, [], { timeout: 5000 }).status, 0, _engine);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

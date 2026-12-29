@@ -12,7 +12,7 @@
 ## Test Registry (`G-REGISTERED`)
 
 - Registered tests: **5230** (unregistered baseline: **0**)
-- Known-failing (with deadlines): **97**
+- Known-failing (with deadlines): **0**
 - By owner: COMMON=3888, independent-verify=1, WO-1=309, WO-2=213, WO-3=65, WO-4=203, WO-5=549, x86-64-isa-oracle=2
 
 ## Assertion Strength (`G-STRENGTH`)

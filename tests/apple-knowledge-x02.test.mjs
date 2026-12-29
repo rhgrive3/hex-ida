@@ -17,6 +17,7 @@ import {
   parseChainedBindingSites,
   resolveMachOPointer,
 } from '../js/binary/macho-dyld.js';
+import { createMachOMetadataBudget } from '../js/binary/macho-budget.js';
 import { parseMachO } from '../js/binary/macho.js';
 import { machOImageAuthority } from '../js/binary/macho-core.js';
 import { ByteView } from '../js/binary/reader.js';
@@ -300,9 +301,9 @@ function chainedFixture(raw, pointerFormat, { dyldCache = null } = {}) {
     [2, { target: 0x2345n, stride: 4 }],
     [6, { target: 0x100002345n, stride: 4 }],
     [7, { target: 0x100002345n, stride: 4 }],
-    [9, { target: 0x100002345n, stride: 4 }],
+    [9, { target: 0x100002345n, stride: 8 }],
     [10, { target: 0x2345n, stride: 4 }],
-    [12, { target: 0x100002345n, stride: 4 }],
+    [12, { target: 0x100002345n, stride: 8 }],
   ]);
   for (const [format, expected] of expected64) {
     const decoded = decodeChainedPointer(0x2345n, format, 0x100000000n);
@@ -316,6 +317,13 @@ function chainedFixture(raw, pointerFormat, { dyldCache = null } = {}) {
   assert.equal(decodeChainedPointer(-1n, 2, 0n), null, 'negative raw words must be rejected');
   assert.equal(decodeChainedPointer({ valueOf() { throw new Error('must-not-run'); } }, 2, 0n), null, 'pointer words are never coerced');
   assert.equal(decodeChainedPointer(0x3fffffffn, 6, 0xffffffffffffffffn), null, 'base-plus-offset overflow must be rejected');
+
+  // REG-ARM64E-USERLAND-STRIDE (e67180356): dyld walks USERLAND and
+  // USERLAND24 in eight-byte units. With next=2 the second word is +16.
+  for (const format of [9, 12]) {
+    const { image } = chainedFixture((2n << 51n) | 0x2345n, format);
+    assert.deepEqual(chainedPointerSites(image).map(site => site.address), [0x2000n, 0x2010n]);
+  }
 
   const unresolvedCache = chainedFixture(0x2345n, 4);
   assert.equal(unresolvedCache.image.metadata.chainedFixups.bindingSitesComplete, false);
@@ -379,7 +387,8 @@ let authenticatedImage;
   view.setUint16(42, 2, true);
   view.setBigUint64(44, 0x1000n, true);
   view.setUint16(56, 1, true);
-  view.setUint16(58, 0x8000, true);
+  // #5388: page_start[0] refers to the first overflow word at pool index 1.
+  view.setUint16(58, 0x8001, true);
   view.setUint16(60, 0, true);
   view.setUint16(62, 0x8000, true);
   view.setBigUint64(0x100, 1n << 63n, true);
@@ -639,7 +648,12 @@ let signature;
     view.setBigUint64(record + 8, segmentOffset, true); view.setUint16(record + 20, 1, true); view.setUint16(record + 22, 0, true);
   }
   const budgetImage = imageFor();
-  parseChainedBindingSites(new ByteView(bytes), { offset: 0, size: 0x80 }, budgetImage, [], segments, { take: () => false });
+  // #8867: exhaust the real coverage scan, including its warning path.
+  const budget = createMachOMetadataBudget(budgetImage, { limits: { operations: 0 } });
+  const incomplete = parseChainedBindingSites(new ByteView(bytes), { offset: 0, size: 0x80 }, budgetImage, [], segments, budget);
+  assert.equal(budget.stopped, true);
+  assert.equal(incomplete.bindingSitesComplete, false);
+  assert.match(incomplete.bindingSiteReasons.join('\n'), /coverage exceeded the shared metadata budget/);
   assert.equal(resolveMachOPointer(budgetImage, 0x2000n, { address: 0x3000n }), null, 'later segment stays loader-owned after an earlier budget exit');
 
   const shortenedBytes = new Uint8Array(0x2200);

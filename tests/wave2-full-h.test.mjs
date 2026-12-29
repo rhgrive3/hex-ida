@@ -51,12 +51,13 @@ function buildJvmAllocImage(bytecode, { maxStack = 6, maxLocals = 4, descriptor 
 // 1. [P1] JVM iinc (0x84) does not shift stackCategories / stackFacts
 // ============================================================================
 test('[W2-H-1a][P1] JVM iinc is stack-neutral and does not shift stackFacts before invokespecial <init>', () => {
-  // new pkg/Box (#4), dup, iinc local0 +1, invokespecial pkg/Box.<init>()V (#8), areturn
+  // new pkg/Box (#4), dup, iinc local0 +1, invokespecial pkg/Box.<init>()V (#8), dup, pop, areturn
   const img = buildJvmAllocImage([
     0xbb, 0x00, 0x04,
     0x59,
     0x84, 0x00, 0x01,
     0xb7, 0x00, 0x08,
+    0x59, 0x57,
     0xb0,
   ]);
   const fn = liftJvmMethod(0, img);
@@ -75,7 +76,13 @@ test('[W2-H-1a][P1] JVM iinc is stack-neutral and does not shift stackFacts befo
     initBundle.callEffects[0]?.receiverAllocationId,
     newBundle.producedValues[0]?.allocationId,
   );
-  assert.equal(initBundle.producedValues[0]?.allocationState, 'initialized');
+  // JVMS §6.5: <init> returns void. Inspect the surviving alias via dup.
+  assert.deepEqual(initBundle.producedValues, []);
+  const copies = fn.bundles.filter((b) => b.mnemonic === 'dup');
+  assert.equal(copies.length, 2);
+  assert.equal(copies[0].producedValues[0].allocationState, 'uninitialized');
+  assert.equal(copies[1].consumedValues[0].allocationId, newBundle.producedValues[0].allocationId);
+  assert.equal(copies[1].producedValues[0].allocationState, 'initialized');
 });
 
 test('[W2-H-1b][P1] JVM iinc does not push onto stackCategories before pop2', () => {
@@ -210,7 +217,7 @@ test('[W2-H-4][P2] evaluateCapabilityRule omits undefined/null from targetEntity
 //    from operand stack height, stack type tracking, and value stack pushes
 // ============================================================================
 test('[W3-T4-1a][P1] lowerVMEffectsToSemanticIr keeps iinc stack-neutral in new/dup/iinc/invokespecial/areturn dataflow', () => {
-  // new pkg/Box (#4), dup, iinc local0 +1, invokespecial pkg/Box.<init>()V (#8), areturn
+  // new pkg/Box (#4), dup, iinc local0 +1, invokespecial pkg/Box.<init>()V (#8), dup, pop, areturn
   const img = buildJvmAllocImage([
     0xbb, 0x00, 0x04,
     0x59,

@@ -6,9 +6,27 @@ assert.throws(() => parseMetadataAuto(new Uint8Array(64), { budget:{ maxInputByt
 const source=fs.readFileSync('js/il2cpp.js','utf8');
 const chooser=source.slice(source.indexOf('function chooseLayout'),source.indexOf('function parseMetadataCommon'));
 assert.equal((chooser.match(/parseLayout\(/g)||[]).length,2);
-const tools=fs.readFileSync('js/tools.js','utf8');
+assert.match(fs.readFileSync('js/tools.js','utf8'), /import\('\.\/tools-base\.js'\)/);
+const tools=fs.readFileSync('js/tools-base.js','utf8');
 assert.match(tools,/f\.size > MAX_IL2CPP_METADATA_BYTES/);
-assert.ok(tools.indexOf('f.size > MAX_IL2CPP_METADATA_BYTES') < tools.indexOf('f.arrayBuffer()'));
+// #496/#8782: the picker now delegates materialization to a worker.
+assert.match(tools,/if \(f\.size > MAX_IL2CPP_METADATA_BYTES\) \{[^]*?return;\s*\}[^]*?await parseMetadataFileInWorker\(f,/);
+const previousSelf = globalThis.self;
+try {
+  let reply, reads = 0;
+  globalThis.self = {postMessage:message=>{reply=message;}};
+  await import('../js/il2cpp-worker.js');
+  const file = {size:33, async arrayBuffer(){ reads++; return new ArrayBuffer(32); }};
+  await self.onmessage({data:{id:1,t:'parse',file,maxInputBytes:32}});
+  assert.equal(reply.error.code,'IL2CPP_METADATA_BUDGET');
+  assert.equal(reads,0);
+  file.size = 32;
+  await self.onmessage({data:{id:2,t:'parse',file,maxInputBytes:32}});
+  assert.equal(reads,1);
+} finally {
+  if (previousSelf === undefined) delete globalThis.self;
+  else globalThis.self = previousSelf;
+}
 
 function fixture() {
   const exec=new Uint8Array(0x2000),data=new Uint8Array(0x4000),dv=new DataView(data.buffer);

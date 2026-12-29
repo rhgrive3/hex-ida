@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import {
+  getFallbackCount,
   initHexEngineWasmAsync,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
   wasmDecodeArm64Word,
 } from '../js/core/hex-engine-bridge.js';
+import { decodeRegUsage } from '../js/analysis/arm64-insn-bits.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 
 function assertValidC11(code, label) {
@@ -29,7 +31,7 @@ test('WASM 10-Swarm invariants: 0 external imports', async () => {
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'WASM must have 0 external imports');
 });
 
-test('WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL', async () => {
+test('WS-1: ARM64 IR and decoder — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL', async () => {
   await initHexEngineWasmAsync();
 
   // 1) ADD X0, X0, #1; LDR W0, [X0, W1, SXTW #2] = 0xB861D800; RET = 0xD65F03C0
@@ -39,7 +41,8 @@ test('WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1,
     funcName: 'fn_ldr_sxtw',
   });
   assert.ok(ldrSxtw?.pseudocode, 'LDR reg SXTW should decompile');
-  assert.match(ldrSxtw.pseudocode, /\(int32_t\)/, 'SXTW must sign-extend 32-bit index');
+  assert.match(ldrSxtw.pseudocode, /^uint32_t fn_ldr_sxtw\(int64_t a1, int32_t a2\)$/m);
+  assert.match(ldrSxtw.pseudocode, /\(uint64_t\)a1 \+ 1 \+ \(\(uint64_t\)a2 << 2\)/, 'extend signed W1 before scaling');
   assert.match(ldrSxtw.pseudocode, /(\*\s*4|<<\s*2)/, 'S=1 on 32-bit LDR must scale by 4 (<< 2)');
   assertValidC11(ldrSxtw.pseudocode, 'LDR reg SXTW');
 
@@ -50,7 +53,8 @@ test('WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1,
     funcName: 'fn_ldrsb_w',
   });
   assert.ok(ldrsbW?.pseudocode, 'LDRSB Wt should decompile');
-  assert.match(ldrsbW.pseudocode, /\(uint32_t\)\(int32_t\)/, 'LDRSB Wt must zero-extend signed 32-bit value into 64-bit reg');
+  assert.match(ldrsbW.pseudocode, /^uint32_t fn_ldrsb_w\(int8_t\* a1\)$/m);
+  assert.match(ldrsbW.pseudocode, /return \(int8_t\)a1\[1\];/, 'signed byte converted to unsigned W0');
   assertValidC11(ldrsbW.pseudocode, 'LDRSB Wt');
 
   // 3) ADD X0, X0, #1; SDIV W0, W0, W1 = 0x1AC10C00; RET = 0xD65F03C0
@@ -70,7 +74,7 @@ test('WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1,
     funcName: 'fn_rorv64',
   });
   assert.ok(rorv64?.pseudocode, 'RORV64 should decompile');
-  assert.equal((rorv64.lossFlags ?? 0) & 256, 0, 'RORV64 must not set kLossUnsupportedInsn');
+  assert.equal(rorv64.lossFlags, 0, 'RORV64 must not set kLossUnsupportedInsn');
   assert.match(rorv64.pseudocode, />>/, 'RORV64 should emit rotate right expression');
   assertValidC11(rorv64.pseudocode, 'RORV64');
 
@@ -81,29 +85,61 @@ test('WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1,
     funcName: 'fn_ldsmax',
   });
   assert.ok(ldsmax?.pseudocode, 'LDSMAX should decompile');
-  assert.equal((ldsmax.lossFlags ?? 0) & 256, 0, 'LDSMAX must not set kLossUnsupportedInsn');
-  assert.match(ldsmax.pseudocode, /int32_t/, 'LDSMAX 32-bit must use signed int32_t comparison');
+  assert.equal(ldsmax.lossFlags, 0, 'LDSMAX must not set kLossUnsupportedInsn');
+  assert.match(ldsmax.pseudocode, /\(int32_t\)__at_old_\d+ > \(int32_t\)__at_rhs_\d+/, 'LDSMAX 32-bit must use signed int32_t comparison');
   assertValidC11(ldsmax.pseudocode, 'LDSMAX');
 
   // 6) ADD X0, X0, #1; NEON MUL V0.4S, V1.4S, V17.S[0] (M=1, Rm=1 -> V17): 0x4F918020; RET
-  const neonMulV17 = wasmDecompileArm64Function({
-    words: [0x91000400, 0x4f918020, 0xd65f03c0],
-    baseAddr: 0x1000n,
-    funcName: 'fn_neon_mul_v17',
-  });
-  assert.ok(neonMulV17?.pseudocode, 'NEON MUL by-element V17 should decompile');
-  assert.match(neonMulV17.pseudocode, /\bq17\b/, 'sz==2 with M=1 must decode V17 (q17), not q1');
-  assertValidC11(neonMulV17.pseudocode, 'NEON MUL V17');
+  // #9903 retired the general emitter. The IR pipeline does not lower
+  // integer by-element MUL or SYSL. Require the exact unsupported status,
+  // and test their operands independently of decompiler availability.
+  function assertUnsupported(word, funcName) {
+    const reason = 'decompile:wasm_status_4'; // HEX_ERR_UNSUPPORTED
+    const before = getFallbackCount(reason);
+    const result = wasmDecompileArm64Function({
+      words: [0x91000400, word, 0xd65f03c0], baseAddr: 0x1000n, funcName,
+    });
+    assert.equal(result, null, funcName);
+    assert.equal(getFallbackCount(reason), before + 1, funcName);
+  }
+  for (const [word, rm] of [[0x4f918020, 17], [0x4f818020, 1]]) {
+    const d = wasmDecodeArm64Word(word, 0x1004n);
+    assert.deepEqual([d.word, d.rd, d.rn, d.rm], [word, 0, 1, rm]);
+    assertUnsupported(word, `fn_neon_mul_v${rm}`);
+  }
 
-  // 7) ADD X0, X0, #1; SYSL X0, #0, C0, C0, #0 = 0xD5280000; RET = 0xD65F03C0
-  const sysl = wasmDecompileArm64Function({
-    words: [0x91000400, 0xd5280000, 0xd65f03c0],
-    baseAddr: 0x1000n,
-    funcName: 'fn_sysl',
+  // Exercise both supported forms with a live store of the product:
+  // integer MUL V0.4S,V1.4S,V17.4S and FMUL V0.4S,V1.4S,V17.S[0].
+  for (const [word, expression] of [
+    [0x4eb19c20, '__hex_neon_tail_binop(100, 2, 1, fa2, in_v17, (unsigned __int128)0)'],
+    [0x4f919020, '__hex_neon_fp_elem(0, 32, 4, 0, fa2, in_v17, (unsigned __int128)0)'],
+  ]) {
+    const mul = wasmDecompileArm64Function({
+      words: [0x91000400, word, 0x3d800040, 0xd65f03c0], baseAddr: 0x1000n, funcName: 'fn_mul',
+    });
+    assert.equal(mul.lossFlags, 0);
+    assert.match(mul.pseudocode, /hex_vec128_t in_v17_q/);
+    assert.ok(mul.pseudocode.includes(`__hex_a64_store_q(a3, (unsigned __int128)${expression});`));
+    assertValidC11(mul.pseudocode, 'NEON multiply with V17');
+  }
+
+  // 7) SYSL writes Rt, whereas SYS reads it.
+  const sysl = wasmDecodeArm64Word(0xd5280000, 0x1004n);
+  assert.equal(sysl.mn, 'sysl');
+  assert.equal(sysl.ops, 'x0, #0, c0, c0, #0');
+  assert.equal(sysl.rd, 0);
+  for (const [word, read, write] of [[0xd5280000, 0, 1], [0xd5080000, 1, 0]]) {
+    const usage = decodeRegUsage(word);
+    assert.deepEqual([usage.gpRead, usage.gpWrite], [read, write]);
+    assertUnsupported(word, read ? 'fn_sys' : 'fn_sysl');
+  }
+  // A supported system hint (BTI C) leaves the previous X0 value intact.
+  const hint = wasmDecompileArm64Function({
+    words: [0x91000400, 0xd503245f, 0xd65f03c0], baseAddr: 0x1000n, funcName: 'fn_bti',
   });
-  assert.ok(sysl?.pseudocode, 'SYSL should decompile');
-  assert.equal((sysl.lossFlags ?? 0) & 256, 0, 'SYSL must not set kLossUnsupportedInsn');
-  assertValidC11(sysl.pseudocode, 'SYSL');
+  assert.equal(hint.lossFlags, 0);
+  assert.match(hint.pseudocode, /return a1 \+ 1;/);
+  assertValidC11(hint.pseudocode, 'BTI C');
 });
 
 test('WS-2 & WS-3: ARM64 IR pipeline SDIV64 guard & FP FCMP B.LT NaN-safe comparison', async () => {
@@ -139,7 +175,12 @@ test('WS-5: x86_64 decompiler — 32-bit IDIV, 64-bit/8-bit MUL, TEST+jle, AH hi
     funcName: 'fn_x86_idiv32',
   });
   assert.ok(idiv32?.pseudocode, 'x86_64 32-bit IDIV should decompile');
-  assert.match(idiv32.pseudocode, /0x8000000000000000ULL/, 'IDIV must use self-contained INT64_MIN literal');
+  // WS-5: the widened division covers INT64_MIN / -1 without C overflow.
+  // The architectural exception depends on the signed 32-bit quotient.
+  assert.match(idiv32.pseudocode, /__int128 __d = \(__int128\)\(int32\)\(\(uint32\)rcx\)/);
+  assert.match(idiv32.pseudocode, /__int128 __n = \(__int128\)\(int64\)\(\(\(\(uint64\)\(uint32\)rdx\) << 32\) \| \(uint64\)\(uint32\)rax\)/);
+  assert.match(idiv32.pseudocode, /if \(__d == 0\) __builtin_trap\(\); __int128 __q = __n \/ __d, __r = __n % __d;/);
+  assert.match(idiv32.pseudocode, /if \(__q < -\(__int128\)0x80000000LL \|\| __q > \(__int128\)0x7FFFFFFFLL\) __builtin_trap\(\);/);
   assertValidC11(idiv32.pseudocode, 'x86_64 32-bit IDIV');
 
   // 2) 64-bit MUL RSI + RET: 48 f7 e6 c3 (pure C11 split mul, no __uint128_t)
