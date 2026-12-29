@@ -13,3 +13,79 @@
 @import url("./controls.css") layer(base);
 @import url("./mobile.css") layer(base);
 @import url("./native.css");
+
+/* REG-IPAD-BUDGET (tests/ui/mobile-state.mjs). The native shell above is
+   unlayered. Keep hit boxes and the virtualizer's CSS metrics together here. */
+@supports not (height: 100dvh) {
+  :root { --ui-visual-height: 100vh; }
+}
+@media (any-pointer: coarse), (pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  :root {
+    --line-h: 44px !important;
+    --list-row-h: 44px;
+    --nt-bar-h: 48px;
+  }
+  .product-ui-ready :is(.app, .sheet, .menu, .dialog, .hex-popover, .hex-modal, .hex-drawer)
+  :is(button, [role="button"], summary, .tappable, .ui-command-result, .ui-command-center, .ui-nav-item,
+      input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"]), textarea, select):not(.ui-explorer-more.is-auto) {
+    min-height: 44px !important;
+    min-width: 44px !important;
+    touch-action: manipulation;
+  }
+  .product-ui-ready :is(input, textarea, select):not([type="checkbox"], [type="radio"]) {
+    font-size: 16px !important;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .product-ui-ready .viewport { touch-action: pan-y pinch-zoom; }
+  .product-ui-ready .viewport .rows { -webkit-user-select: none; user-select: none; }
+  .product-ui-ready .sheet-head { touch-action: pan-x pinch-zoom; }
+  .product-ui-ready .app .ui-explorer-content :is(.ui-row-star, .ui-star-btn) { opacity: 1 !important; }
+  .product-ui-ready .app .ui-explorer-content .ui-index-function .ui-row-star:not([hidden]) { display: inline-flex; }
+  .product-ui-ready .app :is(.ui-workspace-head, .ui-tab-rail, .ui-segment, .ui-segmented, .segmented, .nt-columns),
+  .product-ui-ready .sheet :is(.chips, .ui-segment, .ui-segmented) { min-height: 48px; }
+  .product-ui-ready .app .ui-tabs { padding-block: 2px; }
+  .product-ui-ready .app .ui-tab::after, .product-ui-ready .app .nt-column::after { inset-block: 0; }
+  .product-ui-ready .app .ui-code-toolbar { overflow-x: auto; }
+  .product-ui-ready .dialog { overflow-y: auto; }
+  .product-ui-ready .app .ui-command-results {
+    max-height: min(420px, calc(var(--ui-visual-height) - 72px - var(--ui-safe-top) - var(--ui-safe-bottom)));
+    overscroll-behavior: contain;
+  }
+  .product-ui-ready .menu { overflow: auto; overscroll-behavior: contain; }
+  .product-ui-ready .app { padding-top: var(--ui-safe-top); padding-left: var(--ui-safe-left); }
+  .product-ui-ready.ui-keyboard-open .app {
+    position: relative;
+    top: var(--ui-visual-top, 0px);
+  }
+  .product-ui-ready.ui-keyboard-open .app .ui-route-host { padding-bottom: 0; }
+  .product-ui-ready.ui-keyboard-open .app > .ui-bottom-nav { transform: none; pointer-events: auto; }
+  .product-ui-ready :is(.sheet, .hex-modal, .hex-drawer, .hex-popover, .dialog) {
+    --visible-top: calc(var(--ui-visual-top, 0px) + var(--ui-safe-top) + 8px);
+    --visible-space: calc(var(--ui-visual-height) - var(--ui-safe-top) - var(--ui-safe-bottom) - 16px);
+    max-height: var(--visible-space);
+    max-width: calc(100vw - var(--ui-safe-left) - var(--ui-safe-right));
+  }
+  .product-ui-ready :is(.hex-drawer, .hex-popover) { top: var(--visible-top); }
+  .product-ui-ready :is(.hex-modal, .dialog) { top: calc(var(--visible-top) + var(--visible-space) / 2); }
+  .product-ui-ready .sheet { bottom: var(--ui-keyboard-inset); }
+}
+@media (any-pointer: coarse) and (min-width: 700px), (min-width: 700px) and (max-width: 743.98px), (min-width: 700px) and (max-width: 999.98px) and (max-height: 499.98px) {
+  .product-ui-ready .sheet {
+    top: calc(var(--visible-top) + var(--visible-space) / 2);
+    bottom: auto;
+    transform: translate(-50%, -50%);
+  }
+}
+@media (any-pointer: coarse) and (min-width: 900px) {
+  .product-ui-ready .sheet.sheet-inspector:not(.sheet-form, .sheet-debugger, .full, .wide) {
+    top: var(--visible-top);
+    right: var(--ui-safe-right);
+    transform: none;
+  }
+}
+
+.graph-pages { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.graph-pages > .graphwrap { flex: 1 1 auto; min-height: 180px; }
+.graph-page-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 8px; }
+.graph-page-controls button { color: var(--nt-tint); background: none; border: 0; }

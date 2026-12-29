@@ -1,12 +1,98 @@
 /* Canonical CFG presentation seam.
- * Rendering/pan-zoom/call-graph behavior stays byte-for-byte in graphview-base.js.
- * Only the CFG adapter is overridden when a presentation-only Semantic-v2 model
+ * Pan and zoom stay in graphview-base.js. Large tablet graphs are paged
+ * before layout. The CFG adapter uses the presentation-only Semantic-v2 model when it
  * carries the canonical CFG. Edge truth comes from that CFG, never mnemonic
  * re-inference. */
-import { cfgGraph as legacyCfgGraph } from './graphview-base.js';
+import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
+import { cfgGraph as legacyCfgGraph, renderGraph as renderSvg } from './graphview-base.js';
 import { pick } from './i18n.js';
 
 export * from './graphview-base.js';
+
+// REG-IPAD-GRAPH (tests/ui/ipad-comfort.test.mjs): slicing just the nodes
+// would silently lose a jump from block 64 to 65. Pack whole edges with both
+// endpoints, repeating boundary nodes as needed. Include isolated nodes too.
+export function graphPages(nodes, edges, { graphNodes, graphEdges }) {
+  const remaining = new Set(nodes.map(node => node.id));
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const pages = [];
+  let ids = new Set();
+  let links = [];
+  const flush = () => {
+    if (ids.size) pages.push({ nodes: Array.from(ids, id => byId.get(id)), edges: links });
+    ids = new Set();
+    links = [];
+  };
+  for (const edge of edges) {
+    const { from, to } = edge;
+    if (!byId.has(from) || !byId.has(to)) continue;
+    const extra = Number(!ids.has(from)) + Number(to !== from && !ids.has(to));
+    if (ids.size + extra > graphNodes || links.length >= graphEdges) flush();
+    ids.add(from);
+    ids.add(to);
+    remaining.delete(from);
+    remaining.delete(to);
+    links.push(edge);
+  }
+  for (const id of remaining) {
+    if (ids.size >= graphNodes) flush();
+    ids.add(id);
+  }
+  flush();
+  return pages;
+}
+
+export function renderGraph(nodes, edges, opts) {
+  const profile = ipadMemoryProfile();
+  if (!profile || (nodes.length <= profile.graphNodes && edges.length <= profile.graphEdges)) {
+    return renderSvg(nodes, edges, opts);
+  }
+  const pages = graphPages(nodes, edges, profile);
+  const host = document.createElement('div');
+  host.className = 'graph-pages';
+  const bar = document.createElement('div');
+  bar.className = 'graph-page-controls';
+  const label = document.createElement('span');
+  label.setAttribute('aria-live', 'polite');
+  const previous = document.createElement('button');
+  const next = document.createElement('button');
+  previous.type = next.type = 'button';
+  previous.textContent = pick('前へ', 'Previous');
+  next.textContent = pick('次へ', 'Next');
+  bar.append(previous, label, next);
+  host.append(bar);
+  let index = 0;
+  let current = null;
+  const release = () => {
+    current?.dispose();
+    current?.remove();
+    current = null;
+  };
+  const show = page => {
+    release();
+    index = page;
+    const part = pages[index];
+    // Only the current page owns SVG or layout state. Page coordinates
+    // must never overwrite the saved view of a complete graph.
+    current = renderSvg(part.nodes, part.edges, { ...opts, viewKey: null });
+    host.append(current);
+    previous.disabled = index === 0;
+    next.disabled = index + 1 === pages.length;
+    label.textContent = pick('図の一部', 'Partial graph') + ' ' + (index + 1) + ' / ' + pages.length;
+  };
+  previous.onclick = () => show(index - 1);
+  next.onclick = () => show(index + 1);
+  if (!document.hidden && pages.length) show(index);
+  return Object.assign(host, {
+    releaseGraph: release,
+    restoreGraph() { if (!current && pages.length) show(index); },
+    dispose() {
+      release();
+      pages.length = 0;
+      previous.onclick = next.onclick = null;
+    },
+  });
+}
 
 function bigint(value) {
   if (value == null || typeof value === 'boolean') return null;

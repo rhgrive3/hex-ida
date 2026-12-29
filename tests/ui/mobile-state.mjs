@@ -153,6 +153,109 @@ async function testKeyboardFlows(page, engine, fn) {
   await closeSheets(page);
 }
 
+async function testTablet(browser, baseUrl) {
+  const context = await browser.newContext({
+    viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true,
+    userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+  });
+  try {
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(baseUrl);
+    await page.waitForFunction(() => !!window.__hexUi);
+    await openSample(page);
+    const fn = await firstFunction(page);
+    await page.evaluate(address => window.__hexUi.router.navigate('/code/' + address), fn);
+    await page.locator('.viewport .row').first().waitFor();
+    const measure = async (label, selectors) => {
+      const sizes = await page.evaluate(selectors => selectors.map(selector => {
+        const el = document.querySelector(selector);
+        const rect = el?.getBoundingClientRect();
+        return [selector, rect?.width, rect?.height];
+      }), selectors);
+      check('WebKit iPad ' + label, sizes.every(([,w,h]) => w >= 44 && h >= 44), JSON.stringify(sizes));
+    };
+    await measure('portrait targets', ['.ui-global-command', '.ui-more-button', '.ui-nav-item', '.viewport .row']);
+    const memory = await page.evaluate(async () => {
+      const { backend, viewer, _pseudocodeCache, __hexDecompileCache } = window.__app;
+      const { renderGraph } = await import('/js/graphview.js');
+      const nodes = Array.from({ length: 70 }, (_, id) => ({ id: String(id), title: String(id), lines: ['ret'] }));
+      const edges = nodes.slice(1).map((node, i) => ({ from: String(i), to: node.id, kind: 'jump' }));
+      const graph = renderGraph(nodes, edges, {});
+      document.getElementById('overlays').append(graph);
+      const count = () => graph.querySelectorAll('.g-node').length;
+      const first = count();
+      graph.querySelector('.graph-page-controls button:last-child').click();
+      const second = count();
+      const selected = viewer.selectedRow;
+      const rows = viewer.pool.length;
+      const limit = Math.ceil(viewer.vp.clientHeight / viewer.rowH) + 8;
+      for (let i = 0; i < 60; i++) {
+        _pseudocodeCache.set(i, 'text');
+        __hexDecompileCache.set(i, {});
+      }
+      const before = [_pseudocodeCache.size, __hexDecompileCache.size];
+      const pending = window.__app._listingWindow?.controller || new AbortController();
+      window.__app._listingWindow ??= { controller: pending };
+      window.dispatchEvent(new Event('pagehide'));
+      const hidden = [viewer.pool.length, count(), backend.cache.size, _pseudocodeCache.size, __hexDecompileCache.size,
+        Number(!pending.signal.aborted || window.__app._listingWindow !== null)];
+      window.dispatchEvent(new Event('pageshow'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const restored = viewer.pool.length > 0 && viewer.selectedRow === selected && count() === second;
+      graph.dispose();
+      graph.remove();
+      return { first, second, rows, limit, before, hidden, restored };
+    });
+    check('WebKit iPad bounds graph, rows and UI caches', memory.first === 64 && memory.second === 7 &&
+      memory.rows > 0 && memory.rows <= memory.limit && memory.before.join() === '24,4', JSON.stringify(memory));
+    check('WebKit iPad pagehide releases and pageshow restores', memory.hidden.every(n => n === 0) && memory.restored, JSON.stringify(memory));
+    await page.setViewportSize({ width: 1180, height: 820 });
+    await page.evaluate(async address => {
+      const { showRename } = await import('/js/tools.js');
+      showRename(window.__app, BigInt(address));
+    }, fn);
+    await page.locator('.sheet input').first().waitFor();
+    await measure('landscape targets', ['.sheet input', '.sheet-done']);
+    // REG-IPAD-KEYBOARD: a software keyboard can pan the origin while
+    // leaving the layout viewport (and therefore media queries) unchanged.
+    const visible = await page.evaluate(async () => {
+      const field = document.querySelector('.sheet input');
+      field.focus();
+      const vv = window.visualViewport;
+      Object.defineProperties(vv, {
+        height: { configurable: true, value: 320 },
+        offsetTop: { configurable: true, value: 72 },
+      });
+      vv.dispatchEvent(new Event('resize'));
+      vv.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const sheet = field.closest('.sheet').getBoundingClientRect();
+      const box = field.getBoundingClientRect();
+      const ok = document.activeElement === field && sheet.top >= 72 && sheet.bottom <= 392 && box.top >= 72 && box.bottom <= 392;
+      delete vv.height;
+      delete vv.offsetTop;
+      vv.dispatchEvent(new Event('resize'));
+      return { ok, sheet: [sheet.top, sheet.bottom], field: [box.top, box.bottom] };
+    });
+    check('WebKit iPad panned keyboard keeps the sheet and focus visible', visible.ok, JSON.stringify(visible));
+    await closeSheets(page);
+    await page.setViewportSize({ width: 375, height: 820 });
+    await openSourceList(page);
+    await measure('Slide Over targets', ['.nt-side-open .ui-nav-item', '.ui-function-filter']);
+    await closeSourceList(page);
+    check('WebKit iPad drawer returns focus', await page.locator('.nt-side-button').evaluate(el => el === document.activeElement));
+    await page.setViewportSize({ width: 640, height: 820 });
+    await openSourceList(page);
+    await page.setViewportSize({ width: 820, height: 1180 });
+    await page.waitForFunction(() => !document.querySelector('.ui-product-chrome').inert);
+    check('WebKit iPad Split View clears the drawer and inert state', await page.evaluate(() =>
+      !document.querySelector('#app.nt-side-open, #app > [inert]') && document.documentElement.scrollWidth <= innerWidth + 1));
+    check('WebKit iPad no page errors', !errors.length, errors.join(' | '));
+  } finally { await context.close(); }
+}
+
 async function testEngine(browserType, engine, baseUrl) {
   const browser = await launchableOr(engine, () => browserType.launch({ args: engine === 'chromium' ? ['--no-sandbox'] : [] }));
   if (!browser) return;
@@ -214,6 +317,7 @@ async function testEngine(browserType, engine, baseUrl) {
     check(`${engine}: landscape→portrait preserves function route/tab/selection`, state.route === 'function' && state.address === fn && state.tab === 'pseudocode' && state.selected === 2, JSON.stringify(state));
 
     await testKeyboardFlows(page, engine, fn);
+    if (engine === 'webkit') await testTablet(browser, baseUrl);
     check(`${engine}: mobile state tests produce no page errors`, errors.length === 0, errors.slice(0, 3).join(' | '));
   } finally {
     await context.close();
