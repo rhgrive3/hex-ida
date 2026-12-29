@@ -10376,12 +10376,26 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
   return false;
 }
 
+// REG-CALLEE-VOID-X0 (test_overwritten_x0): the input must be the
+// direct result of a call independently known to return void. A scalar,
+// an inferred prototype or a join cannot establish this origin.
+static bool drops_stale_x0(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
+                           const SsaBuildOptions::SsaCallArgRootInfo& info) {
+  if (info.replaces_x0) return true;
+  if (!info.overwrites_void_x0 || !fn.call_arg_roots_v2 || sn.gp[0] >= fn.num_insts) return false;
+  const IrInst& prev = fn.insts[sn.gp[0]];
+  if (prev.op != OP_CALL || prev.dead) return false;
+  SsaBuildOptions::SsaCallArgRootInfo root{};
+  return fn.call_arg_roots_v2(fn.call_arg_roots_user, sn.gp[0], prev.imm, &root) &&
+         root.ret_proto_known && root.ret_is_void && !root.proto_inferred && !root.leaf_preserves_arg_tail;
+}
+
 // #10212 (test_objc_dispatch_display_native): keep the same input
 // positions before DCE and in the final argument list. A clobber, mixed
 // bank, or missing register cannot establish a forwarded GP prefix.
 static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
                                  const SsaBuildOptions::SsaCallArgRootInfo& info,
-                                 uint32_t fp_count) {
+                                 uint32_t gp_count, uint32_t fp_count, MemSsaScratch& ms) {
   // #10212 (test_objc_dispatch_display_native): a prepared D0 does
   // not replace a forwarded receiver. Keep X0 alone without inferring
   // any GP method arguments from a mixed register bank.
@@ -10390,9 +10404,32 @@ static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot
     if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].op == OP_PARAM &&
         fn.insts[v].slot == kSlotX0) return 1u;
   }
-  const uint32_t end = info.forwarded_gp_end;
-  if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0;
-  for (uint32_t r = 2; r < end; ++r) {
+  // REG-MACHO-SELECTOR-SLOT (wasm-first-migration, fixture 733):
+  // BL setViewController: with no writes already has X0..X2 inline.
+  // Preserve the X2 candidate across DCE when compacting away X1.
+  // A tail B has no inline X2. Do not infer one from ':' alone.
+  if (info.compact_selector && !info.nullary_stub && !gp_count && !fp_count &&
+      fn.insts[sn.call_inst].op == OP_CALL &&
+      sn.gp[2] < fn.num_insts && !fn.insts[sn.gp[2]].dead &&
+      fn.insts[sn.gp[2]].op == OP_PARAM && fn.insts[sn.gp[2]].slot == kSlotX0 + 2u)
+    return 3u;
+  // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): for MOV X0,#7;
+  // BL add(X0,X1), retain the unchanged X1 before DCE and at emission.
+  // Never promote a missing last operand to a possible return clobber by
+  // extending the list. With no writes, B already carries X0,X1 and BL
+  // carries X0..X2 inline. Only extend those lists, never truncate them.
+  const bool mapped = info.callee_gp_end && !info.selector_stub && !info.msgsend_slots;
+  const uint32_t end = mapped ? info.callee_gp_end : info.forwarded_gp_end;
+  if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0u;
+  if (mapped) {
+    if (end <= gp_count) return 0u;
+    if (gp_count) {
+      if (unproto_arg_source_fails(fn, sn.gp[gp_count - 1u], false, ms)) return 0u;
+    } else if (end <= (fn.insts[sn.call_inst].op == OP_TAILCALL ? 2u : 3u)) {
+      return 0u;
+    }
+  }
+  for (uint32_t r = mapped ? gp_count : 2u; r < end; ++r) {
     const uint32_t v = sn.gp[r];
     if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_PARAM ||
         fn.insts[v].slot != kSlotX0 + r) return 0;
@@ -10868,9 +10905,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
              ins.imm == fn.base_addr;
     };
     bool has_unprototyped_self = false;
-    auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
+    auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx,
+                                       bool only_x1_clobbers = false) -> bool {
       if (root == kNoVal || root >= ni) return false;
       if (!ms_arg.stamp || !ms_arg.worklist || ms_arg.cap < ni) return true;
+      bool saw_clobber = false;
       const uint32_t st = ms_arg.next_stamp();
       uint32_t sp = 0u;
       ms_arg.stamp[root] = st;
@@ -10879,14 +10918,16 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const uint32_t v = ms_arg.worklist[--sp];
         const IrInst& def = fn.insts[v];
         if (def.op == OP_CALL_CLOBBER) {
+          if (only_x1_clobbers && (def.reg_class != REG_CLASS_GP || def.imm != 1u)) return true;
+          saw_clobber = true;
           if ((def.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) return true;
           continue;
         }
-        if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+        if (!only_x1_clobbers && def.op == OP_PARAM && def.reg_class == reg_cls &&
             def.imm == static_cast<uint64_t>(reg_idx)) {
           continue;
         }
-        if (def.op == OP_COPY && def.src0 != kNoVal) {
+        if (!only_x1_clobbers && def.op == OP_COPY && def.src0 != kNoVal) {
           if (def.src0 < ni && ms_arg.stamp[def.src0] != st) {
             ms_arg.stamp[def.src0] = st;
             ms_arg.worklist[sp++] = def.src0;
@@ -10894,12 +10935,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           continue;
         }
         if (def.op == OP_PHI) {
-          if (!fn.phi_args || def.phi_off > fn.num_phi_args ||
+          if ((only_x1_clobbers && !def.phi_cnt) || !fn.phi_args || def.phi_off > fn.num_phi_args ||
               def.phi_cnt > fn.num_phi_args - def.phi_off) {
             return true;
           }
           for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
             const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+            if (only_x1_clobbers && pv >= ni) return true;
             if (pv != kNoVal && pv < ni && ms_arg.stamp[pv] != st) {
               ms_arg.stamp[pv] = st;
               ms_arg.worklist[sp++] = pv;
@@ -10909,7 +10951,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         }
         return true;
       }
-      return false;
+      return only_x1_clobbers && !saw_clobber;
     };
     if (fn.call_arg_roots_v2 != nullptr || fn.call_arg_roots != nullptr ||
         fn.preserve_unprototyped_call_args) {
@@ -10923,6 +10965,19 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             resolve_call_root_info(sn.call_inst, call_ins);
         if (info.proto_known) {
           for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
+            // REG-OBJC-STUB-X1 (wasm-first-migration): a verified
+            // retain; BL objc_msgSend$setItem: sequence has no use for
+            // retain's undefined X1. The stub loads its own selector.
+            // Do not remove an explicit X1 setup or any independent use.
+            if (i == 1u && info.selector_stub && sn.gp[i] < ni) {
+              const auto& x1 = fn.insts[sn.gp[i]];
+              // REG-OBJC-SDK-CLASS: a join of X1 clobbers after
+              // optional sends is equally unused. Keep any real input,
+              // independent X1 use or possible second return word.
+              if (x1.op == OP_PHI && !is_written_unproto_arg(sn.gp[i], REG_CLASS_GP, 1u, true)) continue;
+              if (x1.op == OP_CALL_CLOBBER && x1.reg_class == REG_CLASS_GP && x1.imm == 1u &&
+                  !(x1.call_arg_flags & IR_CALL_CLOBBER_RET_VAL)) continue;
+            }
             if (info.reg_mask & (1ULL << i)) mark_live(sn.gp[i]);
           }
           for (uint32_t j = 0u; j < kCallSnapVecRegs; ++j) {
@@ -10961,6 +11016,15 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           IrInst& ci = fn.insts[sn.call_inst];
           const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
           uint32_t* const inline_srcs[3] = {&ci.src0, &ci.src1, &ci.src2};
+          // REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): BL getter
+          // cannot consume a preceding void call's X0. Stop the inline
+          // guess at position zero. A prepared X1 or any FP input still
+          // needs its original position. Never set proto_known here.
+          if (!indirect && drops_stale_x0(fn, sn, info) && gp_count <= 1u && !fp_count &&
+              !info.selector_stub && !info.msgsend_slots && !info.forwarded_gp_end) {
+            ci.src0 = ci.src1 = ci.src2 = kNoVal;
+            continue;
+          }
           bool cut = false;
           for (uint32_t s = indirect ? 1u : 0u; s < 3u; ++s) {
             if (!cut && unproto_arg_source_fails(fn, *inline_srcs[s], false, ms_arg)) cut = true;
@@ -10973,7 +11037,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             ci.src1 = kNoVal;
             if (info.nullary_stub) ci.src2 = kNoVal;
           }
-          const auto end = forwarded_gp_end(fn, sn, info, fp_count);
+          const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
           if (end > gp_count) gp_count = end;
           // #10212: LDR X1 alone does not supply X2. Avoid rooting an
           // unused incoming a3 through the legacy inline operand when
@@ -11380,6 +11444,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (is_written_live_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
       for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
         if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
+      // Use the same boundary as the pre-DCE roots above.
+      if (drops_stale_x0(fn, sn, info) && gp_count <= 1u && !fp_count &&
+          !info.selector_stub && !info.msgsend_slots && !info.forwarded_gp_end &&
+          call_ins.src0 == kNoVal && call_ins.src1 == kNoVal && call_ins.src2 == kNoVal)
+        continue;
       const bool self_call =
           (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
           call_ins.imm == fn.base_addr;
@@ -11411,8 +11480,22 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
-      const auto end = forwarded_gp_end(fn, sn, info, fp_count);
+      const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
       if (end > gp_count) gp_count = end;
+      // REG-CALLEE-UNREAD-FP (test_forwarded_gp_inputs, fixture 3124):
+      // LDR D0,[X1]; STR D0,[X0] consumes two pointers, not the FP
+      // temporaries left by the caller. resolve_call_arg_roots_v2 sets
+      // callee_gp_end only for an exact GP-only read set. Require a
+      // complete matching GP list so no missing position changes bank.
+      if (!self_call && fp_count && gp_count && gp_count == info.callee_gp_end &&
+          !info.selector_stub && !info.msgsend_slots) {
+        bool complete = true;
+        for (uint32_t r = 0u; r < gp_count; ++r) {
+          if (unproto_arg_source_fails(fn, sn.gp[r], false, ms_arg, nullptr, call_fp_ret_used))
+            complete = false;
+        }
+        if (complete) fp_count = 0u;
+      }
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.
@@ -11426,7 +11509,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
                 : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) {
-        // Preserve X2's index even when the stub replaces X1.
+        // REG-MACHO-SELECTOR-SLOT: for the C spelling remove just X1.
+        // ObjC projection still requires X2 at its original position.
+        if (info.compact_selector && r == 1u) continue;
         if (info.selector_stub && r == 1u) uargs[ucnt++] = kNoVal;
         else append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }

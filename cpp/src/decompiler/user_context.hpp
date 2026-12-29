@@ -133,6 +133,8 @@ struct CallNameEntry {
   uint64_t addr;
   uint16_t name_len;
   char name[HEX_USER_CTX_CALL_SYMBOL_CAP];
+  // Internal evidence from a chained Mach-O selector stub only.
+  bool supplies_x1, nullary_selector;
 };
 
 struct VarRenameEntry {
@@ -182,6 +184,8 @@ struct CallProtoEntry {
   uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
   uint8_t leaf_gp_writes;  // Bits 1..7, meaningful only with leaf_evidence.
   uint8_t leaf_gp_defined;  // Subset of leaf_gp_writes defined on all paths.
+  bool word_accessor;  // Private machine-code evidence. Cleared on prototype replacement.
+  bool verified_printf;  // Private Mach-O literal proof, never set by user flags.
 };
 
 // Freestanding, zero-heap, trivially zero-initializable per-decompile user context.
@@ -312,6 +316,7 @@ struct UserDecompileContext {
   bool has_cxx_this_class() const { return cxx_this_class_len > 0u; }
 
   // Lookup helpers (return nullptr if not found).
+  const CallNameEntry* lookup_name_entry(uint64_t addr) const;
   const char* lookup_name(uint64_t addr) const;
   const char* lookup_var_rename(const char* orig_name) const;
   const char* lookup_var_rename(const char* orig_name, uint32_t orig_len) const;

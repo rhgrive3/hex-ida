@@ -367,13 +367,29 @@ static bool fill_proto_from_entry(
     st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
   }
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
+  // REG-MACHO-PRINTF: only X0 is fixed. The two optional argument types
+  // come from the checked literal, never the number of live stack slots.
+  if (st->display && pe->verified_printf) {
+    out->library_proto = true;
+    out->fixed_param_count = 1;
+    for (uint32_t i = 0; i < clamped_arg_count; ++i)
+      if (pe->arg_kinds[i] == hex_known_sigs::PK_PTR) st->arg_buf[i].type_name = "const char *";
+  }
   // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): an inferred input
   // mask with RET_NONE proves no result shape. Even a uint64_t placeholder
   // would reject a caller reading both X0 and X1 after BL.
   const bool inferred = (pe->proto_flags & kCallProtoInferred) != 0u;
   out->has_return = !inferred || pe->ret_kind != hex_known_sigs::RET_NONE;
   if (out->has_return) out->ret = make_ret_type_desc(pe->ret_kind);
+  // REG-OBJC-CLASS-ABI (decompile-engine-field): B40@0:8@16@24@32
+  // declares an unsigned byte in W0, not an arbitrary full-width UINT.
+  if (st->display && pe->proto_flags == 8u && pe->ret_kind == hex_known_sigs::RET_UINT) {
+    out->ret.bits = 8u;
+    out->ret.bytes = 1u;
+    out->ret.type_name = "bool";
+  }
   out->callee_inferred = inferred && pe->leaf_evidence;
+  out->word_accessor = out->callee_inferred && pe->word_accessor;
   out->caller_inferred = inferred && !out->callee_inferred;
   out->leaf_gp_writes = pe->leaf_gp_writes;
   out->leaf_gp_defined = pe->leaf_gp_defined;
@@ -663,6 +679,251 @@ bool resolve_known_library_call_proto(
   if (!sym_name || sym_name[0] == '\0' || !out) return false;
   const LibraryName name = normalize_library_name(sym_name);
   const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(name);
+  // REG-DARWIN-SCALAR-IMPORTS: generic socket prototypes model lengths
+  // as signed int. On Darwin pthread_t is an opaque pointer, pthread_key_t
+  // is unsigned long, and srand takes unsigned int. Override only after
+  // the Darwin provider and spelling are both verified.
+  if (verified_import && (hex::StringView(sym_name) == "_bind" || hex::StringView(sym_name) == "_connect" ||
+                          hex::StringView(sym_name) == "_setsockopt" || hex::StringView(sym_name) == "_inet_ntop" ||
+                          hex::StringView(sym_name) == "_pthread_self" || hex::StringView(sym_name) == "_srand" ||
+                          hex::StringView(sym_name) == "_pthread_setspecific"))
+    ks = nullptr;
+  // REG-DARWIN-NARROW-RESULT (test_verified_macho_imports): objc4
+  // NSObject.mm returns BOOL for these helpers. ARM64 Darwin defines
+  // BOOL as bool, while the cross-platform table uses a signed int.
+  if (verified_import && (hex::StringView(sym_name) == "_objc_opt_isKindOfClass" ||
+                          hex::StringView(sym_name) == "_objc_opt_respondsToSelector"))
+    ks = nullptr;
+  // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): B
+  // _objc_retainBlock forwards an object in X0. Only a verified import
+  // with the exact Mach-O spelling supplies the missing prototype.
+  // swiftlang/swift include/swift/Runtime/Metadata.h declares the C
+  // runtime entry swift_getWitnessTable with three pointer parameters.
+  if (!ks && verified_import) {
+    using namespace hex_known_sigs;
+    // REG-SWIFT-COMPARE-ABI: Swift 5.9 stdlib/public/core/{StringGuts,
+    // StringObject,StringComparison}.swift. The frozen _StringGuts holds
+    // two words on Darwin arm64. This non-generic free function takes two
+    // such values and a two-case frozen enum (docs/ABI/TypeLayout.rst).
+    // Only bit 0 of X4 carries the tag. A swiftcc i1 result does not
+    // promise C Bool zero-extension. Preserve only the argument proof.
+    if (hex::StringView(sym_name) ==
+        "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") {
+      if (!arg_buf || max_args < 5u) return false;
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 5u;
+      for (uint32_t i = 0; i < 4u; ++i) arg_buf[i] = make_param_type_desc(PK_UINT64);
+      arg_buf[4] = make_param_type_desc(PK_UINT);
+      arg_buf[4].bits = 8u;
+      arg_buf[4].bytes = 1u;
+      arg_buf[4].type_name = "uint8_t";
+      out->args = arg_buf;
+      return true;
+    }
+    // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): Darwin
+    // Libc/include/_assert.h and Swift Runtime/{HeapObject,Exclusivity}.h.
+    // swift_beginAccess takes a uintptr_t flag word (ABI/MetadataValues.h).
+    // Match the exact import spelling, including Darwin's leading '_'.
+    constexpr auto fixed = []<size_t N, class... Args>(const char (&raw)[N], RetKind ret, Args... params) {
+      return KnownSig{raw, N - 1u, ret, 2u, sizeof...(params), {params...}};
+    };
+    static constexpr KnownSig imports[] = {
+        fixed("_objc_retainBlock", RET_PTR, PK_PTR),
+        fixed("_swift_getWitnessTable", RET_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_allocObject", RET_PTR, PK_PTR, PK_SIZE, PK_SIZE),
+        fixed("_swift_deallocClassInstance", RET_VOID, PK_PTR, PK_SIZE, PK_SIZE),
+        fixed("_swift_unknownObjectRetain", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectRelease", RET_VOID, PK_PTR),
+        fixed("_swift_beginAccess", RET_VOID, PK_PTR, PK_PTR, PK_UINT64, PK_PTR),
+        fixed("_swift_endAccess", RET_VOID, PK_PTR),
+        fixed("___assert_rtn", RET_VOID, PK_PTR, PK_PTR, PK_INT, PK_PTR),
+        // REG-MACHO-FIXED-ABI (test_verified_macho_imports): Swift
+        // Runtime/{Enum,HeapObject,Once}.h, RuntimeFunctions.def and
+        // shims/AssertionReporting.h. The single-payload helpers have
+        // only scalar arguments, including a final callback pointer.
+        fixed("_swift_weakInit", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_weakLoadStrong", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakInit", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakLoadStrong", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakCopyAssign", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_errorRetain", RET_PTR, PK_PTR),
+        fixed("_swift_errorRelease", RET_VOID, PK_PTR),
+        fixed("_swift_once", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_getEnumCaseMultiPayload", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_swift_storeEnumTagMultiPayload", RET_VOID, PK_PTR, PK_PTR, PK_UINT),
+        fixed("_swift_getEnumTagSinglePayloadGeneric", RET_UINT, PK_PTR, PK_UINT, PK_PTR, PK_PTR),
+        fixed("_swift_storeEnumTagSinglePayloadGeneric", RET_VOID, PK_PTR, PK_UINT, PK_UINT, PK_PTR, PK_PTR),
+        fixed("__swift_stdlib_reportUnimplementedInitializer", RET_VOID, PK_PTR, PK_INT, PK_PTR, PK_INT, PK_UINT),
+        fixed("_objc_allocWithZone", RET_PTR, PK_PTR),
+        fixed("_objc_begin_catch", RET_PTR, PK_PTR),
+        fixed("_objc_end_catch", RET_VOID),
+        fixed("__Block_copy", RET_PTR, PK_PTR),
+        fixed("__Block_release", RET_VOID, PK_PTR),
+        fixed("__Block_object_dispose", RET_VOID, PK_PTR, PK_INT),
+        // REG-DARWIN-SCALAR-IMPORTS: Darwin sys/socket.h uses unsigned
+        // socklen_t. sys/xattr.h includes position and options. Keep
+        // these signatures specific to verified Darwin imports.
+        fixed("_pthread_attr_setstacksize", RET_INT, PK_PTR, PK_SIZE),
+        fixed("_pthread_mutexattr_settype", RET_INT, PK_PTR, PK_INT),
+        fixed("_dispatch_after", RET_VOID, PK_UINT64, PK_PTR, PK_PTR),
+        fixed("_dispatch_group_notify", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_dispatch_barrier_async", RET_VOID, PK_PTR, PK_PTR),
+        fixed("_uname", RET_INT, PK_PTR),
+        fixed("__dyld_get_image_name", RET_PTR, PK_UINT),
+        fixed("__dyld_get_image_vmaddr_slide", RET_LONG, PK_UINT),
+        fixed("___tolower", RET_INT, PK_INT),
+        fixed("_dladdr", RET_INT, PK_PTR, PK_PTR),
+        fixed("_backtrace", RET_INT, PK_PTR, PK_INT),
+        fixed("_getxattr", RET_LONG, PK_PTR, PK_PTR, PK_PTR, PK_SIZE, PK_UINT, PK_INT),
+        fixed("_removexattr", RET_INT, PK_PTR, PK_PTR, PK_INT),
+        fixed("_sysctl", RET_INT, PK_PTR, PK_UINT, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        fixed("_bind", RET_INT, PK_INT, PK_PTR, PK_UINT),
+        fixed("_connect", RET_INT, PK_INT, PK_PTR, PK_UINT),
+        fixed("_setsockopt", RET_INT, PK_INT, PK_INT, PK_INT, PK_PTR, PK_UINT),
+        fixed("_inet_ntop", RET_PTR, PK_INT, PK_PTR, PK_PTR, PK_UINT),
+        fixed("_objc_getClass", RET_PTR, PK_PTR),
+        fixed("_CFRunLoopGetMain", RET_PTR),
+        fixed("_CFRunLoopPerformBlock", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_SecPolicyCreateBasicX509", RET_PTR),
+        fixed("_SecItemCopyMatching", RET_INT, PK_PTR, PK_PTR),
+        fixed("_SecTrustCreateWithCertificates", RET_INT, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_SecTrustSetVerifyDate", RET_INT, PK_PTR, PK_PTR),
+        fixed("_SecKeyCreateWithData", RET_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_SecKeyCreateEncryptedData", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_dispatch_time", RET_UINT64, PK_UINT64, PK_LONG),
+        fixed("_dispatch_block_create", RET_PTR, PK_UINT64, PK_PTR),
+        fixed("_dispatch_block_wait", RET_LONG, PK_PTR, PK_UINT64),
+        fixed("__dyld_get_image_header", RET_PTR, PK_UINT),
+        fixed("__dyld_image_count", RET_UINT),
+        fixed("_alGetError", RET_INT),
+        fixed("_alSourceStop", RET_VOID, PK_UINT),
+        fixed("_alSourcei", RET_VOID, PK_UINT, PK_INT, PK_INT),
+        fixed("_alGetSourcei", RET_VOID, PK_UINT, PK_INT, PK_PTR),
+        // REG-MACHO-MEMBER-ABI (test_verified_macho_imports): libc++
+        // string and ostream return *this by reference. The Itanium C++
+        // ABI passes this first and lowers references to pointers. Exclude
+        // string-valued overloads requiring an indirect result in X8.
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
+              RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm",
+              RET_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc",
+              RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_",
+              RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm",
+              RET_PTR, PK_PTR, PK_SIZE, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm", RET_PTR, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__119__shared_weak_count14__release_weakEv", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__15mutex4lockEv", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__15mutex6unlockEv", RET_VOID, PK_PTR),
+        // Swift RuntimeFunctions.def C_CC entries and HeapObject.h.
+        fixed("_swift_getInitializedObjCClass", RET_PTR, PK_PTR),
+        fixed("_swift_isUniquelyReferenced_nonNull_native", RET_UINT, PK_PTR),
+        fixed("_swift_dynamicCast", RET_UINT, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        // REG-SWIFT-RUNTIME-IMPORT (test_verified_macho_imports):
+        // Swift 5.9 Runtime/{HeapObject.h,RuntimeFunctions.def}. getErrorValue
+        // writes the opened triple through X2, with no register result.
+        // HeapObject.h:184 and stdlib/public/runtime/HeapObject.cpp:541
+        // declare and define release_n as void. Its IRGen entry differs,
+        // so do not assume the input pointer survives the actual call.
+        fixed("_swift_release_n", RET_VOID, PK_PTR, PK_UINT),
+        fixed("_swift_getErrorValue", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_arrayDestroy", RET_VOID, PK_PTR, PK_SIZE, PK_PTR),
+        fixed("_swift_dynamicCastClass", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_dynamicCastObjCClass", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_setDeallocating", RET_VOID, PK_PTR),
+        fixed("_swift_projectBox", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakAssign", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", RET_UINT, PK_UINT64),
+        fixed("_swift_isEscapingClosureAtFileLocation", RET_UINT, PK_PTR, PK_PTR, PK_INT, PK_INT, PK_INT, PK_UINT),
+        // REG-DARWIN-GP-IMPORT (test_verified_macho_imports): iOS SDK
+        // CVPixelBuffer.h, ES2/gl.h, CommonDigest.h, _string.h and LLVM
+        // 17 unwind_itanium.h. libc++ string references
+        // pass as pointers. compare also takes the implicit this in X0.
+        fixed("_pthread_self", RET_PTR),
+        fixed("_pthread_setspecific", RET_INT, PK_UINT64, PK_PTR),
+        fixed("_srand", RET_VOID, PK_UINT),
+        fixed("__Unwind_GetIP", RET_UINT64, PK_PTR),
+        fixed("_strerror_r", RET_INT, PK_INT, PK_PTR, PK_SIZE),
+        fixed("_CC_SHA1", RET_PTR, PK_PTR, PK_UINT, PK_PTR),
+        fixed("_CC_SHA256", RET_PTR, PK_PTR, PK_UINT, PK_PTR),
+        fixed("_CVPixelBufferGetWidth", RET_SIZE, PK_PTR),
+        fixed("_CVPixelBufferGetHeight", RET_SIZE, PK_PTR),
+        fixed("_glDeleteFramebuffers", RET_VOID, PK_INT, PK_PTR),
+        fixed("_glDeleteRenderbuffers", RET_VOID, PK_INT, PK_PTR),
+        fixed("__ZNSt3__119__thread_local_dataEv", RET_PTR),
+        fixed("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", RET_INT, PK_PTR, PK_SIZE, PK_SIZE, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", RET_INT, PK_PTR, PK_PTR, PK_INT),
+        fixed("_swift_getObjectType", RET_PTR, PK_PTR),
+        // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
+        // is two GP words. Mutating methods take an additional inout
+        // receiver in swiftself, never the next available GP register.
+        fixed("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", RET_PTR, PK_UINT64, PK_UINT64),
+        fixed("_$sSS6appendyySSF", RET_VOID, PK_UINT64, PK_UINT64, PK_PTR),
+        fixed("_$ss11_StringGutsV4growyySiF", RET_VOID, PK_LONG, PK_PTR),
+        fixed("_$ss6HasherV8_combineyys6UInt64VF", RET_VOID, PK_UINT64, PK_PTR),
+        fixed("_$ss6HasherV8_combineyys5UInt8VF", RET_VOID, PK_UINT, PK_PTR),
+        fixed("_$ss6HasherV8_combineyySuF", RET_VOID, PK_UINT64, PK_PTR),
+        // REG-SWIFT-DICTIONARY-BRIDGE: Swift 5.9 stdlib/public/core/
+        // {Dictionary,DictionaryVariant,BridgeStorage}.swift freeze the
+        // value to one BridgeObject word. IRGen/{GenCall,GenProto}.cpp
+        // pass direct struct self before key and value metadata and the
+        // Key: Hashable witness. The NSDictionary result is an object.
+        fixed("_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF", RET_PTR,
+              PK_UINT64, PK_PTR, PK_PTR, PK_PTR),
+        // REG-SWIFT-EXECUTOR (test_verified_swift_executor): Swift 6.0
+        // Runtime/Concurrency.h and ABI/Executor.h pass SerialExecutorRef
+        // as {HeapObject*, uintptr_t}. After BL, MOV X19,X0 and MOV X20,X1
+        // preserve both lanes for report. A single word loses X1 and X5.
+        fixed("_swift_task_isCurrentExecutor", RET_UINT, PK_PTR, PK_UINT64),
+        fixed("_swift_task_reportUnexpectedExecutor", RET_VOID,
+              PK_PTR, PK_SIZE, PK_UINT, PK_SIZE, PK_PTR, PK_UINT64),
+        fixed("_swift_initStaticObject", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_retain_n", RET_PTR, PK_PTR, PK_UINT),
+        fixed("_swift_conformsToProtocol", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_object_getClass", RET_PTR, PK_PTR),
+        fixed("_NSStringFromClass", RET_PTR, PK_PTR),
+        fixed("_NSStringFromSelector", RET_PTR, PK_PTR),
+        fixed("_NSSelectorFromString", RET_PTR, PK_PTR),
+        fixed("_NSClassFromString", RET_PTR, PK_PTR),
+        fixed("_NSStringFromProtocol", RET_PTR, PK_PTR),
+        // REG-DARWIN-NARROW-RESULT: iOS SDK 16.4 CFBase.h defines CFIndex
+        // as signed long. CFNumberType uses CFIndex. CFRange-by-value
+        // functions need aggregate handling and are deliberately excluded.
+        fixed("_backtrace_symbols", RET_PTR, PK_PTR, PK_INT),
+        fixed("___darwin_check_fd_set_overflow", RET_INT, PK_INT, PK_PTR, PK_INT),
+        fixed("_objc_opt_isKindOfClass", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_objc_opt_respondsToSelector", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_SecTrustEvaluateWithError", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_NSSearchPathForDirectoriesInDomains", RET_PTR, PK_UINT64, PK_UINT64, PK_UINT),
+        fixed("_CFStringGetCStringPtr", RET_PTR, PK_PTR, PK_UINT),
+        fixed("_CFStringGetLength", RET_LONG, PK_PTR),
+        fixed("_CFStringGetMaximumSizeForEncoding", RET_LONG, PK_LONG, PK_UINT),
+        fixed("_CFDictionaryGetCount", RET_LONG, PK_PTR),
+        fixed("_CFDictionaryGetValue", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_CFDictionaryGetKeysAndValues", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_CFArrayGetCount", RET_LONG, PK_PTR),
+        fixed("_CFNumberGetValue", RET_UINT, PK_PTR, PK_LONG, PK_PTR),
+        fixed("_CFRelease", RET_VOID, PK_PTR),
+        fixed("_CACurrentMediaTime", RET_DOUBLE),
+        fixed("_SecRandomCopyBytes", RET_INT, PK_PTR, PK_SIZE, PK_PTR),
+        fixed("_SecCertificateCreateWithData", RET_PTR, PK_PTR, PK_PTR),
+        fixed("___error", RET_PTR),
+        fixed("_malloc_size", RET_SIZE, PK_PTR),
+        fixed("_dispatch_get_global_queue", RET_PTR, PK_LONG, PK_UINT64),
+        fixed("_dispatch_queue_create", RET_PTR, PK_PTR, PK_PTR),
+    };
+    const hex::StringView symbol(sym_name);
+    for (const auto& entry : imports) {
+      if (symbol == hex::StringView(entry.name, entry.name_len)) {
+        ks = &entry;
+        break;
+      }
+    }
+  }
   if (!ks) {
     if (!name.decorated && !verified_import) return false;
     auto equals = [&](const char* expected, uint32_t len) {
@@ -714,9 +975,50 @@ bool resolve_known_library_call_proto(
         arg_buf[i].type_name = "float *";
     }
   }
+  // REG-SWIFT-EXECUTOR: fileIsASCII is a bool in W2.
+  // NSPathUtilities.h likewise takes BOOL expandTilde in W2.
+  if (verified_import &&
+      ((ks->param_count == 6u && hex::StringView(sym_name) == "_swift_task_reportUnexpectedExecutor") ||
+       (ks->param_count == 3u && hex::StringView(sym_name) == "_NSSearchPathForDirectoriesInDomains"))) {
+    arg_buf[2].type_name = "bool";
+    arg_buf[2].bits = 8u;
+    arg_buf[2].bytes = 1u;
+  }
+  // REG-SWIFT-SELF-IMPORT: Hasher.swift overloads take UInt8 or UInt64.
+  // KnownSig has no unsigned byte. Narrow only this exact verified overload.
+  if (verified_import && ks->param_count == 2u &&
+      hex::StringView(sym_name) == "_$ss6HasherV8_combineyys5UInt8VF") {
+    arg_buf[0].type_name = "uint8_t";
+    arg_buf[0].bits = 8u;
+    arg_buf[0].bytes = 1u;
+  }
+  if (verified_import && ks->param_count &&
+      (hex::StringView(sym_name) == "_$sSS6appendyySSF" ||
+       hex::StringView(sym_name) == "_$ss11_StringGutsV4growyySiF" ||
+       hex::StringView(sym_name) == "_$ss6HasherV8_combineyys5UInt8VF" ||
+       hex::StringView(sym_name) == "_$ss6HasherV8_combineyys6UInt64VF" ||
+       hex::StringView(sym_name) == "_$ss6HasherV8_combineyySuF"))
+    arg_buf[ks->param_count - 1u].swift_role = hex::abi::SwiftParamRole::SWIFT_SELF;
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(ks->ret);
+  // REG-MACHO-BOOL-ABI (test_verified_macho_imports): refine the exact
+  // verified entries only. Unlike C bool, CFNumberGetValue returns
+  // MacTypes.h Boolean, which may carry any unsigned byte.
+  if (verified_import && ks->ret == hex_known_sigs::RET_UINT &&
+      (hex::StringView(sym_name) == "_swift_isUniquelyReferenced_nonNull_native" ||
+       hex::StringView(sym_name) == "_swift_isEscapingClosureAtFileLocation" ||
+       hex::StringView(sym_name) == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
+       hex::StringView(sym_name) == "_swift_task_isCurrentExecutor" ||
+       hex::StringView(sym_name) == "_objc_opt_isKindOfClass" ||
+       hex::StringView(sym_name) == "_objc_opt_respondsToSelector" ||
+       hex::StringView(sym_name) == "_SecTrustEvaluateWithError" ||
+       hex::StringView(sym_name) == "_CFNumberGetValue" ||
+       hex::StringView(sym_name) == "_swift_dynamicCast")) {
+    out->ret.bits = 8u;
+    out->ret.bytes = 1u;
+    out->ret.type_name = hex::StringView(sym_name) == "_CFNumberGetValue" ? "uint8_t" : "bool";
+  }
   return true;
 }
 
@@ -797,6 +1099,45 @@ static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* de
   return count;
 }
 
+// REG-ARM64-LEAF-COPY (test_leaf_memory_inputs): LDRH W9,[X2];
+// STRH W9,[X0] can consume an untouched X2 after a caller prepared X0
+// and X1. Accept straight-line integer copies with scratch-only writes.
+// Each pointer is an incoming GP or that GP plus a local constant.
+static uint32_t copy_leaf_inputs(const hex::decompiler::ir::DecInsn* dec, uint32_t n) {
+  using namespace hex::decompiler::ir;
+  uint32_t address = 0xffu, constant = 0u, loaded = 0u, inputs = 0u;
+  bool stored = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto& op = dec[i];
+    if (op.flags || op.rd < 8u || op.rd > 17u) return 0u;
+    const uint32_t dest = 1u << op.rd;
+    const bool memory = op.kind == DEC_MEM_LOAD || op.kind == DEC_MEM_STORE;
+    if (memory || op.kind == DEC_ADD_REG) {
+      if (op.rn >= 18u || !(address & (1u << op.rn))) return 0u;
+      if (op.rn < 8u) inputs |= 1u << op.rn;
+      if (memory && op.addr_mode != ADDR_UNSIGNED_OFFSET) return 0u;
+    }
+    if (op.kind == DEC_MEM_STORE) {
+      if (!(loaded & dest)) return 0u;
+      stored = true;
+      continue;
+    }
+    if (op.kind == DEC_ADD_REG &&
+        (op.width != 64u || op.rm >= 18u || !(constant & (1u << op.rm)))) return 0u;
+    constant &= ~dest;
+    loaded &= ~dest;
+    address &= ~dest;
+    if (op.kind == DEC_MEM_LOAD) loaded |= dest;
+    else if (op.kind == DEC_ADD_REG) address |= dest;
+    else if (op.kind == DEC_MOVZ) constant |= dest;
+    else return 0u;
+  }
+  if (!stored || !inputs || (inputs & (inputs + 1u))) return 0u;
+  uint32_t count = 0u;
+  for (; inputs; inputs >>= 1u) ++count;
+  return count;
+}
+
 // #10016, test_leaf_call_evidence. A caller may only set X0 before
 // BL while the target reads X0 and the incoming X1. Collect actual entry
 // uses before DCE, including addresses, rather than counting destinations
@@ -818,11 +1159,25 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       (words[1] & 0xffc003ffu) == (0xf9400000u | (tmp << 5u))) {
     return ctx.add_call_proto(addr, 0u, RET_UINT64, kCallProtoInferred, nullptr, 0u, true);
   }
+  // REG-ARM64-LEAF-ADDRESS (test_leaf_address_inputs): ADRP X0; ADD
+  // X0,X0,#1304; MOV X1,#0; RET. Both words are defined locally.
+  // Keep X1 as a possible second result and leave the result type open.
+  if ((n == 2u || (n == 3u && (words[2] & 0xff80001fu) == 0xd2800001u)) &&
+      (words[0] & 0x9f00001fu) == 0x90000000u && (words[1] & 0xff8003ffu) == 0x91000000u) {
+    const uint8_t writes = n == 3u ? 2u : 0u;
+    return ctx.add_call_proto(addr, 0u, RET_NONE, kCallProtoInferred, nullptr, 0u, true, writes, writes);
+  }
   SsaFunction fn{};
   SsaBuildOptions opts{};
   opts.run_optimize = false;
   const auto st = build_arm64_ssa(scratch, words, n + 1u, addr, &opts, &fn);
   if (st != HEX_OK) return st;
+  if (const auto count = copy_leaf_inputs(fn.dec, n)) {
+    uint8_t args[8]{};
+    for (uint32_t i = 0; i < count; ++i) args[i] = PK_PTR;
+    // X0 was never written. A store does not establish a void return.
+    return ctx.add_call_proto(addr, count, RET_NONE, kCallProtoInferred, args, count, true);
+  }
   // Limit this refinement to the named-call argument scan.
   const bool diamond = fn.num_blocks == 4u && n <= 32u && ctx.lookup_name(addr);
   if ((!diamond && fn.num_blocks != 1u) || fn.terms[fn.num_blocks - 1u].op != TERM_RET ||
@@ -846,12 +1201,19 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   // particular a call, stack access or a second result register requires
   // information this summary cannot convey.
   bool flags_defined = false;
-  bool writes_result = false;
+  bool writes_result = false, has_ccmp = false;
   uint8_t fp_width = 0u;
   for (uint32_t i = 0; i < n; ++i) {
     const auto& op = fn.dec[i];
     if (op.kind == DEC_NOP) continue;
     if (op.flags & DEC_FLAG_USES_SP) return HEX_ERR_UNSUPPORTED;
+    // REG-ARM64-LEAF-CCMP (test_leaf_memory_inputs): CMP; CCMP; CSET
+    // is self-contained. CCMP consumes NZCV and produces only NZCV.
+    if (op.kind == DEC_CCMP_IMM || op.kind == DEC_CCMP_REG) {
+      if (!flags_defined || fn.ret_is_fp) return HEX_ERR_UNSUPPORTED;
+      has_ccmp = true;
+      continue;
+    }
     if (op.rd > 0u && op.rd < 8u) return HEX_ERR_UNSUPPORTED;
     if (op.rd == 0u) writes_result = true;
     // #10016: CSINV W0,W0,WZR,CC in isolation depends on incoming
@@ -880,6 +1242,16 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
     }
   }
   if (!writes_result) return HEX_ERR_UNSUPPORTED;
+  if (has_ccmp) {
+    // Restrict the extension to scalar conditional results. Avoid
+    // clobbers of platform, preserved and link registers and non-NOP hints.
+    if (fn.dec[n-1u].kind != DEC_COND_SEL || fn.dec[n-1u].rd != 0u) return HEX_ERR_UNSUPPORTED;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& op = fn.dec[i];
+      if ((op.rd >= 18u && op.rd < 31u) || (op.kind == DEC_NOP && words[i] != 0xd503201fu))
+        return HEX_ERR_UNSUPPORTED;
+    }
+  }
   uint32_t mask = 0u;
   for (uint32_t i = 0; i < fn.num_insts; ++i) {
     const auto& ins = fn.insts[i];
@@ -901,8 +1273,18 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   uint32_t count = 0;
   for (; mask; mask >>= 1u)
     args[count++] = fp_width == 32u ? PK_FLOAT : fp_width ? PK_DOUBLE : PK_UINT64;
-  const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE : RET_UINT64;
-  return ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
+  const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE :
+                   has_ccmp && fn.dec[n-1u].width == 32u ? RET_UINT : RET_UINT64;
+  const auto status = ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
+  // REG-ARM64-ACCESSOR (test_accessor_contract): LDR; CMP; CCMP; CSET
+  // already passes scalar inference, so the host will never map this
+  // body again. Preserve separate evidence only for a complete proof.
+  if (status == HEX_OK && count == 1u && !fp_width &&
+      verify_arm64_word_accessor({addr, words, n + 1u})) {
+    if (const auto* entry = ctx.lookup_call_proto(addr))
+      ctx.call_protos[entry - ctx.call_protos].word_accessor = true;
+  }
+  return status;
 }
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {

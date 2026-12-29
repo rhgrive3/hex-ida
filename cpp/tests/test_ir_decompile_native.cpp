@@ -783,7 +783,7 @@ static void test_tail_call_return_contract() {
 
 static void test_explicit_direct_tail_return_only() {
   constexpr uint32_t tail_b = 0x14000040u, tail_br = 0xd61f0000u;
-  enum class Meta { None, ReturnOnly, Full, CallerGuess, CalleeGuess, LabelOnly };
+  enum class Meta { None, ReturnOnly, Full, CallerGuess, CalleeGuess, LabelOnly, FullCallerGuess, FullCalleeGuess };
   struct Case {
     const char* wrapper;
     const char* callee;
@@ -801,7 +801,8 @@ static void test_explicit_direct_tail_return_only() {
     const auto& c = *static_cast<Context*>(raw)->test;
     if (c.metadata == Meta::None) return false;
     *out = {};
-    out->has_args = c.metadata == Meta::Full;
+    out->has_args = c.metadata == Meta::Full || c.metadata == Meta::FullCallerGuess ||
+                    c.metadata == Meta::FullCalleeGuess;
     out->has_return = true;
     out->ret.type_name = c.callee;
     out->ret.abi_class_hint = c.hint;
@@ -809,8 +810,8 @@ static void test_explicit_direct_tail_return_only() {
     out->ret.bits = c.bits;
     out->ret.bytes = c.bytes;
     out->ret.is_signed = c.callee[0] == 'i' ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
-    out->caller_inferred = c.metadata == Meta::CallerGuess;
-    out->callee_inferred = c.metadata == Meta::CalleeGuess;
+    out->caller_inferred = c.metadata == Meta::CallerGuess || c.metadata == Meta::FullCallerGuess;
+    out->callee_inferred = c.metadata == Meta::CalleeGuess || c.metadata == Meta::FullCalleeGuess;
     out->name_only = c.metadata == Meta::LabelOnly;
     return true;
   };
@@ -863,6 +864,8 @@ static void test_explicit_direct_tail_return_only() {
       {"double", "double", 64u, 8u, nullptr, M::CallerGuess, true, false, "uint64_t"},
       {"double", "double", 64u, 8u, nullptr, M::CalleeGuess, true, false, "uint64_t"},
       {"double", "double", 64u, 8u, nullptr, M::LabelOnly, true, false, "uint64_t"},
+      {nullptr, "int32_t", 32u, 4u, nullptr, M::FullCallerGuess, true, false, nullptr},
+      {nullptr, "int32_t", 32u, 4u, nullptr, M::FullCalleeGuess, true, false, nullptr},
       {"void", "double", 64u, 8u, nullptr, M::ReturnOnly, true, false, nullptr, tail_br},
   };
   for (const auto& c : cases) {
@@ -941,10 +944,24 @@ static void test_import_tail_returns() {
       {"j0f", fallback, "void wrapper(", "j0f(", true},
       {"cabs", verified, "void wrapper(", "cabs(", true},
       {"opaque", verified, "void wrapper(", "opaque(", true},
+      // REG-DARWIN-NARROW-RESULT: CF Boolean is an unsigned byte and
+      // must not be normalized by a caller declaring a C bool result.
+      {"_CFNumberGetValue", verified, "uint8_t wrapper(", "return _CFNumberGetValue(", false},
+      {"_CFNumberGetValue", verified, "bool wrapper(", "_CFNumberGetValue(", true, "bool"},
+      {"_CFNumberGetValue", verified, "uint32_t wrapper(", "_CFNumberGetValue(", true, "uint32_t"},
       {"getuid", verified, "void wrapper(", "getuid(", true},
       {"htons", verified, "void wrapper(", "htons(", true},
       {"memcmp", verified, "uint64_t wrapper(", "memcmp(", true, "uint64_t"},
       {"memcmp", verified, "void wrapper(", "memcmp(", false, "void"},
+      // REG-TAIL-POINTER: keep the verified pointer through the sibling
+      // branch, including when the wrapper has an explicit declaration.
+      {"malloc", verified, "void* wrapper(", "return malloc(", false, "void*"},
+      {"strcpy", verified, "char* wrapper(", "return strcpy(", false, "char*"},
+      {"malloc", fallback, "void* wrapper(", "malloc(", true, "void*"},
+      {"malloc", verified, "void** wrapper(", "malloc(", true, "void**"},
+      {"strcpy", verified, "int* wrapper(", "strcpy(", true, "int*"},
+      {"malloc", verified, "uint64_t wrapper(", "malloc(", true, "uint64_t"},
+      {"strlen", verified, "void* wrapper(", "strlen(", true, "void*"},
   };
   for (const auto& c : cases) {
     hex::Arena emit, scratch;
@@ -969,6 +986,697 @@ static void test_import_tail_returns() {
     CHECK(body && std::strstr(body, c.body));
     if (std::strncmp(c.signature, "void ", 5u) == 0) CHECK(!std::strstr(body, "return "));
     CHECK(((result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == c.dropped);
+  }
+}
+
+// REG-MACHO-IMPORT-RETURN: a verified Mach-O symbol supplies the ABI for
+// BL and B. A caller's fallback arity or the same user label cannot do so.
+static void test_verified_macho_imports() {
+  const uint32_t tail[] = {0x14000040u};
+  const uint32_t local[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  const uint32_t chain[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, 0x1400007du};
+  const struct {
+    const char* name;
+    const char* result;
+    const char* params;
+    const char* wrapper = nullptr;
+  } cases[] = {
+      {"__ZdlPv", "void", "void*"},
+      {"__ZdaPv", "void", "void*"},
+      {"__Znwm", "void*", "__SIZE_TYPE__"},
+      {"__Znam", "void*", "__SIZE_TYPE__"},
+      {"_objc_storeStrong", "void", "void**, void*"},
+      {"_objc_retain", "void*", "void*"},
+      {"_objc_release", "void", "void*"},
+      {"_objc_loadWeakRetained", "void*", "void**"},
+      {"_objc_autoreleaseReturnValue", "void*", "void*"},
+      {"_objc_retainBlock", "void*", "void*"},
+      {"___stack_chk_fail", "void", "void"},
+      {"_swift_bridgeObjectRelease", "void", "void*"},
+      {"_swift_getWitnessTable", "const void*", "const void*, const void*, const void* const*"},
+      // REG-MACHO-RUNTIME-ARGS: X0 alone is insufficient for memcpy,
+      // swift_allocObject and weak copies. Exercise the real ABI lookup,
+      // C declaration and forwarded result with and without import proof.
+      {"_objc_alloc", "void*", "void*"},
+      {"_objc_retainAutoreleasedReturnValue", "void*", "void*"},
+      {"_objc_retainAutorelease", "void*", "void*"},
+      {"_objc_autorelease", "void*", "void*"},
+      {"_objc_enumerationMutation", "void", "void*"},
+      {"_objc_copyWeak", "void", "void**, void**"},
+      {"_objc_initWeak", "void*", "void**, void*"},
+      {"_objc_storeWeak", "void*", "void**, void*"},
+      {"_objc_destroyWeak", "void", "void**"},
+      {"_objc_sync_enter", "int32_t", "void*"},
+      {"_objc_sync_exit", "int32_t", "void*"},
+      {"_swift_bridgeObjectRetain", "void*", "void*"},
+      {"_swift_retain", "void*", "void*"},
+      {"_swift_release", "void", "void*"},
+      {"_swift_unknownObjectRetain", "void*", "void*"},
+      {"_swift_unknownObjectRelease", "void", "void*"},
+      {"_swift_allocObject", "void*", "const void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_swift_deallocObject", "void", "void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_swift_deallocClassInstance", "void", "void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_swift_beginAccess", "void", "void*, void*, uint64_t, void*"},
+      {"_swift_endAccess", "void", "void*"},
+      {"__Unwind_Resume", "void", "void*"},
+      {"___assert_rtn", "void", "const char*, const char*, int32_t, const char*"},
+      {"_dispatch_async", "void", "void*, void*"},
+      {"_malloc", "void*", "__SIZE_TYPE__"},
+      {"_calloc", "void*", "__SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_free", "void", "void*"},
+      {"_bzero", "void", "void*, __SIZE_TYPE__"},
+      {"_memcpy", "void*", "void*, const void*, __SIZE_TYPE__"},
+      {"_memmove", "void*", "void*, const void*, __SIZE_TYPE__"},
+      {"_memset", "void*", "void*, int32_t, __SIZE_TYPE__"},
+      {"_memcmp", "int32_t", "const void*, const void*, __SIZE_TYPE__"},
+      {"_strcmp", "int32_t", "const char*, const char*"},
+      {"_strlen", "__SIZE_TYPE__", "const char*", "uint64_t"},
+      // REG-MACHO-FIXED-ABI: the Itanium guard, runtime, loader and
+      // dispatch entries use different X0/W0/D0 result conventions.
+      {"__ZdlPvm", "void", "void*, __SIZE_TYPE__"},
+      {"___cxa_guard_acquire", "int32_t", "void*"},
+      {"___cxa_guard_release", "void", "void*"},
+      {"___cxa_guard_abort", "void", "void*"},
+      {"___dynamic_cast", "void*", "const void*, const void*, const void*, int64_t"},
+      {"___cxa_atexit", "int32_t", "void*, void*, void*"},
+      {"__Block_copy", "void*", "const void*"},
+      {"__Block_release", "void", "const void*"},
+      {"__Block_object_dispose", "void", "const void*, int32_t"},
+      {"_dispatch_sync", "void", "void*, void*"},
+      {"_dispatch_once", "void", "void*, void*"},
+      {"_dispatch_time", "uint64_t", "uint64_t, int64_t"},
+      {"_dispatch_block_create", "void*", "uint64_t, void*"},
+      {"_dispatch_block_wait", "int64_t", "void*, uint64_t"},
+      {"_objc_autoreleasePoolPush", "void*", "void"},
+      {"_objc_autoreleasePoolPop", "void", "void*"},
+      {"_objc_retainAutoreleaseReturnValue", "void*", "void*"},
+      {"_objc_unsafeClaimAutoreleasedReturnValue", "void*", "void*"},
+      {"_objc_alloc_init", "void*", "void*"},
+      {"_objc_allocWithZone", "void*", "void*"},
+      {"_objc_begin_catch", "void*", "void*"},
+      {"_objc_end_catch", "void", "void"},
+      {"_swift_errorRetain", "void*", "void*"},
+      {"_swift_errorRelease", "void", "void*"},
+      {"_swift_weakInit", "void*", "void*, void*"},
+      {"_swift_weakLoadStrong", "void*", "void*"},
+      {"_swift_weakDestroy", "void", "void*"},
+      {"_swift_unknownObjectWeakInit", "void*", "void*, void*"},
+      {"_swift_unknownObjectWeakLoadStrong", "void*", "void*"},
+      {"_swift_unknownObjectWeakCopyAssign", "void*", "void*, void*"},
+      {"_swift_bridgeObjectRetain_n", "void*", "void*, int32_t"},
+      {"_swift_bridgeObjectRelease_n", "void", "void*, int32_t"},
+      {"_swift_getEnumCaseMultiPayload", "uint32_t", "const void*, const void*"},
+      {"_swift_storeEnumTagMultiPayload", "void", "void*, const void*, uint32_t"},
+      {"_swift_getEnumTagSinglePayloadGeneric", "uint32_t", "const void*, uint32_t, const void*, void*"},
+      {"_swift_storeEnumTagSinglePayloadGeneric", "void", "void*, uint32_t, uint32_t, const void*, void*"},
+      {"__swift_stdlib_reportUnimplementedInitializer", "void",
+       "const uint8_t*, int32_t, const uint8_t*, int32_t, uint32_t"},
+      {"_swift_once", "void", "void*, void*, void*"},
+      {"_atoi", "int32_t", "const char*"},
+      {"_atof", "double", "const char*"},
+      {"___toupper", "int32_t", "int32_t"},
+      {"_dlopen", "void*", "const char*, int32_t"},
+      {"_dlsym", "void*", "void*, const char*"},
+      {"_dlclose", "int32_t", "void*"},
+      {"___memcpy_chk", "void*", "void*, const void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_memmem", "void*", "const void*, __SIZE_TYPE__, const void*, __SIZE_TYPE__"},
+      {"__dyld_get_image_header", "const void*", "uint32_t"},
+      {"__dyld_image_count", "uint32_t", "void"},
+      {"_alGetError", "int32_t", "void"},
+      {"_alSourceStop", "void", "uint32_t"},
+      {"_alSourcei", "void", "uint32_t, int32_t, int32_t"},
+      {"_alGetSourcei", "void", "uint32_t, int32_t, int32_t*"},
+      // REG-MACHO-MEMBER-ABI: libc++ references and this use pointers
+      // on Darwin. EPKc and EPKcm differ by the X2 size_t argument.
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
+       "void*", "void*, const char*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm",
+       "void*", "void*, const char*, __SIZE_TYPE__"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc",
+       "void*", "void*, const char*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_",
+       "void*", "void*, const void*"},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm",
+       "void*", "void*, __SIZE_TYPE__, const char*, __SIZE_TYPE__"},
+      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm", "void*", "void*, __SIZE_TYPE__"},
+      {"__ZNSt3__119__shared_weak_count14__release_weakEv", "void", "void*"},
+      {"__ZNSt3__15mutex4lockEv", "void", "void*"},
+      {"__ZNSt3__15mutex6unlockEv", "void", "void*"},
+      {"___cxa_allocate_exception", "void*", "__SIZE_TYPE__"},
+      {"_swift_getInitializedObjCClass", "void*", "void*"},
+      // REG-MACHO-BOOL-ABI: C Bool is returned in W0, zero-extended.
+      {"_swift_isUniquelyReferenced_nonNull_native", "bool", "const void*"},
+      {"_swift_dynamicCast", "bool", "void*, void*, const void*, const void*, __SIZE_TYPE__"},
+      {"_swift_release_n", "void", "void*, uint32_t"},
+      {"_swift_getErrorValue", "void", "void*, void**, void*"},
+      {"_swift_arrayDestroy", "void", "void*, __SIZE_TYPE__, const void*"},
+      {"_swift_dynamicCastClass", "void*", "void*, void*"},
+      {"_swift_dynamicCastObjCClass", "void*", "void*, void*"},
+      {"_swift_setDeallocating", "void", "void*"},
+      {"_swift_projectBox", "void*", "void*"},
+      {"_swift_unknownObjectWeakAssign", "void*", "void*, void*"},
+      {"_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", "bool", "uint64_t"},
+      {"_swift_isEscapingClosureAtFileLocation", "bool", "const void*, const uint8_t*, int32_t, int32_t, int32_t, uint32_t"},
+      {"_pthread_self", "void*", "void"},
+      {"_pthread_setspecific", "int32_t", "uint64_t, const void*"},
+      {"_srand", "void", "uint32_t"},
+      {"__Unwind_GetIP", "uint64_t", "void*"},
+      {"_strerror_r", "int32_t", "int32_t, char*, __SIZE_TYPE__"},
+      {"_CC_SHA1", "uint8_t*", "const void*, uint32_t, uint8_t*", "void*"},
+      {"_CC_SHA256", "uint8_t*", "const void*, uint32_t, uint8_t*", "void*"},
+      {"_CVPixelBufferGetWidth", "__SIZE_TYPE__", "void*", "uint64_t"},
+      {"_CVPixelBufferGetHeight", "__SIZE_TYPE__", "void*", "uint64_t"},
+      {"_glDeleteFramebuffers", "void", "int32_t, const uint32_t*"},
+      {"_glDeleteRenderbuffers", "void", "int32_t, const uint32_t*"},
+      {"__ZNSt3__119__thread_local_dataEv", "void*", "void"},
+      {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", "int32_t", "const void*, __SIZE_TYPE__, __SIZE_TYPE__, const char*, __SIZE_TYPE__"},
+      {"__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", "int32_t", "const void*, __SIZE_TYPE__*, int32_t"},
+      {"_swift_getObjectType", "const void*", "void*"},
+      {"_swift_initStaticObject", "void*", "const void*, void*"},
+      {"_swift_retain_n", "void*", "void*, uint32_t"},
+      {"_swift_conformsToProtocol", "const void*", "const void*, const void*"},
+      {"_object_getClass", "void*", "void*"},
+      {"_objc_opt_class", "void*", "void*"},
+      {"_objc_opt_self", "void*", "void*"},
+      {"_objc_exception_throw", "void", "void*"},
+      {"_NSStringFromClass", "void*", "void*"},
+      {"_NSStringFromSelector", "void*", "void*"},
+      {"_NSSelectorFromString", "void*", "void*"},
+      {"_NSClassFromString", "void*", "void*"},
+      {"_NSStringFromProtocol", "void*", "void*"},
+      {"_strtol", "int64_t", "const char*, char**, int32_t"},
+      {"_backtrace_symbols", "char**", "void* const*, int32_t", "void*"},
+      {"___darwin_check_fd_set_overflow", "int32_t", "int32_t, const void*, int32_t"},
+      {"_objc_opt_new", "void*", "void*"},
+      {"_objc_opt_isKindOfClass", "bool", "void*, void*"},
+      {"_objc_opt_respondsToSelector", "bool", "void*, void*"},
+      {"_SecTrustEvaluateWithError", "bool", "void*, void**"},
+      {"_NSSearchPathForDirectoriesInDomains", "void*", "uint64_t, uint64_t, bool"},
+      {"_CFStringGetCStringPtr", "const char*", "const void*, uint32_t"},
+      {"_CFStringGetLength", "int64_t", "const void*"},
+      {"_CFStringGetMaximumSizeForEncoding", "int64_t", "int64_t, uint32_t"},
+      {"_CFDictionaryGetCount", "int64_t", "const void*"},
+      {"_CFDictionaryGetValue", "const void*", "const void*, const void*"},
+      {"_CFDictionaryGetKeysAndValues", "void", "const void*, const void**, const void**"},
+      {"_CFArrayGetCount", "int64_t", "const void*"},
+      {"_CFNumberGetValue", "uint8_t", "const void*, int64_t, void*"},
+      {"_CFRelease", "void", "const void*"},
+      {"_CACurrentMediaTime", "double", "void"},
+      {"_SecRandomCopyBytes", "int32_t", "const void*, __SIZE_TYPE__, void*"},
+      {"_SecCertificateCreateWithData", "void*", "const void*, const void*"},
+      {"_pthread_rwlock_rdlock", "int32_t", "void*"},
+      {"_pthread_rwlock_unlock", "int32_t", "void*"},
+      {"_strncmp", "int32_t", "const char*, const char*, __SIZE_TYPE__"},
+      {"_strncpy", "char*", "char*, const char*, __SIZE_TYPE__", "void*"},
+      {"_strchr", "char*", "const char*, int32_t", "void*"},
+      {"___error", "int32_t*", "void", "void*"},
+      {"_malloc_size", "__SIZE_TYPE__", "const void*", "uint64_t"},
+      {"_memchr", "void*", "const void*, int32_t, __SIZE_TYPE__"},
+      {"_realloc", "void*", "void*, __SIZE_TYPE__"},
+      {"_munmap", "int32_t", "void*, __SIZE_TYPE__"},
+      {"_time", "int64_t", "int64_t*"},
+      {"_read", "int64_t", "int32_t, void*, __SIZE_TYPE__"},
+      {"_close", "int32_t", "int32_t"},
+      {"_rand", "int32_t", "void"},
+      {"_dispatch_get_global_queue", "void*", "int64_t, uint64_t"},
+      {"_dispatch_queue_create", "void*", "const char*, void*"},
+      {"___memset_chk", "void*", "void*, int32_t, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_gmtime_r", "void*", "const int64_t*, void*"},
+      {"_send", "int64_t", "int32_t, const void*, __SIZE_TYPE__, int32_t"},
+      // REG-DARWIN-SCALAR-IMPORTS: fixture 4598 passes a 32-bit socklen_t
+      // in W4. A matching label alone cannot bind the full argument list.
+      {"_getpid", "int32_t", "void"},
+      {"_fileno", "int32_t", "void*"},
+      {"_raise", "int32_t", "int32_t"},
+      {"_strcasecmp", "int32_t", "const char*, const char*"},
+      {"_strrchr", "char*", "const char*, int32_t", "void*"},
+      {"_write", "int64_t", "int32_t, const void*, __SIZE_TYPE__"},
+      {"_sysconf", "int64_t", "int32_t"},
+      {"_posix_memalign", "int32_t", "void**, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_pthread_attr_init", "int32_t", "void*"},
+      {"_pthread_attr_destroy", "int32_t", "void*"},
+      {"_pthread_attr_setstacksize", "int32_t", "void*, __SIZE_TYPE__"},
+      {"_pthread_mutexattr_init", "int32_t", "void*"},
+      {"_pthread_mutexattr_destroy", "int32_t", "void*"},
+      {"_pthread_mutexattr_settype", "int32_t", "void*, int32_t"},
+      {"_pthread_mutex_init", "int32_t", "void*, const void*"},
+      {"_pthread_create", "int32_t", "void*, const void*, void*, void*"},
+      {"_dispatch_after", "void", "uint64_t, void*, void*"},
+      {"_dispatch_group_notify", "void", "void*, void*, void*"},
+      {"_dispatch_barrier_async", "void", "void*, void*"},
+      {"_clock_gettime", "int32_t", "int32_t, void*"},
+      {"_uname", "int32_t", "void*"},
+      {"__dyld_get_image_name", "const char*", "uint32_t"},
+      {"__dyld_get_image_vmaddr_slide", "int64_t", "uint32_t"},
+      {"___tolower", "int32_t", "int32_t"},
+      {"_dladdr", "int32_t", "const void*, void*"},
+      {"_backtrace", "int32_t", "void**, int32_t"},
+      {"_getxattr", "int64_t", "const char*, const char*, void*, __SIZE_TYPE__, uint32_t, int32_t"},
+      {"_removexattr", "int32_t", "const char*, const char*, int32_t"},
+      {"_sysctl", "int32_t", "int32_t*, uint32_t, void*, void*, void*, __SIZE_TYPE__"},
+      {"_bind", "int32_t", "int32_t, const void*, uint32_t"},
+      {"_connect", "int32_t", "int32_t, const void*, uint32_t"},
+      {"_getsockname", "int32_t", "int32_t, void*, uint32_t*"},
+      {"_setsockopt", "int32_t", "int32_t, int32_t, int32_t, const void*, uint32_t"},
+      {"_inet_ntop", "const char*", "int32_t, const void*, char*, uint32_t"},
+      {"_select", "int32_t", "int32_t, void*, void*, void*, void*"},
+      {"_objc_getClass", "void*", "const char*"},
+      {"_CFRunLoopGetMain", "void*", "void"},
+      {"_CFRunLoopPerformBlock", "void", "void*, const void*, void*"},
+      {"_SecPolicyCreateBasicX509", "void*", "void"},
+      {"_SecItemCopyMatching", "int32_t", "const void*, void**"},
+      {"_SecTrustCreateWithCertificates", "int32_t", "const void*, const void*, void**"},
+      {"_SecTrustSetVerifyDate", "int32_t", "void*, const void*"},
+      {"_SecKeyCreateWithData", "void*", "const void*, const void*, void**"},
+      {"_SecKeyCreateEncryptedData", "void*", "void*, const void*, const void*, void**"},
+      {"_inet_pton", "int32_t", "int32_t, const char*, void*"},
+  };
+  constexpr uint8_t fallback = 2u, verified = fallback | 4u, label = 0xffu;
+  for (const auto& c : cases) {
+    for (uint8_t flags : {verified, fallback, label}) {
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      user->reset();
+      CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+      if (flags != label) CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, flags, nullptr, 0u) == HEX_OK);
+      constexpr char follow[] = "_objc_autoreleaseReturnValue";
+      CHECK(user->add_name(kBase + 0x200u, follow, sizeof(follow) - 1u) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 0x200u, 0u, 9u, verified, nullptr, 0u) == HEX_OK);
+      for (const auto* words : {tail, local, chain}) {
+        if (flags != verified && words != tail) continue;
+        if (words == chain && std::strcmp(c.name, "_objc_retainBlock") &&
+            std::strcmp(c.name, "_objc_release")) continue;
+        hex::Arena emit, scratch;
+        emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+        scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+        hex::decompiler::DecompSession session{};
+        session.emit = &emit;
+        session.scratch = &scratch;
+        session.uctx = user.get();
+        CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+            session, words, words == tail ? 1u : 4u, kBase, "wrapper", 7u) == HEX_OK);
+        const auto& result = session.result;
+        const auto* body = body_text(result.text);
+        CHECK(body && std::strstr(body, c.name));
+        if (flags != verified) {
+          CHECK(result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+          CHECK(!std::strstr(body, "return "));
+          continue;
+        }
+        const auto decl = std::string("extern ") + c.result + " " + c.name + "(" + c.params + ");";
+        CHECK(str_contains(result.text, result.text_len, decl.c_str()));
+        if (words == chain && !std::strcmp(c.name, "_objc_release")) {
+          // X0 after a void call is unknown. Do not cast void to a pointer.
+          CHECK(result.loss_flags & HEX_DECOMP_LOSS_POST_CALL_VALUE);
+          CHECK(std::strstr(body, "__hex_unknown_post_call_x("));
+          continue;
+        }
+        CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+        if (words == tail && !std::strcmp(c.name, "_memcpy"))
+          CHECK(std::strstr(body, "return _memcpy((void*)a1, (const void*)a2, a3);"));
+        if (words == tail && !std::strcmp(c.name, "_swift_beginAccess"))
+          CHECK(std::strstr(body, "_swift_beginAccess((void*)a1, (void*)a2, a3, (void*)a4);"));
+        if (words == tail && std::strstr(c.name, "6appendEPKcm"))
+          CHECK(std::strstr(body, "6appendEPKcm((void*)a1, (const char*)a2, a3);"));
+        if (words == tail && std::strstr(c.name, "6insertEmPKcm"))
+          CHECK(std::strstr(body, "6insertEmPKcm((void*)a1, a2, (const char*)a3, a4);"));
+        const char* wrapper = c.wrapper ? c.wrapper : c.result;
+        CHECK(str_contains(result.text, result.text_len, (std::string("\n") + wrapper + " wrapper(").c_str()));
+        CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
+      }
+    }
+  }
+}
+
+// REG-SWIFT-EXECUTOR: the producer is unknown, but both words of its
+// executor are consumed twice. The first use passes X0/X1 unchanged,
+// and the second uses the saved X19/X20 as X4/X5 after the check.
+static void test_verified_swift_executor() {
+  const uint32_t words[] = {
+      0xa9be4ff4u, 0xa9017bfdu, enc_bl(62), 0xaa0003f3u, 0xaa0103f4u,
+      enc_bl(123), 0x37000100u, enc_movz_x(0, 837), enc_movz_w(1, 38),
+      enc_movz_w(2, 1), enc_movz_w(3, 88), 0xaa1303e4u, 0xaa1403e5u,
+      enc_bl(179), enc_movz_w(0, 1), 0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+  for (bool verified : {true, false}) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, "producer", 8u) == HEX_OK);
+    const auto add = [&](uint64_t offset, const char* symbol) {
+      CHECK(user->add_name(kBase + offset, symbol, std::strlen(symbol)) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + offset, 0u, 9u, verified ? 6u : 2u, nullptr, 0u) == HEX_OK);
+    };
+    add(0x200u, "_swift_task_isCurrentExecutor");
+    add(0x300u, "_swift_task_reportUnexpectedExecutor");
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 18u, kBase, "wrapper", 7u);
+    const auto& res = session.result;
+    CHECK(status == HEX_OK);
+    CHECK(res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    CHECK(res.uncertain_call_pc == kBase + 8u);
+    const auto* body = body_text(res.text);
+    CHECK(body);
+    if (verified) {
+      CHECK(std::strstr(body, "hex_ret_gp2_t "));
+      CHECK(std::strstr(body, ".r0;"));
+      CHECK(std::strstr(body, ".r1;"));
+      CHECK(std::strstr(body, "_swift_task_isCurrentExecutor((void*)v5, v6)"));
+      CHECK(std::strstr(body, "_swift_task_reportUnexpectedExecutor((const uint8_t*)837, 38, 1, 88, (void*)v5, v6)"));
+      CHECK(std::strstr(res.text, "extern uint8_t _swift_task_isCurrentExecutor("));
+      CHECK(std::strstr(res.text, "extern void _swift_task_reportUnexpectedExecutor("));
+    } else {
+      CHECK(!std::strstr(body, "hex_ret_gp2_t "));
+      CHECK(!std::strstr(res.text, "extern uint8_t _swift_task_isCurrentExecutor("));
+      CHECK(!std::strstr(res.text, "extern void _swift_task_reportUnexpectedExecutor("));
+    }
+  }
+}
+
+// REG-SWIFT-SELF-IMPORT: MOV X20,X3 before BL makes a4 the receiver.
+// A plain C declaration would read stale X1 or X2 instead.
+static void test_swift_self_import() {
+  const uint32_t words[] = {0xa9be4ff4u, 0xa9017bfdu, 0xaa0303f4u, enc_bl(61),
+                            0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+  const struct { const char* name; const char* expected; } cases[] = {
+      {"_$sSS6appendyySSF", "__sSS6appendyySSF(a1, a2, (void*)a4)"},
+      {"_$ss11_StringGutsV4growyySiF", "__ss11_StringGutsV4growyySiF(a1, (void*)a4)"},
+      {"_$ss6HasherV8_combineyys5UInt8VF", "__ss6HasherV8_combineyys5UInt8VF(a1, (void*)a4)"},
+      {"_$ss6HasherV8_combineyys6UInt64VF", "__ss6HasherV8_combineyys6UInt64VF(a1, (void*)a4)"},
+      {"_$ss6HasherV8_combineyySuF", "__ss6HasherV8_combineyySuF(a1, (void*)a4)"},
+      {"_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
+       "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF(a1, a2)"},
+  };
+  for (const auto& c : cases) {
+    for (bool verified : {true, false}) {
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      user->reset();
+      CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, verified ? 6u : 2u, nullptr, 0u) == HEX_OK);
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, 7u, kBase, "wrapper", 7u);
+      const auto& result = session.result;
+      CHECK(status == HEX_OK);
+      const bool context = verified && !std::strstr(c.name, "NSString");
+      CHECK(!!std::strstr(result.text, " __attribute__((swift_context))") == context);
+      CHECK(!!std::strstr(result.text, "__attribute__((swiftcall)) ") == context);
+      if (verified) {
+        CHECK(!(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+        CHECK(std::strstr(body_text(result.text), c.expected));
+        if (std::strstr(c.name, "combineyys5UInt8VF"))
+          CHECK(std::strstr(result.text, "combineyys5UInt8VF(uint8_t, void* __attribute__((swift_context))"));
+        if (std::strstr(c.name, "combineyys6UInt64VF"))
+          CHECK(std::strstr(result.text, "combineyys6UInt64VF(uint64_t, void* __attribute__((swift_context))"));
+        const bool mutating = !std::strstr(c.name, "bridgeToObjectiveC");
+        CHECK(!!std::strstr(result.text, "__attribute__((swiftcall))") == mutating);
+        CHECK(!!std::strstr(result.text, "void* __attribute__((swift_context)))") == mutating);
+      } else {
+        CHECK(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+      }
+    }
+  }
+}
+
+// REG-SWIFT-DICTIONARY-BRIDGE: X0 is the bridge word, X1/X2 are
+// metadata and X3 is a witness. A label alone cannot bind these inputs.
+static void test_verified_swift_dictionary_bridge() {
+  constexpr char symbol[] = "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
+  constexpr char printed[] = "__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
+  const uint32_t local[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  const uint32_t tail[] = {0x14000040u};
+  for (bool verified : {false, true}) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, symbol, sizeof(symbol) - 1u) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, verified ? 6u : 2u, nullptr, 0u) == HEX_OK);
+    for (const auto* words : {local, tail}) {
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, words == tail ? 1u : 4u, kBase, "wrapper", 7u) == HEX_OK);
+      const auto& res = session.result;
+      const auto* body = body_text(res.text);
+      CHECK(body && std::strstr(body, printed));
+      CHECK(!!std::strstr(body, "(a1, (const void*)a2, (const void*)a3, (const void*)a4)") == verified);
+      if (verified) {
+        CHECK(res.loss_flags == 0u);
+        CHECK(str_contains(res.text, res.text_len, "void* wrapper("));
+        const auto decl = std::string("extern void* ") + printed +
+            "(uint64_t, const void*, const void*, const void*);";
+        CHECK(str_contains(res.text, res.text_len, decl.c_str()));
+      } else if (words == tail) {
+        CHECK(res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+      }
+    }
+  }
+}
+
+// REG-SWIFT-COMPARE-ABI: BL _stringCompareWithSmolCheck uses X0..3
+// for the two frozen strings. X4=2 has the same tag as X4=0. A C bool
+// conversion instead of a low-bit extraction would select the other case.
+static void test_verified_swift_compare() {
+  constexpr char symbol[] =
+      "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF";
+  const uint32_t tail[] = {0x14000040u};
+  const uint32_t local[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  constexpr uint8_t inferred = 2u, verified = inferred | 4u;
+  for (uint8_t flags : {verified, inferred}) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, symbol, sizeof(symbol) - 1u) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, flags, nullptr, 0u) == HEX_OK);
+    for (const auto* words : {tail, local}) {
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, words == tail ? 1u : 4u, kBase, "wrapper", 7u) == HEX_OK);
+      const auto& result = session.result;
+      const auto* body = body_text(result.text);
+      CHECK(body && std::strstr(body, "stringCompareWithSmolCheck"));
+      CHECK(!!std::strstr(body, "(a1, a2, a3, a4, a5 & 1)") == (flags == verified));
+      if (words == tail) {
+        CHECK(result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+        CHECK(!std::strstr(body, "return "));
+      } else if (flags == verified) {
+        CHECK(!(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+        CHECK(!str_contains(result.text, result.text_len, "extern void "));
+        CHECK(!str_contains(result.text, result.text_len, "extern bool "));
+      }
+    }
+  }
+}
+
+// REG-MACHO-FRAME-PTR: idx 1779, ADD X0,SP,#8 followed by BL
+// _objc_initWeak. A byte array address is valid for void* but a weak
+// destination takes void**. Keep the type when naming frame objects.
+static void test_verified_macho_frame_pointer() {
+  const uint32_t words[] = {0xd10083ffu, 0xa9017bfdu, 0xaa0003e1u, 0x910023e0u,
+                            enc_bl(60), 0xa9417bfdu, 0x910083ffu, enc_ret()};
+  hex::Arena emit, scratch;
+  emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+  user->reset();
+  constexpr char name[] = "_objc_initWeak";
+  CHECK(user->add_name(kBase + 0x100u, name, sizeof(name) - 1u) == HEX_OK);
+  CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+  hex::decompiler::DecompSession session{};
+  session.emit = &emit;
+  session.scratch = &scratch;
+  session.uctx = user.get();
+  CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+      session, words, 8u, kBase, "wrapper", 7u) == HEX_OK);
+  const auto& result = session.result;
+  CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+  CHECK(str_contains(result.text, result.text_len, "_objc_initWeak((void**)frame.local_18, (void*)a1)"));
+}
+
+// REG-MACHO-VOID-EXIT: CBZ X1 skips a delete call. The other exit
+// leaves X0 untouched, or merges it with the residue of BL delete.
+static void test_verified_void_exits() {
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu, ret = 0xd65f03c0u;
+  const uint32_t tail[] = {0xb4000041u, ret, 0x1400003eu};
+  const uint32_t both[] = {0xb40000c1u, 0xb4000082u, save, enc_bl(61), restore, ret, 0x1400003au};
+  const uint32_t joined[] = {save, 0xb4000041u, enc_bl(62), restore, ret};
+  // REG-MACHO-VOID-EXIT: STR Q0,[X0,#16]; TBZ X19,#63,join; BL __ZdlPv;
+  // CMP X19,X20; B.NE fail; RET; BL ___stack_chk_fail (idx 3220, reduced).
+  const uint32_t pointer_skip[] = {0x3d800400u, 0xb6f80053u, enc_bl(62), 0xeb14027fu,
+                                   0x54000041u, ret, enc_bl(122)};
+  const uint32_t assigned[] = {save, 0xb4000061u, enc_bl(62), enc_movz_x(0u, 7u), restore, ret};
+  const struct {
+    const uint32_t* words;
+    uint32_t count;
+    const char* name;
+    uint8_t flags;
+    bool is_void;
+  } cases[] = {
+      {pointer_skip, 7u, "__ZdlPv", 6u, true},
+      {both, 7u, "__ZdlPv", 6u, true},
+      {tail, 3u, "__ZdlPv", 6u, true},
+      {joined, 5u, "__ZdaPv", 6u, true},
+      {joined, 5u, "__ZdlPv", 2u, false},
+      {joined, 5u, "__Znwm", 6u, false},
+      {assigned, 6u, "__ZdaPv", 6u, false},
+  };
+  for (const auto& c : cases) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, c.flags, nullptr, 0u) == HEX_OK);
+    if (c.words == pointer_skip) {
+      CHECK(user->add_name(kBase + 0x200u, "___stack_chk_fail", 17u) == HEX_OK);
+      CHECK(user->add_call_proto(kBase + 0x200u, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+    }
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& res = session.result;
+    const auto* body = body_text(res.text);
+    CHECK(body && std::strstr(body, c.name));
+    CHECK(str_contains(res.text, res.text_len, "\nvoid wrapper(") == c.is_void);
+    if (c.words == pointer_skip)
+      CHECK(str_contains(res.text, res.text_len, "extern void __ZdlPv(void*);"));
+    if (c.is_void) {
+      CHECK(res.loss_flags == HEX_DECOMP_LOSS_NONE);
+      CHECK(!std::strstr(body, "return "));
+      CHECK(!std::strstr(body, "__hex_unknown_post_call_x"));
+    } else if (c.words == assigned) {
+      CHECK(std::strstr(body, " = 7;"));
+    } else {
+      CHECK(std::strstr(body, "return "));
+    }
+  }
+}
+
+// REG-MACHO-VOID-SIBLING: idx 1584 reduced. One path returns a
+// register value while the other branches to the void guard release.
+// Only the first path has a value. Do not assign X0 to the import.
+static void test_verified_void_sibling() {
+  const uint32_t words[] = {0xb4000061u, enc_movz_x(0u, 7u), enc_ret(), 0x1400003du};
+  auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+  user->reset();
+  constexpr char name[] = "___cxa_guard_release";
+  CHECK(user->add_name(kBase + 0x100u, name, sizeof(name) - 1u) == HEX_OK);
+  CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+  for (auto mode : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    session.emit_flags = mode;
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 4u, kBase, "wrapper", 7u);
+    if (mode == HEX_EMIT_FLAG_RECOMPILE_C) {
+      CHECK(status == HEX_ERR_UNSUPPORTED);
+      continue;
+    }
+    CHECK(status == HEX_OK);
+    const auto& result = session.result;
+    const auto* body = body_text(result.text);
+    CHECK(str_contains(result.text, result.text_len, "extern void ___cxa_guard_release(void*);"));
+    CHECK(body && std::strstr(body, "return 7;"));
+    const auto* call = std::strstr(body, "___cxa_guard_release(");
+    CHECK(call && !std::strstr(call + 1, "___cxa_guard_release("));
+    CHECK(!std::strstr(body, "return ___cxa_guard_release("));
+    CHECK(std::strstr(call, "__hex_unknown_post_call_x("));
+    CHECK(result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+    CHECK(result.loss_flags & HEX_DECOMP_LOSS_POST_CALL_VALUE);
+  }
+}
+
+// REG-MIXED-TAIL-RETURN: CBZ X3 selects a local BL + epilogue + RET or
+// an external B. All exits must agree before replacing the X0 carrier.
+static void test_mixed_tail_returns() {
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu, ret = 0xd65f03c0u;
+  const uint32_t mixed[] = {0xb40000a3u, save, enc_bl(62), restore, ret, 0x1400007bu};
+  // SXTW X0, W0 changes the local return. The third exit below returns size_t.
+  const uint32_t widen[] = {0xb40000c3u, save, enc_bl(62), 0x93407c00u, restore, ret, 0x1400007au};
+  const uint32_t three[] = {0xb40000a3u, save, enc_bl(62), restore, ret, 0xb4000044u, 0x1400007au, 0x140000b9u};
+  const uint32_t discard[] = {0xb4000043u, 0x1400003fu, 0x1400007eu};
+  constexpr uint8_t inferred = 2u, verified = inferred | 4u;
+  const struct {
+    const uint32_t* words;
+    uint32_t count;
+    const char* local;
+    const char* tail;
+    uint8_t local_flags;
+    uint8_t tail_flags;
+    const char* signature;
+    bool dropped;
+  } cases[] = {
+      {mixed, 6u, "memcmp", "strcmp", verified, verified, "int32_t wrapper(", false},
+      {mixed, 6u, "strlen", "strlen", verified, verified, "uint64_t wrapper(", false},
+      {mixed, 6u, "malloc", "malloc", verified, verified, "void* wrapper(", false},
+      {mixed, 6u, "memcmp", "strlen", verified, verified, "int64_t wrapper(", true},
+      {mixed, 6u, "memcmp", "strcmp", inferred, verified, "int64_t wrapper(", true},
+      {mixed, 6u, "memcmp", "strcmp", verified, inferred, "int64_t wrapper(", true},
+      {widen, 7u, "memcmp", "strcmp", verified, verified, "int64_t wrapper(", true},
+      {three, 8u, "memcmp", "strcmp", verified, verified, "int64_t wrapper(", true},
+      // Both branches return pointers. A declared void wrapper discards them.
+      {discard, 3u, "malloc", "strcpy", verified, verified, "void wrapper(", false},
+  };
+  for (const auto& c : cases) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    if (c.words == discard) CHECK(user->set_func("wrapper", 7u, "void", 4u) == HEX_OK);
+    CHECK(user->add_name(kBase + 0x100u, c.local, std::strlen(c.local)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, c.local_flags, nullptr, 0u) == HEX_OK);
+    CHECK(user->add_name(kBase + 0x200u, c.tail, std::strlen(c.tail)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x200u, 0u, 9u, c.tail_flags, nullptr, 0u) == HEX_OK);
+    CHECK(user->add_name(kBase + 0x300u, "strlen", 6u) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x300u, 0u, 9u, verified, nullptr, 0u) == HEX_OK);
+    for (auto mode : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      session.emit_flags = mode;
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, c.words, c.count, kBase, "wrapper", 7u) == HEX_OK);
+      const auto& result = session.result;
+      CHECK(str_contains(result.text, result.text_len, (std::string("\n") + c.signature).c_str()));
+      CHECK(result.loss_flags == (c.dropped ? HEX_DECOMP_LOSS_DROPPED_TAIL_CALL : HEX_DECOMP_LOSS_NONE));
+      const auto* body = body_text(result.text);
+      CHECK(body && std::strstr(body, c.local) && std::strstr(body, c.tail));
+      if (c.words == discard) {
+        CHECK(!std::strstr(body, "return "));
+      } else if (!c.dropped) {
+        CHECK(std::strstr(body, (std::string("return ") + c.tail + "(").c_str()));
+      }
+    }
   }
 }
 
@@ -10494,6 +11202,15 @@ int main() {
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
+  test_mixed_tail_returns();
+  test_verified_macho_imports();
+  test_verified_swift_executor();
+  test_swift_self_import();
+  test_verified_swift_dictionary_bridge();
+  test_verified_swift_compare();
+  test_verified_macho_frame_pointer();
+  test_verified_void_exits();
+  test_verified_void_sibling();
   test_import_tail_returns();
   test_explicit_direct_tail_return_only();
   test_verified_bl_returns();

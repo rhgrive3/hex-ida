@@ -29,6 +29,7 @@
  */
 
 import { cStringLiteral, loadStringLiteralsForApp, stringLookup } from './string-literals.js';
+import { wasmObjcClassCallRefs } from '../core/hex-engine-bridge.js';
 import { openMachOSlots } from '../chained.js';
 import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 
@@ -181,6 +182,47 @@ function imageFor(file, sliceIndex) {
     bySlice.set(sliceIndex, image);
   }
   return image;
+}
+
+// REG-OBJC-CLASS-ABI (decompile-engine-field): a symbol callback cannot
+// prove which selector a stub loads. Require all three linked references,
+// including a zero-addend objc_msgSend import. These are initial file
+// contents only. The live receiver expression must stay in the output.
+/** @param {Blob} file @param {number} slice @param {bigint} base @param {bigint[]} targets
+ * @param {Uint32Array} words @param {AbortSignal | undefined} signal */
+export async function loadObjcClassCalls(file, slice, base, targets, words, signal) {
+  const calls = new Map();
+  if (!targets.length || targets.length > 8 || words.length < 3 || words.length > 256) return calls;
+  const image = await imageFor(file, slice);
+  if (!image || signal?.aborted || image.sectionAt(base)?.section !== '__text' ||
+      image.sectionAt(base + BigInt(words.byteLength - 1)) !== image.sectionAt(base)) return calls;
+  image.beginBatch();
+  const code = await image.readBytes(base, words.byteLength);
+  if (!code || signal?.aborted ||
+      !new Uint8Array(words.buffer, words.byteOffset, words.byteLength).every((b,i) => b === code[i])) return calls;
+  for (const target of targets) {
+    if (signal?.aborted) break;
+    if (image.sectionAt(target)?.section !== '__objc_stubs' ||
+        image.sectionAt(target + 19n) !== image.sectionAt(target)) continue;
+    const stub = await image.readBytes(target, 20);
+    if (!stub || signal?.aborted) continue;
+    const refs = wasmObjcClassCallRefs(base, target, words, new Uint32Array(stub.slice().buffer));
+    if (!refs || image.sectionAt(refs[2])?.section !== '__got') continue;
+    const dispatch = await image.readSlot(refs[2]);
+    if (dispatch?.kind !== 'import' || dispatch.name !== '_objc_msgSend') continue;
+    const receiver = await resolveSlot(image, refs[0]);
+    const selector = await resolveSlot(image, refs[1]);
+    if (signal?.aborted || receiver?.kind !== 'class' || receiver.superRef ||
+        selector?.kind !== 'selector') continue;
+    calls.set(target, {receiver:receiver.name, selector:selector.name, stub});
+  }
+  return calls;
+}
+
+/** @param {Blob} file @param {number} slice @param {bigint} base @param {bigint} target
+ * @param {Uint32Array} words @param {AbortSignal | undefined} signal */
+export async function loadObjcClassCall(file, slice, base, target, words, signal) {
+  return (await loadObjcClassCalls(file, slice, base, [target], words, signal)).get(target) ?? null;
 }
 
 /**
