@@ -1,4 +1,3 @@
-import { friendlyWarning, plainWarningText } from './ui/file-warning-text.js';
 /*
  * Design philosophy: 「証拠の地図帳」。日本語を主軸に、現在地・根拠・次の行動を接続する。
  *
@@ -15,7 +14,7 @@ import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick } from './i18n.js';
+import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, plainWarningText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';

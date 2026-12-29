@@ -286,6 +286,7 @@ interface HexUiGlobal {
     [key: string]: unknown;
   };
   actions?: {
+    has?: (id: string) => boolean;
     register?: (...args: unknown[]) => unknown;
     run?: (...args: unknown[]) => unknown;
     list?: (...args: unknown[]) => unknown;

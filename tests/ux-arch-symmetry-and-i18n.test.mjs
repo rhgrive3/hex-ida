@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Emulator, EmulatorFault } from '../js/emu-base.js';
-import { setLang, lang } from '../js/i18n.js';
+import { setLang, lang, plainWarningText, friendlyWarning } from '../js/i18n.js';
 
 const backendSrc = fs.readFileSync(new URL('../js/backend.js', import.meta.url), 'utf8');
 const appSrc = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
@@ -14,8 +14,7 @@ test('B3 [1]: legacySliceCapability and applySlice fallback support x86_64/x86_6
   assert.match(appSrc, /fallbackCanDisasm = !!\(slice\?\.info\?\.isArm64 \|\| \/\^\(arm64\|arm64e\|arm64_32\|x86_64\|x86_64h\|amd64\|x64\|riscv64\)\$\/i\.test\(fallbackArch\)\)/);
 });
 
-test('file warnings translate known messages across banner, file sheet and toast while preserving unknown diagnostics', async () => {
-  const { plainWarningText, friendlyWarning } = await import('../js/ui/file-warning-text.js');
+test('file warnings translate known messages across banner, file sheet and toast while preserving unknown diagnostics', () => {
   const prev = lang();
   try {
     const warning = 'segment 4 uses unsupported pointer format 37';

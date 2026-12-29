@@ -1,11 +1,10 @@
 import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "../../ui.js";
 import { addrHex, sizeText } from "../../format.js";
-import { t, isJa, pick } from "../../i18n.js";
+import { t, isJa, pick, plainWarningText } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
 import { isUnmappedFileRegion } from "../../binary/region-lookup.js";
 import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
 import { unknownResult } from "../unknown-result-display.js";
-import { plainWarningText } from "../file-warning-text.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosEntry, cocosRow } from "./cocos2d.js";
 
