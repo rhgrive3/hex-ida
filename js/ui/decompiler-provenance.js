@@ -484,13 +484,19 @@ function isStaticInlineHelperLine(trimmed) {
 // void* p) {`, whose body is on its own rows. The fold stopped there, and 113
 // rows of helpers and externs came before the function. The engine's own
 // `__hex_` helpers belong to the definitions when a function follows them.
+// REG-HELPER-BRACE-ROW (same test): battlecats 0x1000C5D90 opened on
+// `static inline uint64_t __hex_a64_fp_to_int(…)`, whose `{` is a row of its
+// own, and about 60 rows of helper and externs came before the function.
 // Returns the row behind the helper, or `start` when it is not one.
-const HELPER_DEFINITION = /^static\s+(?:inline|__inline__|__HEX_UNUSED)\b[^;{}=]*\b__hex_\w+\s*\([^;{}=]*\)\s*\{$/;
+const HELPER_DEFINITION = /^static\s+(?:inline|__inline__|__HEX_UNUSED)\b[^;{}=]*\b__hex_\w+\s*\([^;{}=]*\)\s*(\{?)$/;
 function helperDefinitionEnd(lines, start) {
-  if (!HELPER_DEFINITION.test(lineTextOf(lines[start]).trim())) return start;
+  const header = HELPER_DEFINITION.exec(lineTextOf(lines[start]).trim());
+  if (!header) return start;
+  const body = header[1] ? start : start + 1;
+  if (body !== start && lineTextOf(lines[body]).trim() !== '{') return start;
   let depth = 0;
   let inComment = false;
-  for (let i = start; i < lines.length; i++) {
+  for (let i = body; i < lines.length; i++) {
     const scanned = scanBracesOutsideStrings(lineTextOf(lines[i]), inComment);
     inComment = scanned.inBlockComment;
     depth += scanned.delta;
