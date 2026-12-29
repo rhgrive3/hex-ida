@@ -2,7 +2,7 @@ import { requestUsesEngine } from '../../core/hex-engine-bridge.js';
 import { isStringCandidate, isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
-import { incompleteResult } from './result-completeness.js';
+import { incompleteResult } from '../status.js';
 import { assertAnalysisSnapshot } from './snapshot.js';
 import { STRING_SCAN_BUDGET, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../../string-budget.js';
 import { jsonSafe, stableDigest } from '../../core/identity/index.js';

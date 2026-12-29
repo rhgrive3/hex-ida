@@ -1,5 +1,5 @@
 import { getCanonicalCounts } from './canonical-counts.js';
-import { discoveryIncompleteReason } from '../analysis/discovery/function-discovery.js';
+import { discoveryIncompleteReason } from '../symbols.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { recordFallback } from '../core/wasm-telemetry.js';

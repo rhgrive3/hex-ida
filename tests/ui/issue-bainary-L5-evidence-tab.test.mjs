@@ -968,6 +968,32 @@ function elfSymbolTable(size) {
 }
 
 for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('PR #10239 File Info distinguishes missing PE COFF symbols from a stripped file ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    for (const count of [0, 1]) {
+      const bytes = makePe64Fixture();
+      const view = new DataView(bytes.buffer);
+      const coff = 0x84, imports = coff + 20 + 112 + 8;
+      view.setBigUint64(imports, 0n, true); // Remove the ExitProcess import.
+      view.setUint32(coff + 8, 0, true);
+      view.setUint32(coff + 12, count, true);
+      const image = await openBinarySource(bytes);
+      const result = analysisFromBinaryImage(image);
+      assert.equal(result.symbolCount, 0);
+      assert.equal(image.metadata.peMetadata.reasons.includes('coff:symbol-table-missing'), count === 1);
+      if (count) assert.equal(result.symbolTruth.complete, false);
+      app.backend.analyze = async () => result;
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, true);
+      assert.equal(app.symbolTableLoaded, count === 0);
+      assertSymbolTableRow(app, count ? 'unknown' : 'confirmed', count ? unknown : '0');
+    }
+  });
+
   test('PR #10239 File Info distinguishes partial ELF tables from confirmed counts ' + locale, async t => {
     const { app } = sliceFixture(locale);
     const previous = lang();

@@ -2,7 +2,7 @@
 // Presentation only. Keep the producer's verdict, evidence and numeric values
 // intact. A report can use a different language from the active UI.
 import { pick } from '../i18n.js';
-import { incompleteResult } from '../analysis/query/result-completeness.js';
+import { incompleteResult } from '../analysis/status.js';
 export { incompleteResult };
 
 export function unknownResult(text = pick) {

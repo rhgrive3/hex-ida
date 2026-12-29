@@ -1,4 +1,4 @@
-import { discoveryIncompleteReason } from '../discovery/function-discovery.js';
+import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';

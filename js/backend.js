@@ -1,5 +1,5 @@
 /* Format-neutral backend facade. Legacy ARM64/Mach-O worker remains a compatibility engine. */
-import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
+import { ipadMemoryProfile } from './core/budgets/runtime-profile.js';
 import { LRU } from './lru.js';
 import { markMachOSymbolTruthIncomplete, mergeMachOAnalysisResults } from './macho-analysis-merge.js';
 import { AnalysisCache } from './cache/analysis-cache.js';

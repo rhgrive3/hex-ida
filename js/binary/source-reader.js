@@ -23,6 +23,16 @@ function throwIfSourceAborted(signal) {
 
 const EMPTY_DATA_VIEW = new DataView(new ArrayBuffer(0));
 
+// PR #10239 (tests/chained-imports-unwind-budget.test.mjs): only tag fresh
+// views made by this open. The original source can be shared by other opens.
+const sparseRoots = new WeakMap();
+
+function sparseView(root, view) {
+  const owner = sourceWork.get(root);
+  if (owner) sparseRoots.set(view, owner);
+  return view;
+}
+
 export class SparseByteBuffer {
   /** @type {((start: bigint, length: bigint) => boolean) | undefined} */
   prefetchRange;
@@ -199,7 +209,7 @@ export class SparseByteBuffer {
       this._lastChunk = fastChunk;
       const from = safeNumber(begin - fastChunk.start, 'cached chunk read offset');
       const to = safeNumber(finish - fastChunk.start, 'cached chunk read end');
-      return fastChunk.bytes.subarray(from, to);
+      return sparseView(this, fastChunk.bytes.subarray(from, to));
     }
     let cursor = begin;
     for (let i = this.#firstChunkWithEndAfter(begin); i < this.chunks.length; i++) {
@@ -220,9 +230,9 @@ export class SparseByteBuffer {
       const to = safeNumber(takeEnd - chunk.start, 'cached chunk read end');
       out.set(chunk.bytes.subarray(from, to), safeNumber(cursor - begin, 'cached output offset'));
       cursor = takeEnd;
-      if (cursor === finish) return out;
+      if (cursor === finish) break;
     }
-    return out;
+    return sparseView(this, out);
   }
 
   // Find the uncached interval containing a miss without enumerating all
@@ -268,10 +278,9 @@ export class SparseByteBuffer {
 const sourceWork = new WeakMap();
 
 export function trackSourceOperations(bytes, used, sourceRoot = bytes) {
-  // PR #10239 (tests/chained-imports-unwind-budget.test.mjs): a direct FAT
-  // parse materializes a new subarray on every retry. Only its sparse parent
-  // owns the open's counters, even when the slice spans multiple chunks.
-  const work = sourceWork.get(sourceRoot);
+  // FAT passes its container here. Both the container and a thin image
+  // can themselves be slices rematerialized on each trailer read retry.
+  const work = sourceWork.get(sparseRoots.get(sourceRoot)?.root ?? sourceRoot);
   if (!work) return;
   work.replayedOperations = work.used?.operations ?? 0;
   used.operations = work.replayedOperations;
@@ -291,7 +300,6 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   if (!Number.isSafeInteger(maxReads) || maxReads <= 0) throw new ByteSourceLimitError('maxReads must be a positive safe integer');
   const sparse = new SparseByteBuffer(source.size);
   const work = {};
-  sourceWork.set(sparse, work);
   sparse.readAheadSize = Math.min(maxPageSize, Math.max(pageSize, 128 * 1024));
   let reads = 0;
   let parserPasses = 0;
@@ -350,7 +358,17 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       const passOptions = cacheBudgetExhausted
         ? { ...parserOptions, cacheBudgetExhausted: true }
         : parserOptions;
-      const image = parser(sparse, passOptions);
+      // A retained view must not pin the sparse cache or charge a future
+      // resident parse. Resolve its owner only during synchronous parsing.
+      let image;
+      work.root = sparse;
+      sourceWork.set(sparse, work);
+      try {
+        image = parser(sparse, passOptions);
+      } finally {
+        sourceWork.delete(sparse);
+        work.root = null;
+      }
       throwIfSourceAborted(options.signal);
       image.attachSource(source, { discardBytes: true });
       image.metadata.sourceBacked = true;

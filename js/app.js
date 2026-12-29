@@ -5,7 +5,6 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { deferLargeDiscovery } from './analysis/discovery/function-discovery.js';
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
@@ -16,7 +15,7 @@ import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
 import { t, setLang, detectLang, lang, isJa, pick } from './i18n.js';
-import { SymbolIndex, EMPTY_INDEX } from './symbols.js';
+import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
 import { clearAnalysisCache, analyzeFunctionCached, supportsArm64SemanticAnalysis } from './analyze.js';

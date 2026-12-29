@@ -57,7 +57,7 @@ truncated CALL and exactly the same symbol extent.
    executable regions with at least 500 exact seeds. This conservative
    scheduling limit prevents the 128 MiB regression before worker reads or
    gap classification start. It makes no claim about instruction coverage.
-   See `js/analysis/discovery/function-discovery.js:3-27`,
+   See `deferLargeDiscovery` in `js/symbols.js`,
    `js/app.js:1736` and `js/analysis/demand-driven-runtime.js:580`.
 6. `js/symbols.js:138-154` rejects obsolete `skippedLargeExactSeeds`
    claims. `js/cache/analysis-resume.js:191-211` keeps observed edges but

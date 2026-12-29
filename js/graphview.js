@@ -4,7 +4,7 @@
  * carries the canonical CFG. Edge truth comes from that CFG, never mnemonic
  * re-inference. */
 import { uiRoot } from './ui-root.js';
-import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
+import { ipadMemoryProfile } from './core/budgets/runtime-profile.js';
 import { cfgGraph as legacyCfgGraph, renderGraph as renderSvg } from './graphview-base.js';
 import { pick } from './i18n.js';
 

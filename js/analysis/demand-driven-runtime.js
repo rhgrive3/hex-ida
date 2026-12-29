@@ -1,5 +1,5 @@
 import { requestUsesEngine } from '../core/hex-engine-bridge.js';
-import { deferLargeDiscovery } from './discovery/function-discovery.js';
+import { deferLargeDiscovery } from '../symbols.js';
 import { AnalysisQueryAPI } from './query/api.js';
 import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';

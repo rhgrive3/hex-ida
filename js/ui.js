@@ -1,4 +1,4 @@
-import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
+import { ipadMemoryProfile } from './core/budgets/runtime-profile.js';
 import { trapDialogFocus, visibleDialogTabStops } from './ui/dialog-focus.js';
 /*
  * UI primitives: sheets, menus, dialogs, toasts.
@@ -144,8 +144,11 @@ export class Sheet {
     uiRoot()?.classList.add('sheet-open');
     requestAnimationFrame(() => {
       if (!this.root.isConnected || openSheet !== this) return;
-      if (this.root.contains?.(this.root.ownerDocument?.activeElement) || openMenu) return;
-      const first = this.body.dataset.focus === 'start' ? null
+      // PR #10239 (audit-track-r2-05-ui-panels and v6-rtti-tree-integration):
+      // documentless hosts may lack both an active node and CSS selectors.
+      const doc = this.root.ownerDocument;
+      if (openMenu || containsNode(this.root, doc?.activeElement)) return;
+      const first = !doc || this.body.dataset.focus === 'start' ? null
         : visibleDialogTabStops(this.body, 'input:not([disabled]), textarea:not([disabled])')[0];
       try { (first || this.root).focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L113'); }
     });
@@ -232,7 +235,7 @@ export class Sheet {
   park() {
     if (openSheet === this) {
       const active = document.activeElement;
-      this.parkedFocus = this.root.contains?.(active) ? active : null;
+      this.parkedFocus = containsNode(this.root, active) ? active : null;
     }
     this.root.classList.add('parked');
     this.backdrop.classList.add('parked');
@@ -250,13 +253,13 @@ export class Sheet {
     openSheet = this;
     this.updateHistoryChrome();
     requestAnimationFrame(() => {
-      if (openSheet === this && !this.root.contains?.(this.root.ownerDocument?.activeElement) && !openMenu) {
+      if (openSheet === this && !containsNode(this.root, this.root.ownerDocument?.activeElement) && !openMenu) {
         const target = this.parkedFocus?.isConnected ? this.parkedFocus : this.root;
         this.parkedFocus = null;
         try { target.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
         // A connected control can have become hidden or disabled while parked.
         if (target !== this.root && openSheet === this && !openMenu &&
-            !this.root.contains?.(this.root.ownerDocument?.activeElement)) {
+            !containsNode(this.root, this.root.ownerDocument?.activeElement)) {
           this.root.focus({ preventScroll: true });
         }
       }
@@ -532,7 +535,7 @@ function isNodeLike(target) {
   return typeof target.nodeType === 'number';
 }
 
-function isMenuTargetInside(container, target) {
+function containsNode(container, target) {
   if (!container || typeof container.contains !== 'function' || !isNodeLike(target)) return false;
   return container.contains(target);
 }
@@ -540,7 +543,7 @@ function isMenuTargetInside(container, target) {
 function armMenuDismiss(entry) {
   const created = Date.now();
   const outside = (e) => {
-    if (!openMenu || openMenu !== entry || isMenuTargetInside(entry.m, e?.target)) return;
+    if (!openMenu || openMenu !== entry || containsNode(entry.m, e?.target)) return;
     if (Date.now() - created < 50) return;
     // Native context menus consume the first outside tap. Do the same here so
     // removing the transparent backdrop cannot accidentally activate a button
@@ -556,7 +559,7 @@ function armMenuDismiss(entry) {
     }
   };
   const move = (e) => {
-    if (e && isMenuTargetInside(entry.m, e.target)) return;
+    if (e && containsNode(entry.m, e.target)) return;
     // #10217 (audit-track-r2-05-ui-panels.test.mjs): restoring the
     // function list to 660px during discovery closed the adjacent Wrap
     // menu. Only a scroll ancestor can move an explicitly anchored menu.
