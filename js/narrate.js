@@ -957,11 +957,20 @@ export function starsText(n) {
 
 /** A function found by the form of its code alone. It never names the value. */
 export function valueForm(d) {
+  // REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): the callee is known by a text near other callers.
+  if (d?.gives) {
+    const writer = d.writer != null ? hex(d.writer) + ' ' : '', text = d.text ? trim(d.text, 28) : '';
+    const one = d.adds !== d.subtracts;
+    return pick('値を' + (!one ? '変える' : d.adds ? '増やす' : '減らす') + '量を ' + writer + 'に渡している。同じ処理は「' + text + '」の文字がある処理からも呼ばれている（推定）',
+      'it hands ' + writer + 'an amount that ' + (!one ? 'changes' : d.adds ? 'raises' : 'lowers') + ' the value; code with “' + text + '” calls it too (inferred)');
+  }
   if (d?.delegated) return pick('呼び出し先で保存された値を変更している可能性がある（何の値かは不明）',
     'a function it calls may change a stored value (which value is unknown)');
   const how = d?.adds && d?.subtracts ? pick('増減している', 'adds to or subtracts from')
     : d?.adds ? pick('増やしている', 'adds to') : d?.subtracts ? pick('減らしている', 'subtracts from') : null;
-  const what = how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
+  const what = how && d.masked ? pick('暗号化（XOR）して保存された値を、受け取った量だけ' + how + '（何の値かは' + (d.text ? '推定）' : '不明）'),
+    'it ' + how + ' a value stored encrypted (XOR) by a given amount (which value is ' + (d.text ? 'inferred)' : 'unknown)'))
+    : how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
     : pick('保存された値を書き換えている（何の値かは不明）', 'it changes a stored value (which value is unknown)');
   const text = d?.text ? trim(d.text, 28) : '';
   if (!text) return what;

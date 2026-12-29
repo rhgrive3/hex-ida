@@ -8,7 +8,7 @@ import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch 
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, autoQueryGoal, matchField, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
-import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
+import { vendorOfSymbol, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
 import { collectIncreaseCandidates, MAX_FIELDS as INCREASE_LEAD_FIELDS, MAX_SITES_PER_FIELD as INCREASE_LEAD_SITES } from './shape-increase-candidates.js';
 
@@ -735,7 +735,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const getVendor = (name) => {
     let v = vendorCache.get(name);
     if (v === undefined) {
-      v = vendorOf(classFromSymbol(name) || name, vendors, { ranking:true }) || null;
+      v = vendorOfSymbol(name, vendors, { ranking:true }) || null;
       vendorCache.set(name, v);
     }
     return v;

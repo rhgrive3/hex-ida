@@ -12,7 +12,7 @@ export const QUANTITIES = Object.freeze([
   { id:'level', asks:/レベル|\blevel\b|\blv\b/i, words:['level', 'lv', 'lvl', 'levels', 'レベル'], goal:'level' },
   { id:'hp', asks:/体力|\bhp\b|ヒットポイント|health|ライフ|\bhit\s*points?\b/i, words:['hp', 'health', 'life', 'hitpoints', 'hit point', 'hit points', 'hits', 'hull', '体力', 'ライフ', 'ヒットポイント'], goal:'hp' },
   { id:'mp', asks:/\bmp\b|マナ|魔力|\bmana\b|マジックポイント|\b(?:magic|spell)\s*points?\b/i, words:['mp', 'mana', 'magic', 'magic point', 'magic points', 'spell point', 'spell points', '魔力', 'マナ'] },
-  { id:'money', asks:/所持金|お金|資金|通貨|コイン|ゴールド|\bcoins?\b|money|gold|wallet|cash|credits?/i, words:['money', 'gold', 'coin', 'coins', 'cash', 'credit', 'credits', 'fund', 'funds', 'currency', 'wallet', 'balance', '所持金', 'お金', '資金', 'コイン', 'ゴールド', '通貨'], goal:'money' },
+  { id:'money', asks:/所持金|お金|資金|通貨|コイン|ゴールド|\bcoins?\b|money|gold|wallet|cash|credits?/i, words:['money', 'gold', 'coin', 'coins', 'cash', 'credit', 'credits', 'fund', 'funds', 'currency', 'wallet', 'balance', 'cashback', 'cash back', 'キャッシュバック', '所持金', 'お金', '資金', 'コイン', 'ゴールド', '通貨'], goal:'money' },
   { id:'food', asks:/食料|食糧|満腹度|空腹|\bfood\b|\bhunger\b/i, words:['food', 'foods', 'ration', 'rations', 'hunger', 'satiety', '食料', '食糧', '満腹度', '空腹'] },
   { id:'reputation', asks:/評判|名声|reputation|\bfame\b/i, words:['reputation', 'fame', 'renown', '評判', '名声'] },
   { id:'ammo', asks:/弾薬|弾数|残弾|\bammo\b/i, words:['ammo', 'ammunition', 'bullet', 'bullets', 'shells', '弾薬', '残弾', '弾数'] },
@@ -55,6 +55,7 @@ const UNRELATED_RE = new RegExp(`${UNRELATED.join('|')}|\\b(?:(?:${LEVEL_OF.join
 
 /** Ids of the quantity a question names; a purpose button may cover several. */
 export function quantitiesOf(goal) {
+  if (goal?.id === 'battle-money') return ['money'];
   if (!goal || goal.literalLabel || goal.scopedTerms) return [];
   if (goal.isPreset !== false && !goal.query) return QUANTITIES.filter((q) => q.goal === goal.id).map((q) => q.id);
   // `coinCount` or `healthCheck` is the name of one thing, not a quantity.

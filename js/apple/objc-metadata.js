@@ -465,7 +465,7 @@ function classNameFromBinding(value) {
   return canonicalExternalClassName(rawName);
 }
 
-async function resolveExternalCategoryClassName(get, storageAddress) {
+async function resolveExternalCategoryClassName(get, storageAddress, raw) {
   if (get == null || storageAddress == null) return null;
   if (typeof get.resolveClassReference === 'function') {
     try {
@@ -477,7 +477,7 @@ async function resolveExternalCategoryClassName(get, storageAddress) {
   const bindingAt = typeof get.bindingAt === 'function' ? get.bindingAt : null;
   if (!bindingAt) return null;
   let binding = null;
-  try { binding = await bindingAt(storageAddress); } catch { return null; }
+  try { binding = await bindingAt(storageAddress, raw); } catch { return null; }
   if (!binding) return null;
   if (typeof binding === 'object' && binding.complete !== true) return null;
   return classNameFromBinding(binding);
@@ -540,7 +540,7 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   // considered for a non-zero pointer that the numeric resolver identified as
   // an unresolved bind, never for an unknown ordinary address or null pointer.
   if (!className && classAddress == null && rawClassPointer !== 0n) {
-    const external = await resolveExternalCategoryClassName(get, address + BigInt(L.cls));
+    const external = await resolveExternalCategoryClassName(get, address + BigInt(L.cls), rawClassPointer);
     if (external) className = external;
   }
   const instanceMethodsField = await decodeField(L.instanceMethods);

@@ -6,7 +6,7 @@
  * classified (no guessing). User-renamed functions are never folded.
  */
 import { EMPTY_FIELDS } from '../fields.js';
-import { vendorsOf, vendorOf, classFromSymbol, standardLibraryOf } from '../vendors.js';
+import { vendorsOf, vendorOf, vendorOfSymbol, classFromSymbol, standardLibraryOf } from '../vendors.js';
 
 const STUB_RE = /^(?:j_|_?objc_msgSend\$)/;
 /* Well-known open-source / engine glue classes missing from vendors.js. Folding only. */
@@ -79,7 +79,7 @@ function classifyName(name, learned) {
   if (owner) {
     const standardOwner = standardLibraryOf(owner, owner, true);
     if (standardOwner) return standardOwner;
-    const byOwner = vendorOf(owner, learned);
+    const byOwner = vendorOfSymbol(name, learned);
     if (byOwner) return { vendor: byOwner.vendor, kind: byOwner.kind, confidence: byOwner.confidence || 'high', via: byOwner.via || 'name', owner };
     const extra = EXTRA_CLASSES.find((x) => x.re.test(owner));
     if (extra) return { vendor: extra.vendor, kind: extra.kind, confidence: 'high', via: 'name', owner };

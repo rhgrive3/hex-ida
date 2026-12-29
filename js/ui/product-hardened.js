@@ -687,6 +687,7 @@ function claimReasons(claim) {
   if (place) {
     reasons.add(text('場所: ', 'Place: ') + place.label);
     if (place.write) reasons.add(text('書き込む命令: ', 'Writing instruction: ') + place.write);
+    if (place.storeCall) reasons.add(text('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + place.storeCall);
     for (const entry of top.reasons || []) reasons.add(candidateReason(entry));
   }
   const why = top?.why?.length ? top.why : top?.evidence;

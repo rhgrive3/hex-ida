@@ -5229,7 +5229,15 @@ export class App {
         const executableRanges=regions.filter((r)=>r?.exec===true&&r.size>0n).map((r)=>({vmAddr:r.vmAddr,size:r.size}));
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
+        // REG-OBJC-IMPORTED-CATEGORY (tests/objc-imported-category-names.test.mjs):
+        // bainary-test 0x1018c0eac is -[NSString(NJPurchaseAddition) JSONData].
+        // Its class pointer is a bind, so only the loader can name the class.
+        // The worker answers for the exact stored word, or not at all.
+        const bindingAt = async (address, raw) => {
+          const name = await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
+          return name ? { name, complete:true } : null;
+        };
+        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
         // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
         // even if the file epoch did not change. Recheck ownership after waiting.
