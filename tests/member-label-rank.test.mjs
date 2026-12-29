@@ -421,6 +421,9 @@ test('REG-MEMBER-CUT: a question with too many labels does not mark the next one
   assert.ok(first.candidates.some(c => c.addr === input.at.get('heal') && c.reasons.some(r => r.code === 'field-label')));
   assert.ok(!first.notes.includes(PARTIAL));
   assert.ok(many.notes.includes(PARTIAL), 'the cut itself is reported');
+  // REG-PARTIAL-REASON: with the amount, and not beside a complete answer.
+  assert.equal(many.coverageGaps.storedValues.questions, 1);
+  assert.equal(first.coverageGaps, undefined);
   assert.deepEqual(again.notes, first.notes);
   // The overview asks for every purpose at once, and says so too.
   assert.ok((await service.overview()).report.notes.includes(PARTIAL));
@@ -442,8 +445,13 @@ test('an index that lost part of a function is reported by a question and by the
   const p = new Objects().show('status', 'coins', 0x40).gain('earn', 0x40).fn('draw', op.nop, op.ret)
     .gain('wide', ...Array.from({ length:1025 }, (_, i) => 0x100 + 4 * i));
   const { service } = appFor(p);
-  assert.ok((await service.investigate(compileGoal('コイン').goal, { budget:{ pinpoint:0 } })).ranked.notes.includes(PARTIAL));
-  assert.ok((await service.overview()).report.notes.includes(PARTIAL));
+  const { ranked } = await service.investigate(compileGoal('コイン').goal, { budget:{ pinpoint:0 } });
+  const { report } = await service.overview();
+  for (const result of [ranked, report]) {
+    assert.ok(result.notes.includes(PARTIAL));
+    // REG-PARTIAL-REASON (tests/partial-reason.test.mjs): one function, known in part.
+    assert.deepEqual(result.coverageGaps.storedValues, { largeFunctions:0, partialFunctions:1, codeBytes:0, rows:0, questions:0 });
+  }
 });
 
 test('a cancelled question stops inside the label index, which still serves the next one', async () => {

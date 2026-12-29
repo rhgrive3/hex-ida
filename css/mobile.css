@@ -569,6 +569,7 @@
     font-size: .75rem;
     font-family: var(--ui-mono);
   }
+  .ui-screen[data-screen="results"] .auto-secondary .ui-finding-clue { grid-area: 3 / 1 / 4 / -1; }
   .product-ui-ready .ui-screen[data-screen="results"] .ui-virtual-row :is(.ui-list-row-title, .ui-list-row-subtitle) {
     white-space: nowrap;
     text-overflow: ellipsis;

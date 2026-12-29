@@ -13,6 +13,7 @@
  * 語が一致しただけでは何も証明しない。証明の材料は参照関係と命令の実在（rank.js）。
  */
 import { pick } from './i18n.js';
+import { rustV0Callable } from './rtti.js';
 
 /*
  * 目的 1 つぶん。
@@ -571,6 +572,8 @@ export function matchField(goal, name) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) return lookup.field(name);
   if (!goal || !name) return null;
+  // REG-RUST-V0-NAME: search the words of a mangled symbol, not its spelling.
+  if (rustV0Callable(name)) name = normalizeCallableName(name);
   const norm = normalizeFieldName(name);
   if (!norm) return null;
   const role = fieldRole(name);
@@ -1523,6 +1526,8 @@ export function matchText(goal, text, precomputed = null) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) return lookup.text(text);
   if (!goal || typeof text !== 'string') return null;
+  // REG-RUST-V0-NAME: a mangled symbol is not a label. matchName reads its words.
+  if (rustV0Callable(text)) return null;
   const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
     ? precomputed.nonAscii
     : NON_ASCII_RE.test(text);
@@ -1728,6 +1733,11 @@ export function extractCallableLeaf(name) {
   const objc = /^[-+]\[([^\s\]]+)\s+([^\]]+)\]$/.exec(name);
   if (objc) {
     return { leaf: objc[2].split(':')[0], owner: objc[1], isConst: false, isCtorOrDtor: false, isStdGlue: false };
+  }
+  const rust = rustV0Callable(name);
+  if (rust) {
+    return { leaf: rust.leaf, owner: rust.owner || null, isConst: false, isCtorOrDtor: false,
+      isStdGlue: rust.root === 'core' || rust.root === 'alloc' || rust.root === 'std' };
   }
   const cxx = /^_?_Z(N?)(K?)(.*)$/.exec(name);
   if (cxx) {

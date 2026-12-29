@@ -68,7 +68,7 @@ import { plainFieldName, ivarDisplayName } from './fields.js';
 import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
 import { pinpointField, pinpointLocation, pinpointFunction, pinpointWorkerStartup } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
-import { VERDICT, verdictRank } from './evidence.js';
+import { VERDICT, pinStrength, verdictRank } from './evidence.js';
 import { roleFromReport, sketchRole, changesValue, stringLookup } from './role.js';
 import { describePurpose } from './purpose.js';
 import {
@@ -2244,9 +2244,7 @@ function beats(next, cur) {
   if (!cur || !cur.top) return true;
   const rank = verdictRank(next.verdict) - verdictRank(cur.verdict);
   if (rank !== 0) return rank > 0;
-  const pn = next.top.fusion ? next.top.fusion.probability : 0;
-  const pc = cur.top.fusion ? cur.top.fusion.probability : 0;
-  return pn > pc;
+  return pinStrength(next) > pinStrength(cur);
 }
 
 /*
@@ -3643,7 +3641,7 @@ function pinnedRow(app, pin, onTap) {
     sub,
     right: pin.verdict === VERDICT.CONFIRMED ? pick('確定', 'confirmed')
       : pin.resolution === 'multiple' ? pick('複数確定', 'multiple')
-        : probabilityText(c.fusion.probability),
+        : probabilityText(pinStrength(pin)),
     tag: vendor ? 'SDK' : (pin.verdict === VERDICT.CONFIRMED ? pick('検証済', 'verified')
       : pin.resolution === 'multiple' ? pick('複数検証済', 'multiple verified') : null),
     tagClass: vendor ? 'tag-infer' : 'tag-fact',
@@ -4472,7 +4470,7 @@ export function showCandidates(app, goal) {
       results.append(verdictBadge(pin.verdict, verdictLeadFor(pin)));
       results.append(pinnedHeadline(pin, app));
       results.append(el('div', 'answer-confidence', pick('確からしさ ', 'Confidence ') +
-        probabilityText(pin.top.fusion.probability)));
+        probabilityText(pinStrength(pin))));
       const answerSummary = el('section', 'answer-summary');
       answerSummary.append(el('h4', null, pick('何をしている？', 'What does it do?')),
         para(pinnedPlainSummary(pin)));

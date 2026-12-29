@@ -35,6 +35,14 @@ double budget(double x, double fallback) {
 double sub(double x, double y) { return x > y ? x - y : 0; }
 double least(double x, double y) { return x < y ? x : y; }
 
+// REG-LOCATION-OBJECT (tests/pinpoint-location-object.test.mjs). Flag 2 of
+// p[6] marks an offset in an object that nothing identifies. flare: +0x28 at
+// 0.98 replaced the function that handles the goal, at 0.97. Such a place
+// counts as the weakest ambiguous answer, so a real function goes first.
+double strength(const double* p) {
+  return p[6] >= 2 ? least(p[1], 0.35) : p[1];
+}
+
 struct Pin {
   const double* p;
   bool usable() const { return p && p[3] > 0; }
@@ -48,7 +56,8 @@ struct Pin {
     if (!other.usable()) return true;
     const double* q = other.p;
     if (p[0] != q[0]) return p[0] > q[0];
-    if (__builtin_fabs(p[1] - q[1]) > 1e-12) return p[1] > q[1];
+    const double mine = strength(p), theirs = strength(q);
+    if (__builtin_fabs(mine - theirs) > 1e-12) return mine > theirs;
     if (p[2] != q[2]) return p[2] > q[2];
     return p[3] > q[3];
   }
@@ -184,7 +193,7 @@ HexStatus hex_auto_control(double* s, uint32_t bytes, uint32_t cmd, uint32_t n) 
     }
     order(data + (kPinSize+1)*n, n, [data](unsigned i, unsigned j) {
       const double *a = data + kPinSize*i, *b = data + kPinSize*j;
-      return a[0] != b[0] ? a[0] > b[0] : a[1] > b[1];
+      return a[0] != b[0] ? a[0] > b[0] : strength(a) > strength(b);
     });
   } else return HEX_ERR_INVALID_ARG;
   return HEX_OK;

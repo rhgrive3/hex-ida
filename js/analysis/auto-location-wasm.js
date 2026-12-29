@@ -24,9 +24,10 @@ function gather(send, models, shapes) {
     if (model._precomputedEngine!=='wasm-arm64') autoWasmRequired('auto_location','model');
     for (const u of model._autoVisible) {
       const loc=u.location;
-      const identity=loc.identity!=null ? String(loc.identity) : ownerClass || null;
+      const owned=loc.self===true ? ownerClass : null; // REG-LOCATION-OBJECT
+      const identity=loc.identity!=null ? String(loc.identity) : owned || null;
       const key=(identity==null?'':identity+':')+loc.base+'@'+loc.disp;
-      rows.push({u,key,identity,ownerClass,cand,compares:model._autoScoped});
+      rows.push({u,key,identity,owned,cand,compares:model._autoScoped});
     }
   }
   for (const sh of shapes) {
@@ -44,7 +45,7 @@ function gather(send, models, shapes) {
   }
   send(d,9,rows.length);
   const places=[], result=[];
-  for (const [i,{key,u,identity,cand,ownerClass,compares,sh}] of rows.entries()) {
+  for (const [i,{key,u,identity,cand,owned,compares,sh}] of rows.entries()) {
     const start=H+UPDATE*i, id=d[start+6]-1;
     if (id<0) continue;
     if (sh) {
@@ -58,7 +59,7 @@ function gather(send, models, shapes) {
     if (id===i) {
       const loc=u.location;
       places[i]=blank(key,identity,loc.base,loc.disp,loc.size);
-      places[i].className=ownerClass;
+      places[i].className=owned;
       result.push(places[i]);
     }
     const e=places[id];
@@ -69,6 +70,10 @@ function gather(send, models, shapes) {
   return result;
 }
 
+const placeOwner=e=>e.className || (e.identity ?? (e.shape?.identityKnown ? e.shape.identity : null));
+// Same rule as mixesOwners() in location-function.js (REG-LOCATION-OBJECT).
+const mixed=(a,b)=>!!(a.ownerMixed || b.ownerMixed || (placeOwner(a)==null)!==(placeOwner(b)==null));
+
 function merge(send,list,o,goal) {
   const offsets=ids(), owners=ids(), addresses=ids();
   const funcs=list.flatMap((e,i)=>e.functions.map(f=>({i,f})));
@@ -77,7 +82,7 @@ function merge(send,list,o,goal) {
   d[0]=o.shapes?.size||0;
   d[1]=o.shapes ? o.shapeIndex.byGoal(goal.id,64).length : 0;
   for (const [i,e] of list.entries()) {
-    const owner=e.className || (e.identity ?? (e.shape?.identityKnown ? e.shape.identity : null));
+    const owner=placeOwner(e);
     d.set([offsets(e.offset?.toString()??e.key),owner==null?0:owners(String(owner))+1,
       e.size||0,+!!e.sizeVerified,+!!e.base,e.siteCount||0,e.sites?.length||0,
       e.updates.length,0,e.compares.length,e.verifyTried||0],H+i*PLACE);
@@ -91,6 +96,7 @@ function merge(send,list,o,goal) {
   for (const [i,e] of list.entries()) {
     const id=d[H+i*PLACE+11],a=list[id];
     if (i===id) { a.functions=[]; result.push(e); continue; }
+    if (mixed(a,e)) a.ownerMixed=true;
     a.className ||= e.className;
     a.identity ??= e.identity;
     a.base ||= e.base;

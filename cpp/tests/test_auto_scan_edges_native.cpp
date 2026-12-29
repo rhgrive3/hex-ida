@@ -8,6 +8,7 @@
 
 #include "targets/riscv64_decomp.hpp"
 #include "targets/arm64_decode.hpp"
+#include "analysis/auto_rank_words.hpp"
 
 extern "C" int32_t hex_arm64_value_shapes(const uint32_t*, uint32_t, void*, void*, uint32_t);
 extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t, uint32_t, const uint32_t*, void*,
@@ -17,6 +18,7 @@ extern "C" HexStatus hex_arm64_program_scan_init(uint32_t, uint32_t, uint32_t, u
 extern "C" HexStatus hex_arm64_program_scan_chunk(const uint32_t*, uint32_t, uint8_t*, uint64_t*, uint64_t*,
                                                   uint32_t, uint64_t*, uint64_t*, uint8_t*, uint32_t, uint32_t*);
 extern "C" int32_t hex_auto_function_window(uint8_t*, uint32_t, uint32_t, uint64_t);
+extern "C" int32_t hex_auto_function(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" int32_t hex_auto_xref(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 
@@ -189,6 +191,15 @@ static std::vector<uint64_t> window(const std::vector<uint64_t>& starts, uint64_
   return out;
 }
 
+// REG-TEXT-FOCUS: rows are a dense text ID times two, plus one if the text is
+// about the goal. The heap buffer ends at the last row.
+static int32_t text_focus(std::vector<uint32_t> rows, uint32_t evidence = 0) {
+  std::vector<uint64_t> block((rows.size() + 1) / 2);
+  std::memcpy(block.data(), rows.data(), rows.size() * 4);
+  return hex_auto_function(reinterpret_cast<uint8_t*>(block.data()), static_cast<uint32_t>(rows.size() * 4),
+                           20u, static_cast<uint32_t>(rows.size()), evidence);
+}
+
 static bool rv64_named(const char* name, const char* signature) {
   const uint8_t ret[] = {0x67u, 0x80u, 0u, 0u};
   if (hex_engine_decompile_riscv64(ret, 4u, 0x1000u, name, static_cast<uint32_t>(std::strlen(name)),
@@ -203,7 +214,37 @@ static int32_t merge(uint32_t start, uint32_t len) {
   return hex_auto_xref(p, sizeof(p), 7u, 2u, 0u);
 }
 
+// REG-RUST-V0-NAME: tests/rust-v0-goal-names.test.mjs has the same cases in JS.
+static std::u16string rust_name(const std::u16string& name) {
+  const std::vector<char16_t> exact(name.begin(), name.end());  // no terminator, so ASan sees overreads
+  const auto c = hex::preset::callable({exact.data(), static_cast<uint32_t>(exact.size())});
+  if (!c.rust) return u"";
+  return std::u16string(c.owner.p, c.owner.n) + u"::" + std::u16string(c.leaf.p, c.leaf.n);
+}
+static void test_rust_names() {
+  const std::u16string clone =
+      u"_RNvXsz_NtCs8xXCd10qIOL_17cryptography_x5096commonNtB5_19AlgorithmParameters"
+      u"NtNtCs25zxrg8kZAJ_4core5clone5Clone5clone";
+  CHECK(rust_name(clone) == u"AlgorithmParameters::clone");
+  CHECK(rust_name(u"_RNvMNtCs123_4game6playerNtB2_6Player8add_coin") == u"Player::add_coin");
+  for (size_t n = 0; n < clone.size(); ++n) CHECK(rust_name(clone.substr(0, n)).empty());
+  // Every single-character change either fails or still ends inside the symbol.
+  for (size_t i = 0; i < clone.size(); ++i)
+    for (char16_t c : {u'_', u'0', u'9', u'B', u'E', u'I', u'K', u'T', u'F', u'D', u'z'}) {
+      std::u16string changed = clone;
+      changed[i] = c;
+      rust_name(changed);
+    }
+  // Ordinary names, self references and unbounded nesting.
+  for (const char16_t* name : {u"_RewardCoin", u"_RC4_set_key", u"_RunLevel", u"_RNvB_4game", u"_RNvNvB2_1a1b",
+                               u"_RNvC4game99x", u"_R", u"__R"})
+    CHECK(rust_name(name).empty());
+  CHECK(rust_name(u"_RINvC1a1b" + std::u16string(5000, u'R') + u"uE").empty());
+  CHECK(rust_name(u"_RINvC1a1b" + std::u16string(5000, u'u') + u"E").empty());
+}
+
 int main() {
+  test_rust_names();
   test_pc_relative_zero_register_does_not_write_sp();
   test_loop_first_visit();
   CHECK(merge(0x10u, 0x20u) == 0);
@@ -241,6 +282,14 @@ int main() {
   CHECK((window({0x100u, 0x300u, 0x400u}, 0x200u) == V{0x300u, 0x100u, 0x400u}));
   CHECK((window({0x300u}, 0x200u) == V{0x300u}));
   CHECK((window({0x100u}, 0x200u) == V{0x100u}));
+
+  CHECK(text_focus({1u, 2u, 4u, 6u}) == 0);
+  CHECK(text_focus({1u, 2u, 4u, 6u, 8u}) == 1);
+  CHECK(text_focus({1u, 2u, 2u, 1u, 2u}) == 0);
+  CHECK(text_focus({1u, 2u, 4u, 6u, 8u}, 1u << 15) == 0);
+  CHECK(text_focus({0u, 2u, 4u, 6u, 8u}) == 0);
+  CHECK(text_focus({3u}) == -1);
+  CHECK(text_focus({1u}, 65536u) == -1);
 
   CHECK(rv64_named("sample", "uint64_t sample("));
   for (const char* name : {"uint64_t", "int32_t", "_Bool", "_Generic", "_Atomic", "while"})

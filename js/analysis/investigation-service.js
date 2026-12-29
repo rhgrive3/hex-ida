@@ -6,14 +6,15 @@ import { prepareBoundedIndexedBodyWindows, rankCandidates } from '../rank.js';
 import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
 import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointWorkerStartup, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
-import { VERDICT, verdictRank } from '../evidence.js';
+import { VERDICT, pinStrength, verdictRank } from '../evidence.js';
 import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
 import { GOALS } from '../goals.js';
 import { asksForAmount, quantitiesOf } from './quantity-words.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
-import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
+import { buildWasmAnalysisInputs, codeBehind, MAX_CODE_BYTES, readCodeTail } from './wasm-input-builder.js';
+import { ScanGaps } from './scan-gaps.js';
 import { collectInvestigationRtti } from './investigation-rtti.js';
 import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
@@ -281,6 +282,15 @@ function stringBackendFailureReason(res) {
   return res.backendMalformed ? 'backend-malformed' : res.backendIncomplete ? 'backend-partial' : null;
 }
 
+/** Plain counts of what the stored-value scans of one report did not cover.
+ * REG-PARTIAL-REASON (tests/partial-reason.test.mjs): "partial" alone did not say
+ * whether four functions or a sixth of the code were missing. */
+function storedValueGaps(sources, questions = 0) {
+  const gaps = new ScanGaps();
+  for (const source of sources) if (source?.complete === false) gaps.add(source.gaps);
+  return { largeFunctions:gaps.large.size, partialFunctions:gaps.partial, codeBytes:gaps.bytes, rows:gaps.rows, questions };
+}
+
 export function investigationCoverageLanes({ strings, program, shapes, metadata, cxxEvidence, goal }) {
   const lanes = [];
   const add = (lane, reasons, fallback) => {
@@ -418,7 +428,7 @@ function beats(next, current) {
   if (current.missing?.includes('scope-unverified')) return false;
   const rank = verdictRank(next.verdict) - verdictRank(current.verdict);
   if (rank !== 0) return rank > 0;
-  return Number(next.top?.fusion?.probability || 0) > Number(current.top?.fusion?.probability || 0);
+  return pinStrength(next) > pinStrength(current);
 }
 
 function hasClassOwnerEntries(rtti) {
@@ -641,6 +651,8 @@ export class InvestigationService {
     /** @type {WeakMap<object, number>} */
     this.stateFactIds = new WeakMap();
     this.stateFactCount = 0;
+    /** @type {WeakMap<Uint8Array, Uint8Array|null>} */
+    this.codeTails = new WeakMap();
   }
 
   #invalidateCaches(reason) {
@@ -728,11 +740,22 @@ export class InvestigationService {
       const { collectStateKeys, collectCountdowns } = await import('./state-key-wasm.js');
       const { collectFieldLabels } = await import('./member-label-wasm.js');
       const collect = kind === 'keys' ? collectStateKeys : kind === 'labels' ? collectFieldLabels : collectCountdowns;
-      return collect({ codeBytes:input.codeBytes, textVa:input.textVa, regions, symbols, strings, signal, automatic });
+      const codeTail = await this.#codeTail(input, signal);
+      return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic });
     }, options);
     this.shared.delete(key);
     if (value) this.stateEvidence[kind] = { facts, value, automatic };
     return value;
+  }
+
+  /** Code behind the 32 MiB projection. Three scans of one file share one read. */
+  async #codeTail(input, signal) {
+    if (input.codeBytes.length < MAX_CODE_BYTES) return null;
+    if (this.codeTails.has(input.codeBytes)) return this.codeTails.get(input.codeBytes);
+    const tail = await readCodeTail(this.app, input.textVa, input.codeBytes.length, signal);
+    abortIfNeeded(signal);
+    this.codeTails.set(input.codeBytes, tail);
+    return tail;
   }
 
   #syncPinSnapshot(snapshotId) {
@@ -1107,7 +1130,11 @@ export class InvestigationService {
           const { producer, value } = s.value;
           if (producer === 'swift' && value == null && hasSwiftSections) {
             reasons.push('swift-metadata-unavailable');
-          } else if (value && typeof value === 'object' && value.complete === false) {
+          } else if (value && typeof value === 'object' &&
+              (typeof value.coverage?.complete === 'boolean' ? value.coverage.complete : value.complete) === false) {
+            // REG-SWIFT-COVERAGE (tests/swift-metadata-coverage.test.mjs): ask
+            // whether the stored records were read, not whether every witness
+            // table could be proven. A model without that answer stays strict.
             reasons.push(`${producer}-metadata-incomplete`);
           }
         }
@@ -1392,6 +1419,8 @@ export class InvestigationService {
       assertAnalysisBinding(this.app, context.binding);
     }
     let stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, stateFailed = false, stateComplete = true;
+    const stateSources = [];
+    let stateCuts = 0;
     // A restore query needs input provenance, which a field write is not.
     // REG-STATE-KEY-COLD-READ (tests/investigation-metadata-readiness.test.mjs):
     // an image without a data or bss section must not cost a read of its code.
@@ -1399,6 +1428,7 @@ export class InvestigationService {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
         stateKeys = await this.#stateEvidence(context, options, 'keys', input);
+        stateSources.push(stateKeys);
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
           const index = await this.#stateEvidence(context, options, 'labels', input);
@@ -1407,8 +1437,13 @@ export class InvestigationService {
           valueForms = await index?.leads(quantities, options.signal, cut) ?? null;
           // REG-MEMBER-ADDRESS: keys without an index of the labels are half the evidence.
           if (index ? cut.any || !index.complete : stateKeys) stateComplete = false;
+          stateSources.push(index);
+          stateCuts = Number(cut.any);
         }
-        if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
+        if (goal.expects?.countdown) {
+          countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
+          stateSources.push(countdowns);
+        }
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
@@ -1438,7 +1473,10 @@ export class InvestigationService {
       valueForms,
     });
     if (stateFailed) ranked.notes.push('state-keys-failed');
-    else if (!stateComplete || stateKeys?.complete === false || countdowns?.complete === false) ranked.notes.push('state-keys-partial');
+    else if (!stateComplete || stateKeys?.complete === false || countdowns?.complete === false) {
+      ranked.notes.push('state-keys-partial');
+      ranked.coverageGaps = { storedValues:storedValueGaps(stateSources, stateCuts) };
+    }
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal);
@@ -1629,6 +1667,7 @@ export class InvestigationService {
     const fieldLabels = new Map(), valueForms = new Map();
     let forms = [];
     const stateNotes = [];
+    const coverageGaps = {};
     if (context.program) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, true, true, {
@@ -1637,15 +1676,20 @@ export class InvestigationService {
         assertAnalysisBinding(this.app, context.binding, input);
         stateKeys = await this.#stateEvidence({ ...context, symbols }, options, 'keys', input, true);
         const index = await this.#stateEvidence({ ...context, symbols }, options, 'labels', input, true);
-        const cut = { any:false };
+        let cuts = 0;
         if (index) for (const goal of GOALS) {
           const quantities = quantitiesOf(goal);
           if (!quantities.length) continue;
+          const cut = { any:false };
           fieldLabels.set(goal.id, await index.rank(quantities, options.signal, cut));
           valueForms.set(goal.id, await index.leads(quantities, options.signal, cut));
+          if (cut.any) ++cuts;
         }
         forms = index?.shapes ?? [];
-        if (stateKeys?.complete === false || (index ? cut.any || !index.complete : stateKeys)) stateNotes.push('state-keys-partial');
+        if (stateKeys?.complete === false || (index ? cuts || !index.complete : stateKeys)) {
+          stateNotes.push('state-keys-partial');
+          coverageGaps.storedValues = storedValueGaps([stateKeys, index], cuts);
+        }
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
@@ -1696,6 +1740,14 @@ export class InvestigationService {
     }
     abortIfNeeded(options.signal);
     report.notes.push(...stateNotes);
+    // Scans that support the main analysis, each with what it left out.
+    if (wasmInputs.codeBytes?.length === MAX_CODE_BYTES) {
+      const rest = codeBehind(this.app, wasmInputs.textVa, MAX_CODE_BYTES);
+      if (rest > 0) coverageGaps.numericCodeBytes = rest;
+    }
+    const tables = context.metadata?.swift?.coverage?.witnessTablesSkipped;
+    if (tables > 0) coverageGaps.swiftWitnessTables = tables;
+    if (Object.keys(coverageGaps).length) report.coverageGaps = coverageGaps;
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, true, true, {
