@@ -27,6 +27,8 @@ struct Arm64CalleeReads {
   // X0..X7 witnessed as operands in the straight-line entry prefix, before
   // any possible write. Unlike reads, a set bit here is positive evidence.
   uint8_t entry_gp_inputs = 0u;
+  // A display-only prefix proof, independent of reads and stack.
+  bool replaces_x0 = false;
 
   bool never_reads_gp(uint32_t r) const { return r < 31u && ((reads >> r) & 1ULL) == 0ULL; }
   bool never_reads_vec_args() const { return (reads & (0xFFULL << 32u)) == 0ULL; }

@@ -63,6 +63,36 @@ void indirect_forwarding() {
   assert(emit("forward", words, 0u).find(note) == std::string::npos);
 }
 
+// REG-OBJC-BOOL-TAIL: ADRP X8; LDR X0,[X8,#520]; B selector stub.
+// Both declarations are B40@0:8@16@24@32. A full-width UINT or even
+// uint8_t does not carry the Boolean normalization guarantee.
+void verified_boolean_tail() {
+  const auto words = {0xb000a4a8u, 0xf9410500u, 0x1400003eu};
+  const char* method = "+[Bridge application:openURL:options:]";
+  const char* target = "_objc_msgSend$application:openURL:options:";
+  const uint8_t args[] = {PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
+  auto run = [&](const char* wrapper, uint32_t kind, uint32_t flags) {
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_set_flags(3u << 16, nullptr, 0) == HEX_OK);
+    assert(hex_engine_user_ctx_set_func(nullptr, 0, wrapper, std::strlen(wrapper)) == HEX_OK);
+    assert(hex_engine_user_ctx_add_name(0x4100, target, std::strlen(target)) == HEX_OK);
+    assert(hex_engine_user_ctx_add_call_proto(0x4100, 5, kind, flags, args, 5) == HEX_OK);
+    const auto text = emit(method, words, display | HEX_EMIT_FLAG_SOLE_RENDERER);
+    assert(text.find("return [") != std::string::npos);
+    assert(text.find(" application:a3 openURL:a4 options:a5]") != std::string::npos);
+    return hex_engine_decompile_get_loss_flags();
+  };
+  assert(run("uint8_t", RET_UINT, 8u) & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+  assert(run("bool", RET_UINT, 0u) & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+  for (uint32_t flags : {2u, 2u | 8u}) {
+    const auto loss = run("bool", RET_UINT, flags);
+    assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    assert(loss & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+  }
+  assert(run("bool", RET_UINT, 8u) == HEX_DECOMP_LOSS_NONE);
+  assert(run("_Bool", RET_UINT, 8u) == HEX_DECOMP_LOSS_NONE);
+}
+
 void forwarded() {
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$objectAtIndex:", 1);
@@ -584,6 +614,7 @@ int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
   indirect_forwarding();
+  verified_boolean_tail();
   forwarded();
   forwarded_after_call();
   inferred_post_call_gp();

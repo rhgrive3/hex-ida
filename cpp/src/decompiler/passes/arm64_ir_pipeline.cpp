@@ -681,16 +681,51 @@ bool resolve_known_library_call_proto(
     // Libc/include/_assert.h and Swift Runtime/{HeapObject,Exclusivity}.h.
     // swift_beginAccess takes a uintptr_t flag word (ABI/MetadataValues.h).
     // Match the exact import spelling, including Darwin's leading '_'.
+    constexpr auto fixed = []<size_t N, class... Args>(const char (&raw)[N], RetKind ret, Args... params) {
+      return KnownSig{raw, N - 1u, ret, 2u, sizeof...(params), {params...}};
+    };
     static constexpr KnownSig imports[] = {
-        {"_objc_retainBlock", 17u, RET_PTR, 2u, 1u, {PK_PTR}},
-        {"_swift_getWitnessTable", 22u, RET_PTR, 2u, 3u, {PK_PTR, PK_PTR, PK_PTR}},
-        {"_swift_allocObject", 18u, RET_PTR, 2u, 3u, {PK_PTR, PK_SIZE, PK_SIZE}},
-        {"_swift_deallocClassInstance", 27u, RET_VOID, 2u, 3u, {PK_PTR, PK_SIZE, PK_SIZE}},
-        {"_swift_unknownObjectRetain", 26u, RET_PTR, 2u, 1u, {PK_PTR}},
-        {"_swift_unknownObjectRelease", 27u, RET_VOID, 2u, 1u, {PK_PTR}},
-        {"_swift_beginAccess", 18u, RET_VOID, 2u, 4u, {PK_PTR, PK_PTR, PK_UINT64, PK_PTR}},
-        {"_swift_endAccess", 16u, RET_VOID, 2u, 1u, {PK_PTR}},
-        {"___assert_rtn", 13u, RET_VOID, 2u, 4u, {PK_PTR, PK_PTR, PK_INT, PK_PTR}},
+        fixed("_objc_retainBlock", RET_PTR, PK_PTR),
+        fixed("_swift_getWitnessTable", RET_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_allocObject", RET_PTR, PK_PTR, PK_SIZE, PK_SIZE),
+        fixed("_swift_deallocClassInstance", RET_VOID, PK_PTR, PK_SIZE, PK_SIZE),
+        fixed("_swift_unknownObjectRetain", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectRelease", RET_VOID, PK_PTR),
+        fixed("_swift_beginAccess", RET_VOID, PK_PTR, PK_PTR, PK_UINT64, PK_PTR),
+        fixed("_swift_endAccess", RET_VOID, PK_PTR),
+        fixed("___assert_rtn", RET_VOID, PK_PTR, PK_PTR, PK_INT, PK_PTR),
+        // REG-MACHO-FIXED-ABI (test_verified_macho_imports): Swift
+        // Runtime/{Enum,HeapObject,Once}.h, RuntimeFunctions.def and
+        // shims/AssertionReporting.h. The single-payload helpers have
+        // only scalar arguments, including a final callback pointer.
+        fixed("_swift_weakInit", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_weakLoadStrong", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakInit", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakLoadStrong", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakCopyAssign", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_errorRetain", RET_PTR, PK_PTR),
+        fixed("_swift_errorRelease", RET_VOID, PK_PTR),
+        fixed("_swift_once", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_getEnumCaseMultiPayload", RET_UINT, PK_PTR, PK_PTR),
+        fixed("_swift_storeEnumTagMultiPayload", RET_VOID, PK_PTR, PK_PTR, PK_UINT),
+        fixed("_swift_getEnumTagSinglePayloadGeneric", RET_UINT, PK_PTR, PK_UINT, PK_PTR, PK_PTR),
+        fixed("_swift_storeEnumTagSinglePayloadGeneric", RET_VOID, PK_PTR, PK_UINT, PK_UINT, PK_PTR, PK_PTR),
+        fixed("__swift_stdlib_reportUnimplementedInitializer", RET_VOID, PK_PTR, PK_INT, PK_PTR, PK_INT, PK_UINT),
+        fixed("_objc_allocWithZone", RET_PTR, PK_PTR),
+        fixed("_objc_begin_catch", RET_PTR, PK_PTR),
+        fixed("_objc_end_catch", RET_VOID),
+        fixed("__Block_copy", RET_PTR, PK_PTR),
+        fixed("__Block_release", RET_VOID, PK_PTR),
+        fixed("__Block_object_dispose", RET_VOID, PK_PTR, PK_INT),
+        fixed("_dispatch_time", RET_UINT64, PK_UINT64, PK_LONG),
+        fixed("_dispatch_block_create", RET_PTR, PK_UINT64, PK_PTR),
+        fixed("_dispatch_block_wait", RET_LONG, PK_PTR, PK_UINT64),
+        fixed("__dyld_get_image_header", RET_PTR, PK_UINT),
+        fixed("__dyld_image_count", RET_UINT),
+        fixed("_alGetError", RET_INT),
+        fixed("_alSourceStop", RET_VOID, PK_UINT),
+        fixed("_alSourcei", RET_VOID, PK_UINT, PK_INT, PK_INT),
+        fixed("_alGetSourcei", RET_VOID, PK_UINT, PK_INT, PK_PTR),
     };
     const hex::StringView symbol(sym_name);
     for (const auto& entry : imports) {

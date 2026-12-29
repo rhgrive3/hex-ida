@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hex_core/hex_core.hpp>
+#include "ir_objc_swift.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -11,12 +12,12 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   enum Part { Stubs, Pointers, Fixups, Symbols, Indirect, Strings, Parts };
 
   uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
-               Range* request, const uint8_t* bytes, uint32_t length) {
+               Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr) {
     *this = {};
     if (!head || !rows || !count || count > 32 || !request || size < 32 ||
         !parse(head, size)) return 0;
@@ -27,7 +28,8 @@ class MachoDisplayImports {
     bool has_stub = false;
     for (uint32_t i = 0; i < count; ++i) {
       rows[i].offset = rows[i].length = 0;
-      has_stub |= stub(rows[i].target);
+      rows[i].selector = nullptr;
+      has_stub |= stub(rows[i].target) || selector_stub(rows[i].target);
     }
     if (!has_stub) return 0;
     uint32_t total = 0;
@@ -39,14 +41,17 @@ class MachoDisplayImports {
       request[i] = r;
     }
     if (!bytes) return total;
-    if (length != total || !parse_chains()) return 0;
-    bool resolved = false;
+    if (length < total || length > payload_limit || !parse_chains()) return 0;
+    const auto added = selectors(rows, count, bytes + total, length - total, payload_limit - total, extra);
+    if (extra) return added;
+    if (length != total + added) return 0;
+    bool resolved = added != 0;
     for (uint32_t i = 0; i < count; ++i) {
       if (!stub(rows[i].target)) continue;
       resolve(rows[i]);
       resolved |= rows[i].length != 0;
     }
-    return resolved ? total : 0;
+    return resolved ? length : 0;
   }
 
   StringView symbol(const Row& row) const {
@@ -54,13 +59,22 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL };
   Library libraries_[254]{};
   Range ranges_[Parts]{};
   const uint8_t* part_[Parts]{};
   uint64_t image_ = 0, stubs_ = 0, data_ = 0, got_ = 0, got_end_ = 0;
   uint32_t stub_index_ = 0, got_index_ = 0, data_index_ = 0, segments_ = 0;
-  uint32_t page_size_ = 0, pages_ = 0, starts_ = 0, imports_ = 0, names_ = 0, count_ = 0;
+  struct Chain { uint32_t page_size, pages, starts; };
+  Chain got_chain_{};
+  uint32_t imports_ = 0, names_ = 0, count_ = 0;
+  Range sends_{}, refs_{}, methods_{};
+  uint64_t send_va_ = 0, ref_va_ = 0, method_va_ = 0, ref_segment_ = 0;
+  uint32_t ref_index_ = 0;
+  bool selector_stub(uint64_t va) const {
+    return refs_.size && methods_.size && va >= send_va_ &&
+           va - send_va_ < sends_.size && (va - send_va_) % 32 == 0;
+  }
 
   static uint32_t u16(const uint8_t* p) { return p[0] | (uint32_t(p[1]) << 8); }
   static uint32_t u32(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }
@@ -115,7 +129,7 @@ class MachoDisplayImports {
           link_end = file + bytes;
         }
         ++segments_;
-        if (seg != "__TEXT" && seg != "__DATA_CONST") continue;
+        if (seg != "__TEXT" && seg != "__DATA_CONST" && seg != "__DATA") continue;
         uint64_t previous = va;
         for (uint32_t j = 72; j < len; j += 80) {
           const auto* s = c + j;
@@ -123,7 +137,8 @@ class MachoDisplayImports {
           if (text(s + 16, 16) != seg || addr < previous || !fits(addr, n, va + mem)) return false;
           previous = addr + n;
           const auto name = text(s, 16);
-          if (name != "__stubs" && name != "__got") continue;
+          if (name != "__stubs" && name != "__got" && name != "__objc_selrefs" &&
+              name != "__objc_methname" && name != "__objc_stubs") continue;
           if (!n || !fits(addr - va, n, bytes) || file + (addr - va) != u32(s + 48) ||
               u32(s + 56) || u32(s + 60)) return false;
           if (name == "__stubs") {
@@ -132,6 +147,22 @@ class MachoDisplayImports {
             stubs_ = addr;
             stub_index_ = u32(s + 68);
             ranges_[Stubs] = {u32(s + 48), uint32_t(n)};
+          } else if (name == "__objc_stubs") {
+            if (sends_.size || seg != "__TEXT" || (addr & 3) || n % 32 ||
+                u32(s + 64) != 0x80000400 || u32(s + 48) < end) return false;
+            sends_ = {u32(s + 48), uint32_t(n)};
+            send_va_ = addr;
+          } else if (name == "__objc_methname") {
+            if (methods_.size || seg != "__TEXT" || u32(s + 64) != 2 || u32(s + 48) < end) return false;
+            methods_ = {u32(s + 48), uint32_t(n)};
+            method_va_ = addr;
+          } else if (name == "__objc_selrefs") {
+            if (refs_.size || seg != "__DATA" || u32(c + 60) != 3 || ((addr | n) & 7) ||
+                u32(s + 64) != 0x10000005) return false;
+            refs_ = {u32(s + 48), uint32_t(n)};
+            ref_va_ = addr;
+            ref_segment_ = va;
+            ref_index_ = segments_ - 1;
           } else {
             if (got_ || seg != "__DATA_CONST" || ((addr | n) & 7) || u32(s + 64) != 6) return false;
             got_ = addr;
@@ -159,6 +190,7 @@ class MachoDisplayImports {
         if (lib == "/usr/lib/libobjc.A.dylib") libraries_[ordinal] = Objc;
         if (lib == "/usr/lib/libSystem.B.dylib") libraries_[ordinal] = System;
         if (lib == "/usr/lib/swift/libswiftCore.dylib") libraries_[ordinal] = Swift;
+        if (lib == "/System/Library/Frameworks/OpenAL.framework/OpenAL") libraries_[ordinal] = OpenAL;
       }
     }
     if (off != end || !stubs_ || !got_ || !link || !ranges_[Fixups].size ||
@@ -187,29 +219,36 @@ class MachoDisplayImports {
     if (u32(f) || u32(f + 20) != 1 || u32(f + 24) || names_ >= n ||
         !fits(imports_, 4ull * count_, names_) || start < 28 ||
         !fits(start, 4ull + 4ull * segments_, imports_) || u32(f + start) != segments_) return false;
-    const uint32_t rel = u32(f + start + 4 + 4 * data_index_);
+    return chain(data_index_, data_, got_chain_);
+  }
+
+  bool chain(uint32_t index, uint64_t va, Chain& info) const {
+    const auto* f = part_[Fixups];
+    const uint32_t start = u32(f + 4);
+    const uint32_t rel = u32(f + start + 4 + 4 * index);
     if (rel < 4 + 4 * segments_ || !fits(start + uint64_t(rel), 22, imports_)) return false;
     const auto* seg = f + start + rel;
     const uint32_t size = u32(seg);
-    page_size_ = u16(seg + 4);
-    pages_ = u16(seg + 20);
-    starts_ = start + rel + 22;
-    return (page_size_ == 4096 || page_size_ == 16384) && u16(seg + 6) == 6 &&
-           data_ >= image_ && u64(seg + 8) == data_ - image_ && !u32(seg + 16) &&
-           size >= 22 + 2 * pages_ && fits(start + rel, size, imports_);
+    info.page_size = u16(seg + 4);
+    info.pages = u16(seg + 20);
+    info.starts = start + rel + 22;
+    return (info.page_size == 4096 || info.page_size == 16384) && u16(seg + 6) == 6 &&
+           va >= image_ && u64(seg + 8) == va - image_ && !u32(seg + 16) &&
+           size >= 22 + 2 * info.pages && fits(start + rel, size, imports_);
   }
 
-  bool bound(uint32_t offset) const {
-    const auto page = offset / page_size_;
-    if (page >= pages_) return false;
-    uint32_t at = u16(part_[Fixups] + starts_ + 2 * page);
-    const auto slot = offset % page_size_;
-    const auto* p = part_[Pointers] + page * page_size_;
+  bool bound(const Chain& info, const uint8_t* data, uint32_t first, uint32_t offset) const {
+    const auto page = offset / info.page_size;
+    if (page >= info.pages) return false;
+    uint32_t at = u16(part_[Fixups] + info.starts + 2 * page);
+    const auto slot = offset % info.page_size;
+    if (page * info.page_size < first) return false;
+    const auto* p = data + (page * info.page_size - first);
     // REG-MACHO-DELETE-BIND: identical bind bits in an unvisited GOT word
     // are inert. Walk the actual chain using its four-byte stride.
     while (at <= slot && !(at & 7)) {
       const auto next = uint32_t((u64(p + at) >> 51) & 0xfff) * 4;
-      if (next && (next % 8 || at + next > page_size_ - 8)) return false;
+      if (next && (next % 8 || at + next > info.page_size - 8)) return false;
       if (at == slot) return true;
       if (!next) break;
       at += next;
@@ -217,8 +256,36 @@ class MachoDisplayImports {
     return false;
   }
 
+  static bool replaceable_operator(StringView name) {
+    return name == "__ZdlPv" || name == "__ZdaPv" || name == "__Znwm" ||
+           name == "__Znam" || name == "__ZdlPvm";
+  }
+
   static Library provider(StringView name) {
-    if (name == "__ZdlPv" || name == "__ZdaPv" || name == "__Znwm" || name == "__Znam") return Cxx;
+    // REG-MACHO-FIXED-ABI (test_verified_macho_imports): a guard belongs
+    // to libc++ but Darwin's ___cxa_atexit is bound to libSystem.
+    if (replaceable_operator(name) || name == "___cxa_guard_acquire" || name == "___cxa_guard_release" ||
+        name == "___cxa_guard_abort" || name == "___dynamic_cast") return Cxx;
+    if (name == "_alGetError" || name == "_alSourceStop" || name == "_alSourcei" ||
+        name == "_alGetSourcei") return OpenAL;
+    if (name == "_objc_autoreleasePoolPop" || name == "_objc_autoreleasePoolPush" ||
+        name == "_objc_retainAutoreleaseReturnValue" || name == "_objc_unsafeClaimAutoreleasedReturnValue" ||
+        name == "_objc_alloc_init" || name == "_objc_allocWithZone" ||
+        name == "_objc_begin_catch" || name == "_objc_end_catch") return Objc;
+    if (name == "_swift_errorRetain" || name == "_swift_errorRelease" ||
+        name == "_swift_weakInit" || name == "_swift_weakLoadStrong" || name == "_swift_weakDestroy" ||
+        name == "_swift_unknownObjectWeakInit" || name == "_swift_unknownObjectWeakLoadStrong" ||
+        name == "_swift_unknownObjectWeakCopyAssign" || name == "_swift_bridgeObjectRetain_n" ||
+        name == "_swift_bridgeObjectRelease_n" || name == "_swift_getEnumCaseMultiPayload" ||
+        name == "_swift_storeEnumTagMultiPayload" || name == "_swift_getEnumTagSinglePayloadGeneric" ||
+        name == "_swift_storeEnumTagSinglePayloadGeneric" || name == "_swift_once" ||
+        name == "__swift_stdlib_reportUnimplementedInitializer") return Swift;
+    if (name == "___cxa_atexit" || name == "__Block_copy" || name == "__Block_release" ||
+        name == "__Block_object_dispose" || name == "_dispatch_sync" || name == "_dispatch_once" ||
+        name == "_dispatch_time" || name == "_dispatch_block_create" || name == "_dispatch_block_wait" ||
+        name == "_atoi" || name == "_atof" || name == "___toupper" ||
+        name == "_dlopen" || name == "_dlclose" || name == "_dlsym" || name == "___memcpy_chk" ||
+        name == "_memmem" || name == "__dyld_get_image_header" || name == "__dyld_image_count") return System;
     // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): BL _memcpy
     // needs X0..X2 from libSystem. Neither the same name in another dylib
     // nor an arbitrary objc_ or swift_ prefix establishes a prototype.
@@ -246,13 +313,19 @@ class MachoDisplayImports {
     // REG-MACHO-DELETE-BIND: global new/delete may use WEAK_LOOKUP (-3).
     // Require both indirect entries to name the same undefined external
     // with a libc++ ordinal. Never take a special ordinal as a dylib index.
-    const bool replaceable = ordinal == 0xfd && lib == Cxx;
+    // REG-MACHO-FIXED-ABI: do not extend this exception to a weak
+    // ___cxa_guard_acquire, even with a matching libc++ nlist entry.
+    const bool replaceable = ordinal == 0xfd && lib == Cxx && replaceable_operator(name);
     if (!replaceable && (ordinal > 0xf0 || libraries_[ordinal] != lib)) return false;
     if (!ranges_[Symbols].size) return !replaceable;
     const uint64_t a = uint64_t(stub_index_) + index, b = uint64_t(got_index_) + slot;
-    if (a == b || a >= ranges_[Indirect].size / 4 || b >= ranges_[Indirect].size / 4) return false;
-    const auto symbol = u32(part_[Indirect] + 4 * a);
-    if (symbol >= ranges_[Symbols].size / 16 || symbol != u32(part_[Indirect] + 4 * b)) return false;
+    if (b >= ranges_[Indirect].size / 4) return false;
+    const auto symbol = u32(part_[Indirect] + 4 * b);
+    if (symbol >= ranges_[Symbols].size / 16) return false;
+    // __objc_stubs has no indirect-symbol index. Its X16 load still
+    // requires the GOT's own symbol and the exact libobjc chained bind.
+    if (index != UINT32_MAX && (a == b || a >= ranges_[Indirect].size / 4 ||
+        symbol != u32(part_[Indirect] + 4 * a))) return false;
     const auto* entry = part_[Symbols] + 16 * symbol;
     if (entry[4] != 1 || entry[5] || u64(entry + 8) || entry[7] > 0xf0 ||
         libraries_[entry[7]] != lib || (!replaceable && entry[7] != ordinal)) return false;
@@ -265,17 +338,26 @@ class MachoDisplayImports {
   void resolve(Row& row) const {
     const auto delta = uint32_t(row.target - stubs_);
     const auto* p = part_[Stubs] + delta;
+    if (u32(p + 8) == 0xd61f0200)
+      resolve_got(row, load(row.target, p, 16), delta / 12);
+  }
+
+  static uint64_t load(uint64_t pc, const uint8_t* p, uint32_t reg) {
     const auto adrp = u32(p), ldr = u32(p + 4);
-    if ((adrp & 0x9f00001f) != 0x90000010 || (ldr & 0xffc003ff) != 0xf9400210 ||
-        u32(p + 8) != 0xd61f0200) return; // ADRP X16; LDR X16,[X16,#off]; BR X16
+    if ((adrp & 0x9f00001f) != (0x90000000 | reg) ||
+        (ldr & 0xffc003ff) != (0xf9400000 | (reg << 5) | reg)) return 0;
     const auto imm = ((adrp >> 29) & 3) | ((adrp >> 3) & 0x1ffffc);
     const int64_t displacement = (int64_t(imm ^ 0x100000) - 0x100000) * 4096 +
                                  ((ldr >> 10) & 0xfff) * 8;
-    const uint64_t page = row.target & ~4095ull;
+    const uint64_t page = pc & ~4095ull;
     const uint64_t addr = page + displacement;
-    if ((displacement < 0 ? addr > page : addr < page) || addr < got_ || addr >= got_end_) return;
+    return (displacement < 0 ? addr > page : addr < page) ? 0 : addr;
+  }
+
+  void resolve_got(Row& row, uint64_t addr, uint32_t stub_id) const {
+    if (addr < got_ || addr >= got_end_) return;
     const auto offset = uint32_t(addr - data_);
-    if (!bound(offset)) return;
+    if (!bound(got_chain_, part_[Pointers], 0, offset)) return;
     const auto word = u64(part_[Pointers] + offset);
     const auto index = uint32_t(word & 0xffffff);
     if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) return;
@@ -284,10 +366,76 @@ class MachoDisplayImports {
     const auto start = names_ + (bind >> 9);
     if ((bind & 0x100) || start >= ranges_[Fixups].size) return;
     const auto name = text(fixes + start, ranges_[Fixups].size - start);
-    const auto lib = provider(name);
-    if (lib == Other || !corroborated(delta / 12, uint32_t((addr - got_) / 8), lib, name, bind & 255)) return;
+    const auto lib = stub_id == UINT32_MAX ? (name == "_objc_msgSend" ? Objc : Other) : provider(name);
+    if (lib == Other || !corroborated(stub_id, uint32_t((addr - got_) / 8), lib, name, bind & 255)) return;
     row.offset = ranges_[Fixups].offset + start;
     row.length = uint32_t(name.size());
+  }
+  // REG-MACHO-SELECTOR-SLOT (wasm-first-migration): a B to an unnamed
+  // ADRP/LDR X1, ADRP/LDR X16, BR X16 stub supplies its own selector.
+  // Require two independent chains. Never use the selector as a prototype.
+  // Request page-aligned selrefs + 20 bytes per stub, then bounded strings.
+  uint32_t selectors(Row* rows, uint32_t count, const uint8_t* bytes, uint32_t length,
+                     uint32_t limit, Range* extra) const {
+    Chain info{};
+    if (!refs_.size || !chain(ref_index_, ref_segment_, info)) return 0;
+    const uint32_t off = uint32_t(ref_va_ - ref_segment_);
+    const uint32_t skip = off % info.page_size;
+    const uint32_t span = skip + refs_.size;
+    if (span > limit) return 0;
+    Range plan[33]{};
+    plan[0] = {refs_.offset - skip, span};
+    uint32_t total = span;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!selector_stub(rows[i].target)) continue;
+      if (limit - total < 20) return 0;
+      plan[i+1] = {sends_.offset + uint32_t(rows[i].target - send_va_), 20};
+      total += 20;
+    }
+    if (total == span) return 0;
+    if (!length && extra) {
+      hex::mem_copy(extra, plan, sizeof(plan));
+      return total;
+    }
+    if (length < total) return 0;
+    uint32_t pos = span, names = 0;
+    plan[0] = {};
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!plan[i+1].size) continue;
+      plan[i+1] = {};
+      const auto* p = bytes + pos;
+      pos += 20;
+      const uint64_t pc = rows[i].target, slot = load(pc, p, 1);
+      if (u32(p + 16) != 0xd61f0200 || slot < ref_va_ || slot - ref_va_ >= refs_.size) continue;
+      Row bind{};
+      resolve_got(bind, load(pc + 8, p + 8, 16), UINT32_MAX);
+      if (!bind.length || !bound(info, bytes, off - skip, uint32_t(slot - ref_segment_))) continue;
+      const auto word = u64(bytes + skip + (slot - ref_va_));
+      const auto target = word & 0xfffffffffull;
+      // DYLD_CHAINED_PTR_64_OFFSET, no bind, reserved bits or high8.
+      if ((word & 0x8007fff000000000ull) || method_va_ < image_ ||
+          target < method_va_ - image_ || target - (method_va_ - image_) >= methods_.size) continue;
+      const auto delta = uint32_t(target - (method_va_ - image_));
+      const auto len = methods_.size - delta;
+      plan[i+1] = {methods_.offset + delta, len < 96 ? len : 96};
+      names += plan[i+1].size;
+    }
+    if (names > limit - total) return 0;
+    if (extra) {
+      if (length != total) return 0;
+      hex::mem_copy(extra, plan, sizeof(plan));
+      return names;
+    }
+    if (length != total + names) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!plan[i+1].size) continue;
+      const auto sel = text(bytes + total, plan[i+1].size);
+      total += plan[i+1].size;
+      if (sel.empty()) continue;
+      rows[i].selector = sel.data();
+      rows[i].length = uint32_t(sel.size());
+    }
+    return total;
   }
 };
 

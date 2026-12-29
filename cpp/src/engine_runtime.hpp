@@ -127,6 +127,13 @@ HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
 uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
     const uint8_t* header, uint32_t file_size, void* ranges);
 
+// Optional selector metadata. Append each batch of 33 offset/size pairs
+// (selref pages and up to 32 target slices, then up to 32 names).
+HEX_WASM_EXPORT("hex_engine_macho_selector_ranges")
+uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, const uint8_t* payload, uint32_t payload_size,
+    void* ranges);
+
 HEX_WASM_EXPORT("hex_engine_decompile_arm64_macho_display")
 HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32_t count, uint64_t base,
     const char* name, uint32_t name_len, uint32_t flags, const uint8_t* header, uint32_t file_size,

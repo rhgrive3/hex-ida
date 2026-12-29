@@ -1283,9 +1283,9 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
 
 // REG-MACHO-DELETE-BIND. One linked ARM64 text page, a constant data
 // page and a link-edit page. Offsets in this image are relative to __TEXT.
-function deleteImportFixture({weak = false, stripped = false, local = null} = {}) {
+function deleteImportFixture({weak = false, stripped = false, local = null, selector = false, forward = false} = {}) {
   const base = 0x100000000n;
-  const fileBytes = new Uint8Array(0xc000);
+  const fileBytes = new Uint8Array(selector ? 0x10000 : 0xc000);
   const view = new DataView(fileBytes.buffer);
   const u16 = (p, n) => view.setUint16(p, n, true);
   const u32 = (p, n) => view.setUint32(p, n, true);
@@ -1318,24 +1318,26 @@ function deleteImportFixture({weak = false, stripped = false, local = null} = {}
   }
   const stubHeader = cmd + 72 + 80;
   segment('__TEXT', 0, 5, [
-    ['__text', 0x1000, local ? 0x200 : 8, 0x80000400],
+    ['__text', 0x1000, local ? 0x200 : forward ? 36 : 8, 0x80000400],
     ['__stubs', 0x2000, 12, 0x80000408, 12],
+    ...(selector ? [['__objc_stubs', 0x2200, 32, 0x80000400], ['__objc_methname', 0x2400, 10, 2]] : []),
   ]);
   const gotHeader = cmd + 72;
   segment('__DATA_CONST', 0x4000, 3, [['__got', 0x4100, 16, 6]], 0x10);
   u32(gotHeader + 68, 1); // reserved1, first indirect symbol index for __got
-  segment('__LINKEDIT', 0x8000, 1, []);
+  if (selector) segment('__DATA', 0x8000, 3, [['__objc_selrefs', 0x8100, 8, 0x10000005]]);
+  const fixups = selector ? 0xc000 : 0x8000;
+  segment('__LINKEDIT', fixups, 1, []);
   const dylib = cmd + 24;
   put(cmd, [0xc, 56, 24]); // LC_LOAD_DYLIB, ordinal 1
   ascii(dylib, '/usr/lib/libc++.1.dylib');
   cmd += 56;
-  const fixups = 0x8000;
-  put(cmd, [0x80000034, 16, fixups, 96]); // LC_DYLD_CHAINED_FIXUPS
+  put(cmd, [0x80000034, 16, fixups, 144]); // LC_DYLD_CHAINED_FIXUPS
   cmd += 16;
   const symtab = cmd, dysymtab = cmd + 24;
   const nlist = 0x8100, strings = 0x8140, indirect = 0x8180;
   if (weak) {
-    put(cmd, [2, 24, nlist, 1, strings, 16]); // LC_SYMTAB
+    put(cmd, [2, 24, nlist, 1, strings, 32]); // LC_SYMTAB
     cmd += 24;
     put(cmd, [0xb, 80, 0, 0, 0, 0, 0, 1]); // LC_DYSYMTAB, one undefined symbol
     put(cmd + 56, [indirect, 3]);
@@ -1344,7 +1346,7 @@ function deleteImportFixture({weak = false, stripped = false, local = null} = {}
     if (!stripped) ascii(strings + 1, '__ZdlPv');
     put(indirect, [0, 0x80000000, 0]); // stub, local GOT entry, imported GOT entry
   }
-  put(0, [0xfeedfacf, 0x0100000c, 0, 2, weak ? 7 : 5, cmd - 32, 0xa18085]); // MH_EXECUTE, MH_TWOLEVEL
+  put(0, [0xfeedfacf, 0x0100000c, 0, 2, weak ? 7 : selector ? 6 : 5, cmd - 32, 0xa18085]); // MH_EXECUTE, MH_TWOLEVEL
 
   // Optional local BL precedes the B to the imported delete stub.
   const words = local ? [0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0x140003fd]
@@ -1365,6 +1367,26 @@ function deleteImportFixture({weak = false, stripped = false, local = null} = {}
   u64(0x4108, 1n << 63n); // bind to import 0
   u32(fixups + 80, (1 << 9) | (weak ? 0xfd : 1)); // symbol pool offset 1, weak lookup or library ordinal 1
   ascii(fixups + 85, '__ZdlPv');
+  if (selector) {
+    ascii(dylib, '/usr/lib/libobjc.A.dylib');
+    if (forward) {
+      // Fixture 733. Save self, BL with untouched X2, then return self.
+      words.splice(0, 2, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0003f3,
+        0x9400047c, 0xaa1303e0, 0xa9417bfd, 0xa8c24ff4, 0xd65f03c0);
+    } else words[1] = 0x1400047f; // B __objc_stubs
+    put(0x1000, words);
+    put(0x2200, [0xd0000021, 0xf9408021, 0xd0000010, 0xf9408610, 0xd61f0200]);
+    ascii(0x2400, forward ? 'setItem:' : 'itemCount');
+    u64(0x8100, 0x2400);
+    fileBytes.fill(0, fixups, fixups + 144);
+    put(fixups, [0, 32, 108, 112, 1, 1, 0]);
+    put(fixups + 32, [4, 0, 24, 48, 0]);
+    for (const [pos, off] of [[56, 0x4000], [80, 0x8000]]) {
+      put(fixups + pos, [24, 0x64000, off, 0, 0, 0x1000001]);
+    }
+    u32(fixups + 108, 513);
+    ascii(fixups + 113, '_objc_msgSend');
+  }
   const run = extra => wasmDecompileArm64Function({
     words, baseAddr:base + 0x1000n, funcName:'dispose', fileBytes, sections,
     autoWasm:true, engineOnly:true, globalDataDisplay:true, allowGeneralObjcWasm:true, ...extra,
@@ -1452,5 +1474,44 @@ test('REG-MACHO-DELETE-BIND: weak lookup requires matching indirect symbols and 
     const fixture = deleteImportFixture({weak:true});
     mutate(fixture);
     assert.equal(fixture.run().partial, true, reason);
+  }
+});
+
+test('REG-MACHO-FIXED-ABI: weak lookup does not establish a libc++ guard prototype', () => {
+  const f = deleteImportFixture({weak:true});
+  f.ascii(f.fixups + 85, '___cxa_guard_acquire');
+  f.ascii(f.strings + 1, '___cxa_guard_acquire');
+  const result = f.run();
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  assert.doesNotMatch(result.pseudocode, /___cxa_guard_acquire/);
+});
+
+// REG-MACHO-SELECTOR-SLOT: X1 comes from the stub's chained selector,
+// independent of X0. The selector alone cannot prove the return type.
+test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
+  const result = deleteImportFixture({selector:true}).run();
+  assert.match(result.pseudocode, /_itemCount\(a1\[1\]\);/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  const forwarded = deleteImportFixture({selector:true, forward:true}).run();
+  assert.match(forwarded.pseudocode, /_setItem_\(a1, a3\);/);
+  assert.doesNotMatch(forwarded.pseudocode, /__unknown_gp|setItem:/);
+  assert.ok(forwarded.lossReasons.includes('unknown-call-arguments'));
+  for (const mutate of [
+    f => f.u32(0x2204, 0xf9408022), // load into X2
+    f => f.u32(0x220c, 0xf9408210), // wrong GOT slot
+    f => f.u32(0x2210, 0xd61f0020), // BR X1
+    f => f.u16(f.fixups + 102, 0xffff), // unvisited selref
+    f => f.u16(f.fixups + 78, 0xffff), // unvisited GOT
+    f => f.u64(0x8100, (1n << 63n) | 0x2400n), // bind, not a rebase
+    f => f.u64(0x8100, 0x23ff), // outside __objc_methname
+    f => f.ascii(0x2400, 'itemCounts'), // NUL outside the section
+    f => f.ascii(f.fixups + 113, '_objc_retain'),
+    f => f.ascii(f.dylib, '/usr/lib/libc++.1.dylib'),
+  ]) {
+    const f = deleteImportFixture({selector:true});
+    mutate(f);
+    const rejected = f.run();
+    assert.doesNotMatch(rejected.pseudocode, /itemCount/);
+    assert.ok(rejected.partial);
   }
 });

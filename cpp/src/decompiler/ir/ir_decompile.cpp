@@ -1630,6 +1630,7 @@ static bool resolve_call_arg_roots_v2(void* user,
     const auto* map = ctx->mapped;
     if (map && target && target != map->base_addr) {
       const auto* r = find_callee_reads(map->callee_reads, map->callee_reads_count, target);
+      if (r && ctx->display) out->replaces_x0 = r->replaces_x0;
       if (r && !r->stack) {
         uint32_t mask = r->entry_gp_inputs;
         if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {
@@ -1641,7 +1642,13 @@ static bool resolve_call_arg_roots_v2(void* user,
     // #10201, test_objc_dispatch_display_native: the stub supplies X1.
     const auto* in = ctx->display;
     if (in && in->user_ctx && target && target != in->base_addr) {
-      const char* name = in->user_ctx->lookup_name(target);
+      const auto* entry = in->user_ctx->lookup_name_entry(target);
+      if (entry && entry->supplies_x1) {
+        out->compact_selector = out->selector_stub = true;
+        out->nullary_stub = entry->nullary_selector;
+        return true;
+      }
+      const char* name = entry ? entry->name : nullptr;
       const auto sel = name ? objc_msgsend_stub_selector(name) : hex::StringView{};
       if (!sel.empty()) {
         out->selector_stub = true;
@@ -1827,6 +1834,18 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
   if ((ret.abi_class == AbiClass::INTEGER || ret.abi_class == AbiClass::WIDE_INTEGER) &&
       (ret.bits == 8u || ret.bits == 16u || ret.bits == 32u || ret.bits == 64u || ret.bits == 128u)) {
     const uint8_t bits = static_cast<uint8_t>(ret.bits);
+    // REG-OBJC-BOOL-TAIL (test_objc_dispatch_display_native): the
+    // B40@0:8@16@24@32 class send returns a Boolean in W0. Preserve
+    // that declaration across the sibling branch. An unsigned-byte
+    // result alone cannot establish the Boolean value domain.
+    if (in.output_intent == IrV2OutputIntent::Display && in.user_ctx && in.user_ctx->has_ret_type() &&
+        site.target && site.target != in.base_addr && site.has_arg_proto() && !site.partial &&
+        ret.abi_class == AbiClass::INTEGER && bits == 8u && proto.ret.type_name &&
+        hex::StringView(proto.ret.type_name) == "bool" && proto.ret.bits == 8u && proto.ret.bytes == 1u &&
+        proto.ret.is_signed == hex::abi::TriBool::FALSE_VAL &&
+        site.abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 && !site.abi.ret.is_signed &&
+        site.abi.ret.bits == 8u && site.abi.gp_ret_mask == 1u && !site.abi.fp_ret_mask)
+      return CType::bool_t();
     return site.abi.ret.is_signed ? CType::i(bits) : CType::u(bits);
   }
   return CType::unknown();
@@ -1999,6 +2018,12 @@ static bool explicit_tail_return_matches(
            alias_bits == callee.width_bits;
   }
   if (declared.bit_width != callee.width_bits) return false;
+  // REG-OBJC-BOOL-TAIL: parse_c_type represents bool and uint8_t as
+  // UINT_N(8). Require a Boolean spelling on the wrapper independently.
+  if (callee.kind == CTYPE_BOOL) {
+    const hex::StringView wrapper(ctx->ret_type, ctx->ret_type_len);
+    return wrapper == "bool" || wrapper == "_Bool";
+  }
   switch (declared.kind) {
     case TypeKind::INT_N: return callee.kind == CTYPE_INT;
     // G9: an 8-bit unsigned ABI shape alone does not distinguish _Bool,

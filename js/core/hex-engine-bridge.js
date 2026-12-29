@@ -9075,24 +9075,40 @@ function machoDisplayInput(ex, file, wordsPtr, count, base) {
       file.length > 0xffffffff || file.buffer === ex.memory.buffer) return null;
   const headBytes = Math.min(file.length, 65536);
   const head = allocEngineScratch(ex, headBytes);
-  const plan = allocEngineScratch(ex, 6 * 8);
+  const selectors = ex.hex_engine_macho_selector_ranges;
+  const plan = allocEngineScratch(ex, 33 * 8);
   if (!head || !plan) return null;
   new Uint8Array(ex.memory.buffer, head, headBytes).set(file.subarray(0, headBytes));
   const size = ex.hex_engine_macho_display_ranges(wordsPtr, count, base, head, file.length, plan);
   if (!(size > 0 && size <= 1024 * 1024)) return null;
-  const payload = allocEngineScratch(ex, size);
+  // REG-MACHO-SELECTOR-SLOT: the engine requests only the needed pages,
+  // stubs and names. Keep the original six ranges usable by older builds.
+  const payload = allocEngineScratch(ex, typeof selectors === 'function' ? 1024 * 1024 : size);
   if (!payload) return null;
-  const data = new Uint8Array(ex.memory.buffer, payload, size);
-  const ranges = new DataView(ex.memory.buffer, plan, 6 * 8);
   let pos = 0;
-  for (let i = 0; i < ranges.byteLength; i += 8) {
-    const offset = ranges.getUint32(i, true);
-    const bytes = ranges.getUint32(i + 4, true);
-    if (offset + bytes > file.length || pos + bytes > size) return null;
-    data.set(file.subarray(offset, offset + bytes), pos);
-    pos += bytes;
+  function append(count, bytes) {
+    if (!(bytes > 0 && bytes <= 1024 * 1024 - pos)) return false;
+    const end = pos + bytes;
+    const data = new Uint8Array(ex.memory.buffer, payload, end);
+    const ranges = new DataView(ex.memory.buffer, plan, count * 8);
+    for (let i = 0; i < ranges.byteLength; i += 8) {
+      const offset = ranges.getUint32(i, true);
+      const len = ranges.getUint32(i + 4, true);
+      if (offset + len > file.length || pos + len > end) return false;
+      if (len) data.set(file.subarray(offset, offset + len), pos);
+      pos += len;
+    }
+    return pos === end;
   }
-  return pos === size ? { head, payload, size } : null;
+  if (!append(6, size)) return null;
+  if (typeof selectors === 'function') {
+    for (let step = 0; step < 2; ++step) {
+      const more = selectors(wordsPtr, count, base, head, file.length, payload, pos, plan);
+      if (!more) break;
+      if (!append(33, more)) return null;
+    }
+  }
+  return { head, payload, size:pos };
 }
 
 // REG-OBJC-CLASS-ABI (decompile-engine-field): the two load pairs in

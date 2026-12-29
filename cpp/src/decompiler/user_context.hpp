@@ -133,6 +133,8 @@ struct CallNameEntry {
   uint64_t addr;
   uint16_t name_len;
   char name[HEX_USER_CTX_CALL_SYMBOL_CAP];
+  // Internal evidence from a chained Mach-O selector stub only.
+  bool supplies_x1, nullary_selector;
 };
 
 struct VarRenameEntry {
@@ -312,6 +314,7 @@ struct UserDecompileContext {
   bool has_cxx_this_class() const { return cxx_this_class_len > 0u; }
 
   // Lookup helpers (return nullptr if not found).
+  const CallNameEntry* lookup_name_entry(uint64_t addr) const;
   const char* lookup_name(uint64_t addr) const;
   const char* lookup_var_rename(const char* orig_name) const;
   const char* lookup_var_rename(const char* orig_name, uint32_t orig_len) const;

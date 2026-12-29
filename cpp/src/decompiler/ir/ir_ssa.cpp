@@ -10361,6 +10361,15 @@ static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot
     if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].op == OP_PARAM &&
         fn.insts[v].slot == kSlotX0) return 1u;
   }
+  // REG-MACHO-SELECTOR-SLOT (wasm-first-migration, fixture 733):
+  // BL setViewController: with no writes already has X0..X2 inline.
+  // Preserve the X2 candidate across DCE when compacting away X1.
+  // A tail B has no inline X2. Do not infer one from ':' alone.
+  if (info.compact_selector && !info.nullary_stub && !gp_count && !fp_count &&
+      fn.insts[sn.call_inst].op == OP_CALL &&
+      sn.gp[2] < fn.num_insts && !fn.insts[sn.gp[2]].dead &&
+      fn.insts[sn.gp[2]].op == OP_PARAM && fn.insts[sn.gp[2]].slot == kSlotX0 + 2u)
+    return 3u;
   // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): for MOV X0,#7;
   // BL add(X0,X1), retain the unchanged X1 before DCE and at emission.
   // Never promote a missing last operand to a possible return clobber by
@@ -10946,6 +10955,15 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           IrInst& ci = fn.insts[sn.call_inst];
           const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
           uint32_t* const inline_srcs[3] = {&ci.src0, &ci.src1, &ci.src2};
+          // REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): BL getter
+          // cannot consume a preceding void call's X0. Stop the inline
+          // guess at position zero. A prepared X1 or any FP input still
+          // needs its original position. Never set proto_known here.
+          if (!indirect && info.replaces_x0 && gp_count <= 1u && !fp_count &&
+              !info.selector_stub && !info.msgsend_slots && !info.forwarded_gp_end) {
+            ci.src0 = ci.src1 = ci.src2 = kNoVal;
+            continue;
+          }
           bool cut = false;
           for (uint32_t s = indirect ? 1u : 0u; s < 3u; ++s) {
             if (!cut && unproto_arg_source_fails(fn, *inline_srcs[s], false, ms_arg)) cut = true;
@@ -11365,6 +11383,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (is_written_live_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
       for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
         if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
+      // Use the same boundary as the pre-DCE roots above.
+      if (info.replaces_x0 && gp_count <= 1u && !fp_count &&
+          !info.selector_stub && !info.msgsend_slots && !info.forwarded_gp_end &&
+          call_ins.src0 == kNoVal && call_ins.src1 == kNoVal && call_ins.src2 == kNoVal)
+        continue;
       const bool self_call =
           (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
           call_ins.imm == fn.base_addr;
@@ -11425,7 +11448,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
                 : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) {
-        // Preserve X2's index even when the stub replaces X1.
+        // REG-MACHO-SELECTOR-SLOT: for the C spelling remove just X1.
+        // ObjC projection still requires X2 at its original position.
+        if (info.compact_selector && r == 1u) continue;
         if (info.selector_stub && r == 1u) uargs[ucnt++] = kNoVal;
         else append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }

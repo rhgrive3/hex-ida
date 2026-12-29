@@ -1046,6 +1046,61 @@ static void test_verified_macho_imports() {
       {"_memcmp", "int32_t", "const void*, const void*, __SIZE_TYPE__"},
       {"_strcmp", "int32_t", "const char*, const char*"},
       {"_strlen", "__SIZE_TYPE__", "const char*", "uint64_t"},
+      // REG-MACHO-FIXED-ABI: the Itanium guard, runtime, loader and
+      // dispatch entries use different X0/W0/D0 result conventions.
+      {"__ZdlPvm", "void", "void*, __SIZE_TYPE__"},
+      {"___cxa_guard_acquire", "int32_t", "void*"},
+      {"___cxa_guard_release", "void", "void*"},
+      {"___cxa_guard_abort", "void", "void*"},
+      {"___dynamic_cast", "void*", "const void*, const void*, const void*, int64_t"},
+      {"___cxa_atexit", "int32_t", "void*, void*, void*"},
+      {"__Block_copy", "void*", "const void*"},
+      {"__Block_release", "void", "const void*"},
+      {"__Block_object_dispose", "void", "const void*, int32_t"},
+      {"_dispatch_sync", "void", "void*, void*"},
+      {"_dispatch_once", "void", "void*, void*"},
+      {"_dispatch_time", "uint64_t", "uint64_t, int64_t"},
+      {"_dispatch_block_create", "void*", "uint64_t, void*"},
+      {"_dispatch_block_wait", "int64_t", "void*, uint64_t"},
+      {"_objc_autoreleasePoolPush", "void*", "void"},
+      {"_objc_autoreleasePoolPop", "void", "void*"},
+      {"_objc_retainAutoreleaseReturnValue", "void*", "void*"},
+      {"_objc_unsafeClaimAutoreleasedReturnValue", "void*", "void*"},
+      {"_objc_alloc_init", "void*", "void*"},
+      {"_objc_allocWithZone", "void*", "void*"},
+      {"_objc_begin_catch", "void*", "void*"},
+      {"_objc_end_catch", "void", "void"},
+      {"_swift_errorRetain", "void*", "void*"},
+      {"_swift_errorRelease", "void", "void*"},
+      {"_swift_weakInit", "void*", "void*, void*"},
+      {"_swift_weakLoadStrong", "void*", "void*"},
+      {"_swift_weakDestroy", "void", "void*"},
+      {"_swift_unknownObjectWeakInit", "void*", "void*, void*"},
+      {"_swift_unknownObjectWeakLoadStrong", "void*", "void*"},
+      {"_swift_unknownObjectWeakCopyAssign", "void*", "void*, void*"},
+      {"_swift_bridgeObjectRetain_n", "void*", "void*, int32_t"},
+      {"_swift_bridgeObjectRelease_n", "void", "void*, int32_t"},
+      {"_swift_getEnumCaseMultiPayload", "uint32_t", "const void*, const void*"},
+      {"_swift_storeEnumTagMultiPayload", "void", "void*, const void*, uint32_t"},
+      {"_swift_getEnumTagSinglePayloadGeneric", "uint32_t", "const void*, uint32_t, const void*, void*"},
+      {"_swift_storeEnumTagSinglePayloadGeneric", "void", "void*, uint32_t, uint32_t, const void*, void*"},
+      {"__swift_stdlib_reportUnimplementedInitializer", "void",
+       "const uint8_t*, int32_t, const uint8_t*, int32_t, uint32_t"},
+      {"_swift_once", "void", "void*, void*, void*"},
+      {"_atoi", "int32_t", "const char*"},
+      {"_atof", "double", "const char*"},
+      {"___toupper", "int32_t", "int32_t"},
+      {"_dlopen", "void*", "const char*, int32_t"},
+      {"_dlsym", "void*", "void*, const char*"},
+      {"_dlclose", "int32_t", "void*"},
+      {"___memcpy_chk", "void*", "void*, const void*, __SIZE_TYPE__, __SIZE_TYPE__"},
+      {"_memmem", "void*", "const void*, __SIZE_TYPE__, const void*, __SIZE_TYPE__"},
+      {"__dyld_get_image_header", "const void*", "uint32_t"},
+      {"__dyld_image_count", "uint32_t", "void"},
+      {"_alGetError", "int32_t", "void"},
+      {"_alSourceStop", "void", "uint32_t"},
+      {"_alSourcei", "void", "uint32_t, int32_t, int32_t"},
+      {"_alGetSourcei", "void", "uint32_t, int32_t, int32_t*"},
   };
   constexpr uint8_t fallback = 2u, verified = fallback | 4u, label = 0xffu;
   for (const auto& c : cases) {
@@ -1184,6 +1239,45 @@ static void test_verified_void_exits() {
     } else {
       CHECK(std::strstr(body, "return "));
     }
+  }
+}
+
+// REG-MACHO-VOID-SIBLING: idx 1584 reduced. One path returns a
+// register value while the other branches to the void guard release.
+// Only the first path has a value. Do not assign X0 to the import.
+static void test_verified_void_sibling() {
+  const uint32_t words[] = {0xb4000061u, enc_movz_x(0u, 7u), enc_ret(), 0x1400003du};
+  auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+  user->reset();
+  constexpr char name[] = "___cxa_guard_release";
+  CHECK(user->add_name(kBase + 0x100u, name, sizeof(name) - 1u) == HEX_OK);
+  CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, 6u, nullptr, 0u) == HEX_OK);
+  for (auto mode : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    session.emit_flags = mode;
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 4u, kBase, "wrapper", 7u);
+    if (mode == HEX_EMIT_FLAG_RECOMPILE_C) {
+      CHECK(status == HEX_ERR_UNSUPPORTED);
+      continue;
+    }
+    CHECK(status == HEX_OK);
+    const auto& result = session.result;
+    const auto* body = body_text(result.text);
+    CHECK(str_contains(result.text, result.text_len, "extern void ___cxa_guard_release(void*);"));
+    CHECK(body && std::strstr(body, "return 7;"));
+    const auto* call = std::strstr(body, "___cxa_guard_release(");
+    CHECK(call && !std::strstr(call + 1, "___cxa_guard_release("));
+    CHECK(!std::strstr(body, "return ___cxa_guard_release("));
+    CHECK(std::strstr(call, "__hex_unknown_post_call_x("));
+    CHECK(result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+    CHECK(result.loss_flags & HEX_DECOMP_LOSS_POST_CALL_VALUE);
   }
 }
 
@@ -10779,6 +10873,7 @@ int main() {
   test_verified_macho_imports();
   test_verified_macho_frame_pointer();
   test_verified_void_exits();
+  test_verified_void_sibling();
   test_import_tail_returns();
   test_explicit_direct_tail_return_only();
   test_verified_bl_returns();

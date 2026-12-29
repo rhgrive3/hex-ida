@@ -301,6 +301,67 @@ static void test_forwarded_gp_inputs() {
   hex_engine_scratch_reset();
 }
 
+// REG-DISPLAY-CALLEE-X0: a singleton accessor initializes X0 on either
+// arm before an unmapped call/exit. The previous result must not feed it.
+static void test_overwritten_x0() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu;
+  const std::vector<uint32_t> caller = {save, bl(1u, 0x200u), bl(2u, 0x100u), restore, ret};
+  const std::vector<uint32_t> first = {save, bl(1u, 0x100u), restore, ret};
+  // ADRP X8; LDAR X8,[X8]; CMN X8,#1; B.EQ common; MOV W0,#1;
+  // BL initialize; common: ADRP X8; LDR X0,[X8]; LDP; B opaque
+  const std::vector<uint32_t> accessor = {
+      save, 0x90000008u, 0xc8dffd08u, 0xb100051fu, 0x54000060u, 0x52800020u,
+      bl(6u, 0x300u), 0x90000008u, 0xf9400100u, restore, b(10u, 0x400u)};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [&](const std::vector<uint32_t>& code, const std::vector<uint32_t>& body, uint32_t flags) {
+    hex_engine_scratch_reset();
+    if (!body.empty()) {
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(body.size() * 4u));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), body.size() * 4u);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(code.data(), code.size(), kVa, "f", 1u, flags) == HEX_OK);
+    CHECK(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  const auto flags = HEX_EMIT_FLAG_FOLD_GLOBALS;
+  for (const auto& words : {caller, first}) {
+    const auto plain = run(words, {}, flags);
+    CHECK(plain.find("return sub_100400()") == std::string::npos);
+    const auto shown = run(words, accessor, flags);
+    CHECK(shown.find("return sub_100400()") != std::string::npos);
+    if (words.size() == caller.size()) CHECK(shown.find("sub_100800(a1, a2, a3);") != std::string::npos);
+    for (uint32_t pos : {5u, 8u}) {
+      for (uint32_t w : {0xd503201fu, 0xaa0003e0u, 0xf2800020u, 0x91000420u, 0xaa1403e0u, 0x00ffffffu}) {
+        auto other = accessor;
+        other[pos] = w;  // no write, self-read, MOVK, incoming X1/X20, or undecodable
+        CHECK(run(words, other, flags) == plain);
+      }
+    }
+    auto other = accessor;
+    other[6] = bl(6u, 11u);
+    other.push_back(0xaa0103e0u);  // the mapped nested call observes the incoming X1
+    other.push_back(ret);
+    CHECK(run(words, other, flags) == plain);
+    other = accessor;
+    other[3] = 0x91000508u;  // ADD X8,X8,#1 leaves incoming flags for B.EQ
+    CHECK(run(words, other, flags) == plain);
+    other[3] = accessor[3];
+    other[4] = 0x54ffffe0u;  // backward B.EQ
+    CHECK(run(words, other, flags) == plain);
+    other[4] = accessor[4];
+    other.resize(7u);  // conditional arm off the map
+    CHECK(run(words, other, flags) == plain);
+    CHECK(run(words, accessor, HEX_EMIT_FLAG_SWIFT_ABI) == run(words, {}, HEX_EMIT_FLAG_SWIFT_ABI));
+    CHECK(run(words, accessor, HEX_EMIT_FLAG_RECOMPILE_C) == run(words, {}, HEX_EMIT_FLAG_RECOMPILE_C));
+  }
+  const std::vector<uint32_t> controls = {save, 0xd28000e1u, bl(2u, 0x100u), restore, ret};
+  CHECK(run(controls, accessor, flags) == run(controls, {}, flags));
+  hex_engine_scratch_reset();
+}
+
 static void test_map_validation() {
   hex_engine_scratch_reset();
   auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(16u));
@@ -327,6 +388,7 @@ int main() {
   test_missing_and_limits();
   test_callee_reads_resolve_unknown_arguments();
   test_forwarded_gp_inputs();
+  test_overwritten_x0();
   test_map_validation();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

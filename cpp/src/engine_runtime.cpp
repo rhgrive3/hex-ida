@@ -667,6 +667,21 @@ uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, 
   return size;
 }
 
+HEX_WASM_EXPORT("hex_engine_macho_selector_ranges")
+uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, const uint8_t* payload, uint32_t payload_size,
+    void* ranges) {
+  ensure_initialized();
+  MachoImports::Row rows[kMachoTargets]{};
+  MachoImports::Range plan[MachoImports::Parts]{}, extra[kMachoTargets + 1]{};
+  if (!payload_size || !live_display_input(payload, payload_size) ||
+      !live_display_input(ranges, sizeof(extra))) return 0;
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  const auto added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra);
+  if (added) hex::mem_copy(ranges, extra, sizeof(extra));
+  return added;
+}
+
 HEX_WASM_EXPORT("hex_engine_decompile_arm64_macho_display")
 HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32_t count, uint64_t base,
     const char* name, uint32_t name_len, uint32_t flags, const uint8_t* header, uint32_t file_size,
@@ -693,9 +708,35 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     // REG-MACHO-MIXED-CALL (wasm-first-migration): a local function
     // or a stub with missing evidence must retain its own call context.
     if (!rows[i].length) continue;
-    const auto sym = imports.symbol(rows[i]);
     const auto va = rows[i].target;
     const auto* old = ctx.lookup_name(va);
+    if (rows[i].selector) {
+      // REG-MACHO-SELECTOR-SLOT: an X1 load identifies the dispatch
+      // name only. Preserve external annotations and dynamic ABI loss.
+      if (old || ctx.lookup_call_proto(va)) continue;
+      constexpr char prefix[] = "_objc_msgSend$";
+      char label[sizeof(prefix) + 96]{};
+      const auto len = uint32_t(sizeof(prefix) - 1 + rows[i].length);
+      hex::mem_copy(label, prefix, sizeof(prefix) - 1);
+      hex::mem_copy(label + sizeof(prefix) - 1, rows[i].selector, rows[i].length);
+      const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector({label, len});
+      if (sel.empty()) continue;
+      // Preserve plain C syntax even if ObjC projection cannot represent
+      // this call. Include the VA so flattened ':' and '_' cannot collide.
+      char id[128] = "objc_";
+      uint32_t used = 5;
+      for (unsigned i = 16; i; --i)
+        id[used++] = "0123456789ABCDEF"[(va >> ((i - 1) * 4)) & 15];
+      id[used++] = '_';
+      for (size_t i = 0; i < sel.size(); ++i) id[used++] = sel[i] == ':' ? '_' : sel[i];
+      if (ctx.add_name(va, id, used) == HEX_OK) {
+        auto& entry = ctx.names[ctx.name_count - 1];
+        entry.supplies_x1 = true;
+        entry.nullary_selector = sel.find(':') == hex::StringView::npos;
+      }
+      continue;
+    }
+    const auto sym = imports.symbol(rows[i]);
     if (old && hex::StringView(old) != sym) continue;
     if (const auto* p = ctx.lookup_call_proto(va)) {
       if (p->proto_flags != inferred || p->leaf_evidence) continue;

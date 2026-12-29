@@ -571,6 +571,64 @@ bool exact_gp_operands(const DecInsn& d) {
   }
 }
 
+// REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): an accessor with
+// CMN X8,#1; B.EQ ready; MOV X0,#1; BL init; ready: LDR X0,[X8]
+// replaces X0 on both paths. The BL target and the eventual tail jump
+// may be unmapped. Prove this local fact independently of the complete
+// read set, without making any claim about stack arguments or callees.
+bool replaces_x0_before_call(const Ctx& c, uint64_t entry) {
+  // Forward-only paths through one bounded display prefix. A bit means
+  // an incoming register may still reach this PC. Union at joins keeps
+  // the unwritten path, even when the other arm did write X0.
+  constexpr uint32_t limit = 64u;
+  constexpr uint64_t flags = 1ULL << 31u;
+  uint64_t reached = 1u;
+  uint64_t incoming[limit]{};
+  incoming[0] = kAll | flags;
+  bool call = false, exit = false;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    if (!((reached >> i) & 1u)) continue;
+    const uint64_t pc = entry + i * 4ULL;
+    uint32_t w = 0u;
+    DecInsn d{};
+    if (pc < entry || !fetch(c, pc, &w) || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
+    if (d.kind == DEC_BL || d.kind == DEC_B || d.kind == DEC_B_TAIL || d.kind == DEC_RET) {
+      // The initial X0 must already be dead at every possible escape.
+      // Do not count a pass-through RET as evidence for a nullary call.
+      if ((incoming[i] & 1u) || (d.kind == DEC_RET && w != 0xd65f03c0u)) return false;
+      // REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): a mapped BL
+      // to MOV X0,X1; RET observes the incoming X1. Leave such calls
+      // and local jumps to the full analysis, including their positions.
+      uint32_t destination = 0u;
+      if (d.kind != DEC_RET && fetch(c, d.target_addr, &destination)) return false;
+      if (d.kind == DEC_BL) call = true;
+      else exit = true;
+      continue;
+    }
+    if (!exact_gp_operands(d) && d.kind != DEC_B_COND &&
+        !(d.kind == DEC_ATOMIC_LDXR && d.subop == ATOMIC_LDAR)) return false;
+    const auto e = arm64_reg_effects(w, d);
+    // STP X29,X30,[SP,#-16]! is a frame save. MOV X0,X20 or
+    // B.EQ with no flag producer, however, needs outside state.
+    const bool save = d.kind == DEC_STP && d.rn == 31u && (w >> 26u) == 0x2au;
+    const uint64_t reads = save ? e.reads & ~(kCalleeSaved | gp(30u)) : e.reads;
+    if ((reads & incoming[i]) || (d.kind == DEC_B_COND && (incoming[i] & flags))) return false;
+    const auto next = incoming[i] & ~(e.writes | ((d.flags & DEC_FLAG_SETS_FLAGS) ? flags : 0u));
+    if (is_cond_branch(d.kind)) {
+      if (d.target_addr <= pc || d.target_addr - entry >= limit * 4u) return false;
+      const auto branch = (d.target_addr - entry) / 4u;
+      incoming[branch] |= next;
+      reached |= 1ULL << branch;
+    }
+    if (i + 1u == limit) return false;
+    incoming[i + 1u] |= next;
+    reached |= 1ULL << (i + 1u);
+  }
+  // Only a guarded call with an independent fast exit. An unguarded
+  // wrapper could simply supply X0 and forward all its other inputs.
+  return call && exit;
+}
+
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
   hex::ArenaScope scope(*c.scratch);
@@ -1012,6 +1070,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
   for (uint32_t i = 0u; i < target_count; ++i) {
     const uint32_t n = node_for(c, targets[i]);
     if (n == UINT32_MAX || c.nodes[n].queued) continue;
+    // This fact concerns only the prefix before any unexamined code.
+    // Keep the complete ABI proof below independent and fail closed.
+    out[i].replaces_x0 = replaces_x0_before_call(c, targets[i]);
     // Outlined fragments use their caller's locals in X9-X29, change X19-X29 or
     // move SP. A C call expresses none of that, so nothing may be concluded
     // from the argument registers of such a callee.
