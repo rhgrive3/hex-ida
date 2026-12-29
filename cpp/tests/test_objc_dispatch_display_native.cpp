@@ -30,6 +30,146 @@ std::string emit(const char* method, std::initializer_list<uint32_t> words, uint
   return {hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len()};
 }
 
+// REG-OBJC-SDK-CLASS: a stripped, two-level image with independent
+// chains for the dispatch GOT, selector and class. Exercise all range
+// requests, temporary prototype installation and context restoration.
+void sdk_class_methods() {
+  constexpr uint64_t base = 0x100000000ull;
+  constexpr uint32_t size = 0x10000;
+  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter"}) {
+    const bool array = sel[0] == 'a', dict = sel[1] == 'i';
+    const auto* owner = array ? "_OBJC_CLASS_$_NSMutableArray" :
+                        dict ? "_OBJC_CLASS_$_NSDictionary" : "_OBJC_CLASS_$_NSNotificationCenter";
+    const auto* provider = array || dict ? "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" :
+                                          "/System/Library/Frameworks/Foundation.framework/Foundation";
+    const std::string label = std::string("_objc_msgSend$") + sel;
+    const auto run = [&](const char* change) {
+      auto is = [&](const char* s) { return !std::strcmp(s, change); };
+      hex_engine_user_ctx_reset();
+      hex_engine_scratch_reset();
+      auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+      assert(f);
+      std::memset(f, 0, size);
+      auto put = [&](uint32_t at, uint32_t x) { std::memcpy(f + at, &x, 4); };
+      auto wide = [&](uint32_t at, uint64_t x) { std::memcpy(f + at, &x, 8); };
+      auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s)); };
+      put(0, 0xfeedfacf); put(4, 0x100000c); put(12, 2); put(16, 7); put(24, 0x80);
+      uint32_t cmd = 32;
+      auto segment = [&](const char* name, uint32_t start, uint32_t prot, uint32_t n) {
+        put(cmd, 0x19); put(cmd+4, 72+80*n); text(cmd+8, name);
+        wide(cmd+24, base+start); wide(cmd+32, 0x4000); put(cmd+40, start); put(cmd+48, 0x4000);
+        put(cmd+60, prot); put(cmd+64, n);
+        if (start == 0x4000) put(cmd+68, 16);
+        for (unsigned i = 0; i < n; ++i) text(cmd+72+80*i+16, name);
+        cmd += 72;
+      };
+      auto section = [&](const char* name, uint32_t at, uint32_t n, uint32_t flags) {
+        text(cmd, name); wide(cmd+32, base+at); put(cmd+40, n); put(cmd+48, at); put(cmd+64, flags);
+        cmd += 80;
+      };
+      segment("__TEXT", 0, 5, 4);
+      section("__text", 0x1000, 128, 0x80000400);
+      put(cmd+72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+      section("__objc_stubs", 0x2200, 32, 0x80000400);
+      section("__objc_methname", 0x2400, 96, 2);
+      segment("__DATA_CONST", 0x4000, 3, 1);
+      section("__got", 0x4100, 8, 6);
+      segment("__DATA", 0x8000, 3, 2);
+      section("__objc_selrefs", 0x8100, 8, 0x10000005);
+      section("__objc_classrefs", 0x8108, 16, 0x10000000);
+      segment("__LINKEDIT", 0xc000, 1, 0);
+      for (const auto* lib : {"/usr/lib/libobjc.A.dylib", is("provider") ? "/usr/lib/libSystem.B.dylib" : provider}) {
+        put(cmd, is("weak-library") && lib == provider ? 0x80000018u : 12u); put(cmd+4, 112); put(cmd+8, 24); text(cmd+24, lib); cmd += 112;
+      }
+      put(cmd, 0x80000034); put(cmd+4, 16); put(cmd+8, 0xc000); put(cmd+12, 256);
+      put(20, cmd+16-32);
+      put(0xc004, 32); put(0xc008, 108); put(0xc00c, 116); put(0xc010, 2); put(0xc014, 1);
+      put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+      for (uint32_t i : {0u, 1u}) {
+        const auto p = 0xc034 + 24*i;
+        put(p, 24); put(p+4, 0x64000); put(p+8, 0x4000*(1+i)); put(p+20, 0x01000001);
+      }
+      put(0xc06c, 1); put(0xc070, (16u << 9) | 2u | (is("weak") ? 0x100u : 0u));
+      text(0xc074, "_objc_msgSend"); text(0xc084, is("class") ? "_OBJC_CLASS_$_NSArray" : owner);
+      wide(0x4100, 1ull << 63); wide(0x8100, 0x2400 | (is("unchained") ? 0 : 2ull << 51));
+      wide(0x8108, (1ull << 63) | (2ull << 51) | 1); wide(0x8110, (1ull << 63) | 1);
+      text(0x2400, is("selector") ? "description" : sel);
+      put(0x2200, 0xd0000021); put(0x2204, 0xf9408021); // X1 from 8100
+      put(0x2208, 0xd0000010); put(0x220c, 0xf9408210); put(0x2210, 0xd61f0200);
+      auto* words = reinterpret_cast<uint32_t*>(f + 0x1000);
+      uint32_t n = 0;
+      words[n++] = 0xa9be4ff4; words[n++] = 0xa9017bfd;
+      words[n++] = is("skip") ? 0xb4000040u : 0xaa0003f3u;
+      words[n++] = 0xf0000034; // ADRP X20, 8000
+      const auto send = [&]() {
+        const auto delta = 0x480 - n;
+        words[n++] = 0x94000000 | delta;
+      };
+      // A conditional second send joins two undefined X1 values.
+      // The next stub reloads X1 internally. A real MOV X3,X1 still
+      // consumes its previous value and must keep the diagnostic.
+      if (is("join") || is("use")) {
+        auto call = [&]() {
+          words[n++] = 0xf9408680; words[n++] = 0xaa1303e2; words[n++] = 0xaa1303e3;
+          send();
+        };
+        call();
+        words[n++] = 0xb40000a0; // CBZ X0, reestablish page
+        call();
+        words[n++] = 0xf0000034;
+      }
+      for (int i = 0; i < (array ? 2 : 1); ++i) {
+        words[n++] = i && is("different") ? 0xf9408a80u : 0xf9408680u;
+        if (array) words[n++] = 0x528000a2; // W2 = 5
+        if (dict) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
+        send();
+      }
+      words[n++] = 0xa9417bfd; words[n++] = 0xa8c24ff4; words[n++] = 0xd65f03c0;
+      bind(base+0x2200, label.c_str(), 1);
+      auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33*8));
+      auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+      assert(data && plan);
+      uint32_t used = 0;
+      for (unsigned i = 0; i < 8; ++i) {
+        const auto more = i ? hex_engine_macho_selector_ranges(words, n, base+0x1000, f, size, data, used, plan)
+                            : hex_engine_macho_display_ranges(words, n, base+0x1000, f, size, plan);
+        if (!more) break;
+        const auto end = used+more;
+        for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+          const auto at = plan[j*2], len = plan[j*2+1];
+          assert(len <= size-used && at <= size-len);
+          std::memcpy(data+used, f+at, len);
+          if (is("stale") && at == 0x1000) data[used] ^= 1;
+          used += len;
+        }
+        assert(used == end);
+      }
+      const char* method = "-[Wrapper make]";
+      assert(hex_engine_decompile_arm64_macho_display(words, n, base+0x1000, method, std::strlen(method),
+          display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+      const auto& ctx = hex::decompiler::get_user_decompile_context();
+      assert(ctx.lookup_call_proto(base+0x2200)->proto_flags == 2);
+      assert(!ctx.lookup_name_entry(base+0x2200)->supplies_x1);
+      const auto loss = hex_engine_decompile_get_loss_flags();
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      if (is("") || is("join")) {
+        assert(loss == 0);
+        assert(c.find("*(uint64_t*)unk_100008108") != std::string::npos);
+        assert(c.find(array ? " arrayWithCapacity:5]" : dict ?
+            " dictionaryWithObjects:self forKeys:self]" : " defaultCenter]") != std::string::npos);
+        assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+      } else {
+        assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+        if (is("use")) assert(c.find("forKeys:__unknown_gp]") != std::string::npos);
+      }
+
+    };
+    for (const auto* c : {"", "class", "provider", "weak", "weak-library", "unchained", "selector", "stale", "skip"}) run(c);
+    if (array) run("different");
+    if (dict) { run("join"); run("use"); }
+  }
+}
+
 void tail() {
   const auto words = {0xf9400400u, 0x1400003fu}; // ldr x0,[x0,#8]; b stub
   for (const char* symbol : {"_objc_msgSend$count", "imp___stubs___objc_msgSend$count"}) {
@@ -613,6 +753,7 @@ void selrefs() {
 int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
+  sdk_class_methods();
   indirect_forwarding();
   verified_boolean_tail();
   forwarded();

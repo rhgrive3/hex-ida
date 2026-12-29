@@ -13,7 +13,7 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0; };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
@@ -49,6 +49,7 @@ class MachoDisplayImports {
       rows[i].offset = rows[i].length = 0;
       rows[i].selector = nullptr;
       rows[i].format_arg = 0;
+      rows[i].class_argc = 0;
       if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
           !stub(rows[i].veneer)) rows[i].veneer = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
@@ -93,7 +94,7 @@ class MachoDisplayImports {
       } else resolved = true;
     }
     const uint32_t added = has_selector
-        ? selectors(rows, count, bytes + total, length - total, payload_limit - total, extra)
+        ? selectors(rows, count, caller, bytes + total, length - total, payload_limit - total, extra)
         : (format && !duplicate ? printf_inputs(*format, caller, bytes + total, length - total,
                                                  payload_limit - total, extra) : 0);
     if (extra) return added;
@@ -109,6 +110,7 @@ class MachoDisplayImports {
  private:
   enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency };
   Library libraries_[254]{};
+  bool direct_library_[254]{};
   Range ranges_[Parts]{};
   const uint8_t* part_[Parts]{};
   uint64_t code_start_ = 0, code_end_ = 0;
@@ -117,6 +119,8 @@ class MachoDisplayImports {
   struct Chain { uint32_t page_size, pages, starts; };
   Chain got_chain_{};
   uint32_t imports_ = 0, names_ = 0, count_ = 0;
+  Range classes_{};
+  uint64_t class_va_ = 0, class_segment_ = 0;
   Range sends_{}, refs_{}, methods_{}, literals_{}, constants_{};
   uint64_t send_va_ = 0, ref_va_ = 0, method_va_ = 0, ref_segment_ = 0;
   uint32_t ref_index_ = 0;
@@ -207,6 +211,18 @@ class MachoDisplayImports {
             else r = {pos, uint32_t(n)};
             continue;
           }
+          if (StringView(reinterpret_cast<const char*>(s), 16) == "__objc_classrefs") {
+            if (classes_.offset || seg != "__DATA" || u32(c + 60) != 3 || !n || ((addr | n) & 7) ||
+                !fits(addr - va, n, bytes) || file + (addr - va) != u32(s + 48) ||
+                u32(s + 56) || u32(s + 60) || u32(s + 64) != 0x10000000) {
+              classes_ = {UINT32_MAX, 0};
+            } else {
+              classes_ = {u32(s + 48), uint32_t(n)};
+              class_va_ = addr;
+              class_segment_ = va;
+            }
+            continue;
+          }
           if (name != "__stubs" && name != "__got" && name != "__objc_selrefs" &&
               name != "__objc_methname" && name != "__objc_stubs") continue;
           if (!n || !fits(addr - va, n, bytes) || file + (addr - va) != u32(s + 48) ||
@@ -255,6 +271,7 @@ class MachoDisplayImports {
       } else if (cmd == 12 || cmd == 0x80000018u || cmd == 0x8000001fu ||
                  cmd == 0x80000023u || cmd == 0x20) {
         if (len < 24 || ++ordinal > 253 || u32(c + 8) < 24 || u32(c + 8) >= len) return false;
+        direct_library_[ordinal] = cmd == 12;  // LC_LOAD_DYLIB, not a weak or re-exported class
         const auto lib = text(c + u32(c + 8), len - u32(c + 8));
         if (lib == "/usr/lib/libc++.1.dylib") libraries_[ordinal] = Cxx;
         if (lib == "/usr/lib/libobjc.A.dylib") libraries_[ordinal] = Objc;
@@ -641,11 +658,126 @@ class MachoDisplayImports {
     return 0;
   }
 
+  // REG-OBJC-SDK-CLASS (test_objc_dispatch_display_native): a target-wide signature
+  // is valid only if every direct BL uses the same classref. For example,
+  // two arrayWithCapacity: sends can reload X0 from the page held in X23.
+  // A CBZ into the second setup, a different slot, an unmodeled write or
+  // an indirect edge must not inherit the first send's declaration.
+  static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc) {
+    uint64_t pages[31]{}, receiver = 0, common = 0;
+    uint32_t args = 0;
+    bool entry[256]{};
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto pc = c.base + 4 * i;
+      const auto w = c.words[i];
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
+      if (entry[i]) {
+        for (auto& p : pages) p = 0;
+        receiver = args = 0;
+      }
+      if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ) {
+        if (d.target_idx <= i || d.target_idx >= c.count) return 0;
+        entry[d.target_idx] = true;
+        continue;
+      }
+      if (d.kind == DEC_RET) return i + 1 == c.count && d.rn == 30 ? common : 0;
+      if (d.kind == DEC_BL) {
+        if (d.target_idx != kInvalidTargetIdx || (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
+        if (d.target_addr == target) {
+          if (!receiver || (common && receiver != common) || args != (1u << (argc - 2)) - 1) return 0;
+          common = receiver;
+        }
+        for (uint32_t r = 0; r < 19; ++r) pages[r] = 0;
+        pages[30] = 0;
+        receiver = args = 0;
+        continue;
+      }
+      if (d.kind == DEC_STP && d.rn == 31) continue;
+      if (d.kind == DEC_LDP && d.rn == 31) {
+        for (auto& p : pages) p = 0;
+        receiver = args = 0;
+        continue;
+      }
+      if (d.rd >= 31) return 0;
+      uint64_t page = 0;
+      if (d.rd == 0) receiver = 0;
+      if (d.rd == 2 || d.rd == 3) args &= ~(1u << (d.rd - 2));
+      if (d.kind == DEC_ADRP) {
+        if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return 0;
+        page = d.target_addr;
+      } else if ((w & 0xffc00000u) == 0xf9400000u) {
+        if (!d.rd && d.rn < 31 && pages[d.rn]) {
+          const auto delta = uint64_t((w >> 10) & 4095) * 8;
+          if (pages[d.rn] > UINT64_MAX - delta) return 0;
+          receiver = pages[d.rn] + delta;
+        }
+      } else if ((w & 0xffe0ffe0u) == 0xaa0003e0u) { // MOV Xd,Xm
+        if (argc == 4 && (d.rd == 2 || d.rd == 3)) args |= 1u << (d.rd - 2);
+      } else if (d.kind == DEC_MOVZ) {
+        if (argc == 3 && d.rd == 2) args |= 1;
+      } else if (d.kind != DEC_ADD_IMM && d.kind != DEC_FP_FROM_SP) return 0;
+      pages[d.rd] = page;
+    }
+    return 0;
+  }
+
+  // REG-OBJC-SDK-CLASS: iOS Foundation NSArray.h, NSDictionary.h and
+  // NSNotification.h declare these three object-returning class methods.
+  // Check a strong class bind independently of the selector and dispatch
+  // binds. Use its declaration only, never replace the mutable X0 load.
+  uint32_t class_methods(Row* rows, uint32_t count, Caller c, const Chain& info,
+                         const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
+    if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
+        c.count > 256 || count > batch || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
+    const uint32_t off = uint32_t(class_va_ - class_segment_);
+    const uint32_t skip = off % info.page_size;
+    const auto code = 4 * c.count;
+    if (classes_.size > 65536 || code + skip + classes_.size > limit) return 0;
+    const auto size = code + skip + classes_.size;
+    bool requested = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!rows[i].selector) continue;
+      const StringView sel(rows[i].selector, rows[i].length);
+      const bool array = sel == "arrayWithCapacity:";
+      const bool dict = sel == "dictionaryWithObjects:forKeys:";
+      if (!array && !dict && sel != "defaultCenter") continue;
+      const uint32_t argc = array ? 3 : dict ? 4 : 2;
+      const auto slot = class_receiver(c, rows[i].target, argc);
+      if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
+      if (extra && !length) {
+        extra[0] = {uint32_t(c.base - image_), code};
+        extra[1] = {classes_.offset - skip, skip + classes_.size};
+        return size;
+      }
+      if (extra || length != size) return 0;
+      if (!requested) {
+        for (uint32_t j = 0; j < c.count; ++j) if (u32(bytes + j * 4) != c.words[j]) return size;
+        requested = true;
+      }
+      if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
+      const auto word = u64(bytes + code + skip + (slot - class_va_));
+      const auto index = uint32_t(word & 0xffffff);
+      if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) continue;
+      const auto* f = part_[Fixups];
+      const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
+      const auto pos = names_ + (bind >> 9);
+      if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size ||
+          libraries_[ordinal] != (array || dict ? CoreFoundation : Foundation)) continue;
+      const auto owner = text(f + pos, ranges_[Fixups].size - pos);
+      if ((array && owner == "_OBJC_CLASS_$_NSMutableArray") ||
+          (dict && owner == "_OBJC_CLASS_$_NSDictionary") ||
+          (argc == 2 && owner == "_OBJC_CLASS_$_NSNotificationCenter"))
+        rows[i].class_argc = uint8_t(argc);
+    }
+    return requested ? size : 0;
+  }
+
   // REG-MACHO-SELECTOR-SLOT (wasm-first-migration): a B to an unnamed
   // ADRP/LDR X1, ADRP/LDR X16, BR X16 stub supplies its own selector.
   // Require two independent chains. Never use the selector as a prototype.
   // Request page-aligned selrefs + 20 bytes per stub, then bounded strings.
-  uint32_t selectors(Row* rows, uint32_t count, const uint8_t* bytes, uint32_t length,
+  uint32_t selectors(Row* rows, uint32_t count, Caller caller, const uint8_t* bytes, uint32_t length,
                      uint32_t limit, Range* extra) const {
     Chain info{};
     if (!refs_.size || !chain(ref_index_, ref_segment_, info)) return 0;
@@ -687,8 +819,7 @@ class MachoDisplayImports {
       names += plan[i+1].size;
     }
     if (names > limit - total) return 0;
-    if (extra) return request_batch(plan, count, length - total, extra);
-    if (length != total + names) return 0;
+    if (length < total + names) return request_batch(plan, count, length - total, extra);
     for (uint32_t i = 0; i < count; ++i) {
       if (!plan[i+1].size) continue;
       const auto sel = text(bytes + total, plan[i+1].size);
@@ -697,7 +828,9 @@ class MachoDisplayImports {
       rows[i].selector = sel.data();
       rows[i].length = uint32_t(sel.size());
     }
-    return total;
+    const auto classes = class_methods(rows, count, caller, info, bytes + total, length - total,
+                                       limit - total, extra);
+    return extra ? classes : total + classes;
   }
 };
 

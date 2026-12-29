@@ -10876,9 +10876,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
              ins.imm == fn.base_addr;
     };
     bool has_unprototyped_self = false;
-    auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
+    auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx,
+                                       bool only_x1_clobbers = false) -> bool {
       if (root == kNoVal || root >= ni) return false;
       if (!ms_arg.stamp || !ms_arg.worklist || ms_arg.cap < ni) return true;
+      bool saw_clobber = false;
       const uint32_t st = ms_arg.next_stamp();
       uint32_t sp = 0u;
       ms_arg.stamp[root] = st;
@@ -10887,14 +10889,16 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const uint32_t v = ms_arg.worklist[--sp];
         const IrInst& def = fn.insts[v];
         if (def.op == OP_CALL_CLOBBER) {
+          if (only_x1_clobbers && (def.reg_class != REG_CLASS_GP || def.imm != 1u)) return true;
+          saw_clobber = true;
           if ((def.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) return true;
           continue;
         }
-        if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+        if (!only_x1_clobbers && def.op == OP_PARAM && def.reg_class == reg_cls &&
             def.imm == static_cast<uint64_t>(reg_idx)) {
           continue;
         }
-        if (def.op == OP_COPY && def.src0 != kNoVal) {
+        if (!only_x1_clobbers && def.op == OP_COPY && def.src0 != kNoVal) {
           if (def.src0 < ni && ms_arg.stamp[def.src0] != st) {
             ms_arg.stamp[def.src0] = st;
             ms_arg.worklist[sp++] = def.src0;
@@ -10902,12 +10906,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           continue;
         }
         if (def.op == OP_PHI) {
-          if (!fn.phi_args || def.phi_off > fn.num_phi_args ||
+          if ((only_x1_clobbers && !def.phi_cnt) || !fn.phi_args || def.phi_off > fn.num_phi_args ||
               def.phi_cnt > fn.num_phi_args - def.phi_off) {
             return true;
           }
           for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
             const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+            if (only_x1_clobbers && pv >= ni) return true;
             if (pv != kNoVal && pv < ni && ms_arg.stamp[pv] != st) {
               ms_arg.stamp[pv] = st;
               ms_arg.worklist[sp++] = pv;
@@ -10917,7 +10922,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         }
         return true;
       }
-      return false;
+      return only_x1_clobbers && !saw_clobber;
     };
     if (fn.call_arg_roots_v2 != nullptr || fn.call_arg_roots != nullptr ||
         fn.preserve_unprototyped_call_args) {
@@ -10937,6 +10942,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             // Do not remove an explicit X1 setup or any independent use.
             if (i == 1u && info.selector_stub && sn.gp[i] < ni) {
               const auto& x1 = fn.insts[sn.gp[i]];
+              // REG-OBJC-SDK-CLASS: a join of X1 clobbers after
+              // optional sends is equally unused. Keep any real input,
+              // independent X1 use or possible second return word.
+              if (x1.op == OP_PHI && !is_written_unproto_arg(sn.gp[i], REG_CLASS_GP, 1u, true)) continue;
               if (x1.op == OP_CALL_CLOBBER && x1.reg_class == REG_CLASS_GP && x1.imm == 1u &&
                   !(x1.call_arg_flags & IR_CALL_CLOBBER_RET_VAL)) continue;
             }

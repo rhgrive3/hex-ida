@@ -828,6 +828,27 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector({label, len});
         if (sel.empty()) continue;
         const auto* proto = ctx.lookup_call_proto(va);
+        // REG-OBJC-SDK-CLASS: the classref and SDK declaration prove the
+        // argument kinds only for this emission. Never override a user ABI.
+        if (rows[i].class_argc && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
+            old && hex::StringView(old) == hex::StringView(label, len) &&
+            proto && proto->proto_flags == inferred && !proto->leaf_evidence) {
+          using namespace hex_known_sigs;
+          const auto argc = rows[i].class_argc;
+          const uint8_t kinds[] = {PK_PTR, PK_PTR, argc == 3 ? PK_SIZE : PK_PTR, PK_PTR};
+          const auto* entry = ctx.lookup_name_entry(va);
+          if (!entry || argc < 2 || argc > sizeof(kinds)) continue;
+          indices[changed] = uint32_t(proto - ctx.call_protos);
+          saved[changed++] = *proto;
+          if (ctx.add_call_proto(va, argc, RET_PTR, 0, kinds, argc) != HEX_OK) continue;
+          if (!entry->supplies_x1) {
+            const auto index = uint32_t(entry - ctx.names);
+            named_stubs[named_count++] = index;
+            ctx.names[index].supplies_x1 = true;
+          }
+          added[i] = true;
+          continue;
+        }
         if (old || proto) {
           // REG-OBJC-STUB-X1 (wasm-first-migration): a matching
           // declaration describes the method *after* the stub loads X1.
