@@ -6,11 +6,13 @@ import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { tidyDeclinedLines } from '../decompiler/declined-tidy.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
+import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
@@ -237,6 +239,7 @@ export function appendHighlighted(row, content, opts = {}) {
       commentState.inBlockComment = true;
     }
     const span = h('span', cls, tokenText);
+    if (cls === 'tok-cmt' && opts?.lossNotes) repeatedLossNote(span, tokenText, opts.lossNotes);
     if (cls === 'tok-id' || cls === 'tok-internal' || cls === 'tok-fn') {
       span.setAttribute('data-tok', tokenText);
     }
@@ -475,6 +478,42 @@ function isStaticInlineHelperLine(trimmed) {
   return delta === 0 && /\}\s*(?:\/\/.*|\/\*.*\*\/)?$/.test(trimmed);
 }
 
+// REG-HELPER-BODY-PRELUDE (tests/ui/pseudocode-quiet.test.mjs): bainary-test
+// 0x10181a5e4 opened on `static inline unsigned __int128 __hex_a64_load_q(const
+// void* p) {`, whose body is on its own rows. The fold stopped there, and 113
+// rows of helpers and externs came before the function. The engine's own
+// `__hex_` helpers belong to the definitions when a function follows them.
+// Returns the row behind the helper, or `start` when it is not one.
+const HELPER_DEFINITION = /^static\s+(?:inline|__inline__|__HEX_UNUSED)\b[^;{}=]*\b__hex_\w+\s*\([^;{}=]*\)\s*\{$/;
+function helperDefinitionEnd(lines, start) {
+  if (!HELPER_DEFINITION.test(lineTextOf(lines[start]).trim())) return start;
+  let depth = 0;
+  let inComment = false;
+  for (let i = start; i < lines.length; i++) {
+    const scanned = scanBracesOutsideStrings(lineTextOf(lines[i]), inComment);
+    inComment = scanned.inBlockComment;
+    depth += scanned.delta;
+    if (depth === 0) {
+      for (let next = i + 1; next < lines.length; next++) {
+        const code = lineTextOf(lines[next]).trim();
+        if (code.endsWith('{') && !isTypeBlockStart(code) || code === '{') return i + 1;
+      }
+      return start;
+    }
+  }
+  return start;
+}
+
+/** The first row tagged as a signature, helpers of the engine aside. */
+function taggedSignature(lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const end = helperDefinitionEnd(lines, i);
+    if (end > i) i = end - 1;
+    else if (typeof lines[i] === 'object' && lines[i]?.kind === 'sig') return i;
+  }
+  return -1;
+}
+
 // Storage attributes the decompiler puts in front of a global definition
 // (`_Alignas(16) static const uint8_t buf[68] = {`). They do not change what
 // kind of line it is, so classify the line without them.
@@ -540,6 +579,8 @@ export function findSignatureLineIndex(rawLines) {
       continue;
     }
     if (isStaticInlineHelperLine(code)) continue;
+    const helperEnd = helperDefinitionEnd(rawLines, i);
+    if (helperEnd > i) { i = helperEnd - 1; continue; }
     if (isTypeBlockStart(code)) {
       braceDepth = Math.max(0, scanned.delta);
       continue;
@@ -552,7 +593,7 @@ export function findSignatureLineIndex(rawLines) {
 }
 
 function displaySignatureIndex(lines, firstVisible) {
-  const tagged = lines.findIndex(line => line.kind === 'sig');
+  const tagged = taggedSignature(lines);
   if (tagged >= 0 && lineTextOf(lines[tagged]).trim() !== '{') return tagged;
 
   // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
@@ -588,7 +629,7 @@ function displaySignatureIndex(lines, firstVisible) {
 
 export function preludeLength(lines) {
   if (!Array.isArray(lines) || !lines.length) return 0;
-  let firstSig = lines.findIndex((line) => typeof line === 'object' && line?.kind === 'sig');
+  let firstSig = taggedSignature(lines);
   if (firstSig < 0) {
     firstSig = findSignatureLineIndex(lines);
   }
@@ -608,6 +649,8 @@ export function preludeLength(lines) {
       count++;
       continue;
     }
+    const helperEnd = braceDepth || inBlockComment ? count : helperDefinitionEnd(lines, count);
+    if (helperEnd > count) { count = helperEnd; continue; }
     const startedInComment = inBlockComment;
     const scanned = scanBracesOutsideStrings(raw, inBlockComment);
     inBlockComment = scanned.inBlockComment;
@@ -1566,11 +1609,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       return named.lines;
     };
+    // Independent of the string names, so a late string refresh reuses it.
+    // An engine that stopped is not asked again.
+    let declined = null;
+    const declinedLines = () => {
+      const stopped = styleSkipped === 'engine-error'
+        || (Array.isArray(query.value.warnings) && query.value.warnings.includes('wasm-style-skipped:engine-error'));
+      if (stopped) return baseClean;
+      declined ??= tidyDeclinedLines(baseClean, displaySignatureIndex(baseClean, preludeLength(baseClean)));
+      return declined;
+    };
     const styleLines = () => {
       const pass = options.idaStyle === false ? null
         : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor, engineOnly: options.engineOnly === true });
       styleSkipped = pass?.styleSkipped ?? null;
-      const styled = pass?.lines ?? baseClean;
+      // Formatting was declined here or in the worker: drop redundant casts only.
+      const styled = pass && !styleSkipped ? pass.lines : declinedLines();
       const lines = options.dwarf && options.idaStyle !== false ? debugLayoutsWasm(styled, options.dwarf) ?? styled : styled;
       return applyUserVarNames(nameSlots(lines), userVarNames);
     };
@@ -1749,6 +1803,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activePrelude = preludeLength(activeLines);
       const signature = displaySignatureIndex(activeLines, activePrelude);
       const appendFolded = declarations.prepare(activeLines, signature);
+      const returnOnlyEnd = query.value.returnsImmediately === true ? emptyBodyEnd(activeLines, signature) : -1;
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
       const origIndicesOf = (lineObj) => {
@@ -1784,6 +1839,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         isSig: false,
         text,
         commentState,
+        lossNotes: new Set(),
         resolveCallee: options.resolveCallee || null,
         onOpenCallee: options.onOpenCallee || null,
         onOpenAddress: typeof options.onNavigate === 'function'
@@ -1875,6 +1931,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (activeLines[index + 1]?.kind !== 'decl') rowClasses.push('is-decl-last');
         }
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
+        if (index === returnOnlyEnd) {
+          const note = h('span', 'ui-pseudocode-line is-body-note');
+          note.append(h('span', 'tok-cmt', '    // ' + text('この関数は何もせずに戻ります（ret のみ）', 'This function does nothing and returns (ret only)')), h('span', null, '\n'));
+          container.append(note);
+        }
         const row = h('span', rowClasses.join(' '));
         if (matchIndices?.has(index)) {
           highlights.apply(row, index);

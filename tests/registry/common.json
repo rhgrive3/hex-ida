@@ -1428,6 +1428,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/pseudocode-quiet.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/ui-light-p1-scroll-omnibox-graph.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
