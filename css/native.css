@@ -1034,6 +1034,9 @@ html.ai-docked .nt-ins-facts { display: none; }
   /* REG-UI-SAMPLE-NAME (tests/ui/browser.mjs): at 320px WebKit needs
      room for both the name and menu chevron. Keep all button hit areas. */
   .nt-title { padding-inline: 2px; }
+  /* The wrap shortcut took that room again: `_apply_damage` ended in an
+     ellipsis. The title menu has the same switch. */
+  .app .ui-product-chrome > button.nt-wrap-toggle:not([hidden]) { display: none; }
   .app .ui-product-chrome .ui-command-center > .ui-icon { display: block; } .app .ui-product-chrome .ui-command-center { min-width: 0; } .app .ui-command-center > .ui-global-command { padding-inline: 40px 8px; }
   .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 2px; gap: 0; } .app .ui-code-toolbar :is(.ui-secondary-action, button, summary, .ui-prelude-fold-bar) { flex: none; padding-inline: 3px; font-size: 13px; }
 }
