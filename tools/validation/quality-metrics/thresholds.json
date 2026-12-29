@@ -1,0 +1,11 @@
+{
+  "minRuns": 7,
+  "maxCrashRate": 0,
+  "minCompletionRate": 0.7142857142857143,
+  "maxP95Ms": 5000,
+  "maxPeakBytes": 536870912,
+  "maxPostDisposeRetainedBytes": 67108864,
+  "minAssertions": 29,
+  "maxMisjudgmentRate": 0,
+  "maxUnknownRate": 0.035
+}

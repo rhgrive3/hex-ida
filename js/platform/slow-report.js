@@ -13,12 +13,19 @@ function readClockMs() {
     : Date.now(); // clock-ok: telemetry-only fallback clock
 }
 
-export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow = null } = {}) {
+export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow = null, onMeasure = null } = {}) {
   const reports = [];
   const limit = Number.isFinite(thresholdMs) && thresholdMs >= 0 ? thresholdMs : 50;
   const cap = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 200;
 
-  function record(label, durationMs, meta = null) {
+  function record(label, durationMs, meta, completed) {
+    // Quality telemetry needs failed and fast stages too. Keep observer
+    // failures isolated from the measured operation and its original error.
+    if (typeof onMeasure === 'function') {
+      try { onMeasure({ label, durationMs, completed }); } catch (err) {
+        console.warn('[slow-report] measurement observer error:', err);
+      }
+    }
     if (durationMs < limit) return null;
     const entry = {
       label: String(label || 'unnamed'),
@@ -41,18 +48,24 @@ export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow 
   return {
     measure(label, fn, meta = null) {
       const t0 = readClockMs();
+      let completed = false;
       try {
-        return fn();
+        const result = fn();
+        completed = true;
+        return result;
       } finally {
-        record(label, readClockMs() - t0, meta);
+        record(label, readClockMs() - t0, meta, completed);
       }
     },
     async measureAsync(label, fn, meta = null) {
       const t0 = readClockMs();
+      let completed = false;
       try {
-        return await fn();
+        const result = await fn();
+        completed = true;
+        return result;
       } finally {
-        record(label, readClockMs() - t0, meta);
+        record(label, readClockMs() - t0, meta, completed);
       }
     },
     getReports() {

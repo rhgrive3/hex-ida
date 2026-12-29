@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import {
+  classifyQualityCrash, createQualityMetrics, evaluateQualityThresholds, sampleQualityMemory,
+} from '../../js/platform/quality-metrics.js';
+import { createSlowReporter } from '../../js/platform/slow-report.js';
+import { formatJSON, formatMarkdown } from '../../tools/validation/quality-metrics/scorecard.mjs';
+
+const tool = new URL('../../tools/validation/quality-metrics/', import.meta.url);
+const thresholds = JSON.parse(readFileSync(new URL('thresholds.json', tool), 'utf8'));
+
+test('empty batch has no fabricated measurements, rates or passing gates', () => {
+  const snapshot = createQualityMetrics().snapshot();
+  for (const key of ['crashRate', 'completionRate', 'partialRate', 'failedRate', 'abortedRate',
+    'misjudgmentRate', 'unknownRate', 'coverageRate']) assert.equal(snapshot[key], null);
+  assert.deepEqual(snapshot.analysisDurationMs, { count: 0, min: null, p50: null, p95: null, max: null, mean: null });
+  assert.equal(snapshot.memoryUsageBytes.peakBytes, null);
+  const gates = evaluateQualityThresholds(snapshot, thresholds);
+  assert.equal(gates.pass, false);
+  assert.ok(Object.values(gates.checks).every(check => !check.pass));
+  assert.doesNotMatch(formatMarkdown({ snapshot, thresholds, gates }), /NaN|Infinity/);
+});
+
+test('crashes are a subset of failed runs, including worker, WASM, memory and unexpected failures', () => {
+  const metrics = createQualityMetrics();
+  assert.equal(classifyQualityCrash({ code: 'WASM_MEMORY_SOFT_LIMIT' }), 'oom_budget');
+  for (const [error, category] of [
+    [new Error('worker-exited:1'), 'worker_crash'],
+    [new WebAssembly.RuntimeError('unreachable'), 'wasm_trap'],
+    [{ code: 'ERR_WORKER_OUT_OF_MEMORY' }, 'oom_budget'],
+    [new TypeError('bad adapter'), 'uncaught_error'],
+  ]) {
+    assert.equal(classifyQualityCrash(error), category);
+    metrics.recordRun({ id: category, outcome: 'failed', crashCategory: category });
+  }
+  for (const outcome of ['completed', 'partial', 'aborted', 'failed']) metrics.recordRun({ id: outcome, outcome });
+  const s = metrics.snapshot();
+  assert.equal(s.totalRuns, 8);
+  assert.equal(s.crashRate, 0.5);
+  assert.equal(s.failedRate, 5 / 8);
+  assert.equal(s.completionRate, 1 / 8);
+  assert.equal(s.abortedRate, 1 / 8);
+  assert.equal(s.partialRate, 1 / 8);
+  assert.deepEqual(s.crashesByCategory, { worker_crash: 1, wasm_trap: 1, oom_budget: 1, uncaught_error: 1 });
+  assert.throws(() => metrics.recordRun({ outcome: 'completed', crashCategory: 'worker_crash' }), /failed runs/);
+  assert.throws(() => metrics.recordRun({ outcome: 'failed', crashCategory: 'other' }), /categorized/);
+  assert.throws(() => metrics.recordRun({ outcome: 'skipped' }), /outcome/);
+});
+
+test('per-run and per-stage durations use interpolated quantiles and exclude unavailable timing', () => {
+  const metrics = createQualityMetrics();
+  for (const durationMs of [40, 0, 20, NaN]) {
+    metrics.recordRun({ id: durationMs, durationMs, outcome: 'completed',
+      stages: [{ label: 'read', durationMs: durationMs / 2, completed: true }] });
+  }
+  const s = metrics.snapshot();
+  assert.deepEqual(s.analysisDurationMs, { count: 3, min: 0, p50: 20, p95: 38, max: 40, mean: 20 });
+  assert.deepEqual(s.stages.read, {
+    attempts: 4, completed: 4, durationMs: { count: 3, min: 0, p50: 10, p95: 19, max: 20, mean: 10 },
+  });
+  assert.equal(s.runs[3].durationMs, null);
+  s.runs[0].stages[0].durationMs = 100;
+  assert.equal(metrics.snapshot().runs[0].stages[0].durationMs, 20);
+});
+
+test('observer captures fast and exceptional stages without changing slow reports, results or errors', async () => {
+  const stages = [];
+  const reporter = createSlowReporter({ thresholdMs: Number.MAX_VALUE, onMeasure: stage => stages.push(stage) });
+  const value = {}, failure = new Error('cancelled');
+  assert.equal(reporter.measure('open', () => value), value);
+  assert.throws(() => reporter.measure('read', () => { throw failure; }), error => error === failure);
+  assert.equal(await reporter.measureAsync('analyze', async () => value), value);
+  await assert.rejects(reporter.measureAsync('close', async () => { throw failure; }), error => error === failure);
+  assert.deepEqual(stages.map(s => [s.label, s.completed]), [['open', true], ['read', false], ['analyze', true], ['close', false]]);
+  assert.ok(stages.every(s => Number.isFinite(s.durationMs)));
+  assert.deepEqual(reporter.getReports(), []);
+});
+
+test('Safari without performance.memory retains real tracked counters, including zero after disposal', () => {
+  const runtime = { performance: {} };
+  const sample = (trackedCacheBytes, wasmLinearMemoryBytes) =>
+    sampleQualityMemory({ trackedCacheBytes, wasmLinearMemoryBytes }, runtime);
+  assert.equal(sampleQualityMemory({}, runtime).peakBytes, null);
+  const metrics = createQualityMetrics();
+  metrics.recordRun({ id: 'safari', outcome: 'completed', memorySamples: [sample(200, 100), sample(0, 250)], postDispose: sample(0, 0) });
+  const memory = metrics.snapshot().memoryUsageBytes;
+  assert.equal(memory.peakBytes, 300, 'avoid adding peaks from different samples');
+  assert.equal(memory.trackedCacheBytes, 200);
+  assert.equal(memory.wasmLinearMemoryBytes, 250);
+  assert.equal(memory.postDisposeRetainedBytes, 0);
+  assert.equal(memory.rss, null);
+  assert.equal(memory.usedJSHeapSize, null);
+  const browser = sampleQualityMemory({ trackedCacheBytes: 50 }, {
+    performance: { memory: { usedJSHeapSize: 100, totalJSHeapSize: 200, jsHeapSizeLimit: 300 } },
+  });
+  assert.equal(browser.peakBytes, 100);
+  assert.equal(browser.totalJSHeapSize, 200);
+  assert.equal(browser.jsHeapSizeLimit, 300);
+  const node = sampleQualityMemory();
+  for (const key of ['rss', 'heapUsed', 'external', 'arrayBuffers']) assert.ok(node[key] > 0);
+  assert.equal(node.peakBytes, node.rss);
+});
+
+test('REG-QUALITY-ABSTENTION distinguishes explicit uncertainty, missing observations and false claims', () => {
+  const metrics = createQualityMetrics();
+  const assertions = [
+    { actual: 8n, certainty: 'confirmed' }, { actual: 12n, certainty: 'inferred' },
+    { actual: 'unknown' }, { actual: '不明' }, { actual: 8n, certainty: 'unknown' }, {},
+  ].map((a, id) => ({ kind: 'function', id, expected: 8n, ...a }));
+  metrics.recordRun({ id: 'truth', outcome: 'completed', assertions });
+  const s = metrics.snapshot();
+  assert.equal(s.evaluatedAssertions, 6);
+  assert.equal(s.falseJudgments, 2);
+  assert.equal(s.unknownAbstentions, 3);
+  assert.equal(s.misjudgmentRate, 2 / 6);
+  assert.equal(s.unknownRate, 0.5);
+  assert.equal(s.coverageRate, 0.5);
+  assert.deepEqual(JSON.parse(formatJSON({ snapshot: s })).snapshot, s);
+  assert.throws(() => metrics.recordRun({ id: 'missing-truth', outcome: 'completed', assertions: [{}] }), /ground truth/);
+});
+
+test('each blocking KPI fails independently, duration remains advisory and abstaining cannot game the gate', () => {
+  const metrics = createQualityMetrics();
+  const memory = sampleQualityMemory({ trackedCacheBytes: 32, wasmLinearMemoryBytes: 64 }, {});
+  metrics.recordRun({ id: 'test', outcome: 'completed', durationMs: thresholds.maxP95Ms + 1,
+    memorySamples: [memory], postDispose: memory, assertions: [{ kind: 'role', id: 'main', expected: true, actual: true }] });
+  const snapshot = metrics.snapshot();
+  const limits = { ...thresholds, minRuns: 1, minAssertions: 1 };
+  const gates = evaluateQualityThresholds(snapshot, limits);
+  assert.equal(gates.pass, true);
+  assert.deepEqual(gates.checks.analysisDurationMs, { pass: false, advisory: true });
+  assert.match(formatMarkdown({ snapshot, thresholds: limits, gates }), /解析所要時間.*FAIL \(advisory\)/);
+  for (const [key, change] of [
+    ['crashRate', { crashRate: 1 }], ['completionRate', { completionRate: 0 }],
+    ['memoryUsageBytes', { memoryUsageBytes: { peakBytes: limits.maxPeakBytes + 1, postDisposeRetainedBytes: 0 } }],
+    ['memoryUsageBytes', { memoryUsageBytes: { peakBytes: 1, postDisposeRetainedBytes: null } }],
+    ['misjudgmentRate', { misjudgmentRate: 1 }], ['misjudgmentRate', { unknownRate: 1, coverageRate: 0 }],
+    ['misjudgmentRate', { evaluatedAssertions: 0 }],
+  ]) {
+    const result = evaluateQualityThresholds({ ...snapshot, ...change }, limits);
+    assert.equal(result.pass, false);
+    assert.equal(result.checks[key].pass, false);
+  }
+});
+
+test('CLI runs the fixed corpus, exports JSON and exits nonzero on a real memory gate regression', () => {
+  const dir = mkdtempSync(fileURLToPath(new URL('./.report-', import.meta.url)));
+  try {
+    const out = join(dir, 'report.json'), policy = join(dir, 'strict.json');
+    writeFileSync(policy, JSON.stringify({ ...thresholds, maxPeakBytes: 0 }));
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('run.mjs', tool)),
+      '--json', '--out', out, '--thresholds', policy, '--check-gates'], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, readFileSync(out, 'utf8'));
+    const { labels, snapshot: s, gates } = JSON.parse(result.stdout);
+    assert.match(labels.crashRate, /クラッシュ率/);
+    assert.equal(gates.pass, false);
+    assert.equal(gates.checks.memoryUsageBytes.pass, false);
+    assert.equal(evaluateQualityThresholds(s, thresholds).pass, true);
+    assert.equal(s.totalRuns, 7);
+    assert.equal(s.crashedRuns, 0);
+    assert.equal(s.completedRuns, 5);
+    assert.deepEqual(s.runs.filter(r => r.outcome === 'failed').map(r => r.id), ['truncated-pe', 'malformed-macho']);
+    assert.equal(s.stages.open.attempts, 7);
+    assert.equal(s.stages.open.completed, 5);
+    for (const stage of ['strings', 'workerAnalysis', 'decompile', 'pinpoint']) assert.equal(s.stages[stage].completed, 1);
+    assert.equal(s.analysisDurationMs.count, 7);
+    assert.equal(s.memoryUsageBytes.trackedCacheBytes, 8 * 1024 * 1024);
+    assert.ok(s.memoryUsageBytes.wasmLinearMemoryBytes > 0);
+    assert.equal(s.memoryUsageBytes.postDisposeRetainedBytes, s.memoryUsageBytes.wasmLinearMemoryBytes);
+    assert.equal(s.evaluatedAssertions, 29);
+    assert.equal(s.falseJudgments, 0);
+    // A future correct Pinpoint answer is an improvement. No other assertion
+    // may turn into an abstention unnoticed.
+    const judgments = s.runs.flatMap(r => r.assertions);
+    const health = judgments.find(a => a.kind === 'pinpoint' && a.id === 'health');
+    assert.ok(['correct', 'unknown'].includes(health.verdict));
+    assert.equal(s.unknownAbstentions, Number(health.verdict === 'unknown'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
