@@ -32,9 +32,13 @@ export async function analyzeProduct({ id, bytes }, run, measure) {
         worker[key] = event => {
           if (key !== 'onmessage' || event.data?.t === 'fatal') {
             const packet = key === 'onmessage' ? event.data : event;
-            const error = packet.error;
-            run.workerCrash ??= classifyQualityCrash({ workerName: name, code: error?.code ?? packet.code,
-              message: typeof error === 'string' ? error : error?.message ?? packet.message });
+            // Trap detection needs the original error's name and prototype.
+            const error = packet.error ?? packet;
+            const category = classifyQualityCrash(error);
+            run.workerCrash ??= category === 'uncaught_error'
+              ? classifyQualityCrash({ workerName: name, code: error?.code ?? packet.code,
+                message: typeof error === 'string' ? error : error?.message ?? packet.message })
+              : category;
           }
           return handle(event);
         };

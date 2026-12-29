@@ -338,18 +338,25 @@ const inject = source => ['--import', 'data:text/javascript,' + encodeURICompone
 test('REG-QUALITY-WORKER: fatal OOM and transport errors in ELF discovery survive product error handling', async () => {
   const fixture = [...corpus()].find(f => f.id === 'elf-x64');
   const transport = new URL('../public-benchmark/node-worker.mjs', tool).href;
-  for (const [category, type, event] of [
-    ['oom_budget', 'message', { data: { t: 'fatal', error: 'out of memory' } }],
-    ['worker_crash', 'error', { message: 'transport failed' }],
-  ]) {
-    const run = await superviseCase(fixture, inject(`
+  const emit = (type, event) => `
       import { ProductNodeWorker } from '${transport}';
       const post = ProductNodeWorker.prototype.postMessage;
       ProductNodeWorker.prototype.postMessage = function(message, transfer) {
         if (message.t === 'guessFunctions') return this.emit('${type}', ${JSON.stringify(event)});
         return post.call(this, message, transfer);
       };
-    `));
+  `;
+  for (const [category, source] of [
+    ['oom_budget', emit('message', { data: { t: 'fatal', error: 'out of memory' } })],
+    ['worker_crash', emit('error', { message: 'transport failed' })],
+    ['wasm_trap', `
+      import { parentPort } from 'node:worker_threads';
+      parentPort?.on('message', message => {
+        if (message.t === 'guessFunctions') throw new RangeError('Maximum call stack size exceeded');
+      });
+    `],
+  ]) {
+    const run = await superviseCase(fixture, inject(source));
     assert.equal(run.crashCategory, category);
     assert.equal(run.outcome, 'failed');
     assert.ok(run.stages.some(stage => stage.label === 'functionDiscovery'));
