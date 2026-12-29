@@ -367,7 +367,7 @@ struct Scanner {
           if ((flags & Write) && !(s.field_flags[i] & Write)) {
             s.field_sites[i] = site;
             s.fields[i].span = f.span; // 0: a callee stores, of a width not known here
-          }
+          } else if ((flags & Write) && g.span && f.span > g.span) wider(site, f, flags, i);
           // Load, then clear: still only a reset until a computed store follows.
           s.field_flags[i] |= flags & (s.field_flags[i] & Write ? ~U(Reset) : ~U(0));
           if ((flags & Write) && !(flags & Reset)) s.field_flags[i] &= ~U(Reset);
@@ -386,6 +386,20 @@ struct Scanner {
       e.site = site; e.flags = uint8_t(flags); e.kind = f.kind; e.shared = f.shared; e.off = f.off; e.base = f.base;
       e.length = f.span;
     }
+  }
+  // REG-SAVED-VALUE-PARTS (tests/saved-value-answer.test.mjs): four bytes and
+  // then eight at one start. The later store also writes the second half, so it
+  // keeps a field of its own. Lookups still find the first one.
+  void wider(U site, const Field& f, U flags, U first) {
+    auto& s = work;
+    for (U i = first + 1; i < s.field_count; ++i) {
+      const auto& g = s.fields[i];
+      if (g.kind == f.kind && absolute(g) == absolute(f) && (f.kind == Const || g.off == f.off) && g.span >= f.span) return;
+    }
+    if (s.field_count == kMaxFields) { s.dropped = 1; return; }
+    s.fields[s.field_count] = f;
+    s.field_flags[s.field_count] = flags;
+    s.field_sites[s.field_count++] = site;
   }
   static V absolute(const Field& f) { return f.kind == Const ? f.base + V(int64_t(f.off)) : f.base; }
 

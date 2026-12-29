@@ -136,6 +136,24 @@ test('a function that writes both parts is a writer of either part, once and at 
   assert.equal(answer(both).top.offset, answer(value).top.offset);
 });
 
+// REG-SAVED-VALUE-PARTS (PR #10232)
+test('a wider write at the same start is a writer of the second part, whichever comes first', async () => {
+  for (const wideFirst of [false, true]) {
+    const p = new Program(), narrow = op.strw(9, 8, 0x180), wide = op.str(10, 8, 0x180);
+    helper(p);
+    p.fn('save', op.subSp(0x40), [...FILLER, ['coin', 0x180]].map(([k, o]) => [op.adrp(8, STATE), op.ldrw(9, 8, o), op.ldrw(12, 8, o + 4), inlineKey(k), op.bl('helper')]), op.addSp(0x40), op.ret);
+    p.bump('mask', 0x184);
+    p.fn('both', p.field(0x180), op.addw(9, 9, 1), op.mov(10, 9), wideFirst ? [wide, narrow, wide] : [narrow, wide, wide], op.ret);
+    const stateKeys = await collectStateKeys(p.build());
+    const writes = stateKeys.items.find(row => row.key === 'coin').uses.filter(row => row.writes);
+    const mask = writes.find(row => row.at === 4), both = writes.find(row => row.at === 0);
+    assert.equal(writes.length, 2);
+    assert.deepEqual([both.width, both.parts.map(part => [part.at, part.width, part.site - both.site])], wideFirst ? [8, []] : [4, [[0, 8, 4n]]]);
+    const pin = prefer(null, [{ addr:mask.addr, score:60, reasons:[{ code:'state-key', points:56, detail:{ key:'coin', site:mask.site, writes:true } }] }], { stateKeys });
+    assert.deepEqual(pin.changeSites.map(s => [s.addr, s.firstStore]), [[mask.addr, mask.site], [both.addr, both.site + (wideFirst ? 0n : 4n)]]);
+  }
+});
+
 test('an address below its base is folded, a pointed-to one keeps its sign', () => {
   const at = more => savedPlace(prefer(null, [row(0x100n, 60, 'coin')], { stateKeys:{ items:[item('coin', -8, [use(0x100n)], more)] } }).top).label;
   assert.equal(at(), '0x8FF8 + 0x0');
