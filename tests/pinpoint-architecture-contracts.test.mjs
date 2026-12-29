@@ -308,3 +308,14 @@ test('L7 contract: live wasm/hex_engine.wasm verifies ARM64 direct, indexed-ivar
   assert.equal(rX64.getter, true);
   assert.equal(rX64.via, 'direct');
 });
+
+test('#10241 ASCII filters preserve escaped pipes, classes and mixed language groups', async () => {
+  const { splitTopLevelAlternation, hasMandatoryNonAscii } = await import('../js/analysis/common/regex-source.js');
+  assert.deepEqual(splitTopLevelAlternation('a\\|b|[|()]|(?:体力|hp)||攻撃'), ['a\\|b', '[|()]', '(?:体力|hp)', '', '攻撃']);
+  for (const source of ['体力', '攻撃力?', '体力(?:値|量)?', '(?:体力|(?:攻撃|守備))']) {
+    assert.equal(hasMandatoryNonAscii(source), true, source);
+  }
+  for (const source of ['hp', '(?:体力|hp)', '力?', '[体力A]', '(?:体力)(?:hp)']) {
+    assert.equal(hasMandatoryNonAscii(source), false, source);
+  }
+});

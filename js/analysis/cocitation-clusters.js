@@ -1,4 +1,5 @@
 // @ts-check
+import { toNonNegativeBigInt as toBigIntAddr } from '../core/address.js';
 /**
  * Generic Callback-Anchored Hub & Co-Citation Cluster Discovery.
  *
@@ -35,22 +36,6 @@ const DEFAULT_MAX_CLUSTERS = 24;
 const DEFAULT_MAX_FANIN_RATIO = 0.01;
 const DEFAULT_MAX_FANIN_ABSOLUTE = 500;
 const DEFAULT_CHUNK_UNITS = 50000;
-
-function toBigIntAddr(v) {
-  if (typeof v === 'bigint') return v >= 0n ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 function cmpBigInt(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;

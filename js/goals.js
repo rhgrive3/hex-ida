@@ -12,6 +12,7 @@
  * 大事な注意: ここに並んでいるのは「手がかりの語」であって「正解」ではない。
  * 語が一致しただけでは何も証明しない。証明の材料は参照関係と命令の実在（rank.js）。
  */
+import { NON_ASCII_RE, hasMandatoryNonAscii } from './analysis/common/regex-source.js';
 import { pick } from './i18n.js';
 import { rustV0Callable } from './rtti.js';
 
@@ -1040,63 +1041,7 @@ export function goalFromPreset(id, { autoWasm = false } = {}) {
  * 目的の avoid に当たった範囲を先に取っておき、そこに重なった一致だけを捨てる。
  * 「attack と healthcheck が両方書いてある文字列」の attack までは捨てない。 */
 
-const NON_ASCII_RE = /[^\x00-\x7f]/;
-const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
-const MANDATORY_JA_OPT_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]{2,}\?$/;
-const MANDATORY_JA_GROUP_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+(?:\(\?:[^()|]+(?:\|[^()|]+)*\)[?]?)+$/;
 const EMPTY_SPANS = Object.freeze([]);
-
-function splitTopLevelAlternation(source) {
-  const parts = [];
-  let depth = 0;
-  let inClass = false;
-  let escaped = false;
-  let start = 0;
-  for (let i = 0; i < source.length; i++) {
-    const c = source.charCodeAt(i);
-    if (escaped) { escaped = false; continue; }
-    if (c === 92) { escaped = true; continue; }
-    if (inClass) {
-      if (c === 93) inClass = false;
-      continue;
-    }
-    if (c === 91) { inClass = true; continue; }
-    if (c === 40) { depth++; continue; }
-    if (c === 41) { if (depth > 0) depth--; continue; }
-    if (c === 124 && depth === 0) {
-      parts.push(source.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(source.slice(start));
-  return parts;
-}
-
-function hasMandatoryNonAscii(source) {
-  if (!NON_ASCII_RE.test(source)) return false;
-  if (PURE_JA_LITERAL_RE.test(source)) return true;
-  if (MANDATORY_JA_OPT_TAIL_RE.test(source)) return true;
-  if (MANDATORY_JA_GROUP_TAIL_RE.test(source)) return true;
-  if (source.startsWith('(?:') && source.endsWith(')')) {
-    const inner = source.slice(3, -1);
-    const subs = splitTopLevelAlternation(inner);
-    if (subs.length > 0 && subs.every((sub) => hasMandatoryNonAscii(sub))) {
-      // Ensure the outer (?:...) actually wraps the entire source (no top-level ) before end)
-      let depth = 0, inClass = false, escaped = false, wrapsAll = true;
-      for (let i = 0; i < source.length - 1; i++) {
-        const c = source.charCodeAt(i);
-        if (escaped) { escaped = false; continue; }
-        if (c === 92) { escaped = true; continue; }
-        if (inClass) { if (c === 93) inClass = false; continue; }
-        if (c === 91) { inClass = true; continue; }
-        if (c === 40) depth++;
-        else if (c === 41) { depth--; if (depth === 0) { wrapsAll = false; break; } }
-      }
-      if (wrapsAll) return true;
-    }
-  }
-  return false;
-}
 
 function buildCombinedOrNull(regexList) {
   if (!regexList.length) return null;

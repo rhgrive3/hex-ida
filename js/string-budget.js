@@ -1,3 +1,4 @@
+import { countUtf8Bytes } from './core/utf8.js';
 export const STRING_SCAN_BUDGET = Object.freeze({
   inputBytes: 64 * 1024 * 1024,
   resultLimit: 250_000,
@@ -12,22 +13,6 @@ const MIN_BATCH_HEAP_BYTES = 1024 * 1024;
 
 function clampNumber(value, min, max) {
   return Math.min(max, Math.max(min, value));
-}
-
-function utf8ByteLength(text) {
-  const s = String(text || '');
-  let bytes = 0;
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
-      const next = s.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; continue; }
-      bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
 }
 
 /**
@@ -111,7 +96,7 @@ export class StringCollectionBudget {
 
   accept(text) {
     if (this.compact) {
-      return this.acceptBytes(utf8ByteLength(text));
+      return this.acceptBytes(countUtf8Bytes(String(text || '')));
     }
     return this.acceptBytes(String(text || '').length * 2);
   }
@@ -608,7 +593,7 @@ export async function scanStringBatch({
         cursor.byteOffset = Math.max(cursor.byteOffset, itemOffset);
         break;
       }
-      const byteLength = Number.isFinite(Number(item?.byteLength)) ? Number(item.byteLength) : utf8ByteLength(textStr);
+      const byteLength = Number.isFinite(Number(item?.byteLength)) ? Number(item.byteLength) : countUtf8Bytes(String(textStr || ''));
       if (table.append({ addr: row.addr, text: textStr, byteLength, region }, tableHeapLimit) === null) {
         retentionLimited = true;
         stoppedMidRegion = true;

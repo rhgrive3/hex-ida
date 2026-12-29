@@ -355,3 +355,33 @@ test('#5698 the real worker scanStrings producer carries the raw run byte extent
   assert.equal(out.length, 1, 'the debug signal fires');
   assert.equal(out[0].actionable, true, 'the interior ref is covered by the raw byte extent');
 });
+
+test('#5698 distinguishes escaped producer spans, display bytes and valid addresses', async () => {
+  const { stringByteSpan } = await import('../js/analysis/common/string-xref.js');
+  const { utf8ByteLength, countUtf8Bytes } = await import('../js/core/utf8.js');
+  const { toBigIntAddress } = await import('../js/core/address.js');
+  const text = 'Aあ😀\\n';
+  assert.equal(stringByteSpan({ text }), 9);
+  assert.equal(stringByteSpan({ text, byteLength: 10 }), 10);
+  for (const byteLength of [8, 11, 9.5, '9']) assert.equal(stringByteSpan({ text, byteLength }), null);
+  for (const value of [text, '', '\u007f\u0080\u07ff\u0800', '\ud800x\udc00', '😀']) {
+    const bytes = new TextEncoder().encode(value).byteLength;
+    assert.equal(utf8ByteLength(value), bytes);
+    assert.equal(countUtf8Bytes(value), bytes);
+  }
+  for (const addr of [0n, 0, '0', ' 0X0 ']) assert.equal(toBigIntAddress(addr), 0n);
+  assert.equal(toBigIntAddress('0xffffffffffffffff'), 0xffffffffffffffffn);
+  for (const addr of [-1n, -1, 1.5, 2 ** 53, '+2', '', '0xffg', {}]) assert.equal(toBigIntAddress(addr), null);
+});
+
+test('#10241 analysis address coercion and lookup keys stay distinct from xref authority', async () => {
+  const { toBigIntAddress, toNonNegativeBigInt, toVaKey } = await import('../js/core/address.js');
+  for (const text of ['+2', '0b10', '0o2']) {
+    assert.equal(toBigIntAddress(text), null);
+    assert.equal(toNonNegativeBigInt(text), 2n);
+  }
+  for (const value of ['', '   ', 'bad', -1n, 2 ** 53]) assert.equal(toNonNegativeBigInt(value), null);
+  assert.equal(toVaKey(' 0X000F '), '0xf');
+  assert.equal(toVaKey(' Symbol_1 '), 'symbol_1');
+  assert.equal(toVaKey(15.9), '0xf');
+});

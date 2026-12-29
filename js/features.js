@@ -14,6 +14,7 @@
  * ただし、これも推測でしかない。文字列が近くにあるからといって、その関数が
  * その機能そのものだとは限らない。UI ではそう言い切らないこと。
  */
+import { NON_ASCII_RE, PURE_JA_LITERAL_RE, splitTopLevelAlternation } from './analysis/common/regex-source.js';
 import { pick } from './i18n.js';
 
 /*
@@ -120,45 +121,17 @@ const ENGINES = [
     en: 'Looks like a React Native app; the UI logic lives in the JS bundle.' },
 ];
 
-const NON_ASCII_RE = /[^\x00-\x7f]/;
-const PURE_NON_ASCII_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
 const JA_RE = /[ぁ-んァ-ヶ一-龥]/;
 const WS_RE = /\s/;
 const ALNUM_ONLY_RE = /^[A-Za-z0-9_]+$/;
 const SYM_ONLY_RE = /^[\-_./\\%@#$*+]+$/;
-
-function splitTopLevelAlternation(source) {
-  const parts = [];
-  let depth = 0;
-  let inClass = false;
-  let escaped = false;
-  let start = 0;
-  for (let i = 0; i < source.length; i++) {
-    const c = source.charCodeAt(i);
-    if (escaped) { escaped = false; continue; }
-    if (c === 92) { escaped = true; continue; }
-    if (inClass) {
-      if (c === 93) inClass = false;
-      continue;
-    }
-    if (c === 91) { inClass = true; continue; }
-    if (c === 40) { depth++; continue; }
-    if (c === 41) { if (depth > 0) depth--; continue; }
-    if (c === 124 && depth === 0) {
-      parts.push(source.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(source.slice(start));
-  return parts;
-}
 
 function extractAsciiSource(re) {
   const parts = splitTopLevelAlternation(re.source);
   const asciiParts = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    if (PURE_NON_ASCII_LITERAL_RE.test(p)) continue;
+    if (PURE_JA_LITERAL_RE.test(p)) continue;
     asciiParts.push(p);
   }
   return asciiParts.length ? asciiParts.join('|') : null;

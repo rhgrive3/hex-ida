@@ -1,0 +1,45 @@
+// @ts-check
+// Program addresses accept decimal or hexadecimal strings only.
+/** @param {unknown} addr */
+export function toBigIntAddress(addr) {
+  if (typeof addr === 'string') {
+    const text = addr.trim();
+    return /^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(text) ? parseNonNegative(text) : null;
+  }
+  return toNonNegativeBigInt(addr);
+}
+
+// Analysis inputs also allow BigInt's binary, octal and signed literal forms.
+/** @param {unknown} value */
+export function toNonNegativeBigInt(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text ? parseNonNegative(text) : null;
+}
+
+/** @param {string} text */
+function parseNonNegative(text) {
+  try {
+    const value = BigInt(text);
+    return value >= 0n ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// Lookup keys may include symbolic names. They do not establish address validity.
+/** @param {unknown} va */
+export function toVaKey(va) {
+  if (typeof va === 'bigint') return `0x${va.toString(16)}`;
+  if (typeof va === 'number' && Number.isFinite(va)) return `0x${BigInt(Math.trunc(va)).toString(16)}`;
+  if (typeof va === 'string') {
+    const trimmed = va.trim();
+    if (/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(trimmed)) {
+      return `0x${BigInt(trimmed).toString(16)}`;
+    }
+    return trimmed.toLowerCase();
+  }
+  return String(va);
+}

@@ -3,6 +3,7 @@
  * 中身は型付き配列と二分探索。query arrayにはcomplete/capped metadataも付け、
  * edge cap到達時に「結果が無い」を「参照が無い」と誤解させない。
  */
+import { toBigIntAddress as toBigIntAddr } from './core/address.js';
 import './words.js';
 
 const nativeIndex = Symbol.for('hex.autoIndex');
@@ -214,20 +215,6 @@ function sortBigUint64Order(to) {
   return src;
 }
 
-function toBigIntAddr(addr) {
-  if (typeof addr === 'bigint') return addr >= 0n ? addr : null;
-  if (typeof addr === 'number') return Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null;
-  if (typeof addr === 'string') {
-    const text = addr.trim();
-    if (/^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(text)) {
-      try {
-        const v = BigInt(text);
-        return v >= 0n ? v : null;
-      } catch { return null; }
-    }
-  }
-  return null;
-}
 export const PROGRAM_MERGE_LIMITS = Object.freeze({
   calls: 8_000_000,
   refs: 8_000_000,
