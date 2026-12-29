@@ -333,6 +333,39 @@ async function testTablet(browser, baseUrl) {
     await page.waitForFunction(() => !document.querySelector('.ui-product-chrome').inert);
     check('WebKit iPad Split View clears the drawer and inert state', await page.evaluate(() =>
       !document.querySelector('#app.nt-side-open, #app > [inert]') && document.documentElement.scrollWidth <= innerWidth + 1));
+    // REG-IPAD-PSEUDOCODE: let the actual tab finish rendering a delayed
+    // reply on either side of pageshow. Only a new render may warm the cache.
+    for (const phase of ['suspended', 'resumed', 'fresh']) {
+      await page.evaluate(address => window.__hexUi.router.navigate('/code/' + address), fn);
+      await page.locator('.viewport .row').first().waitFor();
+      const marker = 'test_' + phase;
+      await page.evaluate(({ fn, phase, marker }) => {
+        const app = window.__app;
+        const original = app.analysisQueries;
+        app.analysisQueries = Object.create(original, {
+          decompile: { value: async () => {
+            app.analysisQueries = original;
+            if (phase !== 'fresh') {
+              app._pseudocodeCache.set('prior', 'discard me');
+              window.dispatchEvent(new Event('pagehide'));
+              if (phase === 'resumed') window.dispatchEvent(new Event('pageshow'));
+            }
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            return { value: { lines: [{ kind: 'stmt', text: marker + '();' }] } };
+          } },
+        });
+        window.__hexUi.router.navigate('/function/' + fn + '/pseudocode');
+      }, { fn, phase, marker });
+      await page.locator('.ui-workspace-content .ui-pseudocode').filter({ hasText: marker }).waitFor();
+      const result = await page.evaluate(address => {
+        const { backend, _pseudocodeCache: cache } = window.__app;
+        const state = { suspended: backend.uiSuspended, size: cache.size, text: cache.get('0x' + BigInt(address).toString(16)) };
+        if (backend.uiSuspended) window.dispatchEvent(new Event('pageshow'));
+        return state;
+      }, fn);
+      check('WebKit iPad Pseudocode cache ' + phase, result.suspended === (phase === 'suspended') &&
+        (phase === 'fresh' ? result.size === 1 && result.text?.includes(marker) : result.size === 0), JSON.stringify(result));
+    }
     check('WebKit iPad no page errors', !errors.length, errors.join(' | '));
   } finally { await context.close(); }
 }
