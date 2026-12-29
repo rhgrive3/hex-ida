@@ -11,8 +11,9 @@ import {
   isBvSort,
 } from '../expr/kinds.js';
 
-function childExpressions(expr) {
-  switch (expr?.kind) {
+export function childExpressions(expr) {
+  if (!expr || typeof expr !== 'object') return [];
+  switch (expr.kind) {
     case EXPR_KIND.UNARY:
     case EXPR_KIND.EXTRACT:
     case EXPR_KIND.CAST: return [expr.arg];
@@ -34,7 +35,7 @@ const BINARY_CONNECTIVE_OPS = new Set([BOOL_CONNECTIVE_OP.IMPLIES, BOOL_CONNECTI
 const CAST_OP_SET = new Set(Object.values(CAST_OP));
 const EXT_CAST_OPS = new Set([CAST_OP.ZEXT, CAST_OP.SEXT]);
 
-function sameSortExact(a, b) {
+export function sameSortExact(a, b) {
   if (a === b) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   if (a.kind !== b.kind) return false;
@@ -48,11 +49,21 @@ function sameBvSort(left, right) {
   return isBvSort(left?.sort) && isBvSort(right?.sort) && left.sort.width === right.sort.width;
 }
 
-function validateExprNode(expr) {
+// Both collectors validate the same node shapes. Exhaustive collection keeps
+// its own constant and branch checks and reports empty connectives as arity errors.
+export function validateExprNode(expr, exhaustive = false) {
   if (!expr || typeof expr !== 'object' || !EXPR_KIND_SET.has(expr.kind)) return 'unsupported-expression-kind';
   if (!isBoolSort(expr.sort) && !isBvSort(expr.sort)) return 'invalid-expression-sort';
   switch (expr.kind) {
     case EXPR_KIND.CONST:
+      if (exhaustive) {
+        if (isBoolSort(expr.sort) && typeof expr.value !== 'boolean') return 'invalid-bool-constant';
+        if (isBvSort(expr.sort)) {
+          if (typeof expr.value !== 'bigint') return 'invalid-bv-constant';
+          if (expr.value < 0n || expr.value >= 1n << BigInt(expr.sort.width)) return 'non-canonical-bv-constant';
+        }
+        return null;
+      }
       if (isBoolSort(expr.sort)) return typeof expr.value === 'boolean' ? null : 'invalid-bool-constant';
       if (typeof expr.value !== 'bigint') return 'invalid-bv-constant';
       return expr.value >= 0n && expr.value < (1n << BigInt(expr.sort.width))
@@ -71,12 +82,18 @@ function validateExprNode(expr) {
         ? null : 'invalid-compare-expression';
     case EXPR_KIND.CONNECTIVE: {
       if (!BOOL_CONNECTIVE_OP_SET.has(expr.op) || !isBoolSort(expr.sort) || !Array.isArray(expr.args)) return 'invalid-connective-expression';
-      if (expr.args.length === 0) return 'invalid-connective-expression';
+      if (expr.args.length === 0) return exhaustive ? 'invalid-connective-arity' : 'invalid-connective-expression';
       if (expr.op === BOOL_CONNECTIVE_OP.NOT && expr.args.length !== 1) return 'invalid-connective-arity';
       if (BINARY_CONNECTIVE_OPS.has(expr.op) && expr.args.length !== 2) return 'invalid-connective-arity';
       return null;
     }
     case EXPR_KIND.ITE:
+      if (exhaustive) {
+        return isBoolSort(expr.cond?.sort) && expr.thenExpr?.sort?.kind === expr.elseExpr?.sort?.kind &&
+          ((isBoolSort(expr.thenExpr?.sort) && isBoolSort(expr.sort)) ||
+            (isBvSort(expr.thenExpr?.sort) && isBvSort(expr.sort) && expr.thenExpr.sort.width === expr.elseExpr.sort.width && expr.sort.width === expr.thenExpr.sort.width))
+          ? null : 'invalid-ite-expression';
+      }
       if (!isBoolSort(expr.cond?.sort)) return 'invalid-ite-expression';
       if (isBoolSort(expr.sort)) return isBoolSort(expr.thenExpr?.sort) && isBoolSort(expr.elseExpr?.sort) ? null : 'invalid-ite-expression';
       return isBvSort(expr.sort) && isBvSort(expr.thenExpr?.sort) && isBvSort(expr.elseExpr?.sort) &&
