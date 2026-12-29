@@ -314,6 +314,34 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.match(await firstRow(), /Unverified Display::render/);
   assert.match(await listed(1), /#1 sub_30/);
 
+  // REG-HEADLINE-MEASURED: an undecided answer gives way to a first row that
+  // writes the value saved under the asked name, or counts the time down.
+  const writes = {addr:0x30n,score:74,reasons:[{code:'state-key',points:56,detail:{key:'coin',writes:true}}]};
+  const reads = {addr:0x40n,score:35,reasons:[{code:'state-key',points:14,detail:{key:'coin',writes:false}},ref]};
+  const heading = () => sheet.locator('.answer-summary .fn-name').innerText();
+  const undecided = {kind:'function', verdict:'ambiguous', top:{addr:0x40n}};
+  sheet = await show(undecided, [writes, reads]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await heading(), /sub_30/);
+  assert.match(await sheet.locator('.answer-summary .hint').first().innerText(), /^Ambiguous.*Writes the value saved as “coin”/);
+  assert.match(await sheet.locator('.answer-summary').innerText(), /sub_40[\s\S]*Another candidate \(function\)/);
+  sheet = await show({kind:'location', verdict:'ambiguous', top:{kind:'location', base:'x0', offset:8n, functions:[{addr:0x50n}]}},
+    [{addr:0x30n,score:48,reasons:[{code:'countdown',points:48}]}, reads]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await heading(), /sub_30/);
+  assert.match(await sheet.locator('.answer-summary').innerText(), /x0 \+ 0x0+8[\s\S]*Another candidate \(memory location\)/);
+  sheet = await show({kind:'field', verdict:'ambiguous', top:field}, [writes]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await heading(), /sub_30/);
+  assert.match(await sheet.locator('.answer-summary').innerText(), /Another candidate \(field\)/);
+  // A decided answer, or a first row that only reads, changes nothing.
+  for (const [pin, rows] of [[{...undecided, verdict:'likely'}, [writes, reads]], [undecided, [{...reads, addr:0x30n}, reads]]]) {
+    sheet = await show(pin, rows);
+    await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+    assert.match(await heading(), /sub_40/);
+    assert.doesNotMatch(await sheet.innerText(), /Another candidate/);
+  }
+
   // REG-MATCH-VISIBLE: the word that made a long name match stays readable.
   const { clipAround } = await import('../../js/format.js');
   const lambda = 'Function::LF::LayerEventCard141::visit::lambda::PROG_clearUpperLevel::operator()';

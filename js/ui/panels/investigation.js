@@ -800,6 +800,16 @@ export function showCandidates(app, goal, previousCount = null) {
     appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     appendLeadSampling(host, result);
     const pin = result.pin;
+    // REG-HEADLINE-MEASURED (tests/ui/investigation-candidate-presentation.test.mjs):
+    // "ambiguous" means that several answers were equally strong. For コイン in
+    // bainary-test it named sub_100424FC8, which only shows texts, above row #1,
+    // which writes the value saved as "coin"; for 即終了 it named x0 + 8 above the
+    // function that counts the shared time down. Such a first row leads instead.
+    // The verdict stays "ambiguous", and the undecided answer is still listed.
+    const measured = pin?.verdict === VERDICT.AMBIGUOUS && supportedCandidates[0]?.reasons?.some(reason =>
+      reason.code === 'countdown' || (reason.code === 'state-key' && reason.detail?.writes)) ? supportedCandidates[0] : null;
+    const shown = measured && navigableAddress(pin.top?.addr) !== navigableAddress(measured.addr)
+      ? { kind:'function', verdict:pin.verdict, top:{ ...measured, kind:'function' } } : pin;
     recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
     const findCandidateByAddr = (targetAddr) => {
       const target = navigableAddress(targetAddr);
@@ -821,24 +831,28 @@ export function showCandidates(app, goal, previousCount = null) {
       notifyMission();
       openFunction(app, sheet, targetAddr, tab);
     };
-    const top = pin?.top;
-    const directAddress = navigableAddress(top?.addr ?? top?.function ?? top?.address);
-    const strongest = top && pin.verdict !== VERDICT.NONE
-      ? describeStrongestAnswer(app, goal, pin, directAddress != null ? functionCandidates : [])
-      : null;
-    const answerField = strongest?.answerField ?? null;
-    const isLocation = pin?.kind === 'location' || top?.kind === 'location';
-    const locationAccess = isLocation
-      ? (Array.isArray(top?.functions)
-          ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
-          : null)
-        ?? (validatedLocationSiteAddresses(top).map(navigableAddress).find(addr => addr != null) ?? null)
-      : null;
-    const jumpAddress = strongest && !answerField
-      ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
-      : null;
+    const resolveAnswer = (answerPin) => {
+      const top = answerPin?.top;
+      const directAddress = navigableAddress(top?.addr ?? top?.function ?? top?.address);
+      const strongest = top && answerPin.verdict !== VERDICT.NONE
+        ? describeStrongestAnswer(app, goal, answerPin, directAddress != null ? functionCandidates : [])
+        : null;
+      const answerField = strongest?.answerField ?? null;
+      const isLocation = answerPin?.kind === 'location' || top?.kind === 'location';
+      const locationAccess = isLocation
+        ? (Array.isArray(top?.functions)
+            ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
+            : null)
+          ?? (validatedLocationSiteAddresses(top).map(navigableAddress).find(addr => addr != null) ?? null)
+        : null;
+      const jumpAddress = strongest && !answerField
+        ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
+        : null;
+      return { top, directAddress, strongest, answerField, isLocation, jumpAddress };
+    };
+    const { top, directAddress, strongest, answerField, isLocation, jumpAddress } = resolveAnswer(shown);
     const hasAnswer = answerField || jumpAddress != null;
-    if ((hasAnswer || functionCandidates.length) && pin?.verdict !== VERDICT.CONFIRMED
+    if ((hasAnswer || functionCandidates.length) && shown?.verdict !== VERDICT.CONFIRMED
         && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED)) {
       host.append(el('div', 'hint', staticEvidence(functionCandidates, hasAnswer ? top : null)));
     }
@@ -847,12 +861,12 @@ export function showCandidates(app, goal, previousCount = null) {
       answer.append(el('h3', null, answerField
         ? pick('見つかったフィールド', 'Field result')
         : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
-        : pin.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
+        : shown.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
         : pick('最も強い答え', 'Strongest answer')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
-      const hintParts = [verdictLabel(pin.verdict), strongestReason].filter(Boolean);
+      const hintParts = [verdictLabel(shown.verdict), strongestReason].filter(Boolean);
       answer.append(el('div', 'hint', hintParts.join(' · ')));
       if (answerField) {
         const fieldRow = list();
@@ -881,6 +895,20 @@ export function showCandidates(app, goal, previousCount = null) {
         });
         quick.append(pseudoBtn, asmBtn, patchBtn);
         answer.append(quick);
+      }
+      if (shown !== pin) {
+        const other = resolveAnswer(pin);
+        if (other.answerField || other.jumpAddress != null) {
+          const rows = list();
+          rows.append(tapRow(other.strongest.title, {
+            sub:[other.answerField ? pick('別の候補（フィールド）', 'Another candidate (field)')
+              : other.isLocation ? pick('別の候補（メモリ位置）', 'Another candidate (memory location)') : pick('別の候補（関数）', 'Another candidate (function)'),
+              other.strongest.strongestReason].filter(Boolean).join(' · '),
+            right:'›', onTap:() => other.answerField ? showField(app, other.answerField.className, other.answerField.field)
+              : openCandidateFunction(other.jumpAddress, null, 'pseudocode'),
+          }));
+          answer.append(rows);
+        }
       }
       host.append(answer);
     }
@@ -916,8 +944,8 @@ export function showCandidates(app, goal, previousCount = null) {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
       lead:jumpAddress != null ? {address:jumpAddress, location:isLocation, reasons:Array.isArray(top.reasons) ? top.reasons : []} : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
-        && pin.kind !== 'field' && top.kind !== 'field'
-        ? {address:directAddress, verdict:pin.verdict, title:strongest.title} : null,
+        && shown.kind !== 'field' && top.kind !== 'field'
+        ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,
     });
   }).catch((error) => {
     progress.done();
