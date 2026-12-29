@@ -1705,6 +1705,14 @@ static bool resolve_call_arg_roots_v2(void* user,
     const uint64_t fp_bits =
         static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
     out->reg_mask = gp_bits | fp_bits;
+    // REG-OBJC-STUB-X1: X1 is defined inside a verified dispatch stub.
+    const auto* in = ctx->display;
+    if (in && in->fold_global_addresses && in->user_ctx && !in->user_ctx->objc_c_syntax &&
+        !in->swift_abi && !proto.caller_inferred && !proto.callee_inferred && !proto.variadic &&
+        target && target != in->base_addr && !mat.partial && !mat.uses_x8_sret && !fp_bits) {
+      const auto* entry = in->user_ctx->lookup_name_entry(target);
+      if (entry && entry->supplies_x1) out->selector_stub = true;
+    }
     out->leaf_preserves_arg_tail = proto.callee_inferred;
     out->leaf_gp_writes = proto.leaf_gp_writes;
   }

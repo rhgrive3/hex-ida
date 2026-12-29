@@ -10931,6 +10931,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             resolve_call_root_info(sn.call_inst, call_ins);
         if (info.proto_known) {
           for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
+            // REG-OBJC-STUB-X1 (wasm-first-migration): a verified
+            // retain; BL objc_msgSend$setItem: sequence has no use for
+            // retain's undefined X1. The stub loads its own selector.
+            // Do not remove an explicit X1 setup or any independent use.
+            if (i == 1u && info.selector_stub && sn.gp[i] < ni) {
+              const auto& x1 = fn.insts[sn.gp[i]];
+              if (x1.op == OP_CALL_CLOBBER && x1.reg_class == REG_CLASS_GP && x1.imm == 1u) continue;
+            }
             if (info.reg_mask & (1ULL << i)) mark_live(sn.gp[i]);
           }
           for (uint32_t j = 0u; j < kCallSnapVecRegs; ++j) {

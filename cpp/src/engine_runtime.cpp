@@ -800,6 +800,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   bool added[kMachoTargets]{};
   const auto refined = [&]() {
     uint32_t changed = 0;
+    uint32_t named_stubs[kMachoTargets]{}, named_count = 0;
     bool use_darwin = false;
     bool installed = true;
     for (uint32_t i = 0; i < n; ++i) {
@@ -811,7 +812,6 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       if (rows[i].selector) {
         // REG-MACHO-SELECTOR-SLOT: an X1 load identifies the dispatch
         // name only. Preserve external annotations and dynamic ABI loss.
-        if (old || ctx.lookup_call_proto(va)) continue;
         constexpr char prefix[] = "_objc_msgSend$";
         char label[sizeof(prefix) + 96]{};
         const auto len = uint32_t(sizeof(prefix) - 1 + rows[i].length);
@@ -819,6 +819,28 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         hex::mem_copy(label + sizeof(prefix) - 1, rows[i].selector, rows[i].length);
         const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector({label, len});
         if (sel.empty()) continue;
+        const auto* proto = ctx.lookup_call_proto(va);
+        if (old || proto) {
+          // REG-OBJC-STUB-X1 (wasm-first-migration): a matching
+          // declaration describes the method *after* the stub loads X1.
+          // Preserve the original name and prototype. Only the chained
+          // X1 and X16 loads establish the stub's own selector input.
+          if (!old || !proto || hex::StringView(old) != hex::StringView(label, len) ||
+              (proto->proto_flags != 0 && proto->proto_flags != 8u) || proto->leaf_evidence) continue;
+          uint32_t argc = 2;
+          for (size_t k = 0; k < sel.size(); ++k) argc += sel[k] == ':';
+          if (argc != proto->arg_count || argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
+          bool pointers = true;
+          for (uint32_t k = 0; k < argc; ++k) pointers &= proto->arg_kinds[k] == hex_known_sigs::PK_PTR;
+          if (!pointers) continue;
+          const auto* entry = ctx.lookup_name_entry(va);
+          if (entry && !entry->supplies_x1) {
+            const auto index = uint32_t(entry - ctx.names);
+            named_stubs[named_count++] = index;
+            ctx.names[index].supplies_x1 = true;
+          }
+          continue;
+        }
         // Preserve plain C syntax even if ObjC projection cannot represent
         // this call. Include the VA so flattened ':' and '_' cannot collide.
         char id[128] = "objc_";
@@ -870,6 +892,7 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
     const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
     g_default_decomp_session.abi = previous;
+    for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
     ctx.name_count = names;
     ctx.call_proto_count = protos;
     for (uint32_t i = 0; i < changed; ++i) ctx.call_protos[indices[i]] = saved[i];

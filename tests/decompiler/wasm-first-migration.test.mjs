@@ -1498,6 +1498,45 @@ test('REG-MACHO-MIXED-CALL: verify the stub independently of mapped callees', ()
   assert.doesNotMatch(fixture.run().pseudocode, /__ZdlPv/);
 });
 
+// REG-OBJC-STUB-X1: GULAppDelegateSwizzler retains an object, then
+// calls a selector stub with a separately established method prototype.
+function verifiedStubAfterRetain(read, proof = true) {
+  const f = deleteImportFixture({selector:true, forward:true, sends:8});
+  f.u32(0x2004, 0xf9408210); // retain stub uses GOT[0], dispatch uses GOT[1]
+  f.u64(0x4100, (1n << 63n) | (2n << 51n) | 1n);
+  f.u32(f.fixups + 12, 116);
+  f.u32(f.fixups + 16, 2);
+  f.u32(f.fixups + 112, (15 << 9) | 1);
+  f.ascii(f.fixups + 117, '_objc_msgSend');
+  f.ascii(f.fixups + 131, '_objc_retain');
+  if (!proof) f.u64(0x8100, 0x1000n); // selector does not point into __objc_methname
+  const words = Uint32Array.of(
+    0xa9bf7bfd, 0x940003ff, read ? 0xf9000001 : 0xd503201f, // BL retain, STR X1,[X0] or NOP
+    0xaa0003e2, 0x90000008, 0xf9408100, 0x9400047a, 0xa8c17bfd, 0xd65f03c0,
+  );
+  words.forEach((word, i) => f.u32(0x1000 + 4*i, word));
+  const stub = new Uint8Array(Uint32Array.of(0xd0000021, 0xf9408021, 0xd0000010, 0xf9408610, 0xd61f0200).buffer);
+  const target = 0x100002200n, symbol = '_objc_msgSend$setItem:';
+  const classCall = {target, symbol, words, stub, returnType:'id', argCount:3};
+  return f.run({words, symbolFor:a => a === target ? symbol : null,
+    funcName:'-[Bag update:]', userOverlayOpts:{objcMethod:{returnType:'id', gpArgs:1, classCall}}});
+}
+
+test('REG-OBJC-STUB-X1: a typed selector stub reads its own X1 after a verified retain', () => {
+  const result = verifiedStubAfterRetain(false);
+  assert.deepEqual(result.lossReasons, []);
+  assert.doesNotMatch(result.pseudocode, /__hex_unknown_post_call_x/);
+  assert.match(result.pseudocode, /_objc_retain\(\(void\*\)self\)/);
+  assert.match(result.pseudocode, /\[\w+ setItem:\w+\]/);
+  assert.match(result.pseudocode, /\*\(uint64_t\*\)unk_100001100/);
+  // STR X1 really reads the clobber. A label and a prototype with no
+  // linked selector cannot establish which register the stub overwrites.
+  for (const other of [verifiedStubAfterRetain(true), verifiedStubAfterRetain(false, false)]) {
+    assert.deepEqual(other.lossReasons, ['unresolved-post-call-value']);
+    assert.match(other.pseudocode, /__hex_unknown_post_call_x\(0x100001004, 1\)/);
+  }
+});
+
 test('REG-MACHO-DELETE-BIND: an alias or incomplete binding cannot certify a tail call', () => {
   const {run} = deleteImportFixture();
   const named = run({userOverlayOpts:{notes:{names:new Map([['0x100002000', 'customRelease']])}}});
