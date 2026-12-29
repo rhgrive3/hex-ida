@@ -4797,16 +4797,18 @@ export class App {
     this.symbolTableLoaded = false;
     if (sliceIndex >= 0) {
       this.symbolsReadyEpoch = epoch;
-      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((res) => {
+      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((result) => {
         if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
         // Backend symbol results are slice-global starts, but containment needs
         // the active slice's executable region boundaries. Bind them at the
         // replacement point so every consumer (ProgramIndex, panels, Script)
         // shares the same trust boundary.
-        this.symbols = new SymbolIndex({ ...res, regions });
         // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
-        // An out-of-range LC_SYMTAB returns valid empty arrays with capped=true.
-        // Function discovery has its own coverage and can finish separately.
+        // The legacy aggregate cap includes LC_FUNCTION_STARTS. Persist only
+        // the symbol cap on the index when reported, retaining functionDiscovery.
+        const res = typeof result?.symbolsCapped === 'boolean'
+          ? { ...result, capped:result.symbolsCapped } : result;
+        this.symbols = new SymbolIndex({ ...res, regions });
         const incomplete = part => typeof part === 'string' ? part !== 'complete'
           : part?.capped === true || part?.truncated === true || part?.partial === true
             || part?.complete === false || part?.symbolsComplete === false;

@@ -908,47 +908,63 @@ test('REG-RESULT-GENERATION missing or malformed symbol transport cannot establi
 // REG-RESULT-SYMTAB (#8835): one LC_SYMTAB in a thin arm64 Mach-O.
 // The malformed table starts at EOF and claims a 16-byte nlist_64.
 // The control has zero entries with both table offsets inside the slice.
-async function readMachOSymbols(outOfRange) {
-  const bytes = new Uint8Array(128);
+async function readMachOSymbols(outOfRange, capStarts = false) {
+  const bytes = new Uint8Array(256);
   const view = new DataView(bytes.buffer);
-  const header = [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0];
-  const symtab = [2, 24, outOfRange ? bytes.length : 56, outOfRange ? 1 : 0, 72, 1];
+  const header = [0xfeedfacf, 0x0100000c, 0, 2, capStarts ? 3 : 1, capStarts ? 112 : 24, 0, 0];
+  const symtab = [2, 24, outOfRange ? bytes.length : 160, outOfRange ? 1 : 0, 176, 1];
   [...header, ...symtab].forEach((word, i) => view.setUint32(i * 4, word, true));
+  if (capStarts) {
+    // Valid __TEXT mapping, but LC_FUNCTION_STARTS points past this slice.
+    view.setUint32(56, 0x19, true);
+    view.setUint32(60, 72, true);
+    bytes.set(new TextEncoder().encode('__TEXT'), 64);
+    view.setBigUint64(80, 0x100000000n, true);
+    view.setBigUint64(88, 4096n, true);
+    view.setBigUint64(104, BigInt(bytes.length), true);
+    [0x26, 16, bytes.length, 2].forEach((word, i) => view.setUint32(128 + i * 4, word, true));
+  }
   const backend = new NodeBackend();
   const info = await backend.open(new File([bytes], 'symbol-table.macho'));
   assert.equal(info.slices[0].info.symtab.valid, !outOfRange);
   const result = await backend.analyze(0);
-  assert.equal(result.capped, outOfRange);
+  assert.equal(result.capped, outOfRange || capStarts);
+  assert.equal(result.functionDiscovery.capped, capStarts);
+  assert.equal(result.symbolsCapped, outOfRange);
   assert.equal(result.addrs.length, 0);
   assert.equal(result.names.length, 0);
   return { info, result };
 }
 
 for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
-  test('REG-RESULT-SYMTAB File Info distinguishes out-of-range Mach-O symbols from an empty table ' + locale, async t => {
-    const { app } = sliceFixture(locale);
-    const previous = lang();
-    t.after(() => { closeAllSheets(); setLang(previous); });
-    setLang(locale);
-    for (const outOfRange of [true, false]) {
-      const { info, result } = await readMachOSymbols(outOfRange);
-      app.store.set({ fileInfo:info });
-      app.backend.analyze = async () => result;
-      await app.selectSlice(0);
-      await app.analysisResumeReady;
-      assert.equal(await app.analysisBaseSymbolsReady, true);
-      assert.equal(app.symbolTableLoaded, !outOfRange);
-      const certainty = outOfRange ? 'unknown' : 'confirmed';
-      assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
-      showFileInfo(app);
-      const sheet = document.body.querySelector('.sheet');
-      const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
-      assert.equal(row.dataset.certainty, certainty);
-      assert.equal(row.querySelector('.v').textContent, outOfRange ? unknown : '0');
-      assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), !outOfRange);
-      closeAllSheets();
-    }
-  });
+  for (const capStarts of [false, true]) {
+    test('REG-RESULT-SYMTAB File Info distinguishes invalid and empty Mach-O symbols, capped starts=' + capStarts + ' ' + locale, async t => {
+      const { app } = sliceFixture(locale);
+      const previous = lang();
+      t.after(() => { closeAllSheets(); setLang(previous); });
+      setLang(locale);
+      for (const outOfRange of [true, false]) {
+        const { info, result } = await readMachOSymbols(outOfRange, capStarts);
+        app.store.set({ fileInfo:info });
+        app.backend.analyze = async () => result;
+        await app.selectSlice(0);
+        await app.analysisResumeReady;
+        assert.equal(await app.analysisBaseSymbolsReady, true);
+        assert.equal(app.symbolTableLoaded, !outOfRange);
+        assert.equal(app.symbols.functionDiscovery.capped, capStarts);
+        assert.equal(app.symbols.capped, outOfRange);
+        const certainty = outOfRange ? 'unknown' : 'confirmed';
+        assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
+        showFileInfo(app);
+        const sheet = document.body.querySelector('.sheet');
+        const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+        assert.equal(row.dataset.certainty, certainty);
+        assert.equal(row.querySelector('.v').textContent, outOfRange ? unknown : '0');
+        assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), !outOfRange);
+        closeAllSheets();
+      }
+    });
+  }
 }
 
 test('REG-RESULT-SYMTAB incomplete symbol metadata cannot establish zero even when transport succeeded', async () => {
@@ -957,6 +973,7 @@ test('REG-RESULT-SYMTAB incomplete symbol metadata cannot establish zero even wh
   for (const flags of [
     { truncated:true }, { complete:false }, { completeness:{ complete:false } }, { completeness:'partial' },
     { symbolsComplete:false }, { symbolTruth:{ complete:true, capped:true } },
+    { capped:true }, { symbolsCapped:true }, { symbolsCapped:false, symbolTruth:{ complete:false } },
     { symbolTruth:{ complete:false, reasons:['normalized-macho-analysis-unavailable'] } },
     { symbolTruth:{ complete:true, symbolsComplete:false } },
   ]) {
