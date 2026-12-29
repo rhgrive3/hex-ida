@@ -907,7 +907,7 @@ test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address'
 
 // #10212 review. These use physical forwarding, without MOV X2 or MOV X3.
 async function verifiedDispatch(selector, types, target, legacy = false, {
-  unrelated = false, prepareFp = false, notes = null, loadOnly = false, warm = false,
+  unrelated = false, prepareFp = false, notes = null, loadOnly = false, warm = false, autoWasm,
 } = {}) {
   const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
   const {bytes, address} = buildObjcImage({chained:false});
@@ -938,10 +938,11 @@ async function verifiedDispatch(selector, types, target, legacy = false, {
     },
   };
   const adapter = createAppAnalysisQueryAdapter(app);
-  if (warm) await adapter.decompile(null, BASE, {globalDataDisplay:true});
+  const options = {globalDataDisplay:true, autoWasm};
+  if (warm) await adapter.decompile(null, BASE, options);
   if (notes) app.notes = notes;
   if (unrelated) app.notes = {vars:new Map([[String(BASE + 0x800n) + ':a3', 'customer']])};
-  const result = await adapter.decompile(null, BASE, {globalDataDisplay:true});
+  const result = await adapter.decompile(null, BASE, options);
   return result.value;
 }
 
@@ -961,6 +962,38 @@ test('#10212 verified GP forwarding and FP, HFA and unclassified controls', asyn
     const value = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
     assert.doesNotMatch(value.pseudocode, /\ba3\b/);
     assert.ok(value.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('REG-OBJC-BLOCK-GP: verified completion blocks forward in X2 or X3 through WASM', async () => {
+  // Clang 19 -target arm64-apple-ios16 -fblocks -O2, Completion = void (^)(id).
+  // With explicit selector stub symbols both methods compile to
+  // LDR X0, [X0, #8] and B stub, leaving the incoming block untouched.
+  for (const [selector, types, body] of [
+    ['finish:', 'v24@0:8@?16', / finish:a3\];/],
+    ['send:completion:', '@32@0:8@16@?24', /return \[\w+ send:a3 completion:a4\];/],
+  ]) {
+    const result = await verifiedDispatch(selector, types, '_objc_msgSend$' + selector, false, {autoWasm:true});
+    assert.equal(result.wasmAccelerated, true);
+    assert.match(result.pseudocode, body);
+    assert.equal(result.completeness, 'partial');
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('REG-OBJC-BLOCK-GP: require verified all-GP declarations and distinguish function pointers', async () => {
+  const { objcDeclaration } = await import('../../js/types.js');
+  const declaration = (types, implementationProven = true) => {
+    const method = {imp:42n, selector:'send:completion:', types, raw:{implementationProven}};
+    return objcDeclaration({store:{get:() => 'arm64'}, objcRuntime:{methodsByIMP:new Map([['42', [method]]])}}, 42n);
+  };
+  assert.deepEqual(declaration('@32@0:8@16@?24')?.types, ['id', 'SEL', 'id', 'id']);
+  assert.equal(declaration('@?32@0:8@16@?24')?.returnType, 'id');
+  assert.deepEqual(declaration('@32@0:8@16^?24')?.types, ['id', 'SEL', 'id', 'void *']);
+  assert.equal(declaration('@32@0:8@16@?24', false), null);
+  for (const types of ['@32@0:8d16@?24', '@32@0:8{Pair=ff}16@?24', '@32@0:8{Pair=ii}16@?24',
+    '@32@0:8@16?24', '@32@0:8@16@?<24', '@24@0:8@?16']) {
+    assert.equal(declaration(types), null, types);
   }
 });
 

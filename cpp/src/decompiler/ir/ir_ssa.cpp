@@ -10352,7 +10352,7 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
 // bank, or missing register cannot establish a forwarded GP prefix.
 static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
                                  const SsaBuildOptions::SsaCallArgRootInfo& info,
-                                 uint32_t fp_count) {
+                                 uint32_t gp_count, uint32_t fp_count, MemSsaScratch& ms) {
   // #10212 (test_objc_dispatch_display_native): a prepared D0 does
   // not replace a forwarded receiver. Keep X0 alone without inferring
   // any GP method arguments from a mixed register bank.
@@ -10361,9 +10361,23 @@ static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot
     if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].op == OP_PARAM &&
         fn.insts[v].slot == kSlotX0) return 1u;
   }
-  const uint32_t end = info.forwarded_gp_end;
-  if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0;
-  for (uint32_t r = 2; r < end; ++r) {
+  // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): for MOV X0,#7;
+  // BL add(X0,X1), retain the unchanged X1 before DCE and at emission.
+  // Never promote a missing last operand to a possible return clobber by
+  // extending the list. With no writes, B already carries X0,X1 and BL
+  // carries X0..X2 inline. Only extend those lists, never truncate them.
+  const bool mapped = info.callee_gp_end && !info.selector_stub && !info.msgsend_slots;
+  const uint32_t end = mapped ? info.callee_gp_end : info.forwarded_gp_end;
+  if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0u;
+  if (mapped) {
+    if (end <= gp_count) return 0u;
+    if (gp_count) {
+      if (unproto_arg_source_fails(fn, sn.gp[gp_count - 1u], false, ms)) return 0u;
+    } else if (end <= (fn.insts[sn.call_inst].op == OP_TAILCALL ? 2u : 3u)) {
+      return 0u;
+    }
+  }
+  for (uint32_t r = mapped ? gp_count : 2u; r < end; ++r) {
     const uint32_t v = sn.gp[r];
     if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_PARAM ||
         fn.insts[v].slot != kSlotX0 + r) return 0;
@@ -10944,7 +10958,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             ci.src1 = kNoVal;
             if (info.nullary_stub) ci.src2 = kNoVal;
           }
-          const auto end = forwarded_gp_end(fn, sn, info, fp_count);
+          const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
           if (end > gp_count) gp_count = end;
           // #10212: LDR X1 alone does not supply X2. Avoid rooting an
           // unused incoming a3 through the legacy inline operand when
@@ -11382,7 +11396,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
-      const auto end = forwarded_gp_end(fn, sn, info, fp_count);
+      const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
       if (end > gp_count) gp_count = end;
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA

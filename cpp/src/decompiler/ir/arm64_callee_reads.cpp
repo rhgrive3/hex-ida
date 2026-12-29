@@ -36,6 +36,7 @@ struct Node {
   int32_t stack_hi;  // bytes read above the entry SP; 0 = none; grows
   bool abi_stack;    // unknown AAPCS64 code gets our entry stack; grows
   bool queued;
+  uint8_t entry_gp_inputs = 0u;
 };
 
 struct Edge {
@@ -549,6 +550,27 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
   s.written |= e.writes;
 }
 
+// REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): ADD X0,X0,X1
+// observes the incoming X1. MOV X1,#1 before that ADD makes it a local.
+// Only count forms with exact GP source fields. The general read set can
+// include spurious operands (e.g. atomic encodings), and an unknown call
+// can both read and replace every argument. Stop at the first such form.
+bool exact_gp_operands(const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_ADD_IMM: case DEC_SUB_IMM: case DEC_ADD_REG: case DEC_SUB_REG:
+    case DEC_ADD_EXT: case DEC_SUB_EXT: case DEC_SP_ADD_IMM: case DEC_FP_FROM_SP:
+    case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_UBFM: case DEC_SBFM:
+    case DEC_MADD: case DEC_MSUB: case DEC_SHIFTV: case DEC_EXTR:
+    case DEC_UDIV: case DEC_SDIV: case DEC_SMULH: case DEC_UMULH:
+    case DEC_ADR: case DEC_ADRP: case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK:
+    case DEC_CBZ: case DEC_CBNZ: case DEC_TBZ: case DEC_TBNZ:
+      return true;
+    case DEC_MEM_LOAD: case DEC_MEM_STORE: case DEC_LDP: case DEC_STP:
+      return (d.addr_mode != ADDR_PRE_INDEX && d.addr_mode != ADDR_POST_INDEX) || d.rn == 31u;
+    default: return false;
+  }
+}
+
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
   hex::ArenaScope scope(*c.scratch);
@@ -563,6 +585,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   // Leaders first: each target of a branch, and the fall-through after one.
   bool complete = true;
   uint32_t insns = 0u;
+  uint8_t unchanged_gp = 0xffu;
   bw.find(entry, true);
   for (uint32_t l = 0u; l < bw.leader_count; ++l) {
     for (uint64_t pc = bw.leaders[l].pc;; pc += 4u) {
@@ -575,6 +598,15 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       DecInsn d{};
       if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
+      if (l == 0u && unchanged_gp) {
+        if (!exact_gp_operands(d)) {
+          unchanged_gp = 0u;
+        } else {
+          const auto effects = arm64_reg_effects(w, d);
+          result->entry_gp_inputs |= static_cast<uint8_t>(effects.reads & unchanged_gp);
+          unchanged_gp &= static_cast<uint8_t>(~effects.may_write);
+        }
+      }
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
       const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
       if (!jump && !is_cond_branch(d.kind)) continue;
@@ -956,6 +988,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       break;
     }
     Node& cur = c.nodes[n];
+    // This local fact never depends on another node's summary.
+    cur.entry_gp_inputs = next.entry_gp_inputs;
     next.reads |= cur.reads;
     next.written &= cur.written;
     next.clobbers |= cur.clobbers;
@@ -984,6 +1018,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     const Node& f = c.nodes[n];
     if ((f.reads & ~kPassed) != 0u || f.clobbers != 0u || (f.sp_exit != 0 && f.sp_exit != kNoExit)) continue;
     out[i].reads = c.nodes[n].reads;
+    out[i].entry_gp_inputs = f.entry_gp_inputs;
     out[i].stack = c.nodes[n].stack_hi != 0 || c.nodes[n].abi_stack;
   }
   return HEX_OK;

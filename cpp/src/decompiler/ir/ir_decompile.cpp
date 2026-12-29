@@ -1555,6 +1555,7 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
 }
 
 struct CallArgRootCtx {
+  const IrV2Inputs* mapped = nullptr;
   const IrV2Inputs* display = nullptr;
   const SsaFunction* fn = nullptr;
   const ObjcSelectorTable* slots = nullptr;
@@ -1591,10 +1592,26 @@ static bool resolve_call_arg_roots_v2(void* user,
   if (!out) return false;
   *out = SsaBuildOptions::SsaCallArgRootInfo{};
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
-  if (!ctx || !ctx->protos || !ctx->protos->resolve) return true;
+  if (!ctx) return true;
 
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+  if (!ctx->protos || !ctx->protos->resolve ||
+      !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+    // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): an observed
+    // X0,X1 pair can extend MOV X0,#7; BL add. Require agreement with
+    // every possible input except LR. A hole, X8, Vn or stack read does
+    // not prove a GP prefix. Keep the call unprototyped and its loss flag.
+    const auto* map = ctx->mapped;
+    if (map && target && target != map->base_addr) {
+      const auto* r = find_callee_reads(map->callee_reads, map->callee_reads_count, target);
+      if (r && !r->stack) {
+        uint32_t mask = r->entry_gp_inputs;
+        if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {
+          for (; mask; mask >>= 1u) ++out->callee_gp_end;
+        }
+      }
+    }
+    if (!ctx->protos || !ctx->protos->resolve) return true;
     // #10201, test_objc_dispatch_display_native: the stub supplies X1.
     const auto* in = ctx->display;
     if (in && in->user_ctx && target && target != in->base_addr) {
@@ -1721,8 +1738,13 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
   // B target strlen cannot prove that the wrapper forwards X0.
   if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
       !proto.has_return || proto.name_only) return CType::unknown();
-  const bool verified_library = site.library_proto && site.ret_declared && proto.library_proto &&
-      !site.proto_inferred && !site.callee_inferred && !proto.caller_inferred && !proto.callee_inferred;
+  // REG-MIXED-TAIL-RETURN (test_explicit_direct_tail_return_only):
+  // B target with a guessed int32_t result is still unknown, even when
+  // the resolver supplies an argument list and no user context exists.
+  if (!site.ret_declared || site.proto_inferred || site.callee_inferred ||
+      proto.caller_inferred || proto.callee_inferred || site.library_proto != proto.library_proto)
+    return CType::unknown();
+  const bool verified_library = site.library_proto;
   if (!verified_library && in.user_ctx) {
     // #10090, tests/decompiler/arm64-signature-recovery.test.mjs: b memcmp@plt
     // forwards signed W0 and b strlen@plt forwards unsigned X0. The bridge
@@ -1759,6 +1781,11 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
     const auto* sig = library_signature(site, name, site.arg_count, candidate);
     if (!sig || (pointer ? !sig->ret_type.ptr_depth : sig->ret_type.kind != candidate.kind))
       return CType::unknown();
+    // REG-TAIL-POINTER (test_mixed_tail_returns): match an explicit
+    // pointee against the library declaration. A void wrapper discards
+    // malloc and strcpy alike, so retain their common pointer shape.
+    if (pointer && in.user_ctx && in.user_ctx->has_ret_type() && !user_declares_void_return(in.user_ctx))
+      return sig->ret_type;
     return candidate;
   }
   if (ret.is_void) return CType::void_t();
@@ -2221,6 +2248,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (in.output_intent == IrV2OutputIntent::Display) root_ctx.display = &in;
   root_ctx.abi_variant = in.abi_variant;
   root_ctx.protos = in.protos;
+  if (in.callee_reads && in.callee_reads_count && !in.swift_abi &&
+      (in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 ||
+       in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64))
+    root_ctx.mapped = &in;
 
   SsaBuildOptions ssa_opts{};
   ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
@@ -3410,6 +3441,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
   }
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
+  CType forwarded_gp = CType::unknown();
 
   if (fn.has_ret_val) {
     const uint8_t rw =
@@ -3422,13 +3454,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                ? CType::custom(hex::StringView("hex_vec128_t", 12u), 128u)
                            : fn.ret_is_fp ? CType::f(rw)
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
-    if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
-      const auto forwarded = forwarded_library_gp_type(in, fn, table, local_returns,
-                                                        callee_names, callee_name_lens);
-      if (forwarded.is_known()) {
-        backend_cfg.ret_type = forwarded;
-        backend_cfg.forwards_library_gp = true;
-      } else if (rw == 64u) {
+    if (!explicit_return && !fn.ret_is_fp && has_local_return) {
+      // REG-MIXED-TAIL-RETURN (test_mixed_tail_returns): BL memcmp; RET
+      // and B strcmp both forward signed W0. Compare the verified local
+      // type with each sibling exit before committing it to the wrapper.
+      forwarded_gp = forwarded_library_gp_type(in, fn, table, local_returns,
+                                                callee_names, callee_name_lens);
+      if (!forwarded_gp.is_known() && !has_reachable_tailcall && rw == 64u) {
         CAstBuilder ret_builder(&scratch_arena);
         bool all_ptr = true;
         bool saw_ptr = false;
@@ -3557,10 +3589,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       }
     }
     if (!type.is_known() ||
-        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
+        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant) &&
+         !(site.library_proto && matches_library_pointer_return(in.user_ctx, type)))) {
       unproven_tail_return = true;
     } else if (!explicit_return && has_local_return &&
-               !same_return_type(backend_cfg.ret_type, type)) {
+               !same_return_type(forwarded_gp.is_known() ? forwarded_gp : backend_cfg.ret_type, type)) {
       unproven_tail_return = true;
     } else if (!inferred_tail_type.is_known()) {
       inferred_tail_type = type;
@@ -3568,8 +3601,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       unproven_tail_return = true;
     }
   }
-  if (!explicit_return && !has_local_return &&
-      !unproven_tail_return && inferred_tail_type.is_known()) {
+  if (!unproven_tail_return && forwarded_gp.is_known()) {
+    backend_cfg.ret_type = forwarded_gp;
+    backend_cfg.forwards_library_gp = true;
+  } else if (!explicit_return && !has_local_return &&
+             !unproven_tail_return && inferred_tail_type.is_known()) {
     backend_cfg.ret_type = inferred_tail_type;
   }
   // #10201 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; B

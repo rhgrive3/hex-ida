@@ -2376,7 +2376,7 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
         if (size <= 0n) continue;
         const nobits = (classifySectionWasm(sec, false) & HEX_SEC_CLASS_ZEROFILL) !== 0;
         let fsize = null; if (sec.fileSize != null) { try { fsize = BigInt(sec.fileSize); } catch { recordFallback('hex-engine-bridge:section_file_size'); } }
-        norm.push({ start, end: start + size, size, foff, fsize, nobits });
+        norm.push({ start, end: start + size, size, foff, fsize, nobits, source: sec });
       }
       NORMALIZED_SECTIONS_CACHE.set(sections, norm);
     }
@@ -9038,6 +9038,32 @@ function syncTypeBatch(ex, rows, receiver) {
   return true;
 }
 
+// REG-CALLEE-DISPLAY-MAP (wasm-first-migration): a branch in add(X0,X1)
+// defeats the single-block summary. Borrow only bytes already read from
+// the caller's linked text section. An object relocation, raw read callback
+// or ambiguous virtual address cannot identify the code at a BL target.
+function arm64DisplayText(file, sections, base, words) {
+  if (!(file instanceof Uint8Array) || file.length < 32 || !Array.isArray(sections)) return null;
+  const header = new DataView(file.buffer, file.byteOffset, file.length);
+  if (header.getUint32(0, true) !== 0xfeedfacf || header.getUint32(4, true) !== 0x0100000c ||
+      ![2, 6, 8].includes(header.getUint32(12, true))) return null;
+  const regions = NORMALIZED_SECTIONS_CACHE.get(sections);
+  const text = regions?.find(s => base >= s.start && base < s.end);
+  if (!text || text.nobits || text.foff == null || text.foff < 0n ||
+      text.start < 0n || text.end > (1n << 64n) || (base & 3n) ||
+      (text.fsize != null && text.fsize < text.size) ||
+      text.foff + text.size > BigInt(file.length) || base + BigInt(words.length * 4) > text.end ||
+      regions.some(s => s !== text && s.start < text.end && s.end > text.start)) return null;
+  const sec = text.source;
+  if (sec.truncated || sec.nreloc || sec.writable || sec.write || sec.perms?.write ||
+      (sec.exec !== true && sec.executable !== true && sec.perms?.execute !== true)) return null;
+  const off = Number(text.foff + base - text.start);
+  for (let i = 0; i < words.length; i++) {
+    if (header.getUint32(off + i * 4, true) !== (words[i] >>> 0)) return null;
+  }
+  return text;
+}
+
 function* directArm64Targets(words, base) {
   const end = base + BigInt(words.length) * 4n;
   for (let i = 0; i < words.length; ++i) {
@@ -9218,6 +9244,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
         if (leafBodies.size >= 32) break;
       }
     }
+    const displayText = autoWasm && globalDataDisplay === true && leafBodies.size &&
+      typeof ex.hex_engine_callee_code_map === 'function' && typeof ex.hex_engine_callee_code_clear === 'function'
+      ? arm64DisplayText(fileBytes, sections, BigInt(baseAddr), words) : null;
     let nameStr = '';
     if (rawName.startsWith('-[') || rawName.startsWith('+[')) {
       nameStr = rawName;
@@ -9337,6 +9366,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
     let status;
     let userContextApplied = false;
     let cleanupOk = true;
+    const mappedBodies = [];
     try {
       if (!renamed) installRodata();
       // #10212 (decompile-engine-field): a rename on another function
@@ -9418,6 +9448,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               new Uint8Array(ex.memory.buffer, bodyPtr, body.length).set(body);
               userCtxState.dirty = true;
               if (ex.hex_engine_user_ctx_infer_arm64_leaf(target, bodyPtr, body.length / 4) === HEX_OK) continue;
+              if (displayText && mappedBodies.length < 8 && target >= displayText.start &&
+                  target + BigInt(body.length) <= displayText.end) {
+                mappedBodies.push({ target, body });
+              }
             }
           }
           if (baseSym) {
@@ -9520,6 +9554,19 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
         imagePtr = allocEngineScratch(ex, fileBytes.length);
         if (imagePtr) new Uint8Array(ex.memory.buffer, imagePtr, fileBytes.length).set(fileBytes);
       }
+      // REG-CALLEE-DISPLAY-MAP: bodyPtr is reused. Keep each borrowed
+      // prefix live until decompile returns, without chasing missing code.
+      if (mappedBodies.length) {
+        const ptr = allocEngineScratch(ex, mappedBodies.length * 256);
+        if (ptr) {
+          for (const [i, { target, body }] of mappedBodies.entries()) {
+            const at = ptr + i * 256;
+            new Uint8Array(ex.memory.buffer, at, body.length).set(body);
+            if (ex.hex_engine_callee_code_map(Number(target & 0xffffffffn), Number(target >> 32n),
+                at, body.length / 4) !== HEX_OK) break;
+          }
+        }
+      }
       status = imagePtr
         ? ex.hex_engine_decompile_arm64_elf_display(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags, imagePtr, fileBytes.length)
         : ex.hex_engine_decompile_arm64(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags);
@@ -9548,8 +9595,11 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       if (err?.name === 'AbortError') throw err;
       return noteWasmFailure('decompile', ex, err);
     } finally {
+      if (mappedBodies.length) {
+        cleanupOk = tryDecompileCleanup(ex, 'decompile', 'hex_engine_callee_code_clear', 'callee_code_clear');
+      }
       if (userCtxState.active || userCtxState.dirty) {
-        cleanupOk = tryDecompileCleanup(ex, 'decompile', 'hex_engine_user_ctx_reset', 'user_ctx_reset');
+        cleanupOk = tryDecompileCleanup(ex, 'decompile', 'hex_engine_user_ctx_reset', 'user_ctx_reset') && cleanupOk;
       }
       if (rodataSet) {
         cleanupOk = tryDecompileCleanup(ex, 'decompile', 'hex_engine_decompile_clear_rodata_slice', 'clear_rodata_slice') && cleanupOk;

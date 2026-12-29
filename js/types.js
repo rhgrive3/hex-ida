@@ -11,6 +11,10 @@ function registerType(encoding) {
   switch (t.kind) {
     case 'int': return typeFromAccess(t.bytes, { signed:t.signed });
     case 'bool': return 'bool';
+    // REG-OBJC-BLOCK-GP (decompile-engine-field.test.mjs): v24@0:8@?16
+    // passes a block object in X2. Expose its object pointer to the GP
+    // projection without inferring a callback prototype from @?.
+    case 'block':
     case 'object': return 'id';
     case 'selector': return 'SEL';
     case 'class': return 'Class';

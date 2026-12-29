@@ -12,6 +12,8 @@
 
 using namespace hex::decompiler::ir;
 
+extern "C" uint32_t hex_engine_decompile_get_loss_flags(void);
+
 static int g_failures = 0;
 #define CHECK(cond) \
   do { \
@@ -224,6 +226,68 @@ static void test_callee_reads_resolve_unknown_arguments() {
   CHECK(run(nullptr) == HEX_ERR_UNSUPPORTED);
 }
 
+// REG-CALLEE-FORWARDED-GP: MOV X0,#7; BL add(X0,X1) must pass the
+// unchanged X1. Only the register inputs are established, not the C type.
+static void test_forwarded_gp_inputs() {
+  constexpr uint32_t ret = 0xD65F03C0u;
+  constexpr uint32_t add = 0x8B010000u;
+  const std::vector<uint32_t> caller = {0xA9BF7BFDu, 0xD28000E0u, bl(2u, 0x100u), 0xA8C17BFDu, ret};
+  const std::vector<uint32_t> pair = {add, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [](const std::vector<uint32_t>& words, const std::vector<uint32_t>& body, uint32_t flags) {
+    hex_engine_scratch_reset();
+    if (!body.empty()) {
+      const uint32_t bytes = static_cast<uint32_t>(body.size() * sizeof(uint32_t));
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), bytes);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, static_cast<uint32_t>(body.size())) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(words.data(), static_cast<uint32_t>(words.size()), kVa, "f", 1u, flags) == HEX_OK);
+    CHECK(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    CHECK(run(caller, {}, flags).find("sub_100400(7)") != std::string::npos);
+    CHECK(run(caller, pair, flags).find("sub_100400(7, a2)") != std::string::npos);
+    // X3 and later are outside the legacy inline operands. Exercise DCE
+    // for every possible suffix ending in X2..X7, and for a plain B.
+    std::vector<uint32_t> body = pair;
+    std::string args = "a2";
+    for (uint32_t r = 2u; r <= 7u; ++r) {
+      body.insert(body.end() - 1, 0x8B000000u | (r << 16u));  // add x0,x0,xr
+      args += ", a" + std::to_string(r + 1u);
+      CHECK(run(caller, body, flags).find("sub_100400(7, " + args + ")") != std::string::npos);
+      CHECK(run({b(0u, 0x100u)}, body, flags).find("sub_100400(a1, " + args + ")") != std::string::npos);
+    }
+    // BL opaque overwrites X1. An input read by add is not evidence
+    // that its value survived from this caller's own entry.
+    const std::vector<uint32_t> after_call = {
+        0xA9BF7BFDu, bl(1u, 0x110u), 0xD28000E0u, bl(3u, 0x100u), 0xA8C17BFDu, ret};
+    CHECK(run(after_call, pair, flags) == run(after_call, {}, flags));
+  }
+  // Only one path overwrites X1. This join must not become the entry a2.
+  const std::vector<uint32_t> joined = {
+      0xA9BF7BFDu, 0xB4000040u, bl(2u, 0x110u), 0xD28000E0u, bl(4u, 0x100u), 0xA8C17BFDu, ret};
+  CHECK(run(joined, pair, HEX_EMIT_FLAG_NONE) == run(joined, {}, HEX_EMIT_FLAG_NONE));
+  const auto plain = run(caller, {}, HEX_EMIT_FLAG_NONE);
+  for (const auto& body : std::vector<std::vector<uint32_t>>{
+           {add},                                 // unmapped RET
+           {0xD2800021u, add, ret},                // MOV X1,#1 defines the local
+           {0x8B020000u, ret},                     // X0,X2, no X1
+           {0xB4000040u, add, ret},                // CBZ X0 skips the only read of X1
+           {add, 0xF94003E0u, ret},                // LDR X0,[SP]
+           {add, 0xF9000100u, ret},                // STR X0,[X8]
+           {add, 0x1E602800u, ret}}) {             // FADD D0,D0,D0
+    CHECK(run(caller, body, HEX_EMIT_FLAG_NONE) == plain);
+  }
+  CHECK(run(caller, pair, HEX_EMIT_FLAG_SWIFT_ABI) == run(caller, {}, HEX_EMIT_FLAG_SWIFT_ABI));
+  CHECK(hex_engine_decompile_set_abi_profile(1u) == HEX_OK);
+  CHECK(run(caller, pair, HEX_EMIT_FLAG_NONE).find("sub_100400(7, a2)") != std::string::npos);
+  CHECK(hex_engine_decompile_set_abi_profile(0u) == HEX_OK);
+  hex_engine_scratch_reset();
+}
+
 static void test_map_validation() {
   hex_engine_scratch_reset();
   auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(16u));
@@ -249,6 +313,7 @@ int main() {
   test_nonstandard_callees();
   test_missing_and_limits();
   test_callee_reads_resolve_unknown_arguments();
+  test_forwarded_gp_inputs();
   test_map_validation();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

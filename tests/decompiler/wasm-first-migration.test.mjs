@@ -1243,3 +1243,40 @@ for (const arch of ['arm64', 'arm64e', 'arm64_32', 'aarch64']) {
     assert.ok(out.warnings.includes('truncated-input'));
   });
 }
+
+test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across callee branches', () => {
+  const base = 0x100004000n;
+  const words = [0xa9bf7bfd, 0xd28000e0, 0x9400003e, 0xa8c17bfd, 0xd65f03c0];
+  const fileBytes = new Uint8Array(1024);
+  const code = new Uint32Array(fileBytes.buffer);
+  code.set([0xfeedfacf, 0x0100000c, 0, 2]); // Mach-O ARM64, MH_EXECUTE
+  code.set(words, 64);
+  // add x0,x0,x1; cbz x0,done; add x0,x0,#1; done: ret
+  code.set([0x8b010000, 0xb4000040, 0x91000400, 0xd65f03c0], 128);
+  const section = { name: '__TEXT,__text', vmAddr: base, fileOffset: 256, size: 768, exec: true };
+  let reads = 0;
+  const run = (sections, extra = {}) => wasmDecompileArm64Function({
+    words, baseAddr: base, funcName: 'wrapper', fileBytes, sections,
+    autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
+    readBytes() { reads++; return fileBytes.subarray(512, 768); }, ...extra,
+  });
+  const linked = run([section]);
+  assert.match(linked.pseudocode, /sub_100004100\(7, a2\)/);
+  assert.ok(linked.lossReasons.includes('unknown-call-arguments'));
+  assert.equal(reads, 0);
+  const noProof = result => assert.match(result.pseudocode, /sub_100004100\(7\)/);
+  noProof(run([{ ...section, exec: false }]));
+  noProof(run([{ ...section, write: true }]));
+  noProof(run([{ ...section, nreloc: 1 }]));
+  code[65] = 0xd2800100; // Stale file, the caller sets X0 to 8 instead of 7.
+  noProof(run([section]));
+  code[65] = words[1];
+  noProof(run([section, { ...section, fileOffset: 0 }]));
+  noProof(run([{ ...section, size: 264 }]));
+  noProof(run([section], { globalDataDisplay: false }));
+  code[3] = 1; // MH_OBJECT may have an unresolved branch relocation.
+  noProof(run([section]));
+  code[3] = 2;
+  noProof(run([])); // A raw callback alone cannot establish the image mapping.
+  assert.equal(reads, 1);
+});

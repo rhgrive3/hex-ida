@@ -232,6 +232,19 @@ static DisplayCcmpCset match_display_ccmp_cset(const IrInst* insts, uint32_t cou
 
 }  // namespace
 
+// REG-TAIL-POINTER (test_import_tail_returns): void *wrapper() { B malloc }
+// must forward the pointer directly. A generic X0 value cannot establish
+// the pointee, so only match types from the verified library signature.
+bool matches_library_pointer_return(const UserDecompileContext* ctx, const CType& result) {
+  if (!ctx || !ctx->has_ret_type() || result.ptr_depth != 1u) return false;
+  const auto declared = parse_c_type(ctx->ret_type, ctx->ret_type_len);
+  if (declared.kind != TypeKind::PTR || declared.ptr_depth != 1u ||
+      (result.is_const && !declared.is_const)) return false;
+  const hex::StringView pointee(declared.name, declared.name_len);
+  return (result.kind == CTYPE_VOID && pointee == hex::StringView("void")) ||
+         (result.kind == CTYPE_CUSTOM && pointee == result.custom_name);
+}
+
 // REG-IR-LIBC-PROTOTYPES (test_known_c_library_declarations): malloc's
 // X0 can be used as either a pointer or an integer. The C declaration is
 // void *malloc(size_t) in both cases. A symbol spelling alone, a user
@@ -3978,9 +3991,13 @@ struct LoweringCtx {
           // #10090, test_import_tail_returns: b memcmp@plt forwards int32_t
           // directly. A tail branch has no local unsigned GP use that would
           // justify converting the library result to uint32_t and back.
-          if (ins.op == OP_TAILCALL && !(user_ctx && user_ctx->has_ret_type()) &&
-              self_ret_type.kind == sig->ret_type.kind && self_ret_type.ptr_depth == sig->ret_type.ptr_depth &&
-              self_ret_type.width_bits == sig->ret_type.width_bits) call_e->type = sig->ret_type;
+          if (ins.op == OP_TAILCALL) {
+            const auto& result = sig->ret_type;
+            const bool inferred = !(user_ctx && user_ctx->has_ret_type()) &&
+                self_ret_type.kind == result.kind && self_ret_type.ptr_depth == result.ptr_depth &&
+                self_ret_type.width_bits == result.width_bits;
+            if (inferred || matches_library_pointer_return(user_ctx, result)) call_e->type = result;
+          }
         }
       }
       if (fail_closed_unproto_decl) {

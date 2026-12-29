@@ -81,8 +81,8 @@ void hex_engine_decompile_clear_rodata_slice(void);
 // scratch; the session borrows them until clear, scratch reset or rebind.
 // `missing` returns up to `cap` addresses whose code a proof still needs: map
 // a chunk at each and ask again. Leaving code unmapped only leaves gaps unknown.
-// Meant for Recompile C. Display C already shows these gaps, so the browser
-// bridge does not pay for the analysis (95th percentile 110 ms, median 0.04 ms).
+// The automatic Mach-O display path reuses at most eight 256-byte prefixes.
+// Keep iterative missing-code queries off the interactive path.
 HEX_WASM_EXPORT("hex_engine_callee_code_map")
 HexStatus hex_engine_callee_code_map(uint32_t va_lo, uint32_t va_hi, const uint32_t* words, uint32_t count);
 

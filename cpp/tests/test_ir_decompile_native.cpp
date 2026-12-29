@@ -783,7 +783,7 @@ static void test_tail_call_return_contract() {
 
 static void test_explicit_direct_tail_return_only() {
   constexpr uint32_t tail_b = 0x14000040u, tail_br = 0xd61f0000u;
-  enum class Meta { None, ReturnOnly, Full, CallerGuess, CalleeGuess, LabelOnly };
+  enum class Meta { None, ReturnOnly, Full, CallerGuess, CalleeGuess, LabelOnly, FullCallerGuess, FullCalleeGuess };
   struct Case {
     const char* wrapper;
     const char* callee;
@@ -801,7 +801,8 @@ static void test_explicit_direct_tail_return_only() {
     const auto& c = *static_cast<Context*>(raw)->test;
     if (c.metadata == Meta::None) return false;
     *out = {};
-    out->has_args = c.metadata == Meta::Full;
+    out->has_args = c.metadata == Meta::Full || c.metadata == Meta::FullCallerGuess ||
+                    c.metadata == Meta::FullCalleeGuess;
     out->has_return = true;
     out->ret.type_name = c.callee;
     out->ret.abi_class_hint = c.hint;
@@ -809,8 +810,8 @@ static void test_explicit_direct_tail_return_only() {
     out->ret.bits = c.bits;
     out->ret.bytes = c.bytes;
     out->ret.is_signed = c.callee[0] == 'i' ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
-    out->caller_inferred = c.metadata == Meta::CallerGuess;
-    out->callee_inferred = c.metadata == Meta::CalleeGuess;
+    out->caller_inferred = c.metadata == Meta::CallerGuess || c.metadata == Meta::FullCallerGuess;
+    out->callee_inferred = c.metadata == Meta::CalleeGuess || c.metadata == Meta::FullCalleeGuess;
     out->name_only = c.metadata == Meta::LabelOnly;
     return true;
   };
@@ -863,6 +864,8 @@ static void test_explicit_direct_tail_return_only() {
       {"double", "double", 64u, 8u, nullptr, M::CallerGuess, true, false, "uint64_t"},
       {"double", "double", 64u, 8u, nullptr, M::CalleeGuess, true, false, "uint64_t"},
       {"double", "double", 64u, 8u, nullptr, M::LabelOnly, true, false, "uint64_t"},
+      {nullptr, "int32_t", 32u, 4u, nullptr, M::FullCallerGuess, true, false, nullptr},
+      {nullptr, "int32_t", 32u, 4u, nullptr, M::FullCalleeGuess, true, false, nullptr},
       {"void", "double", 64u, 8u, nullptr, M::ReturnOnly, true, false, nullptr, tail_br},
   };
   for (const auto& c : cases) {
@@ -945,6 +948,15 @@ static void test_import_tail_returns() {
       {"htons", verified, "void wrapper(", "htons(", true},
       {"memcmp", verified, "uint64_t wrapper(", "memcmp(", true, "uint64_t"},
       {"memcmp", verified, "void wrapper(", "memcmp(", false, "void"},
+      // REG-TAIL-POINTER: keep the verified pointer through the sibling
+      // branch, including when the wrapper has an explicit declaration.
+      {"malloc", verified, "void* wrapper(", "return malloc(", false, "void*"},
+      {"strcpy", verified, "char* wrapper(", "return strcpy(", false, "char*"},
+      {"malloc", fallback, "void* wrapper(", "malloc(", true, "void*"},
+      {"malloc", verified, "void** wrapper(", "malloc(", true, "void**"},
+      {"strcpy", verified, "int* wrapper(", "strcpy(", true, "int*"},
+      {"malloc", verified, "uint64_t wrapper(", "malloc(", true, "uint64_t"},
+      {"strlen", verified, "void* wrapper(", "strlen(", true, "void*"},
   };
   for (const auto& c : cases) {
     hex::Arena emit, scratch;
@@ -969,6 +981,72 @@ static void test_import_tail_returns() {
     CHECK(body && std::strstr(body, c.body));
     if (std::strncmp(c.signature, "void ", 5u) == 0) CHECK(!std::strstr(body, "return "));
     CHECK(((result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == c.dropped);
+  }
+}
+
+// REG-MIXED-TAIL-RETURN: CBZ X3 selects a local BL + epilogue + RET or
+// an external B. All exits must agree before replacing the X0 carrier.
+static void test_mixed_tail_returns() {
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu, ret = 0xd65f03c0u;
+  const uint32_t mixed[] = {0xb40000a3u, save, enc_bl(62), restore, ret, 0x1400007bu};
+  // SXTW X0, W0 changes the local return. The third exit below returns size_t.
+  const uint32_t widen[] = {0xb40000c3u, save, enc_bl(62), 0x93407c00u, restore, ret, 0x1400007au};
+  const uint32_t three[] = {0xb40000a3u, save, enc_bl(62), restore, ret, 0xb4000044u, 0x1400007au, 0x140000b9u};
+  const uint32_t discard[] = {0xb4000043u, 0x1400003fu, 0x1400007eu};
+  constexpr uint8_t inferred = 2u, verified = inferred | 4u;
+  const struct {
+    const uint32_t* words;
+    uint32_t count;
+    const char* local;
+    const char* tail;
+    uint8_t local_flags;
+    uint8_t tail_flags;
+    const char* signature;
+    bool dropped;
+  } cases[] = {
+      {mixed, 6u, "memcmp", "strcmp", verified, verified, "int32_t wrapper(", false},
+      {mixed, 6u, "strlen", "strlen", verified, verified, "uint64_t wrapper(", false},
+      {mixed, 6u, "malloc", "malloc", verified, verified, "void* wrapper(", false},
+      {mixed, 6u, "memcmp", "strlen", verified, verified, "int64_t wrapper(", true},
+      {mixed, 6u, "memcmp", "strcmp", inferred, verified, "int64_t wrapper(", true},
+      {mixed, 6u, "memcmp", "strcmp", verified, inferred, "int64_t wrapper(", true},
+      {widen, 7u, "memcmp", "strcmp", verified, verified, "int64_t wrapper(", true},
+      {three, 8u, "memcmp", "strcmp", verified, verified, "int64_t wrapper(", true},
+      // Both branches return pointers. A declared void wrapper discards them.
+      {discard, 3u, "malloc", "strcpy", verified, verified, "void wrapper(", false},
+  };
+  for (const auto& c : cases) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    if (c.words == discard) CHECK(user->set_func("wrapper", 7u, "void", 4u) == HEX_OK);
+    CHECK(user->add_name(kBase + 0x100u, c.local, std::strlen(c.local)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, c.local_flags, nullptr, 0u) == HEX_OK);
+    CHECK(user->add_name(kBase + 0x200u, c.tail, std::strlen(c.tail)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x200u, 0u, 9u, c.tail_flags, nullptr, 0u) == HEX_OK);
+    CHECK(user->add_name(kBase + 0x300u, "strlen", 6u) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x300u, 0u, 9u, verified, nullptr, 0u) == HEX_OK);
+    for (auto mode : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      session.emit_flags = mode;
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, c.words, c.count, kBase, "wrapper", 7u) == HEX_OK);
+      const auto& result = session.result;
+      CHECK(str_contains(result.text, result.text_len, (std::string("\n") + c.signature).c_str()));
+      CHECK(result.loss_flags == (c.dropped ? HEX_DECOMP_LOSS_DROPPED_TAIL_CALL : HEX_DECOMP_LOSS_NONE));
+      const auto* body = body_text(result.text);
+      CHECK(body && std::strstr(body, c.local) && std::strstr(body, c.tail));
+      if (c.words == discard) {
+        CHECK(!std::strstr(body, "return "));
+      } else if (!c.dropped) {
+        CHECK(std::strstr(body, (std::string("return ") + c.tail + "(").c_str()));
+      }
+    }
   }
 }
 
@@ -10494,6 +10572,7 @@ int main() {
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
+  test_mixed_tail_returns();
   test_import_tail_returns();
   test_explicit_direct_tail_return_only();
   test_verified_bl_returns();
