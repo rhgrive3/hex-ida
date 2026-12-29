@@ -3,7 +3,7 @@
 // "not checked" or "checked in part".
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { graphicsEvidence, graphicsCount, graphicsExcerpt, graphicsSection } from '../../js/ui/panels/graphics-leads.js';
+import { graphicsEvidence, graphicsCount, graphicsExcerpt, graphicsSection, sdkOf } from '../../js/ui/panels/graphics-leads.js';
 import { GRAPHICS_GROUPS, classifyGraphics, graphicsFromReport, knownGraphics, runGraphics } from '../../js/analysis/auto-graphics-report.js';
 import { setLang } from '../../js/i18n.js';
 
@@ -128,6 +128,27 @@ test('REG-3D-SHADER-TEXT: a shader is shown by the line that uses the matrix', (
   assert.equal(graphicsExcerpt('CC_MVPMatrix'), 'CC_MVPMatrix');
   const evidence = graphicsEvidence({ kind:'viewProjMatrix', engine:'generic', role:'shader', name, source:'string', addr:0x1000n, callers:[], xrefsComplete:true });
   assert.match(evidence.source, /^シェーダーのソース（\d+ 文字） 0x00001000$/);
+});
+
+test('REG-3D-ONE-API: a pointer or name read is a reference, not a call', () => {
+  setLang('ja');
+  const hit = { kind:'depthFunc', api:'gl', name:'_glDepthFunc', role:'import', source:'symbol', addr:0x1000n, xrefsComplete:true };
+  const references = (...via) => graphicsEvidence({ ...hit, callers:via.map((v, i) => ({ addr:BigInt(i + 1), ...(v && { via:v }) })) }).references;
+  assert.equal(references(null), '呼び出し元 1 件（すべて）');
+  assert.equal(references(null, 'pointer'), '参照元 2 件（すべて）');
+  assert.equal(references('text'), '参照元 1 件（すべて）');
+});
+
+test('REG-3D-SHADER-TEXT: a lead that several SDKs share names all of them', () => {
+  setLang('ja');
+  const names = { 1:'-[GADMobileAds a]', 2:'-[UnityAds b]', 3:'-[Player c]' };
+  const app = { symbols:{ nameAt:addr => names[Number(addr)] ?? null }, fields:{ ownerOf:addr => ({ className:/\[(\w+)/.exec(names[Number(addr)])[1] }) } };
+  const of = (...addrs) => sdkOf(app, { role:'import', source:'symbol', xrefsComplete:true, callers:addrs.map(a => ({ addr:BigInt(a) })) });
+  const [ads, unity] = [of(1), of(2)];
+  assert.ok(ads && unity && ads !== unity, `${ads} ${unity}`);
+  assert.equal(of(1, 2), `${ads}、${unity}`);
+  assert.equal(of(2, 2), unity);
+  assert.equal(of(1, 3), null, 'one caller in the game keeps the lead with the game');
 });
 
 test('REG-3D-ONE-API: a lead lists the other entries of its API', () => {

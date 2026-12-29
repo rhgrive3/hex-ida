@@ -59,12 +59,12 @@ function sdkAt(app, addr) {
   const info = addr == null ? null : libraryInfoAt(app, addr);
   return info && isFoldable(info) && SDK_KINDS.has(info.kind) ? info.vendor : null;
 }
-/** The SDK that a lead belongs to: it is its function, or only its functions use it. */
-function sdkOf(app, hit) {
+/** The SDKs that a lead belongs to: it is their function, or only their functions use it. */
+export function sdkOf(app, hit) {
   if (hit.role === 'function') return sdkAt(app, hit.addr);
   if (!hit.xrefsComplete || !hit.callers?.length) return null;
   const vendors = hit.callers.map(caller => sdkAt(app, caller.addr));
-  return vendors.every(Boolean) ? vendors[0] : null;
+  return vendors.every(Boolean) ? [...new Set(vendors)].join(pick('、', ', ')) : null;
 }
 
 /** @type {Record<string, [string, string]>} */
@@ -104,12 +104,14 @@ export function graphicsEvidence(hit, place = 'other') {
   const callers = Array.isArray(hit.callers) ? hit.callers : [];
   const symbol = hit.source === 'symbol';
   const n = callers.length;
+  // REG-3D-ONE-API: a read of the pointer slot or of the name is no call.
+  const calls = symbol && callers.every(caller => !caller.via || caller.via === 'call');
   // An empty list is an answer only if the index behind it was complete.
   const references = n
     ? hit.xrefsComplete
-      ? symbol ? pick(`呼び出し元 ${n} 件（すべて）`, `${n} caller${n === 1 ? '' : 's'} (complete)`)
+      ? calls ? pick(`呼び出し元 ${n} 件（すべて）`, `${n} caller${n === 1 ? '' : 's'} (complete)`)
         : pick(`参照元 ${n} 件（すべて）`, `${n} reference${n === 1 ? '' : 's'} (complete)`)
-      : symbol ? pick(`呼び出し元 ${n} 件（ほかにもある可能性）`, `${n} caller${n === 1 ? '' : 's'} (there may be more)`)
+      : calls ? pick(`呼び出し元 ${n} 件（ほかにもある可能性）`, `${n} caller${n === 1 ? '' : 's'} (there may be more)`)
         : pick(`参照元 ${n} 件（ほかにもある可能性）`, `${n} reference${n === 1 ? '' : 's'} (there may be more)`)
     : hit.xrefsComplete
       ? symbol ? pick('直接の呼び出し元なし', 'No direct callers') + (/^[-+]\[/.test(hit.name) ? pick('（セレクター経由の呼び出しは含みません）', ' (calls by selector are not included)') : '') : pick('コードからの直接の参照なし', 'No direct code references')

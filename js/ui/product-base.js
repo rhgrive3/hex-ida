@@ -2373,6 +2373,17 @@ export function classItems(app, query) {
   return list;
 }
 
+/**
+ * True while the class list can be missing rows, so that its length is a floor.
+ * REG-INDEX-RESULT-COUNT (tests/issue-bainary-L5-canonical-counts.test.mjs):
+ * C++ classes join when the automatic analysis ends, and a list cut at the
+ * limit of the RTTI reader (50,000 classes) stays cut afterwards.
+ */
+export function classesIncomplete(app) {
+  if (app.getAutoAnalysisState?.()?.staged?.status === 'running') return true;
+  try { return app.v6Workbench?.getCxxRtti?.()?.truncated === true; } catch { return true; }
+}
+
 const EMPTY_DATA_LIST = Object.freeze([]);
 const DATA_GLOBAL_LIMIT = 400;
 let cachedDataRef = null;
@@ -3426,8 +3437,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         content.replaceChildren(loadingState(text('クラスの情報を読み直しています…', 'Reading the class information again…')));
         return;
       }
-      // C++ classes join when the automatic analysis ends.
-      if (reading || app.getAutoAnalysisState?.()?.staged?.status === 'running') items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
+      if (reading || classesIncomplete(app)) items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,

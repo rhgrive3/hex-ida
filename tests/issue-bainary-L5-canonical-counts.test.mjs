@@ -407,6 +407,16 @@ test('REG-INDEX-RESULT-COUNT: a count names its search and admits a floor', asyn
   assert.ok(resultCountText(2, ja, { query: 'x'.repeat(200) }).length < 50);
 });
 
+test('REG-INDEX-RESULT-COUNT: a class list that can miss rows is a floor', async () => {
+  const { classesIncomplete } = await import('../js/ui/product-base.js');
+  const app = (status, rtti) => ({ getAutoAnalysisState:() => ({ staged:{ status } }), v6Workbench:{ getCxxRtti:() => rtti } });
+  assert.equal(classesIncomplete(app('running', null)), true);
+  assert.equal(classesIncomplete(app('done', { classes:[], truncated:false })), false);
+  // The RTTI reader stops adding classes at 50,000 and says so.
+  assert.equal(classesIncomplete(app('done', { classes:[], truncated:true })), true);
+  assert.equal(classesIncomplete({}), false);
+});
+
 test('REG-SIDEBAR-BLANK: the function list body is never empty while it waits, fails or finds nothing', async () => {
   const { createFunctionSidebar } = await import('../js/ui/function-sidebar.js');
   const originalObserver = globalThis.ResizeObserver;
