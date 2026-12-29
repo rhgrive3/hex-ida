@@ -3,6 +3,7 @@
 // bytes, pseudocode, paths, raw errors or oracle values. One collector per batch.
 import { isWasmTrapError } from '../core/wasm-telemetry.js';
 
+const OUTCOMES = Object.freeze(['completed', 'partial', 'aborted', 'failed', 'rejected']);
 const CRASHES = Object.freeze(['worker_crash', 'wasm_trap', 'oom_budget', 'uncaught_error']);
 const MEMORY_FIELDS = Object.freeze([
   'rss', 'heapUsed', 'external', 'arrayBuffers', 'usedJSHeapSize', 'totalJSHeapSize',
@@ -97,6 +98,9 @@ function summarize(runs) {
   const totalRuns = runs.length;
   const valid = runs.filter(run => !run.expectRejection);
   const rejected = runs.filter(run => run.outcome === 'rejected');
+  // The full-pipeline cohort is fixed by the fixture, even on a failed open.
+  const supported = valid.filter(run => run.supported);
+  const supportedCompletedRuns = supported.filter(run => run.outcome === 'completed').length;
   const validRuns = valid.length;
   const rejectionCases = totalRuns - validRuns;
   const durations = group => statistics(group.map(run => run.durationMs));
@@ -123,10 +127,15 @@ function summarize(runs) {
     fallbackCount: runs.reduce((n, run) => n + Object.values(run.engine.fallbacks).reduce((a, b) => a + Number(b), 0), 0),
     enginePathFailures: runs.filter(run => run.engine.verified === false).length,
     validRuns, rejectionCases, expectedRejectedRuns: rejected.length, expectedRejectionRate: ratio(rejected.length, rejectionCases),
+    supportedRuns: supported.length, supportedCompletedRuns,
+    supportedCompletionRate: ratio(supportedCompletedRuns, supported.length),
     completedRuns, partialRuns, abortedRuns, failedRuns, completionRate: ratio(completedRuns, validRuns),
     partialRate: ratio(partialRuns, validRuns), abortedRate: ratio(abortedRuns, validRuns), failedRate: ratio(failedRuns, validRuns),
     analysisDurationMs: durations(runs),
-    durationByOutcomeMs: { valid: durations(valid), rejected: durations(rejected) },
+    durationByOutcomeMs: {
+      valid: durations(valid),
+      ...Object.fromEntries(OUTCOMES.map(outcome => [outcome, durations(runs.filter(run => run.outcome === outcome))])),
+    },
     stages: Object.fromEntries([...stages].map(([label, observations]) => [label, {
       attempts: observations.length, completed: observations.filter(stage => stage.completed).length,
       durationMs: statistics(observations.map(stage => stage.durationMs)),
@@ -148,8 +157,9 @@ export function createQualityMetrics() {
   const runs = [];
   return {
     recordRun({ id, outcome, crashCategory = null, durationMs = null, stages = [], memorySamples = [],
-      postDispose = null, assertions = [], expectRejection = false, engine = null, workerMemory = [], incompleteStages = [] }) {
-      if (!['completed', 'partial', 'aborted', 'failed', 'rejected'].includes(outcome)) throw new TypeError('Invalid run outcome');
+      postDispose = null, assertions = [], expectRejection = false, supported = false, engine = null,
+      startedWorkers = [], workerMemory = [], incompleteStages = [] }) {
+      if (!OUTCOMES.includes(outcome)) throw new TypeError('Invalid run outcome');
       if (outcome === 'rejected' && !expectRejection) throw new TypeError('Unexpected rejection');
       if (crashCategory !== null && (outcome !== 'failed' || !CRASHES.includes(crashCategory))) {
         throw new TypeError('Crashes must be categorized failed runs');
@@ -163,8 +173,23 @@ export function createQualityMetrics() {
       memoryUsageBytes.missingCounters = ['trackedCacheBytes', 'wasmLinearMemoryBytes'].filter(key =>
         !memorySamples.length || memorySamples.some(sample => nonnegative(sample[key]) === null)
         || nonnegative(postDispose?.[key]) === null);
+      // Host measurements cannot stand in for a worker lost during analysis.
+      const requiredWorkers = new Set(startedWorkers);
+      if (stages.some(stage => stage.label === 'workerOpen')) requiredWorkers.add('platform');
+      for (const sample of workerMemory) {
+        for (const name of Object.keys(sample.workers ?? {})) requiredWorkers.add(name);
+      }
+      for (const phase of ['active', 'cleanup']) {
+        const sample = workerMemory.find(row => row.phase === phase);
+        for (const name of requiredWorkers) {
+          const reading = sample?.workers?.[name];
+          for (const key of ['trackedCacheBytes', 'wasmLinearMemoryBytes']) {
+            if (nonnegative(reading?.[key]) === null) memoryUsageBytes.missingCounters.push([phase, name, key].join('.'));
+          }
+        }
+      }
       runs.push({
-        expectRejection, incompleteStages: incompleteStages.map(String),
+        expectRejection, supported, incompleteStages: incompleteStages.map(String),
         engine: { verified: engine?.verified ?? null, missingCalls: [...(engine?.missingCalls ?? [])], traps: [...(engine?.traps ?? [])],
           fallbacks: { ...engine?.fallbacks }, calls: { ...engine?.calls } },
         workerMemory: structuredClone(workerMemory),
@@ -189,7 +214,8 @@ export function evaluateQualityThresholds(snapshot, thresholds) {
     crashRate: { pass: atLeast(s.totalRuns, t.minRuns) && atMost(s.crashRate, t.maxCrashRate)
       && s.recoveredWasmTraps === 0 && s.enginePathFailures === 0 },
     completionRate: { pass: atLeast(s.completionRate, t.minCompletionRate)
-      && (s.rejectionCases === 0 || s.expectedRejectionRate === 1) },
+      && atLeast(s.supportedCompletionRate, t.minSupportedCompletionRate)
+      && atLeast(s.expectedRejectionRate, t.minExpectedRejectionRate) },
     // G-CLOCK: only display this diagnostic. Never block analysis or CI on elapsed time.
     analysisDurationMs: { pass: atMost(s.durationByOutcomeMs.valid.p95, t.maxP95Ms), advisory: true },
     memoryUsageBytes: { pass: s.memoryUsageBytes.missingCounterRuns === 0

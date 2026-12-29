@@ -29,5 +29,6 @@ export async function superviseCase(fixture, extraArgs = []) {
     return { kind, id, expected, actual: reply.actual?.[key], certainty: reply.certainty?.[key] };
   });
   const { actual, certainty, ...run } = reply;
-  return { ...run, id: fixture.id, expectRejection: Object.hasOwn(fixture.expected, 'input:rejection'), assertions };
+  return { ...run, id: fixture.id, supported: fixture.supported === true,
+    expectRejection: Object.hasOwn(fixture.expected, 'input:rejection'), assertions };
 }

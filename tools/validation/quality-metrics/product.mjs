@@ -1,3 +1,4 @@
+import { classifyQualityCrash } from '../../../js/platform/quality-metrics.js';
 import { Backend } from '../../../js/backend.js';
 import { ArtifactStore } from '../../../js/core/artifacts/store.js';
 import { MemoryArtifactBackend } from '../../../js/core/artifacts/backends.js';
@@ -19,7 +20,28 @@ import { checkUpdate } from './oracle.mjs';
 export async function analyzeProduct({ id, bytes }, run, measure) {
   installNodeWorkerTransport();
   const runtime = new ArtifactAnalysisOrchestrator({ store: new ArtifactStore({ backend: new MemoryArtifactBackend() }) });
-  const backend = new Backend({ artifactOrchestrator: runtime });
+  // REG-QUALITY-WORKER: the backend can consume a fatal event, detach the
+  // worker and subsequently report only a generic program-scan failure.
+  class ObservedBackend extends Backend {
+    _setWorker(name, worker) {
+      super._setWorker(name, worker);
+      if (!worker) return;
+      run.startedWorkers.push(name);
+      for (const key of ['onmessage', 'onerror', 'onmessageerror']) {
+        const handle = worker[key];
+        worker[key] = event => {
+          if (key !== 'onmessage' || event.data?.t === 'fatal') {
+            const packet = key === 'onmessage' ? event.data : event;
+            const error = packet.error;
+            run.workerCrash ??= classifyQualityCrash({ workerName: name, code: error?.code ?? packet.code,
+              message: typeof error === 'string' ? error : error?.message ?? packet.message });
+          }
+          return handle(event);
+        };
+      }
+    }
+  }
+  const backend = new ObservedBackend({ artifactOrchestrator: runtime });
   const file = new File([bytes], id);
   const { actual, certainty } = run;
   const check = (stage, complete) => {

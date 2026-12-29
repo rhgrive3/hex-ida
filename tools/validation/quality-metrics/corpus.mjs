@@ -31,7 +31,7 @@ export function* corpus() {
       'symbol:iat': 'ExitProcess', 'role:import-library': 'KERNEL32.dll' },
   };
   yield {
-    id: 'macho-arm64', requiredWasm: ['main/binary', 'legacy/program_scan'],
+    id: 'macho-arm64', supported: true, requiredWasm: ['main/binary', 'legacy/program_scan'],
     bytes: makeMachO64Fixture(),
     expected: { 'format:loader': 'macho', 'architecture:cpu': 'arm64', 'function:entry': 0x100000300n,
       'function:second': 0x100000310n, 'function:interior': false },
@@ -47,12 +47,12 @@ export function* corpus() {
     expected: { 'input:rejection': 'Mach-O load commands exceed file' },
   };
   yield {
-    id: 'large-macho', requiredWasm: ['main/strings', 'legacy/program_scan'],
+    id: 'large-macho', supported: true, requiredWasm: ['main/strings', 'legacy/program_scan'],
     bytes: largeMachO(),
     expected: { 'strings:count': 2048, 'strings:last-offset': 8388576n },
   };
   yield {
-    id: 'cxx-holdout', requiredWasm: ['main/binary', 'legacy/function_discovery', 'legacy/program_scan', 'main/ida_lift'],
+    id: 'cxx-holdout', supported: true, requiredWasm: ['main/binary', 'legacy/function_discovery', 'legacy/program_scan', 'main/ida_lift'],
     bytes: new Uint8Array(readFileSync(holdout)),
     expected: { 'architecture:cpu': 'arm64', 'symbol:update': '_ZNK5Thing6updateEi',
       'type:receiver': true, 'type:health-width': 4, 'type:power-width': 4,

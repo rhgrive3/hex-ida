@@ -2,7 +2,9 @@
 // amount. Only a single executable return in that method can supply evidence.
 // Accept reordering of the three addends, but no extra operations or literals.
 export function checkUpdate(code) {
-  const source = code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
+  // Translation phase 2 splices physical lines before // comments end.
+  const spliced = code.replace(/\\\r?\n/g, '');
+  const source = spliced.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
     token => token.startsWith('/') ? ' ' : 'literal');
   const method = /\b_?ZNK5Thing6updateEi\s*\(\s*Thing\s*\*\s*this\s*,\s*\w+\s+(\w+)\s*\)\s*\{\s*return\s+([^;{}]+);\s*\}/.exec(source);
   const terms = method?.[2].replace(/\(\s*(?:u?int32(?:_t)?)\s*\)/g, '').split('+').map(t => t.trim()) ?? [];

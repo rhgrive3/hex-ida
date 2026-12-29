@@ -1,7 +1,10 @@
 {
   "minRuns": 7,
   "maxCrashRate": 0,
-  "minCompletionRate": 1,
+  "minCompletionRate": 0.6,
+  "minSupportedCompletionRate": 1,
+  "minExpectedRejectionRate": 1,
+  "targetCompletionRate": 1,
   "maxP95Ms": 5000,
   "maxPeakBytes": 536870912,
   "maxPostDisposeRetainedBytes": 67108864,

@@ -19,7 +19,7 @@ const thresholds = JSON.parse(readFileSync(new URL('thresholds.json', tool), 'ut
 test('empty batch has no fabricated measurements, rates or passing gates', () => {
   const snapshot = createQualityMetrics().snapshot();
   for (const key of ['crashRate', 'completionRate', 'partialRate', 'failedRate', 'abortedRate',
-    'misjudgmentRate', 'unknownRate', 'coverageRate']) assert.equal(snapshot[key], null);
+    'supportedCompletionRate', 'expectedRejectionRate', 'misjudgmentRate', 'unknownRate', 'coverageRate']) assert.equal(snapshot[key], null);
   assert.deepEqual(snapshot.analysisDurationMs, { count: 0, min: null, p50: null, p95: null, max: null, mean: null });
   assert.equal(snapshot.memoryUsageBytes.peakBytes, null);
   const gates = evaluateQualityThresholds(snapshot, thresholds);
@@ -70,6 +70,19 @@ test('per-run and per-stage durations use interpolated quantiles and exclude una
   assert.equal(s.runs[3].durationMs, null);
   s.runs[0].stages[0].durationMs = 100;
   assert.equal(metrics.snapshot().runs[0].stages[0].durationMs, 20);
+});
+
+test('valid duration includes partial work and also separates all five outcomes', () => {
+  const metrics = createQualityMetrics();
+  metrics.recordRun({ id: 'complete', outcome: 'completed', durationMs: 10 });
+  metrics.recordRun({ id: 'partial', outcome: 'partial', durationMs: 1000 });
+  const stats = metrics.snapshot().durationByOutcomeMs;
+  assert.deepEqual(stats.completed, { count: 1, min: 10, p50: 10, p95: 10, max: 10, mean: 10 });
+  assert.deepEqual(stats.partial, { count: 1, min: 1000, p50: 1000, p95: 1000, max: 1000, mean: 1000 });
+  assert.equal(stats.valid.mean, 505);
+  for (const key of ['aborted', 'failed', 'rejected']) {
+    assert.deepEqual(stats[key], { count: 0, min: null, p50: null, p95: null, max: null, mean: null });
+  }
 });
 
 test('observer captures fast and exceptional stages without changing slow reports, results or errors', async () => {
@@ -131,8 +144,9 @@ test('REG-QUALITY-ABSTENTION distinguishes explicit uncertainty, missing observa
 test('each blocking KPI fails independently, duration remains advisory and abstaining cannot game the gate', () => {
   const metrics = createQualityMetrics();
   const memory = sampleQualityMemory({ trackedCacheBytes: 32, wasmLinearMemoryBytes: 64 }, {});
-  metrics.recordRun({ id: 'test', outcome: 'completed', durationMs: thresholds.maxP95Ms + 1,
+  metrics.recordRun({ id: 'test', outcome: 'completed', supported: true, durationMs: thresholds.maxP95Ms + 1,
     memorySamples: [memory], postDispose: memory, assertions: [{ kind: 'role', id: 'main', expected: true, actual: true }] });
+  metrics.recordRun({ id: 'bad-input', outcome: 'rejected', expectRejection: true, memorySamples: [memory], postDispose: memory });
   const snapshot = metrics.snapshot();
   const limits = { ...thresholds, minRuns: 1, minAssertions: 1 };
   const gates = evaluateQualityThresholds(snapshot, limits);
@@ -141,6 +155,7 @@ test('each blocking KPI fails independently, duration remains advisory and absta
   assert.match(formatMarkdown({ snapshot, thresholds: limits, gates }), /解析所要時間.*FAIL \(advisory\)/);
   for (const [key, change] of [
     ['crashRate', { crashRate: 1 }], ['completionRate', { completionRate: 0 }],
+    ['completionRate', { supportedCompletionRate: null }], ['completionRate', { expectedRejectionRate: null }],
     ['memoryUsageBytes', { memoryUsageBytes: { peakBytes: limits.maxPeakBytes + 1, postDisposeRetainedBytes: 0 } }],
     ['memoryUsageBytes', { memoryUsageBytes: { peakBytes: 1, postDisposeRetainedBytes: null } }],
     ['misjudgmentRate', { misjudgmentRate: 1 }], ['misjudgmentRate', { unknownRate: 1, coverageRate: 0 }],
@@ -169,7 +184,16 @@ test('CLI runs the fixed corpus, exports JSON and exits nonzero on a real memory
     assert.equal(baseline.checks.memoryUsageBytes.pass, true);
     assert.equal(baseline.checks.crashRate.pass, true);
     assert.equal(baseline.checks.misjudgmentRate.pass, true);
-    assert.equal(baseline.checks.completionRate.pass, s.completedRuns === s.validRuns);
+    assert.equal(baseline.checks.completionRate.pass, true);
+    assert.equal(baseline.pass, true);
+    assert.equal(s.supportedRuns, 3);
+    assert.equal(s.supportedCompletedRuns, 3);
+    assert.equal(s.supportedCompletionRate, 1);
+    assert.deepEqual(s.runs.filter(r => r.supported).map(r => r.id), ['macho-arm64', 'large-macho', 'cxx-holdout']);
+    assert.ok(s.completionRate >= 0.6);
+    const markdown = formatMarkdown({ snapshot: s, thresholds, gates: baseline });
+    assert.match(markdown, /CI floor 60\.00%, overall target 100\.00% \(advisory\)/);
+    assert.match(markdown, /Supported ARM64 completion 3\/3/);
     assert.equal(s.totalRuns, 7);
     assert.equal(s.crashedRuns, 0);
     assert.equal(s.validRuns, 5);
@@ -221,15 +245,18 @@ test('REG-QUALITY-OBSERVER: unavailable logging and rejected promises preserve r
   const warn = console.warn;
   const original = new Error('operation');
   try {
-    console.warn = undefined;
-    for (const observer of [() => { throw new Error('observer'); }, async () => { throw new Error('async observer'); }]) {
-      const reporter = createSlowReporter({ thresholdMs: 0, onMeasure: observer, onSlow: observer });
-      assert.equal(reporter.measure('a', () => 1), 1);
-      assert.equal(await reporter.measureAsync('b', async () => 2), 2);
-      assert.throws(() => reporter.measure('c', () => { throw original; }), e => e === original);
-      await assert.rejects(reporter.measureAsync('d', async () => { throw original; }), e => e === original);
+    for (const logger of [undefined, () => { throw new Error('logger'); }]) {
+      console.warn = logger;
+      for (const observer of [() => { throw new Error('observer'); }, async () => { throw new Error('async observer'); }]) {
+        const reporter = createSlowReporter({ thresholdMs: 0, onMeasure: observer, onSlow: observer });
+        assert.equal(reporter.measure('a', () => 1), 1);
+        assert.equal(await reporter.measureAsync('b', async () => 2), 2);
+        assert.throws(() => reporter.measure('c', () => { throw original; }), e => e === original);
+        await assert.rejects(reporter.measureAsync('d', async () => { throw original; }), e => e === original);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(reporter.getWarningFailureCount(), logger ? 8 : 0);
+      }
     }
-    await new Promise(resolve => setImmediate(resolve));
   } finally {
     console.warn = warn;
   }
@@ -248,22 +275,47 @@ test('REG-QUALITY-MEMORY: a missing arena is not zero and cannot hide behind ano
   assert.equal(evaluateQualityThresholds(s, thresholds).checks.memoryUsageBytes.pass, false);
 });
 
-test('REG-QUALITY-DENOMINATOR: rejects cannot mask a valid partial or distort valid p95', () => {
+test('REG-QUALITY-MEMORY: both worker boundaries require real readings even with complete host counters', () => {
   const metrics = createQualityMetrics();
-  for (let id = 1; id <= 5; id++) metrics.recordRun({ id, outcome: 'completed', durationMs: 10 });
-  metrics.recordRun({ id: 'partial', outcome: 'partial', durationMs: 10 });
+  const host = sampleQualityMemory({ trackedCacheBytes: 0, wasmLinearMemoryBytes: 32 }, {});
+  metrics.recordRun({ id: 'lost', outcome: 'partial', memorySamples: [host], postDispose: host,
+    stages: [{ label: 'workerOpen', completed: true }],
+    workerMemory: [{ phase: 'active', workers: { platform: host, legacy: host } },
+      { phase: 'cleanup', workers: { platform: { trackedCacheBytes: 0 } } }] });
+  const s = metrics.snapshot();
+  assert.deepEqual(s.runs[0].memoryUsageBytes.missingCounters, [
+    'cleanup.platform.wasmLinearMemoryBytes', 'cleanup.legacy.trackedCacheBytes', 'cleanup.legacy.wasmLinearMemoryBytes',
+  ]);
+  assert.equal(evaluateQualityThresholds(s, thresholds).checks.memoryUsageBytes.pass, false);
+});
+
+test('REG-QUALITY-DENOMINATOR: enforce independent overall, supported and expected rejection floors', () => {
+  const metrics = createQualityMetrics();
+  const pass = snapshot => evaluateQualityThresholds(snapshot, thresholds).checks.completionRate.pass;
+  for (let id = 1; id <= 3; id++) metrics.recordRun({ id, outcome: 'completed', supported: true, durationMs: 10 });
+  for (let id = 4; id <= 5; id++) metrics.recordRun({ id, outcome: 'partial', durationMs: 10 });
   metrics.recordRun({ id: 'expected', expectRejection: true, outcome: 'rejected', durationMs: 1 });
   const s = metrics.snapshot();
-  assert.equal(s.completionRate, 5 / 6);
+  assert.equal(s.completionRate, 3 / 5);
+  assert.equal(s.supportedCompletionRate, 1);
   assert.equal(s.expectedRejectedRuns, 1);
   assert.equal(s.expectedRejectionRate, 1);
   assert.equal(s.durationByOutcomeMs.valid.min, 10);
   assert.equal(s.durationByOutcomeMs.rejected.max, 1);
   assert.equal(s.analysisDurationMs.min, 1);
-  assert.equal(evaluateQualityThresholds(s, thresholds).checks.completionRate.pass, false);
+  assert.equal(pass(s), true);
+  assert.equal(pass({ ...s, completionRate: 0.59 }), false);
   metrics.recordRun({ id: 'accepted', expectRejection: true, outcome: 'completed', durationMs: 30 });
-  assert.equal(metrics.snapshot().completionRate, 5 / 6);
+  assert.equal(metrics.snapshot().completionRate, 3 / 5);
   assert.equal(metrics.snapshot().expectedRejectionRate, 0.5);
+  assert.equal(pass(metrics.snapshot()), false);
+  const swapped = createQualityMetrics();
+  for (const row of s.runs) {
+    swapped.recordRun({ ...row, outcome: row.id === '1' ? 'partial' : row.id === '4' ? 'completed' : row.outcome });
+  }
+  assert.equal(swapped.snapshot().completionRate, 3 / 5);
+  assert.equal(swapped.snapshot().supportedCompletionRate, 2 / 3);
+  assert.equal(pass(swapped.snapshot()), false);
 });
 
 test('REG-QUALITY-RETURN: only executable accesses in the update sum count', () => {
@@ -273,6 +325,7 @@ test('REG-QUALITY-RETURN: only executable accesses in the update sum count', () 
   for (const body of [
     'return 0; /* this->field_0x8 + (uint32_t)a2 + this->field_0xC */',
     'return 0; // ' + sum + '\n', 'return "' + sum + '";',
+    '// hidden \\\nreturn ' + sum + ';\n', '// hidden \\\r\nreturn ' + sum + ';\r\n',
     'return this->field_0x8 - a2 + this->field_0xC;', 'return this->field_0x8 + this->field_0xC;',
   ]) {
     assert.equal(check(body)['decompiler:health'], false);
@@ -281,6 +334,34 @@ test('REG-QUALITY-RETURN: only executable accesses in the update sum count', () 
 });
 
 const inject = source => ['--import', 'data:text/javascript,' + encodeURIComponent(source)];
+
+test('REG-QUALITY-WORKER: fatal OOM and transport errors in ELF discovery survive product error handling', async () => {
+  const fixture = [...corpus()].find(f => f.id === 'elf-x64');
+  const transport = new URL('../public-benchmark/node-worker.mjs', tool).href;
+  for (const [category, type, event] of [
+    ['oom_budget', 'message', { data: { t: 'fatal', error: 'out of memory' } }],
+    ['worker_crash', 'error', { message: 'transport failed' }],
+  ]) {
+    const run = await superviseCase(fixture, inject(`
+      import { ProductNodeWorker } from '${transport}';
+      const post = ProductNodeWorker.prototype.postMessage;
+      ProductNodeWorker.prototype.postMessage = function(message, transfer) {
+        if (message.t === 'guessFunctions') return this.emit('${type}', ${JSON.stringify(event)});
+        return post.call(this, message, transfer);
+      };
+    `));
+    assert.equal(run.crashCategory, category);
+    assert.equal(run.outcome, 'failed');
+    assert.ok(run.stages.some(stage => stage.label === 'functionDiscovery'));
+    assert.deepEqual(run.workerMemory, []);
+    const metrics = createQualityMetrics();
+    metrics.recordRun(run);
+    const s = metrics.snapshot();
+    assert.ok(s.runs[0].memoryUsageBytes.missingCounters.includes('active.platform.wasmLinearMemoryBytes'));
+    assert.equal(s.memoryUsageBytes.missingCounterRuns, 1);
+    assert.equal(evaluateQualityThresholds(s, thresholds).checks.memoryUsageBytes.pass, false);
+  }
+});
 
 test('REG-QUALITY-EXIT: a fatal process exit and OOM still contribute to the scorecard', async () => {
   const fixture = corpus().next().value;

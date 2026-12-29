@@ -15,14 +15,19 @@ function readClockMs() {
 
 export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow = null, onMeasure = null } = {}) {
   const reports = [];
+  let warningFailures = 0;
   const limit = Number.isFinite(thresholdMs) && thresholdMs >= 0 ? thresholdMs : 50;
   const cap = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 200;
 
   // REG-QUALITY-OBSERVER (quality.test.mjs). Neither a thrown observer
   // nor its rejected promise may replace the original result or error.
   function observerError(error) {
-    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-      console.warn('[slow-report] observer error:', error);
+    try {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[slow-report] observer error:', error);
+      }
+    } catch {
+      warningFailures += 1;
     }
   }
 
@@ -76,8 +81,12 @@ export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow 
     getReports() {
       return reports.slice();
     },
+    getWarningFailureCount() {
+      return warningFailures;
+    },
     clear() {
       reports.length = 0;
+      warningFailures = 0;
     },
   };
 }

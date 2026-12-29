@@ -38,7 +38,7 @@ async function runCase(fixture) {
     stages.push(stage);
     sample();
   } });
-  const run = { stages, actual, certainty, engines, sample, incompleteStages };
+  const run = { stages, actual, certainty, engines, sample, incompleteStages, startedWorkers: [], workerCrash: null };
   let outcome = 'failed', crashCategory = null, opening = false;
   let verified = true;
   const started = performance.now();
@@ -72,20 +72,24 @@ async function runCase(fixture) {
       incompleteStages.push(error.domain ?? 'wasm');
       outcome = 'partial';
     } else {
-      crashCategory = classifyQualityCrash(error);
+      crashCategory = run.workerCrash ?? classifyQualityCrash(error);
       console.error(id, crashCategory, error);
     }
   } finally {
     source.clear();
   }
   const durationMs = performance.now() - started;
+  if (run.workerCrash) {
+    outcome = 'failed';
+    crashCategory = run.workerCrash;
+  }
   const engine = combineEngines({ main: readEngine(), ...engines }, requiredWasm, verified);
   if (!engine.verified) {
     incompleteStages.push('engine');
     if (outcome === 'completed') outcome = 'partial';
   }
   return { outcome, crashCategory, durationMs, stages, memorySamples, postDispose: sample('disposed'),
-    workerMemory, engine, incompleteStages, actual, certainty };
+    startedWorkers: run.startedWorkers, workerMemory, engine, incompleteStages, actual, certainty };
 }
 
 process.once('message', async fixture => {
