@@ -1,3 +1,4 @@
+import { fail, nonEmpty as requiredString } from '../validation.js';
 import { canonicalAddress, deepFreeze, isLightweightIdentityActive, jsonSafe, stableStringify, validateCanonicalIdentityNumbers } from './index.js';
 
 export const ORIGIN_SCHEMA_VERSION = 1;
@@ -28,7 +29,6 @@ const CANONICAL_LIST_DATA = new Map();
 const LIST_ELEMENT_IDENTITIES = new WeakMap();
 let canonicalListDataUnits = 0, nextListElementIdentity = 0;
 
-function fail(code) { throw new TypeError(code); }
 function arrayList(values, code) {
   if (values == null) return [];
   if (!Array.isArray(values)) fail(code);
@@ -49,12 +49,6 @@ function stringList(values, code) {
 function stringValue(value, code) {
   if (typeof value !== 'string') fail(code);
   return value;
-}
-function requiredString(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
 }
 function compareCanonicalText(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -313,7 +307,7 @@ function fastUniqueStrings(values) {
   return [...new Set(values)];
 }
 
-function fastMergeStrings(origins, field) {
+function fastMergeUnique(origins, field) {
   let first = null;
   let count = 0;
   for (let i = 0; i < origins.length; i += 1) {
@@ -371,26 +365,6 @@ function fastMergeRanges(origins, field) {
   const out = [...byKey.values()];
   if (out.length > 1) out.sort((a, b) => compareCanonicalText(a.start, b.start) || compareCanonicalText(a.end, b.end));
   return out;
-}
-
-function fastMergeRefs(origins, field) {
-  let first = null;
-  let count = 0;
-  for (let i = 0; i < origins.length; i += 1) {
-    const list = origins[i][field];
-    if (list && list.length > 0) {
-      if (count === 0) first = list;
-      count += 1;
-    }
-  }
-  if (count === 0) return EMPTY_LIST;
-  if (count === 1) return first;
-  const set = new Set();
-  for (let i = 0; i < origins.length; i += 1) {
-    const list = origins[i][field];
-    for (let j = 0; j < list.length; j += 1) set.add(list[j]);
-  }
-  return [...set];
 }
 
 export function createTransformRecord(input = {}) {
@@ -506,11 +480,11 @@ export function mergeOriginSets(...sets) {
       schemaVersion: ORIGIN_SCHEMA_VERSION,
       byteRanges: fastMergeRanges(normalized, 'byteRanges'),
       virtualRanges: fastMergeRanges(normalized, 'virtualRanges'),
-      instructionIds: fastMergeStrings(normalized, 'instructionIds'),
-      operationIds: fastMergeStrings(normalized, 'operationIds'),
-      sourceLocations: fastMergeRefs(normalized, 'sourceLocations'),
-      parentEntityIds: fastMergeStrings(normalized, 'parentEntityIds'),
-      transforms: fastMergeRefs(normalized, 'transforms'),
+      instructionIds: fastMergeUnique(normalized, 'instructionIds'),
+      operationIds: fastMergeUnique(normalized, 'operationIds'),
+      sourceLocations: fastMergeUnique(normalized, 'sourceLocations'),
+      parentEntityIds: fastMergeUnique(normalized, 'parentEntityIds'),
+      transforms: fastMergeUnique(normalized, 'transforms'),
     };
     LIGHTWEIGHT_ORIGIN_SETS.add(out);
     return out;

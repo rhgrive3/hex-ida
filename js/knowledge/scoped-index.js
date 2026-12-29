@@ -5,11 +5,10 @@ import { FunctionMatchIndex } from '../recognition/matcher.js';
 import { createMatchBudget } from '../recognition/match-budget.js';
 import { coarseTokens, FUNCTION_FINGERPRINT_VERSION, FUNCTION_FINGERPRINT_COMPARISON_VERSION } from '../fingerprint/index.js';
 import { snapshotContractData, exactInteger, exactString, stringSet, contractFail } from '../core/identity/structured.js';
-import { stableDigest, stableStringify, lossyTypeWitness, deepFreeze } from '../core/identity/index.js';
+import { stableStringify, deepFreeze, typedValueDigest as digest } from '../core/identity/index.js';
 import { assertScopedAnalysisWork } from '../core/budgets/scoped-work.js';
 const OWNERS = new WeakMap(), MAX_CACHE = 32, TTL_MS = 60000;
 const now = () => globalThis.performance?.now?.() ?? Date.now();
-const digest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 const VERSION = 'knowledge-scoped-index/v1';
 export function invalidateScopedKnowledgeIndex(owner) { OWNERS.delete(owner); }
 function ownerState(owner) {

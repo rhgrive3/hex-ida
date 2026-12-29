@@ -1,4 +1,4 @@
-import { hasMessageSend } from './ida-style-lex.js';
+import { hasMessageSend, matchParenBackward, matchParenQuoted as matchParen, stripOuterParens as stripParens } from './ida-style-lex.js';
 import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 import { rewritePointersWasm } from './ida-pointers-wasm-bridge.js';
 /*
@@ -354,15 +354,36 @@ function varRe(kind, name, build) {
   return re;
 }
 
+const pointerStepPattern = (e) => new RegExp(String.raw`^${e}\s*([-+])=\s*(.+);$`);
+const pointerIncDecPattern = (e) => new RegExp(String.raw`^(?:(?:\+\+|--)\s*${e}|${e}\s*(?:\+\+|--));$`);
+const pointerAssignPattern = (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`);
+const pointerIndexPattern = (e) => new RegExp(`\\[[^\\]]*\\b${e}\\b[^\\]]*\\]`);
+
+function pointerConditionPatterns(X) {
+  const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
+  const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
+  const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
+  const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
+  return { nullCmp1, nullCmp2, boolNot, condBare };
+}
+
+function coverPointerConditions(code, { nullCmp1, nullCmp2, boolNot, condBare }, covered, scanZero = code.includes('0')) {
+  if (scanZero) {
+    for (const m of code.matchAll(nullCmp1)) covered.add(m.index + m[1].length);
+    for (const m of code.matchAll(nullCmp2)) covered.add(m.index + m[1].length);
+  }
+  if (code.includes('!')) {
+    for (const m of code.matchAll(boolNot)) covered.add(m.index + m[1].length);
+  }
+  if (code.includes('if') || code.includes('while')) {
+    for (const m of code.matchAll(condBare)) covered.add(m.index + m[1].length);
+  }
+}
+
 function findSigParamParens(code) {
   const close = code.lastIndexOf(')');
   if (close < 0) return null;
-  let depth = 0;
-  let open = -1;
-  for (let i = close; i >= 0; i--) {
-    if (code[i] === ')') depth++;
-    else if (code[i] === '(' && --depth === 0) { open = i; break; }
-  }
+  const open = matchParenBackward(code, close);
   return open >= 0 ? { open, close } : null;
 }
 
@@ -450,23 +471,6 @@ function isByteElem(t) {
   return DEREF_INT_WIDTH.get(elemType(t)) === 1;
 }
 
-function matchParen(s, open) {
-  let depth = 0;
-  let quote = null;
-  for (let i = open; i < s.length; i++) {
-    const c = s[i];
-    if (quote) {
-      if (c === '\\') { i++; continue; }
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === '(') depth++;
-    else if (c === ')' && --depth === 0) return i;
-  }
-  return -1;
-}
-
 function splitTop(s, sep) {
   const out = [];
   let depth = 0;
@@ -492,11 +496,7 @@ function splitTop(s, sep) {
 }
 
 function stripOuterParens(s) {
-  let t = s.trim();
-  while (t.startsWith('(') && matchParen(t, 0) === t.length - 1) {
-    t = t.slice(1, -1).trim();
-  }
-  return t;
+  return stripParens(s, matchParen);
 }
 
 function parseIntLiteral(s) {
@@ -3406,14 +3406,11 @@ export function rewritePointers(recs, options = {}) {
         return;
       }
     }
-    const stepRe = varRe('step', X, (e) => new RegExp(String.raw`^${e}\s*([-+])=\s*(.+);$`));
-    const incDecRe = varRe('incDec', X, (e) => new RegExp(String.raw`^(?:(?:\+\+|--)\s*${e}|${e}\s*(?:\+\+|--));$`));
-    const assignRe = varRe('assign', X, (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`));
+    const stepRe = varRe('step', X, pointerStepPattern);
+    const incDecRe = varRe('incDec', X, pointerIncDecPattern);
+    const assignRe = varRe('assign', X, pointerAssignPattern);
     const returnRe = varRe('ret', X, (e) => new RegExp(String.raw`^return\s+${e};$`));
-    const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
-    const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
-    const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
-    const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
+    const conditionPatterns = pointerConditionPatterns(X);
     const ptrCmpL = varRe('ptrCmpL', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|&&|\|\||(?<![=!<>])=)\s*)${e}\b\s*(==|!=|<|<=|>|>=)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?=\s*(?:[),?:;]|&&|\|\||$))`, 'g'));
     const ptrCmpR = varRe('ptrCmpR', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|&&|\|\||(?<![=!<>])=)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|<|<=|>|>=)\s*)${e}\b(?=\s*(?:[),?:;]|&&|\|\||$))`, 'g'));
     const mapFailCmp = varRe('mapFailCmp', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|&&|\|\|)\s*)${e}\b(?:\s*[!=]=\s*-1ULL\b|\s*\+\s*1\s*[!=]=\s*0\b)`, 'g'));
@@ -3794,16 +3791,7 @@ export function rewritePointers(recs, options = {}) {
       }
 
       // 6. Null and MAP_FAILED comparisons: `X == 0`, `X != 0`, `X != -1ULL`, `!X`, `if ( X )`, `while ( X )`
-      if (code.includes('0')) {
-        for (const m of code.matchAll(nullCmp1)) covered.add(m.index + m[1].length);
-        for (const m of code.matchAll(nullCmp2)) covered.add(m.index + m[1].length);
-      }
-      if (code.includes('!')) {
-        for (const m of code.matchAll(boolNot)) covered.add(m.index + m[1].length);
-      }
-      if (code.includes('if') || code.includes('while')) {
-        for (const m of code.matchAll(condBare)) covered.add(m.index + m[1].length);
-      }
+      coverPointerConditions(code, conditionPatterns, covered);
       if (code.includes('-1ULL') || code.includes('+ 1')) {
         for (const m of code.matchAll(mapFailCmp)) covered.add(m.index + m[1].length);
       }
@@ -3958,14 +3946,7 @@ export function rewritePointers(recs, options = {}) {
 
   const collectNullAndCondMatchCount = (code, X) => {
     const matched = new Set();
-    const n1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
-    const n2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
-    const bn = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
-    const cb = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
-    for (const m of code.matchAll(n1)) matched.add(m.index + m[1].length);
-    for (const m of code.matchAll(n2)) matched.add(m.index + m[1].length);
-    if (code.includes('!')) for (const m of code.matchAll(bn)) matched.add(m.index + m[1].length);
-    if (code.includes('if') || code.includes('while')) for (const m of code.matchAll(cb)) matched.add(m.index + m[1].length);
+    coverPointerConditions(code, pointerConditionPatterns(X), matched, true);
     return matched.size;
   };
 
@@ -3980,7 +3961,7 @@ export function rewritePointers(recs, options = {}) {
     }
 
     let holdsSrc = !!(dstCand.declIdx >= 0 && dstCand.init != null && containsIdent(dstCand.init, srcName));
-    const assignRe = varRe('assign', dstName, (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`));
+    const assignRe = varRe('assign', dstName, pointerAssignPattern);
     const frames = [];
     const lframes = [];
     let braceDepth = 0;
@@ -4565,7 +4546,7 @@ export function rewritePointers(recs, options = {}) {
     const hasPlus = joinedBody.includes('+');
     for (const name of [...promoted.keys()]) {
       if (!promoted.has(name)) continue;
-      if (hasBracket && varRe('bracket', name, (e) => new RegExp(`\\[[^\\]]*\\b${e}\\b[^\\]]*\\]`)).test(joinedBody)) {
+      if (hasBracket && varRe('bracket', name, pointerIndexPattern).test(joinedBody)) {
         promoted.delete(name);
         continue;
       }
@@ -4593,8 +4574,8 @@ export function rewritePointers(recs, options = {}) {
     const promotedStepRe = new Map();
     const promotedIncDecRe = new Map();
     for (const [X] of promoted) {
-      promotedStepRe.set(X, varRe('step', X, (e) => new RegExp(String.raw`^${e}\s*([-+])=\s*(.+);$`)));
-      promotedIncDecRe.set(X, varRe('incDec', X, (e) => new RegExp(String.raw`^(?:(?:\+\+|--)\s*${e}|${e}\s*(?:\+\+|--));$`)));
+      promotedStepRe.set(X, varRe('step', X, pointerStepPattern));
+      promotedIncDecRe.set(X, varRe('incDec', X, pointerIncDecPattern));
     }
     for (const idx of bodyIndices) {
       let code = outRecs[idx].code;
@@ -5016,7 +4997,7 @@ export function rewritePointers(recs, options = {}) {
           `\\(\\s*(?:(?:unsigned|signed)\\s+)?(?:int|short|char|_DWORD|_WORD|_BYTE|__int32|__int16|__int8|uint32_t|int32_t)\\s*\\)\\s*${e}\\b`,
         )).test(bodyText)) return true;
         // Used as an array subscript (`arr[v]`) or added to another pointer variable (`ptr + v` / `v + ptr`)
-        if (bodyHasBracket && varRe('bracket', vName, (e) => new RegExp(`\\[[^\\]]*\\b${e}\\b[^\\]]*\\]`)).test(bodyText)) return true;
+        if (bodyHasBracket && varRe('bracket', vName, pointerIndexPattern).test(bodyText)) return true;
         if (bodyHasPlus && allPtrNamesArr.length > 0) {
           const otherPtrs = allPtrNamesArr.filter((pn) => pn !== vName);
           if (otherPtrs.length > 0) {
@@ -5612,10 +5593,7 @@ export function rewritePointers(recs, options = {}) {
         const derefOffsets = [];
         let ok = true;
         let derefCount = 0;
-        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
-        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
-        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
-        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
+        const conditionPatterns = pointerConditionPatterns(X);
         for (const bi of bodyIndices) {
           const code = outRecs[bi].code;
           if (!code.includes(X)) continue;
@@ -5638,16 +5616,7 @@ export function rewritePointers(recs, options = {}) {
             covered.add(inner[0]);
           }
           if (!ok) break;
-          if (code.includes('0')) {
-            for (const m of code.matchAll(nullCmp1)) covered.add(m.index + m[1].length);
-            for (const m of code.matchAll(nullCmp2)) covered.add(m.index + m[1].length);
-          }
-          if (code.includes('!')) {
-            for (const m of code.matchAll(boolNot)) covered.add(m.index + m[1].length);
-          }
-          if (code.includes('if') || code.includes('while')) {
-            for (const m of code.matchAll(condBare)) covered.add(m.index + m[1].length);
-          }
+          coverPointerConditions(code, conditionPatterns, covered);
           if (covered.size !== pos.length) { ok = false; break; }
         }
         if (!ok || derefCount === 0 || derefElems.size !== 1) continue;
@@ -5701,9 +5670,9 @@ export function rewritePointers(recs, options = {}) {
       let hasStep = false;
       let hasConflict = false;
       let allCovered = true;
-      const stepRe = varRe('step', pname, (e) => new RegExp(String.raw`^${e}\s*([-+])=\s*(.+);$`));
-      const assignRe = varRe('assign', pname, (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`));
-      const incDecRe = varRe('incdec', pname, (e) => new RegExp(String.raw`^(?:(?:\+\+|--)\s*${e}|${e}\s*(?:\+\+|--));$`));
+      const stepRe = varRe('step', pname, pointerStepPattern);
+      const assignRe = varRe('assign', pname, pointerAssignPattern);
+      const incDecRe = varRe('incdec', pname, pointerIncDecPattern);
       const addrOfRe = varRe('addr', pname, (e) => new RegExp(String.raw`&\s*${e}\b`));
       const nullCmp1 = varRe('nc1', pname, (e) => new RegExp(String.raw`\b(${e})\s*(?:==|!=)\s*(?:0|NULL)\b`, 'g'));
       const nullCmp2 = varRe('nc2', pname, (e) => new RegExp(String.raw`\b(?:0|NULL)\s*(?:==|!=)\s*(${e})\b`, 'g'));

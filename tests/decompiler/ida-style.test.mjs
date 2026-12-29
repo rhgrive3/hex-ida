@@ -1731,3 +1731,45 @@ test('#10223: negated FP pointer comparisons with integer bounds preserve unorde
     if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
   }
 });
+
+test('IDA lexical scans distinguish complete groups, quoted delimiters and identifiers', async () => {
+  const lex = await import('../../js/decompiler/ida-style-lex.js');
+  assert.equal(lex.stripOuterParens(' (( (a) + (b) )) '), '(a) + (b)');
+  assert.equal(lex.stripOuterParens('((x)'), '((x)');
+  assert.equal(lex.stripOuterParens('(x))'), '(x))');
+  assert.equal(lex.stripOuterParens('(f)(x)'), '(f)(x)');
+  assert.equal(lex.matchParenBackward('x(y(z))', 6), 1);
+  assert.equal(lex.matchParenBackward('x(y))', 4), -1);
+  const raw = '(")", (x))';
+  assert.equal(lex.matchParen(raw, 0), 2);
+  assert.equal(lex.matchParenQuoted(raw, 0), raw.length - 1);
+  assert.equal(lex.matchParenQuoted('("unterminated)', 0), -1);
+  assert.equal(lex.containsIdentToken('v1 + v_ + _v', 'v'), false);
+  assert.equal(lex.containsIdentToken('v1 + (v)', 'v'), true);
+  assert.equal(lex.containsIdentToken('v1', ''), false);
+});
+
+test('JS display and re-executable cast passes match 12a004e0 for the same inputs', () => {
+  const opts = { _engine: 'js', ptrArrayPass: false };
+  const cases = [
+    [
+      'uint32_t sum(uint32_t x, uint32_t y)\n{\n    uint32_t a = (uint32_t)((x + y));\n    return (uint32_t)((a << 2));\n}',
+      'unsigned int sum(unsigned int x, unsigned int y)\n{\n    unsigned int a = x + y;\n\n    return a << 2;\n}',
+      'uint32_t sum(uint32_t x, uint32_t y)\n{\n    uint32_t a = x + y;\n\n    return a << 2;\n}',
+    ],
+    [
+      'uint64_t add(uint64_t x, uint64_t y)\n{\n    uint64_t z = (uint64_t)(x * y);\n    return (uint64_t)(z + 1ULL);\n}',
+      'unsigned __int64 add(unsigned __int64 x, unsigned __int64 y)\n{\n    unsigned __int64 z = x * y;\n\n    return z + 1;\n}',
+      'uint64_t add(uint64_t x, uint64_t y)\n{\n    uint64_t z = x * y;\n\n    return z + 1ULL;\n}',
+    ],
+    [
+      'uint64_t copy(uint64_t ptr, uint64_t src, uint32_t n)\n{\n    memcpy((void *)ptr, (const void *)src, (size_t)((n * 2)));\n    return ptr;\n}',
+      'void *copy(void *ptr, void *src, unsigned int n)\n{\n    memcpy(ptr, src, n * 2);\n    return ptr;\n}',
+      '#include <string.h>\nuint64_t copy(uint64_t ptr, uint64_t src, uint32_t n)\n{\n    memcpy((void *)ptr, (const void *)src, n * 2);\n    return ptr;\n}',
+    ],
+  ];
+  for (const [source, display, reexecutable] of cases) {
+    assert.deepEqual(idaStyleText(source, opts), { code: display, applied: true });
+    assert.deepEqual(liftReexecutableText(source, opts), { code: reexecutable, applied: true });
+  }
+});

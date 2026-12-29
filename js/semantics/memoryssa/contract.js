@@ -1,3 +1,4 @@
+import { fail, object, array, nonEmpty, positiveInteger, assertAllowedKeys } from '../../core/validation.js';
 import { canonicalAddress, deepFreeze, jsonSafe, normalizeIdentity, stableStringify } from '../../core/identity/index.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 import { analyzeSemanticDominance, dominatesBlock } from '../cfg/index.js';
@@ -33,8 +34,6 @@ const ALIAS_SET = new Set(MEMORY_SSA_ALIAS_RELATIONS);
 const REGION_SET = new Set(MEMORY_REGION_KINDS);
 const DEF_SET = new Set(MEMORY_SSA_DEFINITION_KINDS);
 
-function fail(code) { throw new TypeError(code); }
-
 export class MemorySsaBudgetError extends TypeError {
   constructor(code) {
     super(code);
@@ -45,31 +44,9 @@ export class MemorySsaBudgetError extends TypeError {
 }
 
 function budgetFail(code) { throw new MemorySsaBudgetError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-
 function deadlineInteger(value, code) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) fail(code);
   return value;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
-function assertAllowedKeys(input, allowed, code) {
-  for (const key of Object.keys(input)) if (!allowed.has(key)) fail(`${code}:${key}`);
 }
 function requiredOrigin(input, code) {
   if (!Object.hasOwn(input, 'origin')) fail(code);

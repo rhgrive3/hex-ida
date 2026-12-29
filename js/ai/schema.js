@@ -153,3 +153,13 @@ export class AIError extends Error {
     this.details = details;
   }
 }
+
+// Only the external turn deadline is a budget error. Provider-local timers
+// remain model timeouts (#4451, issue-4451-ai-transport-timeout-reason.test.mjs).
+export function aiInterruptionError(reason) {
+  const timedOut = reason === 'timeout';
+  return new AIError(
+    timedOut ? 'budget_exhausted' : 'cancelled',
+    timedOut ? 'The AI investigation timed out.' : 'AI investigation was cancelled.',
+  );
+}

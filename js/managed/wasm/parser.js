@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 // WASM parser public boundary regression guard for #1113.
 // The core parser preserves the decoded function body. This wrapper rejects
 // any body whose outer function expression is not terminated by `end` (0x0b).
@@ -10,8 +11,6 @@ export {
 } from './parser-core.js';
 
 import { parseWasm as parseWasmCore } from './parser-core.js';
-
-function fail(code) { throw new TypeError(code); }
 
 const CONST_RESULT_TYPES = new Map([
   [0x41, 0x7f], // i32.const -> i32

@@ -1,19 +1,10 @@
+import { fail } from '../../core/validation.js';
+import { normalizeManagedBytes } from '../shared/bytes.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
 
-function fail(code) { throw new TypeError(code); }
-
-function normalizeWasmBytes(bytes) {
-  if (!bytes) return null;
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
-  return null;
-}
-
 export function probeWasm(bytes) {
-  const u8 = normalizeWasmBytes(bytes);
+  const u8 = normalizeManagedBytes(bytes);
   if (!u8 || u8.length < 8) return { supported: false, confidence: 0, reason: 'too-small' };
   if (u8[0] === 0x00 && u8[1] === 0x61 && u8[2] === 0x73 && u8[3] === 0x6d) {
     const version = (u8[4] | (u8[5] << 8) | (u8[6] << 16) | (u8[7] << 24)) >>> 0;
@@ -165,7 +156,7 @@ function validateFunctionExpression(bytecode,dataCount=null,heapTypeIndices=null
 
 export function parseWasm(bytes,options={}){
   const probe=probeWasm(bytes);if(!probe.supported)fail(probe.reason === 'unsupported-version' ? 'wasm-unsupported-version' : 'wasm-unsupported-binary');if(probe.formatVersion!=='1')fail('wasm-unsupported-version');
-  const u8=normalizeWasmBytes(bytes);if(!u8)fail('wasm-unsupported-binary');let pos=8;
+  const u8=normalizeManagedBytes(bytes);if(!u8)fail('wasm-unsupported-binary');let pos=8;
   const sections=[],types=[],imports=[],importedFunctions=[],importedTables=[],importedMemories=[],importedGlobals=[],functions=[],tables=[],memories=[],globals=[],exports=[],elements=[],codeBodies=[],dataSegments=[],customSections=[],heapTypeIndices=[];let startFunction=null,dataCount=null,moduleLocals=0;
   const budget=createWasmParseBudget(options);
   const seenSections=new Set();let lastStandardSectionOrder=0;

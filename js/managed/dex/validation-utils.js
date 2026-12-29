@@ -1,6 +1,6 @@
-export function fail(code) {
-  throw new TypeError(code);
-}
+import { fail } from '../../core/validation.js';
+
+export { fail };
 
 export function checkedRange(limit, offset, size, code) {
   if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(size)

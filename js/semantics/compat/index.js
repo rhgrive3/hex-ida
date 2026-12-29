@@ -1,3 +1,4 @@
+import { fail, object, array, nonEmpty } from '../../core/validation.js';
 import {
   canonicalAddress,
   createBlockId,
@@ -310,21 +311,6 @@ function sealRegisterStateBindings(projected, ir, ssa, context) {
   } catch { /* Missing bounded producer observation never authorizes state effects. */ }
 }
 
-function fail(code) { throw new TypeError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
 function assertNotAborted(options) {
   if (options?.signal?.aborted) {
     const error = new Error('semantic-v2-integration-cancelled');

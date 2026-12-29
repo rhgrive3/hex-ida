@@ -215,6 +215,28 @@ test('copied typed metadata cannot issue records, canonical values or rendered d
   }
 });
 
+test('typed transitions consume unique IR or SSA definitions and retain just their call', () => {
+  const f = fixture();
+  const map = buildRenderProvenance({ result:{ ir:f.ir, lines:[] }, snapshotId:'typed' });
+  const call = `ir:${f.call.id}`;
+  const value = `ssa:def:${f.call.dst.id}`;
+  const check = (consumedRefs, producedRefs) => {
+    const changed = structuredClone(map);
+    const record = changed.ledger.find(item => item.kind === 'typed-call-result');
+    Object.assign(record.typedCallResultTransition, { consumedRefs, producedRefs });
+    return validateRenderProvenance(changed).reasons;
+  };
+  assert.deepEqual(check([call, value], [call]), []);
+  for (const [inputs, outputs] of [
+    [null, [call]], [[], [call]], [[value], [call]], [[call, call], [call]],
+    [[call, 'ssa:use:1'], [call]], [[call, 'ssa:def:'], [call]], [[call, 1], [call]],
+    [[call], null], [[call], []], [[call], [call, call]], [[call, value], [value]],
+    [[call, 'ir:extra'], [call, 'ir:extra']],
+  ]) {
+    assert.deepEqual(check(inputs, outputs), ['invalid-typed-call-result-history']);
+  }
+});
+
 test('typed result directory observes every value beyond the candidate-list bound', () => {
   const f = fixture({ mutate:ir => { while (ir.values.length < 600) ir.values.push({ id:ir.values.length, reg:null, def:null }); } });
   assert.ok(readFacadeTypedResultHistory(f.ir));

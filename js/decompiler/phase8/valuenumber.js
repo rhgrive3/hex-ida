@@ -19,7 +19,7 @@
  * reuse costs readability; a wrong reuse is a wrong program.
  */
 
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { createPassDescriptor, createPassResult, passAborted } from './contract.js';
 import { analysisIdentityMatches, canonicalAnalysisIdentity } from './analysis-identity.js';
 import { readonlyMap, frozenEntries } from './readonly-map.js';
 
@@ -427,11 +427,6 @@ export function runGvnPass(context = {}, budget = {}, area = null) {
     return number == null ? null : `vn:${number}`;
   };
 
-  const abortedNow = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
-
   for (const value of values) if (value.def == null) preNumber(value);
 
   let budgetExhausted = false;
@@ -445,7 +440,7 @@ export function runGvnPass(context = {}, budget = {}, area = null) {
       if (produced != null) singleton(produced, 'phi values are not numbered');
     }
     for (const instruction of block.insts ?? []) {
-      if (abortedNow()) { budgetExhausted = true; break; }
+      if (passAborted(budget)) { budgetExhausted = true; break; }
       const produced = instruction?.dst;
       if (produced == null) continue;
 

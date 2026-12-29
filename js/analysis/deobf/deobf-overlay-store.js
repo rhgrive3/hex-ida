@@ -1,3 +1,4 @@
+import { toVaKey } from '../../core/address.js';
 // Non-destructive Deobfuscation Overlay Store (§19.3 / §13.2).
 // INV-005: ZERO direct imports from js/targets/architecture/ or js/targets/abi/.
 
@@ -15,19 +16,6 @@ export const DEOBF_RECORD_KIND = Object.freeze({
   EMU_TABLE: 5,
   EMU_RAW: 6,
 });
-
-function toVaKey(va) {
-  if (typeof va === 'bigint') return `0x${va.toString(16)}`;
-  if (typeof va === 'number' && Number.isFinite(va)) return `0x${BigInt(Math.trunc(va)).toString(16)}`;
-  if (typeof va === 'string') {
-    const trimmed = va.trim();
-    if (/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(trimmed)) {
-      return `0x${BigInt(trimmed).toString(16)}`;
-    }
-    return trimmed.toLowerCase();
-  }
-  return String(va);
-}
 
 export function priorityForSource(source, partialRun = false) {
   if (source === 'mini_arm64_emu' || source === 'emu') {

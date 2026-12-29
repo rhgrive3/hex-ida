@@ -1,4 +1,5 @@
 // @ts-check
+import { capturePanelFile } from './binary-snapshot.js';
 import { bindUnrealMethods } from '../../metadata/unreal-bindings.js';
 import { layoutButton } from './engine-layouts.js';
 import { Sheet, el, list, tapRow, noteBox, para, codeBlock, button, copyText } from '../../ui.js';
@@ -11,9 +12,7 @@ export function metadataRow(app, slice, kind) {
   const apple = kind === 'entitlements';
   const title = apple ? pick('Entitlements 抽出', 'Extract entitlements')
     : pick('Unreal メタデータ復元', 'Recover Unreal metadata');
-  const file = app.store.get('file');
-  const epoch = app.backend?.gen;
-  const current = () => app.currentSlice() === slice && app.store.get('file') === file && app.backend?.gen === epoch;
+  const { file, isCurrentFile: current } = capturePanelFile(app, slice);
   return tapRow(title, {
     sub: apple ? pick('コード署名内の XML と DER', 'XML and DER in the code signature')
       : pick('シンボルと /Script/ 文字列から型や関数の候補を探す', 'Find candidate types and functions in symbols and /Script/ paths'),

@@ -1,7 +1,7 @@
+import { fail } from '../../core/validation.js';
+import { readCompressedUnsigned } from './compressed.js';
 import { parseCilMethodSignature } from './call-signature-types.js';
 import { readCilMetadataBlob } from './call-signature-metadata.js';
-
-function fail(code) { throw new TypeError(code); }
 
 const ATTRIBUTE_SCALAR_WIDTHS = new Map([
   [0x02, 1], [0x03, 2], [0x04, 1], [0x05, 1], [0x06, 2], [0x07, 2],
@@ -18,32 +18,12 @@ const CORE_LIBRARY_ENUMS = new Map([
   ['System.Diagnostics.DebuggableAttribute+DebuggingModes', { kind:'enum', elementType:0x08, width:4 }],
 ]);
 
-function readCompressed(bytes, offset, code) {
-  if (!(bytes instanceof Uint8Array) || !Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail(code);
-  const first = bytes[offset];
-  if ((first & 0x80) === 0) return { value:first, next:offset + 1 };
-  if ((first & 0xc0) === 0x80) {
-    if (offset + 1 >= bytes.length) fail(code);
-    const value = ((first & 0x3f) << 8) | bytes[offset + 1];
-    if (value < 0x80) fail(code);
-    return { value, next:offset + 2 };
-  }
-  if ((first & 0xe0) === 0xc0) {
-    if (offset + 3 >= bytes.length) fail(code);
-    const value = ((first & 0x1f) * 0x1000000) + (bytes[offset + 1] << 16)
-      + (bytes[offset + 2] << 8) + bytes[offset + 3];
-    if (value < 0x4000) fail(code);
-    return { value, next:offset + 4 };
-  }
-  fail(code);
-}
-
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 function readSerString(bytes, offset) {
   if (offset >= bytes.length) fail('cil-customattribute-value-invalid');
   if (bytes[offset] === 0xff) return { value:null, next:offset + 1 };
-  const length = readCompressed(bytes, offset, 'cil-customattribute-value-invalid');
+  const length = readCompressedUnsigned(bytes, offset, 'cil-customattribute-value-invalid');
   if (length.value > bytes.length - length.next) fail('cil-customattribute-value-invalid');
   let value;
   try { value = UTF8_FATAL_DECODER.decode(bytes.subarray(length.next, length.next + length.value)); }
@@ -206,7 +186,7 @@ function enumBySerializedName(serializedName, context, cache) {
 
 function skipSignatureModifiers(signature, position) {
   while (signature[position] === 0x1f || signature[position] === 0x20) {
-    const modifier = readCompressed(signature, position + 1, 'cil-customattribute-constructor-signature-invalid');
+    const modifier = readCompressedUnsigned(signature, position + 1, 'cil-customattribute-constructor-signature-invalid');
     position = modifier.next;
   }
   return position;
@@ -221,7 +201,7 @@ function parseSignatureArgumentType(signature, position, context, enumCache, all
   if (elementType === 0x0e) return { type:{ kind:'string' }, next:position };
   if (elementType === 0x1c) return { type:{ kind:'object' }, next:position };
   if (elementType === 0x12 || elementType === 0x11) {
-    const encoded = readCompressed(signature, position, 'cil-customattribute-constructor-signature-invalid');
+    const encoded = readCompressedUnsigned(signature, position, 'cil-customattribute-constructor-signature-invalid');
     const type = typeDefOrRef(encoded.value, context, 'cil-customattribute-constructor-signature-invalid');
     if (elementType === 0x12) {
       if (!isCoreLibraryType(type, 'Type', context)) fail('cil-customattribute-constructor-signature-invalid');
@@ -249,7 +229,7 @@ function constructorArgumentTypes(signatureBytes, context, enumCache) {
     fail('cil-customattribute-constructor-signature-invalid');
   }
   let position = 1;
-  const count = readCompressed(signatureBytes, position, 'cil-customattribute-constructor-signature-invalid');
+  const count = readCompressedUnsigned(signatureBytes, position, 'cil-customattribute-constructor-signature-invalid');
   position = skipSignatureModifiers(signatureBytes, count.next);
   if (signatureBytes[position++] !== 0x01 || count.value !== signature.parameters.length) {
     fail('cil-customattribute-constructor-signature-invalid');

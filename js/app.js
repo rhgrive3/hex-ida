@@ -3195,6 +3195,15 @@ export class App {
         }
       }
     };
+    const scanProgress = (signal, onProgress) => (p) => {
+      if (signal?.aborted || !isCurrent()) return;
+      onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
+    };
+    const getFunctions = () => {
+      if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
+      const list = typeof this.symbols.functionList === 'function' ? this.symbols.functionList() : [];
+      return Array.isArray(list) ? list : [];
+    };
     return {
       isCurrent,
       cachedStagedAnalysis,
@@ -3215,18 +3224,10 @@ export class App {
           hints: Array.isArray(info.hints) ? info.hints : [],
         };
       },
-      getFunctions: () => {
-        if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
-        const list = typeof this.symbols.functionList === 'function' ? this.symbols.functionList() : [];
-        return Array.isArray(list) ? list : [];
-      },
+      getFunctions,
       readFunctionBytes,
       getFunctionAnchors,
-      getDeobfCandidates: () => {
-        if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
-        const list = typeof this.symbols.functionList === 'function' ? this.symbols.functionList() : [];
-        return Array.isArray(list) ? list : [];
-      },
+      getDeobfCandidates: getFunctions,
       loadDeobfCandidateInput: () => null,
       onAutoNamedBatch: (matches) => {
         if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
@@ -3342,10 +3343,7 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
-        const reportStringsProgress = (p) => {
-          if (signal?.aborted || !isCurrent()) return;
-          onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-        };
+        const reportStringsProgress = scanProgress(signal, onProgress);
         let strings = (this.stringIndex?.__hexAutoWasm === false
           || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
           ? null
@@ -3413,10 +3411,7 @@ export class App {
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
             program = await onCurrentBytes(() => ensureCurrentProgram(this, {
               autoWasm:true, signal, priority:'background',
-              onProgress: (p) => {
-                if (signal?.aborted || !isCurrent()) return;
-                onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-              },
+              onProgress: scanProgress(signal, onProgress),
             }, isCurrent), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;

@@ -1,4 +1,5 @@
 // @ts-check
+import { capturePanelFile } from './binary-snapshot.js';
 import { Sheet, el, list, tapRow, noteBox, para, disclosure } from '../../ui.js';
 import { pick } from '../../i18n.js';
 import { addrHex } from '../../format.js';
@@ -71,13 +72,13 @@ export function cocosRow(app, slice) {
 }
 
 export async function showCocos(app, slice = app.currentSlice()) {
-  const file = app.store.get('file'), epoch = app.backend?.gen;
+  const { isCurrentFile } = capturePanelFile(app, slice);
   const controller = new AbortController();
   const sheet = new Sheet(TITLE(), { onClose: () => controller.abort() });
   const status = para(pick('型情報を解析中…', 'Reading type information…'));
   sheet.body.append(status);
   const { signal } = controller;
-  const current = () => !signal.aborted && app.currentSlice() === slice && app.store.get('file') === file && app.backend?.gen === epoch;
+  const current = () => !signal.aborted && isCurrentFile();
   try {
     const [, strings] = await Promise.all([app.analysisBaseSymbolsReady ?? app.symbolsReady, app.ensureStrings()]);
     if (!current()) return;

@@ -10,6 +10,7 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
+import { createLineSourceCollector, lineText as getLineText } from './ida-style-lines.js';
 import { refineAppleSwiftDecompile, isSimpleCTypeCastInner } from './apple-arc-swift-pass.js';
 import {
   HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE,
@@ -128,10 +129,6 @@ const SSA_VAR_RE_CACHE = new Map();
 function setBoundedCache(cache, key, value) {
   if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
   cache.set(key, value);
-}
-
-function getLineText(item) {
-  return typeof item === 'string' ? item : String(item?.text ?? '');
 }
 
 function setLineText(item, newText) {
@@ -1389,20 +1386,7 @@ export function formatCleanViewLines(lines, options = {}) {
   if (collapseDuplicateAsm && current.length > 1) {
     const mergeLineSources = (items, mergedObj) => {
       if (typeof mergedObj !== 'object' || !mergedObj) return mergedObj;
-      const addrList = [];
-      const addrSeen = new Set();
-      const rowList = [];
-      const rowSeen = new Set();
-      const addAddr = (a) => {
-        if (a === null || a === undefined || a === '') return;
-        const k = String(a);
-        if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
-      };
-      const addRow = (r) => {
-        if (r === null || r === undefined) return;
-        const k = String(r);
-        if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
-      };
+      const { addrList, rowList, collect } = createLineSourceCollector();
       const origIdxs = [];
       const origSeen = new Set();
       const addOrig = (oi) => {
@@ -1412,10 +1396,7 @@ export function formatCleanViewLines(lines, options = {}) {
         if (!it || typeof it !== 'object') continue;
         if (Array.isArray(it._origIdxs)) { for (const oi of it._origIdxs) addOrig(oi); }
         addOrig(it._origIdx);
-        if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
-        addAddr(it.addr);
-        if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
-        addRow(it.row);
+        collect(it);
       }
       if (addrList.length === 0 && rowList.length === 0 && origIdxs.length === 0) return mergedObj;
       const prevSrc = (mergedObj.source && typeof mergedObj.source === 'object') ? mergedObj.source : {};

@@ -786,6 +786,17 @@ test('REG-VERIFY-COLUMNS never decodes an old layout after a successful native c
   assert.equal(calls,1);
 });
 
+test('field verifier and Pinpoint use one fallback shape with independent result objects', async () => {
+  const { makeFailClosedResult } = await import('../js/pinpoint/verify-adapter.js');
+  const { makeUnavailableFieldVerifyResult } = await import('../js/analysis/wasm-suite.js');
+  assert.equal(makeFailClosedResult, makeUnavailableFieldVerifyResult);
+  const first = makeFailClosedResult();
+  assert.equal(first.reason, 'wasm-unavailable');
+  first.verified = true;
+  assert.equal(makeFailClosedResult().verified, false);
+  assert.equal(makeFailClosedResult('cancelled').reason, 'cancelled');
+});
+
 test('#10244 LDADD is one field site with both a read and a write', async () => {
   const m = ensureAutoModel({rawBytes:pack([0xb8210002,0xd65f03c0])}, base);
   const use = fieldUse(m, 0n);

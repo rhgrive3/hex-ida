@@ -15,6 +15,7 @@ import { bindPopoverDialogFocus } from './dialog-focus.js';
 
 import { pick } from '../i18n.js';
 import { canonicalPhysicalReg } from './type-edit-popover.js';
+import { createControllerEvents, createDialogView } from './controller-view.js';
 
 export const MANUAL_SEG_KINDS = Object.freeze({
   UNDEF: 0,
@@ -438,7 +439,7 @@ export function createManualRecoveryPopoverController(options = {}) {
 
   const undoStack = [];
   const redoStack = [];
-  const listeners = new Set();
+  const { emit, subscribe } = createControllerEvents(getState);
 
   function cloneCollections(src) {
     return {
@@ -448,11 +449,6 @@ export function createManualRecoveryPopoverController(options = {}) {
       stackSlotOverrides: src.stackSlotOverrides.map((x) => ({ ...x })),
       shiftedPtrs: src.shiftedPtrs.map((x) => ({ ...x })),
     };
-  }
-
-  function emit() {
-    const snap = getState();
-    for (const fn of listeners) fn(snap);
   }
 
   function applyMutation(mutator) {
@@ -712,12 +708,6 @@ export function createManualRecoveryPopoverController(options = {}) {
     return getState();
   }
 
-  function subscribe(fn) {
-    if (typeof fn !== 'function') return () => {};
-    listeners.add(fn);
-    return () => listeners.delete(fn);
-  }
-
   return {
     open,
     close,
@@ -744,20 +734,7 @@ export function createManualRecoveryPopoverController(options = {}) {
 let nextRecoveryPanelId = 0;
 
 export function renderManualRecoveryPopover(controller, options = {}) {
-  const doc = options.document ?? globalThis.document;
-  if (!doc || typeof doc.createElement !== 'function') {
-    throw new Error('renderManualRecoveryPopover requires a document with createElement');
-  }
-
-  const ac = new AbortController();
-  const { signal } = ac;
-
-  const el = (tag, cls, text) => {
-    const node = doc.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = String(text);
-    return node;
-  };
+  const { doc, el, signal, mountDialog } = createDialogView(controller, options, 'renderManualRecoveryPopover');
 
   const root = el('div', 'hex-popover hex-manual-recovery-popover');
   root.setAttribute('role', 'dialog');
@@ -774,28 +751,6 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   const closeBtn = el('button', 'hex-popover-close', '×');
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
-  let destroyed = false;
-  let closedNotified = false;
-  let wasOpen = Boolean(controller.getState().open);
-  let destroy = () => {};
-  const notifyClosed = () => {
-    if (closedNotified) return;
-    closedNotified = true;
-    destroy();
-    if (typeof options.onClose === 'function') options.onClose();
-  };
-  closeBtn.addEventListener('click', () => {
-    controller.close();
-    notifyClosed();
-  }, { signal });
-  root.addEventListener('keydown', (ev) => {
-    if (ev?.isComposing || ev?.keyCode === 229) return;
-    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
-      ev.preventDefault?.();
-      controller.close();
-      notifyClosed();
-    }
-  }, { signal });
   header.appendChild(closeBtn);
 
   const tabBar = el('div', 'hex-recovery-tabs');
@@ -952,37 +907,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
         listEl.appendChild(el('li', 'hex-recovery-entry', line));
       }
     }
-    if (wasOpen && !snap.open) {
-      wasOpen = false;
-      notifyClosed();
-    } else {
-      const shouldFocus = !wasOpen && snap.open;
-      wasOpen = Boolean(snap.open);
-      if (shouldFocus) dialogFocus.open();
-    }
   }
 
-  sync(controller.getState());
-  const unsubscribe = controller.subscribe(sync);
-  if (
-    options.container
-    && typeof options.container.appendChild === 'function'
-    && !root.isConnected
-    && root.parentNode !== options.container
-  ) {
-    options.container.appendChild(root);
-  }
-  destroy = () => {
-    if (destroyed) return;
-    destroyed = true;
-    unsubscribe();
-    ac.abort();
-    dialogFocus.close();
-  };
-  dialogFocus.open();
-  return {
-    element: root,
-    destroy,
-    sync: () => sync(controller.getState()),
-  };
+  return mountDialog(root, closeBtn, sync, dialogFocus);
 }

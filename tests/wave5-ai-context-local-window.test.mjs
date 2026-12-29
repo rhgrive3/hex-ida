@@ -106,6 +106,74 @@ function makeQueryApp(overrides = {}) {
 // 1. hex-context.js & hex-context-query-base.js
 // ============================================================================
 
+test('searchStrings uses the snapshot owner for the whole page and picks up a new API on the next call', async () => {
+  for (const create of [createBaseContext, createFacadeContext]) {
+    const replacement = makeQueryApp({
+      async binaryInfo(snapshot) {
+        assert.equal(snapshot.snapshotId, 'snap-1', 'snapshot from another API');
+        return { value: { regions: [] }, completeness: 'complete' };
+      },
+    });
+    const app = makeQueryApp({
+      async snapshot() {
+        app.analysisQueries = replacement.analysisQueries;
+        return { snapshotId: 'original' };
+      },
+    });
+    const context = create(app);
+    const page = await context.searchStrings('hit');
+    assert.deepEqual(page.results.map(row => row.regionId), ['r0', 'r1']);
+    assert.equal((await context.searchStrings('hit')).returned, 0);
+  }
+});
+
+test('#10241 decompile and path queries keep the snapshot issuer until a stale retry', async () => {
+  for (const create of [createFacadeContext, createBaseContext]) {
+    for (const method of ['decompile', 'causalPath']) {
+      for (const stale of [false, true]) {
+        const calls = [];
+        const query = (owner) => async (snapshot) => {
+          assert.equal(snapshot.snapshotId, owner, 'snapshot issued by a different API');
+          calls.push(owner);
+          if (stale && owner === 'original') {
+            throw Object.assign(new Error('stale'), { code: 'ANALYSIS_SNAPSHOT_STALE' });
+          }
+          return { value: method === 'decompile' ? owner : { paths: [owner] }, completeness: 'complete' };
+        };
+        const replacement = makeQueryApp({ [method]: query('snap-1') });
+        const app = makeQueryApp({
+          async snapshot() {
+            app.analysisQueries = replacement.analysisQueries;
+            return { snapshotId: 'original' };
+          },
+          [method]: query('original'),
+        });
+        const context = create(app);
+        const run = async () => method === 'causalPath'
+          ? (await context.findPaths(1n, 2n)).paths[0]
+          : context.getDecompile ? (await context.getDecompile(1n)).text : context.decompile(1n);
+        assert.equal(await run(), stale ? 'snap-1' : 'original');
+        assert.deepEqual(calls, stale ? ['original', 'snap-1'] : ['original']);
+        assert.equal(await run(), 'snap-1');
+      }
+    }
+  }
+});
+
+test('searchStrings preserves a falsy mid-search abort reason and propagates ordinary failures', async () => {
+  const error = new Error('search failed');
+  const app = makeQueryApp({ async search() { throw error; } });
+  const context = createFacadeContext(app);
+  await assert.rejects(context.searchStrings('hit'), e => e === error);
+
+  const controller = new AbortController();
+  app.analysisQueries.search = async () => {
+    controller.abort(false);
+    throw error;
+  };
+  await assert.rejects(context.searchStrings('hit', { signal: controller.signal }), e => e === false);
+});
+
 test('hex-context & query-base: searchStrings fails closed on unsupported region when neededOffset > 0, preserves #5800 at offset 0', async () => {
   for (const [label, create] of [['facade', createFacadeContext], ['base', createBaseContext]]) {
     const app = makeQueryApp({

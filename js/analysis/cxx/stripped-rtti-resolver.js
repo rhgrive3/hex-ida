@@ -7,6 +7,7 @@
  * cache on 10,000+ class binaries.
  */
 
+import { toBigIntAddress as toBigIntOrNull } from '../../core/address.js';
 import { orderSections, planSlots, typeReader, packedSlotWriter, slotReader, indexSlots, projectSlots, projectRankSlots, SLOT_PAGE_SIZE, reindexSlots, compactOwners, generalOwners, closureName } from './auto-rtti-wasm.js';
 import { getEngineMode } from '../../core/hex-engine-bridge.js';
 import { demangleCxx } from '../../rtti.js';
@@ -29,10 +30,8 @@ const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const EMPTY_ANC_ARR = Object.freeze([]);
 const EMPTY_SHARED_OWNERS = Object.freeze([]);
 
-const HEX_VA_RE = /^0[xX][0-9a-fA-F]+$/;
 const HAS_NODE_BUFFER = typeof Buffer !== 'undefined' && typeof Buffer.from === 'function';
 const asciiDecoder = new TextDecoder('ascii');
-const DEC_VA_RE = /^[0-9]+$/;
 
 function decodeAsciiFast(bytes, buf, start, len) {
   if (buf !== null) {
@@ -56,25 +55,6 @@ function decodeAsciiFast(bytes, buf, start, len) {
     return out;
   }
   return asciiDecoder.decode(bytes.subarray(start, start + len));
-}
-
-function toBigIntOrNull(value) {
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number') {
-    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-  }
-  if (typeof value === 'string') {
-    const s = value.trim();
-    if (!s) return null;
-    if (!HEX_VA_RE.test(s) && !DEC_VA_RE.test(s)) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }
 
 function toSafeNonNegInt(value) {

@@ -1268,6 +1268,15 @@ function parseElf64SectionsAndSyms(fileBytes) {
   const globalFuncSyms = new Map();
   const localFuncSyms = new Map();
   const dataSyms = new Map();
+  const readElfStr = (off, sz, idx) => {
+    if (off + idx >= fileBytes.length || idx >= sz) return '';
+    let end = off + idx;
+    const lim = Math.min(fileBytes.length, off + sz);
+    while (end < lim && fileBytes[end] !== 0) end++;
+    let s = '';
+    for (let k = off + idx; k < end; k++) s += String.fromCharCode(fileBytes[k]);
+    return s;
+  };
   if (shoff > 0 && shentsize >= 64 && shoff + shnum * shentsize <= fileBytes.length) {
     let strOff = 0, strSize = 0;
     if (shstrndx < shnum) {
@@ -1275,15 +1284,6 @@ function parseElf64SectionsAndSyms(fileBytes) {
       strOff = Number(dv.getBigUint64(sp + 24, true));
       strSize = Number(dv.getBigUint64(sp + 32, true));
     }
-    const readStr = (off, sz, idx) => {
-      if (off + idx >= fileBytes.length || idx >= sz) return '';
-      let end = off + idx;
-      const lim = Math.min(fileBytes.length, off + sz);
-      while (end < lim && fileBytes[end] !== 0) end++;
-      let s = '';
-      for (let k = off + idx; k < end; k++) s += String.fromCharCode(fileBytes[k]);
-      return s;
-    };
     for (let i = 0; i < shnum; i++) {
       const p = shoff + i * shentsize;
       const shName = dv.getUint32(p, true);
@@ -1294,7 +1294,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
       const shSize = dv.getBigUint64(p + 32, true);
       const shLink = dv.getUint32(p + 40, true);
       const shEntSize = Number(dv.getBigUint64(p + 56, true));
-      const name = readStr(strOff, strSize, shName);
+      const name = readElfStr(strOff, strSize, shName);
       secs.push({ name, type: shType, flags: shFlags, addr: shAddr, offset: shOffset, size: shSize, link: shLink, entsize: shEntSize });
     }
     for (const sec of secs) {
@@ -1318,7 +1318,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
             syms.set(stValue, stSize);
           }
           if ((stType === 2 || stType === 1) && stShndx !== 0 && stValue > 0n && symStrSize > 0) {
-            const rawSymName = readStr(symStrOff, symStrSize, stName);
+            const rawSymName = readElfStr(symStrOff, symStrSize, stName);
             const cleanSymName = rawSymName.split('@')[0];
             if (
               /^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanSymName)
@@ -1349,15 +1349,6 @@ function parseElf64SectionsAndSyms(fileBytes) {
   }
   const relativeRelocs = [];
   const symbolRelocs = new Map();
-  const readElfStr = (off, sz, idx) => {
-    if (off + idx >= fileBytes.length || idx >= sz) return '';
-    let end = off + idx;
-    const lim = Math.min(fileBytes.length, off + sz);
-    while (end < lim && fileBytes[end] !== 0) end++;
-    let s = '';
-    for (let k = off + idx; k < end; k++) s += String.fromCharCode(fileBytes[k]);
-    return s;
-  };
   for (const sec of secs) {
     if (sec.type === 4) { // SHT_RELA
       const entsize = sec.entsize >= 24 ? sec.entsize : 24;

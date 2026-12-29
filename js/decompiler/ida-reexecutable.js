@@ -4,10 +4,18 @@ import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { cleanupBatchWasm } from './ida-batch-wasm.js';
 import { countCodeBraces, countIdent, matchParen, splitTop } from './ida-style-lex.js';
 
+// Only accept text that is already a string on the re-executable path.
+function getText(line) {
+  return typeof line === 'string' ? line : (line && typeof line.text === 'string' ? line.text : '');
+}
+
+function setText(line, text) {
+  return typeof line === 'string' ? text : { ...line, text };
+}
+
 function inlineRoStringGlobalDefines(lines) {
   const defs = new Map();
   const defRe = /^#define\s+(global_[0-9A-Fa-f]+)\s+\(("([^"\\]|\\.)*")\[0\]\)$/;
-  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
   for (let i = 0; i < lines.length; i += 1) {
     const m = defRe.exec(getText(lines[i]));
     if (m) defs.set(m[1], m[2]);
@@ -50,8 +58,6 @@ function inlineRoStringGlobalDefines(lines) {
 }
 
 function foldDeadParamAliasDecls(lines) {
-  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
-  const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
   const declRe = /^(\s*)(?:(?:unsigned|signed)\s+)?(?:int|uint32_t|int32_t|uint64|uint64_t|int64_t|uint32|int32)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*);(?:\s*\/\/.*)?$/;
   const out = [...lines];
   // Fold consecutive single-use alias: `T tmp = src;` immediately followed by `U dst = tmp;` where tmp is dead afterwards.
@@ -82,8 +88,6 @@ function foldDeadParamAliasDecls(lines) {
 }
 
 function foldDwarfPtrParamShadows(lines) {
-  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
-  const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
   const out = [...lines];
   // Find the last top-level function signature (brace at column 0).
   let sigIdx = -1;
@@ -214,8 +218,6 @@ const INT_RET_LIBC_RE = /(=|return)\s*\(int64_t\)\s*((?:printf|__printf_chk|fpri
 const VOID_PRINTF_RE = /^(\s*)\(void\)(?:\(uint64\))?(?:\(int64_t\))?\s*((?:printf|__printf_chk|fprintf|__fprintf_chk|sprintf|__sprintf_chk|snprintf|__snprintf_chk|puts|putchar)\s*\()/g;
 
 function cleanupReexecutableCasts(lines) {
-  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
-  const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
   const isTopClose = (l, t) => (typeof l === 'string' ? /^\}/.test(t) : (l && l.indent === 0 && /^\}/.test(t)));
 
   // Collect file-wide global metadata plus per-function scoped type tables

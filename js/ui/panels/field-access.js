@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { Sheet, el, list, kvRow, tapRow, noteBox, button } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { pick } from '../../i18n.js';
@@ -171,9 +172,7 @@ export function showField(app, className, field) {
   const results = el('div');
   body.append(status, results);
 
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   let latest = { results:[], complete:false, scannedRegionIds:[], unscannedRegionIds:[] };
   const pagingState = { shownGroups: FIELD_ACCESS_PAGE_SIZE };
   const render = (aggregate) => {

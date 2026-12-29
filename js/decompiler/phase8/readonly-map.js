@@ -1,4 +1,7 @@
 /** Read-only snapshot publication helpers for Phase 8 authoritative facts. */
+// A frozen Map is still mutable through Map.prototype.set. Publication uses a
+// small read-only view backed by a private snapshot so consumers can inspect
+// facts without changing the digest-bearing artifact after the pass returns.
 export function readonlyMap(source) {
   const snapshot = new Map(source);
   const view = {

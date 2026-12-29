@@ -1,3 +1,4 @@
+import { proposalBytes, proposalTarget } from '../proposal-values.js';
 import { AIError } from '../schema.js';
 import { proposalArguments, proposalCapability } from '../proposals.js';
 
@@ -37,7 +38,7 @@ export class ProposalExecutor {
 
   async currentState(proposal) {
     if (NOTE_BACKED_KINDS.has(proposal.kind)) await awaitNoteStoreReady(this.app);
-    const target = targetObject(proposal.target);
+    const target = proposalTarget(proposal.target);
     const address = target.address == null ? null : parseProposalAddress(target.address);
     switch (proposal.kind) {
       case 'rename': return address == null ? null : (this.app?.notes?.nameOf?.(address) || this.app?.symbols?.nameAt?.(address) || null);
@@ -45,7 +46,7 @@ export class ProposalExecutor {
       case 'type': return address == null ? null : (this.app?.notes?.typeOf?.(address, String(target.key || 'return')) || null);
       case 'struct-field': return findStructField(this.app, target);
       case 'patch': {
-        const expected = byteArray(proposal.before);
+        const expected = proposalBytes(proposal.before);
         const result = address == null ? null : await this.app?.backend?.readAt?.(address, expected.length);
         return result?.found ? Array.from(result.bytes) : null;
       }
@@ -109,7 +110,6 @@ async function awaitNoteStoreReady(app) {
   return app.notes;
 }
 
-function targetObject(target) { return target && typeof target === 'object' ? { ...target } : { address: target }; }
 function summarizeExecution(execution) {
   try {
     const text = JSON.stringify(execution ?? null);
@@ -166,22 +166,6 @@ function findStructField(app, target) {
   return struct?.fields?.find?.((item) => parseStructOffset(item?.offset) === offset) || null;
 }
 function findProjectAnnotation(app, target) { return app?.projectAnnotations?.find?.((item) => item?.id === String(target.id || ''))?.value ?? null; }
-function byteArray(value) {
-  // The staleness comparison must see exactly the byte identity the mutation
-  // will write. The old `Number` coercion turned string/boolean/null bytes
-  // into canonical numbers, so malformed approved bytes were compared — and
-  // executed — as valid bytes. Validate instead of laundering (#6171).
-  if (!Array.isArray(value) && !(value instanceof Uint8Array)) {
-    throw new AIError('invalid_tool_call', 'Mutation bytes must be an Array or Uint8Array.');
-  }
-  const raw = Array.from(value);
-  for (const byte of raw) {
-    if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
-      throw new AIError('invalid_tool_call', 'Mutation contains a non-byte value.');
-    }
-  }
-  return Array.from(raw);
-}
 function same(a, b) { return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b)); }
 function commentStateForExpected(value, expected) {
   const live = value ?? null;

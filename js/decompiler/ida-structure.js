@@ -27,7 +27,7 @@
  * cmt, kind, blank }); `code` has string literals and block comments masked.
  */
 
-import { hasMessageSend, splitTop } from './ida-style-lex.js';
+import { hasMessageSend, matchParen, splitTop, stripOuterParens } from './ida-style-lex.js';
 import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm, structureStateMachineWasm, structureLoopsWasm } from './ida-structure-wasm-bridge.js';
 
 const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\d+__)*$/;
@@ -69,24 +69,6 @@ const num = (s) => {
 
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function matchParen(s, open) {
-  let depth = 0;
-  for (let i = open; i < s.length; i++) {
-    const ch = s.charCodeAt(i);
-    if (ch === 40) depth++; // '('
-    else if (ch === 41 && --depth === 0) return i; // ')'
-  }
-  return -1;
-}
-
-function stripOuterParens(s) {
-  let t = s.trim();
-  while (t.length >= 2 && t.charCodeAt(0) === 40 && t.charCodeAt(t.length - 1) === 41 && matchParen(t, 0) === t.length - 1) {
-    t = t.slice(1, -1).trim();
-  }
-  return t;
 }
 
 function wrapCondForOp(cond, op) {
@@ -4925,26 +4907,7 @@ function passStructureIfGoto(rs, ctx) {
     return innerGotos === totalRefs;
   };
   const MAX_FORWARD_SKIP_LINES = 160;
-
-  // 5b. Invert `if (c) goto L; <middle>; L:` (including consecutive guards to the same `L` & balanced nested blocks up to 160 lines)
-  for (let i = 0; i < rs.length; i++) {
-    const first = matchIfGoto(rs, i);
-    if (!first) continue;
-    if (isPrecededByBracelessParent(rs, i)) continue;
-    const ind = rs[i].indent;
-    const targetLabel = first.label;
-
-    const guards = [first];
-    let cursor = first.endIdx + 1;
-    while (cursor < rs.length) {
-      if (rs[cursor].blank) { cursor++; continue; }
-      if (rs[cursor].indent !== ind) break;
-      const nxt = matchIfGoto(rs, cursor);
-      if (!nxt || nxt.label !== targetLabel) break;
-      guards.push(nxt);
-      cursor = nxt.endIdx + 1;
-    }
-
+  const scanForwardSkip = (cursor, targetLabel, ind) => {
     let labelIdx = -1;
     let safeMiddle = true;
     let midDepth = 0;
@@ -4981,8 +4944,34 @@ function passStructureIfGoto(rs, ctx) {
       }
       if (midDepth < 0) { safeMiddle = false; break; }
     }
-    if (!safeMiddle || labelIdx < 0 || midDepth !== 0) continue;
-    if (nonBlankMid === 0) continue;
+    if (!safeMiddle || labelIdx < 0 || midDepth !== 0) return null;
+    if (nonBlankMid === 0) return null;
+    return { labelIdx, nonBlankMid, innerLabels };
+  };
+
+
+  // 5b. Invert `if (c) goto L; <middle>; L:` (including consecutive guards to the same `L` & balanced nested blocks up to 160 lines)
+  for (let i = 0; i < rs.length; i++) {
+    const first = matchIfGoto(rs, i);
+    if (!first) continue;
+    if (isPrecededByBracelessParent(rs, i)) continue;
+    const ind = rs[i].indent;
+    const targetLabel = first.label;
+
+    const guards = [first];
+    let cursor = first.endIdx + 1;
+    while (cursor < rs.length) {
+      if (rs[cursor].blank) { cursor++; continue; }
+      if (rs[cursor].indent !== ind) break;
+      const nxt = matchIfGoto(rs, cursor);
+      if (!nxt || nxt.label !== targetLabel) break;
+      guards.push(nxt);
+      cursor = nxt.endIdx + 1;
+    }
+
+    const middle = scanForwardSkip(cursor, targetLabel, ind);
+    if (!middle) continue;
+    const { labelIdx, nonBlankMid, innerLabels } = middle;
     // REG-PHASE15-BACKEDGE (wasm-phase15-ida-style-full-parity):
     // if (done) goto exit; goto loop; asm(...); exit: must leave the
     // backward edge visible to passStructureBackedgeWhileOne.
@@ -5035,44 +5024,9 @@ function passStructureIfGoto(rs, ctx) {
     if (prevInThen > i && (isLabelCode(rs[prevInThen].code) || BRACELESS_CTRL_RE.test(rs[prevInThen].code))) continue;
     const targetLabel = gm[1];
 
-    let labelIdx = -1;
-    let safeMiddle = true;
-    let midDepth = 0;
-    let nonBlankMid = 0;
-    const innerLabels = [];
-    for (let j = close + 1; j < rs.length; j++) {
-      if (rs[j].blank) continue;
-      const jc = rs[j].code;
-      const lb = isLabelCode(jc);
-      if (lb != null) {
-        if (midDepth === 0 && (lb === targetLabel || hasLabelAt(j, targetLabel))) { labelIdx = j; break; }
-        innerLabels.push(lb);
-        nonBlankMid++;
-        if (nonBlankMid > MAX_FORWARD_SKIP_LINES) { safeMiddle = false; break; }
-        continue;
-      }
-      nonBlankMid++;
-      if (nonBlankMid > MAX_FORWARD_SKIP_LINES) { safeMiddle = false; break; }
-      if (midDepth === 0 && rs[j].indent === ind - 1 && jc.charCodeAt(0) === 125) {
-        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; nonBlankMid--; break; }
-        safeMiddle = false;
-        break;
-      }
-      if (rs[j].indent < ind) { safeMiddle = false; break; }
-      if (midDepth === 0) {
-        if (jc.charCodeAt(0) === 125 || /^else\b/.test(jc) || CASE_RE.test(jc) || DEFAULT_RE.test(jc) || isSimpleDeclCode(jc)) {
-          safeMiddle = false;
-          break;
-        }
-      }
-      for (let k = 0; k < jc.length; k++) {
-        if (jc.charCodeAt(k) === 123) midDepth++;
-        else if (jc.charCodeAt(k) === 125) midDepth--;
-      }
-      if (midDepth < 0) { safeMiddle = false; break; }
-    }
-    if (!safeMiddle || labelIdx < 0 || midDepth !== 0) continue;
-    if (nonBlankMid === 0) continue;
+    const middle = scanForwardSkip(close + 1, targetLabel, ind);
+    if (!middle) continue;
+    const { labelIdx, innerLabels } = middle;
     let innerOk = true;
     for (const ilb of innerLabels) {
       if (!isInternalLabelSafe(ilb, close + 1, labelIdx)) { innerOk = false; break; }

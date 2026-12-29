@@ -2,6 +2,8 @@
 // Matches C++ flag/overflow (V) & shift (LSL/LSR/ASR/ROR) semantics.
 // INV-005: Lives under js/targets/architecture/arm64/, ZERO imports from js/targets/abi/.
 
+import { readU32LE } from '../../../core/byte-view.js';
+import { arm64CodeBytes, signExtend, signExtendBig, isPrintableAscii, evalCond } from './adapter-common.js';
 import {
   shiftRegArm64,
   computeAddFlagsArm64,
@@ -27,51 +29,8 @@ export const OPAQUE_PREDICATE_RESULT = Object.freeze({
 const MASK64 = 0xffffffffffffffffn;
 const MASK32 = 0xffffffffn;
 
-function readU32(bytes, off) {
-  return (
-    (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0
-  );
-}
-
-function signExtend(val, bits) {
-  const shift = 32 - bits;
-  return (val << shift) >> shift;
-}
-
-function signExtendBig(val, bits) {
-  return BigInt.asIntN(bits, BigInt(val));
-}
-
-function evalCond(cond, flags) {
-  if (!flags.known) return null;
-  const { N, Z, C, V } = flags;
-  switch (cond & 0xf) {
-    case 0x0: return Z === 1;
-    case 0x1: return Z === 0;
-    case 0x2: return C === 1;
-    case 0x3: return C === 0;
-    case 0x4: return N === 1;
-    case 0x5: return N === 0;
-    case 0x6: return V === 1;
-    case 0x7: return V === 0;
-    case 0x8: return C === 1 && Z === 0;
-    case 0x9: return C === 0 || Z === 1;
-    case 0xa: return N === V;
-    case 0xb: return N !== V;
-    case 0xc: return Z === 0 && N === V;
-    case 0xd: return Z === 1 || N !== V;
-    case 0xe: return true;
-    case 0xf: return true;
-    default: return null;
-  }
-}
-
-function isPrintableAscii(byte) {
-  return (byte >= 0x20 && byte <= 0x7e) || byte === 0x09 || byte === 0x0a || byte === 0x0d;
-}
-
 export function evalArm64Deobf(codeBytes, opts = {}) {
-  const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
+  const bytes = arm64CodeBytes(codeBytes);
   const funcVa = BigInt(opts.funcVa ?? 0x100000n);
   const maxSteps = Math.max(1, Math.min(ABSTRACT_VM_MAX_STEPS, opts.maxSteps ?? ABSTRACT_VM_MAX_STEPS));
   const roSegments = Array.isArray(opts.roSegments) ? opts.roSegments : [];
@@ -179,7 +138,7 @@ export function evalArm64Deobf(codeBytes, opts = {}) {
   let steps = 0;
 
   while (steps < maxSteps && pcOff >= 0 && pcOff + 4 <= bytes.length) {
-    const w = readU32(bytes, pcOff);
+    const w = readU32LE(bytes, pcOff);
     const insnVa = funcVa + BigInt(pcOff);
     steps++;
     let nextOff = pcOff + 4;
@@ -378,7 +337,7 @@ export function evalArm64Deobf(codeBytes, opts = {}) {
     // Conditional B.cond #imm19
     if (((w & 0xff000010) >>> 0) === 0x54000000) {
       const cond = w & 0xf;
-      const taken = evalCond(cond, flags);
+      const taken = flags.known ? evalCond(cond, flags, null) : null;
       const imm19 = signExtend((w >>> 5) & 0x7ffff, 19);
       if (taken !== null) {
         opaquePredicates.push({

@@ -8,6 +8,7 @@
  * Never persists raw binary bytes or derived analysis caches.
  */
 
+import { idbRequest, txDone } from './analysis-cache.js';
 import {
   MAX_COMMENT_LENGTH, MAX_NAME_LENGTH, MAX_TYPE_LENGTH, ProjectFormatError, validatePatchEntries,
 } from '../project/index.js';
@@ -898,23 +899,6 @@ export class BookmarkStore {
     if (!silent) this._notify({ type: 'restore', count: this.items.size });
     return this.items.size;
   }
-}
-
-/* ── IndexedDB Helpers ───────────────────────────────────────── */
-
-function idbRequest(request) {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('indexeddb-request-failed'));
-  });
-}
-
-function txDone(tx) {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error || new Error('indexeddb-transaction-aborted'));
-    tx.onerror = () => reject(tx.error || new Error('indexeddb-transaction-failed'));
-  });
 }
 
 /* ── DeltaSessionStore ───────────────────────────────────────── */
