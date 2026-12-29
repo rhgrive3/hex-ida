@@ -6,6 +6,9 @@ import { SymbolIndex } from '../../js/symbols.js';
 import { App } from '../../js/app.js';
 import { getCanonicalCounts } from '../../js/ui/canonical-counts.js';
 import { NodeBackend } from '../harness.mjs';
+import { Backend, BACKEND_DEFAULT_ANALYSIS_ROUTE } from '../../js/backend.js';
+import { ArtifactAnalysisOrchestrator } from '../../js/cache/artifact-orchestration.js';
+import { ArtifactStore, MemoryArtifactBackend } from '../../js/core/artifacts/index.js';
 import { MemoryByteSource } from '../../js/binary/source.js';
 import { parseMachOSource } from '../../js/binary/macho-source-cache.js';
 import { SparseByteBuffer } from '../../js/binary/source-reader.js';
@@ -812,6 +815,17 @@ function sliceFixture(locale) {
   return fixture;
 }
 
+function assertSymbolTableRow(app, certainty, value) {
+  assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
+  showFileInfo(app);
+  const sheet = document.body.querySelector('.sheet');
+  const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+  assert.equal(row.dataset.certainty, certainty);
+  assert.equal(row.querySelector('.v').textContent, value);
+  assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), certainty === 'confirmed' && value === '0');
+  closeAllSheets();
+}
+
 for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
   for (const id of ['results', 'finding', 'function']) {
     test('REG-RESULT-GENERATION reselecting the same slice clears mounted ' + id + ' ' + locale, async () => {
@@ -875,15 +889,7 @@ for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
       await app.analysisResumeReady;
       assert.equal(await app.analysisBaseSymbolsReady, !failed);
       assert.equal(app.store.get('symbolsReady'), true, 'loading has settled');
-      const certainty = failed ? 'unknown' : 'confirmed';
-      assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
-      showFileInfo(app);
-      const sheet = document.body.querySelector('.sheet');
-      const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
-      assert.equal(row.dataset.certainty, certainty);
-      assert.equal(row.querySelector('.v').textContent, failed ? unknown : '0');
-      assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), !failed);
-      closeAllSheets();
+      assertSymbolTableRow(app, failed ? 'unknown' : 'confirmed', failed ? unknown : '0');
     }
   });
 }
@@ -941,7 +947,7 @@ async function readMachOSymbols(outOfRange, capStarts) {
   const info = await backend.open(file);
   assert.equal(info.slices[0].info.symtab.valid, !outOfRange);
   // Exercise the same legacy + platform merge as Backend's hybrid Mach-O path.
-  const legacy = await augmentAnalysisResultWithChainedImports(file, 0, await backend.analyze(0));
+  const legacy = await backend.analyze(0);
   const image = await parseMachOSource(new MemoryByteSource(bytes));
   if (capStarts) {
     assert.equal(image.metadata.functionStarts.complete, false);
@@ -949,13 +955,13 @@ async function readMachOSymbols(outOfRange, capStarts) {
     assert.ok(image.metadata.machoMetadata.reasons.includes('function-starts-invalid-payload'));
   }
   const normalized = analysisFromBinaryImage(image);
-  const result = mergeMachOAnalysisResults(legacy, normalized);
+  const result = mergeMachOAnalysisResults(await augmentAnalysisResultWithChainedImports(file, 0, legacy), normalized);
   assert.equal(result.capped, outOfRange || capStarts);
   assert.equal(result.functionDiscovery.capped, capStarts);
   assert.equal(result.symbolsCapped, outOfRange);
   assert.equal(result.addrs.length, 0);
   assert.equal(result.names.length, 0);
-  return { info, result };
+  return { info, result, file, legacy, normalized };
 }
 
 for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
@@ -976,18 +982,63 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
         assert.equal(result.symbolTruth.complete, !outOfRange);
         assert.equal(app.symbols.functionDiscovery.capped, capStarts);
         assert.equal(app.symbols.capped, outOfRange);
-        const certainty = outOfRange ? 'unknown' : 'confirmed';
-        assert.equal(getCanonicalCounts(app).functions.symbolTableCertainty, certainty);
-        showFileInfo(app);
-        const sheet = document.body.querySelector('.sheet');
-        const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
-        assert.equal(row.dataset.certainty, certainty);
-        assert.equal(row.querySelector('.v').textContent, outOfRange ? unknown : '0');
-        assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), !outOfRange);
-        closeAllSheets();
+        assertSymbolTableRow(app, outOfRange ? 'unknown' : 'confirmed', outOfRange ? unknown : '0');
       }
     });
   }
+}
+
+for (const locale of ['en', 'ja']) {
+  test('REG-RESULT-SYMTAB Backend replaces stale v1 symbol truth and reuses the corrected artifact ' + locale, async t => {
+    const { app } = sliceFixture(locale);
+    const previous = lang();
+    const { info, file, legacy, normalized, result } = await readMachOSymbols(false, true);
+    const runtime = new ArtifactAnalysisOrchestrator({
+      store:new ArtifactStore({ backend:new MemoryArtifactBackend({ reason:'symbol-coverage-regression' }) }),
+    });
+    const backend = new Backend({ artifactOrchestrator:runtime, analysisRoute:BACKEND_DEFAULT_ANALYSIS_ROUTE });
+    t.after(() => { backend.dispose(); closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    backend.file = file;
+    backend.formatId = 'macho';
+    backend.legacyInfo = info;
+    backend.platformInfo = { normalizedDyldTruth:true, capability:{ architecture:'arm64' } };
+    const calls = [];
+    const port = (name, payload) => ({
+      postMessage({ t:operation, id, epoch }) {
+        assert.equal(operation, 'analyze');
+        calls.push(name);
+        queueMicrotask(() => this.onmessage({ data:{ t:'ok', id, epoch, result:structuredClone(payload) } }));
+      },
+      terminate() {},
+    });
+    backend.legacyWorker = port('legacy', legacy);
+    backend.platformWorker = port('platform', normalized);
+
+    // A pre-fix artifact was fully published even though it misclassified
+    // the invalid function-start stream as missing symbol evidence.
+    const v1 = { producerVersion:'hex-current-backend-analysis-v1' };
+    const descriptor = backend._analysisArtifactDescriptor(0, { ...v1, binaryId:await backend.ensureBinaryId() });
+    await runtime.request({
+      descriptor, completeness:'complete',
+      produce:async () => ({ ...result, symbolTruth:{ ...result.symbolTruth, complete:false,
+        reasons:['metadata-budget:incomplete', 'metadata-budget:function-starts-invalid-payload'] } }),
+    });
+    assert.equal((await backend.analyze(0, v1)).symbolTruth.complete, false);
+    assert.deepEqual(calls, [], 'the old artifact is a real cache hit');
+
+    app.store.set({ fileInfo:info });
+    app.backend.analyze = index => backend.analyze(index);
+    for (const warm of [false, true]) {
+      await app.selectSlice(0);
+      await app.analysisResumeReady;
+      assert.equal(await app.analysisBaseSymbolsReady, true);
+      assert.deepEqual(calls, ['legacy', 'platform'], 'only the first default request runs both workers');
+      assert.equal(runtime.stats().warmReuses, warm ? 2 : 1);
+      assert.equal(app.symbols.symbolTruth.complete, true);
+      assertSymbolTableRow(app, 'confirmed', '0');
+    }
+  });
 }
 
 test('REG-RESULT-SYMTAB a source cache miss confined to function starts preserves symbol coverage', () => {
