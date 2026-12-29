@@ -1,3 +1,4 @@
+import { idbRequest, txDone } from './analysis-cache.js';
 import { SymbolIndex } from '../symbols.js';
 import { ProgramIndex } from '../program.js';
 import { stableDigest } from '../core/identity/index.js';
@@ -30,21 +31,6 @@ function runtimeAnalysisIdentity(globalObject = globalThis) {
     if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
   }
   return DEVELOPMENT_IDENTITY;
-}
-
-function idbRequest(request) {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('indexeddb-request-failed'));
-  });
-}
-
-function txDone(tx) {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error || new Error('indexeddb-transaction-aborted'));
-    tx.onerror = () => reject(tx.error || new Error('indexeddb-transaction-failed'));
-  });
 }
 
 function sessionKey(binaryId, sliceIndex) {

@@ -2,6 +2,34 @@
 import { RangeReader } from '../bytesource/range-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 
+export function explicitBigInt(value, code) {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new TypeError(code);
+    return BigInt(value);
+  }
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'string' && value.trim()) return BigInt(value);
+  throw new TypeError(code);
+}
+
+export function compareSourceOperations(a, b) {
+  return BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1
+    : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+// #4980: validate before Uint8Array.from can silently wrap or coerce input bytes.
+export function checkedArrayBytes(value, code) {
+  for (const byte of value) {
+    if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 0xff) throw new TypeError(code);
+  }
+  return Uint8Array.from(value);
+}
+
+function isSizedSliceSource(source) {
+  return source && typeof source === 'object' && typeof source.slice === 'function'
+    && Number.isSafeInteger(source.size) && source.size >= 0;
+}
+
 // #8796: an admissible length is available from primitive source metadata
 // (typed views, ArrayBuffers, arrays, RangeReader, and a Blob's declared size)
 // before any whole-binary read, so an explicit or default output budget can be
@@ -11,7 +39,7 @@ export function declaredSourceLength(source) {
   if (typeof Blob !== 'undefined' && source instanceof Blob) {
     return Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
   }
-  if (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0) {
+  if (isSizedSliceSource(source)) {
     return source.size;
   }
   if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return source.byteLength;
@@ -64,7 +92,7 @@ export function createSourceReader(defaultMaxBytes, materialize, { prefix = '', 
       return readBoundedWithRangeReader(source, maxBytes, signal);
     }
     if ((typeof Blob !== 'undefined' && source instanceof Blob)
-      || (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0)) {
+      || isSizedSliceSource(source)) {
       const ownedReader = RangeReader.fromBlob(source);
       try {
         return await readBoundedWithRangeReader(ownedReader, maxBytes, signal);

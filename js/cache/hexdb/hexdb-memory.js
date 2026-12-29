@@ -31,6 +31,41 @@ export const HEXDB_SHARD_NAMES = Object.freeze([
 
 const TEXT_ENCODER = new TextEncoder();
 
+export function isQuotaError(err) {
+  if (!err) return false;
+  return err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014 || err.code === 'HEXDB_QUOTA_EXCEEDED';
+}
+
+// Return each operation's own result. Keep the queue usable after rejection.
+export function enqueueWrite(owner, fn) {
+  const next = owner._writeQueue.then(fn, fn);
+  owner._writeQueue = next.then(() => {}, () => {});
+  return next;
+}
+
+export function enqueueCheckpoint(backend) {
+  return backend._enqueueWrite(async () => {
+    backend._assertOpen();
+    return await backend._checkpointUnlocked();
+  });
+}
+
+export function listShardKeys(shards, shard) {
+  const map = shards.get(String(shard));
+  return map ? [...map.keys()] : [];
+}
+
+export function collectShardStats(shardMaps, shards) {
+  let entryCount = 0;
+  for (const [name, map] of shardMaps) {
+    let bytes = 0;
+    for (const v of map.values()) bytes += v.byteLength;
+    shards[name] = { entries: map.size, bytes };
+    entryCount += map.size;
+  }
+  return entryCount;
+}
+
 export function normalizeValueBytes(value) {
   if (value instanceof Uint8Array) return value.slice();
   if (ArrayBuffer.isView(value)) {
@@ -359,20 +394,12 @@ export class HexDbMemoryBackend {
 
   async listKeys(shard) {
     this._assertOpen();
-    const shardMap = this._shards.get(String(shard));
-    if (!shardMap) return [];
-    return [...shardMap.keys()];
+    return listShardKeys(this._shards, shard);
   }
 
   async stats() {
     const shards = Object.create(null);
-    let entryCount = 0;
-    for (const [name, map] of this._shards) {
-      let bytes = 0;
-      for (const v of map.values()) bytes += v.byteLength;
-      shards[name] = { entries: map.size, bytes };
-      entryCount += map.size;
-    }
+    const entryCount = collectShardStats(this._shards, shards);
     return {
       tier: this.tier,
       open: this._open,

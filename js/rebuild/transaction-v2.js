@@ -6,7 +6,7 @@ import {
   isFactoryIssuedDiscoveryRebuildBinding,
   verifyDiscoveryReparse,
 } from '../analysis/discovery/artifact.js';
-import { createSourceReader, declaredSourceLength } from './source-reader.js';
+import { checkedArrayBytes, compareSourceOperations, explicitBigInt, createSourceReader, declaredSourceLength } from './source-reader.js';
 
 export const DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES = 128 * 1024 * 1024;
 export const REBUILD_TRANSACTION_SCHEMA = 'hex-rebuild-transaction-v2';
@@ -91,12 +91,7 @@ function toBytes(value) {
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
-  if (Array.isArray(value)) {
-    for (const byte of value) {
-      if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 0xff) throw new TypeError('rebuild-v2-byte-invalid');
-    }
-    return Uint8Array.from(value);
-  }
+  if (Array.isArray(value)) return checkedArrayBytes(value, 'rebuild-v2-byte-invalid');
   throw new TypeError('rebuild-v2-bytes-required');
 }
 
@@ -606,16 +601,6 @@ function positiveSafe(value, fallback, max, code) {
   return n;
 }
 
-function explicitBigInt(value, code) {
-  if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value)) throw new TypeError(code);
-    return BigInt(value);
-  }
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'string' && value.trim()) return BigInt(value);
-  throw new TypeError(code);
-}
-
 const FORMAT_SAFE_IMPACT_SCHEMA = 'hex-format-safe-rebuild/v1';
 
 function hasFormatSafeImpactProof(input, operations, expectedOriginalState) {
@@ -665,7 +650,7 @@ export function createRebuildTransaction(input = {}) {
       address: operation.address == null ? null : String(operation.address),
       provenance: clone(operation.provenance || { source: 'local-patch' }),
     };
-  }).sort((a, b) => BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }).sort(compareSourceOperations);
 
   for (let index = 1; index < operations.length; index++) {
     const previous = operations[index - 1];

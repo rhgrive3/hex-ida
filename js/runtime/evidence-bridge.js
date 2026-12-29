@@ -1,4 +1,4 @@
-import { required, COMPLETENESS_RANK } from './validation.js';
+import { required, COMPLETENESS_RANK, isSharedArrayBuffer } from './validation.js';
 import { createEvidenceEdge, createEvidenceNode, EvidenceGraph, EVIDENCE_COMPLETENESS } from '../core/evidence/index.js';
 import { createEvidenceId, deepFreeze, lossyTypeWitness, stableDigest, stableStringify } from '../core/identity/index.js';
 import { createOriginSet } from '../core/identity/origin.js';
@@ -47,12 +47,8 @@ function ownedClone(value) {
 // deepFreeze intentionally skips binary backing stores, so detach binary input
 // and publish only frozen byte arrays. Cyclic explicit-id records fail closed
 // instead of retaining a mutable back-reference into an otherwise frozen record.
-function sharedArrayBuffer(value) {
-  return typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer;
-}
-
 function canonicalizeBinaryLeaf(value) {
-  if (value instanceof ArrayBuffer || sharedArrayBuffer(value)) return Object.freeze(Array.from(new Uint8Array(value)));
+  if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) return Object.freeze(Array.from(new Uint8Array(value)));
   if (value instanceof DataView) return Object.freeze(Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)));
   if (ArrayBuffer.isView(value)) return Object.freeze(Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)));
   return null;

@@ -19,6 +19,11 @@ import { HexDbWal, WAL_DEFAULT_MAX_BYTES, WAL_FRAME_OVERHEAD, WAL_OP_PUT, WAL_OP
 import {
   HEXDB_SHARD_HEADER_SIZE,
   HEXDB_DEFAULT_SHARD_MAX_BYTES,
+  collectShardStats,
+  enqueueCheckpoint,
+  enqueueWrite,
+  isQuotaError,
+  listShardKeys,
   normalizeValueBytes,
 } from './hexdb-memory.js';
 
@@ -67,11 +72,6 @@ function txDone(tx) {
     tx.onerror = () => reject(tx.error || new Error('HEXDB_IDB_TX_FAILED'));
     tx.onabort = () => reject(tx.error || new Error('HEXDB_IDB_TX_ABORTED'));
   });
-}
-
-function isQuotaError(err) {
-  if (!err) return false;
-  return err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014 || err.code === 'HEXDB_QUOTA_EXCEEDED';
 }
 
 function makeQuotaExceededError(err, reason) {
@@ -130,9 +130,7 @@ export class HexDbIdbBackend {
   }
 
   _enqueueWrite(fn) {
-    const next = this._writeQueue.then(fn, fn);
-    this._writeQueue = next.then(() => {}, () => {});
-    return next;
+    return enqueueWrite(this, fn);
   }
 
   _recordKey(shard, key) {
@@ -933,27 +931,17 @@ export class HexDbIdbBackend {
   }
 
   async checkpoint() {
-    return this._enqueueWrite(async () => {
-      this._assertOpen();
-      return await this._checkpointUnlocked();
-    });
+    return enqueueCheckpoint(this);
   }
 
   async listKeys(shard) {
     this._assertOpen();
-    const map = this._shards.get(String(shard));
-    return map ? [...map.keys()] : [];
+    return listShardKeys(this._shards, shard);
   }
 
   async stats() {
     const shards = Object.create(null);
-    let entryCount = 0;
-    for (const [name, map] of this._shards) {
-      let bytes = 0;
-      for (const v of map.values()) bytes += v.byteLength;
-      shards[name] = { entries: map.size, bytes };
-      entryCount += map.size;
-    }
+    const entryCount = collectShardStats(this._shards, shards);
     return {
       tier: this.tier,
       open: this._open,

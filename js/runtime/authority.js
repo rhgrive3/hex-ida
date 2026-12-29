@@ -1,3 +1,4 @@
+import { isSharedArrayBuffer } from './validation.js';
 import { nonEmpty as required } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes, stableStringify } from '../core/identity/index.js';
 import { DEBUG_CAPABILITIES } from '../debug/adapter.js';
@@ -145,19 +146,15 @@ const CANONICAL_BINARY_TYPES = new Set([
   'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
 ]);
 
-function sharedArrayBuffer(value) {
-  return typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer;
-}
-
 function binaryTypeName(value) {
   if (value instanceof ArrayBuffer) return 'ArrayBuffer';
-  if (sharedArrayBuffer(value)) return 'SharedArrayBuffer';
+  if (isSharedArrayBuffer(value)) return 'SharedArrayBuffer';
   const name = value?.constructor?.name;
   return typeof name === 'string' && name ? name : 'view';
 }
 
 function binaryBytes(value) {
-  if (value instanceof ArrayBuffer || sharedArrayBuffer(value)) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) return new Uint8Array(value);
   return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 }
 
@@ -301,7 +298,7 @@ function canonicalBinaryFromInfo(info, control = null) {
 function binaryLeafResource(value) {
   const shape = canonicalBinaryShape(value);
   if (shape) return shape.byteLength;
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || sharedArrayBuffer(value)) {
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || isSharedArrayBuffer(value)) {
     return binaryBytes(value).byteLength;
   }
   return null;
@@ -375,7 +372,7 @@ function cloneFallback(value, seen = new WeakMap(), control = null) {
     seen.set(value, canonical);
     return canonical;
   }
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || sharedArrayBuffer(value)) {
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || isSharedArrayBuffer(value)) {
     const canonical = canonicalBinary(binaryTypeName(value), binaryBytes(value), control);
     seen.set(value, canonical);
     return canonical;
@@ -544,7 +541,7 @@ function typeTagged(value, seen = new WeakSet(), control = null) {
   }
   else if (ArrayBuffer.isView(value)) {
     out = binaryIdentityMaterial(value.constructor?.name ?? 'view', new Uint8Array(value.buffer, value.byteOffset, value.byteLength), control);
-  } else if (value instanceof ArrayBuffer || sharedArrayBuffer(value)) {
+  } else if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) {
     out = binaryIdentityMaterial(binaryTypeName(value), new Uint8Array(value), control);
   } else if (value instanceof Map) {
     const entries = [...value.entries()].map(([key, item]) => [nested(key), nested(item)]);

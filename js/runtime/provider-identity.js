@@ -1,13 +1,9 @@
-import { required } from './validation.js';
+import { optionalText, required } from './validation.js';
 import { canonicalAddress, createRuntimeSessionId, deepFreeze } from '../core/identity/index.js';
 import { DebugAdapterError, asAddress } from '../debug/adapter.js';
 
 const RESOLUTION_STATES = Object.freeze(['exact', 'resolved', 'ambiguous', 'unresolved', 'mismatch']);
 const BINDING_STATES = Object.freeze(['exact', 'resolved', 'unresolved', 'mismatch']);
-
-function optionalText(value) {
-  return value == null ? null : String(value);
-}
 
 function optionalIdentity(value, name) {
   if (value == null) return null;

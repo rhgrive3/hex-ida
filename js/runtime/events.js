@@ -1,4 +1,4 @@
-import { required, COMPLETENESS_RANK } from './validation.js';
+import { optionalText, required, COMPLETENESS_RANK } from './validation.js';
 import { encodedByteLength, jsonStringByteLength } from './byte-length.js';
 import { EVIDENCE_COMPLETENESS } from '../core/evidence/index.js';
 import { deepFreeze, jsonSafe, stableDigest, stableStringify } from '../core/identity/index.js';
@@ -211,8 +211,6 @@ function safeInteger(value, fallback, name, { min = 0 } = {}) {
   }
   return value;
 }
-
-function optionalText(value) { return value == null ? null : String(value); }
 
 function optionalIdentity(value, name) {
   if (value == null) return null;

@@ -2,50 +2,11 @@ import { chooseUtf16Encodings } from './string-encoding.js';
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
 import { autoWasmRequired } from '../core/wasm-telemetry.js';
 import './elf-string-window.js';
+import './string-scan-core.js';
 
 export const { programStringWindow, interpreterFilter } = globalThis.HexElfStringWindows;
+const { printableCodePoint, utf8AtPacked, utf16AtPacked, overlapsSortedRanges, decodeFatal, scanWideStrings } = globalThis.HexStringScanCore;
 
-function printableCodePoint(cp) {
-  if (cp === 9) return true;
-  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return false;
-  if (cp >= 0xd800 && cp <= 0xdfff) return false;
-  return cp <= 0x10ffff;
-}
-const FATAL_DECODERS = { utf8: null, utf16le: null, utf16be: null };
-function getFatalDecoder(encoding) {
-  let dec = FATAL_DECODERS[encoding];
-  if (!dec) {
-    const label = encoding === 'utf16le' ? 'utf-16le' : encoding === 'utf16be' ? 'utf-16be' : 'utf-8';
-    dec = new TextDecoder(label, { fatal: true });
-    FATAL_DECODERS[encoding] = dec;
-  }
-  return dec;
-}
-function utf8AtPacked(bytes, p, end) {
-  const b0 = bytes[p];
-  if (b0 < 0x80) return (b0 << 3) | 1;
-  let n, min, cp;
-  if (b0 >= 0xc2 && b0 <= 0xdf) { n = 2; min = 0x80; cp = b0 & 0x1f; }
-  else if (b0 >= 0xe0 && b0 <= 0xef) { n = 3; min = 0x800; cp = b0 & 0x0f; }
-  else if (b0 >= 0xf0 && b0 <= 0xf4) { n = 4; min = 0x10000; cp = b0 & 0x07; }
-  else return -1;
-  if (p + n > end) return -1;
-  for (let i = 1; i < n; i++) { const b = bytes[p + i]; if ((b & 0xc0) !== 0x80) return -1; cp = (cp << 6) | (b & 0x3f); }
-  if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return -1;
-  return (cp << 3) | n;
-}
-function utf16AtPacked(bytes, p, end, be) {
-  if (p + 2 > end) return -1;
-  const u = be ? (bytes[p] << 8) | bytes[p + 1] : bytes[p] | (bytes[p + 1] << 8);
-  if (u >= 0xd800 && u <= 0xdbff) {
-    if (p + 4 > end) return -1;
-    const v = be ? (bytes[p + 2] << 8) | bytes[p + 3] : bytes[p + 2] | (bytes[p + 3] << 8);
-    if (v < 0xdc00 || v > 0xdfff) return -1;
-    return ((0x10000 + ((u - 0xd800) << 10) + (v - 0xdc00)) << 3) | 4;
-  }
-  if (u >= 0xdc00 && u <= 0xdfff) return -1;
-  return (u << 3) | 2;
-}
 function finiteOption(value,fallback){
   const candidate=value===0?0:(value||fallback), n=Number(candidate);
   return Number.isFinite(n)?n:fallback;
@@ -166,7 +127,7 @@ export function scanStrings(image, opts = {}) {
             : null;
           if (text === null) {
             const raw = bytes.subarray(fileOffset, fileOffset + byteLength);
-            try { text = getFatalDecoder(encoding).decode(raw); } catch { continue; }
+            try { text = decodeFatal(encoding, raw); } catch { continue; }
           }
           const offBig = BigInt(fileOffset);
           out.push({
@@ -194,7 +155,7 @@ export function scanStrings(image, opts = {}) {
             : null;
           if (text === null) {
             const raw = bytes.subarray(fileOffset, fileOffset + byteLength);
-            try { text = getFatalDecoder(encoding).decode(raw); } catch { continue; }
+            try { text = decodeFatal(encoding, raw); } catch { continue; }
           }
           const offBig = BigInt(fileOffset);
           out.push({
@@ -289,33 +250,10 @@ function emit(image,out,seen,fileOffset,byteLength,encoding,section){
   let text = encoding === 'utf8' && byteLength <= 256 ? decodeAsciiIfPure(image.bytes, fileOffset, byteLength) : null;
   if (text === null) {
     const raw=image.bytes.subarray(fileOffset,fileOffset+byteLength);
-    try { text=getFatalDecoder(encoding).decode(raw); } catch { return; }
+    try { text=decodeFatal(encoding, raw); } catch { return; }
   }
   const offBig = BigInt(fileOffset);
   out.push({text,encoding,fileOffset:offBig,address:image.offsetToAddress(offBig),byteLength,section});
-}
-
-function overlapsSortedRanges(ranges, s, e) {
-  if (!ranges || !ranges.length) return null;
-  let lo = 0, hi = ranges.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const r = ranges[mid];
-    if (r[1] <= s) lo = mid + 1;
-    else if (r[0] >= e) hi = mid - 1;
-    else return r;
-  }
-  return null;
-}
-
-function insertSortedRange(ranges, s, e) {
-  let lo = 0, hi = ranges.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (ranges[mid][0] < s) lo = mid + 1;
-    else hi = mid;
-  }
-  ranges.splice(lo, 0, [s, e]);
 }
 
 export function scanUtf16Buffer(bytes, opts = {}) {
@@ -326,63 +264,5 @@ export function scanUtf16Buffer(bytes, opts = {}) {
   const utf16Opt = opts.utf16 === undefined ? 'both' : opts.utf16;
   const encodings = utf16Opt === false ? [] : chooseUtf16Encodings(opts.image || null, utf16Opt);
   if (!encodings.length) return [];
-  const excludeRanges = Array.isArray(opts.excludeRanges) && opts.excludeRanges.length
-    ? [...opts.excludeRanges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
-    : null;
-  const windows = opts.interpreter?.wideWindows(opts.base, 0, bytes.length, i => overlapsSortedRanges(excludeRanges, i, i + 1))
-    ?? [[0, bytes.length]];
-  const candidates = [];
-  for (const encoding of encodings) {
-    const be = encoding === 'utf16be';
-    for (let parity = 0; parity < 2; parity++) for (const [start, end] of windows) {
-      let p = start + ((parity - start) & 1);
-      while (p + 1 < end) {
-        if (excludeRanges) {
-          const hitExcl = overlapsSortedRanges(excludeRanges, p, p + 2);
-          if (hitExcl) {
-            p = hitExcl[1] + ((parity - (hitExcl[1] & 1) + 2) & 1);
-            continue;
-          }
-        }
-        const first = utf16AtPacked(bytes, p, end, be);
-        if (first < 0 || !printableCodePoint(first >>> 3)) { p += 2; continue; }
-        const s = p;
-        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0;
-        while (q + 1 < end && chars < max) {
-          const x = utf16AtPacked(bytes, q, end, be);
-          if (x < 0 || !printableCodePoint(x >>> 3)) break;
-          const cp = x >>> 3;
-          if (cp < 0x100) asciiCount++;
-          else if ((cp & 0xff) === 0 && (cp >>> 8) >= 0x20 && (cp >>> 8) <= 0x7e) wrongEndianCount++;
-          q += x & 7;
-          chars++;
-        }
-        const nullTerm = q + 1 < end && bytes[q] === 0 && bytes[q + 1] === 0;
-        const plausible = wrongEndianCount <= asciiCount && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, min)));
-        if (chars >= min && plausible && (!excludeRanges || !overlapsSortedRanges(excludeRanges, s, q))) {
-          const score = wrongEndianCount > asciiCount ? 0 : (asciiCount * 2 >= chars ? 2 : 1);
-          candidates.push({ s, q, encoding, score });
-        }
-        p = Math.max(chars >= max ? q : q + (q < end ? 2 : 0), p + 2);
-      }
-    }
-  }
-  if (!candidates.length) return [];
-  candidates.sort((a, b) => (b.score - a.score) || ((b.q - b.s) - (a.q - a.s)) || ((a.s & 1) - (b.s & 1)) || (a.s - b.s) || (a.encoding === 'utf16le' ? -1 : 1));
-  const claimed = [];
-  const out = [];
-  for (let i = 0; i < candidates.length && out.length < limit; i++) {
-    const c = candidates[i];
-    if (overlapsSortedRanges(claimed, c.s, c.q)) continue;
-    const raw = bytes.subarray(c.s, c.q);
-    let text;
-    try { text = getFatalDecoder(c.encoding).decode(raw); } catch { continue; }
-    insertSortedRange(claimed, c.s, c.q);
-    // REG-ELF-LOAD-STRINGS: loader-only candidates retain their claim
-    // but never spend a ranked slot before the final address sort.
-    if (opts.interpreter?.exclude(opts.base + BigInt(c.s), c.q - c.s, true)) continue;
-    out.push({ offset: c.s, byteLength: c.q - c.s, text, encoding: c.encoding });
-  }
-  out.sort((a, b) => a.offset - b.offset);
-  return out;
+  return scanWideStrings(bytes, encodings, min, max, limit, opts.excludeRanges, opts.interpreter, opts.base, 'resident');
 }
