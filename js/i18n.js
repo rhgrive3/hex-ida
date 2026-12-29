@@ -489,7 +489,7 @@ const STRINGS = {
     /* ── 相互参照 ── */
     'xref.title': '参照元',
     'xref.scanning': '探しています…',
-    'xref.none': 'このセクションの中には見つかりませんでした。',
+    'xref.none': '参照している場所は見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
     'xref.hint': 'この位置を参照する命令やデータ内のポインタを表示します。',
     'btn.xrefs': '参照元',
@@ -991,7 +991,7 @@ const STRINGS = {
 
     'xref.title': 'Xrefs',
     'xref.scanning': 'Looking…',
-    'xref.none': 'Nothing in this section refers to it.',
+    'xref.none': 'No reference to it was found.',
     'xref.count': 'Referenced from {n} places',
     'xref.hint': 'Instructions and data pointers that reference this location.',
     'btn.xrefs': 'Xrefs',
