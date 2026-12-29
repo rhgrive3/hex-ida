@@ -584,6 +584,10 @@ bool finish_functions(double* p, unsigned n) {
     p[0]=p[2]>=0.85 && p[3]>=log(4) ? 2 : 1;
     p[6]=1; p[7]=p[5];
   }
+  // REG-TEXT-FOCUS (tests/pinpoint-text-focus.test.mjs). The function
+  // mentions the goal among many other texts: TextFocus in auto_function.cpp.
+  if (p[10] && p[0]>1) p[0]=1;
+  else p[10]=0;
   p[8]=count; p[9]=ties;
   return true;
 }

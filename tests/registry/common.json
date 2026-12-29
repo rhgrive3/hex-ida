@@ -1238,6 +1238,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/pinpoint-text-focus.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/pinpoint-check-allowance.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

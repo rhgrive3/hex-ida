@@ -20,7 +20,7 @@ import {
   extractCallableLeaf, numericSymbolRole, dedupeFunctionCandidates,
 } from '../goals.js';
 import { extractCandidateReasons, recordPinpointEvidence } from '../analysis/pinpoint-evidence-store.js';
-import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, manualEvidence, objectUnknown, VERDICT } from '../evidence.js';
+import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, isIdentifying, manualEvidence, objectUnknown, VERDICT, verdictRank } from '../evidence.js';
 import { verifyFunctionHandlesField, selfRegisters } from '../verify.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from '../dataflow.js';
 import { composePinpointFields } from '../pinpoint-fields.js';
@@ -31,6 +31,7 @@ import { describePurpose, changeAt } from '../purpose.js';
 import { collectCxxRttiGoalSeeds } from '../analysis/cxx/rtti-goal-seeder.js';
 import { expandVaLocalityCoreFunctions } from '../analysis/va-locality-expander.js';
 import { WorkBudget } from '../platform/work-budget.js';
+import { stringLookup } from '../role.js';
 
 const STRINGS_BY_FN_CACHE = new WeakMap();
 /** @param {any} program @param {any} strings */
@@ -650,6 +651,42 @@ function mergeManualFunctions(o,goal,ranked,shapeSeeds,rttiSeeds,stringsByFunc,c
   }
 }
 
+/*
+ * REG-TEXT-FOCUS (tests/pinpoint-text-focus.test.mjs)
+ *
+ * 「この文言を使うのはこの関数だけ」は、文言が少ない関数でこそ意味がある。
+ * 数百の文言を使う関数には、どの目的の言葉もたまたま混ざる。公開ゲームでは
+ * EasyRPG の設定画面を組み立てる関数 (文言 82 個、うち経験値は 5 個) が
+ * 「レベル」と「ダメージ」の両方で、fheroes2 の宝物の説明文を並べる関数
+ * (268 個のうち 4 個) が「アイテム」で「有力」になっていた。
+ * 目的に結びつける根拠が文言だけのときは、その関数が使う文言の 4 分の 1 以上が
+ * 目的の話をしていなければ、有力と言わず候補として残す。命令・名前・クラス・
+ * 値の動きなど、文言以外の根拠が目的に結びついていれば対象にしない。
+ * 自動解析の判定は auto_function.cpp の TextFocus。
+ */
+const MAX_FUNCTION_REFS = 8192;
+/** その関数の命令が指している文言（重複あり、出てくる順）。 */
+function functionTexts(addr, o) {
+  const { program, strings } = o;
+  if (!Array.isArray(strings) || !strings.length ||
+      typeof program?.refsFrom !== 'function' || typeof program.functionStartOf !== 'function') return [];
+  const textAt = stringLookup(strings), texts = [];
+  // The end can be unknown, so stop at the first site another function owns.
+  for (const { site, target } of program.refsFrom(addr, null, MAX_FUNCTION_REFS)) {
+    if (program.functionStartOf(site) !== addr) break;
+    const text = textAt(target)?.text;
+    if (typeof text === 'string' && text) texts.push(text);
+  }
+  return texts;
+}
+
+function namedInPassing(c, texts, goal) {
+  if (c.evidence.some((e) => isIdentifying(e.code) && e.code !== 'fn-string-ref' && e.code !== 'fn-string-exclusive')) return false;
+  const distinct = [...new Set(texts)];
+  const named = distinct.filter((text) => matchText(goal, text)).length;
+  return named > 0 && named * 4 < distinct.length;
+}
+
 export async function pinpointFunction(opts) {
   const o = opts || {};
   const { fuse, decide, explain, stars, order, score } = o.autoWasm ? o.autoEvidence : manualEvidence;
@@ -1047,8 +1084,13 @@ export async function pinpointFunction(opts) {
     result = decide(candidates);
   }
 
+  let inPassing = false;
+  if (result.top && verdictRank(result.verdict) > verdictRank(VERDICT.AMBIGUOUS)) {
+    const texts = functionTexts(result.top.addr, o);
+    inPassing = native ? native.namedInPassing(result.top, texts) : namedInPassing(result.top, texts, goal);
+  }
   const finished = o.autoWasm
-    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted) : null;
+    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted, inPassing) : null;
   if (finished) result = finished.result;
   else if (o.analyze && result.verdict === VERDICT.CONFIRMED && candidates.length >= 2) {
     const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
@@ -1073,6 +1115,9 @@ export async function pinpointFunction(opts) {
         missing,
       };
     }
+  }
+  if (!finished && inPassing) {
+    result = { ...result, verdict: VERDICT.AMBIGUOUS, missing: [...result.missing, 'need-text-focus'] };
   }
 
   const dedupedCandidates = finished ? finished.candidates : dedupeFunctionCandidates(candidates);

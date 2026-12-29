@@ -479,10 +479,11 @@ function rankFields(rows,goal,opts,fuseOpts,maxCandidates) {
   return result;
 }
 
-function finishFunctions(candidates, result, analyze, exhausted) {
+function finishFunctions(candidates, result, analyze, exhausted, inPassing = false) {
   const ids=new Map(), d=new Float64Array(H+candidates.length*7);
   d.set([verdicts.indexOf(result.verdict),result.top?.fusion.logOdds??-Infinity,
     result.top?.fusion.probability??0,result.margin??0,flag(analyze),flag(exhausted)]);
+  d[10]=flag(inPassing);
   for (const [i,c] of candidates.entries()) {
     const addr=c.addr??c.address;
     d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified),
@@ -492,6 +493,7 @@ function finishFunctions(candidates, result, analyze, exhausted) {
   const missing=result.missing.slice();
   if (d[6]) missing.push('unverified-contender');
   if (d[7]) missing.push('verification-budget');
+  if (d[10]) missing.push('need-text-focus');
   return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }

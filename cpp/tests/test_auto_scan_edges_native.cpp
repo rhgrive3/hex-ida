@@ -18,6 +18,7 @@ extern "C" HexStatus hex_arm64_program_scan_init(uint32_t, uint32_t, uint32_t, u
 extern "C" HexStatus hex_arm64_program_scan_chunk(const uint32_t*, uint32_t, uint8_t*, uint64_t*, uint64_t*,
                                                   uint32_t, uint64_t*, uint64_t*, uint8_t*, uint32_t, uint32_t*);
 extern "C" int32_t hex_auto_function_window(uint8_t*, uint32_t, uint32_t, uint64_t);
+extern "C" int32_t hex_auto_function(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" int32_t hex_auto_xref(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 
@@ -190,6 +191,15 @@ static std::vector<uint64_t> window(const std::vector<uint64_t>& starts, uint64_
   return out;
 }
 
+// REG-TEXT-FOCUS: rows are a dense text ID times two, plus one if the text is
+// about the goal. The heap buffer ends at the last row.
+static int32_t text_focus(std::vector<uint32_t> rows, uint32_t evidence = 0) {
+  std::vector<uint64_t> block((rows.size() + 1) / 2);
+  std::memcpy(block.data(), rows.data(), rows.size() * 4);
+  return hex_auto_function(reinterpret_cast<uint8_t*>(block.data()), static_cast<uint32_t>(rows.size() * 4),
+                           20u, static_cast<uint32_t>(rows.size()), evidence);
+}
+
 static bool rv64_named(const char* name, const char* signature) {
   const uint8_t ret[] = {0x67u, 0x80u, 0u, 0u};
   if (hex_engine_decompile_riscv64(ret, 4u, 0x1000u, name, static_cast<uint32_t>(std::strlen(name)),
@@ -272,6 +282,14 @@ int main() {
   CHECK((window({0x100u, 0x300u, 0x400u}, 0x200u) == V{0x300u, 0x100u, 0x400u}));
   CHECK((window({0x300u}, 0x200u) == V{0x300u}));
   CHECK((window({0x100u}, 0x200u) == V{0x100u}));
+
+  CHECK(text_focus({1u, 2u, 4u, 6u}) == 0);
+  CHECK(text_focus({1u, 2u, 4u, 6u, 8u}) == 1);
+  CHECK(text_focus({1u, 2u, 2u, 1u, 2u}) == 0);
+  CHECK(text_focus({1u, 2u, 4u, 6u, 8u}, 1u << 15) == 0);
+  CHECK(text_focus({0u, 2u, 4u, 6u, 8u}) == 0);
+  CHECK(text_focus({3u}) == -1);
+  CHECK(text_focus({1u}, 65536u) == -1);
 
   CHECK(rv64_named("sample", "uint64_t sample("));
   for (const char* name : {"uint64_t", "int32_t", "_Bool", "_Generic", "_Atomic", "while"})

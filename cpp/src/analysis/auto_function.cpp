@@ -150,7 +150,7 @@ int32_t hex_auto_function_labels(uint8_t* block,U bytes,U n,U goal,U vendor,doub
 }
 
 namespace {
-enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local,Merge,MergeLabels,Owners,CallerVisits,CallerEvidence };
+enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local,Merge,MergeLabels,Owners,CallerVisits,CallerEvidence,TextFocus };
 struct Row {
   double f[16];
   double& operator[](U i) { return f[i]; }
@@ -186,7 +186,7 @@ double strength(double kind,double value) {
 extern "C" HEX_WASM_EXPORT("hex_auto_function")
 int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
   if(!valid(block,bytes) || (stage!=MergeLabels && count>64000) || tail>1000000 ||
-     stage>CallerEvidence) return -1;
+     stage>TextFocus) return -1;
   // REG-CALLER-VISITS (tests/wasm-auto-rank.test.mjs). The packet holds
   // dense address IDs. With six seeds, [5,6,7,6,0] must request stats
   // for positions 1,2,3. Either edge to 6 could turn out to be a writer.
@@ -206,6 +206,26 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
       if(id>=tail) ids[used++]=i;
     }
     return used;
+  }
+  // REG-TEXT-FOCUS (tests/pinpoint-text-focus.test.mjs). A text that only
+  // one function uses names it only if the function has few others. EasyRPG's
+  // settings constructor uses 82 texts, 5 about experience, and was the
+  // "likely" level and damage code. If texts are all that ties a function to
+  // the goal, a quarter of its distinct texts must be about the goal. Each ID
+  // is dense in order of first use, with bit 0 set for a text about the goal.
+  // tail is the evidence mask. Any other identifying evidence exempts it: the
+  // field, formula, name, selector, class, crypto constant or value shape.
+  if(stage==TextFocus) {
+    constexpr U independent=1|16|32|64|2048|4096|8192|16384|32768;
+    if(!count || bytes!=4*count || tail>65535) return -1;
+    const auto* ids=reinterpret_cast<const U*>(block);
+    U texts=0,named=0;
+    for(U i=0;i<count;++i) {
+      const U id=ids[i]>>1;
+      if(id>texts) return -1;
+      if(id==texts) { ++texts;named+=ids[i]&1; }
+    }
+    return !(tail&independent) && named && named*4<texts;
   }
   // REG-FN-MERGE (tests/wasm-auto-rank.test.mjs). A second ranked row
   // can add "B" to ["A","A"]. Leave that original array intact and
