@@ -1022,6 +1022,35 @@ function frozenEntityRecordRefIndex(entities) {
   return byRecord;
 }
 
+function isSsaDefinitionRef(ref) {
+  return typeof ref === 'string' && /^ssa:def:.+/.test(ref);
+}
+
+function isIrOrSsaRef(ref) {
+  return typeof ref === 'string' && /^(ir|ssa:def):.+/.test(ref);
+}
+
+function hasUniqueRefs(transition, key, validRef) {
+  return Array.isArray(transition[key]) && transition[key].length
+    && !transition[key].some(ref => !validRef(ref))
+    && new Set(transition[key]).size === transition[key].length;
+}
+
+/** @param {'ir'|'ssa:def'} outputKind */
+function validTransitionRefs(transition, outputKind) {
+  const validRef = outputKind === 'ir' ? isIrOrSsaRef : isSsaDefinitionRef;
+  return hasUniqueRefs(transition, 'consumedRefs', validRef)
+    && hasUniqueRefs(transition, 'producedRefs', validRef)
+    && transition.producedRefs.length === 1
+    && (outputKind !== 'ir' || transition.producedRefs[0].startsWith('ir:'))
+    && transition.consumedRefs.includes(transition.producedRefs[0]);
+}
+
+function hasNoRenderedRefs(record) {
+  return Array.isArray(record.producedRefs) && !record.producedRefs.length
+    && Array.isArray(record.removedRefs) && !record.removedRefs.length;
+}
+
 export function validateRenderProvenance(provenanceMap, { snapshotId = null, shouldAbort = null } = {}) {
   if (!provenanceMap || typeof provenanceMap !== 'object' || Array.isArray(provenanceMap)) fail('phase8-render-provenance-map-invalid');
   if (provenanceMap.version !== RENDER_PROVENANCE_VERSION) fail('phase8-render-provenance-map-version-invalid');
@@ -1120,8 +1149,7 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
             || omission?.scope !== 'initial-semantic-render' || omission.operation !== 'omit'
             || typeof omission.reason !== 'string' || !omission.reason
             || record.originHistory || record.renderedRemoval
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-semantic-suppression-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-semantic-suppression-history');
       }
       if (record?.kind === 'public-state-normalization' || record?.publicStateTransition) {
         const transition = record.publicStateTransition;
@@ -1135,10 +1163,7 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
             || !PUBLIC_STATE_RULES.includes(record.rule) || transition?.scope !== 'compatibility-public-state'
             || transition.canonicalValuesRetained !== true || !Number.isSafeInteger(transition.ordinal) || transition.ordinal < 0
             || !['complete', 'incomplete'].includes(transition.completeness)
-            || ['consumedRefs', 'producedRefs'].some(key => !Array.isArray(transition[key]) || !transition[key].length
-              || transition[key].some(ref => typeof ref !== 'string' || !/^ssa:def:.+/.test(ref))
-              || new Set(transition[key]).size !== transition[key].length)
-            || transition.producedRefs.length !== 1 || !transition.consumedRefs.includes(transition.producedRefs[0])
+            || !validTransitionRefs(transition, 'ssa:def')
             || (slot ? !Number.isSafeInteger(transition.slot) || transition.slot < 0
               || !validValueId(transition.before) || !validValueId(transition.after) || transition.before === transition.after
               : transition.slot !== null || !validIdentity(transition.before) || !validIdentity(transition.after))
@@ -1148,27 +1173,22 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
               || transition.after.reg !== null || transition.after.stateKey !== null || transition.after.version !== 0
               || transition.after.compatDerived !== 'unused-entry-state-shadow'))
             || record.originHistory || record.renderedRemoval || record.suppressedRender
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-public-state-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-public-state-history');
       }
       if (record?.kind === 'abi-state-restoration' || record?.abiStateTransition) {
         const transition = record.abiStateTransition;
-        const validRef = ref => typeof ref === 'string' && /^ssa:def:.+/.test(ref);
         if (record.kind !== 'abi-state-restoration' || record.rule !== 'restore-abi-preserved-state'
             || record.proof !== 'observed-abi-state-restoration-not-equivalence' || transition?.scope !== 'compatibility-abi-state'
             || !Number.isSafeInteger(transition.ordinal) || transition.ordinal < 0 || transition.argumentIndex !== 0
             || transition.canonicalValuesRetained !== true || !['complete', 'incomplete'].includes(transition.completeness)
             || ['abiId', 'registerId', 'evidence'].some(key => typeof transition[key] !== 'string' || !transition[key])
             || typeof transition.callRef !== 'string' || !/^ir:.+/.test(transition.callRef)
-            || !validRef(transition.beforeRef) || !validRef(transition.afterRef) || transition.beforeRef === transition.afterRef
-            || ['consumedRefs', 'producedRefs'].some(key => !Array.isArray(transition[key]) || !transition[key].length
-              || transition[key].some(ref => !validRef(ref)) || new Set(transition[key]).size !== transition[key].length)
-            || transition.producedRefs.length !== 1 || !transition.consumedRefs.includes(transition.producedRefs[0])
+            || !isSsaDefinitionRef(transition.beforeRef) || !isSsaDefinitionRef(transition.afterRef) || transition.beforeRef === transition.afterRef
+            || !validTransitionRefs(transition, 'ssa:def')
             || (transition.completeness === 'complete' && (!transition.consumedRefs.includes(transition.beforeRef)
               || !transition.consumedRefs.includes(transition.afterRef)))
             || record.originHistory || record.renderedRemoval || record.suppressedRender || record.publicStateTransition
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-abi-state-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-abi-state-history');
       }
       if (record?.kind === 'public-location-restoration' || record?.publicLocationTransition) {
         const transition = record.publicLocationTransition;
@@ -1190,14 +1210,9 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
             || (transition.displacedMapKey !== null && typeof transition.displacedMapKey !== 'string')
             || (record.rule === 'replace-field-location' && (!transition.after.aliasUncertain || !transition.after.compatibilityShapeOnly))
             || transition.canonicalValuesRetained !== true || !['complete', 'incomplete'].includes(transition.completeness)
-            || ['consumedRefs', 'producedRefs'].some(key => !Array.isArray(transition[key]) || !transition[key].length
-              || transition[key].some(ref => typeof ref !== 'string' || !/^(ir|ssa:def):.+/.test(ref))
-              || new Set(transition[key]).size !== transition[key].length)
-            || transition.producedRefs.length !== 1 || !transition.producedRefs[0].startsWith('ir:')
-            || !transition.consumedRefs.includes(transition.producedRefs[0])
+            || !validTransitionRefs(transition, 'ir')
             || record.originHistory || record.renderedRemoval || record.suppressedRender || record.publicStateTransition || record.abiStateTransition
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-public-location-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-public-location-history');
       }
       if (record?.kind === 'typed-call-result' || record?.typedCallResultTransition) {
         const transition = record.typedCallResultTransition;
@@ -1221,14 +1236,9 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
             || !['complete', 'incomplete'].includes(transition.completeness)
             || !Array.isArray(transition.removedFields) || transition.removedFields.some(key => !['undefined', 'clobbered'].includes(key))
             || new Set(transition.removedFields).size !== transition.removedFields.length
-            || ['consumedRefs', 'producedRefs'].some(key => !Array.isArray(transition[key]) || !transition[key].length
-              || transition[key].some(ref => typeof ref !== 'string' || !/^(ir|ssa:def):.+/.test(ref))
-              || new Set(transition[key]).size !== transition[key].length)
-            || transition.producedRefs.length !== 1 || !transition.producedRefs[0].startsWith('ir:')
-            || !transition.consumedRefs.includes(transition.producedRefs[0])
+            || !validTransitionRefs(transition, 'ir')
             || record.originHistory || record.renderedRemoval || record.suppressedRender || record.publicStateTransition || record.abiStateTransition || record.publicLocationTransition
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-typed-call-result-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-typed-call-result-history');
       }
       if (record?.kind === 'stack-escape-invalidation' || record?.stackEscapeTransition) {
         const transition = record.stackEscapeTransition;
@@ -1257,20 +1267,14 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
             || (proof.via !== null && typeof proof.via !== 'string')
             || transition.canonicalValuesRetained !== true || transition.canonicalMemoryUnchanged !== true
             || !['complete', 'incomplete'].includes(transition.completeness)
-            || ['consumedRefs', 'producedRefs'].some(key => !Array.isArray(transition[key]) || !transition[key].length
-              || transition[key].some(ref => typeof ref !== 'string' || !/^(ir|ssa:def):.+/.test(ref))
-              || new Set(transition[key]).size !== transition[key].length)
-            || transition.producedRefs.length !== 1 || !transition.producedRefs[0].startsWith('ir:')
-            || !transition.consumedRefs.includes(transition.producedRefs[0])
+            || !validTransitionRefs(transition, 'ir')
             || transition.completeness === 'complete' && ![transition.storeRef, transition.callRef, transition.argumentRef].every(ref => transition.consumedRefs.includes(ref))
             || record.originHistory || record.renderedRemoval || record.suppressedRender || record.publicStateTransition || record.abiStateTransition || record.publicLocationTransition || record.typedCallResultTransition
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-stack-escape-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-stack-escape-history');
       }
       if (record?.kind === 'abi-argument-binding' || record?.abiBindingTransition) {
         const transition = record.abiBindingTransition;
-        const ref = value => typeof value === 'string' && /^ssa:def:.+/.test(value);
-        const refs = values => Array.isArray(values) && values.length <= 512 && values.every(ref);
+        const refs = values => Array.isArray(values) && values.length <= 512 && values.every(isSsaDefinitionRef);
         const selections = transition?.selections;
         if (record.kind !== 'abi-argument-binding' || transition?.scope !== 'compatibility-abi-binding'
             || !['call', 'return'].includes(transition.direction)
@@ -1288,22 +1292,19 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
               || !['selected', 'duplicate-value', 'no-register', 'no-reaching-value'].includes(item.outcome)
               || ['possible', 'exact', 'mustUse'].some(key => item[key] !== null && typeof item[key] !== 'boolean')
               || !refs(item.candidateRefs) || new Set(item.candidateRefs).size !== item.candidateRefs.length
-              || (item.valueRef !== null && !ref(item.valueRef))
+              || (item.valueRef !== null && !isSsaDefinitionRef(item.valueRef))
               || (['selected', 'duplicate-value'].includes(item.outcome) ? !item.valueRef || item.candidateRefs[0] !== item.valueRef : item.valueRef !== null)
               || item.outcome === 'no-register' && (item.reg !== null && item.reg !== '' || item.candidateRefs.length))
             || transition.canonicalValuesRetained !== true || transition.newCanonicalValue !== false
             || !['complete', 'incomplete'].includes(transition.completeness)
-            || !Array.isArray(transition.consumedRefs) || !transition.consumedRefs.length
-            || transition.consumedRefs.some(value => typeof value !== 'string' || !/^(ir|ssa:def):.+/.test(value))
-            || new Set(transition.consumedRefs).size !== transition.consumedRefs.length
+            || !hasUniqueRefs(transition, 'consumedRefs', isIrOrSsaRef)
             || !Array.isArray(transition.producedRefs) || transition.producedRefs.length !== 1
             || typeof transition.producedRefs[0] !== 'string' || !/^ir:.+/.test(transition.producedRefs[0])
             || !transition.consumedRefs.includes(transition.producedRefs[0])
             || transition.completeness === 'complete' && ([...transition.beforeRefs, ...transition.afterRefs, ...selections.flatMap(item => item.candidateRefs)].some(value => !transition.consumedRefs.includes(value))
               || JSON.stringify(selections.filter(item => item.outcome === 'selected').map(item => item.valueRef)) !== JSON.stringify(transition.afterRefs))
             || record.originHistory || record.renderedRemoval || record.suppressedRender || record.publicStateTransition || record.abiStateTransition || record.publicLocationTransition || record.typedCallResultTransition || record.stackEscapeTransition
-            || !Array.isArray(record.producedRefs) || record.producedRefs.length
-            || !Array.isArray(record.removedRefs) || record.removedRefs.length) reasons.add('invalid-abi-binding-history');
+            || !hasNoRenderedRefs(record)) reasons.add('invalid-abi-binding-history');
       }
       const history = record?.originHistory;
       if (!history) continue;

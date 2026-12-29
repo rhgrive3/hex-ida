@@ -1,6 +1,7 @@
+import { isStaleSnapshot as staleSnapshot } from './panels/binary-snapshot.js';
 import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
 import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, functionActionMenuItems, makeStarButton } from './product-base.js';
-import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
 import { onResultSourceChange, resultAddress, unknownResult } from './unknown-result-display.js';
 import { resultBadge } from './evidence-model.js';
 import { addrHex } from '../format.js';
@@ -76,10 +77,6 @@ function rowSubtitle(item) {
 function functionTitle(actions, address) {
   const label = actions?.has?.('function.label') ? actions.run('function.label', address) : null;
   return label || `sub_${BigInt(address).toString(16).toUpperCase()}`;
-}
-
-function staleSnapshot(error) {
-  return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
 }
 
 function currentAnalysisEpoch(app, snapshot) {
@@ -205,18 +202,6 @@ function prepareRouteShell(appRoot, routeHost, route) {
   routeHost.hidden = false;
   routeHost.replaceChildren();
   routeHost.scrollTop = 0;
-}
-
-function wrapRouteView(view, routeHost) {
-  const originalGet = view.getState;
-  return {
-    ...view,
-    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll:routeHost.scrollTop }),
-    restoreState: (state) => {
-      view.restoreState?.(state);
-      routeHost.scrollTop = Number(state?.routeScroll) || 0;
-    },
-  };
 }
 
 async function loadEvidencePages(app, address, rows, signal) {

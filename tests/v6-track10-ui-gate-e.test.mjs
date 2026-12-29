@@ -258,6 +258,7 @@ function buildFullPassingGateEMetrics() {
 test('Invariant: PRIMARY_NAV.length === 4 untouched & zero unsafe HTML sinks in Track 10 UI', () => {
   assert.equal(PRIMARY_NAV.length, 4);
   const uiFiles = [
+    'js/ui/controller-view.js',
     'js/ui/type-edit-popover.js',
     'js/ui/slice-panel.js',
     'js/ui/export-interop.js',
@@ -269,6 +270,43 @@ test('Invariant: PRIMARY_NAV.length === 4 untouched & zero unsafe HTML sinks in 
     assert.equal(UNSAFE_HTML_SINK_RE.test(src), false, `Unsafe HTML sink detected in ${rel}`);
   }
 });
+
+for (const [create, render, open] of [
+  [createTypeEditPopoverController, renderTypeEditPopover, (c) => c.openForTarget({ currentType: 'int' })],
+  [createManualRecoveryPopoverController, renderManualRecoveryPopover, (c) => c.open()],
+  [createExportInteropController, renderExportInteropModal, (c) => c.open()],
+  [createSlicePanelController, renderSlicePanel, (c) => c.openSlice()],
+]) {
+  test(`UI-CLOSE-DURING-MOUNT: ${render.name} tears down before notifying the host`, () => {
+    const document = createStrictMockDocument();
+    const controller = create();
+    open(controller);
+    const container = document.createElement('div');
+    const append = container.appendChild.bind(container);
+    let closed = 0;
+    container.appendChild = (root) => {
+      append(root);
+      assert.equal(root.getAttribute('data-open'), 'true');
+      root.findAll((n) => n.className.endsWith('-close'))[0].click();
+      return root;
+    };
+    const view = render(controller, {
+      document, container,
+      onClose() {
+        closed++;
+        assert.equal(container.children.length, 0);
+      },
+    });
+    assert.equal(closed, 1);
+    assert.equal(controller.getState().open, false);
+    open(controller);
+    assert.equal(view.element.getAttribute('data-open'), 'false', 'closed view must be unsubscribed');
+    view.element.findAll((n) => n.className.endsWith('-close'))[0].click();
+    assert.equal(controller.getState().open, true, 'closed view must not retain click listeners');
+    view.destroy();
+    assert.equal(closed, 1);
+  });
+}
 
 /* ── 2. Type-Edit Popover (js/ui/type-edit-popover.js) ───────── */
 
@@ -510,6 +548,37 @@ test('Type-Edit Popover: #9993 pin change during a pending draft survives the sy
     assert.equal(commits[0].afterPinned, !pinned);
     assert.equal(closed, 1);
     assert.equal(ctrl.getState().open, false);
+  }
+});
+
+test('#10241 type edits wait for a save receipt and ignore late replies after teardown', async () => {
+  for (const destroyBeforeSave of [false, true]) {
+    const commits = [];
+    let closed = 0;
+    let receipt = Promise.withResolvers();
+    const ctrl = createTypeEditPopoverController({ onCommit: tx => commits.push(tx) });
+    ctrl.openForTarget({ kind: 'local', name: 'count', va: '0x1000', currentType: 'int' });
+    const view = renderTypeEditPopover(ctrl, {
+      document: createStrictMockDocument(), onClose: () => closed++, confirmSave: () => receipt.promise,
+    });
+    ctrl.setDraft('long');
+    const apply = view.element.findAll(n => n.className === 'hex-btn-apply')[0];
+    apply.click();
+    assert.equal(ctrl.getState().open, true);
+    assert.equal(apply.disabled, true);
+    receipt.resolve('failed');
+    await receipt.promise;
+    assert.equal(ctrl.getState().open, true);
+    assert.equal(apply.disabled, false);
+    receipt = Promise.withResolvers();
+    apply.click();
+    assert.equal(commits.length, 1, 'retry must not duplicate the edit');
+    if (destroyBeforeSave) view.destroy();
+    receipt.resolve('saved');
+    await receipt.promise;
+    assert.equal(ctrl.getState().open, destroyBeforeSave);
+    assert.equal(closed, destroyBeforeSave ? 0 : 1);
+    view.destroy();
   }
 });
 

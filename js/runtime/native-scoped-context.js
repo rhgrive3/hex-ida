@@ -8,14 +8,13 @@ import { RuntimeModuleBindingTable } from './provider-identity.js';
 import { CAPTURED_ASYNC_SOURCE_SCHEMA, CAPTURED_ASYNC_EVENT_SCHEMA, capturedAsyncBuildIdentity } from './captured-async.js';
 import { assertScopedAnalysisWork } from '../core/budgets/scoped-work.js';
 import { assertWorldScope, assertAssumptionSet } from '../core/identity/world.js';
-import { deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../core/identity/index.js';
+import { deepFreeze, stableDigest, stableStringify, lossyTypeWitness, typedValueKey as typed } from '../core/identity/index.js';
 import { snapshotContractData, recordFields, plainRecord, exactString, contractFail } from '../core/identity/structured.js';
 
 const MAX_RETAINED = 4096, MAX_ASYNC = 128, MAX_BYTES = 1048576;
 const EVENT_FIELDS = ['eventId', 'runtimeSessionId', 'providerId', 'providerVersion', 'sessionEpoch', 'streamId', 'sequence',
   'predecessorIds', 'providerEventId', 'timestamp', 'processKey', 'threadKey', 'moduleBindingKey', 'moduleGeneration',
   'kind', 'payload', 'observationMode', 'completeness', 'interventionIds'];
-const typed = value => stableStringify([value, lossyTypeWitness(value)]);
 const unsupported = reason => ({ status: 'unsupported', reason, exact: false });
 
 export function createNativeScopedRuntimeContextProvider(platform, { binaryId, sliceId, isCurrent } = {}) {

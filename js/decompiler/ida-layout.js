@@ -29,7 +29,7 @@
  *     declaration block, and remove redundant standalone empty `;` statements.
  */
 
-import { hasMessageSend } from './ida-style-lex.js';
+import { hasMessageSend, stripOuterParens } from './ida-style-lex.js';
 import { polishLayoutWasm } from './ida-layout-wasm-bridge.js';
 import { foldedDeclSource } from './ida-style-lines.js';
 
@@ -514,25 +514,7 @@ function isSimpleScalarBaseType(t) {
 }
 
 function stripBalancedOuterParens(s) {
-  let t = typeof s === 'string' ? s.trim() : '';
-  while (t.length >= 2 && t.charCodeAt(0) === 40 && t.charCodeAt(t.length - 1) === 41) {
-    let depth = 0;
-    let wrapsAll = true;
-    for (let i = 0; i < t.length; i++) {
-      const c = t.charCodeAt(i);
-      if (c === 40) depth++;
-      else if (c === 41) {
-        depth--;
-        if (depth === 0 && i + 1 < t.length) {
-          wrapsAll = false;
-          break;
-        }
-      }
-    }
-    if (!wrapsAll || depth !== 0) break;
-    t = t.slice(1, -1).trim();
-  }
-  return t;
+  return typeof s === 'string' ? stripOuterParens(s) : '';
 }
 
 function isSimpleScalarConstInit(init) {

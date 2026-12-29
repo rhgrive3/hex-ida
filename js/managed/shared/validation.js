@@ -1,3 +1,4 @@
+import { fail, enumValue, object, array, nonEmpty } from '../../core/validation.js';
 import { deepFreeze, jsonSafe, stableDigest } from '../../core/identity/index.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 
@@ -8,26 +9,6 @@ const SPEC_VALIDATION_SET = new Set(['valid', 'partial', 'failed']);
 const SEMANTIC_EFFECT_SET = new Set(['complete', 'partial']);
 const RESOLUTION_SET = new Set(['complete', 'partial']);
 
-function fail(code) { throw new TypeError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-function enumValue(value, allowed, code) {
-  const normalized = nonEmpty(value, code);
-  if (!allowed.has(normalized)) fail(code);
-  return normalized;
-}
 
 function defaultCompleteness(status) {
   if (status === 'invalid') {

@@ -318,6 +318,21 @@ export function h(tag, cls, text) {
   return node;
 }
 
+/** @param {(offset: number) => void} [restoreScroll] For views that load content asynchronously. */
+export function wrapRouteView(view, routeHost, restoreScroll = null) {
+  const originalGet = view.getState;
+  return {
+    ...view,
+    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
+    restoreState: (state) => {
+      view.restoreState?.(state);
+      const offset = Number(state?.routeScroll) || 0;
+      if (restoreScroll) restoreScroll(offset);
+      else routeHost.scrollTop = offset;
+    },
+  };
+}
+
 /* After a route renders, move focus to the route host on the next frame so
    screen readers announce the new screen. Skip it when focus has already been
    placed inside the new screen (a restored control, a user's Tab or click):

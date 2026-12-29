@@ -1,3 +1,4 @@
+import { required, COMPLETENESS_RANK, isSharedArrayBuffer } from './validation.js';
 import { createEvidenceEdge, createEvidenceNode, EvidenceGraph, EVIDENCE_COMPLETENESS } from '../core/evidence/index.js';
 import { createEvidenceId, deepFreeze, lossyTypeWitness, stableDigest, stableStringify } from '../core/identity/index.js';
 import { createOriginSet } from '../core/identity/origin.js';
@@ -5,14 +6,6 @@ import { DebugAdapterError } from '../debug/adapter.js';
 import { createRuntimeEvent } from './events.js';
 
 const RELATIONS = Object.freeze(['supports', 'contradicts', 'refines']);
-const COMPLETENESS_RANK = Object.freeze({ unsupported: 0, truncated: 1, partial: 2, bounded: 3, complete: 4 });
-
-function required(value, code, message) {
-  if (typeof value !== 'string') throw new DebugAdapterError(code, message || code);
-  const text = value.trim();
-  if (!text) throw new DebugAdapterError(code, message || code);
-  return text;
-}
 
 function stringArray(value, name) {
   if (value == null) return Object.freeze([]);
@@ -54,12 +47,8 @@ function ownedClone(value) {
 // deepFreeze intentionally skips binary backing stores, so detach binary input
 // and publish only frozen byte arrays. Cyclic explicit-id records fail closed
 // instead of retaining a mutable back-reference into an otherwise frozen record.
-function sharedArrayBuffer(value) {
-  return typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer;
-}
-
 function canonicalizeBinaryLeaf(value) {
-  if (value instanceof ArrayBuffer || sharedArrayBuffer(value)) return Object.freeze(Array.from(new Uint8Array(value)));
+  if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) return Object.freeze(Array.from(new Uint8Array(value)));
   if (value instanceof DataView) return Object.freeze(Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)));
   if (ArrayBuffer.isView(value)) return Object.freeze(Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)));
   return null;
@@ -220,6 +209,14 @@ export class InterventionLedger {
     const record = createInterventionRecord(input);
     assertInterventionParents(this.#records, record);
     return record;
+  }
+
+  // Each executed draft without an explicit sequence is a new occurrence (#5327).
+  validateDraft(input) {
+    return this.validate({
+      ...input,
+      sequence: input.sequence == null ? this.nextSequence() : input.sequence,
+    });
   }
 
   nextSequence() {

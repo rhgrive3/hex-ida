@@ -32,7 +32,8 @@ import {
   joinFacts, sameFact, signExtendFact, truncateFact, widenFacts, zeroExtendFact,
   refineComparisonFacts,
 } from './range.js';
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { createPassDescriptor, createPassResult, passAborted } from './contract.js';
+import { readonlyMap } from './readonly-map.js';
 import { stableDigest } from '../../core/identity/index.js';
 import { conditionalSccpInput } from './context-inputs.js';
 import { canonicalAnalysisIdentity } from './analysis-identity.js';
@@ -148,26 +149,6 @@ function valueProvenance(value) {
     operator: value?.def?.sub ?? null,
   });
   return provenance;
-}
-
-// A frozen Map is still mutable through Map.prototype.set. Publication uses a
-// small read-only view backed by a private snapshot so consumers can inspect
-// facts without changing the digest-bearing artifact after the pass returns.
-function readonlyMap(source) {
-  const snapshot = new Map(source);
-  const view = {
-    get size() { return snapshot.size; },
-    get(key) { return snapshot.get(key); },
-    has(key) { return snapshot.has(key); },
-    keys() { return snapshot.keys(); },
-    values() { return snapshot.values(); },
-    entries() { return snapshot.entries(); },
-    forEach(callback, thisArg) {
-      return snapshot.forEach((value, key) => callback.call(thisArg, value, key, view));
-    },
-    [Symbol.iterator]() { return snapshot[Symbol.iterator](); },
-  };
-  return Object.freeze(view);
 }
 
 function immutableSnapshot(value, active = new Set()) {
@@ -1125,20 +1106,15 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     enqueueBlock(entry.index);
   }
 
-  const aborted = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
-
   while ((hasBlockWork() || hasValueWork() || pendingPhiInputs.size > 0) && !budgetExhausted) {
-    if (work >= limits.maxWorkItems || aborted()) { budgetExhausted = true; break; }
+    if (work >= limits.maxWorkItems || passAborted(budget)) { budgetExhausted = true; break; }
     work += 1;
 
     if (!hasBlockWork() && !hasValueWork()) {
       const [phiId, sources] = pendingPhiInputs.entries().next().value;
       pendingPhiInputs.delete(phiId);
       for (const sourceId of sources) {
-        if (work >= limits.maxWorkItems || aborted()) { budgetExhausted = true; break; }
+        if (work >= limits.maxWorkItems || passAborted(budget)) { budgetExhausted = true; break; }
         work += 1;
         if ((cells.get(sourceId) ?? TOP).state !== UNDEFINED) continue;
         const bits = widthOf(valueById.get(sourceId));

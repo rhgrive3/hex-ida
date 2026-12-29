@@ -9,6 +9,7 @@
  *
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
+import { capturePanelSliceIndex } from './ui/panels/binary-snapshot.js';
 import { icon } from './ui/icons.js';
 import { observeNavigationAnalysis } from './ui/function-analysis-presentation.js';
 import { recordFallback } from './core/wasm-telemetry.js';
@@ -200,8 +201,8 @@ export function showFunctions(app) {
     status.textContent = t('functions.analyzing');
     try {
       const req = app.ensureFunctions(region, (p) => {
-        if (closed || sheet.root.isConnected === false || !p.all) return;
-        fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + '%';
+        if (closed || sheet.root.isConnected === false) return;
+        updateScanProgress(fill, p);
       });
       activeRequest = req;
       const guessed = await req;
@@ -589,6 +590,11 @@ function rawSection(app, sheet, res, name, region) {
 
      機能 → その機能の言葉（文字列）→ 使っている場所 → 関数 → 意味 */
 
+function updateScanProgress(fill, progress) {
+  if (!progress.all) return;
+  fill.style.width = Math.min(100, Math.round((progress.done / progress.all) * 100)) + '%';
+}
+
 function featureCount(group) {
   const n = group.items.length;
   return pick(n + ' 件表示 / ' + group.matched + ' 件', n + ' shown / ' + group.matched + ' matched');
@@ -597,8 +603,7 @@ function featureCount(group) {
 export function showFeatures(app) {
   const info = app.store.get('fileInfo');
   if (!info) { toast(t('err.openFirst')); return; }
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
   const controller = new AbortController();
   let activeRequest = null;
   const sheet = new Sheet(pick('機能から探す', 'Find by feature'), {
@@ -662,15 +667,11 @@ export function showFeatures(app) {
     return;
   }
 
-  const progress = (p) => {
-    if (!p.all) return;
-    fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + '%';
-  };
+  const progress = p => updateScanProgress(fill, p);
   const isCurrent = () => (
     !controller.signal.aborted
     && sheet.root.isConnected
-    && epoch === app.backend?.gen
-    && sliceIndex === app.store?.get?.('sliceIndex')
+    && isCurrentSlice()
   );
   const req = collectStrings(app, progress);
   activeRequest = req;
@@ -845,8 +846,7 @@ export function showStrings(app) {
     fill.style.width = '0%';
     const progress = (p) => {
       if (token !== scanToken || active !== region || !sheet.root.isConnected) return;
-      if (!p.all) return;
-      fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + '%';
+      updateScanProgress(fill, p);
     };
     const request = app.backend.strings({ regionId: region.id, min: 4 }, progress);
     activeRequest = request;
@@ -885,8 +885,7 @@ function showXrefsLegacy(app, target) {
   const region = app.store.get('currentRegion');
   if (!region) return;
   const codeRegion = pickCodeRegion(app) || region;
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
   let closed = false;
   let request = null;
   const sheet = new Sheet(t('xref.title'), {
@@ -897,8 +896,7 @@ function showXrefsLegacy(app, target) {
       app.backend.onScanProgress = null;
     },
   });
-  const isCurrent = () => !closed && sheet.root.isConnected !== false
-    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
+  const isCurrent = () => !closed && sheet.root.isConnected !== false && isCurrentSlice();
 
   sheet.body.append(el('div', 'hint',
     addrHex(target) + '\n' + t('xref.hint') + '\n' + pick(
@@ -911,10 +909,7 @@ function showXrefsLegacy(app, target) {
   const results = list();
   sheet.body.append(bar, status, results);
 
-  const progress = (p) => {
-    if (!p.all) return;
-    fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + '%';
-  };
+  const progress = p => updateScanProgress(fill, p);
 
   request = app.backend.xrefs({ regionId: codeRegion.id, target }, progress);
   request.then((res) => {
@@ -3011,8 +3006,7 @@ function openClassSheet(app, className, kind) {
 }
 
 function showFieldLegacy(app, className, field) {
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
   let closed = false;
   let fieldRequest = null;
   const fieldLabel = ivarDisplayName(app.fields?.classInfo?.(className)?.ivars, field) || plainFieldName(field.name);
@@ -3024,8 +3018,7 @@ function showFieldLegacy(app, className, field) {
       app.backend.onScanProgress = null;
     },
   });
-  const isCurrent = () => !closed && sheet.root.isConnected !== false
-    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
+  const isCurrent = () => !closed && sheet.root.isConnected !== false && isCurrentSlice();
   const body = sheet.body;
 
   const type = typeWord(field.type);
@@ -3342,10 +3335,7 @@ function appendNumberFlow(app, parent, addr, offset, fallback, { signal = null }
       '値の流れを組み立てています…', 'Reconstructing the value flow…')));
   }
   parent.append(host);
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
-  const isCurrent = () => !signal?.aborted && host.isConnected !== false
-    && app.backend?.gen === epoch && app.store?.get?.('sliceIndex') === sliceIndex;
+  const isCurrent = captureFlowHost(app, host, signal);
   attachIrFlow(app, host, addr, offset, signal)
     .catch(() => { /* 画面は壊さない */ })
     .finally(() => {
@@ -3358,12 +3348,14 @@ function appendNumberFlow(app, parent, addr, offset, fallback, { signal = null }
   return host;
 }
 
+function captureFlowHost(app, host, signal) {
+  const isCurrentSlice = capturePanelSliceIndex(app);
+  return () => !signal?.aborted && host.isConnected !== false && isCurrentSlice();
+}
+
 async function attachIrFlow(app, host, addr, offset, signal = null) {
   if (!host || addr == null || !app.store.get('canDisassemble') || signal?.aborted) return;
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
-  const isCurrent = () => !signal?.aborted && host.isConnected !== false
-    && app.backend?.gen === epoch && app.store?.get?.('sliceIndex') === sliceIndex;
+  const isCurrent = captureFlowHost(app, host, signal);
   const window = functionAnalysisWindow(app, addr);
   if (!window) return;
   const { region, start, end } = window;
@@ -4205,10 +4197,8 @@ export function showDataTables(app) {
   const out = el('div');
   body.append(out);
 
-  const schemaEpoch = app.backend?.gen;
-  const schemaSlice = app.store?.get?.('sliceIndex');
-  const isSchemaCurrent = () => sheet.root.isConnected !== false
-    && app.backend?.gen === schemaEpoch && app.store?.get?.('sliceIndex') === schemaSlice;
+  const isCurrentSlice = capturePanelSliceIndex(app);
+  const isSchemaCurrent = () => sheet.root.isConnected !== false && isCurrentSlice();
   app.ensureSchemas((p) => { if (isSchemaCurrent()) box.set(p); }).then((schemas) => {
     box.done();
     if (!isSchemaCurrent()) return;
@@ -5098,10 +5088,8 @@ export function showFunctionReport(app, addr, goal) {
   const later = el('div');
   body.append(later);
 
-  const reportEpoch = app.backend?.gen;
-  const reportSlice = app.store?.get?.('sliceIndex');
-  const isReportCurrent = () => !controller.signal.aborted && sheet.root.isConnected !== false
-    && reportEpoch === app.backend?.gen && reportSlice === app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
+  const isReportCurrent = () => !controller.signal.aborted && sheet.root.isConnected !== false && isCurrentSlice();
   analyzeFunctionCached(app.backend, region, startRow, endRow, sym, (p) => { if (isReportCurrent()) box.set({ done:p, all:1 }); }, { architecture, signal: controller.signal })
   .then((res) => {
     box.done();
@@ -5769,8 +5757,7 @@ function cfgSection(app, report, region, sheet) {
 /* ── 呼び出しグラフ（上へも下へも辿れる） ───────────────── */
 
 export function showCallGraph(app, addr) {
-  const epoch = app.backend?.gen;
-  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrentSlice = capturePanelSliceIndex(app);
   let graphWrap = null;
   const sheet = new Sheet(pick('呼び出しの流れ', 'Call graph'), {
     size: 'wide',
@@ -5779,7 +5766,7 @@ export function showCallGraph(app, addr) {
       graphWrap = null;
     },
   });
-  const isCurrent = () => sheet.root.isConnected !== false && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
+  const isCurrent = () => sheet.root.isConnected !== false && isCurrentSlice();
   const body = sheet.body;
   const box = progressBox(body, pick('呼び出し関係を調べています…', 'Mapping calls…'));
 

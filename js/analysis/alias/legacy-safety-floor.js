@@ -20,7 +20,7 @@ function widthBytes(region) {
   return BigInt(Math.ceil(bits / 8));
 }
 
-function toBigInt(value) {
+export function toBigInt(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
   if (typeof value === 'string') {

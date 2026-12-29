@@ -9,53 +9,8 @@
 // canonical machine `type` here, because naming the managed-heap address type is
 // #8836's owned scope.
 
-import { parseJvmFieldDescriptor, parseJvmMethodDescriptor } from './descriptors.js';
-
-function cpEntry(jvmClass, index) {
-  const pool = jvmClass?.constantPool;
-  if (!Array.isArray(pool) || !Number.isInteger(index) || index <= 0 || index >= pool.length) return null;
-  return pool[index] ?? null;
-}
-
-function utf8Value(jvmClass, index) {
-  const entry = cpEntry(jvmClass, index);
-  return entry?.tag === 1 && typeof entry.value === 'string' ? entry.value : null;
-}
-
-function validUnqualifiedName(name) {
-  return typeof name === 'string'
-    && name.length > 0
-    && !name.includes('.')
-    && !name.includes(';')
-    && !name.includes('[')
-    && !name.includes('/');
-}
-
-function validInternalClassName(name) {
-  if (typeof name !== 'string' || name.length === 0) return false;
-  return name.split('/').every(validUnqualifiedName);
-}
-
-function validArrayClassName(name) {
-  if (typeof name !== 'string' || !name.startsWith('[')) return false;
-  try {
-    parseJvmFieldDescriptor(name);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const PRIMITIVE_VALUE_TYPES = Object.freeze(Object.assign(Object.create(null), {
-  B: { bits: 32, category: 1, valueKind: 'int' },
-  C: { bits: 32, category: 1, valueKind: 'int' },
-  D: { bits: 64, category: 2, valueKind: 'double' },
-  F: { bits: 32, category: 1, valueKind: 'float' },
-  I: { bits: 32, category: 1, valueKind: 'int' },
-  J: { bits: 64, category: 2, valueKind: 'long' },
-  S: { bits: 32, category: 1, valueKind: 'int' },
-  Z: { bits: 32, category: 1, valueKind: 'int' },
-}));
+import { cpEntry, isValidJvmBinaryName, memberRefParts, validUnqualifiedName } from './constant-pool.js';
+import { isValidJvmArrayDescriptor, jvmPrimitiveDescriptor, parseJvmMethodDescriptor } from './descriptors.js';
 
 function floatMachineType(kind) {
   return kind === 'float'
@@ -69,7 +24,7 @@ function floatMachineType(kind) {
 // keeps its canonical machine type exactly as #8955 established for fields.
 function valueModelForType(type, descriptor) {
   if (type?.kind === 'base') {
-    const primitive = PRIMITIVE_VALUE_TYPES[type.tag];
+    const primitive = jvmPrimitiveDescriptor(type.tag);
     if (!primitive) return null;
     return Object.freeze({
       descriptor,
@@ -125,14 +80,10 @@ export function resolveJvmMethodSignature(jvmClass, cpIndex, { dispatchKind } = 
   const ref = cpEntry(jvmClass, cpIndex);
   if (!ref || !allowedTags.includes(ref.tag)) return null;
 
-  const ownerClass = cpEntry(jvmClass, ref.classIndex);
-  const nameAndType = cpEntry(jvmClass, ref.nameAndTypeIndex);
-  if (ownerClass?.tag !== 7 || nameAndType?.tag !== 12) return null;
-
-  const owner = utf8Value(jvmClass, ownerClass.nameIndex);
-  const name = utf8Value(jvmClass, nameAndType.nameIndex);
-  const descriptor = utf8Value(jvmClass, nameAndType.descriptorIndex);
-  const ownerValid = validInternalClassName(owner) || (dispatchKind === 'virtual' && validArrayClassName(owner));
+  const member = memberRefParts(jvmClass, ref);
+  if (!member) return null;
+  const { owner, name, descriptor } = member;
+  const ownerValid = isValidJvmBinaryName(owner) || (dispatchKind === 'virtual' && isValidJvmArrayDescriptor(owner));
   if (!ownerValid || !validUnqualifiedName(name)) return null;
   // JVMS §4.4.2 / §6.5: `<clinit>` is never callable by any invoke instruction,
   // and `<init>` is only callable via `invokespecial` on a CONSTANT_Methodref_info (tag 10).

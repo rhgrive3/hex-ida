@@ -1,3 +1,4 @@
+import { parsedOperands as operandsOf } from './common.js';
 export {
   ARM64_FP_EFFECT_MNEMONICS,
   decodeArm64FpImmediate,
@@ -20,13 +21,6 @@ const FP_FINITE_SHAPE = new Set([
 ]);
 const FP_CONDITIONS = new Set(['eq','ne','cs','hs','cc','lo','mi','pl','vs','vc','hi','ls','ge','lt','gt','le','al','nv']);
 const FP_FIXED_POINT = new Set(['scvtf','ucvtf','fcvtzs','fcvtzu']);
-
-function operandsOf(instruction) {
-  if (Array.isArray(instruction?.ops)) return instruction.ops;
-  if (Array.isArray(instruction?.parsed)) return instruction.parsed;
-  if (Array.isArray(instruction?.operandsParsed)) return instruction.operandsParsed;
-  return [];
-}
 
 function invalidStructuredRegisterWidth(op) {
   return op?.k === 'reg'

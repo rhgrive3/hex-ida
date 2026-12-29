@@ -16,3 +16,7 @@ export function effectivePositiveSafeInteger(options, name, sessionValue, backen
     requirePositiveSafeInteger(backendCeiling, `${name} backend ceiling`),
   );
 }
+
+export function monotonicNow() {
+  return typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now();
+}

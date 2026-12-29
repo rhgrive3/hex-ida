@@ -2,6 +2,9 @@
 // Backward slicing properly kills redefined `dstPort` per instruction.
 // INV-005: Lives under js/targets/architecture/arm64/, ZERO imports from js/targets/abi/.
 
+import { readU32LE } from '../../../core/byte-view.js';
+import { arm64CodeBytes } from './adapter-common.js';
+
 export const INTRA_SLICE_MAX_NODES = 512;
 
 export const SLICE_EDGE_ROLE = Object.freeze({
@@ -11,12 +14,6 @@ export const SLICE_EDGE_ROLE = Object.freeze({
   FIELD_LOAD: 3,
   FIELD_STORE: 4,
 });
-
-function readU32(bytes, off) {
-  return (
-    (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0
-  );
-}
 
 function normalizeRegPort(port) {
   const s = String(port ?? '').toLowerCase();
@@ -133,14 +130,14 @@ function decodeInsnDefUse(w, insnVa) {
  * Backward slicing kills redefined `dstPort` per instruction so dead prior definitions do not leak in.
  */
 export function sliceIntraArm64(codeBytes, funcVa = 0n, seedPort = 'x0', direction = 'backward', maxNodes = INTRA_SLICE_MAX_NODES) {
-  const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
+  const bytes = arm64CodeBytes(codeBytes);
   const baseVa = BigInt(funcVa);
   const limit = Math.max(1, Math.min(INTRA_SLICE_MAX_NODES, maxNodes));
   const totalWords = Math.floor(bytes.length / 4);
 
   const insnGroups = [];
   for (let i = 0; i < totalWords; i++) {
-    const w = readU32(bytes, i * 4);
+    const w = readU32LE(bytes, i * 4);
     const va = baseVa + BigInt(i * 4);
     const edges = decodeInsnDefUse(w, va);
     if (edges.length > 0) insnGroups.push(edges);

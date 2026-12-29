@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import { createValueId, deepFreeze, jsonSafe } from '../../core/identity/index.js';
 import { appendTransform, createOriginSet, createTransformRecord, mergeOriginSets } from '../../core/identity/origin.js';
 import { createSemanticCfg } from '../../semantics/cfg/index.js';
@@ -23,8 +24,6 @@ import { expr, node, sourceOf } from '../../decompiler/ast/nodes.js';
 import { printProgram, printExpression } from '../../decompiler/pretty/c.js';
 
 export const MANAGED_BRIDGE_VERSION = '1.0.0';
-
-function fail(code) { throw new TypeError(code); }
 
 const MANAGED_UNARY_OPERATORS = new Set(['neg', 'not', 'clz', 'ctz', 'popcnt', 'trunc', 'zext', 'sext']);
 

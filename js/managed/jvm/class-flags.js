@@ -4,18 +4,14 @@
 // be called with a bare flags value, so version-dependent rules stay honest
 // about what they cannot prove.
 
-const ACC_PUBLIC = 0x0001;
-const ACC_FINAL = 0x0010;
-const ACC_SUPER = 0x0020;
-const ACC_INTERFACE = 0x0200;
-const ACC_ABSTRACT = 0x0400;
-const ACC_ANNOTATION = 0x2000;
-const ACC_ENUM = 0x4000;
-const ACC_MODULE = 0x8000;
+import {
+  ACC_FINAL, ACC_INTERFACE, ACC_ABSTRACT,
+  ACC_ENUM, knownMajor,
+} from './access-flags.js';
 
-function knownMajor(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
+const ACC_SUPER = 0x0020;
+const ACC_ANNOTATION = 0x2000;
+const ACC_MODULE = 0x8000;
 
 /**
  * Validate the JVMS §4.1 class/interface access-flag grammar.

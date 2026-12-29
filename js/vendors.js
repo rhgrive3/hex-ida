@@ -36,6 +36,15 @@ const TWO_CHAR_CORROBORATION_PATTERNS = [
     { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
     { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaigns?|Api|Config|User)/ },
   ];
+// #10241 (tests/vendors-cpp-libs.test.mjs): std::vector<int>::push_back
+// is foldable and can influence ranking, but is not a third-party vendor.
+const CXX_STDLIB = { vendor: 'C++ std', kind: 'stdlib', re: /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/ };
+
+export function standardLibraryOf(name, owner, bareNamespace = false) {
+  if (!CXX_STDLIB.re.test(name) && !(bareNamespace && name === 'std')) return null;
+  return { vendor:CXX_STDLIB.vendor, kind:CXX_STDLIB.kind, confidence:'high', via:'name', owner };
+}
+
 const RANK_PATTERNS = [
   { vendor: 'IronSource LevelPlay', kind: 'ads', re: /levelplay|LPM_AD_FORMAT_|\bLPM[A-Z]/i },
   { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|IS_AD_UNIT_|\bIS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)[A-Z]/i },
@@ -114,7 +123,7 @@ const RANK_PATTERNS = [
   { vendor: 'Realm', kind: 'library', re: /realmswift|rlmobject/i },
 
   /* C++ 標準ライブラリ / ABI ランタイム */
-  { vendor: 'C++ std', kind: 'stdlib', re: /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/ },
+  CXX_STDLIB,
   /* 非衝突 C/C++ サードパーティライブラリ */
   { vendor: 'Boost', kind: 'library', re: /\bboost::|_ZN5boost/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },

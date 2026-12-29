@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import {AAPCS64_ABI,classifyAAPCS64Arguments,classifyAAPCS64CallReturn,classifyAAPCS64FunctionReturn} from '../../js/targets/abi/aapcs64.js';
 import {classifyDarwinArm64Arguments,DARWIN_ARM64_ABI,DARWIN_SWIFT_ARM64_ABI} from '../../js/targets/abi/darwin-arm64.js';
+
+// Both profiles use the same entry register bank. Swift still owns its special registers.
+assert.equal(DARWIN_ARM64_ABI.classifyEntryRegister, AAPCS64_ABI.classifyEntryRegister);
+assert.deepEqual(DARWIN_ARM64_ABI.classifyEntryRegister(' D7 '),
+  { kind:'argument', reg:'v7', index:15, view:'d', abiClass:'fp-vector' });
+assert.equal(DARWIN_ARM64_ABI.classifyEntryRegister('d8').kind, 'incoming-register-state');
+assert.notDeepEqual(DARWIN_SWIFT_ARM64_ABI.classifyEntryRegister('x20'), DARWIN_ARM64_ABI.classifyEntryRegister('x20'));
+
+// Calls take their width from the callsite. An explicit function override applies only to RET.
+{
+  const proto = { returnType:'double complex', returnBits:128 };
+  const call = classifyAAPCS64CallReturn({ callPrototype:proto }, { returnBits:64 });
+  assert.deepEqual(call.regs, ['v0', 'v1']);
+  assert.deepEqual(classifyAAPCS64FunctionReturn({ functionPrototype:proto }), call);
+  assert.equal(classifyAAPCS64FunctionReturn({ functionPrototype:proto, returnBits:64 }).partial, true);
+  assert.deepEqual(classifyAAPCS64CallReturn({ callPrototype:{ returnBits:128 } }).regs, ['x0', 'x1']);
+  assert.equal(classifyAAPCS64FunctionReturn({ functionPrototype:{ returnBits:128 } }), null);
+}
 const m=(t,i,b=64)=>({type:t,bits:b,bytes:b/8,byteOffset:i*b/8,alignment:b/8});
 const fp=[m("double",0),m("double",1)],gp=[m("uint64_t",0),m("uint64_t",1)];
 const common={bits:128,bytes:16,alignment:8};

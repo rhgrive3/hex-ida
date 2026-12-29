@@ -5,7 +5,7 @@
  */
 import { assertCompetitiveProtocol, assertCompetitiveProtocolAdmission, normalizeCompetitiveMeasurement,
   PARTICIPANTS, REQUIRED_METRICS, EXACT_ERROR_COUNTERS } from './competitive-protocol.js';
-import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, stableStringify, typedValueDigest as digest } from '../../core/identity/index.js';
 import { snapshotContractData, recordFields, exactString, exactEnum, sha256Text, stringSet, compareIdentity, contractFail } from '../../core/identity/structured.js';
 import { assertScopedAnalysisWork } from '../../core/budgets/scoped-work.js';
 
@@ -14,7 +14,6 @@ export const COMPETITIVE_MATRIX_SCHEMA = 'arm64-competitive-metric-matrix/v1';
 const PLANS = new WeakSet();
 const MAX_CELLS = 100000, MAX_GROUPS = 1024, MAX_EXAMPLES = 128;
 const STATES = ['cold', 'warm', 'not-applicable'];
-const digest = (value) => stableDigest({ value, typed: lossyTypeWitness(value) });
 const key = (...values) => stableStringify(values);
 const finiteRatio = (numerator, denominator) => denominator === 0 ? null : numerator / denominator;
 

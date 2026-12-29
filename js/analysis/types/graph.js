@@ -39,6 +39,7 @@ import {
   createHardConstraint,
   createSoftEvidence,
   createTypeClaim,
+  isExplicitAggregateDescriptor,
 } from './constraints.js';
 import { condenseTypeGraph } from './scc.js';
 
@@ -264,8 +265,10 @@ function mergedEvidenceIds(left, right) {
   return [...new Set([...(left ?? []), ...(right ?? [])])].sort();
 }
 
-function constraintOrderKey(constraint) {
-  return stableDigest(constraint);
+function compareByDigest(left, right) {
+  const a = stableDigest(left);
+  const b = stableDigest(right);
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function hardIdentity(constraint) {
@@ -445,12 +448,6 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
     let explicitAlign = null;
     // Only an explicitly typed aggregate may establish whole-object size or
     // alignment. Offset-less structural-field metadata is member evidence.
-    const isExplicitAggregateDescriptor = (descriptor) => (
-      (descriptor.kind === 'struct' || descriptor.kind === 'union')
-      && descriptor.offset == null
-      && descriptor.fieldName == null
-      && descriptor.memberType == null
-    );
 
     for (const desc of descriptors) {
       if (Array.isArray(desc.members)) {
@@ -1007,7 +1004,7 @@ function solveLayer(entityId, layer, bucket, { signal, maxComparisons, maxContra
             stopReason = 'budget-exhausted';
             break hardPairs;
           }
-          const pair = [bucket.hard[i], bucket.hard[j]].sort((left, right) => { const lk = constraintOrderKey(left); const rk = constraintOrderKey(right); return lk < rk ? -1 : lk > rk ? 1 : 0; });
+          const pair = [bucket.hard[i], bucket.hard[j]].sort(compareByDigest);
           contradictions.push(createContradiction({
             layer,
             entityId,
@@ -1081,9 +1078,9 @@ function solveLayer(entityId, layer, bucket, { signal, maxComparisons, maxContra
       }))),
       selected,
       confidence,
-      hardConstraints: deepFreeze([...bucket.hard].sort((left, right) => { const lk = constraintOrderKey(left); const rk = constraintOrderKey(right); return lk < rk ? -1 : lk > rk ? 1 : 0; })),
-      softEvidence: deepFreeze([...bucket.soft].sort((left, right) => { const lk = constraintOrderKey(left); const rk = constraintOrderKey(right); return lk < rk ? -1 : lk > rk ? 1 : 0; })),
-      contradictions: deepFreeze(contradictions.sort((left, right) => { const ld = stableDigest(left); const rd = stableDigest(right); return ld < rd ? -1 : ld > rd ? 1 : 0; })),
+      hardConstraints: deepFreeze([...bucket.hard].sort(compareByDigest)),
+      softEvidence: deepFreeze([...bucket.soft].sort(compareByDigest)),
+      contradictions: deepFreeze(contradictions.sort(compareByDigest)),
     }),
   };
 }

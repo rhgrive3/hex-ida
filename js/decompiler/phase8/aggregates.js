@@ -32,7 +32,8 @@
  * Nothing here reads instruction text.
  */
 
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { createPassDescriptor, createPassResult, passAborted, passLimits } from './contract.js';
+import { originIdsOf } from './ir-access.js';
 
 export const AGGREGATE_PASS = createPassDescriptor({
   id: 'phase8.aggregates',
@@ -59,11 +60,6 @@ export const CERTAINTIES = Object.freeze(['candidate', 'supported', 'confirmed']
 const CERTAINTY_SET = new Set(CERTAINTIES);
 
 const DEFAULT_LIMITS = Object.freeze({ maxAccesses: 4096, maxRegions: 256, maxCopyChain: 8 });
-
-function originIdsOf(node) {
-  const ids = node?.origin?.instructionIds;
-  return Array.isArray(ids) ? ids : [];
-}
 
 function toBigInt(value) {
   if (value == null) return null;
@@ -391,15 +387,7 @@ export function runAggregatePass(context = {}, budget = {}, area = null) {
   const cfg = analysis?.get('cfg');
   const inductionFacts = analysis?.get('induction');
   const recoveredTypes = analysis?.get('types')?.recovered ?? null;
-  const limits = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([k, def]) => {
-    const v = budget?.limits?.[k];
-    return [k, typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : def];
-  }));
-
-  const abortedNow = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
+  const limits = passLimits(DEFAULT_LIMITS, budget);
 
   const instructions = [];
   let truncatedByLimit = false;
@@ -427,7 +415,7 @@ export function runAggregatePass(context = {}, budget = {}, area = null) {
   const grouped = new Map();
   let budgetExhausted = truncatedByLimit;
   for (const instruction of instructions) {
-    if (abortedNow()) { budgetExhausted = true; break; }
+    if (passAborted(budget)) { budgetExhausted = true; break; }
     const identity = regionIdentityOf(instruction, limits);
     if (identity == null) continue;
     if (!grouped.has(identity.regionKey)) {

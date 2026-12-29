@@ -1,3 +1,4 @@
+import { normalizeManagedBytes } from '../shared/bytes.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
 import { validateDexMap } from './map-validation.js';
@@ -133,17 +134,8 @@ function requireDexMemberName(name, dexVersion, code) {
 
 const SUPPORTED_DEX_VERSIONS = new Set(['035', '037', '038', '039', '040']);
 
-function normalizeDexBytes(bytes) {
-  if (!bytes) return null;
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
-  return null;
-}
-
 export function probeDex(bytes) {
-  const u8 = normalizeDexBytes(bytes);
+  const u8 = normalizeManagedBytes(bytes);
   if (!u8 || u8.length < 40) return { supported: false, confidence: 0, reason: 'too-small' };
   if (u8[0] !== 0x64 || u8[1] !== 0x65 || u8[2] !== 0x78 || u8[3] !== 0x0a || u8[7] !== 0x00) {
     return { supported: false, confidence: 0, reason: 'invalid-magic' };
@@ -226,7 +218,7 @@ export function parseDex(bytes, options = {}) {
   const probe = probeDex(bytes);
   if (!probe.supported) fail('dex-unsupported-binary');
   const dexVersion = Number(probe.formatVersion.slice(4));
-  const u8 = normalizeDexBytes(bytes);
+  const u8 = normalizeManagedBytes(bytes);
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
 
   if (u8.length < 0x70) fail('dex-truncated-header');

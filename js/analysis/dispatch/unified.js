@@ -1,5 +1,5 @@
 /** One call-target envelope, with candidate discovery separated from admission. */
-import { createEntityId, deepFreeze, stableStringify, lossyTypeWitness } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, sameIdentityData } from '../../core/identity/index.js';
 import { assertWorldScope, assertAssumptionSet, worldContains } from '../../core/identity/world.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, stringSet, compareIdentity, contractFail } from '../../core/identity/structured.js';
 import { assertScopedAnalysisWork, workStopStatus } from '../../core/budgets/scoped-work.js';
@@ -15,7 +15,6 @@ export const DISPATCH_FAMILIES = Object.freeze([
   'swift-metadata', 'closure', 'objc-block', 'callback', 'dispatch-handler', 'import-stub',
   'chained-fixup', 'authenticated-pointer', 'thunk-chain',
 ]);
-const sameValue = (a, b) => stableStringify(a) === stableStringify(b) && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 const REGISTRIES = new WeakSet();
 
 export function normalizeDispatchQuery(value) {
@@ -171,7 +170,7 @@ export async function resolveUnifiedDispatch(projection, input, { world, assumpt
   const identities = new Map();
   for (const entry of candidates) {
     const previous = identities.get(entry.item.id);
-    if (previous && !sameValue(previous.value, entry.item.value)) conflicts.push(entry.item.id);
+    if (previous && !sameIdentityData(previous.value, entry.item.value)) conflicts.push(entry.item.id);
     else identities.set(entry.item.id, entry.item);
     requirements.push(...entry.requirements);
   }

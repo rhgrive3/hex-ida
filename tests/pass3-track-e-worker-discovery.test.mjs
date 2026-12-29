@@ -401,3 +401,18 @@ test('P3-S10-003: findXrefs classifies literal-pool loads as load and branches a
     assert.equal(byAddr.get(0x1008n), 'branch', `${stackName}: b target must remain branch`);
   }
 });
+
+test('shared xref scan applies loop invalidation only at the loop-aware entry point', async () => {
+  // #2117: an unconditional back edge to the load after x8 was overwritten.
+  // Without the prepass, the first linear visit still sees the ADRP base.
+  const words = [0x90000008, 0xf9408100, 0x58000008, 0x17fffffe];
+  const ctx = loadWorker(WORKER_LOOP_SAFE);
+  mountCodeRegion(ctx, words);
+  for (const name of ['findXrefsHardened', 'findXrefsLoopSafe']) {
+    const res = await ctx[name]({ regionId: 'code', target: 0x1100n, limit: 1, requestId: null, epoch: 0 });
+    const expected = name === 'findXrefsLoopSafe' ? [] : [0x1004n];
+    assert.deepEqual(Array.from(res.results, (hit) => hit.addr), expected, name);
+    assert.equal(res.capped, expected.length === 1);
+    assert.equal(res.cancelled, false);
+  }
+});

@@ -1,6 +1,7 @@
 import { normalizeDependencyScope } from './dependencies.js';
 import {
   createArtifactId,
+  isArrayIndexKey,
   deepFreeze,
   jsonSafe,
   stableDigest,
@@ -225,21 +226,6 @@ function randomViewToken(index) {
   if (typeof globalThis.crypto?.getRandomValues !== 'function') return null;
   const noise = [...globalThis.crypto.getRandomValues(new Uint32Array(2))].map((x) => x.toString(16).padStart(8, '0')).join('');
   return `${index}-${noise}`;
-}
-
-function isArrayIndexKey(key) {
-  const len = key.length;
-  if (len === 0 || len > 10) return false;
-  const c0 = key.charCodeAt(0);
-  if (c0 < 0x30 || c0 > 0x39) return false;
-  if (c0 === 0x30) return len === 1;
-  let n = c0 - 0x30;
-  for (let i = 1; i < len; i += 1) {
-    const c = key.charCodeAt(i);
-    if (c < 0x30 || c > 0x39) return false;
-    n = n * 10 + (c - 0x30);
-  }
-  return n < 0xffffffff;
 }
 
 function canonicalJsonKeys(value) {

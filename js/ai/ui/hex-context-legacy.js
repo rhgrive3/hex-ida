@@ -9,6 +9,7 @@
  * Everything here is read-only. Mutations (rename, comment) go through the
  * proposal path in interaction/proposals.js, never through a tool.
  */
+import { toBigInt } from './hex-context-utils.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { arm64DisplayOptions, decompile, decompiledText } from '../../decompile.js';
 import * as appRuntime from '../../runtime/app-runtime.js';
@@ -17,16 +18,6 @@ import { assistantFunctionAddress, functionNameOf, selectionOf } from './workben
 import { resolveObjcDispatch } from '../../objc.js';
 
 const MAX_SELECTION_ROWS = 80;
-
-function toBigInt(value) {
-  if (value == null) return null;
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed || !/^(?:0x[0-9a-f]+|-?[0-9]+)$/i.test(trimmed)) return null;
-  try { return BigInt(trimmed); } catch { return null; }
-}
 
 function nonNegativeOffset(value) {
   if (value == null) return 0;

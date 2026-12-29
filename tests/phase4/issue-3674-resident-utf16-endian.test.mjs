@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { chooseUtf16Encodings } from '../../js/binary/string-encoding.js';
 import { scanStrings } from '../../js/binary/strings.js';
 import { scanSourceStrings } from '../../js/bytesource/strings.js';
 
@@ -90,6 +91,13 @@ for (const option of ['le','utf16le','utf-16le']) {
 {
   const results=scanStrings(makeImage(beBytes,'big'),{ minLength:4, utf16:false });
   assert.equal(results.some((item)=>item.encoding==='utf16le'||item.encoding==='utf16be'),false,'utf16:false should disable UTF-16 scanning');
+}
+
+for (const [option, expected] of [
+  ['le', ['utf16le']], ['utf-16le', ['utf16le']], ['utf16be', ['utf16be']],
+  ['both', ['utf16le', 'utf16be']], [false, []], [undefined, ['utf16be']],
+]) {
+  assert.deepEqual(chooseUtf16Encodings({ endian: 'big' }, option), expected);
 }
 
 console.log('issue-3674 resident UTF-16 endian regression: PASS');

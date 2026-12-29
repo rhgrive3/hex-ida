@@ -23,6 +23,21 @@ const x86Registers = globalThis.HexX86Registers;
 const physicalRegisterIds = new Set(x86Registers.physicalRegisters.map((entry) => entry.id));
 const expectedModeledFlags = x86Registers.modeledFlags.map((flag) => `RFLAGS.${flag}`);
 
+test('x64 clobber normalization shares flag definitions but preserves profile defaults', () => {
+  assert.equal(SYSV_AMD64_ABI.defaultUnknownCallEffects().flagClobbers,
+    MICROSOFT_X64_ABI.defaultUnknownCallEffects().flagClobbers);
+  const hostile = { toString() { throw new Error('must not coerce a non-string'); } };
+  for (const normalize of [normalizeSysVAMD64ClobberStateIds, normalizeMicrosoftX64ClobberStateIds]) {
+    const result = normalize([' XMM15 ', 'ymm15', hostile, 'RFLAGS.cf', 'flags', 'eflags']);
+    assert.deepEqual(result, ['ymm15', 'zmmh15', 'RFLAGS.CF', 'rflags',
+      ...expectedModeledFlags.filter(flag => flag !== 'RFLAGS.CF')]);
+    assert.equal(Object.isFrozen(result), true);
+    assert.deepEqual(normalize(null), []);
+  }
+  assert.equal(normalizeSysVAMD64ClobberStateIds().includes('rdi'), true);
+  assert.equal(normalizeMicrosoftX64ClobberStateIds().includes('rdi'), false);
+});
+
 test('SysV AMD64 classifies f64, f32, double arguments to xmm0, xmm1, xmm2', () => {
   const result = classifySysVAMD64Arguments({
     callPrototype: {

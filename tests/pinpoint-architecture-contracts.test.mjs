@@ -192,6 +192,14 @@ test('L6 contract: legacy duplicate helper tables do not exist in dataflow-legac
   assert.match(semanticSrc, /objc-runtime-helpers\.js/, 'dataflow-semantic.js must import objc-runtime-helpers.js');
 });
 
+test('RMW and direct writes share operation names and the sign-mask matcher', () => {
+  for (const adapter of ['dataflow-ir.js', 'dataflow-semantic.js']) {
+    const src = fs.readFileSync(path.join(ROOT, 'js', adapter), 'utf8');
+    assert.match(src, /from ['"]\.\/analysis\/dataflow\/operations\.js['"]/);
+    assert.doesNotMatch(src, /function (?:operationName|matchSignMaskClamp|unwrapMov)\b|const (?:BIN_NAME|UN_NAME)\b/);
+  }
+});
+
 /* ── L7: verify-adapter.js fail-closed & live WASM batch verification ── */
 
 test('L7 contract: verifyFieldAccessesBatch fails closed when WASM is unavailable', async () => {
@@ -299,4 +307,15 @@ test('L7 contract: live wasm/hex_engine.wasm verifies ARM64 direct, indexed-ivar
 
   assert.equal(rX64.getter, true);
   assert.equal(rX64.via, 'direct');
+});
+
+test('#10241 ASCII filters preserve escaped pipes, classes and mixed language groups', async () => {
+  const { splitTopLevelAlternation, hasMandatoryNonAscii } = await import('../js/analysis/common/regex-source.js');
+  assert.deepEqual(splitTopLevelAlternation('a\\|b|[|()]|(?:体力|hp)||攻撃'), ['a\\|b', '[|()]', '(?:体力|hp)', '', '攻撃']);
+  for (const source of ['体力', '攻撃力?', '体力(?:値|量)?', '(?:体力|(?:攻撃|守備))']) {
+    assert.equal(hasMandatoryNonAscii(source), true, source);
+  }
+  for (const source of ['hp', '(?:体力|hp)', '力?', '[体力A]', '(?:体力)(?:hp)']) {
+    assert.equal(hasMandatoryNonAscii(source), false, source);
+  }
 });

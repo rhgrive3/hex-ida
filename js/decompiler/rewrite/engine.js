@@ -128,6 +128,7 @@ export class RewriteEngine {
   #rulesSnapshot;
   #phaseGroups;
 
+  /** @param {ReadonlyArray<Parameters<typeof validateRule>[0]>} [rules] */
   constructor(rules = [], budget = {}) {
     this.rules = rules.map(validateRule);
     this.#rulesSnapshot = this.rules;
