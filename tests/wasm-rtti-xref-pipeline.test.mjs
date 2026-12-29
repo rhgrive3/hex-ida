@@ -828,6 +828,16 @@ test('REG-VTABLE-ROW-LIMIT: too many vtable rows leave indirect calls undecided,
     methods: Array.from({ length: count }, (_, i) => ({ vtableVa: vt, slotIndex: i % 4096, fnVa: syn.addrs.fn1 })) });
   const flows = rtti => runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64', null, rtti));
   assert.equal(flows({ classes: [] }).get(fn2).virtualSites, 0);
+  // REG-CALL-WHEN-ALL-SITES: the opposite branch direction with the opposite
+  // comparison supports the same condition, so its RTTI match and its depth
+  // count too. Slot 1 forwards to cmp + cset ne; the direct ones use cset eq.
+  write(-7, 0x1a9f17e0); write(-16, 0x14000000 | 56); // b to index 40
+  write(40, 0x7100001f); write(41, 0x1a9f07e0); write(42, 0xd65f03c0);
+  write(14, 0x34000040); // cbz
+  syn.functions.push({ start: fn2 + 160n, end: fn2 + 172n });
+  syn.functions[1].end = syn.functions[1].start + 4n;
+  assert.deepEqual(flows({ classes: [cls(2)] }).get(fn2),
+    { kind: 'condition-check', predicates: 2, sites: 2, callWhen: 'unequal', depth: 2, indirect: 1, virtualSites: 1 });
   assert.equal(flows({ classes: [cls(131072)] }).get(fn2).undecided, undefined);
   const limited = flows({ classes: [cls(131073)] });
   assert.equal(limited.get(fn2).virtualSites, null);
