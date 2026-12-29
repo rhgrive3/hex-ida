@@ -1188,7 +1188,27 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/partial-reason.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/macho-large-image-metadata.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-metadata-coverage.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-phi.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rust-v0-goal-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1223,7 +1243,32 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/formula-operand.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-location-object.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-text-focus.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-check-allowance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-tree.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-large-callgraph.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

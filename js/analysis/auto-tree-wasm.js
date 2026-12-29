@@ -4,7 +4,7 @@ import { runSteps } from '../core/steps.js';
 import { recordWasmCall } from '../core/wasm-telemetry.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexiconSteps, selectorMaskBatch } from './auto-rank-text.js';
-import { address, lexical, ordered, resolveSites, sortedWords, sortedWordGroups, sortedAddressGroups, sortedAddressColumn } from './auto-structure-wasm.js';
+import { address, CALL_GRAPH_NODE_LIMIT, lexical, ordered, resolveSites, sortedWords, sortedWordGroups, sortedAddressGroups, sortedAddressColumn } from './auto-structure-wasm.js';
 
 // Full packets are private, single-use allocations and may be reused.
 // REG-AUTO-TREE-PREFIX: 17 object-context views can have an odd number
@@ -353,11 +353,13 @@ function csrWaves(ctx, handles) {
         return true;
       });
     } else {
-      const words = 2 + n + 17 * Math.min(n, 32768) + 2 * limit;
+      // REG-LARGE-GAME-GRAPH: labels of every node share the 4 MiB packet.
+      const width = Math.min(n, 32768, Math.floor((1048576 - 2 - n - 2 * limit) / 17));
+      const words = 2 + n + 17 * width + 2 * limit;
       csrBatch(20, words, (data, step) => {
         data.set(labels, 2);
-        for (let first = 0; first < n; first += 32768) {
-          const count = Math.min(n - first, 32768);
+        for (let first = 0; first < n; first += width) {
+          const count = Math.min(n - first, width);
           const header = 2 + n + count * 17;
           data[0] = first;
           data[1] = count;
@@ -612,7 +614,7 @@ function place(ctx) {
 function* placeSteps(ctx) {
   const keys = [];
   const csr = ctx.hasCallgraphEdges && !ctx.callers && ctx.graph?.nodes instanceof BigUint64Array &&
-    ctx.graph.nodes.length <= 262144 && ctx.graph.edgeSrc instanceof Uint32Array && ctx.graph.edgeDst instanceof Uint32Array;
+    ctx.graph.nodes.length <= CALL_GRAPH_NODE_LIMIT && ctx.graph.edgeSrc instanceof Uint32Array && ctx.graph.edgeDst instanceof Uint32Array;
   ctx.targets = csr ? ctx.graph.nodes : null;
   ctx.members = addressJoin(ctx.addrSet, ctx.targets, null, keys);
   const addrs = sortedAddressColumn(addressColumn(keys));
@@ -1339,7 +1341,9 @@ function csrOwners(graph, records, names, trimmed) {
   // owner rows fit in 4 MiB. Keep the target window resident across blocks.
   // Each edge can be accepted in only one window. Collect its order by
   // block and position so the original first-accepted order survives.
-  const width = Math.min(n, 32768), block = Math.min(m, 65535);
+  // REG-LARGE-GAME-GRAPH: narrow the target window for larger graphs.
+  const block = Math.min(m, 65535);
+  const width = Math.min(n, 32768, Math.floor((1048576 - 1 - 2 * n - 3 * block) / 10));
   const state = new Uint32Array(10 * n), head = 1 + 2 * n, accepted = [];
   // Cap the host order column below 4 MiB even on external graphs. At
   // most one edge per target survives, so accepted is bounded by n.
@@ -1389,7 +1393,7 @@ function callerOwners(graph, records) {
   const raw = owners.values.slice(1);
   const labels = transform(raw, 15);
   const trimmed = new Map(raw.map((name, i) => [name, names.id(labels[i])]));
-  if (!(graph instanceof Map) && graph.nodes instanceof BigUint64Array && graph.nodes.length <= 262144 &&
+  if (!(graph instanceof Map) && graph.nodes instanceof BigUint64Array && graph.nodes.length <= CALL_GRAPH_NODE_LIMIT &&
       graph.edgeSrc instanceof Uint32Array && graph.edgeDst instanceof Uint32Array)
     return csrOwners(graph, records, names, trimmed);
   // REG-TREE-CALLER-RUNS. Intern both endpoints in a page-local

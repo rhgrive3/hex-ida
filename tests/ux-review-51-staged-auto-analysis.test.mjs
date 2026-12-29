@@ -1043,6 +1043,24 @@ test('REG-DISCOVERY-REPLAY: count known starts once and still scan on a real cap
   }
 });
 
+test('REG-DISCOVERY-REPLAY: the first automatic pass replays the starts of the loader', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  // Four known starts, and a budget that leaves a share of two new ones.
+  for (const [found, ok] of [[[0x1400n], true], [[0x1400n, 0x1500n, 0x1600n], false]]) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    Object.defineProperty(app.symbols, 'functionCount', { value:399998 });
+    app.backend.guessFunctions = async (_id, limit) => {
+      const all = [...app.symbols.funcs, ...found], capped = all.length > limit;
+      return { starts:all.slice(0, limit), complete:!capped, capped, ...(capped ? { truncationReason:'function-start-cap-reached' } : null) };
+    };
+    installDemandDrivenAnalysis(app);
+    await app.ensureFunctions(null, { autoWasm:true });
+    // Three new starts exceed the share, so that list stays incomplete.
+    assert.equal(app.symbols.functionDiscovery.complete, ok);
+  }
+});
+
 test('REG-DISCOVERY-REPLAY: replay allowance cannot admit excess new starts', async t => {
   const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
   const app = createHarnessApp();
@@ -1558,6 +1576,37 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(overviewCalls, 1);
   assert.equal(observedOverviewRunning, true);
   assert.equal(finalStaged.overviewRunning, false);
+
+  assert.equal(finalStaged.overviewFailed, false);
+
+  // REG-OVERVIEW-FAILURE: a failed overview keeps every index and is
+  // visible. A rerun clears it, and a stop by the user is no failure.
+  const rerun = async run => {
+    const retry = app._buildV6AutoProviders(1, 0);
+    retry.runAutoOverview = run;
+    retry.cachedStagedAnalysis = null;
+    app.v6.onBinaryReady(app._currentDeltaFingerprint(), retry);
+    return waitForIndexes(app.v6);
+  };
+  const failed = await rerun(async () => { throw Object.assign(new Error('auto_merge_calls'), { code: 'AUTO_WASM_REQUIRED' }); });
+  assert.equal(failed.overviewFailed, true);
+  assert.equal(failed.overviewRunning, false);
+  assert.equal(failed.status, 'done');
+  assert.equal(failed.recoveredNamesSummary.named, 2);
+  assert.equal((await rerun(async () => ({ ready: true }))).overviewFailed, false);
+  const stopped = Promise.withResolvers();
+  const stop = app._buildV6AutoProviders(1, 0);
+  stop.cachedStagedAnalysis = null;
+  stop.runAutoOverview = async ({ signal }) => {
+    const { staged } = app.v6.getAutoAnalysisState();
+    app.v6.cancelAutoAnalysis({ resetState: false });
+    setImmediate(() => stopped.resolve([signal.aborted, staged, app.v6.getAutoAnalysisState().staged]));
+    signal.throwIfAborted();
+  };
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
+  const [aborted, ...states] = await stopped.promise;
+  assert.equal(aborted, true);
+  assert.deepEqual(states.map(staged => staged.overviewFailed), [false, false]);
 
   // Sample sessions must keep overview manual (sampleOpen === true).
   app.sampleOpen = true;

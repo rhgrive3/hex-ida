@@ -198,6 +198,39 @@ async function readBlobSlice(file, start, length, signal = null, reader = null) 
   return new Uint8Array(buf);
 }
 
+// Code behind the shared 32 MiB projection that the stored-value evidence may read.
+const MAX_CODE_TAIL_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The rest of the code section at `textVa`, from byte `from` on.
+ * REG-STATE-KEY-TAIL (tests/state-key-scan.test.mjs): one game has 39,959,492
+ * bytes of code. Null when nothing follows or the section is not in the file.
+ * @returns {Promise<Uint8Array|null>}
+ */
+export async function readCodeTail(app, textVa, from, signal = null) {
+  const file = app?.backend?.file ?? null, region = codeRegionBehind(app, textVa, from);
+  const start = toSafeNonNegInt(toBigIntOrNull(region?.fileOffset ?? region?.foff));
+  const rest = codeBehind(app, textVa, from);
+  if (!file || start == null || !rest) return null;
+  const length = Math.min(rest, MAX_CODE_TAIL_BYTES);
+  const tail = await readBlobSlice(file, start + from, length, signal);
+  // A short read cannot stand for the section: the caller reports the gap.
+  return tail?.length === length ? tail : null;
+}
+
+function codeRegionBehind(app, textVa, from) {
+  const regions = app?.store?.get?.('regions');
+  if (typeof textVa !== 'bigint' || !Array.isArray(regions)) return null;
+  return regions.find(r => r?.exec === true && r.zerofill !== true && toBigIntOrNull(r.vmAddr ?? r.address ?? r.va) === textVa
+    && (toBigIntOrNull(r.size) ?? 0n) > BigInt(from)) ?? null;
+}
+
+/** Bytes of the code section at `textVa` that follow its first `from` bytes. */
+export function codeBehind(app, textVa, from) {
+  const size = toSafeNonNegInt(toBigIntOrNull(codeRegionBehind(app, textVa, from)?.size));
+  return size == null ? 0 : size - from;
+}
+
 function collectApisByFunc(program, symbols) {
   if (!program || !symbols) return null;
   const callFrom = program.callFrom;

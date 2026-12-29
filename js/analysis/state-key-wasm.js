@@ -1,6 +1,7 @@
 // @ts-check
 import { requireAutoBatch, runAutoBatch } from '../core/wasm-auto-batch.js';
 import { MAX_CODE_BYTES } from './wasm-input-builder.js';
+import { ScanGaps } from './scan-gaps.js';
 
 /* Rank hints from the code that saves, loads or uploads program state.
  *
@@ -17,7 +18,13 @@ const RECORD = [16, 64, 24, 32], CAPACITY = [0, 8192, 16384, 4096];
 // REG-STATE-KEY-BATCH (tests/state-key-scan.test.mjs): 2 MiB of four-byte
 // thunks need 4 MiB of extents. Every table together must fit the 8 MiB scratch.
 const MAX_FUNCTIONS = 65536;
-const MAX_SUMMARIES = 120000, MAX_BINDS = 65536, MAX_KEY = 40;
+// REG-STATE-KEY-ACCESSORS (tests/state-key-scan.test.mjs): one game has 175,834
+// small accessors. At 120,000 the later ones were unknown, so a field reached
+// through them had no key. Every batch carries the whole table, so a large one
+// leaves less room for code; `pass` makes the batches smaller then. Beside
+// 65,536 fields and 16,384 results, 240,000 rows still leave room for one
+// function of the largest size.
+const SCRATCH = 8 << 20, MAX_SUMMARIES = 240000, MAX_BINDS = 65536, MAX_KEY = 40;
 const STATE_SECTION = /^(?:__data|__bss|__common|\.data|\.bss)$/;
 const TEXT_SECTION = /^(?:__cstring|\.rodata)$/;
 
@@ -70,10 +77,16 @@ function extentsOf(symbols, textVa, bytes) {
 }
 
 export class StateKeyScan {
-  constructor({ codeBytes, textVa, regions, symbols, strings, signal = null, automatic = false }) {
+  constructor({ codeBytes, codeTail = null, textVa, regions, symbols, strings, signal = null, automatic = false }) {
     this.code = codeBytes instanceof Uint8Array ? codeBytes : null;
     this.textVa = big(textVa);
-    this.size = Math.min(this.code?.length ?? 0, MAX_CODE_BYTES) & ~3;
+    this.gaps = new ScanGaps();
+    this.head = Math.min(this.code?.length ?? 0, MAX_CODE_BYTES) & ~3;
+    // REG-STATE-KEY-TAIL (tests/state-key-scan.test.mjs): one game has 39,959,492
+    // bytes of code, so the shared 32 MiB projection hid the last 6.4 MB from
+    // this evidence. The tail continues exactly where that projection stops.
+    this.tail = this.head === MAX_CODE_BYTES && codeTail instanceof Uint8Array ? codeTail : null;
+    this.size = this.head + ((this.tail?.length ?? 0) & ~3);
     this.ranges = rangesOf(regions);
     this.shared = hasSharedState(regions);
     this.symbols = symbols;
@@ -82,33 +95,55 @@ export class StateKeyScan {
     this.batch = automatic ? requireAutoBatch : runAutoBatch;
     this.starts = this.textVa == null || (this.textVa & 3n) ? null : extentsOf(symbols, this.textVa, this.size);
     this.summaries = [];
-    this.complete = (this.code?.length ?? 0) <= MAX_CODE_BYTES;
+    this.complete = this.tail !== null || (this.code?.length ?? 0) <= MAX_CODE_BYTES;
+    if (!this.complete) this.gaps.bytes = (this.code?.length ?? 0) - this.head;
     // REG-STATE-KEY-CUT (tests/state-key-scan.test.mjs): the input builder
     // already cuts the code at 32 MiB, so its length alone looks complete.
     if (this.starts && this.complete) {
       const from = this.textVa + BigInt(this.size), to = textEnd(regions, this.textVa);
       const beyond = raw => { const va = big(raw); return va != null && va >= from && va < to; };
-      if (from < to && Array.prototype.some.call(symbols.funcs, beyond)) this.complete = false;
+      // A tail stops at 64 MiB. The rest is a gap even if no known function
+      // starts there; up to three bytes behind the last whole word are not.
+      if (from < to && (this.tail && to - from > 3n || Array.prototype.some.call(symbols.funcs, beyond))) { this.complete = false; this.gaps.bytes = Number(to - from); }
     }
   }
   get usable() { return !!(this.starts?.length && this.shared); }
   address(offset) { return this.textVa + BigInt(offset); }
   end(i) { return this.starts[i + 1] ?? this.size; }
+  bytes(start, length) {
+    const { code, tail, head } = this, end = start + length;
+    if (!tail || end <= head) return code.subarray(start, end);
+    if (start >= head) return tail.subarray(start - head, end - head);
+    const joined = new Uint8Array(length);
+    joined.set(code.subarray(start, head));
+    joined.set(tail.subarray(0, end - head), head - start);
+    return joined;
+  }
+  tooLarge(fn) { this.complete = false; this.gaps.large.add(this.address(this.starts[fn])); }
+  coverage() { return this.complete ? { complete:true } : { complete:false, gaps:this.gaps }; }
+  dropRow() { this.complete = false; ++this.gaps.rows; }
 
   // Sites and functions in the callback are text byte offsets / start indexes.
   async pass(op, cells, visit) {
-    const { starts, size } = this;
+    const { starts } = this;
+    const fixed = HEADER + this.ranges.byteLength + (this.summaries.length + cells.length) * 24 +
+      CAPACITY[op] * RECORD[op] + STATE_KEY_WORKSPACE + 8;
+    const room = SCRATCH - fixed, each = 8 + (CAPACITY[op] ? 0 : RECORD[op]);
+    let partial = 0;
     for (let first = 0; first < starts.length;) {
       if (first) await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
       this.signal?.throwIfAborted();
-      if (this.end(first) - starts[first] > MAX_FUNCTION) { this.complete = false; ++first; continue; }
+      if (this.end(first) - starts[first] > MAX_FUNCTION) { this.tooLarge(first); ++first; continue; }
       let last = first + 1;
       while (last < starts.length && last - first < MAX_FUNCTIONS && this.end(last) - starts[first] <= WINDOW &&
+        this.end(last) - starts[first] + (last - first + 1) * each <= room &&
         this.end(last) - starts[last] <= MAX_FUNCTION) ++last;
       const next = this.run(op, cells, first, last, visit);
       if (next == null) return false;
-      first = next;
+      partial += next.partial;
+      first = next.next;
     }
+    this.gaps.partial = Math.max(this.gaps.partial, partial);
     return true;
   }
   run(op, cells, first, last, visit) {
@@ -118,7 +153,7 @@ export class StateKeyScan {
     const codeBytes = (words * 4 + 7) & ~7;
     const head = HEADER + ranges.byteLength + n * 8, tail = head + summaries.length * 24 + cells.length * 24;
     const bytes = tail + codeBytes + capacity * RECORD[op] + STATE_KEY_WORKSPACE;
-    const code = this.code.subarray(base, base + words * 4);
+    const code = this.bytes(base, words * 4);
     const result = this.batch('state_key_scan', 'hex_state_key_scan', bytes, (scan, buffer, ptr) => {
       const data = new Uint32Array(buffer, ptr, HEADER / 4), view = new DataView(buffer, ptr, tail);
       data.fill(0);
@@ -152,12 +187,12 @@ export class StateKeyScan {
       const count = scan(ptr, bytes, op);
       if (count < 0 || count > capacity || data[8] !== count || !data[10] || data[10] > n) return null;
       const from = ptr + tail + codeBytes;
-      return { rows:new DataView(buffer.slice(from, from + count * RECORD[op])), count, next:first + data[10], skipped:data[9] + data[11] };
+      return { rows:new DataView(buffer.slice(from, from + count * RECORD[op])), count, next:first + data[10], partial:data[9] + data[11] };
     });
     if (!result) return null;
-    if (result.skipped) this.complete = false;
+    if (result.partial) this.complete = false;
     for (let i = 0; i < result.count; ++i) visit(result.rows, i * RECORD[op], first, base);
-    return result.next;
+    return result;
   }
 
   // An accessor may only forward to another accessor, so scan twice.
@@ -169,7 +204,7 @@ export class StateKeyScan {
         flags:view.getUint32(at + 4, true), value:view.getBigUint64(at + 8, true),
       }));
       if (!done) return false;
-      if (rows.length > MAX_SUMMARIES) this.complete = false;
+      if (rows.length > MAX_SUMMARIES) { this.complete = false; if (round) this.gaps.rows += rows.length - MAX_SUMMARIES; }
       this.summaries = rows.slice(0, MAX_SUMMARIES);
     }
     return true;
@@ -185,7 +220,7 @@ export class StateKeyScan {
       const length = view.getUint32(at + 28, true), raw = new Uint8Array(view.buffer, at + 40, 24);
       const text = length ? raw.slice(0, length) : encoder.encode(literals.get(view.getBigUint64(at + 32, true)) ?? '');
       if (!text.length || text.length > MAX_KEY) return;
-      if (rows.length >= MAX_BINDS) { this.complete = false; return; }
+      if (rows.length >= MAX_BINDS) { this.dropRow(); return; }
       rows.push({
         function:first + view.getUint32(at, true), base:view.getBigUint64(at + 8, true), off:view.getInt32(at + 16, true),
         span:view.getUint32(at + 20, true), kind:view.getUint32(at + 24, true), text,
@@ -219,10 +254,10 @@ export class StateKeyScan {
         out.push({ row, cell, span:view.getUint32(row * 72 + 12, true) });
       }
       const kept = rows.map((_, i) => view.getUint32(i * 72 + 28, true));
-      return { out, bound:rows.filter((_, i) => kept[i]).map(row => row.function), dropped:kept.includes(0xffffffff) };
+      return { out, bound:rows.filter((_, i) => kept[i]).map(row => row.function), dropped:kept.filter(v => v === 0xffffffff).length };
     });
     if (!picked) return null;
-    if (picked.dropped) this.complete = false;
+    if (picked.dropped) { this.complete = false; this.gaps.rows += picked.dropped; }
     const cells = [], items = [];
     for (const { row, cell, span } of picked.out) {
       const { base, off, kind, text } = rows[row];
@@ -261,7 +296,7 @@ export class StateKeyScan {
  * Goal independent: build once per binary and match `items[].key` per goal.
  *
  * @returns {Promise<{items:Array<{key:string, uses:Array<{addr:bigint, site:bigint, points:number,
- *   writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>}>, complete:boolean}|null>}
+ *   writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>}>, complete:boolean, gaps?:ScanGaps}|null>}
  *   null when the input has no code to scan or the (manual) engine is unavailable.
  */
 export async function collectStateKeys(input) {
@@ -272,11 +307,11 @@ export async function collectStateKeys(input) {
   const picked = rows && scan.select(rows);
   if (!picked) return null;
   const { items, cells, serializers } = picked;
-  if (!items.length) return { items:[], complete:scan.complete };
+  if (!items.length) return { items:[], ...scan.coverage() };
   const uses = [];
   const done = await scan.pass(2, cells, (view, at, first, base) => {
     const fn = first + view.getUint32(at, true);
-    if (uses.length >= MAX_BINDS) { scan.complete = false; return; }
+    if (uses.length >= MAX_BINDS) { scan.dropRow(); return; }
     uses.push({ function:fn, site:base + view.getUint32(at + 4, true) * 4, cell:view.getUint32(at + 8, true),
       flags:view.getUint32(at + 12, true) | (serializers.has(fn) ? 32 : 0) });
   });
@@ -286,7 +321,7 @@ export async function collectStateKeys(input) {
     addr:scan.address(scan.starts[use.function]), site:scan.address(use.site), points:use.points,
     writes:!!(use.flags & 2), updates:!!(use.flags & 16), serializer:!!(use.flags & 32), named:use.named, writers:use.writers,
   }));
-  return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell] })).filter(item => item.uses.length), complete:scan.complete };
+  return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell] })).filter(item => item.uses.length), ...scan.coverage() };
 }
 
 /**
@@ -304,5 +339,5 @@ export async function collectCountdowns(input) {
     seen.add(fn * 2 + +shared);
     rows.push({ addr:scan.address(scan.starts[fn]), site:scan.address(base + view.getUint32(at + 4, true) * 4), shared });
   });
-  return done ? { rows, complete:scan.complete } : null;
+  return done ? { rows, ...scan.coverage() } : null;
 }
