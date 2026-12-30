@@ -3531,6 +3531,22 @@ struct LoweringCtx {
         if (unhandled_op_count) ++*unhandled_op_count;
       }
     }
+    bool skip_stub_x1 = false;
+    if (site && site->has_arg_proto() && user_ctx && display_abi_gaps &&
+        site->arg_count >= 3u && !site->is_variadic &&
+        !site->proto_inferred && !site->callee_inferred &&
+        !site->partial && !site->abi.partial &&
+        !site->abi.uses_x8_sret && site->abi.stack_arg_bytes == 0u) {
+      const auto* entry = user_ctx->lookup_name_entry(site->target);
+      const auto& b1 = site->abi.args[1];
+      if (entry && entry->supplies_x1 && !entry->nullary_selector &&
+          b1.kind == hex::decomp::ir::CallArgBindingKind::REG &&
+          b1.reg_count == 1u &&
+          b1.regs[0].bank == hex::abi::RegBank::GP && b1.regs[0].index == 1u &&
+          !b1.is_aggregate && !b1.is_variadic_anonymous) {
+        skip_stub_x1 = true;
+      }
+    }
     if (site && site->has_arg_proto()) {
       bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
@@ -3559,6 +3575,13 @@ struct LoweringCtx {
           for (uint32_t p = 0u; p < rc; ++p) {
             if (site->arg_piece_value_ids[a][p] != kNoVal) ++bound_pieces;
           }
+        }
+        // REG-OBJC-STUB-X1 (non-nullary): the selector stub loads X1 itself
+        // before tail-branching to _objc_msgSend. Omit the dead/clobbered X1
+        // slot from the plain C call expression so callers do not evaluate a
+        // post-call OP_CALL_CLOBBER(X1) and fail validation.
+        if (skip_stub_x1 && a == 1u) {
+          continue;
         }
         if (is_stack || b.reg_count <= 1u) {
           const uint32_t val_id = site->arg_value_ids[a];
@@ -3943,18 +3966,19 @@ struct LoweringCtx {
                                    ? CType::custom(hex::StringView("uintptr_t", 9u), 64u)
                                    : CType::u(64u);
       for (uint32_t i = 0u; i < sig_param_count; ++i) {
+        const uint32_t abi_idx = (skip_stub_x1 && i >= 1u) ? (i + 1u) : i;
         CExpr* value = arg_buf[i];
         CType target = CType::unknown();
-        if (i < site->arg_count && i < hex::abi::kMaxClassifierArgs && value) {
-          const auto& binding = site->abi.args[i];
-          const bool exact_pos = binding.param_index == static_cast<int32_t>(i) &&
+        if (abi_idx < site->arg_count && abi_idx < hex::abi::kMaxClassifierArgs && value) {
+          const auto& binding = site->abi.args[abi_idx];
+          const bool exact_pos = binding.param_index == static_cast<int32_t>(abi_idx) &&
                                  !binding.is_variadic_anonymous && !binding.is_aggregate;
           const bool scalar_fp = value->type.kind == CTYPE_FLOAT && value->type.ptr_depth == 0u;
           const bool ptr = value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR;
           const bool gp = !ptr && (value->type.kind == CTYPE_INT || value->type.kind == CTYPE_UINT);
           // W-register definitions clear the upper X bits. A narrow C type
           // alone (especially a parameter, PHI or call result) cannot prove this.
-          const uint32_t raw = site->arg_value_ids[i];
+          const uint32_t raw = site->arg_value_ids[abi_idx];
           const uint32_t root = follow_copies(insts, inst_count, raw);
           const bool narrow_zext = root < inst_count && insts[root].op == OP_ZEXT &&
               value->type.kind == CTYPE_UINT &&

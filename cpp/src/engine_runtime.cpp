@@ -996,6 +996,20 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             const uint8_t pflags = rows[i].objc_ret_kind ? rows[i].objc_proto_flags : 0u;
             if (ctx.add_call_proto(va, 1, ret_kind, pflags, &arg, 1) != HEX_OK)
               installed = false;
+          } else if (((rows[i].class_argc >= 3 && rows[i].objc_ret_kind) || rows[i].instance_argc >= 3) &&
+                     rows[i].strong_objc && !entry.nullary_selector &&
+                     (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
+            using namespace hex_known_sigs;
+            const auto instance = rows[i].instance_argc;
+            const auto argc = instance ? instance : rows[i].class_argc;
+            uint8_t default_kinds[] = {PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR};
+            const uint8_t* kinds = (!instance && rows[i].objc_ret_kind) ? rows[i].objc_arg_kinds : default_kinds;
+            const uint8_t ret_kind = instance ? RET_VOID : rows[i].objc_ret_kind;
+            const uint8_t pflags = instance ? 0u : rows[i].objc_proto_flags;
+            if (argc >= 3 && argc <= sizeof(default_kinds)) {
+              if (ctx.add_call_proto(va, argc, ret_kind, pflags, kinds, argc) != HEX_OK)
+                installed = false;
+            }
           }
         }
         continue;

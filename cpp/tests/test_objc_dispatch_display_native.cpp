@@ -963,12 +963,101 @@ void selrefs() {
   assert(emit("f", words).find("_objc_msgSend(") != std::string::npos);
 }
 
+// REG-OBJC-NON-NULLARY-X1: plain C selector stubs (objc_<VA>_<sel>) for
+// verified non-nullary SDK class/instance methods supply X1 themselves.
+// Calling one after a clobbering BL must omit the clobbered X1 instead of
+// triggering OP_CALL_CLOBBER VAL_FAIL rollback. Inferred or variadic
+// prototypes must NOT trigger skip_stub_x1 (fail-closed).
+void non_nullary_supplies_x1_stub() {
+  struct Case {
+    const char* name;
+    const uint8_t kinds[4];
+    uint32_t argc;
+    uint32_t proto_flags;
+    bool expect_two_args;
+    bool expect_resolved;
+  };
+  const Case cases[] = {
+      {"objc_0000000000004100_numberWithBool_",
+       {PK_PTR, PK_PTR, PK_INT, 0u}, 3u, 0u, true, true},
+      {"objc_0000000000004100_stringWithUTF8String_",
+       {PK_PTR, PK_PTR, PK_PTR, 0u}, 3u, 0u, true, true},
+      {"objc_0000000000004100_setObject_forKey_",
+       {PK_PTR, PK_PTR, PK_PTR, PK_PTR}, 4u, 0u, false, true},
+      // Negative controls: inferred (flag=2) and variadic (flag=1) stay fail-closed.
+      {"objc_0000000000004100_numberWithBool_",
+       {PK_PTR, PK_PTR, PK_INT, 0u}, 3u, 2u, false, false},
+      {"objc_0000000000004100_stringWithFormat_",
+       {PK_PTR, PK_PTR, PK_PTR, 0u}, 3u, 1u, false, false},
+  };
+  for (const auto& tc : cases) {
+    hex_engine_user_ctx_reset();
+    hex_engine_scratch_reset();
+    bind(0x4200, "helper", 0u, 0u);
+    assert(hex_engine_user_ctx_add_name(0x4100, tc.name, std::strlen(tc.name)) == HEX_OK);
+    auto& ctx = const_cast<hex::decompiler::UserDecompileContext&>(
+        hex::decompiler::get_user_decompile_context());
+    auto* entry = const_cast<hex::decompiler::CallNameEntry*>(
+        ctx.lookup_name_entry(0x4100));
+    assert(entry);
+    entry->supplies_x1 = true;
+    entry->nullary_selector = false;
+    assert(hex_engine_user_ctx_add_call_proto(
+               0x4100, tc.argc, RET_PTR, tc.proto_flags, tc.kinds, tc.argc) == HEX_OK);
+    // Caller at 0x4000:
+    //   stp x29, x30, [sp, #-16]!
+    //   mov x29, sp
+    //   mov x19, x0
+    //   mov x20, x2
+    //   mov x21, x3
+    //   bl  0x4200          ; clobbers X1 (caller-saved)
+    //   mov x0, x19
+    //   mov x2, x20
+    //   mov x3, x21
+    //   bl  0x4100          ; objc_<VA>_<sel>
+    //   ldp x29, x30, [sp], #16
+    //   ret
+    const std::initializer_list<uint32_t> words = {
+        0xa9bf7bfdu, 0x910003fdu, 0xaa0003f3u, 0xaa0203f4u,
+        0xaa0303f5u, 0x9400007bu, 0xaa1303e0u, 0xaa1403e2u,
+        0xaa1503e3u, 0x94000037u, 0xa8c17bfdu, 0xd65f03c0u,
+    };
+    if (tc.expect_resolved) {
+      const auto out = emit("f", words);
+      assert(out.find(tc.name) != std::string::npos);
+      assert(out.find("__hex_unknown_post_call_x") == std::string::npos);
+      assert((hex_engine_decompile_get_loss_flags() & 2u) == 0u);
+      const auto call_pos = out.rfind(std::string(tc.name) + "(");
+      assert(call_pos != std::string::npos);
+      const auto end_pos = out.find(")", call_pos);
+      assert(end_pos != std::string::npos);
+      const std::string call_args = out.substr(call_pos, end_pos - call_pos + 1);
+      // Count commas in the emitted call argument list:
+      //   argc=3 (X0, X2)     -> 1 comma (2 args, X1 omitted)
+      //   argc=4 (X0, X2, X3) -> 2 commas (3 args, X1 omitted)
+      size_t commas = 0;
+      for (char ch : call_args) if (ch == ',') ++commas;
+      assert(commas == (tc.expect_two_args ? 1u : 2u));
+    } else {
+      // Negative control: must fail closed (reject with VAL_FAIL / non-OK, or keep loss flags set).
+      const auto st = hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000, "f", 1u, display);
+      if (st == HEX_OK) {
+        const std::string out(hex_engine_decompile_get_text_ptr(),
+                              hex_engine_decompile_get_text_len());
+        assert((hex_engine_decompile_get_loss_flags() & 2u) != 0u ||
+               out.find("__hex_unknown_post_call_x") != std::string::npos);
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
   sdk_class_methods();
+  non_nullary_supplies_x1_stub();
   indirect_forwarding();
   verified_boolean_tail();
   forwarded();
