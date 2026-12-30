@@ -705,7 +705,14 @@ async function verifyRankedFields(candidates, opts, ordered) {
       ? o.verifyAccessorsBatch
       : verifyFieldAccessesBatch;
     try {
-      const baseCtx = o.autoWasm && o.verifyCtx ? { ...o.verifyCtx, autoWasm: true } : o.verifyCtx || o;
+      // REG-PIN-TOTAL: an accessor-specific context must still observe
+      // the stage deadline (tests/pinpoint-architecture-contracts.test.mjs).
+      const baseCtx = o.verifyCtx ? {
+        ...o.verifyCtx,
+        ...(o.autoWasm ? { autoWasm: true } : {}),
+        signal: o.verifyCtx.signal ?? o.signal,
+        isCancelled: () => isCancelled() || !!o.verifyCtx.isCancelled?.(),
+      } : o;
       const rawAnalyze = typeof baseCtx?.analyze === 'function' ? baseCtx.analyze : null;
       const batchCtx = (rawAnalyze && budget && budget.left != null)
         ? {
@@ -783,7 +790,7 @@ async function verifyRankedFields(candidates, opts, ordered) {
 
       const beforeLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
       try {
-        await deepFn(next, { deep: true, goal: o.goal, rank: ranked.indexOf(next) });
+        await deepFn(next, { deep: true, goal: o.goal, rank: ranked.indexOf(next), signal: o.signal });
       } catch (err) {
         if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
         if (isCancellationError(err)) {

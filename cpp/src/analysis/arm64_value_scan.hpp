@@ -1,5 +1,6 @@
 #pragma once
 #include "targets/arm64_decode.hpp"
+#include "arm64_insn_bits.hpp"
 
 // ARM64 value-scan ABI. The caller owns the register file across blocks,
 // so interleaved scans never share a static register or scratch pointer.
@@ -120,6 +121,11 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
     return true;
   }
 
+  // REG-PAC-REGS: PACIA1716 changes X17 even though Rd bits are 31.
+  if (kind == HEX_ARM64_KIND_SYS) {
+    const uint32_t pac = hex::arm64::pauth_destination(w);
+    if (pac < 31) { forget(s, pac); return false; }
+  }
   const uint32_t d = w & 31, a = (w >> 5) & 31, m = (w >> 16) & 31;
   // B9-001 (arm64_value_contracts): ADD XZR,X1,X0 discards its
   // result. No arithmetic destination may attach a Call amount to XZR.

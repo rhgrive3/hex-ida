@@ -381,7 +381,11 @@ function displayVirtualName(naming, owner, slot, summary) {
     if (summary.callWhen) flowReasons.push(summary.callWhen === 'equal'
       ? '比較した値が一致すると共通処理を呼び出す' : '比較した値が一致しないと共通処理を呼び出す');
     if (summary.depth) flowReasons.push(`判定結果の返却を最大${summary.depth}段先まで追跡`);
-    if (summary.undecided) flowReasons.push(
+    // REG-FLOW-PROBE (wasm-rtti-xref-pipeline.test.mjs): 64 occupied
+    // buckets exhaust a search even when the RTTI row count is in range.
+    if (summary.undecided === 'vtable-probe-limit') flowReasons.push(
+      `仮想関数表の探索回数が上限を超えたため、到達可能な間接呼び出し${summary.indirect}か所の照合は未完了`);
+    else if (summary.undecided) flowReasons.push(
       `仮想関数表の行数が上限を超えたため、到達可能な間接呼び出し${summary.indirect}か所の呼び出し先は未確認`);
     else if (summary.indirect) flowReasons.push(
       `到達可能な間接呼び出し${summary.indirect}か所のうち、RTTI から共通処理の判定に結び付いたものは${summary.virtualSites}か所`);
@@ -1551,8 +1555,16 @@ export function* buildSemanticNamesSteps(opts = {}) {
   const tiny = o.tinyFunctions?.byAddress ?? virtualTree?.tinyFunctions?.byAddress;
   const shortBodies = tiny instanceof Map ? tiny : null;
   const flows = o.conditionFlows;
+  const flowStats = flows?.partial ? {
+    conditionFlowPartial: true, conditionFlowUndecided: flows.undecided, conditionFlowReasons: flows.reasons,
+  } : {};
+  // REG-FLOW-PROBE (wasm-rtti-xref-pipeline.test.mjs): a size-only
+  // "tiny" tag must not hide a proven condition or its RTTI warning.
   const bodies = flows instanceof Map && flows.size
-    ? { get: va => shortBodies?.get(va) ?? flows.get(va) } : shortBodies;
+    ? { get(va) {
+        const body = shortBodies?.get(va);
+        return body && body.kind !== 'tiny' ? body : flows.get(va) ?? body;
+      } } : shortBodies;
   const unifiedMetadata = o.unifiedMetadata && typeof o.unifiedMetadata === 'object' ? o.unifiedMetadata : null;
   const cxxRtti = o.cxxRtti && typeof o.cxxRtti === 'object' ? o.cxxRtti : null;
   const xrefLinks = o.xrefLinks && typeof o.xrefLinks === 'object' ? o.xrefLinks : null;
@@ -1614,7 +1626,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
   });
   if (native) {
     yield;
-    return yield* native.semanticSteps(o, {
+    const result = yield* native.semanticSteps(o, {
       started, bodies, unified: unifiedMethods, rtti: rttiByFunc, folders: fnToFolderId, nodes: treeNodes,
       locality: vaLocalityByAddr, strings: stringsMap, apis: apisMap, hints: cryptoHintMap, intervals,
       xrefs: normalizeFuncMap(xrefLinks?.byFunction, null), hasRmwInput, sizes: functionSizes(intervals),
@@ -1630,6 +1642,8 @@ export function* buildSemanticNamesSteps(opts = {}) {
         format: formatNaming, now: nowMs,
       },
     });
+    if (flows?.partial) Object.assign(result.stats, flowStats);
+    return result;
   }
   const textVaBig = toBigIntOrNull(o.textVa) ?? 0n;
   const maxFunctions = (typeof o.maxFunctions === 'number' && Number.isFinite(o.maxFunctions) && o.maxFunctions > 0)
@@ -2340,6 +2354,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
   return {
     byFunction,
     stats: {
+      ...flowStats,
       totalScored: byFunction.size,
       highCount,
       mediumCount,

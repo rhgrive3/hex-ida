@@ -319,3 +319,18 @@ test('#10241 ASCII filters preserve escaped pipes, classes and mixed language gr
     assert.equal(hasMandatoryNonAscii(source), false, source);
   }
 });
+
+test('REG-PIN-TOTAL: an aborted accessor batch never starts another backend read', async () => {
+  const controller = new AbortController();
+  const reads = [];
+  const candidates = [0x1000n, 0x2000n].map(addr => ({ addr, offset: 8, size: 4 }));
+  await assert.rejects(verifyFieldAccessesBatch(candidates, {
+    signal: controller.signal,
+    readBytes: async addr => {
+      reads.push(addr);
+      controller.abort('total-budget-exceeded');
+      return arm64Bytes([0xb9400800, 0xd65f03c0]);
+    },
+  }), { name: 'AbortError' });
+  assert.deepEqual(reads, [0x1000n]);
+});

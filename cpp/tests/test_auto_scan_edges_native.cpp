@@ -9,6 +9,8 @@
 #include "targets/riscv64_decomp.hpp"
 #include "targets/arm64_decode.hpp"
 #include "analysis/auto_rank_words.hpp"
+#include "analysis/auto_condition_flow.hpp"
+#include "hex_hexsig.hpp"
 
 extern "C" int32_t hex_arm64_value_shapes(const uint32_t*, uint32_t, void*, void*, uint32_t);
 extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t, uint32_t, const uint32_t*, void*,
@@ -243,7 +245,55 @@ static void test_rust_names() {
   CHECK(rust_name(u"_RINvC1a1b" + std::u16string(5000, u'u') + u"E").empty());
 }
 
+// REG-PAC-SCAN: serial and parallel scans must agree with the decoder.
+static void test_pac_scan() {
+  const uint32_t words[] = {0xd503233f, 0xd50323bf, 0xd50320ff, 0xdac10020, 0xdac143e0,
+    0xf8201420, 0xf8a01420, 0x5500201f, 0xd65f0bf0, 0xd73f092a, 0xd503201f};
+  constexpr uint32_t n = sizeof(words)/sizeof(*words);
+  for (uint32_t flags : {0u, 1u, 4u, 12u}) {
+    uint8_t kinds[n]{}, refs[n]{};
+    uint64_t from[n]{}, to[n]{}, rf[n]{}, rt[n]{};
+    uint32_t counts[2]{};
+    CHECK(hex_arm64_program_scan_init(0x1000, 0, n, flags) == HEX_OK);
+    CHECK(hex_arm64_program_scan_chunk(words, n, kinds, from, to, n, rf, rt, refs, n, counts) == HEX_OK);
+    for (uint32_t i=0; i<n; ++i) CHECK(kinds[i] == hex_arm64_classify_word(words[i]));
+  }
+  // REG-PAC-REGS: PACIA is read/modify/write, PACGA reads only Xn/Xm.
+  const auto sign = hex::arm64::decode_reg_usage(0xdac10020);
+  CHECK(sign.gp_read == 3 && sign.gp_write == 1);
+  const auto generic = hex::arm64::decode_reg_usage(0x9ac23020);
+  CHECK(generic.gp_read == 6 && generic.gp_write == 1);
+  CHECK(hex::arm64::decode_reg_usage(0xd50323bf).gp_write == (1u << 30));
+  CHECK(hex::arm64::decode_reg_usage(0xd503211f).gp_read == (3u << 16));
+  CHECK(kills(0xdac10020) & 1u); // pacia x0, x1
+  CHECK(kills(0xd503211f) & (1u << 17)); // pacia1716
+  // LDRAA overwrites X1. UBFX must not reuse the previous field at +8.
+  const uint32_t fields[] = {0xf9400401, 0xf8201421, 0xd3442c23, 0xd65f03c0};
+  HexBitfieldAccess bf[4]{};
+  HexStructFieldCandidate candidates[4]{};
+  HexUnionOverlapGroup groups[4]{};
+  HexBitfieldStructSummary summary{};
+  CHECK(hex_bitfield_struct_scan(reinterpret_cast<const uint8_t*>(fields), sizeof(fields),
+        bf, 4, candidates, 4, groups, 4, &summary) == HEX_OK);
+  CHECK(summary.bf_count == 1 && bf[0].struct_offset == -1);
+}
+
+// REG-FLOW-PROBE: the 65th colliding address point exhausts insertion
+// even when the caller never queries that slot. Return a batch warning.
+static void test_probe_limit() {
+  constexpr uint32_t n = 65, index = 4 + 6*n;
+  uint32_t buf[index+5]{};
+  buf[0] = n;
+  for (uint32_t i=0; i<n; ++i) buf[4+4*i+1] = i*8;
+  buf[index+1] = 4;
+  buf[index+4] = 0xd65f03c0;
+  CHECK(hex::condition_flow::deep_batch(buf, sizeof(buf), 1, 1, 4, 0, 8) == HEX_OK);
+  CHECK(buf[0] == (n | 0x80000000u));
+}
+
 int main() {
+  test_pac_scan();
+  test_probe_limit();
   test_rust_names();
   test_pc_relative_zero_register_does_not_write_sp();
   test_loop_first_visit();

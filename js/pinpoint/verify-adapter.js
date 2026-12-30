@@ -616,6 +616,16 @@ function resolveCallConv(item, ctx, arch) {
 export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
   const list = Array.isArray(candidates) ? candidates : [];
   const context = ctx || {};
+  // REG-PIN-TOTAL (pinpoint-architecture-contracts.test.mjs): cancellation
+  // during the read at 0x1000 must prevent the read at 0x2000 and the batch.
+  const checkCancelled = () => {
+    if (context.signal?.aborted || context.isCancelled?.()) {
+      throw Object.assign(new Error('Pinpoint verification aborted'), {
+        name: 'AbortError', reason: context.signal?.reason,
+      });
+    }
+  };
+  checkCancelled();
   const maxFuncBytes = Number.isFinite(context.maxFuncBytes) && context.maxFuncBytes > 0
     ? Math.floor(context.maxFuncBytes)
     : DEFAULT_MAX_FUNC_BYTES;
@@ -668,6 +678,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
         helperTable,
         thunkCache,
       );
+      checkCancelled();
       const funcVa = resolved.startVa ?? rawVa ?? 0n;
       const bytes = resolved.bytes;
       const arch = resolveArch(fn, context, resolved.inferredArch);

@@ -534,3 +534,45 @@ test('7. Finding 10: buildStringMap stratified sampling covers indices 4000..799
   assert.ok(xrefCalls > 0 && xrefCalls <= 4000, 'stratified sampling stays bounded');
   assert.ok(smap.subsystems.some((s) => s.id === 'gacha'), 'gacha strings in 4000..7999 must be discovered');
 });
+
+test('REG-PIN-TOTAL: a hanging access scan stops at the run deadline and keeps the field result', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const fields = makeFieldIndex([
+    { name: 'GameScoreBoard', ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: INT4 }] },
+  ]);
+  let reason, started;
+  const entered = new Promise(resolve => { started = resolve; });
+  const pending = pinpointField({
+    goal: goalFromPreset('score'), fields, totalBudgetMs: 50, accessScanTimeoutMs: 1000,
+    scanAccess: (_request, { signal }) => {
+      signal.addEventListener('abort', () => { reason = signal.reason; });
+      started();
+      return new Promise(() => {});
+    },
+  });
+  await entered;
+  t.mock.timers.tick(50);
+  assert.equal(reason, 'total-budget-exceeded');
+  const result = await pending;
+  assert.equal(result.partialReason, reason);
+  assert.equal(result.top.field.name, '_highscore');
+});
+
+test('REG-PIN-TOTAL: a deferred scan cannot outlive the burst deadline', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const fields = makeFieldIndex([
+    { name: 'GameScoreBoard', ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: INT4 }] },
+  ]);
+  let worker;
+  const opts = {
+    goal: goalFromPreset('score'), fields, shapes: new Map(), totalBudgetMs: 50,
+    accessScanTimeoutMs: 1000, deferAccessScan: true,
+    scanAccess: (_request, { signal }) => { worker = signal; return new Promise(() => {}); },
+  };
+  const field = await pinpointField(opts);
+  assert.equal(field.top.field.name, '_highscore');
+  assert.equal(worker.aborted, false);
+  t.mock.timers.tick(50);
+  assert.equal(worker.reason, 'total-budget-exceeded');
+  assert.equal((await pinpointField(opts)).budgetExhausted, true);
+});
