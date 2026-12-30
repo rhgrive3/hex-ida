@@ -69,7 +69,7 @@ let committedEpoch = 0; // Epoch owning the file, not a skipped or failed replac
 // The backend may need both workers to open the same file. Hold just the
 // previous session until it acknowledges or discards this tentative result.
 let stagedOpen = null;
-/** @type {{id: unknown, epoch: number, cancelled: boolean} | null} */
+/** @type {{id: unknown, epoch: number, cancelled: boolean, transactional: boolean} | null} */
 let latestOpen = null;
 let openChain = Promise.resolve();
 const activeRequests = new Map();             // "${epoch}:${id}" -> { id, epoch }
@@ -111,8 +111,11 @@ self.onmessage = async (e) => {
     }
     return;
   }
-  if (msg.t === 'cancel' && msg.openOutcome === 'commit' && msg.openRequestId != null) {
+  if (msg.t === 'cancel' && msg.openOutcome === 'commit') {
     const { id, epoch, openRequestId } = msg;
+    // REG-LEGACY-OWNER (tests/audit-9993-legacy-worker.test.mjs):
+    // an unidentified commit cannot consume id 13's rollback snapshot.
+    if (openRequestId == null) return;
     if (epoch !== currentEpoch || stagedOpen?.epoch !== epoch || stagedOpen.id !== openRequestId) {
       post({ t:'err', id, epoch, error:'Staged open no longer belongs to this request.' });
       return;
@@ -123,23 +126,27 @@ self.onmessage = async (e) => {
     return;
   }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
+    // REG-LEGACY-OWNER (tests/audit-9993-legacy-worker.test.mjs): a
+    // delayed epoch-2 rollback for id 12 must neither cancel id 13's IO
+    // nor restore 0x11 over its confirmed 0x33. Check before waking jobs.
+    if (msg.openOutcome === 'rollback') {
+      const owner = stagedOpen ?? (latestOpen?.transactional ? latestOpen : null);
+      if (!owner || msg.openRequestId == null || msg.openRequestId !== owner.id ||
+          msg.epoch !== owner.epoch || msg.epoch !== currentEpoch) return;
+    }
     if (msg.requestId == null && msg.epoch === currentEpoch) setBackendIndexPaused(false);
     else globalThis.HexScanCore?.wakeIndex?.();
     // REG-OPEN-PARTICIPANT (tests/capstone-lazy-load.test.mjs): cancel
     // can cross the open reply. Restore the prior epoch only for the
     // staged request itself, never for a different RPC in the same epoch.
     const cancelStaged = !stagedOpen?.confirmed && msg.requestId != null && msg.requestId === stagedOpen?.id && msg.epoch === stagedOpen.epoch;
-    const outcome = cancelStaged ? 'rollback' : msg.openOutcome;
-    if (outcome === 'rollback' || outcome === 'commit') {
-      if (stagedOpen && msg.epoch === stagedOpen.epoch) {
-        if (outcome === 'commit') committedEpoch = msg.epoch;
-        else {
-          committedEpoch = stagedOpen.previousEpoch;
-          restoreOpen(stagedOpen.previous);
-        }
+    if (cancelStaged || msg.openOutcome === 'rollback') {
+      if (stagedOpen) {
+        committedEpoch = stagedOpen.previousEpoch;
+        restoreOpen(stagedOpen.previous);
         stagedOpen = null;
       }
-      if (outcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+      currentEpoch = committedEpoch;
     }
     for (const entry of scheduledRequests) {
       if ((msg.requestId == null || msg.requestId === entry.id) &&
@@ -164,7 +171,7 @@ self.onmessage = async (e) => {
   const isOpen = msg.t === 'open';
   const background = msg.analysisPriority === 'background'
     && (msg.t === 'scanProgram' || msg.t === 'guessFunctions' || msg.t === 'classifyExecutableCoverage');
-  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false, background };
+  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false, background, transactional: isOpen && !!msg.transactional };
   if (isOpen) {
     if (reqEpoch < currentEpoch) {
       if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: 'Stale analysis request.' });
@@ -500,6 +507,12 @@ function disasm(u8, addr) {
         for (let i = 0; i < count; i++) {
           const p = base + i * CS_INSN_STRUCT;
           const size = M.getValue(p + OFF_SIZE, 'i16');
+          // REG-LEGACY-ROW-SIZE (tests/audit-9993-legacy-worker.test.mjs):
+          // an 8-byte nop for 4 supplied bytes must fail before publication.
+          // Check each fixed-width row inside the cs_free finally scope.
+          if (size !== INSN_SIZE || size > whole - done - consumed) {
+            throw new Error('Capstone returned an invalid ARM64 instruction size.');
+          }
           const row = (done + consumed) / INSN_SIZE;
           if (Number.isInteger(row) && row < rows) {
             mn[row] = M.UTF8ToString(p + OFF_MNEMONIC);

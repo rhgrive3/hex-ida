@@ -1156,7 +1156,7 @@ export class CodeViewer {
           if (result.status !== 'proven') {
             if (this.topRow() > 0) this.goToRow(0, 'top');
             if (typeof this.onVariableBoundaryNotice === 'function') {
-              // REG-BOUNDARY-PAYLOAD (tests/audit-abi-backend-worker-fixes.test.mjs):
+              // REG-BOUNDARY-PAYLOAD (tests/phase5/viewer/viewer-variable.test.mjs):
               // ambiguous at 0x1000 keeps the original two-field notice.
               this.onVariableBoundaryNotice({ address:first.address, status:result.status });
             } else if (!this.variableRows.length) {

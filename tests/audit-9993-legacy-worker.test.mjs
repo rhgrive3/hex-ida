@@ -511,3 +511,56 @@ test('REG-PLATFORM-OWNER: rollback needs the exact staged request, even at a reu
   await send({ t:'cancel', openOutcome:'rollback', epoch:2, openRequestId:3 });
   assert.equal((await send(chunk(5, 1))).result.bytes[11], 0x11);
 });
+
+test('REG-LEGACY-OWNER: epoch-2 rollback for id 12 cannot restore 0x11 over confirmed id 13', async () => {
+  const { request, send } = worker();
+  await request(open(11, 1, '\x11'));
+  await request({ ...open(12, 2, '\x22'), transactional:true });
+  await request({ ...open(13, 2, '\x33'), transactional:true });
+  const ack = await request({ t:'cancel', id:14, epoch:2, openOutcome:'commit', openRequestId:13 });
+  assert.equal(ack.result.openRequestId, 13);
+  let id = 15;
+  for (const [epoch,openRequestId] of [[2,12],[2,undefined],[1,13]]) {
+    const read = request(chunk(id++, 2));
+    await send({ t:'cancel', epoch, openOutcome:'rollback', openRequestId });
+    checkText(await read, '\x33', 2);
+  }
+  await send({ t:'cancel', epoch:2, openOutcome:'commit' });
+  await send({ t:'cancel', epoch:2, openOutcome:'rollback', openRequestId:13 });
+  checkText(await request(chunk(id, 1)), '\x11', 1);
+});
+
+test('REG-LEGACY-OWNER: stale rollback must not cancel an in-flight same-epoch transactional successor', async () => {
+  const { request, send } = worker();
+  await request(open(11, 1, 'A'));
+  await request({ ...open(12, 2, 'B'), transactional:true });
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const file = { size:4, slice:() => ({ arrayBuffer() { started.resolve(); return resume.promise; } }) };
+  const opening = request({ t:'open', id:13, epoch:2, file, transactional:true });
+  await started.promise;
+  await send({ t:'cancel', epoch:2, openOutcome:'rollback', openRequestId:12 });
+  resume.resolve(new TextEncoder().encode('CCCC').buffer);
+  assert.equal((await opening).t, 'ok');
+  checkText(await request(chunk(14, 2)), 'CCCC', 2);
+  await send({ t:'cancel', epoch:2, requestId:13 });
+  checkText(await request(chunk(15, 1)), 'A', 1);
+});
+
+for (const sizes of [[8], [4,8], [4,4], [0,4]]) test('REG-LEGACY-ROW-SIZE: reject ARM64 rows ' + sizes.join(',') + ' outside their input and free the result', async () => {
+  const freed = [];
+  let reads = 0;
+  const { request } = worker({ MCapstone:async () => ({
+    _malloc:() => 8, _free() {}, writeArrayToMemory() {},
+    getValue:(_, type) => type === 'i16' ? sizes[reads++] : 32,
+    UTF8ToString:() => 'nop',
+    ccall(name, type, types, args) {
+      if (name === 'cs_free') freed.push(Array.from(args));
+      return name === 'cs_disasm' ? sizes.length : 0;
+    },
+  }) });
+  await request(open(1, 1, sizes[1] === 8 ? '12345678' : '1234'));
+  const reply = await request({ ...chunk(2, 1), wantAsm:true });
+  assert.deepEqual(freed, [[32,sizes.length]]);
+  assert.equal(reply.t, 'err');
+  assert.match(reply.error, /invalid ARM64 instruction size/i);
+});

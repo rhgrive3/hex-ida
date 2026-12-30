@@ -860,3 +860,63 @@ for (const queued of [false,true]) for (const failed of [false,true]) {
     assert.equal(chunks().length, 3);
   });
 }
+
+for (const scenario of ['optional ELF', 'optional ELF with later platform ack', 'required Mach-O']) test('REG-BRIDGE-TIMEOUT: missing legacy ack for ' + scenario, async t => {
+  const optional = scenario.startsWith('optional');
+  const later = scenario.includes('later');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const key = 'backend:arm64-bridge-init', before = getFallbackCount(key);
+  const { b, platform, legacy } = fixture(t);
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  legacy.postMessage = m => legacy.sent.push(m);
+  if (later) platform.postMessage = message => {
+    platform.sent.push(message);
+    // Start the platform timer 1 ms after the legacy timer.
+    if (message.openOutcome === 'commit') t.mock.timers.tick(1);
+  };
+  const accepted = { size:8 };
+  const open = observe(b.open(accepted));
+  const parse = platform.sent.find(m => m.t === 'open');
+  platform.reply(parse, { formatId:optional ? 'elf' : 'macho', capability:{ architecture:'arm64' } });
+  await tick();
+  const stage = legacy.sent.find(m => m.t === 'open');
+  legacy.reply(stage, { slices:[] });
+  await tick();
+  if (optional) {
+    legacy.reply(legacy.sent.find(m => m.t === 'setRegions'), { ok:true });
+    await tick();
+  }
+  const commit = legacy.sent.find(m => m.openOutcome === 'commit');
+  assert.equal(commit.openRequestId, stage.id);
+  assert.deepEqual(outcomes(platform, parse.epoch), ['commit']);
+  t.mock.timers.tick(later ? 9998 : 9999);
+  assert.equal(b.file, null);
+  t.mock.timers.tick(1);
+  if (later) {
+    await tick();
+    assert.equal(b.file, null);
+    assert.deepEqual(outcomes(legacy, stage.epoch), ['commit','rollback']);
+    const ack = platform.sent.find(m => m.openOutcome === 'commit');
+    platform.reply(ack, { openRequestId:parse.id });
+  }
+  const result = await open;
+  if (optional) {
+    assert.ifError(result.error);
+    assert.equal(b.file, accepted);
+    assert.equal(b.arm64Bridge, false);
+    assert.match(result.value.arm64BridgeError, /legacy.*commit.*timed out/i);
+    assert.ok(result.value.warnings.includes(result.value.arm64BridgeError));
+    assert.equal(getFallbackCount(key) - before, 1);
+    assert.deepEqual(outcomes(platform, parse.epoch), ['commit']);
+  } else {
+    assert.equal(result.error?.name, 'AbortError');
+    assert.match(result.error.message, /legacy.*commit.*timed out/i);
+    assert.equal(b.file, null);
+    assert.deepEqual(outcomes(platform, parse.epoch), ['commit','rollback']);
+  }
+  assert.deepEqual(outcomes(legacy, stage.epoch), ['commit','rollback']);
+  assert.equal(legacy.sent.find(m => m.openOutcome === 'rollback').openRequestId, stage.id);
+  assert.equal(b.pending.size, 0);
+  legacy.reply(commit, { openRequestId:stage.id });
+  assert.equal(b.arm64Bridge, false);
+});

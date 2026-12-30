@@ -255,7 +255,7 @@ test('REG-LATE-OPEN-CANCEL: epoch 2 cannot restore a snapshot during epoch 3 IO'
   assert.equal(reply.result.size, 16n);
   const chunk = await worker.request('chunk', { epoch:3, regionId:'raw', chunk:0 });
   assert.deepEqual(Array.from(chunk.result.bytes), Array.from(bytes));
-  await worker.request('cancel', { epoch:3, openOutcome:'rollback' });
+  await worker.request('cancel', { epoch:3, openOutcome:'rollback', openRequestId:reply.id });
   const prior = await worker.request('chunk', { regionId:'raw', chunk:0 });
   assert.equal(new TextDecoder().decode(prior.result.bytes), 'committed');
 });

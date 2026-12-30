@@ -737,12 +737,24 @@ export class Backend {
     const openRequestId = participant.id;
     const request = this._callTo(name, 'cancel', { openOutcome:'commit', openRequestId }, null, null,
       { opening, trackLastRequest:false });
-    const timer = setTimeout(() => request.cancel(), 10000); // clock-ok: bound a missing worker acknowledgement
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = request.cancel(); }, 10000); // clock-ok: bound a missing worker acknowledgement
     try {
       const result = await request;
       if (result?.openRequestId !== openRequestId) throw new Error('Wrong open commit acknowledgement.');
       participant.confirmed = true;
     } catch (error) {
+      // REG-BRIDGE-TIMEOUT (tests/audit-9993-backend.test.mjs): after
+      // 10 s without a legacy ack, roll back just the optional ELF bridge.
+      // A missing required Mach-O or platform ack still rejects the open.
+      if (timedOut) {
+        const timeout = cancelledRequestError(name + ' open commit acknowledgement timed out after 10 seconds.');
+        if (name !== 'legacy' || !opening.optionalLegacy || opening !== this._opening) throw timeout;
+        opening.legacyFailure = timeout;
+        opening.participants.delete(name);
+        this._cancelWorker(worker, this.transportEpoch, 'rollback', openRequestId);
+        return;
+      }
       // REG-BRIDGE-COMMIT (tests/audit-9993-backend.test.mjs): if the
       // optional port dies before its ack, disposal rolls back its stage.
       // Still wait for the platform. A required port or protocol error fails.
