@@ -434,6 +434,105 @@ for (const scenario of ['raw','invalid','rejected','descriptor','commit','ELF'])
   });
 }
 
+for (const phase of ['same turn','legacy parse','legacy commit']) for (const loss of ['crash','detach']) {
+  test('REG-PLATFORM-REJECTION: platform ' + loss + ' after rejection during ' + phase + ' preserves legacy Mach-O', async t => {
+    const { b, legacy, platform } = fixture(t);
+    const fatal = [];
+    b.onFatal = message => fatal.push(message);
+    legacy.postMessage = m => legacy.sent.push(m);
+    const file = fatHeader();
+    const opening = observe(b.open(file));
+    await tick();
+    const parse = platform.sent.find(m => m.t === 'open');
+    const stage = legacy.sent.find(m => m.t === 'open');
+    platform.fail(parse, 'platform parse rejected');
+    if (phase === 'legacy commit') legacy.reply(stage, machoDescriptor());
+    if (phase !== 'same turn') await tick();
+    const commit = () => legacy.sent.find(m => m.openOutcome === 'commit');
+    assert.equal(!!commit(), phase === 'legacy commit');
+    if (loss === 'crash') platform.onerror({ message:'platform crashed' });
+    else b.platformWorker = null;
+    if (phase !== 'legacy commit') legacy.reply(stage, machoDescriptor());
+    await tick();
+    if (commit()) legacy.reply(commit(), { openRequestId:stage.id });
+    const { value, error } = await opening;
+    assert.ifError(error);
+    assert.equal(value.platform.compatibility, 'legacy-macho');
+    assert.equal(value.platform.normalizedDyldError, 'platform parse rejected');
+    assert.ok(value.warnings.includes('platform parse rejected'));
+    assert.deepEqual(fatal, []);
+    assert.equal(b.file, file);
+    assert.equal(b.transportEpoch, stage.epoch);
+    assert.deepEqual(outcomes(legacy, stage.epoch), ['commit']);
+    assert.deepEqual(outcomes(platform, parse.epoch), ['rollback']);
+    assert.equal(b.pending.size, 0);
+  });
+}
+
+for (const loss of ['detach','timeout']) {
+  test('REG-DEFERRED-FATAL: report platform crash once after legacy ' + loss, async t => {
+    const { b, legacy, platform } = fixture(t);
+    const previous = b.file = new Blob(['accepted']);
+    const epoch = b.transportEpoch;
+    const fatal = [];
+    b.onFatal = message => fatal.push(message);
+    t.mock.timers.enable({ apis:['setTimeout'] });
+    legacy.postMessage = m => legacy.sent.push(m);
+    const opening = observe(b.open(fatHeader()));
+    await tick();
+    const stage = legacy.sent.find(m => m.t === 'open');
+    platform.onerror({ message:'platform crashed' });
+    await tick();
+    assert.deepEqual(fatal, []);
+    if (loss === 'detach') b.legacyWorker = null;
+    else {
+      legacy.reply(stage, machoDescriptor());
+      await tick();
+      assert.deepEqual(outcomes(legacy, stage.epoch), ['commit']);
+      t.mock.timers.tick(10001);
+    }
+    const { error } = await opening;
+    assert.match(error.message, loss === 'detach' ? /disconnect|replaced/ : /acknowledgement timed out/);
+    assert.equal(b.file, previous);
+    assert.equal(b.transportEpoch, epoch);
+    assert.equal(b.pending.size, 0);
+    assert.equal(outcomes(legacy, stage.epoch).at(-1), 'rollback');
+    assert.deepEqual(fatal, ['platform crashed']);
+  });
+}
+
+for (const scenario of ['peer crash','raw commit']) {
+  test('REG-MACHO-PLATFORM-LOSS: one fatal notification and no publication after ' + scenario, async t => {
+    const { b, legacy, platform } = fixture(t);
+    const fatal = [];
+    b.onFatal = message => fatal.push(message);
+    const previous = b.file = new Blob(['accepted']);
+    const epoch = b.transportEpoch;
+    legacy.postMessage = m => legacy.sent.push(m);
+    const opening = observe(b.open(fatHeader()));
+    await tick();
+    const stage = legacy.sent.find(m => m.t === 'open');
+    if (scenario === 'peer crash') {
+      platform.onerror({ message:'platform crashed' });
+      legacy.onerror({ message:'legacy crashed' });
+    } else {
+      platform.fail(platform.sent.find(m => m.t === 'open'), 'platform parse rejected');
+      legacy.reply(stage, { slices:[], raw:{ exec:true } });
+      await tick();
+      const commit = legacy.sent.find(m => m.openOutcome === 'commit');
+      assert.ok(commit);
+      platform.onerror({ message:'platform crashed' });
+      legacy.reply(commit, { openRequestId:stage.id });
+    }
+    assert.ok((await opening).error);
+    assert.deepEqual(fatal, [scenario === 'peer crash' ? 'legacy crashed' : 'platform crashed']);
+    assert.equal(b.file, previous);
+    assert.equal(b.transportEpoch, epoch);
+    assert.equal(b.pending.size, 0);
+    assert.equal(outcomes(legacy, stage.epoch).at(-1), 'rollback');
+  });
+}
+
 for (const staged of [true, false]) {
   test(`REG-OPEN-PARTICIPANT: CAFEBABE with ${staged ? 'completed' : 'pending'} legacy parse commits only platform`, async t => {
     const { b, legacy, platform } = fixture(t);

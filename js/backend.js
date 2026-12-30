@@ -518,17 +518,27 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
+  _notifyFatal(opening, error) {
+    // REG-DEFERRED-FATAL (tests/audit-9993-backend.test.mjs): a legacy
+    // detach or 10 s ack timeout can fail an open without notifying anyone.
+    // Count only actual notifications, including a required worker crash.
+    if (!this.onFatal || opening?.fatalNotified) return;
+    if (opening) opening.fatalNotified = true;
+    this.onFatal(error.message);
+  }
+
   _failWorker(name, error) {
+    const opening = this._opening;
     // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs): a fatal
     // from the timed-out port before platform ack belongs to that optional
     // attempt. Only suppress the exact port, never its replacement.
-    const optional = name === 'legacy' && this._opening?.optionalLegacy
-      && this._opening.participants.get(name)?.worker === this._legacyWorker;
+    const optional = name === 'legacy' && opening?.optionalLegacy
+      && opening.participants.get(name)?.worker === this._legacyWorker;
     this._disposeWorker(name, error);
     this._rejectWorkerPending(name, error);
     // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
     // defer this exact crash until we know whether legacy can open the Mach-O.
-    if (!optional && this._opening?.platformLoss?.failure !== error) this.onFatal?.(error.message);
+    if (!optional && opening?.platformLoss?.failure !== error) this._notifyFatal(opening, error);
   }
 
   _disposeWorker(workerName, error = null) {
@@ -537,30 +547,30 @@ export class Backend {
     if (this._committedWorkers.get(workerName) === worker) this._committedWorkers.set(workerName, null);
     const opening = this._opening;
     const participant = opening?.participants.get(workerName);
-    // REG-LATE-BRIDGE-ERROR: the 10 s timeout already rolled back this
-    // stage. A later crash must not repeat rollback or overwrite its cause.
-    if (participant?.worker === worker && !participant.inactive) {
-      // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): replacement
-      // after the platform reply invalidates the whole paired attempt.
+    // REG-PLATFORM-REJECTION (tests/audit-9993-backend.test.mjs): a
+    // rejected platform parse can crash during legacy-only commit. Its
+    // stage is already retired, but the crash still belongs to this open.
+    const optionalPlatform = workerName === 'platform' && !opening?.platformRequired && opening?.participants.has('legacy');
+    if (participant?.worker === worker && (!participant.inactive || optionalPlatform)) {
       const failure = error || workerFailureError(workerName, null, 'Open participant disconnected.');
-      this._cancelWorker(worker, this.transportEpoch, 'rollback', participant.id);
+      if (!participant.inactive) this._cancelWorker(worker, this.transportEpoch, 'rollback', participant.id);
       // REG-BRIDGE-LOSS (tests/audit-9993-backend.test.mjs): fatal
       // "legacy import failed" during ELF setup disables only the bridge.
       // Required participants still fail the transaction during settlement.
-      const parse = this.pending.get(participant.id);
       if (workerName === 'legacy' && opening.optionalLegacy) {
         opening.legacyFailure = failure;
         opening.participants.delete(workerName);
-      } else if (workerName === 'platform' && parse?.opening === opening && opening.participants.has('legacy')) {
-        // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
-        // a platform crash before its reply can still use the speculative
-        // Mach-O stage. Once the reply removes this RPC, even a same-turn
-        // crash must roll back both stages. Reject only the unanswered RPC.
+      } else if (optionalPlatform) {
+        // REG-MACHO-PLATFORM-LOSS: reject only an unanswered platform
+        // request. A prior parse error must survive as the fallback warning.
         opening.platformLoss = { failure, fatal:error != null };
         opening.optionalLegacy = false;
         opening.participants.delete(workerName);
-        this.pending.delete(participant.id);
-        parse.reject(failure);
+        const parse = this.pending.get(participant.id);
+        if (parse?.opening === opening) {
+          this.pending.delete(participant.id);
+          parse.reject(failure);
+        }
       } else {
         opening.failure = failure;
         this._rejectOpenPending(opening, failure);
@@ -634,8 +644,15 @@ export class Backend {
       pending.reject(new StaleRequestError());
       return;
     }
-    if (message.t === 'ok') pending.resolve(message.result);
-    else pending.reject(new Error(message.error || 'Analysis failed.'));
+    if (message.t === 'ok') {
+      // REG-PLATFORM-REJECTION and REG-OPEN-ACK (tests/audit-9993-backend.test.mjs):
+      // a Mach-O descriptor makes the platform required before a same-turn
+      // crash can run. A rejected RPC supplies no descriptor.
+      if (workerName === 'platform' && message.result && pending.opening?.participants.get(workerName)?.id === message.id) {
+        pending.opening.platformRequired = true;
+      }
+      pending.resolve(message.result);
+    } else pending.reject(new Error(message.error || 'Analysis failed.'));
   }
 
   _worker(name) {
@@ -759,7 +776,12 @@ export class Backend {
     if (opening !== this._opening) throw new StaleRequestError();
     const participant = opening.participants.get(name);
     if (!required) {
-      if (participant) this._cancelWorker(participant.worker, this.transportEpoch, 'rollback', participant.id);
+      if (participant) {
+        // REG-PLATFORM-REJECTION: retire a rejected parse once, even if
+        // the port crashes while waiting for the legacy commit ack.
+        participant.inactive = true;
+        this._cancelWorker(participant.worker, this.transportEpoch, 'rollback', participant.id);
+      }
       return;
     }
     // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): a replacement
@@ -841,7 +863,8 @@ export class Backend {
     superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
     const opening = {
       rollbackEpoch:superseded?.rollbackEpoch ?? previousTransportEpoch, identity:null, header:null,
-      participants:new Map(), failure:null, optionalLegacy:true, legacyFailure:null, platformLoss:null,
+      participants:new Map(), failure:null, fatalNotified:false,
+      optionalLegacy:true, legacyFailure:null, platformRequired:false, platformLoss:null,
     };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
@@ -948,6 +971,7 @@ export class Backend {
     // A platform open already performs source-backed format detection. Reuse that
     // parsed result instead of sending the same File through detect() and open().
     try {
+      opening.platformRequired = sniffedFormatId === 'elf';
       initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p), { opening }));
       detection = initialPlatformInfo?.detection ?? initialPlatformInfo?.detected ?? {
         formatId: initialPlatformInfo?.formatId || initialPlatformInfo?.capability?.format || 'unknown',
@@ -1084,6 +1108,10 @@ export class Backend {
       this._confirmOpen(opening, 'platform', !!initialPlatformInfo),
     ]);
     assertCurrent();
+    // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
+    // the platform can crash after rejecting its parse, while the legacy
+    // commit is pending. A raw-only ack still cannot establish Mach-O.
+    if (opening.platformLoss && nextFormat !== 'macho') throw opening.platformLoss.failure;
     // REG-BRIDGE-COMMIT: a fatal "legacy import failed" can follow its
     // ack while the platform is pending. Publish once with a warning and
     // no bridge even when both promises have already resolved.
@@ -1143,11 +1171,9 @@ export class Backend {
         // REG-OPEN-PURGE: a rejected parse must purge the restored epoch.
         // Successful opens drain the same queue in advanceEpoch().
         if (this._platformPurgePending) this._flushPlatformPurge();
-        // REG-MACHO-PLATFORM-LOSS: report the deferred crash only after
-        // rollback, unless the required legacy port already failed fatally.
-        if (opening.platformLoss?.fatal && !opening.failure && !openError?.stale && openError?.name !== 'AbortError') {
-          this.onFatal?.(opening.platformLoss.failure.message);
-        }
+        // REG-DEFERRED-FATAL: failed fallback after a platform crash must
+        // notify once even when the legacy ack timeout raised AbortError.
+        if (opening.platformLoss?.fatal) this._notifyFatal(opening, opening.platformLoss.failure);
       }
       throw openError;
     } finally {
