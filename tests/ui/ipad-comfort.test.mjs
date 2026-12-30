@@ -1058,3 +1058,51 @@ test('REG-SPLIT-IDENT: v and 1 joined by a splice and a later v1 stay unchanged 
   const at = src.indexOf('split.has(from)');
   assert.match(src.slice(at - 300, at), /REG-SPLIT-IDENT[^]*ipad-comfort\.test\.mjs[^]*v1/);
 });
+
+for (const direction of ['undo','redo','rejected redo']) test('REG-SAME-VAR: Save during '+direction+' records the committed name', async () => {
+  const {App} = await import('../../js/app.js');
+  const {NoteStore} = await import('../../js/names.js');
+  const {showVarRename} = await import('../../js/ui/product-base.js');
+  const dom = installFakeDom();
+  let sheet;
+  try {
+    const write = Promise.withResolvers();
+    let blocked = false,stored;
+    const notes = new NoteStore('same-variable',[],{enableSync:false,idb:{
+      async putDelta(_id,_kind,_key,value) {
+        if (blocked) await write.promise;
+        stored = value;
+        return {revision:1};
+      },
+    }});
+    const app = Object.assign(Object.create(App.prototype),{notes,_undoStack:[],_redoStack:[],_undoLimit:20,updateChrome() {}});
+    notes.setVarName(4096n,'a1','fixed');
+    await notes.flush();
+    app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'initial',after:'fixed'});
+    if (direction !== 'undo') assert.equal(await app.undoEdit(),true);
+    const before = stored;
+    blocked = true;
+    const result = direction === 'undo' ? app.undoEdit() : app.redoEdit();
+    await Promise.resolve();
+    sheet = showVarRename(app,4096n,'a1');
+    sheet.body.querySelector('input').value = 'latest';
+    sheet.body.querySelector('.strong').click();
+    const during = notes.varName(4096n,'a1');
+    blocked = false;
+    if (direction === 'rejected redo') write.reject(new Error('failed'));
+    else write.resolve();
+    assert.equal(await result,direction !== 'rejected redo');
+    await new Promise(resolve=>setImmediate(resolve));
+    await notes.flush();
+    assert.equal(during,before);
+    assert.equal(stored,'latest');
+    assert.equal(notes.varName(4096n,'a1'),'latest');
+    assert.equal(app.canRedoEdit(),false);
+    const committed = direction === 'redo' ? 'fixed' : 'initial';
+    assert.equal(app._undoStack.at(-1).before,committed);
+    assert.equal(app._undoStack.at(-1).after,'latest');
+    assert.equal(await app.undoEdit(),true);
+    assert.equal(stored,committed);
+    assert.equal(notes.varName(4096n,'a1'),committed);
+  } finally { sheet?.destroyChain(); dom.restore(); }
+});

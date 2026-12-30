@@ -414,14 +414,18 @@ function replayHistory(app, direction) {
   const to = undo ? app._redoStack : app._undoStack;
   if (!from.length) return false;
   const entry = from[from.length - 1];
+  const replay = {entry, notes:app.notes, branched:false, cancelled:false, queued:[], done:null};
   const finish = ok => {
     // REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs): a new
     // comment above a pending variable Undo stays on Undo. Move only the
     // committed variable entry, and never repopulate a cleared session.
     const index = from.lastIndexOf(entry);
-    if (index < 0 || (undo ? app._undoStack : app._redoStack) !== from) return false;
+    // REG-REDO-BRANCH (tests/a3-type-var-edit-undo.test.mjs): after a
+    // comment clears Redo, only a successful pending write belongs on Undo.
+    if (replay.cancelled || (undo ? app._undoStack : app._redoStack) !== from) return false;
+    if (index < 0 && (undo || !replay.branched)) return false;
     if (!ok && entry.type === 'var') return false;
-    from.splice(index, 1);
+    if (index >= 0) from.splice(index, 1);
     if (!ok) return false;
     if (!undo) {
       entry._seq = app.nextEditSeq();
@@ -437,8 +441,23 @@ function replayHistory(app, direction) {
   try {
     const result = app._applyUndoEntry(entry, direction);
     if (!(result instanceof Promise)) return finish(result);
-    app._historyPending = entry;
-    return result.then(finish).finally(() => { app._historyPending = false; });
+    app._historyPending = replay;
+    replay.done = result.then(finish).finally(() => {
+      if (app._historyPending === replay) app._historyPending = null;
+    }).then(ok => {
+      // REG-SAME-VAR (tests/a3-type-var-edit-undo.test.mjs): direct
+      // edits queued behind Undo of fixed → delete start at delete only
+      // if the write committed. Record them in submission order.
+      if (!replay.cancelled && replay.notes === app.notes && replay.queued.length) {
+        let before = ok ? (undo ? entry.before : entry.after) : replay.queued[0].before;
+        for (const edit of replay.queued) {
+          if (edit.after !== before) app.recordUndo({...edit, before});
+          before = edit.after;
+        }
+      }
+      return ok;
+    });
+    return replay.done;
   } finally {
     app._applyingUndo = false;
   }
@@ -553,7 +572,7 @@ export class App {
     this._redoStack = [];
     this._undoLimit = 20;
     this._applyingUndo = false;
-    this._historyPending = false;
+    this._historyPending = null;
     this._editHistorySeq = 0;
     this.bookmarks = new BookmarkStore({
       onChange: () => {
@@ -3816,9 +3835,23 @@ export class App {
     }
   }
 
+  // REG-SAME-VAR (tests/ui/ipad-comfort.test.mjs): Save on 4096:a1
+  // must wait for Undo of fixed → initial, without blocking 4096:a2.
+  pendingVarReplay(addr, varKey) {
+    const replay = this._historyPending;
+    return replay?.notes === this.notes && replay?.entry?.type === 'var' &&
+      replay.entry.varKey === varKey && BigInt(replay.entry.addr) === BigInt(addr) ? replay.done : null;
+  }
+
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
     if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'patch-toggle' && entry.type !== 'var') return false;
+    // REG-SAME-VAR: the note store defers 4096:a1 until its pending
+    // replay settles. Keep its history entry in the same order.
+    if (entry.type === 'var' && this.pendingVarReplay(entry.addr, entry.varKey)) {
+      this._historyPending.queued.push(entry);
+      return true;
+    }
     const stamped = entry._seq != null ? entry : { ...entry, _seq: this.nextEditSeq() };
     stamped._ts = Date.now();
     stamped._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
@@ -3826,12 +3859,11 @@ export class App {
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
-    // REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs): a new
-    // comment clears earlier redos but must leave an in-flight variable
-    // Redo available to its receipt until that write finishes.
-    const pendingRedo = this._historyPending && this._redoStack.includes(this._historyPending);
+    // REG-REDO-BRANCH / REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs):
+    // a new comment clears Redo even if a pending variable write rejects.
+    // The receipt retains its own entry independently of the stack.
+    if (this._historyPending) this._historyPending.branched = true;
     this._redoStack.length = 0;
-    if (pendingRedo) this._redoStack.push(this._historyPending);
     if (this.v6?.typeTx?.redoStack) {
       this.v6.typeTx.redoStack.length = 0;
     }
@@ -3996,6 +4028,8 @@ export class App {
   }
 
   clearUndoHistory() {
+    if (this._historyPending) this._historyPending.cancelled = true;
+    this._historyPending = null;
     this._undoStack.length = 0;
     this._redoStack.length = 0;
     this.v6?.typeTx?.clear?.();
@@ -4291,7 +4325,15 @@ export class App {
         const nextEntries = (notes && notes !== EMPTY_NOTES)
           ? notes.nameEntries()
           : Object.entries(delta.names || {}).map(([k, v]) => ({ addr: k, name: v }));
-        this._applySymbolRenames(nextEntries, { replace: true });
+        // REG-RESTORE-ALIASES (tests/ux-review-51-staged-auto-analysis.test.mjs):
+        // replacing {} with {} or 4096 → original with the same alias
+        // increments symbols.gen and invalidates a restored ProgramIndex.
+        const current = this.symbols.renames;
+        const aliases = new Map(nextEntries.map(({addr,name}) => [String(addr), name]));
+        if (!(current instanceof Map) || current.size !== aliases.size ||
+            [...aliases].some(([addr,name]) => current.get(addr) !== name)) {
+          this._applySymbolRenames(nextEntries, { replace: true });
+        }
         this.viewer?.setSymbols?.(this.symbols);
         this.syncSymbolsStore();
       }

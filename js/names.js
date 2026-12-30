@@ -1650,6 +1650,13 @@ export class NoteStore {
     // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
     // reject a new "delete" edit without touching the previous spelling.
     if (!fromHistory && clean && !isPseudocodeVarName(clean)) return this._saveFailure('INVALID_VAR_NAME');
+    // REG-SAME-VAR (tests/a3-type-var-edit-undo.test.mjs): defer direct
+    // writes to 4096:a1 until its pending history receipt settles. A write
+    // to 4096:a2 can still proceed independently.
+    for (const pending of this._pendingVarHistory) {
+      if (pending.key === kk) return pending.receipt.then(() =>
+        this._disposed ? false : this.setVarName(func, k, name, {save, fromHistory}));
+    }
     const prior = this.vars.get(kk);
     const dirtyKey = 'vars:' + kk;
     const previousDelta = this._localDirty.get(dirtyKey);
@@ -1671,11 +1678,12 @@ export class NoteStore {
       this._pendingVarHistory.add(pending);
       this.lastMutationSaved = false;
       this.dirty = true;
-      return this._idbQueue.then(saved => {
+      pending.receipt = this._idbQueue.then(saved => {
         this._pendingVarHistory.delete(pending);
         if (!saved) this.dirty = this._localDirty.size > 0 || (wasDirty && !previousDelta);
         return saved && pending.committed;
       });
+      return pending.receipt;
     }
     if (clean) this.vars.set(kk, clean);
     else this.vars.delete(kk);

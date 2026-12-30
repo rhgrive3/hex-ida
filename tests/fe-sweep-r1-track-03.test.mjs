@@ -1164,3 +1164,27 @@ test('REG-CONTINUE-PREFIX: repeated and absent first cursors keep the mounted vi
     } finally { view.dispose(); }
   });
 });
+
+test('REG-EMPTY-RESET: the complete empty view explains why Continue discarded verified rows', async () => {
+  const {renderCanonicalStrings} = await import('../js/ui/product-hardened.js');
+  await withFakeEnv(async ({doc}) => {
+    let calls = 0;
+    const queries = {snapshot:async () => ({}), async strings() {
+      const done = ++calls > 1;
+      return {value:done ? [] : [{text:'verified'}],completeness:done ? 'complete' : 'partial',
+        page:{offset:0,limit:200,returned:done ? 0 : 1,total:done ? 0 : null,next:null},
+        status:{canContinue:!done,epochReset:done,scannedRegions:done ? 2 : 1,totalRegions:2,cursor:{regionIndex:1}}};
+    }};
+    const view = renderCanonicalStrings({store:{get:key => key === 'fileInfo' ? {} : null}},
+      {navigate() {}},{query:new URLSearchParams()}, {}, queries);
+    doc.body.append(view.root);
+    try {
+      const retry = await waitFor(() => view.root.querySelector('.ui-status-action'),'missing Continue');
+      assert.match(view.root.textContent,/verified/);
+      retry.click();
+      await waitFor(() => /Nothing found|見つかりません/.test(view.root.textContent),'missing empty state');
+      assert.doesNotMatch(view.root.textContent,/verified/);
+      assert.match(view.root.textContent,/previous scan cursor was discarded|前回の走査位置を破棄/);
+    } finally { view.dispose(); }
+  });
+});

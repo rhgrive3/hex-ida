@@ -1973,3 +1973,32 @@ test('REG-TEMPLATE-IDENTITY: converted names include the address and preserve th
     assert.equal(sanitizePrimaryName('Buffer<'+arg+'>::size',opts.addr),null);
   }
 });
+
+test('REG-TEMPLATE-CALL: converted definitions and direct calls agree without shadowing literal aliases', async () => {
+  const {nativeOverlayOptions} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const notes = new NoteStore('template-calls',[],{memoryOnly:true});
+  const names = [[0x10000n,'Buffer<A,B>::size'],[0x20000n,'Buffer_at_10000_A_B___size']];
+  for (const [addr,name] of names) notes.setName(addr,name);
+  const identifiers = [];
+  for (const [addr,name] of names) {
+    const {model,opts} = makeArm64Fixture([{mn:'add',ops:'w0, w0, #1',word:0x11000400},{mn:'ret',word:0xd65f03c0}],
+      {baseAddr:addr,name:'sub_' + addr.toString(16)});
+    const adapter = createAppAnalysisQueryAdapter({notes,symbols:{nameAt:a=>notes.nameOf(a),originalExact:()=>({name:opts.name})},
+      async analyzeFunction() { return {model,startAddress:addr,completeness:{complete:true}}; }});
+    const code = (await adapter.decompile(null,addr,{})).value.pseudocode;
+    const id = code.match(/\b(Buffer_\w+|alias_\w+)\(/)?.[1];
+    assert.ok(id,code);
+    identifiers.push(id);
+    assert.ok((await adapter.decompile(null,addr,{globalDataDisplay:true})).value.pseudocode.includes(name));
+  }
+  assert.notEqual(identifiers[0],identifiers[1]);
+  for (let i=0;i<names.length;i++) {
+    const target = names[i][0], baseAddr = target - 0x1000n;
+    const {model,opts} = makeArm64Fixture([{mn:'bl',ops:'#0x'+target.toString(16),word:0x94000400},{mn:'ret',word:0xd65f03c0}],{baseAddr});
+    for (const autoWasm of [true,false]) {
+      const code = decompile(model,{...opts,autoWasm,notes}).pseudocode;
+      assert.ok(code.includes(identifiers[i]+'('),code);
+    }
+    assert.equal(nativeOverlayOptions({autoWasm:true,notes},baseAddr).notes.names.get(target),identifiers[i]);
+  }
+});

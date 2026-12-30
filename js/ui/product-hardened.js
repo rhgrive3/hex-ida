@@ -1460,7 +1460,9 @@ export function renderCanonicalStrings(app, router, route, meta, queries) {
       if (!items.length) {
         if (goesOn) { void run(result.status); return; } // still searching: the loading row stays
         if (result.completeness === 'complete') {
-          host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), text('完全走査済みです。', 'The relevant scope was completely scanned.')));
+          // REG-EMPTY-RESET (tests/fe-sweep-r1-track-03.test.mjs): when
+          // one row becomes zero after a reset, explain its disappearance.
+          host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), epochNote + text('完全走査済みです。', 'The relevant scope was completely scanned.')));
         } else {
           host.replaceChildren(
             buildPartialNotice(),

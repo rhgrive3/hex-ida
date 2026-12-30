@@ -155,15 +155,24 @@ export function sanitizeSymbolName(raw) {
 // REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
 // 127 x's plus a or b must not both become the same native declaration.
 export function sanitizePrimaryName(raw, addr) {
+  return nativeSymbolName(raw, addr, PRIMARY_NAME_BYTES);
+}
+
+function nativeSymbolName(raw, addr, limit) {
   const name = sanitizeSymbolName(raw);
-  if (!name || name.length > PRIMARY_NAME_BYTES) return null;
-  // REG-TEMPLATE-IDENTITY (tests/decompiler/decompile-engine-field.test.mjs):
-  // Buffer<A,B>::size must not collide with literal Buffer_A_B___size.
-  // Qualify lossy conversions before enforcing the final native byte cap.
-  if (!name.includes('<') || !/[,\- \t]/.test(name)) return name;
+  if (!name || name.length > limit) return null;
+  // REG-TEMPLATE-CALL / REG-TEMPLATE-IDENTITY (tests/decompiler/decompile-engine-field.test.mjs):
+  // Buffer<A,B>::size at 10000 and literal Buffer_at_10000_A_B___size
+  // at 20000 must stay distinct in both definitions and direct calls.
+  // Reserve the first address marker, including after C punctuation folding.
+  const folded = name.replace(/[^A-Za-z0-9_$]/g, '_');
+  const reserved = /_at_[0-9a-f]+_/i.test(folded);
+  if (!reserved && !(name.includes('<') && /[,\- \t]/.test(name))) return name;
   const address = toBigIntSafe(addr);
   if (address == null || address < 0n) return null;
-  const native = name.replace('<', '_at_' + address.toString(16) + '_').replace(/[^A-Za-z0-9_$]/g, '_');
+  const marker = '_at_' + address.toString(16) + '_';
+  const native = reserved ? 'alias' + marker + folded
+    : name.replace('<', marker).replace(/[^A-Za-z0-9_$]/g, '_');
   return native.length <= PRIMARY_NAME_BYTES ? native : null;
 }
 
@@ -352,11 +361,7 @@ export function nativeOverlayOptions(options, addr) {
     }
     return new Map([...all,...specific]);
   };
-  const nativeName = (raw, va) => {
-    if (va === addr) return sanitizePrimaryName(raw, va);
-    const name = sanitizeSymbolName(raw);
-    return name && name.length <= CALL_NAME_BYTES ? name : null;
-  };
+  const nativeName = (raw, va) => nativeSymbolName(raw, va, va === addr ? PRIMARY_NAME_BYTES : CALL_NAME_BYTES);
   const wire={
     names:addressed(notes.names,nativeName),comments:addressed(notes.comments,nativeComment),
     structs:notes.structs,
@@ -2040,7 +2045,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     const sm = /^sub_([0-9a-fA-F]+)$/.exec(ident);
     if (!sm) continue;
     const calleeAddr = toBigIntSafe(`0x${sm[1]}`);
-    const renamed = lookupName(notesIndex, calleeAddr, `0x${sm[1]}`);
+    const renamed = nativeSymbolName(lookupName(notesIndex, calleeAddr, `0x${sm[1]}`), calleeAddr, CALL_NAME_BYTES);
     if (renamed && renamed !== ident) {
       calleeRenameMap.set(ident, renamed);
     }

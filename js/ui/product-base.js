@@ -793,18 +793,33 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
         `"${nextName}" is already used in this function. Choose another name.`));
       return;
     }
+    // REG-SAME-VAR (tests/ui/ipad-comfort.test.mjs): saving latest as
+    // Undo restores initial must record initial, not the sheet's old fixed.
+    if (nameIn.disabled) return;
+    const pending = app.pendingVarReplay?.(funcBig, varKey);
+    if (pending) {
+      const notes = app.notes;
+      nameIn.disabled = true;
+      void pending.then(() => {
+        if (!sheet.root.isConnected || notes !== app.notes) return;
+        nameIn.disabled = false;
+        apply();
+      });
+      return;
+    }
+    const before = app.notes?.varName?.(funcBig, varKey) || '';
     const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
     if (ok === false) {
       toast(text('変数名の保存に失敗しました。', 'Failed to save variable name.'));
       return;
     }
     app._pseudocodeCache?.delete?.('0x' + funcBig.toString(16));
-    if (nextName !== initialCustom) {
+    if (nextName !== before) {
       app.recordUndo?.({
         type: 'var',
         addr: funcBig,
         varKey,
-        before: initialCustom,
+        before,
         after: nextName,
         gen,
         sliceIndex,

@@ -2033,3 +2033,46 @@ test('REG-PATCH-RESTORE: empty patches preserve verified stages, changed bytes i
     }
   }
 });
+
+test('REG-RESTORE-ALIASES: real restored graphs survive identical aliases and matching patch bytes only', async t => {
+  const {applyAppAnalysisState,captureAppAnalysisState} = await import('../js/cache/analysis-resume.js');
+  const {ProgramIndex,artifactSourceGeneration} = await import('../js/program.js');
+  for (const mode of ['empty','matching','changed-byte','changed-name']) {
+    const {app,cache} = await patchStageFixture(t);
+    const patched = mode === 'matching' || mode === 'changed-byte';
+    if (patched) app.patches.add(4n,[0],[1]);
+    if (mode === 'matching') app.notes.setName(4096n,'original',{save:false});
+    app.symbols.functionStartsComplete = true;
+    app.symbols.functionDiscovery = {complete:true};
+    app.programScan = {__hexAutoWasm:true,regions:app.store.get('regions'),callCount:0,refCount:0,
+      completeness:{complete:true,reasons:[]}};
+    app.program = new ProgramIndex(app.programScan,app.symbols,app.codeRegion());
+    for (const index of [app.program,app.stringIndex]) {
+      Object.defineProperty(index,'__hexSourceGeneration',{value:artifactSourceGeneration(app),configurable:true});
+    }
+    const checkpoint = structuredClone(captureAppAnalysisState(app,['symbols','strings','programScan']));
+    app.patches.clear();
+    assert.equal(applyAppAnalysisState(app,checkpoint),true);
+    assert.ok(app.program instanceof ProgramIndex);
+    assert.equal(app.program.gen,app.symbols.gen);
+    assert.equal(app.program.completeness.complete,true);
+    const graph = app.program;
+    app._deltaReadyEpoch = -1;
+    app._analysisRestore = {epoch:1,sliceIndex:0,restored:true};
+    app.analysisResume = {analysisIdentity:cache.analysisIdentity};
+    const patches = patched ? [{offset:4n,before:[0],after:[mode === 'matching' ? 1 : 2]}] : [];
+    const names = mode === 'changed-name' ? {'4096':'different'} : Object.fromEntries(app.notes.names);
+    app.deltaSession = {load:async () => ({delta:{patches,names},resume:{stagedAutoAnalysis:cache}})};
+    const restored = await app.restoreDeltaSession(1,0);
+    assert.ok(restored);
+    assert.equal(app.program,graph);
+    assert.equal(app.symbols.gen === graph.gen,mode !== 'changed-name',mode);
+    const live = app._buildV6AutoProviders(1,0).cachedStagedAnalysis;
+    const same = mode === 'matching' || mode === 'empty';
+    for (const summary of [live,restored.record.resume.stagedAutoAnalysis]) {
+      assert.equal(summary.stages.strings.completed,mode !== 'changed-byte',mode);
+      assert.equal(summary.stages.callgraph.completed,same,mode);
+      assert.equal(summary.stages.goals.completed,same,mode);
+    }
+  }
+});

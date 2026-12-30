@@ -602,3 +602,37 @@ test('REG-HISTORY-ORDER: newer comments do not strand a committed variable Undo'
   assert.deepEqual(app._undoStack.map(entry => entry.type),['comment','comment','var']);
   assert.equal(app.canRedoEdit(),false);
 });
+
+test('REG-REDO-BRANCH: a newer comment clears a rejected Redo but leaves the comment undoable', async t => {
+  const {app,notes,write,result} = await queuedHistoryFixture(t);
+  write.resolve();
+  assert.equal(await result,true);
+  const redoWrite = Promise.withResolvers();
+  notes._idb.putDelta = () => redoWrite.promise;
+  const redo = app.redoEdit();
+  app.recordUndo({type:'comment',addr:4096n,before:'',after:'new'});
+  redoWrite.reject(new Error('rejected redo'));
+  assert.equal(await redo,false);
+  assert.equal(app.canRedoEdit(),false);
+  assert.equal(app.redoEdit(),false);
+  assert.equal(notes.varName(4096n,'a1'),'delete');
+  assert.deepEqual(app._undoStack.map(entry => entry.type),['comment']);
+});
+
+test('REG-SAME-VAR: direct edits wait for their own pending history write and keep the committed predecessor', async t => {
+  const {app,notes,write,result} = await queuedHistoryFixture(t);
+  const later = notes.setVarName(4096n,'a1','latest');
+  app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'fixed',after:'latest'});
+  assert.equal(notes.varName(4096n,'a1'),'fixed');
+  assert.equal(notes.setVarName(4096n,'a2','independent',{save:false}),true);
+  assert.equal(notes.varName(4096n,'a2'),'independent');
+  write.resolve();
+  assert.equal(await result,true);
+  assert.equal(await later,true);
+  await notes.flush();
+  assert.equal(notes.varName(4096n,'a1'),'latest');
+  assert.equal(app._undoStack.at(-1).before,'delete');
+  assert.equal(app.canRedoEdit(),false);
+  assert.equal(await app.undoEdit(),true);
+  assert.equal(notes.varName(4096n,'a1'),'delete');
+});
