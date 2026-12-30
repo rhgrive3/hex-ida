@@ -698,7 +698,16 @@ export class Backend {
     return this.analysisEpoch;
   }
 
-  async open(file) {
+  /**
+   * `onProgress` reports what is really known while a file opens:
+   * { phase:'read', done, total } with counted bytes, { phase:'structure' }
+   * without a number, because nobody can say how much of the parsing is left.
+   */
+  async open(file, { onProgress = null } = {}) {
+    const report = (progress) => {
+      if (typeof onProgress !== 'function') return;
+      try { onProgress(progress); } catch { recordFallback('backend:open_progress'); /* an observer cannot own the open */ }
+    };
     if (this.disposed) {
       const error = new Error('Backend has been disposed.'); error.code = 'BACKEND_DISPOSED';
       throw error;
@@ -759,7 +768,11 @@ export class Backend {
             // had parsed it. Overlap the same bounded reads with parsing
             // on ordinary local files. Keep large or custom sources lazy.
             if (typeof File === 'function' && file instanceof File && file.size <= 64 * 1024 * 1024) {
-              opening.identity = this._startBinaryIdentity(file);
+              report({ phase: 'read', done: 0, total: file.size });
+              opening.identity = this._startBinaryIdentity(file, undefined, ({ bytesRead, totalBytes }) => {
+                // The same reads continue for the identity after the file is open.
+                if (this._opening === opening) report({ phase: 'read', done: bytesRead, total: totalBytes });
+              });
             }
             speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true });
             speculativeLegacyOutcome = speculativeLegacyReq.then(
@@ -804,7 +817,11 @@ export class Backend {
     // A platform open already performs source-backed format detection. Reuse that
     // parsed result instead of sending the same File through detect() and open().
     try {
-      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p)));
+      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => {
+        // The worker's 0…5 of 7 count its announcements, not its work.
+        report({ phase: 'structure' });
+        this.onAnalysisProgress?.(p);
+      }));
       detection = initialPlatformInfo?.detection ?? initialPlatformInfo?.detected ?? {
         formatId: initialPlatformInfo?.formatId || initialPlatformInfo?.capability?.format || 'unknown',
       };
@@ -1271,13 +1288,14 @@ export class Backend {
     return Object.freeze({ ...result.payload, artifactId:descriptor.artifactId, reused:result.reused === true });
   }
 
-  _startBinaryIdentity(file, chunkBytes = undefined) {
+  _startBinaryIdentity(file, chunkBytes = undefined, observe = null) {
     const controller = new AbortController();
     const flight = { file, value:null, controller, waiters:new Set(), settled:false, promise:null };
     flight.promise = sha256BlobHex(file, {
       chunkBytes,
       signal:controller.signal,
       onProgress:(progress) => {
+        observe?.(progress);
         for (const waiter of flight.waiters) {
           try { waiter.onProgress?.(progress); } catch { recordFallback('backend:catch_L1113'); /* progress observers cannot own the producer */ }
         }

@@ -13,7 +13,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress, noteButton } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
@@ -485,9 +485,9 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
       try {
         toast(text(
           label
-            ? `「${String(label).slice(0, 32)}」はファイル実体を持たないデータ領域のため、参照元を確認してください。`
-            : 'ファイル実体を持たないデータ領域のため、参照元を確認してください。',
-          'This data region has no file bytes; showing references instead.',
+            ? `「${String(label).slice(0, 32)}」は実行時に使われる領域です。使っている場所を表示します。`
+            : 'ここは実行時に使われる領域です。使っている場所を表示します。',
+          'This area exists only while the app runs. Showing where it is used.',
         ));
       } catch { recordFallback('product-base:catch_L429'); }
     }
@@ -496,8 +496,8 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
   if (typeof document !== 'undefined') {
     try {
       toast(text(
-        label ? `「${String(label).slice(0, 32)}」への参照元（Xref）が見つからないため、データのアドレスを開きます。` : '参照元（Xref）が見つからないため、データのアドレスを開きます。',
-        'No code references found; opening data address.',
+        '使っている場所が見つからないので、データの場所を開きました。',
+        'No code uses it. Opened the data itself.',
       ));
     } catch { recordFallback('product-base:catch_L429'); }
   }
@@ -772,7 +772,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
   nameIn.placeholder = varKey;
   const apply = () => {
     if (gen != null && app.backend?.gen != null && app.backend.gen !== gen) {
-      toast(text('解析世代が変わったため変更を中断しました。', 'Analysis generation changed; rename cancelled.'));
+      toast(text('別のファイルに変わったため、名前は変えていません。', 'The file changed, so nothing was renamed.'));
       sheet.close();
       return;
     }
@@ -797,7 +797,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
     }
     const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
     if (ok === false) {
-      toast(text('変数名の保存に失敗しました。', 'Failed to save variable name.'));
+      toast(text('変数名を保存できませんでした。', 'Could not save the variable name.'));
       return;
     }
     app._pseudocodeCache?.delete?.('0x' + funcBig.toString(16));
@@ -985,7 +985,7 @@ function isFileLoading(app) {
 
 function guardFileLoading(app) {
   if (!isFileLoading(app)) return false;
-  toast(text('ファイルを読み込み中です。完了してから操作してください。', 'Loading file. Please wait until it finishes.'));
+  toast(text('ファイルを開き終わるまでお待ちください。', 'Wait until the file is open.'));
   return true;
 }
 
@@ -1006,7 +1006,7 @@ export function isTruncatedWithoutFunctions(app) {
 function guardGoalAction(app) {
   if (guardFileLoading(app)) return false;
   if (isTruncatedWithoutFunctions(app)) {
-    toast(text('ファイルが途中で切れているため、コードや関数を解析できません。完全なファイルを開き直してください。', 'This file is truncated, so code and functions cannot be analyzed. Please re-open the complete file.'));
+    toast(text('ファイルが途中で切れています。完全なファイルを開き直してください。', 'This file is cut off. Open the complete file instead.'));
     return false;
   }
   return true;
@@ -1583,14 +1583,15 @@ function runInvestigation(app, query) {
       const goal = compiled?.goal;
       if (!goal) {
         const missing = Array.isArray(compiled?.missing) && compiled.missing.length ? ' ' + compiled.missing.join(' / ') : '';
-        toast(text('質問を解析できませんでした。対象や動作をもう少し具体的に書いてください。', 'Could not compile that question. Describe the target or action more specifically.') + missing);
+        toast(text('何を調べるか、もう少し具体的に書いてください。', 'Say a little more about what to look for.') + missing);
         return null;
       }
       const res = showCandidates(app, { ...goal, query: compiled });
       notifyMission();
       return res;
     } catch (error) {
-      toast(text('質問の解析に失敗しました。', 'Question compilation failed.') + ' ' + String(error?.message || error));
+      toast(text('質問を読み取れませんでした。言い方を変えてもう一度お試しください。', 'Could not read that question. Try other words.'));
+      console.error('[hex] question', error);
       return null;
     }
   });
@@ -6712,7 +6713,7 @@ async function importProjectFromProduct(app) {
 }
 async function exportDeltaFromProduct(app) {
   if (guardFileLoading(app)) return;
-  if (typeof app.exportDeltaJson !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session export is unavailable.')); return; }
+  if (typeof app.exportDeltaJson !== 'function') { toast(text('このファイルでは変更を書き出せません。', 'Changes cannot be exported for this file.')); return; }
   try {
     const data = await app.exportDeltaJson();
     const filename = (data && typeof data === 'object' && typeof data.filename === 'string' && data.filename)
@@ -6721,7 +6722,7 @@ async function exportDeltaFromProduct(app) {
     const body = data instanceof Blob ? data : (data && typeof data === 'object' && typeof data.json === 'string' ? data.json : (typeof data === 'string' ? data : JSON.stringify(data, null, 2)));
     const blob = body instanceof Blob ? body : new Blob([body], { type: 'application/json' });
     downloadBlob(blob, filename);
-    toast(text('差分を書き出しました。', 'Delta exported.'));
+    toast(text('変更を書き出しました。', 'Changes exported.'));
   } catch (error) {
     toast(formatProjectError(error, i18nLang()));
   }
@@ -6824,19 +6825,18 @@ async function importDeltaFromProduct(app, router = null) {
 }
 async function resetDeltaFromProduct(app) {
   if (guardFileLoading(app)) return false;
-  if (typeof app.resetDeltaSession !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session reset is unavailable.')); return false; }
+  if (typeof app.resetDeltaSession !== 'function') { toast(text('このファイルでは変更をリセットできません。', 'Changes cannot be reset for this file.')); return false; }
   const targetInfo = app.store.get('fileInfo'), targetNotes = app.notes;
   const targetEpoch = app.backend?.gen, targetSlice = app.store.get('sliceIndex');
   const targetWorkspace = app.workspace;
   const targetRevision = targetWorkspace?.bindingRevision, targetSequence = targetWorkspace?.bindSequence;
   const confirmed = await confirmActionDialog(
-    text('差分セッションをリセットしますか？', 'Reset delta session?'),
-    text('このバイナリに自動保存されたブックマーク・名前・メモ・パッチの差分を削除します。この操作は元に戻せません。', 'This permanently deletes auto-saved bookmarks, renames, comments, and patch deltas for this binary. This cannot be undone.'),
+    text('変更をリセットしますか？', 'Reset your changes?'),
+    text('このファイルのブックマーク・名前・メモ・書き換えを削除します。元には戻せません。', 'This deletes the bookmarks, names, comments and patches for this file. It cannot be undone.'),
     text('リセット', 'Reset'),
     text('キャンセル', 'Cancel'),
   );
   if (!confirmed) {
-    toast(text('リセットをキャンセルしました。', 'Reset cancelled.'));
     return false;
   }
   try {
@@ -6847,11 +6847,11 @@ async function resetDeltaFromProduct(app) {
       throw new Error('HEX_WORKSPACE_STALE');
     }
     if (!await app.resetDeltaSession()) {
-      toast(text('差分セッションをリセットできませんでした。現在の編集内容は保持されています。',
-        'Could not reset the delta session. Your current edits were kept.'));
+      toast(text('リセットできませんでした。変更はそのまま残っています。',
+        'Could not reset. Your changes are still here.'));
       return false;
     }
-    toast(text('差分セッションをリセットしました。', 'Delta session reset.'));
+    toast(text('変更をリセットしました。', 'Changes reset.'));
     return true;
   } catch (error) {
     toast(formatProjectError(error, i18nLang()));
@@ -9252,7 +9252,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     syncNavButtons();
     if (deltaDismissed) { clearDeltaDismissTimer(); deltaStrip.hidden = true; return; }
     if (count <= 0) { clearDeltaDismissTimer(); deltaStrip.hidden = true; return; }
-    deltaText.textContent = text(`復元しました（変更${count}件）`, `Restored previous session (${count} changes)`);
+    deltaText.textContent = text(`変更 ${count} 件を復元`, `Restored ${count} changes`);
     deltaStrip.hidden = false;
     scheduleDeltaAutoDismiss();
   };
@@ -9828,6 +9828,10 @@ export function installProductUI(app, { beforeStart } = {}) {
   document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
+  document.querySelector('#empty .empty-privacy')?.append(noteButton([
+    text('ファイルは外部に送信しません。', 'The file is never uploaded.'),
+    text('AI に質問したときだけ、答えるのに必要な部分の情報を送信します。', 'Only when you ask the AI, the details needed for the answer are sent.'),
+  ], { label: text('プライバシーについて', 'About privacy') }));
   const restore = createScreenRestore(app, router, {
     routeHost, noteHost:deltaStrip, text,
     resolvePath:resolveRestoredRoutePath,
@@ -9915,6 +9919,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
     };
     tryLandOnFirstFunction();
+    // Uncover the workbench when it shows its first lines, not its empty rows.
+    app.holdOpening?.(() => router.current?.route?.id !== 'code'
+      || (!pendingLanding && !document.querySelector('#rows .row.pending')));
     syncLandingCard();
     assistant?.refresh();
     /* On a phone or a narrow split the panel covers the code it is about to

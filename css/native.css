@@ -229,20 +229,17 @@
   .statusbar #st-left { overflow: hidden; text-overflow: ellipsis; }
   .statusbar .nt-function-count { flex: none; }
   /* background work reports at the foot of the source list */
-  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { left: 0; right: auto; bottom: 0; width: calc(var(--nt-side) - 78px); height: 34px; padding: 0 0 0 14px; gap: 8px; border: 0; background: transparent; box-shadow: none; font-size: 11px; color: var(--nt-label-2); z-index: 5; }
-  .auto-hud :is(.auto-hud-kicker, .auto-hud-steps, .auto-hud-bar) { display: none; }
-  .auto-hud .st-auto-text { color: var(--nt-label-2); font-weight: 400; font-size: 11px; }
-  .auto-hud .st-auto-cancel { position: static; flex: none; min-height: 22px; padding: 0 8px; border: 0; border-radius: 5px; background: var(--nt-fill-2); color: var(--nt-label); font-size: 11px; font-weight: 400; }
-  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { width: var(--nt-side); padding-right: 12px; min-width: 0; max-width: none; animation: none; }
-  .auto-hud .auto-hud-main { flex: 1; min-width: 0; } .auto-hud .st-auto-text { display: block; min-width: 0; }
+  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { left: 0; right: auto; bottom: 0; width: calc(var(--nt-side) - 78px); height: 34px; padding: 0 0 0 12px; gap: 8px; border: 0; background: transparent; box-shadow: none; font-size: 11px; color: var(--nt-label-2); z-index: 5; }
+  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { width: var(--nt-side); padding-right: 4px; min-width: 0; max-width: none; animation: none; }
   /* REG-DESKTOP-TOAST-HUD (tests/ui/workbench-boundaries.browser.mjs): .auto-hud
      sits in the left sidebar on wide/tablet layouts, so keep .toast in the lower
      dock instead of lifting it onto the bottom assembly rows. */
-  html.product-ui-ready:not(:has(.selbar:not([hidden]))):is(:root, :has(.auto-hud:not([hidden]))) .toast { left: calc(var(--nt-side) + (100% - var(--nt-side)) / 2); bottom: calc(28px + var(--ui-safe-bottom)); max-width: min(420px, 100vw - var(--nt-side) - 24px); }
+  html.product-ui-ready:not(:has(.selbar:not([hidden]))):is(:root, :has(.auto-hud:not([hidden]))) .toast { left: calc(var(--nt-side) + 16px); transform: none; bottom: calc(28px + var(--ui-safe-bottom)); max-width: min(420px, 100vw - var(--nt-side) - 288px); }
   /* The actionable session restore notice can coexist with a recovery toast.
      Split the dock in that case, without changing either notice on its own. */
   html.product-ui-ready:not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast {
     left: calc(var(--nt-side) + (100% - var(--nt-side)) / 5);
+    transform: translateX(-50%);
     max-width: min(420px, calc((100vw - var(--nt-side)) * 2 / 5 - 24px));
     overflow-wrap: anywhere;
   }
@@ -867,13 +864,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   html.ai-docked .app > .addrbar :is(.addr-region, .addr-search) { display: none; } html.ai-docked .addrbar .addr-fn::before { content: none; } html.ai-docked .app > .addrbar { justify-content: flex-start; } html.ai-docked .app > .addrbar .addr-more { margin-left: auto; }
 }
 
-/* ── opening a file ───────────────────────────────────────────────────── */
-.loading { background: rgb(0 0 0 / .22); -webkit-backdrop-filter: none; backdrop-filter: none; }
-.loading .loading-card { border: 0; border-radius: 11px; background: var(--nt-pane); box-shadow: var(--ui-shadow); color: var(--nt-label); } .loading .loading-title { font-size: 13px; font-weight: 600; } .loading .loading-meta { font-size: 11px; color: var(--nt-label-2); }
-.loading .loading-track { height: 4px; border: 0; border-radius: 2px; background: var(--nt-fill-2); } .loading .loading-track i { background: var(--nt-tint); border-radius: 2px; }
-
-/* a short message is dark glass in both themes */
-.toast { border: 0; border-radius: 10px; background: rgb(48 48 51 / .94); color: #fff; box-shadow: 0 6px 22px rgb(0 0 0 / .3); font-size: 13px; font-weight: 400; }
 
 .app .ui-workspace-head { position: relative; }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {

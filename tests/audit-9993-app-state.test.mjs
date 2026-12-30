@@ -75,20 +75,25 @@ test('193 a file switch while metadata is pending never republishes a stale prog
 
 test('194 invalid and regressing stage samples leave the HUD finite and monotonic per generation', () => {
   const { app } = fixture();
-  for (const [completed, total, part] of [[Infinity, 2, .05], [2, Infinity, .05], ['?', 2, .05], [-1, 2, .05], [3, 2, .95]]) {
-    assert.equal(app._autoAnalysisStageView(staged({ status: 'running', completed, total })).fraction, part / 4);
+  // REG-PROGRESS-MEASURED: an invalid sample is not 5% done and a full count is
+  // not 95%. The bar shows the counted part or nothing. Names found are a result,
+  // not a share of the work, so the samples go to the strings step.
+  const running = (strings) => { const state = staged({ status: 'done' }); state.staged.activeStage = 'strings'; state.staged.stages.strings = { status: 'running', ...strings }; return state; };
+  for (const [completed, total, part] of [[Infinity, 2, 0], [2, Infinity, 0], ['?', 2, 0], [-1, 2, 0], [3, 2, 1]]) {
+    assert.equal(app._autoAnalysisStageView(running({ completed, total })).fraction, (1 + part) / 4);
   }
-  const model = staged({ status: 'running', completed: 5, total: 10 });
+  assert.equal(app._autoAnalysisStageView(staged({ status: 'running', completed: 1, total: 2 })).fraction, 0);
+  const model = running({ completed: 5, total: 10 });
   app._renderAutoAnalysisStatus(model);
   app._autoHudMaxFraction = Infinity;
   app._renderAutoAnalysisStatus(model);
-  assert.equal(app.dom.stAutoFill.style.width, '13%');
-  model.staged.stages.names.completed = 1;
+  assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.375)');
+  model.staged.stages.strings.completed = 1;
   app._renderAutoAnalysisStatus(model);
-  assert.equal(app.dom.stAutoFill.style.width, '13%');
+  assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.375)');
   model.generation++;
   app._renderAutoAnalysisStatus(model);
-  assert.equal(app.dom.stAutoFill.style.width, '3%');
+  assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.275)');
 });
 
 test('194 both worker phases clamp samples monotonically and reset on a new region', async () => {
