@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installAutoReportIdentityBoundary, reportBeforeEdit } from '../js/analysis/auto-report-identity.js';
+import { investigationServiceFor } from '../js/analysis/investigation-service.js';
 import { createProductSurfaceQueries } from '../js/analysis/query/product-surface.js';
 import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
 
@@ -102,4 +103,20 @@ test('claims from before an edit are given only on request, and never as complet
   assert.deepEqual([earlier.value.length, earlier.completeness, earlier.status.hasReport, earlier.status.beforeEdit], [1, 'partial', false, true]);
   assert.equal(earlier.value[0].originSnapshotId, 'snap-1');
   assert.equal((await claims({ beforeEdit:true, claimId:'other' })).value.length, 0);
+});
+
+test('REG-METADATA-PATCH: a new analysis binds the class models read after the patch', async () => {
+  const state = { sliceIndex:0, fileInfo:{ name:'game' }, regions:[{ id:'text', exec:true, size:4n }] };
+  let reads = 0;
+  const app = {
+    backend:{ gen:1 }, store:{ get:(key) => state[key] }, patches:{ version:0 }, symbols:{ gen:1 },
+    ensureSwift:async () => { app.fields = { read:++reads }; app.swiftModel = {}; return app.swiftModel; },
+  };
+  const service = investigationServiceFor(app);
+  assert.equal((await service.ensureMetadata()).fields.read, 1);
+  assert.equal((await service.ensureMetadata()).fields.read, 1, 'kept while nothing was edited');
+  app.patches.version = 1;
+  assert.equal((await service.ensureMetadata()).fields, app.fields);
+  assert.equal(reads, 2);
+  assert.equal([...service.shared.keys()].filter((key) => key.startsWith('metadata:')).length, 1);
 });
