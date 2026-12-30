@@ -3791,6 +3791,44 @@ struct LoweringCtx {
             }
             continue;
           } else {
+            // REG-CALLEE-READS-TRAILING-GP (test_trailing_unread_gp_dropped):
+            // When analyze_arm64_callee_reads proves a direct callee never reads
+            // this GP register, any later GP register in call_args, or the
+            // caller's stack, do not emit dead trailing GP operands (e.g.
+            // corpus idx 766 tail-call B 0x1011b2eec). Keep the call
+            // unprototyped and HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS set.
+            const uint32_t res_aid = follow_copies(insts, inst_count, aid);
+            if (ins.op == OP_TAILCALL && ins.subop == 0u &&
+                site && site->callee_unread_stack && site->callee_unread_gp != 0u &&
+                res_aid < inst_count && insts[res_aid].reg_class == REG_CLASS_GP) {
+              uint32_t gp_slot = 0u;
+              for (uint32_t m = 0u; m < k; ++m) {
+                const uint32_t maid = call_args[ins.call_arg_off + m];
+                const uint32_t mres = (maid != kNoVal && maid < inst_count)
+                                          ? follow_copies(insts, inst_count, maid)
+                                          : kNoVal;
+                if (mres != kNoVal && mres < inst_count && insts[mres].reg_class == REG_CLASS_GP) {
+                  ++gp_slot;
+                }
+              }
+              bool all_trailing_gp_unread = (gp_slot < 8u) && (((site->callee_unread_gp >> gp_slot) & 1u) != 0u);
+              uint32_t next_gp = gp_slot + 1u;
+              for (uint32_t m = k + 1u; all_trailing_gp_unread && m < ins.call_arg_cnt; ++m) {
+                const uint32_t maid = call_args[ins.call_arg_off + m];
+                const uint32_t mres = (maid != kNoVal && maid < inst_count)
+                                          ? follow_copies(insts, inst_count, maid)
+                                          : kNoVal;
+                if (mres != kNoVal && mres < inst_count && insts[mres].reg_class == REG_CLASS_GP) {
+                  if (next_gp >= 8u || ((site->callee_unread_gp >> next_gp) & 1u) == 0u) {
+                    all_trailing_gp_unread = false;
+                  }
+                  ++next_gp;
+                }
+              }
+              if (all_trailing_gp_unread) {
+                continue;
+              }
+            }
             arg_src[argc] = aid;
             arg_buf[argc++] = guessed_arg(aid);
           }

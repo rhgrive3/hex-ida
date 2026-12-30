@@ -607,6 +607,50 @@ static void test_callee_unread_tail_trimmed() {
       0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u, 0xF94003E8u, ret};
   CHECK(run(reads_sp) == unmapped);
   hex_engine_callee_code_clear();
+// REG-CALLEE-READS-TRAILING-GP (corpus idx 766):
+//   ldp x1, x2, [x0, #16]
+//   ldr x3, [x0, #32]
+//   ldrb w0, [x20]
+//   b sub_100400
+// When sub_100400 provably reads only X0 (and never X1..X7 or stack),
+// drop the dead trailing GP operands while keeping HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS.
+static void test_trailing_unread_gp_dropped() {
+  constexpr uint32_t ret = 0xD65F03C0u;
+  const std::vector<uint32_t> caller = {
+      0xA9410801u,  // ldp x1, x2, [x0, #16]
+      0xF9401003u,  // ldr x3, [x0, #32]
+      0x39400280u,  // ldrb w0, [x20]
+      b(3u, 0x100u) // b kVa + 0x400
+  };
+  auto run = [&](const std::vector<uint32_t>& body) {
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    if (!body.empty()) {
+      const uint32_t bytes = static_cast<uint32_t>(body.size() * sizeof(uint32_t));
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), bytes);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, static_cast<uint32_t>(body.size())) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(caller.data(), static_cast<uint32_t>(caller.size()), kVa, "f", 1u,
+                                     HEX_EMIT_FLAG_NONE) == HEX_OK);
+    CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  // Reads only W0 (ands w8, w0, #0xff; mov x0, x8; ret): X1..X3 must be dropped.
+  const std::string only_x0 = run({0x12001C08u, 0xAA0803E0u, ret});
+  CHECK(only_x0.find("sub_100400((uint8_t)*in_x20);") != std::string::npos);
+  // Negative control 1: reads X0 and X2 (hole at X1): must NOT drop X1 or shift X2.
+  const std::string reads_x0_x2 = run({0x8B020000u, ret});
+  CHECK(reads_x0_x2.find("a1[2], a1[3])") != std::string::npos);
+  // Negative control 2: reads [SP]: stack unproven, must keep trailing GP args.
+  const std::string reads_stack = run({0xF94003E8u, 0x8B080000u, ret});
+  CHECK(reads_stack.find("a1[2], a1[3], a1[4])") != std::string::npos);
+  // Negative control 3: unmapped callee: must keep all trailing GP args.
+  const std::string unmapped = run({});
+  CHECK(unmapped.find("a1[2], a1[3], a1[4])") != std::string::npos);
+  hex_engine_callee_code_clear();
+  hex_engine_scratch_reset();
 }
 
 int main() {
@@ -622,6 +666,7 @@ int main() {
   test_map_validation();
   test_cond_tail_targets();
   test_callee_unread_tail_trimmed();
+  test_trailing_unread_gp_dropped();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
