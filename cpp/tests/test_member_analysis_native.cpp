@@ -238,7 +238,12 @@ void context_and_caller() {
   assert(l[10] == 0x40400000 && l[19] == 1 && l[23] == 0);
   assert(l[28] == 1 && l[29] == 3 && l[30] == 2 && l[31] == 7);
   assert(hex_member_rank(l, leads.size - 8, 3) == -1);
-  l[14] = 3;
+  // REG-MEMBER-JOINT (tests/member-joint-answer.test.mjs): kind 3, a label beside
+  // the field, adds 2 * 1.4 to the form and marks it as the answer. Kind 4 is unknown.
+  l[10] = 0x3f800000; l[14] = 3;
+  assert(hex_member_rank(l, leads.size, 3) == 2);
+  assert(l[10] == 0x40733333 && l[5] == 1 && l[19] == 0);
+  l[14] = 4;
   assert(hex_member_rank(l, leads.size, 3) == -1);
 }
 
