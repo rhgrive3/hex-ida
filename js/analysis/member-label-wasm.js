@@ -30,6 +30,7 @@ const TEXT_BATCH = 8192, TEXT_BYTES = 1 << 20;
 // Passed rows go to the engine in batches; only the table of functions must
 // fit one: 400,000 rows of 16 bytes and a 1 MiB batch stay below 8 MiB.
 const SCRATCH = 8 << 20, MAX_ROOT_ROWS = 400000;
+const LABEL_POINTS = 55; // kPoints in member_rank.cpp
 const NO_LABEL = 0xffffffff, NO_QUANTITY = 0xffffffff;
 const MENTION = 16, CALLED = 16, MAX_NAMING = 32768, WRITERS = 4;
 // Bits beside the site of a call: a negative amount, and an amount in a register that is not known.
@@ -305,15 +306,15 @@ export class MemberLabelIndex extends StateKeyScan {
       });
       new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(this.edges.data.subarray(0, edges.count * EDGE));
       const count = run(ptr, bytes, 3);
-      if (count < 0 || count > MAX_LEADS || data[4] !== count) return null;
-      return {
+      if (count < 0 || count > MAX_LEADS || data[4] !== count || data[5] > count) return null;
+      return { answer:(data[5] - 1) * LEAD,
         leads:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * LEAD)),
         callers:edges.count ? new DataView(buffer.slice(ptr + callerAt, ptr + callerAt + count * CALLER)) : null,
       };
     });
     if (!rows) return null;
     const out = [];
-    const { leads, callers } = rows;
+    const { leads, callers, answer } = rows;
     for (let i = 0; i < leads.byteLength; i += LEAD) {
       const at = leads.getUint32(i + 8, true) * SHAPE, writer = forms.view.getUint32(at, true), how = forms.view.getUint32(at + 12, true);
       const fn = callers?.getUint32(i / LEAD * CALLER, true) ?? writer;
@@ -322,6 +323,7 @@ export class MemberLabelIndex extends StateKeyScan {
       const hint = hints[leads.getUint32(i + 12, true) - 1], mask = this.masks.get(at / SHAPE);
       out.push(Object.freeze({ addr:this.address(start), site, points:leads.getFloat64(i, true), how,
         detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256),
+          ...(i === answer ? { answers:true } : null),
           ...(mask ? { masked:mask } : null),
           ...(hint ? { text:this.texts[hint.text], where:hint.kind ? 'caller' : 'own' } : null),
           ...(fn === writer ? {} : { delegated:true, writer:this.address(this.starts[writer]) }) }) }));
@@ -333,9 +335,10 @@ export class MemberLabelIndex extends StateKeyScan {
    * Functions with the form of a value update for one question. Those that
    * name the quantity or are called by code that does come first, those that
    * callers tie to another quantity last; without any such text this is the
-   * same list for every quantity.
+   * same list for every quantity. `fields` are the rows of rank() for the same
+   * question. `detail.answers` marks the row that the engine takes for the answer.
    */
-  async leads(quantities, signal = this.signal, cut = { any:false }) {
+  async leads(quantities, signal = this.signal, cut = { any:false }, fields = null) {
     const { labels, label } = this.named(quantities, cut);
     if (!this.forms.count) return this.shapes;
     /** @type {Map<number, {function:number, kind:number, weight:number, text:number}>} */
@@ -352,8 +355,9 @@ export class MemberLabelIndex extends StateKeyScan {
     if (!this.spokenCalls) return null;
     const called = this.calledHints(labels, cut);
     if (!called) return null;
-    if (!own.size && !called.length) return this.shapes;
-    const rows = this.lead([...own.values(), ...called].sort((a, b) => a.function - b.function || a.kind - b.kind), cut);
+    const beside = (fields || []).map(row => ({ function:this.indexOf.get(Number(row.addr - this.textVa)), kind:3, weight:row.points / LABEL_POINTS, text:NO_LABEL }));
+    if (!own.size && !called.length && !beside.length) return this.shapes;
+    const rows = this.lead([...own.values(), ...called, ...beside].sort((a, b) => a.function - b.function || a.kind - b.kind), cut);
     return rows && await this.relays(rows, own, signal);
   }
 

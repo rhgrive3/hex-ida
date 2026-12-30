@@ -513,14 +513,14 @@ function rankFields(rows,goal,opts,fuseOpts,maxCandidates) {
   return result;
 }
 
-function finishFunctions(candidates, result, analyze, exhausted, inPassing = false, first = null) {
+function finishFunctions(candidates, result, analyze, exhausted, inPassing = false, value = null, relay = false) {
   const ids=new Map(), d=new Float64Array(H+candidates.length*7);
   d.set([verdicts.indexOf(result.verdict),result.top?.fusion.logOdds??-Infinity,
     result.top?.fusion.probability??0,result.margin??0,flag(analyze),flag(exhausted)]);
   d[10]=flag(inPassing);
-  d[11]=first?.name ?? 0;
-  d[12]=first ? candidates.indexOf(first.candidate) : -1;
-  d[14]=first?.change ?? 0;
+  d[17]=flag(relay);
+  d.set([value?.key ?? 0,value?.first ? candidates.indexOf(value.first) : -1],11);
+  d.set([value?.change ?? 0,value?.answer ? candidates.indexOf(value.answer) : -1,value?.label ?? 0],14);
   for (const [i,c] of candidates.entries()) {
     const addr=c.addr??c.address;
     d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified),
@@ -531,7 +531,8 @@ function finishFunctions(candidates, result, analyze, exhausted, inPassing = fal
   if (d[6]) missing.push('unverified-contender');
   if (d[7]) missing.push('verification-budget');
   if (d[10]) missing.push('need-text-focus');
-  return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9], named:d[13] === 1,
+  if (d[17]) missing.push('no-value-change');
+  return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9], named:candidates[d[13]] ?? null,
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
 /** The places that may be the answer (REG-CONTAINER-HEAD in auto_fusion.cpp). */
@@ -548,6 +549,14 @@ export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, answering, 
   fieldPrior, fieldResult, narrowFields, contenders, fieldEvidence, rankFields, finishFunctions,
   score: f => meta.get(f).score, tied: f => meta.get(f).tied });
 
+/** Index of the ranked row whose saved place may be the answer, or -1 (REG-SAVED-VALUE-FORM). */
+export function savedValueRow(rows) {
+  if (!rows.length) return -1;
+  const data = new Float64Array(H + rows.length);
+  rows.forEach((row, i) => { data[H + i] = flag(row.saved) | flag(row.form) << 1; });
+  send(data, 42, rows.length);
+  return data[0];
+}
 /** Whether the saved value is the answer, how sure, and its writers in order (REG-SAVED-VALUE-ANSWER). */
 export function savedValueDecision({ others, points, named, asksForMore, known, knownPlace }, ranked, writes) {
   const data = new Float64Array(H + 2 * ranked.length + 7 * writes.length);

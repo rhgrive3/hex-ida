@@ -1453,7 +1453,7 @@ export class InvestigationService {
           const index = await this.#stateEvidence(context, options, 'labels', input, automatic);
           const cut = { any:false };
           if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
-          valueForms = await index?.leads(quantities, options.signal, cut) ?? null;
+          valueForms = await index?.leads(quantities, options.signal, cut, fieldLabels) ?? null;
           // REG-MEMBER-ADDRESS: keys without an index of the labels are half the evidence.
           if (index ? cut.any || !index.complete : stateKeys) stateComplete = false;
           stateSources.push(index);
@@ -1723,7 +1723,7 @@ export class InvestigationService {
           if (!quantities.length) continue;
           const cut = { any:false };
           fieldLabels.set(goal.id, await index.rank(quantities, options.signal, cut));
-          valueForms.set(goal.id, await index.leads(quantities, options.signal, cut));
+          valueForms.set(goal.id, await index.leads(quantities, options.signal, cut, fieldLabels.get(goal.id)));
           if (cut.any) ++cuts;
         }
         forms = index?.shapes ?? [];
