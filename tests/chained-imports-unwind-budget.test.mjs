@@ -569,3 +569,35 @@ for (const reject of [false, true]) test('REG-T3-DEMAND-FIRST: three passes suff
     assert.equal(reads.filter(off => off >= 0x8000)[0], 0x8004, 'required n_type byte in nlist is fetched first');
   }
 });
+
+for (const reject of [false, true]) test('REG-T3-DISJOINT-HINT: four nlist pages keep their read budget with an unused ' + (reject ? 'failing' : 'readable') + ' string table', async () => {
+  const table = 0x10000, file = new Uint8Array(table + 65536), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0, 2, 24, 0x8000, 1024, table, 65536].forEach((v,i) => view.setUint32(i*4, v, true));
+  for (let i = 0; i < 1024; i++) file[0x8004 + i*16] = 0xe0; // N_STAB
+  for (const prefetch of [false, true]) {
+    const reads = [];
+    const source = { size:BigInt(file.length), read(offset,n) {
+      reads.push(Number(offset));
+      if (reject && offset >= 0x1f000n) throw new Error('unused tail');
+      return file.slice(Number(offset), Number(offset)+n);
+    } };
+    const image = await openBinarySource(source, { ranges:{ pageSize:4096, maxReads:20, maxParserPasses:6, prefetch } });
+    assert.equal(image.metadata.machoMetadata.complete, true);
+    assert.equal(image.metadata.sourceReads.parserPasses, 6);
+    assert.equal(image.metadata.sourceReads.requests, 5);
+    assert.ok(reads.every(off => off < table));
+  }
+});
+
+test('REG-T3-HINT-ALLOWANCE: one short name cannot spend the remaining nlist reads on unused strings', async () => {
+  const table = 0x10000, file = new Uint8Array(table + 65536), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0, 2, 24, 0x8000, 1024, table, 65536].forEach((v,i) => view.setUint32(i*4, v, true));
+  for (let i = 1; i < 1024; i++) file[0x8004 + i*16] = 0xe0;
+  view.setUint32(0x8000, 1, true);
+  file[0x8004] = 1;
+  file.set(Buffer.from('_only'),table+1);
+  const image = await openBinarySource(file, { ranges:{ pageSize:4096, maxReads:21, maxParserPasses:9 } });
+  assert.equal(image.metadata.machoMetadata.complete, true);
+  assert.equal(image.imports[0].name, '_only');
+  assert.ok(image.metadata.sourceReads.requests <= 8);
+});

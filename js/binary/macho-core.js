@@ -749,6 +749,18 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
       image.metadata.compactUnwind.partialReason ||= 'source-cache-budget';
     }
   }
+  // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs):
+  // demand the independent initializer at 0x4100 before walking 64 chain
+  // pages so a late miss cannot replay 131,072 pointers. Keep traditional
+  // initializer pointers first when both encodings are present.
+  const readInitOffsets = () => runOptionalCacheBounded(
+    'init-func-offsets:source-cache-budget',
+    'Mach-O init func offsets truncated by source cache limit',
+    () => { parseInitFuncOffsets(r, image, metadataBudget); return true; },
+  );
+  const earlyInitOffsets = fullMetadata && linkeditData.chainedFixups
+    && !image.sections.some(sec => (sec.flags & 0xff) === S_MOD_INIT_FUNC_POINTERS);
+  if (earlyInitOffsets) readInitOffsets();
   if (linkeditData.chainedFixups) {
     const command = { ...linkeditData.chainedFixups, bindingProgress:{} };
     const ok = runOptionalCacheBounded(
@@ -807,11 +819,7 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
     'Mach-O mod init/term functions truncated by source cache limit',
     () => { parseModLifecycleFunctions(r, image, bits, metadataBudget); return true; },
   );
-  if (fullMetadata) runOptionalCacheBounded(
-    'init-func-offsets:source-cache-budget',
-    'Mach-O init func offsets truncated by source cache limit',
-    () => { parseInitFuncOffsets(r, image, metadataBudget); return true; },
-  );
+  if (fullMetadata && !earlyInitOffsets) readInitOffsets();
 
   const namesByAddr = new Map();
   const nameIndexEntries = image.symbols.length + image.exports.length;
@@ -988,13 +996,13 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
 function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, functionStarts }, fullMetadata, budget, symtabs) {
   if (segments.length > 64 || image.sections.length > 1024) return;
   let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
-  const stage = (off, size, reserveReads = 0) => {
+  const stage = (off, size, reserveReads = 0, batchReads = Infinity) => {
     // REG-T3-DEMAND-FIRST (tests/chained-imports-unwind-budget.test.mjs):
     // a queued 64 KiB table counts against this pass even before it is
     // cached. Only inspect chained headers once their bytes are available.
     if (size <= 0n || size > remaining) return false;
     remaining -= size;
-    return r.bytes.prefetchRange(off, size, reserveReads);
+    return r.bytes.prefetchRange(off, size, reserveReads, batchReads);
   };
   const link = segments.find(s => s.name === '__LINKEDIT');
   const valid = dc && dc.size >= 28 && dc.offset + dc.size <= r.length;
@@ -1015,7 +1023,10 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
         const size = st.nsyms * (image.bits === 64 ? 16 : 12);
         if (st.symoff + size > r.length || st.stroff + st.strsize > r.length) continue;
         if (size >= 65536) stage(BigInt(st.symoff), BigInt(size), 2);
-        if (st.strsize >= 65536 && st.nsyms) stage(BigInt(st.stroff), BigInt(st.strsize), 2);
+        // REG-T3-HINT-ALLOWANCE (tests/chained-imports-unwind-budget.test.mjs):
+        // one "_only" followed by 1,023 N_STAB rows must fit 21 reads.
+        // A name may cross a page boundary, but need not load all 16 pages.
+        if (st.strsize >= 65536 && st.nsyms) stage(BigInt(st.stroff), BigInt(st.strsize), 2, 2);
       }
       if (functionStarts?.size >= 65536) stage(BigInt(functionStarts.offset), BigInt(functionStarts.size), 2);
     }
@@ -1033,11 +1044,14 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
   if (r.u32(dc.offset) !== 0) return;
   const starts = dc.offset + r.u32(dc.offset + 4);
   if (starts + 4 + 4 * segments.length > dc.offset + dc.size || r.u32(starts) !== segments.length) return;
-  // __init_offsets is consumed after the entire chain walk.
   const unwind = fullMetadata && image.sections.find(s => s.name === '__unwind_info');
   if (unwind) stage(unwind.fileOffset, unwind.fileSize);
   const init = fullMetadata && image.sections.find(s => (s.flags & 0xff) === S_INIT_FUNC_OFFSETS);
   if (init) stage(init.fileOffset, init.fileSize);
+  // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs):
+  // coalesce contiguous __DATA_CONST and __DATA pages so the last bind
+  // after 64 dense pages needs no second walk. Never bridge a file gap.
+  let run = null;
   for (let i = 0; i < segments.length; ++i) {
     const rel = r.u32(starts + 4 + i * 4);
     const seg = segments[i];
@@ -1046,8 +1060,15 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
     if ((pageSize !== 4096 && pageSize !== 16384) || 22 + pages * 2 > size || p + size > dc.offset + dc.size
         || r.u64(p + 8) !== seg.address - image.imageBase) continue;
     const length = BigInt(pages * pageSize);
-    stage(seg.fileOffset, length < seg.fileSize ? length : seg.fileSize);
+    const bytes = length < seg.fileSize ? length : seg.fileSize;
+    if (run && run.offset + run.size === seg.fileOffset && run.size + bytes <= remaining) {
+      run.size += bytes;
+    } else {
+      if (run) stage(run.offset, run.size);
+      run = { offset:seg.fileOffset, size:bytes };
+    }
   }
+  if (run) stage(run.offset, run.size);
 }
 
 function validateMappedRange(label, address, size, fileOffset, fileSize, image) {
@@ -1520,6 +1541,10 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
       const idx = rBytes.indexOf(0, nameStart);
       nameEnd = (idx < 0 || idx >= strEnd) ? -1 : idx;
     } else {
+      // REG-T3-PREFETCH (tests/chained-imports-unwind-budget.test.mjs):
+      // demand the first byte of "_only" at 0x4001 before scanning. A
+      // 4 KiB probe there would incorrectly require byte 0x5000 as well.
+      if (r.bytes.prefetchRange && st.strsize >= 65536) r.u8(nameStart);
       nameEnd = r.findZero(nameStart, strEnd);
     }
     const scannedBytes = nameEnd < 0 ? (st.strsize - strx) : (nameEnd - nameStart + 1);

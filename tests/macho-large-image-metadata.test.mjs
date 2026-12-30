@@ -497,3 +497,76 @@ test('REG-T3-LEGACY-READ: default Mach-O worker returns exact and clipped file c
     assert.equal(result.truncationReason, len > 2 ? 'range-end' : null);
   }
 });
+
+test('REG-T3-REGION-CACHE: registration invalidates complete read-ahead pages from the default FAT slice', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const page = 65536, file = universal(...[92, 91].map(value => machoBytes(new Uint8Array(page).fill(value))));
+  const view = new DataView(file.buffer);
+  for (const [i, subtype] of [0, 2].entries()) {
+    view.setUint32(12 + i * 20, subtype);
+    view.setUint32([0x4000, 0x18000][i] + 8, subtype, true);
+  }
+  const backend = new Backend();
+  const client = await workerClient(new URL('../js/platform/worker.js?registered-page', import.meta.url));
+  try {
+    const opened = await client.request({ t:'open', file:{ size:file.length, read:(off,n) => file.slice(Number(off),Number(off)+n) } });
+    backend.call = (t,msg) => client.request({ t, ...msg });
+    backend._callTo = (_,t,msg) => backend.call(t,msg);
+    const read = () => backend.readAt(0n, page, false, { readAhead:true });
+    const old = await read();
+    assert.equal(old.fileOffset, 0x18000n);
+    assert.equal(old.bytes[104], 91);
+    const region = { ...opened.slices[0].regions[0], fileOffset:0x4000n };
+    await backend.registerRegions([region]);
+    const chunk = await client.request({ t:'chunk', regionId:region.id, chunk:0 });
+    const direct = await backend.readAt(0n, page, false);
+    assert.equal(chunk.bytes[104], 92);
+    assert.equal(direct.bytes[104], 92);
+    for (const result of [await read(), await read()]) {
+      assert.equal(result.bytes[104], 92);
+      assert.equal(result.fileOffset, 0x4000n);
+      assert.equal(result.complete, true);
+    }
+  } finally { backend.dispose(); client.close(); }
+});
+
+test('REG-T3-REGION-CACHE: late reads started before or during registration cannot seed the new map', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend(), old = Promise.withResolvers(), registering = Promise.withResolvers();
+  const page = value => ({ found:true, bytes:new Uint8Array(65536).fill(value) });
+  const read = () => backend.readAt(0n, 65536, false, { readAhead:true });
+  try {
+    backend._callTo = () => registering.promise;
+    backend.call = () => old.promise;
+    const before = read(), swap = backend.registerRegions([]), during = read();
+    registering.resolve();
+    await swap;
+    backend.call = async () => page(92);
+    old.resolve(page(91));
+    await Promise.all([before, during]);
+    assert.equal((await read()).bytes[104], 92);
+  } finally { backend.dispose(); }
+});
+
+test('REG-T3-EMPTY-PAGE: a found legacy region starting at EOF projects an uncached empty page', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  let calls = 0;
+  try {
+    backend.call = async (_, { len }) => {
+      calls++;
+      return { found:true, fileOffset:32n, bytes:new Uint8Array(), requestedBytes:len,
+        truncated:true, complete:false, truncationReason:'range-end' };
+    };
+    for (const readAhead of [false, true, true]) {
+      const result = await backend.readAt(0n, 65536, false, { readAhead });
+      assert.equal(result.bytes.length, 0);
+      assert.equal(result.requestedBytes, 65536);
+      assert.equal(result.truncationReason, 'range-end');
+      assert.equal(result.complete, false);
+      assert.equal(result.truncated, true);
+    }
+    assert.equal(calls, 3);
+  } finally { backend.dispose(); }
+});

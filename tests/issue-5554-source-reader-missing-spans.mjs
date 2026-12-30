@@ -192,3 +192,38 @@ test('#5554 byte-level read tracking still charges real fetches', async () => {
   assert.equal(image.metadata.sourceReads.requests, reads,
     'read accounting covers every real fetch');
 });
+
+for (const [length, maxReads] of [[16n, 4096], [8n, 2]]) test('REG-T3-HINT-PREFIX: a transient failure at 22 still fills [20,26) before the second pass with ' + maxReads + ' reads', async () => {
+  const bytes = Uint8Array.from({ length:64 }, (_, i) => i);
+  for (const prefetch of [false, true]) {
+    let failed = false;
+    const source = { size:64n, maxReadLength:4, async readExactly(offset,n) {
+      if (offset === 22n && !failed) {
+        failed = true;
+        throw new Error('transient read at 22');
+      }
+      return bytes.slice(Number(offset), Number(offset)+n);
+    } };
+    const image = await parseSourceRanges(source, sparse => {
+      sparse.prefetchRange?.(18n,length);
+      return { data:sparse.subarray(20n,26n), metadata:{}, attachSource() {} };
+    }, {}, { pageSize:4, maxParserPasses:2, maxReads, prefetch });
+    assert.deepEqual(image.data, bytes.slice(20,26));
+    assert.equal(image.metadata.sourceReads.parserPasses, 2);
+  }
+});
+
+test('REG-T3-HINT-ALLOWANCE: a covering hint leaves a read for the next required range', async () => {
+  const reads = [];
+  const source = { size:64n, maxReadLength:4, async readExactly(offset,n) {
+    reads.push(offset);
+    return new Uint8Array(n).fill(Number(offset));
+  } };
+  const image = await parseSourceRanges(source, sparse => {
+    sparse.prefetchRange?.(18n,16n);
+    sparse.subarray(20n,26n);
+    return { data:sparse.subarray(48n,52n), metadata:{}, attachSource() {} };
+  }, {}, { pageSize:4, maxReads:4, maxParserPasses:3 });
+  assert.deepEqual(image.data, new Uint8Array(4).fill(48));
+  assert.deepEqual(reads, [18n,22n,48n]);
+});

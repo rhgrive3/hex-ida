@@ -1007,9 +1007,16 @@ export class Backend {
   }
 
   registerRegions(regions) {
+    // REG-T3-REGION-CACHE (tests/macho-large-image-metadata.test.mjs):
+    // VA 0 changes from FAT offset 0x18000 to 0x4000. Detach both the
+    // old and transitional caches so late replies cannot restore byte 91
+    // in place of 92 after registration.
+    this._readAtAhead = null;
     const jobs = [this._callTo('platform', 'setRegions', { regions })];
     if (this.formatId === 'macho' || this.arm64Bridge) jobs.push(this._callTo('legacy', 'setRegions', { regions }));
-    return Promise.all(jobs).then(() => ({ ok: true }));
+    return Promise.all(jobs).then(() => ({ ok: true })).finally(() => {
+      this._readAtAhead = null;
+    });
   }
 
   search(params, onProgress) {
@@ -2176,7 +2183,10 @@ export class Backend {
           shared.req.then((res) => {
             if (done) return;
             if (gen !== this.gen || transportEpoch !== this.transportEpoch) throw new StaleRequestError();
-            if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
+            // REG-T3-EMPTY-PAGE (tests/macho-large-image-metadata.test.mjs):
+            // at EOF project even a zero-byte first page onto the requested
+            // 65,536 bytes. No page enters the cache for an empty block.
+            if (!res || !res.found || !res.bytes || (offset > 0 && offset >= res.bytes.length)) {
               if (offset === 0) return res || { found: false };
               fallback = this.call('readAt', { addr: at, len, text: false, priority });
               return fallback;
