@@ -1,4 +1,4 @@
-import { namedCallOperand } from '../../format.js';
+import { instructionLabelQuery } from '../../format.js';
 import { isPlainObject } from '../../core/validation.js';
 import { queryAddress as addressOf } from '../../core/address.js';
 import { discoveryIncompleteReason } from '../../symbols.js';
@@ -1523,57 +1523,85 @@ function paged(values, page, completeness = 'complete', status = {}) {
   };
 }
 
-// #10273 (audit-9993-search-continuation): the listing substitutes a
-// symbol for a numeric BL operand. Searching decoder strings for that name
-// always missed. Filter the existing program index by the same display name;
-// no instruction decoding or new call inference belongs to this search.
-async function displayedCallPage(app, region, from, name, page, options) {
+// #10273 (audit-9993-search-continuation): the listing uses a display name,
+// while the result annotation can contain the original (mangled) spelling.
+// Match either, once per target, before the region's result cap.
+function matchingLabel(symbols, target, called, filter) {
+  const raw = symbols.nameAt(target);
+  const shown = raw ? prettyName(raw) || raw
+    : (called || symbols.isFunctionStart?.(target) ? 'sub_' : 'loc_') + target.toString(16).toUpperCase();
+  const matches = name => {
+    const key = name.toLowerCase().replace(/\s+/g, ' ');
+    if (!filter.mnemonic) return key.includes(filter.label);
+    return key.startsWith(filter.label) || (key.startsWith('_') && key.slice(1).startsWith(filter.label));
+  };
+  if (matches(shown)) return shown;
+  return raw && raw !== shown && matches(raw) ? shown + ' ; ' + raw : null;
+}
+
+async function displayedLabelPage(app, region, from, filter, query, page, options) {
   const { signal } = options;
   throwIfAborted(signal);
   const program = await app.ensureProgram({ signal, priority:'user-visible' });
   throwIfAborted(signal);
   const coverage = program?.graphCompleteness;
   if (!coverage?.supported || !program.callFrom || !program.callTo || !app.symbols?.nameAt) {
-    return unsupportedPage(null, page, 'program-index-unavailable');
+    return filter.includeDecoder ? null : unsupportedPage(null, page, 'program-index-unavailable');
   }
   const start = BigInt(region.vmAddr);
   const end = start + BigInt(region.size);
   const lower = start + from;
   const covered = program.regions?.some(r => r.id === region.id && BigInt(r.vmAddr) === start && BigInt(r.size) === BigInt(region.size));
-  if (!covered) return unsupportedPage(null, page, 'program-index-region-unavailable');
-  const needle = name.toLowerCase();
-  const labels = new Map();
-  const rows = [];
+  if (!covered) return filter.includeDecoder ? null : unsupportedPage(null, page, 'program-index-region-unavailable');
+  const calls = new Map(), branches = new Map();
+  const rows = new Map();
   const first = program.callSiteLowerBound?.(lower) ?? 0;
   const stop = program.callSiteLowerBound?.(end) ?? program.callCount;
   const cap = 1000;
+  let capped = false, partial = !coverage.callsComplete;
   for (let i = first; i < stop; ++i) {
     if (i > first && (i - first) % 16384 === 0) {
-      options.onProgress?.({done:i-first,all:stop-first,hits:rows.length});
+      options.onProgress?.({done:i-first,all:stop-first,hits:rows.size});
       await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield between display batches
       throwIfAborted(signal);
     }
     const site = program.callFrom[i];
     if (site < lower || site + 4n > end) continue;
-    // A tail or resolved indirect edge does not have a BL operand.
-    if (program.callKind && program.callKind[i] !== 0 && program.callKind[i] !== 'direct') continue;
+    // Resolved indirect calls have a register operand, not a displayed name.
+    const kind = program.callKind ? program.callKind[i] : 0;
+    const mn = kind === 0 || kind === 'direct' ? 'bl' : kind === 1 || kind === 'tail' ? 'b' : null;
+    if (!mn || (filter.mnemonic && filter.mnemonic !== mn)) continue;
     const target = program.callTo[i];
-    let label = labels.get(target);
-    if (label === undefined) {
-      const raw = app.symbols.nameAt(target);
-      const shown = raw ? prettyName(raw) || raw : 'sub_' + target.toString(16).toUpperCase();
-      label = shown.toLowerCase().startsWith(needle) ? shown : null;
+    if (filter.target != null && filter.target !== target) continue;
+    const labels = mn === 'bl' ? calls : branches;
+    if (!labels.has(target)) {
       if (labels.size === 16384) labels.clear();
-      labels.set(target, label);
+      labels.set(target, matchingLabel(app.symbols, target, mn === 'bl', filter));
     }
-    if (!label) continue;
-    if (rows.length === cap) return paged(rows, page, 'truncated', {reason:'search-result-cap'});
+    const label = labels.get(target);
+    if (!label || rows.has(site)) continue;
+    if (rows.size === cap) { capped = true; break; }
     const byteOff = Number(site - start);
-    rows.push({addr:site, byteOff, row:byteOff / 4, text:'bl ' + label});
+    rows.set(site, {addr:site, byteOff, row:byteOff / 4, text:mn + ' ' + label});
   }
-  return coverage.callsComplete ? paged(rows, page) : paged(rows, page, 'partial', {
+  // A fragment like "ld" can occur both in an instruction and in a name.
+  // Keep raw hits, deduplicate by site and apply pagination after the union.
+  if (filter.includeDecoder && typeof app.backend?.search === 'function') {
+    const decoded = await requestWithSignal(app.backend.search(query, options.onProgress), signal);
+    throwIfAborted(signal);
+    if (decoded?.unsupported && !rows.size) return unsupportedPage(null, page, decoded.unsupportedReason ?? 'search-kind-unsupported');
+    partial ||= !!(decoded?.cancelled || decoded?.unsupported);
+    capped ||= !!decoded?.capped;
+    for (const hit of decoded?.results || []) {
+      const site = addressOf(hit.addr);
+      if (site != null && site >= lower && site + 4n <= end && !rows.has(site)) rows.set(site, hit);
+    }
+  }
+  const hits = [...rows.values()].sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
+  if (capped || hits.length > cap) return paged(hits.slice(0, cap), page, 'truncated', {reason:'search-result-cap'});
+  return partial ? paged(hits, page, 'partial', {
     reason:program.queryIncompleteReason || 'program-analysis-incomplete',
-  });
+  }) : paged(hits, page);
 }
 
 function artifactVersions(app) {
@@ -3535,12 +3563,13 @@ export function createAppAnalysisQueryAdapter(app) {
         return paged(Array.isArray(value) ? value : value?.results || [], page, completenessOf(value));
       }
       if (query?.kind === 'asm' && typeof app?.ensureProgram === 'function' && supportsArm64SemanticAnalysis(architectureOf(app))) {
-        const match = namedCallOperand(query.query);
+        const match = instructionLabelQuery(query.query);
         const region = match && storeValue(app, 'regions')?.find(r => r.id === query.regionId);
         const from = addressOf(query.from ?? 0);
         if (region?.exec && region.vmAddr != null && region.size > 0n && region.size <= Number.MAX_SAFE_INTEGER
             && from != null && from >= 0n && from % 4n === 0n) {
-          return displayedCallPage(app, region, from, match, page, options);
+          const result = await displayedLabelPage(app, region, from, match, query, page, options);
+          if (result) return result;
         }
       }
       if (!query || typeof query !== 'object' || typeof app?.backend?.search !== 'function') return unsupported(null, 'typed-search-producer-unavailable');

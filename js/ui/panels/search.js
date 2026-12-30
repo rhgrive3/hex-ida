@@ -1,7 +1,7 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
-import { addrText, parseAddress, parseHexPattern, namedCallOperand } from '../../format.js';
+import { addrText, parseAddress, parseHexPattern, instructionLabelQuery } from '../../format.js';
 import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
@@ -855,7 +855,7 @@ export function showSearch(app, opts = {}) {
     try {
       // #10273: building the program index can advance the analysis epoch.
       // Take the search snapshot after that work, including on the first run.
-      if (kind === 'asm' && namedCallOperand(text) && targetRegions.some(r => r.exec)
+      if (kind === 'asm' && instructionLabelQuery(text) && targetRegions.some(r => r.exec)
           && /^arm64(?:e|_32)?$/i.test(app.store.get('architecture')) && app.ensureProgram) {
         await app.ensureProgram({ signal:controller.signal, priority:'user-visible' });
         if (controller.signal.aborted || !isCurrentBinary() || !sheet.root.isConnected) return;

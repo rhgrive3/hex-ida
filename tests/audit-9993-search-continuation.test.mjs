@@ -991,3 +991,58 @@ test('#10273: named BL text uses the displayed index, keeps scope, pagination an
   await adapter.search({}, {...query,query:'bl #0x3000'});
   assert.equal(rawCalls,1);
 });
+
+test('#10273: instruction text matches bare labels, annotations and display names before the cap', async () => {
+  const {installDemandDrivenAnalysis} = await import('../js/analysis/demand-driven-runtime.js');
+  const {ProgramIndex} = await import('../js/program.js');
+  const region = {id:'__text', exec:true, vmAddr:0x1000n, size:4096n};
+  const store = {get:k=>({regions:[region],architecture:'arm64'})[k]};
+  const names = new Map([[0x3000n,'_other_call'], [0x3004n,'_objc_msgSend'],
+    [0x3008n,'_ZN3Foo6renderEv'], [0x300cn,'-[Panel setTitle:]']]);
+  const symbols = {nameAt:addr => names.get(addr)};
+  const count = 1007;
+  const program = new ProgramIndex({
+    callFrom:BigUint64Array.from({length:count},(_,i)=>0x1000n+4n*BigInt(i)),
+    callTo:BigUint64Array.from([...Array(1001).fill(0x3000n),0x3004n,0x3004n,0x3004n,0x3008n,0x300cn,0x3004n]),
+    callKind:Uint8Array.from([...Array(1001).fill(0),0,2,0,0,0,1]),
+  },symbols,region);
+  const decoder = [];
+  const app = {symbols,store,ensureProgram:async()=>program,
+    backend:{gen:1,binaryId:'label-test',search:async q=>{decoder.push(q.query);return {results:[]};}}};
+  installDemandDrivenAnalysis(app);
+  const api=app.analysisQueries;
+  const search=async(query,from=0,page={limit:1000})=>api.search(await api.snapshot(),
+    {kind:'asm',query,regionId:region.id,from},page);
+  const rows=async (...args)=>(await search(...args)).value.map(r=>r.row);
+  for (const q of ['_objc_msgSend','objc_msgSend','OBJC_MSGsend','; _objc_msgSend','0x3004 ; _objc_msgSend']) {
+    assert.deepEqual(await rows(q), [1001,1003,1006],q);
+  }
+  for (const q of ['bl _objc_msgSend','BL  objc_msgSend','bl 0x3004 ; _objc_msgSend']) {
+    assert.deepEqual(await rows(q),[1001,1003],q);
+  }
+  assert.deepEqual(await rows('bl 0x3008 ; _objc_msgSend'),[]);
+  assert.deepEqual(await rows('b _objc_msgSend'),[1006]);
+  assert.deepEqual(await rows('objc_msgSend',4*1002,{limit:1,offset:1}),[1006]);
+  assert.deepEqual(await rows('Foo::render'),[1004]);
+  assert.deepEqual(await rows('_ZN3Foo6renderEv'),[1004]);
+  assert.deepEqual(await rows('bl -[Panel setTitle:]'),[1005]);
+  assert.deepEqual(await rows('setTitle:'),[1005]);
+  const capped = await search('_other_call');
+  assert.equal(capped.value.length,1000);
+  assert.equal(capped.completeness,'truncated');
+  assert.deepEqual(decoder,[]);
+  names.set(0x3004n, 'renamed_label');
+  assert.deepEqual(await rows('renamed_label'),[1001,1003,1006]);
+  assert.deepEqual(await rows('objc_msgSend'),[]);
+  const plain = ['bl','ret','bl #0x3004','x0','add','nop','add w8,w8,#1'];
+  for (const q of plain) await search(q);
+  assert.deepEqual(decoder,plain);
+  names.set(0x3004n, '_build');
+  app.backend.search=async()=>({results:[
+    {addr:0x1004n,row:1,text:'ldr w0, [x1]'},
+    {addr:0x1fa4n,row:1001,text:'bl 0x3004 ; _build'},
+  ]});
+  assert.deepEqual(await rows('ld'), [1,1001,1003,1006], 'keep raw matches and deduplicate annotated sites');
+  assert.deepEqual(await rows('ld',0,{offset:1,limit:2}),[1001,1003]);
+  assert.deepEqual(await rows('ld',4008),[1003,1006]);
+});

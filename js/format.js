@@ -232,8 +232,43 @@ export function mnemonicClass(mn) {
   return '';
 }
 
-// #10273: the instruction view prints the symbol in place of a BL address.
-// Keep numeric operands on the ordinary instruction-text search path.
-export function namedCallOperand(text) {
-  return /^bl\s+([a-z_$][\w.$:]*)$/i.exec(String(text ?? '').trim())?.[1] ?? null;
+/** Common ARM64 and x86-64 mnemonics that are also plausible on their own. */
+const MNEMONICS = new Set([
+  // ARM64
+  'ret', 'retaa', 'retab', 'nop', 'bl', 'blr', 'br', 'b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'svc', 'brk', 'udf',
+  'mov', 'movz', 'movk', 'movn', 'ldr', 'ldrb', 'ldrh', 'ldrsw', 'ldur', 'ldp', 'str', 'strb', 'strh', 'stur', 'stp',
+  'adrp', 'adr', 'add', 'adds', 'sub', 'subs', 'cmp', 'cmn', 'tst', 'and', 'ands', 'orr', 'eor', 'lsl', 'lsr', 'asr',
+  'mul', 'madd', 'msub', 'sdiv', 'udiv', 'csel', 'cset', 'csinc', 'ubfx', 'sbfx', 'bfi', 'paciasp', 'autiasp', 'bti',
+  // x86-64
+  'call', 'jmp', 'je', 'jne', 'jz', 'jnz', 'push', 'pop', 'lea', 'xor', 'test', 'syscall', 'int3', 'leave', 'endbr64',
+]);
+
+export function isCommonMnemonic(lowercase) {
+  return MNEMONICS.has(lowercase);
+}
+
+// #10273 (audit-9993-search-continuation): accept both "bl name" in
+// the listing and "bl 0x1234 ; name" in a copied result. Bare labels are
+// for instruction search only. Keep addresses, registers and flow mnemonics
+// on the ordinary decoder path, including when the symbol index is absent.
+export function instructionLabelQuery(text) {
+  const q = String(text ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const prefix = /^(bl|b) /.exec(q);
+  let label = prefix ? q.slice(prefix[0].length) : q;
+  const annotation = /^(?:#?0x([0-9a-f]{1,16}) *)?; */.exec(label);
+  if (annotation) label = label.slice(annotation[0].length);
+  if (!label || /[;\x00-\x1f]/.test(label)) return null;
+  if (!annotation && !prefix) {
+    // Standalone instructions should not rebuild the index or match
+    // unrelated names such as "address" when searching for "add".
+    if (isCommonMnemonic(label) || FLOW.has(label) || ARM64_CONDITIONAL_BRANCH.test(label)) return null;
+    if (/^(?:[xwqvsdhb]\d+|[xw]zr|sp|fp|lr|pc|s\d+_.*)$/i.test(label)) return null;
+    if (!/^[-+]\[/.test(label) && !/^[\p{L}_$][\p{L}\p{N}_$.:@]*$/u.test(label)) return null;
+  } else if (!annotation && !/^(?:[\p{L}_$]|[-+]\[)/u.test(label)) return null;
+  return {
+    mnemonic:prefix?.[1] ?? null, label,
+    target:annotation?.[1] ? BigInt('0x' + annotation[1]) : null,
+    // An unqualified word can also occur in a decoded mnemonic or operand.
+    includeDecoder:!prefix && !annotation && /^[a-z][a-z0-9.]*$/.test(label),
+  };
 }
