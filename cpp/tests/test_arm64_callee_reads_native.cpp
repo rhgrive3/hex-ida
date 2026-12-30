@@ -819,6 +819,32 @@ static void test_proven_leaf_contract() {
   CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, two_reg, 4u) == HEX_OK);
   (void)render_flags(kDisplay);
   CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+
+  // Positive 4: pure single-block scalar FP leaf (fadd d0, d0, d1; ret).
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t fadd_leaf[] = {0x1e612800u, kRet};
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, fadd_leaf, 2u) == HEX_OK);
+  (void)render_flags(kDisplay);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  // Negative control 3: non-display mode keeps FP proven_leaf inactive.
+  (void)render_flags(HEX_EMIT_FLAG_SOLE_RENDERER);
+  CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+
+  // Positive 5: direct tail-call B kTarget to a proven_leaf.
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t tail_caller[] = {
+      0xd28000e0u, // mov x0, #7
+      0xd2800121u, // mov x1, #9
+      0x140000feu, // b kTarget (+0x3f8 from word 2 = kVa + 0x400)
+  };
+  const uint32_t add_leaf_t[] = {0x8b010000u, kRet};
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, add_leaf_t, 2u) == HEX_OK);
+  CHECK(hex_engine_decompile_arm64(tail_caller, 3u, kVa, "ft", 2u, kDisplay) == HEX_OK);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
 }
 
 static void test_atomic_effects_and_known_stubs() {

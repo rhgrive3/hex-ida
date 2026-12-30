@@ -1415,16 +1415,16 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
     if (const auto* entry = ctx.lookup_call_proto(addr))
       ctx.call_protos[entry - ctx.call_protos].word_accessor = true;
   }
-  if (status == HEX_OK && !fp_width && fn.num_blocks == 1u && fn.terms[0].op == TERM_RET) {
-    bool pure_gp_leaf = true;
+  if (status == HEX_OK && fn.num_blocks == 1u && fn.terms[0].op == TERM_RET) {
+    bool pure_leaf = true;
     for (uint32_t i = 0u; i < n; ++i) {
       const auto& op = fn.dec[i];
       if ((op.rd >= 18u && op.rd < 31u) || (op.kind == DEC_NOP && words[i] != 0xd503201fu)) {
-        pure_gp_leaf = false;
+        pure_leaf = false;
         break;
       }
     }
-    if (pure_gp_leaf) mark_proven_leaf(status);
+    if (pure_leaf) mark_proven_leaf(status);
   }
   return status;
 }
