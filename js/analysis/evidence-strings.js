@@ -46,10 +46,16 @@ function characters(bytes) {
   try { return [...new TextDecoder('utf-8', { fatal:true, ignoreBOM:true }).decode(bytes)].length; } catch { return 0; } // not UTF-8
 }
 
-/** Index of the row that holds the address, -1 if none does. */
-function rowOf(rows, address) {
+/** How many of the ascending rows start before the address, or at it. */
+function startsUpTo(rows, address) {
   let lo = 0, hi = rows.length;
   while (lo < hi) { const mid = (lo + hi) >> 1; if (rows[mid].address <= address) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+/** Index of the row that holds the address, -1 if none does. */
+function rowOf(rows, address) {
+  const lo = startsUpTo(rows, address);
   return lo && address - rows[lo - 1].address < BigInt(rows[lo - 1].length) ? lo - 1 : -1;
 }
 
@@ -201,7 +207,7 @@ const known = new WeakMap();
  */
 async function bytesAt(read, check, places) {
   const out = places.map(() => /** @type {Uint8Array|null} */ (null));
-  const order = places.map((_, i) => i).sort((a, b) => (places[a].address < places[b].address ? -1 : 1));
+  const order = places.map((_, i) => i).sort((a, b) => (places[a].address < places[b].address ? -1 : places[a].address > places[b].address ? 1 : 0));
   const get = async (address, size) => {
     const bytes = (await read(address, size))?.bytes;
     check();
@@ -243,6 +249,19 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
   const targets = program?.refTo, kinds = program?.refKind, sites = program?.refFrom;
   if (!Array.isArray(rows) || !rows.length || !read || !(targets instanceof BigUint64Array) || !(kinds instanceof Uint8Array)
     || !(sites instanceof BigUint64Array) || !targets.length || kinds.length < targets.length || sites.length < targets.length) return rows;
+  // REG-EVIDENCE-STRINGS-READ (tests/evidence-strings.test.mjs): the lists that a
+  // question needs are complete before this step. One read that fails here must not
+  // take the whole answer away: the rows it was for stay as the index has them. The
+  // list is not kept then, so that the next question reads again.
+  let missed = false;
+  const readOrNone = async (address, length) => {
+    try { return await read(address, length); } catch (error) {
+      check();
+      if (error?.stale || error?.name === 'AbortError') throw error;
+      missed = true;
+      return null;
+    }
+  };
   const before = known.get(program);
   if (before?.rows === rows && before.count === rows.length) return /** @type {any} */ (before.value);
 
@@ -267,7 +286,7 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
   // the length of a text without an end mark.
   if (arm64) {
     const loads = used.filter(entry => entry.first < 0 && entry.last === entry.loaded && narrow(entry));
-    (await bytesAt(read, check, loads.map(entry => ({ address:entry.site, size:4 })))).forEach((bytes, i) => {
+    (await bytesAt(readOrNone, check, loads.map(entry => ({ address:entry.site, size:4 })))).forEach((bytes, i) => {
       if (bytes?.length === 4) loads[i].code = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
     });
     const runs = used.filter(entry => entry.most > entry.first && entry.first >= 0 && narrow(entry));
@@ -281,7 +300,7 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
     for (const { run } of uses) total.set(run, (total.get(run) ?? 0) + 1);
     uses = uses.filter(({ run }) => total.get(run) <= USES);
     uses.sort((a, b) => (a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
-    const code = await bytesAt(read, check, uses);
+    const code = await bytesAt(readOrNone, check, uses);
     const words = uses.map((use, i) => {
       const bytes = new Uint8Array(CODE);
       bytes.set(code[i] ?? []);
@@ -295,7 +314,7 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
       const start = Number(target - run.address);
       pools.get(run).set(start + ':' + lengths[i], [start, lengths[i]]);
     });
-    const texts = await bytesAt(read, check, [...pools.keys()].map(run => ({ address:run.address, size:run.length })));
+    const texts = await bytesAt(readOrNone, check, [...pools.keys()].map(run => ({ address:run.address, size:run.length })));
     [...pools].forEach(([run, parts], k) => {
       const bytes = texts[k];
       if (bytes?.length !== run.length) return;
@@ -305,7 +324,7 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
   }
 
   const single = used.filter(entry => !out.has(entry.index));
-  const windows = await bytesAt(read, check, single.map(({ address, length, first }) => {
+  const windows = await bytesAt(readOrNone, check, single.map(({ address, length, first }) => {
     // Only an address on a cell can be a table.
     const table = first >= 0 && (address + BigInt(first)) % 8n === 0n;
     return { address, size:table ? Math.max(length, first + TABLE) : length };
@@ -329,8 +348,8 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
   // the same bytes at the borders of the cells: those rows are parts of these.
   for (const [start, { index, row, cells }] of tables) {
     const end = start + BigInt(cells.length * 16);
-    let i = loose.findIndex(entry => entry.address >= start);
-    for (; i >= 0 && i < loose.length && loose[i].address < end; ++i) out.set(loose[i].index, []);
+    let i = startsUpTo(loose, start - 1n);
+    for (; i < loose.length && loose[i].address < end; ++i) out.set(loose[i].index, []);
     const texts = new Map(cells.filter(c => c.length).map(c => [show('utf-8', c), c.length]));
     out.set(index, [...texts].map(([text, byteLength]) => ({ ...row, addr:start, byteLength, text, oneOf:texts.size })));
   }
@@ -344,6 +363,6 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
       if (property) Object.defineProperty(value, key, property);
     }
   }
-  known.set(program, { rows, count, value });
+  if (!missed) known.set(program, { rows, count, value });
   return value;
 }

@@ -9,9 +9,6 @@ const REFS = 131072;          // references in one packet
 const ROWS = 65536;           // rows in one packet
 const USES = 16384;           // uses of pools in one packet
 
-/** @returns {never} */
-function invalid() { throw new Error('hex_evidence_strings: invalid result'); }
-
 /**
  * Where the program's references hit the rows.
  * @param {{ address:bigint, length:number }[]} rows ascending
@@ -77,17 +74,19 @@ export function textsAtWasm(places) {
       });
       const count = run(ptr, size, 1, rest.length, CELLS);
       if (count <= 0 || count > rest.length) return null;
-      return rest.slice(0, count).map((p, i) => {
+      const decisions = rest.slice(0, count).map((p, i) => {
         const at = i * ITEM, [kind, value, first, cells] = [56, 60, 64, 68].map(k => view.getUint32(at + k, true));
         const name = KINDS[kind];
-        if (!name || value >= p.length) invalid();
+        if (!name || value >= p.length) return null;
         if (name !== 'table') return { kind:name, start:value };
-        if (first + cells > CELLS) invalid();
+        if (first + cells > CELLS) return null;
         return { kind:name, start:value, cells:Array.from({ length:cells }, (_, k) => {
           const cell = rest.length * ITEM + (first + k) * CELL;
           return bytes.slice(cell + 1, cell + 1 + bytes[cell]);
         }) };
       });
+      // null: an answer that cannot be right, which is an engine that cannot be used (AUTO_WASM_REQUIRED).
+      return decisions.includes(null) ? null : decisions;
     });
     out.push(...done);
   }

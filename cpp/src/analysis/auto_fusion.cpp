@@ -724,7 +724,7 @@ bool finish_functions(double* p, unsigned n) {
   // of the list with its points for a saved key (11) or a label (16) and for the change
   // (14), p[15] the form that leads() in member_rank.cpp takes for the answer. The list
   // adds up texts of every kind: answers from its first row were right for 26 of 152
-  // questions about 82 programs with known functions, answers from the form for 40.
+  // questions about 82 programs with known functions, answers from the form for 39.
   // A key under which the program saves the value names it best.
   double pick=-1;
   if (p[0]<=1 && ties<2) {

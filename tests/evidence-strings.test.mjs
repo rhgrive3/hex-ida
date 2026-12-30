@@ -212,6 +212,25 @@ test('REG-EVIDENCE-STRINGS: rows of string sections, unused rows and unreadable 
   assert.equal((await evidenceStrings({ ...input, automatic:true })).length, 2);
 });
 
+test('REG-EVIDENCE-STRINGS-READ: a read that fails leaves its rows as they are and is tried again', async () => {
+  const s = new Section(), a = s.put(floats(1), 'score total\0'), c = s.put(new Uint8Array(40000), floats(1), 'coins total\0') + 40000n;
+  s.use(a + 4n).use(c + 4n);
+  const input = s.build(), broken = Object.assign(new Error('disk'), { code:'EIO' });
+  let failing = true;
+  const read = async (address, length) => { if (failing && address >= c) throw broken; return input.read(address, length); };
+  const list = automatic => evidenceStrings({ ...input, read, automatic, arm64:true });
+  for (const automatic of [true, false]) {
+    failing = true;
+    assert.deepEqual((await list(automatic)).map(row => row.text), ['score total', '?coins total']);
+    failing = false;
+    assert.deepEqual((await list(automatic)).map(row => row.text), ['score total', 'coins total']);
+    input.program = { ...input.program };
+  }
+  // A stopped or outdated request still ends.
+  for (const error of [new DOMException('stop', 'AbortError'), Object.assign(new Error('stale'), { stale:true })])
+    await assert.rejects(evidenceStrings({ ...input, program:{ ...input.program }, automatic:true, read:async () => { throw error; } }), error);
+});
+
 test('REG-EVIDENCE-STRINGS: a stopped request, a missing engine and a full packet', async () => {
   const s = new Section(), tables = [];
   for (let i = 0; i < 40; ++i) tables.push(s.put(swiftTable(Array.from({ length:250 }, (_, k) => `names${i}_${k}`))));
