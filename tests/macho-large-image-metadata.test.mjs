@@ -1246,6 +1246,43 @@ test('REG-T3-ACK-ORDER: registration delivery permutations with both worker tran
       assert.equal(backend.pending.size,0);
       for (const ahead of [false,true]) await assert.rejects(read(ahead),{ name:'StaleRequestError' });
     });
+    for (const rollback of [false,true]) await t.test('REG-COMMITTED-REMAP: outstanding confirmations at ' + (rollback ? 'rollback' : 'replacement commit'), async () => {
+      await backend.open(file);
+      const held = Promise.all([hold(legacy),hold(platform)]);
+      const registered = Promise.allSettled([backend.registerRegions(regions(0x4000n))]);
+      const [l,p] = await held;
+      const previous = backend._resolveRegionState();
+      const open = await stage();
+      await backend.registerRegions(regions(0x18000n));
+      const next = backend._resolveRegionState();
+      assert.notEqual(previous,next);
+      l.release();
+      await tick();
+      assert.equal(previous.confirmed.get('legacy'),1);
+      assert.equal(previous.pending,1);
+      assert.equal(backend.pending.has(p.id),true);
+      for (const ahead of [false,true]) await assert.rejects(read(ahead),{ name:'StaleRequestError' });
+      if (rollback) {
+        assert.equal(backend.cancel(open.reply.id),true);
+        assert.equal((await open.done)[0].status,'rejected');
+        assert.equal(backend._resolveRegionState(),previous);
+        assert.equal(backend.pending.has(p.id),true);
+        for (const ahead of [false,true]) await assert.rejects(read(ahead),{ name:'StaleRequestError' });
+        p.release();
+        assert.deepEqual(await registered,[{ status:'fulfilled', value:{ ok:true } }]);
+        assert.equal(previous.confirmed.get('platform'),1);
+      } else {
+        await commit(open);
+        assert.equal(backend._resolveRegionState(),next);
+        assert.equal(backend.pending.has(p.id),false);
+        p.release();
+        assert.equal((await registered)[0].reason?.name,'StaleRequestError');
+        assert.equal(previous.confirmed.has('platform'),false);
+      }
+      for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[104],rollback ? 92 : 91);
+      assert.equal(previous.pending,0);
+      assert.equal(backend.pending.size,0);
+    });
     for (const [name,failures,order] of orders) await t.test(name, async () => {
       await backend.open(file);
       await backend.registerRegions(regions(0x18000n));
@@ -1336,6 +1373,45 @@ test('REG-T3-ACK-ORDER: registration delivery permutations with both worker tran
         for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[104],91);
       }
     });
+  } finally {
+    backend.dispose();
+    await Promise.all([legacy.terminate(),platform.terminate()]);
+  }
+});
+
+test('REG-COMMITTED-REMAP: a truncated ELF cannot strand a pending Mach-O registration', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const { ProductNodeWorker } = await import('../tools/validation/public-benchmark/node-worker.mjs');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const binary = machoBytes(new Uint8Array(65536).fill(91));
+  binary[120] = 92;
+  const file = new File([binary],'committed.macho');
+  const badElf = new File([Uint8Array.of(0x7f,0x45,0x4c,0x46,2,1,1,0,...new Uint8Array(8))],'broken.elf');
+  const backend = new Backend();
+  const legacy = backend.legacyWorker = new ProductNodeWorker(new URL('../js/worker.js',import.meta.url));
+  const platform = backend.platformWorker = new ProductNodeWorker(new URL('../js/platform/worker.js',import.meta.url),{ type:'module' });
+  try {
+    await backend.open(file);
+    const epoch = backend.transportEpoch;
+    const read = ahead => backend.readAt(104n,ahead ? 65536 : 1,false,{ readAhead:ahead });
+    for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[0],91);
+    const regions = [backend.legacyInfo,backend.platformInfo].map(info => ({
+      ...info.slices[0].regions[0], fileOffset:16n, size:65536n,
+    }));
+    const registration = backend.registerRegions(regions);
+    const replacement = backend.open(badElf);
+    const [registered,opened] = await Promise.allSettled([registration,replacement]);
+    assert.equal(opened.status,'rejected');
+    assert.match(opened.reason.message,/read outside file/);
+    assert.equal(backend.file,file);
+    assert.equal(backend.transportEpoch,epoch);
+    assert.equal((await backend.call('readAt',{ addr:104n, len:1 })).bytes[0],92);
+    for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[0],92);
+    assert.deepEqual(registered,{ status:'fulfilled', value:{ ok:true } });
+    const map = backend._resolveRegionState();
+    assert.equal(map.pending,0);
+    for (const route of ['legacy','platform']) assert.equal(map.confirmed.get(route),map.generation);
+    assert.equal(backend.pending.size,0);
   } finally {
     backend.dispose();
     await Promise.all([legacy.terminate(),platform.terminate()]);
