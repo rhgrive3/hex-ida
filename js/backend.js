@@ -518,8 +518,11 @@ export class Backend {
   }
 
   _failWorker(name, error) {
+    // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs): a fatal
+    // from the timed-out port before platform ack belongs to that optional
+    // attempt. Only suppress the exact port, never its replacement.
     const optional = name === 'legacy' && this._opening?.optionalLegacy
-      && this._opening.participants.has(name);
+      && this._opening.participants.get(name)?.worker === this._legacyWorker;
     this._disposeWorker(name, error);
     this._rejectWorkerPending(name, error);
     if (!optional) this.onFatal?.(error.message);
@@ -530,11 +533,14 @@ export class Backend {
     if (!worker) return;
     if (this._committedWorkers.get(workerName) === worker) this._committedWorkers.set(workerName, null);
     const opening = this._opening;
-    if (opening?.participants.get(workerName)?.worker === worker) {
+    const participant = opening?.participants.get(workerName);
+    // REG-LATE-BRIDGE-ERROR: the 10 s timeout already rolled back this
+    // stage. A later crash must not repeat rollback or overwrite its cause.
+    if (participant?.worker === worker && !participant.inactive) {
       // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): replacement
       // after the platform reply invalidates the whole paired attempt.
       const failure = error || workerFailureError(workerName, null, 'Open participant disconnected.');
-      this._cancelWorker(worker, this.transportEpoch, 'rollback', opening.participants.get(workerName).id);
+      this._cancelWorker(worker, this.transportEpoch, 'rollback', participant.id);
       // REG-BRIDGE-LOSS (tests/audit-9993-backend.test.mjs): fatal
       // "legacy import failed" during ELF setup disables only the bridge.
       // Required participants still fail the transaction during settlement.
@@ -718,7 +724,11 @@ export class Backend {
     this._indexPaused = false;
     for (const [name, worker] of [['legacy', this._legacyWorker], ['platform', this._platformWorker]]) {
       const participant = opening?.participants.get(name);
-      if (!participant || participant.worker === worker) this._cancelWorker(worker, epoch, openOutcome, participant?.id);
+      // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs):
+      // a 10 s bridge timeout has already rolled back its exact stage.
+      if (!participant || (participant.worker === worker && !participant.inactive)) {
+        this._cancelWorker(worker, epoch, openOutcome, participant?.id);
+      }
     }
   }
 
@@ -751,7 +761,10 @@ export class Backend {
         const timeout = cancelledRequestError(name + ' open commit acknowledgement timed out after 10 seconds.');
         if (name !== 'legacy' || !opening.optionalLegacy || opening !== this._opening) throw timeout;
         opening.legacyFailure = timeout;
-        opening.participants.delete(name);
+        // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs):
+        // retain the timed-out port for error attribution only until the
+        // platform settles. It cannot publish or roll back a second time.
+        participant.inactive = true;
         this._cancelWorker(worker, this.transportEpoch, 'rollback', openRequestId);
         return;
       }
@@ -809,7 +822,9 @@ export class Backend {
     };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
-    this._resetPlatformPurge();
+    // REG-OPEN-PURGE (tests/audit-9993-backend.test.mjs): cleanup queued
+    // during parse must follow a superseding open to its settled epoch.
+    if (!superseded) this._resetPlatformPurge();
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const [id, pending] of [...this.pending.entries()]) {
@@ -1055,8 +1070,10 @@ export class Backend {
     }
     this._opening = null;
     this._committedWorkers.clear();
-    for (const [name, { worker, id, confirmed }] of opening.participants) {
-      if (!confirmed) continue;
+    for (const [name, { worker, id, confirmed, inactive }] of opening.participants) {
+      // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs):
+      // after a timeout, only the acknowledged ELF port gets releaseOpen.
+      if (inactive || !confirmed) continue;
       this._committedWorkers.set(name, worker);
       try { worker.postMessage({ t:'releaseOpen', epoch:openTransportEpoch, openRequestId:id }); }
       catch (error) { recordFallback('backend:release-open-snapshot', error); }
@@ -1094,6 +1111,9 @@ export class Backend {
         this.transportEpoch = opening.rollbackEpoch;
         this.setIndexPriority(false);
         this._opening = null;
+        // REG-OPEN-PURGE: a rejected parse must purge the restored epoch.
+        // Successful opens drain the same queue in advanceEpoch().
+        if (this._platformPurgePending) this._flushPlatformPurge();
       }
       throw openError;
     } finally {
@@ -2617,7 +2637,10 @@ export class Backend {
   }
 
   _flushPlatformPurge() {
-    if (this._platformBusy()) return;
+    // REG-OPEN-PURGE (tests/audit-9993-backend.test.mjs): the iPad
+    // parse reply can empty the RPC queue before commit. Wait for the
+    // transaction to settle so cleanup runs once on the accepted file.
+    if (this._opening || this._platformBusy()) return;
     this._platformPurgePending = false;
     if (!this._platformWorker || this.disposed) return this._resetPlatformPurge();
     const deferred = this._platformPurgeDeferred;
@@ -2645,7 +2668,9 @@ export class Backend {
     this._releaseDisassembly(this.uiSuspended ? cancelledRequestError('viewer suspended')
       : new Error('disassembly worker released for memory pressure'));
     this._scanPool?.onMemoryPressure();
-    if (this.memoryProfile && this._platformWorker && this._platformBusy()) {
+    // REG-OPEN-PURGE (tests/audit-9993-backend.test.mjs): even in
+    // the gap between parse and commit, coalesce cleanup until settlement.
+    if (this._platformWorker && (this._opening || (this.memoryProfile && this._platformBusy()))) {
       this._platformPurgePending = true;
       if (!this._platformPurgeDeferred) {
         let resolve, reject;

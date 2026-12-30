@@ -564,3 +564,17 @@ for (const sizes of [[8], [4,8], [4,4], [0,4]]) test('REG-LEGACY-ROW-SIZE: rejec
   assert.equal(reply.t, 'err');
   assert.match(reply.error, /invalid ARM64 instruction size/i);
 });
+
+test('REG-LEGACY-ZERO-COUNT: a four-byte decode with no ARM64 row reports its address', async () => {
+  const { request } = worker({ MCapstone:async () => ({
+    _malloc:() => 8, _free() {}, writeArrayToMemory() {},
+    getValue:() => 32, ccall:() => 0,
+  }) });
+  await request(open(1, 1, '1234'));
+  await request({ t:'setRegions', id:2, epoch:1, regions:[
+    { id:'text', fileOffset:0n, vmAddr:0x1234n, size:4n },
+  ] });
+  const reply = await request({ ...chunk(3, 1), regionId:'text', wantAsm:true });
+  assert.equal(reply.t, 'err');
+  assert.match(reply.error, /arm64.*0x1234/i);
+});

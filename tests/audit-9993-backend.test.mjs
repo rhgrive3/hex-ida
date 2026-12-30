@@ -861,12 +861,18 @@ for (const queued of [false,true]) for (const failed of [false,true]) {
   });
 }
 
-for (const scenario of ['optional ELF', 'optional ELF with later platform ack', 'required Mach-O']) test('REG-BRIDGE-TIMEOUT: missing legacy ack for ' + scenario, async t => {
+for (const [scenario, regression = 'REG-BRIDGE-TIMEOUT'] of [
+  ['optional ELF'], ['optional ELF with later platform ack'], ['required Mach-O'],
+  ['optional ELF with later fatal', 'REG-LATE-BRIDGE-ERROR'],
+]) test(regression + ': missing legacy ack for ' + scenario, async t => {
+  const lateError = scenario.endsWith('fatal');
   const optional = scenario.startsWith('optional');
   const later = scenario.includes('later');
   const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
   const key = 'backend:arm64-bridge-init', before = getFallbackCount(key);
   const { b, platform, legacy } = fixture(t);
+  const fatal = [];
+  b.onFatal = message => fatal.push(message);
   t.mock.timers.enable({ apis:['setTimeout'] });
   legacy.postMessage = m => legacy.sent.push(m);
   if (later) platform.postMessage = message => {
@@ -896,6 +902,7 @@ for (const scenario of ['optional ELF', 'optional ELF with later platform ack', 
     await tick();
     assert.equal(b.file, null);
     assert.deepEqual(outcomes(legacy, stage.epoch), ['commit','rollback']);
+    if (lateError) legacy.emit({ t:'fatal', error:'late legacy crash' });
     const ack = platform.sent.find(m => m.openOutcome === 'commit');
     platform.reply(ack, { openRequestId:parse.id });
   }
@@ -916,7 +923,56 @@ for (const scenario of ['optional ELF', 'optional ELF with later platform ack', 
   }
   assert.deepEqual(outcomes(legacy, stage.epoch), ['commit','rollback']);
   assert.equal(legacy.sent.find(m => m.openOutcome === 'rollback').openRequestId, stage.id);
+  assert.deepEqual(fatal, []);
+  assert.equal(legacy.sent.some(m => m.t === 'releaseOpen'), false);
   assert.equal(b.pending.size, 0);
   legacy.reply(commit, { openRequestId:stage.id });
   assert.equal(b.arm64Bridge, false);
 });
+
+for (const outcome of ['commit','rollback','superseded']) {
+  test('REG-OPEN-PURGE: iPad cleanup requested during parse waits for ' + outcome, async t => {
+    const b = new Backend({ navigator:{ userAgent:'iPad', maxTouchPoints:5 } });
+    const platform = b.platformWorker = new WorkerPort();
+    t.after(() => b.dispose());
+    assert.ok(b.memoryProfile);
+    const first = b.open({ size:8 });
+    platform.reply(platform.sent.find(m => m.t === 'open'), { formatId:'elf' });
+    await first;
+    const prior = b.transportEpoch;
+    platform.postMessage = m => platform.sent.push(m);
+    const purges = () => platform.sent.filter(m => m.t === 'cleanupMemory');
+    const start = () => observe(b.open(Uint8Array.of(0x7f,0x45,0x4c,0x46)));
+    let opening = start();
+    const cleanup = b.cleanupMemory();
+    const waited = observe(cleanup);
+    assert.equal(cleanup.requestId, null);
+    assert.equal(b.cleanupMemory(), cleanup);
+    assert.equal(purges().length, 0);
+    if (outcome === 'superseded') {
+      const stale = opening;
+      opening = start();
+      assert.equal((await stale).error.stale, true);
+    }
+    const parse = platform.sent.findLast(m => m.t === 'open');
+    if (outcome === 'rollback') {
+      platform.fail(parse, 'invalid ELF');
+      assert.match((await opening).error.message, /invalid ELF/);
+    } else {
+      platform.reply(parse, { formatId:'elf' });
+      await tick();
+      assert.equal(purges().length, 0);
+      const ack = platform.sent.findLast(m => m.openOutcome === 'commit');
+      assert.equal(ack.openRequestId, parse.id);
+      platform.reply(ack, { openRequestId:parse.id });
+      assert.ifError((await opening).error);
+    }
+    assert.equal(purges().length, 1);
+    const purge = purges()[0];
+    assert.equal(purge.epoch, outcome === 'rollback' ? prior : parse.epoch);
+    platform.reply(purge, { bytesCached:0 });
+    assert.deepEqual(await waited, { value:{ bytesCached:0 } });
+    assert.equal(b.pending.size, 0);
+    assert.equal(b._platformPurgeDeferred, null);
+  });
+}

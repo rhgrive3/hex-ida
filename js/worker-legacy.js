@@ -500,6 +500,9 @@ function disasm(u8, addr) {
         'cs_disasm', 'number',
         ['number', 'number', 'number', 'number', 'number', 'number'],
         [handle, cs.buf + done, whole - done, addr + BigInt(done), 0, cs.out]);
+      // REG-LEGACY-ZERO-COUNT (tests/audit-9993-legacy-worker.test.mjs):
+      // cs_disasm returning zero for four bytes at 0x1234 must report
+      // that address instead of publishing a successful .byte row.
       if (!count) throw new Error('Capstone could not decode arm64 at 0x' + (addr + BigInt(done)).toString(16));
       const base = M.getValue(cs.out, 'i32');
       let consumed = 0;
