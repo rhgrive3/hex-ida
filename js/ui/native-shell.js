@@ -20,7 +20,8 @@ import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { installSourceList } from './source-list.js';
-import { menu } from '../ui.js';
+import { copyText, menu } from '../ui.js';
+import { prettyName } from '../rtti.js';
 import { functionCountLabel, functionScopeText, getCanonicalCounts, growingNote, onFunctionIndexChange } from './canonical-counts.js';
 
 
@@ -106,11 +107,12 @@ export function installNativeShell(app, ui) {
   const insNote = h('p', 'nt-ins-note');
   const facts = h('dl', 'nt-ins-facts');
   const actions = h('div', 'nt-ins-actions');
+  const insBody = h('div', 'nt-ins-body');
   const inspector = h('aside', 'nt-inspector is-empty');
-  inspector.append(insName, insNote, facts, actions);
+  insBody.append(insName, insNote, facts, actions);
+  inspector.append(insBody);
   shell.append(inspector);
 
-  const text = (selector) => one(selector)?.textContent || '';
   // The address bar carries these out, for the line explained here: that line
   // may have scrolled away while the bar already names another one.
   const press = (name) => () => {
@@ -118,9 +120,9 @@ export function installNativeShell(app, ui) {
     if (!selected) {
       // Nothing is explained yet: the views still open for the line on top.
       if (name === 'pseudo') one('.addr-pseudo:not([hidden])')?.click();
-      else if (name === 'flow') openView('flow');
       return;
     }
+    if (name === 'copy') { openCopyMenu(); return; }
     one('.addrbar')?.dispatchEvent(new CustomEvent('hex:line-action', { detail: { action: name, address: BigInt('0x' + selected.addr) } }));
   };
   const action = (glyph, label, name) => {
@@ -133,38 +135,88 @@ export function installNativeShell(app, ui) {
     button.addEventListener('click', press(name));
     return button;
   };
+  const nameButton = (button, label) => {
+    button.querySelector('span').textContent = label;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  };
   let selected = null;
+  /** @type {(facts: { mnemonic: string, operands: string }) => string} */
+  const instructionText = ({ mnemonic, operands }) => `${mnemonic} ${operands}`.trim();
+  const openCopyMenu = () => {
+    const box = actions.querySelector('[data-action="copy"]').getBoundingClientRect();
+    const { addr, bytes, note } = selected;
+    const code = instructionText(selected);
+    menu([
+      ['0x' + addr, pick('アドレス', 'Address'), pick('アドレスをコピーしました', 'Address copied')],
+      [bytes, pick('バイト', 'Bytes'), pick('バイトをコピーしました', 'Bytes copied')],
+      [code, pick('命令', 'Instruction'), pick('命令をコピーしました', 'Instruction copied')],
+      [note, pick('説明', 'Explanation'), pick('説明をコピーしました', 'Explanation copied')],
+      [['0x' + addr, bytes, code, note].filter(Boolean).join('  '), pick('この行すべて', 'Whole line'), pick('この行をコピーしました', 'Line copied')],
+    ].filter(([value]) => value).map(([value, label, done]) => ({ label, action: () => copyText(value, done) })),
+    box.left + box.width / 2, box.top - 4);
+  };
+  /** One fact: its name, and the value as something to press. */
+  const fact = (name, ...values) => {
+    const row = h('div', 'nt-ins-fact');
+    const value = h('dd', 'mono');
+    value.append(...values);
+    row.append(h('dt', null, name), value);
+    return row;
+  };
+  const valueButton = (label, title, run) => {
+    const button = h('button', 'nt-ins-value', label);
+    button.type = 'button';
+    button.title = title;
+    button.setAttribute('aria-label', `${title}: ${label}`);
+    button.addEventListener('click', run);
+    return button;
+  };
+  const addressButton = (address, title) => {
+    const own = prettyName(app.symbols?.nameAt?.(address) || '');
+    const button = valueButton(own || '0x' + address.toString(16).toUpperCase(), title, () => lineAction('goto', address));
+    button.classList.add('is-jump');
+    return button;
+  };
   const showSelected = () => {
     if (shell.dataset.at === 'function') { showFunction(); return; }
     inspector.classList.remove('is-function');
-    for (const button of actions.children) button.hidden = ['copy', 'assembly'].includes(button.dataset.action);
+    for (const button of actions.children) {
+      button.hidden = ['assembly', 'flow'].includes(button.dataset.action);
+      if (button.dataset.action === 'copy') nameButton(button, pick('コピー', 'Copy')); // the function screen calls it otherwise
+    }
     inspector.classList.toggle('is-empty', !selected);
     if (!selected) {
       insName.textContent = '';
-      insNote.textContent = pick('命令未選択', 'No instruction selected');
+      insNote.textContent = pick('命令を選ぶと、意味と移動先をここで確認できます。', 'Select an instruction to see what it does and where it goes.');
       facts.replaceChildren();
       return;
     }
-    const { addr, bytes, mnemonic, operands, note } = selected;
+    const { addr, bytes, mnemonic, operands, note, comment, target, sources } = selected;
     const patch = actions.querySelector('[data-action="patch"]');
     if (patch) patch.hidden = !!one('.addr-patch')?.hasAttribute('hidden'); // ARM64 code only
     insName.replaceChildren(h('b', null, mnemonic), ' ', h('span', null, operands));
-    insNote.textContent = note;
-    facts.replaceChildren(...[
-      [pick('アドレス', 'Address'), '0x' + addr],
-      [pick('バイト', 'Bytes'), bytes],
-      [pick('区画', 'Section'), [text('.addr-region'), text('.addr-range')].filter(Boolean).join(' ')],
-    ].filter(([, value]) => value).flatMap(([key, value]) => [h('dt', null, key), h('dd', 'mono', value)]));
+    insNote.replaceChildren(...[comment && h('span', 'nt-ins-comment', comment), note].filter(Boolean));
+    const copy = (value, title, done) => valueButton(value, title, () => copyText(value, done));
+    facts.replaceChildren(
+      fact(pick('アドレス', 'Address'), copy('0x' + addr, pick('アドレスをコピー', 'Copy address'), pick('アドレスをコピーしました', 'Address copied'))),
+      ...(target ? [fact(target.jump ? pick('移動先', 'Goes to') : pick('参照先', 'Refers to'), addressButton(target.address, target.jump ? pick('移動先を開く', 'Open where it goes') : pick('参照先を開く', 'Open what it refers to')))] : []),
+      ...(sources.length ? [fact(pick('ここへ来る行', 'Reached from'), ...sources.slice(0, 2).map((address) => addressButton(address, pick('ジャンプ元を開く', 'Open the jump'))),
+        ...(sources.length > 2 ? [h('span', null, `+${sources.length - 2}`)] : []))] : []),
+      ...(bytes ? [fact(pick('バイト', 'Bytes'), copy(bytes, pick('バイトをコピー', 'Copy bytes'), pick('バイトをコピーしました', 'Bytes copied')))] : []),
+    );
   };
   const labelInspector = () => {
     inspector.setAttribute('aria-label', pick('選んだ命令', 'Selected instruction'));
     actions.replaceChildren(
       action('callers', pick('参照元', 'References'), 'xrefs'),
       action('patch', pick('書き換え', 'Patch'), 'patch'),
-      action('copy', pick('コピー', 'Copy'), 'copy'),
+      action('report', pick('メモ', 'Note'), 'comment'),
       action('code', pick('疑似C', 'Pseudo-C'), 'pseudo'),
+      action('copy', pick('コピー', 'Copy'), 'copy'),
       action('sections', pick('アセンブリ', 'Assembly'), 'assembly'),
       action('tree', pick('フロー', 'Flow'), 'flow'),
+      action('info', pick('詳細', 'Details'), 'detail'),
     );
     showSelected();
   };
@@ -180,16 +232,27 @@ export function installNativeShell(app, ui) {
       showSelected();
       return;
     }
+    // This runs on every frame of a scroll. Work out the rest only when the
+    // line itself, its note or the known names have changed.
     const next = {
       region: app.viewer.region,
-      addr: row.querySelector('.c-addr')?.textContent || '',
-      bytes: row.querySelector('.c-hex')?.textContent || '',
+      addr: row._addr || '',
+      bytes: row._hex || '',
       mnemonic: row._mn,
       operands: row._ops || '',
-      note: row._note || '',
+      written: row.classList.contains('has-comment') ? row._note || '' : '',
+      jumpEntry: row.classList.contains('jump-entry'),
+      gen: app.symbols?.gen,
     };
     if (selected && Object.keys(next).every((key) => next[key] === selected[key])) return;
-    selected = next;
+    const line = app.viewer.lineFacts(app.viewer.selectedRow);
+    selected = {
+      ...next,
+      note: line?.note || (next.written ? '' : row._note || ''),
+      comment: next.written,
+      target: line?.target || null,
+      sources: next.jumpEntry ? app.viewer.jumpsInto(app.viewer.selectedRow) : [],
+    };
     showSelected();
   };
 
@@ -214,12 +277,9 @@ export function installNativeShell(app, ui) {
     for (const button of actions.children) {
       const name = button.dataset.action;
       if (name === 'copy') {
-        const label = reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy');
-        button.querySelector('span').textContent = label;
-        button.setAttribute('aria-label', label);
-        button.title = label;
+        nameButton(button, reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy'));
       }
-      button.hidden = name === 'patch' || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
+      button.hidden = ['patch', 'comment', 'detail'].includes(name) || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
     }
     // REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): the pressed
     // line is marked in the code above. Repeating it here made the row grow

@@ -30,7 +30,10 @@
 }
 @media (any-pointer: coarse), (pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   :root {
-    --line-h: 44px !important;
+    /* REG-LISTING-DENSITY (tests/ui/listing-density.browser.mjs): a line of
+       code is text, not a button. At 44px an iPad showed 13 instructions and
+       mostly paper. The whole row is still the target, up to its neighbours. */
+    --line-h: 30px !important;
     --list-row-h: 44px;
     /* REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): keep
        virtual explorer row height aligned with the 44px touch buttons below
@@ -38,6 +41,9 @@
     --index-row-h: 44px;
     --nt-bar-h: 48px;
   }
+  :root.size-s { --line-h: 28px !important; }
+  :root.size-l { --line-h: 34px !important; }
+  :root.size-xl { --line-h: 38px !important; }
   .product-ui-ready :is(.app, .sheet, .menu, .dialog, .hex-popover, .hex-modal, .hex-drawer)
   :is(button, [role="button"], summary, .tappable, .ui-command-result, .ui-command-center, .ui-nav-item,
       input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"]), textarea, select):not(.ui-explorer-more.is-auto) {

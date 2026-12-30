@@ -1021,7 +1021,7 @@ function renderDetail(app, sheet, root, d, row, region) {
   const sliceRelocs = activeSlice?.info?.relocations || null;
   const isRelocatableObject = activeSlice?.info?.filetype === 1 || app.viewer?._isRelocatableObject === true;
   const ctx = {
-    symbolFor: (a) => sym.nameAt(a),
+    symbolFor: (a) => { const name = sym.nameAt(a); return name ? prettyName(name) : name; },
     gen: sym.gen,
     prev: prevRow(app, row),
     next: null,
@@ -1082,282 +1082,235 @@ function renderDetail(app, sheet, root, d, row, region) {
   const caption = canAsm && !d.patched ? variableInstructionNote(architecture, d.decoded) : '';
   const e = canExplain ? explain(mn, ops, d.address, ctx) : caption ? { title:caption } : null;
 
-  /* 見出し: アドレスと、関数の中の位置 */
+  /*
+   * REG-DETAIL-ORDER (tests/ui/line-inspector.browser.mjs): one thing after the
+   * other. What the line says, where it leads, what can be done with it. The
+   * reference part (operands, terms, bits, file offset) waits in two closed
+   * sections: open, they used to push every action below the first screen.
+   */
   const head = el('div', 'det-head');
-  head.append(el('div', 'det-addr mono', addrHex(d.address)));
-  const label = sym.functionCount ? prettyName(sym.label(d.address)) : null;
-  if (label) head.append(el('div', 'det-fn', label));
-  root.append(head);
-
-  /* 命令そのもの */
   const insn = el('div', 'det-insn mono');
   insn.append(el('b', null, mn));
   if (ops) insn.append(document.createTextNode(' ' + ops));
-  root.append(insn);
+  head.append(insn);
+  if (e) {
+    head.append(el('p', 'det-title', e.title));
+    if (e.summary && e.summary !== e.title) head.append(el('p', 'det-summary', e.summary));
+    if (e.pseudo) head.append(el('div', 'det-pseudo mono', e.pseudo));
+  }
+  const label = sym.functionCount ? prettyName(sym.label(d.address)) : null;
+  const at = el('div', 'det-at');
+  at.append(el('span', 'mono', addrHex(d.address)));
+  if (label) at.append(el('span', 'det-fn', label));
+  head.append(at);
+  root.append(head);
 
-  /* 自分で書いたメモ。書いたものが見えないと、書く意味がない。 */
   const memo = app.notes ? app.notes.comment(d.address) : null;
   if (memo) {
     const mb = block(pick('あなたのメモ', 'Your note'));
     mb.append(para(memo));
     root.append(mb);
   }
-  {
-    const l = list();
-    l.append(tapRow(memo ? pick('メモを書き直す', 'Edit note') : pick('この行にメモを書く', 'Add a note'), {
-      sub: pick('あとで見返したときに、思い出せるようにしておきます',
-        'So you can remember what you worked out'),
-      onTap: () => showComment(app, d.address),
-    }));
-    l.append(tapRow(d.patched ? pick('この行のパッチを書き直す', 'Re-edit this patch') : pick('この命令を書き換える（パッチ）', 'Patch this instruction'), {
-      sub: pick('コードの行の上でそのまま書けます。元のファイルには書き込みません', 'Edit right on the code line. The original file is never modified'),
+
+  /* 飛び先・指し先 */
+  const resolveNavigableRegion = (targetAddr) => {
+    const regions = app.store?.get?.('regions') || [];
+    const fromRegions = fileBackedRegionForAddress(regions, targetAddr);
+    if (fromRegions) return fromRegions;
+    if (typeof app.regionForAddress === 'function') {
+      const reg = app.regionForAddress(targetAddr);
+      if (regionHasFileBackedBytesAt(reg, targetAddr)) return reg;
+    }
+    return null;
+  };
+  const targetBlock = (title, target, reachable) => {
+    const part = block(title);
+    part.classList.add('det-target');
+    const name = sym.nameAt(target);
+    const ul = list();
+    ul.append(tapRow(name ? prettyName(name) : addrHex(target), {
+      sub: name ? addrHex(target) : null,
+      right: reachable ? null : pick('参照元を見る', 'Show xrefs'),
       onTap: () => {
-        const arch = String(app.store.get('architecture') || '').toLowerCase();
-        if (canAsm && (arch === 'arm64' || arch === 'arm64e')) { sheet.close(); inlinePatchRow(app, row); return; }
-        showPatchEditor(app, d.address, { mnemonic: mn, operands: ops, address: d.address });
+        sheet.close();
+        if (reachable) app.goToAddress(target, { announce: true });
+        else showXrefs(app, target);
       },
     }));
-    if (canAsm && (architecture === 'arm64' || architecture === 'arm64e') && !d.patched) {
-      const insnObj = { mnemonic: mn, operands: ops, address: d.address };
-      const mnLow = String(mn || '').toLowerCase();
-      const isCond = /^b\.\w+$/.test(mnLow) || mnLow === 'cbz' || mnLow === 'cbnz' || mnLow === 'tbz' || mnLow === 'tbnz';
-      if (isCond) {
-        l.append(tapRow(pick('分岐条件を反対にする', 'Branch: invert'), {
-          shortcut: 'Shift+I',
-          onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'invert', insnObj); },
-        }));
-      }
-      l.append(tapRow(pick('この命令を無効化（nop）', 'Convert to nop'), {
-        shortcut: 'Shift+N',
-        onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'nop', insnObj); },
-      }));
+    part.append(ul);
+    root.append(part);
+    return part;
+  };
+  if (e?.target != null) {
+    const isControlFlow = isBranch(mn) || isCall(mn);
+    const regions = app.store?.get?.('regions') || [];
+    const isZerofillOrUnmapped = !isControlFlow && regions.length > 0 && !resolveNavigableRegion(e.target);
+    const part = targetBlock(isControlFlow ? t('detail.target') : pick('指しているアドレス', 'Address built'), e.target, !isZerofillOrUnmapped);
+    // その先に文字列があれば見せる（初心者にいちばん効く）
+    if (!isControlFlow && !isZerofillOrUnmapped) {
+      app.backend.readAt(e.target, 160, true).then((got) => {
+        if (!got.found || !got.text) return;
+        const text = block(t('detail.string'));
+        text.append(el('div', 'det-string', '"' + got.text + '"'));
+        root.insertBefore(text, part.nextSibling);
+      }).catch(() => {});
     }
-    l.append(tapRow(pick('関数に名前を付ける', 'Rename function'), {
-      shortcut: 'N',
-      onTap: () => { sheet.close(); showRename(app, functionStartOf(app, d.address)); },
-    }));
-    if (app.bookmarks) {
-      const hasBm = !!app.bookmarks.has?.(d.address);
-      l.append(tapRow(
-        hasBm ? pick('ブックマークを解除', 'Remove bookmark') : pick('このアドレスをブックマーク', 'Bookmark this address'),
-        {
-          shortcut: 'B',
-          onTap: () => {
-            const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
-            const added = app.bookmarks.toggle?.(d.address, { name: bmName });
-            app.updateChrome?.();
-            toast(added ? pick('ブックマークに追加しました', 'Bookmark added') : pick('ブックマークを解除しました', 'Bookmark removed'));
-            sheet.close();
-          },
-        },
-      ));
-    }
-    root.append(l);
+  } else if (e?.dataTarget != null) {
+    // REG-ARM64-ADRP-MEM-NAME (PR #10074 U18): adrp+ldr/str resolved the accessed
+    // global; navigate only when target lies within a mapped region's file-backed
+    // bytes, otherwise fall back to xrefs (covers .bss and zerofill tails).
+    targetBlock(pick('読み書きしている場所', 'Memory accessed'), e.dataTarget, !!resolveNavigableRegion(e.dataTarget));
   }
 
-  /*
-   * ARM64 → 処理 → 関数 → 機能 と、逆向きに辿れるようにする。
-   * 解析済みの関数を見ているときだけ出る（ここで解析は始めない）。
-   */
+  /* この行を直す */
+  const edit = block(pick('この行', 'This line'));
+  const editRows = list();
+  editRows.append(tapRow(memo ? pick('メモを書き直す', 'Edit note') : pick('メモを書く', 'Add a note'), {
+    onTap: () => showComment(app, d.address),
+  }));
+  editRows.append(tapRow(d.patched ? pick('書き換えを直す', 'Re-edit this patch') : pick('命令を書き換える', 'Patch this instruction'), {
+    sub: pick('元のファイルは変わりません', 'The original file is never modified'),
+    onTap: () => {
+      if (canAsm && (architecture === 'arm64' || architecture === 'arm64e')) { sheet.close(); inlinePatchRow(app, row); return; }
+      showPatchEditor(app, d.address, { mnemonic: mn, operands: ops, address: d.address });
+    },
+  }));
+  if (canAsm && (architecture === 'arm64' || architecture === 'arm64e') && !d.patched) {
+    const insnObj = { mnemonic: mn, operands: ops, address: d.address };
+    const mnLow = String(mn || '').toLowerCase();
+    const isCond = /^b\.\w+$/.test(mnLow) || mnLow === 'cbz' || mnLow === 'cbnz' || mnLow === 'tbz' || mnLow === 'tbnz';
+    if (isCond) {
+      editRows.append(tapRow(pick('分岐条件を反対にする', 'Branch: invert'), {
+        shortcut: 'Shift+I',
+        onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'invert', insnObj); },
+      }));
+    }
+    editRows.append(tapRow(pick('この命令を無効化（nop）', 'Convert to nop'), {
+      shortcut: 'Shift+N',
+      onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'nop', insnObj); },
+    }));
+  }
+  if (app.bookmarks) {
+    const hasBm = !!app.bookmarks.has?.(d.address);
+    editRows.append(tapRow(
+      hasBm ? pick('ブックマークを解除', 'Remove bookmark') : pick('このアドレスをブックマーク', 'Bookmark this address'),
+      {
+        shortcut: 'B',
+        onTap: () => {
+          const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
+          const added = app.bookmarks.toggle?.(d.address, { name: bmName });
+          app.updateChrome?.();
+          toast(added ? pick('ブックマークに追加しました', 'Bookmark added') : pick('ブックマークを解除しました', 'Bookmark removed'));
+          sheet.close();
+        },
+      },
+    ));
+  }
+  editRows.append(tapRow(t('detail.selectRows'), { onTap: () => { sheet.close(); app.startSelection(row); } }));
+  edit.append(editRows);
+  root.append(edit);
+
+  /* 調べる: この行 → 処理 → 関数。解析済みのものだけを出し、ここで解析は始めない。 */
+  const study = block(pick('調べる', 'Look further'));
+  const studyRows = list();
+  studyRows.append(tapRow(t('detail.findRefs'), { shortcut: 'X', onTap: () => { sheet.close(); showXrefs(app, d.address); } }));
   const sb = (region && canExplain) ? semanticBlockAt(app, row) : null;
   if (sb) {
-    const bb = block(pick('この行が属する処理', 'The step this line belongs to'));
-    bb.append(el('div', 'det-title', blockHeading(sb)));
-    const first = blockSummary(sb, app.semantic.model)[0];
-    if (first) bb.append(para(first));
-    const bul = list();
-    bul.append(tapRow(pick('この処理の詳細を見る', 'Open this step'), {
-      sub: pick('処理 → 関数 → 呼び出し元、と辿れます', 'step → function → callers'),
+    studyRows.append(tapRow(pick('この行が属する処理', 'The step this line belongs to'), {
+      sub: [blockHeading(sb), blockSummary(sb, app.semantic.model)[0]].filter(Boolean).join('\n'),
       onTap: () => { sheet.close(); showBlockDetail(app, app.semantic.model, sb, region); },
     }));
-    bb.append(bul);
-    root.append(bb);
   }
-
-  if (e) {
-    /* ひとことで */
-    const b1 = block(t('detail.what'));
-    b1.append(el('div', 'det-title', e.title));
-    if (e.summary) b1.append(para(e.summary));
-    if (e.category) {
-      const badge = el('span', 'cat-badge cat-' + e.category, categoryLabel(e.category));
-      b1.append(badge);
-    }
-    root.append(b1);
-
-    /* 式で書くと */
-    if (e.pseudo) {
-      const b2 = block(t('detail.pseudo'));
-      b2.append(codeBlock(e.pseudo));
-      root.append(b2);
-    }
-
-    /* くわしく */
-    if (e.detail && e.detail.length) {
-      const b3 = block(t('detail.detail'));
-      for (const line of e.detail) b3.append(para(line));
-      root.append(b3);
-    }
-
-    /* 部品の意味 */
-    const notes = canExplain ? operandNotes(mn, ops) : [];
-    if (notes.length) {
-      const b4 = block(t('detail.operands'));
-      const ul = list();
-      for (const n of notes) {
-        if (!n.text) continue;
-        ul.append(kvRow(n.name, '', n.text));
-      }
-      b4.append(ul);
-      root.append(b4);
-    }
-
-    /* 飛び先・指し先 */
-    const resolveNavigableRegion = (targetAddr) => {
-      const regions = app.store?.get?.('regions') || [];
-      const fromRegions = fileBackedRegionForAddress(regions, targetAddr);
-      if (fromRegions) return fromRegions;
-      if (typeof app.regionForAddress === 'function') {
-        const reg = app.regionForAddress(targetAddr);
-        if (regionHasFileBackedBytesAt(reg, targetAddr)) return reg;
-      }
-      return null;
-    };
-    if (e.target != null) {
-      const isControlFlow = isBranch(mn) || isCall(mn);
-      const regions = app.store?.get?.('regions') || [];
-      const isZerofillOrUnmapped = !isControlFlow && regions.length > 0 && !resolveNavigableRegion(e.target);
-      const b5 = block(isControlFlow ? t('detail.target') : pick('指しているアドレス', 'Address built'));
-      const name = sym.nameAt(e.target);
-      const btn = tapRow(name || addrHex(e.target), {
-        sub: (name ? addrHex(e.target) + '  ·  ' : '') + (isZerofillOrUnmapped ? pick('参照元を見る', 'Show xrefs') : t('detail.targetTap')),
-        onTap: () => {
-          sheet.close();
-          if (isZerofillOrUnmapped) showXrefs(app, e.target);
-          else app.goToAddress(e.target, { announce: true });
-        },
-      });
-      const ul = list();
-      ul.append(btn);
-      b5.append(ul);
-      root.append(b5);
-
-      // その先に文字列があれば見せる（初心者にいちばん効く）
-      if (!isControlFlow && !isZerofillOrUnmapped) {
-        app.backend.readAt(e.target, 160, true).then((got) => {
-          if (!got.found || !got.text) return;
-          const b6 = block(t('detail.string'));
-          b6.append(el('div', 'det-string', '"' + got.text + '"'));
-          b6.append(para(pick(
-            'このアドレスには、読める文字列が置かれています。この命令は、その文字列の場所を用意しているところです。',
-            'A readable string sits at that address; this instruction is setting up a pointer to it.')));
-          root.insertBefore(b6, b5.nextSibling);
-        }).catch(() => {});
-      }
-    } else if (e.dataTarget != null) {
-      // REG-ARM64-ADRP-MEM-NAME (PR #10074 U18): adrp+ldr/str resolved the accessed
-      // global; navigate only when target lies within a mapped region's file-backed
-      // bytes, otherwise fall back to xrefs (covers .bss and zerofill tails).
-      const b5 = block(pick('読み書きしている場所', 'Memory accessed'));
-      const name = sym.nameAt(e.dataTarget);
-      const isZerofillOrUnmapped = !resolveNavigableRegion(e.dataTarget);
-      const ul = list();
-      ul.append(tapRow(name || addrHex(e.dataTarget), {
-        sub: (name ? addrHex(e.dataTarget) + '  ·  ' : '') + (isZerofillOrUnmapped ? pick('参照元を見る', 'Show xrefs') : t('detail.targetTap')),
-        onTap: () => {
-          sheet.close();
-          if (isZerofillOrUnmapped) showXrefs(app, e.dataTarget);
-          else app.goToAddress(e.dataTarget, { announce: true });
-        },
-      }));
-      b5.append(ul);
-      root.append(b5);
-    }
-  }
-
-  /* バイトの中身 */
-  if (d.bytes) {
-    const b = block(t('detail.bytes'));
-    b.append(bigValue(d.bytes, () => copyText(d.bytes, t('toast.copyHex'))));
-    const word = canExplain ? wordValue(d.bytes) : null;
-    if (word != null) {
-      b.append(para(t('detail.bytesHelp', {
-        stored: d.bytes,
-        value: '0x' + word.toString(16).toUpperCase().padStart(8, '0'),
-      })));
-      const bits = word.toString(2).padStart(32, '0');
-      const grouped = bits.replace(/(.{8})(?=.)/g, '$1 ');
-      const b7 = block(t('detail.binary'));
-      b7.append(codeBlock(grouped));
-      b7.append(para(pick(
-        'この 32 個の 0 と 1 が、命令の種類・使うレジスタ・数値に区切られています。' +
-        'どのビットが何を意味するかは命令ごとに決まっていて、CPU はそれを読み取って動きます。',
-        'These 32 bits encode the operation, the registers and the immediate value.')));
-      b.append(b7);
-    }
-    root.append(b);
-  }
-
-  /* 場所 */
-  if (region) {
-    const off = region.fileOffset + (d.address - region.vmAddr);
-    const b = block(t('detail.where'));
-    b.append(para(t('detail.whereText', {
-      region: region.name,
-      offset: addrHex(off),
-      row: (row + 1).toLocaleString(),
-    })));
-    root.append(b);
-  }
-
-  /* 用語 */
-  if (e && e.terms && e.terms.length) {
-    const uniq = [];
-    for (const id of e.terms) if (GLOSSARY[id] && !uniq.includes(id)) uniq.push(id);
-    if (uniq.length) {
-      const b = block(t('detail.terms'));
-      const chips = termChips(uniq, (id) => GLOSSARY[id].term, (id) => showTerm(app, id));
-      if (chips) b.append(chips);
-      root.append(b);
-    }
-  }
-
-  /* できること */
-  const actions = el('div', 'detail-actions');
-  const asmText = ((mn || '') + ' ' + (ops || '')).trim();
-  actions.append(
-    button(t('detail.copyAddress'), 'chip', () => copyText(addrHex(d.address), t('toast.copyAddress'))),
-    button(t('detail.copyHex'), 'chip', () => copyText(d.bytes || '', t('toast.copyHex'))),
-    button(t('detail.copyAsm'), 'chip', () => copyText(asmText, t('toast.copyAsm'))));
-  if (e) {
-    actions.append(button(t('detail.copyExplain'), 'chip', () => {
-      const text = [addrHex(d.address), asmText, e.title, e.summary, e.pseudo, ...(e.detail || [])]
-        .filter(Boolean).join('\n');
-      copyText(text, t('toast.copyExplain'));
-    }));
-  }
-  actions.append(
-    button(t('detail.findRefs'), 'chip', () => { sheet.close(); showXrefs(app, d.address); }),
-    button(t('detail.selectRows'), 'chip', () => { sheet.close(); app.startSelection(row); }));
   if (canAsm) {
-    actions.append(button(t('detail.showFunction'), 'chip', () => {
-      sheet.close(); showFunctionSummary(app, row);
-    }));
-    actions.append(button(pick('この関数を調べる', 'Investigate this function'), 'chip', () => {
-      sheet.close(); showFunctionReport(app, functionStartOf(app, d.address), app.lastGoal);
-    }));
     // 解析済みの関数の中の行なら、その値がこのあとどこへ行くかまで辿れる
     if (canExplain && app.semantic && app.semantic.regionId === (region && region.id) &&
         app.semantic.model?.blockOfRow?.(row)) {
-      actions.append(button(pick('この値の行き先を追う', 'Follow this value'), 'chip', () => {
-        sheet.close(); showValueFlow(app, app.semantic.model, row, region);
+      studyRows.append(tapRow(pick('この値の行き先を追う', 'Follow this value'), {
+        onTap: () => { sheet.close(); showValueFlow(app, app.semantic.model, row, region); },
       }));
     }
+    studyRows.append(tapRow(t('detail.showFunction'), { onTap: () => { sheet.close(); showFunctionSummary(app, row); } }));
+    studyRows.append(tapRow(pick('この関数を調べる', 'Investigate this function'), {
+      onTap: () => { sheet.close(); showFunctionReport(app, functionStartOf(app, d.address), app.lastGoal); },
+    }));
   }
-  actions.append(button(pick('アドレスの対応', 'Address mapping'), 'chip', () => {
-    showAddressInfo(app, d.address);
+  studyRows.append(tapRow(pick('関数に名前を付ける', 'Rename function'), {
+    shortcut: 'N',
+    onTap: () => { sheet.close(); showRename(app, functionStartOf(app, d.address)); },
   }));
-  root.append(actions);
+  study.append(studyRows);
+  root.append(study);
+
+  /* コピー */
+  const copy = block(pick('コピー', 'Copy'));
+  const copies = el('div', 'det-copies');
+  const asmText = ((mn || '') + ' ' + (ops || '')).trim();
+  const copyButton = (name, value, done) => copies.append(button(name, 'ui-secondary-action', () => copyText(value, done)));
+  copyButton(pick('アドレス', 'Address'), addrHex(d.address), t('toast.copyAddress'));
+  if (d.bytes) copyButton(pick('バイト', 'Bytes'), d.bytes, t('toast.copyHex'));
+  copyButton(pick('命令', 'Instruction'), asmText, t('toast.copyAsm'));
+  if (e) {
+    copyButton(pick('説明', 'Explanation'), [addrHex(d.address), asmText, e.title, e.summary, e.pseudo, ...(e.detail || [])]
+      .filter(Boolean).join('\n'), t('toast.copyExplain'));
+  }
+  copy.append(copies);
+  root.append(copy);
+
+  /* 読みたい人だけが開く部分 */
+  const section = (title, ...parts) => {
+    const box = el('details', 'det-more');
+    box.append(el('summary', null, title), ...parts);
+    root.append(box);
+  };
+  const notes = canExplain ? operandNotes(mn, ops).filter((n) => n.text) : [];
+  const terms = [...new Set(e?.terms || [])].filter((id) => GLOSSARY[id]);
+  const reading = [];
+  for (const line of e?.detail || []) reading.push(para(line));
+  if (notes.length) {
+    const b4 = block(t('detail.operands'));
+    const ul = list();
+    for (const n of notes) ul.append(kvRow(n.name, '', n.text));
+    b4.append(ul);
+    reading.push(b4);
+  }
+  if (terms.length) {
+    const b = block(t('detail.terms'));
+    const chips = termChips(terms, (id) => GLOSSARY[id].term, (id) => showTerm(app, id));
+    if (chips) b.append(chips);
+    reading.push(b);
+  }
+  if (reading.length) section(pick('くわしい説明', 'Full explanation'), ...reading);
+
+  const facts = [];
+  if (d.bytes) {
+    facts.push(bigValue(d.bytes, () => copyText(d.bytes, t('toast.copyHex'))));
+    const word = canExplain ? wordValue(d.bytes) : null;
+    if (word != null) {
+      facts.push(para(t('detail.bytesHelp', {
+        stored: d.bytes,
+        value: '0x' + word.toString(16).toUpperCase().padStart(8, '0'),
+      })));
+      const bits = block(t('detail.binary'));
+      bits.append(codeBlock(word.toString(2).padStart(32, '0').replace(/(.{8})(?=.)/g, '$1 ')));
+      bits.append(para(pick(
+        '命令の種類、使うレジスタ、数値が、この 32 桁に区切って入っています。',
+        'These 32 bits encode the operation, the registers and the immediate value.')));
+      facts.push(bits);
+    }
+  }
+  if (region) {
+    const where = block(t('detail.where'));
+    where.append(para(t('detail.whereText', {
+      region: region.name,
+      offset: addrHex(region.fileOffset + (d.address - region.vmAddr)),
+      row: (row + 1).toLocaleString(),
+    })));
+    facts.push(where);
+  }
+  const mapping = list();
+  mapping.append(tapRow(pick('アドレスの対応', 'Address mapping'), { onTap: () => showAddressInfo(app, d.address) }));
+  facts.push(mapping);
+  section(pick('バイトと場所', 'Bytes and location'), ...facts);
 }
 
 function prevRow(app, row) {

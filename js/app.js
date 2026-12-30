@@ -1522,40 +1522,27 @@ export class App {
 
   /*
    * Selecting a row only selects it: the address bar, 疑似C, 参照元 and
-   * 書き換え then act on it without a sheet in the way. The detail
-   * 「この 1 行の意味」 opens on a second click/tap on the selected row, on
-   * Enter, or from the row's menu. The first selection shows a one-time hint.
+   * 書き換え then act on it without a sheet in the way. The pane below the
+   * code explains the line and has 詳細 as a button; a second click/tap on
+   * the row, Enter and the row's menu open the same sheet. There is no hint
+   * about the second tap any more: it covered the pane it talked about.
    */
   onSelectRow(row) {
     this.store.set({ selectedRow: row });
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
-    // Switching to hex also selects a row. Save the one-time instruction
-    // hint for an actual instruction, leaving the final hex rows visible.
-    if (row != null && row >= 0 && this.viewer?.mode !== 'hex') this._maybeShowRowDetailHint();
   }
 
-  openRowDetail(row) {
+  openRowDetail(row, { now = false } = {}) {
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
     if (row == null || row < 0) return;
     // マウスのときは少しだけ待つ。ダブルクリック（分岐先へ移動）なら説明画面は出さない。
-    if (this.viewer?.lastPointerType === 'mouse') {
+    if (!now && this.viewer?.lastPointerType === 'mouse') {
       this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260); // clock-ok: waits out a double-click before opening the row detail (UI only)
       return;
     }
     showDetail(this, row);
-  }
-
-  _maybeShowRowDetailHint() {
-    if (this._rowDetailHintShown || this.prefs?.rowDetailHintSeen) return;
-    this._rowDetailHintShown = true;
-    if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.('rowDetailHintSeen'); }
-    const pointer = this.viewer?.lastPointerType;
-    const touch = pointer ? pointer !== 'mouse' : globalThis.matchMedia?.('(pointer: coarse)')?.matches;
-    toast(touch
-      ? pick('再タップで命令の詳細を表示', 'Tap the line again to see what it does')
-      : pick('もう一度クリックすると命令の詳細を表示します。', 'Click the line again (or press Enter) to see what it does'));
   }
 
   /* ── 範囲選択 ─────────────────────────────────────────────── */
