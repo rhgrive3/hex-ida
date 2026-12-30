@@ -95,6 +95,8 @@ async function open(browser, size, colorScheme) {
   await page.waitForTimeout(600);
   await openSourceList(page);
   await page.locator('.ui-function-list-row').first().waitFor();
+  // The pixels beside the sidebar are compared: background work, which writes its counts there, has to be over.
+  await page.waitForFunction(() => document.querySelector('.auto-hud')?.dataset.state === 'done');
   return { page, close: () => context.close() };
 }
 

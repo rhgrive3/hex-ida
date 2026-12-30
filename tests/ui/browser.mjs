@@ -306,6 +306,9 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
     await page.locator('.ui-virtual-list').evaluate(node => { node.scrollTop = 640; });
     // Wait for the scroll handler to recycle rows, including on busy WebKit.
     await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
+    // REG-HUD-LEAVES: on a phone the finished analysis line goes after 2 s and the list gets its 40px, one more
+    // row. Both readings are taken without it, or the same place reads as another text.
+    await page.waitForFunction(() => document.querySelector('.auto-hud')?.hidden !== false);
     const before = await page.locator('.ui-virtual-list').innerText();
     const scroll = await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop);
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));

@@ -286,6 +286,8 @@ for (const [name, width, height, options] of [['iPad', 1180, 820, {}], ['desktop
   await check('phone: REG-PRESS-STILL: pressed lines stay, and the row that answers keeps its height', async () => {
     const inspector = () => page.locator('.nt-inspector').boundingBox();
     await page.locator('.nt-inspector .nt-ins-note').filter({ hasText: '行を押すと' }).waitFor();
+    // REG-HUD-LEAVES: the finished analysis line below goes after 2 s and the pane takes its place once.
+    await page.waitForFunction(() => document.querySelector('.auto-hud')?.hidden !== false);
     const foot = await inspector();
     for (const top of [0, 900, 2800, 99999]) {
       await scrollTo(page, CODE, top);
