@@ -185,6 +185,7 @@ struct CallProtoEntry {
   uint8_t leaf_gp_writes;  // Bits 1..7, meaningful only with leaf_evidence.
   uint8_t leaf_gp_defined;  // Subset of leaf_gp_writes defined on all paths.
   bool word_accessor;  // Private machine-code evidence. Cleared on prototype replacement.
+  bool proven_leaf;    // Display-only pure leaf proof (no SP/X8/calls/V0..V7 mismatch). Cleared on replacement.
   bool verified_printf;  // Private Mach-O literal proof, never set by user flags.
 };
 

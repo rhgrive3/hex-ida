@@ -390,6 +390,7 @@ static bool fill_proto_from_entry(
   }
   out->callee_inferred = inferred && pe->leaf_evidence;
   out->word_accessor = out->callee_inferred && pe->word_accessor;
+  out->proven_leaf = out->callee_inferred && pe->proven_leaf;
   out->caller_inferred = inferred && !out->callee_inferred;
   out->leaf_gp_writes = pe->leaf_gp_writes;
   out->leaf_gp_defined = pe->leaf_gp_defined;
@@ -1217,10 +1218,19 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   // no arguments. Restrict Xt to the result or a scratch register, so
   // this summary cannot hide a second result or a callee-saved write.
   const uint32_t tmp = words[0] & 31u;
+  auto mark_proven_leaf = [&](HexStatus st) {
+    if (st == HEX_OK) {
+      if (const auto* entry = ctx.lookup_call_proto(addr))
+        ctx.call_protos[entry - ctx.call_protos].proven_leaf = true;
+    }
+    return st;
+  };
   if (n == 2u && (tmp == 0u || (tmp >= 8u && tmp <= 17u)) &&
       (words[0] & 0x9f000000u) == 0x90000000u &&
       (words[1] & 0xffc003ffu) == (0xf9400000u | (tmp << 5u))) {
-    return ctx.add_call_proto(addr, 0u, RET_UINT64, kCallProtoInferred, nullptr, 0u, true);
+    // REG-ARM64-PROVEN-LEAF (test_proven_leaf_contract): ADRP+LDR X0+RET
+    // uses no SP, X8, V0..V7, calls, or callee-saved regs; defines X0.
+    return mark_proven_leaf(ctx.add_call_proto(addr, 0u, RET_UINT64, kCallProtoInferred, nullptr, 0u, true));
   }
   // REG-ARM64-LEAF-ADDRESS (test_leaf_address_inputs): ADRP X0; ADD
   // X0,X0,#1304; MOV X1,#0; RET. Both words are defined locally.
@@ -1228,7 +1238,8 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   if ((n == 2u || (n == 3u && (words[2] & 0xff80001fu) == 0xd2800001u)) &&
       (words[0] & 0x9f00001fu) == 0x90000000u && (words[1] & 0xff8003ffu) == 0x91000000u) {
     const uint8_t writes = n == 3u ? 2u : 0u;
-    return ctx.add_call_proto(addr, 0u, RET_NONE, kCallProtoInferred, nullptr, 0u, true, writes, writes);
+    const auto st = ctx.add_call_proto(addr, 0u, RET_NONE, kCallProtoInferred, nullptr, 0u, true, writes, writes);
+    return n == 2u ? mark_proven_leaf(st) : st;
   }
   SsaFunction fn{};
   SsaBuildOptions opts{};
@@ -1239,7 +1250,9 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
     uint8_t args[8]{};
     for (uint32_t i = 0; i < count; ++i) args[i] = PK_PTR;
     // X0 was never written. A store does not establish a void return.
-    return ctx.add_call_proto(addr, count, RET_NONE, kCallProtoInferred, args, count, true);
+    const auto cst = ctx.add_call_proto(addr, count, RET_NONE, kCallProtoInferred, args, count, true);
+    if (fn.num_blocks == 1u && fn.terms[0].op == TERM_RET) return mark_proven_leaf(cst);
+    return cst;
   }
   // Limit this refinement to the named-call argument scan.
   const bool diamond = fn.num_blocks == 4u && n <= 32u && ctx.lookup_name(addr);
@@ -1346,6 +1359,17 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       verify_arm64_word_accessor({addr, words, n + 1u})) {
     if (const auto* entry = ctx.lookup_call_proto(addr))
       ctx.call_protos[entry - ctx.call_protos].word_accessor = true;
+  }
+  if (status == HEX_OK && !fp_width && fn.num_blocks == 1u && fn.terms[0].op == TERM_RET) {
+    bool pure_gp_leaf = true;
+    for (uint32_t i = 0u; i < n; ++i) {
+      const auto& op = fn.dec[i];
+      if ((op.rd >= 18u && op.rd < 31u) || (op.kind == DEC_NOP && words[i] != 0xd503201fu)) {
+        pure_gp_leaf = false;
+        break;
+      }
+    }
+    if (pure_gp_leaf) mark_proven_leaf(status);
   }
   return status;
 }

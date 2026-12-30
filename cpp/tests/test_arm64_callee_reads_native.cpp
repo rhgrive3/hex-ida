@@ -753,6 +753,66 @@ static void test_proven_gp_contract() {
     CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     hex_engine_callee_code_clear();
   }
+static void test_proven_leaf_contract() {
+  constexpr uint64_t kVa = 0x100000ull;
+  constexpr uint64_t kTarget = kVa + 0x400ull;
+  constexpr uint32_t kRet = 0xd65f03c0u;
+  auto bl_off = [](uint32_t idx, uint32_t word_off) {
+    return 0x94000000u | ((word_off - idx) & 0x03ffffffu);
+  };
+  const uint32_t caller[] = {
+      0xa9bf7bfdu,       // stp x29, x30, [sp, #-16]!
+      0xd28000e0u,       // mov x0, #7
+      0xd2800121u,       // mov x1, #9
+      bl_off(3u, 0x100), // bl kTarget
+      0xa8c17bfdu,       // ldp x29, x30, [sp], #16
+      kRet,
+  };
+  const auto render_flags = [&](uint32_t flags) {
+    CHECK(hex_engine_decompile_arm64(caller, 6u, kVa, "f", 1u, flags) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  constexpr uint32_t kDisplay = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+
+  // Positive 1: pure 2-arg GP leaf (add x0, x0, x1; ret).
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t add_leaf[] = {0x8b010000u, kRet};
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, add_leaf, 2u) == HEX_OK);
+  (void)render_flags(kDisplay);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+
+  // Negative control 1: non-display (no FOLD_GLOBALS) keeps proven_leaf inactive.
+  (void)render_flags(HEX_EMIT_FLAG_SOLE_RENDERER);
+  CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+
+  // Positive 2: ADRP X8; LDR X0, [X8, #0]; RET (0-arg getter).
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t getter[] = {0x90000008u, 0xf9400100u, kRet};
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, getter, 3u) == HEX_OK);
+  (void)render_flags(kDisplay);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+
+  // Positive 3: copy_leaf_inputs (ldrh w9, [x1]; strh w9, [x0]; ret).
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t copy_leaf[] = {0x79400029u, 0x79000009u, kRet};
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, copy_leaf, 3u) == HEX_OK);
+  (void)render_flags(kDisplay);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+
+  // Negative control 2: ADRP X0; ADD X0, X0, #0; MOV X1, #0; RET writes X1 -> not proven_leaf.
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t two_reg[] = {0x90000000u, 0x91000000u, 0xd2800001u, kRet};
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(kTarget, two_reg, 4u) == HEX_OK);
+  (void)render_flags(kDisplay);
+  CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
 }
 
 int main() {
@@ -770,6 +830,7 @@ int main() {
   test_callee_unread_tail_trimmed();
   test_trailing_unread_gp_dropped();
   test_proven_gp_contract();
+  test_proven_leaf_contract();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

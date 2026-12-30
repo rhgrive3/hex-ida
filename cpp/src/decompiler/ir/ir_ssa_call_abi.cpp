@@ -3170,7 +3170,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u);
     if (display_accessors && is_direct_call_or_tail && s.target && s.target != fn.base_addr) {
       if (resolved) {
-        if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
+        if (ins.op == OP_CALL) {
+          s.word_accessor = proto.word_accessor && proto.callee_inferred;
+          s.proven_leaf = proto.proven_leaf && proto.callee_inferred;
+        }
       } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
         if (r->word_accessor) {
           word.type_name = "uint64_t";
@@ -3689,7 +3692,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.has_proto = true;
     s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
-    s.callee_inferred = proto.callee_inferred && !s.word_accessor && !s.proven_gp_contract;
+    s.callee_inferred = proto.callee_inferred && !s.word_accessor && !s.proven_gp_contract && !s.proven_leaf;
     s.leaf_gp_defined = proto.leaf_gp_defined;
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
