@@ -1152,6 +1152,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card > .ui-card-title { padding: 7px 20px 0 0; }
   .app .ui-screen[data-screen="settings"] .ui-card-body > * + *::before { content: none; }
   :root .app .ui-screen[data-screen="settings"] :is(.ui-setting-row, .ui-choice-row, .ui-list-row, .ui-actions) { min-height: 34px; padding: 4px 0; }
+  :root .app .ui-screen[data-screen="settings"] .ui-about-build { padding-inline: 0; }
   .app .ui-screen[data-screen="settings"] :is(.ui-setting-row, .ui-choice-row) { display: grid; grid-template-columns: 170px minmax(0, 1fr); justify-items: start; align-items: center; gap: 0 18px; text-align: left; }
   .app .ui-screen[data-screen="settings"] .ui-list-row:not(.ui-choice-row) { justify-content: flex-start; gap: 28px; } .app .ui-screen[data-screen="settings"] .ui-list-row:not(.ui-choice-row) .ui-list-row-main { flex: none; min-width: 160px; } .app .ui-screen[data-screen="settings"] .ui-actions { margin: 0; }
   :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card .ui-actions { margin: 0; padding-inline: 0; } :root .app .ui-screen[data-screen="settings"] .ui-actions > button { margin-inline: 0; }
@@ -1217,6 +1218,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   :root .app .ui-screen[data-screen="function"] .ui-related .ui-list-row + .ui-list-row::before { content: none; }
   .app .ui-related .ui-card-body > .ui-list-row:nth-child(even) { background: var(--nt-stripe); } .app .ui-related .ui-list-row:hover { background: var(--nt-fill-2) !important; }
   .app .ui-related .ui-list-row .ui-list-row-main { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; } .app .ui-related .ui-list-row .ui-chevron { display: none; }
+  .app .ui-related .ui-list-row.is-unnamed .ui-list-row-main { grid-template-columns: 150px minmax(0, 1fr); }
   .app .ui-related .ui-list-row :is(.ui-list-row-title, .ui-list-row-subtitle) { overflow: hidden; font: 400 12px var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
 
   :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-card:not(.ui-related, .ui-facts) :is(.ui-list-row, .ui-role-reasons, summary) { padding-inline: 2px; }

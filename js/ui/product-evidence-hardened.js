@@ -4,7 +4,7 @@ import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, fun
 import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
 import { onResultSourceChange, resultAddress, unknownResult } from './unknown-result-display.js';
 import { resultBadge } from './evidence-model.js';
-import { addrHex } from '../format.js';
+import { addrHex, clipAround } from '../format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
 
@@ -22,6 +22,25 @@ const PINPOINT_REASON_KIND_LABELS = {
   'indirect-caller': ['間接呼び出し元', 'indirect-caller'],
   'field-name': ['フィールド名', 'field-name'],
   'type-fit': ['型の一致', 'type-fit'],
+  // REG-EVIDENCE-RAW-CODES (tests/ui/issue-bainary-L5-evidence-tab.test.mjs)
+  'calls-match': ['呼び出し先', 'Callee'],
+  'called-by-match': ['呼び出し元', 'Caller'],
+  'callee-name': ['呼び出し先の名前', 'Callee name'],
+  'caller-name': ['呼び出し元の名前', 'Caller name'],
+  'name-match': ['名前', 'Name'],
+  'class-owner': ['クラス名', 'Class name'],
+  'state-key': ['保存される値', 'Saved value'],
+  'field-label': ['項目の名前', 'Field label'],
+  'value-form': ['値の書き換え方', 'How the value changes'],
+  'virtual-update': ['値の書き換え方', 'How the value changes'],
+  countdown: ['値の書き換え方', 'How the value changes'],
+  numeric: ['数値の計算', 'Arithmetic'],
+  'partial-numeric': ['数値の計算', 'Arithmetic'],
+  compare: ['値の比較', 'Comparison'],
+  popular: ['呼ばれる回数', 'Times called'],
+  'size-penalty': ['関数の大きさ', 'Function size'],
+  vendor: ['外部ライブラリ', 'Third-party library'],
+  'crypto-const': ['暗号の定数', 'Crypto constant'],
 };
 
 function addressText(value) {
@@ -29,8 +48,31 @@ function addressText(value) {
   return address == null ? unknownResult(text) : addrHex(address);
 }
 
+/** What the automatic analysis read in this function: { why, updates, strings, … } (js/auto.js). */
+const isAutoFinding = item => item?.why === 'goal' || item?.why === 'notable';
+
+function autoFindingFacts(item) {
+  const count = value => Array.isArray(value) ? value.length : 0;
+  // js/auto.js keeps the first four of each, so four means "at least four".
+  const places = n => n >= 4 ? [`${n} か所以上`, `${n}+`] : [`${n} か所`, `${n}`];
+  const quoted = (Array.isArray(item.strings) ? item.strings : [])
+    .map(s => (typeof s === 'string' ? s : s?.text)).filter(Boolean).slice(0, 2).map(s => text(`「${clipAround(s, 32)}」`, `“${clipAround(s, 32)}”`));
+  return [
+    count(item.updates) && text(`値を書き換える所 ${places(count(item.updates))[0]}`, `Value updates: ${places(count(item.updates))[1]}`),
+    count(item.compares) && text(`値を比べる所 ${places(count(item.compares))[0]}`, `Comparisons: ${places(count(item.compares))[1]}`),
+    quoted.length && text(`使う文字列 ${quoted.join('')}`, `Uses ${quoted.join(', ')}`),
+  ].filter(Boolean);
+}
+
 function rowTitle(item, index) {
   const evidence = item?.evidence ?? null;
+  // REG-EVIDENCE-AUTO-ROW (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // these rows have no title, so the tab opened with a bare "根拠 1 不明".
+  if (isAutoFinding(item)) {
+    const goal = item.goalLabel;
+    return goal ? text(`自動解析が「${goal}」の候補として読んだ関数`, `Read by the automatic analysis as a candidate for “${goal}”`)
+      : text('自動解析が目立つ関数として読んだもの', 'Read by the automatic analysis as a notable function');
+  }
   return String(
     item?.title
       ?? item?.kind
@@ -62,6 +104,7 @@ function evidenceAddress(item) {
 
 function rowSubtitle(item) {
   const evidence = item?.evidence ?? null;
+  if (isAutoFinding(item)) return autoFindingFacts(item).join(' · ');
   const bits = [];
   const address = evidenceAddress(item);
   if (address != null || item?.kind === 'function-boundary') bits.push(addressText(address));
@@ -126,7 +169,11 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
   const metaBits = [];
   if (entry.query) metaBits.push(text(`検索: 「${entry.query}」`, `Query: "${entry.query}"`));
   if (Number.isFinite(entry.rank)) metaBits.push(text(`順位 #${entry.rank}`, `Rank #${entry.rank}`));
-  if (Number.isFinite(entry.score)) metaBits.push(text(`スコア ${entry.score}`, `Score ${entry.score}`));
+  if (Number.isFinite(entry.score)) {
+    // REG-EVIDENCE-RAW-CODES: 37.849999999999994 is a rounding artifact.
+    const score = Math.round(entry.score * 10) / 10;
+    metaBits.push(text(`スコア ${score}`, `Score ${score}`));
+  }
 
   const section = card(
     text('目的検索の採点理由（推定）', 'Goal search scoring reasons (inferred)'),
@@ -137,12 +184,12 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
   );
   section.root.classList.add('ui-pinpoint-evidence-section');
 
-  const stack = h('div', 'ui-evidence-stack ui-pinpoint-reason-list');
   reasons.forEach((reason, index) => {
     const kindRaw = String(reason?.kind ?? '');
     // REG-RESULT-GAPS: absence of distance does not establish a direct hop.
     const hopNum = Number.isSafeInteger(reason?.hop) && reason.hop >= 0 ? reason.hop : null;
-    const hopLabel = hopNum == null ? text('段数不明', 'Hops: Unknown') : hopNum === 0
+    // An unknown distance stays unsaid: the badge already reads 不明.
+    const hopLabel = hopNum == null ? null : hopNum === 0
       ? text('直接（hop 0）', 'direct (hop 0)')
       : text(`呼び出し元 ${hopNum} 段（hop ${hopNum}）`, `caller hop ${hopNum}`);
     const srcAddr = resultAddress(reason?.sourceAddress);
@@ -151,7 +198,6 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
       ? `${kindText}: ${reason.text}`
       : (kindText || text(`採点理由 ${index + 1}`, `Scoring reason ${index + 1}`));
     const subtitleParts = [
-      kindRaw && kindRaw !== kindText ? kindRaw : null,
       hopLabel,
       srcAddr != null ? addressText(srcAddr) : null,
     ].filter(Boolean);
@@ -180,10 +226,9 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
     });
     reasonRow.classList.add('ui-pinpoint-reason');
     reasonRow.setAttribute('data-pinpoint-reason', 'true');
-    stack.append(reasonRow);
+    section.body.append(reasonRow);
   });
 
-  section.body.append(stack);
   return section.root;
 }
 
@@ -351,13 +396,13 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
 
       const nodes = partial ? [notice()] : [];
       if (rows.length) {
-        const stack = h('div', 'ui-evidence-stack');
+        const found = card(text('この関数を読んで分かったこと', 'Found in this function'));
         rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
           const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
           const rowAddr = resultAddress(evidenceAddress(item));
           const nameInference = item?.kind === 'function-name' && item?.nameInference?.method === 'signature-match'
             ? item.nameInference : null;
-          stack.append(listRow({
+          found.body.append(listRow({
             title:nameInference
               ? text('関数名はシグネチャ照合による推定です', 'Function name inferred by signature matching') : rowTitle(item, index),
             subtitle:[rowSubtitle(item), nameInference?.libraryName].filter(Boolean).join(' · '),
@@ -366,7 +411,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
           }));
         });
 
-        nodes.push(stack);
+        nodes.push(found.root);
       }
 
       if (pinpointSection) {
@@ -377,7 +422,12 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
         nodes.push(guide.root);
       }
 
-      content.replaceChildren(...nodes);
+      // REG-EVIDENCE-LAYOUT (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+      // only a stack or grid gets the tab's margins. The cards stood outside
+      // it, flush with the window edge.
+      const stack = h('div', 'ui-stack');
+      stack.append(...nodes);
+      content.replaceChildren(stack);
     } catch (error) {
       if (!disposed && !meta.signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));

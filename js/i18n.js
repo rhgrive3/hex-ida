@@ -1145,9 +1145,34 @@ export function plainWarningText(message, summary = false) {
   if (nameless && !summary) {
     return pick(`Mach-O の間接シンボル ${Number(nameless[1]).toLocaleString()} 件に対応する有効な LC_SYMTAB エントリがありません。`, m);
   }
+  const initializer = /^Ignored Mach-O initializer offset at (0x[0-9a-f]+) \(raw 0x[0-9a-f]+\): (.+)$/.exec(m);
+  if (initializer && !summary) {
+    return pick(`起動時に呼ばれる関数の登録（${initializer[1]}）は、指す先が使えないため読み飛ばしました（${initializer[2]}）。`, m);
+  }
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';
   return translateKnownWarning(m);
+}
+
+/**
+ * REG-WARNING-WALL (tests/ux-arch-symmetry-and-i18n.test.mjs): bainary-test
+ * reports 193 skipped initializers that differ only in their address, and the
+ * banner joined them into one paragraph. One line per kind, with its first
+ * place and how many more there are. Only addresses are ignored: two warnings
+ * that differ in any other number stay separate.
+ * @param {unknown[]} messages
+ */
+export function groupedWarningTexts(messages) {
+  const groups = new Map();
+  for (const message of messages) {
+    const m = String(message || '');
+    const kind = m.replace(/0x[0-9a-f]+/gi, '0x');
+    const group = groups.get(kind);
+    if (group) group.count++;
+    else groups.set(kind, { first:plainWarningText(m), count:1 });
+  }
+  return [...groups.values()].map(({ first, count }) => count === 1 ? first
+    : first + pick(` 同じ内容がほかに ${(count - 1).toLocaleString()} 件あります。`, ` (${(count - 1).toLocaleString()} more like this)`));
 }
 
 /** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Emulator, EmulatorFault } from '../js/emu-base.js';
-import { setLang, lang, plainWarningText, friendlyWarning } from '../js/i18n.js';
+import { setLang, lang, plainWarningText, groupedWarningTexts, friendlyWarning } from '../js/i18n.js';
 
 const backendSrc = fs.readFileSync(new URL('../js/backend.js', import.meta.url), 'utf8');
 const appSrc = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
@@ -183,4 +183,21 @@ test('classic pseudocode sheet, line menu and symbol detail use the selected lan
     closeMenu(); closeAllSheets(); hook.deregister(); setLang(prior);
     for (const [k, desc] of Object.entries(globals)) { if (desc) Object.defineProperty(globalThis,k,desc); else delete globalThis[k]; }
   }
+});
+
+// REG-WARNING-WALL: 193 skipped initializers of bainary-test-small filled the
+// warning with one paragraph that differed only in its addresses.
+test('file warnings that differ only in an address are counted on one line', () => {
+  const prior = lang(); setLang('ja');
+  try {
+    const skipped = (slot, reason) => `Ignored Mach-O initializer offset at 0x${slot.toString(16)} (raw 0x${(slot * 3).toString(16)}): ${reason}`;
+    const lines = groupedWarningTexts([...Array.from({ length: 193 }, (_, i) => skipped(0x1000 + i * 4, 'unmapped')),
+      skipped(0x9000, 'data-in-code'), 'Mach-O symbol table is truncated', 'Diagnostic 1: a', 'Diagnostic 2: a']);
+    assert.equal(lines.length, 5, 'other reasons and plain numbers stay separate');
+    assert.match(lines[0], /0x1000.*unmapped.*ほかに 192 件/);
+    assert.doesNotMatch(lines[1], /ほかに/);
+    assert.doesNotMatch(lines[0], /Ignored Mach-O/);
+    setLang('en');
+    assert.match(groupedWarningTexts([skipped(0x10, 'unmapped'), skipped(0x20, 'unmapped')])[0], /Ignored Mach-O.*1 more like this/);
+  } finally { setLang(prior); }
 });

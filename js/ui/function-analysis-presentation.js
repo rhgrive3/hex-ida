@@ -1066,6 +1066,8 @@ function collectMatchedSymbols({ candidate, pinpoint, pseudocode, goalKeywords }
   return out;
 }
 
+const verdictOf = (pinpoint) => (typeof pinpoint?.verdict === 'string' ? pinpoint.verdict.toLowerCase() : null);
+
 /**
  * 目的検索から候補関数を開いたとき、その関数が対象概念に対して何をしているかを
  * 初心者にも読める日本語（英語フォールバック付き）で要約する。
@@ -1083,15 +1085,20 @@ export function buildGoalCandidateSummary({
   const goalText = resolveGoalLabel(goal);
   const goalKeywords = extractGoalKeywords(goal);
 
-  const explicitFields = collectExplicitFieldDescriptors(fields, scopedPinpoint, candidate);
+  // REG-GOAL-REJECTED-PIN (tests/ux-review-54-candidate-summary.test.mjs): for
+  // 経験値 the search answered "none", yet the banner led with the rejected pin:
+  // "MarketingAdError.level ([+0x8]) から 4 バイト読む". The results list shows no
+  // answer for "none", so the banner must not describe one either.
+  const pinned = verdictOf(scopedPinpoint) === 'none' ? null : scopedPinpoint;
+  const explicitFields = collectExplicitFieldDescriptors(fields, pinned, candidate);
   const inferredFromDisasm = extractFieldOpsFromDisasm(disasm);
   const inferredFromPseudo = extractFieldOpsFromPseudocode(pseudocode);
   const fieldOperations = mergeFieldOperations(explicitFields, [...inferredFromDisasm, ...inferredFromPseudo]);
 
-  const matchedStrings = collectMatchedStrings({ candidate, pinpoint: scopedPinpoint, pseudocode, disasm, goalKeywords });
-  const matchedSymbols = collectMatchedSymbols({ candidate, pinpoint: scopedPinpoint, pseudocode, goalKeywords });
+  const matchedStrings = collectMatchedStrings({ candidate, pinpoint: pinned, pseudocode, disasm, goalKeywords });
+  const matchedSymbols = collectMatchedSymbols({ candidate, pinpoint: pinned, pseudocode, goalKeywords });
 
-  const verdict = typeof scopedPinpoint?.verdict === 'string' ? scopedPinpoint.verdict.toLowerCase() : null;
+  const verdict = verdictOf(scopedPinpoint);
   // Keep an unrelated pinpoint out of this function's banner entirely.
   const verdictLabel = scopedPinpoint ? verdictDisplayLabel(verdict) : null;
   const certainty = verdictCertainty(verdict);
@@ -1127,8 +1134,8 @@ export function buildGoalCandidateSummary({
   // Banners already show the verdict in a badge. Keep it in standalone summaries.
   const evidence = bullets.slice();
   if (verdictLabel) {
-    const targetName = scopedPinpoint?.top?.name
-      ? ` (${shortName(String(scopedPinpoint.top.name))})`
+    const targetName = pinned?.top?.name
+      ? ` (${shortName(String(pinned.top.name))})`
       : '';
     bullets.push(pick(
       `特定判定: ${verdictLabel}${targetName}`,

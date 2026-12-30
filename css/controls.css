@@ -818,6 +818,13 @@
 .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note.is-line { flex-wrap: nowrap; } /* text only: keep it beside its mark */
 .product-ui-ready .sheet .ui-partial-note { margin-bottom: 12px; }
 .ui-status-notice > .ui-status-message { margin: 0; }
+/* Why this function came up in the search: a note above the code, in the same
+   colours as the rest of the window. */
+.goal-candidate-summary { margin: 0 0 10px; padding: 10px 14px; border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-surface); font-size: 13px; line-height: 1.55; }
+.goal-summary-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; font-size: 12px; color: var(--ui-text-muted); }
+.goal-summary-headline { margin-top: 2px; font-weight: 600; overflow-wrap: anywhere; }
+.goal-summary-list { margin: 4px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+.goal-candidate-summary .goal-jump-btn { margin-top: 8px; }
 .ui-partial-note::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--syntax-num); flex: none; }
 .product-ui-ready .ui-function-list-row.is-unnamed:not([aria-current]),
 .product-ui-ready .ui-index-function.is-unnamed .ui-list-row-title { color: var(--ui-text-muted); font-weight: 400; }

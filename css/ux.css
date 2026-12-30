@@ -36,6 +36,14 @@
     min-width: 44px !important;
     touch-action: manipulation;
   }
+  /* REG-CODE-EVEN-LINES (tests/ui/overview-facts.test.mjs): a line of code that
+     can be pressed grew to 44px between 24px neighbours, so the text on phones
+     and iPads was spaced at random. All lines keep one height; 24px is the
+     minimum target size. */
+  .product-ui-ready .app .ui-pseudocode-line[role="button"]:not(.ui-explorer-more.is-auto) {
+    min-height: max(24px, 1.55em) !important;
+    min-width: 24px !important;
+  }
   .product-ui-ready :is(input, textarea, select):not([type="checkbox"], [type="radio"]) {
     font-size: 16px !important;
     -webkit-user-select: text;

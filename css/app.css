@@ -2032,6 +2032,7 @@ body.is-file-loading #overlays {
   padding-bottom: 8px;
   user-select: text;
 }
+.integrity-banner-detail > p { margin: 0 0 6px; }
 .integrity-banner-close {
   flex: 0 0 auto;
   min-width: 32px;

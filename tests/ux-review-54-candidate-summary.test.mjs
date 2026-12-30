@@ -762,3 +762,18 @@ test('end-to-end: clicking a candidate in showCandidates sets app.lastGoalContex
   const summaryBanners = body.querySelectorAll('.goal-candidate-summary');
   assert.ok(summaryBanners.length >= 2, 'showFunctionSummary should also render goal summary banner from app.lastGoalContext');
 });
+
+// REG-GOAL-REJECTED-PIN: 経験値 on bainary-test-small. The search answered "none"
+// and listed other functions, but the banner led with the rejected pin's field.
+test('a rejected pinpoint does not describe the function; an accepted one still does', () => {
+  setLang('ja');
+  const pinpoint = verdict => ({ verdict, top: { addr: 0x100025110n, name: 'MarketingAdError.level',
+    className: 'MarketingAdError', offset: 8, size: 4, field: { name: 'level' }, access: 'read', strings: ['level'] } });
+  const summary = verdict => buildGoalCandidateSummary({ goal: { text: '経験値', keywords: ['level'] },
+    candidate: { addr: 0x100025110n, name: 'sub_100025110' }, pinpoint: pinpoint(verdict), functionAddr: 0x100025110n });
+  const rejected = summary('none');
+  assert.deepEqual(rejected.evidence, []);
+  assert.doesNotMatch(JSON.stringify([rejected.headline, rejected.bullets]), /MarketingAdError|level/);
+  assert.ok(rejected.verdictLabel, 'the verdict itself stays visible');
+  assert.match(summary('likely').evidence.join('\n'), /MarketingAdError/, 'control: an accepted answer is described');
+});
