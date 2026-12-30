@@ -31,7 +31,6 @@ class MachoDisplayImports {
     uint64_t pc;
     uint64_t target;
     bool is_super2;
-    bool is_verified_nslog;
     uint8_t argc;
     uint8_t ret_kind;
     uint8_t proto_flags;
@@ -188,8 +187,7 @@ class MachoDisplayImports {
     if (!bytes) return total;
     if (length < total || length > payload_limit || !parse_chains()) return 0;
     Row* format = nullptr;
-    Row* nslog = nullptr;
-    bool has_selector = false, has_direct_objc = false, duplicate = false, nslog_dup = false, resolved = false;
+    bool has_selector = false, has_direct_objc = false, duplicate = false, resolved = false;
     for (uint32_t i = 0; i < count; ++i) {
       auto& row = rows[i];
       has_selector |= selector_stub(row.target);
@@ -219,20 +217,15 @@ class MachoDisplayImports {
         duplicate |= format != nullptr;
         format = &row;
         row.length = 0;  // A variadic name alone never proves its arguments.
-      } else if (symbol(row) == "_NSLog") {
-        nslog_dup |= nslog != nullptr;
-        nslog = &row;
-        row.length = 0;  // Variadic NSLog requires static __cfstring format proof.
       } else resolved = true;
     }
     uint32_t added = 0;
     uint32_t sel_consumed = 0;
-    const bool want_nslog = (nslog && !nslog_dup && cfstrings_.size != 0 && literals_.size != 0);
     if (has_selector) {
       added = selectors(rows, count, caller, bytes + total, length - total, payload_limit - total, extra,
-                        (has_direct_objc || want_nslog) ? &sel_consumed : nullptr);
+                        has_direct_objc ? &sel_consumed : nullptr);
       if (extra && added) return added;
-    } else if (format && !duplicate && !has_direct_objc && !want_nslog) {
+    } else if (format && !duplicate && !has_direct_objc) {
       added = printf_inputs(*format, caller, bytes + total, length - total, payload_limit - total, extra);
       if (extra) return added;
     }
@@ -242,22 +235,13 @@ class MachoDisplayImports {
       direct_added = direct_objc_dispatch(rows, count, caller,
           bytes + total + sel_off, length - total - sel_off, payload_limit - total - sel_off,
           extra, out_direct, max_direct, out_direct_count);
-      if (extra && direct_added) return direct_added;
+      if (extra) return direct_added;
       added += direct_added;
-    }
-    uint32_t nslog_added = 0;
-    if (want_nslog && !(format && !duplicate)) {
-      const uint32_t prev_off = extra ? (sel_consumed + direct_added) : added;
-      nslog_added = nslog_inputs(*nslog, caller,
-          bytes + total + prev_off, length - total - prev_off, payload_limit - total - prev_off,
-          extra, out_direct, max_direct, out_direct_count);
-      if (extra) return nslog_added;
-      added += nslog_added;
     }
     if (extra) return added;
     if (length != total + added) return 0;
     resolved |= (has_selector && added != 0) || (has_direct_objc && direct_added != 0) ||
-                (want_nslog && nslog_added != 0) || (format && format->length);
+                (format && format->length);
     return resolved ? length : 0;
   }
 
@@ -774,7 +758,6 @@ class MachoDisplayImports {
         name == "__ZNSt3__19to_stringEj" ||
         name == "__ZNSt3__19to_stringEl" ||
         name == "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_") return Cxx;
-    if (name == "_NSLog") return Foundation;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
@@ -1034,141 +1017,6 @@ class MachoDisplayImports {
       row.format_arg = spec[1];
     }
     return total;
-  }
-
-
-  // Static __DATA_CONST,__cfstring format proof for _NSLog (Darwin ARM64 variadic).
-  // Strictly fail-closed: requires constant UTF-8 CFString (flags == 0x7c8),
-  // non-bound __TEXT,__cstring payload, and only %%, %@, %s, %d, %ld specifiers.
-  uint32_t nslog_inputs(const Row& row, Caller c, const uint8_t* bytes, uint32_t length,
-                        uint32_t limit, Range* extra, DirectDispatchProto* out_protos,
-                        uint32_t max_out_protos, uint32_t* out_proto_count) const {
-    if (!c.words || c.count < 3u || !cfstrings_.size || !literals_.size ||
-        !fits(c.base, 4ull * c.count, UINT64_MAX)) return 0u;
-    struct NslogSite {
-      uint64_t call_pc;
-      uint32_t cf_file_off;
-      uint32_t str_file_off;
-      uint32_t str_len;
-      bool cf_valid;
-    };
-    NslogSite sites[max_direct_dispatch_sites]{};
-    uint32_t ns = 0u;
-    const uint32_t* w = c.words;
-    for (uint32_t i = 2u; i < c.count && ns < max_direct_dispatch_sites; ++i) {
-      DecInsn d{};
-      if (!decode_arm64_word(w[i], c.base + uint64_t(i) * 4u, c.base, c.count, &d)) continue;
-      if (d.kind != DEC_BL || d.target_addr != row.target) continue;
-      uint64_t cf_va = 0u;
-      bool x0_clobbered = false;
-      const uint32_t lo = (i > 8u) ? (i - 8u) : 0u;
-      for (uint32_t k = i; k > lo; --k) {
-        const uint32_t idx = k - 1u;
-        const uint32_t ins = w[idx];
-        DecInsn kd{};
-        if (!decode_arm64_word(ins, c.base + uint64_t(idx) * 4u, c.base, c.count, &kd)) break;
-        if (kd.kind == DEC_B || kd.kind == DEC_BL || kd.kind == DEC_B_COND ||
-            kd.kind == DEC_CBZ || kd.kind == DEC_CBNZ || kd.kind == DEC_TBZ || kd.kind == DEC_TBNZ ||
-            kd.kind == DEC_BR || kd.kind == DEC_BLR || kd.kind == DEC_RET) break;
-        if ((ins & 0xff8003ffu) == 0x91000000u && idx > 0u) {
-          const uint32_t prev = w[idx - 1u];
-          if ((prev & 0x9f00001fu) == 0x90000000u) {
-            const uint64_t va = literal(c, idx - 1u, 0u);
-            if (va >= cfstring_va_ && va - cfstring_va_ + 32u <= cfstrings_.size &&
-                ((va - cfstring_va_) & 31u) == 0u) {
-              cf_va = va;
-            }
-          }
-          break;
-        }
-        if (kd.kind != DEC_MEM_STORE && kd.kind != DEC_STP && kd.kind != DEC_NOP &&
-            kd.kind != DEC_CCMP_IMM && kd.kind != DEC_CCMP_REG &&
-            !(kd.flags & DEC_FLAG_FP_SIMD) && kd.rd == 0u) {
-          x0_clobbered = true;
-          break;
-        }
-      }
-      if (!cf_va || x0_clobbered) continue;
-      sites[ns++] = NslogSite{c.base + uint64_t(i) * 4u,
-                              cfstrings_.offset + uint32_t(cf_va - cfstring_va_), 0u, 0u, false};
-    }
-    if (!ns) return 0u;
-
-    Pages p{bytes, length, limit, extra};
-    for (uint32_t i = 0u; i < ns; ++i) {
-      if (!p.add(sites[i].cf_file_off, 32u)) return 0u;
-      if (p.num - p.start >= batch && !p.ready()) return extra ? p.request : p.used;
-    }
-    if (!p.ready()) return extra ? p.request : p.used;
-
-    for (uint32_t i = 0u; i < ns; ++i) {
-      const uint8_t* cf = p.at(sites[i].cf_file_off, 32u);
-      if (!cf) continue;
-      const uint64_t flags = u64(cf + 8u);
-      const uint64_t sptr = u64(cf + 16u);
-      const uint64_t slen = u64(cf + 24u);
-      if (flags != 0x7c8ull || slen > 256ull) continue;
-      uint64_t rel = 0u;
-      if ((sptr & 0x8007fff000000000ull) == 0u) {
-        rel = sptr & 0xfffffffffull;
-      } else if (sptr >= image_) {
-        rel = sptr - image_;
-      } else {
-        continue;
-      }
-      if (rel < literals_.offset || rel - literals_.offset >= literals_.size) continue;
-      if (!fits(rel - literals_.offset, slen + 1ull, literals_.size)) continue;
-      sites[i].str_file_off = uint32_t(rel);
-      sites[i].str_len = uint32_t(slen);
-      sites[i].cf_valid = true;
-      if (!p.add(sites[i].str_file_off, sites[i].str_len + 1u)) return 0u;
-      if (p.num - p.start >= batch && !p.ready()) return extra ? p.request : p.used;
-    }
-    if (!p.ready()) return extra ? p.request : p.used;
-    if (extra) return 0u;
-
-    if (out_protos && out_proto_count) {
-      using namespace hex_known_sigs;
-      for (uint32_t i = 0u; i < ns; ++i) {
-        if (!sites[i].cf_valid || *out_proto_count >= max_out_protos) continue;
-        const uint8_t* fmt = p.at(sites[i].str_file_off, sites[i].str_len + 1u);
-        if (!fmt || fmt[sites[i].str_len] != 0u) continue;
-        bool bad = false;
-        uint8_t kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
-        kinds[0] = PK_PTR;
-        uint8_t argc = 1u;
-        for (uint32_t k = 0u; k < sites[i].str_len; ++k) {
-          if (fmt[k] == 0u) { bad = true; break; }
-          if (fmt[k] != '%') continue;
-          if (++k >= sites[i].str_len) { bad = true; break; }
-          if (fmt[k] == '%') continue;
-          if (argc >= HEX_USER_CTX_MAX_CALL_PROTO_ARGS) { bad = true; break; }
-          if (fmt[k] == '@' || fmt[k] == 's') {
-            kinds[argc++] = PK_PTR;
-          } else if (fmt[k] == 'd') {
-            kinds[argc++] = PK_INT;
-          } else if (fmt[k] == 'l' && k + 1u < sites[i].str_len && fmt[k + 1u] == 'd') {
-            ++k;
-            kinds[argc++] = PK_LONG;
-          } else {
-            bad = true;
-            break;
-          }
-        }
-        if (bad) continue;
-        auto& dp = out_protos[(*out_proto_count)++];
-        dp = DirectDispatchProto{};
-        dp.pc = sites[i].call_pc;
-        dp.target = row.target;
-        dp.is_super2 = false;
-        dp.is_verified_nslog = true;
-        dp.argc = argc;
-        dp.ret_kind = RET_VOID;
-        dp.proto_flags = 0u;
-        for (uint8_t a = 0u; a < argc; ++a) dp.arg_kinds[a] = kinds[a];
-      }
-    }
-    return p.used;
   }
 
   void resolve_got(Row& row, uint64_t addr, uint32_t stub_id) const {

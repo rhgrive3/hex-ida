@@ -11177,14 +11177,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               all_valid = false;
               break;
             }
-            if (use_counts[pid] > 0u) {
-              bool q16 = false;
-              (void)infer_vec_ret_elem_bits(input.insts, inst_count, effective_types, pid, &q16);
-              if (q16) {
-                all_valid = false;
-                break;
-              }
-            }
           }
           if (all_valid) {
             plan.kind = (eb == 32u) ? kRetPlanHfaF32 : kRetPlanHfaF64;
@@ -11194,7 +11186,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             plan.call_ret_type = ret_struct_ctype(plan.kind, rc, &plan.typedef_bit);
             ret_typedef_mask |= plan.typedef_bit;
             ++extra_call_ret_cap;
-            if (!upgraded_var_types_map.set(scratch_arena, i, plan.call_ret_type, &upgraded_oom)) upgraded_oom = true;
             for (uint8_t p = 0u; p < rc; ++p) {
               const uint32_t pid = site->ret_value_ids[p];
               plan.piece_ids[p] = pid;

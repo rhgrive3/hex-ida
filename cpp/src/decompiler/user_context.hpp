@@ -210,7 +210,6 @@ struct UserDecompileContext {
     uint8_t arg_count;
     uint8_t ret_kind;
     uint8_t proto_flags;
-    bool is_verified_nslog;
     uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
   };
   const ObjcCallSiteProto* objc_callsite_protos;
