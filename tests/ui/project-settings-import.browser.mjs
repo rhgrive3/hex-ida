@@ -402,9 +402,11 @@ async function run() {
     try {
       await page.locator('.ui-reset-file').click({ timeout: 5000 });
       await page.getByRole('alertdialog').getByRole('button', { name: 'Reset', exact: true }).click({ timeout: 4000 });
-      await page.locator('.toast').filter({ hasText: /delta session/i }).waitFor({ timeout: 3000 });
+      await page.locator('.toast').filter({ hasText: /could not reset/i }).waitFor({ timeout: 3000 });
       assert.deepEqual(await readEdits(), localEdits);
-      assert.match(await page.locator('.toast').innerText(), /could not reset the delta session/i);
+      // REG-MESSAGE-PLAIN: "delta session" is our word, not the reader's. The
+      // message still says that it failed and that nothing was lost.
+      assert.match(await page.locator('.toast').innerText(), /could not reset\. your changes are still here/i);
     } finally {
       await page.evaluate(() => { delete window.__app.deltaSession.remove; });
     }

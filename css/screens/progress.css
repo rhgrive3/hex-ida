@@ -221,8 +221,9 @@ html:not(.is-landing) .loading[hidden] {
 }
 .app > .integrity-banner .integrity-banner-body > summary:focus-visible { outline: 0; box-shadow: inset 0 -2px var(--nt-tint); }
 .integrity-banner .integrity-banner-body > summary::-webkit-details-marker { display: none; }
-.integrity-banner .integrity-state { flex: none; max-width: 100%; color: var(--nt-label); font-weight: 500; }
-.integrity-banner .integrity-effect { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.integrity-banner .integrity-state { flex: 0 1 auto; min-width: 0; color: var(--nt-label); font-weight: 500; }
+/* The state may take two lines on a 320px screen; what it means gives way first. */
+.integrity-banner .integrity-effect { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .integrity-banner[data-level="damaged"] .integrity-state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--ui-warning); }
 /* The same sign as every other note button (noteButton in js/ui/primitives.js). */
 .integrity-banner .integrity-banner-body > summary::after {
@@ -264,9 +265,8 @@ html:not(.is-landing) .loading[hidden] {
   .app > .integrity-banner .integrity-banner-body > summary { min-height: 44px; }
   .app > .integrity-banner .integrity-banner-close { width: 44px; height: 44px; }
 }
-@media (max-width: 743.98px) {
-  .integrity-banner .integrity-state { flex: 0 1 auto; }
-  .integrity-banner .integrity-state:not(:last-child) { flex: none; }
+@media (orientation: landscape) and (max-height: 499.98px) {
+  .integrity-banner .integrity-state { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 
 /* ── the start window ─────────────────────────────────────────────────── */
