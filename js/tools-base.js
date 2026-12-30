@@ -47,7 +47,7 @@ import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
-import { examplePluginSource, isLegacyBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { layoutButton } from './ui/panels/engine-layouts.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
@@ -982,11 +982,18 @@ function showGraphHelp(kind) {
 
 export async function showTypes(app, addr) {
   const snap = captureAppEpoch(app);
+  const sourceNotes = app.notes;
   const sheet = new Sheet(pick('引数・戻り値・変数', 'Arguments, Return & Variables'), { size: 'inspector' });
+  const sourceCurrent = () => app.notes === sourceNotes && isAppEpochCurrent(app, snap, sheet);
+  const guardEdit = () => {
+    if (sourceCurrent()) return true;
+    toast(pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.'));
+    return false;
+  };
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
-  if (!isAppEpochCurrent(app, snap, sheet)) return;
+  if (!sourceCurrent()) return;
   if (!res || !res.model) { status.textContent = pick('この場所は関数として解析できませんでした。', 'Could not analyse this location as a function.'); return; }
   status.remove();
 
@@ -994,6 +1001,7 @@ export async function showTypes(app, addr) {
   sheet.body.append(el('div', 'hint', fnName(app, addr)));
 
   const render = () => {
+    if (!sourceCurrent()) return;
     body.replaceChildren();
     const evidence = el('details', 'type-evidence');
     evidence.append(el('summary', null, pick('型の推定根拠', 'Type evidence')));
@@ -1019,7 +1027,7 @@ export async function showTypes(app, addr) {
         sub: pick('レジスタ ', 'Register ') + a.reg + '  ·  ' + pick(typeJa(custom || a.type), custom || a.type) +
           (custom ? pick('\n（自分で決めた型）', '\n(Custom type)') : ''),
         right: mark(a),
-        onTap: event => pickType(app, addr, 'a' + a.index, custom || a.type, render, event.currentTarget),
+        onTap: event => pickType(app, addr, 'a' + a.index, custom || a.type, render, event.currentTarget, guardEdit),
       }));
     }
     body.append(args);
@@ -1032,7 +1040,7 @@ export async function showTypes(app, addr) {
       mono: true,
       sub: pick(typeJa(rt) === rt ? '' : typeJa(rt), ''),
       right: mark(types.ret),
-      onTap: event => pickType(app, addr, 'ret', rt, render, event.currentTarget),
+      onTap: event => pickType(app, addr, 'ret', rt, render, event.currentTarget, guardEdit),
     }));
     body.append(ret);
 
@@ -1047,7 +1055,7 @@ export async function showTypes(app, addr) {
         mono: true,
         sub: l.slot + '  ·  ' + pick(typeJa(custom || l.type), custom || l.type),
         right: mark(l),
-        onTap: event => pickType(app, addr, l.slot, custom || l.type, render, event.currentTarget),
+        onTap: event => pickType(app, addr, l.slot, custom || l.type, render, event.currentTarget, guardEdit),
       }));
     }
     body.append(locals);
@@ -1081,12 +1089,14 @@ function confidenceMark(conf) {
   return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][n];
 }
 
-function pickType(app, funcAddr, key, current, onDone, anchor) {
+function pickType(app, funcAddr, key, current, onDone, anchor, guardEdit) {
+  if (!guardEdit()) return;
   /** @type {Array<'-' | { label: string, checked?: boolean, literalLabel?: boolean, action: () => void }>} */
   const items = BASIC_TYPES.map((t) => ({
     label: pick(t.name + ' — ' + t.ja, t.name),
     checked: t.name === current,
     action: () => {
+      if (!guardEdit()) return;
       if (!app.notes.setType(funcAddr, key, t.name)) { notePersistenceFailure(app, pick('型', 'Type')); onDone(); return; }
       toast(pick('型を ' + t.name + ' にしました', 'Type set to ' + t.name)); onDone();
     },
@@ -1098,6 +1108,7 @@ function pickType(app, funcAddr, key, current, onDone, anchor) {
   }
   items.push('-');
   items.push({ label: pick('推測にもどす', 'Use inferred type'), action: () => {
+    if (!guardEdit()) return;
     if (!app.notes.setType(funcAddr, key, '')) notePersistenceFailure(app, pick('型', 'Type'));
     onDone();
   } });
@@ -1411,9 +1422,9 @@ export function showCxxClasses(app) {
   const classes = findCxxClasses(app.symbols);
   if (!classes.length) return showCxxScopes(app, sheet, controller.signal);
 
-  const search = input('クラス名で絞り込む');
-  sheet.body.append(field(search, '探す', () => render()));
-  const status = el('div', 'hint', classes.length + ' 個のクラスが見つかりました。');
+  const search = input(pick('クラス名で絞り込む', 'Filter by class name'));
+  sheet.body.append(field(search, pick('探す', 'Search'), () => render()));
+  const status = el('div', 'hint');
   const l = list();
   sheet.body.append(status, l, el('div', 'hint', pick(
     '実行時型情報（RTTI）や仮想関数テーブルから復元した候補です。',
@@ -1433,12 +1444,13 @@ export function showCxxClasses(app) {
     l.replaceChildren();
     for (const c of hits.slice(0, 300)) {
       l.append(tapRow(c.name, {
-        sub: (c.vtable != null ? 'vtable ' + addrHex(c.vtable) : '仮想関数なし') +
-          (c.typeinfo != null ? '  ·  RTTI あり' : ''),
+        sub: (c.vtable != null ? 'vtable ' + addrHex(c.vtable) : pick('仮想関数表が見つかりません', 'No vtable found')) +
+          (c.typeinfo != null ? pick('  ·  RTTI あり', '  ·  RTTI present') : ''),
         onTap: () => showVtable(app, c),
       }));
     }
-    status.textContent = hits.length + ' 個' + (hits.length > 300 ? '（先頭 300 個を表示）' : '');
+    status.textContent = pick(hits.length + ' 個' + (hits.length > 300 ? '（先頭 300 個を表示）' : ''),
+      `${hits.length} ${hits.length === 1 ? 'class' : 'classes'}${hits.length > 300 ? ' (showing the first 300)' : ''}`);
   }
   render();
   search.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') render(); });
@@ -1448,7 +1460,7 @@ async function showVtable(app, cls) {
   const snap = captureAppEpoch(app);
   const sheet = new Sheet(cls.name);
   if (cls.vtable == null) {
-    sheet.body.append(noteBox(pick('このクラスには仮想関数の表がありません。', 'This class has no virtual method table.')));
+    sheet.body.append(noteBox(pick('このクラスの仮想関数表は見つかりませんでした。', 'No virtual method table was found for this class.')));
     return;
   }
   const status = el('div', 'hint', pick('読み込んでいます…', 'Loading…'));
@@ -1671,13 +1683,18 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
   );
 }
 
-export function showRename(app, addr) {
+function captureNoteEditorScope(app) {
   const noteSource = app.notes;
   const sourceGen = app.backend?.gen;
   const sourceSlice = app.store?.get?.('sliceIndex');
-  const sourceCurrent = () => app.notes === noteSource && app.backend?.gen === sourceGen
+  return () => app.notes === noteSource && app.backend?.gen === sourceGen
     && app.store?.get?.('sliceIndex') === sourceSlice;
-  const sheet = new Sheet(pick('名前を付ける', 'Rename'));
+}
+
+export function showRename(app, addr) {
+  const sourceCurrent = captureNoteEditorScope(app);
+  const confirmationLifetime = new AbortController();
+  const sheet = new Sheet(pick('名前を付ける', 'Rename'), { onClose: () => confirmationLifetime.abort() });
   sheet.root.classList.add('sheet-form');
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
@@ -1706,6 +1723,12 @@ export function showRename(app, addr) {
   const feedback = el('div', 'hint');
   feedback.setAttribute('role', 'status');
   sheet.body.append(feedback);
+  function currentEditor() {
+    if (!sheet.root.isConnected || sheet.root.classList.contains('parked')) return false;
+    if (sourceCurrent()) return true;
+    feedback.textContent = pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.');
+    return false;
+  }
   nameIn.addEventListener('input', () => { feedback.textContent = ''; nameIn.removeAttribute('aria-invalid'); });
   nameIn.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -1716,6 +1739,7 @@ export function showRename(app, addr) {
   const memo = textArea(initialComment, 4);
   sheet.body.append(heading(pick('メモ（覚えておきたいこと）', 'Comment')), memo);
   sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
+    if (!currentEditor()) return;
     const nextComment = memo.value.trim();
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     if (nextComment !== initialComment) {
@@ -1728,6 +1752,7 @@ export function showRename(app, addr) {
 
   if (initialName) {
     sheet.body.append(button(pick('付けた名前を消す', 'Remove custom name'), 'tb-btn danger', () => {
+      if (!currentEditor()) return;
       const saved = app.notes.setName(addr, '');
       app.symbols.rename(addr, '');
       if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -1748,10 +1773,7 @@ export function showRename(app, addr) {
   let savingRename = false;
   async function apply(confirmedName = null) {
     if (savingRename) return;
-    if (!sourceCurrent()) {
-      feedback.textContent = pick('対象ファイルが変わりました。名前は変更していません。', 'The active file changed. The name was not changed.');
-      return;
-    }
+    if (!currentEditor()) return;
     // Keep a prefilled original name intact, even when longer than the user limit.
     let v = nameIn.value.trim();
     const keptOriginal = !initialName && v === shownName && v !== '';
@@ -1777,6 +1799,7 @@ export function showRename(app, addr) {
           `「${v}」は ${addrHex(duplicate.addr)} にも付いています。`,
           `"${v}" is already assigned to ${addrHex(duplicate.addr)}.`), {
           confirmLabel: pick('同じ名前を使う', 'Use the same name'),
+          signal: confirmationLifetime.signal,
           onConfirm: () => apply(v),
         });
         return;
@@ -1811,11 +1834,21 @@ export function showRename(app, addr) {
       try { receipt = await app.workspace.confirmEditSave(); }
       catch { recordFallback('tools-base:rename-confirm-save'); receipt = 'failed'; }
       finally { savingRename = false; nameIn.disabled = memo.disabled = false; }
-      if (!sheet.root.isConnected || !sourceCurrent() || receipt === 'stale') return;
+      if (!sheet.root.isConnected) return;
+      if (!sourceCurrent() || receipt === 'stale') {
+        feedback.textContent = pick('この画面では保存結果を確認できません。', 'The save result could not be confirmed in this view.');
+        return;
+      }
       if (receipt !== 'saved') {
         feedback.textContent = receipt === 'tab-only'
           ? pick('名前はこのタブにのみ反映されます。', 'Name applied in this tab only.')
           : pick('名前はこの画面には反映されていますが、保存できていません。', 'The name is applied here but has not been saved.');
+        return;
+      }
+      // Back keeps this sheet as a forward entry. Closing it now would
+      // destroy its parent, which may already be the visible screen.
+      if (sheet.root.classList.contains('parked')) {
+        feedback.textContent = pick('保存しました', 'Saved');
         return;
       }
     }
@@ -1826,12 +1859,19 @@ export function showRename(app, addr) {
 }
 
 export function showComment(app, addr) {
+  const sourceCurrent = captureNoteEditorScope(app);
+  const guardEdit = () => {
+    if (sourceCurrent()) return true;
+    toast(pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.'));
+    return false;
+  };
   const sheet = new Sheet(pick('メモ', 'Comment'));
   sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
   const save = () => {
+    if (!guardEdit()) return;
     const after = memo.value.trim();
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     if (after !== before) {
@@ -1851,6 +1891,7 @@ export function showComment(app, addr) {
   const actions = field(null, pick('保存', 'Save'), save);
   if (before) {
     actions.append(button(pick('削除', 'Delete'), 'chip danger', () => {
+      if (!guardEdit()) return;
       if (!app.notes.setComment(addr, '')) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
       app.recordUndo?.({ type: 'comment', addr, before, after: '' });
       sheet.close();
@@ -3353,13 +3394,14 @@ export function showPlugins(app) {
     if (!app.plugins.plugins.length) l.append(tapRow(t('plugins.empty'), { disabled: true }));
     for (const p of app.plugins.plugins) {
       const legacyExample = isLegacyBundledExample(p);
+      const previousExample = isPreviousBundledExample(p);
       const pluginRow = tapRow(p.name, {
         sub: [p.description, t('plugins.origin', { origin: p.origin }),
-          legacyExample && t('plugins.legacyExampleNotice')].filter(Boolean).join('\n'),
+          legacyExample ? t('plugins.legacyExampleNotice') : previousExample && t('plugins.previousExampleNotice')].filter(Boolean).join('\n'),
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
-            ...(legacyExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
+            ...(legacyExample || previousExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
             { label: t('plugins.run'), action: () => runPlugin(p) },
             { label: t('plugins.view'), action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
             { label: t('plugins.remove'), action: () => { app.plugins.remove(p.id); render(); toast(t('plugins.removed')); } },
@@ -3475,9 +3517,20 @@ export function showPlugins(app) {
       },
     });
     const status = el('div', 'hint', t('plugins.running'));
+    status.setAttribute('role', 'status');
     const out = el('div', 'codeview small');
+    out.setAttribute('role', 'region');
+    out.setAttribute('aria-label', t('plugins.outputLabel'));
+    out.setAttribute('tabindex', '0');
     s.body.append(status, out);
     out.classList.add('plugin-result');
+    let outputEntries = 0;
+    let terminal = false;
+    const finishStatus = (label) => {
+      terminal = true;
+      status.textContent = label + ' ' + t('plugins.outputEntries', { n: outputEntries })
+        + (outputEntries ? ' ' + t('plugins.outputScroll') : '');
+    };
     const isCurrent = () => (
       !controller.signal.aborted
       && runController === controller
@@ -3487,23 +3540,25 @@ export function showPlugins(app) {
     // REG-PLUGIN-ERROR-WRAP: only diagnostic rows wrap; regular tabular
     // plugin output keeps its original whitespace and scrolling.
     const write = (line, isError = false) => {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       const row = el('div', isError ? 'cl warn plugin-error-message' : 'cl');
       row.append(el('span', 'cl-text mono', line));
       out.append(row);
+      return true;
     };
-    app.plugins.run(p.id, write, { signal:controller.signal }).then((res) => {
+    const print = (line) => { if (!terminal && write(line)) outputEntries++; };
+    app.plugins.run(p.id, print, { signal:controller.signal }).then((res) => {
       if (!isCurrent()) return;
       if (res?.error) {
-        status.textContent = t('plugins.error');
+        finishStatus(t('plugins.error'));
         write('⚠ ' + (res.timedOut ? t('plugins.runTimeout') : res.error), true);
       } else {
-        status.textContent = t('plugins.finished');
+        finishStatus(t('plugins.finished'));
         write(t('plugins.done'));
       }
     }).catch((err) => {
       if (!isCurrent()) return;
-      status.textContent = t('plugins.error');
+      finishStatus(t('plugins.error'));
       write('⚠ ' + userError(err, t('plugins.runFailed')), true);
     }).finally(() => {
       if (runController === controller) runController = null;

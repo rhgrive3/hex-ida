@@ -2982,6 +2982,8 @@ export class V6Workbench {
 
   cancelAutoAnalysis({ resetState = true } = {}) {
     this._autoGen += 1;
+    // A superseded generation cannot clear this flag in its finally block.
+    if (this._autoAnalysisState?.staged) this._autoAnalysisState.staged.overviewRunning = false;
     if (this._idleTimer != null) {
       clearTimeout(this._idleTimer);
       this._idleTimer = null;
