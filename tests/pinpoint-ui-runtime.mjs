@@ -5,7 +5,7 @@ import { __guardedAnalyzeForTests, pinpointWorkerStartup } from '../js/pinpoint.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { makePinpointAnalyzer, makePinpointAccessScanner } from '../js/ui/pinpoint-runtime.js';
+import { createPinpointWorkerClient, makePinpointAnalyzer, makePinpointAccessScanner } from '../js/ui/pinpoint-runtime.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const panels = fs.readFileSync(path.resolve(HERE, '../js/panels-base.js'), 'utf8');
@@ -210,4 +210,36 @@ assert.match(panels, /pinpointWorkerStartup\.set\(analyze, analyze\.prepareWorke
   }
 }
 
+
+// REG-WORKER-DETACH: disposal and idle expiry remove all three listener types.
+{
+  const workers = [];
+  class Port extends EventTarget {
+    stops = 0;
+    constructor() { super(); workers.push(this); }
+    terminate() { this.stops++; }
+    postMessage() {}
+    ready() { this.dispatchEvent(new MessageEvent('message', { data:{ type:'pinpoint-ready' } })); }
+  }
+  mock.timers.enable({ apis:['setTimeout'] });
+  try {
+    const client = createPinpointWorkerClient({ WorkerCtor:Port, idleTimeoutMs:10 });
+    const startup = client.prepare();
+    workers[0].ready();
+    await startup;
+    mock.timers.tick(11);
+    const first = client.run({ rows:[] });
+    const second = client.run({ rows:[] });
+    workers[1].ready();
+    client.dispose();
+    client.dispose();
+    await assert.rejects(first, { name:'AbortError' });
+    await assert.rejects(second, { name:'AbortError' });
+    mock.timers.tick(60000);
+    for (const worker of workers) {
+      assert.equal(worker.stops, 1);
+      for (const type of ['message','error','messageerror']) assert.equal(getEventListeners(worker, type).length, 0);
+    }
+  } finally { mock.timers.reset(); }
+}
 console.log('pinpoint-ui-runtime: PASS');

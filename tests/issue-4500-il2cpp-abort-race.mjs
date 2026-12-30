@@ -13,6 +13,7 @@ function workerFor(result = { parsed: true }) {
       queueMicrotask(() => this.onmessage?.({ data: { id, ok: true, result } }));
     },
     terminate() {
+      this.atTermination = [this.onmessage, this.onerror, this.onmessageerror];
       this.terminated += 1;
     },
   };
@@ -31,6 +32,7 @@ function workerFor(result = { parsed: true }) {
   const pending = parseMetadataFileInWorker({}, { signal, workerFactory: () => worker });
   await assert.rejects(pending, (error) => error?.name === 'AbortError' && error?.code === 'ABORT_ERR');
   assert.equal(worker.postCount, 0, 'registration-race cancellation must not start the worker parse');
+  assert.deepEqual(worker.atTermination, [null, null, null]);
   assert.equal(worker.terminated, 1, 'registration-race cancellation must terminate the worker');
 }
 
@@ -50,6 +52,7 @@ function workerFor(result = { parsed: true }) {
   const result = await parseMetadataFileInWorker({}, { workerFactory: () => worker });
   assert.deepEqual(result, { version: 29 });
   assert.equal(worker.postCount, 1);
+  assert.deepEqual(worker.atTermination, [null, null, null]);
   assert.equal(worker.terminated, 1, 'successful parsing must retain worker cleanup');
 }
 
@@ -59,6 +62,7 @@ function workerFor(result = { parsed: true }) {
   const pending = parseMetadataFileInWorker({}, { signal: controller.signal, workerFactory: () => worker });
   controller.abort('cancelled-during-parse');
   await assert.rejects(pending, (error) => error?.name === 'AbortError');
+  assert.deepEqual(worker.atTermination, [null, null, null]);
   assert.equal(worker.terminated, 1, 'event-driven cancellation must retain worker cleanup');
 }
 

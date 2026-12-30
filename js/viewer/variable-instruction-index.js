@@ -39,6 +39,28 @@ function instructionLength(value, code = 'variable-viewer-invalid-instruction-le
   }
   return value;
 }
+// REG-DECODE-EXTENT (tests/phase5/viewer/viewer-variable.test.mjs):
+// found:false with a zero-length row is contradictory. Reject it before
+// either the viewer adapter or a direct index can treat it as a miss.
+export function isUnmappedDecode(response) {
+  if (response?.found !== false) return false;
+  if (response.instructions !== undefined &&
+      (!Array.isArray(response.instructions) || response.instructions.length !== 0)) {
+    throw new TypeError('variable-viewer-unmapped-instructions');
+  }
+  return response.supported !== false;
+}
+
+// REG-DECODE-EXTENT (tests/phase5/viewer/viewer-variable.test.mjs):
+// readLength 1 at 0x1000 cannot support a two-byte row ending at 0x1002,
+// even when the decoder was asked for two bytes.
+function decodeEnd(start, requested, response) {
+  const read = response?.readLength;
+  if (read === undefined) return start + BigInt(requested);
+  if (!Number.isSafeInteger(read) || read < 0) throw new TypeError('variable-viewer-invalid-read-length');
+  return start + BigInt(Math.min(requested, read));
+}
+
 function bytesOf(instruction, length) {
   const raw = instruction?.rawBytes ?? instruction?.bytes;
   let bytes;
@@ -301,9 +323,10 @@ export class VariableInstructionIndex {
   _buildPage({start,requested,response,generation,region}){
     const nominalEnd=start+BigInt(Math.min(this.pageBytes,requested));
     if(response?.supported===false)return{generation,start,requested,actualBytes:0,entries:Object.freeze([]),nextAddress:start,status:'unsupported',retainedBytes:0,lastUsed:++this._clock};
-    const instructions=Array.isArray(response?.instructions)?response.instructions:[];
+    const instructions=isUnmappedDecode(response) ? [] : (Array.isArray(response?.instructions)?response.instructions:[]);
     if(!instructions.length)return{generation,start,requested,actualBytes:Number(response?.bytesRead??response?.actualBytes??requested),entries:Object.freeze([]),nextAddress:start,status:'undecodable',retainedBytes:0,lastUsed:++this._clock};
 
+    const limit=decodeEnd(start,requested,response);
     const entries=[]; let cursor=start;
     for(const instruction of instructions){
       const address=instructionAddress(instruction?.address,'variable-viewer-invalid-instruction-address');
@@ -311,8 +334,8 @@ export class VariableInstructionIndex {
       if(address!==cursor)throw new TypeError('variable-viewer-non-monotonic-decoder-output');
       const end=address+BigInt(length);
       if(address<start||address>=region.end||end>region.end)throw new RangeError('variable-viewer-decoder-output-outside-region');
-      if(address>=start+BigInt(requested))throw new RangeError('variable-viewer-decoder-output-outside-request');
-      if(end>start+BigInt(requested))throw new RangeError('variable-viewer-partial-final-instruction');
+      if(address>=limit)throw new RangeError('variable-viewer-decoder-output-outside-request');
+      if(end>limit)throw new RangeError('variable-viewer-partial-final-instruction');
       if(address>=nominalEnd)break;
       entries.push(freezeEntry(instruction,address,length)); this._metrics.decodedInstructionCount++;
       cursor=end; if(cursor>=nominalEnd)break;
@@ -450,24 +473,36 @@ export class VariableInstructionIndex {
       const length=Math.min(this.resyncBytes,Number(span>BigInt(this.resyncBytes)?BigInt(this.resyncBytes):span));
       if(length<=0)continue;
       this._metrics.decodeRequestCount++; this._metrics.requestedDecodeBytes+=length;
-      let response;
-      try{response=await this.disassembleAt(start,{architecture:this.architecture,length,signal,priority:'current'});}catch(error){if(isAbort(error))throw error;continue;}
-      if(signal?.aborted)throw abortError(signal.reason);
-      if(generation!==this.generation||this.region!==region)throw abortError('region-changed');
-      let cursor=start,predecessor=null,valid=true;
-      for(const instruction of Array.isArray(response?.instructions)?response.instructions:[]){
-        let addr,size;
-        try{
-          addr=instructionAddress(instruction?.address,'variable-viewer-invalid-instruction-address');
-          size=instructionLength(instruction?.length??instruction?.size,'variable-viewer-invalid-instruction-length',1,X86_MAX_INSTRUCTION_BYTES);
-          freezeEntry(instruction,addr,size);
-        }catch{valid=false;break;}
-        if(addr!==cursor){valid=false;break;}
-        const end=addr+BigInt(size); if(end>target){valid=false;break;}
-        predecessor=freezeEntry(instruction,addr,size); cursor=end;
-        if(cursor===target)break;
+      // REG-RESYNC-ERROR (tests/phase5/viewer/viewer-variable.test.mjs):
+      // probing 0x1004 with a failed candidate at 0x1001 cannot prove
+      // 0x1000 uniquely. Only actual misses may eliminate candidates.
+      try {
+        const response = await this.disassembleAt(start, { architecture:this.architecture, length, signal, priority:'current' });
+        if(signal?.aborted)throw abortError(signal.reason);
+        if(generation!==this.generation||this.region!==region)throw abortError('region-changed');
+        // REG-RESYNC-BOUNDS (tests/phase5/viewer/viewer-variable.test.mjs):
+        // a supported decoder with no mapping is a miss, even with a reason.
+        if (isUnmappedDecode(response)) continue;
+        if (response?.error || response?.supported === false) throw new Error(response.error || 'Decoder unsupported');
+        if (!Array.isArray(response?.instructions)) throw new TypeError('variable-viewer-invalid-decoder-output');
+        const limit=decodeEnd(start,length,response);
+        let cursor=start,predecessor=null;
+        for(const instruction of response.instructions){
+          const addr=instructionAddress(instruction?.address);
+          const size=instructionLength(instruction?.length??instruction?.size);
+          if(addr!==cursor)throw new TypeError('variable-viewer-non-monotonic-decoder-output');
+          // REG-RESYNC-BOUNDS: two bytes claimed for the single byte at
+          // 0x1001 must reject, never prove the other candidate at 0x1000.
+          predecessor=freezeEntry(instruction,addr,size);
+          cursor=addr+BigInt(size);
+          if(cursor>limit)throw new RangeError('variable-viewer-partial-final-instruction');
+        }
+        if(cursor===target&&predecessor)candidates.push(predecessor);
+      } catch (error) {
+        if (isAbort(error) || error?.stale) throw error;
+        if (error?.code === 'NO_INSTRUCTION' || error?.code === 'UNMAPPED_ADDRESS') continue;
+        throw Object.assign(new Error(error?.message || String(error), { cause:error }), { decodeAddress:start });
       }
-      if(valid&&cursor===target&&predecessor&&predecessor.address<target)candidates.push(predecessor);
     }
     const unique=new Map(candidates.map((entry)=>[entry.address.toString(16),entry]));
     if(unique.size!==1)return Object.freeze({status:unique.size>1?'ambiguous':'unknown',address:target,candidates:Object.freeze(Array.from(unique.values()).map((entry)=>entry.address))});

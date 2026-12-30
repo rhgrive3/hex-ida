@@ -5,7 +5,10 @@ class ControlledWorker {
   constructor(url){
     this.url=String(url);this.sent=[];this.onmessage=null;this.onerror=null;this.terminated=false;workers.push(this);
   }
-  postMessage(message){this.sent.push(message);}
+  postMessage(message) {
+    this.sent.push(message);
+    if (message.openOutcome === 'commit') this.reply(message, { openRequestId:message.openRequestId });
+  }
   terminate(){this.terminated=true;}
   reply(request,result,{ok=true,error=null}={}){
     this.onmessage?.({data:ok?{t:'ok',id:request.id,epoch:request.epoch,result}:{t:'err',id:request.id,epoch:request.epoch,error:error||'failed'}});

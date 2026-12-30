@@ -375,6 +375,9 @@ export class Backend {
     this.analysisEpoch = 0;
     this.transportEpoch = 0;
     this._opening = null;
+    this._fileSession = 0;
+    this._committedWorkers = new Map();
+    this._platformEpochs = new WeakMap();
     this._scanEpoch = 0;
     this.pending = new Map();
     this.memoryProfile = ipadMemoryProfile(options.navigator);
@@ -457,21 +460,19 @@ export class Backend {
   }
 
   _setWorker(name, worker) {
+    if (worker && this.disposed) throw disposedBackendError();
     const previous = name === 'legacy' ? this._legacyWorker : this._platformWorker;
     if (worker === previous) return;
     // A caller-supplied port can be reused after replacement. Retire our own
     // workers, but detach borrowed ones without terminating them.
-    if (previous) this._disposeWorker(name, this._createdWorkers.has(previous));
+    if (previous) this._disposeWorker(name);
     if (name === 'legacy') this._legacyWorker = worker;
     else this._platformWorker = worker;
     if (worker) {
       worker.onmessage = (event) => this._onMessage(event.data, name, worker);
       const failed = (event) => {
         if ((name === 'legacy' ? this._legacyWorker : this._platformWorker) !== worker) return;
-        this._disposeWorker(name);
-        const error = workerFailureError(name, event);
-        this._rejectWorkerPending(name, error);
-        if (this.onFatal) this.onFatal(error.message);
+        this._failWorker(name, workerFailureError(name, event));
       };
       worker.onerror = failed;
       worker.onmessageerror = failed;
@@ -517,19 +518,84 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
-  _disposeWorker(workerName, terminate = true) {
+  _notifyFatal(opening, error) {
+    // REG-DEFERRED-FATAL (tests/audit-9993-backend.test.mjs): a legacy
+    // detach or 10 s ack timeout can fail an open without notifying anyone.
+    // Count only actual notifications, including a required worker crash.
+    if (!this.onFatal || opening?.fatalNotified) return;
+    if (opening) opening.fatalNotified = true;
+    this.onFatal(error.message);
+  }
+
+  _failWorker(name, error) {
+    const opening = this._opening;
+    // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs): a fatal
+    // from the timed-out port before platform ack belongs to that optional
+    // attempt. Only suppress the exact port, never its replacement.
+    const optional = name === 'legacy' && opening?.optionalLegacy
+      && opening.participants.get(name)?.worker === this._legacyWorker;
+    this._disposeWorker(name, error);
+    this._rejectWorkerPending(name, error);
+    // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
+    // defer this exact crash until we know whether legacy can open the Mach-O.
+    if (!optional && opening?.platformLoss?.failure !== error) this._notifyFatal(opening, error);
+  }
+
+  _disposeWorker(workerName, error = null) {
     const worker = workerName === 'legacy' ? this._legacyWorker : workerName === 'platform' ? this._platformWorker : null;
     if (!worker) return;
+    if (this._committedWorkers.get(workerName) === worker) this._committedWorkers.set(workerName, null);
+    const opening = this._opening;
+    const participant = opening?.participants.get(workerName);
+    // REG-PLATFORM-REJECTION (tests/audit-9993-backend.test.mjs): a
+    // rejected platform parse can crash during legacy-only commit. Its
+    // stage is already retired, but the crash still belongs to this open.
+    const optionalPlatform = workerName === 'platform' && !opening?.platformRequired && opening?.participants.has('legacy');
+    if (participant?.worker === worker && (!participant.inactive || optionalPlatform)) {
+      const failure = error || workerFailureError(workerName, null, 'Open participant disconnected.');
+      if (!participant.inactive) this._cancelWorker(worker, this.transportEpoch, 'rollback', participant.id);
+      // REG-BRIDGE-LOSS (tests/audit-9993-backend.test.mjs): fatal
+      // "legacy import failed" during ELF setup disables only the bridge.
+      // Required participants still fail the transaction during settlement.
+      if (workerName === 'legacy' && opening.optionalLegacy) {
+        opening.legacyFailure = failure;
+        opening.participants.delete(workerName);
+      } else if (optionalPlatform) {
+        // REG-MACHO-PLATFORM-LOSS: reject only an unanswered platform
+        // request. A prior parse error must survive as the fallback warning.
+        opening.platformLoss = { failure, fatal:error != null };
+        opening.optionalLegacy = false;
+        opening.participants.delete(workerName);
+        const parse = this.pending.get(participant.id);
+        if (parse?.opening === opening) {
+          this.pending.delete(participant.id);
+          parse.reject(failure);
+        }
+      } else {
+        opening.failure = failure;
+        this._rejectOpenPending(opening, failure);
+      }
+    }
     worker.onmessage = null;
     worker.onerror = null;
     worker.onmessageerror = null;
-    if (terminate) {
+    // REG-PORT-OWNER (tests/audit-9993-backend.test.mjs): messageerror
+    // retires local jobs, but a borrowed worker still belongs to its caller.
+    if (this._createdWorkers.has(worker)) {
       try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
     }
     if (workerName === 'legacy') this._legacyWorker = null;
     else if (workerName === 'platform') {
       this._platformWorker = null;
       this._resetPlatformPurge();
+    }
+  }
+
+  _rejectOpenPending(opening, error) {
+    for (const [id, pending] of this.pending) {
+      if (pending.opening !== opening) continue;
+      this.pending.delete(id);
+      pending.reject(error);
     }
   }
 
@@ -562,22 +628,31 @@ export class Backend {
       return;
     }
     if (message.t === 'fatal') {
-      this._disposeWorker(workerName);
-      const error = workerFailureError(workerName, { message: message.error }, 'The analysis worker failed.');
-      this._rejectWorkerPending(workerName, error);
-      if (this.onFatal) this.onFatal(error.message);
+      this._failWorker(workerName, workerFailureError(workerName, { message: message.error }));
       return;
     }
     const pending = this.pending.get(message.id);
     if (!pending || pending.workerName !== workerName) return;
+    // REG-OPEN-PURGE (tests/audit-9993-legacy-worker.test.mjs): only
+    // the ELF port at epoch 1 can answer its purge after Mach-O epoch 2.
+    // The backend generation and transport must still match independently.
+    if (pending.platformPurge && pending.platformPurge.worker !== sourceWorker) return;
     this.pending.delete(message.id);
     if (this._platformPurgePending && workerName === 'platform') this._flushPlatformPurge();
-    if (pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) {
+    const expectedEpoch = pending.platformPurge?.epoch ?? pending.transportEpoch;
+    if (pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== expectedEpoch) {
       pending.reject(new StaleRequestError());
       return;
     }
-    if (message.t === 'ok') pending.resolve(message.result);
-    else pending.reject(new Error(message.error || 'Analysis failed.'));
+    if (message.t === 'ok') {
+      // REG-PLATFORM-REJECTION and REG-OPEN-ACK (tests/audit-9993-backend.test.mjs):
+      // a Mach-O descriptor makes the platform required before a same-turn
+      // crash can run. A rejected RPC supplies no descriptor.
+      if (workerName === 'platform' && message.result && pending.opening?.participants.get(workerName)?.id === message.id) {
+        pending.opening.platformRequired = true;
+      }
+      pending.resolve(message.result);
+    } else pending.reject(new Error(message.error || 'Analysis failed.'));
   }
 
   _worker(name) {
@@ -609,16 +684,29 @@ export class Backend {
     if (this.disposed) {
       return rejectedDisposedRequest();
     }
+    // REG-LISTING-SESSION (tests/audit-9993-legacy-worker.test.mjs):
+    // during commit of B, even direct chunk calls would read B's 0x4c
+    // under A's generation. Reserve the tentative epoch for this open.
+    if ((options?.opening ?? null) !== this._opening) {
+      return carryCancellation(Promise.reject(new StaleRequestError()), null);
+    }
     const id = this.seq++;
     if (options?.trackLastRequest !== false) this.lastRequestId = id;
     const uiEpoch = this.gen;
     const transportEpoch = this.transportEpoch;
     const promise = new Promise((resolve, reject) => {
       const indexing = workerName === 'legacy' && t === 'scanProgram' && payload.analysisPriority === 'background';
-      const isPlatformPurge = workerName === 'platform' && t === 'cleanupMemory';
-      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, isPlatformPurge });
+      const opening = options?.opening;
       try {
-        this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
+        const worker = this._worker(workerName);
+        // REG-OPEN-PURGE (tests/audit-9993-legacy-worker.test.mjs):
+        // after a legacy-only epoch 2, clean the platform's epoch-1 ELF.
+        // A fresh port owns epoch 0. File reads keep the backend epoch.
+        const platformPurge = workerName === 'platform' && t === 'cleanupMemory'
+          ? { worker, epoch:this._platformEpochs.get(worker) ?? 0 } : null;
+        this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, platformPurge, opening });
+        if (opening && t === 'open') opening.participants.set(workerName, { worker, id });
+        worker.postMessage({ ...payload, t, id, requestId:id, epoch:platformPurge?.epoch ?? transportEpoch }, transfer || []);
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -630,7 +718,9 @@ export class Backend {
   }
 
   _engineWorker(t) {
-    if (this.formatId === 'unknown' || this.formatId === 'macho') return 'legacy';
+    // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): an
+    // unknown platform descriptor still owns reads after legacy rollback.
+    if ((this.formatId === 'unknown' && !this.platformInfo) || this.formatId === 'macho') return 'legacy';
     if (this.arm64Bridge && !['analyze', 'metadata', 'memoryStats', 'cleanupMemory'].includes(t)) return 'legacy';
     return 'platform';
   }
@@ -662,21 +752,80 @@ export class Backend {
     this._scanPool?.setIndexPriority?.(paused);
   }
 
-  _cancelTransport(epoch, openOutcome = null) {
+  _cancelWorker(worker, epoch, openOutcome, openRequestId = undefined) {
+    if (!worker) return;
+    // REG-PLATFORM-OWNER (tests/audit-9993-legacy-worker.test.mjs):
+    // two opens can share epoch 2. Only the staging id may roll it back.
+    try { worker.postMessage({ t:'cancel', epoch, ...(openOutcome ? { openOutcome, openRequestId } : {}) }); }
+    catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
+  }
+
+  _cancelTransport(epoch, openOutcome = null, opening = null) {
     this._indexPaused = false;
-    for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (!worker) continue;
-      try { worker.postMessage({ t: 'cancel', epoch, ...(openOutcome ? { openOutcome } : {}) }); }
-      catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
+    for (const [name, worker] of [['legacy', this._legacyWorker], ['platform', this._platformWorker]]) {
+      const participant = opening?.participants.get(name);
+      // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs):
+      // a 10 s bridge timeout has already rolled back its exact stage.
+      if (!participant || (participant.worker === worker && !participant.inactive)) {
+        this._cancelWorker(worker, epoch, openOutcome, participant?.id);
+      }
     }
   }
 
-  advanceEpoch(commitOpen = false) {
+  async _confirmOpen(opening, name, required) {
+    if (opening !== this._opening) throw new StaleRequestError();
+    const participant = opening.participants.get(name);
+    if (!required) {
+      if (participant) {
+        // REG-PLATFORM-REJECTION: retire a rejected parse once, even if
+        // the port crashes while waiting for the legacy commit ack.
+        participant.inactive = true;
+        this._cancelWorker(participant.worker, this.transportEpoch, 'rollback', participant.id);
+      }
+      return;
+    }
+    // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): a replacement
+    // port never staged this descriptor. A successful send alone cannot
+    // confirm adoption, and a failed peer must still be able to roll back.
+    const worker = name === 'legacy' ? this._legacyWorker : this._platformWorker;
+    if (!participant || participant.worker !== worker || opening.failure) throw opening.failure || new StaleRequestError();
+    const openRequestId = participant.id;
+    const request = this._callTo(name, 'cancel', { openOutcome:'commit', openRequestId }, null, null,
+      { opening, trackLastRequest:false });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = request.cancel(); }, 10000); // clock-ok: bound a missing worker acknowledgement
+    try {
+      const result = await request;
+      if (result?.openRequestId !== openRequestId) throw new Error('Wrong open commit acknowledgement.');
+      participant.confirmed = true;
+    } catch (error) {
+      // REG-BRIDGE-TIMEOUT (tests/audit-9993-backend.test.mjs): after
+      // 10 s without a legacy ack, roll back just the optional ELF bridge.
+      // A missing required Mach-O or platform ack still rejects the open.
+      if (timedOut) {
+        const timeout = cancelledRequestError(name + ' open commit acknowledgement timed out after 10 seconds.');
+        if (name !== 'legacy' || !opening.optionalLegacy || opening !== this._opening) throw timeout;
+        opening.legacyFailure = timeout;
+        // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs):
+        // retain the timed-out port for error attribution only until the
+        // platform settles. It cannot publish or roll back a second time.
+        participant.inactive = true;
+        this._cancelWorker(worker, this.transportEpoch, 'rollback', openRequestId);
+        return;
+      }
+      // REG-BRIDGE-COMMIT (tests/audit-9993-backend.test.mjs): if the
+      // optional port dies before its ack, disposal rolls back its stage.
+      // Still wait for the platform. A required port or protocol error fails.
+      if (name !== 'legacy' || !opening.optionalLegacy || !opening.legacyFailure) throw error;
+    } finally { clearTimeout(timer); }
+  }
+
+  advanceEpoch() {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
-    this._cancelTransport(this.transportEpoch, commitOpen ? 'commit' : null);
+    this._cancelTransport(this.transportEpoch);
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     this._scanPool?.cancelEpoch(previousScanEpoch);
@@ -690,7 +839,7 @@ export class Backend {
     for (const [, pending] of stale) {
       // REG-IPAD-PURGE (ipad-comfort.test.mjs): slice cancellation can
       // evict the last reader or the purge already posted after pagehide.
-      if (pending.isPlatformPurge) this._platformPurgePending = true;
+      if (pending.platformPurge) this._platformPurgePending = true;
       try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
       pending.reject(new StaleRequestError());
     }
@@ -703,15 +852,25 @@ export class Backend {
       const error = new Error('Backend has been disposed.'); error.code = 'BACKEND_DISPOSED';
       throw error;
     }
+    this._fileSession++;
+    this.queue.length = 0;
+    this.inflight.clear();
     const previousTransportEpoch = this.transportEpoch;
     // A queued or half-open file is never a rollback target. A unique attempt
     // also distinguishes delayed header reads after an epoch number is reused.
     const superseded = this._opening;
+    superseded?.header?.abort(new StaleRequestError());
     superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
-    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity: null };
+    const opening = {
+      rollbackEpoch:superseded?.rollbackEpoch ?? previousTransportEpoch, identity:null, header:null,
+      participants:new Map(), failure:null, fatalNotified:false,
+      optionalLegacy:true, legacyFailure:null, platformRequired:false, platformLoss:null,
+    };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
-    this._resetPlatformPurge();
+    // REG-OPEN-PURGE (tests/audit-9993-backend.test.mjs): cleanup queued
+    // during parse must follow a superseding open to its settled epoch.
+    if (!superseded) this._resetPlatformPurge();
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const [id, pending] of [...this.pending.entries()]) {
@@ -721,11 +880,12 @@ export class Backend {
         pending.reject(new StaleRequestError());
       }
     }
-    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null);
+    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null, superseded);
     this._scanPool?.cancelEpoch(previousScanEpoch);
     this._scanPool?.setIndexPriority?.(false);
     const assertCurrent = () => {
       if (this._opening !== opening || this.transportEpoch !== openTransportEpoch) throw new StaleRequestError();
+      if (opening.failure) throw opening.failure;
     };
     const step = async (promise) => {
       try {
@@ -746,7 +906,10 @@ export class Backend {
     let sniffedFormatId = null;
     if (typeof file?.slice === 'function' && Number(file?.size ?? 0) >= 4) {
       try {
-        const header = await file.slice(0, 4).arrayBuffer();
+        // REG-WORKER-DETACH (tests/audit-9993-backend.test.mjs): until
+        // slice(0, 4) resolves there is no worker RPC to cancel on disposal.
+        opening.header = new AbortController();
+        const header = await awaitCancellableProducer(file.slice(0, 4).arrayBuffer(), opening.header.signal);
         assertCurrent();
         if (header.byteLength >= 4) {
           const magic = new DataView(header).getUint32(0, false);
@@ -761,7 +924,7 @@ export class Backend {
             if (typeof File === 'function' && file instanceof File && file.size <= 64 * 1024 * 1024) {
               opening.identity = this._startBinaryIdentity(file);
             }
-            speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true });
+            speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true }, null, null, { opening });
             speculativeLegacyOutcome = speculativeLegacyReq.then(
               (value) => ({ ok: true, value }),
               (error) => ({ ok: false, error }),
@@ -769,15 +932,18 @@ export class Backend {
           }
         }
       } catch (error) {
-        if (error?.stale) throw error;
+        if (error?.stale || this.disposed) throw error;
+        recordFallback('backend:header-sniff', error);
+      } finally {
+        opening.header = null;
       }
     } else if (file instanceof Uint8Array && file.byteLength >= 4) {
       if (file[0] === 0x7f && file[1] === 0x45 && file[2] === 0x4c && file[3] === 0x46) {
         sniffedFormatId = 'elf';
       }
     }
-    assertCurrent();
     const awaitLegacyOpen = async () => {
+      if (opening.legacyFailure) throw opening.legacyFailure;
       if (speculativeLegacyOutcome) {
         const pending = speculativeLegacyOutcome;
         speculativeLegacyOutcome = null;
@@ -787,7 +953,7 @@ export class Backend {
         if (outcome.ok) return outcome.value;
         throw outcome.error;
       }
-      return step(this._callTo('legacy', 'open', { file, transactional: true }));
+      return step(this._callTo('legacy', 'open', { file, transactional: true }, null, null, { opening }));
     };
     const cancelSpeculativeLegacy = () => {
       if (speculativeLegacyReq) {
@@ -798,13 +964,15 @@ export class Backend {
     };
 
     try {
+    assertCurrent();
     let detection = null;
     let platformError = null;
     let initialPlatformInfo = null;
     // A platform open already performs source-backed format detection. Reuse that
     // parsed result instead of sending the same File through detect() and open().
     try {
-      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p)));
+      opening.platformRequired = sniffedFormatId === 'elf';
+      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p), { opening }));
       detection = initialPlatformInfo?.detection ?? initialPlatformInfo?.detected ?? {
         formatId: initialPlatformInfo?.formatId || initialPlatformInfo?.capability?.format || 'unknown',
       };
@@ -821,6 +989,7 @@ export class Backend {
     let result = null;
     if (detection?.formatId === 'macho') {
       nextFormat = 'macho';
+      opening.optionalLegacy = false;
       const legacy = await awaitLegacyOpen();
       const normalized = initialPlatformInfo;
       assertCurrent();
@@ -865,11 +1034,19 @@ export class Backend {
         if (nextBridge) {
           try {
             await awaitLegacyOpen();
+            assertCurrent();
+            if (opening.legacyFailure) throw opening.legacyFailure;
             const allRegions=[...(platformInfo.slices||[]).flatMap((slice)=>slice.regions||[]),platformInfo.raw].filter(Boolean);
-            await step(this._callTo('legacy','setRegions',{regions:allRegions}));
+            const registered = await step(this._callTo('legacy','setRegions',{regions:allRegions}, null, null, { opening }));
+            if (opening.legacyFailure) throw opening.legacyFailure;
+            if (registered?.ok === false) throw new Error(registered.error || 'Legacy region registration failed');
           } catch (error) {
+            assertCurrent();
             if (error?.stale || error?.name === 'AbortError') throw error;
-            nextBridge=false;
+            // REG-BRIDGE-INIT (tests/audit-9993-backend.test.mjs): a
+            // rejected ARM64 region list leaves the platform file usable.
+            // Keep the diagnostic separate from file truncation inference.
+            opening.legacyFailure ??= error;
           }
         } else {
           cancelSpeculativeLegacy();
@@ -885,9 +1062,13 @@ export class Backend {
           cancelSpeculativeLegacy();
           throw platformError || new Error('ELF open failed in platform worker.');
         }
+        opening.optionalLegacy = false;
         const legacy=await awaitLegacyOpen();
         const fallbackFormatId = legacyFallbackFormatId(legacy);
         assertCurrent();
+        // REG-MACHO-PLATFORM-LOSS: CAFEBABE can be Java. A raw-only
+        // legacy result cannot replace a crashed platform parser.
+        if (opening.platformLoss && fallbackFormatId !== 'macho') throw opening.platformLoss.failure;
         if (fallbackFormatId === null) {
           const error = new Error('Legacy fallback could not determine a supported binary format; open failed.');
           error.code = 'BACKEND_LEGACY_FORMAT_UNSUPPORTED';
@@ -916,8 +1097,45 @@ export class Backend {
       }
     }
     assertCurrent();
-    this.advanceEpoch(true);
+    // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): the
+    // unused CAFEBABE stage rolls back even when its reply arrived first.
+    // REG-BRIDGE-COMMIT (tests/audit-9993-backend.test.mjs): only a
+    // legacy descriptor requires that port. ELF can lose its bridge after
+    // setRegions and still use the acknowledged platform file.
+    opening.optionalLegacy = !nextLegacy;
+    await Promise.all([
+      this._confirmOpen(opening, 'legacy', !!nextLegacy || (nextBridge && !opening.legacyFailure)),
+      this._confirmOpen(opening, 'platform', !!initialPlatformInfo),
+    ]);
+    assertCurrent();
+    // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
+    // the platform can crash after rejecting its parse, while the legacy
+    // commit is pending. A raw-only ack still cannot establish Mach-O.
+    if (opening.platformLoss && nextFormat !== 'macho') throw opening.platformLoss.failure;
+    // REG-BRIDGE-COMMIT: a fatal "legacy import failed" can follow its
+    // ack while the platform is pending. Publish once with a warning and
+    // no bridge even when both promises have already resolved.
+    if (nextBridge && opening.legacyFailure) {
+      nextBridge = false;
+      const error = opening.legacyFailure;
+      recordFallback('backend:arm64-bridge-init', error);
+      result.arm64BridgeError = 'ARM64 bridge unavailable: ' + (error?.message || String(error));
+      result.warnings.push(result.arm64BridgeError);
+    }
     this._opening = null;
+    this._committedWorkers.clear();
+    for (const [name, { worker, id, confirmed, inactive }] of opening.participants) {
+      // REG-LATE-BRIDGE-ERROR (tests/audit-9993-backend.test.mjs):
+      // after a timeout, only the acknowledged ELF port gets releaseOpen.
+      if (inactive || !confirmed) continue;
+      this._committedWorkers.set(name, worker);
+      // REG-OPEN-PURGE: advance the port's epoch only on publication.
+      // A failed Mach-O parse must leave the previous ELF epoch intact.
+      if (name === 'platform') this._platformEpochs.set(worker, openTransportEpoch);
+      try { worker.postMessage({ t:'releaseOpen', epoch:openTransportEpoch, openRequestId:id }); }
+      catch (error) { recordFallback('backend:release-open-snapshot', error); }
+    }
+    this.advanceEpoch();
     this.file=file;
     this.formatId=nextFormat;
     this._activeMachArchitecture=null;
@@ -942,13 +1160,20 @@ export class Backend {
     return result;
     } catch (openError) {
       if (this._opening === opening && this.transportEpoch === openTransportEpoch && !this.disposed) {
-        this._cancelTransport(openTransportEpoch, 'rollback');
+        this._cancelTransport(openTransportEpoch, 'rollback', opening);
+        this._rejectOpenPending(opening, openError);
         // REG-INDEX-RESTORE (#10211, scan-parallel-equivalence.test.mjs):
         // the legacy worker may already have restored the old file and
         // ignored the failed epoch's cancel. Resume both it and the pool.
         this.transportEpoch = opening.rollbackEpoch;
         this.setIndexPriority(false);
         this._opening = null;
+        // REG-OPEN-PURGE: a rejected parse must purge the restored epoch.
+        // Successful opens drain the same queue in advanceEpoch().
+        if (this._platformPurgePending) this._flushPlatformPurge();
+        // REG-DEFERRED-FATAL: failed fallback after a platform crash must
+        // notify once even when the legacy ack timeout raised AbortError.
+        if (opening.platformLoss?.fatal) this._notifyFatal(opening, opening.platformLoss.failure);
       }
       throw openError;
     } finally {
@@ -958,11 +1183,25 @@ export class Backend {
   }
 
   probe() {
-    if (this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary') {
-      if (this.legacyInfo.raw?.capability?.architecture !== 'arm64') return this.probeArchitectures();
+    // REG-BRIDGE-INIT (tests/audit-9993-backend.test.mjs): after failed
+    // setRegions the platform chunk reader supplies bytes only. Surface
+    // the failure to the viewer instead of reporting a working ARM64 engine.
+    if (this.platformInfo?.arm64BridgeError) return Promise.reject(new Error(this.platformInfo.arm64BridgeError));
+    const raw = this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary';
+    const architecture = raw ? this.legacyInfo.raw?.capability?.architecture : this.platformInfo?.capability?.architecture;
+    if (this.formatId === 'macho' || this.arm64Bridge || (raw && architecture === 'arm64')) {
       return this._callTo('legacy', 'probe', {});
     }
-    if (this.formatId === 'macho' || this.arm64Bridge) return this._callTo('legacy', 'probe', {});
+    // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
+    // platform's probe only checks the file descriptor. Raw and ELF x86
+    // need an actual decoder probe rejection for App's hex/retry path.
+    if (raw || architecture === 'x86_64' || architecture === 'riscv64') {
+      return this.probeArchitectures().then(result => {
+        if (!result?.ok) throw new Error(result?.error || 'Disassembler initialization failed');
+        if (architecture && !result.support?.[architecture]) throw new Error('Unsupported architecture: ' + architecture);
+        return result;
+      });
+    }
     return this._callTo('platform', 'probe', {});
   }
 
@@ -989,18 +1228,19 @@ export class Backend {
         if (finished) return;
         finished = true;
         if (this._archProbeWorker === worker) this._archProbeWorker = null;
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
         try { worker.terminate(); } catch { recordFallback('backend:catch_L822'); /* best effort */ }
         resolve(value);
       };
       this._archProbeFinish = finish;
       worker.onmessage = (event) => finish(event.data);
-      const fail = (event) => finish({ ok: false, error: event?.message || 'architecture probe worker failed', support: { arm64: false, x86_64: false } });
+      const fail = (event) => finish({ ok: false, error: event?.message || event?.error?.message || 'architecture probe worker failed', support: { arm64: false, x86_64: false } });
       worker.onerror = fail;
       worker.onmessageerror = fail;
       try { worker.postMessage({ t: 'probe' }); }
       catch (error) { finish({ ok:false, error:error.message, support:{ arm64:false, x86_64:false } }); }
     }).then((value) => {
-      if (value?.ok === true) this._archProbeResult = freezeArchitectureProbeResult(value);
+      if (!this.disposed && value?.ok === true) this._archProbeResult = freezeArchitectureProbeResult(value);
       return value;
     }).finally(() => { this._archProbe = null; this._archProbeFinish = null; });
     return this._archProbe;
@@ -1029,7 +1269,8 @@ export class Backend {
     if (typeof pending.onCancel === 'function') {
       try { pending.onCancel(); } catch { recordFallback('backend:catch_L860'); /* local settlement is authoritative */ }
     } else {
-      try { this._worker(pending.workerName).postMessage({ t: 'cancel', requestId, epoch: pending.transportEpoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
+      const epoch = pending.platformPurge?.epoch ?? pending.transportEpoch;
+      try { this._worker(pending.workerName).postMessage({ t:'cancel', requestId, epoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
     }
     pending.reject(cancelledRequestError());
     if (this._platformPurgePending && pending.workerName === 'platform') this._flushPlatformPurge();
@@ -2279,13 +2520,40 @@ export class Backend {
     return this.contentHash;
   }
 
+  _hasCommittedWorker(name) {
+    // REG-DECODE-PORT (tests/audit-9993-backend.test.mjs): after A's
+    // worker detaches, a borrowed port serving 0xcc must reopen A before
+    // any mapped read. A null entry records loss without retaining the port.
+    const owner = this._committedWorkers?.get(name);
+    if (owner === undefined) return true;
+    return owner !== null && owner === (name === 'platform' ? this._platformWorker : this._legacyWorker);
+  }
+
   async disassembleAt(addr, options = {}) {
-    const uiEpoch = this.gen;
+    // REG-DECODE-SESSION (tests/audit-9993-backend.test.mjs): while
+    // probing A, B can stage 0xcc and roll back to A's numeric epoch.
+    // Fence admission, IO and publication across every open attempt.
+    const uiEpoch = this.gen, session = this._fileSession, transport = this.transportEpoch;
+    const file = this.file, port = this._platformWorker;
+    const assertSession = () => {
+      if (this._opening || this._fileSession !== session || this.file !== file || this.gen !== uiEpoch
+          || this.transportEpoch !== transport || !this._hasCommittedWorker('platform')
+          || (port && port !== this._platformWorker)) throw new StaleRequestError();
+    };
     const architecture = options.architecture || this.platformInfo?.capability?.architecture || 'arm64';
-    const support = await this.probeArchitectures();
-    if (uiEpoch !== this.gen) throw new StaleRequestError();
-    if (!support?.support?.[architecture]) return { supported: false, architecture, instructions: [] };
-    if (this.formatId === 'macho') return { supported: false, architecture, instructions: [], compatibility: 'legacy-viewer' };
+    if (this.disposed) throw disposedBackendError();
+    assertSession();
+    if (options.signal?.aborted) throw cancelledRequestError('disassembly cancelled');
+    const support = await awaitCancellableProducer(this.probeArchitectures(), options.signal);
+    if (this.disposed) throw disposedBackendError();
+    assertSession();
+    // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
+    // a missing capstone.wasm is retryable. Preserve the supported/found
+    // contract for an unavailable CPU or unmapped address (#4075).
+    if (!support?.support || support.ok === false) throw new Error(support?.error || 'Disassembler initialization failed');
+    const unsupported = error => ({ supported:false, architecture, instructions:[], error });
+    if (!support.support[architecture]) return unsupported('Unsupported architecture: ' + architecture);
+    if (this.formatId === 'macho') return { ...unsupported('Mach-O requires the legacy viewer'), compatibility:'legacy-viewer' };
     const requestedLength = Number(Math.min(1024 * 1024, options.length || 4096));
     // REG-DEVICE-RAW (workbench-columns.browser): a raw file has no
     // platform mapping. Only the chosen viewer decoder can read file offsets.
@@ -2295,7 +2563,7 @@ export class Backend {
       if (!options.architecture || raw?.capability?.architecture !== options.architecture ||
           !raw.capability.viewerCanDisassemble || typeof addr !== 'bigint' || addr < 0n || addr >= raw.size ||
           !Number.isSafeInteger(requestedLength) || requestedLength <= 0) {
-        return { supported: false, architecture, instructions: [] };
+        return unsupported('Invalid raw disassembly request for ' + architecture + ' at ' + addr);
       }
       const start = Number(addr);
       const buffer = await awaitCancellableProducer(this.file.slice(start, start + requestedLength).arrayBuffer(), options.signal ?? null);
@@ -2303,9 +2571,11 @@ export class Backend {
     } else {
       read = await awaitCancellableProducer(this._callTo('platform', 'readAt', { addr, len: requestedLength, text: false }), options.signal ?? null);
     }
-    if (uiEpoch !== this.gen) throw new StaleRequestError();
-    if (!read?.found) return { supported: true, architecture, instructions: [], found: false };
+    assertSession();
+    if (read?.error) throw new Error(read.error.message || String(read.error));
+    if (!read?.found) return { supported:true, architecture, instructions:[], found:false, error:'No mapping at 0x' + addr.toString(16) };
     const readLength = Number(read.bytes?.length ?? 0);
+    if (!readLength) throw new Error('Disassembly read returned no bytes at 0x' + addr.toString(16));
     const readComplete = readLength >= requestedLength;
     const formatMetadata = this.platformInfo?.productDescriptor?.formatMetadata || {};
     const riscvIsa = architecture === 'riscv64'
@@ -2316,7 +2586,7 @@ export class Backend {
       riscvIsa, priority: options.priority, signal: options.signal,
       transferredOwnedBytes: read.transferredOwnedBytes === true,
     }), options.signal ?? null);
-    if (uiEpoch !== this.gen) throw new StaleRequestError();
+    assertSession();
     return { supported: true, architecture, found: true, region:read.region ?? null, fileOffset:read.fileOffset ?? null, ...(riscvIsa == null ? {} : { riscvIsa }), ...result, requestedLength, readLength, readComplete };
   }
 
@@ -2337,7 +2607,12 @@ export class Backend {
         this._disasmPending.delete(event.data.id);
         pending.cleanup?.();
         if (pending.uiEpoch !== this.gen) { pending.reject(new StaleRequestError()); return; }
-        if (event.data.ok) pending.resolve(event.data); else pending.reject(new Error(event.data.error || 'disassembly failed'));
+        if (!event.data.ok) pending.reject(Object.assign(
+          new Error(event.data.error?.message || event.data.error || 'disassembly failed'), { code:event.data.code }));
+        // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
+        // {ok:true} without instructions is malformed and must reject.
+        else if (!Array.isArray(event.data.instructions)) pending.reject(new Error('Disassembler returned invalid instructions'));
+        else pending.resolve(event.data);
       };
       const fail = (event) => {
         if (this._disasmWorker !== worker) return;
@@ -2411,7 +2686,7 @@ export class Backend {
   // reply back to its consumer. Main-thread caches are invalidated immediately.
   _platformBusy() {
     for (const request of this.pending.values()) {
-      if (request.workerName === 'platform' && !request.isPlatformPurge) return true;
+      if (request.workerName === 'platform' && !request.platformPurge) return true;
     }
     return false;
   }
@@ -2423,7 +2698,10 @@ export class Backend {
   }
 
   _flushPlatformPurge() {
-    if (this._platformBusy()) return;
+    // REG-OPEN-PURGE (tests/audit-9993-backend.test.mjs): the iPad
+    // parse reply can empty the RPC queue before commit. Wait for the
+    // transaction to settle so cleanup runs once on the accepted file.
+    if (this._opening || this._platformBusy()) return;
     this._platformPurgePending = false;
     if (!this._platformWorker || this.disposed) return this._resetPlatformPurge();
     const deferred = this._platformPurgeDeferred;
@@ -2451,7 +2729,9 @@ export class Backend {
     this._releaseDisassembly(this.uiSuspended ? cancelledRequestError('viewer suspended')
       : new Error('disassembly worker released for memory pressure'));
     this._scanPool?.onMemoryPressure();
-    if (this.memoryProfile && this._platformWorker && this._platformBusy()) {
+    // REG-OPEN-PURGE (tests/audit-9993-backend.test.mjs): even in
+    // the gap between parse and commit, coalesce cleanup until settlement.
+    if (this._platformWorker && (this._opening || (this.memoryProfile && this._platformBusy()))) {
       this._platformPurgePending = true;
       if (!this._platformPurgeDeferred) {
         let resolve, reject;
@@ -2473,8 +2753,13 @@ export class Backend {
     this.disposed = true;
     this._resetPlatformPurge();
     const failure = new Error('Backend has been disposed.'); failure.code = 'BACKEND_DISPOSED';
+    // REG-WORKER-DETACH (tests/audit-9993-backend.test.mjs): dispose
+    // during a staged open must restore a reusable port before detaching.
+    this._cancelTransport(this.transportEpoch, this._opening ? 'rollback' : null, this._opening);
     this.analysisEpoch++; this.transportEpoch++; this._scanEpoch++;
+    this._opening?.header?.abort(failure);
     this._opening?.identity?.controller.abort(cancelledRequestError('Backend disposed.'));
+    this._opening = null;
     this._binaryIdFlight?.controller.abort(cancelledRequestError('Backend disposed.'));
     this.binaryId = null; this._binaryIdPromise = null; this._binaryIdFlight = null;
     this.resetCache();
@@ -2494,12 +2779,9 @@ export class Backend {
       try { this._scanPool.dispose(); } catch { recordFallback('backend:catch_L2127'); /* best effort */ }
       this._scanPool = null;
     }
-    for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) { try { worker.terminate(); } catch { recordFallback('backend:catch_L2131'); /* best effort */ } }
-    }
-    this._legacyWorker = null;
-    this._platformWorker = null;
-    this._artifactOrchestrator?.close?.().catch?.(() => {});
+    this._disposeWorker('legacy');
+    this._disposeWorker('platform');
+    this._artifactOrchestrator?.close?.().catch?.(err => recordFallback('backend:artifact-close', err));
     if (typeof document !== 'undefined' && this._memoryPressureHandler) {
       document.removeEventListener('visibilitychange', this._memoryPressureHandler);
       if (this.memoryProfile && typeof window !== 'undefined') {
@@ -2532,15 +2814,23 @@ export class Backend {
   }
 
   fetchChunk(regionId, chunk, wantAsm, options = {}) {
+    if (this.disposed) return rejectedDisposedRequest();
     const signal = options?.signal ?? null;
     if (signal?.aborted) {
       const p = /** @type {any} */ (Promise.reject(cancelledRequestError('Chunk fetch cancelled.')));
       p.cancel = () => {};
       return p;
     }
+    const session = this._fileSession;
+    const owner = this._engineWorker('chunk');
+    if (this._opening || !this._hasCommittedWorker(owner)) {
+      return carryCancellation(Promise.reject(new StaleRequestError()), null);
+    }
     const key = this.key(regionId, chunk);
     const cached = this.cache.get(key);
-    if (cached && !cached.error && (!wantAsm || cached.mn)) {
+    // REG-HEX-TO-ASM (tests/audit-9993-backend.test.mjs): after both
+    // modes failed, an explicit hex retry must read bytes, not reuse [].
+    if (cached && (wantAsm ? cached.mn : !cached.missingBytes)) {
       const p = /** @type {any} */ (Promise.resolve(cached));
       p.cancel = () => {};
       return p;
@@ -2554,7 +2844,10 @@ export class Backend {
       signal.addEventListener('abort', onAbort, { once: true });
     }
     const mapped = request.then((res) => {
-      const entry = normalizeChunk(res, this.memoryProfile);
+      // REG-LISTING-SESSION (tests/audit-9993-backend.test.mjs):
+      // a reply already resolved when B starts must not publish after rollback.
+      if (session !== this._fileSession || !this._hasCommittedWorker(owner)) throw new StaleRequestError();
+      const entry = normalizeChunk(res, this.memoryProfile, wantAsm ? null : this.cache.get(key));
       if (gen === this.gen && cacheEpoch === this.cacheEpoch && !this.uiSuspended) this.cache.set(key, entry);
       return entry;
     }).finally(() => {
@@ -2566,9 +2859,14 @@ export class Backend {
   }
 
   request(regionId, chunk, wantAsm, options = {}) {
-    if (this.uiSuspended) return;
+    if (this.disposed || this.uiSuspended || this._opening || !this._hasCommittedWorker(this._engineWorker('chunk'))) return;
     const priority = options?.priority ?? 'visible';
     const key = this.key(regionId, chunk);
+    const cached = this.cache.get(key);
+    // REG-HEX-TO-ASM and REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs):
+    // a cold hex read failure still allows one decode and vice versa.
+    // Check before upgrading a pending hex recovery on an ASM repaint.
+    if (wantAsm ? cached?.error : cached?.hexError) return;
     const inflight = this.inflight.get(key);
     if (inflight) {
       if (wantAsm && !inflight.wantAsm) inflight.wantAsm = true;
@@ -2584,8 +2882,10 @@ export class Backend {
       }
       return;
     }
-    const cached = this.cache.get(key);
-    if (cached && !cached.error && (!wantAsm || cached.mn)) return;
+    // REG-CHUNK-ERROR (tests/audit-9993-backend.test.mjs): repainting
+    // a failed ARM64 chunk must not enqueue it again. Explicit fetchChunk
+    // or resetting the cache can retry it.
+    if (cached && (wantAsm ? cached.mn : !cached.missingBytes)) return;
     const job = { regionId, chunk, wantAsm: !!wantAsm, priority, key, gen: this.gen, dispatchedWantAsm: null };
     this.inflight.set(key, job);
     const dispatched = this.inflight.size - this.queue.length;
@@ -2612,19 +2912,33 @@ export class Backend {
     // by the same visible key must not let the old reply retire the new job.
     if (this.inflight.get(job.key) !== job) return;
     this.inflight.delete(job.key);
-    if (job.gen !== this.gen || error?.stale) {
+    if (job.gen !== this.gen || error?.stale || !this._hasCommittedWorker(this._engineWorker('chunk'))) {
       this._drainChunkQueue();
       return;
     }
+    const storeError = failure => {
+      const prior = this.cache.get(job.key);
+      // REG-DECODE-MERGE and REG-HEX-MERGE (tests/audit-9993-backend.test.mjs):
+      // once fetchChunk caches nop, a late decode or hex failure must
+      // preserve the listing. A failed hex read also keeps existing bytes.
+      if (prior?.mn || (!job.dispatchedWantAsm && prior?.bytes?.length)) return;
+      // REG-HEX-TO-ASM: keep both failures if a hex recovery also fails.
+      // The listing must still show "decoder offline" after "hex read failed".
+      const message = failure.message || String(failure);
+      this.cache.set(job.key, { bytes:prior?.bytes ?? new Uint8Array(0), rows:prior?.rows ?? 0,
+        missingBytes:!prior?.bytes?.length, mn:null, ops:null,
+        error:job.dispatchedWantAsm ? message : prior?.error,
+        hexError:job.dispatchedWantAsm ? prior?.hexError : message });
+    };
     if (error) {
-      this.cache.set(job.key, { bytes: new Uint8Array(0), rows: 0, mn: null, ops: null, error: error.message });
+      storeError(error);
       this.onChunk?.(job.regionId, job.chunk, error);
       this._drainChunkQueue();
       return;
     }
 
     try {
-      const entry = normalizeChunk(result, this.memoryProfile);
+      const entry = normalizeChunk(result, this.memoryProfile, job.dispatchedWantAsm ? null : this.cache.get(job.key));
       this.cache.set(job.key, entry);
       this.onChunk?.(job.regionId, job.chunk);
 
@@ -2634,7 +2948,7 @@ export class Backend {
         this.queue.unshift(retry);
       }
     } catch (failure) {
-      this.cache.set(job.key, { bytes: new Uint8Array(0), rows: 0, mn: null, ops: null, error: failure.message });
+      storeError(failure);
       this.onChunk?.(job.regionId, job.chunk, failure);
     }
     this._drainChunkQueue();
@@ -2677,12 +2991,20 @@ export class Backend {
   }
 }
 
-function normalizeChunk(res, profile) {
+function normalizeChunk(res, profile, current = null) {
   // Retain transferred, dedicated bytes as-is. A view onto a larger binary
   // must not keep the entire backing buffer alive in the listing LRU.
   const bytes = profile && res.bytes?.buffer && res.bytes.buffer.byteLength > res.bytes.byteLength
     ? new Uint8Array(res.bytes) : res.bytes;
-  return { bytes, rows: res.rows, mn: res.mn ? res.mn.split('\n') : null, ops: res.ops ? res.ops.split('\n') : null };
+  // REG-HEX-MERGE (tests/audit-9993-backend.test.mjs): a hex recovery
+  // launched at "decoder offline" may finish after a successful nop retry.
+  // Merge with the current decode, never with the failure seen at dispatch.
+  if (current?.mn) return { ...current, bytes, rows:res.rows ?? current.rows };
+  // REG-DECODE-MERGE (tests/audit-9993-backend.test.mjs): a one-row
+  // nop has ops:'' and both fixed-row paint and details need ops[0] === ''.
+  const mn = res.mn ? res.mn.split('\n') : null;
+  const entry = { bytes, rows:res.rows, mn, ops:mn ? (res.ops ?? '').split('\n') : null };
+  return current?.error ? { ...entry, error:current.error } : entry;
 }
 
 function legacyFallbackFormatId(legacy) {
