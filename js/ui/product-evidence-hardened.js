@@ -7,6 +7,7 @@ import { resultBadge } from './evidence-model.js';
 import { addrHex, clipAround } from '../format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
+import { mountInferredLabel } from './inferred-label.js';
 
 const ja = () => (uiRoot()?.lang || globalThis.navigator?.language || 'ja').toLowerCase().startsWith('ja');
 const text = (j, e) => ja() ? j : e;
@@ -323,6 +324,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
   });
   const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(functionTabPath(address, next), { replace: next !== 'assembly' }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
+  const inferredLabel = mountInferredLabel(app, s, address);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('根拠を集めています…', 'Collecting evidence…')));
   s.body.append(content);
@@ -436,7 +438,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     }
   })();
 
-  return { root:s.root, dispose:() => { disposed = true; unsubscribe?.(); if (typeof unsubBookmarks === 'function') unsubBookmarks(); tabbar.disposeScrollStrip?.(); } };
+  return { root:s.root, dispose:() => { disposed = true; unsubscribe?.(); if (typeof unsubBookmarks === 'function') unsubBookmarks(); tabbar.disposeScrollStrip?.(); inferredLabel.dispose(); } };
 }
 
 export function installCanonicalProductEvidence(app, installed) {

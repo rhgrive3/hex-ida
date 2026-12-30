@@ -23,7 +23,8 @@ import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '..
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
-import { inferredNameAt, workspaceInferredName, inferredGrounds, inferredText, isUnnamed } from './inferred-name.js';
+import { inferredNameAt, inferredText, isUnnamed } from './inferred-name.js';
+import { mountInferredLabel } from './inferred-label.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -409,7 +410,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     }
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
-    syncInferredName();
+    inferredLabel.sync();
   };
   const bindNotesSub = () => {
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
@@ -429,34 +430,10 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
   s.body.append(content);
 
-  // Use the same annotation visibility policy as the other function views.
-  let addressRow = null, inferredRows = [];
-  let renderedForRow = null, renderedHint = '';
-  const syncInferredName = () => {
-    if (overviewDisposed || !addressRow) return;
-    const inferred = workspaceInferredName(app, address);
-    const groundsText = inferred ? inferredGrounds(inferred) : [];
-    const label = text('推定名', 'Inferred name');
-    const whyLabel = text('推定名の根拠', 'Why this name');
-    const key = inferred ? JSON.stringify([inferred.name, label, whyLabel, groundsText]) : '';
-    // Do not collapse the explanation for a note edit that did not change it.
-    if (renderedForRow === addressRow && renderedHint === key) return;
-    renderedForRow = addressRow;
-    renderedHint = key;
-    for (const node of inferredRows.splice(0)) node.remove();
-    if (!inferred) return;
-    const name = listRow({ title:label, meta:inferred.name, mono:true });
-    name.classList.add('ui-inferred-fact');
-    const grounds = h('details', 'ui-raw-symbol ui-inferred-grounds');
-    grounds.append(h('summary', null, whyLabel),
-      ...groundsText.map(line => h('p', null, line)));
-    inferredRows = [name, grounds];
-    addressRow.after(name, grounds);
-  };
+  const inferredLabel = mountInferredLabel(app, s, address);
   bindNotesSub();
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
-  document.addEventListener('hex:wasm-analysis-updated', syncInferredName);
 
   const signal = signalOf(meta);
   let overviewController = null;
@@ -622,7 +599,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); document.removeEventListener('hex:symbol-renamed', onSymbolRenamed); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); inferredLabel.dispose(); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); document.removeEventListener('hex:symbol-renamed', onSymbolRenamed); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 export function indexSummary(app) {

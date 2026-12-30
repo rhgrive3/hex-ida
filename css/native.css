@@ -1607,24 +1607,14 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-function-list-row.has-inferred > :is(.ui-fn-symbol, .ui-inferred-name) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app .show-inferred-names .ui-function-list-row.has-inferred { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; }
 .app .show-inferred-names .ui-function-list-row.has-inferred > * { flex: none; max-width: 100%; line-height: 1.3; }
-.app .ui-inferred-note { flex: none; margin: 0; padding: 6px 16px; overflow-wrap: anywhere; }
-.app .ui-inferred-note[hidden] { display: none; }
-/* The code pulls itself 12px up over the padding of the screen, on a phone
-   over the lower half of this line. */
-.app .ui-inferred-note:not([hidden]) + .ui-workspace-content > .ui-decompiler-provenance > .ui-pseudocode.ui-pseudocode { margin-top: 0; }
-.app .ui-list-row.ui-inferred-fact.ui-inferred-fact .ui-list-row-meta { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: right; }
-.ui-overview-grid:has(.ui-role-disclosure) .ui-raw-symbol.ui-inferred-grounds { order: 0; }
-.app .ui-inferred-grounds > p { margin: 0 0 4px; font-size: 12px; line-height: 1.6; color: var(--nt-label-2); overflow-wrap: anywhere; }
 .app .ui-command-result-main:has(> .ui-command-result-title.mono) > .ui-command-result-note { max-width: 44ch; }
 @media (pointer: coarse), (max-width: 743.98px) {
   .app .ui-function-list .ui-function-list-row.has-inferred { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; }
   .app .ui-function-list-row.has-inferred > * { max-width: 100%; line-height: 1.3; }
 }
 @media (max-width: 743.98px) {
-  .app .ui-inferred-grounds > p { padding-inline: 16px; }
   .app .ui-command-result-main:has(> .ui-command-result-title.mono + .ui-command-result-note) { flex-wrap: wrap; row-gap: 0; }
   .app .ui-command-result-title.mono + .ui-command-result-note.ui-command-result-note { flex: 1 0 100%; max-width: 100%; }
-  .app .ui-list-row.ui-inferred-fact.ui-inferred-fact .ui-list-row-meta { max-width: 24ch; }
   /* 36px row: the symbol keeps its column, the remark takes the whole width. */
   .app .ui-explorer-content .ui-index-function.has-inferred .ui-list-row-title.ui-list-row-title { grid-area: 1 / 1 / 2 / -1; line-height: 1.25; }
   .app .ui-index-function.has-inferred .ui-list-row-title > * { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

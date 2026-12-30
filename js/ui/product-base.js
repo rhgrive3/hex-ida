@@ -86,7 +86,8 @@ import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { inferredForRow, inferredText, isUnnamed } from './inferred-name.js';
+import { mountInferredLabel } from './inferred-label.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -4006,21 +4007,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
-  const inferredNote = h('p', 'ui-hint ui-inferred-note');
-  const syncInferredNote = () => {
-    const inferred = workspaceInferredName(app, addr);
-    inferredNote.hidden = !inferred;
-    if (!inferred) {
-      inferredNote.replaceChildren();
-      inferredNote.removeAttribute('title');
-      return;
-    }
-    inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
-    inferredNote.title = inferredGrounds(inferred).join('\n');
-  };
-  syncInferredNote();
-  s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
     if (next === 'pseudocode' && next === tab) {
       const items = readingItems();
@@ -4042,6 +4028,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     router.navigate(functionTabPath(addr, next), { replace: true });
   }, { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
+  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
+  const inferredLabel = mountInferredLabel(app, s, addr);
   // REG-READING-LABELS (pseudocode-layout.browser.mjs): the phone title
   // mirrors this tab. Keep its route and the original C clipboard unchanged.
   const labelReadingMode = (enabled, copyButton) => {
@@ -4151,7 +4139,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
     lastSyncedName = liveName;
-    syncInferredNote();
+    inferredLabel.sync();
     if (s.heading) {
       s.heading.textContent = liveName;
       s.heading.title = app.symbols?.nameAt?.(addr) || liveName;
@@ -4211,7 +4199,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
-  document.addEventListener('hex:wasm-analysis-updated', syncInferredNote);
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
@@ -6554,7 +6541,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
-      document.removeEventListener('hex:wasm-analysis-updated', syncInferredNote);
+      inferredLabel.dispose();
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
