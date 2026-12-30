@@ -65,18 +65,19 @@ export function stripComments(source, { allowRegex = true, maskLiterals = false,
       i += 2;
       while (i < n && src[i] !== '\n') i++;
       onComment?.(src.slice(start, i), start);
+      if (maskLiterals) out += literal(start);
       continue;
     }
     if (ch === '/' && src[i + 1] === '*') {
       const start = i;
       i += 2;
       while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
-        if (src[i] === '\n') out += '\n';
+        if (!maskLiterals && src[i] === '\n') out += '\n';
         i++;
       }
       if (i < n) i += 2;
       onComment?.(src.slice(start, i), start);
-      out += ' ';
+      out += maskLiterals ? literal(start) : ' ';
       continue;
     }
 
@@ -331,7 +332,8 @@ function nativeSource(text, onComment) {
     original += prefix + (comment ? mask : value);
     // Keep character constants in real #if expressions, but never send
     // part of a multiline raw token to the isolated preprocessor.
-    directives += prefix + (delimiter !== undefined ? '""' + mask.slice(2) : comment ? mask : value);
+    const multilineRaw = delimiter !== undefined && value.includes('\n');
+    directives += prefix + (multilineRaw ? '""' + mask.slice(2) : comment ? mask : value);
     cursor = tokens.lastIndex = end;
   }
   const tail = logical.slice(cursor);
@@ -441,10 +443,16 @@ function assertionSpans(api, file, text, onComment) {
   if (file.endsWith('.cpp')) {
     // REG-STRENGTH-TERMINAL: void CHECK(int); is a declaration. Require
     // a standalone macro statement inside a block, with balanced arguments.
-    const { code, original, directives, physicalLine } = nativeSource(text, onComment);
+    const { code: masked, original, directives, physicalLine } = nativeSource(text, onComment);
+    // REG-STRENGTH-RAW (tests/validation/wo2-gates.test.mjs): preserve the
+    // historical statement scan for single-line expressions. A candidate
+    // such as CHECK(b) inside R"tag(" ; CHECK(b); ")tag" must also be
+    // present outside literals in the independent C++ token mask.
+    const code = stripComments(directives, { allowRegex: false, maskLiterals: true });
     const blocks = [];
     let cursor = 0;
     for (const match of code.matchAll(CPP_ASSERT_RE)) {
+      if (masked[match.index] !== code[match.index]) continue;
       for (; cursor < match.index; cursor++) {
         if (code[cursor] === '{') {
           const head = code.slice(0, cursor).trimEnd();
@@ -460,7 +468,7 @@ function assertionSpans(api, file, text, onComment) {
         if (code[end] === '(') depth++;
         if (code[end++] === ')') depth--;
       }
-      if (depth || !/^\s*;/.test(code.slice(end))) continue;
+      if (depth || masked[end - 1] !== ')' || !/^\s*;/.test(code.slice(end))) continue;
       const logicalStart = code.slice(0, match.index).split('\n').length;
       const body = original.slice(match.index, end);
       const name = match[0].split('(')[0].trim();
@@ -469,7 +477,7 @@ function assertionSpans(api, file, text, onComment) {
         end: physicalLine(end - 1), key: nativeIdentity(name, body),
       });
     }
-    const active = activeNativeCalls(code, directives, calls);
+    const active = activeNativeCalls(masked, directives, calls);
     return calls.filter((_, i) => active.has(i));
   }
   const lease = api.createSourceFile(file, text);

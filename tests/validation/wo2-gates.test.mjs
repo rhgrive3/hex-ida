@@ -1677,6 +1677,8 @@ test('REG-STRENGTH-RAW literal text cannot open a directive or provide a marker'
   const file = 'cpp/tests/literals_native.cpp';
   const real = 'void f(){ CHECK(a); ' + marker + '\n}';
   attempt('const char* s = R"(\n#if 0\n)";\n' + real, 0, file);
+  attempt('void f(){ const char* s = R"tag(" ; CHECK(b); ")tag"; ' + marker + '\n}', 1, file);
+  attempt("#if 'a' == 'b'\n" + real + '\n#endif', 1, file);
   const raw = [
     'const char* s = R"tag(before " // embedded quote',
     '#if 0', 'void fake(){ CHECK(b); ' + marker, '}', ')tag";',
