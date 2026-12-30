@@ -70,8 +70,8 @@ test('a saved return address allows a call, and a pair is one stack move', () =>
   assert.deepEqual(dangers(FRAME, 5, 'nop'), ['stack']);
   assert.deepEqual(dangers(FRAME, 6, 'nop'), ['falls-through']);
   const words = context(FRAME).words;
-  assert.deepEqual(stackStateAt(words, 4), { depth: 0x20, saved: true, called: false });
-  assert.deepEqual(stackStateAt(words, 6), { depth: 0, saved: false, called: false });
+  assert.deepEqual(stackStateAt(words, 4), { depth: 0x20, saved: true });
+  assert.deepEqual(stackStateAt(words, 6), { depth: 0, saved: false });
 });
 
 test('half of a mov + movk constant is not the typed value', () => {
@@ -109,10 +109,89 @@ test('the saved return address of a frame is protected', () => {
   // Without a known function the replaced bytes are enough.
   assert.deepEqual(patchHazards({ addr: START, bytes: code(['nop']), original: code(['str x30, [sp, #8]']) }).map((h) => h.code), ['return-address']);
   // The same places are kept, x30 was not overwritten yet, or another way out reloads it.
-  assert.deepEqual(dangers(FRAME, 1, 'str x30, [sp, #0x18]'), []);
+  assert.deepEqual(dangers(FRAME, 1, 'str x30, [sp, #0x18]'), ['frame-pointer'], 'x30 is kept, x29 is not');
+  assert.deepEqual(dangers(SINGLE.with(1, 'stp x29, x30, [sp]'), 1, 'str x30, [sp, #8]'), []);
   assert.deepEqual(dangers(FRAME, 2, 'add sp, sp, #0x20; ret'), []);
   assert.deepEqual(dangers([...FRAME.slice(0, 6), 'ldp x29, x30, [sp, #0x10]', 'add sp, sp, #0x20', 'ret', 'ldp x29, x30, [sp, #0x10]', 'add sp, sp, #0x20', 'ret'], 6, 'b 0x10000baec'), []);
   for (const index of [3, 4, 5]) assert.deepEqual(dangers(FRAME, index, 'mov w0, #1'), [], String(index));
+});
+
+// PR #10261, comments 5095447880, 5095447887 and 5095447883: looking only at the
+// edited lines missed three ways to return with the wrong x30.
+test('every path out of the function returns to its caller', () => {
+  const SINGLE = ['sub sp, sp, #0x10', 'str x30, [sp, #8]', 'bl 0x10000b8bc', 'ldr x30, [sp, #8]', 'add sp, sp, #0x10', 'ret'];
+  assert.deepEqual(dangers(SINGLE, 3, 'b 0x10000bad8'), ['return-address'], 'a branch past the reload');
+  assert.deepEqual(dangers(SINGLE, 1, 'b 0x10000bad0'), ['return-address'], 'a branch past the save');
+  assert.deepEqual(dangers(SINGLE, 2, 'b 0x10000bad4'), []);
+
+  const JOIN = ['sub sp, sp, #0x10', 'str x30, [sp, #8]', 'cbnz x0, 0x10000bad8', 'b 0x10000badc', 'bl 0x10000b8bc', 'nop', 'nop',
+    'ldr x30, [sp, #8]', 'add sp, sp, #0x10', 'ret'];
+  assert.deepEqual(dangers(JOIN, 5, 'add sp, sp, #0x10; ret'), ['return-address'], 'only one of the two paths made a call');
+  assert.deepEqual(dangers(JOIN.with(2, 'cbz x0, 0x10000bad8'), 5, 'add sp, sp, #0x10; ret'), ['return-address']);
+  assert.deepEqual(dangers(JOIN.with(4, 'nop'), 5, 'add sp, sp, #0x10; ret'), [], 'neither path made one');
+
+  const PAIR = ['sub sp, sp, #0x20', 'stp x29, x30, [sp, #0x10]', 'bl 0x10000b8bc', 'nop', 'nop', 'nop',
+    'ldp x29, x30, [sp, #0x10]', 'add sp, sp, #0x20', 'ret'];
+  assert.deepEqual(dangers(PAIR, 3, 'ldr x30, [sp, #0x10]; add sp, sp, #0x20; ret'), ['return-address'], 'that is where x29 was saved');
+  assert.deepEqual(dangers(PAIR, 3, 'ldr x30, [sp, #0x18]; add sp, sp, #0x20; ret'), []);
+  assert.deepEqual(dangers(PAIR, 3, 'ldp x29, x30, [sp, #0x10]; add sp, sp, #0x20; ret'), []);
+  assert.deepEqual(dangers(PAIR, 3, 'add sp, sp, #0x10; ldp x29, x30, [sp], #0x10; ret'), [], 'the same place after sp moved');
+});
+
+test('the return address is followed through jump tables, loops and frame pointers', () => {
+  // The cases behind br are reached only by it, and so is the way out.
+  const TABLE = ['stp x29, x30, [sp, #-0x10]!', 'mov x29, sp', 'bl 0x10000b8bc', 'br x8', 'nop', 'b 0x10000bae4', 'nop',
+    'ldp x29, x30, [sp], #0x10', 'ret'];
+  assert.deepEqual(dangers(TABLE, 6, 'ret'), ['return-address']);
+  assert.deepEqual(dangers(TABLE, 7, 'ldp x29, x20, [sp], #0x10'), ['return-address']);
+  assert.deepEqual(dangers(TABLE, 0, 'stp x29, x20, [sp, #-0x10]!'), ['return-address']);
+  assert.deepEqual(dangers(TABLE, 4, 'mov w0, #1'), []);
+  // A tail call through a register needs x30 as well.
+  const TAIL = ['str x30, [sp, #-0x10]!', 'bl 0x10000b8bc', 'ldr x30, [sp], #0x10', 'br x1'];
+  assert.deepEqual(dangers(TAIL, 2, 'ldr x20, [sp], #0x10'), ['return-address']);
+  const LOOP = ['str x30, [sp, #-0x10]!', 'bl 0x10000b8bc', 'cbnz w0, 0x10000bacc', 'ldr x30, [sp], #0x10', 'ret'];
+  assert.deepEqual(dangers(LOOP, 2, 'nop'), []);
+  assert.deepEqual(dangers(LOOP, 2, 'cbnz w0, 0x10000bad8'), ['return-address'], 'the new target is behind the reload');
+  // sp is put back from x29 after an allocation of unknown size.
+  const ALLOCA = ['stp x29, x30, [sp, #-0x10]!', 'mov x29, sp', 'mov x9, sp', 'sub x9, x9, x0', 'mov sp, x9', 'bl 0x10000b8bc',
+    'mov sp, x29', 'ldp x29, x30, [sp], #0x10', 'ret'];
+  assert.deepEqual(dangers(ALLOCA, 5, 'nop'), []);
+  assert.deepEqual(dangers(ALLOCA, 7, 'ldp x29, x20, [sp], #0x10'), ['return-address']);
+});
+
+test('code behind an exception, x29, and a store over the saved place', () => {
+  // battlecats, function at file offset 0x4d68: the only way out is in a handler.
+  const THROWS = ['stp x20, x19, [sp, #-0x20]!', 'stp x29, x30, [sp, #0x10]', 'add x29, sp, #0x10', 'bl 0x10000b8bc', 'brk #1',
+    'bl 0x10000b8bc', 'ldp x29, x30, [sp, #0x10]', 'ldp x20, x19, [sp], #0x20', 'ret'];
+  assert.deepEqual(dangers(THROWS, 1, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(THROWS, 6, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(THROWS, 5, 'nop'), []);
+  // battlecats 0xfd8c: the ret behind the removed branch is not used any more.
+  const EARLY = ['cbz x0, 0x10000bae0', 'stp x29, x30, [sp, #-0x10]!', 'mov x29, sp', 'bl 0x10000b8bc', 'ldp x29, x30, [sp], #0x10', 'ret', 'ret'];
+  assert.deepEqual(dangers(EARLY, 0, 'nop'), []);
+  // battlecats 0x7c04: no call on this path, so only x29 is lost.
+  const QUIET = ['stp x20, x19, [sp, #-0x20]!', 'stp x29, x30, [sp, #0x10]', 'add x29, sp, #0x10', 'cbz x0, 0x10000bae0', 'bl 0x10000b8bc', 'nop',
+    'ldp x29, x30, [sp, #0x10]', 'ldp x20, x19, [sp], #0x20', 'ret'];
+  assert.deepEqual(dangers(QUIET.with(4, 'nop'), 6, 'nop'), ['frame-pointer']);
+  assert.deepEqual(dangers(QUIET, 2, 'nop'), []);
+  // Objective-C code marks calls with `mov x29, x29`, which restores nothing.
+  assert.deepEqual(dangers(QUIET.with(4, 'nop').with(5, 'mov x29, x29'), 6, 'nop'), ['frame-pointer']);
+  assert.deepEqual(dangers(QUIET.with(3, 'mov x29, x29').with(4, 'nop'), 6, 'nop'), ['frame-pointer']);
+  const LOCAL = ['sub sp, sp, #0x30', 'stp x29, x30, [sp, #0x20]', 'str w0, [sp, #0x1c]', 'bl 0x10000b8bc', 'ldp x29, x30, [sp, #0x20]', 'add sp, sp, #0x30', 'ret'];
+  assert.deepEqual(dangers(LOCAL, 2, 'str w0, [sp, #0x28]'), ['return-address']);
+  assert.deepEqual(dangers(LOCAL, 2, 'str w0, [sp, #0x2c]'), ['return-address']);
+  assert.deepEqual(dangers(LOCAL, 2, 'str q0, [sp, #0x20]'), ['return-address']);
+  assert.deepEqual(dangers(LOCAL, 2, 'str x0, [sp, #0x20]'), ['frame-pointer'], 'the place of x29');
+  assert.deepEqual(dangers(LOCAL, 2, 'stp x0, x1, [sp, #0x10]'), []);
+  assert.deepEqual(dangers(LOCAL, 2, 'str x0, [sp, #0x18]'), []);
+  assert.deepEqual(dangers(LOCAL, 2, 'ldr w0, [sp, #0x28]'), []);
+});
+
+test('a movk that repeats the typed value changes nothing', () => {
+  const PAIR = ['mov w1, #0x423f', 'movk w1, #0xf, lsl #16', 'str w1, [x0]', 'ret'];
+  assert.equal(instructionWords(code(['mov w1, #0xf0000'])).length, 1);
+  assert.deepEqual(check(PAIR, 0, 'mov w1, #0xf0000'), []);
+  assert.deepEqual(dangers(PAIR, 0, 'mov w1, #0xe0000'), ['half-constant']);
 });
 
 test('without a known function only the edit itself is judged', () => {

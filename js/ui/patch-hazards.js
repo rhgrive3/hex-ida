@@ -48,28 +48,40 @@ function stackEffect(w) {
   return null;
 }
 
-/** Whether the instruction saves (+1) or reloads (-1) x30 on the stack. */
-function linkEffect(w) {
-  if (((w >>> 5) & 31) !== 31) return 0;
-  const pair = (w & 0xfe000000) >>> 0 === 0xa8000000 && ((w & 31) === 30 || ((w >>> 10) & 31) === 30);
-  const single = (w & 0xff000000) >>> 0 === 0xf9000000 || ((w & 0xff200000) >>> 0 === 0xf8000000);
-  if (!pair && !(single && (w & 31) === 30)) return 0;
-  return (w >>> 22) & 1 ? -1 : 1;
+/** The bytes a load or store through sp touches: `slot` from sp at the access. @returns {{ load: boolean, slot: number, size: number, regs: number[] } | null} */
+function stackAccess(w) {
+  if (((w >>> 5) & 31) !== 31 || (w & 0x0a000000) !== 0x08000000) return null;
+  const simd = (w >>> 26) & 1, opc = (w >>> 22) & 3, top = w >>> 30;
+  if ((w & 0x3a000000) === 0x28000000) {
+    const scale = simd ? 2 + top : 2 + (top >> 1);
+    return { load: !!(opc & 1), slot: ((w >>> 23) & 3) === 1 ? 0 : signed((w >>> 15) & 0x7f, 7) * (1 << scale), size: 2 << scale,
+      regs: !simd && top === 2 ? [w & 31, (w >>> 10) & 31] : [] };
+  }
+  const plain = (w & 0x3b000000) === 0x39000000;
+  if (!plain && (w & 0x3b200000) !== 0x38000000) return null;
+  const scale = simd && opc > 1 ? 4 : top;
+  return { load: simd ? !!(opc & 1) : opc !== 0, size: 1 << scale, regs: !simd && top === 3 && opc < 2 ? [w & 31] : [],
+    slot: plain ? ((w >>> 10) & 0xfff) * (1 << scale) : ((w >>> 10) & 3) === 1 ? 0 : signed((w >>> 12) & 0x1ff, 9) };
 }
 
-/**
- * Where the instruction saves or reloads x30, as `+slot` or `-slot`: bytes from
- * sp at the access. How sp itself moves is stackEffect().
- */
-function linkSlot(w) {
-  const effect = linkEffect(w);
-  if (!effect) return null;
-  let slot;
-  if ((w & 0xfe000000) >>> 0 === 0xa8000000) slot = (((w >>> 23) & 3) === 1 ? 0 : signed((w >>> 15) & 0x7f, 7) * 8) + ((w & 31) === 30 ? 0 : 8);
-  else if ((w & 0xff000000) >>> 0 === 0xf9000000) slot = ((w >>> 10) & 0xfff) * 8;
-  else slot = ((w >>> 10) & 3) === 1 ? 0 : signed((w >>> 12) & 0x1ff, 9);
-  return (effect > 0 ? '+' : '-') + slot;
+/** Where the instruction saves or reloads x`reg`, in bytes from sp at the access. */
+function savedSlot(w, reg) {
+  const access = stackAccess(w), index = access ? access.regs.indexOf(reg) : -1;
+  return access && index >= 0 ? { load: access.load, slot: access.slot + index * 8 } : null;
 }
+
+/** Whether the instruction saves (+1) or reloads (-1) x30 on the stack. */
+function linkEffect(w) {
+  const saved = savedSlot(w, 30);
+  return saved ? (saved.load ? -1 : 1) : 0;
+}
+
+/** x`reg` gets a value that this check does not follow: `mov x30, xN`, or a load through another register. */
+const setsRegister = (w, reg) => ((w & 0xffe0ffff) >>> 0 === (0xaa0003e0 | reg) >>> 0 && ((w >>> 16) & 31) !== reg)
+  || (((w >>> 5) & 31) !== 31 && (w & 31) === reg && ((w & 0xffc00000) >>> 0 === 0xf9400000 || (w & 0xffe00000) >>> 0 === 0xf8400000))
+  || (((w >>> 5) & 31) !== 31 && (w & 0xfe400000) >>> 0 === 0xa8400000 && ((w & 31) === reg || ((w >>> 10) & 31) === reg));
+/** `mov x29, sp` or `add x29, sp, #n` */
+const setsFrame = (w) => (w & 0xff8003ff) >>> 0 === 0x910003fd;
 
 const registerBranch = (w) => ((w & 0xfe000000) >>> 0 === 0xd6000000 ? (w >>> 21) & 15 : -1);
 export const isCall = (w) => w >>> 26 === 0x25 || registerBranch(w) === 1 || registerBranch(w) === 9;
@@ -88,35 +100,149 @@ export function branchOffset(w) {
 /**
  * The stack on every path from the function start to instruction `at`.
  * `depth` is the number of bytes in use; null when no direct path leads there
- * or sp was computed. `saved` says whether x30 is kept on the stack, and
- * `called` whether a call has overwritten the register since.
+ * or sp was computed. `saved` says whether x30 is kept on the stack.
  * @param {Uint32Array} words @param {number} at
- * @returns {{ depth: number | null, saved: boolean, called: boolean } | null}
+ * @returns {{ depth: number | null, saved: boolean } | null}
  */
 export function stackStateAt(words, at) {
   const seen = new Uint8Array(words.length);
-  const work = [{ i: 0, depth: /** @type {number | null} */ (0), frame: /** @type {number | null} */ (null), saved: false, called: false }];
+  const work = [{ i: 0, depth: /** @type {number | null} */ (0), frame: /** @type {number | null} */ (null), saved: false }];
   while (work.length) {
-    let { i, depth, frame, saved, called } = /** @type {any} */ (work.pop());
+    let { i, depth, frame, saved } = /** @type {any} */ (work.pop());
     for (; i >= 0 && i < words.length && !seen[i]; i++) {
-      if (i === at) return { depth, saved, called };
+      if (i === at) return { depth, saved };
       seen[i] = 1;
       const w = words[i];
-      if ((w & 0xff8003ff) >>> 0 === 0x910003fd) frame = depth == null ? null : depth - ((w >>> 10) & 0xfff);
+      if (setsFrame(w)) frame = depth == null ? null : depth - ((w >>> 10) & 0xfff);
       const move = stackEffect(w);
       if (move?.unknown) depth = null;
       else if (move?.base != null) depth = move.base === 29 && frame != null ? frame - (move.delta ?? 0) : null;
       else if (move && depth != null) depth -= move.delta ?? 0;
       const link = linkEffect(w);
       if (link) saved = link > 0;
-      if (link < 0) called = false;
-      if (isCall(w)) called = true;
       const jump = branchOffset(w);
-      if (jump != null) work.push({ i: i + jump / 4, depth, frame, saved, called });
+      if (jump != null) work.push({ i: i + jump / 4, depth, frame, saved });
       if (isExit(w)) break;
     }
   }
   return null;
+}
+
+/** Different stacks kept for one instruction. Compiled code has one or two. */
+const MAX_STATES = 16;
+
+/**
+ * The exits that some path reaches without the caller's x30 (or x29, which a
+ * frame setup replaces), and the instructions any path reaches.
+ *
+ * REG-PATCH-LINK (tests/patch-hazards.test.mjs, PR #10261 comments 5094964296,
+ * 5095447880, 5095447887, 5095447883): nop over `stp x29, x30, [sp, #0x10]` or
+ * its reload, a branch past the reload, an early return behind a call on one of
+ * two paths, and a reload from the place of x29 were all staged without a
+ * question. The function then returns to a wrong address. Comparing the edited
+ * lines alone missed each of the last three, so every path is followed.
+ * @param {Uint32Array} words @param {number} reg
+ * @param {number[] | null} [entries] where the unedited function continues
+ *   after a jump table or an exception. An edit adds no such place: battlecats
+ *   0xfd8c with nop over its first cbz leaves a plain `ret` behind, unused.
+ */
+function wrongReturns(words, reg, entries = null) {
+  const exits = new Set();
+  const seen = /** @type {any[]} */ (new Array(words.length));
+  const states = new Map();
+  // `own`: the register holds the caller's address. `kept`: where the stack holds it, in
+  // bytes below sp at the start; null stands for a place that is not known.
+  const state = (depth, frame, own, kept) => {
+    const key = `${depth}|${frame}|${own}|${kept}`;
+    let found = states.get(key);
+    if (!found) states.set(key, found = { depth, frame, own, kept });
+    return found;
+  };
+  /** @returns {boolean} whether the state is new for this instruction */
+  const visit = (i, now) => {
+    const known = seen[i];
+    if (known === now) return false;
+    if (known === undefined) seen[i] = now;
+    else if (!Array.isArray(known)) seen[i] = [known, now];
+    else if (known.includes(now) || known.length >= MAX_STATES) return false;
+    else known.push(now);
+    return true;
+  };
+  const work = [{ i: 0, now: state(0, null, true, []) }];
+  const tables = new Set(), calls = new Set();
+  const run = () => {
+    while (work.length) {
+      let { i, now } = /** @type {any} */ (work.pop());
+      for (; i >= 0 && i < words.length && visit(i, now); i++) {
+        const w = words[i];
+        const jump = branchOffset(w);
+        const to = jump == null ? -1 : i + jump / 4;
+        const leaves = jump != null && (to < 0 || to >= words.length);
+        const access = stackAccess(w), move = stackEffect(w), call = isCall(w);
+        if (access || move || call || setsFrame(w) || setsRegister(w, reg)) {
+          let { depth, frame, own, kept } = now;
+          const link = access && savedSlot(w, reg);
+          if (access && !access.load && depth != null) {
+            // Whatever else is written over the saved value replaces it.
+            const top = depth - access.slot;
+            if (kept.some((at) => at != null && at > top - access.size && at - 8 < top)) kept = kept.filter((at) => at == null || at <= top - access.size || at - 8 >= top);
+          }
+          if (link) {
+            const place = depth == null ? null : depth - link.slot;
+            if (link.load) own = place == null || kept.includes(null) ? kept.length > 0 : kept.includes(place);
+            else if (own && !kept.includes(place)) kept = [...kept, place].sort();
+          } else if (reg === 30 ? call : setsFrame(w)) own = false;
+          else if (setsRegister(w, reg)) own = true;
+          if (setsFrame(w)) frame = depth == null ? null : depth - ((w >>> 10) & 0xfff);
+          if (move?.unknown) depth = null;
+          else if (move?.base != null) depth = move.base === 29 && frame != null ? frame - (move.delta ?? 0) : null;
+          else if (move && depth != null) depth -= move.delta ?? 0;
+          now = state(depth, frame, own, kept);
+          if (call) calls.add(now);
+        }
+        // `br` with the whole stack given back is a tail call, otherwise a jump table.
+        const indirect = registerBranch(w) === 0;
+        if (!now.own && (leaves || isReturn(w) || (indirect && now.depth === 0))) exits.add(i);
+        if (indirect && now.depth !== 0) tables.add(now);
+        if (jump != null && !leaves) work.push({ i: to, now });
+        if (isExit(w)) break;
+      }
+    }
+  };
+  run();
+  // What only a jump table reaches starts with the stack of that jump, and an
+  // exception handler with the stack of the call that threw.
+  const start = [...(tables.size ? tables : calls)];
+  const found = /** @type {number[]} */ ([]);
+  const enter = (i) => {
+    if (seen[i] !== undefined) return;
+    found.push(i);
+    for (const now of start) work.push({ i, now });
+    run();
+  };
+  if (entries) entries.forEach(enter);
+  else if (start.length) for (let i = 0; i < words.length; i++) enter(i);
+  return { exits, entries: found, reached: (i) => seen[i] !== undefined };
+}
+
+/** Whether one of these can change what x29 and x30 hold at an exit. */
+const steersReturn = (words) => words.some((w) => isExit(w) || branchOffset(w) != null || isCall(w) || stackEffect(w) || setsFrame(w)
+  || setsRegister(w, 29) || setsRegister(w, 30) || (stackAccess(w) && (!stackAccess(w)?.load || savedSlot(w, 29) || savedSlot(w, 30))));
+
+/** @type {WeakMap<Uint32Array, Map<number, ReturnType<typeof wrongReturns>>>} every keystroke asks about the same function */
+const unedited = new WeakMap();
+
+/** Whether the edit makes a path leave the function with a wrong x`reg`, or null when no path leads to it. */
+function losesRegister(words, at, next, reg) {
+  const known = unedited.get(words) ?? new Map();
+  unedited.set(words, known);
+  const old = known.get(reg) ?? wrongReturns(words, reg);
+  known.set(reg, old);
+  if (!old.reached(at)) return null;
+  const edited = Uint32Array.from(words);
+  edited.set(next.subarray(0, words.length - at), at);
+  for (const exit of wrongReturns(edited, reg, old.entries).exits) if (!old.exits.has(exit)) return true;
+  return false;
 }
 
 /** @param {Uint8Array | null | undefined} bytes */
@@ -200,22 +326,12 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
   const leaves = exit >= 0 && (isReturn(next[exit]) || outside(target, exit));
   const wasExit = exit >= 0 && exit < before.length && (isReturn(before[exit]) || outside(branchOffset(before[exit]), exit));
   const moved = movement(done);
-  const slots = [...done].map(linkSlot).filter(Boolean);
-  // REG-PATCH-LINK (tests/patch-hazards.test.mjs, PR #10261 comment 5094964296):
-  // nop over `stp x29, x30, [sp, #0x10]` or its reload moves no sp and was staged
-  // without a question, and then the function returns to a wrong address.
-  const linkLost = () => danger('return-address',
-    '戻り先（x30）の保存か復元がなくなります。関数を抜けるときに元の場所へ戻れず、クラッシュします。',
-    'The return address (x30) is no longer saved or restored here. The function cannot return to its caller, so it crashes.');
-
   if (replacesFunction || (leaves && !wasExit)) {
     const rest = moved.endsWith('/') ? Number(moved.slice(0, -1)) : null;
     if (state?.depth != null && rest != null && state.depth - rest !== 0) {
       danger('leaves-frame',
         `関数の途中で抜けますが、スタックが ${state.depth - rest} バイトずれたままです。元の値も戻らないため、呼び出し元でクラッシュします。`,
         `Leaves the function while the stack is still off by ${state.depth - rest} bytes, so the caller crashes.`);
-    } else if (state?.saved && state.called && !slots.some((slot) => slot?.startsWith('-'))) {
-      linkLost();
     } else if (!replacesFunction && (state?.depth == null || rest == null)) {
       out.push({ level: 'warn', code: 'leaves-unknown', text: pick('関数の途中で抜けます。スタックや保存した値を戻す命令を飛ばしていないか確かめてください。',
         'Leaves in the middle of the function. Check that it does not skip the instructions that restore the stack.') });
@@ -224,10 +340,6 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
     danger('stack',
       'スタックポインタ（sp）を動かす命令が変わります。関数を抜けるときに位置がずれ、クラッシュします。',
       'Changes an instruction that moves the stack pointer (sp). The stack no longer matches when the function returns, so it crashes.');
-  } else if (!(inside && exit >= 0 && next[exit] >>> 26 === 5 && !leaves)
-    && [...(exit >= 0 ? before.subarray(0, exit + 1) : before)].map(linkSlot).some((slot) => slot && !slots.includes(slot))) {
-    // A branch to another place in this function may reach another reload.
-    linkLost();
   }
 
   const after = words?.[at + next.length];
@@ -239,9 +351,12 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
     && (lastOld & 31) === (Number(after) & 31) && (lastNew & 31) === (Number(after) & 31)) {
     // `mov w1, #5` over the first half of a mov + movk pair still loads the
     // upper half, so the register does not hold what was typed.
-    const typed = /^mov\s/i.test(String(statements?.[statements.length - 1] ?? ''));
+    const typed = /^mov\s+[wx]\d+\s*,(.+)$/i.exec(String(statements?.[statements.length - 1] ?? '').trim());
+    const value = typed && /** @type {any} */ (parseOperands(typed[1])[0])?.value;
+    const part = (Number(after) >>> 5) & 0xffff;
+    const repeats = typeof value === 'bigint' && Number(BigInt.asUintN(16, value >> BigInt(((Number(after) >>> 21) & 3) * 16))) === part;
     const upper = '#0x' + ((Number(after) >>> 5) & 0xffff).toString(16) + ', lsl #' + ((Number(after) >>> 21) & 3) * 16;
-    out.push({ level: typed ? 'danger' : 'warn', code: 'half-constant', text: pick(
+    if (!repeats) out.push({ level: typed ? 'danger' : 'warn', code: 'half-constant', text: pick(
       `次の movk（${upper}）が値の一部を上書きするので、入力した値にはなりません。movk も合わせて書き換えてください。`,
       `The next instruction, movk (${upper}), replaces part of the value, so the register does not hold what you typed. Change the movk too.`) });
   }
@@ -262,6 +377,26 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
     danger('return-address',
       'ここでは戻り先（x30）がまだ保存されていません。呼び出しを入れると、元の場所へ戻れなくなります。',
       'The return address (x30) is not saved here. A call overwrites it, so the function cannot return.');
+  }
+
+  if (!out.some((hazard) => ['stack', 'leaves-frame', 'return-address'].includes(hazard.code)) && (steersReturn(next) || steersReturn(before))) {
+    const loses = (reg) => {
+      const lost = words ? losesRegister(words, at, next, reg) : null;
+      if (lost != null) return lost;
+      // Without the function, a save or reload has to stay the same.
+      const slots = (list) => [...list].map((w) => savedSlot(w, reg)).filter(Boolean).map((saved) => `${saved?.load}${saved?.slot}`);
+      const kept = slots(done);
+      return slots(exit >= 0 ? before.subarray(0, exit + 1) : before).some((slot) => !kept.includes(slot));
+    };
+    if (loses(30)) {
+      danger('return-address',
+        '戻り先（x30）の保存か復元が抜けます。関数を抜けるときに元の場所へ戻れず、クラッシュします。',
+        'The return address (x30) is not saved or restored on some path. The function cannot return to its caller, so it crashes.');
+    } else if (loses(29)) {
+      danger('frame-pointer',
+        'フレームポインタ（x29）が元の値に戻りません。呼び出し元がこの値でスタックを戻すと、クラッシュします。',
+        'The frame pointer (x29) does not get its old value back. The caller crashes when it uses it to restore its stack.');
+    }
   }
 
   if (words && next.length > 1 && !replacesFunction) {
