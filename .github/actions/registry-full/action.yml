@@ -72,8 +72,22 @@ runs:
           test -s "$file"
           cp "$file" "$GITHUB_WORKSPACE/$file"
         done
+    # #10273: an older main push can lose its sync job to concurrency.
+    # In that case compile locally as for an exact manual target.
+    - name: Reuse main sync WASM
+      id: main-wasm
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if node tools/ci/main-projection.mjs --wasm-only; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Main projection unavailable, rebuilding WASM from the checkout"
+        fi
     - name: Build current WASM for pr-full
-      if: inputs.rebuilt != 'true'
+      if: inputs.rebuilt != 'true' && steps.main-wasm.outputs.ready != 'true'
       shell: bash
       env:
         HEX_CI_WASM_INVENTORY: ${{ runner.temp }}/pr-full-wasm.json

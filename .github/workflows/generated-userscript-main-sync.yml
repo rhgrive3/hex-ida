@@ -116,6 +116,22 @@ jobs:
           changed=$(node tools/validation/generated-train.mjs stage)
           [[ "$changed" == true || "$changed" == false ]]
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+      # #10273: share this push's verified runtime inputs while the daily
+      # train is pending. Keep the publication patch and credentials separate.
+      - name: Upload main check inputs
+        if: github.event_name == 'push' && steps.plan.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: main-inputs-${{ github.sha }}
+          path: |
+            MANIFEST.json
+            wasm/hex_engine.wasm
+            js/core/hex-engine-wasm.js
+            userscript/hex.user.template.js
+            userscript/release-version.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
       - name: Export validated projection
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'push' && steps.projection.outputs.changed == 'true'
         shell: bash

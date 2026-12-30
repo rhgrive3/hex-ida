@@ -139,6 +139,9 @@ jobs:
           NODE
 
   check-shards:
+    permissions:
+      contents: read
+      actions: read
     name: check-${{ matrix.name }}
     needs: plan
     runs-on: ubuntu-24.04
@@ -256,20 +259,14 @@ jobs:
         if: matrix.machineEffectsPrereqs == 'true'
         run: node tools/validation/machine-effects/prerequisites.mjs
 
-      - name: Prepare generated userscript for canonical Phase 5 component semantic check
-        if: >-
-          matrix.prepareGenerated == 'true' &&
-          github.event_name == 'pull_request' &&
-          github.base_ref == 'hex/p5-x86-integration' &&
-          (
-            github.head_ref == 'hex/p5-1-x86-int-control' ||
-            github.head_ref == 'hex/p5-2-x86-memory-atomic' ||
-            github.head_ref == 'hex/p5-3-x86-fp-simd-system' ||
-            github.head_ref == 'hex/p5-4-x86-abis' ||
-            github.head_ref == 'hex/p5-5-variable-viewer' ||
-            github.head_ref == 'hex/p5-6-x86-verification'
-          )
-        run: npm run userscript:build
+      # #10273: exact push inputs for the two lanes that run npm test
+      # and semantic-v2:check. Manual SHA proofs keep their own checkout.
+      - name: Prepare verified main runtime inputs
+        if: github.event_name == 'push' && matrix.prepareGenerated == 'true'
+        timeout-minutes: 18
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/ci/main-projection.mjs
 
       - name: Verify invariant baseline classifier contract
         if: matrix.runsInvariant == 'true'
