@@ -165,3 +165,15 @@ test('#8691 repeated selector/type addresses decode once per parse (canonical C-
   assert.equal(selDecodes, 1, 'the shared selector address is scanned/decoded once, not once per record');
   assert.ok(res.items.every((item) => item.sel === selector), 'all valid references still resolve correctly');
 });
+
+test('REG-OBJC-POINTER-FAILURE: decoder throws at the protocol slot are counted separately from null words', async () => {
+  const { read, sections } = makeImage(1);
+  const result = await parseObjcExtendedMetadata(read, sections, { ...LP64,
+    resolvePointer() { throw new Error('decoder unavailable'); } });
+  assert.equal(result.completeness.complete, false);
+  assert.deepEqual(result.completeness.pointerFailures, { exceptions:1, unresolved:0 });
+  const missing = await parseObjcExtendedMetadata(read, sections, { ...LP64, resolvePointer:() => null });
+  assert.deepEqual(missing.completeness.pointerFailures, { exceptions:0, unresolved:1 });
+  const ok = await parseObjcExtendedMetadata(read, sections, { ...LP64, resolvePointer:word => word });
+  assert.equal(ok.completeness.pointerFailures, undefined);
+});

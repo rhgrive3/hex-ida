@@ -156,3 +156,20 @@ test('#2516 platform worker routes slice analysis/pointer work through the share
   const chained = fs.readFileSync(new URL('../js/chained.js', import.meta.url), 'utf8');
   assert.match(chained, /parseImage/);
 });
+
+test('REG-MACHO-RETRY: a budget-stopped selected slice shares work only while in flight', async () => {
+  const bytes = fatFixture(), view = new DataView(bytes.buffer);
+  view.setUint32(28 + 12, 40);
+  view.setUint32(0x8010, 1, true);
+  view.setUint32(0x8014, 8, true);
+  view.setUint32(0x8020, 0x1b, true);
+  view.setUint32(0x8024, 8, true);
+  const source = countedSource(bytes);
+  const parse = () => parseMachOSource(source, { sliceIndex:1, metadataLimits:{ records:0 } });
+  const [a, b] = await Promise.all([parse(), parse()]);
+  assert.equal(a.metadata.machoMetadata.complete, false);
+  assert.deepEqual(a.metadata.machoMetadata, b.metadata.machoMetadata);
+  const reads = source.reads;
+  await parse();
+  assert.equal(source.reads, reads * 2);
+});

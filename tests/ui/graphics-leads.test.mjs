@@ -160,3 +160,13 @@ test('REG-3D-ONE-API: a lead lists the other entries of its API', () => {
   assert.equal(graphicsEvidence(hit).also, '');
   assert.match(graphicsEvidence({ ...hit, role:'function', name:'-[Camera viewMatrix]' }).references, /セレクター経由/);
 });
+
+test('REG-GRAPHICS-PARTIAL: keep partial fetches without a nested completeness object', async () => {
+  const groups = await classifyGraphics({ strings:[] });
+  for (const status of [{ complete:false }, { partial:true }, { status:'partial' }, { truncated:true }, { completeness:'partial' }]) {
+    assert.deepEqual(graphicsFromReport({ ...groups, ...status }).gaps, ['unknown']);
+  }
+  const app = fakeApp({ strings:Object.assign([], { status:'partial' }) });
+  app.ensureProgram = async () => ({ ...program(), complete:false });
+  assert.deepEqual((await runGraphics(app)).gaps, ['strings', 'program']);
+});

@@ -71,7 +71,7 @@ function createExtendedObjcBudget(opts = {}) {
       return true;
     },
   };
-  return { budget, strings: new Map(), names: new Map() };
+  return { budget, strings: new Map(), names: new Map(), pointerFailures:{ exceptions:0, unresolved:0 } };
 }
 
 function extendedObjcContext(get) { return get ? get.__objcExtended || null : null; }
@@ -128,14 +128,21 @@ function categoryLayout(pointerBytes) {
 
 async function decodedPointer(get, raw, storageAddress = null) {
   if (!raw) return null;
-  if (typeof get.resolvePointer === 'function') {
-    try {
-      const resolved = await get.resolvePointer(raw, { address: storageAddress, imageBase: get.base });
-      if (resolved == null) return null;
-      return pointerTableAddress(resolved);
-    } catch { return null; }
+  // REG-OBJC-POINTER-FAILURE (tests/phase12/apple/issue-8691-objc-extended-metadata-budget.test.mjs):
+  // a thrown decoder at protocol slot 0x100 is distinct from a zero field
+  // or a nonzero reference that may still be resolved through a dyld bind.
+  const failures = extendedObjcContext(get)?.pointerFailures;
+  try {
+    const address = typeof get.resolvePointer === 'function'
+      ? pointerTableAddress(await get.resolvePointer(raw, { address:storageAddress, imageBase:get.base }))
+      : sanitizePointer(raw, get.base, get.pointerFormat);
+    if (address == null && failures) failures.unresolved++;
+    return address;
+  } catch (error) {
+    if (isCancellationError(error)) throw error;
+    if (failures) failures.exceptions++;
+    return null;
   }
-  return sanitizePointer(raw, get.base, get.pointerFormat);
 }
 
 async function ptr(get, addr) { const b = await get(addr, pointerBytesOf(get)); return b ? decodedPointer(get, readWord(get, b, 0), addr) : null; }
@@ -688,11 +695,13 @@ export async function parseObjcExtendedMetadata(read, sections = {}, opts = {}) 
   const protocolTable = await pointerTable(get, sections.protocolList, MAX_PROTOCOLS, (address) => parseProtocol(get, address, opts), opts);
   const categoryTable = await pointerTable(get, sections.categoryList, MAX_CATEGORIES, (address) => parseCategory(get, address, classByAddress, opts), opts);
   const budgetExhausted = extendedCtx.budget.exhausted;
+  const { pointerFailures } = extendedCtx;
   const completeness = {
     protocols: protocolTable.completeness,
     categories: categoryTable.completeness,
     ...(budgetExhausted ? { budgetExhausted: true, budgetReason: extendedCtx.budget.reason } : {}),
-    complete: !budgetExhausted && !opts?.signal?.aborted && protocolTable.completeness.complete && categoryTable.completeness.complete,
+    ...(pointerFailures.exceptions || pointerFailures.unresolved ? { pointerFailures } : {}),
+    complete: !pointerFailures.exceptions && !budgetExhausted && !opts?.signal?.aborted && protocolTable.completeness.complete && categoryTable.completeness.complete,
   };
   return { runtime: 'objc', protocols: protocolTable.items, categories: categoryTable.items, pointerBytes: pointerAbi.bytes, completeness };
 }

@@ -210,3 +210,40 @@ test('REG-INDIRECT-NAMELESS: thousands of stripped names keep the shared budget 
   assert.equal(image.metadata.indirectSymbols.complete, false, 'missing names stay a stated gap');
   assert.ok(!image.metadata.machoMetadata.reasons.some(reason => reason.startsWith('budget:')));
 });
+
+test('REG-MACHO-RETRY: a transient chain read failure cannot pin the cut image', async () => {
+  const { bytes, base, data, words } = largeImage();
+  const client = await workerClient(new URL('../js/platform/worker.js?chain-retry', import.meta.url));
+  let attempts = 0;
+  try {
+    await client.request({ t:'open', file:{ size:bytes.length, read(offset, length) {
+      if (Number(offset) <= data && Number(offset) + length > data && ++attempts === 1) throw new Error('temporary read failure');
+      return bytes.subarray(Number(offset), Number(offset) + length);
+    } } });
+    const address = base + BigInt(data);
+    const failed = await client.request({ t:'resolvePointers', addresses:BigUint64Array.of(address), raws:BigUint64Array.of(words[0]) });
+    assert.equal(failed.resolved[0], 0);
+    assert.equal(await client.request({ t:'resolvePointer', raw:words[0], address }), base + 0x1000n);
+    assert.equal(attempts, 2);
+    assert.equal(failed.complete, false);
+    assert.ok(failed.reasons.includes('pointer-chains-error'));
+    const page = await client.request({ t:'metadata', kind:'functions', limit:1 });
+    assert.equal(page.complete, false);
+    assert.ok(page.reasons.some(reason => reason.startsWith('budget:')));
+  } finally { client.close(); }
+});
+
+test('REG-MACHO-READ-STATUS: a clipped read retains bytes and reports the missing suffix', async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const client = await workerClient(new URL('../js/platform/worker.js?partial-read', import.meta.url));
+  try {
+    await client.open(machoBytes(Uint8Array.of(1, 2, 3)));
+    const result = await client.request({ t:'readAt', addr:105n, len:4 });
+    assert.deepEqual([...result.bytes], [2, 3]);
+    assert.equal(result.complete, false);
+    assert.equal(result.truncationReason, 'range-end');
+    assert.equal(result.requestedBytes, 4);
+    const exact = await client.request({ t:'readAt', addr:105n, len:2 });
+    assert.equal(exact.complete, true);
+  } finally { client.close(); }
+});

@@ -1,5 +1,5 @@
 import { parseMachOSource as parseMachOSourceRaw } from './source-loaders.js';
-import { resolveMachOMetadataLimits, createMachOMetadataBudget, ensureMachOMetadataBudget } from './macho-budget.js';
+import { machOParseIncomplete, resolveMachOMetadataLimits, createMachOMetadataBudget, ensureMachOMetadataBudget } from './macho-budget.js';
 import { reissueMachOImageAuthority } from './macho-core.js';
 import { cloneChainedPointerMetadata } from './macho-dyld.js';
 import { fnv1a64 } from './fingerprint.js';
@@ -204,7 +204,7 @@ function cacheKey(options = {}, source = null) {
     strings,
     dyldCache: dyldCacheKey(options.dyldCache),
     sourceContent: sourceContentIdentity(source),
-    metadataLimits: resolveMachOMetadataLimits(options.metadataLimits || {}),
+    metadataLimits: resolveMachOMetadataLimits(options.metadataLimits || {}, options.pointersOnly),
     pointersOnly: options.pointersOnly === true,
     source: {
       maxReadLength: normalizeScalar(sourceOpts.maxReadLength),
@@ -329,7 +329,10 @@ export function parseMachOSource(input, options = {}, prefix = null, rangeOption
     entry.promise = parseMachOSourceRaw(input, producerOptions, null, producerRanges)
       .then((image) => {
         entry.settled = true;
-        if (controller.signal.aborted || image?.metadata?.sourceStrings?.cancelled === true) entry.retire();
+        // REG-MACHO-RETRY (tests/issue-2516-macho-slice-parse-reuse.mjs):
+        // share a records:0 producer with its live waiters only. A later
+        // request must be able to retry incomplete work on the same source.
+        if (controller.signal.aborted || machOParseIncomplete(image)) entry.retire();
         return image;
       })
       .catch((error) => {

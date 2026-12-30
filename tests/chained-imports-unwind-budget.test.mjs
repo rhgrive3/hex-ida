@@ -308,3 +308,108 @@ test('#10239 sparse chains keep six demand reads available', async () => {
   assert.ok(image.metadata.sourceReads.requests <= 6);
   assert.deepEqual(image.imports.map(i => i.sites.length), [0, 1, 0]);
 });
+
+test('REG-MACHO-SPARSE-LINK: a 70 MiB LINKEDIT does not force a replay per chain page', async () => {
+  const { file, last } = denseChains(64);
+  const link = Number(last) + 0x4000, length = 70n * 1024n * 1024n;
+  const view = new DataView(file.buffer), cmd = 32 + 72 + 2 * 152;
+  view.setBigUint64(cmd + 32, length, true);
+  view.setBigUint64(cmd + 48, length, true);
+  const source = { size:BigInt(link) + length, read(offset, size) {
+    const out = new Uint8Array(size);
+    out.set(file.subarray(Number(offset), Number(offset) + size));
+    return out;
+  } };
+  const image = await openBinarySource(source, { ranges:{ pageSize:0x4000, maxParserPasses:10 } });
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.equal(image.imports[1].sites[0].offset, last);
+  assert.ok(image.metadata.sourceReads.totalRequestedBytes < 2 * 1024 * 1024);
+});
+
+test('REG-MACHO-POINTER-PASS: 1,050,624 rebases can grow the site columns before the last bind', async () => {
+  const { file, last } = denseChains(513);
+  const image = await openBinarySource(file, { pointersOnly:true });
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true, image.metadata.machoMetadata.reasons.join());
+  assert.equal(image.imports[1].sites[0].offset, last);
+  const limited = parseMachO(file, { pointersOnly:true, metadataLimits:{ estimatedHeapBytes:4096 } });
+  assert.equal(limited.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.ok(limited.metadata.machoMetadata.reasons.some(reason => reason.endsWith(':estimatedHeapBytes')));
+});
+
+test('REG-MACHO-POINTER-PASS: unrelated nlist rows cannot starve a pointer-only pass', () => {
+  const { file, last } = denseChains(1);
+  const view = new DataView(file.buffer);
+  const cmd = 32 + view.getUint32(20, true) - 24;
+  view.setUint32(cmd + 12, 400, true);
+  const image = parseMachO(file, { pointersOnly:true, metadataLimits:{ objects:200 } });
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.equal(image.imports[1].sites[0].offset, last);
+  assert.equal(image.symbols.length, 0);
+});
+
+test('REG-MACHO-CACHE-CUT: missing chain pages are partial and never plain addresses', async () => {
+  const { file, last } = denseChains(4);
+  const { resolveMachOPointer, describeMachOPointerSite } = await import('../js/binary/macho-dyld.js');
+  const image = await openBinarySource(file, { ranges:{ pageSize:0x4000, maxCachedBytes:0x9000, prefetch:false } });
+  assert.equal(image.metadata.sourceReads.cacheBudgetExhausted, true);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.equal(machOPointersCut(image), true);
+  assert.equal(resolveMachOPointer(image, BASE + 8n, { address:BASE + last }), null);
+  assert.equal(describeMachOPointerSite(image, BASE + 8n, BASE + last).status, 'incomplete-owned-page');
+});
+
+test('REG-MACHO-CHAIN-FAILURE: an invalid bind ordinal reaches aggregate metadata', () => {
+  const { file, last } = denseChains(1);
+  new DataView(file.buffer).setBigUint64(Number(last), (1n << 63n) | 5n, true);
+  const image = parseMachO(file);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.equal(image.metadata.chainedFixups.bindingSiteFailures, 1);
+  assert.equal(image.metadata.machoMetadata.complete, false);
+  assert.ok(image.metadata.machoMetadata.reasons.includes('chained-fixups:bindings-incomplete'));
+});
+
+test('REG-MACHO-SPARSE-SYMBOLS: bounded nlist prefetch avoids replaying 4,096 rows', async () => {
+  const file = new Uint8Array(0x20000), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24].forEach((v, i) => view.setUint32(i * 4, v, true));
+  [2, 24, 0x4000, 4096, 0x18000, 8].forEach((v, i) => view.setUint32(32 + i * 4, v, true));
+  file.set(Buffer.from('_last'), 0x18001);
+  const last = 0x4000 + 4095 * 16;
+  view.setUint32(last, 1, true);
+  file[last + 4] = 1;
+  const image = await openBinarySource(file, { ranges:{ pageSize:4096, maxParserPasses:5 } });
+  assert.equal(image.metadata.machoMetadata.complete, true);
+  assert.equal(image.imports[0].name, '_last');
+  assert.ok(image.metadata.sourceReads.largestRead <= 4096);
+});
+
+test('REG-MACHO-POINTER-DIAGNOSTICS: a stale raw word is a failure, a real bind is not', async () => {
+  const { resolveMachOPointer, describeMachOPointerSite } = await import('../js/binary/macho-dyld.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const { file, last } = denseChains(1);
+  const image = parseMachO(file), address = BASE + last, word = 1n << 63n | 1n;
+  const count = () => getFallbackCount('macho-pointer:stale-raw-word');
+  const before = count();
+  assert.equal(resolveMachOPointer(image, word, { address }), null);
+  assert.equal(count(), before);
+  assert.equal(resolveMachOPointer(image, word + 1n, { address }), null);
+  assert.equal(count(), before + 1);
+  const invalid = getFallbackCount('macho-pointer:invalid-input');
+  assert.equal(describeMachOPointerSite(image, 'garbage', address), null);
+  assert.equal(getFallbackCount('macho-pointer:invalid-input'), invalid + 1);
+});
+
+test('REG-MACHO-UNWIND-CUT: exhausting the source cache cannot leave compact unwind complete', async () => {
+  const { bytes } = buildObjcImage({ chained:false, unwindPages:8 });
+  const image = await openBinarySource(bytes, { ranges:{ pageSize:1024, maxCachedBytes:2048, prefetch:false } });
+  assert.ok(image.metadata.machoMetadata.reasons.includes('compact-unwind:source-cache-budget'));
+  assert.equal(image.metadata.compactUnwind.complete, false);
+  assert.equal(image.metadata.compactUnwind.partialReason, 'source-cache-budget');
+});
+
+test('REG-MACHO-STRING-CUT: a one-row string scan keeps the cap on its rows', async () => {
+  const image = await openBinarySource(bytes, { strings:{ limit:1, includeExecutable:true } });
+  assert.equal(image.metadata.sourceStrings.capped, true);
+  assert.equal(image.metadata.sourceStrings.complete, false);
+  assert.equal(image.strings.complete, false);
+  assert.equal(image.strings.truncationReason, 'result-limit');
+});

@@ -437,6 +437,13 @@ function canonicalStringResultRow(item) {
   } catch { return null; }
 }
 
+// REG-STRING-FETCH-STATUS (tests/wasm-worker-strings.test.mjs): a 32-byte
+// prefix with status:"partial" is a gap even without a complete boolean.
+function partialFetch(value) {
+  return value?.partial === true || value?.truncated === true || value?.status === 'partial'
+    || value?.completeness === 'partial' || value?.completeness?.complete === false;
+}
+
 function createStringEntry(app, key, initialOptions = {}, previous = null) {
   const controller = new AbortController();
   const epoch = epochOf(app);
@@ -463,6 +470,7 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     const retainedBudget = new StringCollectionBudget();
     retainedBudget.estimatedHeap = previous?.result.estimatedHeapBytes ?? 0;
     const cursor = createStringCursor(previous?.resume.cursor ?? { epoch, sliceIndex });
+    const backendReasons = new Set(previous?.resume.backendReasons);
     let res;
     try {
       res = await scanStringBatch({
@@ -480,7 +488,18 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
         maxWorkBytes:initialOptions.maxWorkBytes,
         yieldTask:yieldMainRealm,
         analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
-        awaitRequest: requestWithSignal,
+        awaitRequest: async (request, signal) => {
+          const value = await requestWithSignal(request, signal);
+          const partial = partialFetch(value);
+          if (!partial && value?.complete !== false) return value;
+          const reasons = value.completeness?.reasons ?? value.reasons;
+          if (Array.isArray(reasons)) {
+            for (const reason of reasons.slice(0, 64)) {
+              if (typeof reason === 'string' && backendReasons.size < 64) backendReasons.add(reason);
+            }
+          }
+          return value.complete === false ? value : { ...value, complete:false };
+        },
         isStale: () => !isCurrent(),
         onProgress: (progress) => publishProgress(entry, {
           phase:'strings', region:progress.region,
@@ -505,7 +524,12 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
       || cursor.byteOffset > previous.resume.cursor.byteOffset
       || cursor.acceptedInRegion > previous.resume.cursor.acceptedInRegion;
     const canContinue = advanced && !res.retentionLimited && !res.stalled && cursor.regionIndex < targets.length;
-    if (canContinue) entry.resume = { targets, cursor, gaps:res.gaps };
+    if (canContinue) entry.resume = { targets, cursor, gaps:res.gaps, backendReasons };
+    const partialIds = new Set();
+    for (const [index, gap] of res.gaps) {
+      if (gap.partial) partialIds.add(targets[index].id);
+    }
+    if (cursor.byteOffset > 0 && cursor.regionIndex < targets.length) partialIds.add(targets[cursor.regionIndex].id);
     const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
     Object.assign(rows, {
       complete:res.complete, canContinue,
@@ -518,7 +542,9 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
       estimatedHeapBytes:retainedBudget.estimatedHeap,
       requestedBytes:res.requestedBytes,
       skippedRegions:skippedIds,
-      unscannedRegions:skippedIds,
+      partiallyScannedRegions:[...partialIds],
+      unscannedRegions:skippedIds.filter(id => !partialIds.has(id)),
+      reasons:res.complete ? [] : [...new Set([...backendReasons, res.truncationReason].filter(Boolean))],
       producer:'shared-string-artifact/v1',
       producerPriority:entry.producerOptions.priority,
       producerBudgetSupplied:entry.producerOptions.budget != null,
@@ -691,6 +717,15 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
         scanProgressOpen = false;
         if (scan && !scan.cancelled) {
           if (backgroundApp) await waitForInteractive(app, controller.signal);
+          // REG-PROGRAM-FETCH-STATUS (tests/phase7/issues-5312-5337-5349-shared-artifacts.test.mjs):
+          // a truncated t1 still contributes its edges, but its source gap
+          // must survive the merge and allow the next request to retry.
+          if (partialFetch(scan) || scan.complete === false) {
+            const reasons = scan.completeness?.reasons ?? scan.reasons;
+            const gaps = Array.isArray(reasons) ? reasons.filter(Boolean) : [];
+            if (!gaps.length) gaps.push(scan.truncationReason || 'program-region-incomplete');
+            for (const reason of gaps) failures.push(`${region.id}:${reason}`);
+          }
           scans.push(scan);
           scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal, autoWasm:initialOptions.autoWasm, backgroundApp });
           scanBudget.consume(scan);
@@ -867,7 +902,7 @@ export function installSharedAppArtifacts(app) {
       || (cachedStrings?.__hexEpoch === epoch && cachedStrings?.__hexArtifact === artifact);
     const stringsSourceMatches = cachedStrings?.__hexSourceGeneration === sourceGeneration
       || (cachedStrings?.__hexSourceGeneration === undefined && sourceGeneration === 1);
-    if ((!options.autoWasm || cachedStrings?.__hexAutoWasm === true) && cachedStrings?.complete === true && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
+    if ((!options.autoWasm || cachedStrings?.__hexAutoWasm === true) && cachedStrings?.complete === true && !partialFetch(cachedStrings) && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
     // REG-INDEX-GAP: explicit continuation must reach C even when A
     // failed. Ordinary requests still retry transient failures (#5337).
     const current = map.get(key);

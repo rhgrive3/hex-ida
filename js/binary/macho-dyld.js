@@ -1,8 +1,9 @@
-import { ensureMachOMetadataBudget } from './macho-budget.js';
+import { ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
 import { machoInstructionUnit } from './macho-instruction-unit.js';
 import { functionSeed } from './model.js';
 import { chainedPointerReservedBitsReason } from './macho-chained-pointer.js';
 import { authoritativeDyldSharedCacheBase } from '../apple/dyld-cache.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { Unzlib } from '../vendor/fflate.js';
 
 const MAX_COMPRESSED_SYMBOL_POOL_BYTES = 16 * 1024 * 1024;
@@ -279,9 +280,14 @@ export function cloneChainedPointerMetadata(clone, producer) {
  * or the final discriminator after storage-address blending.
  */
 export function describeMachOPointerSite(image, rawValue, addressValue) {
-  let raw, address;
-  try { raw = BigInt(rawValue); address = BigInt(addressValue); } catch { return null; }
-  if (!image || raw < 0n || raw > 0xffffffffffffffffn || address < 0n || address > 0xffffffffffffffffn) return null;
+  // REG-MACHO-POINTER-DIAGNOSTICS (tests/chained-imports-unwind-budget.test.mjs):
+  // invalid words such as "garbage" have no site view. Record the failure
+  // without retaining untrusted inputs or the source image.
+  const raw = canonicalPointerScalar(rawValue), address = canonicalPointerScalar(addressValue);
+  if (!image || raw == null || raw > 0xffffffffffffffffn || address == null || address > 0xffffffffffffffffn) {
+    recordFallback('macho-pointer:invalid-input');
+    return null;
+  }
   const revision = machOPointerMetadataRevision(image);
   const store = CHAINED_POINTER_SITES.get(image);
   const idx = store ? lookupSiteIndex(store, address) : -1;
@@ -574,22 +580,29 @@ function canonicalPointerScalar(value) {
 }
 
 export function resolveMachOPointer(image, rawValue, options = {}) {
-  if (!image) return null;
   const raw = canonicalPointerScalar(rawValue);
   const address = options.address == null ? null : canonicalPointerScalar(options.address);
-  if (raw == null || (options.address != null && address == null)) return null;
-  if (raw <= 0n || raw > 0xffffffffffffffffn) return null;
+  if (!image || raw == null || raw > 0xffffffffffffffffn
+      || (options.address != null && (address == null || address > 0xffffffffffffffffn))) {
+    recordFallback('macho-pointer:invalid-input');
+    return null;
+  }
+  if (raw === 0n) return null;
 
   if (address != null) {
     const store = CHAINED_POINTER_SITES.get(image);
     const idx = store ? lookupSiteIndex(store, address) : -1;
     if (idx >= 0) {
       const packed = store.packedMeta[idx];
-      if ((packed & META_DUP_BIT) !== 0) return null;
-      if (store.raws[idx] !== raw) return null;
+      // REG-MACHO-POINTER-DIAGNOSTICS: ordinal 2 at a recorded ordinal 1
+      // is stale. A matching bind legitimately has no in-image target.
+      if ((packed & META_DUP_BIT) !== 0) { recordFallback('macho-pointer:ambiguous-site'); return null; }
+      if (store.raws[idx] !== raw) { recordFallback('macho-pointer:stale-raw-word'); return null; }
       if ((packed & META_BIND_BIT) !== 0 || (packed & META_HAS_TARGET_BIT) === 0) return null;
       const target = store.targets[idx];
-      return image.sectionAt?.(target) || image.segmentAt?.(target) ? target : null;
+      if (image.sectionAt?.(target) || image.segmentAt?.(target)) return target;
+      recordFallback('macho-pointer:unmapped-target');
+      return null;
     }
   }
 
@@ -599,7 +612,7 @@ export function resolveMachOPointer(image, rawValue, options = {}) {
   // reinterpreted as an ordinary absolute VA merely because its numeric value
   // happens to map into this image.
   const coverage = chainedPointerCoverageAt(image, address);
-  if (coverage && !coverage.complete) return null;
+  if (coverage && !coverage.complete) { recordFallback('macho-pointer:incomplete-owned-page'); return null; }
 
   // A metadata field that is defined by Swift as an absolute pointer may also
   // contain an ordinary materialized VA rather than a chained fixup. Accept it
@@ -616,7 +629,7 @@ const CHAINED_IMPORT_NAMES = new WeakMap(); // image -> Map(storage address -> n
  */
 export function machOPointerImport(image, rawValue, options = {}) {
   if (!image || options.address == null) return null;
-  const site = describeMachOPointerSite(image, canonicalPointerScalar(rawValue), canonicalPointerScalar(options.address));
+  const site = describeMachOPointerSite(image, rawValue, options.address);
   if (site?.status !== 'recorded-site' || site.decoded?.bind !== true || BigInt(site.decoded.addend ?? 0) !== 0n) return null;
   // Loading merges an import into its symbol-table row, so its ordinal in the
   // chained table can be gone. The recorded storage address stays.
@@ -818,6 +831,19 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
   return parsed;
 }
 
+// REG-MACHO-CACHE-CUT (tests/chained-imports-unwind-budget.test.mjs).
+// With 36 KiB cached the walk can stop before declaring the final segment.
+// Keep recorded sites, but never accept a mapped raw word as proof for a gap.
+export function interruptChainedBindingSites(image, segments) {
+  const status = image.metadata.chainedFixups ||= {};
+  status.complete = status.bindingSitesComplete = false;
+  status.bindingSitesPartialReason = 'source-cache-budget';
+  status.bindingSiteFailures = (status.bindingSiteFailures || 0) + 1;
+  for (const segment of segments) {
+    if (segment?.size > 0n) rememberChainedPointerCoverage(image, segment.address, segment.address + segment.size);
+  }
+}
+
 export function parseChainedBindingSites(r,dc,image,imports,segments=image.segments||[],sharedBudget=null){
   const internalIdentity = sharedBudget?.__machoResidentIdentity ?? null;
   const budget=ensureMachOMetadataBudget(image,sharedBudget);
@@ -836,7 +862,11 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
   const seenWarnings = new Set(image.warnings || []);
   const maxReasons = Math.max(1, budget.limits?.warnings ?? 2048);
   const fail = (message) => {
+    // REG-MACHO-CHAIN-FAILURE (tests/chained-imports-unwind-budget.test.mjs):
+    // an invalid bind ordinal must survive warning deduplication and summary projection.
+    if (failureEpoch === 0) markMachOMetadataPartial(image, 'chained-fixups:bindings-incomplete');
     failureEpoch++;
+    status.bindingSiteFailures = (status.bindingSiteFailures || 0) + 1;
     status.complete = false;
     status.bindingSitesComplete = false;
     if (!seenReasons.has(message) && status.bindingSiteReasons.length < maxReasons) {

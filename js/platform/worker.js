@@ -16,7 +16,7 @@ import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { machOPointerImport, resolveMachOPointer } from '../binary/macho-dyld.js';
-import { MACHO_POINTER_RECORDS, machOPointersCut } from '../binary/macho-budget.js';
+import { machOParseIncomplete, machOPointersCut } from '../binary/macho-budget.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { interpreterFilter, programStringWindow, scanUtf16Buffer } from '../binary/strings.js';
@@ -509,13 +509,17 @@ async function pointerImageForSlice(sliceIndex, signal) {
   const index = Number(sliceIndex);
   if (!Number.isSafeInteger(index) || index < 0 || index >= image.metadata.fat.slices.length) return null;
   if (pointerImages.has(index)) return pointerImages.get(index);
+  const owners = pointerImages;
   const selected = await parseMachOSource(source, {
     sliceIndex:index,
     signal,
-    ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:16 * 1024 * 1024, maxReads:4096 },
+    ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
   });
   if (signal.aborted) throw new Error('Pointer resolution cancelled');
-  pointerImages.set(index, selected);
+  // REG-MACHO-RETRY (tests/issue-2516-macho-slice-parse-reuse.mjs):
+  // do not pin an interrupted secondary slice or publish it into a new file.
+  if (owners !== pointerImages) throw new Error('Pointer image changed');
+  if (!machOParseIncomplete(selected)) owners.set(index, selected);
   return selected;
 }
 
@@ -523,7 +527,7 @@ async function pointerImageForSlice(sliceIndex, signal) {
 // of the same slice read for its pointers alone.
 const pointerOnlyImages = new WeakMap();
 async function completePointerImage(base, sliceIndex, signal) {
-  if (!machOPointersCut(base)) return base;
+  if (!machOPointersCut(base)) return { selected:base };
   for (;;) {
     if (signal.aborted) throw new Error('Pointer resolution cancelled');
     let ready = pointerOnlyImages.get(base);
@@ -532,14 +536,22 @@ async function completePointerImage(base, sliceIndex, signal) {
       ready = parseMachOSource(source, {
         ...(base.metadata?.fat?.slices?.length ? { sliceIndex:index } : {}),
         signal,
-        metadataLimits:{ records:MACHO_POINTER_RECORDS },
         pointersOnly:true,
         ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
-      }).catch(error => {
-        if (signal.aborted) { pointerOnlyImages.delete(base); throw error; }
-        // The cut chains still answer for what they cover.
+      }).then(selected => {
+        // REG-MACHO-RETRY (tests/macho-large-image-metadata.test.mjs):
+        // a failed read or second cutoff must not become a permanent hit.
+        if (selected.metadata?.chainedFixups?.bindingSitesComplete !== true) {
+          pointerOnlyImages.delete(base);
+          recordFallback('platform-worker:pointer_chains_incomplete');
+          return { selected, failure:'pointer-chains-incomplete' };
+        }
+        return { selected };
+      }, error => {
+        pointerOnlyImages.delete(base);
+        if (signal.aborted) throw error;
         recordFallback('platform-worker:pointer_chains_error', error);
-        return base;
+        return { selected:base, failure:'pointer-chains-error' };
       });
       pointerOnlyImages.set(base, ready);
     }
@@ -549,7 +561,7 @@ async function completePointerImage(base, sliceIndex, signal) {
       return complete;
     } catch (error) {
       // Only the request that started the read stops with its own signal.
-      if (signal.aborted) throw error;
+      if (signal.aborted || pointerOnlyImages.get(base) === ready) throw error;
     }
   }
 }
@@ -574,11 +586,14 @@ async function resolvePointer(msg, signal) {
   try {
     raw = BigInt(msg.raw);
     if (msg.address != null) address = BigInt(msg.address);
-  } catch { return null; }
-  if (raw < 0n || raw > 0xffffffffffffffffn || (address != null && address < 0n)) return null;
+  } catch (error) { recordFallback('platform-worker:pointer_invalid', error); return null; }
+  if (raw < 0n || raw > 0xffffffffffffffffn || (address != null && (address < 0n || address > 0xffffffffffffffffn))) {
+    recordFallback('platform-worker:pointer_invalid');
+    return null;
+  }
   const opened = await pointerImageForSlice(msg.sliceIndex, signal);
-  if (!opened) return null;
-  const selected = await completePointerImage(opened, msg.sliceIndex, signal);
+  if (!opened) { recordFallback('platform-worker:pointer_image_unavailable'); return null; }
+  const { selected } = await completePointerImage(opened, msg.sliceIndex, signal);
   if (msg.importName === true) return selected.format === 'macho' ? machOPointerImport(selected, raw, { address }) : null;
   if (selected.format === 'macho') return resolveMachOPointer(selected, raw, { address });
   return selected.sectionAt?.(raw) || selected.segmentAt?.(raw) ? raw : null;
@@ -590,9 +605,9 @@ async function resolvePointers(msg, signal) {
   if (!image || !(addresses instanceof BigUint64Array) || !(raws instanceof BigUint64Array)
     || addresses.length !== raws.length || raws.length > 4096) return null;
   const opened = await pointerImageForSlice(msg.sliceIndex, signal);
-  if (!opened || opened.format !== 'macho') return null;
+  if (!opened || opened.format !== 'macho') { recordFallback('platform-worker:pointer_image_unavailable'); return null; }
   // As in resolvePointer: a block must not answer from chains that were cut.
-  const selected = await completePointerImage(opened, msg.sliceIndex, signal);
+  const { selected, failure } = await completePointerImage(opened, msg.sliceIndex, signal);
   const resolved = new Uint8Array(raws.length), targets = new BigUint64Array(raws.length);
   /** @type {[number, string][]} */
   const imports = [];
@@ -607,7 +622,9 @@ async function resolvePointers(msg, signal) {
     resolved[i] = 1;
     targets[i] = target;
   }
-  return { resolved, targets, imports, __transfer: [resolved.buffer, targets.buffer] };
+  const cut = selected.metadata?.chainedFixups?.bindingSitesComplete === false;
+  const reasons = failure || cut ? [failure || 'pointer-chains-incomplete', ...(selected.metadata.machoMetadata?.reasons || [])] : [];
+  return { resolved, targets, imports, ...(reasons.length && { complete:false, partial:true, reasons }), __transfer: [resolved.buffer, targets.buffer] };
 }
 
 function setRegions(list) {
@@ -1017,7 +1034,10 @@ async function readAtAddress(msg, signal) {
   const hit = vmToFile(msg.addr);
   if (!hit) return { found: false };
   const rawLen = msg.len == null ? 256 : Number(msg.len);
-  const requested = Math.min(Math.max(0, Number.isFinite(rawLen) ? Math.floor(rawLen) : 256), 1 << 20);
+  // REG-MACHO-READ-STATUS (tests/macho-large-image-metadata.test.mjs):
+  // a 4-byte request at EOF-2 returns two usable bytes with explicit coverage.
+  const requestedBytes = Math.max(0, Number.isFinite(rawLen) ? Math.floor(rawLen) : 256);
+  const requested = Math.min(requestedBytes, 1 << 20);
   const fileSize = BigInt(image?.fileSize ?? source?.size ?? 0n);
   let available = fileSize - hit.offset;
   if (hit.region) {
@@ -1030,6 +1050,8 @@ async function readAtAddress(msg, signal) {
   // REG-IPAD-TRANSFER: aligned iPad read-ahead can alias a full 64 KiB cache page.
   const bytes = rawBytes.slice();
   const result = { found: true, region: hit.region?.name || null, fileOffset: hit.offset, bytes,
+    requestedBytes, complete:length === requestedBytes, truncated:length < requestedBytes,
+    truncationReason:length < requested ? 'range-end' : length < requestedBytes ? 'read-limit' : null,
     transferredOwnedBytes: true };
   if (msg.text) {
     const end = bytes.indexOf(0);
@@ -1069,7 +1091,12 @@ async function metadataPage(msg, signal) {
   if (!list) throw new Error(`Unknown metadata kind: ${msg.kind}`);
   const start = metadataPageInteger(msg.start, 0, 0, 'start');
   const limit = Math.min(5000, metadataPageInteger(msg.limit, 500, 1, 'limit'));
-  return { kind: msg.kind, start, total: list.length, items: list.slice(start, start + limit), next: start + limit < list.length ? start + limit : null };
+  // REG-MACHO-RETRY (tests/macho-large-image-metadata.test.mjs): the
+  // last page of a budget-cut function list still describes a partial image.
+  const partial = machOParseIncomplete(selected);
+  return { kind: msg.kind, start, total: list.length,
+    ...(partial && { complete:false, partial:true, reasons:selected.metadata.machoMetadata?.reasons?.slice() || [] }),
+    items: list.slice(start, start + limit), next: start + limit < list.length ? start + limit : null };
 }
 
 function memoryStats() {
