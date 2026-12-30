@@ -3165,25 +3165,56 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // not an argument to the tagged getter. Only ordinary direct calls,
     // without a conflicting declaration or transfer convention.
     hex::abi::TypeDesc word{};
-    if (display_accessors && ins.op == OP_CALL && s.target && s.target != fn.base_addr) {
+    hex::abi::TypeDesc contract_args[8]{};
+    const bool is_direct_call_or_tail =
+        ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u);
+    if (display_accessors && is_direct_call_or_tail && s.target && s.target != fn.base_addr) {
       if (resolved) {
-        s.word_accessor = proto.word_accessor && proto.callee_inferred;
-      } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target);
-                 r && r->word_accessor) {
-        word.type_name = "uint64_t";
-        word.bits = 64u;
-        word.alignment = word.bytes = 8u;
-        word.is_signed = hex::abi::TriBool::FALSE_VAL;
-        proto = {};
-        proto.has_args = proto.has_return = true;
-        proto.args = &word;
-        proto.arg_count = 1u;
-        proto.fixed_param_count = -1;
-        proto.ret = word;
-        s.word_accessor = true;
+        if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
+      } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
+        if (r->word_accessor) {
+          word.type_name = "uint64_t";
+          word.bits = 64u;
+          word.alignment = word.bytes = 8u;
+          word.is_signed = hex::abi::TriBool::FALSE_VAL;
+          proto = {};
+          proto.has_args = proto.has_return = true;
+          proto.args = &word;
+          proto.arg_count = 1u;
+          proto.fixed_param_count = -1;
+          proto.ret = word;
+          s.word_accessor = true;
+        } else if (r->proven_gp_contract && r->proven_gp_argc <= 8u) {
+          const bool ret_used = (ins.op == OP_CALL) &&
+              find_call_defined_value(fn, i, hex::abi::RegRef{hex::abi::RegBank::GP, 0u}) != kNoVal;
+          // Guard (REG-ARM64-GP-CONTRACT): if the proven contract is void
+          // (no RET defines X0) and the caller reads X0 as a return value,
+          // fail closed instead of inventing a return value.
+          if (r->proven_gp_returns_x0 || !ret_used) {
+            word.type_name = "uint64_t";
+            word.bits = 64u;
+            word.alignment = word.bytes = 8u;
+            word.is_signed = hex::abi::TriBool::FALSE_VAL;
+            for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) contract_args[a] = word;
+            proto = {};
+            proto.has_args = true;
+            proto.has_return = true;
+            proto.args = r->proven_gp_argc ? contract_args : nullptr;
+            proto.arg_count = r->proven_gp_argc;
+            proto.fixed_param_count = -1;
+            if (r->proven_gp_returns_x0) {
+              proto.ret = word;
+            } else {
+              proto.ret.type_name = "void";
+              proto.ret.bits = 0u;
+              proto.ret.alignment = proto.ret.bytes = 0u;
+            }
+            s.proven_gp_contract = true;
+          }
+        }
       }
     }
-    const bool have = (resolved || s.word_accessor) && proto.has_args;
+    const bool have = (resolved || s.word_accessor || s.proven_gp_contract) && proto.has_args;
     if (!have) {
       // Guard (PR #10016 review thread 4838360598, regression
       // test_ir_decompile_native test_return_only_fp_prototype): `double
@@ -3658,7 +3689,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.has_proto = true;
     s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
-    s.callee_inferred = proto.callee_inferred && !s.word_accessor;
+    s.callee_inferred = proto.callee_inferred && !s.word_accessor && !s.proven_gp_contract;
     s.leaf_gp_defined = proto.leaf_gp_defined;
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);

@@ -475,7 +475,13 @@ static void test_accessor_contract() {
                  0xf9000000u, 0x94000001u, 0x17ffffffu, 0x54000020u, 0xd61f0100u}) {
     auto other = tagged;
     other[5] = w; // X1 input, SP, second output, uninitialized X9, FP, store, call, loop, flags, BR
-    run(other, false);
+    CHECK(!prove(other).word_accessor);
+    // Forms reading X1, writing X1/D0, storing to [X0], or looping on one branch
+    // can still satisfy the weaker proven_gp_contract (REG-ARM64-GP-CONTRACT).
+    // SP, X9, unmapped BL, incoming flags (b.eq), and BR must remain unresolved.
+    const bool rejected_by_both =
+        w == 0xf94003e0u || w == 0xf9400120u || w == 0x94000001u || w == 0x54000020u || w == 0xd61f0100u;
+    if (rejected_by_both) run(other, false);
   }
   auto truncated = tagged;
   truncated.pop_back();
@@ -651,6 +657,102 @@ static void test_trailing_unread_gp_dropped() {
   CHECK(unmapped.find("a1[2], a1[3], a1[4])") != std::string::npos);
   hex_engine_callee_code_clear();
   hex_engine_scratch_reset();
+static void test_proven_gp_contract() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  // Positive: 0-arg void (`ret`)
+  {
+    const auto r = prove({ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && !r.proven_gp_returns_x0);
+  }
+  // Positive: 0-arg returning X0 (`mov x0, #42; ret`)
+  {
+    const auto r = prove({0xd2800540u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && r.proven_gp_returns_x0);
+  }
+  // Positive: 2-arg returning X0 (`add x0, x0, x1; ret`)
+  {
+    const auto r = prove({0x8b010000u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 2u && r.proven_gp_returns_x0);
+  }
+  // Positive: 3-arg void (`str x2, [x0]; str x1, [x0, #8]; ret`)
+  {
+    const auto r = prove({0xf9000002u, 0xf9000401u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 3u && !r.proven_gp_returns_x0);
+  }
+  // Negative: non-contiguous GP mask (X0, X2)
+  {
+    const auto r = prove({0x8b020000u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative: stack read
+  {
+    const auto r = prove({0xf94003e0u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative: inconsistent X0 definition across RETs (`cbz x0, +8; mov x0, #1; ret`)
+  {
+    const auto r = prove({0xb4000040u, 0xd2800020u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative: reads incoming NZCV flags (`b.eq +8; mov x0, #1; ret`)
+  {
+    const auto r = prove({0x54000040u, 0xd2800020u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative: unmapped call
+  {
+    const auto r = prove({0x94000004u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative: indirect tail branch (`br x8`)
+  {
+    const auto r = prove({0xd61f0100u});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Positive: wrapper calling a known fixed-ABI void import (`Arm64KnownCallee`)
+  {
+    constexpr uint64_t kImport = kVa + 0x1000ull;
+    const std::vector<uint32_t> code = {
+        0xa9bf7bfdu, 0x910003fdu,
+        0x94000000u | (static_cast<uint32_t>((kImport - (kVa + 8u)) >> 2u) & 0x3ffffffu),
+        0xa8c17bfdu, ret,
+    };
+    const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+    hex::Arena arena;
+    arena.init_fixed(mem.get(), 16u << 20);
+    const Arm64CodeRegion reg{kVa, code.data(), static_cast<uint32_t>(code.size())};
+    const Arm64KnownCallee known[] = {{kImport, 1ULL, 0ULL}};  // void imp(void*)
+    Arm64CalleeReads out{};
+    uint32_t missing = 0u;
+    CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, &kVa, 1u, &out, nullptr, 0u, &missing, known, 1u) == HEX_OK);
+    CHECK(missing == 0u);
+    CHECK(out.proven_gp_contract && out.proven_gp_argc == 1u && !out.proven_gp_returns_x0);
+  }
+  // Positive & Negative: direct tail-call B in Display mode vs Recompile mode
+  {
+    const std::vector<uint32_t> callee = {0xf9000001u, ret};  // void(uint64_t, uint64_t)
+    const uint32_t caller[] = {b(0u, 0x100u)};
+    auto run_tail = [&](bool recompile) {
+      hex_engine_scratch_reset();
+      hex_engine_user_ctx_reset();
+      hex_engine_callee_code_clear();
+      const auto bytes = callee.size() * sizeof(uint32_t);
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+      CHECK(p != nullptr);
+      std::memcpy(p, callee.data(), bytes);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, callee.size()) == HEX_OK);
+      const uint32_t flags = recompile ? HEX_EMIT_FLAG_RECOMPILE_C :
+          HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+      CHECK(hex_engine_decompile_arm64(caller, 1u, kVa, "tail_f", 6u, flags) == HEX_OK);
+      return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    };
+    const std::string disp = run_tail(false);
+    CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+    CHECK(disp.find("extern void sub_100400(uint64_t, uint64_t)") != std::string::npos);
+    (void)run_tail(true);
+    CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    hex_engine_callee_code_clear();
+  }
 }
 
 int main() {
@@ -667,6 +769,7 @@ int main() {
   test_cond_tail_targets();
   test_callee_unread_tail_trimmed();
   test_trailing_unread_gp_dropped();
+  test_proven_gp_contract();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

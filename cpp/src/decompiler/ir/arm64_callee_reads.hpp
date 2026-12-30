@@ -31,9 +31,23 @@ struct Arm64CalleeReads {
   bool replaces_x0 = false;
   bool overwrites_void_x0 = false;
   bool word_accessor = false;  // Exact machine input X0 and a fresh X0 at every RET.
+  // Display-only machine-code contract: contiguous GP prefix X0..X(k-1), no
+  // X8/V0..V7/stack reads, callee-saved regs and SP preserved, and consistent
+  // X0 definition across all reachable conforming RETs.
+  bool proven_gp_contract = false;
+  uint8_t proven_gp_argc = 0u;
+  bool proven_gp_returns_x0 = false;
 
   bool never_reads_gp(uint32_t r) const { return r < 31u && ((reads >> r) & 1ULL) == 0ULL; }
   bool never_reads_vec_args() const { return (reads & (0xFFULL << 32u)) == 0ULL; }
+};
+
+// Externally proven fixed-ABI callee summary (non-variadic, non-inferred,
+// no x8 sret, no stack arguments, preserves callee-saved regs and SP).
+struct Arm64KnownCallee {
+  uint64_t target = 0u;
+  uint64_t reads = 0u;
+  uint64_t written = 0u;  // Bit 0 set iff the callee defines a GP/pointer return in X0.
 };
 
 // Architectural register effects of one decoded instruction. `reads` is a
@@ -56,7 +70,8 @@ bool verify_arm64_word_accessor(const Arm64CodeRegion& body);
 // `missing` (at most `missing_cap`), so a caller can map them and retry.
 HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
                                      const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
-                                     uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count);
+                                     uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count,
+                                     const Arm64KnownCallee* known = nullptr, uint32_t known_count = 0u);
 
 // Collects the distinct direct BL / external B targets of one function.
 uint32_t collect_arm64_direct_targets(const uint32_t* words, uint32_t word_count, uint64_t base,

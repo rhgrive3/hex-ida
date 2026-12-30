@@ -608,9 +608,48 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       const auto n = targets ? hex::decompiler::ir::collect_arm64_direct_targets(
           words, word_count, base_addr, targets, cap) : 0u;
       auto* reads = n ? scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(n) : nullptr;
+      const auto& ctx = hex::decompiler::get_user_decompile_context();
+      hex::decompiler::ir::Arm64KnownCallee* known = nullptr;
+      uint32_t known_count = 0u;
+      if (reads && ctx.call_proto_count > 0u) {
+        known = scratch_arena->alloc<hex::decompiler::ir::Arm64KnownCallee>(ctx.call_proto_count);
+        if (known) {
+          for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
+            const auto& pe = ctx.call_protos[pi];
+            // Only non-variadic, non-inferred, non-printf entries with known return kind.
+            if (!pe.addr || (pe.proto_flags & 1u) != 0u || (pe.proto_flags & kCallProtoInferred) != 0u ||
+                pe.verified_printf || pe.ret_kind == hex_known_sigs::RET_NONE ||
+                pe.arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
+              continue;
+            }
+            uint64_t rmask = 0u;
+            uint32_t gp_i = 0u, fp_i = 0u;
+            bool ok = true;
+            for (uint32_t a = 0u; a < pe.arg_count; ++a) {
+              const uint8_t ak = pe.arg_kinds[a];
+              if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
+              if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
+                if (fp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << (32u + fp_i++);
+              } else {
+                if (gp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << gp_i++;
+              }
+            }
+            if (!ok) continue;
+            uint64_t wmask = 0u;
+            if (pe.ret_kind != hex_known_sigs::RET_VOID &&
+                pe.ret_kind != hex_known_sigs::RET_DOUBLE &&
+                pe.ret_kind != hex_known_sigs::RET_FLOAT) {
+              wmask = 1ULL;
+            }
+            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask};
+          }
+        }
+      }
       if (reads && hex::decompiler::ir::analyze_arm64_callee_reads(
               *scratch_arena, callee_code->regions, callee_code->count, targets, n, reads,
-              nullptr, 0u, nullptr) == HEX_OK) {
+              nullptr, 0u, nullptr, known, known_count) == HEX_OK) {
         v2_in.callee_reads = reads;
         v2_in.callee_reads_count = n;
       } else {

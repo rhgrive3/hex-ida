@@ -37,6 +37,8 @@ struct Node {
   bool abi_stack;    // unknown AAPCS64 code gets our entry stack; grows
   bool queued;
   uint8_t entry_gp_inputs = 0u;
+  uint8_t x0_ret = 0u;  // 0=none, 1=never defines X0, 2=always defines fresh X0, 3=mixed
+  bool uses_incoming_flags = false;
 };
 
 struct Edge {
@@ -49,6 +51,8 @@ struct State {
   uint64_t clobbers;
   int32_t sp;
   int32_t off[31];
+  uint8_t x0_state = 1u;  // 1=not freshly defined, 2=freshly defined, 3=mixed
+  bool flags_defined = false;
 };
 
 struct Leader {
@@ -65,6 +69,8 @@ struct Ctx {
   hex::Arena* scratch;
   const Arm64CodeRegion* regions;
   uint32_t region_count;
+  const Arm64KnownCallee* known = nullptr;
+  uint32_t known_count = 0u;
   Node* nodes;
   uint32_t node_count;
   uint32_t* node_hash;  // 2 * kMaxNodes, index + 1
@@ -78,6 +84,12 @@ struct Ctx {
   uint32_t steps;
   mutable uint32_t last_region;
 };
+
+const Arm64KnownCallee* find_known(const Ctx& c, uint64_t target) {
+  for (uint32_t i = 0u; i < c.known_count; ++i)
+    if (c.known[i].target == target) return &c.known[i];
+  return nullptr;
+}
 
 bool fetch(const Ctx& c, uint64_t pc, uint32_t* w) {
   if ((pc & 3u) != 0u) return false;
@@ -178,6 +190,7 @@ struct BodyWalk {
   uint64_t exit_written = kAll;
   uint64_t exit_clobbers = 0u;
   int32_t exit_sp = kNoExit;
+  uint8_t exit_x0_ret = 0u;
   bool exit_conforms = false;
   int32_t save_off[64];  // entry-SP offset of a saved callee-saved register
   static constexpr int64_t kSlots = 512;
@@ -185,6 +198,7 @@ struct BodyWalk {
   uint8_t slot_owner[kSlots]{};  // register + 1 that is spilled there
   int32_t stack_hi = 0;
   bool abi_stack = false;
+  bool uses_incoming_flags = false;
   bool failed = false;
 
   uint32_t find(uint64_t pc, bool add) {
@@ -244,6 +258,16 @@ struct BodyWalk {
     };
     join(t.in.sp, s.sp);
     for (uint32_t r = 0u; r < 31u; ++r) join(t.in.off[r], s.off[r]);
+    const uint8_t x0_joined = static_cast<uint8_t>(t.in.x0_state | s.x0_state);
+    if (x0_joined != t.in.x0_state) {
+      t.in.x0_state = x0_joined;
+      changed = true;
+    }
+    const bool fd = t.in.flags_defined && s.flags_defined;
+    if (fd != t.in.flags_defined) {
+      t.in.flags_defined = fd;
+      changed = true;
+    }
     if (changed) push(l);
   }
 
@@ -260,8 +284,9 @@ struct BodyWalk {
 
   // Unknown code that follows AAPCS64 reads only the arguments stored at the SP
   // of the call. They are ours only when we have no frame of our own.
-  void unknown_callee(const State& s) {
+  void unknown_callee(State& s) {
     if (s.sp == kUnknownStack || s.sp >= 0) abi_stack = true;
+    s.x0_state = 3u;
   }
 
   // `s.sp` is the callee's entry SP. Its extent reaches our incoming stack if
@@ -274,6 +299,10 @@ struct BodyWalk {
       if (((n.reads >> r) & 1ULL) && s.off[r] != kNotStack) stack_unbounded();
     s.written |= n.written;
     s.clobbers |= n.clobbers;
+    if (n.x0_ret != 0u) s.x0_state = n.x0_ret;
+    else s.x0_state = 3u;
+    if (n.uses_incoming_flags) uses_incoming_flags = true;
+    s.flags_defined = false;
     if (n.abi_stack) unknown_callee(s);
     if (n.stack_hi == kUnbounded) {
       stack_unbounded();
@@ -286,6 +315,17 @@ struct BodyWalk {
     for (uint32_t r = 0u; r < 31u; ++r) {
       const uint64_t b = 1ULL << r;
       if (((b & kCalleeSaved) ? n.clobbers : n.written) & b) s.off[r] = kNotStack;
+    }
+  }
+
+  void apply_known_callee(State& s, const Arm64KnownCallee& k) {
+    reads |= k.reads & ~s.written;
+    s.written |= k.written;
+    s.x0_state = (k.written & 1ULL) ? 2u : 1u;
+    s.flags_defined = false;
+    for (uint32_t r = 0u; r < 31u; ++r) {
+      const uint64_t b = 1ULL << r;
+      if ((k.written & b) != 0u) s.off[r] = kNotStack;
     }
   }
 
@@ -324,8 +364,10 @@ struct BodyWalk {
       exit_conforms = true;
       exit_clobbers = 0u;
       exit_sp = kNoExit;
+      exit_x0_ret = 0u;
     }
     exit_clobbers |= s.clobbers;
+    exit_x0_ret |= s.x0_state;
     if (exit_sp == kNoExit) exit_sp = s.sp;
     else if (exit_sp != s.sp) exit_sp = kUnknownStack;
   }
@@ -749,6 +791,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
       const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
       if (!jump && !is_cond_branch(d.kind)) continue;
+      if (jump && find_known(c, d.target_addr)) break;
       if (bw.find(d.target_addr, true) == UINT32_MAX) return false;
       if (!jump && bw.find(pc + 4u, true) == UINT32_MAX) return false;
       break;
@@ -759,6 +802,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   State init{};
   init.written = 0u;
   init.sp = 0;
+  init.x0_state = 1u;
   for (auto& o : init.off) o = kNotStack;
   bw.leaders[0].in = init;
   bw.leaders[0].reached = true;
@@ -809,6 +853,10 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         continue;
       }
       if (d.kind == DEC_BL) {
+        if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
+          bw.apply_known_callee(s, *k);
+          continue;
+        }
         const uint32_t n = node_for(c, d.target_addr);
         if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
         c.edges[c.edge_count++] = Edge{n, self};
@@ -816,10 +864,23 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         continue;
       }
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
+        if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
+          bw.apply_known_callee(s, *k);
+          bw.leave(s);
+          break;
+        }
         bw.flow(d.target_addr, s);
         break;
       }
+      if ((d.kind == DEC_B_COND || d.kind == DEC_COND_SEL || d.kind == DEC_CCMP_IMM ||
+           d.kind == DEC_CCMP_REG || d.kind == DEC_FP_CCMP) && !s.flags_defined) {
+        bw.uses_incoming_flags = true;
+      }
+      const Arm64RegEffects eff = arm64_reg_effects(w, d);
       step(bw, s, w, d);
+      if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
+      if ((eff.writes & 1ULL) != 0u) s.x0_state = 2u;
+      else if ((eff.may_write & 1ULL) != 0u) s.x0_state = 3u;
       if (is_cond_branch(d.kind)) {
         bw.flow(d.target_addr, s);
         bw.flow(pc + 4u, s);
@@ -836,6 +897,8 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   result->sp_exit = bw.exit_sp;
   result->stack_hi = bw.stack_hi;
   result->abi_stack = bw.abi_stack;
+  result->x0_ret = bw.exit_x0_ret;
+  result->uses_incoming_flags = bw.uses_incoming_flags;
   return true;
 }
 
@@ -1089,9 +1152,12 @@ bool verify_arm64_word_accessor(const Arm64CodeRegion& body) {
 
 HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
                                      const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
-                                     uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count) {
+                                     uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count,
+                                     const Arm64KnownCallee* known, uint32_t known_count) {
   if (missing_count) *missing_count = 0u;
-  if ((target_count && (!targets || !out)) || (region_count && !regions)) return HEX_ERR_INVALID_ARG;
+  if ((target_count && (!targets || !out)) || (region_count && !regions) || (known_count && !known)) {
+    return HEX_ERR_INVALID_ARG;
+  }
   for (uint32_t i = 0u; i < target_count; ++i) out[i] = Arm64CalleeReads{targets[i], ~0ULL, true};
   if (!target_count) return HEX_OK;
   hex::ArenaScope scope(scratch);
@@ -1099,6 +1165,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
   c.scratch = &scratch;
   c.regions = regions;
   c.region_count = region_count;
+  c.known = known;
+  c.known_count = known_count;
   c.nodes = scratch.alloc<Node>(kMaxNodes);
   c.node_hash = hex::arena_alloc_zeroed<uint32_t>(scratch, 2u * kMaxNodes);
   c.edges = scratch.alloc<Edge>(kMaxEdges);
@@ -1109,8 +1177,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
   for (uint32_t i = 0u; i < target_count; ++i)
     if (node_for(c, targets[i]) == UINT32_MAX) break;
 
-  // reads/stack_hi only grow and written only shrinks, so this terminates. Until
-  // it does, the values are optimistic: stopping early must discard them all.
+  // reads/stack_hi/x0_ret only grow and written only shrinks, so this terminates.
+  // Until it does, the values are optimistic: stopping early must discard them all.
   bool converged = true;
   while (c.head != c.tail) {
     const uint32_t n = c.queue[c.head];
@@ -1129,6 +1197,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       // Unmapped, undecodable or too large: ordinary unknown code.
       next.stack_hi = 0;
       next.abi_stack = true;
+      next.x0_ret = 3u;
     }
     if (c.steps > kMaxTotalSteps) {
       converged = false;
@@ -1140,17 +1209,22 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     next.reads |= cur.reads;
     next.written &= cur.written;
     next.clobbers |= cur.clobbers;
+    next.x0_ret |= cur.x0_ret;
+    next.uses_incoming_flags = next.uses_incoming_flags || cur.uses_incoming_flags;
     if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
     next.abi_stack = next.abi_stack || cur.abi_stack;
     if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
     if (next.reads == cur.reads && next.written == cur.written && next.clobbers == cur.clobbers &&
-        next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack) continue;
+        next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack &&
+        next.x0_ret == cur.x0_ret && next.uses_incoming_flags == cur.uses_incoming_flags) continue;
     cur.reads = next.reads;
     cur.written = next.written;
     cur.clobbers = next.clobbers;
     cur.sp_exit = next.sp_exit;
     cur.stack_hi = next.stack_hi;
     cur.abi_stack = next.abi_stack;
+    cur.x0_ret = next.x0_ret;
+    cur.uses_incoming_flags = next.uses_incoming_flags;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
   }
@@ -1172,6 +1246,19 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     out[i].stack = c.nodes[n].stack_hi != 0 || c.nodes[n].abi_stack;
     out[i].word_accessor = !out[i].stack && f.reads == (gp(30u) | gp(0u)) && f.entry_gp_inputs == 1u &&
                            is_word_accessor(c, targets[i]);
+    // General display-only GP prefix contract (REG-ARM64-GP-CONTRACT).
+    // Fail closed if any stack/X8/vec/flag read, non-contiguous GP mask,
+    // missing conforming RET, or inconsistent X0 definition across RETs exists.
+    const uint32_t gp_mask = static_cast<uint32_t>(f.reads & 0xFFu);
+    const bool contiguous_gp = ((gp_mask + 1u) & gp_mask) == 0u;
+    if (!out[i].stack && !f.uses_incoming_flags && f.sp_exit == 0 && out[i].never_reads_gp(8u) &&
+        out[i].never_reads_vec_args() && contiguous_gp && (f.x0_ret == 1u || f.x0_ret == 2u)) {
+      uint8_t argc = 0u;
+      for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
+      out[i].proven_gp_contract = true;
+      out[i].proven_gp_argc = argc;
+      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u);
+    }
   }
   return HEX_OK;
 }

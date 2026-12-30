@@ -4447,6 +4447,34 @@ struct LoweringCtx {
             if (!arg) return nullptr;
           }
         }
+        // REG-ARM64-GP-CONTRACT: expose verified GP prefix arity and return
+        // kind on direct calls/tailcalls without inventing source pointer types.
+        if (!sig && site->proven_gp_contract && !site->partial && !site->abi.partial &&
+            argc == site->arg_count && argc <= 8u) {
+          static constexpr auto word = CType::u(64u);
+          static constexpr CType kWordParams[8] = {word, word, word, word, word, word, word, word};
+          static constexpr CFuncSig kRetWord[9] = {
+              {word, kWordParams, 0}, {word, kWordParams, 1}, {word, kWordParams, 2},
+              {word, kWordParams, 3}, {word, kWordParams, 4}, {word, kWordParams, 5},
+              {word, kWordParams, 6}, {word, kWordParams, 7}, {word, kWordParams, 8},
+          };
+          static constexpr CFuncSig kRetVoid[9] = {
+              {CType::void_t(), kWordParams, 0}, {CType::void_t(), kWordParams, 1},
+              {CType::void_t(), kWordParams, 2}, {CType::void_t(), kWordParams, 3},
+              {CType::void_t(), kWordParams, 4}, {CType::void_t(), kWordParams, 5},
+              {CType::void_t(), kWordParams, 6}, {CType::void_t(), kWordParams, 7},
+              {CType::void_t(), kWordParams, 8},
+          };
+          const bool is_void = site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+          sig = is_void ? &kRetVoid[argc] : &kRetWord[argc];
+          for (uint32_t a = 0u; a < argc; ++a) {
+            auto*& arg = call_e->args[a];
+            if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
+              arg = required_cast(word, arg, ins.pc, ins.block);
+              if (!arg) return nullptr;
+            }
+          }
+        }
         // REG-OBJC-ARRAY-CLASS (sdk_class_methods): a verified compact
         // nullary selector stub has a C ABI of id(id). The entry flags
         // alone only describe the X1 reload. Require the exact binding

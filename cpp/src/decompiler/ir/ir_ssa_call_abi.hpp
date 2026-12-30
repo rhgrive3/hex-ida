@@ -102,6 +102,7 @@ struct SsaCallSite {
   uint64_t target;                     // 0 for OP_ICALL
   bool has_proto;
   bool word_accessor;                  // Display-only X0 -> X0 machine contract.
+  bool proven_gp_contract;             // Display-only proven GP prefix contract.
   bool callee_inferred;                // target body supplied the scalar ABI, still an estimate
   uint8_t leaf_gp_defined;             // inferred leaf writes on every return path
   bool proto_inferred;                 // has_proto from a caller-inferred arity (a guess)
