@@ -793,6 +793,8 @@ let lastInitError = null;
 let initPromise = null;
 let bulkMemorySupported = null;
 let initGeneration = 0;
+let recoveryGeneration = 0;
+let probingBulkMemory = false;
 
 // REG-WASM-TRAP-RECOVERY: a trap drops the instance, never the compiled module:
 // rebuilding the 4 MB engine took 3-14 ms per trap in Node, a fresh instance of
@@ -852,15 +854,32 @@ function failEngineInit(gen, err, reason = 'loader_failed') {
   return null;
 }
 
+// REG-WASM-PROBE-REENTRY (tests/wasm-loader-dedup-and-async.test.mjs):
+// validate may read status or recover before throwing. A nested status
+// read must not probe again, and an obsolete result must not be cached.
 export function isWasmBulkMemorySupported() {
   if (bulkMemorySupported !== null) return bulkMemorySupported;
+  if (probingBulkMemory) return false;
+  const gen = initGeneration;
+  probingBulkMemory = true;
   try {
-    bulkMemorySupported = probeWasmBulkMemory();
+    const supported = probeWasmBulkMemory();
+    if (gen !== initGeneration) return false;
+    bulkMemorySupported = supported;
   } catch (error) {
+    if (gen !== initGeneration) return false;
     bulkMemorySupported = false;
-    failEngineInit(initGeneration, error, 'bulk_memory_unsupported');
+    failEngineInit(gen, error, 'bulk_memory_unsupported');
+  } finally {
+    probingBulkMemory = false;
   }
   return bulkMemorySupported;
+}
+
+// REG-WASM-RECOVERY-EVENT (tests/wasm-loader-dedup-and-async.test.mjs):
+// direct recovery during fetch must fence bridge callbacks as well.
+export function getHexEngineRecoveryGeneration() {
+  return recoveryGeneration;
 }
 
 export function getHexEngineWasmModule() {
@@ -1024,6 +1043,7 @@ registerWasmTrapObserver(invalidateHexEngineInstanceOnTrap, () => cachedExports)
 
 // Explicit retry: drops the instance and restores the full trap budget.
 export function recoverHexEngineAfterTrap() {
+  ++recoveryGeneration;
   invalidateHexEngineInstanceOnTrap();
   trapsWithoutProgress = 0;
   bulkMemorySupported = null;

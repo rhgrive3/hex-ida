@@ -1,5 +1,5 @@
 // @ts-check
-import { getHexEngineExports, getHexEngineWasmModule, invalidateHexEngineInstanceOnTrap } from './hex-engine-wasm.js';
+import { getHexEngineExports, getHexEngineWasmModule, initHexEngineWasmAsync, invalidateHexEngineInstanceOnTrap } from './hex-engine-wasm.js';
 import { autoWasmRequired, bindLegacyWasmOwner, claimWasmTrap, isRetiredEngine, recordFallback, retireEngine } from './wasm-telemetry.js';
 
 export { autoWasmRequired, isRetiredEngine, retireEngine };
@@ -11,6 +11,24 @@ export const legacyWasmLoader = bindLegacyWasmOwner(invalidateHexEngineInstanceO
   if (!getHexEngineWasmModule()) return null;
   return getHexEngineExports({ _engine: 'wasm' }) || null;
 });
+
+// REG-WASM-STREAM-JOIN (tests/wasm-loader-dedup-and-async.test.mjs):
+// Swift and HexSig must join a pending bridge preload instead of compiling
+// malformed embedded bytes. Standalone scans can use the loader directly.
+// Register here to keep the bridge's re-exports free of circular imports.
+let initializeEngine = initHexEngineWasmAsync;
+export function registerBridgeInitializer(initialize) {
+  initializeEngine = initialize;
+}
+export async function ensureSharedEngineReady(domain) {
+  try {
+    const ex = await initializeEngine();
+    return !!ex && !isRetiredEngine(ex);
+  } catch (error) {
+    recordFallback(domain + ':init_failed', { isWasmTrap: false });
+    return false;
+  }
+}
 
 // REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): a foreground
 // scan or owner query has separate memory. Mark it before init so traps

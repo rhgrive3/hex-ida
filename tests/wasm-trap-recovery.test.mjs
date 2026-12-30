@@ -588,3 +588,25 @@ test('REG-WASM-SETUP: entryKills and map size getters leave no scratch or native
     assert.deepEqual(calls, [], key);
   }
 });
+
+test('REG-WASM-STARTS-SNAPSHOT: retired scratch stays unchanged and later address getters never run', () => {
+  const ex = getHexEngineExports(wasm);
+  ex.hex_engine_scratch_reset();
+  const ptr = ex.hex_engine_scratch_alloc(16);
+  assert.ok(ptr);
+  const scratch = new BigUint64Array(ex.memory.buffer, ptr, 2);
+  scratch.set([41n, 42n]);
+  ex.hex_engine_scratch_reset();
+  let second = 0;
+  const functionStarts = {
+    length: 2,
+    get 0() {
+      recordFallback('test:starts', new WebAssembly.RuntimeError('retire while reading starts'));
+      return 4n;
+    },
+    get 1() { ++second; return 8n; },
+  };
+  assert.equal(wasmCreateArm64ProgramScanSession({ ...scanOptions, functionStarts }), null);
+  assert.deepEqual([...scratch], [41n, 42n]);
+  assert.equal(second, 0);
+});

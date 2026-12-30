@@ -5,7 +5,7 @@
  * to wasm/hex_engine.wasm with <= 128 KiB scratch framing and fail-closed
  * telemetry under domain `swift_metadata`.
  */
-import { isRetiredEngine, withScannerScratch } from './wasm-scratch.js';
+import { ensureSharedEngineReady, isRetiredEngine, withScannerScratch } from './wasm-scratch.js';
 import * as wasmModuleApi from './hex-engine-wasm.js';
 import { recordWasmCall, recordFallback } from './wasm-telemetry.js';
 
@@ -45,14 +45,7 @@ function getExportsSafe() {
 }
 
 export async function ensureSwiftWasmReady() {
-  if (typeof wasmModuleApi.initHexEngineWasmAsync === 'function') {
-    try {
-      await wasmModuleApi.initHexEngineWasmAsync();
-    } catch {
-      noteFallback('init_failed');
-    }
-  }
-  return getExportsSafe() !== null;
+  return ensureSharedEngineReady(DOMAIN);
 }
 
 export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [], archFlags = 0) {

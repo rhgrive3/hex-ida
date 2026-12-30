@@ -10,7 +10,7 @@
  *   silent fallbacks).
  */
 import { scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
-import { autoWasmRequired, createPrivateEngine, isRetiredEngine, legacyWasmLoader, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, createPrivateEngine, isRetiredEngine, legacyWasmLoader, recordBridgeFailure, registerBridgeInitializer, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
   recordFallback,
@@ -88,6 +88,10 @@ function noteWasmFailure(domain, ex, error) {
 let bridgeInitError = null;
 let initAttempt = 0;
 let recoveryGeneration = 0;
+// REG-WASM-RECOVERY-EVENT (tests/wasm-loader-dedup-and-async.test.mjs):
+// direct recovery during fetch also cancels bridge notifications. The
+// pre-train loader only supports recovery via the bridge generation.
+const currentRecovery = Reflect.get(wasmModuleApi, 'getHexEngineRecoveryGeneration') ?? (() => recoveryGeneration);
 const describeError = error => ({ name: error?.name || 'Error', message: error?.message || String(error) });
 function bridgeFailure(reason, error = new Error('hex-engine-wasm-unavailable'), attempt = initAttempt) {
   recordFallback('hex_engine_init:' + reason, { isWasmTrap: false });
@@ -102,23 +106,44 @@ function bridgeFailure(reason, error = new Error('hex-engine-wasm-unavailable'),
 // only its synchronous probe. Never replace a frozen host method or hold
 // a replacement across an await. Already-cached failures have no cause.
 let legacyProbeError = null;
+let legacyProbing = false;
 function checkLegacyProbe() {
   if (!legacyWasmLoader || wasmModuleApi.getHexEngineWasmModule()) return true;
-  if (legacyProbeError) return false;
+  // REG-WASM-PROBE-REENTRY (tests/wasm-loader-dedup-and-async.test.mjs):
+  // status queried inside validate must not validate a second time.
+  if (legacyProbeError || legacyProbing) return false;
+  const generation = recoveryGeneration;
   const host = globalThis.WebAssembly;
   const descriptor = host && Object.getOwnPropertyDescriptor(host, 'validate');
   const observe = descriptor?.writable && typeof descriptor.value === 'function';
-  let cause;
+  let cause, supported = false;
   function validate(bytes) {
     try { return descriptor.value.call(host, bytes); }
     catch (error) { cause = error; throw error; }
   }
-  if (observe) host.validate = validate;
+  legacyProbing = true;
   try {
-    if (wasmModuleApi.isWasmBulkMemorySupported()) return true;
+    if (observe) host.validate = validate;
+    supported = wasmModuleApi.isWasmBulkMemorySupported();
+  } catch (error) {
+    cause = error;
   } finally {
-    if (observe && host.validate === validate) host.validate = descriptor.value;
+    // REG-WASM-PROBE-DESCRIPTOR (tests/wasm-loader-dedup-and-async.test.mjs):
+    // validate can make itself read-only before throwing. Restore the
+    // original value with the new flags, without reading a replacement getter.
+    const current = observe && Object.getOwnPropertyDescriptor(host, 'validate');
+    if (current?.value === validate && (current.configurable || current.writable)) {
+      Object.defineProperty(host, 'validate', { ...current, value: descriptor.value });
+    }
+    legacyProbing = false;
   }
+  // REG-WASM-PROBE-REENTRY: recovery during validation must discard
+  // the obsolete denial written by the old loader as the call unwinds.
+  if (generation !== recoveryGeneration) {
+    wasmModuleApi.resetHexEngineForTest();
+    return false;
+  }
+  if (supported) return true;
   legacyProbeError = bridgeFailure('bulk_memory_unsupported', cause ?? new Error('WASM bulk memory probe failed'));
   return false;
 }
@@ -175,7 +200,7 @@ export function isWasmBulkMemorySupported() {
   }
 }
 
-let degradedNotified = false;
+let notifiedGeneration = null;
 
 // REG-WASM-TRAP-RESIDENT-STATE: about 30 modules use the loader directly, and a
 // trap in any of them drops the shared instance. A program-scan session opened
@@ -196,6 +221,7 @@ registerWasmTrapObserver(() => {
 });
 
 function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'compile_failed') {
+  const generation = currentRecovery();
   recordFallback(`hex_engine_init:${reason}`);
   const detail = {
     failed: true,
@@ -205,8 +231,12 @@ function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'co
   if (typeof opts?.onDegraded === 'function') {
     try { opts.onDegraded(detail); } catch (err) { recordFallback('hex_engine_init:onDegraded_error'); if (typeof console !== 'undefined') console.warn(err); }
   }
-  if (!degradedNotified) {
-    degradedNotified = true;
+  // REG-WASM-RECOVERY-EVENT (tests/wasm-loader-dedup-and-async.test.mjs):
+  // onDegraded can recover synchronously. Do not dispatch its old event
+  // or consume the next generation's notification slot.
+  if (generation !== currentRecovery()) return;
+  if (notifiedGeneration !== generation) {
+    notifiedGeneration = generation;
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       try {
         document.dispatchEvent(new CustomEvent('hex:wasm-degraded', { detail }));
@@ -228,20 +258,40 @@ async function publishLegacyStream(flight, module, opts) {
   // Async initialization reads the worker slot synchronously, then checks
   // the loader's recovery generation and trap budget before publication.
   const key = '__HEX_ENGINE_WASM_MODULE__';
-  const saved = Object.getOwnPropertyDescriptor(globalThis, key);
-  Object.defineProperty(globalThis, key, { value: module, configurable: true });
-  let loading;
-  try {
-    loading = wasmModuleApi.initHexEngineWasmAsync(opts);
-  } finally {
-    if (saved) Object.defineProperty(globalThis, key, saved);
-    else delete globalThis[key];
+  // REG-WASM-STREAM-JOIN (tests/wasm-loader-dedup-and-async.test.mjs):
+  // a concurrent direct compile of bad bytes may already own the loader
+  // flight. Retry only if it failed without reading our validated module.
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, key);
+    let consumed = false;
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      get() { consumed = true; return module; },
+    });
+    let loading;
+    try {
+      loading = wasmModuleApi.initHexEngineWasmAsync(opts);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, key, saved);
+      else delete globalThis[key];
+    }
+    const ex = await loading;
+    if (!legacyFlightActive(flight)) return null;
+    if (ex) {
+      if (wasmModuleApi.getHexEngineWasmModule() === module) streamedModules.add(module);
+      return ex;
+    }
+    if (consumed) throw wasmModuleApi.getHexEngineLastError() || new Error('Streamed WASM initialization failed');
+    observeLegacyFailure(wasmModuleApi.getHexEngineLastError());
   }
-  const ex = await loading;
-  if (legacyFlight !== flight) return null;
-  if (!ex) throw wasmModuleApi.getHexEngineLastError() || new Error('Streamed WASM initialization failed');
-  if (wasmModuleApi.getHexEngineWasmModule() === module) streamedModules.add(module);
-  return ex;
+  return null;
+}
+
+// REG-WASM-STREAM-BUDGET (tests/wasm-loader-dedup-and-async.test.mjs):
+// eight traps during fetch or instantiation cancel the stream. Check
+// before every subsequent stage, including retry and embedded fallback.
+function legacyFlightActive(flight) {
+  return legacyFlight === flight && wasmModuleApi.getHexEngineLastError()?.name !== 'WasmTrapRecoveryExhausted';
 }
 
 async function loadLegacyEngine(flight, opts, url) {
@@ -256,7 +306,7 @@ async function loadLegacyEngine(flight, opts, url) {
   // REG-WASM-STREAM-GENERATION (tests/wasm-loader-dedup-and-async.test.mjs):
   // after eight traps without progress even a valid stream must not
   // fetch or instantiate until the caller requests explicit recovery.
-  if (wasmModuleApi.getHexEngineLastError()?.name === 'WasmTrapRecoveryExhausted') return null;
+  if (!legacyFlightActive(flight)) return null;
   if (url !== undefined && typeof fetch === 'function' &&
       typeof WebAssembly.instantiateStreaming === 'function' &&
       ['http:', 'https:'].includes(globalThis.location?.protocol)) {
@@ -265,29 +315,28 @@ async function loadLegacyEngine(flight, opts, url) {
       // REG-WASM-STREAM-GENERATION (tests/wasm-loader-dedup-and-async.test.mjs):
       // recovery while fetch or instantiation is pending cancels both
       // publication and fallback. Each await can cross that boundary.
-      if (legacyFlight !== flight) return null;
+      if (!legacyFlightActive(flight)) return null;
       const fetchedWinner = published();
       if (fetchedWinner) return fetchedWinner;
       if (!response?.ok) throw new Error('HTTP ' + (response?.status ?? 'error'));
       const result = await WebAssembly.instantiateStreaming(response, {});
-      if (legacyFlight !== flight) return null;
+      if (!legacyFlightActive(flight)) return null;
       const winner = published();
       if (winner) return winner;
       return await publishLegacyStream(flight, result.module, opts);
     } catch (error) {
-      if (legacyFlight !== flight) return null;
+      if (!legacyFlightActive(flight)) return null;
       const winner = published();
       if (winner) return winner;
       flight.streamError = describeError(error);
       recordFallback('hex_engine_init:stream_failed', { isWasmTrap: false });
     }
   }
+  if (!legacyFlightActive(flight)) return null;
   const ex = await wasmModuleApi.initHexEngineWasmAsync(opts);
-  const error = wasmModuleApi.getHexEngineLastError();
-  if (legacyFlight === flight) {
-    legacyLoaderError = null;
-    if (!ex) observeLegacyFailure(error);
-  }
+  if (!legacyFlightActive(flight)) return null;
+  legacyLoaderError = null;
+  if (!ex) observeLegacyFailure(wasmModuleApi.getHexEngineLastError());
   return ex;
 }
 
@@ -296,21 +345,21 @@ async function loadHexEngine(opts, url) {
   // a pending success cannot erase a later bad option. Conversely a new
   // compile rejection must supersede that option in status and callbacks.
   const attempt = ++initAttempt;
-  const generation = recoveryGeneration;
+  const generation = currentRecovery();
   try {
     const mode = getEngineMode(opts);
     if (mode === 'js') return null;
     const options = { _engine: mode };
     let flight;
     if (legacyWasmLoader) {
-      if (!legacyFlight) {
+      flight = legacyFlight;
+      if (!flight) {
         const current = { promise: null, streamError: null };
-        legacyFlight = current;
+        flight = legacyFlight = current;
         current.promise = loadLegacyEngine(current, options, url).finally(() => {
           if (legacyFlight === current) legacyFlight = null;
         });
       }
-      flight = legacyFlight;
     }
     const ex = await (flight ? flight.promise : url === undefined
       ? wasmModuleApi.initHexEngineWasmAsync(options)
@@ -318,7 +367,7 @@ async function loadHexEngine(opts, url) {
     // REG-WASM-STREAM-GENERATION (tests/wasm-loader-dedup-and-async.test.mjs):
     // a cancelled fetch resolving after a newer compile failure must
     // neither publish nor deliver the new error to the old callback.
-    if (generation !== recoveryGeneration) return null;
+    if (generation !== currentRecovery()) return null;
     if (ex && !isRetiredEngine(ex)) {
       if (attempt === initAttempt) bridgeInitError = null;
       return ex;
@@ -326,15 +375,17 @@ async function loadHexEngine(opts, url) {
     // REG-WASM-RETIRED: a trap can intervene between resolution and
     // resumption. Never return the old exports to the awaiting caller.
     if (ex) return noteFallback('hex_engine_init', 'retired');
-    const status = wasmModuleApi.getHexEngineStatus();
-    const error = legacyProbeError || status.error;
+    // REG-WASM-PROBE-DESCRIPTOR: status can re-read a throwing validate
+    // accessor. Deliver the captured failure without probing again.
+    const status = legacyProbeError ? { error: legacyProbeError } : wasmModuleApi.getHexEngineStatus();
+    const error = status.error;
     if (error) {
       const detail = flight?.streamError ? { ...error, streamError: flight.streamError } : error;
       if (attempt === initAttempt) bridgeInitError = detail;
       notifyHexEngineDegraded({ ...status, error: detail }, opts);
     }
   } catch (error) {
-    if (generation !== recoveryGeneration) return null;
+    if (generation !== currentRecovery()) return null;
     notifyHexEngineDegraded({ error: bridgeFailure('bridge_failed', error, attempt) }, opts);
   }
   return null;
@@ -343,6 +394,8 @@ async function loadHexEngine(opts, url) {
 export function initHexEngineWasmAsync(opts = null) {
   return loadHexEngine(opts);
 }
+
+registerBridgeInitializer(initHexEngineWasmAsync);
 
 export function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts = null) {
   return loadHexEngine(opts, url);
@@ -361,7 +414,8 @@ export function getHexEngineLastError() {
 export function getHexEngineStatus() {
   try {
     if (!checkLegacyProbe()) {
-      return { ready: false, failed: true, bulkMemorySupported: false, source: null, error: { ...bridgeInitError } };
+      return { ready: false, failed: !!legacyProbeError, bulkMemorySupported: false, source: null,
+        error: legacyProbeError && { ...legacyProbeError } };
     }
     const status = wasmModuleApi.getHexEngineStatus();
     observeLegacyFailure(status.error);
@@ -378,7 +432,7 @@ export function getHexEngineStatus() {
 function resetBridgeInitialization() {
   ++recoveryGeneration;
   ++initAttempt;
-  degradedNotified = false;
+  notifiedGeneration = null;
   bridgeInitError = null;
   legacyProbeError = null;
   legacyLoaderError = null;
@@ -392,7 +446,12 @@ export function recoverHexEngineAfterTrap() {
   // detaches pending streams. The old wrapper's full reset is its only
   // API that forgets failed validation. Otherwise keep the compiled module.
   resetBridgeInitialization();
-  if (legacyWasmLoader && !wasmModuleApi.isWasmBulkMemorySupported()) {
+  // REG-WASM-PROBE-DESCRIPTOR / REG-WASM-PROBE-REENTRY
+  // (tests/wasm-loader-dedup-and-async.test.mjs): avoid calling a throwing
+  // validate accessor during recovery. A probe already running performs
+  // the full reset on unwind, after the old loader writes its result.
+  if (legacyProbing) return;
+  if (legacyWasmLoader && !wasmModuleApi.getHexEngineWasmModule()) {
     wasmModuleApi.resetHexEngineForTest();
   } else {
     wasmModuleApi.recoverHexEngineAfterTrap();
@@ -12354,24 +12413,26 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     }
 
     const fnStarts = opts.functionStarts;
-    if (fnStarts && fnStarts.length > 0) {
+    const startCount = fnStarts?.length ?? 0;
+    if (startCount > 0) {
       const BATCH = 16384; // 128 KiB
-      for (let off = 0; off < fnStarts.length; off += BATCH) {
-        const cnt = Math.min(BATCH, fnStarts.length - off);
-        // REG-WASM-SETUP (tests/wasm-trap-recovery.test.mjs): a trapped
-        // functionStarts getter returning one address must not reset scratch.
+      for (let off = 0; off < startCount; off += BATCH) {
+        const cnt = Math.min(BATCH, startCount - off);
+        // REG-WASM-STARTS-SNAPSHOT (tests/wasm-trap-recovery.test.mjs):
+        // getter 0 can retire scratch [41n, 42n] and return 4n. Snapshot
+        // in JS, stop before getter 1, and leave retired bytes untouched.
         if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
+        const addresses = new BigUint64Array(cnt);
+        for (let i = 0; i < cnt; ++i) {
+          addresses[i] = BigInt(fnStarts[off + i]);
+          if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
+        }
         ex.hex_engine_scratch_reset();
         try {
           const ptr = ex.hex_engine_scratch_alloc(cnt * 8) >>> 0;
           if (!ptr) return noteFallback('program_scan', 'oom');
-          const view = new BigUint64Array(ex.memory.buffer, ptr, cnt);
-          for (let i = 0; i < cnt; i += 1) {
-            view[i] = BigInt(fnStarts[off + i]);
-          }
-          // REG-WASM-SETUP (tests/wasm-trap-recovery.test.mjs): reading
-          // address zero can trap. Skip both registration and final reset.
           if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
+          new BigUint64Array(ex.memory.buffer, ptr, cnt).set(addresses);
           const st = ex.hex_arm64_program_scan_add_func_starts(ptr, cnt);
           if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
         } catch (err) {
