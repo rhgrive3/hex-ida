@@ -684,7 +684,7 @@ export function loadProgress() {
 }
 
 export function saveProgress(p) {
-  try { localStorage.setItem(KEY, JSON.stringify(p)); } catch { /* プライベートモード */ }
+  try { localStorage.setItem(KEY, JSON.stringify(p)); return true; } catch { return false; }
 }
 
 export function chapterById(id) {

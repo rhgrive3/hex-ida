@@ -19,6 +19,7 @@ import {
   MAX_VAR_KEY_LENGTH as RE_MAX_VAR_KEY_LENGTH,
   ProjectFormatError,
   createHexProject,
+  exportHexProject,
   parseHexProject,
   projectAnnotationCommitList,
   serializeHexProject,
@@ -385,4 +386,19 @@ test('validatePatchEntries detects overlaps involving legacy { addr, bytes } ent
     () => validatePatchEntries([{ addr: '0x' + 'f'.repeat(129), bytes: [1] }]),
     (err) => err instanceof ProjectFormatError && err.code === 'resource-limit',
   );
+});
+
+test('REG-EXPORT-BYTES: all compact-valid projects can be exported without raising the byte limit', async () => {
+  const normal = createHexProject({ binaryHash: 'toy', comments: [{address: 1, value: 'hello'}] });
+  assert.equal(await exportHexProject(normal).text(), serializeHexProject(normal));
+  const comments = Array.from({length: 8250}, (_, address) => ({address, value: 'x'.repeat(1980)}));
+  const near = createHexProject({ binaryHash: 'toy', comments });
+  assert.throws(() => serializeHexProject(near), {code: 'HEX_PROJECT_TOO_LARGE'});
+  const compact = serializeHexProject(near, {compact: true});
+  const file = exportHexProject(near);
+  assert.ok(file.size <= MAX_PROJECT_BYTES);
+  assert.equal(await file.text(), compact);
+  assert.equal(parseHexProject(compact).user.comments.length, 8250);
+  const over = createHexProject({ binaryHash: 'toy', comments: [...comments,...comments.slice(0, 400)] });
+  assert.throws(() => exportHexProject(over), {code: 'HEX_PROJECT_TOO_LARGE'});
 });

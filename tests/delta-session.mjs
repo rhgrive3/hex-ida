@@ -1178,4 +1178,36 @@ for (const stage of ['before-transaction', 'during-transaction']) {
   assert.deepEqual(fresh.get(original.addr), original, 'invalid imported folder leaves mark intact');
 }
 
+// REG-BOOKMARK-NOTE-LIMIT: reject atomically, without truncating UTF-16,
+// evicting an old entry, or clearing all current entries on a failed import.
+{
+  const bm = new BookmarkStore({ maxEntries:1 });
+  const good = 'a'.repeat(498) + '😀';
+  bm.setNote(1n, { note:good });
+  for (const over of ['a'.repeat(501), 'a'.repeat(499) + '😀']) {
+    for (const attempt of [
+      () => bm.setNote(1n, { note:over }),
+      () => bm.setNote(2n, { note:over }),
+      () => bm.toggle(2n, { note:over }),
+      () => bm.restore([{ addr:2n, note:over }]),
+    ]) {
+      assert.throws(attempt, { code:'DELTA_ANNOTATION_TOO_LONG' });
+      assert.equal(bm.count, 1);
+      assert.equal(bm.get(1n)?.note, good);
+    }
+  }
+}
+
+// Integration #10265/#10268: validate notes before eviction without losing the folder.
+{
+  const bm = new BookmarkStore({ maxEntries: 1 });
+  const note = 'あ'.repeat(498) + '😀';
+  assert.equal(bm.toggle(7n, { note, folder: 'Review' }), true);
+  const original = bm.get(7n);
+  assert.equal(original.note, note);
+  assert.equal(original.folder, 'Review');
+  assert.throws(() => bm.toggle(8n, { note: note + 'x', folder: 'Other' }), { code: 'DELTA_ANNOTATION_TOO_LONG' });
+  assert.deepEqual(bm.list(), [original]);
+}
+
 console.log('delta-session tests: PASS');

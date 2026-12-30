@@ -14,6 +14,7 @@ import { icon } from './ui/icons.js';
 import { observeNavigationAnalysis } from './ui/function-analysis-presentation.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { lruGet, lruSet } from './cache/lru.js';
+import { MAX_BOOKMARK_NOTE_UNITS } from './cache/delta-session.js';
 import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
@@ -27,7 +28,8 @@ import { t, isJa, pick } from './i18n.js';
 import { explain, operandNotes, categoryLabel, isBranch, isCall } from './arm64.js';
 import { supportsBeginnerInstructionNotes, variableInstructionNote } from './viewer/architecture-presentation.js';
 import { GLOSSARY, searchGlossary } from './glossary.js';
-import { CHAPTERS, codeLines, loadProgress, saveProgress } from './learn.js';
+import { CHAPTERS, codeLines, loadProgress } from './learn.js';
+import { persistLessonProgress } from './ui/lesson-progress.js';
 import { analyzeFunctionCached, describeFunction, supportsArm64SemanticAnalysis } from './analyze.js';
 import { canVerifyPinpointWithWasm, makePinpointAnalyzer, makePinpointAccessScanner } from './ui/pinpoint-runtime.js';
 import { cxxMemberIndexForApp, recoverCxxMembersForQuery } from './analysis/query/app-adapter.js';
@@ -1404,14 +1406,26 @@ function editInstructionBookmarkNote(app, addr) {
   input.value = String(existing?.note || '');
   input.placeholder = pick('メモを入力…', 'Enter note…');
   const name = existing?.name || app.symbols?.nameAt?.(addr) || addrHex(addr);
+  const warning = el('div', 'hint warn bookmark-note-warning');
+  warning.setAttribute('role', 'alert');
   const save = () => {
+    const note = input.value.trim();
+    if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
+      warning.textContent = pick(
+        `メモが長すぎます（${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16単位）。短くしてから保存してください。`,
+        `Note too long (${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16 units). Shorten it before saving.`);
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
     if (!app.bookmarks.has?.(addr)) app.bookmarks.toggle?.(addr, { name });
-    app.bookmarks.setNote?.(addr, { note: input.value.trim(), name });
+    app.bookmarks.setNote?.(addr, { note, name });
     sheet.close();
     toast(pick('ブックマークメモを保存しました', 'Bookmark note saved'));
   };
+  input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(pick('保存', 'Save'), 'chip', save));
-  sheet.body.append(field);
+  sheet.body.append(field, warning);
   input.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') save();
@@ -6103,7 +6117,7 @@ export function showLearn(app) {
   });
   ul.append(groupRow(''));
   ul.append(tapRow(t('learn.reset'), {
-    onTap: () => { saveProgress({}); sheet.close(); showLearn(app); },
+    onTap: () => { if (!persistLessonProgress({})) return; sheet.close(); showLearn(app); },
   }));
   sheet.body.append(ul);
 }
@@ -6145,7 +6159,7 @@ export function showChapter(app, index) {
   nav.append(button(progress[c.id] ? t('learn.markUnread') : t('learn.markRead'), 'chip', () => {
     const p = loadProgress();
     if (p[c.id]) delete p[c.id]; else p[c.id] = true;
-    saveProgress(p);
+    if (!persistLessonProgress(p)) return;
     sheet.close();
     showChapter(app, index);
   }));
@@ -6154,9 +6168,10 @@ export function showChapter(app, index) {
     nav.append(button(t('btn.next'), 'chip strong', () => {
       const p = loadProgress();
       p[c.id] = true;
-      saveProgress(p);
-      sheet.close();
-      showChapter(app, index + 1);
+      persistLessonProgress(p, () => {
+        sheet.close();
+        showChapter(app, index + 1);
+      });
     }));
   } else {
     nav.append(button(t('learn.title'), 'chip strong', () => { sheet.close(); showLearn(app); }));

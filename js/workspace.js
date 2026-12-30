@@ -302,6 +302,18 @@ export function applyWorkspaceProject(app, project, { restoreLanguage = true } =
   // Import callers already parse projects, but this exported apply boundary is
   // also used directly by local restore and integration code (#5953).
   const navigation=normalizeNavigation(project.navigation??{});
+  // REG-WORKSPACE-BOOKMARK-PREFLIGHT (tests/issue-5944-workspace-region-navigation-restore.mjs):
+  // A rejected note used to leave the viewer in the imported data region.
+  // Validate the actual restore selection before any notes or UI mutation.
+  const navBookmarks = Array.isArray(project.navigation?.bookmarks) ? project.navigation.bookmarks : null;
+  const userBookmarks = Array.isArray(project.user?.bookmarks) ? project.user.bookmarks : null;
+  const hasBookmarksField = navBookmarks !== null || userBookmarks !== null;
+  const bookmarks = (navBookmarks && navBookmarks.length)
+    ? navBookmarks
+    : (userBookmarks && userBookmarks.length)
+      ? userBookmarks
+      : [];
+  if(hasBookmarksField)app.bookmarks?.validateRestore?.(bookmarks);
   const replaceVars = project.user?.varsPresent !== false;
   // Validate-then-commit (#5646): every imported patch is staged into a
   // throwaway PatchSet BEFORE any live state is touched. PatchSet.add is the
@@ -617,14 +629,6 @@ export function applyWorkspaceProject(app, project, { restoreLanguage = true } =
       }
     }
     // Restore bookmarks
-    const navBookmarks = Array.isArray(project.navigation?.bookmarks) ? project.navigation.bookmarks : null;
-    const userBookmarks = Array.isArray(project.user?.bookmarks) ? project.user.bookmarks : null;
-    const hasBookmarksField = navBookmarks !== null || userBookmarks !== null;
-    const bookmarks = (navBookmarks && navBookmarks.length)
-      ? navBookmarks
-      : (userBookmarks && userBookmarks.length)
-        ? userBookmarks
-        : [];
     if(hasBookmarksField){
       if(app.navigation)app.navigation.bookmarks=bookmarks.slice(-500);
       if(app.bookmarks?.restore)app.bookmarks.restore(bookmarks);

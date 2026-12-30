@@ -540,7 +540,8 @@
   .app .nt-wrap-toggle[aria-pressed="true"] { color: var(--nt-tint); background: var(--nt-rest); border-radius: 7px; }
   .ui-product-chrome > :is(.ui-chrome-undo, .ui-chrome-redo, .ui-chrome-forward) { display: none; }
   .ui-product-chrome .ui-icon { width: 21px; height: 21px; }
-  .nt-title { flex: 1; align-items: flex-start; padding: 0 6px; min-height: min(44px, 100%); justify-content: center; cursor: pointer; border-radius: 6px; }
+  .nt-title { flex: 1; align-items: flex-start; padding: 0 6px; min-height: min(44px, 100%); justify-content: center; border-radius: 6px; }
+  .nt-title[role="button"] { cursor: pointer; }
   .nt-title-name { font-size: 15px; font-weight: 600; max-width: 100%; } .nt-title-sub { font-size: 11px; max-width: 100%; }
   .app:is([data-at="code"], [data-at="function"]):not(:has(#empty:not([hidden]))) .nt-title-name { position: relative; padding-right: 17px; }
   .app:is([data-at="code"], [data-at="function"]):not(:has(#empty:not([hidden]))) .nt-title-name::after { content: ""; position: absolute; right: 3px; top: 50%; width: 5px; height: 5px; margin-top: -4px; border: solid var(--nt-label-2); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
@@ -1292,6 +1293,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-decompiler-provenance > .ui-pseudocode { flex: 1; height: auto; max-height: none; padding-top: 10px !important; }
   .app[data-at="function"] :is(.ui-screen, .ui-screen-body, .ui-workspace-content) { min-height: 100%; } .app[data-at="function"] .ui-screen > .ui-screen-body.ui-screen-body { padding: 0; }
   .app .ui-pseudocode-line.selected { background: var(--nt-select); color: var(--nt-select-text); } .app .ui-pseudocode-line.selected * { color: inherit; background: transparent; }
+  /* REG-GOAL-LINE-SELECTED: after a tap the finger still counts as :hover, and theme.css tints that line for dark text. */
+  .product-ui-ready .app .ui-pseudocode-line.selected[role="button"]:hover { background: var(--nt-select); }
 
   /* function screens */
   .app .ui-screen[data-screen="function"] .ui-workspace-content > :is(.ui-card-grid, .ui-stack, .ui-evidence-stack) { padding: 12px 0 24px; gap: 18px; }

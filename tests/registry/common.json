@@ -1306,6 +1306,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/search-icon.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/phone-status.browser.mjs",
       "runner": "node-script",
       "lane": "browser",
@@ -1385,6 +1390,11 @@
     },
     {
       "path": "tests/ui/pseudocode-light-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/goal-line-selected.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

@@ -827,6 +827,11 @@
 .goal-summary-list { margin: 4px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .goal-candidate-summary .goal-jump-btn { margin-top: 8px; }
 .ui-partial-note::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--syntax-num); flex: none; }
+/* On a phone the mark stood alone on a line above a long note with a button. */
+@media (max-width: 743.98px) {
+  .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) { display: grid; grid-template-columns: 7px minmax(0, 1fr); justify-items: start; }
+  .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) > * { grid-column: 2; }
+}
 .product-ui-ready .ui-function-list-row.is-unnamed:not([aria-current]),
 .product-ui-ready .ui-index-function.is-unnamed .ui-list-row-title { color: var(--ui-text-muted); font-weight: 400; }
 .ui-index-function .ui-list-row-title { font-family: var(--ui-mono); }

@@ -241,6 +241,13 @@ export function installNativeShell(app, ui) {
   };
 
   /* The title names what is open; on a phone it also opens the other views. */
+  const titleHasMenu = () => !wide.matches && (shell.dataset.at === 'code' || shell.dataset.at === 'function');
+  const syncTitleRole = () => {
+    for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
+      if (titleHasMenu()) title.setAttribute(key, value); else title.removeAttribute(key);
+    }
+    if (wide.matches) title.setAttribute('aria-hidden', 'true'); else title.removeAttribute('aria-hidden');
+  };
   const openTitleMenu = () => {
     const at = shell.dataset.at;
     const modes = all('#mode-switch .seg');
@@ -279,11 +286,11 @@ export function installNativeShell(app, ui) {
       if (more) entries.push({ label: pick('関数の操作…', 'Function actions…'), action: () => requestAnimationFrame(() => more.click()) });
     } else return;
     const box = title.getBoundingClientRect();
-    menu(entries, box.left + 110, box.bottom - 4);
+    menu(entries, box.left + 110, box.bottom - 4, title);
   };
-  title.addEventListener('click', () => { if (!wide.matches) openTitleMenu(); }, { signal });
+  title.addEventListener('click', () => { if (titleHasMenu()) openTitleMenu(); }, { signal });
   title.addEventListener('keydown', (event) => {
-    if (wide.matches || (event.key !== 'Enter' && event.key !== ' ')) return;
+    if (!titleHasMenu() || (event.key !== 'Enter' && event.key !== ' ')) return;
     event.preventDefault();
     openTitleMenu();
   }, { signal });
@@ -357,10 +364,7 @@ export function installNativeShell(app, ui) {
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
       if (!sideOpen && (focused || sideParts().some(part => part?.contains(document.activeElement)))) sideButton.focus({ preventScroll: true });
     }
-    for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
-      if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
-    }
-    if (wide.matches) title.setAttribute('aria-hidden', 'true'); else title.removeAttribute('aria-hidden');
+    syncTitleRole();
   };
   wide.addEventListener('change', () => queueMicrotask(place), { signal });
   place();
@@ -437,6 +441,7 @@ export function installNativeShell(app, ui) {
       shell.dataset.at = 'code';
       if (cameBack) showSelected();
     }
+    syncTitleRole();
   };
   let queued = false;
   const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (!signal.aborted) sync(); }); } };

@@ -222,6 +222,41 @@ describe('Track 5: ProductWorkspace resilience & SHA-256 identity', () => {
     assert.equal(await unavailable.confirmEditSave(), 'failed');
   });
 
+  it('REG-EXPORT-BIND: a stale export never snapshots or renames the replacement project', async () => {
+    const { App } = await import('../js/app.js');
+    const app = createMockApp();
+    const ws = app.workspace = new ProductWorkspace(app, { storage: createMemoryStorage() });
+    const gate = Promise.withResolvers();
+    app.backend.ensureBinaryId = () => gate.promise;
+    const old = App.prototype.exportProjectFile.call(app);
+    const replacement = { ...app.store.get('fileInfo'), name: 'B.bin' };
+    app.store.set({ fileInfo: replacement });
+    app.backend.gen++;
+    app.backend.binaryId = 'bin_sha256_' + 'b'.repeat(64);
+    app.backend.ensureBinaryId = async () => app.backend.binaryId;
+    app.notes.comments.set('4096', 'only B');
+    const newProject = app.activeProject = await ws.bind();
+    gate.resolve(SHA256_ID);
+    await assert.rejects(old, { code: 'HEX_WORKSPACE_STALE' });
+    assert.equal(app.activeProject, newProject);
+    const current = JSON.parse(await (await App.prototype.exportProjectFile.call(app)).text());
+    assert.equal(current.binary.metadata.name, 'B.bin');
+    assert.equal(current.user.comments[0].value, 'only B');
+  });
+
+  it('REG-IMPORT-LANGUAGE: a foreign file keeps my UI locale but applies project presentation', async () => {
+    const app = createMockApp();
+    const ws = app.workspace = new ProductWorkspace(app, { storage: createMemoryStorage() });
+    await ws.bind();
+    const source = ws.snapshot();
+    source.analysis.settings = { language: 'en', textSize: 'xl', explain: false };
+    await ws.importProject(serializeHexProject(source));
+    assert.equal(app.prefs.lang, 'ja');
+    assert.equal(app.prefs.textSize, 'xl');
+    assert.equal(app.prefs.explain, false);
+    assert.equal(ws.snapshot().analysis.settings.language, 'ja');
+  });
+
   it('uses ensureBinaryId() (bin_sha256_...) as primary hash and keeps fnv1a64 as legacyHash', async () => {
     const app = createMockApp();
     const storage = createMemoryStorage();
