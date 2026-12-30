@@ -94,6 +94,7 @@ test('REG-PHASE-PROOF-DEADLINE: deadline-bound proof files run once, serially, a
     ['phase9', [
       'browser/hardening-cases.test.mjs', 'browser/review-cases.test.mjs',
       'egraph/c4-05-acceptance.test.mjs', 'egraph/family-width-matrix.test.mjs',
+      'egraph/target-input-binding.test.mjs', 'verify/edge-feasibility.test.mjs',
       'memory/expression-input-hardening.test.mjs', 'taint/performance.test.mjs',
       'taint/proof-async-review.test.mjs', 'taint/proof-binding.test.mjs',
       'taint/proof-consumer.test.mjs', 'taint/proof-context.test.mjs',
