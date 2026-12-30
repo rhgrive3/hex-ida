@@ -1407,6 +1407,296 @@ void w4_return_class_propagation() {
   run_case("_OBJC_CLASS_$_NSString", "stringWithUTF8String:", "removeObjectForKey:", false, false);
 }
 
+void w5c_proto_hoist_weak_and_sdk() {
+  // 1) Hoisted universal proto_table check without __objc_classrefs:
+  //    alloc, self, and conformsToProtocol: must resolve even when classes_.size == 0.
+  const auto run_proto_no_classrefs = [](const char* sel, bool has_arg, bool expect_resolved) {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 6); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 64, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 32, 0x80000400);
+    section("__objc_methname", 0x2400, 64, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 8, 6);
+    segment("__DATA", 0x8000, 1, 3);
+    section("__objc_selrefs", 0x8100, 8, 0x10000005);  // deliberately NO __objc_classrefs!
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, "/usr/lib/libobjc.A.dylib"); cmd += 112;
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 1); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x01000001); put(0xc06c, 1);
+    put(0xc070, 1u);
+    text(0xc078, "_objc_msgSend");
+    wide(0x4100, 1ull << 63);
+    wide(0x8100, (2ull << 51) | 0x2400);
+    text(0x2400, sel);
+    put(0x2200, 0xd0000021); put(0x2204, 0xf9408021);
+    put(0x2208, 0xd0000010); put(0x220c, 0xf9408010); put(0x2210, 0xd61f0200);
+    const std::string nm = std::string("_objc_msgSend$") + sel;
+    assert(hex_engine_user_ctx_add_name(base + 0x2200, nm.c_str(), nm.size()) == HEX_OK);
+    const uint8_t k = 1;
+    assert(hex_engine_user_ctx_add_call_proto(base + 0x2200, 1, 1, 2u, &k, 1) == HEX_OK);
+
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(8 * 4));
+    assert(words);
+    uint32_t n = 0;
+    words[n++] = 0xa9bf7bfdu;
+    if (has_arg) words[n++] = 0xaa0103e2u; // MOV X2, X1
+    words[n] = 0x94000000u | (0x480u - n); ++n; // BL 0x2200
+    words[n++] = 0xa8c17bfdu;
+    words[n++] = 0xd65f03c0u;
+
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W5CProto test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    const auto loss = hex_engine_decompile_get_loss_flags();
+    if (expect_resolved) {
+      assert(c.find(sel) != std::string::npos ||
+             (has_arg && c.find("conformsToProtocol:") != std::string::npos));
+      assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+    } else {
+      assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    }
+  };
+  run_proto_no_classrefs("alloc", false, true);
+  run_proto_no_classrefs("self", false, true);
+  run_proto_no_classrefs("conformsToProtocol:", true, true);
+  // Negative controls MUST stay excluded from proto_table:
+  run_proto_no_classrefs("description", false, false);
+  run_proto_no_classrefs("count", false, false);
+  run_proto_no_classrefs("code", false, false);
+
+  // 2) Weak-import allowlist: _connectx weak bind resolves; arbitrary weak bind (_malloc) fails closed.
+  const auto run_weak_case = [](const char* sym, bool weak_bind, bool expect_named) {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 5); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 2, 5);
+    section("__text", 0x1000, 32, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 8, 6);
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, "/usr/lib/libSystem.B.dylib"); cmd += 112;
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 1); put(0xc014, 1);
+    put(0xc020, 3); put(0xc028, 16);
+    const auto p = 0xc030;
+    put(p, 24); put(p + 4, 0x00064000); put(p + 8, 0x4000); put(p + 20, 0x01000001);
+    put(0xc06c, (weak_bind ? 0x100u : 0u) | 1u);
+    text(0xc078, sym);
+    wide(0x4100, 1ull << 63);
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408210); put(0x2008, 0xd61f0200);
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(4 * 4));
+    assert(words);
+    words[0] = 0xa9bf7bfdu; words[1] = 0x940003ffu; words[2] = 0xa8c17bfdu; words[3] = 0xd65f03c0u;
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 4; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, 4, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, 4, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W5CWeak test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, 4, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    const bool found = c.find(sym) != std::string::npos;
+    assert(found == expect_named);
+  };
+  run_weak_case("_connectx", true, true);
+  run_weak_case("_malloc", true, false);
+  run_weak_case("_malloc", false, true);
+
+  // 3) New SDK instance methods: NSBundle +mainBundle -> bundleIdentifier
+  {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7); put(24, 0x80);
+    uint32_t cmd = 32;
+    const char* cur_seg = "";
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      cur_seg = name;
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); text(cmd + 16, cur_seg); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 128, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 64, 0x80000400);
+    section("__objc_methname", 0x2400, 192, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    put(cmd - 4, 0x10);
+    section("__got", 0x4100, 16, 6);
+    segment("__DATA", 0x8000, 2, 3);
+    section("__objc_selrefs", 0x80f8, 16, 0x10000005);
+    section("__objc_classrefs", 0x8108, 16, 0x10000000);
+    segment("__LINKEDIT", 0xc000, 0, 1);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation"}) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 3); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x00f80001); put(0xc06c, 1);
+    put(0xc070, (16u << 9) | 2u);
+    put(0xc074, (64u << 9) | 1u);
+    text(0xc078, "_objc_msgSend");
+    text(0xc078 + 16, "_OBJC_CLASS_$_NSBundle");
+    text(0xc078 + 64, "_objc_retainAutoreleasedReturnValue");
+    wide(0x4100, 1ull << 63);
+    wide(0x4108, (1ull << 63) | 2ull);
+    wide(0x80f8, (2ull << 51) | 0x2460);
+    wide(0x8100, (2ull << 51) | 0x2400);
+    wide(0x8108, (1ull << 63) | (2ull << 51) | 1);
+    text(0x2400, "mainBundle");
+    text(0x2460, "bundleIdentifier");
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+    put(0x2200, 0xd0000021); put(0x2204, 0xf9408021);
+    put(0x2208, 0xd0000010); put(0x220c, 0xf9408210); put(0x2210, 0xd61f0200);
+    put(0x2220, 0xd0000021); put(0x2224, 0xf9407c21);
+    put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
+    auto bind_stub = [&](uint64_t va, const char* nm) {
+      assert(hex_engine_user_ctx_add_name(va, nm, std::strlen(nm)) == HEX_OK);
+      const uint8_t k = 1;
+      assert(hex_engine_user_ctx_add_call_proto(va, 1, 1, 2u, &k, 1) == HEX_OK);
+    };
+    bind_stub(base + 0x2000, "_objc_retainAutoreleasedReturnValue");
+    bind_stub(base + 0x2200, "_objc_msgSend$mainBundle");
+    bind_stub(base + 0x2220, "_objc_msgSend$bundleIdentifier");
+    auto* words = static_cast<uint32_t*>(hex_engine_scratch_alloc(16 * 4));
+    assert(words);
+    uint32_t n = 0;
+    words[n++] = 0xa9bf7bfdu;
+    words[n++] = 0xf0000020u; // ADRP X0, 0x100008000
+    words[n++] = 0xf9408400u; // LDR X0, [X0, #0x108]
+    words[n] = 0x94000000u | (0x480u - n); ++n; // BL mainBundle
+    words[n] = 0x94000000u | (0x400u - n); ++n; // BL retain
+    words[n] = 0x94000000u | (0x488u - n); ++n; // BL bundleIdentifier
+    words[n++] = 0xa8c17bfdu;
+    words[n++] = 0xd65f03c0u;
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W5CBundle test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(c.find("mainBundle") != std::string::npos);
+    assert(c.find("bundleIdentifier") != std::string::npos);
+    assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1416,6 +1706,7 @@ int main() {
   non_nullary_supplies_x1_stub();
   direct_objc_dispatch_proto_and_super2();
   w4_return_class_propagation();
+  w5c_proto_hoist_weak_and_sdk();
   indirect_forwarding();
   verified_boolean_tail();
   forwarded();

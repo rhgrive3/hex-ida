@@ -329,7 +329,7 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency, UIKit, SwiftDispatch, SwiftOs };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency, UIKit, SwiftDispatch, SwiftOs, CoreGraphics, SwiftNetwork, SwiftObjectiveC, CryptoKit };
   Library libraries_[254]{};
   bool direct_library_[254]{};
   Range ranges_[Parts]{};
@@ -601,6 +601,10 @@ class MachoDisplayImports {
         if (lib == "/System/Library/Frameworks/QuartzCore.framework/QuartzCore") libraries_[ordinal] = QuartzCore;
         if (lib == "/System/Library/Frameworks/Security.framework/Security") libraries_[ordinal] = Security;
         if (lib == "/System/Library/Frameworks/UIKit.framework/UIKit") libraries_[ordinal] = UIKit;
+        if (lib == "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics") libraries_[ordinal] = CoreGraphics;
+        if (lib == "/usr/lib/swift/libswiftNetwork.dylib") libraries_[ordinal] = SwiftNetwork;
+        if (lib == "/usr/lib/swift/libswiftObjectiveC.dylib") libraries_[ordinal] = SwiftObjectiveC;
+        if (lib == "/System/Library/Frameworks/CryptoKit.framework/CryptoKit") libraries_[ordinal] = CryptoKit;
       }
     }
     if (off != end || !stubs_ || !got_ || !link || !ranges_[Fixups].size ||
@@ -671,10 +675,18 @@ class MachoDisplayImports {
            name == "__Znam" || name == "__ZdlPvm";
   }
 
+  static bool allowed_weak_import(StringView name) {
+    return name == "_swift_task_dealloc" ||
+           name == "_swift_task_switch" ||
+           name == "_connectx";
+  }
+
   static Library provider(StringView name) {
     if (name == "_swift_task_isCurrentExecutor" ||
-        name == "_swift_task_reportUnexpectedExecutor") return SwiftConcurrency;
-    if (name == "_pthread_self" || name == "_pthread_setspecific" || name == "_srand") return System;
+        name == "_swift_task_reportUnexpectedExecutor" ||
+        name == "_swift_task_dealloc") return SwiftConcurrency;
+    if (name == "_pthread_self" || name == "_pthread_setspecific" ||
+        name == "_pthread_getspecific" || name == "_srand") return System;
     if (name == "_glDeleteFramebuffers" || name == "_glDeleteRenderbuffers") return OpenGLES;
     if (name == "_CVPixelBufferGetWidth" || name == "_CVPixelBufferGetHeight") return CoreVideo;
     if (name == "__Unwind_GetIP" || name == "_strerror_r" ||
@@ -764,7 +776,7 @@ class MachoDisplayImports {
     if (name == "_CFStringGetCStringPtr" || name == "_CFStringGetLength" ||
         name == "_CFStringGetMaximumSizeForEncoding" || name == "_CFDictionaryGetCount" ||
         name == "_CFDictionaryGetValue" || name == "_CFDictionaryGetKeysAndValues" ||
-        name == "_CFArrayGetCount" || name == "_CFNumberGetValue") return CoreFoundation;
+        name == "_CFArrayGetCount" || name == "_CFArrayGetValues" || name == "_CFNumberGetValue") return CoreFoundation;
     if (name == "_CFRelease") return CoreFoundation;
     if (name == "_CACurrentMediaTime") return QuartzCore;
     if (name == "_SecRandomCopyBytes" || name == "_SecCertificateCreateWithData") return Security;
@@ -786,7 +798,7 @@ class MachoDisplayImports {
         name == "_dladdr" || name == "_backtrace" ||
         name == "_getxattr" || name == "_removexattr" ||
         name == "_sysctl" || name == "_bind" ||
-        name == "_connect" || name == "_getsockname" ||
+        name == "_connect" || name == "_connectx" || name == "_getsockname" ||
         name == "_setsockopt" || name == "_inet_ntop" ||
         name == "_select") return System;
     if (name == "_objc_getClass") return Objc;
@@ -984,8 +996,9 @@ class MachoDisplayImports {
     const auto* fixes = part_[Fixups];
     const auto bind = u32(fixes + imports_ + index * 4);
     const auto start = names_ + (bind >> 9);
-    if ((bind & 0x100) || start >= ranges_[Fixups].size) return;
+    if (start >= ranges_[Fixups].size) return;
     const auto name = text(fixes + start, ranges_[Fixups].size - start);
+    if ((bind & 0x100) && !allowed_weak_import(name)) return;
     const auto lib = stub_id == UINT32_MAX ? (name == "_objc_msgSend" ? Objc : Other) : provider(name);
     if (lib == Other || !corroborated(stub_id, uint32_t((addr - got_) / 8), lib, name, bind & 255)) return;
     row.strong_objc = lib == Objc && direct_library_[bind & 255];
@@ -1640,6 +1653,21 @@ class MachoDisplayImports {
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra,
                          uint32_t* out_consumed = nullptr) const {
+    // Hoist universal @protocol NSObject / NSFastEnumeration / KVC selectors
+    // above classrefs/caller-size early-returns so already-universal selectors
+    // never get skipped on large callers or large __objc_classrefs tables.
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!rows[i].selector || !rows[i].strong_objc) continue;
+      uint8_t argc = 0, ret_kind = 0, proto_flags = 0, kinds[5]{};
+      if (!match_universal_objc_proto(StringView(rows[i].selector, rows[i].length),
+                                      &argc, &ret_kind, &proto_flags, kinds)) continue;
+      rows[i].objc_ret_kind = ret_kind;
+      rows[i].objc_proto_flags = proto_flags;
+      for (uint32_t k = 0; k < 5; ++k) rows[i].objc_arg_kinds[k] = kinds[k];
+      if (argc == 2) rows[i].plain_nullary = true;
+      else rows[i].class_argc = argc;
+    }
+
     if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
         c.count > 8192 || count > max_targets || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
     const uint32_t off = uint32_t(class_va_ - class_segment_);
@@ -1820,32 +1848,6 @@ class MachoDisplayImports {
       {UIKit, "_OBJC_CLASS_$_UIImage", "systemImageNamed:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
     };
 
-    // Universal @protocol NSObject / NSObject / @protocol NSFastEnumeration /
-    // NSKeyValueCoding selectors whose ARM64 ABI is invariant across every
-    // conformer in Apple's runtime and in local classes.
-    // Excludes: description (negative-control test), count (heterogeneous
-    // encodings in local classes), and variadic stringWithFormat:.
-    struct UniversalProtoMethod {
-      const char* sel;
-      uint8_t argc;
-      uint8_t ret_kind;
-      uint8_t proto_flags;
-      uint8_t a2, a3, a4;
-    };
-    static constexpr UniversalProtoMethod proto_table[] = {
-      {"countByEnumeratingWithState:objects:count:", 5, RET_SIZE, 0, PK_PTR, PK_PTR, PK_SIZE},
-      {"isKindOfClass:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"isEqual:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
-      {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
-      {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"alloc", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"init", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"new", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"copy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-      {"mutableCopy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
-    };
-
     // Known Apple SDK instance classes for return-class must-dataflow propagation.
     enum SdkClass : uint8_t {
       ClsNone = 0,
@@ -1864,6 +1866,7 @@ class MachoDisplayImports {
       ClsNSDate,
       ClsNSNotificationCenter,
       ClsNSError,
+      ClsNSBundle,
     };
     const auto owner_to_cls = [](StringView owner) -> uint8_t {
       if (owner == "_OBJC_CLASS_$_NSString") return ClsNSString;
@@ -1881,6 +1884,7 @@ class MachoDisplayImports {
       if (owner == "_OBJC_CLASS_$_NSDate") return ClsNSDate;
       if (owner == "_OBJC_CLASS_$_NSNotificationCenter") return ClsNSNotificationCenter;
       if (owner == "_OBJC_CLASS_$_NSError") return ClsNSError;
+      if (owner == "_OBJC_CLASS_$_NSBundle") return ClsNSBundle;
       return ClsNone;
     };
     // Subclass-safe matching: mutable subclasses inherit immutable class methods.
@@ -1921,16 +1925,22 @@ class MachoDisplayImports {
       {ClsNSString, "stringByAppendingString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNSString},
       {ClsNSString, "substringFromIndex:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNSString},
       {ClsNSString, "substringToIndex:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSString, "initWithData:encoding:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE, ClsNSString},
+      {ClsNSString, "initWithBytes:length:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE, ClsNSString},
+      {ClsNSString, "initWithString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSMutableString, "appendString:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       // NSDictionary / NSMutableDictionary
       {ClsNSDictionary, "objectForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       {ClsNSDictionary, "objectForKeyedSubscript:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       {ClsNSDictionary, "count", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSDictionary, "allKeys", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSArray},
       {ClsNSDictionary, "allValues", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSArray},
+      {ClsNSDictionary, "initWithDictionary:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNSDictionary},
       {ClsNSMutableDictionary, "setObject:forKey:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE, ClsNone},
       {ClsNSMutableDictionary, "setObject:forKeyedSubscript:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE, ClsNone},
       {ClsNSMutableDictionary, "removeObjectForKey:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       {ClsNSMutableDictionary, "removeAllObjects", 2, RET_VOID, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableDictionary, "addEntriesFromDictionary:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       // NSArray / NSMutableArray
       {ClsNSArray, "count", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSArray, "objectAtIndex:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
@@ -1938,12 +1948,14 @@ class MachoDisplayImports {
       {ClsNSArray, "firstObject", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSArray, "lastObject", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSArray, "containsObject:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSArray, "initWithArray:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNSArray},
       {ClsNSMutableArray, "addObject:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       {ClsNSMutableArray, "removeObjectAtIndex:", 3, RET_VOID, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSMutableArray, "removeAllObjects", 2, RET_VOID, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       // NSNumber
       {ClsNSNumber, "boolValue", 2, RET_UINT, 8u, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSNumber, "integerValue", 2, RET_LONG, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "unsignedIntegerValue", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSNumber, "intValue", 2, RET_INT, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSNumber, "doubleValue", 2, RET_DOUBLE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSNumber, "floatValue", 2, RET_FLOAT, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
@@ -1954,9 +1966,12 @@ class MachoDisplayImports {
       {ClsNSURL, "path", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
       {ClsNSURL, "host", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
       {ClsNSURL, "scheme", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      // NSDate
+      {ClsNSDate, "timeIntervalSince1970", 2, RET_DOUBLE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       // NSData / NSMutableData
       {ClsNSData, "length", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSData, "bytes", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableData, "appendData:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
       // NSSet / NSMutableSet
       {ClsNSSet, "count", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
       {ClsNSSet, "allObjects", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSArray},
@@ -1971,6 +1986,8 @@ class MachoDisplayImports {
       {ClsNSError, "domain", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
       {ClsNSError, "localizedDescription", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
       {ClsNSError, "userInfo", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSDictionary},
+      // NSBundle
+      {ClsNSBundle, "bundleIdentifier", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
     };
 
     const auto is_fp_pk = [](uint8_t k) { return k == PK_DOUBLE || k == PK_FLOAT; };
@@ -1982,24 +1999,7 @@ class MachoDisplayImports {
     for (uint32_t i = 0; i < count; ++i) {
       if (!rows[i].selector) continue;
       const StringView sel(rows[i].selector, rows[i].length);
-      if (rows[i].strong_objc) {
-        bool matched_proto = false;
-        for (const auto& pm : proto_table) {
-          if (sel != pm.sel) continue;
-          rows[i].objc_ret_kind = pm.ret_kind;
-          rows[i].objc_proto_flags = pm.proto_flags;
-          rows[i].objc_arg_kinds[0] = PK_PTR;
-          rows[i].objc_arg_kinds[1] = PK_PTR;
-          rows[i].objc_arg_kinds[2] = pm.a2;
-          rows[i].objc_arg_kinds[3] = pm.a3;
-          rows[i].objc_arg_kinds[4] = pm.a4;
-          if (pm.argc == 2) rows[i].plain_nullary = true;
-          else rows[i].class_argc = pm.argc;
-          matched_proto = true;
-          break;
-        }
-        if (matched_proto) continue;
-      }
+      if (rows[i].strong_objc && (rows[i].plain_nullary || rows[i].class_argc)) continue;
       bool any_sel = false, any_nullary_sdk = false;
       uint8_t sel_argc = 0;
       uint32_t gp_mask = 0;
@@ -2707,8 +2707,11 @@ class MachoDisplayImports {
       {"isKindOfClass:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
       {"isEqual:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
       {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"conformsToProtocol:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
       {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
       {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"self", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"alloc", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"init", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"new", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"copy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
