@@ -2106,3 +2106,58 @@ test('REG-RESTORE-ALIASES: real restored graphs survive identical aliases and ma
     }
   }
 });
+
+for (const kind of ['strings', 'callgraph']) test('REG-STAGE-PARTIAL-RETRY: a transient short ' + kind + ' response is retried on the next analysis', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let reads = 0;
+  app.backend.strings = async ({maxBytes}) => ++reads === 1
+    ? { results:[], status:'partial', scannedBytes:32, reasons:['short-source'] }
+    : { results:[], complete:true, scannedBytes:maxBytes };
+  app.backend.scanProgram = async regionId => ++reads === 1
+    ? {regionId, callCount:0, refCount:0, truncated:true, reasons:['short-source']}
+    : {regionId, callCount:0, refCount:0};
+  installSharedAppArtifacts(app);
+  const run = () => {
+    const providers = app._buildV6AutoProviders(1, 0);
+    return kind === 'strings' ? providers.indexStrings() : providers.indexCallGraph();
+  };
+  assert.equal((await run()).partial, true);
+  assert.equal(reads, 1);
+  if (kind === 'strings') assert.ok(app.stringIndex.reasons.includes('short-source'));
+  else assert.ok(app.program.completeness.reasons.some(reason => reason.endsWith(':short-source')));
+  const retried = await run();
+  assert.equal(reads, 2);
+  assert.equal(retried.partial, false);
+  assert.equal((await run()).partial, false);
+  assert.equal(reads, 2, 'reuse the successful replacement');
+});
+
+test('REG-STAGE-PARTIAL-RETRY: local retention and edge limits remain reusable', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let graphs = 0, strings = 0;
+  app.backend.scanProgram = async regionId => {
+    graphs++;
+    return {regionId, callCount:0, refCount:0, truncated:true, callsCapped:true};
+  };
+  app.backend.strings = async () => { strings++; throw new Error('unexpected rescan'); };
+  installSharedAppArtifacts(app);
+  app.stringIndex = Object.assign([], {__hexAutoWasm:true, complete:false, canContinue:false,
+    truncated:true, truncationReason:'heap-budget'});
+  for (let i = 0; i < 2; i++) {
+    const providers = app._buildV6AutoProviders(1, 0);
+    assert.equal((await providers.indexCallGraph()).partial,true);
+    assert.equal((await providers.indexStrings()).partial,true);
+  }
+  assert.equal(graphs,1);
+  assert.equal(strings,0);
+});

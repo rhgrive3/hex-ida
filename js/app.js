@@ -189,7 +189,9 @@ function currentIndex(app, index, graph = false) {
 
 function retryableGraphRead(program) {
   const coverage = program.completeness;
-  return noProgramRegionsRead(program) || (Array.isArray(coverage?.reasons) &&
+  // REG-STAGE-PARTIAL-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // "text:short-source" still needs a fresh read even with some usable edges.
+  return coverage?.backendIncomplete === true || noProgramRegionsRead(program) || (Array.isArray(coverage?.reasons) &&
     coverage.reasons.some(reason => /(?:^|:)program-scan-(?:failed|cancelled)$/.test(reason)));
 }
 
@@ -3537,7 +3539,10 @@ export class App {
         const reportStringsProgress = scanProgress(signal, onProgress);
         let strings = (this.stringIndex?.__hexAutoWasm === false
           || (this.stringIndex && !currentIndex(this, this.stringIndex))
-          || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
+          // REG-STAGE-PARTIAL-RETRY: the cursor can end after just 32 bytes.
+          // Ask the producer to retry that gap, but retain local budget stops.
+          || (this.stringIndex?.complete === false && (this.stringIndex.canContinue !== false
+            || this.stringIndex.backendIncomplete === true)))
           ? null
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {

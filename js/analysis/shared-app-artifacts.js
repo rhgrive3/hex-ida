@@ -507,7 +507,10 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     if (cursor.byteOffset > 0 && cursor.regionIndex < targets.length) partialIds.add(targets[cursor.regionIndex].id);
     const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
     Object.assign(rows, {
-      complete:res.complete, canContinue,
+      // REG-STAGE-PARTIAL-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // a 32-byte short read can finish the cursor while leaving a gap.
+      // Carry the producer's retry decision through the stage cache.
+      complete:res.complete, canContinue, backendIncomplete:res.backendIncomplete,
       truncated:res.truncated,
       truncationReason:res.truncationReason,
       scannedBytes:(prefix?.scannedBytes ?? 0) + res.scannedBytes,
@@ -713,6 +716,9 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       }
     }
     if (backgroundApp) await waitForInteractive(app, controller.signal);
+    // REG-STAGE-PARTIAL-RETRY: a truncated region can report its own
+    // reason (e.g. short-source). Keep it distinct from discovery alone.
+    const backendIncomplete = failures.length > 0;
     if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
@@ -721,6 +727,9 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     }
     const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS, autoWasm:initialOptions.autoWasm === true },
       initialOptions.autoWasm ? scanOrderOps : null);
+    if (backendIncomplete && !merged.unsupported && !merged.callsCapped && !merged.refsCapped) {
+      merged.completeness.backendIncomplete = true;
+    }
     const program = new ProgramIndex(merged, app.symbols, primary);
     const stats = statsFor(program, counts, scannedRefs, entry.producerOptions, dataRangeUniverse.complete);
     Object.defineProperty(program, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
