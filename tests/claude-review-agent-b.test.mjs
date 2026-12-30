@@ -445,7 +445,10 @@ test('Bug #10.1, #10.2, #10.3: appendCompleteness suppression, showOverview dyna
     symbols: { functionCount: 12345, gen: 1 },
   };
   const svc = investigationServiceFor(appOverview);
-  svc.overview = () => overviewPromise;
+  // REG-RESULTS-AFTER-EDIT: saving an edit can move the snapshot during the
+  // run. The sheet asks again instead of ending in "the analysis changed".
+  let asked = 0;
+  svc.overview = () => (++asked === 1 ? Promise.reject(Object.assign(new Error('moved'), { stale: true })) : overviewPromise);
 
   const sheet = showOverview(appOverview);
   assert.equal(sheet.title, 'このアプリを解析しています…');
@@ -457,6 +460,7 @@ test('Bug #10.1, #10.2, #10.3: appendCompleteness suppression, showOverview dyna
     report: { stats: { functions: 99, strings: 10, calls: 20, refs: 30 }, confirmed: [], goals: [], findings: [] },
   });
   await new Promise((r) => setTimeout(r, 10));
+  assert.equal(asked, 2);
   assert.equal(sheet.title, 'このアプリを解析しました');
   assert.match(sheet.body.textContent, /12,345/);
 });
