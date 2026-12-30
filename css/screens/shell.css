@@ -221,7 +221,7 @@ html.product-ui-ready, html.product-ui-ready body { background: var(--nt-window)
 /* ── where in the file ────────────────────────────────────────────────────
    Drawn like the track of a scroll bar and no louder than one. It can be
    switched off in 「サイドバーを編集」. */
-.app > .ui-file-map.ui-file-map:not([hidden]) { box-sizing: border-box; height: 12px; padding: 4px 14px; border: 0; background: transparent; cursor: default; }
+.app > .ui-file-map.ui-file-map:not([hidden]) { box-sizing: border-box; height: 8px; padding: 2px 14px; border: 0; background: transparent; cursor: default; }
 .ui-file-map > canvas { border-radius: 2px; }
 .nt-map-off .app > .ui-file-map.ui-file-map { display: none; }
 
