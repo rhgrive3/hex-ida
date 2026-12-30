@@ -34,13 +34,13 @@ function noteFallback(reason) {
 
 function getExportsSafe() {
   if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineExports !== 'function') {
-    return null;
+    return noteFallback('loader_unavailable');
   }
   try {
     const ex = wasmModuleApi.getHexEngineExports();
     return ex && !isRetiredEngine(ex) ? ex : null;
   } catch {
-    return null;
+    return noteFallback('loader_failed');
   }
 }
 
@@ -49,7 +49,7 @@ export async function ensureSwiftWasmReady() {
     try {
       await wasmModuleApi.initHexEngineWasmAsync();
     } catch {
-      /* fail-closed below */
+      noteFallback('init_failed');
     }
   }
   return getExportsSafe() !== null;

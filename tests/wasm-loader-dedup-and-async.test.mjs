@@ -649,3 +649,31 @@ it('REG-IDA-DISPLAY-COMPAT: a previous engine keeps manual mappings but cannot s
   assert.equal(wasmDecompileArm64Function({...args,autoWasm:true}),null);
   assert.equal(probes,1);
 });
+
+it('REG-WASM-INIT: bridge preserves a loader exception until the next successful initialization', async () => {
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const before = getFallbackCount('hex_engine_init:bridge_failed');
+  let detail;
+  const options = {
+    get _engine() { throw new TypeError('configuration unavailable'); },
+    onDegraded(event) { detail = event; },
+  };
+  assert.equal(await bridgeInitAsync(options), null);
+  assert.equal(getFallbackCount('hex_engine_init:bridge_failed'), before + 1);
+  assert.equal(bridgeGetStatus().failed, true);
+  assert.equal(bridgeGetLastError().message, 'configuration unavailable');
+  assert.deepEqual(detail.error, bridgeGetLastError());
+  assert.ok(await bridgeInitAsync({ _engine: 'wasm' }));
+  assert.equal(bridgeGetLastError(), null);
+});
+
+it('REG-WASM-RETIRED: a trap after async resolution cannot publish stale exports', async () => {
+  const { recordBridgeFailure } = await import('../js/core/wasm-scratch.js');
+  const ex = getHexEngineExports();
+  const pending = bridgeInitAsync();
+  recordBridgeFailure(ex, 'test:async', new WebAssembly.RuntimeError('during await'));
+  assert.equal(await pending, null);
+  const replacement = await bridgeInitAsync();
+  assert.ok(replacement);
+  assert.notEqual(replacement, ex);
+});

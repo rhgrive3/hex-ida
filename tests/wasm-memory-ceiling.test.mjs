@@ -55,3 +55,27 @@ test('the desktop type arena never takes the memory of a large decompilation', (
     'profile switch status ' + status);
   resetHexEngineForTest();
 });
+
+test('REG-WASM-PROFILE: both tiers and broker overrides respect the unified linker ceiling', async () => {
+  const { DEFAULT_DESKTOP_SOFT_LIMIT_BYTES, getPageBroker } = await import('../js/core/wasm-page-broker.js');
+  const { getRuntimeProfile } = await import('../js/core/budgets/runtime-profile.js');
+  assert.equal(DEFAULT_DESKTOP_SOFT_LIMIT_BYTES, ceiling);
+  const limits = readWasmMemoryLimits(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  for (const tier of ['mobile', 'desktop']) {
+    const profile = getRuntimeProfile(tier);
+    assert.equal(profile.wasm.maxLinearBytes, ceiling);
+    assert.equal(profile.wasm.initialMemoryBytes, limits.initial * 65536);
+    assert.equal(profile.wasm.typeArenaMaxBytes, (tier === 'mobile' ? 18 : 48) * 1024 ** 2);
+    assert.equal(profile.cppLimits.type_arena_max_bytes, profile.wasm.typeArenaMaxBytes);
+  }
+  const memory = getHexEngineExports({ _engine: 'wasm' }).memory;
+  const options = { softLimitBytes: 256 * 1024 ** 2 };
+  const broker = getPageBroker(memory, options);
+  assert.equal(broker.softLimitBytes, ceiling);
+  broker.setSoftLimitBytes(65536);
+  assert.equal(getPageBroker(memory, options).softLimitBytes, ceiling);
+  broker.setSoftLimitBytes(ceiling + 1);
+  assert.equal(broker.softLimitBytes, ceiling);
+  assert.throws(() => broker.ensureCapacity(ceiling + 1), { code: 'WASM_MEMORY_SOFT_LIMIT' });
+  resetHexEngineForTest();
+});

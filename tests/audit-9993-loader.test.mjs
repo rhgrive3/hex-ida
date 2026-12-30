@@ -221,3 +221,45 @@ test('a failed sync attempt cannot mask a later valid result from the pending co
   assert.equal(engine.getHexEngineStatus().failed, false);
   assert.equal(engine.getHexEngineLastError(), null);
 });
+
+test('REG-WASM-INIT: sync and async ABI failures count once per attempt and retain the error', async () => {
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const before = getFallbackCount('hex_engine_init:loader_failed');
+  globalThis[injected] = invalid('status');
+  assert.equal(engine.getHexEngineExports(wasm), null);
+  assert.equal(engine.getHexEngineExports(wasm), null);
+  assert.equal(await engine.initHexEngineWasmAsync(wasm), null);
+  assert.match(engine.getHexEngineLastError().message, /status 7/);
+  assert.equal(getFallbackCount('hex_engine_init:loader_failed'), before + 2);
+});
+
+test('REG-WASM-INIT: probe exceptions are observable and opt-out never probes', t => {
+  const { mock } = t.mock.method(WebAssembly, 'validate', () => { throw new Error('probe denied'); });
+  assert.equal(engine.getHexEngineExports({ _engine: 'js' }), null);
+  assert.equal(mock.callCount(), 0);
+  assert.equal(engine.getHexEngineExports(wasm), null);
+  assert.equal(engine.getHexEngineStatus().failed, true);
+  assert.match(engine.getHexEngineLastError().message, /probe denied/);
+  assert.equal(mock.callCount(), 1);
+});
+
+test('REG-WASM-INIT: stream rejection is counted even when embedded fallback succeeds', async () => {
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const before = getFallbackCount('hex_engine_init:stream_failed');
+  response(async () => ({ ok: false, status: 404 }));
+  assert.ok(await engine.preloadHexEngineWasm('./engine.wasm', wasm));
+  assert.equal(getFallbackCount('hex_engine_init:stream_failed'), before + 1);
+  assert.equal(engine.getHexEngineLastError(), null);
+});
+
+test('REG-WASM-INIT: failed stream and embedded init retain both causes until retry', async () => {
+  response(async () => ({ ok: false, status: 503 }));
+  globalThis[injected] = invalid('status');
+  assert.equal(await engine.preloadHexEngineWasm('./engine.wasm', wasm), null);
+  const error = engine.getHexEngineLastError();
+  assert.match(error.message, /status 7/);
+  assert.equal(error.streamError?.message, 'HTTP 503');
+  globalThis[injected] = moduleOf(good);
+  assert.ok(await engine.initHexEngineWasmAsync(wasm));
+  assert.equal(engine.getHexEngineLastError(), null);
+});

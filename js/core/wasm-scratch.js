@@ -1,23 +1,32 @@
 // @ts-check
-import { autoWasmRequired, isWasmTrapError, recordFallback } from './wasm-telemetry.js';
+import { autoWasmRequired, isRetiredEngine, isWasmTrapError, recordFallback, retireEngine } from './wasm-telemetry.js';
 
-export { autoWasmRequired };
+export { autoWasmRequired, isRetiredEngine, retireEngine };
+
+// REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): a foreground
+// scan or owner query has separate memory. Mark it before init so traps
+// during setup, calls and cleanup cannot evict the parked shared scan.
+const privateEngines = new WeakSet();
+export function createPrivateEngine(module) {
+  const ex = /** @type {any} */ (new WebAssembly.Instance(module).exports);
+  privateEngines.add(ex);
+  return ex;
+}
 
 // REG-WASM-CLEANUP (wasm-loader-dedup-and-async.test.mjs): a JS copy
 // error used to evict a healthy engine, while a reset trap was invisible.
 // The loader already observes trap notifications. Remember the retired
 // exports so finally blocks and multi-phase calls never re-enter them.
-const retired = new WeakSet();
-export function isRetiredEngine(ex) {
-  return retired.has(ex);
-}
 export function recordBridgeFailure(ex, reason, error) {
-  const isWasmTrap = isWasmTrapError(error);
-  if (isWasmTrap) retired.add(ex);
-  recordFallback(reason, { isWasmTrap });
+  // A constructor can trap before exports exist. Likewise, a duplicate
+  // report for retired exports must never evict their replacement.
+  const trapError = isWasmTrapError(error) ? error : null;
+  const trapped = !!trapError && !!ex && !isRetiredEngine(ex);
+  const trapMemory = trapped ? retireEngine(ex) : null;
+  recordFallback(reason, { isWasmTrap: !!trapMemory && !privateEngines.has(ex), trapError, trapMemory });
 }
 export function resetScratchSafe(ex, domain) {
-  if (retired.has(ex)) return false;
+  if (isRetiredEngine(ex)) return false;
   try {
     ex.hex_engine_scratch_reset();
     return true;

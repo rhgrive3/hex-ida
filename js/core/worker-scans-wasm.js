@@ -81,6 +81,9 @@ function scanBlock(ex, input, flags, min, budget, previous, filter, base) {
           if (spans[i+1] <= left) continue;
           const offset = spans[i] === 0 && previous ? previous.offset : base + BigInt(spans[i]);
           if (filter.exclude(offset, Number(base + BigInt(spans[i+1]) - offset), false)) --eligible;
+          // REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs):
+          // a filter can trap in another analysis before the UTF-16 pass.
+          if (isRetiredEngine(ex)) return null;
         }
       }
     }
@@ -140,7 +143,7 @@ export async function scanWorkerStrings(getEngine, {
     const base = pos - BigInt(carry.length);
     pos += BigInt(block.length);
     const ex = getEngine();
-    if (!ex?.hex_worker_strings || isRetiredEngine(ex)) return null;
+    if (isRetiredEngine(ex) || !ex?.hex_worker_strings) return null;
     // At min >= 4 even escaped two-byte matches need a separator.
     // The native 500001 limit therefore covers a complete 1 MiB block.
     const last = pos >= total && !(paging && partialInput);
@@ -338,7 +341,9 @@ export async function scanWorkerNumbers(getEngine, {
     const starts = pos + BigInt(length) === total ? length : length - 15;
     const alignment = Number((base + pos) & 3n);
     const ex = getEngine();
-    const native = typeof ex?.hex_number_search === 'function';
+    // REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs): a provider
+    // can return a stale handle after read(). Check before export lookup.
+    const native = !isRetiredEngine(ex) && typeof ex?.hex_number_search === 'function';
     if (!native) {
       if (autoWasm) autoWasmRequired('byte_search', 'hex_number_search');
       recordFallback('byte_search:manual_number');

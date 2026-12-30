@@ -10,7 +10,7 @@
  *   silent fallbacks).
  */
 import { scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
-import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, createPrivateEngine, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
   recordFallback,
@@ -81,25 +81,41 @@ function noteWasmFailure(domain, ex, error) {
   return null;
 }
 
+// REG-WASM-INIT (tests/wasm-loader-dedup-and-async.test.mjs): a
+// throwing option getter fails before the loader can cache its error.
+// Keep a diagnostic for the bridge until successful initialization.
+let bridgeInitError = null;
+function bridgeFailure(reason, error = new Error('hex-engine-wasm-unavailable')) {
+  recordFallback('hex_engine_init:' + reason, { isWasmTrap: false });
+  bridgeInitError = { name: error?.name || 'Error', message: error?.message || String(error) };
+  return { ...bridgeInitError };
+}
+
 function getHexEngineExportsSafe(opts = null) {
   if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineExports !== 'function') {
+    bridgeFailure('loader_unavailable');
     return null;
   }
   try {
     const ex = wasmModuleApi.getHexEngineExports(opts);
-    return ex && !isRetiredEngine(ex) ? ex : null;
-  } catch {
+    if (ex && isRetiredEngine(ex)) return noteFallback('hex_engine_init', 'retired');
+    if (ex) bridgeInitError = null;
+    return ex || null;
+  } catch (error) {
+    bridgeFailure('exports_failed', error);
     return null;
   }
 }
 
 export function isWasmBulkMemorySupported() {
   if (!wasmModuleApi || typeof wasmModuleApi.isWasmBulkMemorySupported !== 'function') {
+    bridgeFailure('probe_unavailable');
     return false;
   }
   try {
     return Boolean(wasmModuleApi.isWasmBulkMemorySupported());
-  } catch {
+  } catch (error) {
+    bridgeFailure('probe_failed', error);
     return false;
   }
 }
@@ -114,18 +130,22 @@ let degradedNotified = false;
 // The loader registered its observer first, so its status is already current.
 // Test: tests/wasm-trap-recovery.test.mjs.
 registerWasmTrapObserver(() => {
-  sharedProgramScan.generation = foregroundProgramScan.generation = 0;
+  // REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): the parked
+  // engine's trap does not own the foreground scan's independent memory.
   const status = getHexEngineStatus();
-  if (status?.failed) notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
+  if (status.ready) return; // A standalone scanner trapped on different memory.
+  sharedProgramScan.generation = 0;
+  if (status.error?.name === 'WasmTrapRecoveryExhausted') {
+    notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
+  }
 });
 
 function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'compile_failed') {
   recordFallback(`hex_engine_init:${reason}`);
-  const status = getHexEngineStatus();
   const detail = {
     failed: true,
-    error: status?.error || (errorOrStatus instanceof Error ? errorOrStatus.message : errorOrStatus?.error || null),
-    source: status?.source || null,
+    error: errorOrStatus?.error ?? getHexEngineLastError(),
+    source: errorOrStatus?.source ?? null,
   };
   if (typeof opts?.onDegraded === 'function') {
     try { opts.onDegraded(detail); } catch (err) { recordFallback('hex_engine_init:onDegraded_error'); if (typeof console !== 'undefined') console.warn(err); }
@@ -140,49 +160,57 @@ function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'co
   }
 }
 
-export async function initHexEngineWasmAsync(opts = null) {
-  if (!wasmModuleApi || typeof wasmModuleApi.initHexEngineWasmAsync !== 'function') {
-    notifyHexEngineDegraded({ error: 'hex-engine-wasm-unavailable' }, opts);
-    return null;
-  }
+async function loadHexEngine(load, opts) {
   try {
-    const exports = (await wasmModuleApi.initHexEngineWasmAsync(opts)) || null;
-    if (!exports) {
-      const status = getHexEngineStatus();
-      if (status?.failed) notifyHexEngineDegraded(status, opts);
+    if (getEngineMode(opts) === 'js') return null;
+    const ex = await load();
+    if (ex && !isRetiredEngine(ex)) {
+      bridgeInitError = null;
+      return ex;
     }
-    return exports;
+    // REG-WASM-RETIRED: a trap can intervene between resolution and
+    // resumption. Never return the old exports to the awaiting caller.
+    if (ex) return noteFallback('hex_engine_init', 'retired');
+    const status = getHexEngineStatus();
+    if (status.failed) notifyHexEngineDegraded(status, opts);
   } catch (error) {
-    notifyHexEngineDegraded(error, opts);
-    return null;
+    notifyHexEngineDegraded({ error: bridgeFailure('bridge_failed', error) }, opts);
   }
+  return null;
+}
+
+export function initHexEngineWasmAsync(opts = null) {
+  return loadHexEngine(() => wasmModuleApi.initHexEngineWasmAsync(opts), opts);
+}
+
+export function preloadHexEngineWasm(url, opts = null) {
+  return loadHexEngine(() => wasmModuleApi.preloadHexEngineWasm(url, opts), opts);
 }
 
 export function getHexEngineLastError() {
-  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineLastError !== 'function') {
-    return null;
-  }
   try {
-    return wasmModuleApi.getHexEngineLastError();
-  } catch {
-    return null;
+    return wasmModuleApi.getHexEngineLastError() || (bridgeInitError && { ...bridgeInitError });
+  } catch (error) {
+    return bridgeFailure('last_error_failed', error);
   }
 }
 
 export function getHexEngineStatus() {
-  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineStatus !== 'function') {
-    return { ready: false, failed: false, bulkMemorySupported: false, source: null, error: null };
-  }
   try {
-    return wasmModuleApi.getHexEngineStatus();
-  } catch {
-    return { ready: false, failed: true, bulkMemorySupported: false, source: null, error: null };
+    const status = wasmModuleApi.getHexEngineStatus();
+    if (status.ready) bridgeInitError = null;
+    if (!status.error && bridgeInitError) return { ...status, failed: true, error: { ...bridgeInitError } };
+    return status;
+  } catch (error) {
+    return { ready: false, failed: true, bulkMemorySupported: false, source: null,
+      error: bridgeFailure('status_failed', error) };
   }
 }
 
 export function resetHexEngineForTest() {
   sharedProgramScan.generation = foregroundProgramScan.generation = 0;
   degradedNotified = false;
+  bridgeInitError = null;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
   }
@@ -305,6 +333,9 @@ export function wasmStableStringify(value) {
     return noteFallback('identity', 'non_json_value');
   }
   if (typeof jsonText !== 'string') return noteFallback('identity', 'undefined_value');
+  // REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs): toJSON can
+  // run a nested analysis that traps before the identity reset.
+  if (isRetiredEngine(ex)) return noteFallback('identity', 'engine_retired');
   try {
     const encoded = textEncoder.encode(jsonText);
     ex.hex_identity_reset?.();
@@ -1782,12 +1813,13 @@ const HEX_CALL_PROTO_FLAG_CALLER_INFERRED = 2;
 const HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT = 4;
 
 export function registerDecompileTarget(ex, target, symBuf, isVerifiedImport) {
-  if (!symBuf || ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) !== HEX_OK) {
+  if (!ex || isRetiredEngine(ex) || !symBuf || ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) !== HEX_OK) {
     recordFallback('decompile:symbol_registration_failed');
     return false;
   }
   if (typeof ex.hex_engine_user_ctx_add_call_proto !== 'function') return false;
   if (isVerifiedImport()) {
+    if (isRetiredEngine(ex)) return false;
     const protoFlags = HEX_CALL_PROTO_FLAG_CALLER_INFERRED | HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT;
     const st = ex.hex_engine_user_ctx_add_call_proto(
       target,
@@ -6761,7 +6793,7 @@ function resolveIrV2Names(text, symbolFor, options, resident) {
   const ex = manualJs ? null : resident?.ex ?? getHexEngineExportsSafe();
   // TextEncoder replaces isolated surrogates. Such text must not go
   // through a UTF-8 rewrite (REG-IR-V2-UNK-BATCH).
-  const available = typeof ex?.hex_ida_cleanup === 'function' && text.length <= UNK_BYTES &&
+  const available = !isRetiredEngine(ex) && typeof ex?.hex_ida_cleanup === 'function' && text.length <= UNK_BYTES &&
     !/[\uD800-\uDFFF]/u.test(text);
   const discovery = available && irV2NamePacket(ex, text, { display, resident });
   if (!discovery) {
@@ -10136,7 +10168,7 @@ function previousDisplayPlan(post,lines,raw,hadUnknown) {
 
 function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,autoWasm) {
   const domain='ida_display';
-  if (typeof ex.hex_ida_cleanup!=='function' || isRetiredEngine(ex)) return null;
+  if (isRetiredEngine(ex) || typeof ex.hex_ida_cleanup!=='function') return null;
   const n=lines.length, prefix=12+8*n;
   const text=resident ? '' : post.text;
   const count=resident ? ex.hex_engine_decompile_get_linemap_count?.() ?? 0 : 0;
@@ -11772,6 +11804,7 @@ export function wasmExtractElfSymbols(
 // ARM64 Stateful Single-Pass ProgramScan API
 // ---------------------------------------------------------------------------
 const sharedProgramScan = { generation: 0 };
+const sharedScanGenerations = new WeakMap();
 const foregroundProgramScan = { generation: 0 };
 let nextProgramScanGeneration = 1;
 
@@ -11786,7 +11819,7 @@ export function wasmDiscoveryRecords(bytes, op, arg, aux, field=0n, image=0n, lo
       ![field,image,lo,hi].every(v=>typeof v==='bigint' && BigInt.asUintN(64,v)===v) ||
       ![op,arg,aux].every(v=>Number.isInteger(v) && (v>>>0)===v)) return noteFallback(domain,'invalid_input');
   const ex=getHexEngineExportsSafe();
-  if (!ex?.hex_discovery_records || isRetiredEngine(ex) || bytes.buffer===ex.memory.buffer)
+  if (isRetiredEngine(ex) || !ex?.hex_discovery_records || bytes.buffer===ex.memory.buffer)
     return noteFallback(domain,'unavailable');
   const offset=(32+bytes.length+7)&~7;
   // #8811: at most one validated list extends beyond the 256 KiB
@@ -11818,7 +11851,7 @@ export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0, falls = 0) 
   if (getEngineMode()==='js' || (!Number.isInteger(op) || op<15 || (op>20 && op!==22)) || !(data instanceof Uint32Array) ||
       !data.length || data.byteLength>8388608) return noteFallback(domain,'invalid_input');
   const ex = getHexEngineExportsSafe();
-  if (!ex?.hex_auto_structure || isRetiredEngine(ex)) return noteFallback(domain,'unavailable');
+  if (isRetiredEngine(ex) || !ex?.hex_auto_structure) return noteFallback(domain,'unavailable');
   // #10195: arm64CodeBreaks already owns the 32-bit instruction
   // words from extractArm64Words. Only an explicit scratch view needs a
   // snapshot before reset (wasm-first-migration.test.mjs).
@@ -12071,15 +12104,23 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
   // must retain relocation and data-in-code filters while indexing is
   // parked. Reuse the compiled module, never the parked scan's memory.
   // Allow at most one additional session, only on explicit foreground use.
+  let ex = getHexEngineExportsSafe(opts);
+  if (!ex) return noteFallback('program_scan', 'wasm_unavailable');
+  // REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs): direct
+  // loader invalidation bypasses the observer. A replacement instance
+  // cannot inherit the retired scan's busy slot.
+  if (sharedScanGenerations.get(ex) !== sharedProgramScan.generation) sharedProgramScan.generation = 0;
   const isolate = sharedProgramScan.generation !== 0 && opts.isolateIfBusy === true;
   const slot = isolate ? foregroundProgramScan : sharedProgramScan;
   if (slot.generation !== 0) return noteFallback('program_scan', 'session_busy');
-  let ex = getHexEngineExportsSafe(opts);
-  if (isolate && ex) {
+  if (isolate) {
+    // REG-WASM-PRIVATE: a constructor trap must not be charged to the
+    // shared exports still in ex (tests/wasm-trap-recovery.test.mjs).
+    ex = null;
     try {
       const module = wasmModuleApi.getHexEngineWasmModule();
       if (!module) return noteFallback('program_scan', 'module_unavailable');
-      ex = new WebAssembly.Instance(module).exports;
+      ex = createPrivateEngine(module);
       if (ex.hex_engine_init() !== HEX_OK) return noteFallback('program_scan', 'instance_init_failed');
     } catch (error) {
       return noteWasmFailure('program_scan', ex, error);
@@ -12087,7 +12128,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
   }
   if (
     !isWasmBulkMemorySupported()
-    || !ex
+    || !ex || isRetiredEngine(ex)
     || !ex.memory
     || typeof ex.hex_arm64_program_scan_init !== 'function'
     || typeof ex.hex_arm64_program_scan_add_func_starts !== 'function'
@@ -12111,6 +12152,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
   try {
     const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;
     const rsHi = Number((rangeStart >> 32n) & 0xffffffffn) >>> 0;
+    if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
     const initStatus = ex.hex_arm64_program_scan_init(rsLo, rsHi, totalWords, flags);
     if (initStatus !== HEX_OK) {
       return noteFallback('program_scan', `init_status_${initStatus}`);
@@ -12121,6 +12163,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
       const BATCH = 16384; // 128 KiB
       for (let off = 0; off < fnStarts.length; off += BATCH) {
         const cnt = Math.min(BATCH, fnStarts.length - off);
+        if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
         ex.hex_engine_scratch_reset();
         try {
           const ptr = ex.hex_engine_scratch_alloc(cnt * 8) >>> 0;
@@ -12129,6 +12172,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           for (let i = 0; i < cnt; i += 1) {
             view[i] = BigInt(fnStarts[off + i]);
           }
+          if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
           const st = ex.hex_arm64_program_scan_add_func_starts(ptr, cnt);
           if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
         } catch (err) {
@@ -12142,6 +12186,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     }
 
     const entryKills = opts.entryKills;
+    if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
     if (entryKills && entryKills.size > 0) {
       if (typeof ex.hex_arm64_program_scan_add_entry_kills !== 'function') {
         return noteFallback('program_scan', 'entry_kills_unavailable');
@@ -12168,6 +12213,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           return noteFallback('program_scan', 'entry_kills_limit');
         }
       }
+      if (isRetiredEngine(ex)) return noteFallback('program_scan', 'engine_retired');
       if (killPairs.length > 0) {
         killPairs.sort((a, b) => a.wordIdx - b.wordIdx);
         const KILL_BATCH = 16384; // 128 KiB (64 KiB idx + 64 KiB mask)
@@ -12202,6 +12248,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     const SUB_CHUNK_WORDS = 32768;
     const sessionGen = nextProgramScanGeneration++;
     slot.generation = sessionGen;
+    if (!isolate) sharedScanGenerations.set(ex, sessionGen);
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
@@ -12219,7 +12266,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         if (inScanChunk) {
           throw new Error('program_scan:reentrant_scan_chunk');
         }
-        if (disposed || slot.generation !== sessionGen) {
+        if (disposed || slot.generation !== sessionGen || isRetiredEngine(ex)) {
           throw new Error('program_scan:session_disposed');
         }
         if (!wordsU32 || typeof wordsU32.length !== 'number' || !wordsU32.buffer) {
@@ -12235,7 +12282,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           let pos = 0;
           while (pos < total) {
             // REG-WASM-CLEANUP: user callbacks between chunks can retire this instance.
-            if (disposed || slot.generation !== sessionGen)
+            if (disposed || slot.generation !== sessionGen || isRetiredEngine(ex))
               throw new Error('program_scan:session_disposed');
             const n = Math.min(SUB_CHUNK_WORDS, total - pos);
             let kindsCopy;
@@ -12299,8 +12346,11 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
               noteWasmFailure('program_scan', ex, err);
               throw err;
             } finally {
-              resetScratchSafe(ex, 'program_scan');
+              // REG-WASM-PRIVATE: a reset trap cannot publish rows or
+              // leave a dead foreground session holding the slot.
+              if (!resetScratchSafe(ex, 'program_scan')) dispose();
             }
+            if (disposed) throw new Error('program_scan:scratch_reset_failed');
             onSubChunk(
               kindsCopy,
               callFromCopy,
@@ -12445,7 +12495,7 @@ export function wasmFunctionStream(cursor, input, relocations, start, size, base
       !Number.isInteger(start) || start<0 || start+4*n>size || base<0n || base+BigInt(size)>0xffffffffffffffffn)
     return noteFallback(domain,'invalid_input');
   const ex=getHexEngineExportsSafe();
-  if (!ex?.hex_function_stream || isRetiredEngine(ex)) return noteFallback(domain,'unavailable');
+  if (isRetiredEngine(ex) || !ex?.hex_function_stream) return noteFallback(domain,'unavailable');
   const offset=4608+2*n, length=offset+24*n+4096;
   const full=+(getEngineMode()==='wasm');
   let result=null;

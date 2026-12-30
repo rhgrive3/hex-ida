@@ -6,11 +6,14 @@
  * post-grow `memory.buffer` view re-acquisition across `js/`.
  */
 
+import { isRetiredEngine } from './wasm-telemetry.js';
+import { WASM_MAX_MEMORY_BYTES } from './budgets/runtime-profile.js';
+
 export const WASM_PAGE_BYTES = 65536;
 /** Linear-memory ceiling of the unified engine (scripts/build-wasm.mjs). */
-export const WASM_MAX_MEMORY_BYTES = 80 * 1024 * 1024;
+export { WASM_MAX_MEMORY_BYTES };
 export const DEFAULT_MOBILE_SOFT_LIMIT_BYTES = WASM_MAX_MEMORY_BYTES;
-export const DEFAULT_DESKTOP_SOFT_LIMIT_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_DESKTOP_SOFT_LIMIT_BYTES = WASM_MAX_MEMORY_BYTES;
 
 /**
  * @typedef {Object} WasmBrokerError
@@ -49,12 +52,21 @@ function alignUp(value, align) {
   return aligned;
 }
 
+// REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs): a lease may
+// outlive a trapped engine. Refuse every new view, including no-grow reads.
+function assertLive(memory) {
+  if (isRetiredEngine(memory)) {
+    throw makeBrokerError('WASM_ENGINE_RETIRED', 'WASM memory belongs to a retired engine');
+  }
+}
+
 export class WasmPageBroker {
   /**
    * @param {WebAssembly.Memory} memory
    * @param {{ heapBase?: number, softLimitBytes?: number }} [opts]
    */
   constructor(memory, opts = {}) {
+    assertLive(memory);
     if (!memory || typeof memory.grow !== 'function' || !memory.buffer) {
       throw makeBrokerError('WASM_MEMORY_INVALID', 'WasmPageBroker requires a valid WebAssembly.Memory');
     }
@@ -64,9 +76,11 @@ export class WasmPageBroker {
     this._heapBase = Number.isFinite(opts.heapBase) && /** @type {number} */ (opts.heapBase) > 0
       ? alignUp(/** @type {number} */ (opts.heapBase), 8)
       : 0;
+    // REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): a 256 MiB
+    // override cannot raise the unified module above its linker maximum.
     this._softLimitBytes =
       Number.isFinite(opts.softLimitBytes) && /** @type {number} */ (opts.softLimitBytes) >= WASM_PAGE_BYTES
-        ? /** @type {number} */ (opts.softLimitBytes)
+        ? Math.min(WASM_MAX_MEMORY_BYTES, /** @type {number} */ (opts.softLimitBytes))
         : DEFAULT_MOBILE_SOFT_LIMIT_BYTES;
     this._generation = 0;
     this._lastBuffer = memory.buffer;
@@ -76,6 +90,7 @@ export class WasmPageBroker {
   }
 
   _syncGeneration() {
+    assertLive(this._memory);
     const cur = this._memory.buffer;
     if (cur !== this._lastBuffer) {
       this._lastBuffer = cur;
@@ -118,7 +133,7 @@ export class WasmPageBroker {
     if (!Number.isFinite(limitBytes) || limitBytes < WASM_PAGE_BYTES) {
       throw makeBrokerError('WASM_MEMORY_INVALID_LIMIT', `Invalid softLimitBytes: ${limitBytes}`);
     }
-    this._softLimitBytes = Math.floor(limitBytes);
+    this._softLimitBytes = Math.min(WASM_MAX_MEMORY_BYTES, Math.floor(limitBytes));
   }
 
   /**
@@ -219,7 +234,7 @@ export class WasmPageBroker {
     if (!Number.isInteger(align) || align < 1 || (align & (align - 1)) !== 0 || align > WASM_PAGE_BYTES) {
       throw makeBrokerError('WASM_MEMORY_INVALID_ALIGN', `Invalid lease alignment: ${align}`, { tag });
     }
-    const base = this._heapBase || Math.max(WASM_PAGE_BYTES, this._memory.buffer.byteLength);
+    const base = this._heapBase || Math.max(WASM_PAGE_BYTES, this.byteLength);
     const ptr = alignUp(this._cursor || base, align);
     if (ptr === 0) {
       throw makeBrokerError('WASM_MEMORY_OVERFLOW', `Lease "${tag}" resolved to null pointer 0`, { tag });
@@ -249,12 +264,12 @@ export class WasmPageBroker {
       /** @returns {ArrayBuffer} */
       buffer() {
         assertActive();
-        return broker._memory.buffer;
+        return broker.buffer;
       },
       /** @returns {Uint8Array} */
       u8() {
         assertActive();
-        return new Uint8Array(broker._memory.buffer, ptr, size);
+        return new Uint8Array(broker.buffer, ptr, size);
       },
       /** @returns {Uint32Array} */
       u32() {
@@ -262,12 +277,12 @@ export class WasmPageBroker {
         if ((ptr & 3) !== 0) {
           throw makeBrokerError('WASM_MEMORY_UNALIGNED', `Lease "${tag}" ptr ${ptr} is not 4-byte aligned for u32()`, { tag });
         }
-        return new Uint32Array(broker._memory.buffer, ptr, size >>> 2);
+        return new Uint32Array(broker.buffer, ptr, size >>> 2);
       },
       /** @returns {DataView} */
       dataView() {
         assertActive();
-        return new DataView(broker._memory.buffer, ptr, size);
+        return new DataView(broker.buffer, ptr, size);
       },
       release() {
         if (record.released) return;
@@ -298,6 +313,7 @@ const BROKERS = new WeakMap();
  * @returns {WasmPageBroker}
  */
 export function getPageBroker(memory, opts = {}) {
+  assertLive(memory);
   let broker = BROKERS.get(memory);
   if (!broker) {
     broker = new WasmPageBroker(memory, opts);
@@ -313,7 +329,7 @@ export function getPageBroker(memory, opts = {}) {
       }
     }
     if (Number.isFinite(opts?.softLimitBytes) && /** @type {number} */ (opts.softLimitBytes) > broker._softLimitBytes) {
-      broker._softLimitBytes = /** @type {number} */ (opts.softLimitBytes);
+      broker.setSoftLimitBytes(/** @type {number} */ (opts.softLimitBytes));
     }
   }
   return broker;
@@ -338,5 +354,5 @@ export function ensureWasmMemoryCapacity(memory, neededBytes, tag = 'unknown') {
  * @returns {boolean}
  */
 export function tryEnsureWasmMemoryCapacity(memory, neededBytes, tag = 'unknown') {
-  return getPageBroker(memory).tryEnsureCapacity(neededBytes, tag).ok;
+  return !isRetiredEngine(memory) && getPageBroker(memory).tryEnsureCapacity(neededBytes, tag).ok;
 }

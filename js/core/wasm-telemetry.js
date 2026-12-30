@@ -2,6 +2,26 @@
 const counts = Object.create(null);
 const fallbacks = Object.create(null);
 const trapObservers = new Set();
+// REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): scan-core
+// reports a chunk trap again as program_scan:parallel_retry. Count the
+// retry without broadcasting the original instance's trap a second time.
+const handledTraps = new WeakSet();
+
+// REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs): a raw trap
+// bypasses scratch cleanup. Retire both identities before invalidation so
+// a held lease cannot read or grow the old memory after a replacement.
+const retired = new WeakSet();
+export function isRetiredEngine(ex) {
+  return retired.has(ex);
+}
+export function retireEngine(ex) {
+  if (!ex || retired.has(ex)) return;
+  const memory = ex.memory;
+  retired.add(ex);
+  if (memory && typeof memory === 'object') retired.add(memory);
+  return memory;
+}
+
 // REG-WASM-TRAP-UPPERCASE-REASON: `EMU_WASM_EXCEPTION`, `CFF_WASM_EXCEPTION`,
 // `MBA_WASM_EXCEPTION` and `HEXSIG_WASM_EXCEPTION` have no `:` before `wasm_`,
 // so a trap there kept the corrupt instance in use for every later caller.
@@ -47,16 +67,17 @@ export function recordFallback(reasonCode, errOrOpts = undefined) {
   let shouldNotifyTrap;
   if (errOrOpts !== undefined && errOrOpts !== null) {
     if (typeof errOrOpts === 'object' && 'isWasmTrap' in errOrOpts) {
+      if (errOrOpts.trapError && typeof errOrOpts.trapError === 'object') handledTraps.add(errOrOpts.trapError);
       shouldNotifyTrap = Boolean(errOrOpts.isWasmTrap);
     } else {
-      shouldNotifyTrap = isWasmTrapError(errOrOpts);
+      shouldNotifyTrap = !handledTraps.has(errOrOpts) && isWasmTrapError(errOrOpts);
     }
   } else {
     shouldNotifyTrap = WASM_TRAP_REASON_RE.test(key);
   }
   if (shouldNotifyTrap) {
     for (const fn of trapObservers) {
-      try { fn(key); } catch { /* ignore observer errors */ }
+      try { fn(key, errOrOpts?.trapMemory); } catch { /* ignore observer errors */ }
     }
   }
 }
