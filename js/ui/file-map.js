@@ -74,6 +74,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const hint = locationTitle ? locationTitle + '\n' + description : description;
     if (root.title !== hint) root.title = hint;
   };
+  const clearLocation = () => { locationTitle = ''; delete root.dataset.location; updateTitle(); };
   updateTitle();
   document.addEventListener('hex:language-changed', updateTitle);
   const canvas = document.createElement('canvas');
@@ -90,7 +91,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
 
   const functionAtPointer = (event) => {
     const box = root.getBoundingClientRect();
-    if (!columns?.length || !shownStarts || !box.width) return null;
+    if (!columns?.length || !shownStarts || starts() !== shownStarts || !box.width) return null;
     const x = Math.min(columns.length - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * columns.length)));
     return columns[x] >= 0 ? shownStarts[columns[x]] : null;
   };
@@ -105,6 +106,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const list = starts();
     if (!context || !area || area.vmAddr == null || !list?.length) {
       columns = null;
+      clearLocation();
       if (context) context.clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
@@ -131,11 +133,13 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     context.fillRect(0, 0, width, height);
     let currentX = -1;
     let currentWidth = 0;
+    let hasVisibleColumn = false;
     for (let x = 0; x < width;) {
       const index = columns[x];
       let end = x + 1;
       while (end < width && columns[end] === index) end++;
       if (index >= 0) {
+        hasVisibleColumn = true;
         const start = list[index];
         const name = nameAt(start);
         context.fillStyle = COLORS[name && !/^(?:sub|loc|func?)_[0-9a-f]+$/i.test(name) ? 'named' : 'unnamed'][index & 1];
@@ -144,6 +148,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       }
       x = end;
     }
+    if (!hasVisibleColumn) clearLocation();
     const xOf = (address) => (address >= from && address < from + size ? Number(((address - from) * BigInt(width)) / size) : -1);
     if (current != null && currentX < 0) currentX = xOf(current);
     if (currentX >= 0) {
@@ -183,7 +188,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       root.style.setProperty('--map-x', event.offsetX + 'px');
     } else delete root.dataset.location;
   });
-  root.addEventListener('pointerleave', () => { delete root.dataset.location; });
+  root.addEventListener('pointerleave', clearLocation);
   root.addEventListener('click', (event) => {
     const start = functionAtPointer(event);
     if (start != null) open(start);
@@ -195,6 +200,14 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     root,
     draw,
     invalidate,
+    resetFile() {
+      if (shownStarts) canvas.getContext?.('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+      columns = null;
+      shownStarts = null;
+      lit = null;
+      clearLocation();
+      invalidate();
+    },
     setVisible(visible) {
       if (root.hidden === !visible) return;
       root.hidden = !visible;
