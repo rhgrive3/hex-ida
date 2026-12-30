@@ -735,13 +735,12 @@ it('REG-WASM-PROBE: direct loader failure remains visible after validate is rest
   assert.match(status.error.message, /probe|bulk memory/i);
   assert.deepEqual(detail.error, status.error);
   assert.equal(bridge.getFallbackCount('hex_engine_init:bulk_memory_unsupported'), 1);
-  loader.recoverHexEngineAfterTrap();
+  bridge.recoverHexEngineAfterTrap();
   assert.ok(await bridgeInitAsync());
   assert.equal(bridgeGetLastError(), null);
 });
 
 it('REG-WASM-PROBE: explicit recovery clears a bridge-first failed validation', async t => {
-  const loader = await import('../js/core/hex-engine-wasm.js');
   const bridge = await import('../js/core/hex-engine-bridge.js');
   bridge.resetHexEngineForTest();
   t.after(bridge.resetHexEngineForTest);
@@ -749,7 +748,7 @@ it('REG-WASM-PROBE: explicit recovery clears a bridge-first failed validation', 
   assert.equal(await bridgeInitAsync(), null);
   assert.equal(bridgeGetLastError().message, 'bridge denied');
   validate.mock.restore();
-  loader.recoverHexEngineAfterTrap();
+  bridge.recoverHexEngineAfterTrap();
   assert.ok(await bridgeInitAsync());
   assert.equal(bridgeGetStatus().error, null);
 });
@@ -861,4 +860,160 @@ it('REG-WASM-STAGES: a synchronous winner survives a rejected pending stream', a
   assert.ok(sync && await loading === sync);
   assert.equal(bridge.getFallbackCount('hex_engine_init:stream_failed'), 0);
   assert.equal(bridgeGetLastError(), null);
+});
+
+it('REG-WASM-PROBE-CACHE: two concurrent rejected starts preserve one validation exception', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  t.after(bridge.resetHexEngineForTest);
+  const validate = t.mock.method(WebAssembly, 'validate', () => { throw new Error('validation blocked'); });
+  assert.deepEqual(await Promise.all([bridgeInitAsync(), bridgeInitAsync()]), [null, null]);
+  assert.equal(WebAssembly.validate, validate, 'the host method is restored before startup returns');
+  assert.equal(bridgeGetLastError().message, 'validation blocked');
+  assert.equal(bridgeGetStatus().failed, true);
+  assert.equal(validate.mock.callCount(), 1);
+  assert.equal(bridge.getFallbackCount('hex_engine_init:bulk_memory_unsupported'), 1);
+});
+
+it('REG-WASM-PROBE-CACHE: another init cannot silently retry a failed probe', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  t.after(bridge.resetHexEngineForTest);
+  const validate = t.mock.method(WebAssembly, 'validate', () => { throw new Error('blocked until recovery'); });
+  assert.equal(await bridgeInitAsync(), null);
+  validate.mock.restore();
+  assert.ok(await bridgeInitAsync() === null);
+  assert.equal(bridgeGetLastError().message, 'blocked until recovery');
+  assert.equal(bridge.getFallbackCount('hex_engine_init:bulk_memory_unsupported'), 1);
+});
+
+it('REG-WASM-PROBE-CACHE: explicit recovery before bridge observation resets a direct probe', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const loader = await import('../js/core/hex-engine-wasm.js');
+  bridge.resetHexEngineForTest();
+  t.after(bridge.resetHexEngineForTest);
+  const validate = t.mock.method(WebAssembly, 'validate', () => { throw new Error('direct denied'); });
+  assert.equal(loader.isWasmBulkMemorySupported(), false);
+  validate.mock.restore();
+  bridge.recoverHexEngineAfterTrap();
+  assert.ok(await bridgeInitAsync());
+  assert.equal(bridgeGetLastError(), null);
+});
+
+it('REG-WASM-CACHED-ERROR: a cached scan lookup keeps both stream and embedded causes', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  productionHttpLocation(t, bridge);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true }));
+  t.mock.method(WebAssembly, 'instantiateStreaming', async () => { throw new Error('stream denied'); });
+  globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+  assert.equal(await bridge.preloadHexEngineWasm(), null);
+  const error = bridgeGetLastError();
+  assert.equal(error.streamError.message, 'stream denied');
+  assert.equal(error.name, 'CompileError');
+  assert.equal(bridge.wasmCreateArm64ProgramScanSession({ totalWords: 1 }), null);
+  assert.deepEqual(bridgeGetLastError(), error);
+  assert.deepEqual(bridgeGetStatus().error, error);
+  assert.equal(bridge.getFallbackCount('hex_engine_init:loader_failed'), 1);
+});
+
+it('REG-WASM-CACHED-ERROR: a direct compile failure counts once on the first bridge observation', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  t.after(bridge.resetHexEngineForTest);
+  globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+  assert.equal(getHexEngineExports(), null);
+  for (let i = 0; i < 2; ++i) {
+    assert.equal(bridge.wasmCreateArm64ProgramScanSession({ totalWords: 1 }), null);
+    assert.equal(bridgeGetStatus().error.name, 'CompileError');
+    assert.equal(bridge.getFallbackCount('hex_engine_init:loader_failed'), 1);
+  }
+});
+
+const productionResponse = () => new Response(Buffer.from(HEX_ENGINE_WASM_BASE64, 'base64'),
+  { headers: { 'Content-Type': 'application/wasm' } });
+
+it('REG-WASM-STREAM-GENERATION: a valid pending stream replaces a synchronous compile failure', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  productionHttpLocation(t, bridge);
+  const gate = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', () => gate.promise);
+  globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+  const loading = bridge.preloadHexEngineWasm();
+  assert.equal(bridge.wasmCreateArm64ProgramScanSession({ totalWords: 1 }), null);
+  assert.equal(bridgeGetStatus().error.name, 'CompileError');
+  gate.resolve(productionResponse());
+  const ex = await loading;
+  assert.ok(ex && ex === getHexEngineExports());
+  assert.equal(bridgeGetStatus().source, 'streaming-fetch');
+  assert.equal(bridgeGetLastError(), null);
+  assert.equal(bridge.getFallbackCount('hex_engine_init:stream_failed'), 0);
+});
+
+for (const phase of ['fetch', 'instantiateStreaming']) {
+  it('REG-WASM-STREAM-GENERATION: recovery during ' + phase + ' cancels publication and fallback', async t => {
+    const bridge = await import('../js/core/hex-engine-bridge.js');
+    bridge.resetHexEngineForTest();
+    productionHttpLocation(t, bridge);
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const stream = WebAssembly.instantiateStreaming;
+    t.mock.method(globalThis, 'fetch', async () => {
+      if (phase === 'fetch') { entered.resolve(); await gate.promise; }
+      return productionResponse();
+    });
+    const instantiate = t.mock.method(WebAssembly, 'instantiateStreaming', async (...args) => {
+      if (phase === 'instantiateStreaming') { entered.resolve(); await gate.promise; }
+      return stream(...args);
+    });
+    const compile = t.mock.method(WebAssembly, 'compile');
+    const pending = bridge.preloadHexEngineWasm();
+    await entered.promise;
+    bridge.recoverHexEngineAfterTrap();
+    gate.resolve();
+    assert.ok(await pending === null);
+    assert.equal(instantiate.mock.callCount(), Number(phase === 'instantiateStreaming'));
+    assert.equal(compile.mock.callCount(), 0);
+    assert.equal(getHexEngineWasmModule(), null);
+    assert.equal(bridgeGetStatus().ready, false);
+    assert.equal(bridge.getFallbackCount('hex_engine_init:stream_failed'), 0);
+  });
+}
+
+it('REG-WASM-STREAM-GENERATION: the trap budget blocks preload until explicit recovery', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const loader = await import('../js/core/hex-engine-wasm.js');
+  bridge.resetHexEngineForTest();
+  productionHttpLocation(t, bridge);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => productionResponse());
+  for (let i = 0; i < 8; ++i) {
+    assert.ok(getHexEngineExports());
+    loader.invalidateHexEngineInstanceOnTrap();
+  }
+  assert.equal(bridgeGetLastError().name, 'WasmTrapRecoveryExhausted');
+  assert.ok(await bridge.preloadHexEngineWasm() === null);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(bridge.getFallbackCount('hex_engine_init:stream_failed'), 0);
+  bridge.recoverHexEngineAfterTrap();
+  assert.ok(await bridgeInitAsync());
+});
+
+it('REG-WASM-STREAM-GENERATION: cancellation cannot report the next generation’s error', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  productionHttpLocation(t, bridge);
+  const gate = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', () => gate.promise);
+  let staleNotifications = 0;
+  const pending = bridge.preloadHexEngineWasm('stale.wasm', { onDegraded() { ++staleNotifications; } });
+  bridge.recoverHexEngineAfterTrap();
+  globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+  assert.equal(bridge.wasmCreateArm64ProgramScanSession({ totalWords: 1 }), null);
+  const error = bridgeGetLastError();
+  assert.equal(error.name, 'CompileError');
+  gate.reject(new Error('cancelled fetch'));
+  assert.ok(await pending === null);
+  assert.equal(staleNotifications, 0);
+  assert.deepEqual(bridgeGetLastError(), error);
+  assert.equal(bridge.getFallbackCount('hex_engine_init:stream_failed'), 0);
 });

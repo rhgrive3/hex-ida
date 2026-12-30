@@ -1853,8 +1853,9 @@ function resolveFieldVerifierExports(opts) {
     recordFallback('field_access_verifier:no_bulk_memory');
     return { ex: null, detail: 'no-bulk-memory' };
   }
+  let ex;
   try {
-    const ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
+    ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
     if (
       // REG-WASM-FIELD-OWNER (tests/audit-9993-batch-report.test.mjs):
       // a second batch with trapped injected exports must make zero calls.
@@ -1876,8 +1877,11 @@ function resolveFieldVerifierExports(opts) {
       return { ex: null, detail: 'abi-mismatch' };
     }
     return { ex, detail: null };
-  } catch {
-    recordFallback('field_access_verifier:init_error');
+  } catch (error) {
+    // REG-WASM-VERIFIER-ABI (tests/audit-9993-batch-report.test.mjs):
+    // a trap reading the ABI version must retire that memory before a
+    // second batch can call the version export again.
+    recordBridgeFailure(ex, 'field_access_verifier:init_error', error);
     return { ex: null, detail: 'init-error' };
   }
 }

@@ -221,3 +221,26 @@ test('REG-WASM-FIELD-OWNER: a scratch teardown trap blocks the next field chunk'
   assert.equal(resets, 2);
   assert.deepEqual(batch.results.map(r => r.engine), ['wasm', 'none']);
 });
+
+test('REG-WASM-VERIFIER-ABI: a trapping ABI probe retires its memory before a second batch', async t => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const before = getFallbackCount('field_access_verifier:init_error');
+  let calls = 0;
+  const wasmExports = { ...shared, hex_field_verifier_abi_version() {
+    ++calls;
+    throw new WebAssembly.RuntimeError('ABI query trap');
+  } };
+  const run = () => verifyFieldAccessBatch([{}], null, null, { wasmExports, engine: 'wasm' });
+  assert.equal(run().detail, 'init-error');
+  assert.equal(run().engine, 'none');
+  assert.equal(calls, 1);
+  assert.equal(getFallbackCount('field_access_verifier:init_error'), before + 1);
+  assert.equal(isRetiredEngine(wasmExports), true);
+  assert.equal(isRetiredEngine(shared), true);
+  assert.equal(getHexEngineStatus().ready, false);
+  assert.ok(getHexEngineExports({ _engine: 'wasm' }) !== shared);
+});
