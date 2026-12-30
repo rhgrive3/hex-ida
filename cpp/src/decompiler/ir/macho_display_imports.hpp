@@ -468,6 +468,23 @@ class MachoDisplayImports {
     if (name == "__ZNSt3__119__thread_local_dataEv") return Cxx;
     if (name == "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm") return Cxx;
     if (name == "__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi") return Cxx;
+    // REG-DARWIN-MATH-CXX-IMPORTS (test_verified_macho_imports): standard
+    // libm/POSIX/Itanium C++ ABI/libc++ symbols with fixed LP64/AAPCS64 ABIs.
+    // D2 destructors of classes with virtual bases (ostream/iostream) and
+    // sret-returning overloads (to_string) are intentionally excluded.
+    if (name == "_log10" || name == "_ldexp" || name == "_expf" || name == "_powf" ||
+        name == "_atan2f" || name == "__exit" || name == "_exit") return System;
+    if (name == "___cxa_throw" || name == "___cxa_bad_typeid" ||
+        name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt13runtime_errorC2EPKc" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev" ||
+        name == "__ZNSt3__16localeD1Ev" ||
+        name == "__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev" ||
+        name == "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev" ||
+        name == "__ZNSt3__115__thread_structD1Ev" ||
+        name == "__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv" ||
+        name == "__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv" ||
+        name == "__ZNSt3__16chrono12steady_clock3nowEv" ||
+        name == "__ZNSt3__16chrono12system_clock11from_time_tEl") return Cxx;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||

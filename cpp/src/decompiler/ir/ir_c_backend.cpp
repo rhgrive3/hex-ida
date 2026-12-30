@@ -367,6 +367,11 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType string_append[] = {u64, u64, ptr};
   static constexpr CType string_grow[] = {i64, ptr};
   static constexpr CType hasher_combine[] = {u64, ptr};
+  static constexpr CType f64_one[] = {CType::f(64u)};
+  static constexpr CType f64_i32[] = {CType::f(64u), i32};
+  static constexpr CType f32_one[] = {CType::f(32u)};
+  static constexpr CType f32_two[] = {CType::f(32u), CType::f(32u)};
+  static constexpr CType cxa_throw_args[] = {ptr, cptr, ptr};
   if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
     name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
   // Forwarded-return validation sees the loader spelling. Expression
@@ -508,6 +513,28 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"__ZNSt3__119__thread_local_dataEv", {ptr, nullptr, 0}},
       {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", {i32, str_compare, 5}},
       {"__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", {i32, str_to_int, 3}},
+      // REG-DARWIN-MATH-CXX-IMPORTS: exact LP64/AAPCS64 prototypes for
+      // standard libm, POSIX exit, Itanium C++ ABI, and non-sret libc++ calls.
+      {"_log10", {CType::f(64u), f64_one, 1}},
+      {"_ldexp", {CType::f(64u), f64_i32, 2}},
+      {"_expf", {CType::f(32u), f32_one, 1}},
+      {"_powf", {CType::f(32u), f32_two, 2}},
+      {"_atan2f", {CType::f(32u), f32_two, 2}},
+      {"__exit", {CType::void_t(), &i32, 1}},
+      {"_exit", {CType::void_t(), &i32, 1}},
+      {"___cxa_throw", {CType::void_t(), cxa_throw_args, 3}},
+      {"___cxa_bad_typeid", {CType::void_t(), nullptr, 0}},
+      {"__ZNSt9bad_allocC1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt13runtime_errorC2EPKc", {CType::void_t(), symbol, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__16localeD1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", {CType::void_t(), objects, 1}},
+      {"__ZNSt3__115__thread_structD1Ev", {CType::void_t(), objects, 1}},
+      {"__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv", {CType::void_t(), compare, 1}},
+      {"__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", {CType::void_t(), compare, 1}},
+      {"__ZNSt3__16chrono12steady_clock3nowEv", {i64, nullptr, 0}},
+      {"__ZNSt3__16chrono12system_clock11from_time_tEl", {i64, &i64, 1}},
       {"_swift_getObjectType", {cptr, objects, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",
@@ -621,8 +648,12 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       if (context && (arg.reg_count != 1u || arg.regs[0].bank != hex::abi::RegBank::GP ||
                       arg.regs[0].index != 20u || arg.swift_role != hex::abi::SwiftParamRole::SWIFT_SELF))
         return nullptr;
+      const auto expected_class = context ? Class::SWIFT_SELF
+          : type.ptr_depth ? Class::POINTER
+          : type.kind == CTYPE_FLOAT ? Class::FP
+          : Class::INTEGER;
       if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate || arg.is_variadic_anonymous ||
-          arg.abi_class != (context ? Class::SWIFT_SELF : type.ptr_depth ? Class::POINTER : Class::INTEGER) ||
+          arg.abi_class != expected_class ||
           arg.bits != (type.ptr_depth ? 64u : type.width_bits)) return nullptr;
     }
     if (sig.ret_type.equals(CType::void_t()))

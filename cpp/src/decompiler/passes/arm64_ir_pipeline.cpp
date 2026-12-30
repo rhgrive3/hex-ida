@@ -857,6 +857,28 @@ bool resolve_known_library_call_proto(
         fixed("__ZNSt3__119__thread_local_dataEv", RET_PTR),
         fixed("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", RET_INT, PK_PTR, PK_SIZE, PK_SIZE, PK_PTR, PK_SIZE),
         fixed("__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", RET_INT, PK_PTR, PK_PTR, PK_INT),
+        // REG-DARWIN-MATH-CXX-IMPORTS (test_verified_macho_imports): standard
+        // libm, POSIX exit, Itanium C++ ABI, and non-sret libc++ imports.
+        fixed("_log10", RET_DOUBLE, PK_DOUBLE),
+        fixed("_ldexp", RET_DOUBLE, PK_DOUBLE, PK_INT),
+        fixed("_expf", RET_FLOAT, PK_FLOAT),
+        fixed("_powf", RET_FLOAT, PK_FLOAT, PK_FLOAT),
+        fixed("_atan2f", RET_FLOAT, PK_FLOAT, PK_FLOAT),
+        fixed("__exit", RET_VOID, PK_INT),
+        fixed("_exit", RET_VOID, PK_INT),
+        fixed("___cxa_throw", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("___cxa_bad_typeid", RET_VOID),
+        fixed("__ZNSt9bad_allocC1Ev", RET_VOID, PK_PTR),
+        fixed("__ZNSt13runtime_errorC2EPKc", RET_VOID, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__16localeD1Ev", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__115__thread_structD1Ev", RET_VOID, PK_PTR),
+        fixed("__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv", RET_VOID, PK_PTR),
+        fixed("__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", RET_VOID, PK_PTR),
+        fixed("__ZNSt3__16chrono12steady_clock3nowEv", RET_LONG),
+        fixed("__ZNSt3__16chrono12system_clock11from_time_tEl", RET_LONG, PK_LONG),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
         // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
         // is two GP words. Mutating methods take an additional inout
