@@ -13,7 +13,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, noteButton, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
@@ -5584,12 +5584,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     content.replaceChildren(mode);
   };
 
+  /** Repeats a read that the background index overtook, a few times. */
+  const currentRead = async (signal, read) => {
+    for (let attempt = 1; ; attempt++) {
+      try { return await read(); } catch (error) {
+        const stale = error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'analysis-snapshot-stale';
+        if (!stale || attempt >= 6 || signal.aborted) throw error;
+        await new Promise(resolve => setTimeout(resolve, 60 * attempt)); // clock-ok: let the publication settle
+      }
+    }
+  };
+
   const renderFlowTab = async () => {
     const tabSignal = tabRenderScope.spawn('render-flow');
     if (app.analysisQueries) {
       try {
-        const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
-        const res = await app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        // REG-FLOW-STALE (tests/ui/function-overview.browser.mjs): opening the
+        // flow of sub_61F2C while its file was still being indexed ended on
+        // "Snapshot became stale during query". Read it again, as pseudo-C does.
+        const res = await currentRead(tabSignal, async () => {
+          const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
+          return app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        });
         if (!viewCurrent() || tabSignal.aborted) return;
         const canonical = res.completeness !== 'unsupported' && !!res.value;
         if (!canonical && !rowMapper().supported) {
@@ -5759,7 +5775,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.replaceChildren(emptyState(text('このアーキテクチャのCFG表示は未対応です', 'CFG view is unavailable for this architecture'), text('このファイルの命令の長さが固定ではないため、図を正しく描けません。表示を止めています。', 'This view is disabled rather than assuming fixed four-byte instruction rows.')));
       return;
     }
-    const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+    const res = await currentRead(tabSignal, () => app.analyzeFunctionAt(addr, { signal: tabSignal }));
     if (!viewCurrent() || tabSignal.aborted) return;
     if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
     renderFlow(res);
@@ -6151,7 +6167,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const legend = graphLegend('call');
       const graphWrap = renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') });
       try {
-        shell.append(listsGrid, origin.root, callsActions, graphWrap, legend);
+        const side = h('div', 'ui-call-side');
+        side.append(listsGrid, origin.root);
+        shell.append(side, callsActions, graphWrap, legend);
         if (previewHint) shell.prepend(previewHint);
         // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): even the DOM
         // swap can fail. Keep the previous wrappers tracked until it commits.
@@ -6313,10 +6331,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     custom.maxLength = 384;
     custom.placeholder = '0x22, -3';
     custom.setAttribute('aria-label', text('試す整数引数', 'Integer arguments to test'));
-    const help = h('p', null, text(
-      '1行につき整数を最大4個、最大4行。10進数または0x付き16進数を指定できます。空欄なら既定値、単発の観測は先頭行を使います。',
-      'Up to four integer arguments per line and four lines. Enter decimal or 0x hexadecimal. Leave blank for defaults. Local observation uses the first line.',
-    ));
+    const help = h('p', 'ui-runtime-help', text('1行に最大4個、4行まで', 'Up to four per line, four lines'));
+    help.append(noteButton(text(
+      '10進数か、0x を付けた16進数で書きます。空欄なら既定値を使います。「実行記録」は1行目の値で動かします。',
+      'Write decimal numbers, or hexadecimal with 0x. Leave blank for defaults. The execution trace uses the first line.',
+    ), { label:text('入力の書き方', 'How to write the inputs') }));
     const readArguments = host => {
       const inputs = parseRuntimeInputs(custom.value);
       if (inputs === null) host.replaceChildren(errorState(

@@ -807,9 +807,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-screen[data-screen="function"] .ui-card-body > .ui-list-row + .ui-list-row::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px; background: var(--nt-hair); }
 
 /* call graph: the lists beside it, the drawing without a frame */
-.app .ui-calls .ui-call-summary { gap: 0; } .app .ui-calls .ui-call-summary .ui-card { padding: 14px 14px 6px; }
-.app .ui-calls .ui-list-row { min-height: 26px; padding: 2px 8px; } .app .ui-calls .ui-list { border-radius: 9px; }
-.app .ui-calls .graphwrap { border: 0; border-radius: 0; background: var(--nt-pane); } .app .graph-tools { border: 0; background: transparent; }
+.app .graph-tools { border: 0; background: transparent; }
 .app .graph-tools .tb-btn { min-width: 30px; min-height: 26px; height: 26px; padding: 0 8px; border: 0; border-radius: 6px; background: var(--nt-fill-2); color: var(--nt-label); font-size: 12px; font-weight: 400; box-shadow: none; }
 .app .graph-legend { border: 0; background: transparent; font-size: 11px; color: var(--nt-label-2); }
 .app .ui-call-paths { border: 0; background: transparent; } .app .ui-call-paths summary { min-height: 32px; font-size: 13px; }
@@ -846,10 +844,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-investigate-hero .ui-goal-suggestions { width: 100%; max-width: none; }
 .app .ui-screen-body > :is(.ui-list, .ui-faq) + .ui-card { margin-top: 22px !important; }
 .app .ui-shortcuts-card > .ui-card-body { margin: 0; padding: 0; }
-.app .ui-calls { padding-right: 14px; }
-.app .ui-calls .ui-list > .ui-list-row { position: relative; }
 .app .ui-screen[data-screen="function"] .ui-card > .ui-card-body { margin-top: 0; }
-@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) { .app .ui-calls .graphwrap { height: calc(var(--ui-visual-height) - 230px); min-height: 320px; max-height: none; } }
 
 /* one header row for a function on every width */
 .app .ui-screen > .ui-screen-head.ui-workspace-head { display: flex; flex-flow: row nowrap; align-items: center; }
@@ -1082,7 +1077,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   .nt-detail { padding: 22px 24px; }
 }
 .app .ui-screen[data-screen="finding"] .ui-card > .ui-card-title { padding: 0; font: 700 20px/1.35 var(--ui-sans); color: var(--nt-label); }
-@media (max-width: 743.98px) { .app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-body { padding-inline: 14px; } }
 
 /* ── one strong blue ──────────────────────────────────────────────────────
    A Mac draws the selection in the accent colour only in the list that has the

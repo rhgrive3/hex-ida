@@ -235,8 +235,12 @@ test('duplicate assembly and Xrefs entry points are gone from the function scree
 test('the 呼び出し tab shows the callers and callees lists before the graph', () => {
   const base = read('js/ui/product-base.js');
   const body = base.slice(base.indexOf('const renderCalls = async () => {'), base.indexOf('const renderEvidence = (res) => {'));
-  const appendAt = body.indexOf('shell.append(listsGrid, origin.root, callsActions, graphWrap, legend)');
-  assert.ok(appendAt > 0, 'lists first, then entry paths, depth controls and graph');
+  // The lists and the entry paths share one box since the drawing fills the
+  // window (REG-FUNCTION-FRAME, function-overview.browser.mjs): they scroll beside it. The
+  // reading order is unchanged.
+  assert.ok(body.indexOf('side.append(listsGrid, origin.root)') > 0, 'lists first, then entry paths');
+  const appendAt = body.indexOf('shell.append(side, callsActions, graphWrap, legend)');
+  assert.ok(appendAt > 0, 'then depth controls and graph');
   assert.ok(body.indexOf('disposeGraphWraps();') > appendAt, 'the visible graph stays live throughout construction');
   assert.equal((body.match(/shell\.append\(/g) || []).length, 1, 'one append, in reading order');
   assert.doesNotMatch(body, /すべての参照元 \(Xrefs\)|どこから来る？/);

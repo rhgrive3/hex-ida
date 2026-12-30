@@ -7,6 +7,10 @@
  * text. It is one page now, which stands before the classification is ready.
  * REG-OVERVIEW-CALLER-SITE: _main+0x48 calls _apply_damage, and the overview
  * named no caller.
+ * REG-FLOW-STALE: opening the flow while the index moves ended on "Snapshot
+ * became stale during query".
+ * REG-FUNCTION-FRAME: the drawing of the flow and of the calls was
+ * `100dvh - 230px` high and put its legend and lists under the function map.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -91,6 +95,31 @@ for (const [name, width, height, colorScheme] of [['iPad', 1180, 820, 'light'], 
   await check(`${name}: a caller known by its call opens there`, async () => {
     await page.locator('.ui-related button.ui-list-row').filter({ hasText:'_main+0x48' }).click();
     await page.waitForFunction(() => /\/code\/4294968616/.test(location.hash));
+  });
+  await check(`${name}: REG-FLOW-STALE: the flow is read again when the index overtook it`, async () => {
+    await page.evaluate(() => {
+      const queries = window.__app.analysisQueries, real = queries.cfg;
+      window.__cfgReads = 0;
+      queries.cfg = function moved(...args) {
+        if (window.__cfgReads++ < 2) throw Object.assign(new Error('Snapshot became stale during query'), { name:'AnalysisSnapshotStaleError' });
+        delete queries.cfg;
+        return real.apply(queries, args);
+      };
+    });
+    await page.evaluate(a => window.__hexUi.router.navigate(`/function/${a}/flow`), damage);
+    await page.locator('.ui-graph-shell .g-node').first().waitFor();
+    assert.equal(await page.evaluate(() => window.__cfgReads), 3);
+  });
+  if (width > 743) for (const tab of ['flow', 'calls']) await check(`${name}: REG-FUNCTION-FRAME: ${tab} fills the window above the function map`, async () => {
+    await page.evaluate(([a, tab]) => window.__hexUi.router.navigate(`/function/${a}/${tab}`), [damage, tab]);
+    await page.locator('.ui-graph-shell .g-node').first().waitFor();
+    const seen = await page.evaluate(() => {
+      const box = q => document.querySelector(q).getBoundingClientRect();
+      const host = box('.ui-route-host');
+      return { host:host.bottom, shell:box('.ui-graph-shell').bottom, map:document.querySelector('.ui-file-map')?.getClientRects().length ? box('.ui-file-map').top : innerHeight, legend:box('.graph-legend').bottom, tools:box('.graph-tools').bottom, graph:box('.graphwrap'), overflow:document.documentElement.scrollHeight - innerHeight };
+    });
+    assert.ok(seen.shell <= seen.map + 1 && seen.shell >= seen.map - 2, JSON.stringify(seen));
+    assert.ok(seen.legend <= seen.shell + 1 && seen.tools <= seen.legend && seen.graph.height > 300 && seen.overflow <= 0, JSON.stringify(seen));
   });
   await check(`${name}: a function that uses and calls nothing says so in words`, async () => {
     const add = await address('_square');
