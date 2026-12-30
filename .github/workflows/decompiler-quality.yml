@@ -21,7 +21,7 @@ on:
       - 'benchmarks/public/codefuse-arm64/**'
       - '.github/workflows/decompiler-quality.yml'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
     paths:
       - 'cpp/**'
       - 'tools/decompiler/**'
