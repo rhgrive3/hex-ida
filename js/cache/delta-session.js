@@ -895,8 +895,12 @@ export class BookmarkStore {
     return had;
   }
 
+  validateRestore(items) {
+    return Array.isArray(items) ? items.slice(-this._maxEntries).map(hydrateBookmark) : [];
+  }
+
   restore(items, { silent = false } = {}) {
-    const entries = Array.isArray(items) ? items.slice(-this._maxEntries).map(hydrateBookmark) : [];
+    const entries = this.validateRestore(items);
     this.items.clear();
     for (const hydrated of entries) {
       if (!hydrated) continue;

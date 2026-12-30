@@ -695,6 +695,8 @@ export function menu(items, x, y, anchor = null, { wrapLabels = false } = {}) {
   backdrop.addEventListener('click', () => closeMenu());
   armMenuDismiss(entry);
   requestAnimationFrame(() => {
+    // REG-SHELL-INTERACTIONS (tests/ui/design-refresh.browser.mjs): End can
+    // focus the last item before this frame. Preserve that keyboard choice.
     if (openMenu !== entry || !m.isConnected || containsNode(m, document.activeElement)) return;
     const first = m.querySelector('button:not([disabled])');
     if (first) first.focus({ preventScroll: true });
