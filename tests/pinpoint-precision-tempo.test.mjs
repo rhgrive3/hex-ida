@@ -978,3 +978,21 @@ test('REG-PIN-DRAFT-BUFFER: views from another realm also receive private storag
   assert.equal(result.top.type.layout.buffer, result.top.type.backing);
   assert.ok(result.top.type.backing instanceof ArrayBuffer);
 });
+
+test('#10273: pre-cancelled field lookup retains the name but never starts verification', async () => {
+  let calls = 0;
+  const unexpected = async () => { calls++; };
+  const options = {
+    goal: goalFromPreset('score'), fields: reviewScoreFields(),
+    isCancelled: () => true, analyze: unexpected, scanAccess: unexpected,
+    verifyAccessorsBatch: unexpected, verifyFieldDeep: unexpected,
+  };
+  const result = await pinpointField(options);
+  assert.equal(result.top?.field.name, '_highscore');
+  assert.equal(result.checked, 0);
+  assert.equal(result.cancelled, true);
+  const aborted = await pinpointField({ ...options, signal: AbortSignal.abort() });
+  assert.equal(aborted.top, null);
+  assert.equal(aborted.cancelled, true);
+  assert.equal(calls, 0);
+});

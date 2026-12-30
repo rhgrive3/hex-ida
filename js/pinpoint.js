@@ -1030,14 +1030,21 @@ async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
     deadline.expire();
     controller.abort(TOTAL_REASON);
   };
+  let callerStopped = false;
   const cancelled = () => {
     if (!signal.aborted && deadline.expired) expire();
-    return signal.aborted || !!opts.isCancelled?.();
+    return signal.aborted || (callerStopped ||= !!opts.isCancelled?.());
   };
   const empty = { goal: opts.goal, kind, verdict: VERDICT.NONE, top: null, candidates: [], checked: 0, changeSites: [] };
   let onAbort;
   try {
-    if (cancelled()) return deadline.expired ? exhausted(empty, deadline) : { ...empty, cancelled: true };
+    // #10273 (tests/run.js, pinpoint-precision-tempo.test.mjs): a stopped
+    // field search may return a name already in memory. Keep the stop
+    // latched for verification. Signals and expired deadlines stop all work.
+    if (cancelled()) {
+      if (deadline.expired) return exhausted(empty, deadline);
+      if (signal.aborted || kind !== 'field') return { ...empty, cancelled: true };
+    }
     const stop = new Promise(resolve => {
       // Let cooperative stages return their completed evidence first. A custom
       // startup/read/verification hook can ignore abort and never settle.
