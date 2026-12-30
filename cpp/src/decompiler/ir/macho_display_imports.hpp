@@ -688,7 +688,7 @@ class MachoDisplayImports {
 
   static bool replaceable_operator(StringView name) {
     return name == "__ZdlPv" || name == "__ZdaPv" || name == "__Znwm" ||
-           name == "__Znam" || name == "__ZdlPvm";
+           name == "__Znam" || name == "__ZdlPvm" || name == "__ZdlPvmSt11align_val_t";
   }
 
   static bool allowed_weak_import(StringView name) {
@@ -718,10 +718,12 @@ class MachoDisplayImports {
         name == "_atan2f" || name == "__exit" || name == "_exit" || name == "_signal" ||
         name == "_arc4random" || name == "_arc4random_buf" || name == "_arc4random_uniform" ||
         name == "_pthread_mutex_lock" || name == "_pthread_mutex_unlock" ||
+        name == "_pthread_mutex_trylock" || name == "_pthread_mutex_destroy" ||
         name == "_os_unfair_lock_lock" || name == "_os_unfair_lock_unlock" ||
         name == "_memset_pattern16") return System;
     if (name == "___cxa_throw" || name == "___cxa_bad_typeid" ||
-        name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt13runtime_errorC2EPKc" ||
+        name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt20bad_array_new_lengthC1Ev" ||
+        name == "__ZNSt13runtime_errorC2EPKc" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev" ||
         name == "__ZNSt3__16localeD1Ev" ||
         name == "__ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev" ||

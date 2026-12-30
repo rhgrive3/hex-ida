@@ -1412,6 +1412,53 @@ static void test_pac_hint_effects_and_bcond_tail_contract() {
   CHECK(!reads[1].proven_gp_contract);
 }
 
+void test_transitive_noreturn_bl_stops_fallthrough() {
+  // Helper at kHelper calls a known noreturn import (kThrow) and never returns.
+  // Callee at kCallee calls kHelper via BL on its cold path; immediately after
+  // the BL sits a non-AAPCS64 next-function prologue reading X20. Transitive
+  // noreturn propagation must prevent fallthrough into that prologue.
+  constexpr uint64_t kThrow = 0x10004000u;
+  constexpr uint64_t kHelper = 0x10001000u;
+  constexpr uint64_t kCallee = 0x10002000u;
+  auto enc_bl = [](uint64_t pc, uint64_t target) -> uint32_t {
+    const int64_t delta = static_cast<int64_t>(target - pc) >> 2;
+    return 0x94000000u | (static_cast<uint32_t>(delta) & 0x03FFFFFFu);
+  };
+  const uint32_t helper[] = {
+      0xAA0003E0u,               // mov x0, x0 (reads x0)
+      enc_bl(kHelper + 4u, kThrow),
+      0xD4200020u,               // brk #1
+  };
+  const uint32_t callee[] = {
+      0xB4000060u,               // cbz x0, +12 (kCallee + 12)
+      0xAA0003E0u,               // mov x0, x0
+      0xD65F03C0u,               // ret
+      enc_bl(kCallee + 12u, kHelper),
+      0xAA1403E0u,               // mov x0, x20 (adjacent function prologue; unreachable!)
+      0xD65F03C0u,               // ret
+  };
+  const Arm64CodeRegion regions[] = {
+      {kHelper, helper, 3u},
+      {kCallee, callee, 6u},
+  };
+  const Arm64KnownCallee known[] = {
+      {kThrow, 1ULL, 0ULL, true}, // noreturn void(void*)
+  };
+  const uint64_t query[2] = {kHelper, kCallee};
+  Arm64CalleeReads reads[2]{};
+  std::vector<uint8_t> buf(4u * 1024u * 1024u);
+  hex::Arena arena;
+  arena.init_fixed(buf.data(), buf.size());
+  CHECK(analyze_arm64_callee_reads(arena, regions, 2u, query, 2u, reads,
+                                   nullptr, 0u, nullptr, known, 1u) == HEX_OK);
+  CHECK(reads[0].proven_gp_contract);
+  CHECK(reads[0].proven_gp_argc == 1u);
+  CHECK(!reads[0].proven_gp_returns_x0);
+  CHECK(reads[1].proven_gp_contract);
+  CHECK(reads[1].proven_gp_argc == 1u);
+  CHECK(!reads[1].stack);
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1434,6 +1481,7 @@ int main() {
   test_x0_ret_lattice_propagation();
   test_post_index_writeback_and_named_noreturn();
   test_pac_hint_effects_and_bcond_tail_contract();
+  test_transitive_noreturn_bl_stops_fallthrough();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

@@ -924,6 +924,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         }
       }
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
+      if (d.kind == DEC_BL) {
+        if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
+          if (k->noreturn) break;
+          continue;
+        }
+        const uint32_t n = node_for(c, d.target_addr);
+        if (n == UINT32_MAX) return false;
+        if (c.nodes[n].sp_exit == kNoExit) break;
+        continue;
+      }
       const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
       if (!jump && !is_cond_branch(d.kind)) continue;
       if (jump && find_known(c, d.target_addr)) break;
@@ -1002,6 +1012,10 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
         c.edges[c.edge_count++] = Edge{n, self};
         bw.apply_callee(s, c.nodes[n]);
+        if (c.nodes[n].sp_exit == kNoExit) {
+          bw.leaders[l].returns = true;
+          break;
+        }
         continue;
       }
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
