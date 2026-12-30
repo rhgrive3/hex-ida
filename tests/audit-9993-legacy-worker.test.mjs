@@ -512,6 +512,25 @@ test('REG-PLATFORM-OWNER: rollback needs the exact staged request, even at a reu
   assert.equal((await send(chunk(5, 1))).result.bytes[11], 0x11);
 });
 
+for (const when of ['before', 'after']) test('REG-PLATFORM-COMMIT: epoch-only commit ' + when + ' acknowledgment preserves the rollback snapshot', async t => {
+  const replies = new Map();
+  const scope = await platformScope(t, data => replies.set(data.id, data));
+  const send = async data => { await scope.onmessage({ data }); return replies.get(data.id); };
+  assert.equal((await send({ t:'open', id:1, epoch:1, file:listingElf(0x11) })).t, 'ok');
+  assert.equal((await send({ t:'open', id:2, epoch:2, transactional:true, file:listingElf(0x22) })).t, 'ok');
+  const commit = { t:'cancel', epoch:2, openOutcome:'commit' };
+  if (when === 'before') await send(commit);
+  const ack = await send({ ...commit, id:3, openRequestId:2 });
+  assert.equal(ack.t, 'ok', ack.error);
+  assert.equal(ack.result.openRequestId, 2);
+  if (when === 'after') await send(commit);
+  assert.equal((await send(chunk(4, 2))).result.bytes[11], 0x22);
+  await send({ t:'cancel', epoch:2, openOutcome:'rollback', openRequestId:2 });
+  const restored = await send(chunk(5, 1));
+  assert.equal(restored.t, 'ok', restored.error);
+  assert.equal(restored.result.bytes[11], 0x11);
+});
+
 test('REG-LEGACY-OWNER: epoch-2 rollback for id 12 cannot restore 0x11 over confirmed id 13', async () => {
   const { request, send } = worker();
   await request(open(11, 1, '\x11'));

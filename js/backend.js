@@ -2869,9 +2869,10 @@ export class Backend {
     }
     const storeError = failure => {
       const prior = this.cache.get(job.key);
-      // REG-HEX-MERGE (tests/audit-9993-backend.test.mjs): after a retry
-      // returned nop, a failed bytes-only read cannot erase its listing.
-      if (!job.dispatchedWantAsm && (prior?.mn || prior?.bytes?.length)) return;
+      // REG-DECODE-MERGE and REG-HEX-MERGE (tests/audit-9993-backend.test.mjs):
+      // once fetchChunk caches nop, a late decode or hex failure must
+      // preserve the listing. A failed hex read also keeps existing bytes.
+      if (prior?.mn || (!job.dispatchedWantAsm && prior?.bytes?.length)) return;
       this.cache.set(job.key, { bytes:prior?.bytes ?? new Uint8Array(0), rows:prior?.rows ?? 0,
         missingBytes:job.dispatchedWantAsm && !prior?.bytes?.length,
         mn:null, ops:null, error:failure.message || String(failure) });

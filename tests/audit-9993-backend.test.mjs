@@ -830,6 +830,28 @@ for (const order of ['before', 'after', 'both']) for (const event of ['fatal', '
   });
 }
 
+test('REG-DECODE-MERGE: a late visible decode failure preserves a concurrent successful listing', async t => {
+  const { b, legacy } = fixture(t);
+  const chunks = () => legacy.sent.filter(m => m.t === 'chunk');
+  const paint = () => b.request('text', 0, true);
+  paint();
+  const fetch = b.fetchChunk('text', 0, true);
+  assert.deepEqual(chunks().map(m => m.wantAsm), [true,true]);
+  const bytes = Uint8Array.of(0x1f,0x20,0x03,0xd5);
+  legacy.reply(chunks()[1], { bytes, rows:1, mn:'nop', ops:'' });
+  const listing = await fetch;
+  assert.deepEqual(listing.mn, ['nop']);
+  b.onChunk = paint;
+  legacy.fail(chunks()[0], 'decoder offline');
+  await tick();
+  assert.equal(b.peek('text', 0, true), listing);
+  assert.equal(b.peek('text', 0, false).error, undefined);
+  assert.deepEqual(listing.bytes, bytes);
+  paint();
+  assert.equal(chunks().length, 2);
+  assert.equal(b.inflight.size, 0);
+});
+
 for (const queued of [false,true]) for (const failed of [false,true]) {
   test('REG-HEX-MERGE: late ' + (queued ? 'queued' : 'explicit') + ' hex ' + (failed ? 'failure' : 'reply') + ' keeps the successful decode', async t => {
     const { b, legacy } = fixture(t);

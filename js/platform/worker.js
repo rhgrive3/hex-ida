@@ -193,8 +193,12 @@ self.onmessage = async (event) => {
     }
     return;
   }
-  if (msg.t === 'cancel' && msg.openOutcome === 'commit' && msg.openRequestId != null) {
+  if (msg.t === 'cancel' && msg.openOutcome === 'commit') {
     const { id, epoch, openRequestId } = msg;
+    // REG-PLATFORM-COMMIT (tests/audit-9993-legacy-worker.test.mjs):
+    // an epoch-2 commit without an owner must leave id 2's 0x22 stage
+    // able to roll back to 0x11, even after acknowledgment.
+    if (openRequestId == null) return;
     if (epoch !== currentEpoch || stagedOpen?.epoch !== epoch || stagedOpen.id !== openRequestId) {
       post({ t:'err', id, epoch, error:'Staged open no longer belongs to this request.' });
       return;
@@ -214,12 +218,8 @@ self.onmessage = async (event) => {
       const owner = stagedOpen ?? latestOpen;
       if (msg.openRequestId == null || owner?.id !== msg.openRequestId ||
           owner.epoch !== msg.epoch || currentEpoch !== msg.epoch || owner.transactional === false) return;
-    }
-    if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
-      if (stagedOpen && currentEpoch === msg.epoch && msg.epoch === stagedOpen.epoch) {
-        settleStagedOpen(msg.openOutcome === 'commit');
-      }
-      if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+      if (stagedOpen) settleStagedOpen(false);
+      currentEpoch = committedEpoch;
     }
     for (const entry of scheduled) {
       if (cancellationMatches(msg, entry)) entry.cancelled = true;
