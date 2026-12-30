@@ -1053,8 +1053,6 @@
 .ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
 .ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }
 
-}
-
 /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): an inferred name
    reads as a remark on the symbol, never as the symbol: smaller, in the note
    colour, and always behind the word 推定. */
