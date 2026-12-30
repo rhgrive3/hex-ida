@@ -197,7 +197,33 @@ test('N1-3: protectedRuntime error responses include CORS headers and cancel non
     decodeBase64URL(RUNTIME_BUILD.signingKey),
   );
 
-  // 4. 503 runtime-unavailable + body cancellation
+  // 4a. 503 runtime-unavailable when RUNTIME_BOOTSTRAP binding is missing
+  const rNoBinding = await worker.fetch(new Request(`${workerOrigin}/_runtime/${buildId}`, {
+    headers: { origin, authorization: `Bearer ${validToken}` },
+  }), {});
+  assert.equal(rNoBinding.status, 503);
+  assert.equal(rNoBinding.headers.get('access-control-allow-origin'), origin);
+  assert.equal(rNoBinding.headers.get('vary'), 'Origin');
+
+  const clientKeys = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const clientPublicKey = await crypto.subtle.exportKey('jwk', clientKeys.publicKey);
+  const rBootNoBinding = await worker.fetch(new Request(`${workerOrigin}/runtime/bootstrap`, {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      buildId,
+      clientPublicKey,
+      loaderVersion: '2.0.1',
+      nonce: 'nonce-bootstrap-123456',
+      requestId: 'req-bootstrap-no-binding',
+      sessionIdentity: 'session-bootstrap-test',
+    }),
+  }), {});
+  assert.equal(rBootNoBinding.status, 503);
+  assert.equal(rBootNoBinding.headers.get('access-control-allow-origin'), origin);
+  assert.equal(rBootNoBinding.headers.get('vary'), 'Origin');
+
+  // 4b. 503 runtime-unavailable + body cancellation on non-ok ASSETS.fetch
   let cancelled503 = false;
   const env503 = {
     ASSETS: {
@@ -208,6 +234,10 @@ test('N1-3: protectedRuntime error responses include CORS headers and cancel non
           body: { async cancel() { cancelled503 = true; } },
         };
       },
+    },
+    RUNTIME_BOOTSTRAP: {
+      idFromName: () => 'id',
+      get: () => ({ async consume() { return { ok: true }; }, async releaseConsume() {} }),
     },
   };
   const r503 = await worker.fetch(new Request(`${workerOrigin}/_runtime/${buildId}`, {
