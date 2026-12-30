@@ -5,7 +5,6 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { typeBeforeEdit } from './project/edit-history.js';
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, persistPrefFields, fileIntegrityDiagnostics } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
@@ -41,7 +40,7 @@ import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
-import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
+import { NoteStore, typeBeforeEdit, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
 import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';

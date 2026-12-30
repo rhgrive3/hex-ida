@@ -1,12 +1,6 @@
 // @ts-check
-// Both the history picker and one-step Undo must use the same ordering.
-export function typeBeforeEdit(edit, type, revision) {
-  if (!type) return false;
-  if (!edit) return true;
-  if (typeof type._seq === 'number' && typeof edit._seq === 'number') return type._seq >= edit._seq;
-  if (edit._typeTxRevisionAtRecord != null && typeof revision === 'number') return revision > edit._typeTxRevisionAtRecord;
-  return Number(type.committedAt ?? type.startedAt ?? 0) > Number(edit._ts ?? 0);
-}
+import { typeBeforeEdit } from '../names.js';
+export { typeBeforeEdit };
 
 export function captureEditHistory(app) {
   const tx = app.v6?.typeTx, normal = app._undoStack || [];

@@ -1,4 +1,3 @@
-import { folderName, folderFields } from './bookmark-folders.js';
 /*
  * Lightweight Delta Session Persistence & BookmarkStore Core.
  *
@@ -9,6 +8,7 @@ import { folderName, folderFields } from './bookmark-folders.js';
  * Never persists raw binary bytes or derived analysis caches.
  */
 
+import { folderName, folderFields } from '../project/limits.js';
 import { idbRequest, txDone } from './analysis-cache.js';
 import {
   MAX_COMMENT_LENGTH, MAX_NAME_LENGTH, MAX_TYPE_LENGTH, ProjectFormatError, validatePatchEntries,

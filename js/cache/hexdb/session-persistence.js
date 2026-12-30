@@ -19,7 +19,7 @@
  * - Enforces 512 KiB UTF-8 payload cap before `hexdb.put()`.
  */
 
-import { folderFields } from '../bookmark-folders.js';
+import { folderFields } from '../../project/limits.js';
 import { EMPTY_NOTES } from '../../names.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 

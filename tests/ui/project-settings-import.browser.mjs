@@ -47,6 +47,14 @@ function serveSource(request, response) {
 async function verifyNamedHistory(browser, url, pinChecks = false) {
   const ctx=await browser.newContext({viewport:{width:390,height:844},locale:'en-US'});
   const p=await ctx.newPage();
+  // These are on-demand panel modules, not prerequisites for opening a file or
+  // recording an ordinary edit. Observe actual script requests, not the SW cache.
+  const historyScripts = new Set(['/js/project/edit-history.js','/js/project/named-versions.js','/js/ui/project-history.js']);
+  const requested = new Set();
+  p.on('request', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (req.resourceType() === 'script' && historyScripts.has(pathname)) requested.add(pathname);
+  });
   const sheet=()=>p.locator('.sheet:not(.parked)').last();
   const open=async (different=false) => {
     await p.waitForFunction(()=>!!window.__app);
@@ -76,6 +84,7 @@ async function verifyNamedHistory(browser, url, pinChecks = false) {
       const a=window.__app;a.setTextSize('s');
       a.bookmarks.toggle(0x100000490n,{name:'toy',folder:'Saved folder'});
     });
+    assert.deepEqual([...requested], [], 'history panel code loaded before first use');
     // A slow first open must not overlay a different screen after the user leaves.
     let resume;
     const suspended = new Promise(resolve => { resume = resolve; });
@@ -94,6 +103,7 @@ async function verifyNamedHistory(browser, url, pinChecks = false) {
       await new Promise(requestAnimationFrame);
     });
     await p.unroute(historyModule);
+    assert.deepEqual([...requested].sort(), [...historyScripts].sort(), 'first use loads the history panel and both data modules');
     assert.equal(await sheet().getByRole('textbox',{name:'Snapshot name'}).count(),0);
     await show();await sheet().getByRole('textbox',{name:'Snapshot name'}).fill('Before edit');
     const pinnedMessage='Cannot save or restore a snapshot while a type is pinned. Your current edits have not changed.';
