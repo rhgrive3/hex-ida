@@ -310,7 +310,16 @@ function rttiUnreadablePointerAbi(addr,reason,pointerBytes=null){
 }
 
 async function resolveVtablePointer(raw,address,opts,pointerBytes=8){
-  if(raw===0n)return{raw,addr:0n,binding:null,unresolved:false};
+  if(raw===0n){
+    // REG-ELF-RELOCATED-DATA (tests/loader-elf-relocated-data.test.mjs): a RELA
+    // image stores 0 in every vtable word; the relocation holds the function.
+    // Without a relocation at this address the word really is null.
+    let relocated=null;
+    if(typeof opts.resolvePointer==='function'){
+      try{relocated=normalizeResolvedPointer(await opts.resolvePointer(raw,{address,pointerFormat:opts.pointerFormat??null,imageBase:null}),raw);}catch{relocated=null;}
+    }
+    return relocated&&!relocated.unresolved?relocated:{raw,addr:0n,binding:null,unresolved:false};
+  }
   // dyld chained-pointer formats describe 64-bit pointer encodings; an ILP32
   // vtable must not be decoded through them.
   if(pointerBytes===4&&opts.pointerFormat!=null)return{raw,addr:null,binding:null,unresolved:true,reason:'ilp32-chained-pointer-format-unsupported'};
@@ -360,6 +369,11 @@ export async function readVtable(read,vtableAddr,symbols,maxSlots=64,opts={}){
   for(let i=2;i<slotLimit+2&&(i+1)*pointerBytes<=bytes.length;i++){
     const raw=wordAt(i*pointerBytes);
     let directName=null,directNameChecked=false;
+    const resolved=await resolveVtablePointer(raw,BigInt(vtableAddr)+BigInt(i*pointerBytes),opts||{},pointerBytes);
+    const addr=resolved.addr;
+    // A relocated or bound word is a pointer whatever its file bytes say.
+    const isPointer=typeof opts?.resolvePointer==='function'&&!resolved.unresolved&&(resolved.binding!=null||(addr!=null&&addr!==raw));
+    const word=isPointer&&addr!=null?addr:raw;
     // Structural vtable end detection (when not running in exact slotCount mode, and not an encoded pointer format):
     if(!isExactMode && pointerFormat==null){
       const signedWord=BigInt.asIntN(pointerBytes*8,raw);
@@ -368,26 +382,26 @@ export async function readVtable(read,vtableAddr,symbols,maxSlots=64,opts={}){
       // negative word alone is not proof: on ILP32 (and in high address
       // ranges) it can be a real code pointer. Stop only when the next word is
       // a typeinfo symbol, or when the word is known not to be code.
-      if(signedWord<=0n&&signedWord>-(1n<<BigInt(pointerBytes*8-4))){
-        const nextRaw=(i+2)*pointerBytes<=bytes.length?wordAt((i+1)*pointerBytes):null;
+      if(!isPointer&&signedWord<=0n&&signedWord>-(1n<<BigInt(pointerBytes*8-4))){
+        let nextRaw=(i+2)*pointerBytes<=bytes.length?wordAt((i+1)*pointerBytes):null;
+        if(nextRaw!=null&&typeof opts?.resolvePointer==='function'){
+          nextRaw=(await resolveVtablePointer(nextRaw,BigInt(vtableAddr)+BigInt((i+1)*pointerBytes),opts,pointerBytes)).addr??nextRaw;
+        }
         const nextName=nextRaw!=null&&symbols?(symbols.nameAt(nextRaw)||symbols.label(nextRaw)):null;
         if(nextName&&/^_?_ZTI/.test(nextName))break;
         if(signedWord<0n&&isExecutable!=null&&!isExecutable(raw))break;
       }
       // If a slot points directly to a known typeinfo or typeinfo name symbol (_ZTI or _ZTS), the slot run has ended
-      directName=symbols?(symbols.nameAt(raw)||symbols.label(raw)):null;
+      directName=symbols&&!(isPointer&&addr==null)?(symbols.nameAt(word)||symbols.label(word)):null;
       directNameChecked=true;
       if(directName&&/^_?_ZT[IS]/.test(directName))break;
     }
-
-    const resolved=await resolveVtablePointer(raw,BigInt(vtableAddr)+BigInt(i*pointerBytes),opts||{},pointerBytes);
-    const addr=resolved.addr;
 
     if(!isExactMode&&isExecutable!=null&&addr!=null&&addr!==0n){
       if(!isExecutable(addr))break;
     }
 
-    const name=addr!=null&&addr!==0n&&symbols?(directNameChecked&&addr===raw?directName:(symbols.nameAt(addr)||symbols.label(addr))):null;
+    const name=addr!=null&&addr!==0n&&symbols?(directNameChecked&&addr===word?directName:(symbols.nameAt(addr)||symbols.label(addr))):null;
     slots.push({index:i-2,raw,addr,binding:resolved.binding||null,unresolved:!!resolved.unresolved,reason:resolved.reason||null,name:name||null,readable:name?readableName(name):null});
   }
   return{addr:vtableAddr,pointerBytes,offsetToTop,typeinfo:typeinfoResolved.addr,typeinfoRaw,typeinfoBinding:typeinfoResolved.binding||null,typeinfoUnresolved:!!typeinfoResolved.unresolved,typeinfoReason:typeinfoResolved.reason||null,slots};

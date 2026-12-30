@@ -11,6 +11,8 @@ import { fingerprintVendors } from '../knowledge/index.js';
 import { hashByteSource } from './hash.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
 import { compileBytePattern } from './byte-search.js';
+import { relocatedPointerSlots, undefinedPointerSymbols } from '../binary/elf-relocation-target.js';
+import { relocatedPointerAt } from '../binary/relocated-slots.js';
 import { boundedOffset, checkedChunkIndex, chunkLength, exactExternalInteger, regionSize, utf8Len, isExactFunctionSeed } from './worker-validation.js';
 import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
@@ -672,6 +674,17 @@ async function scopedApplePointer(msg, signal) {
   });
 }
 
+// Built on the first pointer read of an ELF image, not while it opens.
+const elfPointerSlotCache = new WeakMap();
+function elfPointerSlots(owner) {
+  let slots = elfPointerSlotCache.get(owner);
+  if (!slots) {
+    slots = { targets:relocatedPointerSlots(owner), imports:undefinedPointerSymbols(owner) };
+    elfPointerSlotCache.set(owner, slots);
+  }
+  return slots;
+}
+
 async function resolvePointer(msg, signal) {
   if (!image) return null;
   let raw, address = null;
@@ -686,6 +699,14 @@ async function resolvePointer(msg, signal) {
   const opened = await pointerImageForSlice(msg.sliceIndex, signal);
   if (!opened) { recordFallback('platform-worker:pointer_image_unavailable'); return null; }
   const { selected } = await completePointerImage(opened, msg.sliceIndex, signal);
+  if (selected.format === 'elf' && address != null) {
+    const slots = elfPointerSlots(selected);
+    if (msg.importName === true) return slots.imports.get(address) ?? null;
+    const target = relocatedPointerAt(slots.targets, address, raw);
+    if (target != null) return target;
+    // Bound at run time to another library: the file word is no target.
+    if (slots.imports.has(address)) return null;
+  }
   if (msg.importName === true) return selected.format === 'macho' ? machOPointerImport(selected, raw, { address }) : null;
   if (selected.format === 'macho') return resolveMachOPointer(selected, raw, { address });
   return selected.sectionAt?.(raw) || selected.segmentAt?.(raw) ? raw : null;

@@ -1472,7 +1472,19 @@ async function showVtable(app, cls) {
     app.currentSlice?.(),
     app.pointerResolutionContextFor?.(cls.vtable) ?? {},
   );
-  const vt = await readVtable(read, cls.vtable, app.symbols, 64, pointerContext);
+  // REG-ELF-RELOCATED-DATA: the file word is not the pointer when a dynamic
+  // relocation or a chained fixup owns it. Ask the loader, as Swift reads do.
+  const resolvePointer = async (raw, { address }) => {
+    const target = await app.backend.resolvePointer(raw, { address, sliceIndex:snap.sliceIndex });
+    if (target != null) return target;
+    return { binding:await app.backend.resolvePointerImport?.(raw, { address, sliceIndex:snap.sliceIndex }) ?? null };
+  };
+  const code = app.executableRegions?.() || [];
+  const vt = await readVtable(read, cls.vtable, app.symbols, 64, {
+    ...pointerContext,
+    ...(typeof app.backend.resolvePointer === 'function' ? { resolvePointer } : {}),
+    ...(code.length ? { isExecutable:(a) => code.some((r) => a >= r.vmAddr && a < r.vmAddr + r.size) } : {}),
+  });
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!vt || !vt.slots.length) { status.textContent = pick('仮想関数の表を読めませんでした。', 'Could not read the virtual method table.'); return; }
   status.remove();

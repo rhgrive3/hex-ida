@@ -108,12 +108,21 @@ export function relocationFieldWidth(machine, type, bits) {
   return undefined;
 }
 
-const AARCH64_ABSOLUTE_POINTER_RELOCATIONS = new Set([
-  257,  // R_AARCH64_ABS64
-  1025, // R_AARCH64_GLOB_DAT
-  1026, // R_AARCH64_JUMP_SLOT
-]);
-const R_AARCH64_RELATIVE = 1027;
+// Pointer-sized dynamic relocations of every supported psABI. `relative` is
+// B + A, `absolute` is S + A, `slot` is S (GLOB_DAT/JUMP_SLOT ignore A on the
+// REL ABIs, where the in-place word is only the lazy-binding address).
+const POINTER_RELOCATIONS = new Map([
+  ['183:64', { relative:[1027], absolute:[257, 1025, 1026], slot:[] }],
+  ['62:64', { relative:[8, 38], absolute:[1], slot:[6, 7] }],
+  ['3:32', { relative:[8], absolute:[1], slot:[6, 7] }],
+  ['40:32', { relative:[23], absolute:[2], slot:[21, 22] }],
+  ['243:64', { relative:[3], absolute:[2], slot:[5] }],
+  ['243:32', { relative:[3], absolute:[1], slot:[5] }],
+].map(([key, kinds]) => [key, new Map([
+  ...kinds.relative.map((type) => [type, 'relative']),
+  ...kinds.absolute.map((type) => [type, 'absolute']),
+  ...kinds.slot.map((type) => [type, 'slot']),
+])]));
 
 function relocationBigInt(value) {
   if (typeof value === 'bigint') return value;
@@ -160,14 +169,18 @@ function mappedRelocationTarget(image, address) {
  * discovery. These are evidence only: this function never creates a function
  * seed and callers must not treat an entry as start authority.
  *
- * C1 is intentionally narrow. AAELF64 RELATIVE records expose B + A; in the
- * BinaryImage address domain B is the image load bias, so A is the canonical
- * target VA. ABS64/GLOB_DAT/JUMP_SLOT are published only when their referenced
- * symbol is already defined in this image. Runtime-resolved IFUNC/IRELATIVE,
- * TLS and instruction relocations are not guessed here.
+ * RELATIVE records expose B + A; in the BinaryImage address domain B is the
+ * image load bias, so A is the canonical target VA. Symbol-bound records are
+ * published only when their symbol is already defined in this image.
+ * Runtime-resolved IFUNC/IRELATIVE, TLS and instruction relocations are not
+ * guessed here. REL and RELR records without an explicit addend keep it in the
+ * file word itself, so that word is already the canonical target and needs no
+ * published correction.
  */
 export function publishELFRelocationTargets(image) {
-  if (!image || Number(image?.metadata?.machine) !== EM_AARCH64 || image.bits !== 64) {
+  const kinds = POINTER_RELOCATIONS.get(`${Number(image?.metadata?.machine)}:${image?.bits}`);
+  // Linked images only: an ET_REL offset is not a virtual address.
+  if (!image || !kinds) {
     if (image && !Array.isArray(image.relocationTargets)) image.relocationTargets = [];
     return image?.relocationTargets ?? [];
   }
@@ -177,20 +190,25 @@ export function publishELFRelocationTargets(image) {
   for (let index = 0; index < relocations.length; index += 1) {
     const relocation = relocations[index];
     const type = Number(relocation?.type);
+    const kind = relocation?.type == null ? undefined : kinds.get(type);
+    if (kind === undefined) continue;
     const symbolIndex = Number(relocation?.symbolIndex ?? 0);
     let target = null;
     let symbol = null;
     const addend = relocationBigInt(relocation?.addend);
 
-    if (type === R_AARCH64_RELATIVE && symbolIndex === 0 && addend != null) {
-      target = BigInt.asUintN(64, addend);
-    } else if (AARCH64_ABSOLUTE_POINTER_RELOCATIONS.has(type) && symbolIndex > 0) {
+    if (kind === 'relative' && symbolIndex === 0 && addend != null) {
+      target = BigInt.asUintN(image.bits, addend);
+    } else if (kind !== 'relative' && symbolIndex > 0) {
       symbol = symbolForRelocation(relocation, indexes);
       const symbolAddress = relocationBigInt(symbol?.address);
       if (symbol?.defined !== true || symbolAddress == null) continue;
       if (symbol.kind === 'indirect-function' || symbol.type === 10 || symbol.kind === 'tls' || symbol.type === 6) continue;
       if (symbol.sectionIndex === 0xfff2) continue;
-      target = BigInt.asUintN(64, symbolAddress + (addend ?? 0n));
+      // A REL absolute word holds its addend in the file, so S alone is not the
+      // target; relocatedPointerSlots() adds the word where the data is read.
+      if (kind === 'absolute' && addend == null && image.bits === 32) continue;
+      target = BigInt.asUintN(image.bits, symbolAddress + (kind === 'slot' ? 0n : (addend ?? 0n)));
     } else {
       continue;
     }
@@ -213,5 +231,65 @@ export function publishELFRelocationTargets(image) {
     : left.sourceAddress > right.sourceAddress ? 1
       : left.address < right.address ? -1 : left.address > right.address ? 1 : left.relocationType - right.relocationType);
   image.relocationTargets = out;
+  return out;
+}
+
+/**
+ * The pointer-sized words whose file bytes differ from what the loader leaves
+ * in memory, as two parallel address-ordered columns that cross the worker
+ * boundary cheaply.
+ *
+ * REG-ELF-RELOCATED-DATA (tests/loader-elf-relocated-data.test.mjs): every
+ * vtable, typeinfo and function table of a RELA PIE or shared library is zero
+ * in the file, so C++ class recovery found nothing in Android/Linux libraries.
+ *
+ * `inPlace[i]` marks a REL absolute word: the value is S plus the file word.
+ * @returns {{addresses:BigUint64Array, values:BigUint64Array, inPlace:Uint8Array, bytes:number, littleEndian:boolean}|null}
+ */
+export function relocatedPointerSlots(image) {
+  if (image?.format !== 'elf') return null;
+  const rows = (image.relocationTargets || []).map((t) => [t.sourceAddress, t.address, 0]);
+  if (image.bits === 32) {
+    const kinds = POINTER_RELOCATIONS.get(`${Number(image.metadata?.machine)}:32`);
+    const indexes = kinds ? relocationSymbolIndexes(image.symbols) : null;
+    for (const relocation of kinds ? image.relocations || [] : []) {
+      if (relocation?.type == null || kinds.get(Number(relocation.type)) !== 'absolute' || relocation.addend != null) continue;
+      const symbol = Number(relocation.symbolIndex) > 0 ? symbolForRelocation(relocation, indexes) : null;
+      if (symbol?.defined !== true || typeof symbol.address !== 'bigint' || typeof relocation.address !== 'bigint') continue;
+      if (['indirect-function', 'tls'].includes(symbol.kind) || symbol.sectionIndex === 0xfff2) continue;
+      if (mappedRelocationTarget(image, symbol.address)) rows.push([relocation.address, symbol.address, 1]);
+    }
+    rows.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  }
+  if (!rows.length) return null;
+  const addresses = new BigUint64Array(rows.length), values = new BigUint64Array(rows.length), inPlace = new Uint8Array(rows.length);
+  let count = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    // Records from section headers and PT_DYNAMIC describe the same word twice.
+    // When two records disagree the later value is what the loader leaves.
+    if (count && addresses[count - 1] === rows[i][0]) count -= 1;
+    addresses[count] = rows[i][0]; values[count] = rows[i][1]; inPlace[count] = rows[i][2];
+    count += 1;
+  }
+  return {
+    addresses:addresses.slice(0, count), values:values.slice(0, count), inPlace:inPlace.slice(0, count),
+    bytes:image.bits / 8, littleEndian:image.endian !== 'big',
+  };
+}
+
+/** Data words the dynamic linker binds to a symbol of another library, by address. */
+export function undefinedPointerSymbols(image) {
+  const out = new Map();
+  const kinds = POINTER_RELOCATIONS.get(`${Number(image?.metadata?.machine)}:${image?.bits}`);
+  if (image?.format !== 'elf' || !kinds) return out;
+  const imported = new Set((image.imports || []).map((entry) => entry?.name));
+  for (const relocation of image.relocations || []) {
+    if (relocation?.type == null || !relocation.symbol || typeof relocation.address !== 'bigint') continue;
+    const kind = kinds.get(Number(relocation.type));
+    if (kind === undefined || kind === 'relative' || !imported.has(relocation.symbol)) continue;
+    // `sym + 16` (a C++ vptr) is an address inside the object, not its name.
+    if (kind === 'absolute' && relocation.addend) continue;
+    out.set(relocation.address, relocation.symbol);
+  }
   return out;
 }
