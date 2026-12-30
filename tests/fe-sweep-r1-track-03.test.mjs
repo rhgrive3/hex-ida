@@ -835,6 +835,23 @@ test('REG-STRINGS-OPEN: empty first regions go on by themselves, and a failed re
   });
 });
 
+test('REG-STRINGS-EMPTY: a partial scan with no hits cannot rule out a match', async () => {
+  for (const lang of ['en', 'ja']) await withFakeEnv(async ({ doc }) => {
+    doc.documentElement.setAttribute('lang', lang);
+    const { host, view } = openStrings(doc, Array(5).fill(MiB), async ({ maxBytes }) =>
+      ({ complete:true, scannedBytes:maxBytes, results:[] }));
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      const empty = host.querySelector('.ui-empty-state');
+      assert.doesNotMatch(empty.textContent, /Nothing found|見つかりません/);
+      assert.match(empty.textContent, /No matches in the regions checked|確認できた範囲/);
+      button.click();
+      await waitFor(() => /completely scanned|完全走査済み/.test(host.textContent), 'scan did not end');
+      assert.match(host.textContent, /Nothing found|見つかりません/);
+    } finally { view.dispose(); }
+  });
+});
+
 test('REG-STRINGS-DRAIN: a zero-hit search advances inside a single region after its automatic budget', async () => {
   await withFakeEnv(async ({ doc }) => {
     const reads = [];

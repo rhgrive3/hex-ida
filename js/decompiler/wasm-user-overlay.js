@@ -27,7 +27,7 @@ import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 const IDENT_START_RE = /[A-Za-z_$]/;
 const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
 const VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const VALID_SYMBOL_RE = /^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/;
+const SYMBOL_PART_RE = /^[A-Za-z_$~][A-Za-z0-9_$<>~]*$/;
 
 const C_KEYWORDS = new Set([
   'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
@@ -37,6 +37,17 @@ const C_KEYWORDS = new Set([
   'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
   'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
 ]);
+
+const DISPLAY_RESERVED = new Set([...C_KEYWORDS, ...(
+  'alignas alignof bool constexpr false nullptr static_assert thread_local true typeof typeof_unqual ' +
+  '_Alignas _Alignof _Atomic _BitInt _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Noreturn _Static_assert _Thread_local ' +
+  'and and_eq asm bitand bitor catch char8_t char16_t char32_t compl concept consteval constinit const_cast ' +
+  'co_await co_return co_yield decltype delete dynamic_cast explicit export friend mutable new noexcept not not_eq ' +
+  'operator or or_eq private protected public reinterpret_cast requires static_cast this throw try typeid typename using virtual wchar_t xor xor_eq'
+).split(/\s+/)]);
+export function isPseudocodeVarName(name) {
+  return typeof name === 'string' && VALID_IDENT_RE.test(name) && !DISPLAY_RESERVED.has(name);
+}
 
 const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
 const SIG_TAIL_RE = /^\s*(?:\{\s*)?(?:\/\/.*|\/\*.*\*\/)?$/;
@@ -97,8 +108,7 @@ function sanitizeIdentifier(raw) {
   if (!trimmed || /[\r\n]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/')) {
     return null;
   }
-  if (C_KEYWORDS.has(trimmed)) return null;
-  return VALID_IDENT_RE.test(trimmed) ? trimmed : null;
+  return isPseudocodeVarName(trimmed) ? trimmed : null;
 }
 
 const VALID_OBJC_METHOD_RE = /^[-+]\[[A-Za-z_$][A-Za-z0-9_$.]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\s+[A-Za-z_$][A-Za-z0-9_$:]*\]$/;
@@ -115,23 +125,22 @@ function hasBalancedAngleBrackets(str) {
   return depth === 0;
 }
 
+// REG-OVERLAY-NOTES (tests/decompiler/wasm-user-overlay.test.mjs):
+// "return" and "bad:name" cannot replace sub_1000. Preserve the actual
+// scope separator in Game::apply and selectors in -[Game setScore:].
 function sanitizeCxxSymbolName(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || /[\r\n\0;{}]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/') || trimmed.includes('//')) {
-    return null;
-  }
-  return VALID_SYMBOL_RE.test(trimmed) && hasBalancedAngleBrackets(trimmed) ? trimmed : null;
+  if (!hasBalancedAngleBrackets(trimmed)) return null;
+  const parts = trimmed.split('::');
+  return parts.every(part => SYMBOL_PART_RE.test(part) && !DISPLAY_RESERVED.has(part)) ? trimmed : null;
 }
 
 function sanitizeSymbolName(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || /[\r\n\0;{}]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/') || trimmed.includes('//')) {
-    return null;
-  }
-  if (VALID_OBJC_METHOD_RE.test(trimmed)) return trimmed;
-  return VALID_SYMBOL_RE.test(trimmed) && hasBalancedAngleBrackets(trimmed) ? trimmed : null;
+  if (/[\r\n\u2028\u2029]/.test(trimmed)) return null;
+  return VALID_OBJC_METHOD_RE.test(trimmed) ? trimmed : sanitizeCxxSymbolName(trimmed);
 }
 
 function sanitizeTypeString(raw) {
@@ -156,8 +165,10 @@ function sanitizeTypeString(raw) {
 
 function sanitizeCommentText(raw) {
   if (typeof raw !== 'string') return null;
-  const singleLine = raw.replace(/\0/g, '').replace(/[\r\n]+/g, ' ').trim();
-  return singleLine || null;
+  const singleLine = raw.replace(/\0/g, '').replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
+  // REG-OVERLAY-NOTES: // input\ would splice the following call into
+  // the note before C tokenization. Keep the text and terminate it visibly.
+  return /(?:\\|\?\?\/)$/.test(singleLine) ? singleLine + ' .' : singleLine || null;
 }
 
 function normalizeStructTypeName(typeStr) {
@@ -258,13 +269,20 @@ function iterateKeyValue(collection) {
 // owns substitution, including register aliases and declaration types.
 export function nativeOverlayOptions(options, addr) {
   const notes=options?.notes;
-  if (!options?.autoWasm || !notes || typeof notes!=='object') return options;
+  if (!notes || typeof notes!=='object') return options;
+  // REG-OVERLAY-NOTES (tests/decompiler/decompile-engine-field.test.mjs):
+  // the manual NoteStore path passed 'delete' straight to the native name
+  // allocator, inventing delete_1 where the JS overlay retained a1.
+  if (!options.autoWasm && [notes.names, notes.comments, notes.vars, notes.types].some(
+    values => values != null && !(values instanceof Map))) return options;
   // REG-AUTO-MIXED-NOTES: a custom nameOf() can resolve an address
   // missing even from a nonempty map. Never discard it during packing.
   for (const [method,key] of [['nameOf','names'],['comment','comments'],['typeOf','types'],['varName','vars']]) {
     if (typeof notes[method]==='function' &&
-        (!(notes instanceof NoteStore) || notes[method]!==NoteStore.prototype[method] || !(notes[key] instanceof Map)))
+        (!(notes instanceof NoteStore) || notes[method]!==NoteStore.prototype[method] || !(notes[key] instanceof Map))) {
+      if (!options.autoWasm) return options;
       autoWasmRequired('user_context','non_enumerable_provider');
+    }
   }
   // REG-AUTO-EMPTY-CONTEXT: an empty comment left by a deletion must
   // not activate the native overlay. Keep the bridge's plain hex keys.
@@ -552,13 +570,6 @@ function isMemberAccessPrefix(str, identStart) {
 // function. Its own definition belongs to this address; other code tokens do
 // not. Leave symbol resolution and the exportable source untouched.
 const DISPLAY_SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[\p{ID_Start}_$~][\p{ID_Continue}$:<>~-]*)\s*\(/u;
-const DISPLAY_RESERVED = new Set([...C_KEYWORDS, ...(
-  'alignas alignof bool constexpr false nullptr static_assert thread_local true typeof typeof_unqual ' +
-  '_Alignas _Alignof _Atomic _BitInt _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Noreturn _Static_assert _Thread_local ' +
-  'and and_eq asm bitand bitor catch char8_t char16_t char32_t compl concept consteval constinit const_cast ' +
-  'co_await co_return co_yield decltype delete dynamic_cast explicit export friend mutable new noexcept not not_eq ' +
-  'operator or or_eq private protected public reinterpret_cast requires static_cast this throw try typeid typename using virtual wchar_t xor xor_eq'
-).split(/\s+/)]);
 export function displayCachedFunctionName(result, addr, notes, knownName = null) {
   if (!result?.pseudocode || addr == null || !notes) return result;
   const alias = notes.nameOf?.(addr) ?? notes.names?.get(String(addr));

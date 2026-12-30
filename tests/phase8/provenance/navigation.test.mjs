@@ -663,3 +663,28 @@ test('C4-03 legacy decompiler keeps its existing controls and opens the common p
   assert.match(surface, /button\(pick\('アセンブリを併記', 'Show assembly'\)/);
   assert.match(surface, /button\(pick\('日本語の注釈', 'Show annotations'\)/);
 });
+
+test('REG-HISTORY-COLON: a rewrite retaining every origin has no empty elision label', async () => {
+  const previous = globalThis.document;
+  globalThis.document = { createElement:tag => new Element(tag) };
+  try {
+    const origin = source(1, 1);
+    const value = expr.variable('input', 64, false, origin);
+    const root = expr.binary('add', value, expr.constant(0, 64, false, origin), 64, false, origin);
+    const rewritten = new RewriteEngine(DEFAULT_RULES, { deterministic:true }).rewrite(root);
+    const result = resultWith(rewritten.root);
+    result.rewriteProof = rewritten.proof;
+    const f = await queryFixture(applyPhase8Projection(result, analysis()));
+    for (const ja of [false, true]) {
+      const view = createDecompilerProvenanceView(f.query, { ...f.options, text:(j,e) => ja ? j : e });
+      const [controls, , , , history] = viewParts(view.root);
+      lookupControls(controls)[0].value = '0x1004';
+      await lookupControls(controls)[1].click();
+      assert.match(history.textContent, ja ? /変換前: .*row:1/ : /Consumed: .*row:1/);
+      assert.match(history.textContent, ja ? /変換後: .*row:1/ : /Produced: .*row:1/);
+      assert.doesNotMatch(history.textContent, /[:：][ \t]*$/m);
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
+  }
+});

@@ -2,6 +2,7 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/phase8/render-provenance.js';
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
+import { isPseudocodeVarName } from '../decompiler/wasm-user-overlay.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
@@ -15,6 +16,8 @@ import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
 import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
+
+export { isPseudocodeVarName };
 
 const EMPTY = Object.freeze([]);
 
@@ -876,37 +879,56 @@ export function literalAddressFromRaw(raw) {
 
 // Replace whole identifiers outside string/char literals and comments.
 // `fn(ident)` returns the replacement or null to keep it.
-function mapIdentifiers(src, fn) {
+// REG-RENAME-LEX (tests/ui/ipad-comfort.test.mjs): score on line two
+// of a block comment is neither an occurrence nor a clash. Both passes
+// carry the same state. A local v1 never owns p->v1 or data.v1.
+function mapIdentifiers(src, fn, state = { block:false, member:false }) {
   const s = String(src ?? '');
   let out = '';
   let i = 0;
   let changed = false;
   while (i < s.length) {
+    if (state.block) {
+      const end = s.indexOf('*/', i);
+      if (end < 0) { out += s.slice(i); break; }
+      out += s.slice(i, end + 2);
+      i = end + 2;
+      state.block = false;
+      continue;
+    }
     const ch = s[i];
     if (ch === '"' || ch === '\'') {
+      state.member = false;
       let j = i + 1;
       while (j < s.length && s[j] !== ch) j += s[j] === '\\' ? 2 : 1;
       out += s.slice(i, j + 1);
       i = j + 1;
       continue;
     }
-    if (ch === '/' && s[i + 1] === '/') { out += s.slice(i); break; }
+    if (ch === '/' && s[i + 1] === '/') {
+      const end = s.indexOf('\n', i + 2);
+      if (end < 0) { out += s.slice(i); break; }
+      out += s.slice(i, end + 1);
+      i = end + 1;
+      continue;
+    }
     if (ch === '/' && s[i + 1] === '*') {
-      const end = s.indexOf('*/', i + 2);
-      const j = end < 0 ? s.length : end + 2;
-      out += s.slice(i, j);
-      i = j;
+      state.block = true;
+      out += '/*';
+      i += 2;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
       let j = i + 1;
       while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
       const ident = s.slice(i, j);
-      const next = fn(ident);
+      const next = state.member ? null : fn(ident);
+      state.member = false;
       if (next != null && next !== ident) { out += next; changed = true; } else out += ident;
       i = j;
       continue;
     }
+    if (!/\s/.test(ch)) state.member = ch === '.' || (ch === '>' && s[i - 1] === '-') || (ch === ':' && s[i - 1] === ':');
     out += ch;
     i++;
   }
@@ -922,23 +944,6 @@ export function codeTextHasIdentifier(src, name) {
   return found;
 }
 
-// The names the decompiler's own overlay accepts for a variable
-// (wasm-user-overlay sanitizeIdentifier): a plain C identifier, not a keyword.
-const C_VAR_KEYWORDS = new Set([
-  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
-  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
-  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
-  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
-  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
-  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
-]);
-
-/** Whether `name` is a variable name the pseudo-C view can show. */
-export function isPseudocodeVarName(name) {
-  const n = String(name ?? '');
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n) && !C_VAR_KEYWORDS.has(n);
-}
-
 /** Apply the user's variable names to identifiers the decompiler left
  * unrenamed, e.g. the `a1_i32` copy that the engine adds for a parameter
  * after it has applied the user's names. Identifiers it already renamed are
@@ -952,23 +957,25 @@ export function applyUserVarNames(lines, names) {
   const list = single ? lines.split('\n') : lines;
   if (!Array.isArray(list)) return lines;
   const idents = new Set();
+  const scan = { block:false, member:false };
   for (const line of list) {
     const t = typeof line === 'string' ? line : line?.text;
-    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; });
+    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; }, scan);
   }
   const apply = new Map();
   for (const [from, to] of names) {
-    if (!from || !to || from === to || !idents.has(from)) continue;
+    if (!isPseudocodeVarName(from) || !to || from === to || !idents.has(from)) continue;
     if (!isPseudocodeVarName(to) || idents.has(to)) continue;
     idents.add(to);
     apply.set(from, to);
   }
   if (apply.size === 0) return lines;
+  const replace = { block:false, member:false };
   const rename = (id) => apply.get(id) ?? null;
   const out = list.map((line) => {
-    if (typeof line === 'string') return mapIdentifiers(line, rename);
+    if (typeof line === 'string') return mapIdentifiers(line, rename, replace);
     if (!line || typeof line !== 'object' || !line.text) return line;
-    const next = mapIdentifiers(line.text, rename);
+    const next = mapIdentifiers(line.text, rename, replace);
     return next === line.text ? line : { ...line, text: next };
   });
   return single ? out.join('\n') : out;
@@ -1143,6 +1150,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (current.state !== 'ready') show(current);
       else showHistory(offset);
     };
+    // REG-HISTORY-COLON (tests/phase8/provenance/navigation.test.mjs):
+    // adding zero with one shared source leaves no elided references.
+    // Omit empty labels rather than printing "Elided expression origins: ".
+    const historyLine = (label, refs) => refs.length ? label + refs.join(', ') + '\n' : '';
     const showHistory = offset => {
       history.replaceChildren();
       for (const record of recordsWithHistory.slice(offset, offset + 16)) {
@@ -1150,7 +1161,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         item.append(h('summary', 'ui-hint', `${record.rule} (${record.proof})`));
         if (record.suppressedRender) {
           item.append(h('p', 'ui-hint', text('初期表示で省略: ', 'Omitted during initial rendering: ') + record.suppressedRender.reason));
-          item.append(h('pre', 'mono', text('元の命令: ', 'Original instructions: ') + record.origin.ir.join(', ') + '\n'
+          item.append(h('pre', 'mono', historyLine(text('元の命令: ', 'Original instructions: '), record.origin.ir)
             + text('対応する変換前のC行はありません。意味上の削除や等価性の証明ではありません。',
               'No pre-transform C line exists. This is not proof of semantic deletion or equivalence.')));
           history.append(item);
@@ -1166,9 +1177,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
             + (record.removedRefs?.length ? '' : text(' — 対応未確定', ' — binding unresolved'))));
         }
         item.append(h('pre', 'mono',
-          text('変換前: ', 'Consumed: ') + origins.consumedRefs.join(', ') + '\n'
-          + text('変換後: ', 'Produced: ') + origins.producedRefs.join(', ') + '\n'
-          + text('式の出典から除去: ', 'Elided expression origins: ') + origins.elidedRefs.join(', ') + '\n'
+          historyLine(text('変換前: ', 'Consumed: '), origins.consumedRefs)
+          + historyLine(text('変換後: ', 'Produced: '), origins.producedRefs)
+          + historyLine(text('式の出典から除去: ', 'Elided expression origins: '), origins.elidedRefs)
           + (record.renderedBinding === 'producer-bound'
             ? text('この式を使う表示行に対応しています。IRの削除を意味しません。',
               'Bound to the rendered consumer of this expression. This does not mean canonical IR was deleted.')
@@ -1660,10 +1671,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
     /* The lines on screen, folded preamble included (those rows are plain
        text, without per-name tokens), for the rename clash check. */
     let shownLines = [];
-    identifierCheckers.set(code, (name) => shownLines.some((line) => {
-      const lineText = typeof line === 'string' ? line : line?.text;
-      return typeof lineText === 'string' && codeTextHasIdentifier(lineText, name);
-    }));
+    // REG-RENAME-LEX: run the clash check across lines too, so a note
+    // containing score cannot block renaming v1 to score in the editor.
+    identifierCheckers.set(code, name => codeTextHasIdentifier(
+      shownLines.map(line => typeof line === 'string' ? line : line?.text).join('\n'), name));
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,

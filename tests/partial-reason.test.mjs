@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { partialReasons, storedValueNote, supportingGapNotes } from '../js/ui/auto-report-view.js';
 import { createProductSurfaceQueries } from '../js/analysis/query/product-surface.js';
 import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
-import { loadCanonicalClaims } from '../js/ui/product-hardened.js';
+import { loadCanonicalClaims, loadCanonicalStrings } from '../js/ui/product-hardened.js';
 import { ScanGaps } from '../js/analysis/scan-gaps.js';
 import { lang, setLang } from '../js/i18n.js';
 
@@ -83,4 +83,75 @@ test('REG-PARTIAL-REASON: gaps of two scans are joined without counting a functi
   one.partial = 40; two.partial = 12; one.rows = 5; two.rows = 6; one.bytes = two.bytes = 100;
   const both = new ScanGaps().add(one).add(two).add(null);
   assert.deepEqual([both.large.size, both.partial, both.rows, both.bytes], [3, 40, 11, 100]);
+});
+
+const reportStatus = {
+  hasReport:true, unexamined:3, notes:NOTES, coverageGaps:{ storedValues:{ rows:7 } },
+  coverage:{ lanes:[{ lane:'program', reasons:['function-discovery-incomplete'] }] },
+};
+test('REG-REPORT-PAGES: page limits, cancellation and sparse final pages retain report facts', async () => {
+  for (const stop of ['cap', 'cancel', 'missing', 'bad-next', 'end']) {
+    const controller = new AbortController();
+    const result = await loadCanonicalClaims({ async claims(_snapshot, _filter, { offset, limit }) {
+      if (offset && stop === 'cancel') controller.abort();
+      const next = !offset || stop === 'cap' ? offset + limit : stop === 'bad-next' ? offset : null;
+      return { value:Array(limit).fill({}), completeness:offset ? 'complete' : 'partial',
+        status:offset ? { coverage:null } : reportStatus, page:offset && stop === 'missing' ? {} : { next } };
+    } }, {}, null, { signal:controller.signal });
+    assert.equal(result.completeness, 'partial', stop);
+    assert.equal(result.value.length, stop === 'cap' ? 5000 : 1000);
+    assert.deepEqual(result.status, reportStatus);
+    for (const [key, expected] of Object.entries(reportStatus)) assert.deepEqual(result[key], expected, stop + ' ' + key);
+  }
+});
+
+test('REG-REPORT-PAGES: corrupt claim data cannot establish zero findings or a complete list', async () => {
+  for (const value of [null, [], [{}]]) {
+    const result = await loadCanonicalClaims({ async claims() {
+      return { value, completeness:'complete', status:{ hasReport:true },
+        page:{ offset:0, limit:500, returned:value?.length ?? 0, total:2, next:null } };
+    } }, {});
+    assert.equal(result.completeness, 'partial');
+    assert.equal(result.hasReport, true);
+  }
+});
+
+test('REG-STRING-PAGES: incomplete page two retains validated metadata and the reason for partial coverage', async () => {
+  for (const stop of ['missing', 'bad-data', 'bad-count', 'bad-next', 'early-end', 'cancel', 'end']) {
+    const controller = new AbortController();
+    const first = { offset:0, limit:200, returned:1, total:null, next:1 };
+    const second = { offset:1, limit:200, returned:1, total:2, next:null };
+    const status = { reason:'backend-partial', scannedRegions:1, totalRegions:3, unscannedRegions:['b','c'] };
+    const result = await loadCanonicalStrings({ async strings(_snapshot, _filter, { offset }) {
+      if (!offset) return { value:[{}], completeness:'partial', page:first, status };
+      if (stop === 'cancel') controller.abort();
+      const page = { ...second };
+      if (stop === 'bad-next') page.next = 1;
+      if (stop === 'bad-count') page.returned = 2;
+      if (stop === 'early-end') page.total = 4;
+      return { value:stop === 'bad-data' ? null : [{}], completeness:'complete',
+        status:{ reason:null, matchedCount:2 }, page:stop === 'missing' ? null : page };
+    } }, {}, {}, { signal:controller.signal });
+    assert.equal(result.completeness, 'partial', stop);
+    assert.deepEqual(result.page, ['end', 'cancel'].includes(stop) ? second : first, stop);
+    assert.deepEqual(result.status, { ...status, matchedCount:2 }, stop);
+  }
+});
+
+test('REG-STRING-PAGES: stopping an advancing scan retains its page, finishing clears its old gap', async () => {
+  const cursor = { regionIndex:0, byteOffset:0 };
+  const page = { offset:0, limit:200, returned:1, total:null, next:null };
+  for (const stop of [true, false]) {
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await loadCanonicalStrings({ async strings() {
+      if (++calls === 1) return { value:[{}], completeness:'partial', page,
+        status:{ reason:'budget', cursor:{ regionIndex:1 }, canContinue:true } };
+      return { value:[{}], completeness:'complete', page:{ ...page, total:1 }, status:{ reason:null, canContinue:false } };
+    } }, {}, {}, { signal:controller.signal, continueScan:true }, cursor, () => { if (stop) controller.abort(); });
+    assert.equal(result.completeness, stop ? 'partial' : 'complete');
+    assert.deepEqual(result.page, stop ? page : { ...page, total:1 });
+    assert.equal(result.status.reason, stop ? 'budget' : null);
+    assert.equal(calls, stop ? 1 : 2);
+  }
 });

@@ -1784,3 +1784,21 @@ test('REG-OBJC-MULTI-CLASS: link SEL/object and SEL/block declarations independe
   app.backend.gen++;
   assert.ok((await run()).lossReasons.includes('unknown-call-arguments'));
 });
+
+test('REG-OVERLAY-NOTES: automatic and manual display agree on a reserved parameter alias', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const notes = new NoteStore('overlay-keywords', [], { memoryOnly:true });
+  for (const autoWasm of [false, true]) {
+    for (const [alias, expected] of [['delete', 'a1'], ['delete_count', 'delete_count']]) {
+      notes.vars.set('65536:a1', alias);
+      const result = decompile(model, { ...opts, notes, autoWasm });
+      assert.equal(result.engine, 'wasm');
+      assert.ok(result.pseudocode.includes('uint64_t ' + expected + ')'), result.pseudocode);
+      assert.ok(result.pseudocode.includes('return ' + expected + ' + 1;'), result.pseudocode);
+      assert.equal(notes.varName(65536n, 'a1'), alias);
+    }
+  }
+});

@@ -1365,6 +1365,31 @@ test('REG-10218: a completed delta must not mask a restored legacy graph on reop
   assert.equal(stagedAutoAnalysis.stages.callgraph.completed, true);
 });
 
+test('REG-INDEX-RETRY: keep a completed live string stage when the restored delta only had names', async t => {
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const saved = normalizeStagedAutoAnalysis({ version:2, stages:{ names:{ completed:true, recovered:1, total:4 } } });
+  app.lastDeltaRestore = { record:{ resume:{ stagedAutoAnalysis:saved } } };
+  let strings = 0, graphs = 0;
+  app.ensureStrings = async () => { strings++; return [{ text:'alpha' }]; };
+  app.ensureProgram = async () => {
+    if (++graphs === 1) throw new Error('graph unavailable');
+    return { __hexAutoWasm:true, callCount:3, refCount:0 };
+  };
+  app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+  const first = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  assert.equal((await first).stages.callgraph.status, 'error');
+  app.retryIndexing();
+  const done = await waitForIndexes(app.v6);
+  assert.equal(done.status, 'done');
+  assert.equal(graphs, 2);
+  assert.equal(strings, 1);
+  assert.equal(done.stages.strings.restoredFromCache, true);
+  assert.equal(done.stages.strings.count, 1);
+  assert.equal(saved.stages.strings.completed, false);
+});
+
 test('REG-10218: a summary without a program needs proof of an automatic scan', async t => {
   const app = createHarnessApp();
   t.after(() => app.v6.dispose());

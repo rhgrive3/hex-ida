@@ -492,6 +492,23 @@ describe('Explorer section sizes', () => {
   });
 });
 
+it('REG-SLICE-PICKER: choosing the checked architecture preserves live analysis', () => {
+  env = installMiniDom('en');
+  const slices = ['arm64', 'x86_64'].map((name, i) => ({ name, regions:[], offset:BigInt(i * 64), size:64n }));
+  const info = { slices, size:128n, raw:{ id:'raw', size:128n } };
+  const calls = [];
+  const app = {
+    store:{ get:key => ({ fileInfo:info, sliceIndex:0 })[key] },
+    currentSlice:() => slices[0], selectSlice:index => calls.push(index),
+  };
+  for (const slice of slices) {
+    showSections(app);
+    env.overlays.querySelectorAll('li').find(row => row.textContent.startsWith(slice.name)).click();
+    closeAllSheets();
+  }
+  assert.deepEqual(calls, [1]);
+});
+
 it('REG-SECTION-DETAIL: Product row opens Code, zero-fill displays VM bytes but cannot jump', () => {
   env = installMiniDom('en');
   const code = { id:'code', name:'__TEXT.__text', section:'__text', vmAddr:0x1000n, fileOffset:0x80n, size:64n, declaredSize:64n, exec:true };

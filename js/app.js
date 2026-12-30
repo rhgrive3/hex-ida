@@ -126,6 +126,13 @@ function stagedCacheForProgram(cache, program) {
   };
 }
 
+function partialCallGraph(program) {
+  const graph = program.graphCompleteness;
+  return program.completeness?.complete === false || program.statsComplete === false
+    || graph?.callsComplete === false || graph?.refsComplete === false
+    || Boolean(program.callsCapped || program.refsCapped);
+}
+
 // REG-RELOAD-STAGES (tests/reload-resume.test.mjs): the edit record outlives an
 // app update and a failed checkpoint. Its "174,698 functions named, 1.2 million
 // calls" then described data that was not there, or that another version had
@@ -137,8 +144,11 @@ function provenStagedCache(cache, app) {
     && cache.analysisIdentity === app.analysisResume?.analysisIdentity;
   const kept = {
     names:restored && !!app.symbols?.functionCount,
-    strings:restored && Array.isArray(app.stringIndex),
-    callgraph:restored && !!app.program,
+    // REG-RESUME-PARTIAL (tests/reload-resume.test.mjs): a partial string
+    // or capped graph checkpoint cannot back an older "done" stage or its goals.
+    strings:restored && Array.isArray(app.stringIndex) && app.stringIndex.__hexAutoWasm !== false
+      && app.stringIndex.complete !== false && app.stringIndex.truncated !== true,
+    callgraph:restored && !!app.program && !partialCallGraph(app.program),
   };
   if (kept.names && kept.strings && kept.callgraph) return cache;
   const stages = { ...cache.stages, goals:{ completed:false } };
@@ -2980,8 +2990,11 @@ export class App {
     };
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
     const cachedStagedAnalysis = stagedCacheForProgram(
-      this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
-        ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.() ?? null,
+      // REG-INDEX-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // after restoring names and finishing strings, retry only the failed
+      // graph. detach() clears the live stages on file and slice changes.
+      this.v6Workbench?.exportStagedAutoAnalysisCache?.()
+        ?? this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis ?? null,
       this.program,
     );
     const recentBytesCache = new Map();
@@ -3427,10 +3440,7 @@ export class App {
         this.viewer?.invalidate?.();
         try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
-        const graph = program.graphCompleteness;
-        const partial = program.completeness?.complete === false || program.statsComplete === false
-          || graph?.callsComplete === false || graph?.refsComplete === false
-          || Boolean(program.callsCapped || program.refsCapped);
+        const partial = partialCallGraph(program);
         return { functionCount, callCount, refCount, partial, autoWasm:program.__hexAutoWasm === true };
       },
       rankGoalCandidates: async ({ signal } = {}) => {

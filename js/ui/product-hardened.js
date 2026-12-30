@@ -73,40 +73,51 @@ export function baseClassificationBadge(value, result) {
 const MAX_CANONICAL_ITEMS = 5000;
 const MAX_CANONICAL_PAGES = 100;
 
+// REG-REPORT-PAGES / REG-STRING-PAGES (tests/partial-reason.test.mjs):
+// a sparse second page with reason:null must not erase the first page's
+// coverage. Keep explicit zero counts and false flags from the producer.
+function pageStatus(previous, current) {
+  if (!previous || !current) return current ?? previous;
+  const merged = { ...previous };
+  for (const [key, field] of Object.entries(current)) if (field != null) merged[key] = field;
+  return merged;
+}
+
 export async function loadCanonicalClaims(queries, snapshot, detailId = null, options = {}) {
   if (detailId != null) {
     return queries.claims(snapshot, { claimId:detailId }, { offset:0, limit:1 }, options);
   }
   const value = [];
   let offset = 0;
-  let pages = 0;
   let completeness = 'complete';
-  while (true) {
-    if (pages >= MAX_CANONICAL_PAGES || value.length >= MAX_CANONICAL_ITEMS) {
-      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial' };
-    }
-    pages += 1;
+  let status = null;
+  const finish = (state = 'partial') => {
+    const { notes, coverageGaps, coverage } = status ?? {};
+    return { value, completeness:state, hasReport:status?.hasReport === true, unexamined:status?.unexamined ?? 0,
+      ...(state === 'partial' && status ? { status } : null),
+      ...(notes?.length ? { notes } : null), ...(coverageGaps ? { coverageGaps } : null), ...(coverage ? { coverage } : null) };
+  };
+  for (let pages = 0; pages < MAX_CANONICAL_PAGES && value.length < MAX_CANONICAL_ITEMS; pages++) {
     const result = await queries.claims(snapshot, {}, { offset, limit:CLAIM_PAGE_SIZE }, options);
-    const rows = Array.isArray(result?.value) ? result.value : [];
-    value.push(...rows);
-    if (result?.completeness !== 'complete') completeness = 'partial';
-    if (options.signal?.aborted) return { value, completeness:'partial' };
-    const page = result?.page;
-    if (!page || !Object.hasOwn(page, 'next')) {
-      return { value, completeness:'partial' };
-    }
-    const next = page.next;
-    if (next === null) {
-      const { notes, coverageGaps, coverage } = result.status ?? {};
-      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0,
-        ...(notes?.length ? { notes } : null), ...(coverageGaps ? { coverageGaps } : null), ...(coverage ? { coverage } : null) };
-    }
+    status = pageStatus(status, result?.status);
+    const rows = result?.value;
+    if (!Array.isArray(rows)) return finish();
+    value.push(...rows.slice(0, MAX_CANONICAL_ITEMS - value.length));
+    if (result.completeness !== 'complete') completeness = 'partial';
+    const page = result.page;
     const expectedNext = offset + rows.length;
-    if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext) {
-      return { value, completeness:'partial' };
-    }
-    offset = next;
+    // REG-REPORT-PAGES: an empty terminal page claiming two results cannot
+    // prove "No matches". Legacy providers may supply just the next cursor.
+    if (options.signal?.aborted || !page || !Object.hasOwn(page, 'next') ||
+        rows.length > CLAIM_PAGE_SIZE || expectedNext > MAX_CANONICAL_ITEMS ||
+        (page.offset != null && page.offset !== offset) || (page.returned != null && page.returned !== rows.length) ||
+        (page.total != null && (!Number.isSafeInteger(page.total) ||
+          (page.next === null ? page.total !== expectedNext : page.total <= expectedNext)))) return finish();
+    if (page.next === null) return finish(completeness);
+    if (page.next !== expectedNext || page.next <= offset) return finish();
+    offset = page.next;
   }
+  return finish();
 }
 
 export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}, resumeCursor = null, onProgress = null) {
@@ -116,9 +127,10 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
   let completeness = 'complete';
   let status = null;
   let lastPage = null;
+  const partial = () => ({ value, completeness:'partial', status, page:lastPage });
   while (true) {
     if (pages >= MAX_CANONICAL_PAGES || value.length >= MAX_CANONICAL_ITEMS) {
-      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status, page:lastPage, displayLimited:completeness === 'complete' };
+      return { ...partial(), displayLimited:completeness === 'complete' };
     }
     const pageOptions = options?.continueScan === true
       ? (offset === 0 ? options : { ...options, continueScan:false })
@@ -144,29 +156,34 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
           cursor.regionIndex === resumeCursor.regionIndex && cursor.byteOffset === resumeCursor.byteOffset &&
           cursor.acceptedInRegion === resumeCursor.acceptedInRegion) throw error;
     }
-    const rows = Array.isArray(result?.value) ? result.value : null;
-    if (!rows) return { value, completeness:'partial', status:result?.status || status };
-    value.push(...rows);
-    status = result?.status || status;
-    if (options.signal?.aborted) return { value, completeness:'partial', status };
+    const rows = result?.value;
+    status = pageStatus(status, result?.status);
+    if (!Array.isArray(rows)) return partial();
+    value.push(...rows.slice(0, MAX_CANONICAL_ITEMS - value.length));
+    if (rows.length > STRING_PAGE_SIZE || offset + rows.length > MAX_CANONICAL_ITEMS) return partial();
     const page = result?.page;
     if (!page || !Object.hasOwn(page, 'next')) {
-      return { value, completeness:'partial', status };
+      return partial();
     }
     const expectedNext = offset + rows.length;
     const total = page.total;
     const totalValid = total === null || (Number.isSafeInteger(total) && total >= expectedNext);
     if (page.offset !== offset || page.limit !== STRING_PAGE_SIZE || page.returned !== rows.length || !totalValid) {
-      return { value, completeness:'partial', status };
+      return partial();
     }
     const next = page.next;
     if (next === null) {
       if (result.completeness === 'complete' && total !== null && total !== expectedNext) {
-        return { value, completeness:'partial', status };
+        return partial();
       }
     } else if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext || (total !== null && next >= total)) {
-      return { value, completeness:'partial', status };
+      return partial();
     }
+
+    // REG-STRING-PAGES: cancellation after a valid page keeps its count,
+    // but a malformed continuation must not publish a contradictory total.
+    lastPage = page;
+    if (options.signal?.aborted) return partial();
 
     // REG-STRINGS-DRAIN (tests/fe-sweep-r1-track-03.test.mjs): one click
     // stopped at 3/15. Even a zero-hit 64 MiB region advances by prefix.
@@ -181,13 +198,15 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
         resumeCursor = cursor;
         onProgress?.(status);
         await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield to cancellation and rendering
-        if (options.signal?.aborted) return { value, completeness:'partial', status };
+        if (options.signal?.aborted) return partial();
         value.length = 0;
         continue;
       }
     }
+    // A complete refresh of page zero replaces the entire scan, including
+    // a previous batch's budget reason (REG-STRING-PAGES).
+    if (offset === 0 && result.completeness === 'complete' && result.status) status = result.status;
     pages += 1;
-    lastPage = page;
     if (result.completeness !== 'complete') completeness = 'partial';
     if (next === null) return { value, completeness, status, page };
     offset = next;
@@ -1364,9 +1383,11 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           host.replaceChildren(
             buildPartialNotice(),
             emptyState(
-              text('見つかりません', 'Nothing found'),
+              // REG-STRINGS-EMPTY (tests/fe-sweep-r1-track-03.test.mjs):
+              // zero hits after 4/5 regions is only a result for those four.
+              text('確認できた範囲に一致する文字列はありません。', 'No matches in the regions checked.'),
               result.status?.canContinue === false
-                ? text('確認できた範囲に一致する文字列はありません。', 'No matches in the regions checked.')
+                ? null
                 : text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
             ),
           );

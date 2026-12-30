@@ -978,3 +978,39 @@ test('REG-IPAD-SHEETS: focus returns inside the parent even if its parked field 
     }
   } finally { closeAllSheets(); dom.restore(); }
 });
+
+test('REG-RENAME-LEX: a multi-line note cannot be renamed or block a real rename', () => {
+  const names = new Map([['v1','score']]);
+  const input = ['int v1; /* start', 'v1 and score', '*/ v1 += p->v1 + data.v1;', 'puts("// v1"); // v1'];
+  const expected = ['int score; /* start', 'v1 and score', '*/ score += p->v1 + data.v1;', 'puts("// v1"); // v1'];
+  assert.equal(applyUserVarNames(input.join('\n'), names), expected.join('\n'));
+  const rows = input.map((text, row) => ({ text, row }));
+  const renamed = applyUserVarNames(rows, names);
+  assert.deepEqual(renamed, expected.map((text, row) => ({ text, row })));
+  assert.equal(renamed[1], rows[1]);
+  assert.deepEqual(applyUserVarNames(['/*', 'v1', '*/ return v1;'], names), ['/*', 'v1', '*/ return score;']);
+});
+
+test('REG-RENAME-LEX: multiline code still contains identifiers after // and disallows keyword aliases', async () => {
+  const { codeTextHasIdentifier, isPseudocodeVarName } = await import('../../js/ui/decompiler-provenance.js');
+  assert.equal(codeTextHasIdentifier('// comment\nreturn v1;', 'v1'), true);
+  assert.equal(codeTextHasIdentifier('/*\nv1\n*/', 'v1'), false);
+  for (const keyword of ['_Atomic', 'static_assert', 'delete']) {
+    assert.equal(isPseudocodeVarName(keyword), false);
+    assert.equal(isPseudocodeVarName(keyword + '_count'), true);
+  }
+});
+
+test('REG-RENAME-LEX: the mounted view ignores candidate names inside block comments', async () => {
+  const { codeElementHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  const dom = installFakeDom();
+  try {
+    const lines = ['int f(int v1)', '{', '/* note', 'score', '*/ return v1;', '}'].map((text, i) =>
+      ({ text, kind:i === 0 ? 'sig' : 'stmt', indent:0 }));
+    const view = createDecompilerProvenanceView({ value:{ lines, pseudocode:lines.map(line => line.text).join('\n') } });
+    try {
+      assert.equal(codeElementHasIdentifier(view.code, 'v1'), true);
+      assert.equal(codeElementHasIdentifier(view.code, 'score'), false);
+    } finally { view.destroy(); }
+  } finally { dom.restore(); }
+});
