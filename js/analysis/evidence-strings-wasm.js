@@ -8,6 +8,7 @@ const CELLS = 8192;           // strings of tables in one packet; one table has 
 const REFS = 131072;          // references in one packet
 const ROWS = 65536;           // rows in one packet
 const USES = 16384;           // uses of pools in one packet
+const WORDS = 4 << 20;        // bytes of texts in one packet; one row has at most 512 KB
 
 /**
  * Where the program's references hit the rows.
@@ -127,4 +128,27 @@ function poolPacket(rows, uses) {
     if (run(ptr, size, 2, rows.length, uses.length) !== rows.length) return null;
     return uses.map((_, i) => view.getUint32(head + i * USE + 8, true));
   });
+}
+
+/**
+ * Which of these bytes are a text of at least two characters.
+ * @param {Uint8Array[]} texts
+ * @returns {boolean[]}
+ */
+export function wordsWasm(texts) {
+  /** @type {boolean[]} */
+  const out = [];
+  while (out.length < texts.length) {
+    const from = out.length;
+    let to = from, bytes = 0;
+    while (to < texts.length && to - from < ROWS && (to === from || bytes + texts[to].length <= WORDS)) bytes += texts[to++].length;
+    const some = texts.slice(from, to), head = (some.length * 4 + 7) & ~7, size = head + bytes;
+    out.push(...requireAutoBatch('evidence_strings', 'hex_evidence_strings', size, (run, buffer, ptr) => {
+      const lengths = new Uint32Array(buffer, ptr, some.length), data = new Uint8Array(buffer, ptr, size);
+      let at = head;
+      some.forEach((text, i) => { lengths[i] = text.length; data.set(text, at); at += text.length; });
+      return run(ptr, size, 3, some.length, bytes) === some.length ? Array.from(lengths, Boolean) : null;
+    }));
+  }
+  return out;
 }
