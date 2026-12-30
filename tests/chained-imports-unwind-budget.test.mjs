@@ -701,3 +701,36 @@ test('REG-T3-OPTIONAL-INIT: retry a required initializer on demand after a trans
   assert.equal(image.metadata.initializers[0].address, BASE + 0x800n);
   assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
 });
+
+for (const kind of [0xa,0x9]) test('REG-T3-LIFECYCLE-RESERVE: the fifth read must reach the ' + (kind === 0xa ? 'terminator' : 'constructor') + ' at 0x4200', async () => {
+  const { file } = denseChains(1,true);
+  const view = new DataView(file.buffer), section = 32 + 152;
+  const commandSize = view.getUint32(20,true);
+  file.copyWithin(section + 80, section, 32 + commandSize);
+  file.fill(0,section,section + 80);
+  view.setUint32(20,commandSize + 80,true);
+  view.setUint32(36,232,true);
+  view.setUint32(32 + 64,2,true);
+  file.set(Buffer.from(kind === 0xa ? '__mod_term_func' : '__mod_init_func'),section);
+  file.set(Buffer.from('__TEXT'),section+16);
+  view.setBigUint64(section + 32, BASE + 0x4200n,true);
+  view.setBigUint64(section + 40,8n,true);
+  view.setUint32(section + 48,0x4200,true);
+  view.setUint32(section + 64,kind,true);
+  view.setBigUint64(0x4200,BASE + 0x804n,true);
+  view.setUint32(0x804,0xd65f03c0,true);
+  const reads = [];
+  const source = { size:BigInt(file.length), read(off,n) {
+    reads.push(Number(off));
+    if (off === 0x4100n && n === 4) throw new Error('unused initializer probe');
+    return file.slice(Number(off),Number(off)+n);
+  } };
+  const image = await openBinarySource(source, { metadataLimits:{ records:2067 }, ranges:{ pageSize:0x4000, maxReads:5 } });
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete,true);
+  assert.equal(image.metadata.chainedFixups.bindingSites,2);
+  const entries = kind === 0xa ? image.metadata.terminators : image.metadata.initializers;
+  assert.equal(entries[0].address,BASE + 0x804n);
+  assert.equal(entries[0].valid,true);
+  assert.equal(image.metadata.sourceReads.requests,5);
+  assert.ok(!reads.includes(0x4100));
+});

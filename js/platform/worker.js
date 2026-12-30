@@ -1098,6 +1098,10 @@ function vmToFile(at, hit, owner) {
   return { region:hit?.offset === offset ? hit.region : null, offset, available };
 }
 
+// REG-T3-FAT-LAYOUT (tests/macho-large-image-metadata.test.mjs):
+// a 4-byte read at 0x4100 must not require symbols or chains at 0x24000.
+// Retain one alternate layout per open, separate from full pointer images.
+const alternateLayouts = new WeakMap();
 async function readAtAddress(msg, signal) {
   const at = BigInt(msg.addr), region = vmRegionAt(at);
   let owner = image;
@@ -1109,8 +1113,17 @@ async function readAtAddress(msg, signal) {
     const start = BigInt(region.region.fileOffset);
     const index = slices.findIndex(slice => start >= slice.offset && region.offset < slice.offset + slice.size);
     if (index < 0) return { found:false };
-    owner = await pointerImageForSlice(index, signal);
-    if (!owner || signal.aborted) return { found:false };
+    if (index !== selectedFatSliceIndex(image)) {
+      const opened = image, input = source;
+      const cached = alternateLayouts.get(opened);
+      if (cached?.index === index) owner = cached.layout;
+      else {
+        const { readMachOSegmentLayout } = await import('../binary/macho-core.js');
+        owner = await readMachOSegmentLayout(input, slices[index], signal);
+        if (opened !== image || input !== source || signal.aborted) return { found:false };
+        alternateLayouts.set(opened, { index, layout:owner });
+      }
+    }
   }
   const hit = vmToFile(at, region, owner);
   if (!hit) return { found: false };

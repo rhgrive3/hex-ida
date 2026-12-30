@@ -1,4 +1,5 @@
 import { ByteView } from './reader.js';
+import { readBoundedRange } from './source.js';
 import { trackSourceOperations } from './source-reader.js';
 import { BinaryImage, functionSeed } from './model.js';
 import { interruptChainedBindingSites, chainedPointerSites, parseChainedImports, parseChainedBindingSites, parseClassicBindings, parseExportTrie, resolveMachOPointer } from './macho-dyld.js';
@@ -371,6 +372,51 @@ export function parseMachO(input, opts = {}) {
   });
 }
 
+// REG-T3-FAT-LAYOUT (tests/macho-large-image-metadata.test.mjs):
+// VA 0x100 in the alternate slice maps to 0x4100 even if its nlist or
+// fixups at 0x24000 are unreadable. Scan command headers only, then
+// validate segment bodies with the same ownership rules as a full parse.
+export async function readMachOSegmentLayout(source, slice, signal) {
+  const read = (at, size) => readBoundedRange(source, slice.offset + BigInt(at), size, signal);
+  const header = await read(0, Number(slice.size < 32n ? slice.size : 32n));
+  const inner = parseInnerMachOHeader(header);
+  validateFatSlice(slice, inner, source.size);
+  const { bits, littleEndian } = inner;
+  const view = new ByteView(header, { littleEndian });
+  const count = view.u32(16);
+  let at = bits === 64 ? 32 : 28;
+  const end = at + view.u32(20);
+  if (BigInt(end) > slice.size || count > (end - at) / 8) throw new Error('Invalid Mach-O layout command table');
+  const layout = new BinaryImage(null, {
+    format:'macho', bits, endian:littleEndian ? 'little' : 'big', arch:slice.arch,
+    fileOffset:slice.offset, fileSize:slice.size, metadata:{ fat:{ selected:slice } },
+  });
+  const budget = createMachOMetadataBudget(layout, { signal });
+  const order = [];
+  for (let i = 0; i < count; i++) {
+    if (at + 8 > end) throw new Error('Truncated Mach-O layout command');
+    const command = new ByteView(await read(at, 8), { littleEndian });
+    const cmd = command.u32(0), size = command.u32(4);
+    if (size < 8 || at + size > end) throw new Error('Invalid Mach-O layout command size');
+    const segment = cmd === LC_SEGMENT || cmd === LC_SEGMENT_64;
+    if (!budget.take({ inputBytes:segment ? size : 8, records:1, operations:1 }, 'layout-command')) {
+      throw new Error('Mach-O layout command budget exceeded');
+    }
+    if (segment) {
+      // A missing section could conceal the zero-fill boundary at VA 0x104.
+      // Never publish a partial layout as evidence of file-backed bytes.
+      if ((cmd === LC_SEGMENT_64) !== (bits === 64)) throw new Error('Mach-O layout segment bitwidth mismatch');
+      const body = new ByteView(await read(at, size), { littleEndian });
+      const parse = bits === 64 ? parseSegment64 : parseSegment32;
+      parse(body, 0, size, layout, order, budget);
+      if (budget.stopped) throw new Error('Mach-O layout segment budget exceeded');
+    }
+    at += size;
+  }
+  if (at !== end) throw new Error('Mach-O layout command count mismatch');
+  return layout.finalize();
+}
+
 function parseThin(bytes, opts, sourceRoot = undefined) {
   const kind = machoKind(bytes);
   if (!kind || kind.fat) throw new Error('not a thin Mach-O file');
@@ -608,7 +654,7 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
   // Only chain imports and sites are needed to answer a pointer lookup.
   const fullMetadata = opts.pointersOnly !== true;
   if (typeof r.bytes.prefetchRange === 'function' && !metadataBudget.stopped && !cacheBudgetExhausted) {
-    prefetchMachOMetadata(r, image, segmentOrder, linkeditData, fullMetadata, metadataBudget, symtabs);
+    prefetchMachOMetadata(r, image, segmentOrder, linkeditData, fullMetadata, metadataBudget, symtabs, dyldInfos);
   }
   if (fullMetadata && linkeditData.codeSignature && codeSignatureDeclarationCount === 1) {
     runOptionalCacheBounded(
@@ -988,7 +1034,7 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
 // YWP took 23 parser passes, repeatedly building 293,794 function seeds before
 // the next uncached chain page. Stage bounded spans after the load commands,
 // before any large table is decoded. Only the regular parser publishes sites.
-function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, functionStarts }, fullMetadata, budget, symtabs) {
+function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, functionStarts, exportsTrie }, fullMetadata, budget, symtabs, dyldInfos) {
   if (segments.length > 64 || image.sections.length > 1024) return;
   let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
   const stage = (off, size, reserveReads = 0, batchReads = Infinity, optional = null) => {
@@ -1010,7 +1056,14 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
     && link.fileOffset + link.fileSize >= BigInt(dc.offset + dc.size)
     && link.fileSize <= remaining;
   if (whole) {
-    if (!stage(link.fileOffset, link.fileSize, 2)) return;
+    if (!stage(link.fileOffset, link.fileSize, 2)) {
+      // REG-T3-OPTIONAL-INIT (tests/chained-imports-unwind-budget.test.mjs):
+      // the required fixups version starts LINKEDIT at 0x10000. Demand
+      // it first so n_type at 0x10604 shares that read and the header
+      // plus both chain pages still fit four reads without borrowing a retry.
+      if (BigInt(dc.offset) === link.fileOffset) r.u32(dc.offset);
+      return;
+    }
   } else {
     if (valid && !stage(BigInt(dc.offset), BigInt(dc.size), 2)) return;
     if (fullMetadata) {
@@ -1046,7 +1099,7 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
   // at 2,066 records the binds can leave no record for the slot at
   // 0x4100. Offer its first word after the chain batch, never require it
   // until parseInitFuncOffsets has charged the corresponding record.
-  const optional = init && init.fileSize >= 4n && init.fileSize <= remaining
+  let optional = init && init.fileSize >= 4n && init.fileSize <= remaining
     ? { start:init.fileOffset, end:init.fileOffset + 4n } : null;
   if (init) stage(init.fileOffset, init.fileSize);
   // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs):
@@ -1056,20 +1109,42 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
   for (let i = 0; i < segments.length; ++i) {
     const rel = r.u32(starts + 4 + i * 4);
     const seg = segments[i];
-    if (!rel || seg.perms.execute || !seg.fileSize || starts + rel + 22 > dc.offset + dc.size) continue;
+    if (!rel) continue;
+    if (seg.perms.execute || !seg.fileSize || starts + rel + 22 > dc.offset + dc.size) {
+      optional = null;
+      continue;
+    }
     const p = starts + rel, size = r.u32(p), pageSize = r.u16(p + 4), pages = r.u16(p + 20);
     if ((pageSize !== 4096 && pageSize !== 16384) || 22 + pages * 2 > size || p + size > dc.offset + dc.size
-        || r.u64(p + 8) !== seg.address - image.imageBase) continue;
+        || r.u64(p + 8) !== seg.address - image.imageBase) {
+      optional = null;
+      continue;
+    }
     const length = BigInt(pages * pageSize);
     const bytes = length < seg.fileSize ? length : seg.fileSize;
     if (run && run.offset + run.size === seg.fileOffset && run.size + bytes <= remaining) {
       run.size += bytes;
     } else {
-      if (run) stage(run.offset, run.size);
+      if (run && !stage(run.offset, run.size)) optional = null;
       run = { offset:seg.fileOffset, size:bytes };
     }
   }
-  if (run) stage(run.offset, run.size, 0, Infinity, optional);
+  if (!run) return;
+  // REG-T3-LIFECYCLE-RESERVE (tests/chained-imports-unwind-budget.test.mjs):
+  // with 2,067 records, the fifth read belongs to the pointer at 0x4200.
+  // Only probe 0x4100 if the chain batch and cache already cover all
+  // earlier pointer sections. Defer to demand for separate dyld streams.
+  if (optional && !dyldInfos.length && !exportsTrie) {
+    for (const section of image.sections) {
+      const type = section.flags & 0xff;
+      if (type !== S_MOD_INIT_FUNC_POINTERS && type !== S_MOD_TERM_FUNC_POINTERS
+          && type !== S_INTERPOSING && !(section.segment === '__DATA' && section.name === '__interpose')) continue;
+      const start = section.fileOffset, end = start + section.fileSize;
+      if (start >= run.offset && end <= run.offset + run.size) continue;
+      if (r.bytes.missingSpans(start, end).length) { optional = null; break; }
+    }
+  } else optional = null;
+  stage(run.offset, run.size, 0, Infinity, optional);
 }
 
 function validateMappedRange(label, address, size, fileOffset, fileSize, image) {

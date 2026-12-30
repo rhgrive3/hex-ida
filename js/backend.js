@@ -1011,17 +1011,27 @@ export class Backend {
     // if one peer rejects before the other maps VA 0 from 0x18000 to
     // 0x4000, wait for both. No overlapping registration may expose 91
     // as a complete read from the new map (92 at byte 104).
-    this._regionMapGen = (this._regionMapGen ?? 0) + 1;
-    this._regionMapPending = (this._regionMapPending ?? 0) + 1;
+    // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
+    // platform can apply 0x4000 while legacy still maps 0x18000. A
+    // successful peer or an older acknowledgement cannot certify legacy.
+    if (this._regionMap?.epoch !== this.transportEpoch) {
+      this._regionMap = { epoch:this.transportEpoch, generation:0, pending:0, confirmed:new Map() };
+    }
+    const map = this._regionMap;
+    const generation = ++map.generation;
+    map.pending++;
     this._readAtAhead = null;
     try {
-      const routes = this.formatId === 'macho' || this.arm64Bridge ? ['platform', 'legacy'] : ['platform'];
-      const jobs = routes.map(async route => this._callTo(route, 'setRegions', { regions }));
+      const routes = this.formatId === 'macho' || this.arm64Bridge ? ['platform', 'legacy'] : [this._engineWorker('readAt')];
+      const jobs = routes.map(async route => {
+        await this._callTo(route, 'setRegions', { regions });
+        map.confirmed.set(route, generation);
+      });
       const results = await Promise.allSettled(jobs);
       for (const result of results) if (result.status === 'rejected') throw result.reason;
       return { ok: true };
     } finally {
-      this._regionMapPending--;
+      map.pending--;
     }
   }
 
@@ -2141,19 +2151,26 @@ export class Backend {
     // direct 256-byte reads and 64 KiB pages at VA 0 must both reject
     // byte 91 when a registration remaps 0x18000 to 0x4000 (byte 92).
     // A peer may still be applying the change after the other fails.
-    if (this._regionMapPending) return carryCancellation(Promise.reject(new StaleRequestError()), null);
-    const regionGen = this._regionMapGen ?? 0;
-    const gen = this.gen;
+    // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
+    // reject both direct and cached byte 91 on the unconfirmed route.
+    // A new file owns a new transport epoch. A rollback restores the old one.
+    const route = this._engineWorker('readAt');
     const transportEpoch = this.transportEpoch;
+    const map = this._regionMap;
+    if (map?.epoch === transportEpoch && (map.pending || map.confirmed.get(route) !== map.generation)) {
+      return carryCancellation(Promise.reject(new StaleRequestError()), null);
+    }
+    const regionGen = map?.generation;
+    const gen = this.gen;
     const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
-      || regionGen !== (this._regionMapGen ?? 0);
+      || map !== this._regionMap || regionGen !== map?.generation || route !== this._engineWorker('readAt');
     const priority = options?.priority === 'background' ? 'background' : 'current';
     if (options?.readAhead === true && !text && len === 65536 && addr != null) {
       let at = null;
       try { at = BigInt(addr); } catch { at = null; }
       if (at != null && at >= 0n) {
-        if (!this._readAtAhead || this._readAtAhead.gen !== gen) {
-          this._readAtAhead = { gen, entries: new Map(), inflight: new Map() };
+        if (!this._readAtAhead || this._readAtAhead.gen !== gen || this._readAtAhead.route !== route) {
+          this._readAtAhead = { gen, route, entries: new Map(), inflight: new Map() };
         }
         const cache = this._readAtAhead;
         const pageKey = at.toString();

@@ -263,3 +263,21 @@ test('REG-T3-ALIGNED-HINT: an aligned 8-byte hint cannot displace the required r
     assert.deepEqual(reads, [[20,4],[48,4],[56,4]]);
   }
 });
+
+test('REG-T3-BATCH-RESERVE: a widened batch cannot spend the reads reserved for 48 and 56', async () => {
+  for (const start of [18n,20n]) {
+    const reads = [];
+    const source = { size:64n, maxReadLength:8, async readExactly(offset,n) {
+      reads.push([Number(offset),n]);
+      if (n === 8) throw new Error('unsupported batch');
+      return new Uint8Array(n).fill(Number(offset));
+    } };
+    const image = await parseSourceRanges(source, sparse => {
+      sparse.prefetchRange?.(start,8n,2,1);
+      const data = [20n,48n,56n].map(off => sparse.subarray(off,off+4n)[0]);
+      return { data, metadata:{}, attachSource() {} };
+    }, {}, { pageSize:4, maxPageSize:8, maxReads:3, maxParserPasses:4 });
+    assert.deepEqual(image.data, [20,48,56]);
+    assert.deepEqual(reads, [[20,4],[48,4],[56,4]]);
+  }
+});

@@ -381,11 +381,10 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       bytes += size;
       requests += Math.ceil(size / readSize);
     }
-    // REG-T3-OPTIONAL-INIT (tests/chained-imports-unwind-budget.test.mjs):
-    // four reads cover header, LINKEDIT and two chain pages. A declared
-    // batch already reserves following reads. Counting the shift twice
-    // would split LINKEDIT at 0x10604 and 0x10600 and lose both binds.
-    const reserve = batchReads ? Math.max(reserveReads, retryReserve) : reserveReads + retryReserve;
+    // REG-T3-BATCH-RESERVE (tests/issue-5554-source-reader-missing-spans.mjs):
+    // if (18,8) fails, the fallback at 20 and future reads at 48 and
+    // 56 need three separate slots. Under a three-read cap skip the batch.
+    const reserve = reserveReads + retryReserve;
     if (bytes > maxCachedBytes - cachedBytes || requests > allowance
         || requests + reserve > maxReads - reads) return;
     if (!batchReads) extraReads -= Math.max(0, requests - demandReads);

@@ -607,6 +607,7 @@ for (const ahead of [true,false]) for (const legacy of [false,true]) for (const 
       await register([region(0x18000n)]);
       assert.equal((await direct()).bytes[104], 91);
       backend.formatId = 'macho';
+      backend._engineWorker = () => active; // Match the real route exercised by direct() below.
       backend.call = async () => {
         const response = await direct();
         if (!peerFails) { entered.resolve(); await gate.promise; }
@@ -695,4 +696,109 @@ test('REG-T3-DIRECT-REGION: direct text reads preserve request ID, cancellation 
     requests[1].resolve({ found:true, complete:true, text:'old slice' });
     await assert.rejects(stale, { name:'StaleRequestError' });
   } finally { backend.dispose(); }
+});
+
+for (const failed of ['legacy','platform']) test('REG-T3-REMAP-OWNER: reject stale ' + failed + ' reads until the route confirms the map', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  const offsets = new Map(), calls = [];
+  let rejectDelivery = false;
+  backend.formatId = 'macho';
+  const route = name => { backend.formatId = name === 'legacy' ? 'macho' : 'elf'; };
+  backend._callTo = async (name, type, payload) => {
+    if (type === 'setRegions') {
+      if (rejectDelivery && name === failed) throw new Error('worker missed map');
+      offsets.set(name,payload.regions[0].fileOffset);
+      return { ok:true };
+    }
+    assert.equal(type,'readAt');
+    calls.push(name);
+    const fileOffset = offsets.get(name);
+    return { found:true, fileOffset, bytes:new Uint8Array(payload.len).fill(fileOffset === 0x4000n ? 92 : 91), complete:true };
+  };
+  const read = ahead => backend.readAt(0n,ahead ? 65536 : 256,false,{ readAhead:ahead });
+  try {
+    await backend.registerRegions([{ fileOffset:0x18000n }]);
+    assert.equal((await read(true)).bytes[104],91);
+    rejectDelivery = true;
+    await assert.rejects(backend.registerRegions([{ fileOffset:0x4000n }]), /worker missed map/);
+    route(failed === 'platform' ? 'legacy' : 'platform');
+    for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[104],92);
+    route(failed);
+    assert.equal(offsets.get(failed),0x18000n);
+    const before = calls.length;
+    for (const ahead of [false,true]) await assert.rejects(read(ahead), { name:'StaleRequestError' });
+    assert.equal(calls.length,before);
+    rejectDelivery = false;
+    route('legacy');
+    await backend.registerRegions([{ fileOffset:0x4000n }]);
+    route(failed);
+    for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[104],92);
+  } finally { backend.dispose(); }
+});
+
+test('REG-T3-REMAP-OWNER: an older acknowledgement cannot certify a newer failed registration', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend(), old = Promise.withResolvers();
+  backend.formatId = 'elf';
+  backend._callTo = (name,type,{regions}) => {
+    if (type === 'readAt') return Promise.resolve({ found:true, bytes:Uint8Array.of(92) });
+    return regions[0].id === 'old' ? old.promise : Promise.reject(new Error('missed update'));
+  };
+  try {
+    const pending = backend.registerRegions([{ id:'old' }]);
+    await assert.rejects(backend.registerRegions([{ id:'new' }]), /missed update/);
+    old.resolve({ ok:true });
+    await pending;
+    await assert.rejects(backend.readAt(0n,1,false),{ name:'StaleRequestError' });
+    backend.transportEpoch++;
+    backend.file = new Blob([Uint8Array.of(92)]);
+    assert.equal((await backend.readAt(0n,1,false)).bytes[0],92);
+  } finally { old.resolve(); backend.dispose(); }
+});
+
+for (const kind of ['symbols','chains']) test('REG-T3-FAT-LAYOUT: alternate read clips at __bss without accessing ' + kind, async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const thin = new Uint8Array(0x40000), view = new DataView(thin.buffer);
+  const u32 = (at,n) => view.setUint32(at,n,true);
+  const u64 = (at,n) => view.setBigUint64(at,BigInt(n),true);
+  const command = kind === 'symbols' ? [2,24,0x20000,1,0x21000,16] : [0x80000034,16,0x20000,128];
+  [0xfeedfacf,0x0100000c,0,2,2,152+command.length*4,0,0,0x19,152].forEach((n,i) => u32(i*4,n));
+  thin.set(Buffer.from('__DATA'),40);
+  u64(56,0x100); u64(64,8); u64(72,0x100); u64(80,8);
+  u32(88,3); u32(92,3); u32(96,1);
+  thin.set(Buffer.from('__bss'),104); thin.set(Buffer.from('__DATA'),120);
+  u64(136,0x104); u64(144,4); u32(168,1);
+  command.forEach((n,i) => u32(184+i*4,n));
+  thin.set([92,93,94,95,96,97,98,99],0x100);
+  const bytes = universal(thin,machoBytes(Uint8Array.of(91)));
+  const fat = new DataView(bytes.buffer);
+  fat.setUint32(12,0); fat.setUint32(0x4008,0,true);
+  fat.setUint32(32,2); fat.setUint32(0x44008,2,true);
+  const client = await workerClient(new URL('../js/platform/worker.js?layout-' + kind, import.meta.url));
+  let rejected = 0;
+  try {
+    const opened = await client.request({ t:'open', file:{ size:bytes.length, read(off,n) {
+      if (Number(off) <= 0x24000 && Number(off)+n > 0x24000) {
+        rejected++;
+        throw new Error('unavailable ' + kind);
+      }
+      return bytes.slice(Number(off),Number(off)+n);
+    } } });
+    assert.equal(opened.platform.selectedSliceIndex,1);
+    const region = { ...opened.slices[0].regions[0], vmAddr:0x100n, size:8n, fileOffset:0x4100n };
+    await client.request({ t:'setRegions', regions:[region] });
+    const chunk = await client.request({ t:'chunk', regionId:region.id, chunk:0 });
+    assert.deepEqual([...chunk.bytes.slice(0,4)],[92,93,94,95]);
+    for (const len of [4,8]) {
+      const result = await client.request({ t:'readAt', addr:0x100n, len });
+      assert.deepEqual([...result.bytes],[92,93,94,95]);
+      assert.equal(result.fileOffset,0x4100n);
+      assert.equal(result.complete,len === 4);
+    }
+    assert.equal((await client.request({ t:'readAt', addr:0x104n, len:1 })).found,false);
+    assert.equal(rejected,0);
+    await assert.rejects(client.request({ t:'metadata', kind:'summary', sliceIndex:0 }),/unavailable/);
+    assert.ok(rejected > 0,'layout reads cannot impersonate a full metadata parse');
+  } finally { client.close(); }
 });
