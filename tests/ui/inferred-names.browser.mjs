@@ -94,6 +94,26 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     assert.match(text, new RegExp(target.hex, 'i'));
     assert.ok((await row.locator('.ui-fn-symbol').innerText()).length > 0);
     assert.ok(await inside(row.locator('.ui-inferred-name')), 'the inferred name is not cut off');
+    const symBox = await row.locator('.ui-fn-symbol').boundingBox();
+    const subBox = await row.locator('.ui-list-row-subtitle').boundingBox();
+    assert.ok(symBox && subBox && symBox.x + symBox.width <= subBox.x + 1, 'symbol and subtitle do not overlap');
+    // Also verify a long bookmark/comment preview in the subtitle never pushes onto the symbol.
+    const longBox = await row.evaluate(node => {
+      const sub = node.querySelector('.ui-list-row-subtitle');
+      const sym = node.querySelector('.ui-fn-symbol');
+      const inf = node.querySelector('.ui-inferred-name');
+      const prev = sub.textContent;
+      sub.textContent = prev + ' · very long bookmark note that exceeds mobile width';
+      const sr = sym.getBoundingClientRect();
+      const ur = sub.getBoundingClientRect();
+      const infFits = inf.scrollWidth <= inf.clientWidth + 1;
+      const subClipped = sub.scrollWidth > sub.clientWidth;
+      sub.textContent = prev;
+      return { symRight: sr.right, subLeft: ur.left, infFits, subClipped };
+    });
+    assert.ok(longBox.symRight <= longBox.subLeft + 1, `long subtitle overlaps symbol (${longBox.symRight} > ${longBox.subLeft})`);
+    assert.ok(longBox.infFits, 'inferred name still fits with long subtitle');
+    if (width <= 320) assert.ok(longBox.subClipped, 'long subtitle ellipsizes within its column at 320px');
     // The two lines of a phone row must not run into the address or each other.
     const apart = await row.evaluate(node => { const box = s => node.querySelector(s).getBoundingClientRect();
       const name = box('.ui-inferred-name'), symbol = box('.ui-fn-symbol'), at = box('.ui-list-row-subtitle'), all = node.getBoundingClientRect();
