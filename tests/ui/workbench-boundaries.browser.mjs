@@ -692,10 +692,11 @@ try {
       window.__hexUi.assistant.close();
       window.__hexUi.router.navigate('/code/' + main);
     }, main);
-    // #10239 REG-IPAD-BUDGET (css/ux.css) uses 44px rows at 507px and
-    // 678px. Waiting for the former 24px size prevented the anchor checks
-    // below from running. Check both the rendered and virtual row height.
-    const narrowHeight = 44;
+    // REG-LISTING-DENSITY (css/ux.css) uses 30px rows at 507px and 678px;
+    // #10239 had made them 44px, which left an iPad 13 instructions on
+    // screen. Waiting for another size would keep the anchor checks below
+    // from running. Check both the rendered and virtual row height.
+    const narrowHeight = 30;
     const changeWidth = async (width, expectedHeight) => {
       await page.setViewportSize({width, height:494});
       await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
@@ -703,7 +704,7 @@ try {
       // and schedules the pool repaint on rAF. Wait for resize debounce and
       // frame paint before reading the painted row's bounding rect (which can
       // still be display:none / height 0 immediately after narrowing->widening
-      // from a scrolled-to-end 44px viewport).
+      // from a scrolled-to-end 30px viewport).
       await settle(page);
       await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
       assert.equal(await page.locator('#viewport .row').first().evaluate(row => row.getBoundingClientRect().height), expectedHeight);
@@ -742,7 +743,7 @@ try {
     assert.equal(actualNearEnd, expectedNearEnd);
     await changeWidth(1366, 22);
 
-    // #10239: 44px touch rows fit fewer lines than 22px desktop rows.
+    // #10239: 30px touch rows fit fewer lines than 22px desktop rows.
     // The wide view's last top row still fits on narrowing. In the reverse
     // direction the last touch row must clamp at the desktop scroll limit.
     const scrollToEnd = () => page.evaluate(() => {

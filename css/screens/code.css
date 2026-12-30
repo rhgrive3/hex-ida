@@ -160,9 +160,9 @@
   .nt-inspector.is-empty :is(.nt-ins-facts, .nt-ins-actions, .nt-ins-code) { display: none; }
   .nt-inspector.is-empty .nt-ins-note { grid-row: 1 / -1; }
   @container line-inspector (max-width: 759px) {
-    .nt-ins-body { grid-template: 40px minmax(0, 1fr) 40px 48px / minmax(0, 1fr); }
+    .nt-ins-body { grid-template: 36px minmax(0, 1fr) 44px 48px / minmax(0, 1fr); }
     .nt-ins-code, .nt-inspector .nt-ins-facts, .nt-ins-note { grid-column: 1; }
-    .nt-inspector .nt-ins-facts { grid-row: 3; height: 40px; } .nt-ins-fact, .nt-ins-value { height: 40px; }
+    .nt-inspector .nt-ins-facts { grid-row: 3; }
     .nt-ins-actions { grid-area: 4 / 1; align-self: start; } .nt-ins-action { flex: 1 1 auto; }
   }
 }
@@ -183,7 +183,7 @@
   .nt-ins-code { padding: 8px 16px 0; }
   .nt-ins-note { margin: 4px 16px 0; font-size: 14px; line-height: 21px; }
   .nt-inspector:not(.is-function) .nt-ins-note { height: 42px; }
-  .nt-inspector .nt-ins-facts { height: 40px; padding: 0 16px; column-gap: 16px; } .nt-ins-fact, .nt-ins-value { height: 40px; }
+  .nt-inspector .nt-ins-facts { padding: 0 16px; column-gap: 16px; }
   .nt-inspector.is-function .nt-ins-facts:empty { height: 6px; }
   .nt-inspector.is-function .nt-ins-facts dt { display: none; }
   /* REG-DEVICE-LABELS (tests/ui/pseudocode-layout.browser.mjs): allow

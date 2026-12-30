@@ -1145,9 +1145,12 @@ if (!pw) {
           const rgb = (color) => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
           const lum = (c) => { const f = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
           // Each text against what it stands on: the selected row and the pane have their own colours.
+          // REG-LISTING-DENSITY: the selected row used to be solid --nt-select with white text on it. It is
+          // a tint now, so that its syntax colours survive: measure the tint as painted over the page.
+          const tinted = (row) => { const pane = getComputedStyle(document.documentElement).getPropertyValue('--syntax-pane').trim(); ctx.fillStyle = pane; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = getComputedStyle(row).backgroundColor; ctx.fillRect(0, 0, 1, 1); return lum([...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)); };
           const token = (name) => lum(rgb(getComputedStyle(document.documentElement).getPropertyValue(name).trim()));
           return [...document.querySelectorAll('#rows .row .c-addr, ' + explained)].filter((n) => n.textContent.trim())
-            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? token('--nt-select') : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
+            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? tinted(n.closest('.row.sel')) : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
             .filter(([, ratio]) => ratio < 4.5);
         }, explained);
         assert.deepEqual(poor, [], JSON.stringify(poor.slice(0, 4)));
