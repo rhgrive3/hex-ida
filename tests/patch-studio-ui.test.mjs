@@ -811,3 +811,99 @@ test('REG-PLUGIN-OUTPUT-STATUS: count emitted entries, keep terminal rows distin
     assert.doesNotMatch(emptyStatus.textContent, /スクロール/);
   } finally { closeAllSheets(); setLang('ja'); env.restore(); }
 });
+
+test('REG-PLUGIN-PREVIOUS-SAMPLE: update notice targets only the exact previously bounded stock source', async () => {
+  const env = installDom();
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { showPlugins } = await import('../js/tools-base.js');
+  const { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample } = await import('../js/plugins.js');
+  // Historical strings and template are independent of the new example's source.
+  function oldBoundedSource(t) {
+  return `hex.plugin({
+  name: ${JSON.stringify(t('plugins.exampleName'))},
+  description: ${JSON.stringify(t('plugins.exampleDescription'))},
+  async run(hex, print) {
+    // The sandbox counts the whole RPC response, not just the printed rows.
+    const functions = await hex.functions(256);
+    const list = functions
+      .filter((f) => f.size)
+      .sort((a, b) => Number(b.size - a.size))
+      .slice(0, 30);
+    print(${JSON.stringify(t('plugins.exampleSampleScope'))});
+    if (!functions.length) {
+      print(${JSON.stringify(t('plugins.exampleNoFunctions'))});
+      return;
+    }
+    if (!list.length) {
+      print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
+      for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
+      return;
+    }
+    for (const f of list) {
+      print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
+    }
+  },
+});`;
+}
+  const catalogues = [
+    {
+      "lang": "ja",
+      "text": {
+        "plugins.exampleOrigin": "サンプル",
+        "plugins.exampleName": "大きい関数を並べる",
+        "plugins.exampleDescription": "索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。",
+        "plugins.exampleSampleScope": "索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。",
+        "plugins.exampleNoFunctions": "索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。",
+        "plugins.exampleUnknownSizes": "この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。"
+      }
+    },
+    {
+      "lang": "en",
+      "text": {
+        "plugins.exampleOrigin": "Example",
+        "plugins.exampleName": "Largest functions",
+        "plugins.exampleDescription": "List up to 30 functions by byte size among up to the first 256 indexed functions.",
+        "plugins.exampleSampleScope": "Sample limited to the first 256 indexed functions. This is not a whole-file ranking.",
+        "plugins.exampleNoFunctions": "No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.",
+        "plugins.exampleUnknownSizes": "Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size."
+      }
+    }
+  ];
+  const installs = [];
+  try {
+    for (const { lang, text } of catalogues) {
+      setLang(lang);
+      const bounded = {
+        id:'bounded:0', index:0, name:text['plugins.exampleName'], description:text['plugins.exampleDescription'],
+        origin:text['plugins.exampleOrigin'], source:oldBoundedSource(key => text[key]),
+      };
+      const current = { ...bounded, id:'current:0', source:examplePluginSource() };
+      const candidates = [
+        bounded, current,
+        { ...bounded, id:'edited:0', source:bounded.source + '\n// customized' },
+        { ...bounded, id:'other:0', origin:'imported.js' },
+        { ...bounded, id:'second:1', index:1 },
+      ];
+      assert.equal(isLegacyBundledExample(bounded), false);
+      assert.deepEqual(candidates.map(isPreviousBundledExample), [true,false,false,false,false]);
+      const originalSources = candidates.map(row => row.source);
+      showPlugins({ plugins:{ plugins:candidates, install:(...args) => { installs.push(args); return { added:[] }; } } });
+      const rows = env.overlays.querySelectorAll('.plugin-row');
+      const notice = lang === 'en' ? /does not report the count when only some sizes are known/ : /一部のサイズが不明な場合の件数表示がありません/;
+      assert.match(rows[0].textContent, notice);
+      for (const row of rows.slice(1)) assert.doesNotMatch(row.textContent, notice);
+      rows[0].click();
+      const label = lang === 'en' ? 'Preview current example' : '最新版のサンプルを見る';
+      env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === label).click();
+      assert.match(visibleSheet(env.overlays).textContent, /known\.length/);
+      const beforeInstall = installs.length;
+      assert.deepEqual(candidates.map(row => row.source), originalSources);
+      const installLabel = lang === 'en' ? 'Install this example' : 'このサンプルを登録';
+      visibleSheet(env.overlays).querySelectorAll('button').find(x => x.textContent === installLabel).click();
+      await tick();
+      assert.deepEqual(installs.slice(beforeInstall), [[current.source, bounded.origin]]);
+      assert.deepEqual(candidates.map(row => row.source), originalSources);
+      closeAllSheets();
+    }
+  } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});

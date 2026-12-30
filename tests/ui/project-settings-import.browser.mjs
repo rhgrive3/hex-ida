@@ -419,6 +419,10 @@ async function run() {
     await classSearch.fill('no-matching-class');
     await classSearch.press('Enter');
     await page.getByText('0 classes', {exact:true}).waitFor();
+    await classSearch.fill('Unit');
+    await classSearch.press('Enter');
+    await page.locator('.sheet:not(.parked)').getByText('Unit', {exact:true}).click();
+    await page.getByText('No virtual method table was found for this class.', {exact:true}).waitFor();
 
     console.log(`project settings browser: PASS (${JSON.stringify(result.valid)})`);
   } finally {

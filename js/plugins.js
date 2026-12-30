@@ -536,6 +536,57 @@ export function isLegacyBundledExample(entry) {
     entry.origin === origin && entry.source === source);
 }
 
+// REG-PLUGIN-PREVIOUS-SAMPLE: the first bounded sample still lacked a
+// partial-size count. Its two stock sources are frozen exactly as shipped
+// (before #10259), independent of subsequent UI language or catalog edits.
+const PREVIOUS_BOUNDED_EXAMPLES = [
+  [
+    "サンプル",
+    "大きい関数を並べる",
+    "索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。",
+    "索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。",
+    "索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。",
+    "この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。",
+  ],
+  [
+    "Example",
+    "Largest functions",
+    "List up to 30 functions by byte size among up to the first 256 indexed functions.",
+    "Sample limited to the first 256 indexed functions. This is not a whole-file ranking.",
+    "No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.",
+    "Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size.",
+  ],
+].map(([origin, name, description, scope, empty, unknownSizes]) => [origin, `hex.plugin({
+  name: ${JSON.stringify(name)},
+  description: ${JSON.stringify(description)},
+  async run(hex, print) {
+    // The sandbox counts the whole RPC response, not just the printed rows.
+    const functions = await hex.functions(256);
+    const list = functions
+      .filter((f) => f.size)
+      .sort((a, b) => Number(b.size - a.size))
+      .slice(0, 30);
+    print(${JSON.stringify(scope)});
+    if (!functions.length) {
+      print(${JSON.stringify(empty)});
+      return;
+    }
+    if (!list.length) {
+      print(${JSON.stringify(unknownSizes)});
+      for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
+      return;
+    }
+    for (const f of list) {
+      print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
+    }
+  },
+});`]);
+
+export function isPreviousBundledExample(entry) {
+  return entry?.index === 0 && PREVIOUS_BOUNDED_EXAMPLES.some(([origin, source]) =>
+    entry.origin === origin && entry.source === source);
+}
+
 export function examplePluginSource() {
   return `hex.plugin({
   name: ${JSON.stringify(t('plugins.exampleName'))},

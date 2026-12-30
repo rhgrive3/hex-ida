@@ -47,7 +47,7 @@ import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
-import { examplePluginSource, isLegacyBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { layoutButton } from './ui/panels/engine-layouts.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
@@ -1460,7 +1460,7 @@ async function showVtable(app, cls) {
   const snap = captureAppEpoch(app);
   const sheet = new Sheet(cls.name);
   if (cls.vtable == null) {
-    sheet.body.append(noteBox(pick('このクラスには仮想関数の表がありません。', 'This class has no virtual method table.')));
+    sheet.body.append(noteBox(pick('このクラスの仮想関数表は見つかりませんでした。', 'No virtual method table was found for this class.')));
     return;
   }
   const status = el('div', 'hint', pick('読み込んでいます…', 'Loading…'));
@@ -1693,7 +1693,8 @@ function captureNoteEditorScope(app) {
 
 export function showRename(app, addr) {
   const sourceCurrent = captureNoteEditorScope(app);
-  const sheet = new Sheet(pick('名前を付ける', 'Rename'));
+  const confirmationLifetime = new AbortController();
+  const sheet = new Sheet(pick('名前を付ける', 'Rename'), { onClose: () => confirmationLifetime.abort() });
   sheet.root.classList.add('sheet-form');
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
@@ -1723,6 +1724,7 @@ export function showRename(app, addr) {
   feedback.setAttribute('role', 'status');
   sheet.body.append(feedback);
   function currentEditor() {
+    if (!sheet.root.isConnected || sheet.root.classList.contains('parked')) return false;
     if (sourceCurrent()) return true;
     feedback.textContent = pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.');
     return false;
@@ -1797,6 +1799,7 @@ export function showRename(app, addr) {
           `「${v}」は ${addrHex(duplicate.addr)} にも付いています。`,
           `"${v}" is already assigned to ${addrHex(duplicate.addr)}.`), {
           confirmLabel: pick('同じ名前を使う', 'Use the same name'),
+          signal: confirmationLifetime.signal,
           onConfirm: () => apply(v),
         });
         return;
@@ -1836,6 +1839,12 @@ export function showRename(app, addr) {
         feedback.textContent = receipt === 'tab-only'
           ? pick('名前はこのタブにのみ反映されます。', 'Name applied in this tab only.')
           : pick('名前はこの画面には反映されていますが、保存できていません。', 'The name is applied here but has not been saved.');
+        return;
+      }
+      // Back keeps this sheet as a forward entry. Closing it now would
+      // destroy its parent, which may already be the visible screen.
+      if (sheet.root.classList.contains('parked')) {
+        feedback.textContent = pick('保存しました', 'Saved');
         return;
       }
     }
@@ -3381,13 +3390,14 @@ export function showPlugins(app) {
     if (!app.plugins.plugins.length) l.append(tapRow(t('plugins.empty'), { disabled: true }));
     for (const p of app.plugins.plugins) {
       const legacyExample = isLegacyBundledExample(p);
+      const previousExample = isPreviousBundledExample(p);
       const pluginRow = tapRow(p.name, {
         sub: [p.description, t('plugins.origin', { origin: p.origin }),
-          legacyExample && t('plugins.legacyExampleNotice')].filter(Boolean).join('\n'),
+          legacyExample ? t('plugins.legacyExampleNotice') : previousExample && t('plugins.previousExampleNotice')].filter(Boolean).join('\n'),
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
-            ...(legacyExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
+            ...(legacyExample || previousExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
             { label: t('plugins.run'), action: () => runPlugin(p) },
             { label: t('plugins.view'), action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
             { label: t('plugins.remove'), action: () => { app.plugins.remove(p.id); render(); toast(t('plugins.removed')); } },

@@ -8682,6 +8682,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
     if (!patch) return;
+    if ('backendGeneration' in patch) fileMap.resetFile();
     if ('fileInfo' in patch) syncFunctionSidebar();
     if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) onFunctionsChanged();
   });

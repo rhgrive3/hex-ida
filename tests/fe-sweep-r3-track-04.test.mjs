@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { showPatchEditor, showNotes, showComment, showRename } from '../js/tools-base.js';
 import { NoteStore } from '../js/names.js';
-import { closeAllSheets } from '../js/ui.js';
+import { closeAllSheets, Sheet, closeTopSheet } from '../js/ui.js';
 import { PatchSet } from '../js/patch.js';
 import { BookmarkStore } from '../js/cache/delta-session.js';
 
@@ -404,3 +404,72 @@ for (const change of ['none','slice','epoch','store']) {
     });
   }
 }
+
+for (const scenario of ['back-saved','active-saved','back-forward-saved','back-failed','dismissed-saved','stale-saved']) {
+  it('rename receipt sheet ownership '+scenario, async () => {
+    env=installMiniDom();
+    const addr=0x1000n, notes=new NoteStore('async-rename',[],{memoryOnly:true}), undo=[];
+    let finish, calls=0;
+    const app={notes,backend:{gen:1},symbols:{nameAt:()=>null,rename(){}},viewer:{setSymbols(){}},recordUndo:x=>undo.push(x),
+      workspace:{confirmEditSave(){calls++;return new Promise(r=>{finish=r;});}}};
+    try {
+      const parent=new Sheet('Parent control');
+      showRename(app,addr);
+      const child=env.overlays.querySelectorAll('.sheet').find(x=>x!==parent.root);
+      child.querySelector('input').value='saved label';
+      child.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+      assert.equal(calls,1);assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+      let unrelated=null;
+      if(scenario.startsWith('back')){
+        assert.equal(closeTopSheet(),true);
+        assert.equal(parent.root.classList.contains('parked'),false);
+        assert.equal(child.classList.contains('parked'),true);
+        if(scenario==='back-forward-saved')assert.equal(parent.goForward(),true);
+      }
+      if(scenario==='dismissed-saved'){closeAllSheets();unrelated=new Sheet('Unrelated');}
+      if(scenario==='stale-saved'){app.backend.gen++;}
+      finish(scenario==='back-failed'?'failed':'saved');
+      await new Promise(r=>setTimeout(r,20));
+      assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+      if(['back-saved','back-failed'].includes(scenario)){
+        assert.equal(parent.root.isConnected,true,'visible parent must survive child receipt');
+        assert.equal(parent.root.classList.contains('parked'),false);
+        assert.equal(child.classList.contains('parked'),true);
+        assert.equal(parent.goForward(),true,'forward should still reopen the retained live child');
+        assert.equal(child.classList.contains('parked'),false);
+        assert.equal(child.querySelector('input').disabled,false);
+        assert.match(child.textContent,scenario==='back-failed'?/保存できていません/:/保存しました/);
+      } else if(scenario==='dismissed-saved'){
+        assert.equal(unrelated.root.isConnected,true);assert.equal(unrelated.root.classList.contains('parked'),false);
+      } else if(scenario==='stale-saved'){
+        assert.equal(child.isConnected,true);assert.equal(child.querySelector('input').disabled,false);
+      } else {
+        assert.equal(parent.root.isConnected,false);assert.equal(child.isConnected,false);
+      }
+    } finally {notes.dispose();}
+  });
+}
+
+it('rename receipt sheet ownership duplicate alert after screen leave', () => {
+  env=installMiniDom();
+  const notes=new NoteStore('duplicate-route',[],{memoryOnly:true}),addr=0x1000n;
+  const undo=[],calls=[];
+  const app={notes,backend:{gen:1},symbols:{nameAt:()=>null,rename(...a){calls.push(a);}},viewer:{setSymbols(){}},recordUndo:x=>undo.push(x)};
+  try{
+    notes.setName(0x2000n,'duplicate label');notes.setName(addr,'original label');
+    showRename(app,addr);
+    const sheet=env.overlays.querySelector('.sheet');
+    sheet.querySelector('input').value='duplicate label';
+    sheet.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+    const getConfirm=()=>env.overlays.querySelectorAll('button').find(x=>x.textContent==='同じ名前を使う');
+    assert.ok(getConfirm());
+    closeAllSheets(); // Product route transition calls this even if note store + generation are unchanged.
+    const survived=getConfirm();
+    assert.equal(sheet.isConnected,false);
+    // If an old alert remains clickable, expose its real callback's erroneous mutation.
+    survived?.click();
+    assert.equal(notes.nameOf(addr),'original label');
+    assert.equal(notes.nameOf(0x2000n),'duplicate label');
+    assert.equal(calls.length,0);assert.equal(undo.length,0);assert.equal(survived,undefined);
+  } finally {notes.dispose();}
+});
