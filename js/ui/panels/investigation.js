@@ -985,7 +985,6 @@ export function showCandidates(app, goal, previousCount = null) {
     const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
     const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
     appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
-    appendLeadSampling(host, result);
     const pin = result.pin;
     // REG-HEADLINE-MEASURED (tests/ui/investigation-candidate-presentation.test.mjs):
     // "ambiguous" means that several answers were equally strong. For コイン in
@@ -1160,6 +1159,7 @@ export function showCandidates(app, goal, previousCount = null) {
       }
       const stored = storedValueNote(result.ranked?.notes, result.ranked?.coverageGaps?.storedValues);
       if (stored) host.append(el('p', 'hint', stored));
+      appendLeadSampling(host, result);
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
@@ -1173,6 +1173,8 @@ export function showCandidates(app, goal, previousCount = null) {
         && shown.kind !== 'field' && top.kind !== 'field'
         ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,
     });
+    // How the scan was sampled qualifies the list; it is not the answer to lead with.
+    appendLeadSampling(host, result);
   }).catch((error) => {
     if (error?.stale && reruns < 2 && !controller.signal.aborted && sheet.root.isConnected && isCurrentBinary()) {
       reruns++;
