@@ -4,7 +4,7 @@
  * view cannot be built, and that the destinations are real routes.
  */
 import { matchRoute } from '../../js/ui/router.js';
-import { ROUTES, FUNCTION_TABS } from '../../js/ui/registry.js';
+import { ROUTES, FUNCTION_TABS, functionTabPath } from '../../js/ui/registry.js';
 import { FUNCTION_VIEWS, functionViews, openFunctionView, viewLabel } from '../../js/ui/next-views.js';
 
 let failures = 0;
@@ -97,6 +97,15 @@ check('a view opens through the product router',
   && routerCalls[0] === '/function/' + ADDRESS.toString() + '/flow', routerCalls.join(','));
 
 const OVERRIDE_ADDRESS = ADDRESS + 0x20n;
+for (const override of [undefined, OVERRIDE_ADDRESS]) {
+  const destinations = [];
+  const ok = openFunctionView(views.find((v) => v.id === 'assembly'), {
+    address: override, router: { navigate(path) { destinations.push(path); return true; } },
+  });
+  check('Assembly requests the same explicit mode as the workspace tab (including address overrides)',
+    ok && destinations.length === 1 && destinations[0] === functionTabPath(override ?? ADDRESS, 'assembly')
+    && new URL(destinations[0], 'https://example.invalid').searchParams.get('mode') === 'asm');
+}
 for (const view of views) {
   const calls = [];
   const overrideRouter = { navigate: (path) => { calls.push(path); return true; } };

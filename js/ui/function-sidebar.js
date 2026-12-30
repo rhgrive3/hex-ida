@@ -186,7 +186,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     list.placeRow(index, top);
   };
 
-  async function refresh() {
+  async function refresh({ openFirst = false } = {}) {
     clearTimeout(timer);
     timer = 0;
     if (destroyed) return;
@@ -195,10 +195,12 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     if (!list) showLoading();
     controller?.abort('function-list-replaced');
     const own = controller = new AbortController();
+    const input = search.value;
+    const currentRequest = () => !own.signal.aborted && !destroyed && input === search.value;
     try {
-      const found = await query(search.value.trim(), { signal: own.signal, limit: PAGE, showLibraries });
-      if (own.signal.aborted || destroyed) return;
-      const sameQuery = body.dataset.query === search.value;
+      const found = await query(input.trim(), { signal: own.signal, limit: PAGE, showLibraries });
+      if (!currentRequest()) return;
+      const sameQuery = body.dataset.query === input;
       // REG-SIDEBAR-ANCHOR: discovery inserts functions above the reader's
       // place. Keep the row they are looking at, not the pixel offset: with
       // 40,000 new rows the same offset is a different part of the file.
@@ -208,7 +210,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       const anchor = sameQuery ? visibleAnchor() ?? saved?.anchor : null;
       suspendedView = null;
       rows = found || [];
-      body.dataset.query = search.value;
+      body.dataset.query = input;
       // REG-10194-NAMES (workbench-columns): the same long selector can
       // occur on different classes. Give filtered matches separate lines,
       // keeping one height throughout the virtual window.
@@ -242,8 +244,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         markCurrent({ reveal: !anchor && !restored });
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
+      // REG-SIDEBAR-ENTER-OWNER: only the Enter request whose rows were
+      // just published may navigate; a cancelled refresh can still resolve.
+      if (openFirst && mounted && displayed && !collapsed && rows.length && currentRequest()) open(BigInt(rows[0].addr));
     } catch (error) {
-      if (own.signal.aborted || destroyed || (list && error?.name === 'AbortError')) return;
+      if (!currentRequest() || (list && error?.name === 'AbortError')) return;
       list?.dispose();
       list = null;
       rows = [];
@@ -275,6 +280,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   // REG-SIDEBAR-TYPING: the pause above is for names arriving in the
   // background. A key press waited it out too: 1.5 s for 154,000 functions.
   const onTyped = () => {
+    controller?.abort('function-list-input-changed');
     clearTimeout(timer);
     stale = true;
     timer = setTimeout(() => void refresh(), TYPING_DELAY); // clock-ok: debounces the filter field (UI only)
@@ -310,7 +316,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       event.preventDefault();
       // Enter means the first match of what is typed now, not of the list
       // that is still on screen from the previous letter.
-      void refresh().then(() => { if (rows.length && body.dataset.query === search.value) open(BigInt(rows[0].addr)); });
+      void refresh({ openFirst:true });
     }
   });
   body.addEventListener('keydown', (event) => {

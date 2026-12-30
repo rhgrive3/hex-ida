@@ -540,7 +540,8 @@
   .app .nt-wrap-toggle[aria-pressed="true"] { color: var(--nt-tint); background: var(--nt-rest); border-radius: 7px; }
   .ui-product-chrome > :is(.ui-chrome-undo, .ui-chrome-redo, .ui-chrome-forward) { display: none; }
   .ui-product-chrome .ui-icon { width: 21px; height: 21px; }
-  .nt-title { flex: 1; align-items: flex-start; padding: 0 6px; min-height: min(44px, 100%); justify-content: center; cursor: pointer; border-radius: 6px; }
+  .nt-title { flex: 1; align-items: flex-start; padding: 0 6px; min-height: min(44px, 100%); justify-content: center; border-radius: 6px; }
+  .nt-title[role="button"] { cursor: pointer; }
   .nt-title-name { font-size: 15px; font-weight: 600; max-width: 100%; } .nt-title-sub { font-size: 11px; max-width: 100%; }
   .app:is([data-at="code"], [data-at="function"]):not(:has(#empty:not([hidden]))) .nt-title-name { position: relative; padding-right: 17px; }
   .app:is([data-at="code"], [data-at="function"]):not(:has(#empty:not([hidden]))) .nt-title-name::after { content: ""; position: absolute; right: 3px; top: 50%; width: 5px; height: 5px; margin-top: -4px; border: solid var(--nt-label-2); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }

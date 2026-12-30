@@ -20,6 +20,7 @@ import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
 import { createScreenRestore } from './screen-restore.js';
+import { MAX_BOOKMARK_NOTE_UNITS } from '../cache/delta-session.js';
 import { menu, copyText, toast, closeTopSheet, closeAllSheets, openSheetTag, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
@@ -604,15 +605,28 @@ export function editBookmarkNote(app, addr, name) {
   input.type = 'text';
   input.value = String(existing?.note || '');
   input.placeholder = text('メモを入力…', 'Enter note…');
+  const warning = el('div', 'hint warn bookmark-note-warning');
+  warning.setAttribute('role', 'alert');
   const save = () => {
+    const note = input.value.trim();
+    // REG-BOOKMARK-NOTE-LIMIT: keep the original input editable on overflow.
+    if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
+      warning.textContent = text(
+        `メモが長すぎます（${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16単位）。短くしてから保存してください。`,
+        `Note too long (${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16 units). Shorten it before saving.`);
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
     if (!app.bookmarks?.has?.(addr)) app.bookmarks?.toggle?.(addr, { name });
-    app.bookmarks?.setNote?.(addr, { note: input.value.trim(), name });
+    app.bookmarks?.setNote?.(addr, { note, name });
     notifyMission();
     sheet.close();
     toast(text('ブックマークメモを保存しました。', 'Bookmark note saved.'));
   };
+  input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(text('保存', 'Save'), 'chip', save));
-  sheet.body.append(field);
+  sheet.body.append(field, warning);
   input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); });
   setTimeout(() => input.focus(), 50);
 }
@@ -6636,7 +6650,8 @@ function downloadBlob(blob,name) {
 }
 async function exportProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
-  try { const blob=await app.exportProjectFile(); downloadBlob(blob,(app.store.get('fileInfo')?.name||'analysis')+'.hexproj'); toast(text('プロジェクトを書き出しました。','Project exported.')); }
+  const name=(app.store.get('fileInfo')?.name||'analysis')+'.hexproj';
+  try { const blob=await app.exportProjectFile(); downloadBlob(blob,name); toast(text('プロジェクトを書き出しました。','Project exported.')); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportReportFromProduct(app, format) {

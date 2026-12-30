@@ -39,6 +39,55 @@ function createStaticServer(rootDir) {
   });
 }
 
+// Chromium reports a long task only after that task finishes. Collecting from
+// inside the workload (even after an awaited microtask) misses its last slice.
+function observeLongTasks() {
+  if (!PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+    throw new Error('The Chromium longtask observer is required for this metric');
+  }
+  const tasks = [];
+  const append = (entries) => {
+    for (const { name, duration, startTime } of entries) {
+      if (duration > 50) tasks.push({ name, duration, startTime });
+    }
+  };
+  const obs = new PerformanceObserver((list) => append(list.getEntries()));
+  obs.observe({ type: 'longtask', buffered: true });
+  window.__wo4FinishLongTasks = () => new Promise((resolve) => {
+    setTimeout(() => {
+      // PerformanceObserver delivery and this timer are different task sources.
+      // Drain still-queued records as well as the records already delivered.
+      append(obs.takeRecords());
+      obs.disconnect();
+      resolve(tasks);
+    }, 0);
+  });
+}
+
+// Independent, inert page: test the measurement, never inject the calibration
+// task into the product budget or relax its zero-over-budget assertion.
+async function checkLastTaskCapture(browser) {
+  const page = await browser.newPage();
+  try {
+    await page.addInitScript(observeLongTasks);
+    await page.goto('data:text/html,<title>Long task calibration</title>');
+    const detected = await page.evaluate(async () => {
+      // A CDP evaluation itself is not necessarily attributed as a page task.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const begin = performance.now();
+      while (performance.now() - begin < 90) { /* controlled synchronous work */ }
+      const end = performance.now();
+      const tasks = await window.__wo4FinishLongTasks();
+      // startTime and duration may be truncated to whole milliseconds.
+      return tasks.some((t) => t.startTime <= begin + 1 &&
+        t.startTime + t.duration >= end - 2 && t.duration >= 88);
+    });
+    assert.ok(detected, 'Observer must include the final synchronous long task');
+  } finally {
+    await page.close();
+  }
+}
+
 async function runPlaywrightLongTaskAndDeterminism() {
   const { chromium, devices } = await import('playwright');
   const server = createStaticServer(REPO_ROOT);
@@ -50,6 +99,8 @@ async function runPlaywrightLongTaskAndDeterminism() {
   try {
     const ipad = devices['iPad Pro 11'] || { viewport: { width: 834, height: 1194 } };
 
+    await checkLastTaskCapture(browser);
+
     async function runWorkload(throttleRate) {
       const context = await browser.newContext({ ...ipad });
       const page = await context.newPage();
@@ -58,25 +109,7 @@ async function runPlaywrightLongTaskAndDeterminism() {
         await cdp.send('Emulation.setCPUThrottlingRate', { rate: throttleRate });
       }
 
-      await page.addInitScript(() => {
-        window.__WO4_LONGTASKS__ = [];
-        if (typeof PerformanceObserver === 'function') {
-          try {
-            const obs = new PerformanceObserver((list) => {
-              for (const entry of list.getEntries()) {
-                window.__WO4_LONGTASKS__.push({
-                  name: entry.name,
-                  duration: entry.duration,
-                  startTime: entry.startTime,
-                });
-              }
-            });
-            obs.observe({ type: 'longtask', buffered: true });
-          } catch (err) {
-            window.__WO4_LONGTASK_ERR__ = String(err);
-          }
-        }
-      });
+      await page.addInitScript(observeLongTasks);
 
       await page.goto(baseUrl, { waitUntil: 'load' });
 
@@ -102,6 +135,8 @@ async function runPlaywrightLongTaskAndDeterminism() {
           goals: [{ id: 'currency', score: 0.95, bestAddr: '0x1000' }],
         };
 
+        // Start the measured work in a real page task, not a CDP evaluation.
+        await new Promise((resolve) => setTimeout(resolve, 0));
         let checkpoint = null;
         let out = null;
         while (true) {
@@ -114,10 +149,10 @@ async function runPlaywrightLongTaskAndDeterminism() {
         }
 
         const mem = performance.memory ? performance.memory.usedJSHeapSize : null;
-        const longTasksOver50 = (window.__WO4_LONGTASKS__ || []).filter((t) => t.duration > 50);
+        const reportJson = JSON.stringify(out.report);
         return {
-          reportJson: JSON.stringify(out.report),
-          longTasksOver50,
+          reportJson,
+          longTasksOver50: await window.__wo4FinishLongTasks(),
           usedJSHeapSize: mem,
         };
       });

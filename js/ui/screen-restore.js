@@ -79,6 +79,7 @@ export function createScreenRestore(app, router, ui) {
   let heldPath = here;
   let disposed = false;
   let firstFileOpened = true;
+  let stopChecking = null;
   /** @type {number|null} */
   let shownEpoch = null;
 
@@ -96,6 +97,8 @@ export function createScreenRestore(app, router, ui) {
     ui.routeHost.replaceChildren(state);
   };
   const settle = (shown) => {
+    stopChecking?.();
+    stopChecking = null;
     phase = 'done';
     note = null;
     banner.hidden = true;
@@ -133,16 +136,19 @@ export function createScreenRestore(app, router, ui) {
     return shown;
   };
 
+  const discard = () => {
+    // Never replay native history from the unverified file. Explicit UI navigation wins.
+    const target = ui.didNavigate?.() ? router.current?.fullPath : null;
+    settle(false);
+    router.resetFileHistory(target || '/code');
+  };
   const check = async (epoch) => {
     await Promise.resolve(app.analysisResumeReady).catch(() => false);
-    if (disposed || phase !== 'checking' || epoch !== app.backend?.gen) return;
+    if (disposed || phase !== 'checking') return;
+    if (epoch !== app.backend?.gen) { discard(); return; }
     const same = app.backend.binaryId === note.binaryId && app.store.get('sliceIndex') === note.sliceIndex;
     if (!same) {
-      // An explicit navigation can belong to the new file. Native Back is
-      // not proof that a saved route or view belongs to it.
-      const target = ui.didNavigate?.() ? router.current?.fullPath : null;
-      settle(false);
-      router.resetFileHistory(target || '/code');
+      discard();
       return;
     }
     router.resumeFileHistory?.({ replay: true });
@@ -189,7 +195,14 @@ export function createScreenRestore(app, router, ui) {
       heldPath = router.current?.fullPath ?? here;
       router.deferFileHistory?.();
       hold();
-      void check(app.backend.gen);
+      const epoch = app.backend.gen;
+      // REG-RELOAD-SLICE-CANCEL: selecting a slice advances the generation
+      // without a file-opened notification. Don't wait for the obsolete task.
+      stopChecking = app.store.subscribe?.((_state, patch) => {
+        if (app.backend.gen === epoch || !patch || !('backendGeneration' in patch || 'sliceIndex' in patch)) return;
+        queueMicrotask(() => { if (!disposed && phase === 'checking') discard(); });
+      });
+      void check(epoch);
       return true;
     },
     save() {
@@ -197,6 +210,6 @@ export function createScreenRestore(app, router, ui) {
       if (phase !== 'done') return;
       writeScreenNote(ui.storage, captureScreenNote(app, router.current?.fullPath ?? null, ui.currentSheet()));
     },
-    dispose() { disposed = true; router.resumeFileHistory?.(); banner.remove(); },
+    dispose() { disposed = true; stopChecking?.(); stopChecking = null; router.resumeFileHistory?.(); banner.remove(); },
   };
 }

@@ -937,7 +937,6 @@ async function serializedQuotaBytes(fixtures) {
   assert.equal(parseDeltaJson(JSON.stringify({ ...base, extra: nested })).ok, false);
 }
 
-console.log('delta-session tests: PASS');
 
 // #10174: a failed replacement must keep its previous recents entry even
 // when the quota retry evicted a different session before giving up.
@@ -1143,3 +1142,25 @@ for (const stage of ['before-transaction', 'during-transaction']) {
   assert.equal(await dual.save('P1', { delta: { comments: { 16: 'saved-draft' } } }), true);
   assert.equal(dual.getPendingUnsaved('P1'), null, 'IDB save success must clear pending unsaved draft');
 }
+
+// REG-BOOKMARK-NOTE-LIMIT: reject atomically, without truncating UTF-16,
+// evicting an old entry, or clearing all current entries on a failed import.
+{
+  const bm = new BookmarkStore({ maxEntries:1 });
+  const good = 'a'.repeat(498) + '😀';
+  bm.setNote(1n, { note:good });
+  for (const over of ['a'.repeat(501), 'a'.repeat(499) + '😀']) {
+    for (const attempt of [
+      () => bm.setNote(1n, { note:over }),
+      () => bm.setNote(2n, { note:over }),
+      () => bm.toggle(2n, { note:over }),
+      () => bm.restore([{ addr:2n, note:over }]),
+    ]) {
+      assert.throws(attempt, { code:'DELTA_ANNOTATION_TOO_LONG' });
+      assert.equal(bm.count, 1);
+      assert.equal(bm.get(1n)?.note, good);
+    }
+  }
+}
+
+console.log('delta-session tests: PASS');
