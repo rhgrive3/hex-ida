@@ -1827,6 +1827,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
+      // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of
+      // YWP 0x100E91048 has 13,546 lines, and "2023" broke into "202" and "3".
+      const digits = String(activeLines.length - activePrelude).length;
+      code.classList.toggle('many-lines', digits > 3);
+      if (digits > 3) code.style.setProperty('--line-digits', String(digits));
       const signature = displaySignatureIndex(activeLines, activePrelude);
       const appendFolded = declarations.prepare(activeLines, signature);
       const returnOnlyEnd = query.value.returnsImmediately === true ? emptyBodyEnd(activeLines, signature) : -1;

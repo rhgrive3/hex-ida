@@ -1524,6 +1524,10 @@ html.ai-docked .nt-ins-facts { display: none; }
   background: color-mix(in srgb, var(--ui-warning) 20%, transparent);
   color: var(--nt-label);
 }
+/* REG-LONG-LINE-NUMBER: four and more digits get the width of the last line number. */
+.app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line.ui-pseudocode-line { padding-left: calc((var(--line-digits) + 1.25) * 1ch); }
+.app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line:not(.prelude)::before { width: calc((var(--line-digits) + .25) * 1ch); padding-right: 0; white-space: nowrap; }
+.app .ui-decompiler-provenance > .ui-cut-code-note { flex: none; margin: 0; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--nt-hair); }
 .ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
 .ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }
 

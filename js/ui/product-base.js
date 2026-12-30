@@ -5435,7 +5435,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
         const savedProto = savedPrototypeNotice(app, addr);
-        code.before(findBar.root, ...(savedProto ? [savedProto] : []));
+        const cut = cutCodeNote(res.value?.warnings);
+        code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
         // The screen's own style pass can decline where the worker's did not.
@@ -7093,6 +7094,22 @@ const DECOMPILE_WARNING_TEXT = [
 
 /** The worker's style pass declined this body, so the screen shows it as it came. */
 const styleDeclined = warnings => Array.isArray(warnings) && warnings.some(w => String(w).startsWith('wasm-style-skipped:'));
+
+/**
+ * REG-CUT-CODE-NOTE (tests/ui/large-function-view.browser.mjs): phones hide the
+ * toolbar that holds decompileNotice(). The C of YWP 0x100E91048 covers 11,851
+ * of 80,488 instructions there and looked like the whole function.
+ */
+function cutCodeNote(warnings) {
+  const cut = (Array.isArray(warnings) ? warnings : []).map((w) => /^truncated-input:(\d+)\/(\d+)$/.exec(String(w))).find(Boolean);
+  if (!cut) return null;
+  const [shown, all] = [cut[1], cut[2]].map((n) => Number(n).toLocaleString('en-US'));
+  const note = h('p', 'ui-partial-note is-line ui-cut-code-note', text(
+    `先頭の ${shown} 命令だけの疑似Cです（全 ${all} 命令）。続きはアセンブリで確認してください。`,
+    `Pseudo-C of the first ${shown} of ${all} instructions. Read the rest in Assembly.`));
+  note.setAttribute('role', 'note');
+  return note;
+}
 
 function decompileNotice(res) {
   const value = res?.value || {};
