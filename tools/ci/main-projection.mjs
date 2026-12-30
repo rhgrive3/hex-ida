@@ -18,6 +18,12 @@ export function selectProducer(runs, repo, sha) {
   return runs.find(r => matches(r, repo, sha) && r.status === 'completed' && r.conclusion === 'success');
 }
 
+// #10276 (ci-hardening-and-workflows): a docs-only push cancels main
+// sync without replacing an older UI run. Rebuild only its exact checkout.
+export function cancelledSync(runs, repo, sha) {
+  return runs.some(r => matches(r, repo, sha) && r.status === 'completed' && r.conclusion === 'cancelled');
+}
+
 const git = (...args) => execFileSync('git', args, { encoding:'utf8' }).trim();
 
 export function installProjection(source, dest, sha, wasmOnly = false) {
@@ -77,6 +83,10 @@ async function prepare(mode) {
       } finally {
         rmSync(tmp,{recursive:true,force:true});
       }
+    }
+    if (mode === '--locate' && cancelledSync(runs,repo,sha)) {
+      appendFileSync(process.env.GITHUB_OUTPUT, 'rebuild=true\n');
+      return;
     }
     if (runs.some(r => matches(r,repo,sha) && r.status === 'completed')) break;
     await delay(15000);

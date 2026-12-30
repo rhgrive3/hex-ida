@@ -136,6 +136,6 @@ uses these files for the analysis and repository lanes. The full registry
 and both UI browser jobs take only the WASM binary and wrapper. Each
 consumer checks the successful main push
 run in this repository, full commit, source fingerprint and artifact blob
-IDs. A matching merged train needs no download. The registry can rebuild
-locally when a newer push cancels sync. Manual checks keep their exact
+IDs. A matching merged train needs no download. The registry and UI jobs can
+rebuild their exact checkout when a newer push cancels sync. Manual checks keep their exact
 checkout. No test verdicts are reused, and publication remains separate.

@@ -953,13 +953,18 @@ test('REG-CI-REUSE rejects missing or changed WASM before installing either file
 // #10273: main run 52825188963 loaded a pre-auto_fusion engine and compared
 // a new loader to yesterday's train. Only use the exact push's sync output.
 test('main check inputs require successful same-repository main push and intact artifacts', async () => {
-  const { selectProducer, installProjection } = await import('../../tools/ci/main-projection.mjs');
+  const { selectProducer, installProjection, cancelledSync } = await import('../../tools/ci/main-projection.mjs');
   const { projectionMetadata } = await import('../../tools/validation/generated-train.mjs');
   const repo = 'example/project';
   const run = { id: 123, run_attempt: 1, event:'push', head_branch:'main', head_sha:SHA,
     path:'.github/workflows/generated-userscript-main-sync.yml', head_repository:{full_name:repo},
     repository:{full_name:repo}, status:'completed', conclusion:'success' };
   assert.equal(selectProducer([run], repo, SHA)?.id, 123);
+  const cancelled = {...run, conclusion:'cancelled'};
+  assert.equal(cancelledSync([cancelled],repo,SHA),true);
+  assert.equal(cancelledSync([cancelled],repo,'d'.repeat(40)),false);
+  assert.equal(cancelledSync([{...cancelled, event:'pull_request'}],repo,SHA),false);
+  assert.equal(cancelledSync([{...cancelled, conclusion:'failure'}],repo,SHA),false);
   for (const override of [{head_sha:'b'.repeat(40)}, {head_branch:'other'}, {event:'pull_request'},
     {event:'workflow_dispatch'}, {path:'wrong.yml'}, {head_repository:{full_name:'fork/project'}},
     {repository:{full_name:'other/project'}}, {conclusion:'failure'}, {status:'in_progress'}]) {
@@ -1055,7 +1060,10 @@ test('#10275: both UI engines consume only exact main push inputs while a train 
   assert.match(chromium, /if: github.event_name == 'push'[\s\S]*?node tools\/ci\/main-projection.mjs --locate/);
   assert.match(chromium, /actions\/download-artifact@[0-9a-f]{40}[\s\S]*?name: main-inputs-\$\{\{ github.sha \}\}[\s\S]*?run-id: \$\{\{ steps.producer.outputs.run \}\}/);
   assert.match(chromium, /node tools\/ci\/main-projection.mjs --install-ui/);
-  for (const anchor of ['find_inputs','download_inputs','verify_inputs']) {
+  assert.ok(chromium.includes("if: steps.producer.outputs.rebuild == 'true'"));
+  assert.ok(chromium.includes('HEX_CI_WASM_INVENTORY='));
+  assert.ok(chromium.includes('node scripts/build-wasm.mjs'));
+  for (const anchor of ['find_inputs','download_inputs','verify_inputs','rebuild_inputs']) {
     assert.ok(chromium.includes('- &'+anchor));
     assert.ok(webkit.includes('- *'+anchor));
   }

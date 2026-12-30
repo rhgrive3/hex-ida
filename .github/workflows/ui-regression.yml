@@ -40,7 +40,7 @@ jobs:
   # failure never hides later diagnostics.
   chromium:
     name: chromium-regressions
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +97,23 @@ jobs:
         if: steps.producer.outputs.run != ''
         shell: bash
         run: node tools/ci/main-projection.mjs --install-ui
+      # #10276: a non-UI push may cancel sync while leaving these
+      # browser jobs active. Never run them against another SHA.
+      - &rebuild_inputs
+        name: Build current UI engine if main sync was superseded
+        if: steps.producer.outputs.rebuild == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          elevate=()
+          if (( EUID != 0 )); then elevate=(sudo); fi
+          transport=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          "${elevate[@]}" apt-get "${transport[@]}" update -qq
+          "${elevate[@]}" apt-get "${transport[@]}" install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/ui-engine.json"
+          PATH="/usr/lib/llvm-18/bin:$PATH" node scripts/build-wasm.mjs
+          test -s "$HEX_CI_WASM_INVENTORY"
       - name: Run architecture and Chromium suites with complete diagnostics
         shell: bash
         run: |
@@ -195,6 +212,7 @@ jobs:
       - *find_inputs
       - *download_inputs
       - *verify_inputs
+      - *rebuild_inputs
       - name: Run all WebKit-required suites with complete diagnostics
         shell: bash
         run: |
