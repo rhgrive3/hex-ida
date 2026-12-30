@@ -862,3 +862,85 @@ test('#10214: clearing the navigation search drops late instruction matches', as
   assert.doesNotMatch(body.textContent, /mov old/);
   assert.equal(field.querySelector('button').textContent, t('btn.find'));
 });
+
+test('REG-SEARCH-SUBMIT-DRAFT: All submits its current input; manual tab changes restore drafts', async () => {
+  const {body} = installFakeDom();
+  const region = {id:'sample', name:'sample', exec:false, size:6n, vmAddr:0n};
+  const state = {currentRegion:region, regions:[region], fileInfo:{name:'sample'}};
+  const submitted = [];
+  const app = {backend:{gen:1}, store:{get:k=>state[k], set:p=>Object.assign(state,p)},
+    analysisQueries:{snapshot:async()=>({}), search:async(_s,q)=>{
+      submitted.push([...q.hex.bytes]); return {value:[], completeness:'complete', page:{next:null}};
+    }}};
+  const previous = lang();
+  setLang('en');
+  try {
+    showSearch(app);
+    const input = body.querySelector('input');
+    const chip = label => body.querySelectorAll('button').find(row=>row.textContent===label).click();
+    const enter = async value => {
+      input.value = value;
+      input.dispatchEvent({type:'input'});
+      input.dispatchEvent({type:'keydown',key:'Enter'});
+      await new Promise(resolve=>setImmediate(resolve));
+    };
+    await enter('11 22');
+    assert.equal(input.value, '11 22');
+    await enter('33 44');
+    chip('All');
+    await enter('55 66');
+    assert.equal(input.value, '55 66');
+    assert.deepEqual(submitted, [[17,34],[51,68],[85,102]]);
+    chip('All'); input.value = 'title'; chip(t('search.kind.hex'));
+    assert.equal(input.value, '55 66');
+    chip('All'); assert.equal(input.value, 'title');
+  } finally { closeAllSheets(); setLang(previous); }
+});
+
+test('REG-SEARCH-ROW-KIND: a symbol-list row alone does not establish a function', () => {
+  const previous = lang();
+  setLang('en');
+  try {
+    const labels = ['fixturePaint','fixtureTitle','fixturePointer','fixtureLegacy'];
+    const app = {symbols:{functionList:()=>[{name:labels[0],addr:1n}],
+      symbolList:()=>labels.map((name,i)=>({name, addr:BigInt(i+1),kind:i===2?2:0}))},
+      functions:[{name:labels[3],addr:4n}]};
+    const rows = unifiedSearch(app, 'fixture').items;
+    assert.equal(rows.length, 4);
+    assert.deepEqual(labels.map(name=>rows.find(r=>r.name===name).badge), ['Function','Symbol','Symbol','Function']);
+  } finally { setLang(previous); }
+});
+
+test('REG-SIDEBAR-ENTER-OWNER: editing during a pending Enter never navigates the earlier reply', async () => {
+  const {body} = installFakeDom();
+  const {createFunctionSidebar} = await import('../js/ui/function-sidebar.js');
+  const oldObserver = globalThis.ResizeObserver;
+  let observeAside;
+  globalThis.ResizeObserver = class {
+    constructor(fn) { this.fn=fn; } observe(node) { if (node.tagName==='ASIDE') observeAside=()=>{node.offsetWidth=250;this.fn();}; }
+    disconnect() {}
+  };
+  const pending = [], opens = [];
+  const sidebar = createFunctionSidebar({app:{prefs:{}}, text:(_,en)=>en,
+    query:q=> q ? new Promise(resolve=>pending.push({q,resolve})) : Promise.resolve([]),
+    labelOf:item=>item.name,currentFunction:()=>null,open:addr=>opens.push(addr),
+    isBusy:()=>false,mount:root=>body.append(root)});
+  const flush = () => new Promise(resolve=>setImmediate(resolve));
+  try {
+    sidebar.setVisible(true); observeAside(); await flush();
+    const input = sidebar.root.querySelector('input');
+    const results = sidebar.root.querySelector('.ui-function-list-body');
+    const type = v => {input.value=v;input.dispatchEvent({type:'input'});};
+    const enter = () => input.dispatchEvent({type:'keydown',key:'Enter',preventDefault(){}});
+    type('Apple'); enter(); type('Berry');
+    pending[0].resolve([{name:'Apple',addr:1n}]); await flush();
+    assert.notEqual(results.dataset.query,'Berry'); assert.deepEqual(opens,[]);
+    enter(); pending[1].resolve([{name:'Berry',addr:2n}]); await flush();
+    assert.equal(results.dataset.query,'Berry'); assert.deepEqual(opens,[2n]);
+    // Superseding Enter with the same text must not reuse the previous visible row.
+    enter(); enter(); pending[2].resolve([{name:'ignored',addr:3n}]); await flush();
+    assert.deepEqual(opens,[2n]);
+    pending[3].resolve([{name:'Berry',addr:4n}]); await flush();
+    assert.deepEqual(opens,[2n,4n]);
+  } finally {sidebar.destroy(); if(oldObserver) globalThis.ResizeObserver=oldObserver; else delete globalThis.ResizeObserver;}
+});
