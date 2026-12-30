@@ -38,6 +38,9 @@ struct Node {
   bool queued;
   uint8_t entry_gp_inputs = 0u;
   uint8_t x0_ret = 0u;  // 0=none, 1=never defines X0, 2=always defines fresh X0, 3=mixed
+  uint8_t v0_ret = 0u;  // 0=none, 1=never defines V0, 2=always defines fresh V0, 3=mixed
+  uint8_t v0_ret_bits = 0u;  // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
+  uint16_t vec_arg_widths = 0u;  // 8 x 2-bit: 0=none, 1=32-bit, 2=64-bit, 3=128-bit
   bool uses_incoming_flags = false;
 };
 
@@ -52,6 +55,8 @@ struct State {
   int32_t sp;
   int32_t off[31];
   uint8_t x0_state = 1u;  // 1=not freshly defined, 2=freshly defined, 3=mixed
+  uint8_t v0_state = 1u;  // 1=not freshly defined, 2=freshly defined, 3=mixed
+  uint8_t v0_bits = 0u;   // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   bool flags_defined = false;
 };
 
@@ -177,6 +182,80 @@ uint32_t access_bytes(uint32_t w, const DecInsn& d) {
   }
 }
 
+inline uint16_t merge_vec_widths(uint16_t a, uint16_t b) {
+  uint16_t out = 0u;
+  for (uint32_t k = 0u; k < 8u; ++k) {
+    const uint32_t shift = k * 2u;
+    const uint32_t wa = (a >> shift) & 3u;
+    const uint32_t wb = (b >> shift) & 3u;
+    out |= static_cast<uint16_t>((wa > wb ? wa : wb) << shift);
+  }
+  return out;
+}
+
+inline uint8_t vec_width_from_bytes(uint32_t bytes) {
+  return bytes == 4u ? 1u : (bytes == 8u ? 2u : 3u);
+}
+
+inline uint8_t vec_width_from_ftype(uint32_t ftype) {
+  return ftype == 0u ? 1u : (ftype == 1u ? 2u : 3u);
+}
+
+// Conservative read width code for a V0..V7 operand: 1=32-bit, 2=64-bit, 3=128-bit.
+uint8_t vec_read_width_code(uint32_t w, const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_MEM_STORE:
+      return ((w >> 26u) & 1u) ? vec_width_from_bytes(access_bytes(w, d)) : 3u;
+    case DEC_STP:
+      return ((w >> 26u) & 1u) ? vec_width_from_bytes(access_bytes(w, d) / 2u) : 3u;
+    case DEC_FP_BINOP:
+    case DEC_FP_CSEL:
+    case DEC_FP_MADD:
+    case DEC_FP_UNOP:
+    case DEC_FP_CVT:
+    case DEC_FP_CMP:
+    case DEC_FP_CCMP:
+      return vec_width_from_ftype((w >> 22u) & 3u);
+    case DEC_FP_MOV:
+      return vec_width_from_ftype((w >> 22u) & 3u);
+    case DEC_FP_CVT_INT:
+      return (d.subop == FP_FCVTZS || d.subop == FP_FCVTZU)
+                 ? vec_width_from_ftype((w >> 22u) & 3u)
+                 : 3u;
+    default:
+      return 3u;
+  }
+}
+
+// Conservative write width code for a V0 definition: 1=32-bit, 2=64-bit, 3=128-bit.
+uint8_t vec_write_width_code(uint32_t w, const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_LDR_LIT: {
+      if (!((w >> 26u) & 1u)) return 3u;
+      const uint32_t opc = w >> 30u;
+      return opc == 0u ? 1u : (opc == 1u ? 2u : 3u);
+    }
+    case DEC_MEM_LOAD:
+      return ((w >> 26u) & 1u) ? vec_width_from_bytes(access_bytes(w, d)) : 3u;
+    case DEC_LDP:
+      return ((w >> 26u) & 1u) ? vec_width_from_bytes(access_bytes(w, d) / 2u) : 3u;
+    case DEC_FP_CVT:
+      return vec_width_from_ftype((w >> 15u) & 3u);
+    case DEC_FP_BINOP:
+    case DEC_FP_CSEL:
+    case DEC_FP_MADD:
+    case DEC_FP_UNOP:
+    case DEC_FP_MOV:
+      return vec_width_from_ftype((w >> 22u) & 3u);
+    case DEC_FP_CVT_INT:
+      return (d.subop == FP_SCVTF || d.subop == FP_UCVTF)
+                 ? vec_width_from_ftype((w >> 22u) & 3u)
+                 : 3u;
+    default:
+      return 3u;
+  }
+}
+
 // One pass over a callee body with the current callee summaries.
 struct BodyWalk {
   Ctx& c;
@@ -191,6 +270,9 @@ struct BodyWalk {
   uint64_t exit_clobbers = 0u;
   int32_t exit_sp = kNoExit;
   uint8_t exit_x0_ret = 0u;
+  uint8_t exit_v0_ret = 0u;
+  uint8_t exit_v0_bits = 0u;
+  uint16_t vec_arg_widths = 0u;
   bool exit_conforms = false;
   int32_t save_off[64];  // entry-SP offset of a saved callee-saved register
   static constexpr int64_t kSlots = 512;
@@ -263,6 +345,16 @@ struct BodyWalk {
       t.in.x0_state = x0_joined;
       changed = true;
     }
+    const uint8_t v0_joined = static_cast<uint8_t>(t.in.v0_state | s.v0_state);
+    if (v0_joined != t.in.v0_state) {
+      t.in.v0_state = v0_joined;
+      changed = true;
+    }
+    const uint8_t v0b_joined = static_cast<uint8_t>(t.in.v0_bits | s.v0_bits);
+    if (v0b_joined != t.in.v0_bits) {
+      t.in.v0_bits = v0b_joined;
+      changed = true;
+    }
     const bool fd = t.in.flags_defined && s.flags_defined;
     if (fd != t.in.flags_defined) {
       t.in.flags_defined = fd;
@@ -287,12 +379,28 @@ struct BodyWalk {
   void unknown_callee(State& s) {
     if (s.sp == kUnknownStack || s.sp >= 0) abi_stack = true;
     s.x0_state = 3u;
+    s.v0_state = 3u;
+    s.v0_bits |= 4u;
+    vec_arg_widths = 0xFFFFu;
   }
 
   // `s.sp` is the callee's entry SP. Its extent reaches our incoming stack if
   // it passes our own frame; an outlined `ldr x0,[sp,#0x100]; ret` can.
   void apply_callee(State& s, const Node& n) {
-    reads |= n.reads & ~s.written;
+    const uint64_t new_reads = n.reads & ~s.written;
+    reads |= new_reads;
+    const uint32_t new_vec_reads = static_cast<uint32_t>((new_reads >> 32u) & 0xFFu);
+    if (new_vec_reads != 0u) {
+      uint16_t masked = 0u;
+      for (uint32_t k = 0u; k < 8u; ++k) {
+        if ((new_vec_reads & (1u << k)) != 0u) {
+          const uint32_t shift = k * 2u;
+          const uint32_t cw = (n.vec_arg_widths >> shift) & 3u;
+          masked |= static_cast<uint16_t>((cw != 0u ? cw : 3u) << shift);
+        }
+      }
+      vec_arg_widths = merge_vec_widths(vec_arg_widths, masked);
+    }
     // An outlined `ldr x0,[x29,#16]; ret`, or the same with X9 = SP, reaches
     // our incoming stack. X0-X8 carry pointers to local objects.
     for (uint32_t r = 9u; r < 30u; ++r)
@@ -300,6 +408,8 @@ struct BodyWalk {
     s.written |= n.written;
     s.clobbers |= n.clobbers;
     s.x0_state = n.x0_ret;
+    s.v0_state = n.v0_ret;
+    s.v0_bits = n.v0_ret_bits;
     if (n.uses_incoming_flags) uses_incoming_flags = true;
     s.flags_defined = false;
     if (n.abi_stack) unknown_callee(s);
@@ -318,9 +428,19 @@ struct BodyWalk {
   }
 
   void apply_known_callee(State& s, const Arm64KnownCallee& k) {
-    reads |= k.reads & ~s.written;
+    const uint64_t new_reads = k.reads & ~s.written;
+    reads |= new_reads;
+    const uint32_t new_vec_reads = static_cast<uint32_t>((new_reads >> 32u) & 0xFFu);
+    if (new_vec_reads != 0u) {
+      uint16_t masked = 0u;
+      for (uint32_t j = 0u; j < 8u; ++j)
+        if ((new_vec_reads & (1u << j)) != 0u) masked |= static_cast<uint16_t>(3u << (j * 2u));
+      vec_arg_widths = merge_vec_widths(vec_arg_widths, masked);
+    }
     s.written |= k.written;
     s.x0_state = (k.written & 1ULL) ? 2u : 1u;
+    s.v0_state = (k.written & vec(0u)) ? 3u : 1u;
+    s.v0_bits = (k.written & vec(0u)) ? 4u : 0u;
     s.flags_defined = false;
     for (uint32_t r = 0u; r < 31u; ++r) {
       const uint64_t b = 1ULL << r;
@@ -364,9 +484,13 @@ struct BodyWalk {
       exit_clobbers = 0u;
       exit_sp = kNoExit;
       exit_x0_ret = 0u;
+      exit_v0_ret = 0u;
+      exit_v0_bits = 0u;
     }
     exit_clobbers |= s.clobbers;
     exit_x0_ret |= s.x0_state;
+    exit_v0_ret |= s.v0_state;
+    exit_v0_bits |= s.v0_bits;
     if (exit_sp == kNoExit) exit_sp = s.sp;
     else if (exit_sp != s.sp) exit_sp = kUnknownStack;
   }
@@ -452,6 +576,14 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
     if (load) s.clobbers &= ~(restored & kCalleeSaved);
   }
   bw.reads |= entry_reads;
+  const uint32_t entry_vec_reads = static_cast<uint32_t>((entry_reads >> 32u) & 0xFFu);
+  if (entry_vec_reads != 0u) {
+    const uint8_t wc = vec_read_width_code(w, d);
+    uint16_t masked = 0u;
+    for (uint32_t k = 0u; k < 8u; ++k)
+      if ((entry_vec_reads & (1u << k)) != 0u) masked |= static_cast<uint16_t>(wc << (k * 2u));
+    bw.vec_arg_widths = merge_vec_widths(bw.vec_arg_widths, masked);
+  }
   s.clobbers |= clobbers;
 
   // REG-CALLEE-READS-STORED-FRAME: `add x29,sp,#32; str x29,[sp,#16];
@@ -802,6 +934,8 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   init.written = 0u;
   init.sp = 0;
   init.x0_state = 1u;
+  init.v0_state = 1u;
+  init.v0_bits = 0u;
   for (auto& o : init.off) o = kNotStack;
   bw.leaders[0].in = init;
   bw.leaders[0].reached = true;
@@ -888,6 +1022,14 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
       if ((eff.writes & 1ULL) != 0u) s.x0_state = 2u;
       else if ((eff.may_write & 1ULL) != 0u) s.x0_state = 3u;
+      if ((eff.writes & vec(0u)) != 0u) {
+        const uint8_t wc = vec_write_width_code(w, d);
+        s.v0_state = 2u;
+        s.v0_bits = static_cast<uint8_t>(1u << (wc - 1u));
+      } else if ((eff.may_write & vec(0u)) != 0u) {
+        s.v0_state = 3u;
+        s.v0_bits |= 4u;
+      }
       if (is_cond_branch(d.kind)) {
         bw.flow(d.target_addr, s);
         bw.flow(pc + 4u, s);
@@ -905,6 +1047,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   result->stack_hi = bw.stack_hi;
   result->abi_stack = bw.abi_stack;
   result->x0_ret = bw.exit_x0_ret;
+  result->v0_ret = bw.exit_v0_ret;
+  result->v0_ret_bits = bw.exit_v0_bits;
+  result->vec_arg_widths = bw.vec_arg_widths;
   result->uses_incoming_flags = bw.uses_incoming_flags;
   return true;
 }
@@ -1216,6 +1361,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       next.stack_hi = 0;
       next.abi_stack = true;
       next.x0_ret = 3u;
+      next.v0_ret = 3u;
+      next.v0_ret_bits = 4u;
+      next.vec_arg_widths = 0xFFFFu;
     }
     if (c.steps > kMaxTotalSteps) {
       converged = false;
@@ -1228,13 +1376,18 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     next.written &= cur.written;
     next.clobbers |= cur.clobbers;
     next.x0_ret |= cur.x0_ret;
+    next.v0_ret |= cur.v0_ret;
+    next.v0_ret_bits |= cur.v0_ret_bits;
+    next.vec_arg_widths = merge_vec_widths(next.vec_arg_widths, cur.vec_arg_widths);
     next.uses_incoming_flags = next.uses_incoming_flags || cur.uses_incoming_flags;
     if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
     next.abi_stack = next.abi_stack || cur.abi_stack;
     if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
     if (next.reads == cur.reads && next.written == cur.written && next.clobbers == cur.clobbers &&
         next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack &&
-        next.x0_ret == cur.x0_ret && next.uses_incoming_flags == cur.uses_incoming_flags) continue;
+        next.x0_ret == cur.x0_ret && next.v0_ret == cur.v0_ret && next.v0_ret_bits == cur.v0_ret_bits &&
+        next.vec_arg_widths == cur.vec_arg_widths &&
+        next.uses_incoming_flags == cur.uses_incoming_flags) continue;
     cur.reads = next.reads;
     cur.written = next.written;
     cur.clobbers = next.clobbers;
@@ -1242,6 +1395,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     cur.stack_hi = next.stack_hi;
     cur.abi_stack = next.abi_stack;
     cur.x0_ret = next.x0_ret;
+    cur.v0_ret = next.v0_ret;
+    cur.v0_ret_bits = next.v0_ret_bits;
+    cur.vec_arg_widths = next.vec_arg_widths;
     cur.uses_incoming_flags = next.uses_incoming_flags;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
@@ -1264,20 +1420,35 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     out[i].stack = c.nodes[n].stack_hi != 0 || c.nodes[n].abi_stack;
     out[i].word_accessor = !out[i].stack && f.reads == (gp(30u) | gp(0u)) && f.entry_gp_inputs == 1u &&
                            is_word_accessor(c, targets[i]);
-    // General display-only GP prefix contract (REG-ARM64-GP-CONTRACT).
-    // Fail closed if any stack/X8/vec/flag read, non-contiguous GP mask,
-    // missing conforming RET, or inconsistent X0 definition across RETs exists.
+    // General display-only GP + FP/vector prefix contract (REG-ARM64-GP-CONTRACT).
+    // Fail closed if any stack/X8/flag read, non-contiguous GP or V mask,
+    // missing conforming RET, or inconsistent X0/V0 definition across RETs exists.
     const uint32_t gp_mask = static_cast<uint32_t>(f.reads & 0xFFu);
+    const uint32_t vec_mask = static_cast<uint32_t>((f.reads >> 32u) & 0xFFu);
     const bool contiguous_gp = ((gp_mask + 1u) & gp_mask) == 0u;
-    const bool exit_ok = (f.sp_exit == 0 && (f.x0_ret == 1u || f.x0_ret == 2u)) ||
+    const bool contiguous_vec = ((vec_mask + 1u) & vec_mask) == 0u;
+    const bool x0_ok = (f.x0_ret == 1u || f.x0_ret == 2u);
+    const bool v0_scalar_ret = (f.v0_ret == 2u && (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u));
+    const bool v0_ok = (vec_mask == 0u) || (f.v0_ret == 1u || v0_scalar_ret);
+    const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) ||
                          (f.sp_exit == kNoExit && f.x0_ret == 0u);
     if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
-        out[i].never_reads_vec_args() && contiguous_gp) {
+        contiguous_gp && contiguous_vec) {
       uint8_t argc = 0u;
       for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
+      uint8_t vec_argc = 0u;
+      for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
       out[i].proven_gp_contract = true;
       out[i].proven_gp_argc = argc;
       out[i].proven_gp_returns_x0 = (f.x0_ret == 2u);
+      out[i].proven_vec_argc = vec_argc;
+      if (v0_scalar_ret && (vec_mask != 0u || f.x0_ret != 2u)) {
+        out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;
+      }
+      for (uint8_t k = 0u; k < vec_argc; ++k) {
+        const uint8_t code = static_cast<uint8_t>((f.vec_arg_widths >> (k * 2u)) & 3u);
+        out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;
+      }
     }
   }
   return HEX_OK;

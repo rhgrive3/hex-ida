@@ -3165,7 +3165,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // not an argument to the tagged getter. Only ordinary direct calls,
     // without a conflicting declaration or transfer convention.
     hex::abi::TypeDesc word{};
-    hex::abi::TypeDesc contract_args[8]{};
+    hex::abi::TypeDesc contract_args[16]{};
     const bool is_direct_call_or_tail =
         ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u);
     if (display_accessors && is_direct_call_or_tail && s.target && s.target != fn.base_addr) {
@@ -3185,7 +3185,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           proto.fixed_param_count = -1;
           proto.ret = word;
           s.word_accessor = true;
-        } else if (r->proven_gp_contract && r->proven_gp_argc <= 8u) {
+        } else if (r->proven_gp_contract && r->proven_gp_argc <= 8u && r->proven_vec_argc <= 8u &&
+                   static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 16u &&
+                   !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
           bool ret_used = false;
           if (ins.op == OP_CALL && !r->proven_gp_returns_x0) {
             for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
@@ -3223,23 +3225,50 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 ret_used = true;
             }
           }
-          // Guard (REG-ARM64-GP-CONTRACT): if the proven contract is void
-          // (no RET defines X0) and the caller reads X0 as a return value,
-          // fail closed instead of inventing a return value.
+          // Guard (REG-ARM64-GP-CONTRACT): if the proven contract does not
+          // define X0 and the caller reads X0 as a return value, fail closed
+          // instead of inventing a return value.
           if (r->proven_gp_returns_x0 || !ret_used) {
             word.type_name = "uint64_t";
             word.bits = 64u;
             word.alignment = word.bytes = 8u;
             word.is_signed = hex::abi::TriBool::FALSE_VAL;
-            for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) contract_args[a] = word;
+            uint32_t total_argc = 0u;
+            for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) contract_args[total_argc++] = word;
+            for (uint8_t v = 0u; v < r->proven_vec_argc; ++v) {
+              hex::abi::TypeDesc vt{};
+              if (r->proven_vec_arg_bits[v] == 32u) {
+                vt.type_name = "float";
+                vt.bits = 32u;
+                vt.alignment = vt.bytes = 4u;
+              } else if (r->proven_vec_arg_bits[v] == 64u) {
+                vt.type_name = "double";
+                vt.bits = 64u;
+                vt.alignment = vt.bytes = 8u;
+              } else {
+                vt.type_name = "hex_vec128_t";
+                vt.bits = 128u;
+                vt.alignment = vt.bytes = 16u;
+                vt.is_vector = hex::abi::TriBool::TRUE_VAL;
+              }
+              contract_args[total_argc++] = vt;
+            }
             proto = {};
             proto.has_args = true;
             proto.has_return = true;
-            proto.args = r->proven_gp_argc ? contract_args : nullptr;
-            proto.arg_count = r->proven_gp_argc;
+            proto.args = total_argc ? contract_args : nullptr;
+            proto.arg_count = total_argc;
             proto.fixed_param_count = -1;
             if (r->proven_gp_returns_x0) {
               proto.ret = word;
+            } else if (r->proven_vec_ret == 32u) {
+              proto.ret.type_name = "float";
+              proto.ret.bits = 32u;
+              proto.ret.alignment = proto.ret.bytes = 4u;
+            } else if (r->proven_vec_ret == 64u) {
+              proto.ret.type_name = "double";
+              proto.ret.bits = 64u;
+              proto.ret.alignment = proto.ret.bytes = 8u;
             } else {
               proto.ret.type_name = "void";
               proto.ret.bits = 0u;

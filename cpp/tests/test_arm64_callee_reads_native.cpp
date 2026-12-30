@@ -1083,6 +1083,98 @@ static void test_x0_ret_lattice_propagation() {
   }
 }
 
+static void test_proven_vec_contract() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  constexpr uint32_t save = 0xa9bf7bfdu;     // stp x29, x30, [sp, #-16]!
+  constexpr uint32_t restore = 0xa8c17bfdu;  // ldp x29, x30, [sp], #16
+  // Positive 1: double f(double) — `fadd d0, d0, d0; ret`
+  {
+    const auto r = prove({0x1e602800u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 64u && r.proven_vec_ret == 64u);
+  }
+  // Positive 2: float f(float, float) — `fadd s0, s0, s1; ret`
+  {
+    const auto r = prove({0x1e212800u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 2u && r.proven_vec_arg_bits[0] == 32u && r.proven_vec_arg_bits[1] == 32u &&
+          r.proven_vec_ret == 32u);
+  }
+  // Positive 3: void f(uint64_t, double) — `str d0, [x0]; ret`
+  {
+    const auto r = prove({0xfd000000u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 64u && r.proven_vec_ret == 0u);
+  }
+  // Positive 4: void f(uint64_t, float, double) — `str s0, [x0]; str d1, [x0, #8]; ret`
+  {
+    const auto r = prove({0xbd000000u, 0xfd000401u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 2u && r.proven_vec_arg_bits[0] == 32u && r.proven_vec_arg_bits[1] == 64u &&
+          r.proven_vec_ret == 0u);
+  }
+  // Positive 5: uint64_t f(double) — `fcvtzs x0, d0; ret`
+  {
+    const auto r = prove({0x9e780000u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 64u && r.proven_vec_ret == 0u);
+  }
+  // Positive 6: void f(uint64_t, hex_vec128_t) — `str q0, [x0]; ret`
+  {
+    const auto r = prove({0x3d800000u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 128u && r.proven_vec_ret == 0u);
+  }
+  // Positive 7: double f() — `ldr d0, [pc, #8]; ret`
+  {
+    const auto r = prove({0x5c000040u, ret, 0x00000000u, 0x3ff00000u});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 0u && r.proven_vec_ret == 64u);
+  }
+  // Positive 8: wrapper calling a `double f(double)` helper.
+  {
+    const auto r = prove({save, bl(1u, 4u), restore, ret, 0x1e602800u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 64u && r.proven_vec_ret == 64u);
+  }
+  // Negative 1: non-contiguous vector mask (V1 without V0: `fadd d0, d1, d1; ret`)
+  {
+    const auto r = prove({0x1e612820u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative 2: non-contiguous vector mask with GP (`str d1, [x0]; ret`)
+  {
+    const auto r = prove({0xfd000001u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative 3: stack read with FP (`ldr d0, [sp]; ret`)
+  {
+    const auto r = prove({0xfd4003e0u, ret});
+    CHECK(!r.proven_gp_contract && r.stack);
+  }
+  // Negative 4: indirect call with FP (`blr x9; fadd d0, d0, d0; ret`)
+  {
+    const auto r = prove({save, 0xd63f0120u, 0x1e602800u, restore, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative 5: mixed V0 definition across RETs (`cbz x0, +8; fadd d0, d0, d0; ret`)
+  {
+    const auto r = prove({0xb4000040u, 0x1e602800u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Negative 6: mixed V0 return width (`cbz x0, +12; fmov s0, #1.0; ret; fmov d0, #1.0; ret`)
+  // When vec_mask == 0, pure-GP contract is preserved for V0 scratch, but proven_vec_ret stays 0.
+  {
+    const auto r = prove({0xb4000060u, 0x1e2e1000u, ret, 0x1e6e1000u, ret});
+    CHECK(r.proven_vec_ret == 0u);
+  }
+  // Negative 7: mixed V0 return width with vec_mask != 0 (`cbz x0, +12; fadd s0, s0, s0; ret; fadd d0, d0, d0; ret`)
+  {
+    const auto r = prove({0xb4000060u, 0x1e202800u, ret, 0x1e602800u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1098,6 +1190,7 @@ int main() {
   test_callee_unread_tail_trimmed();
   test_trailing_unread_gp_dropped();
   test_proven_gp_contract();
+  test_proven_vec_contract();
   test_proven_leaf_contract();
   test_atomic_effects_and_known_stubs();
   test_noreturn_known_callee_and_trap();

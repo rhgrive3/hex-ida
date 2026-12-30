@@ -31,12 +31,16 @@ struct Arm64CalleeReads {
   bool replaces_x0 = false;
   bool overwrites_void_x0 = false;
   bool word_accessor = false;  // Exact machine input X0 and a fresh X0 at every RET.
-  // Display-only machine-code contract: contiguous GP prefix X0..X(k-1), no
-  // X8/V0..V7/stack reads, callee-saved regs and SP preserved, and consistent
-  // X0 definition across all reachable conforming RETs.
+  // Display-only machine-code contract: contiguous GP prefix X0..X(k-1) and
+  // contiguous FP/vector prefix V0..V(m-1), no X8/stack reads, callee-saved
+  // regs and SP preserved, and consistent return definition across all
+  // reachable conforming RETs.
   bool proven_gp_contract = false;
   uint8_t proven_gp_argc = 0u;
   bool proven_gp_returns_x0 = false;
+  uint8_t proven_vec_argc = 0u;
+  uint8_t proven_vec_ret = 0u;       // 0=none, 32=float (s0), 64=double (d0)
+  uint8_t proven_vec_arg_bits[8]{};  // 32=float, 64=double, 128=hex_vec128_t
 
   bool never_reads_gp(uint32_t r) const { return r < 31u && ((reads >> r) & 1ULL) == 0ULL; }
   bool never_reads_vec_args() const { return (reads & (0xFFULL << 32u)) == 0ULL; }

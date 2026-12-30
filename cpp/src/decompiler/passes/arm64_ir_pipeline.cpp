@@ -707,6 +707,43 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // is still marked unknown. They do not need the proof, so a function they
     // accept must not be lost by supplying it. Before dropping all callee_reads
     // proofs (including word_accessor), retry with only proven_gp_contract cleared.
+    // Before dropping all proven_gp_contract proofs, retry with only FP/vector
+    // contracts cleared so pure-GP contracts remain intact if a vector/FP
+    // contract triggers HEX_ERR_UNSUPPORTED.
+    if (v2_st == HEX_ERR_UNSUPPORTED && reads && reads_count > 0u) {
+      bool any_vec_pgc = false;
+      for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+        if (reads[ri].proven_gp_contract &&
+            (reads[ri].proven_vec_argc > 0u || reads[ri].proven_vec_ret > 0u)) {
+          any_vec_pgc = true;
+          break;
+        }
+      }
+      if (any_vec_pgc) {
+        output->restore(attempt_mark);
+        scratch_arena->restore(reads_mark);
+        if (session_budget) *session_budget = budget_before;
+        v2_res = {};
+        auto* gp_only_reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
+        if (gp_only_reads) {
+          for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+            gp_only_reads[ri] = reads[ri];
+            if (gp_only_reads[ri].proven_vec_argc > 0u || gp_only_reads[ri].proven_vec_ret > 0u) {
+              gp_only_reads[ri].proven_gp_contract = false;
+              gp_only_reads[ri].proven_gp_argc = 0u;
+              gp_only_reads[ri].proven_gp_returns_x0 = false;
+              gp_only_reads[ri].proven_vec_argc = 0u;
+              gp_only_reads[ri].proven_vec_ret = 0u;
+              for (auto& b : gp_only_reads[ri].proven_vec_arg_bits) b = 0u;
+            }
+          }
+          v2_in.callee_reads = gp_only_reads;
+          v2_in.callee_reads_count = reads_count;
+          v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+              *output, *scratch_arena, v2_in, &v2_res);
+        }
+      }
+    }
     if (v2_st == HEX_ERR_UNSUPPORTED && reads && reads_count > 0u) {
       bool any_pgc = false;
       for (uint32_t ri = 0u; ri < reads_count; ++ri) {
@@ -724,6 +761,9 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             safe_reads[ri].proven_gp_contract = false;
             safe_reads[ri].proven_gp_argc = 0u;
             safe_reads[ri].proven_gp_returns_x0 = false;
+            safe_reads[ri].proven_vec_argc = 0u;
+            safe_reads[ri].proven_vec_ret = 0u;
+            for (auto& b : safe_reads[ri].proven_vec_arg_bits) b = 0u;
           }
           v2_in.callee_reads = safe_reads;
           v2_in.callee_reads_count = reads_count;

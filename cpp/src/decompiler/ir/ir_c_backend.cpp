@@ -4516,32 +4516,41 @@ struct LoweringCtx {
             if (!arg) return nullptr;
           }
         }
-        // REG-ARM64-GP-CONTRACT: expose verified GP prefix arity and return
-        // kind on direct calls/tailcalls without inventing source pointer types.
+        // REG-ARM64-GP-CONTRACT: expose verified GP + FP/vector prefix arity
+        // and return kind on direct calls/tailcalls without inventing source
+        // pointer types.
         if (!sig && site->proven_gp_contract && !site->partial && !site->abi.partial &&
-            argc == site->arg_count && argc <= 8u) {
+            argc == site->arg_count && argc <= 16u) {
           static constexpr auto word = CType::u(64u);
-          static constexpr CType kWordParams[8] = {word, word, word, word, word, word, word, word};
-          static constexpr CFuncSig kRetWord[9] = {
-              {word, kWordParams, 0}, {word, kWordParams, 1}, {word, kWordParams, 2},
-              {word, kWordParams, 3}, {word, kWordParams, 4}, {word, kWordParams, 5},
-              {word, kWordParams, 6}, {word, kWordParams, 7}, {word, kWordParams, 8},
-          };
-          static constexpr CFuncSig kRetVoid[9] = {
-              {CType::void_t(), kWordParams, 0}, {CType::void_t(), kWordParams, 1},
-              {CType::void_t(), kWordParams, 2}, {CType::void_t(), kWordParams, 3},
-              {CType::void_t(), kWordParams, 4}, {CType::void_t(), kWordParams, 5},
-              {CType::void_t(), kWordParams, 6}, {CType::void_t(), kWordParams, 7},
-              {CType::void_t(), kWordParams, 8},
-          };
-          const bool is_void = site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
-          sig = is_void ? &kRetVoid[argc] : &kRetWord[argc];
-          for (uint32_t a = 0u; a < argc; ++a) {
-            auto*& arg = call_e->args[a];
-            if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
-              arg = required_cast(word, arg, ins.pc, ins.block);
-              if (!arg) return nullptr;
+          static constexpr auto f32 = CType::f(32u);
+          static constexpr auto f64 = CType::f(64u);
+          const auto v128 = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+          auto* param_types = builder->alloc_zero<CType>(argc > 0u ? argc : 1u);
+          auto* built_sig = builder->alloc_zero<CFuncSig>(1u);
+          if (param_types && built_sig) {
+            for (uint32_t a = 0u; a < argc; ++a) {
+              const auto& ab = site->abi.args[a];
+              if (ab.is_fp) {
+                if (ab.bits == 32u) param_types[a] = f32;
+                else if (ab.bits == 64u) param_types[a] = f64;
+                else param_types[a] = v128;
+              } else {
+                param_types[a] = word;
+                auto*& arg = call_e->args[a];
+                if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
+                  arg = required_cast(word, arg, ins.pc, ins.block);
+                  if (!arg) return nullptr;
+                }
+              }
             }
+            CType ret_t = word;
+            if (site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
+              ret_t = CType::void_t();
+            } else if (site->abi.ret.is_fp) {
+              ret_t = site->abi.ret.bits == 32u ? f32 : f64;
+            }
+            *built_sig = CFuncSig{ret_t, argc > 0u ? param_types : nullptr, argc};
+            sig = built_sig;
           }
         }
         // REG-OBJC-ARRAY-CLASS (sdk_class_methods): a verified compact
