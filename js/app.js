@@ -1094,7 +1094,7 @@ export class App {
       // 長い読み込みでも「止まっていない」と分かるように、経過秒数を出す。
       if (!this._busyTimer && dom?.loadingMeta && typeof setInterval === 'function') {
         const tick = () => {
-          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000);
+          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000); // clock-ok: the seconds shown to the reader (UI only)
           if (sec < 4) { dom.loadingMeta.textContent = ''; return; }
           const elapsed = t('status.elapsed', { s:sec });
           dom.loadingMeta.textContent = sec >= 8 ? elapsed + pick('。', '. ') + t('status.slowHint') : elapsed;
