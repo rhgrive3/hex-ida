@@ -1637,6 +1637,10 @@ static bool resolve_call_arg_roots_v2(void* user,
         out->replaces_x0 = r->replaces_x0;
         out->overwrites_void_x0 = r->overwrites_void_x0;
       }
+      if (r && !r->stack && r->reads != ~0ULL) {
+        out->callee_unread_gp = static_cast<uint8_t>(~r->reads & 0xFFu);
+        out->callee_unread_vec = r->never_reads_vec_args();
+      }
       if (r && !r->stack) {
         uint32_t mask = r->entry_gp_inputs;
         if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {

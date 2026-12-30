@@ -171,6 +171,8 @@ struct SsaBuildOptions {
     bool leaf_preserves_arg_tail = false;  // V1..V7 and X1..X7 except possible writes below.
     uint8_t leaf_gp_writes = 0u;
     uint8_t callee_gp_end = 0u;  // Dense, witnessed X0..Xn inputs, not a prototype.
+    uint8_t callee_unread_gp = 0u;   // X0..X7 proven never read by direct callee.
+    bool callee_unread_vec = false;  // V0..V7 proven never read by direct callee.
     bool overwrites_void_x0 = false;
     bool replaces_x0 = false;  // Display-only. Never a prototype.
   };

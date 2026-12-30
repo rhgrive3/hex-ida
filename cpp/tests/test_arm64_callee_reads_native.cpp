@@ -556,6 +556,59 @@ static void test_cond_tail_targets() {
   CHECK(collect_arm64_direct_targets(not_bcond, 2u, kBase, out, 8u) == 0u);
 }
 
+// REG-CALLEE-UNREAD-TAIL (arm64_01, corpus idx 4929 / sub_101919EC0):
+// When a direct BL callee reads X0 only after a branch (so entry_gp_inputs !=
+// reads & 0xFF and callee_gp_end == 0), proven-unread trailing GP (X2..X7) and
+// VEC (V0..V7) values must still be trimmed without inventing a prototype.
+static void test_callee_unread_tail_trimmed() {
+  constexpr uint32_t ret = 0xD65F03C0u;
+  // Caller: stp x29,x30; mov x0,#7; mov x1,#9; mov x2,#11; mov x3,#13; fmov d0,#1.0; bl +0x400; ldp; ret
+  const std::vector<uint32_t> caller = {
+      0xA9BF7BFDu, 0xD28000E0u, 0xD2800121u, 0xD2800162u, 0xD28001A3u,
+      0x1E6E1000u, bl(6u, 0x100u), 0xA8C17BFDu, ret};
+  // bzero-like loop: cbz x1, ret; strb wzr, [x0], #1; subs x1, x1, #1; b.ne -8; ret
+  const std::vector<uint32_t> bzero_like = {
+      0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [&](const std::vector<uint32_t>& body) {
+    hex_engine_scratch_reset();
+    hex_engine_user_ctx_reset();
+    hex_engine_callee_code_clear();
+    if (!body.empty()) {
+      const auto bytes = body.size() * sizeof(uint32_t);
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), bytes);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(caller.data(), caller.size(), kVa, "f", 1u,
+                                     HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    CHECK(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  const auto unmapped = run({});
+  CHECK(unmapped.find("sub_100400(7, 9, 11, 13, 1.0)") != std::string::npos);
+  const auto trimmed = run(bzero_like);
+  CHECK(trimmed.find("sub_100400(7, 9)") != std::string::npos);
+  // Negative controls:
+  // 1) Missing RET (unproven): keep all caller candidates.
+  CHECK(run({0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u}) == unmapped);
+  // 2) Callee reads X2 after the branch: keep X2, trim X3 and D0.
+  const std::vector<uint32_t> reads_x2 = {
+      0xB4000081u, 0x38001402u, 0xF1000421u, 0x54FFFFC1u, ret};
+  CHECK(run(reads_x2).find("sub_100400(7, 9, 11)") != std::string::npos);
+  // 3) Callee reads D0 after the branch: keep D0, trim X2 and X3.
+  const std::vector<uint32_t> reads_d0 = {
+      0xB4000081u, 0xFD000000u, 0xF1000421u, 0x54FFFFC1u, ret};
+  CHECK(run(reads_d0).find("1.0") != std::string::npos);
+  CHECK(run(reads_d0).find("11") == std::string::npos);
+  // 4) Callee reads [SP] (stack == true): keep all caller candidates.
+  const std::vector<uint32_t> reads_sp = {
+      0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u, 0xF94003E8u, ret};
+  CHECK(run(reads_sp) == unmapped);
+  hex_engine_callee_code_clear();
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -568,6 +621,7 @@ int main() {
   test_accessor_contract();
   test_map_validation();
   test_cond_tail_targets();
+  test_callee_unread_tail_trimmed();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

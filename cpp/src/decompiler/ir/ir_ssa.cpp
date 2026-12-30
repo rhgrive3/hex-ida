@@ -11498,6 +11498,18 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
+      if (!self_call && !info.selector_stub && !info.msgsend_slots &&
+          fn.insts[sn.call_inst].op == OP_CALL) {
+        // REG-CALLEE-UNREAD-TAIL (arm64_01, corpus idx 4929 / sub_101919EC0):
+        // When analyze_arm64_callee_reads proves a direct BL callee never reads
+        // V0..V7 or trailing Xk..X7 on any path, drop those stale caller values
+        // from the unprototyped candidate list. Never adds unread/conditional
+        // inputs and keeps the call unprototyped.
+        if (info.callee_unread_vec) fp_count = 0u;
+        while (gp_count > 0u && ((info.callee_unread_gp >> (gp_count - 1u)) & 1u) != 0u) {
+          --gp_count;
+        }
+      }
       const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
       if (end > gp_count) gp_count = end;
       // Drop the indirect tail-call target register after gp_count has captured
