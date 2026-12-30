@@ -574,7 +574,11 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   // REG-T3-MAPPED-CLASS (tests/issue-6085-category-external-class.mjs):
   // a decoded 0x4000 absent from the class index is still an unknown
   // owner. Retain the address and methods in a partial category.
-  const missingClass = !className;
+  // #2374 (tests/objc-issues-2373-2374-2375.test.mjs): a name-only
+  // category references no owner and has no members to associate with one.
+  const hasMembers = [instanceMethodsField, classMethodsField, protocolsField,
+    instancePropertiesField, classPropertiesField].some(field => field.raw !== 0n);
+  const missingClass = !className && (rawClassPointer !== 0n || hasMembers);
   const failures = extendedObjcContext(get)?.pointerFailures;
   if (missingClass && failures) failures.unresolved++;
   const layoutComplete = !(missingClass || instanceMethodsField.failed || classMethodsField.failed || protocolsField.failed || instancePropertiesField.failed || classPropertiesField.failed);

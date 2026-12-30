@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { buildObjcModel } from '../js/objc-legacy.js';
 import { buildObjcRuntimeModel } from '../js/objc.js';
+import { parseObjcExtendedMetadata } from '../js/apple/objc-metadata.js';
 import { buildObjcRuntimeIndex, resolveObjcDispatch } from '../js/apple/objc-runtime.js';
 
 function sparseMemory() {
@@ -126,6 +127,26 @@ test('#2374 runtime facade propagates arm64e chained-pointer decoding to categor
   assert.equal(model.categories[0]?.name, '国際化カテゴリ');
   assert.equal(model.protocols[0]?.name, '保存可能');
   assert.equal(model.runtimeCompleteness.complete, true);
+});
+
+test('#2374 only a name-only category can omit its owner without losing completeness', async () => {
+  const mem = sparseMemory();
+  const cat = 0x3000n;
+  mem.p64(0x1000n, cat);
+  mem.str(0x4000n, 'Category');
+  const sections = { categoryList: { vmAddr: 0x1000n, size: 8n } };
+  const classList = { vmAddr: 0x7000n, size: 0n };
+  for (const offset of [8n, 16n, 24n, 32n, 40n, 48n]) {
+    mem.put(cat, new Uint8Array(56));
+    mem.p64(cat, 0x4000n);
+    mem.p64(cat + offset, 0x5000n);
+    mem.put(0x5000n, new Uint8Array(16));
+    const model = await buildObjcRuntimeModel(mem.read, classList, sections);
+    assert.equal(model.categories[0]?.name, 'Category');
+    assert.equal(model.runtimeCompleteness.categories.complete, false, 'field offset ' + offset);
+    const extra = await parseObjcExtendedMetadata(mem.read, sections);
+    assert.equal(extra.completeness.pointerFailures.unresolved, 1);
+  }
 });
 
 test('#2375 class-list cap/truncation is explicit and blocks global exact dispatch', async () => {
