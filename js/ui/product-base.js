@@ -9838,6 +9838,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
     };
     tryLandOnFirstFunction();
+    // Uncover the workbench when it shows its first lines, not its empty rows.
+    app.holdOpening?.(() => router.current?.route?.id !== 'code'
+      || (!pendingLanding && !document.querySelector('#rows .row.pending')));
     syncLandingCard();
     assistant?.refresh();
     /* On a phone or a narrow split the panel covers the code it is about to

@@ -169,12 +169,10 @@
 
 <div class="loading" id="loading" hidden>
   <div class="loading-card" role="status" aria-live="polite">
-    <div class="spinner" aria-hidden="true"></div>
-    <div class="loading-body">
-      <span class="loading-title" id="loading-text">読み込み中…</span>
-      <span class="loading-meta" id="loading-meta"></span>
-      <div class="loading-track" aria-hidden="true"><i></i></div>
-    </div>
+    <span class="loading-title" id="loading-text">読み込み中…</span>
+    <span class="loading-step"><span class="spinner" aria-hidden="true"></span><span id="loading-step"></span></span>
+    <div class="loading-track" id="loading-track" role="progressbar" aria-labelledby="loading-step" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+    <span class="loading-meta" id="loading-meta" aria-live="off"></span>
   </div>
 </div>
 

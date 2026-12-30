@@ -181,10 +181,10 @@ const STRINGS = {
     /* ── 状態表示 ── */
     'status.rows': '{n} 行',
     'status.loading': '読み込み中…',
-    'status.reading': '{name} を読み込み中…',
+    'status.reading': '{name} を開いています',
     'status.analyzing': '解析中…',
     'status.elapsed': '{s} 秒経過',
-    'status.slowHint': '大きなファイルは読み込みに時間がかかる場合があります。',
+    'status.slowHint': '大きなファイルは時間がかかります。',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'データ',
     'status.saveFailed': '自動保存に失敗',
@@ -707,10 +707,10 @@ const STRINGS = {
 
     'status.rows': '{n} rows',
     'status.loading': 'Loading…',
-    'status.reading': 'Reading {name}…',
+    'status.reading': 'Opening {name}',
     'status.analyzing': 'Analysing…',
     'status.elapsed': '{s}s elapsed',
-    'status.slowHint': 'Large files take a little longer',
+    'status.slowHint': 'Large files take longer.',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'data',
     'status.saveFailed': 'Autosave failed',
@@ -1169,6 +1169,17 @@ export function plainWarningText(message, summary = false) {
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';
   return translateKnownWarning(m);
+}
+
+/** What a known warning changes for the reader, in one short sentence.
+ * @param {unknown} message
+ */
+export function warningEffectText(message) {
+  const m = String(message || '');
+  if (/^compact unwind: /.test(m)) return pick('一覧にない関数があるかもしれません。', 'Some functions may be missing from the list.');
+  if (/^chained-fixups: chained import table is incomplete/.test(m)) return pick('名前の出ない外部関数があります。', 'Some external functions have no name.');
+  if (plainWarningText(m, true) === pick('ポインタ補正は一部のみ', 'Partial fixups')) return pick('たどれない参照があるかもしれません。', 'Some references may lead nowhere.');
+  return '';
 }
 
 /**

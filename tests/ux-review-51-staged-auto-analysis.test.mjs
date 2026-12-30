@@ -320,7 +320,8 @@ test('Review 5.1: cancelling via status bar cancel trigger aborts remaining stag
     assert.ok(executed.includes('strings'), 'should reach strings stage');
     assert.equal(app.dom.stAuto.hidden, false, 'status bar auto indicator must be visible');
     assert.equal(app.dom.stAutoCancel.hidden, false, 'cancel button must be visible while running');
-    assert.equal(app.dom.stAutoText.textContent, '文字列の参照を索引中…');
+    // REG-HUD-ONE-LINE: the line on screen is the short name of the step.
+    assert.equal(app.dom.stAutoText.textContent, '文字列を確認中');
 
     // Click the bottom status bar cancel button
     app.dom.stAutoCancel.click();
@@ -329,7 +330,7 @@ test('Review 5.1: cancelling via status bar cancel trigger aborts remaining stag
     assert.equal(observedAbortInStrings, true, 'AbortController signal must abort in-flight stage');
     assert.ok(!executed.includes('callgraph'), 'callgraph stage must NOT run after cancel');
     assert.equal(app.dom.stAutoCancel.hidden, true, 'cancel button hides after stopping');
-    assert.equal(app.dom.stAutoText.textContent, '自動解析を停止しました');
+    assert.equal(app.dom.stAutoText.textContent, '停止しました');
     assert.equal(app.v6.getAutoAnalysisState().staged.stages.names.status, AUTO_ANALYSIS_STATUS.DONE);
     assert.equal(app.v6.getAutoAnalysisState().staged.stages.callgraph.status, AUTO_ANALYSIS_STATUS.ABORTED);
     app.v6.dispose();

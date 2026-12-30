@@ -358,6 +358,10 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
       text = choose('文字列の参照を索引中…', 'Indexing string references…');
     } else if (activeStage === 'callgraph' || staged.stages.callgraph?.status === AUTO_ANALYSIS_STATUS.RUNNING) {
       text = choose('呼び出しグラフを構築中…', 'Building call graph…');
+    } else if (staged.overviewRunning && staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.DONE) {
+      // REG-HUD-OVERVIEW (tests/ui/progress-measured.test.mjs): the overview runs
+      // for seconds after the last step, and the line still named that step.
+      text = choose('概要を作成しています…', 'Writing the overview…');
     } else if (activeStage === 'goals' || staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.RUNNING) {
       text = choose('読み始める関数を選択中…', 'Selecting starting functions…');
     } else {
@@ -390,8 +394,32 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
     text = choose('自動解析を停止しました', 'Auto-analysis stopped');
   }
 
+  // One short line for the narrow strip; counts and reasons are in its steps.
+  const order = STAGED_AUTO_ANALYSIS_STAGES;
+  let step = 0;
+  let label = text;
+  if (running) {
+    if (staged.overviewRunning && staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.DONE) label = choose('概要を作成中', 'Writing the overview');
+    else {
+      const id = order.includes(activeStage) ? activeStage : order.find(key => staged.stages[key]?.status === AUTO_ANALYSIS_STATUS.RUNNING);
+      step = order.indexOf(id) + 1;
+      label = {
+        names: choose('名前を確認中', 'Finding names'),
+        strings: choose('文字列を確認中', 'Finding strings'),
+        callgraph: choose('呼び出しを確認中', 'Finding calls'),
+        goals: choose('入口を選択中', 'Picking starting points'),
+      }[id] || choose('ファイルを確認中', 'Studying the file');
+    }
+  } else if (failed) label = choose('一部を調べられませんでした', 'Some steps failed');
+  else if (partial) label = choose('一部だけ調べました', 'Partly finished');
+  else if (done) label = choose('調べ終わりました', 'Finished');
+  else if (cancelled) label = choose('停止しました', 'Stopped');
+
   return {
     visible: Boolean(text),
+    label,
+    step,
+    steps: order.length,
     running,
     done,
     failed,
