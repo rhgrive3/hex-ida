@@ -1304,8 +1304,20 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
 
 Arm64RegEffects arm64_reg_effects(uint32_t w, const DecInsn& d) {
   Arm64RegEffects e = named_effects(w, d);
+  if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) {
+    const uint32_t rn = (w >> 5u) & 31u;
+    const uint32_t rd = w & 31u;
+    const uint32_t ra = (w >> 10u) & 31u;
+    const bool fp_bank = ((w >> 26u) & 1u) != 0u;
+    const bool pair = d.kind == DEC_LDP || d.kind == DEC_STP;
+    const bool mem = pair || d.kind == DEC_MEM_LOAD || d.kind == DEC_MEM_STORE;
+    // Writeback when Rn overlaps a GP transfer register is constrained unpredictable.
+    const bool overlap = !fp_bank && (rn == rd || (pair && rn == ra));
+    const uint64_t wb = gp(rn);
+    if (mem && !overlap) e.writes |= wb;
+    e.may_write |= wb;
+  }
   e.may_write |= e.writes;
-  if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) e.may_write |= gp((w >> 5u) & 31u);
   return e;
 }
 

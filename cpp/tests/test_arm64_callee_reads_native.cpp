@@ -623,7 +623,7 @@ static void test_callee_unread_tail_trimmed() {
   const std::vector<uint32_t> bzero_like = {
       0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u, ret};
   CHECK(hex_engine_init() == HEX_OK);
-  auto run = [&](const std::vector<uint32_t>& body) {
+  auto run = [&](const std::vector<uint32_t>& body, bool expect_unknown_loss = true) {
     hex_engine_scratch_reset();
     hex_engine_user_ctx_reset();
     hex_engine_callee_code_clear();
@@ -636,12 +636,13 @@ static void test_callee_unread_tail_trimmed() {
     }
     CHECK(hex_engine_decompile_arm64(caller.data(), caller.size(), kVa, "f", 1u,
                                      HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
-    CHECK(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    const bool has_unknown = (hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u;
+    CHECK(has_unknown == expect_unknown_loss);
     return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
   };
   const auto unmapped = run({});
   CHECK(unmapped.find("sub_100400(7, 9, 11, 13, 1.0)") != std::string::npos);
-  const auto trimmed = run(bzero_like);
+  const auto trimmed = run(bzero_like, false);
   CHECK(trimmed.find("sub_100400(7, 9)") != std::string::npos);
   // Negative controls:
   // 1) Missing RET (unproven): keep all caller candidates.
@@ -649,7 +650,7 @@ static void test_callee_unread_tail_trimmed() {
   // 2) Callee reads X2 after the branch: keep X2, trim X3 and D0.
   const std::vector<uint32_t> reads_x2 = {
       0xB4000081u, 0x38001402u, 0xF1000421u, 0x54FFFFC1u, ret};
-  CHECK(run(reads_x2).find("sub_100400(7, 9, 11)") != std::string::npos);
+  CHECK(run(reads_x2, false).find("sub_100400(7, 9, 11)") != std::string::npos);
   // 3) Callee reads D0 after the branch: keep D0, trim X2 and X3.
   const std::vector<uint32_t> reads_d0 = {
       0xB4000081u, 0xFD000000u, 0xF1000421u, 0x54FFFFC1u, ret};
@@ -1235,6 +1236,103 @@ static void test_proven_vec_contract() {
   }
 }
 
+static void test_post_index_writeback_and_named_noreturn() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  // Positive 1: bzero-style loop using post-index store `strb wzr, [x0], #1`.
+  // Writeback to X0 is definite, so x0_state becomes defined (not poisoned 4u)
+  // and the whole function proves a clean 2-arg GP contract with vec_argc=0.
+  {
+    const auto r = prove({
+        0xb4000081u,  // cbz x1, +16 (ret)
+        0x3800141fu,  // strb wzr, [x0], #1
+        0xf1000421u,  // subs x1, x1, #1
+        0x54ffffc1u,  // b.ne -8
+        ret,
+    });
+    CHECK(r.reads == ((1ULL << 30u) | 3ULL));
+    CHECK(!r.stack);
+    CHECK(r.proven_gp_contract);
+    CHECK(r.proven_gp_argc == 2u);
+    CHECK(r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 0u);
+    CHECK(r.proven_vec_ret == 0u);
+  }
+  // Positive 2: exact arm64_reg_effects for non-overlapping post-index store.
+  {
+    const uint32_t w = 0x3800141fu;  // strb wzr, [x0], #1
+    DecInsn d{};
+    CHECK(decode_arm64_for_lifting(w, kVa, kVa, 1u, &d));
+    const auto e = arm64_reg_effects(w, d);
+    CHECK(e.writes == 1ULL);
+    CHECK((e.may_write & 1ULL) != 0ULL);
+  }
+  // Negative/soundness: overlapping GP store writeback `str x0, [x0], #8` is
+  // constrained unpredictable; Rn must stay may_write only, not definite write.
+  {
+    const uint32_t w = 0xf8008400u;  // str x0, [x0], #8
+    DecInsn d{};
+    CHECK(decode_arm64_for_lifting(w, kVa, kVa, 1u, &d));
+    const auto e = arm64_reg_effects(w, d);
+    CHECK((e.writes & 1ULL) == 0ULL);
+    CHECK((e.may_write & 1ULL) != 0ULL);
+  }
+  // Negative/soundness: `str x0, [x0], #8` inside a function poisons X0 and
+  // fails closed for proven_gp_contract.
+  {
+    const auto r = prove({0xf8008400u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+  // Positive 3: arm64_ir_pipeline resolves noreturn imports in ctx.names (e.g.
+  // ___stack_chk_fail) into known[] even when not present in ctx.call_protos.
+  {
+    const uint64_t callee_va = kVa + 0x500ULL;
+    const uint64_t stub_va = kVa + 0x600ULL;
+    const uint64_t caller_va = kVa + 0x700ULL;
+    auto bl_to = [](uint64_t pc, uint64_t dst) {
+      const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+      return 0x94000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+    };
+    // Callee: takes X0, X1; on branch calls stub_va (___stack_chk_fail); else returns X0 + X1.
+    const uint32_t callee_words[] = {
+        0xb4000060u,                        // +00: cbz x0, +12 (fail)
+        0x8b010000u,                        // +04: add x0, x0, x1
+        ret,                                // +08: ret
+        bl_to(callee_va + 0x0cu, stub_va),  // +0c: bl stub_va (___stack_chk_fail)
+        0xd4200020u,                        // +10: brk #1
+    };
+    // Unknown stub body: indirect jump `br x16` (would poison V0..V7 if not known noreturn).
+    const uint32_t stub_words[] = {0xd61f0200u};
+    // Caller: calls callee_va with X0, X1 and returns result.
+    const uint32_t caller_words[] = {
+        0xa9bf7bfdu,                          // +00: stp x29, x30, [sp, #-16]!
+        0x910003fdu,                          // +04: mov x29, sp
+        bl_to(caller_va + 0x08u, callee_va),  // +08: bl callee_va
+        0xa8c17bfdu,                          // +0c: ldp x29, x30, [sp], #16
+        ret,                                  // +10: ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(callee_words) + sizeof(stub_words)));
+    CHECK(p != nullptr);
+    std::memcpy(p, callee_words, sizeof(callee_words));
+    std::memcpy(p + 5, stub_words, sizeof(stub_words));
+    CHECK(hex_engine_callee_code_map(callee_va, 0u, p, 5u) == HEX_OK);
+    CHECK(hex_engine_callee_code_map(stub_va, 0u, p + 5, 1u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    uctx.add_name(stub_va, "___stack_chk_fail", 17u);
+    const auto st = hex_engine_decompile_arm64(caller_words, 5u, caller_va, "f", 1u, 0u);
+    CHECK(st == HEX_OK);
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    uctx.reset();
+    hex_engine_callee_code_clear();
+    CHECK(!out.empty());
+    CHECK(out.find("f0") == std::string::npos);
+    CHECK(out.find("d0") == std::string::npos);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1255,6 +1353,7 @@ int main() {
   test_atomic_effects_and_known_stubs();
   test_noreturn_known_callee_and_trap();
   test_x0_ret_lattice_propagation();
+  test_post_index_writeback_and_named_noreturn();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

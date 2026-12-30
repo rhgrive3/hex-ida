@@ -615,8 +615,9 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       const uint32_t extra_cnt = (ctx.extra_known_callees && ctx.extra_known_callee_count)
                                      ? ctx.extra_known_callee_count
                                      : 0u;
-      if (reads && (ctx.call_proto_count > 0u || extra_cnt > 0u)) {
-        known = scratch_arena->alloc<hex::decompiler::ir::Arm64KnownCallee>(ctx.call_proto_count + extra_cnt);
+      if (reads && (ctx.call_proto_count > 0u || extra_cnt > 0u || ctx.name_count > 0u)) {
+        known = scratch_arena->alloc<hex::decompiler::ir::Arm64KnownCallee>(
+            ctx.call_proto_count + extra_cnt + ctx.name_count);
         if (known) {
           for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
             const auto& pe = ctx.call_protos[pi];
@@ -664,6 +665,41 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               }
               if (!dup) known[known_count++] = extras[ei];
             }
+          }
+          // Known noreturn imports (e.g. ___stack_chk_fail, _abort, _exit) live in
+          // ctx.names rather than ctx.call_protos. Supply their exact non-variadic
+          // signature so cold failure paths do not poison caller reads with V0..V7.
+          for (uint32_t ni = 0u; ni < ctx.name_count; ++ni) {
+            const auto& ne = ctx.names[ni];
+            if (!ne.addr || ne.name_len == 0u) continue;
+            bool dup = false;
+            for (uint32_t ki = 0u; ki < known_count; ++ki) {
+              if (known[ki].target == ne.addr) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (!hex::decompiler::ir::is_known_noreturn_symbol(ne.name, ne.name_len)) continue;
+            const LibraryName norm = normalize_library_name(ne.name);
+            const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(norm);
+            if (!ks || (ks->flags & 1u) != 0u || (ks->flags & 2u) == 0u ||
+                ks->ret != hex_known_sigs::RET_VOID || ks->param_count > 8u) {
+              continue;
+            }
+            uint64_t rmask = 0u;
+            uint32_t gp_i = 0u, fp_i = 0u;
+            bool ok = true;
+            for (uint32_t a = 0u; a < ks->param_count; ++a) {
+              const uint8_t ak = ks->params[a];
+              if (ak == hex_known_sigs::PK_NONE) { ok = false; break; }
+              if (ak == hex_known_sigs::PK_DOUBLE || ak == hex_known_sigs::PK_FLOAT) {
+                if (fp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << (32u + fp_i++);
+              } else {
+                if (gp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << gp_i++;
+              }
+            }
+            if (!ok) continue;
+            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, 0u, true};
           }
         }
       }
