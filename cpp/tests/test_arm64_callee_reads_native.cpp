@@ -613,6 +613,8 @@ static void test_callee_unread_tail_trimmed() {
       0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u, 0xF94003E8u, ret};
   CHECK(run(reads_sp) == unmapped);
   hex_engine_callee_code_clear();
+}
+
 // REG-CALLEE-READS-TRAILING-GP (corpus idx 766):
 //   ldp x1, x2, [x0, #16]
 //   ldr x3, [x0, #32]
@@ -657,6 +659,8 @@ static void test_trailing_unread_gp_dropped() {
   CHECK(unmapped.find("a1[2], a1[3], a1[4])") != std::string::npos);
   hex_engine_callee_code_clear();
   hex_engine_scratch_reset();
+}
+
 static void test_proven_gp_contract() {
   constexpr uint32_t ret = 0xd65f03c0u;
   // Positive: 0-arg void (`ret`)
@@ -753,6 +757,8 @@ static void test_proven_gp_contract() {
     CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     hex_engine_callee_code_clear();
   }
+}
+
 static void test_proven_leaf_contract() {
   constexpr uint64_t kVa = 0x100000ull;
   constexpr uint64_t kTarget = kVa + 0x400ull;

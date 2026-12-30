@@ -237,12 +237,13 @@ class MachoDisplayImports {
     const uint8_t* bytes;
     uint32_t length, limit;
     Range* extra;
-    Range plan[48]{};
+    static constexpr uint32_t kMaxPlan = 160u;
+    Range plan[kMaxPlan]{};
     uint32_t num = 0, end = 0, used = 0, start = 0, request = 0;
     bool add(uint32_t pos, uint32_t size) {
       for (unsigned i = 0; i < num; ++i)
         if (plan[i].offset == pos && plan[i].size == size) return true;
-      if (!size || num >= 48 || num - start >= batch + 1 || size > limit - end) return false;
+      if (!size || num >= kMaxPlan || num - start >= batch + 1 || size > limit - end) return false;
       plan[num++] = {pos, size};
       end += size;
       return true;
@@ -937,7 +938,7 @@ class MachoDisplayImports {
   static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc, uint32_t gp_required = UINT32_MAX) {
     constexpr uint32_t max_words = 256;
     if (c.count > max_words || argc < 2 || argc > 5) return 0;
-    uint64_t pages[31]{}, receiver = 0, common = 0;
+    uint64_t pages[31]{}, slots[31]{}, common = 0;
     uint32_t args = 0;
     bool entry[max_words]{};
     const uint32_t required = gp_required == UINT32_MAX ? (1u << (argc - 2)) - 1u : gp_required;
@@ -948,7 +949,8 @@ class MachoDisplayImports {
       if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
       if (entry[i]) {
         for (auto& p : pages) p = 0;
-        receiver = args = 0;
+        for (auto& sl : slots) sl = 0;
+        args = 0;
       }
       if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ) {
         if (d.target_idx <= i || d.target_idx >= c.count) return 0;
@@ -959,24 +961,27 @@ class MachoDisplayImports {
       if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
         if (d.target_idx != kInvalidTargetIdx || (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
         if (d.target_addr == target) {
-          if (!receiver || (common && receiver != common) || (args & required) != required) return 0;
-          common = receiver;
+          if (!slots[0] || (common && slots[0] != common) || (args & required) != required) return 0;
+          common = slots[0];
         }
         if (d.kind == DEC_B_TAIL) {
           if (i + 1 == c.count) return common;
           for (auto& p : pages) p = 0;
-          receiver = args = 0;
+          for (auto& sl : slots) sl = 0;
+          args = 0;
           continue;
         }
-        for (uint32_t r = 0; r < 19; ++r) pages[r] = 0;
+        for (uint32_t r = 0; r < 19; ++r) { pages[r] = 0; slots[r] = 0; }
         pages[30] = 0;
-        receiver = args = 0;
+        slots[30] = 0;
+        args = 0;
         continue;
       }
       if (d.kind == DEC_STP && d.rn == 31) continue;
       if (d.kind == DEC_LDP && d.rn == 31) {
         for (auto& p : pages) p = 0;
-        receiver = args = 0;
+        for (auto& sl : slots) sl = 0;
+        args = 0;
         continue;
       }
       // REG-OBJC-ARRAY-CLASS (sdk_class_methods): SUB SP,SP,#80 and
@@ -984,23 +989,28 @@ class MachoDisplayImports {
       if ((w & 0xbf8003ffu) == 0x910003ffu) continue;
       if (d.rd >= 31) return 0;
       uint64_t page = 0;
-      if (d.rd == 0) receiver = 0;
+      uint64_t slot = 0;
       if (d.rd >= 2 && d.rd <= 4) args &= ~(1u << (d.rd - 2));
       if (d.kind == DEC_ADRP) {
         if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return 0;
         page = d.target_addr;
       } else if ((w & 0xffc00000u) == 0xf9400000u) {
-        if (!d.rd && d.rn < 31 && pages[d.rn]) {
+        if (d.rn < 31 && pages[d.rn]) {
           const auto delta = uint64_t((w >> 10) & 4095) * 8;
           if (pages[d.rn] > UINT64_MAX - delta) return 0;
-          receiver = pages[d.rn] + delta;
+          slot = pages[d.rn] + delta;
         }
       } else if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) { // MOV Xd/Wd, Xm/Wm
         if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
+        if ((w & 0xffe0ffe0u) == 0xaa0003e0u && d.rm < 31) {
+          page = pages[d.rm];
+          slot = slots[d.rm];
+        }
       } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN) {
         if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
       } else if (d.kind != DEC_ADD_IMM && d.kind != DEC_FP_FROM_SP) return 0;
       pages[d.rd] = page;
+      slots[d.rd] = slot;
     }
     return 0;
   }
@@ -1166,7 +1176,9 @@ class MachoDisplayImports {
         (list & 3) || !contains(methodLists_, list, 20)) return false;
     const auto left = methodLists_.offset + methodLists_.size - list;
     const auto names = classNames_.offset + classNames_.size - name;
-    if (!p.add(name, names < 96 ? names : 96) || !p.add(list, left < 248 ? left : 248) || !p.ready()) return false;
+    constexpr uint32_t kMaxLocalMethods = 128u;
+    constexpr uint32_t kMaxLocalMethodBytes = 8u + 12u * kMaxLocalMethods;
+    if (!p.add(name, names < 96 ? names : 96) || !p.add(list, left < kMaxLocalMethodBytes ? left : kMaxLocalMethodBytes) || !p.ready()) return false;
     const auto owner = text(p.at(name, names < 96 ? names : 96), names < 96 ? names : 96);
     if (owner.empty()) return false;
     // Reject every local category. A weak import on a different
@@ -1185,9 +1197,9 @@ class MachoDisplayImports {
       if (n.size() <= sizeof(prefix)-1 || StringView(n.data(), sizeof(prefix)-1) != prefix ||
           StringView(n.data()+sizeof(prefix)-1, n.size()-(sizeof(prefix)-1)) == owner) return false;
     }
-    const auto* m = p.at(list, left < 248 ? left : 248);
+    const auto* m = p.at(list, left < kMaxLocalMethodBytes ? left : kMaxLocalMethodBytes);
     const uint32_t count = u32(m+4);
-    if (u32(m) != 0x8000000c || count == 0 || count > 20 || 8+12*count > left) return false;
+    if (u32(m) != 0x8000000c || count == 0 || count > kMaxLocalMethods || 8+12*count > left) return false;
     uint32_t type = 0;
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t delta = 8 + 12*i;
@@ -1205,6 +1217,7 @@ class MachoDisplayImports {
         const auto w = u64(selectors + slot - first_ref);
         if ((w & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(w), 1)) return false;
         const auto len = methods_.offset + methods_.size - uint32_t(w);
+        if (p.num - p.start >= batch && !p.ready()) return false;
         if (!p.add(uint32_t(w), len < 96 ? len : 96)) return false;
         continue;
       }
