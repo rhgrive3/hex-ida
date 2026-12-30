@@ -7457,7 +7457,16 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     requireFile(app, () => {
       if (action === 'xrefs') showXrefs(app, address);
       else if (action === 'patch') inlinePatchAddress(app, address);
-      else if (action.startsWith('view:')) {
+      else if (action === 'comment') showComment(app, address);
+      else if (action === 'detail') {
+        const row = app.viewer.rowOfAddress(address);
+        if (row != null) app.openRowDetail(row, { now: true });
+      } else if (action === 'goto') {
+        // REG-ARM64-ADRP-MEM-NAME: .bss has no bytes to show, only its users.
+        const place = fileBackedRegionForAddress(app.store.get('regions') || [], address);
+        if (place) app.goToAddress(address, { announce: true });
+        else showXrefs(app, address);
+      } else if (action.startsWith('view:')) {
         const start = app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null;
         if (start == null) openPseudocode(null, address);
         else router.navigate(functionTabPath(BigInt(start), action.slice(5)));

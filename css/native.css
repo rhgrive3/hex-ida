@@ -179,20 +179,10 @@
 
 /* ── the code ─────────────────────────────────────────────────────────── */
 .viewport .rows > .row { border: 0; }
-.app.ui-code-route .mode-asm .rows > .row { box-shadow: none; }
-.app.ui-code-route .mode-asm .rows > .row.fnstart { box-shadow: inset 0 1px 0 var(--nt-hair); }
-.app.ui-code-route .mode-asm .rows > .row .c-note .fnname { font: 600 12px var(--ui-sans); color: var(--nt-label-2); background: none; border: 0; padding: 0; }
-.mode-asm .rows > .row.sel { background: transparent; box-shadow: none; z-index: 1; }
-.app.ui-code-route .mode-asm .rows > .row.sel { background: linear-gradient(var(--nt-select), var(--nt-select)) no-repeat; background-size: 100% 100%; }
-.app.ui-code-route .mode-asm .rows > .row.sel :is(span, i) { color: var(--nt-select-text); border-color: currentColor; text-decoration-color: rgb(255 255 255 / .5); }
-.rows .tok-target, .rows [class*="target"] { text-decoration-thickness: 1px; }
-.branch-gutter { stroke: var(--nt-label-3); stroke-width: 1; }
-.branch-gutter path:nth-child(3) { stroke: var(--nt-label-3); }
-.branch-gutter path:last-child { stroke: var(--nt-tint); stroke-width: 1.5; }
 .colhead { border: 0; background: var(--nt-window); }
 
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
-  :root { --row-h: var(--line-h); --list-row-h: 26px; --index-row-h: 24px; --nt-side: 244px; --nt-dock: 104px; }
+  :root { --row-h: var(--line-h); --list-row-h: 26px; --index-row-h: 24px; --nt-side: 244px; }
   :root:not(.size-s):not(.size-l):not(.size-xl) { --line-h: 22px; --code-size: 14px; }
   .product-ui-ready .app {
     display: grid; padding: 0; gap: 0; background: var(--nt-window);
@@ -359,31 +349,11 @@
   .statusbar { height: 24px; min-height: 0; padding: 0 14px; border: 0; border-top: 1px solid var(--nt-hair); background: var(--nt-window); font-size: 11px; color: var(--nt-label-2); }
   .statusbar .mono { font-family: var(--ui-sans); font-variant-numeric: tabular-nums; }
 
-  /* listing: names stay in the row, the sentence moves to the inspector */
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row { left: 8px; right: 8px; width: auto; padding-left: 41px; border-radius: 5px; background-clip: border-box; grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0, 1fr) auto; }
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row .c-note { display: block; grid-area: 1 / -2 / 2 / -1; font-size: 0; padding: 0 16px 0 8px; margin: 0; background: none; color: transparent; white-space: nowrap; overflow: hidden; }
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-comment .c-note { font-size: 12px; color: var(--ui-confirmed); }
-
-  /* the selected line, explained below the code */
-  .nt-inspector { grid-area: 8 / 2 / 9 / 3; height: var(--nt-dock); min-height: 0; padding: 0; border-top: 1px solid var(--nt-line); background: var(--nt-pane); font-size: 13px; overflow: hidden; }
-  :root .app.ui-code-route { --hex-w: 13ch; }
-  .app.ui-code-route:not(:has(#empty:not([hidden]))) .nt-inspector { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) auto auto; column-gap: 22px; }
-  :root:not(.with-notes) .nt-inspector { display: none !important; }
-  .nt-ins-code { grid-area: 1 / 1; padding: 14px 0 0 18px; font: 400 14px/1.45 var(--ui-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-code b { font-weight: 700; }
-  .nt-ins-note { grid-area: 2 / 1; margin: 0; padding: 4px 0 10px 18px; line-height: 1.6; color: var(--nt-label); overflow: auto; }
-  .nt-ins-facts { grid-area: 1 / 2 / 3 / 3; align-self: center; display: grid; grid-template-columns: auto minmax(0, max-content); gap: 5px 12px; max-width: 330px; margin: 0; padding: 2px 0 2px 22px; border-left: 1px solid var(--nt-hair); font-size: 12px; }
-  .nt-ins-facts dt { color: var(--nt-label-2); text-align: right; } .nt-ins-facts dd { margin: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .nt-ins-actions { grid-area: 1 / 3 / 3 / 4; align-self: center; display: flex; gap: 6px; padding-right: 16px; }
-  .nt-ins-action { display: grid; justify-items: center; align-content: center; gap: 4px; width: 68px; height: 54px; padding: 0; border: 0; border-radius: 8px; background: var(--nt-fill); color: var(--nt-label); font: 400 11px var(--ui-sans); }
-  .nt-ins-action .ui-icon { color: var(--nt-tint); }
-  .nt-inspector.is-empty > :is(.nt-ins-facts, .nt-ins-actions, .nt-ins-code) { display: none; } .nt-inspector.is-empty .nt-ins-note { grid-row: 1 / 3; align-self: center; padding-block: 0; color: var(--nt-label-3); }
-  :root.with-notes .addrbar > :is(.addr-pseudo, .addr-xrefs, .addr-patch) { display: none; }
-  :root.with-notes .addrbar > .addr-search { margin-left: auto; }
 }
 @media (min-width: 1000px) and (max-width: 1239px), (min-width: 744px) and (max-width: 1239px) and (min-height: 500px) { :root { --nt-side: 216px; } .app[data-at] .ui-product-chrome .ui-command-center { flex-basis: 150px; } .ui-chrome-undo, .ui-chrome-redo { display: none !important; } .ui-command-center { margin-left: auto; } }
 @media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
   :root { --row-h: var(--line-h); --list-row-h: 44px; --index-row-h: 44px; }
-  :root:not(.size-s):not(.size-l):not(.size-xl) { --line-h: 28px; --code-size: 13px; }
+  :root:not(.size-s):not(.size-l):not(.size-xl) { --code-size: 14px; }
   .app .ui-nav-item { min-height: 40px; height: 40px; font-size: 15px; } .app .ui-nav-item .ui-nav-label { font-size: 15px; }
   .app > .ui-function-list { margin-top: 178px; }
   .ui-function-list .ui-function-list-row { height: 44px; font-size: 13px; }
@@ -468,7 +438,8 @@
   .nt-split .ui-finding-row.is-chosen + .ui-finding-row::before, .nt-split .ui-finding-row.is-chosen::before { opacity: 0; }
   .nt-detail { max-width: 760px; padding: 26px 32px; }
   .nt-detail-head { display: flex; align-items: baseline; gap: 12px; } .nt-detail-title { margin: 0; font-size: 22px; font-weight: 700; }
-  .nt-detail .nt-ins-facts { margin: 10px 0 18px; padding: 0; border: 0; grid-template-columns: auto minmax(0, 1fr); font-size: 13px; }
+  .nt-detail .nt-ins-facts { display: grid; gap: 5px 12px; margin: 10px 0 18px; grid-template-columns: auto minmax(0, 1fr); font-size: 13px; }
+  .nt-detail .nt-ins-facts dt { color: var(--nt-label-2); text-align: right; } .nt-detail .nt-ins-facts dd { margin: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .nt-detail-actions { display: flex; gap: 8px; margin-bottom: 26px; }
   .nt-detail-label { margin: 0 0 8px; font-size: 13px; font-weight: 700; }
   .nt-detail .ui-finding-excerpt { display: block; margin: 0 0 26px; padding: 8px 0; border: 0; border-radius: 0; background: transparent; border-block: 1px solid var(--nt-hair); font-size: 12px; }
@@ -590,29 +561,9 @@
   .app.ui-code-route > :is(.toolbar, .addrbar) { position: absolute; top: 0; left: 0; width: 1px; height: 1px; min-height: 0; padding: 0; margin: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; visibility: hidden; }
   .app > .colhead { grid-row: 5; } .app > .viewwrap { grid-row: 6; }
   .app > #instruction-detail:not([hidden]) { display: none; }
-  .app.ui-code-route .mode-asm .rows > .row.sel { background-size: 100% 100%; background-position: 0 0; border-radius: 0; }
   .app > .statusbar { display: none; }
   .app > .ui-file-map:not([hidden]) { grid-area: 7 / 1 / 8 / -1; display: block; height: 9px; border: 0; background: transparent; }
 
-  /* the selected line, and one thin row of actions */
-  .nt-inspector { grid-area: 8 / 1 / 9 / -1; display: none; padding: 0 0 var(--ui-safe-bottom); background: var(--nt-bar); border-top: 1px solid var(--nt-line); font-size: 14px; }
-  .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { display: grid; grid-template: repeat(4, auto) / minmax(0, 1fr); }
-  .nt-ins-code { grid-area: 1 / 1 / 2 / -1; padding: 6px 16px 0; font: 400 14px/1.45 var(--ui-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-code b { font-weight: 700; }
-  .nt-ins-note { grid-area: 2 / 1 / 3 / -1; margin: 0; padding: 2px 16px 6px; max-height: 5.2em; overflow: auto; line-height: 1.55; color: var(--nt-label); }
-  .nt-ins-note:empty { padding-top: 0; }
-  /* REG-DEVICE-LABELS (tests/ui/pseudocode-layout.browser.mjs): allow
-     four full action names at 320px without covering instruction links. */
-  .nt-ins-actions { grid-area: 4 / 1; display: flex; flex-wrap: wrap; padding: 0 6px; }
-  .nt-inspector::after { content: ""; grid-area: 4 / 1 / 5 / -1; align-self: start; height: 1px; background: var(--nt-hair); }
-  .nt-ins-action { display: grid; place-items: center; align-content: center; gap: 2px; flex: 1 1 max-content; min-width: 44px; min-height: 44px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label-2); }
-  .nt-ins-action > span { font: 500 11px/1.2 var(--ui-sans); white-space: normal; overflow-wrap: anywhere; } .nt-ins-action .ui-icon { width: 19px; height: 19px; } .nt-ins-action[hidden] { display: none; }
-  .nt-ins-action:active { background: var(--nt-fill-2); }
-  .nt-ins-facts { grid-area: 3 / 1 / 4 / -1; align-self: center; justify-self: end; display: flex; gap: 10px; min-width: 0; max-width: 100%; margin: 0; padding: 0 16px 0 4px; font-size: 12px; color: var(--nt-label-2); white-space: nowrap; overflow: hidden; }
-  .nt-inspector:not(.is-function) .nt-ins-facts:not(:empty) { padding-bottom: 6px; }
-  .nt-ins-facts dt { display: none; } .nt-ins-facts dd { margin: 0; font-size: 11.5px; } .nt-inspector:not(.is-function) .nt-ins-facts dd:nth-of-type(3) { display: none; }
-  .nt-ins-links { display: flex; align-items: center; } .nt-ins-link { min-height: 40px; padding: 0 5px; border: 0; background: transparent; color: var(--nt-tint); font: 400 12px var(--ui-mono); }
-  .nt-inspector.is-empty .nt-ins-code { display: none; } .nt-inspector.is-empty .nt-ins-note { padding-top: 10px; color: var(--nt-label-3); font-size: 13px; } .nt-inspector.is-empty .nt-ins-note:empty { display: none; }
-  .nt-inspector.is-empty:not(.is-function) .nt-ins-action:is([data-action="callers"], [data-action="xrefs"], [data-action="patch"]) { opacity: .35; pointer-events: none; }
 
   /* background work: one line above the actions */
   .product-ui-ready .auto-hud:not([hidden]) { inset: auto 0 0; height: calc(var(--nt-progress-height) + var(--ui-safe-bottom)); padding-bottom: var(--ui-safe-bottom); border: 0; border-top: 1px solid var(--nt-line); border-radius: 0; background: var(--nt-bar); box-shadow: none; }
@@ -655,13 +606,12 @@
 @keyframes nt-side-in { from { transform: translateX(-100%); } }
 @keyframes nt-side-fade { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .app > :is(.titlebar, .ui-bottom-nav, .ui-function-list), .nt-side-scrim, .nt-side-scrim::before { animation: none; } }
-@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) { .nt-side-button, .nt-side-scrim { display: none !important; } .nt-ins-action:is([data-action="flow"], [data-action="copy"], [data-action="assembly"]) { display: none; } }
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) { .nt-side-button, .nt-side-scrim { display: none !important; } }
 
 /* Bytes have no instruction to explain. */
 .app:has(.viewport.mode-hex) .nt-inspector { display: none !important; }
 /* Several selected lines have their own bar with copy and clear. */
 .app:has(> .selbar:not([hidden])) .nt-inspector { display: none !important; }
-.app.ui-code-route .mode-asm .rows > .row.sel::after { background: transparent; color: var(--nt-select-text); }
 
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .ui-function-list-head { display: flex; gap: 4px; align-items: center; }
@@ -672,7 +622,6 @@
 @media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) { .ui-function-list-head .ui-function-list-toggle { width: 40px; height: 40px; } }
 /* The docked assistant takes its own column. */
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) { html.ai-docked.product-ui-ready:is(:has(.auto-hud), :root) .app { padding-right: var(--ai-panel-width); } }
-html.ai-docked .nt-ins-facts { display: none; }
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .app .ui-nav-item .ui-nav-icon { display: block; }
   html.ai-docked .app > .addrbar .addr-modes { left: calc((var(--nt-side) + 100% - var(--ai-panel-width)) / 2 + 10px); }
@@ -682,12 +631,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
-  :root { --nt-side: 208px; --nt-dock: 128px; }
+  :root { --nt-side: 208px; }
   .app > .addrbar .addr-modes { position: static; transform: none; order: 9; margin-left: auto; }
   .app > .addrbar :is(.addr-region, .addr-search) { display: none; } .addrbar .addr-fn::before { content: none; }
   .app .ui-product-chrome .nt-title { flex: 1 1 auto; } .app[data-at] .ui-product-chrome .ui-command-center { flex: 0 1 190px; margin-left: auto; }
-  .app.ui-code-route:not(:has(#empty:not([hidden]))) .nt-inspector { grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) auto; }
-  .nt-ins-facts { grid-area: 3 / 1 / 4 / 3; display: flex; gap: 8px; max-width: none; padding: 7px 18px 9px; border: 0; border-top: 1px solid var(--nt-hair); white-space: nowrap; } .nt-ins-facts dd + dt { margin-left: 10px; } .nt-ins-actions { grid-area: 1 / 2 / 3 / 3; }
 }
 
 /* ── the start window ─────────────────────────────────────────────────── */
@@ -1043,12 +990,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   .nt-side-open .ai-launcher::before { display: none !important; }
   .nt-side-open .ai-launcher[data-state="running"]::after { left: calc(50% - 18px); }
   .nt-side-open > .ui-function-list { top: calc(var(--ui-safe-top, 0px) + 102px); }
-  @media (min-width: 520px) {
-    .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { grid-template: auto / auto minmax(0, 1fr) auto; }
-    .nt-inspector::after { content: none; } .nt-ins-code { display: none; } .nt-ins-actions { grid-area: 1 / 1; } .nt-ins-note.nt-ins-note { grid-area: 1 / 2; align-self: center; padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-facts { grid-area: 1 / 3; } .nt-ins-action { flex: none; min-width: 66px; }
-  }
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0, 1fr); }
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row:not(.has-comment) .c-note { display: none; }
 }
 /* the narrowest phones keep the search button */
 @media (max-width: 374px) { .app .ui-product-chrome .ui-command-center { display: flex; } }
@@ -1109,15 +1050,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 .app .ui-investigate-hero .ui-investigate-all { background: var(--nt-fill-2); color: var(--nt-tint); font-weight: 600; } .app .ui-investigate-all svg { color: var(--nt-tint); }
 
-/* ── the picture beside the bytes ─────────────────────────────────────────
-   One grey in steps, so runs, padding and tables still show as shapes, and the
-   accent only where the bytes are readable text. */
-.app { --px-raw: color-mix(in srgb, var(--nt-label) 17%, var(--nt-window)); --px-ctrl: color-mix(in srgb, var(--nt-label) 10%, var(--nt-window)); --px-zero: color-mix(in srgb, var(--nt-label) 3%, var(--nt-window)); --px-ff: color-mix(in srgb, var(--nt-label) 34%, var(--nt-window)); --px-text: color-mix(in srgb, var(--nt-tint) 36%, var(--nt-window)); }
-:root .app[data-words="4"] .mode-hex .c-ascii span[class]::after { opacity: 1; background: var(--px-raw); }
-:root .app[data-words="4"] .mode-hex .c-ascii .byte-zero.byte-zero::after { background: var(--px-zero); }
-:root .app[data-words="4"] .mode-hex .c-ascii .byte-ctrl.byte-ctrl::after { background: var(--px-ctrl); }
-:root .app[data-words="4"] .mode-hex .c-ascii .byte-text.byte-text::after { background: var(--px-text); }
-:root .app[data-words="4"] .mode-hex .c-ascii .byte-ff.byte-ff::after { background: var(--px-ff); }
 
 /* ── the screens around the code ──────────────────────────────────────────
    Three arrangements a Mac app would use, none of them boxes on an empty page:
@@ -1260,7 +1192,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-graph-shell .graph-tools.graph-tools, .sheet .sheet-body:not(.call-graph-body) .graph-tools.graph-tools { left: 0; right: 0; bottom: 0; width: 100%; max-width: none; margin: 0; padding: 4px 8px; justify-content: center; gap: 2px; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: var(--nt-bar); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 .app .graph-tools.graph-tools .tb-btn, .sheet .sheet-body:not(.call-graph-body) .graph-tools.graph-tools .tb-btn { min-height: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; color: var(--nt-label); font-size: 12px; font-weight: 400; }
 .app .graph-tools.graph-tools .tb-btn:hover { background: var(--nt-fill); }
-.app .mode-asm .rows > .row.sel.sel:not(.sel-first):not(.sel-last)::after { background: transparent; color: var(--nt-select-text); opacity: .8; }
 
 /* ── phone: one left edge for everything, 16px in ─────────────────────── */
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
@@ -1304,10 +1235,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   /* the rest of a list is a row of the list, not a slab */
   .app .ui-calls .ui-call-summary .ui-card-body > .ui-secondary-action, .app .ui-explorer-content > .ui-secondary-action { width: 100%; min-height: 44px; margin: 0; padding: 0 16px; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: transparent; color: var(--nt-tint); font-size: 13px; text-align: left; justify-content: flex-start; }
   .app .ui-calls .ui-call-summary .ui-card-body > :is(p, .ui-hint, .ui-sub).ui-hint, .app .ui-calls .ui-call-summary .ui-card > p { padding-inline: 16px !important; }
-}
-@container code-canvas (max-width: 579px) {
-  .app .branch-gutter.branch-gutter { display: block; left: -14px; clip-path: inset(0 0 0 14px); }
-  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.row { padding-left: 32px; }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-calls .ui-call-summary .ui-card-body > p.ui-sub.ui-sub { margin: 0; padding: 0 16px 6px; }
@@ -1533,34 +1460,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 /* A zero-fill section occupies VM space but no bytes in the file. */
 .app .ui-screen[data-scope="sections"] .ui-virtual-row .ui-section-size-pair.ui-list-row-meta {
   display: flex; flex-direction: column; justify-content: center; line-height: 1; font-size: 10px;
-}
-
-/* REG-ASM-SLOT (ui-objc-references.test.mjs). The bytes are hidden below
-   820px. Reserving their column there clipped the operands before any note. */
-:root.product-ui-ready .app.ui-code-route:not(.wide) .mode-asm .rows > .row {
-  grid-template-columns: var(--addr-w) var(--mn-w) minmax(0, 1fr) auto;
-}
-:root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-slot-comment {
-  grid-template-columns: var(--addr-w) var(--mn-w) minmax(0, max-content) minmax(0, 1fr);
-}
-:root.product-ui-ready .app.ui-code-route.wide .mode-asm .rows > .row.has-slot-comment {
-  grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0, max-content) minmax(0, 1fr);
-}
-:root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-slot-comment .c-note {
-  grid-area: 1 / -2 / 2 / -1;
-  display: block;
-  font: 12px/var(--line-h) var(--ui-sans);
-  padding: 0;
-  color: var(--ui-confirmed);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-:root.product-ui-ready .app.ui-code-route:not(.wide) .mode-asm .rows > .row.has-slot-comment .c-note {
-  font-size: 11px;
-}
-:root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-slot-comment.sel .c-note {
-  color: var(--nt-select-text);
 }
 
 /* REG-EXPLORER-CELLS (tests/ui/workbench-boundaries.browser.mjs):

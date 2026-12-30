@@ -1,5 +1,5 @@
 import { pick } from '../i18n.js';
-import { brief, categoryOf, explain, isImmediateBranchMnemonic } from '../arm64.js';
+import { brief, categoryOf, explain, isBranch, isCall, isImmediateBranchMnemonic } from '../arm64.js';
 
 function normalizeArchitecture(value) { return String(value || '').trim().toLowerCase(); }
 
@@ -49,6 +49,61 @@ export function isImmediateBranchInstruction(architecture, mnemonic) {
   const arch = normalizeArchitecture(architecture);
   if (arch !== 'arm64' && arch !== 'arm64e') return false;
   return isImmediateBranchMnemonic(mnemonic);
+}
+
+/**
+ * How a direct jump inside a function leaves its line: 'always', 'maybe' (on a
+ * condition), or '' for calls and everything that is not a jump.
+ * @param {string} architecture
+ * @param {string} mnemonic
+ */
+export function directJumpKind(architecture, mnemonic) {
+  const arch = normalizeArchitecture(architecture);
+  const mn = String(mnemonic || '').toLowerCase();
+  if (arch === 'arm64' || arch === 'arm64e') {
+    if (mn === 'b') return 'always';
+    return mn !== 'bl' && isImmediateBranchMnemonic(mn) ? 'maybe' : '';
+  }
+  if (arch === 'x86_64') {
+    if (/^jmpq?$/.test(mn)) return 'always';
+    return /^(?:j[a-z]{1,4}|loop(?:n?e)?)$/.test(mn) ? 'maybe' : '';
+  }
+  return '';
+}
+
+/**
+ * The address an instruction names, for the pane that explains the selected
+ * line: where a jump or call goes, or the data an adrp pair reaches.
+ * @param {string} architecture
+ * @param {{ mnemonic: string, operands: string, address: any, previous?: any, context?: any }} instruction
+ * @returns {{ address: bigint, jump: boolean } | null}
+ */
+export function instructionTarget(architecture, { mnemonic, operands, address, previous = null, context } ) {
+  const arch = normalizeArchitecture(architecture);
+  const literal = () => {
+    const last = String(operands || '').split(',').pop()?.trim() || '';
+    return /^#?0x[0-9a-f]+$/i.test(last) ? BigInt(last.replace(/^#/, '')) : null;
+  };
+  if (arch === 'arm64' || arch === 'arm64e') {
+    if (isBranch(mnemonic) || isCall(mnemonic)) {
+      const to = literal();
+      return to == null ? null : { address: to, jump: true };
+    }
+    const cat = categoryOf(mnemonic);
+    const pair = previous && /^adrp$/i.test(previous.mnemonic || '');
+    if (!/^adrp?$/i.test(mnemonic) && !(pair && (/^add$/i.test(mnemonic) || cat === 'load' || cat === 'store'))) return null;
+    const e = explain(mnemonic, operands, address, {
+      ...(context || {}),
+      prev: pair ? { mn: previous.mnemonic, ops: previous.operands || '', address: previous.address ?? null } : null,
+    });
+    const to = e.target ?? e.dataTarget;
+    return to == null ? null : { address: BigInt(to), jump: false };
+  }
+  if (arch === 'x86_64' && (directJumpKind(arch, mnemonic) || /^callq?$/i.test(mnemonic))) {
+    const to = literal();
+    return to == null ? null : { address: to, jump: true };
+  }
+  return null;
 }
 
 // REG-X86-NOTES (tests/phase5/viewer/viewer-variable.test.mjs). Use only
@@ -118,4 +173,89 @@ export function variableInstructionNote(architecture, decoded) {
   }
   const pair = x86Captions.get(decoded.opcodeName);
   return pair ? pick(pair[0], pair[1]) : '';
+}
+
+/* ── branch lanes ────────────────────────────────────────────────────────
+ * (In this module because the startup graph is full: issue-2622.)
+ *
+ * Where the arrow of a jump stands beside the code.
+ *
+ * REG-BRANCH-LANES (tests/ui/branch-lanes.test.mjs): the lanes used to be dealt
+ * out among the rows on screen, so the loop at 0x100000468 -> 0x100000458 of
+ * the sample stood in another lane after every few pixels of scrolling, and an
+ * end that left the screen was drawn as if the jump stopped there.
+ *
+ * The lane of a jump now depends only on the block of code that holds the jump
+ * itself: neither the scroll position, nor which other blocks happen to be in
+ * memory, can move it. Blocks are the chunks the listing already decodes.
+ *
+ *   - Inside a block the shortest jumps are placed first, next to the text.
+ *     Jumps to the same line share one line.
+ *   - A jump that crosses into the next or the previous block has a lane of its
+ *     own. Two such lanes are enough: with BRANCH_REACH at most half a block,
+ *     the jumps across one border never meet those across the next.
+ *   - What is too far, leaves the function, or finds no free lane is a stub:
+ *     a short arrow at the jump itself that says up or down.
+ */
+
+/** The longest jump drawn from end to end, in rows. */
+export const BRANCH_REACH = 128;
+/** Lanes for jumps inside a block, from the text outwards. */
+export const INNER_LANES = 4;
+/** One more for jumps down into the next block, one for jumps back up. */
+export const DOWN_LANE = INNER_LANES;
+export const UP_LANE = INNER_LANES + 1;
+
+/**
+ * @typedef {{ from: number, to: number | null, down: boolean, always: boolean }} Jump
+ *   Rows count from the first row of the block; `to` may lie outside it, and is
+ *   null when the destination is not part of this function.
+ * @typedef {{ lane: number, to: number, down: boolean, always: boolean, low: number, high: number, from: number[] }} Line
+ * @typedef {{ lines: Line[], stubs: Jump[], targets: Set<number> }} BranchLayout
+ */
+
+/**
+ * @param {Jump[]} jumps
+ * @param {number} size rows in the block
+ * @returns {BranchLayout}
+ */
+export function layoutBranches(jumps, size) {
+  /** @type {Line[]} */ const lines = [];
+  /** @type {Jump[]} */ const stubs = [];
+  /** @type {Set<number>} */ const targets = new Set();
+  /** @type {Line[][]} */ const lanes = Array.from({ length: UP_LANE + 1 }, () => []);
+  const near = [];
+  for (const jump of jumps) {
+    if (jump.to === jump.from) continue;
+    if (jump.to == null || Math.abs(jump.to - jump.from) > BRANCH_REACH) stubs.push(jump);
+    else near.push(/** @type {Jump & { to: number }} */ (jump));
+  }
+  near.sort((a, b) => Math.abs(a.to - a.from) - Math.abs(b.to - b.from) || a.from - b.from);
+  for (const jump of near) {
+    const { from, to, down, always } = jump;
+    targets.add(to);
+    const low = Math.min(from, to), high = Math.max(from, to);
+    const first = to < 0 ? UP_LANE : to >= size ? DOWN_LANE : 0;
+    const last = to < 0 || to >= size ? first : INNER_LANES - 1;
+    const free = (lane, self = null) => lanes[lane].every(line => line === self || line.high < low || line.low > high);
+    let placed = false;
+    for (let lane = first; lane <= last && !placed; lane++) {
+      const same = lanes[lane].find(line => line.to === to && line.down === down);
+      if (!same || !free(lane, same)) continue;
+      same.low = Math.min(same.low, low);
+      same.high = Math.max(same.high, high);
+      same.always ||= always;
+      same.from.push(from);
+      placed = true;
+    }
+    for (let lane = first; lane <= last && !placed; lane++) {
+      if (!free(lane)) continue;
+      const line = { lane, to, down, always, low, high, from: [from] };
+      lanes[lane].push(line);
+      lines.push(line);
+      placed = true;
+    }
+    if (!placed) stubs.push(jump);
+  }
+  return { lines, stubs, targets };
 }

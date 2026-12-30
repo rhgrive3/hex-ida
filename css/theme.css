@@ -887,7 +887,8 @@
 .mode-hex .byte-text { color: var(--syntax-reg); }
 .mode-hex .byte-ctrl { color: var(--syntax-num); }
 .mode-hex .byte-ff { color: var(--syntax-flow); }
-.product-ui-ready .mode-hex .row:is(.sel,.hit,:hover) :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); }
+.product-ui-ready .mode-hex .row:is(.sel,.hit) :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); }
+@media (hover: hover) { .product-ui-ready .mode-hex .row:hover :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); } }
 .product-ui-ready .mode-hex .row.sel .c-hex { box-shadow: inset 0 -2px var(--ui-accent); }
 @media (min-width: 900px) and (min-height: 481px) {
   .product-ui-ready .app.ui-code-route > #instruction-detail:not([hidden]) {
@@ -912,7 +913,7 @@
 .product-ui-ready .graph.tracing .connected .g-edge { filter: drop-shadow(0 0 2px var(--ui-accent)); }
 .product-ui-ready .graph .g-node.entry .g-line { font-weight: 600; }
 
-/* A ruler and four-byte colour swatches share the cell geometry of the dump. */
+/* The ruler shares the cell geometry of the dump. */
 .product-ui-ready .app.hex-joined .mode-hex .row .c-hex { width: 8.5ch; }
 .product-ui-ready .app[data-words] .mode-hex-head .c-hex {
   /* --word includes a percentage. Keep the offset ruler relative to the
@@ -931,20 +932,6 @@
 .hex-joined .mode-hex-head .c-hex::after { content: '+04'; }
 .app.hex-joined[data-words="4"] .mode-hex-head::before { content: '+08'; }
 .app.hex-joined[data-words="4"] .mode-hex-head::after { content: '+0C'; }
-@container code-canvas (min-width: 880px) {
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span::after {
-    --swatch: 0;
-    /* One solid cell per byte: the page reads as a picture of its contents. */
-    content: ''; position: absolute; pointer-events: none; opacity: .6;
-    height: 100%; top: 0; width: 7px; background: currentColor;
-    left: calc((4 - var(--col)) * 4 * var(--cell) + 4ch + var(--col) * 28px + var(--swatch) * 7px);
-  }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(2)::after { --swatch: 1; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(3)::after { --swatch: 2; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(4)::after { --swatch: 3; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-zero::after { opacity: .14; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-raw::after { opacity: .28; }
-}
 .graph-overview { display: none; }
 @container (min-width: 560px) {
   .ui-graph-shell .graph-tools .graph-overview {
