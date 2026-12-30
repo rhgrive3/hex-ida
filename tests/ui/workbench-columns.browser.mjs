@@ -1526,7 +1526,7 @@ async function readingScreens() {
       await go(page, '/settings'); // the function screens keep the warning out of the way of the code
       await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings:Array.from({ length:193 },
         (_, i) => `Ignored Mach-O initializer offset at 0x${(0x1000 + i * 4).toString(16)} (raw 0x${i.toString(16)}): unmapped`) }));
-      await page.locator('#integrity-banner summary').click();
+      await page.locator('.integrity-banner-body > summary').click();
       const lines = await page.locator('.integrity-banner-detail > p').allInnerTexts();
       assert.equal(lines.length, 2, lines.join('|').slice(0, 200));
       assert.match(lines[1], /ほかに 192 件/);
