@@ -82,13 +82,14 @@ test('G-STRENGTH: rejects assertion drops without MIGRATED-FROM and allows migra
   assert.equal(failRes.ok, false);
   assert.equal(failRes.regressions.length, 1);
 
+  const destination = [10, 20, 30, 40].map(n => `assert.ok(value${n}); // MIGRATED-FROM: tests/foo.test.mjs:${n}`);
   const diff = [
-    '+// MIGRATED-FROM: tests/foo.test.mjs:10',
-    '+// MIGRATED-FROM: tests/foo.test.mjs:20',
-    '+// MIGRATED-FROM: tests/foo.test.mjs:30',
-    '+// MIGRATED-FROM: tests/foo.test.mjs:40',
+    'diff --git a/tests/bar.test.mjs b/tests/bar.test.mjs',
+    '--- /dev/null', '+++ b/tests/bar.test.mjs', '@@ -0,0 +1,4 @@',
+    ...destination.map(line => '+' + line),
   ].join('\n');
-  const credits = collectMigratedCreditsFromDiff(diff);
+  const credits = collectMigratedCreditsFromDiff(diff, () => ({ before: '', after: destination.join('\n') }));
+  assert.equal(credits.get('tests/foo.test.mjs'), 4);
   const passRes = checkAssertStrength({ baseline, current: dropped, migratedCredits: credits });
   assert.equal(passRes.ok, true);
 
@@ -1274,4 +1275,95 @@ test('REG-STRENGTH-BASE removing a baseline row cannot hide an assertion drop', 
   commit('restore assertion in another file');
   const migrated = check();
   assert.equal(migrated.status, 0, migrated.stderr);
+});
+
+function strengthRepo(t, count = 1) {
+  const fixture = gateRepo(t);
+  const { put, commit } = fixture;
+  const source = 'tests/a.test.mjs';
+  const destination = 'tests/b.test.mjs';
+  const baseline = 'tools/validation/assert-strength-baseline.json';
+  const kept = { [destination]: { assertions: 1, weakenings: 0 } };
+  put(source, Array.from({ length: count }, (_, i) => 'assert.ok(a' + i + ');').join('\n'));
+  put(destination, 'assert.ok(b);');
+  put(baseline, { schemaVersion: 1, files: { ...kept, [source]: { assertions: count, weakenings: 0 } } });
+  const base = commit('original assertions');
+  put(baseline, { schemaVersion: 1, files: kept });
+  put(source, '// removed');
+  return { ...fixture, source, destination, base };
+}
+
+test('REG-STRENGTH-DEST self-credit, comments, strings and unscanned files cannot replace an assertion', t => {
+  const { source, destination, put, commit, base, gate } = strengthRepo(t);
+  const marker = '// MIGRATED-FROM: ' + source + ':1';
+  const check = () => gate('assert-strength', '--base', base);
+  put(source, marker);
+  commit('self credit');
+  assert.equal(check().status, 1);
+  put(source, '// removed');
+  put('tests/notes.md', 'assert.ok(a0); ' + marker);
+  put(destination, ['assert.ok(b);', marker, '// assert.ok(a0); ' + marker,
+    '"assert.ok(a0);"; ' + marker, '/*', 'assert.ok(a0); ' + marker, '*/'].join('\n'));
+  commit('markers without executable tests');
+  assert.equal(check().status, 1);
+  put(destination, 'assert.ok(b); ' + marker);
+  put('tests/notes.md', 'notes');
+  commit('annotate an unchanged assertion');
+  assert.equal(check().status, 1);
+  put(destination, ['assert.ok(b);', marker, 'assert.ok(a0);'].join('\n'));
+  commit('real destination');
+  assert.equal(check().status, 0);
+});
+
+test('REG-STRENGTH-UNIQUE two migration markers cannot spend the same added assertion twice', t => {
+  const { source, destination, put, commit, base, gate } = strengthRepo(t, 2);
+  const marker = line => '// MIGRATED-FROM: ' + source + ':' + line;
+  put(destination, ['assert.ok(b);', marker(1), 'assert.ok(a0); ' + marker(2)].join('\n'));
+  commit('duplicate destination');
+  const duplicate = gate('assert-strength', '--base', base);
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /MIGRATED-FROM credits: 1/);
+  put(destination, ['assert.ok(b);', 'assert.ok(a0); ' + marker(1), 'assert.ok(a1); ' + marker(2)].join('\n'));
+  commit('distinct destinations');
+  const valid = gate('assert-strength', '--base', base);
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test('REG-STRENGTH-PR an empty --base in a PR must resolve the target branch or fail', t => {
+  const { cwd, commit, git, base, gate } = strengthRepo(t);
+  commit('drop assertion and row');
+  const validBase = gate('assert-strength', '--base', base);
+  assert.equal(validBase.status, 1);
+  const check = ref => spawnSync(process.execPath, ['tools/validation/assert-strength.mjs', '--base', ''], {
+    cwd, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_BASE_REF: ref },
+  });
+  assert.equal(check('').status, 1);
+  git('update-ref', 'refs/remotes/origin/main', base);
+  const fallback = check('main');
+  assert.equal(fallback.status, 1);
+  assert.match(fallback.stderr, /a\.test\.mjs: assertions dropped/);
+  git('update-ref', 'refs/remotes/origin/clean', git('rev-parse', 'HEAD'));
+  assert.equal(check('clean').status, 0);
+});
+
+test('REG-PR-CRISS-CROSS rejects competing merge bases but accepts a unique ancestor', t => {
+  const { git, commit, gate, put } = gateRepo(t);
+  put('tools/validation/assert-strength-baseline.json', { schemaVersion: 1, files: {
+    'tests/a.test.mjs': { assertions: 1, weakenings: 0 },
+  } });
+  put('tests/a.test.mjs', 'assert.ok(a);');
+  const common = commit('root');
+  const tree = git('rev-parse', 'HEAD^{tree}');
+  const make = (label, ...parents) => git('commit-tree', tree, '-m', label, ...parents.flatMap(id => ['-p', id]));
+  const a = make('a', common), b = make('b', common);
+  const left = make('left', a, b), right = make('right', b, a);
+  git('checkout', '--detach', '-q', left);
+  assert.deepEqual(git('merge-base', '--all', left, right).split('\n').sort(), [a, b].sort());
+  for (const name of ['assert-strength', 'golden-rebaseline-gate']) {
+    const conflict = gate(name, '--base', right);
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /exactly one merge base/);
+    const valid = gate(name, '--base', a);
+    assert.equal(valid.status, 0, valid.stderr);
+  }
 });

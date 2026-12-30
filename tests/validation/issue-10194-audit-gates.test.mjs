@@ -266,3 +266,51 @@ test('REG-LINT-CJS parses CommonJS helpers using the Node wrapper syntax goal', 
   fs.writeFileSync(file, 'export const esm = 1;');
   assert.equal(run(lint, []).status, 1);
 });
+
+test('REG-WASM-FLOW tracks lexical bindings across branch arms and joins', t => {
+  const dir = temp(t);
+  fs.mkdirSync(path.join(dir, 'js'));
+  const lines = [
+    'let m = ex.memory; if (useGarden) m = garden; else m.grow(1);',
+    'm.grow(1);',
+    'if (flag) m = garden; else m = tree; m.grow();',
+    'if (flag) { m = ex.memory; } m.grow(1);',
+    '{ const m = garden; m.grow(); } m.grow(1);',
+    'm ||= garden; m.grow(1);',
+    'm = garden; m ||= ex.memory; m.grow(1);',
+    'm = garden; ({memory: m} = ex); m.grow(1);',
+    'm = garden; if (flag) m = ex.memory; else m.grow();',
+    'm.grow(1);',
+    'const { memory } = ex; memory.grow(1);',
+    '{ const memory = garden; memory.grow(); }',
+    'm = ex.memory; flag && (m = garden); m.grow(1);',
+    'm = ex.memory; flag ? m = garden : m.grow(1);',
+    'm = ex.memory; m = unknown(); m.grow(1);',
+    '{ m = garden; } m.grow();',
+    'm = flag ? garden : ex.memory; m.grow(1);',
+    'function local(m) { m.grow(); }',
+    'while (flag) m = garden; m.grow(1);',
+    'switch (flag) { case 1: m = garden; break; default: m.grow(1); }',
+    'function repeated() { var x = ex.memory; var x; x.grow(1); }',
+    'function opaque() { const memory = getMemory(); memory.grow(1); }',
+    'const { _memory: pages } = ex; pages.grow(1);',
+  ];
+  fs.writeFileSync(path.join(dir, 'js/flow.js'), lines.join('\n'));
+  assert.deepEqual(scanWasmMemoryGrow(dir).violations.map(v => v.line),
+    [1, 2, 4, 5, 6, 7, 8, 10, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23]);
+});
+
+test('REG-WASM-FIELD private fields use initializer and write evidence within their class', t => {
+  const dir = temp(t);
+  fs.mkdirSync(path.join(dir, 'js'));
+  fs.writeFileSync(path.join(dir, 'js/fields.js'), [
+    'class Yard { #memory = { grow() {} }; tend() { this.#memory.grow(); } }',
+    'class Heap { #memory = new WebAssembly.Memory({initial:1}); inc() { this.#memory.grow(1); } }',
+    'class Swapped { #memory = { grow() {} }; inc() { this.#memory.grow(1); } set(ex) { this.#memory = ex.memory; } }',
+    'class Known { #memory = { grow() {} }; reset() { this.#memory = { grow() {} }; } tend() { this.#memory.grow(); } }',
+    'class Assigned { #memory; set() { this.#memory = new WebAssembly.Memory({initial:1}); } inc() { this.#memory.grow(1); } }',
+    'class Other { #heap = new WebAssembly.Memory({initial:1}); inc() { this.#heap.grow(1); } }',
+    'class Opaque { #memory; inc() { this.#memory.grow(1); } }',
+  ].join('\n'));
+  assert.deepEqual(scanWasmMemoryGrow(dir).violations.map(v => v.line), [2, 3, 5, 6, 7]);
+});

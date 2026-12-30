@@ -6,7 +6,8 @@
  * across JS and C++ test files and compares against tools/validation/assert-strength-baseline.json.
  *
  * Decreases in assertion count fail unless matched by `MIGRATED-FROM: <file>:<line>`
- * markers added in the same diff. Increases in skip/weakening patterns always fail.
+ * markers on or directly above added assertions in another test file.
+ * Increases in skip/weakening patterns always fail.
  */
 import { prComparison } from './pr-merge-base.mjs';
 import fs from 'node:fs';
@@ -19,7 +20,7 @@ const BASELINE_REL = 'tools/validation/assert-strength-baseline.json';
 const JS_ASSERT_RE = /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|t\.assert(?:\.[A-Za-z_$][\w$]*)?)\s*\(/g;
 const CPP_ASSERT_RE = /\b(?:CHECK|REQUIRE|EXPECT_[A-Z0-9_]+|ASSERT_[A-Z0-9_]+)\s*\(/g;
 const WEAKEN_RE = /(?:\b(?:test|it|describe|t)\.(?:skip|todo)\s*\(|[{,]\s*(?:skip|todo)\s*:\s*(?:true\b|['"`][^'"`]+['"`])|\bif\s*\(\s*false\s*\)|\|\|\s*true\b)/g;
-const MIGRATED_FROM_RE = /MIGRATED-FROM:\s*([^\s:]+)(?::\d+)?/g;
+const MIGRATED_FROM_RE = /\bMIGRATED-FROM:\s*([^\s:]+):[1-9]\d*\b/g;
 
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -31,63 +32,68 @@ const REGEX_PREV_PUNCT = new Set([
   '', '(', '[', '{', ',', ';', ':', '=', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>', '=>',
 ]);
 
-export function stripComments(source, { allowRegex = true } = {}) {
+export function stripComments(source, { allowRegex = true, maskLiterals = false, onComment } = {}) {
   const src = String(source || '');
   const n = src.length;
   let out = '';
   let i = 0;
   let prevToken = '';
+  function literal(start) {
+    const text = src.slice(start, i);
+    return maskLiterals ? text.replace(/[^\n]/g, ' ') : text;
+  }
 
   while (i < n) {
     const ch = src[i];
 
     // Comments first (before regex check so // and /* are always comments)
     if (ch === '/' && src[i + 1] === '/') {
+      const start = i;
       i += 2;
       while (i < n && src[i] !== '\n') i++;
+      onComment?.(src.slice(start, i), start);
       continue;
     }
     if (ch === '/' && src[i + 1] === '*') {
+      const start = i;
       i += 2;
       while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
         if (src[i] === '\n') out += '\n';
         i++;
       }
       if (i < n) i += 2;
+      onComment?.(src.slice(start, i), start);
       out += ' ';
       continue;
     }
 
     // String / template literals
     if (ch === '"' || ch === "'" || ch === '`') {
+      const start = i;
       const q = ch;
-      out += ch;
       i++;
       while (i < n) {
         const c = src[i];
-        out += c;
         if (c === '\\' && i + 1 < n) {
-          out += src[i + 1];
           i += 2;
           continue;
         }
         i++;
         if (c === q) break;
       }
+      out += literal(start);
       prevToken = 'lit';
       continue;
     }
 
     // JS RegExp literal
     if (allowRegex && ch === '/' && (REGEX_PREV_PUNCT.has(prevToken) || REGEX_PREV_KEYWORDS.has(prevToken))) {
-      out += ch;
+      const start = i;
       i++;
       let inClass = false;
       while (i < n) {
         const c = src[i];
-        out += c;
         if (c === '\\' && i + 1 < n) {
-          out += src[i + 1];
           i += 2;
           continue;
         }
@@ -97,9 +103,8 @@ export function stripComments(source, { allowRegex = true } = {}) {
         else if (c === '/' && !inClass) break;
         else if (c === '\n') break;
       }
-      while (i < n && /[a-z]/i.test(src[i])) {
-        out += src[i++];
-      }
+      while (i < n && /[a-z]/i.test(src[i])) i++;
+      out += literal(start);
       prevToken = 'regex';
       continue;
     }
@@ -178,15 +183,72 @@ export function collectStrengthMap(repoRoot = DEFAULT_ROOT) {
   return sorted;
 }
 
-export function collectMigratedCreditsFromDiff(diffText) {
+// REG-STRENGTH-DEST (tests/validation/wo2-gates.test.mjs): the diff
+// supplies added line numbers, not executable code. A lone marker in
+// tests/a.test.mjs, a fixture string, or a README cannot repay a lost check.
+function migrationDestinations(diffText) {
+  const files = [];
+  let entry, nextLine, created;
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      entry = null;
+      nextLine = 0;
+      created = false;
+    } else if (!entry && line === '--- /dev/null') {
+      created = true;
+    } else if (!entry && line.startsWith('+++ b/')) {
+      entry = { file: line.slice(6).split('\t')[0], created, added: new Set(), marked: false };
+      files.push(entry);
+    } else if (entry && line.startsWith('@@ ')) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      nextLine = Number(hunk?.[1] ?? 0);
+    } else if (entry && nextLine && line.startsWith('+')) {
+      entry.added.add(nextLine++);
+      if (line.includes('MIGRATED-FROM:')) entry.marked = true;
+    } else if (nextLine && line.startsWith(' ')) {
+      nextLine++;
+    }
+  }
+  return files.filter(entry => entry.marked);
+}
+
+export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
   const credits = new Map();
-  for (const line of String(diffText || '').split('\n')) {
-    if (!line.startsWith('+') || line.startsWith('+++')) continue;
-    MIGRATED_FROM_RE.lastIndex = 0;
-    let m;
-    while ((m = MIGRATED_FROM_RE.exec(line)) !== null) {
-      const src = m[1].replace(/^\.\//, '');
-      credits.set(src, (credits.get(src) || 0) + 1);
+  for (const { file, created, added } of migrationDestinations(diffText)) {
+    const texts = readScannedTest(file, created);
+    if (!texts) continue;
+    const cpp = file.endsWith('.cpp');
+    const pattern = cpp ? CPP_ASSERT_RE : JS_ASSERT_RE;
+    const options = { allowRegex: !cpp, maskLiterals: true };
+    const markers = [];
+    const code = stripComments(texts.after, {
+      ...options,
+      onComment(comment, offset) {
+        if (comment.includes('\n') || !comment.includes('MIGRATED-FROM:')) return;
+        const line = texts.after.slice(0, offset).split('\n').length;
+        if (!added.has(line)) return;
+        for (const match of comment.matchAll(MIGRATED_FROM_RE)) {
+          const source = match[1].replace(/^\.\//, '');
+          if (source !== file) markers.push({ source, line });
+        }
+      },
+    });
+    // REG-STRENGTH-UNIQUE (tests/validation/wo2-gates.test.mjs): a marker
+    // above and another beside one assertion earn at most one credit. Also
+    // cap by net additions so annotating an existing check earns nothing.
+    const lines = code.split('\n');
+    const available = new Map();
+    for (const line of added) available.set(line, lines[line - 1]?.match(pattern)?.length ?? 0);
+    const prior = stripComments(texts.before, options).match(pattern)?.length ?? 0;
+    let remaining = (code.match(pattern)?.length ?? 0) - prior;
+    for (const { source, line } of markers) {
+      if (remaining <= 0) break;
+      const target = lines[line - 1]?.trim() ? line : line + 1;
+      const count = available.get(target);
+      if (!count) continue;
+      available.set(target, count - 1);
+      credits.set(source, (credits.get(source) ?? 0) + 1);
+      remaining--;
     }
   }
   return credits;
@@ -260,7 +322,17 @@ const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(pat
 if (isMain) {
   const update = process.argv.includes('--update-baseline');
   const baseIdx = process.argv.indexOf('--base');
-  const baseRef = baseIdx >= 0 ? process.argv[baseIdx + 1] : null;
+  // REG-STRENGTH-PR (tests/validation/wo2-gates.test.mjs): --base "" on
+  // a PR must not let removing a baseline row bypass the original floor.
+  const rawBase = baseIdx >= 0 ? process.argv[baseIdx + 1]?.trim() : '';
+  const target = process.env.GITHUB_BASE_REF?.trim();
+  const fallback = target && !target.startsWith('origin/') && !/^[0-9a-f]{40}$/.test(target)
+    ? 'origin/' + target : target;
+  const baseRef = rawBase && !rawBase.startsWith('--') ? rawBase : fallback;
+  if (!baseRef && process.env.GITHUB_EVENT_NAME === 'pull_request') {
+    console.error('[G-STRENGTH] FAIL: pull_request requires a non-empty --base ref or GITHUB_BASE_REF');
+    process.exit(1);
+  }
 
   if (update) {
     const files = collectStrengthMap(DEFAULT_ROOT);
@@ -276,13 +348,13 @@ if (isMain) {
 
   let credits = new Map();
   let original;
+  let comparison;
   if (baseRef) {
     // REG-STRENGTH-BASE (tests/validation/wo2-gates.test.mjs): deleting
     // tests/a.test.mjs's row and its sole assertion must still fail unless
     // the diff credits a migration. Check both baselines against one scan.
     try {
-      const comparison = prComparison(DEFAULT_ROOT, baseRef);
-      credits = collectMigratedCreditsFromDiff(comparison.diff(['-U0'], ['tests/', 'cpp/tests/']));
+      comparison = prComparison(DEFAULT_ROOT, baseRef);
       original = comparison.originalJson(BASELINE_REL)?.files;
       if (!original) throw new Error(`Invalid merge-base files in ${BASELINE_REL}`);
     } catch (error) {
@@ -293,6 +365,16 @@ if (isMain) {
   }
 
   const current = collectStrengthMap(DEFAULT_ROOT);
+  if (comparison) {
+    const diff = comparison.diff(['-U0', '--no-renames', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'], ['tests/', 'cpp/tests/']);
+    credits = collectMigratedCreditsFromDiff(diff, (file, created) => {
+      if (!Object.hasOwn(current, file)) return null;
+      return {
+        before: created ? '' : comparison.originalText(file),
+        after: fs.readFileSync(path.join(DEFAULT_ROOT, file), 'utf8'),
+      };
+    });
+  }
   const check = baseline => checkAssertStrength({ baseline, current, migratedCredits: credits });
   const results = [check(null)];
   if (original) results.push(check(original));
