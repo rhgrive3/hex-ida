@@ -526,7 +526,9 @@ export class Backend {
       && this._opening.participants.get(name)?.worker === this._legacyWorker;
     this._disposeWorker(name, error);
     this._rejectWorkerPending(name, error);
-    if (!optional) this.onFatal?.(error.message);
+    // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
+    // defer this exact crash until we know whether legacy can open the Mach-O.
+    if (!optional && this._opening?.platformLoss?.failure !== error) this.onFatal?.(error.message);
   }
 
   _disposeWorker(workerName, error = null) {
@@ -545,9 +547,20 @@ export class Backend {
       // REG-BRIDGE-LOSS (tests/audit-9993-backend.test.mjs): fatal
       // "legacy import failed" during ELF setup disables only the bridge.
       // Required participants still fail the transaction during settlement.
+      const parse = this.pending.get(participant.id);
       if (workerName === 'legacy' && opening.optionalLegacy) {
         opening.legacyFailure = failure;
         opening.participants.delete(workerName);
+      } else if (workerName === 'platform' && parse?.opening === opening && opening.participants.has('legacy')) {
+        // REG-MACHO-PLATFORM-LOSS (tests/audit-9993-backend.test.mjs):
+        // a platform crash before its reply can still use the speculative
+        // Mach-O stage. Once the reply removes this RPC, even a same-turn
+        // crash must roll back both stages. Reject only the unanswered RPC.
+        opening.platformLoss = { failure, fatal:error != null };
+        opening.optionalLegacy = false;
+        opening.participants.delete(workerName);
+        this.pending.delete(participant.id);
+        parse.reject(failure);
       } else {
         opening.failure = failure;
         this._rejectOpenPending(opening, failure);
@@ -828,7 +841,7 @@ export class Backend {
     superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
     const opening = {
       rollbackEpoch:superseded?.rollbackEpoch ?? previousTransportEpoch, identity:null, header:null,
-      participants:new Map(), failure:null, optionalLegacy:true, legacyFailure:null,
+      participants:new Map(), failure:null, optionalLegacy:true, legacyFailure:null, platformLoss:null,
     };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
@@ -1029,6 +1042,9 @@ export class Backend {
         const legacy=await awaitLegacyOpen();
         const fallbackFormatId = legacyFallbackFormatId(legacy);
         assertCurrent();
+        // REG-MACHO-PLATFORM-LOSS: CAFEBABE can be Java. A raw-only
+        // legacy result cannot replace a crashed platform parser.
+        if (opening.platformLoss && fallbackFormatId !== 'macho') throw opening.platformLoss.failure;
         if (fallbackFormatId === null) {
           const error = new Error('Legacy fallback could not determine a supported binary format; open failed.');
           error.code = 'BACKEND_LEGACY_FORMAT_UNSUPPORTED';
@@ -1127,6 +1143,11 @@ export class Backend {
         // REG-OPEN-PURGE: a rejected parse must purge the restored epoch.
         // Successful opens drain the same queue in advanceEpoch().
         if (this._platformPurgePending) this._flushPlatformPurge();
+        // REG-MACHO-PLATFORM-LOSS: report the deferred crash only after
+        // rollback, unless the required legacy port already failed fatally.
+        if (opening.platformLoss?.fatal && !opening.failure && !openError?.stale && openError?.name !== 'AbortError') {
+          this.onFatal?.(opening.platformLoss.failure.message);
+        }
       }
       throw openError;
     } finally {
