@@ -1477,8 +1477,67 @@ async function reviewRegressions() {
   await close();
 }
 
+/* What the reading screens look like once laid out (REG-CODE-EVEN-LINES,
+   REG-EVIDENCE-LAYOUT, REG-WARNING-WALL, REG-OVERVIEW-WALL). */
+async function readingScreens() {
+  for (const [name, width, height] of [['phone', 390, 844], ['iPad', 820, 1180], ['desktop', 1440, 900]]) {
+    const { page, errors, close } = await open(width, height);
+    const fn = await address(page, '_apply_damage');
+    await check(`${name}: REG-CODE-EVEN-LINES: a line of pseudo-C that can be pressed is as high as the others`, async () => {
+      await pseudocode(page, '_apply_damage');
+      const heights = await page.locator('.ui-pseudocode-line:not(.prelude)').evaluateAll((lines) => lines.map((n) => {
+        const style = getComputedStyle(n);
+        return [n.getAttribute('role') === 'button', parseFloat(style.minHeight), n.getBoundingClientRect().height, n.textContent.slice(0, 30)];
+      }));
+      const [pressable, plain] = [heights.filter(h => h[0]), heights.filter(h => !h[0])];
+      assert.ok(pressable.length && plain.length, 'both kinds of line are on the screen');
+      const one = Math.min(...plain.map(h => h[2]).filter(Boolean));
+      assert.ok(pressable.every(h => h[1] >= 24), 'the target size stays');
+      assert.ok(Math.min(...pressable.map(h => h[2])) <= one + 2, JSON.stringify(heights.slice(0, 8)));
+    });
+    await check(`${name}: REG-EVIDENCE-LAYOUT: evidence stands inside the margins and fits the screen`, async () => {
+      await page.evaluate((addr) => {
+        const app = window.__app;
+        app.pinpointEvidence.record({ address:BigInt(addr), query:'HP', rank:1, score:37.849999999999994, binaryId:app.backend.binaryId ?? app.store.get('fileInfo').binaryId,
+          sliceIndex:app.store.get('sliceIndex'), epoch:app.backend.gen, reasons:[{ kind:'calls-match', text:'有力候補「sub_1000255BC」を呼んでいる', hop:null }] });
+      }, fn);
+      await go(page, `/function/${fn}/evidence`);
+      await page.locator('.ui-screen .ui-workspace-content .ui-card').first().waitFor();
+      const box = await page.evaluate(() => {
+        const host = document.querySelector('.ui-workspace-content'), rect = n => n.getBoundingClientRect();
+        const rows = [...host.querySelectorAll('.ui-list-row')].map(rect);
+        return { children:[...host.children].map(n => n.className), overflow:document.documentElement.scrollWidth - innerWidth,
+          left:Math.min(...[...host.querySelectorAll('.ui-list-row-title, .ui-card-title')].map(n => rect(n).left)) - rect(host).left,
+          right:Math.max(...rows.map(r => r.right)), width:innerWidth, text:host.innerText };
+      });
+      assert.deepEqual(box.children, ['ui-stack']);
+      assert.ok(box.left >= 12, `text starts ${box.left}px from the edge`);
+      assert.ok(box.right <= box.width + 1 && box.overflow <= 1, JSON.stringify(box));
+      assert.doesNotMatch(box.text, /calls-match|段数不明|37\.849/);
+    });
+    await check(`${name}: REG-OVERVIEW-WALL: the overview fits, and no unnamed row repeats its address`, async () => {
+      await go(page, `/function/${fn}/overview`);
+      await page.locator('.ui-overview-grid').waitFor();
+      const seen = await page.evaluate(() => ({ overflow:document.documentElement.scrollWidth - innerWidth,
+        repeated:[...document.querySelectorAll('.ui-related .is-unnamed .ui-list-row-subtitle')].filter(n => /^0x/i.test(n.textContent)).length }));
+      assert.ok(seen.overflow <= 1 && seen.repeated === 0, JSON.stringify(seen));
+    });
+    await check(`${name}: REG-WARNING-WALL: 193 skipped places take one line`, async () => {
+      await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings:Array.from({ length:193 },
+        (_, i) => `Ignored Mach-O initializer offset at 0x${(0x1000 + i * 4).toString(16)} (raw 0x${i.toString(16)}): unmapped`) }));
+      await page.locator('#integrity-banner summary').click();
+      const lines = await page.locator('.integrity-banner-detail > p').allInnerTexts();
+      assert.equal(lines.length, 2, lines.join('|').slice(0, 200));
+      assert.match(lines[1], /ほかに 192 件/);
+      await page.locator('.integrity-banner-close').click();
+    });
+    await check(`${name}: the reading screens raise no page errors`, async () => assert.deepEqual(errors, []));
+    await close();
+  }
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await reviewRegressions(); await findings(); await deviceOpen(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await reviewRegressions(); await findings(); await deviceOpen(); await readingScreens(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;
