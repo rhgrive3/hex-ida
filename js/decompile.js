@@ -647,7 +647,7 @@ function tryWasmDecompile(model, opts) {
     // REG-VOID-SUPER-SELREF (decompile-engine-field): the verified v16@0:8
     // signature requires no user overrides. Slot evidence is independent.
     objcDisplaySlots: opts?.globalDataDisplay ? model?.objcDisplaySlots : null,
-    dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
+    dwarfLinkedGpCalls: (opts?.allowLinkedStorageDisplay === true || opts?.globalDataDisplay === true) ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     // #10212 (decompile-engine-field): #10208's two-register flag
     // requires an empty overlay. Otherwise carry the verified IMP through
