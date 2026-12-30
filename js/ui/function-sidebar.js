@@ -70,7 +70,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   /** Where this module last left the list, and whether the reader moved it since. */
   let placedTop = 0;
   let readerMoved = false;
-  const placed = () => { placedTop = list?.root.scrollTop ?? 0; };
+  const placed = () => { placedTop = list?.renderedTop ?? 0; };
 
   const setLabels = () => {
     root.setAttribute('aria-label', text('関数一覧', 'Functions'));
@@ -207,11 +207,6 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     }
     return low < rows.length ? low : -1;
   };
-  const restoreAnchor = ({ addr, top }) => {
-    const index = indexOf(addr);
-    if (index >= 0) list.placeRow(index, top);
-  };
-
   async function refresh() {
     clearTimeout(timer);
     timer = 0;
@@ -236,8 +231,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       if (!sameQuery) readerMoved = false;
       // The window is rebuilt by position: a focused row would hand its focus
       // to whatever function now stands at its number, and Enter would open that.
-      const focused = sameQuery && list?.window.contains?.(document.activeElement)
-        ? document.activeElement?.closest?.('[data-address]')?.dataset.address : null;
+      const active = /** @type {HTMLElement | null} */ (document.activeElement);
+      const focused = sameQuery && active && list?.window.contains?.(active)
+        ? /** @type {HTMLElement | null} */ (active.closest?.('[data-address]'))?.dataset.address : null;
       rows = found || [];
       body.dataset.query = search.value;
       // REG-10194-NAMES (workbench-columns): the same long selector can
@@ -259,15 +255,16 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
           : found?.hiddenCount > 0 ? text('ライブラリ以外の関数はありません', 'Only library functions were found')
             : text('関数は見つかりませんでした', 'No functions were found')));
       } else {
-        if (list) list.setItems(rows);
+        const index = anchor ? indexOf(anchor.addr) : -1;
+        if (list) list.setItems(rows, anchor && { index, offset: anchor.top });
         else {
           list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: profile?.sidebarOverscan ?? 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
           body.replaceChildren(list.root);
+          if (index >= 0) list.placeRow(index, anchor.top);
         }
         // Names arriving in the background must not throw the reader back to the top.
         const restored = saved != null;
-        if (anchor) restoreAnchor(anchor);
-        else if (restored) { list.root.scrollTop = scrollTop; list.render(); }
+        if (!anchor && restored) { list.root.scrollTop = scrollTop; list.render(); }
         scrollTop = 0;
         placed();
         current = null;
