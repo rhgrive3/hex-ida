@@ -16,7 +16,7 @@ import {
   registerABIPlugin,
 } from '../../js/targets/abi/registry.js';
 import { stableDigest } from '../../js/core/identity/index.js';
-import { renderExpressionWitnesses } from '../../js/decompiler/phase8/render-provenance.js';
+import { buildRenderProvenance } from '../../js/decompiler/phase8/render-provenance.js';
 
 test('REG-BOOT-LONGTASK: TilLiteResolver defers core TIL1 compilation until first coreView access', () => {
   const resolver = new TilLiteResolver();
@@ -81,21 +81,55 @@ test('REG-BOOT-LONGTASK: ABI registry lazy digests match exact eager computation
   assert.equal(isRegisteredABIPlugin(second), true, 'replacement plugin must remain registered');
   const digest = abiPluginRegistryDigest(second);
   const gen = abiPluginRegistryGeneration(second);
-  assert.ok(typeof digest === 'string' && digest.startsWith('abi-registry:'));
   assert.ok(Number.isSafeInteger(gen) && gen > 0);
-  // Confirm digest is deterministic on repeated calls.
+  // Independently compute expected classifier & registry digest to detect any
+  // dropped field or divergence between lazy and eager computation.
+  const expectedClassifierDigest = stableDigest({
+    platformPredicate:String(second.platformPredicate ?? ''),
+    callingConventions:String(second.callingConventions ?? ''),
+    classifyArguments:String(second.classifyArguments ?? ''),
+    classifyCallReturn:String(second.classifyCallReturn ?? ''),
+    classifyFunctionReturn:String(second.classifyFunctionReturn ?? ''),
+    classifyEntryRegister:String(second.classifyEntryRegister ?? ''),
+    callerSaved:String(second.callerSaved ?? ''),
+    calleeSaved:String(second.calleeSaved ?? ''),
+    stackRules:String(second.stackRules ?? ''),
+    redZone:String(second.redZone ?? ''),
+    unwindRules:String(second.unwindRules ?? ''),
+    defaultUnknownCallEffects:String(second.defaultUnknownCallEffects ?? ''),
+  });
+  const expectedDigest = `abi-registry:${stableDigest({
+    id:second.id ?? null,
+    semanticVersion:second.semanticVersion ?? null,
+    semanticIdentity:second.semanticIdentity ?? null,
+    architectureId:second.architectureId ?? null,
+    supported:second.supported !== false,
+    callingConventions:[...second.callingConventions()].map((v) => String(v).trim().toLowerCase()).filter(Boolean),
+    generation:gen,
+    classifierDigest:expectedClassifierDigest,
+  })}`;
+  assert.equal(digest, expectedDigest, 'lazy digest must equal independently computed registry digest');
   assert.equal(abiPluginRegistryDigest(second), digest);
-  assert.ok(stableDigest({ id, gen }).length > 0);
 });
 
-test('REG-BOOT-LONGTASK: render-provenance lazy collator preserves deterministic ordering', () => {
-  const map = {
-    ledger: [
-      { kind: 'expr', originHistory: [], sourceRecordIndex: 5 },
-      { kind: 'expr', originHistory: [], sourceRecordIndex: 1 },
-      { kind: 'other' },
-    ],
-  };
-  const out = renderExpressionWitnesses(map);
-  assert.deepEqual(out.map((r) => r.sourceRecordIndex), [1, 5]);
+test('REG-BOOT-LONGTASK: render-provenance lazy collator preserves Intl.Collator en ordering', () => {
+  // UTF-16 code-unit order puts 'B' (66) before 'a' (97), whereas Intl.Collator('en')
+  // puts 'a' before 'B'. Exercise buildRenderProvenance() so compareEn is invoked.
+  const map = buildRenderProvenance({
+    snapshotId: 'snap-boot-collator',
+    result: {
+      lines: [
+        {
+          kind: 'stmt',
+          text: 'x = 1;',
+          source: { ir: ['B', 'a'] },
+        },
+      ],
+    },
+  });
+  const entity = Object.values(map.entities)[0];
+  assert.ok(entity, 'buildRenderProvenance must emit an entity');
+  assert.deepEqual(entity.origins.ir, ['a', 'B'], 'origins.ir must follow Intl.Collator(en) order');
+  const reverseIrKeys = Object.keys(map.reverse).filter((k) => k.startsWith('ir:'));
+  assert.deepEqual(reverseIrKeys, ['ir:a', 'ir:B'], 'reverse index keys must follow Intl.Collator(en) order');
 });
