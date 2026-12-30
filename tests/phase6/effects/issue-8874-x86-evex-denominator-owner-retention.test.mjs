@@ -68,8 +68,9 @@ for (const family of ["valignq", "vcompresspd", "vexpandps", "vcvtudq2ps", "vbro
 
 // (3) Preserve the 374 previously verified non-EVEX exact rows (head
 // 20694cfc, PR fast run 48512593493). Commit cd8c3c90 adds one dedicated
-// MASKMOVDQU row, covered by x86-long64-closure-matrix.test.mjs. Account
-// for that row by identity instead of blindly increasing the total.
+// MASKMOVDQU row, and dedicated liftSgdt (PR #10260) adds one dedicated
+// SGDT row, both covered by x86-long64-closure-matrix.test.mjs. Account
+// for those rows by identity instead of blindly increasing the total.
 const exactRows = matrix.rows.filter(
   (row) => row.completeness === "exact" || row.completeness === "exact-with-intrinsic",
 );
@@ -77,8 +78,12 @@ const maskmovRows = matrix.rows.filter((row) => row.name === "maskmovdqu");
 assert.equal(maskmovRows.length, 1, "the frozen denominator must contain exactly one MASKMOVDQU witness");
 assert.ok(exactRows.includes(maskmovRows[0]), "the dedicated MASKMOVDQU owner must prove the witness");
 assert.notEqual(maskmovRows[0].prefixKind, "evex", "the dedicated witness must not be EVEX");
+const sgdtRows = matrix.rows.filter((row) => row.name === "sgdt");
+assert.equal(sgdtRows.length, 1, "the frozen denominator must contain exactly one SGDT witness");
+assert.ok(exactRows.includes(sgdtRows[0]), "the dedicated SGDT owner must prove the witness");
+assert.notEqual(sgdtRows[0].prefixKind, "evex", "the dedicated SGDT witness must not be EVEX");
 assert.equal(
-  exactRows.filter((row) => row.name !== "maskmovdqu").length,
+  exactRows.filter((row) => row.name !== "maskmovdqu" && row.name !== "sgdt").length,
   374,
   "the previously established dedicated non-EVEX exact-row count must not change",
 );
