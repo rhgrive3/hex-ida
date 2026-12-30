@@ -661,7 +661,7 @@ export class InvestigationService {
     /** @type {WeakMap<object, number>} */
     this.stateFactIds = new WeakMap();
     this.stateFactCount = 0;
-    /** @type {WeakMap<Uint8Array, Uint8Array|null>} */
+    /** @type {WeakMap<Uint8Array, {reader:AbortSignal|null, tail:Promise<Uint8Array|null>}>} */
     this.codeTails = new WeakMap();
   }
 
@@ -752,7 +752,10 @@ export class InvestigationService {
       const { collectFieldLabels } = await import('./member-label-wasm.js');
       const collect = kind === 'keys' ? collectStateKeys : kind === 'labels' ? collectFieldLabels : collectCountdowns;
       const codeTail = await this.#codeTail(input, signal);
-      return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic });
+      const { backend } = this.app;
+      const remote = typeof backend?.runEngineBlock === 'function'
+        ? { run:task => backend.runEngineBlock(task), blocks:backend.engineBlockLimit() } : null;
+      return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic, remote });
     }, options);
     this.shared.delete(key);
     if (value) this.stateEvidence[kind] = { facts, value, automatic };
@@ -761,12 +764,24 @@ export class InvestigationService {
 
   /** Code behind the 32 MiB projection. Three scans of one file share one read. */
   async #codeTail(input, signal) {
-    if (input.codeBytes.length < MAX_CODE_BYTES) return null;
-    if (this.codeTails.has(input.codeBytes)) return this.codeTails.get(input.codeBytes);
-    const tail = await readCodeTail(this.app, input.textVa, input.codeBytes.length, signal);
-    abortIfNeeded(signal);
-    this.codeTails.set(input.codeBytes, tail);
-    return tail;
+    const { codeBytes } = input;
+    if (codeBytes.length < MAX_CODE_BYTES) return null;
+    for (;;) {
+      let read = this.codeTails.get(codeBytes);
+      if (!read) {
+        // REG-CODE-TAIL-SHARED (tests/state-scan-workers.test.mjs): the scans of
+        // keys and labels start together, and each read the same 6 to 32 MB.
+        const flight = read = { reader:signal, tail:readCodeTail(this.app, input.textVa, codeBytes.length, signal)
+          .then(tail => { if (!signal?.aborted) flight.reader = null; return tail; }) };
+        this.codeTails.set(codeBytes, read);
+      }
+      const forget = () => { if (this.codeTails.get(codeBytes) === read) this.codeTails.delete(codeBytes); };
+      const tail = await read.tail.catch(error => { forget(); if (!read.reader?.aborted) throw error; });
+      abortIfNeeded(signal);
+      if (!read.reader?.aborted) return tail ?? null;
+      // The scan that started the read was cancelled, this one was not.
+      forget();
+    }
   }
 
   #syncPinSnapshot(snapshotId) {
@@ -1468,12 +1483,16 @@ export class InvestigationService {
     if (context.program && goal.persistenceDirection !== 'input' && await this.#hasSharedState()) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score', automatic);
+        const quantities = quantitiesOf(goal);
+        const amounts = quantities.length > 0 || asksForAmount(goal);
+        // Both scans mostly wait for workers, so let them share those.
+        const labels = amounts ? this.#stateEvidence(context, options, 'labels', input, automatic) : null;
+        labels?.catch(() => {});
         stateKeys = await this.#stateEvidence(context, options, 'keys', input, automatic);
         stateSources.push(stateKeys);
-        const quantities = quantitiesOf(goal);
-        if (quantities.length || asksForAmount(goal)) {
+        if (labels) {
           progress(options, { phase:'shapes', done:1, all:2 });
-          const index = await this.#stateEvidence(context, options, 'labels', input, automatic);
+          const index = await labels;
           const cut = { any:false };
           if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
           valueForms = await index?.leads(quantities, options.signal, cut, fieldLabels) ?? null;

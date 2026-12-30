@@ -1753,6 +1753,17 @@ export class Backend {
     return this._scanPool;
   }
 
+  /** Blocks worth preparing at once: one for each scan worker and the next one. */
+  engineBlockLimit() { return this.disposed || !this._canUseParallelScan('') ? 0 : this._ensureScanPool().maxWorkers + 1; }
+  /**
+   * One self-contained engine block on a scan worker, or null when the caller
+   * has to run it. REG-STATE-SCAN-WORKERS (tests/state-scan-workers.test.mjs).
+   */
+  runEngineBlock(task) {
+    if (!this.engineBlockLimit()) return null;
+    return this._ensureScanPool().runTask({ t:'engineBlock', payload:{ task }, transfer:[task.block], epoch:this._scanEpoch, priority:1 });
+  }
+
   _resolveScanEffectiveArch(limits = null) {
     const machArch = this.formatId === 'macho'
       ? (this._activeMachArchitecture || this.legacyInfo?.slices?.[0]?.capability?.architecture || '')
