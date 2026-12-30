@@ -173,11 +173,15 @@ async function findings() {
     await check(`${name}: REG-RESULT-SECTIONS: folded leads are named on the first screen and open from there`, async () => {
       await go(page, '/results?sections');
       const results = page.locator('[data-screen="results"]');
-      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり（参照元不明） 1' });
+      // Three findings leave room for the headings of the folded parts, so the
+      // heading itself is the way there. Its label used to say "(参照元不明)"
+      // after 参照元が未確認 and broke into two lines beside its count.
+      const section = results.locator('details.auto-secondary');
+      const jump = section.locator('summary').filter({ hasText: '参照元が未確認の手がかり 1' });
       await jump.waitFor();
       const box = await jump.boundingBox();
       assert.ok(box.y >= 0 && box.y + box.height <= height, JSON.stringify(box));
-      const section = results.locator('details.auto-secondary');
+      assert.equal(await results.locator('.ui-result-jump').count(), 0);
       assert.equal(await section.evaluate((el) => el.open), false);
       await jump.click();
       const row = section.locator('button.ui-list-row');
@@ -185,6 +189,27 @@ async function findings() {
       assert.equal(await row.count(), 1);
       const at = await row.boundingBox();
       assert.ok(at.y >= 0 && at.y + at.height <= height, JSON.stringify(at));
+      // Enough findings to push those headings out of the window: name them above.
+      await page.evaluate(() => {
+        const app = window.__app, report = app.autoReport.report;
+        window.__savedReport = app.autoReport;
+        const [one] = report.pinned;
+        const pinned = Array.from({ length: 16 }, (_, i) => ({ ...one, top: { ...one.top, key: `${one.top.key}#${i}` } }));
+        app.autoReport = { ...app.autoReport, report: { ...report, goals: [], confirmed: [], pinned } };
+      });
+      try {
+        await go(page, '/results?many');
+        const above = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり 1' });
+        await above.waitFor();
+        assert.equal(await results.locator('.ui-findings .ui-list-row').count(), 16);
+        const button = await above.boundingBox();
+        assert.ok(button.y >= 0 && button.y + button.height <= height, JSON.stringify(button));
+        await above.click();
+        await row.waitFor();
+        await page.waitForFunction((bottom) => { const r = document.querySelector('details.auto-secondary button.ui-list-row')?.getBoundingClientRect(); return r && r.top >= 0 && r.bottom <= bottom; }, height);
+      } finally {
+        await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+      }
       // Without a supported finding the candidates are the result.
       await page.evaluate(() => {
         const app = window.__app;

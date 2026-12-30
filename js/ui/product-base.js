@@ -1592,7 +1592,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('調べたい処理やキーワード', 'Operation or keyword');
+  input.placeholder = text('例: 敵を倒したときの報酬', 'For example: the reward for a kill');
   input.setAttribute('aria-label', text('調査対象', 'Search target'));
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
@@ -1616,7 +1616,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     rememberQuery(submission, app);
     runInvestigation(app, submission);
   });
-  hero.body.append(form);
+  hero.body.append(h('h2', 'rs-ask', text('何を調べますか？', 'What do you want to find?')), form);
   const selectPreset = (preset) => {
     setInvestigationInput(preset.query, preset);
     rememberQuery(preset, app);
@@ -1632,7 +1632,21 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     presetLabels.set(preset.id, preset.label || preset.query);
     suggestions.append(goalPresetButton(preset, 'ui-suggestion', () => selectPreset(preset)));
   }
+  // REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): 13 purposes
+  // leave one over in 2, 3 and 4 columns. In the three groups they belong to,
+  // each column is a plate of its own and all of them end on one line.
   const commonGoals = h('div', 'ui-goal-suggestions ui-purpose-presets');
+  const purposes = new Map();
+  for (const group of PURPOSE_GROUPS) {
+    const section = h('section', 'ui-purpose-section');
+    const heading = h('h3', 'ui-purpose-group', text(...group.label));
+    const plate = h('div', 'rs-group');
+    heading.id = `purpose-${group.id}`;
+    section.setAttribute('aria-labelledby', heading.id);
+    section.append(heading, plate);
+    purposes.set(group.id, plate);
+    commonGoals.append(section);
+  }
   for (const preset of [
     { id: 'hp', label: text('HP・体力', 'HP / health'), query: text('HPを書き換える処理', 'where HP is written') },
     { id: 'attack', label: text('攻撃力', 'Attack power'), query: text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
@@ -1650,14 +1664,9 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   ]) {
     presetLabels.set(preset.id, preset.label || preset.query);
     const chip = goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset));
-    chip.dataset.group = PURPOSE_GROUPS.find((group) => group.ids.includes(preset.id))?.id || 'other';
-    commonGoals.append(chip);
-  }
-  // Shown where the purposes stand in one column (a phone).
-  for (const group of PURPOSE_GROUPS) {
-    const heading = h('h3', 'ui-purpose-group', text(...group.label));
-    heading.dataset.group = group.id;
-    commonGoals.append(heading);
+    const own = PURPOSE_GROUPS.find((group) => group.ids.includes(preset.id));
+    chip.dataset.group = own?.id || 'other';
+    purposes.get(chip.dataset.group).append(chip);
   }
   // The examples belong to the empty field: a phone shows them while it is in
   // use, and a moment longer so that a tap on one still lands.
@@ -1669,7 +1678,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   });
   hero.root.addEventListener('focusout', () => { clearTimeout(leaving); leaving = setTimeout(() => hero.root.classList.remove('is-asking'), 250); }); // clock-ok: lets a tap land (UI only)
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
-  hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
+  hero.body.append(suggestions, commonGoals);
 let disposed = false;
 if (!app.store?.get?.('fileInfo')) {
   s.body.append(noFileState(app));
@@ -1743,17 +1752,31 @@ if (app.store?.get?.('fileInfo')) {
 }
 
   if (app.store?.get?.('fileInfo')) {
-    const overview = uiButton(text('ファイル全体を解析', 'Analyse the whole file'), {
-      cls: 'ui-primary-action ui-investigate-all', icon: 'results',
-      onClick: () => requireFile(app, () => app.openOverview({
-        onReport: () => { if (!disposed) router.navigate('/results'); },
-      })),
-    });
-    // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
-    // analysis that produces them, not among the twelve purposes.
-    const leads = uiButton(graphicsLeadsTitle(), { cls: 'ui-primary-action ui-investigate-all ui-investigate-3d', icon: 'goal-item',
-      onClick: () => requireFile(app, () => showGraphicsLeads(app)) });
-    suggestions.after(overview, leads);
+    // The name is what the button does; the line under it is what one gets.
+    const scan = (id, label, gives, glyph, cls, onClick) => {
+      const button = uiButton('', { cls: `ui-investigate-all ${cls}`.trim(), icon: glyph, ariaLabel: label, onClick });
+      const words = h('span', 'rs-scan-words');
+      const line = h('span', 'rs-scan-gives', gives);
+      line.id = id;
+      words.append(h('strong', null, label), line);
+      button.querySelector('span')?.remove();
+      button.append(words, h('span', 'ui-chevron', '›'));
+      button.setAttribute('aria-describedby', id);
+      return button;
+    };
+    const scans = h('div', 'rs-group rs-scans');
+    scans.append(
+      scan('scan-all-gives', text('ファイル全体を解析', 'Analyse the whole file'),
+        text('主な目的をまとめて探し、結果に並べます', 'Looks for the main goals at once and lists them in Results'), 'results', '',
+        () => requireFile(app, () => app.openOverview({
+          onReport: () => { if (!disposed) router.navigate('/results'); },
+        }))),
+      // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
+      // analysis that produces them, not among the twelve purposes.
+      scan('scan-3d-gives', graphicsLeadsTitle(), text('立体の描画に関係する場所を探します', 'Looks for the places that draw in 3D'), 'goal-item', 'ui-investigate-3d',
+        () => requireFile(app, () => showGraphicsLeads(app))),
+    );
+    suggestions.after(scans);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -1766,21 +1789,24 @@ if (app.store?.get?.('fileInfo')) {
   }
   const recent = recentQueries(app);
   if (recent.length) {
-    s.body.append(sectionTitle(text('最近の調査', 'Recent investigations')));
-    const list = h('div', 'ui-list');
+    const past = h('section', 'rs-recent');
+    const list = h('div', 'ui-list rs-group');
+    past.append(h('h2', 'rs-recent-title', text('最近の調査', 'Recent investigations')), list);
     for (const item of recent) {
       const kindLabel = item.id
         ? (presetLabels.get(item.id) ? `${text('プリセット', 'Preset')}: ${presetLabels.get(item.id)}` : text('プリセット', 'Preset'))
         : text('自由入力', 'Free text');
       const row = listRow({
         title: item.query,
-        meta: kindLabel,
+        meta: item.id ? presetLabels.get(item.id) || '' : '',
         onClick: () => { setInvestigationInput(item.query, item.id ? item : null); runInvestigation(app, item); },
       });
       row.setAttribute('aria-label', `${item.query} (${kindLabel})`);
       list.append(row);
     }
-    s.body.append(list);
+    // A question asked before is nearer than the guide to the first one.
+    if (missionSection) s.body.insertBefore(past, s.body.lastElementChild);
+    else s.body.append(past);
   }
   return { root: s.root, focus: () => input.focus(), dispose: () => { disposed = true; missionSection?._cleanupMission?.(); } };
 }

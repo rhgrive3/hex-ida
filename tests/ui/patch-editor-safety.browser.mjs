@@ -57,7 +57,7 @@ try {
   const answer = page.locator('.answer-summary');
   await answer.waitFor();
   assert.match(await answer.innerText(), /値を扱う命令: 0x1000004AC/);
-  await answer.getByRole('button', { name: 'パッチ', exact: true }).tap();
+  await answer.getByRole('button', { name: '書き換える', exact: true }).tap();
   const studio = page.locator('.patch-studio').last();
   await studio.locator('.patch-src').waitFor();
   assert.match(await studio.locator('.patch-where').innerText(), /0x1000004AC/);

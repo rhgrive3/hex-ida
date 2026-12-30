@@ -69,7 +69,9 @@ for (const [width, height, locale] of [[390, 844, 'ja-JP'], [390, 844, 'en-US'],
     assert.equal(await state.innerText(), ja ? '解析: 完了' : 'Analysis: finished');
     assert.match(await steps.innerText(), ja ? /^調べ方の手順 \d \/ 6$/ : /^Guide: step \d \/ 6$/);
     const [a, b] = [await box(state), await box(steps)];
-    assert.ok(a.right <= b.left || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, 'no overlap');
+    // REG-INVESTIGATE-START: the guide leads its line now and the state ends it.
+    assert.ok(a.right <= b.left || b.right <= a.left || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, 'no overlap');
+    assert.ok(a.right <= width);
     assert.ok(a.left >= 0 && b.right <= width);
   });
   await check(`${at}: REG-OMNIBOX-DISMISS: the list covers neither field nor header and ends with Escape and navigation`, async () => {

@@ -157,16 +157,6 @@
 .sheet .block { padding: 4px 0 14px; border: 0; background: transparent; }
 .sheet .bigval { font-size: 17px; font-weight: 600; }
 
-/* A file's numbers are properties, listed like any others. */
-.app .auto-index .ui-card { border: 0; background: transparent; padding: 0; }
-.app .auto-index .ui-card-body { display: block; max-width: 420px; margin-top: 8px; }
-.app .auto-index .ui-card-body .ui-list-row { display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; min-height: 26px; padding: 0; border: 0; border-top: 1px solid var(--nt-hair); background: transparent; }
-.app .auto-index .ui-list-row .ui-list-row-title { font-size: 13px; font-weight: 400; color: var(--nt-label-2); order: 0; }
-.app .auto-index .ui-list-row .ui-list-row-main { min-width: 0; }
-.app .auto-index .ui-list-row .ui-list-row-tail { order: 1; flex: none; max-width: none; } .app .auto-index .ui-list-row .ui-list-row-meta { font: 400 13px var(--ui-sans); font-variant-numeric: tabular-nums; color: var(--nt-label); }
-.app .auto-index .ui-card-title { font: 700 13px var(--ui-sans); }
-.app .ui-screen[data-screen="results"] .auto-index .ui-card-subtitle { display: block; margin: 2px 0 0; }
-
 /* REG-INDEX-COUNTS: keep both numbers and their shared state readable
    in the 208px source list, including while the progress card is up. */
 .ui-function-list-foot .ui-count-state { display: block; font-weight: 600; }
@@ -398,7 +388,6 @@
 }
 
 /* ── screens ──────────────────────────────────────────────────────────── */
-@media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) { .nt-split .ui-finding-row > .ui-list-row { min-height: 60px; } }
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .app > .ui-route-host { grid-area: 4 / 2 / 10 / -1; padding: 0; background: var(--nt-window); }
   .app > .ui-route-host, .ui-route-host > * { max-width: none; }
@@ -451,30 +440,7 @@
   .ui-explorer-content .ui-virtual-row > .ui-list-row:is(:hover) { background: var(--nt-fill-2); }
   .ui-explorer-content .ui-virtual-row > .ui-list-row:is(:focus-visible, :active) { background: var(--nt-select); outline: 0; } .ui-explorer-content .ui-list-row:is(:focus-visible, :active) :is(strong, span) { color: var(--nt-select-text); }
 
-  /* results: list and detail */
-  .app .ui-route-host > .ui-screen[data-screen="results"] { padding: 0; min-height: 100%; }
-  .ui-screen[data-screen="results"] .ui-stack { gap: 0; }
-  .ui-screen[data-screen="results"] .ui-stack:not(:has(> .nt-split)) { padding: 24px; }
-  .app .ui-screen[data-screen="results"] .ui-stack:has(> .nt-split) > .ui-partial-note { padding-inline: 24px; }
-  .nt-split { display: grid; grid-template-columns: 300px minmax(0, 1fr); min-height: calc(var(--ui-visual-height) - 90px); }
-  .nt-split > .ui-list { margin: 0; padding: 8px; border: 0; border-right: 1px solid var(--nt-line); border-radius: 0; background: var(--nt-window); display: block; }
-  .nt-split .ui-finding-row { display: block; border: 0; border-radius: 7px; margin: 0 0 1px; padding: 0; background: transparent; position: relative; animation: none; }
-  .nt-split .ui-finding-row + .ui-finding-row::before { content: ""; position: absolute; top: -1px; left: 12px; right: 12px; height: 1px; background: var(--nt-hair); }
-  .nt-split .ui-finding-row > .ui-list-row { display: flex; justify-content: space-between; gap: 10px; width: 100%; min-height: 54px; padding: 8px 12px; border: 0; background: transparent; align-items: flex-start; }
-  .nt-split .ui-list-row-main { display: block; min-width: 0; flex: 1; } .nt-split .ui-list-row-main > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .nt-split .ui-list-row-title { font-size: 13px; font-weight: 600; } .nt-split .ui-list-row-subtitle { font-size: 12px; color: var(--nt-label-2); }
-  .nt-split :is(.ui-list-row .ui-finding-excerpt, .ui-finding-clue, .ui-chevron, .ui-finding-code) { display: none; }
-  .nt-split .ui-finding-row.is-chosen { background: var(--nt-select); } .nt-split .ui-finding-row.is-chosen :is(strong, span) { color: var(--nt-select-text); }
-  .nt-split .ui-finding-row.is-chosen + .ui-finding-row::before, .nt-split .ui-finding-row.is-chosen::before { opacity: 0; }
-  .nt-detail { max-width: 760px; padding: 26px 32px; }
-  .nt-detail-head { display: flex; align-items: baseline; gap: 12px; } .nt-detail-title { margin: 0; font-size: 22px; font-weight: 700; }
-  .nt-detail .nt-ins-facts { margin: 10px 0 18px; padding: 0; border: 0; grid-template-columns: auto minmax(0, 1fr); font-size: 13px; }
-  .nt-detail-actions { display: flex; gap: 8px; margin-bottom: 26px; }
-  .nt-detail-label { margin: 0 0 8px; font-size: 13px; font-weight: 700; }
-  .nt-detail .ui-finding-excerpt { display: block; margin: 0 0 26px; padding: 8px 0; border: 0; border-radius: 0; background: transparent; border-block: 1px solid var(--nt-hair); font-size: 12px; }
-  .nt-detail .ui-finding-insn { display: grid; grid-template-columns: 110px 60px 1fr; height: 22px; align-items: center; padding: 0; background: transparent; }
-  .nt-detail .ui-finding-insn:last-child { background: var(--ui-accent-soft); border-radius: 4px; box-shadow: 0 0 0 0; margin: 0 -8px; padding: 0 8px; }
-  .nt-detail-reasons { margin: 0; padding: 0 0 0 16px; line-height: 1.7; }
+  /* the folded parts of a report sheet */
   .auto-secondary { border-top: 1px solid var(--nt-line); padding: 0 16px; } .auto-secondary summary { min-height: 34px; display: flex; align-items: center; font-size: 12px; color: var(--nt-label-2); }
 
   /* function workspace: tabs in one quiet row */
@@ -639,12 +605,8 @@
   .ui-explorer-content .ui-index-function .ui-list-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
   .ui-explorer-content .ui-index-function .ui-list-row-title { order: -1; font: 400 13px var(--ui-mono); } .ui-index-function.is-unnamed .ui-list-row-title { color: var(--nt-label-2); } .ui-explorer-content .ui-index-function .ui-list-row-subtitle { font: 400 12px var(--ui-mono); }
   .ui-index-function :is(.ui-fn-size, .ui-chevron) { display: none; }
-  .ui-list.ui-findings, .app .ui-card { border: 0; border-radius: 0; background: transparent; }
-  .ui-findings .ui-finding-row { border: 0; padding: 0; background: transparent; position: relative; } .ui-findings .ui-finding-row + .ui-finding-row::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 1px; background: var(--nt-hair); }
-  .ui-findings .ui-list-row { border: 0; padding: 12px 16px; background: transparent; }
-  .ui-findings .ui-finding-code { border: 0; background: transparent; color: var(--nt-label-2); font-size: 14px; min-height: 40px; }
-  .ui-findings .ui-finding-excerpt { border: 0; padding: 6px 0 0; background: transparent; }
-  .app .ui-card { padding: 12px 16px; } .app .auto-index .ui-card { padding: 12px 16px 4px; } .app .auto-index .ui-card-body .ui-list-row { min-height: 40px; } .app .auto-index .ui-card-body { max-width: none; } .app .auto-index .ui-list-row :is(.ui-list-row-title, .ui-list-row-meta) { font-size: 14px; } .app .auto-index .ui-list-row .ui-list-row-title { color: var(--nt-label); } .app .auto-index .ui-list-row .ui-list-row-meta { color: var(--nt-label-2); }
+  .app .ui-card { border: 0; border-radius: 0; background: transparent; }
+  .app .ui-card { padding: 12px 16px; }
 
   .menu { border-radius: 10px; padding: 5px; min-width: 216px; overflow: hidden auto; } .menu button { min-height: 40px; padding: 0 10px; font-size: 15px; border-radius: 6px; } .menu button svg { width: 18px; height: 18px; }
 
@@ -721,7 +683,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 .empty .empty-links { justify-content: center; gap: 20px; margin-top: 12px; } .empty .linkbtn { min-height: 28px; font-size: 13px; font-weight: 400; color: var(--nt-tint); }
 
 /* ── forms and lists: groups of rows on the window, as in a settings window ── */
-.app .ui-screen:is([data-screen="investigate"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"], [data-screen="lesson"], [data-screen="glossary"], [data-screen="diff"]) > .ui-screen-body,
+.app .ui-screen:is([data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"], [data-screen="lesson"], [data-screen="glossary"], [data-screen="diff"]) > .ui-screen-body,
 .app .nt-form { width: 100%; max-width: 660px; margin-inline: auto; }
 .app .ui-screen-body .ui-section-heading { margin: 0; padding: 22px 2px 8px; border: 0; min-height: 0; }
 .app .ui-screen-body > .ui-section-heading:first-child { padding-top: 0; }
@@ -732,7 +694,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-screen:not([data-screen="results"], [data-screen="function"]) .ui-screen-body .ui-card { margin: 0 0 22px; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .app .ui-screen:not([data-screen="results"], [data-screen="function"]) .ui-screen-body .ui-card > .ui-card-title { padding: 0 2px 8px; }
 .app .ui-screen:not([data-screen="results"]) .ui-screen-body :is(.ui-list, .ui-faq),
-.app .ui-screen[data-screen="settings"] .ui-card-body, .app .ui-shortcuts, .app .ui-mission-steps {
+.app .ui-screen[data-screen="settings"] .ui-card-body, .app .ui-shortcuts {
   margin: 0; padding: 0; border: 0; border-radius: 9px; background: var(--nt-cells); box-shadow: 0 0 0 .5px var(--nt-hair); overflow: hidden; gap: 0;
 }
 .app .ui-screen[data-screen="settings"] .ui-card-body .ui-list { box-shadow: none; background: transparent; border-radius: 0; }
@@ -741,7 +703,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   position: relative; min-height: 38px; margin: 0; padding: 6px 14px; border: 0; border-radius: 0; background: transparent; box-shadow: none; gap: 12px; font-size: 13px;
 }
 /* one hairline between neighbours, inset like the text */
-.app .ui-list > * + .ui-list-row::before, .app .ui-faq-item + .ui-faq-item > summary::before, .app .ui-screen[data-screen="settings"] .ui-card-body > * + *::before, .app .ui-shortcut + .ui-shortcut::before, .app .ui-mission-step + .ui-mission-step::before {
+.app .ui-list > * + .ui-list-row::before, .app .ui-faq-item + .ui-faq-item > summary::before, .app .ui-screen[data-screen="settings"] .ui-card-body > * + *::before, .app .ui-shortcut + .ui-shortcut::before {
   content: ""; position: absolute; top: 0; left: 14px; right: 14px; bottom: auto; width: auto; height: 1px; background: var(--nt-hair);
 }
 .app .ui-screen-body .ui-list-row .ui-list-row-title { font-size: 13px; font-weight: 400; color: var(--nt-label); }
@@ -766,27 +728,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-shortcut dt { color: var(--nt-label); font-weight: 400; } .app .ui-shortcut kbd { min-width: 0; padding: 0 0 0 10px; border: 0; background: transparent; box-shadow: none; font: 400 13px var(--ui-sans); color: var(--nt-label-2); }
 .app .ui-faq-item { border: 0; background: transparent; } .app .ui-faq-item > summary { display: flex; align-items: center; font-weight: 400; }
 .app .ui-help-answer { margin: 0; padding: 0 14px 12px; font-size: 12px; line-height: 1.7; color: var(--nt-label-2); }
-
-/* ask a question about the file */
-.app .ui-screen[data-screen="investigate"] .ui-goal-form { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; padding: 0; border: 0; background: transparent; box-shadow: none; }
-.app .ui-goal-form .ui-command-input { flex: 1; min-width: 0; min-height: 32px; height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: var(--nt-fill); box-shadow: 0 0 0 .5px var(--nt-hair); font-size: 14px; color: var(--nt-label); }
-.app .ui-goal-form .ui-primary-action { min-height: 32px; border-radius: 7px; }
-.app .ui-goal-suggestions { display: grid; grid-template-columns: 1fr; gap: 0; margin: 0 0 14px; padding: 0; border: 0; border-radius: 9px; background: var(--nt-cells); box-shadow: 0 0 0 .5px var(--nt-hair); overflow: hidden; }
-.app .ui-goal-suggestions.ui-purpose-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.app .ui-goal-suggestions > .ui-suggestion { position: relative; min-width: 0; min-height: 36px; margin: 0; padding: 6px 14px; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--nt-label); font-size: 13px; font-weight: 400; text-align: left; justify-content: flex-start; grid-column: auto; }
-.app .ui-goal-suggestions > .ui-suggestion::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px; background: var(--nt-hair); }
-.app .ui-goal-suggestions > .ui-suggestion:first-child::before, .app .ui-purpose-presets > .ui-suggestion:nth-child(2)::before { content: none; }
-.app .ui-goal-suggestions > .ui-suggestion::after { display: none; }
-/* REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): 13 purposes
-   leave one over in 2, 3 and 4 columns. The last one takes the whole row. */
-.app .ui-purpose-presets > .ui-purpose-chip:nth-child(13) { grid-column: 1 / -1; }
-.app .ui-goal-suggestions > .ui-suggestion:active { background: var(--nt-fill-2); }
-.app .ui-investigate-hero .ui-section-heading { padding: 14px 2px 8px; }
-.app .ui-mission .ui-quickstart-heading { margin: 0; padding: 0 2px 8px; font: 700 13px var(--ui-sans); color: var(--nt-label); }
-.app .ui-mission-steps { display: block; list-style: none; } .app .ui-mission-step { position: relative; width: auto; min-height: 34px; padding: 4px 14px; border: 0; background: transparent; gap: 10px; }
-.app .ui-mission-label { font-size: 13px; font-weight: 400; color: var(--nt-label-2); } .app .ui-mission-step.is-next .ui-mission-label { color: var(--nt-label); }
-.app .ui-mission-mark { width: 22px; height: 22px; border: 1.5px solid var(--nt-label-3); border-radius: 50%; background: transparent; font-size: 12px; } .app .ui-mission-step.is-next .ui-mission-mark { border-color: var(--nt-tint); }
-.app .ui-mission-step.is-done .ui-mission-mark { border-color: transparent; background: var(--nt-tint); color: #fff; }
 
 /* the course */
 .app .ui-learn-progress .ui-actions { padding: 0; } .app .ui-lesson-number { width: 22px; height: 22px; border: 0; border-radius: 50%; background: var(--nt-fill-2); color: var(--nt-label); font: 500 12px var(--ui-sans); }
@@ -848,8 +789,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 
 /* corrections of the first pass */
 .empty .empty-title { max-width: none; margin-inline: auto; text-align: center; }
-.app .ui-goal-form { position: relative; } .app .ui-goal-form > svg { position: absolute; left: 10px; top: 50%; translate: 0 -50%; width: 16px; height: 16px; margin: 0; color: var(--nt-label-3); } .app .ui-goal-form .ui-command-input { padding-left: 34px; }
-.app .ui-investigate-hero .ui-goal-suggestions { width: 100%; max-width: none; }
 .app .ui-screen-body > :is(.ui-list, .ui-faq) + .ui-card { margin-top: 22px !important; }
 .app .ui-shortcuts-card > .ui-card-body { margin: 0; padding: 0; }
 .app .ui-calls { padding-right: 14px; }
@@ -866,11 +805,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 /* a finger needs more room than a pointer */
 @media (pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-screen:is([data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"], [data-screen="lesson"], [data-screen="glossary"]) :is(.ui-list-row, .ui-setting-row, .ui-faq-item > summary),
-  .app .ui-screen[data-screen="settings"] .ui-actions, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-screen[data-screen="function"] .ui-card-body > .ui-list-row, .app .ui-calls .ui-list-row { min-height: 44px; }
+  .app .ui-screen[data-screen="settings"] .ui-actions, .app .ui-screen[data-screen="function"] .ui-card-body > .ui-list-row, .app .ui-calls .ui-list-row { min-height: 44px; }
   .app :is(.ui-segment, .ui-segmented) { height: 34px; } .app :is(.ui-segment-option, .ui-segmented > .ui-seg) { height: 30px; line-height: 30px; font-size: 14px; }
-  .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-mission-label, .app .ui-shortcut { font-size: 15px; }
+  .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-shortcut { font-size: 15px; }
   .app .ui-screen-body .ui-list-row .ui-list-row-subtitle, .app .ui-help-answer { font-size: 13px; }
-  .app .ui-goal-form .ui-command-input, .app .ui-goal-form .ui-primary-action { min-height: 40px; height: 40px; font-size: 16px; }
   .app .ui-choice-row.toggle .ui-choice-mark { width: 48px; height: 29px; border-radius: 15px; } .app .ui-choice-row.toggle .ui-choice-mark::before { width: 25px; height: 25px; }
   .empty .empty-actions { width: 280px; } .empty :is(.btn-primary, .btn-secondary) { min-height: 46px; border-radius: 11px; font-size: 16px; } .empty .linkbtn { min-height: 44px; font-size: 15px; }
   .app :is(.ui-secondary-action, .ui-primary-action) { min-height: 36px; font-size: 15px; border-radius: 9px; }
@@ -884,14 +822,13 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app { --nt-cells: transparent; }
   .app .ui-screen-body .ui-section-heading, .app .ui-screen:not([data-screen="results"], [data-screen="function"]) .ui-screen-body .ui-card > .ui-card-title { padding-inline: 14px; }
-  .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title, .app .ui-mission .ui-quickstart-heading { font-size: 13px; font-weight: 400; color: var(--nt-label-2); }
+  .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title { font-size: 13px; font-weight: 400; color: var(--nt-label-2); }
   .app .ui-screen-body > .ui-section-heading:first-child, .app .ui-screen-body > .ui-card:first-child > .ui-card-title { padding-top: 10px !important; }
-  .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-mission-label { font-size: 16px; }
+  .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary { font-size: 16px; }
   .app .ui-screen[data-screen="function"] .ui-workspace-content > :is(.ui-card-grid, .ui-stack, .ui-evidence-stack) { padding: 6px 0 24px; }
   .app .ui-screen[data-screen="function"] .ui-card-title, .app .ui-screen[data-screen="function"] .ui-card-subtitle { padding-inline: 14px; }
   .app .ui-explorer-controls .ui-search-field { padding: 0 12px; }
   .app .ui-explorer-content .ui-row-xrefs { background: transparent; color: var(--nt-tint); padding: 0 8px; }
-  .app .ui-investigate-hero .ui-section-heading { padding-inline: 14px; } .app .ui-mission .ui-quickstart-heading { padding-inline: 14px; }
 }
 
 .app .ui-loading-state::after { content: none; } .app .ui-state .ui-loading-label { font-size: 13px; font-weight: 400; color: var(--nt-label-2); }
@@ -989,7 +926,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .loading { background: rgb(0 0 0 / .22); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .loading .loading-card { border: 0; border-radius: 11px; background: var(--nt-pane); box-shadow: var(--ui-shadow); color: var(--nt-label); } .loading .loading-title { font-size: 13px; font-weight: 600; } .loading .loading-meta { font-size: 11px; color: var(--nt-label-2); }
 .loading .loading-track { height: 4px; border: 0; border-radius: 2px; background: var(--nt-fill-2); } .loading .loading-track i { background: var(--nt-tint); border-radius: 2px; }
-.nt-split .ui-finding-row > .ui-list-row .ui-list-row-tail { flex: none; width: auto; min-width: 0; margin-left: auto; }
 
 /* a short message is dark glass in both themes */
 .toast { border: 0; border-radius: 10px; background: rgb(48 48 51 / .94); color: #fff; box-shadow: 0 6px 22px rgb(0 0 0 / .3); font-size: 13px; font-weight: 400; }
@@ -1076,18 +1012,13 @@ html.ai-docked .nt-ins-facts { display: none; }
 .menu .menu-key { padding: 0; border: 0; background: transparent; box-shadow: none; font: 400 12px var(--ui-sans); color: var(--nt-label-2); } .menu button:is(:hover, :focus-visible) .menu-key { color: inherit; }
 .app .mode-asm .rows > .row.sblk::before { background: var(--nt-label-3); width: 2px; }
 .app .ui-screen[data-screen="explorer"] .ui-explorer-content > .ui-state, .app .ui-screen[data-screen="explorer"] > .ui-screen-body > .ui-state { margin: auto; }
-.app .nt-split .ui-finding-row.is-chosen .ui-list-row :is(.ui-list-row-title, .ui-list-row-subtitle, .evidence-badge) { color: var(--nt-select-text); }
 .app .ui-global-command:placeholder-shown ~ .ui-command-hint { display: none; }
 .app .ui-screen:not([data-screen="function"]) .ui-empty-state:only-child { min-height: calc(var(--ui-visual-height) * .72); }
 .app > .ui-product-chrome:focus-within { z-index: 40; }
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
   .app > .addrbar .addr-modes { z-index: auto; }
   .app .ui-command-results { left: auto; right: 0; width: 380px; min-width: 0; max-width: none; }
-  /* the list above, the chosen result below */
-  .nt-split { grid-template: auto 1fr / minmax(0, 1fr); } .nt-split > .ui-list { border-right: 0; border-bottom: 1px solid var(--nt-line); }
-  .nt-detail { padding: 22px 24px; }
 }
-.app .ui-screen[data-screen="finding"] .ui-card > .ui-card-title { padding: 0; font: 700 20px/1.35 var(--ui-sans); color: var(--nt-label); }
 @media (max-width: 743.98px) { .app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-body { padding-inline: 14px; } }
 
 /* ── one strong blue ──────────────────────────────────────────────────────
@@ -1103,11 +1034,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-function-list .ui-function-list-row:focus-visible, .app .ui-screen[data-screen="explorer"] .ui-tab-rail .ui-tab:focus-visible { background: var(--nt-select); color: var(--nt-select-text); outline: 0; box-shadow: none; }
   .app .ui-nav-item:focus-visible .ui-nav-icon { color: inherit; }
   .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); }
-  /* beside a coloured row a push button is a plain push button */
-  .app .nt-detail-actions .ui-primary-action { background: var(--nt-fill-2); color: var(--nt-label); font-weight: 400; }
-  .nt-detail .ui-finding-insn:last-child { background: var(--nt-fill-2); }
 }
-.app .ui-investigate-hero .ui-investigate-all { background: var(--nt-fill-2); color: var(--nt-tint); font-weight: 600; } .app .ui-investigate-all svg { color: var(--nt-tint); }
 
 /* ── the picture beside the bytes ─────────────────────────────────────────
    One grey in steps, so runs, padding and tables still show as shapes, and the
@@ -1127,11 +1054,11 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .nt-wide-only { display: block; } .nt-phone-only { display: none !important; }
   .app { --nt-page: calc(var(--ui-visual-height) - 52px); --nt-info: 288px; --nt-name: 210px; --nt-row: 30px; }
-  .app .ui-route-host > .ui-screen:is([data-screen="investigate"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) { padding: 0; }
-  .app .ui-screen:is([data-screen="investigate"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) > .ui-screen-body { max-width: none; }
+  .app .ui-route-host > .ui-screen:is([data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) { padding: 0; }
+  .app .ui-screen:is([data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) > .ui-screen-body { max-width: none; }
 
   /* lists lie on the window itself */
-  :root .app .ui-screen:is([data-screen="investigate"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"], [data-screen="settings"]) .ui-screen-body :is(.ui-list, .ui-faq, .ui-shortcuts, .ui-card-body, .ui-mission-steps, .ui-goal-suggestions) { border-radius: 0; background: transparent; box-shadow: none; overflow: visible; }
+  :root .app .ui-screen:is([data-screen="help"], [data-screen="learn"], [data-screen="advanced"], [data-screen="settings"]) .ui-screen-body :is(.ui-list, .ui-faq, .ui-shortcuts, .ui-card-body) { border-radius: 0; background: transparent; box-shadow: none; overflow: visible; }
 
   /* a form */
   .app .ui-screen[data-screen="advanced"] > .ui-screen-body:not(:has(> .ui-state)) { display: grid; grid-template-columns: var(--nt-name) minmax(0, 1fr); padding: 0 28px 28px; }
@@ -1186,23 +1113,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-faq { align-self: start; } .app .ui-screen[data-screen="help"] .ui-shortcut { min-height: 32px; }
   :root .app .ui-screen[data-screen="help"] :is(.ui-list > * + .ui-list-row, .ui-faq-item + .ui-faq-item > summary, .ui-shortcut + .ui-shortcut)::before { left: 0; right: 0; }
 
-  /* content with an information column */
-  .app .ui-screen[data-screen="investigate"] > .ui-screen-body:has(> .ui-mission-card) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-template-rows: auto auto 1fr; min-height: var(--nt-page); }
-  .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > * { grid-column: 1; margin-inline: 28px; }
-  /* REG-RECENT-ROWS: on a tall window the last row takes the spare height, so four recent questions filled the page */
-  .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > .ui-list { align-self: start; }
-  :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-investigate-hero.ui-card { margin: 24px 28px 8px; }
-  :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-mission-card.ui-card { grid-area: 1 / 2 / 9 / 3; margin: 0; padding: 24px 18px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
-  .app .ui-mission-step { padding: 4px 2px; } :root .app .ui-mission-step + .ui-mission-step::before { left: 34px; right: 0; }
-  :root .app .ui-investigate-hero .ui-goal-suggestions { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); column-gap: 24px; margin-bottom: 10px; }
-  :root .app .ui-goal-suggestions > .ui-suggestion { padding: 6px 2px; } :root .app .ui-goal-suggestions > .ui-suggestion::before { content: ""; top: auto; bottom: 0; left: 0; right: 0; }
-  .app .ui-investigate-hero .ui-section-heading { padding: 22px 2px 4px; }
-
-  /* before the first analysis: what the file is, beside the way to start */
-  .app .ui-screen[data-screen="results"] .ui-screen-body > *:has(> .auto-index:not([hidden])):has(> .ui-state), .app .ui-screen[data-screen="results"] .ui-screen-body:has(> .auto-index:not([hidden])):has(> .ui-state) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); min-height: var(--nt-page); padding: 0; }
-  .app .ui-screen[data-screen="results"] :has(> .ui-state) > .auto-index:not([hidden]) { grid-area: 1 / 2; margin: 0; padding: 24px 18px !important; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
-  .app .ui-screen[data-screen="results"] :has(> .auto-index) > .ui-state { grid-area: 1 / 1; margin: auto; }
-
   /* a function: who it calls as a table, what it is in the column */
   .app .ui-screen[data-screen="function"] .ui-workspace-content { --nt-tab-page: calc(var(--nt-page) - 40px); }
   :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-overview-grid { max-width: none; min-height: var(--nt-tab-page); padding: 0; gap: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-auto-rows: max-content; align-content: start; }
@@ -1238,7 +1148,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 /* a tablet held upright keeps the list, and puts the column below or on top */
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
-  .app { --nt-name: 120px; --nt-info: 220px; } :root .app .ui-investigate-hero .ui-goal-suggestions.ui-purpose-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .app { --nt-name: 120px; --nt-info: 220px; }
   .app .nt-reader { grid-template-columns: 236px minmax(0, 1fr); } .app .nt-text-pane { padding: 22px 24px 32px; }
   .app .ui-screen[data-screen="help"] > .ui-screen-body { display: block; padding-bottom: 28px; } :root .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-shortcuts-card.ui-card { padding: 22px 0 0; margin: 0 28px !important; border: 0; background: transparent; }
 }
@@ -1265,13 +1175,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 /* ── phone: one left edge for everything, 16px in ─────────────────────── */
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-screen-body :is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading):is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading) { padding-inline: 16px; }
-  .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title.ui-card-title, .app .ui-mission .ui-quickstart-heading.ui-quickstart-heading { font-size: 12px; font-weight: 600; color: var(--nt-label-2); }
-  .app .ui-screen-body .ui-list, .app .ui-goal-suggestions { border-radius: 0; box-shadow: none; }
-  .app .ui-screen[data-screen="results"] .ui-stack > .ui-partial-note { padding-inline: 16px; }
-  .app .ui-screen-body .ui-list > .ui-list-row, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-setting-row, .app .ui-mission-step, .app .ui-faq-item > summary { padding-inline: 16px; }
-  .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-mission-label { font-size: 14px; }
-  .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form { box-sizing: border-box; width: 100%; margin: 0; padding: 10px 16px 6px; } .app .ui-goal-form.ui-goal-form > .ui-icon { left: 26px; } .app .ui-goal-form :is(.ui-command-input, .ui-primary-action) { height: 36px; min-height: 36px; font-size: 14px; } .app .ui-goal-form .ui-command-input.ui-command-input { font-size: 16px; padding-left: 34px; }
-  .app .ui-investigate-hero > .ui-card-body > .ui-investigate-all { width: auto; margin: 4px 16px 8px; }
+  .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title.ui-card-title { font-size: 12px; font-weight: 600; color: var(--nt-label-2); }
+  .app .ui-screen-body .ui-list { border-radius: 0; box-shadow: none; }
+  .app .ui-screen-body .ui-list > .ui-list-row, .app .ui-setting-row, .app .ui-faq-item > summary { padding-inline: 16px; }
+  .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary { font-size: 14px; }
   .app .ui-learn-progress .ui-actions { padding: 12px 16px 0; } .app .ui-screen-body > .ui-reset-file { margin: 8px 16px; }
   .app .ui-list-row .ui-list-row-title.ui-list-row-title { text-wrap: pretty; } .app .ui-list-row-subtitle, .app .ui-sub, .app .ui-hint { text-wrap: pretty; }
 
@@ -1327,18 +1234,12 @@ html.ai-docked .nt-ins-facts { display: none; }
   .sheet .sheet-body:has(> .hint:first-child) { padding-top: 6px; } .sheet .sheet-body hr:first-child, .sheet .sheet-body > .hint:first-child + hr { display: none; }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-screen[data-screen="finding"] .ui-screen-body, .app .ui-screen:not([data-screen="investigate"], [data-screen="explorer"], [data-screen="function"], [data-screen="results"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) > .ui-screen-body { padding: 12px 16px; }
-  .app .ui-screen[data-screen="results"] .auto-index .ui-card-title.ui-card-title { padding: 0; }
-}
-@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-screen[data-screen="finding"] .ui-card :is(.ui-card-title, .ui-section-heading, .ui-finding-excerpt, .ui-finding-insn, h3).ui-card-title.ui-card-title, .app .ui-screen[data-screen="finding"] .ui-screen-body .ui-card :is(.ui-section-heading, h2, h3, .ui-finding-excerpt, .ui-finding-insn, ul) { padding-inline: 0; margin-inline: 0; }
-  .app .ui-screen[data-screen="finding"] .ui-finding-detail > .ui-card-title.ui-card-title { font-size: 17px; font-weight: 600; color: var(--nt-label); } .app .ui-screen[data-screen="finding"] ul { padding-left: 18px !important; font-size: 14px; }
+  .app .ui-screen:not([data-screen="investigate"], [data-screen="explorer"], [data-screen="function"], [data-screen="results"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) > .ui-screen-body { padding: 12px 16px; }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-decompiler-provenance > .ui-pseudocode-find.ui-pseudocode-find.ui-pseudocode-find:not([hidden]) { position: sticky; top: 0; z-index: 3; flex: none; height: auto; min-height: 0; margin: 0; padding: 6px 12px; border: 0; border-bottom: 1px solid var(--nt-hair); border-radius: 0; background: var(--nt-bar); box-shadow: none; } .app .ui-pseudocode-find > .ui-pseudocode-find-input { flex: 1 1 auto; }
 }
 .app .mode-asm .rows > .row.bookmarked .c-addr { position: relative; } .app .mode-asm .rows > .row.bookmarked .c-addr::before { content: "★"; position: absolute; right: 100%; margin-right: 3px; font-size: 10px; }
-.ui-purpose-group { display: none; }
 
 /* ── phone: the index is a table, the search a list under one field ───── */
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
@@ -1377,23 +1278,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-search-row { order: 4; flex: none; display: flex; align-items: center; gap: 4px; margin: 0; padding: 7px 12px calc(7px + var(--ui-safe-bottom)); background: var(--nt-bar); border-top: 1px solid var(--nt-line); }
   .app .ui-explorer-controls.is-expanded .ui-explorer-search-row { border-top: 0; }
   .app .ui-explorer-search-row .ui-search-field { flex: 1; min-width: 0; height: 32px; border-radius: 6px; } .app .ui-explorer-search-row .ui-filter-toggle { min-height: 32px; padding: 0 4px 0 12px; font-size: 13px; color: var(--nt-label-2); }
-
-  /* what to look for */
-  .app[data-at="investigate"] > .ui-route-host { padding: 0; } .app .ui-route-host > .ui-screen.ui-screen[data-screen="investigate"] { min-height: 100%; display: flex; flex-direction: column; }
-  .app .ui-screen[data-screen="investigate"] > .ui-screen-body.ui-screen-body { flex: 1; display: flex; flex-direction: column; padding: 0; }
-  .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form { padding: 10px 12px 8px; gap: 8px; } .app .ui-goal-form.ui-goal-form > .ui-icon { left: 22px; }
-  .app .ui-goal-form .ui-command-input.ui-command-input { flex: 1; height: 36px; border-radius: 8px; background: var(--nt-fill); }
-  .app .ui-goal-form:has(> .ui-command-input:placeholder-shown) > .ui-primary-action { display: none; }
-  .app .ui-investigate-hero > .ui-card-body > .ui-goal-suggestions:not(.ui-purpose-presets), .app .ui-investigate-hero > .ui-card-body > .ui-section-heading { display: none; }
-  .app .ui-investigate-hero.is-asking:has(.ui-command-input:placeholder-shown) > .ui-card-body > .ui-goal-suggestions:not(.ui-purpose-presets) { display: block; margin: 0 12px 8px; padding: 4px; border-radius: 8px; background: var(--nt-menu); box-shadow: var(--ui-shadow); }
-  .app .ui-investigate-hero.is-asking .ui-goal-suggestions:not(.ui-purpose-presets) > .ui-suggestion { min-height: 38px; padding: 0 12px; border-radius: 6px; } .app .ui-investigate-hero.is-asking .ui-goal-suggestions:not(.ui-purpose-presets) > .ui-suggestion::before { content: none; }
-  .app .ui-screen-body .ui-goal-suggestions.ui-purpose-presets.ui-purpose-presets { display: flex; flex-direction: column; margin: 0; reading-flow: flex-visual; overflow: visible; }
-  .ui-purpose-group { display: block; margin: 0; padding: 12px 20px 4px; color: var(--nt-label-2); font: 600 12px var(--ui-sans); }
-  .app .ui-purpose-presets > .ui-purpose-chip.ui-purpose-chip.ui-purpose-chip { display: flex; align-items: center; gap: 12px; width: auto; min-height: 36px; margin: 0 10px; padding: 0 10px; border-radius: 7px; font-size: 15px; font-weight: 400; color: var(--nt-label); }
-  .app .ui-purpose-presets > .ui-purpose-chip.ui-purpose-chip.ui-purpose-chip::before { content: none; } .app .ui-purpose-presets > .ui-purpose-chip .ui-icon { flex: none; width: 19px; height: 19px; color: var(--nt-tint); }
-  .app .ui-purpose-presets > .ui-purpose-chip:active { background: var(--nt-fill-2); }
-  .ui-purpose-presets > [data-group="battle"] { order: 2; } .ui-purpose-presets > [data-group="goods"] { order: 4; } .ui-purpose-presets > [data-group="other"] { order: 6; }
-  .ui-purpose-presets > .ui-purpose-group[data-group="battle"] { order: 1; } .ui-purpose-presets > .ui-purpose-group[data-group="goods"] { order: 3; } .ui-purpose-presets > .ui-purpose-group[data-group="other"] { order: 5; }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-screen[data-screen="explorer"] > .ui-screen-body.ui-screen-body { background: var(--nt-bar); } .app .ui-screen[data-screen="explorer"] .ui-explorer-content { background: var(--nt-window); }
@@ -1402,28 +1286,12 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-filter-bar.ui-explorer-filter-bar { gap: 2px; align-items: center; overflow-x: auto; scrollbar-width: none; } .app .ui-explorer-controls.is-expanded .ui-explorer-filter-bar { display: flex; flex-wrap: wrap; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-filter-bar :is(.ui-explorer-filter-chip, .ui-class-tree-btn, .ui-explorer-sort) { flex: none; width: auto; min-width: 0; min-height: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; box-shadow: none; color: var(--nt-label); font-size: 12px; font-weight: 400; }
   .app .ui-explorer-filter-bar .ui-explorer-filter-chip[aria-pressed="true"]::before { content: none; } .app .ui-screen[data-screen="explorer"] .ui-explorer-filter-bar .ui-explorer-filter-chip[aria-pressed="true"] { background: var(--nt-rest); font-weight: 500; }
-  
-
-  .app .ui-investigate-hero .ui-goal-form.ui-goal-form.ui-goal-form:focus-within { outline: 0; }
-  /* Keep the progress strip separate from the whole-file action in the search form. */
-  .app[data-at="investigate"] > .ui-route-host { padding-bottom: calc(45px + var(--ui-safe-bottom)); }
   .product-ui-ready { --nt-foot: var(--ui-safe-bottom); } .product-ui-ready:has(.auto-hud:not([hidden])) { --nt-foot: calc(var(--nt-progress-height) + var(--ui-safe-bottom)); }
-  .app .ui-screen[data-screen="investigate"] .ui-mission-card.ui-mission-card { position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; box-sizing: border-box; height: calc(45px + var(--nt-foot)); margin: 0; padding: 0 16px var(--nt-foot); background: var(--nt-bar); border-top: 1px solid var(--nt-line); border-radius: 0; }
-  .app .ui-mission-card .ui-mission { display: flex; justify-content: flex-end; align-items: center; gap: 8px; height: 44px; margin: 0; padding: 0; } .app .ui-mission-card .ui-mission .ui-quickstart-heading.ui-quickstart-heading { order: 2; padding: 0; font: 400 12px var(--ui-sans); color: var(--nt-label-2); font-variant-numeric: tabular-nums; }
-  .app .ui-mission-card .ui-mission-steps { margin: 0; padding: 0; } .app .ui-mission-card .ui-mission-step { display: none; } .app .ui-mission-card .ui-mission-step.is-next { display: flex; min-height: 44px; margin: 0; padding: 0; } .app .ui-mission-card .ui-mission-step.is-next::before, .app .ui-mission-card .ui-mission-step.is-next::after { content: none; }
-  .app .ui-mission-card .ui-mission-mark { display: none; } .app .ui-mission-card .ui-mission-step.is-next :is(.ui-mission-label, .ui-secondary-action) { min-height: 44px; padding: 0; border: 0; background: transparent; box-shadow: none; text-decoration: none; font: 400 12px/44px var(--ui-sans); color: var(--nt-label-2); } .app .ui-mission-card .ui-mission-step.is-next .ui-secondary-action { max-width: 100%; color: var(--nt-tint); }
-  .app .ui-investigate-hero > .ui-card-body > .ui-investigate-all.ui-investigate-all { width: auto; height: 40px; min-height: 40px; margin: 0 12px; padding: 0 8px; gap: 7px; border: 0; border-radius: 6px; background: var(--nt-fill-2); box-shadow: none; color: var(--nt-tint); font-size: 15px; font-weight: 600; } .app .ui-investigate-all .ui-icon { width: 18px; height: 18px; color: currentColor; }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-investigate-hero.is-asking.is-asking > .ui-card-body > .ui-goal-suggestions.ui-goal-suggestions:not(.ui-purpose-presets) { width: auto; }
-  .app .ui-mission-card :is(.ui-mission-steps, .ui-mission-step, .ui-mission-step.is-next):is(ul, li) { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
   .app .ui-explorer-content > .ui-hint { flex: none; padding: 7px 16px; border-bottom: 1px solid var(--nt-hair); } .app .ui-screen[data-screen="explorer"] .ui-list-row .ui-chevron { display: none; }
   .app .nt-columns .nt-column[data-column][aria-pressed="true"]::before { content: "⌃"; margin-right: 4px; font-size: 9px; }
   .app .nt-columns .nt-column[data-column][data-direction="descending"]::before { content: "⌄"; }
-}
-@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form > svg.ui-icon { display: block; }
-  .app .ui-mission-card .ui-mission-step.is-next > * { white-space: nowrap; }
 }
 
 /* ── phone: every index is the same table ─────────────────────────────── */
@@ -1583,24 +1451,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-import-library button { flex: none; }
 .app .ui-import-library span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): a second way in beside the
-   whole-file analysis, and one block per candidate: what matched, then who
-   refers to it. */
-.app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d { margin-left: 8px; color: var(--nt-label); font-weight: 500; }
-.app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d svg { color: inherit; }
-.graphics-leads .graphics-lead { margin: 0 0 12px; }
-.graphics-leads .graphics-lead-head > div { min-width: 0; overflow-wrap: anywhere; }
-.graphics-leads .graphics-lead > li.tappable { padding-left: 28px; }
-.graphics-leads .graphics-section { margin: 16px 0 8px; font-size: 13px; font-weight: 600; }
-.graphics-leads .graphics-source { max-height: 50vh; margin: 8px 0; padding: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; tab-size: 2; }
-@media (pointer: coarse), (max-width: 743.98px) {
-  .sheet .graphics-leads .disc-sum { min-height: 44px; }
-  .sheet .graphics-leads :is(.chip, .btn-primary) { min-height: 44px; }
-}
-@media (max-width: 743.98px) {
-  .app .ui-investigate-3d.ui-investigate-3d.ui-investigate-3d.ui-investigate-3d { margin: 8px 12px 0; }
-}
-
 /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): an inferred name
    reads as a remark on the symbol, never as the symbol: smaller, in the note
    colour, and always behind the word 推定. */
@@ -1639,7 +1489,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 /* Explorer and Results share the file-wide counts, separate from page ranges. */
 .app .ui-function-breakdown { flex: none; margin: 0; font: 12px/1.5 var(--ui-sans); color: var(--nt-label-2); font-variant-numeric: tabular-nums; }
 .app .ui-explorer-content > .ui-function-breakdown { padding: 4px 16px; border-bottom: 1px solid var(--nt-hair); }
-.app .auto-index .ui-function-breakdown { padding: 0 0 8px; }
 .app .ui-strings-progress { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 12px; border-bottom: 1px solid var(--nt-hair); font-size: 13px; }
 
 .app .ui-explorer-content .ui-row-actions > .ui-row-pseudocode {
@@ -1671,7 +1520,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   }
   .app .ui-screen[data-scope="functions"] .nt-columns { padding-right: calc(8px + var(--fn-actions)); }
   .app .ui-explorer-content .ui-list-row.ui-index-function.ui-index-function { display: grid; grid-template-columns: minmax(0, 1fr) var(--fn-actions); gap: 0; padding-right: 8px; }
-  .app .auto-index .ui-function-breakdown { padding-inline: 16px; }
   .app .ui-index-function .ui-list-row-tail { display: flex; justify-content: flex-end; }
   .app .ui-index-function .ui-list-row-tail > :not(.ui-row-actions) { display: none; }
   .app .ui-index-function .ui-row-actions > :not(.ui-row-pseudocode) { display: none; }
@@ -1726,14 +1574,6 @@ html.ai-docked .nt-ins-facts { display: none; }
   }
 }
 
-/* REG-MISSION-NOT-PROGRESS: what the analysis does, apart from the checklist.
-   On a phone both share the row under the purposes, the state on the left. */
-.app .ui-mission-analysis { margin: 0; padding: 0 2px 6px; font: 400 12px/1.4 var(--ui-sans); color: var(--nt-label-2); }
-@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-mission-card .ui-mission-analysis { flex: 1 1 0; min-width: 0; max-height: 40px; padding: 0; overflow: hidden; font-size: 11px; line-height: 13px; }
-  .app .ui-mission-card .ui-mission > :is(.ui-mission-steps, .ui-quickstart-heading) { flex: none; }
-}
-
 /* REG-OMNIBOX-DISMISS: the list hangs from the field, wherever the field is.
    On a phone a position measured before the title gave way could cover it; on a
    wide window it starts below the toolbar, not over its last six pixels. */
@@ -1744,33 +1584,3 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-command-center .ui-command-results.ui-command-results { top: calc(100% + 12px); }
 }
 
-/* REG-FORM-ONLY (tests/ui/result-list.browser.mjs): a candidate row reads top
-   down: which function, why, how far that reason goes, then the address. */
-.sheet .list > li.cand:not(.grp) { padding-block: 9px; }
-.sheet .cand > div:first-child { flex: 1 1 auto; display: grid; gap: 3px; }
-.sheet .cand .mono { overflow-wrap: anywhere; }
-.sheet .cand :is(.cand-rank, .cand-tag) { font: 600 12px/1.4 var(--ui-sans); color: var(--nt-label-2); font-variant-numeric: tabular-nums; }
-.sheet .cand .cand-why { font: 400 13px/1.55 var(--ui-sans); color: var(--nt-label); overflow-wrap: anywhere; }
-.sheet .cand .cand-quote { font-weight: 600; }
-.sheet .cand .cand-tie { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 4px; font: 500 11px/18px var(--ui-sans); white-space: nowrap; background: var(--nt-fill-2); color: var(--nt-label); }
-.sheet .cand .cand-tie.is-strong { background: var(--ui-accent-soft); color: var(--nt-label); box-shadow: inset 0 0 0 1px var(--nt-tint); }
-.sheet .cand .cand-tie:is(.is-weak, .is-form) { background: transparent; color: var(--nt-label-2); box-shadow: inset 0 0 0 1px var(--nt-hair); }
-.sheet .list > li.cand .cand-meta { font-family: var(--ui-mono); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-.sheet .answer-summary > .hint { padding: 3px 0; }
-.sheet .answer-summary > .inv-actions-row { padding: 8px 0 4px; }
-.sheet .answer-summary > .cand-caution { color: var(--nt-label); }
-.sheet details.cand-note { margin: 0 0 10px; font-size: 12px; color: var(--nt-label-2); }
-.sheet details.cand-note > summary { padding: 4px 0; }
-.sheet .inv-candidate-count.inv-candidate-count { padding-block: 2px 6px; }
-.sheet .auto-secondary > .doc-p.sub { padding: 0 12px 8px; }
-.sheet .inv-candidate-count ~ .field { margin-bottom: 10px; }
-@media (max-width: 743.98px) {
-  /* A list needs the height; the strip above still closes the sheet. */
-  .product-ui-ready .sheet.sheet.sheet:has(.inv-candidate-count) { --cand-h: calc(100dvh - 56px - env(safe-area-inset-top, 0px)); height: var(--cand-h); max-height: var(--cand-h); }
-}
-@media (pointer: coarse), (max-width: 743.98px) {
-  .sheet .cand .cand-why { font-size: 14px; }
-  .sheet .list > li.cand .cand-meta { font-size: 12px; }
-  .sheet .cand .cand-tie { font-size: 12px; line-height: 20px; }
-  .sheet details.cand-note > summary { padding: 12px 0; font-size: 13px; }
-}
