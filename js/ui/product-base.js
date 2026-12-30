@@ -65,7 +65,7 @@ import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIn
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import {
   probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
-  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, formatRuntimeWord,
+  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, runtimeStopText, formatRuntimeWord,
 } from '../analysis/io-probe.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
 import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenanceStatus } from './evidence-model.js';
@@ -6276,7 +6276,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             : text('記録なし', 'Not recorded'),
           mono: true,
         }));
-        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: [stopReason(stop), detail].filter(Boolean).join(' · '), meta: code || '' }));
+        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: [stopReason(stop), runtimeStopText({ code, detail }, text) ?? [detail, code].filter(Boolean).join(' · ')].filter(Boolean).join(' · ') }));
         list.append(listRow({ title: text('実行命令数', 'Executed instructions'), meta: String(obs.steps ?? '—') }));
         list.append(listRow({ title: text('この試行の戻り値（x0）', 'Return register (x0) on this trial'), meta: stop === 'return' ? formatRuntimeWord(obs.returnValue) : '—', mono: true }));
         list.append(listRow({ title: text('分岐観測', 'Observed branches'), meta: String(obs.branches?.length || 0) }));

@@ -61,6 +61,21 @@ export function runtimeStopInfo(observation) {
   };
 }
 
+/**
+ * REG-RUNTIME-STOP-TEXT (tests/io-probe.test.mjs): the first try of most
+ * functions ends at an object that only the running app has, and the page said
+ * "unmapped read at 0xb88 … oob". Null for a stop that has no plain sentence.
+ */
+export function runtimeStopText({ code, detail }, text) {
+  const [, access, at] = /^unmapped (read|write) at (0x[0-9a-f]+)$/.exec(detail ?? '') ?? [];
+  if (code !== 'oob' || !at) return null;
+  return access === 'read'
+    ? text(`${at} を読もうとしましたが、試行用のメモリにありません。アプリの動作中に用意される値を使う関数です。`,
+      `It read ${at}, which this trial does not have. The function uses data that exists only while the app runs.`)
+    : text(`${at} へ書こうとしましたが、試行用のメモリにありません。アプリの動作中に用意される値を使う関数です。`,
+      `It wrote to ${at}, which this trial does not have. The function uses data that exists only while the app runs.`);
+}
+
 export function formatRuntimeWord(value) {
   if (value == null || (typeof value !== 'bigint' &&
       (typeof value !== 'string' || !/^(?:-?\d{1,20}|0x[0-9a-f]{1,16})$/i.test(value)) &&

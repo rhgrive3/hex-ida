@@ -1158,15 +1158,15 @@ export function plainWarningText(message, summary = false) {
  * REG-WARNING-WALL (tests/ux-arch-symmetry-and-i18n.test.mjs): bainary-test
  * reports 193 skipped initializers that differ only in their address, and the
  * banner joined them into one paragraph. One line per kind, with its first
- * place and how many more there are. Only addresses are ignored: two warnings
- * that differ in any other number stay separate.
+ * place and how many more there are. Only the place is ignored ("at 0x…", "raw
+ * 0x…"): a load command 0xc and 0xd, or two sizes, are different warnings.
  * @param {unknown[]} messages
  */
 export function groupedWarningTexts(messages) {
   const groups = new Map();
   for (const message of messages) {
     const m = String(message || '');
-    const kind = m.replace(/0x[0-9a-f]+/gi, '0x');
+    const kind = m.replace(/\b(at|raw) 0x[0-9a-f]+/gi, '$1 0x');
     const group = groups.get(kind);
     if (group) group.count++;
     else groups.set(kind, { first:plainWarningText(m), count:1 });

@@ -192,8 +192,9 @@ test('file warnings that differ only in an address are counted on one line', () 
   try {
     const skipped = (slot, reason) => `Ignored Mach-O initializer offset at 0x${slot.toString(16)} (raw 0x${(slot * 3).toString(16)}): ${reason}`;
     const lines = groupedWarningTexts([...Array.from({ length: 193 }, (_, i) => skipped(0x1000 + i * 4, 'unmapped')),
-      skipped(0x9000, 'data-in-code'), 'Mach-O symbol table is truncated', 'Diagnostic 1: a', 'Diagnostic 2: a']);
-    assert.equal(lines.length, 5, 'other reasons and plain numbers stay separate');
+      skipped(0x9000, 'data-in-code'), 'Mach-O symbol table is truncated', 'Diagnostic 1: a', 'Diagnostic 2: a',
+      'load command 0xc: invalid dylib command size 16', 'load command 0xd: invalid dylib command size 16']);
+    assert.equal(lines.length, 7, 'other reasons and plain numbers stay separate');
     assert.match(lines[0], /0x1000.*unmapped.*ほかに 192 件/);
     assert.doesNotMatch(lines[1], /ほかに/);
     assert.doesNotMatch(lines[0], /Ignored Mach-O/);

@@ -1067,6 +1067,7 @@ function collectMatchedSymbols({ candidate, pinpoint, pseudocode, goalKeywords }
 }
 
 const verdictOf = (pinpoint) => (typeof pinpoint?.verdict === 'string' ? pinpoint.verdict.toLowerCase() : null);
+const acceptedPinpoint = (pinpoint) => (verdictOf(pinpoint) === 'none' ? null : pinpoint);
 
 /**
  * 目的検索から候補関数を開いたとき、その関数が対象概念に対して何をしているかを
@@ -1089,7 +1090,7 @@ export function buildGoalCandidateSummary({
   // 経験値 the search answered "none", yet the banner led with the rejected pin:
   // "MarketingAdError.level ([+0x8]) から 4 バイト読む". The results list shows no
   // answer for "none", so the banner must not describe one either.
-  const pinned = verdictOf(scopedPinpoint) === 'none' ? null : scopedPinpoint;
+  const pinned = acceptedPinpoint(scopedPinpoint);
   const explicitFields = collectExplicitFieldDescriptors(fields, pinned, candidate);
   const inferredFromDisasm = extractFieldOpsFromDisasm(disasm);
   const inferredFromPseudo = extractFieldOpsFromPseudocode(pseudocode);
@@ -1256,7 +1257,8 @@ export function findGoalHighlightLines(pseudocode, context = {}) {
     symbols = null,
     functionAddr = null,
   } = context;
-  const pinpoint = filterPinpointForFunction(rawPinpoint, functionAddr);
+  // REG-GOAL-REJECTED-PIN: nor mark its lines and offer to jump to them.
+  const pinpoint = acceptedPinpoint(filterPinpointForFunction(rawPinpoint, functionAddr));
 
   const targetAddrs = new Set();
   const addAddr = (v) => {

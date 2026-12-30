@@ -776,4 +776,9 @@ test('a rejected pinpoint does not describe the function; an accepted one still 
   assert.doesNotMatch(JSON.stringify([rejected.headline, rejected.bullets]), /MarketingAdError|level/);
   assert.ok(rejected.verdictLabel, 'the verdict itself stays visible');
   assert.match(summary('likely').evidence.join('\n'), /MarketingAdError/, 'control: an accepted answer is described');
+  const code = ['void f()', '{', '  a = 1;', '  b = 2;', '  c = *(int *)(a1 + 8);', '  return;'];
+  const marked = verdict => findGoalHighlightLines(code, { goal: { text: '経験値', keywords: ['zzz'] }, candidate: { addr: 0x100025110n },
+    pinpoint: pinpoint(verdict), functionAddr: 0x100025110n });
+  assert.deepEqual(marked('none'), [], 'nor are its lines marked');
+  assert.ok(marked('likely').length > 0, 'control: an accepted answer marks its lines');
 });
