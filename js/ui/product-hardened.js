@@ -1360,7 +1360,7 @@ function runAutomaticAnalysis(app, router) {
   return app.openOverview({ onReport: refresh, onPartialClose: refresh });
 }
 
-export function renderCanonicalStrings(app, router, route, meta, queries) {
+function renderCanonicalStrings(app, router, route, meta, queries) {
   const s = screen(text('索引', 'Explorer'), { id:'explorer' });
   s.root.dataset.scope = 'strings';
   const controls = h('div', 'ui-explorer-controls');
@@ -1659,7 +1659,7 @@ export function buildCanonicalStringsCompleteNote(total, epochNote = '') {
   };
 }
 
-export { unmappedStringFileOffset };
+export { renderCanonicalStrings, unmappedStringFileOffset };
 
 /**
  * Route the overview, results/finding and strings screens to the canonical

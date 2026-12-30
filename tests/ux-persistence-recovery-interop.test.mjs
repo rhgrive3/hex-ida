@@ -101,23 +101,28 @@ test('ProductWorkspace reports IDB restore errors and catches flush() QuotaExcee
   assert.equal(saveErrors[0], quotaErr);
 });
 
-test('Backend disposes failed legacy worker on fatal message so next _worker() recreates it', () => {
+test('Backend disposes failed legacy worker on fatal message so next _worker() recreates it', (t) => {
   const backend = new Backend();
   let terminated = false;
-  const fakeWorker = {
-    onmessage: null,
-    onerror: null,
-    onmessageerror: null,
-    terminate() { terminated = true; },
-    postMessage() {},
+  // REG-PORT-OWNER: a caller-supplied worker is only detached.
+  const previous = globalThis.Worker;
+  t.after(() => {
+    backend.dispose();
+    if (previous === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previous;
+  });
+  globalThis.Worker = class {
+    terminate() { terminated = true; }
+    postMessage() {}
   };
-  backend.legacyWorker = fakeWorker;
+  const fakeWorker = backend._worker('legacy');
   let fatalMsg = null;
   backend.onFatal = (msg) => { fatalMsg = msg; };
 
   backend._onMessage({ t: 'fatal', error: 'capstone.wasm failed 500' }, 'legacy');
   assert.equal(terminated, true);
   assert.equal(backend.legacyWorker, null);
+  assert.notEqual(backend._worker('legacy'), fakeWorker);
   assert.match(fatalMsg, /capstone\.wasm failed 500/);
 });
 
