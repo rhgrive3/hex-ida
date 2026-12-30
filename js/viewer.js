@@ -1592,9 +1592,10 @@ export class CodeViewer {
         chunkIdx=c;
         entry=this.backend.peek(this.region.id,c,false);
         asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;
-        // REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs): a cold
-        // decoder failure settles assembly only. Hex still needs the bytes.
-        if(!entry || (wantAsm ? !asmEntry && !entry.error : entry.missingBytes)){
+        // REG-HEX-TO-ASM and REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs):
+        // a failed hex read must allow the first ASM request. If both
+        // modes failed, repaint must not enqueue either one again.
+        if(!entry || (wantAsm ? !asmEntry && !entry.error : entry.missingBytes && !entry.hexError)){
           this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});
         }
       }

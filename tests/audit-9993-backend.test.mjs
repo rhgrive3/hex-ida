@@ -734,6 +734,75 @@ test('REG-DECODE-PORT: only the port that accepted the file can serve mapped byt
   assert.equal((await b.disassembleAt(0n)).instructions[0].byte, 0xcc);
 });
 
+async function fixedViewer(backend) {
+  const { CodeViewer } = await import('../js/viewer.js');
+  return Object.assign(Object.create(CodeViewer.prototype), {
+    backend, region:{ id:'text', vmAddr:0n }, totalRows:1, totalRowsBig:1n,
+    baseRow:0, rowH:16, mode:'asm', pool:[{}],
+    _paintBase(el, row, top, address, bytes, mnemonic, operands) {
+      this.painted = { mnemonic, operands };
+    },
+  });
+}
+
+for (const outcome of ['success','failure']) test('REG-HEX-TO-ASM: cold hex failure allows one visible decode, then ' + outcome, async t => {
+  const { b, legacy } = fixture(t);
+  const viewer = await fixedViewer(b);
+  const modes = () => legacy.sent.filter(m => m.t === 'chunk').map(m => m.wantAsm);
+  const paint = mode => { viewer.mode = mode; viewer._renderFixed(0, 1); };
+  b.onChunk = () => paint(viewer.mode);
+  paint('hex');
+  legacy.fail(legacy.sent[0], 'hex read failed');
+  await tick();
+  paint('hex');
+  b.request('text', 0, false);
+  assert.deepEqual(modes(), [false]);
+  paint('asm');
+  paint('asm');
+  assert.deepEqual(modes(), [false,true]);
+  assert.equal(viewer.painted.mnemonic, '…');
+  assert.equal(viewer.rowData(0).operands, null);
+  if (outcome === 'success') {
+    legacy.reply(legacy.sent[1], { bytes:Uint8Array.of(0x1f,0x20,0x03,0xd5), rows:1, mn:'nop', ops:'' });
+  } else {
+    legacy.fail(legacy.sent[1], 'decoder offline');
+  }
+  await tick();
+  for (const mode of ['hex','asm','hex','asm']) {
+    paint(mode);
+    b.request('text', 0, mode === 'asm');
+  }
+  assert.deepEqual(modes(), [false,true]);
+  assert.equal(b.inflight.size, 0);
+  assert.deepEqual(viewer.painted, outcome === 'success'
+    ? { mnemonic:'nop', operands:'' } : { mnemonic:'???', operands:'decoder offline' });
+});
+
+test('REG-HEX-TO-ASM: failed hex recovery cannot erase the prior decode error', async t => {
+  const { b, legacy } = fixture(t);
+  const viewer = await fixedViewer(b);
+  const paint = mode => { viewer.mode = mode; viewer._renderFixed(0, 1); };
+  paint('asm');
+  legacy.fail(legacy.sent[0], 'decoder offline');
+  await tick();
+  paint('hex');
+  legacy.fail(legacy.sent[1], 'hex read failed');
+  await tick();
+  paint('hex');
+  paint('asm');
+  assert.deepEqual(legacy.sent.map(m => m.wantAsm), [true,false]);
+  assert.deepEqual(viewer.painted, { mnemonic:'???', operands:'decoder offline' });
+  assert.equal(viewer.rowData(0).operands, 'decoder offline');
+  const retry = b.fetchChunk('text', 0, false);
+  assert.deepEqual(legacy.sent.map(m => m.wantAsm), [true,false,false]);
+  legacy.reply(legacy.sent[2], { bytes:Uint8Array.of(0x11), rows:1 });
+  assert.equal((await retry).bytes[0], 0x11);
+  paint('hex');
+  paint('asm');
+  assert.equal(viewer.rowData(0).operands, 'decoder offline');
+  assert.equal(legacy.sent.length, 3);
+});
+
 test('REG-HEX-RECOVERY: cold assembly failure allows a single hex load and keeps assembly settled', async t => {
   const { CodeViewer } = await import('../js/viewer.js');
   const { b, legacy } = fixture(t);
@@ -847,6 +916,13 @@ test('REG-DECODE-MERGE: a late visible decode failure preserves a concurrent suc
   assert.equal(b.peek('text', 0, true), listing);
   assert.equal(b.peek('text', 0, false).error, undefined);
   assert.deepEqual(listing.bytes, bytes);
+  const viewer = await fixedViewer(b);
+  viewer._renderFixed(0, 1);
+  assert.deepEqual(viewer.painted, { mnemonic:'nop', operands:'' });
+  const details = viewer.rowData(0);
+  assert.equal(details.mnemonic, 'nop');
+  assert.equal(details.operands, '');
+  assert.deepEqual(listing.ops, ['']);
   paint();
   assert.equal(chunks().length, 2);
   assert.equal(b.inflight.size, 0);

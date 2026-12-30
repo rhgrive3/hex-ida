@@ -2781,7 +2781,9 @@ export class Backend {
     }
     const key = this.key(regionId, chunk);
     const cached = this.cache.get(key);
-    if (cached && (wantAsm ? cached.mn : !cached.error || cached.bytes?.length)) {
+    // REG-HEX-TO-ASM (tests/audit-9993-backend.test.mjs): after both
+    // modes failed, an explicit hex retry must read bytes, not reuse [].
+    if (cached && (wantAsm ? cached.mn : !cached.missingBytes)) {
       const p = /** @type {any} */ (Promise.resolve(cached));
       p.cancel = () => {};
       return p;
@@ -2814,10 +2816,10 @@ export class Backend {
     const priority = options?.priority ?? 'visible';
     const key = this.key(regionId, chunk);
     const cached = this.cache.get(key);
-    // REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs): cold
-    // "decoder offline" still needs one bytes-only fetch. Switching back
-    // must not upgrade that fetch into another failing assembly request.
-    if (cached?.error && (wantAsm || !cached.missingBytes)) return;
+    // REG-HEX-TO-ASM and REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs):
+    // a cold hex read failure still allows one decode and vice versa.
+    // Check before upgrading a pending hex recovery on an ASM repaint.
+    if (wantAsm ? cached?.error : cached?.hexError) return;
     const inflight = this.inflight.get(key);
     if (inflight) {
       if (wantAsm && !inflight.wantAsm) inflight.wantAsm = true;
@@ -2873,9 +2875,13 @@ export class Backend {
       // once fetchChunk caches nop, a late decode or hex failure must
       // preserve the listing. A failed hex read also keeps existing bytes.
       if (prior?.mn || (!job.dispatchedWantAsm && prior?.bytes?.length)) return;
+      // REG-HEX-TO-ASM: keep both failures if a hex recovery also fails.
+      // The listing must still show "decoder offline" after "hex read failed".
+      const message = failure.message || String(failure);
       this.cache.set(job.key, { bytes:prior?.bytes ?? new Uint8Array(0), rows:prior?.rows ?? 0,
-        missingBytes:job.dispatchedWantAsm && !prior?.bytes?.length,
-        mn:null, ops:null, error:failure.message || String(failure) });
+        missingBytes:!prior?.bytes?.length, mn:null, ops:null,
+        error:job.dispatchedWantAsm ? message : prior?.error,
+        hexError:job.dispatchedWantAsm ? prior?.hexError : message });
     };
     if (error) {
       storeError(error);
@@ -2947,8 +2953,11 @@ function normalizeChunk(res, profile, current = null) {
   // launched at "decoder offline" may finish after a successful nop retry.
   // Merge with the current decode, never with the failure seen at dispatch.
   if (current?.mn) return { ...current, bytes, rows:res.rows ?? current.rows };
-  const entry = { bytes, rows:res.rows, mn:res.mn ? res.mn.split('\n') : null, ops:res.ops ? res.ops.split('\n') : null };
-  return current?.missingBytes ? { ...entry, error:current.error } : entry;
+  // REG-DECODE-MERGE (tests/audit-9993-backend.test.mjs): a one-row
+  // nop has ops:'' and both fixed-row paint and details need ops[0] === ''.
+  const mn = res.mn ? res.mn.split('\n') : null;
+  const entry = { bytes, rows:res.rows, mn, ops:mn ? (res.ops ?? '').split('\n') : null };
+  return current?.error ? { ...entry, error:current.error } : entry;
 }
 
 function legacyFallbackFormatId(legacy) {
