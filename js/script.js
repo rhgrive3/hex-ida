@@ -988,26 +988,35 @@ export function makeEmulator(app, options = {}) {
   const allRegions = app.store.get('regions') || [];
   const regions = allRegions.filter((r) => r.exec && r.size > 0n);
   const regionAt = (addr) => regionContainingAddress(regions, addr);
-  const hasOverlappingRegion = (addr, len) => {
-    if (!allRegions.length) return true;
-    let start;
-    try { start = BigInt(addr); } catch { return true; }
+  const toAddressBigInt = (value) => {
+    if (typeof value === 'bigint') return value;
+    if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (/^(?:0[xX][0-9a-fA-F]+|0|[1-9]\d*)$/.test(trimmed)) return BigInt(trimmed);
+    }
+    return null;
+  };
+  const isUnmappedNullPage = (addr, len) => {
+    if (!allRegions.length) return false;
+    const start = toAddressBigInt(addr);
+    if (start == null || start < 0n) return false;
     const size = BigInt(Math.max(1, Number(len) || 1));
     const end = start + size;
-    return allRegions.some((r) => {
+    if (end > 0x1000n) return false;
+    return !allRegions.some((r) => {
       if (!r || r.vmAddr == null || r.size == null) return false;
-      try {
-        const rStart = BigInt(r.vmAddr);
-        const rSize = BigInt(r.size);
-        return rSize > 0n && rStart < end && rStart + rSize > start;
-      } catch { return true; }
+      const rStart = toAddressBigInt(r.vmAddr);
+      const rSize = toAddressBigInt(r.size);
+      if (rStart == null || rSize == null) return true;
+      return rSize > 0n && rStart < end && rStart + rSize > start;
     });
   };
-  // REG-DEBUG-NULL-BASE (tests/ui/workbench-columns.browser.mjs): unmapped
-  // pages like 0x0..0xfff cannot be satisfied by worker-legacy vmToFile(); skip
-  // the IPC so NULL-deref diagnostics do not stall behind worker auto-analysis.
+  // REG-DEBUG-NULL-BASE (tests/ui/workbench-columns.browser.mjs): the unmapped
+  // NULL page (0x0..0xfff) cannot be satisfied by worker-legacy vmToFile(); skip
+  // that IPC so NULL-deref diagnostics do not stall behind worker auto-analysis.
   const readMemory = (addr, len) => {
-    if (!hasOverlappingRegion(addr, len)) return Promise.resolve(null);
+    if (isUnmappedNullPage(addr, len)) return Promise.resolve(null);
     return app.backend.readAt(addr, len)
       .then((r) => {
         if (!r || !r.found || !r.bytes) return null;

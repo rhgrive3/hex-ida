@@ -166,7 +166,8 @@ export function describeBinaryImage(image, options = {}) {
     // Mach-O textVM is the __TEXT segment base (0x100000000, matching macho.js),
     // not the first executable section __text (+0x4000). Using __text shifted
     // chained ObjC pointers into __text and caused 65-100% file reads.
-    textVM: (image.imageBase ?? regions.find((r) => r.exec)?.vmAddr ?? 0n),
+    // PE/ELF keep the first executable region address for compatibility.
+    textVM: ((image.format === 'macho' ? image.imageBase : null) ?? regions.find((r) => r.exec)?.vmAddr ?? image.imageBase ?? 0n),
     /* Parser evidence is the encryption authority: cryptid != 0 marks an
        encrypted (App Store FairPlay) image. Images without encryption
        metadata keep the legacy plaintext default (#4994). */
