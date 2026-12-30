@@ -2175,3 +2175,94 @@ test('REG-STAGE-PARTIAL-RETRY: local retention and edge limits remain reusable',
   assert.equal(graphs,1);
   assert.equal(strings,0);
 });
+
+// REG-GRAPH-RETRY-LIMITS: eight ARM64 sections just over 64 MiB exhaust
+// kind statistics. A failed second section must still be read next time,
+// including when the first section exhausted its own call-edge allowance.
+for (const [limit, fault] of [
+  ['kind-stat-budget', null],
+  ['call-edge-memory-budget', 'failed'],
+  ['call-edge-memory-budget', null],
+  [null, 'failed'],
+  ['reference-memory-budget', 'cancelled'],
+  ['program-index-memory-budget', 'short-source'],
+]) {
+  test(`REG-GRAPH-RETRY-LIMITS: ${limit ?? 'uncapped'} with ${fault ?? 'no read failure'}`, async t => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    const [text] = app.store.get('regions');
+    const size = 8n * 1024n * 1024n + 4n;
+    const regions = Array.from({length:8}, (_, i) => ({
+      ...text, id:'text' + i, size, vmAddr:text.vmAddr + BigInt(i) * size,
+    }));
+    app.store.set({ regions, currentRegion:regions[0] });
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    const reads = [];
+    app.backend.scanProgram = async regionId => {
+      reads.push(regionId);
+      if (reads.length === 2 && fault === 'failed') throw new Error('one-shot worker failure');
+      if (reads.length === 2 && fault === 'cancelled') return { cancelled:true };
+      const reasons = regionId === 'text0' && limit ? [limit] : [];
+      if (reads.length === 1 && fault === 'short-source') reasons.push(fault);
+      return {
+        regionId, callCount:0, refCount:0, complete:!reasons.length, truncated:!!reasons.length,
+        callsCapped:reasons.includes('call-edge-memory-budget'),
+        refsCapped:reasons.includes('reference-memory-budget'),
+        budgetCapped:reasons.includes('program-index-memory-budget'),
+        completeness:{ complete:!reasons.length, reasons },
+      };
+    };
+    installSharedAppArtifacts(app);
+    const run = () => app._buildV6AutoProviders(1, 0).indexCallGraph();
+    const ids = regions.map(r => r.id);
+    assert.equal((await run()).partial, true);
+    assert.deepEqual(reads, ids);
+    const first = app.program;
+    assert.equal(first.completeness.regionCount, fault === 'failed' || fault === 'cancelled' ? 7 : 8);
+    if (limit) assert.ok(first.completeness.reasons.includes('text0:' + limit));
+    if (fault) assert.ok(first.completeness.reasons.includes(fault === 'short-source'
+      ? 'text0:short-source' : 'text1:program-scan-' + fault));
+    assert.equal((await run()).partial, !!limit);
+    const expected = fault ? [...ids, ...ids] : ids;
+    assert.deepEqual(reads, expected);
+    assert.equal(first === app.program, !fault);
+    assert.equal(app.program.completeness.regionCount, 8);
+    assert.deepEqual(app.program.completeness.reasons, limit ? ['text0:' + limit] : []);
+    const recovered = app.program;
+    assert.equal((await run()).partial, !!limit);
+    assert.equal(await app.ensureProgram({autoWasm:true}), recovered);
+    assert.deepEqual(reads, expected, 'both caches retain the graph after recovery');
+  });
+}
+
+test('REG-GRAPH-RETRY-LIMITS: confirming starts invalidates stale discovery even with a kind budget', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = false;
+  app.symbols.functionDiscovery = { complete:false };
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let scans = 0;
+  app.backend.scanProgram = async regionId => {
+    scans++;
+    return { regionId, truncated:true, truncationReason:'kind-stat-budget' };
+  };
+  installSharedAppArtifacts(app);
+  const run = () => app._buildV6AutoProviders(1, 0).indexCallGraph();
+  assert.equal((await run()).partial, true);
+  assert.ok(app.program.completeness.reasons.includes('function-discovery-incomplete'));
+  const gen = app.symbols.gen;
+  app.symbols.functionStartsComplete = true;
+  app.symbols.functionDiscovery = { complete:true };
+  assert.equal(app.symbols.gen, gen);
+  assert.equal((await run()).partial, true);
+  assert.deepEqual(app.program.completeness.reasons, ['text:kind-stat-budget']);
+  const refreshed = app.program;
+  assert.equal((await run()).partial, true);
+  assert.equal(app.program, refreshed);
+  assert.equal(scans, 2);
+});

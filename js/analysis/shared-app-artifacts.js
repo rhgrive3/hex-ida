@@ -564,6 +564,15 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
   return entry;
 }
 
+// REG-GRAPH-RETRY-LIMITS (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// eight sections over 64 MiB exhaust the kind budget on every pass. Only
+// these worker diagnostics are permanent. A short read alongside a limit
+// still needs another attempt, even if both occur in the same section.
+const PERMANENT_SCAN_REASONS = new Set([
+  'kind-stat-budget', 'call-edge-memory-budget', 'reference-memory-budget',
+  'program-index-memory-budget', 'unsupported-program-analysis',
+]);
+
 function createProgramEntry(app, key, regions, architecture, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
@@ -667,6 +676,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       return cached;
     }
     const scans = [], failures = [];
+    let backendIncomplete = false;
     const counts = new Map();
     let scannedRefs = 0;
     const scanBudget = createProgramScanBudget(regions, PROGRAM_MERGE_LIMITS);
@@ -695,31 +705,43 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
         scanProgressOpen = false;
         if (scan && !scan.cancelled) {
           if (backgroundApp) await waitForInteractive(app, controller.signal);
+          // A5-1f (tests/ux-a5-cancel-classtree-pinpoint.test.mjs): a
+          // response without exec0's id leaves exec0 unscanned in the merge.
+          if (scan.regionId !== region.id) backendIncomplete = true;
           // REG-PROGRAM-FETCH-STATUS (tests/phase7/issues-5312-5337-5349-shared-artifacts.test.mjs):
           // a truncated t1 still contributes its edges, but its source gap
           // must survive the merge and allow the next request to retry.
           if (partialFetch(scan) || scan.complete === false) {
-            const reasons = scan.completeness?.reasons ?? scan.reasons;
-            const gaps = Array.isArray(reasons) ? reasons.filter(Boolean) : [];
-            if (!gaps.length) gaps.push(scan.truncationReason || 'program-region-incomplete');
-            for (const reason of gaps) failures.push(`${region.id}:${reason}`);
+            const reasons = [
+              ...(Array.isArray(scan.completeness?.reasons) ? scan.completeness.reasons : []),
+              ...(Array.isArray(scan.reasons) ? scan.reasons : []),
+              scan.truncationReason,
+            ].filter(Boolean);
+            // Older responses can report a cap with only a flag.
+            backendIncomplete ||= reasons.length
+              ? reasons.some(reason => !PERMANENT_SCAN_REASONS.has(reason))
+              : !(scan.callsCapped || scan.refsCapped || scan.budgetCapped || scan.unsupported);
+            if (!reasons.length) reasons.push('program-region-incomplete');
+            for (const reason of reasons) failures.push(`${region.id}:${reason}`);
           }
           scans.push(scan);
           scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal, autoWasm:initialOptions.autoWasm, backgroundApp });
           scanBudget.consume(scan);
-        } else failures.push(`${region.id}:program-scan-cancelled`);
+        } else {
+          backendIncomplete = true;
+          failures.push(`${region.id}:program-scan-cancelled`);
+        }
       } catch (error) {
         if (controller.signal.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error;
+        backendIncomplete = true;
         failures.push(`${region.id}:program-scan-failed`);
       } finally {
         scanProgressOpen = false;
       }
     }
     if (backgroundApp) await waitForInteractive(app, controller.signal);
-    // REG-STAGE-PARTIAL-RETRY: a truncated region can report its own
-    // reason (e.g. short-source). Keep it distinct from discovery alone.
-    const backendIncomplete = failures.length > 0;
-    if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
+    entry.waitingForStarts = app.symbols?.functionStartsComplete !== true;
+    if (partialDiscovery || entry.waitingForStarts) failures.push('function-discovery-incomplete');
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     if (symbolsGeneration !== symbolsGenerationOf(app)) {
@@ -727,9 +749,9 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     }
     const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS, autoWasm:initialOptions.autoWasm === true },
       initialOptions.autoWasm ? scanOrderOps : null);
-    if (backendIncomplete && !merged.unsupported && !merged.callsCapped && !merged.refsCapped) {
-      merged.completeness.backendIncomplete = true;
-    }
+    // One failed section out of eight must invalidate both caches, even
+    // when a different section exhausted its edge allowance (#5312).
+    if (backendIncomplete) merged.completeness.backendIncomplete = true;
     const program = new ProgramIndex(merged, app.symbols, primary);
     const stats = statsFor(program, counts, scannedRefs, entry.producerOptions, dataRangeUniverse.complete);
     Object.defineProperty(program, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
@@ -739,14 +761,12 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
     });
     Object.defineProperty(merged, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
-    // Permanent caps stay cached, but transient producer failures must not
-    // pin: the next caller retries and can upgrade to complete (#5312).
-    entry.retryableIncomplete = program?.completeness?.complete === false
-      && program?.unsupported !== true && program?.refsCapped !== true && program?.callsCapped !== true;
-    if ((discovery?.attempted === true || discovery?.byteDeferred === true) && discovery.complete === false && discovery.discoveryKey
-        && failures.length === 1 && failures[0] === 'function-discovery-incomplete'
-        && program.completeness?.reasons?.length === 1 && !program.unsupported
-        && !program.callsCapped && !program.refsCapped && scans.length === regions.length) {
+    const discoveryOnly = failures.length === 1 && failures[0] === 'function-discovery-incomplete'
+      && program.completeness.reasons.length === 1 && !program.unsupported
+      && !program.callsCapped && !program.refsCapped && scans.length === regions.length;
+    entry.retryableIncomplete = backendIncomplete || discoveryOnly;
+    if (discoveryOnly && (discovery?.attempted === true || discovery?.byteDeferred === true)
+        && discovery.complete === false && discovery.discoveryKey) {
       DISCOVERY_ONLY_GRAPHS.set(program, {
         appId:sourceObjectId(app), mapKey:cacheKey, symbols:app.symbols, discovery, discoveryKey:discovery.discoveryKey,
         ranges, complete:dataRangeUniverse.complete,
@@ -968,7 +988,9 @@ export function installSharedAppArtifacts(app) {
     if (rawOptions?.cachedOnly === true) return Promise.resolve(current ? cachedProgram : null);
     if (current && cachedProgram.globalReferenceStats && cachedProgram.completeness?.complete === true) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
-    if (!entry) {
+    // REG-GRAPH-RETRY-LIMITS: confirming the existing starts can leave
+    // gen unchanged. A cached budget stop must not pin stale discovery.
+    if (!entry || (entry.settled && entry.waitingForStarts && app.symbols?.functionStartsComplete === true)) {
       entry = createProgramEntry(app, key, regions, architecture, options);
       // Same producer-start race as ensureStrings (#5816): invalidate a
       // zero-waiter entry whose consumer aborted during producer start.
