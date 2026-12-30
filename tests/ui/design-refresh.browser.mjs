@@ -85,6 +85,70 @@ if (!pw) {
         assert.match(titles[1], /関数/);
         assert.match(titles[2], /Function/);
       });
+      await check('a map that temporarily becomes empty clears the stationary tooltip', async () => {
+        const snapshots = await review.evaluate(async () => {
+          const { createFileMap } = await import('/js/ui/file-map.js');
+          let starts = [0n];
+          let region = { vmAddr:0n, size:100n };
+          const map = createFileMap({
+            starts: () => starts,
+            region: () => region,
+            nameAt: () => 'Synthetic region',
+            currentFunction: () => null,
+            bookmarks: () => [],
+            open: () => {},
+          });
+          map.root.style.cssText = 'display:block!important;position:fixed;width:160px;height:12px;left:0;top:0';
+          document.body.append(map.root);
+          const snapshot = () => [map.root.title, map.root.dataset.location ?? ''];
+          const hover = () => {
+            const box = map.root.getBoundingClientRect();
+            map.root.dispatchEvent(new MouseEvent('pointermove', { clientX:box.left + box.width / 2 }));
+            return snapshot();
+          };
+          try {
+            map.setVisible(true);
+            const initial = hover();
+            map.draw();
+            const unchanged = snapshot();
+            starts = [];
+            map.draw();
+            const empty = snapshot();
+            starts = [0n];
+            map.draw();
+            const restored = hover();
+            starts = [100n];
+            map.draw();
+            const allGap = snapshot();
+            starts = [0n];
+            map.draw();
+            hover();
+            region = { vmAddr:0n, size:0n };
+            map.draw();
+            const zeroArea = snapshot();
+            region = { vmAddr:0n, size:100n };
+            map.draw();
+            hover();
+            region = null;
+            map.draw();
+            return [initial, unchanged, empty, restored, allGap, zeroArea, snapshot()];
+          } finally {
+            map.destroy();
+          }
+        });
+        const [initial, unchanged, empty, restored, allGap, zeroArea, missing] = snapshots;
+        assert.match(initial[0], /Synthetic region/);
+        assert.ok(initial[1]);
+        assert.deepEqual(unchanged, initial);
+        assert.doesNotMatch(empty[0], /Synthetic region/);
+        assert.equal(empty[1], '');
+        assert.match(restored[0], /Synthetic region/);
+        assert.ok(restored[1]);
+        for (const snapshot of [allGap, zeroArea, missing]) {
+          assert.doesNotMatch(snapshot[0], /Synthetic region/);
+          assert.equal(snapshot[1], '');
+        }
+      });
       await check('#10172: legacy code scrolls the sheet and short workspace code leaves it still', async () => {
         const positions = await review.evaluate(async () => {
           const { createDecompilerProvenanceView } = await import('/js/ui/decompiler-provenance.js');

@@ -106,6 +106,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const list = starts();
     if (!context || !area || area.vmAddr == null || !list?.length) {
       columns = null;
+      clearLocation();
       if (context) context.clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
@@ -132,11 +133,13 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     context.fillRect(0, 0, width, height);
     let currentX = -1;
     let currentWidth = 0;
+    let hasVisibleColumn = false;
     for (let x = 0; x < width;) {
       const index = columns[x];
       let end = x + 1;
       while (end < width && columns[end] === index) end++;
       if (index >= 0) {
+        hasVisibleColumn = true;
         const start = list[index];
         const name = nameAt(start);
         context.fillStyle = COLORS[name && !/^(?:sub|loc|func?)_[0-9a-f]+$/i.test(name) ? 'named' : 'unnamed'][index & 1];
@@ -145,6 +148,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       }
       x = end;
     }
+    if (!hasVisibleColumn) clearLocation();
     const xOf = (address) => (address >= from && address < from + size ? Number(((address - from) * BigInt(width)) / size) : -1);
     if (current != null && currentX < 0) currentX = xOf(current);
     if (currentX >= 0) {
