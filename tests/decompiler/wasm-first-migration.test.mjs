@@ -1262,7 +1262,7 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   });
   const linked = run([section]);
   assert.match(linked.pseudocode, /sub_100004100\(7, a2\)/);
-  assert.ok(linked.lossReasons.includes('unknown-call-arguments'));
+  assert.ok(!linked.lossReasons.includes('unknown-call-arguments'));
   assert.equal(reads, 0);
   const noProof = result => assert.match(result.pseudocode, /sub_100004100\(7\)/);
   noProof(run([{ ...section, exec: false }]));
@@ -1302,11 +1302,13 @@ test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forward
     code[far] = 0xd65f03c0;
     const mapped = run();
     assert.match(mapped.pseudocode, /sub_100004100\(7, a2\)/);
-    assert.ok(mapped.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(!mapped.lossReasons.includes('unknown-call-arguments'));
     assert.match(run((far - 64) * 4).pseudocode, /sub_100004100\(7\)/);
     // A reachable load above entry SP invalidates the register-only proof.
     code.set([0xf94003e0, 0xd65f03c0], far);
-    assert.match(run().pseudocode, /sub_100004100\(7\)/);
+    const spLoad = run();
+    assert.match(spLoad.pseudocode, /sub_100004100\(7\)/);
+    assert.ok(spLoad.lossReasons.includes('unknown-call-arguments'));
   }
 });
 
