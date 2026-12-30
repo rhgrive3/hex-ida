@@ -1954,3 +1954,22 @@ test('REG-TEMPLATE-LIST: nested types and literal arguments consume the entire s
     assert.equal(sanitizeSymbolName('Buffer<' + arg + '>::size'), null, arg);
   }
 });
+
+test('REG-TEMPLATE-IDENTITY: converted names include the address and preserve the display label', async () => {
+  const {notes,opts,adapter} = queryAliasFixture();
+  const {sanitizePrimaryName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const name of ['Buffer<A,B>::size','Buffer<int, 16>::size','Buffer< ns::Box<int,\t16> , true >::size']) {
+    notes.setName(opts.addr,name);
+    notes.setName(0x20000n,'Buffer_A_B___size');
+    const code = (await adapter.decompile(null,opts.addr,{})).value.pseudocode;
+    assert.match(code,/ Buffer_\w*10000\w*size\(/,code);
+    assert.doesNotMatch(code,/ Buffer_A_B___size\(/);
+    const display = (await adapter.decompile(null,opts.addr,{globalDataDisplay:true})).value.pseudocode;
+    assert.ok(display.includes(notes.nameOf(opts.addr)),display);
+    assert.notEqual(sanitizePrimaryName(name,0x10000n),sanitizePrimaryName(name,0x20000n));
+  }
+  assert.equal(sanitizePrimaryName('x'.repeat(119)+'<A,B>',opts.addr),null);
+  for (const arg of ['A, ',' ,B','int, 16 junk','A , , B','A,\nB']) {
+    assert.equal(sanitizePrimaryName('Buffer<'+arg+'>::size',opts.addr),null);
+  }
+});

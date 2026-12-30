@@ -47,7 +47,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, bindCheckpointSource, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -207,10 +207,7 @@ function provenStagedCache(cache, app) {
     strings:restored && completedStringIndex(app.stringIndex),
     callgraph:restored && !!app.program && !partialCallGraph(app.program),
   };
-  if (kept.names && kept.strings && kept.callgraph) {
-    if (cache.stages?.goals?.completed) rememberGoalInputs(app);
-    return cache;
-  }
+  if (kept.names && kept.strings && kept.callgraph) return cache;
   const stages = { ...cache.stages, goals:{ completed:false } };
   for (const id of ['names', 'strings', 'callgraph']) if (!kept[id]) stages[id] = { completed:false };
   return {
@@ -418,10 +415,13 @@ function replayHistory(app, direction) {
   if (!from.length) return false;
   const entry = from[from.length - 1];
   const finish = ok => {
-    // A file switch or a newer edit may have replaced the pending entry.
-    if (from[from.length - 1] !== entry) return false;
+    // REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs): a new
+    // comment above a pending variable Undo stays on Undo. Move only the
+    // committed variable entry, and never repopulate a cleared session.
+    const index = from.lastIndexOf(entry);
+    if (index < 0 || (undo ? app._undoStack : app._redoStack) !== from) return false;
     if (!ok && entry.type === 'var') return false;
-    from.pop();
+    from.splice(index, 1);
     if (!ok) return false;
     if (!undo) {
       entry._seq = app.nextEditSeq();
@@ -437,7 +437,7 @@ function replayHistory(app, direction) {
   try {
     const result = app._applyUndoEntry(entry, direction);
     if (!(result instanceof Promise)) return finish(result);
-    app._historyPending = true;
+    app._historyPending = entry;
     return result.then(finish).finally(() => { app._historyPending = false; });
   } finally {
     app._applyingUndo = false;
@@ -3826,7 +3826,12 @@ export class App {
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
+    // REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs): a new
+    // comment clears earlier redos but must leave an in-flight variable
+    // Redo available to its receipt until that write finishes.
+    const pendingRedo = this._historyPending && this._redoStack.includes(this._historyPending);
     this._redoStack.length = 0;
+    if (pendingRedo) this._redoStack.push(this._historyPending);
     if (this.v6?.typeTx?.redoStack) {
       this.v6.typeTx.redoStack.length = 0;
     }
@@ -4252,7 +4257,9 @@ export class App {
         this.bookmarks.restore(Array.isArray(delta.bookmarks) ? delta.bookmarks : []);
       }
 
-      if (this.patches?.clear) {
+      // REG-PATCH-RESTORE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // skip empty → empty restores, avoiding an unnecessary clear event.
+      if (this.patches?.clear && (this.patches.totalSize !== 0 || delta.patches?.length)) {
         this.patches.clear();
         for (const entry of delta.patches || []) {
           if (entry?.offset == null) continue;
@@ -4292,7 +4299,15 @@ export class App {
       if (resume.lastGoal?.text) {
         this.lastGoal = { text: resume.lastGoal.text };
       }
-      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program);
+      // REG-PATCH-RESTORE: only bind restored goals after the delta's
+      // bytes are known. A changed byte invalidates both old indexes.
+      const restoring = mergeExisting && this._analysisRestore?.restored === true;
+      if (restoring) {
+        bindCheckpointSource(this, this.stringIndex);
+        bindCheckpointSource(this, this.program);
+        goalInputs.delete(this);
+      }
+      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program, restoring ? this : null);
       // A manual index invalidates prior completions even for imports without
       // a summary. An incomplete import alone cannot invalidate a live WASM graph.
       const invalidateGraph = Boolean(this.program && this.program.__hexAutoWasm !== true);
@@ -4520,9 +4535,13 @@ export class App {
       const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
       const stagedAutoAnalysis = stagedCacheForProgram(
         opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
-      const record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
+      let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
+      if (opened && this._analysisRestore.restored) {
+        const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
+        if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
+      }
       const restoreInfo = {
         deltaKey,
         savedCount: record.savedCount,

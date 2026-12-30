@@ -1,6 +1,6 @@
 import { idbRequest, txDone } from './analysis-cache.js';
 import { SymbolIndex } from '../symbols.js';
-import { ProgramIndex } from '../program.js';
+import { ProgramIndex, artifactPatchKey, artifactSourceGeneration, sourceObjectId } from '../program.js';
 import { stableDigest } from '../core/identity/index.js';
 import { DEPLOYMENT_COMMIT } from '../userscript/deployment-identity.generated.js';
 
@@ -147,6 +147,38 @@ function hasLiveTree(autoReport) {
   return !!tree && typeof tree === 'object' && Object.values(tree).some(value => typeof value === 'function');
 }
 
+// REG-PATCH-RESTORE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// strings and graph can be saved separately. A patch at offset 4 must
+// never certify an older unpatched index during a later checkpoint.
+function checkpointPatchKey(app, index) {
+  if (!index || (index.__hexSourceGeneration ?? 1) !== artifactSourceGeneration(app)) return null;
+  const key = artifactPatchKey(app);
+  return key ? stableDigest(key) : '';
+}
+
+const restoredIndexes = new WeakMap();
+function installCheckpoint(app, index, key = '') {
+  restoredIndexes.set(index, {
+    owner:sourceObjectId(app), backend:sourceObjectId(app.backend), file:sourceObjectId(app.store?.get?.('file')),
+    epoch:app.backend?.gen, slice:app.store?.get?.('sliceIndex'), key,
+  });
+  bindCheckpointSource(app, index);
+}
+
+// REG-PATCH-RESTORE (tests/analysis-resume-persistence.test.mjs):
+// the analysis loads before the delta. A saved byte 1 cannot serve byte 2,
+// and matching patches cannot certify a checkpoint after a file switch.
+export function bindCheckpointSource(app, index) {
+  const checkpoint = restoredIndexes.get(index);
+  if (!checkpoint || checkpoint.owner !== sourceObjectId(app) ||
+      checkpoint.backend !== sourceObjectId(app.backend) || checkpoint.epoch !== app.backend?.gen ||
+      checkpoint.file !== sourceObjectId(app.store?.get?.('file')) || checkpoint.slice !== app.store?.get?.('sliceIndex')) return;
+  const key = artifactPatchKey(app);
+  const generation = artifactSourceGeneration(app);
+  const matches = checkpoint.key === (key ? stableDigest(key) : '');
+  Object.defineProperty(index, '__hexSourceGeneration', {value:matches ? generation : 0, configurable:true});
+}
+
 export function captureAppAnalysisState(app, fields = null) {
   const wanted = fields == null ? null : new Set(fields);
   const has = (name) => wanted == null || wanted.has(name);
@@ -154,13 +186,17 @@ export function captureAppAnalysisState(app, fields = null) {
   if (has('symbols')) out.symbols = captureSymbols(app);
   if (has('strings')) {
     out[STRING_INDEX_KEY] = app?.stringIndex ?? null;
+    out.stringPatchKey = checkpointPatchKey(app, app?.stringIndex);
     // The tag on the rows is not enumerable. Without it a restored index of the
     // engine was scanned again when Strings was opened.
     out[STRING_ENGINE_KEY] = app?.stringIndex?.__hexAutoWasm === true;
   }
   if (has('programScan') || has('programKey')) {
     const unread = noProgramRegionsRead(app?.programScan);
-    if (has('programScan')) out.programScan = unread ? null : captureProgramScan(app);
+    if (has('programScan')) {
+      out.programScan = unread ? null : captureProgramScan(app);
+      out.programPatchKey = checkpointPatchKey(app, app?.program);
+    }
     if (has('programKey')) out.programKey = unread ? null : app?.programKey ?? null;
   }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
@@ -302,13 +338,17 @@ export function applyAppAnalysisState(app, snapshot) {
   }
   if (Object.prototype.hasOwnProperty.call(prepared, 'stringIndex')) {
     app.stringIndex = prepared.stringIndex;
-    if (Array.isArray(app.stringIndex)) Object.defineProperty(app.stringIndex, '__hexAutoWasm', { value:prepared.stringIndexEngine === true, configurable:true });
+    if (Array.isArray(app.stringIndex)) {
+      Object.defineProperty(app.stringIndex, '__hexAutoWasm', { value:prepared.stringIndexEngine === true, configurable:true });
+      installCheckpoint(app, app.stringIndex, snapshot.stringPatchKey);
+    }
     restored = true;
   }
   if (Object.prototype.hasOwnProperty.call(prepared, 'programScan')) {
     app.programScan = prepared.programScan;
     app.programKey = prepared.programKey;
     app.program = prepared.program;
+    installCheckpoint(app, app.program, snapshot.programPatchKey);
     restored = true;
   }
   if (prepared.shapes) { app.shapes = prepared.shapes; restored = true; }

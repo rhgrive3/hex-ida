@@ -528,3 +528,77 @@ test('REG-IDB-HISTORY: rejected variable Undo and Redo restore pending deltas an
     }
   } finally { wb.dispose(); globalThis.document = prev; }
 });
+
+async function queuedHistoryFixture(t, waitForInitial = true) {
+  const previous = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  t.after(() => { globalThis.document = previous; });
+  const write = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const saved = {snapshots:[],value:null};
+  const idb = {
+    async putDelta(_id,_kind,_key,value) {
+      if (value === 'delete') { started.resolve(); await write.promise; }
+      saved.value = value;
+      return {revision:1};
+    },
+    async replaceStore(_id,snapshot) {
+      saved.snapshots.push(snapshot);
+      saved.value = snapshot.vars['4096:a1'];
+      return {revision:2};
+    },
+  };
+  const notes = new NoteStore('queued-history',[],{idb,enableSync:false});
+  const app = Object.assign(Object.create(App.prototype),{notes,_undoStack:[],_redoStack:[],_undoLimit:20,updateChrome() {}});
+  notes.setVarName(4096n,'a1','fixed');
+  if (waitForInitial) await notes.flush();
+  app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'delete',after:'fixed'});
+  const result = app.undoEdit();
+  await started.promise;
+  return {app,notes,saved,write,result};
+}
+
+test('REG-HISTORY-SNAPSHOT: a queued full save sees the outcome of the pending variable Undo', async t => {
+  for (const success of [false,true]) {
+    const {notes,saved,write,result} = await queuedHistoryFixture(t);
+    const visible = notes.varName(4096n,'a1');
+    const dirty = [...notes._localDirty];
+    assert.equal(notes.save({replace:true}),true);
+    if (success) write.resolve(); else write.reject(new Error('write failed'));
+    assert.equal(await result,success);
+    await notes.flush();
+    const expected = success ? 'delete' : 'fixed';
+    assert.equal(saved.value,expected);
+    assert.equal(notes.varName(4096n,'a1'),expected);
+    assert.equal(saved.snapshots.length,1);
+    assert.equal(visible,'fixed');
+    assert.deepEqual(dirty,[]);
+  }
+});
+
+test('REG-HISTORY-SNAPSHOT: a rejected Undo cannot resurrect an earlier committed delta', async t => {
+  const {notes,saved,write,result} = await queuedHistoryFixture(t,false);
+  write.reject(new Error('write failed'));
+  assert.equal(await result,false);
+  await notes.flush();
+  assert.equal(saved.value,'fixed');
+  assert.equal(notes.varName(4096n,'a1'),'fixed');
+  assert.equal(notes._localDirty.size,0);
+  assert.equal(notes.dirty,false);
+});
+
+test('REG-HISTORY-ORDER: newer comments do not strand a committed variable Undo', async t => {
+  const {app,notes,write,result} = await queuedHistoryFixture(t);
+  app.recordUndo({type:'comment',addr:4096n,before:'',after:'new'});
+  write.resolve();
+  assert.equal(await result,true);
+  assert.equal(notes.varName(4096n,'a1'),'delete');
+  assert.deepEqual(app._undoStack.map(entry => entry.type),['comment']);
+  assert.deepEqual(app._redoStack.map(entry => entry.type),['var']);
+  const redo = app.redoEdit();
+  app.recordUndo({type:'comment',addr:4096n,before:'new',after:'newer'});
+  assert.equal(await redo,true);
+  assert.equal(notes.varName(4096n,'a1'),'fixed');
+  assert.deepEqual(app._undoStack.map(entry => entry.type),['comment','comment','var']);
+  assert.equal(app.canRedoEdit(),false);
+});

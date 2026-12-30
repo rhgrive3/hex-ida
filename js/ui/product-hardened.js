@@ -166,14 +166,17 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
     ? { ...finish(), displayLimited:true, total } : finish();
 }
 
-export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}, resumeCursor = null, onProgress = null) {
+export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}, resumeCursor = null, onProgress = null, previous = null) {
   const value = [];
   let offset = 0;
   let pages = 0;
   let completeness = 'complete';
   let status = null;
   let lastPage = null;
-  const partial = () => ({ value, completeness:'partial', status:status ?? { canContinue:false }, page:lastPage });
+  let epochReset = false;
+  // REG-CONTINUE-PREFIX (tests/partial-reason.test.mjs): the first
+  // response at the same (0,1,1) must keep the visible verified row.
+  const partial = () => previous ?? { value, completeness:'partial', status:status ?? { canContinue:false }, page:lastPage };
   while (true) {
     if (pages >= MAX_CANONICAL_PAGES || value.length >= MAX_CANONICAL_ITEMS) {
       return { ...partial(), displayLimited:completeness === 'complete' };
@@ -228,11 +231,19 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     }
     // REG-CURSOR-STALLED (tests/partial-reason.test.mjs): a repeated
     // (0,1,1) or missing cursor cannot replace a verified continuable batch.
-    if (!offset && lastPage && !advanced && result.completeness === 'partial' &&
-        result.status?.canContinue && !result.status.epochReset) return partial();
+    if (!offset && (previous || lastPage) && !result.status?.epochReset) {
+      const terminal = !standalone && (result.completeness === 'complete' ||
+        (result.completeness === 'partial' && result.status?.canContinue === false));
+      if (!terminal && !advanced) return partial();
+    }
+    previous = null;
     if (!offset) value.length = 0;
     value.push(...rows.slice(0, MAX_CANONICAL_ITEMS - value.length));
     status = !offset && result.completeness === 'complete' ? result.status ?? null : pageStatus(status, result.status);
+    // REG-RESET-NOTICE (tests/partial-reason.test.mjs): true on page
+    // one, false on page two still explains why the old cursor was lost.
+    epochReset ||= result.status?.epochReset === true;
+    if (epochReset) status = {...status, epochReset:true};
     // REG-STANDALONE-STATUS (tests/partial-reason.test.mjs): a missing
     // page still carries 2/5 regions and budget-exhausted. Only a valid
     // scan cursor can enable continuation, independent of page metadata.
@@ -1289,7 +1300,7 @@ function runAutomaticAnalysis(app, router) {
   return app.openOverview({ onReport: refresh, onPartialClose: refresh });
 }
 
-function renderCanonicalStrings(app, router, route, meta, queries) {
+export function renderCanonicalStrings(app, router, route, meta, queries) {
   const s = screen(text('索引', 'Explorer'), { id:'explorer' });
   s.root.dataset.scope = 'strings';
   const controls = h('div', 'ui-explorer-controls');
@@ -1331,6 +1342,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   };
 
   let partialRow = null;
+  let visibleResult = null;
   const run = async (continueFrom = null) => {
     if (disposed || signalOf(meta)?.aborted) return;
     queryController?.abort('query-replaced');
@@ -1382,14 +1394,18 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       row.replaceChildren(bar);
       if (!virtual) host.replaceChildren(row);
     } else {
+      visibleResult = null;
       virtual?.dispose(); virtual = null;
       host.replaceChildren(scanStatus(loadingState(text('文字列を検索しています…', 'Searching string artifact…'))));
     }
     try {
       const loadOpts = continueFrom ? { signal, continueScan:true } : { signal };
-      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts, continueFrom?.cursor, onProgress));
+      const previous = continueFrom ? visibleResult : null;
+      const result = await withCurrentSnapshot(queries, signal, (snapshot) =>
+        loadCanonicalStrings(queries, snapshot, filter, loadOpts, continueFrom?.cursor, onProgress, previous));
       if (disposed || signal.aborted) return;
-      if (virtual) {
+      visibleResult = result;
+      if (virtual && result !== previous) {
         pendingVirtualState ??= virtual.getState();
         virtual.dispose();
         virtual = null;
@@ -1433,6 +1449,14 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           } : {}),
         })));
       };
+      // REG-CONTINUE-PREFIX: a stalled first click at (0,1,1) needs
+      // a live retry action, without disposing the verified table.
+      if (virtual && result === previous) {
+        const next = buildPartialNotice();
+        if (counted) partialRow.dataset.resultCount = counted.short;
+        partialRow.replaceChildren(...Array.from(next.children));
+        return;
+      }
       if (!items.length) {
         if (goesOn) { void run(result.status); return; } // still searching: the loading row stays
         if (result.completeness === 'complete') {

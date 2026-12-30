@@ -321,6 +321,7 @@ export class NoteStore {
     this._revCounter = 0;
     this._idbRevision = 0;
     this._idbPendingWrites = 0;
+    this._pendingVarHistory = new Set();
     this._hydrateSeq = 0;
     this._localDirty = new Map();
     this._pingKey = this.id ? `${PREFIX}ping.${this.id}` : null;
@@ -1313,6 +1314,7 @@ export class NoteStore {
         (result) => {
           const cur = this._localDirty.get(dirtyKey);
           if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
+          meta?.commit?.();
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
           this._broadcastSync({
             op: 'delta',
@@ -1444,16 +1446,28 @@ export class NoteStore {
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);
       const dirtySnapshot = new Map(this._localDirty);
+      // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs):
+      // a full save queued behind fixed → delete must include delete only
+      // if that write committed. Preserve edits made after this save request.
+      const history = [...this._pendingVarHistory];
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
       this.dirty = false;
       this.lastMutationSaved = true;
       this._queueIdbWrite(
-        () => this._idb.replaceStore(
-          this.id,
-          { ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot },
-          { replace },
-        ),
+        () => {
+          for (const pending of history) {
+            if (!pending.committed || dirtySnapshot.get(pending.dirtyKey)?.rev > pending.rev) continue;
+            if (pending.value) snapshot.vars[pending.key] = pending.value;
+            else delete snapshot.vars[pending.key];
+            dirtySnapshot.delete(pending.dirtyKey);
+          }
+          return this._idb.replaceStore(
+            this.id,
+            { ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot },
+            { replace },
+          );
+        },
         (result) => {
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
@@ -1640,6 +1654,29 @@ export class NoteStore {
     const dirtyKey = 'vars:' + kk;
     const previousDelta = this._localDirty.get(dirtyKey);
     const wasDirty = this.dirty;
+    // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs): until
+    // delete commits, expose fixed and let any earlier write clear its own
+    // dirty revision. Rejection must never resurrect a committed delta.
+    if (fromHistory && save && !this._transactionDepth && this._useIdb) {
+      const pending = {key:kk, dirtyKey, value:clean, rev:++this._revCounter, committed:false};
+      const commit = () => {
+        pending.committed = true;
+        if (this._localDirty.get(dirtyKey)?.rev > pending.rev) return;
+        this._localDirty.delete(dirtyKey);
+        if (clean) this.vars.set(kk, clean);
+        else this.vars.delete(kk);
+        this._notifyChange('var', {key:kk, value:clean || null});
+      };
+      if (!this._persistDelta('vars', kk, clean || null, {rev:pending.rev, commit})) return false;
+      this._pendingVarHistory.add(pending);
+      this.lastMutationSaved = false;
+      this.dirty = true;
+      return this._idbQueue.then(saved => {
+        this._pendingVarHistory.delete(pending);
+        if (!saved) this.dirty = this._localDirty.size > 0 || (wasDirty && !previousDelta);
+        return saved && pending.committed;
+      });
+    }
     if (clean) this.vars.set(kk, clean);
     else this.vars.delete(kk);
     const meta = this._markLocalDirty('vars', kk, clean || null);
@@ -1649,31 +1686,18 @@ export class NoteStore {
       return true;
     }
     const ok = this._persistDelta('vars', kk, clean || null, meta);
-    const finish = saved => {
-      // REG-IDB-HISTORY / REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs):
-      // rejected Undo of "fixed" restores that spelling and its pending
-      // delta, unless a newer edit has already superseded this revision.
-      if (!saved && fromHistory) {
-        if (this._localDirty.get(dirtyKey)?.rev === meta.rev) {
-          if (prior === undefined) this.vars.delete(kk);
-          else this.vars.set(kk, prior);
-          if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
-          else this._localDirty.delete(dirtyKey);
-          this.dirty = wasDirty || this._localDirty.size > 0;
-        }
-        return false;
-      }
-      this._notifyChange('var', { key: kk, value: clean || null });
-      return saved;
-    };
-    // _persistDelta synchronously enqueues exactly this putDelta. Capture
-    // its receipt now, before another write can replace the queue tail.
-    if (fromHistory && ok && this._useIdb) {
-      this.lastMutationSaved = false;
-      this.dirty = true;
-      return this._idbQueue.then(finish);
+    // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): a
+    // synchronous failure restores fixed and its pending delta for retry.
+    if (!ok && fromHistory) {
+      if (prior === undefined) this.vars.delete(kk);
+      else this.vars.set(kk, prior);
+      if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
+      else this._localDirty.delete(dirtyKey);
+      this.dirty = wasDirty;
+      return false;
     }
-    return finish(ok);
+    this._notifyChange('var', { key: kk, value: clean || null });
+    return ok;
   }
 
   typeOf(func, k) { return this.types.get(key(func) + ':' + k) || null; }

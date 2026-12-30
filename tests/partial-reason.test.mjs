@@ -277,3 +277,29 @@ test('REG-CURSOR-STALLED: only terminal or reset batches may replace rows at the
     assert.equal(result.completeness, mode === 'terminal' ? 'complete' : 'partial');
   }
 });
+
+test('REG-CONTINUE-PREFIX: first Continue keeps verified rows until progress, reset or completion', async () => {
+  const cursor = {regionIndex:0,byteOffset:1,acceptedInRegion:1};
+  const page = {offset:0,limit:200,returned:1,total:null,next:null};
+  const prior = {value:[{text:'verified'}],page,completeness:'partial',status:{cursor,canContinue:true,reason:'budget'}};
+  for (const mode of ['same','missing','backwards','invalid','reset','terminal','forward']) {
+    let calls = 0;
+    const result = await loadCanonicalStrings({async strings() {
+      const terminal = mode === 'terminal' || ++calls > 1;
+      const next = mode === 'missing' ? undefined : {...cursor,byteOffset:mode === 'forward' ? 2 : mode === 'backwards' ? 0 : 1};
+      return {value:[{text:'replacement'}],page:mode === 'invalid' ? {...page,offset:3} : page,
+        completeness:terminal ? 'complete' : 'partial',status:{cursor:next,canContinue:!terminal,epochReset:mode === 'reset'}};
+    }}, {}, {}, {continueScan:true}, cursor, null, prior);
+    if (['same','missing','backwards','invalid'].includes(mode)) assert.equal(result,prior,mode);
+    else assert.deepEqual(result.value,[{text:'replacement'}],mode);
+  }
+});
+
+test('REG-RESET-NOTICE: a second page cannot erase the one-shot cursor reset', async () => {
+  const result = await loadCanonicalStrings({async strings(_s,_q,{offset}) {
+    return {value:[{text:'row-'+offset}],completeness:'complete',status:{epochReset:offset === 0},
+      page:{offset,limit:200,returned:1,total:2,next:offset ? null : 1}};
+  }}, {}, {}, {continueScan:true}, {regionIndex:2});
+  assert.equal(result.value.length,2);
+  assert.equal(result.status.epochReset,true);
+});

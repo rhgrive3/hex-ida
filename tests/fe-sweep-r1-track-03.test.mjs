@@ -1130,3 +1130,37 @@ test('REG-CLAIM-PREFIX: a complete report over the display limit needs a known c
     } finally { view.dispose(); }
   });
 });
+
+test('REG-CONTINUE-PREFIX: repeated and absent first cursors keep the mounted virtual list and retry', async () => {
+  const {renderCanonicalStrings} = await import('../js/ui/product-hardened.js');
+  await withFakeEnv(async ({doc}) => {
+    let calls = 0;
+    const queries = {snapshot:async () => ({}), async strings() {
+      calls++;
+      const done = calls === 4;
+      return {value:[{text:calls === 1 ? 'verified' : done ? 'finished' : 'replacement'}],
+        completeness:done ? 'complete' : 'partial', page:{offset:0,limit:200,returned:1,total:null,next:null},
+        status:{canContinue:!done, scannedRegions:done ? 2 : 1, totalRegions:2,
+          cursor:calls === 3 ? null : {regionIndex:0,byteOffset:1,acceptedInRegion:1}}};
+    }};
+    const app = {store:{get:key => key === 'fileInfo' ? {} : null}};
+    const view = renderCanonicalStrings(app,{navigate() {}},{query:new URLSearchParams()}, {}, queries);
+    doc.body.append(view.root);
+    try {
+      const button = () => waitFor(() => view.root.querySelector('.ui-status-action'), 'missing retry action');
+      let retry = await button();
+      const list = view.root.querySelector('.ui-virtual-list');
+      for (let i=0; i<2; i++) {
+        retry.click();
+        retry = await button();
+        assert.equal(view.root.querySelector('.ui-virtual-list'),list);
+        assert.match(view.root.textContent,/verified/);
+        assert.doesNotMatch(view.root.textContent,/replacement/);
+      }
+      retry.click();
+      await waitFor(() => view.root.textContent.includes('finished'), 'terminal page did not replace verified list');
+      assert.equal(calls,4);
+      assert.equal(list.isConnected,false);
+    } finally { view.dispose(); }
+  });
+});

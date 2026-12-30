@@ -18,6 +18,14 @@ export function sourceObjectId(value) {
   if (id === undefined) { id = `source:${++nextSourceObjectId}`; SOURCE_OBJECT_IDS.set(value, id); }
   return id;
 }
+// REG-PATCH-RESTORE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// clearing an empty PatchSet increments its revision but changes no bytes.
+// Compare the sorted active patches only when their revision changes.
+export function artifactPatchKey(app) {
+  return (app.patches?.list?.() ?? []).map(patch =>
+    String(patch.offset) + ':' + Array.from(patch.after ?? []).join(',')).join('|');
+}
+
 // Epoch and persistent binary ID can temporarily be identical while the
 // backing File/worker is replaced. Keep in-flight AND completed artifact
 // entries scoped to the actual source, even during that transition.
@@ -29,10 +37,20 @@ export function artifactSourceGeneration(app) {
   const patches = sourceObjectId(app.patches);
   const patchVersion = app.patches?.version;
   const prev = ARTIFACT_SOURCES.get(app);
-  if (prev && prev.backend === backend && prev.file === file
-    && prev.backendFile === backendFile && prev.patches === patches && prev.patchVersion === patchVersion) return prev.generation;
-  const generation = (prev?.generation ?? 0) + 1;
-  ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, generation });
+  const sameSource = prev && prev.backend === backend && prev.file === file
+    && prev.backendFile === backendFile && prev.patches === patches;
+  if (sameSource && prev.patchVersion === patchVersion) return prev.generation;
+  const patchKey = typeof app.patches?.listAll === 'function' ? artifactPatchKey(app) : null;
+  if (sameSource && patchKey !== null && patchKey === prev.patchKey) {
+    prev.patchVersion = patchVersion;
+    return prev.generation;
+  }
+  // REG-PATCH-PRELOAD (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // generation 1 is reserved for legacy unpatched rows. A first lookup
+  // after add(4,[0],[1]) cannot certify an unstamped graph or strings.
+  const patched = patchKey !== null ? patchKey !== '' : !!(app.patches?.size || patchVersion);
+  const generation = prev ? prev.generation + 1 : patched ? 2 : 1;
+  ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, patchKey, generation });
   return generation;
 }
 

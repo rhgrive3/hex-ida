@@ -1984,3 +1984,52 @@ for (const preload of [false,true]) test('REG-SEALED-SOURCE: patch after sealed 
   await live.indexStrings();
   assert.deepEqual([strings,graphs],[count+1,count+1]);
 });
+
+async function patchStageFixture(t) {
+  const {PatchSet} = await import('../js/patch.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.patches = new PatchSet();
+  app.stringIndex = Object.assign([{text:'old'}],{__hexAutoWasm:true});
+  app.program = {__hexAutoWasm:true,callCount:0,refCount:0};
+  const cache = normalizeStagedAutoAnalysis({version:2,stages:{
+    names:{completed:true}, strings:{completed:true,count:1},callgraph:{completed:true,autoWasm:true,callCount:0,refCount:0},
+    goals:{completed:true,count:1}},goalCandidatesSummary:[{vaHex:'0x1000',name:'old',score:90}]});
+  cache.analysisIdentity = 'test-version';
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => cache;
+  return {app,cache};
+}
+
+test('REG-PATCH-PRELOAD: a real patch before the first stage lookup invalidates preloaded indexes', async t => {
+  const {app} = await patchStageFixture(t);
+  const reads = [];
+  app.ensureStrings = async () => { reads.push('strings'); return [{text:'fresh'}]; };
+  app.ensureProgram = async () => { reads.push('graph'); return {__hexAutoWasm:true,callCount:0,refCount:0}; };
+  Object.freeze(app);
+  app.patches.add(4n,[0],[1]);
+  const live = app._buildV6AutoProviders(1,0);
+  await live.indexStrings();
+  await live.indexCallGraph();
+  assert.deepEqual(reads,['strings','graph']);
+  for (const stage of ['strings','callgraph','goals']) assert.equal(live.cachedStagedAnalysis.stages[stage].completed,false,stage);
+  assert.deepEqual(live.cachedStagedAnalysis.goalCandidatesSummary,[]);
+});
+
+test('REG-PATCH-RESTORE: empty patches preserve verified stages, changed bytes invalidate the checkpoint', async t => {
+  for (const changed of [false,true]) {
+    const {app,cache} = await patchStageFixture(t);
+    app._deltaReadyEpoch = -1;
+    app._analysisRestore = {epoch:1,sliceIndex:0,restored:true};
+    app.analysisResume = {analysisIdentity:cache.analysisIdentity};
+    const patches = changed ? [{offset:4n,before:[0],after:[1]}] : [];
+    app.deltaSession = {load:async () => ({delta:{patches},resume:{stagedAutoAnalysis:cache}})};
+    const restored = await app.restoreDeltaSession(1,0);
+    assert.ok(restored);
+    assert.equal(app.patches.size,Number(changed));
+    const live = app._buildV6AutoProviders(1,0).cachedStagedAnalysis;
+    for (const stage of ['strings','callgraph','goals']) {
+      assert.equal(live.stages[stage].completed,!changed,stage);
+      assert.equal(restored.record.resume.stagedAutoAnalysis.stages[stage].completed,!changed,stage);
+    }
+  }
+});

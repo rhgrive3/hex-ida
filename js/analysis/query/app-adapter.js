@@ -3160,9 +3160,9 @@ export function createAppAnalysisQueryAdapter(app) {
         if (selectedName === alias) {
           // REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
           // reject 128-byte labels here too, before the bridge truncates them.
-          codeName = sanitizePrimaryName(alias)
-            ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address))
-            ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name)
+          codeName = sanitizePrimaryName(alias, address)
+            ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address), address)
+            ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name, address)
             ?? ('sub_' + address.toString(16));
         }
       }
