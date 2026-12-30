@@ -448,7 +448,9 @@ async function explorerSizes(page) {
   for (const scope of ['functions', 'strings']) {
     await page.evaluate(scope => window.__hexUi.router.navigate('/explorer/' + scope + '?q=example'), scope);
     assert.equal(await page.locator('.ui-search-field').inputValue(), 'example');
-    await page.locator('#ui-explorer-panel-data-tab').click();
+    // REG-SOURCE-LIST-ONE-SELECTION (tests/ui/source-list.browser.mjs): with the
+    // sidebar shown the categories stand there, and the tabs are not repeated.
+    await page.locator('.nt-source [data-scope="data"]').click();
     assert.equal(await page.locator('.ui-search-field').inputValue(), '');
   }
   await page.evaluate(() => {

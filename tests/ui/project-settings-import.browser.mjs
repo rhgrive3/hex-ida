@@ -70,8 +70,10 @@ async function verifyNamedHistory(browser, url, pinChecks = false) {
     },different);
   };
   const show=async()=>{
-    await p.evaluate(()=>window.__hexUi.router.navigate('/advanced'));
-    await p.getByText('Snapshots & edit history',{exact:true}).first().click();
+    // REG-ENTRY-POINTS (tests/ui/entry-points.test.mjs): the project is in the
+    // ⋯ menu of the window only; Advanced used to repeat its three actions.
+    await p.locator('.ui-more-button').click();
+    await p.locator('.menu').getByRole('menuitem',{name:'Snapshots & edit history',exact:true}).click();
   };
   const close=()=>sheet().getByRole('button',{name:'Done',exact:true}).click();
   const edit=async value=>p.evaluate(value=>{
