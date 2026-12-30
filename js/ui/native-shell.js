@@ -134,6 +134,11 @@ export function installNativeShell(app, ui) {
     button.addEventListener('click', press(name));
     return button;
   };
+  const nameButton = (button, label) => {
+    button.querySelector('span').textContent = label;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  };
   let selected = null;
   /** @type {(facts: { mnemonic: string, operands: string }) => string} */
   const instructionText = ({ mnemonic, operands }) => `${mnemonic} ${operands}`.trim();
@@ -175,7 +180,10 @@ export function installNativeShell(app, ui) {
   const showSelected = () => {
     if (shell.dataset.at === 'function') { showFunction(); return; }
     inspector.classList.remove('is-function');
-    for (const button of actions.children) button.hidden = ['assembly', 'flow'].includes(button.dataset.action);
+    for (const button of actions.children) {
+      button.hidden = ['assembly', 'flow'].includes(button.dataset.action);
+      if (button.dataset.action === 'copy') nameButton(button, pick('コピー', 'Copy')); // the function screen calls it otherwise
+    }
     inspector.classList.toggle('is-empty', !selected);
     if (!selected) {
       insName.textContent = '';
@@ -268,10 +276,7 @@ export function installNativeShell(app, ui) {
     for (const button of actions.children) {
       const name = button.dataset.action;
       if (name === 'copy') {
-        const label = reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy');
-        button.querySelector('span').textContent = label;
-        button.setAttribute('aria-label', label);
-        button.title = label;
+        nameButton(button, reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy'));
       }
       button.hidden = ['patch', 'comment', 'detail'].includes(name) || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
     }
