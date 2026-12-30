@@ -142,7 +142,7 @@
 .product-ui-ready .evidence-likely { color: var(--ui-likely); }
 .product-ui-ready .evidence-unverified { color: var(--ui-unverified); }
 .product-ui-ready .evidence-contradicted { color: var(--ui-contradicted); }
-.product-ui-ready .ui-evidence-stack { display: grid; gap: 0; min-width: 0; }
+.product-ui-ready .ui-evidence-stack { display: grid; gap: 1px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); overflow: hidden; background: var(--ui-border); }
 
 .product-ui-ready .ui-tabs,
 .product-ui-ready .ui-scope-tabs {
