@@ -28,7 +28,7 @@ page.on('download', async (d) => { const f = `${OUT}/dl-${d.suggestedFilename()}
 let n = 0;
 const shot = async (name) => {
   const base = `${OUT}/${String(n).padStart(2, '0')}-${name}`;
-  await page.screenshot({ path: base + '.png' }).catch(() => {});
+  await page.screenshot({ path: base + '.jpg', type: 'jpeg', quality: 60 }).catch(() => {});
   const text = await page.locator('body').ariaSnapshot({ timeout: 20000 }).catch((e) => 'SNAP ' + e.message);
   fs.writeFileSync(base + '.txt', page.url() + '\n' + text);
 };
@@ -73,6 +73,9 @@ await step('ask-coin-open-first', async () => page.locator('.sheet:not(.parked),
 await step('after-close', async () => { for (let i = 0; i < 2; i++) { await esc(); await page.waitForTimeout(300); } });
 await step('wait-index', async () => { await page.waitForFunction(() => ['done', 'error'].includes(window.__app.getAutoAnalysisState?.()?.staged?.status), null, { timeout: 240000 }); return page.evaluate(() => window.__app.getAutoAnalysisState().staged.status); });
 await step('results', async () => nav('結果'), 1500);
+await step('results-run', async () => { const b = page.locator('[data-screen="results"] .ui-primary-action').filter({ visible: true }); if (await b.count()) await b.first().click(); }, 1500);
+await step('results-wait', async () => { const t = Date.now(); await page.locator('.ui-findings button.ui-list-row').first().waitFor({ timeout: 240000 }); return Date.now() - t; });
+await step('results-scroll', async () => page.locator('.ui-route-host').evaluate((n) => { n.scrollTop = 99999; }));
 await step('results-open-code', async () => { const r = page.locator('.ui-findings button.ui-list-row').first(); await r.click(); await page.waitForTimeout(500); await press('button', /コードを開く/); }, 3000);
 await step('click-line', async () => page.locator('.ui-pseudocode-line:not(.prelude)').nth(6).click(), 1000);
 await step('follow-call', async () => page.locator('.ui-pseudocode-line a, .ui-pseudocode-line [role=link]').filter({ visible: true }).first().click(), 2500);
@@ -104,14 +107,24 @@ await step('patch-open', async () => { const b = page.locator('.nt-ins-action[da
 await step('patch-typed', async () => page.locator('.inline-patch-input').fill('mov w0, #100'), 800);
 await step('patch-enter', async () => page.locator('.inline-patch-input').press('Enter'), 1000);
 await step('patch-enter-2', async () => { const i = page.locator('.inline-patch-input'); if (await i.count()) await i.press('Enter'); await esc(); return page.evaluate(() => window.__app.patches.listAll().map((p) => [p.addr.toString(16), p.text])); }, 1000);
+await step('patch-undo', async () => { await esc(); await page.keyboard.press('Control+z'); return page.evaluate(() => window.__app.patches.size); });
+await step('patch-redo', async () => { await page.keyboard.press('Control+y'); return page.evaluate(() => window.__app.patches.size); });
 await step('patch-list', async () => omni('>パッチ'), 1800);
 await step('more-menu', async () => { for (let i = 0; i < 3; i++) await esc(); await press('button', /^その他$/); });
 await step('settings', async () => { await esc(); await page.evaluate(() => window.__hexUi.router.navigate('/settings')); }, 1200);
 await step('learn', async () => page.evaluate(() => window.__hexUi.router.navigate('/learn')), 1200);
 await step('learn-next', async () => { await page.locator('.ui-route-host button.ui-list-row, .ui-route-host .ui-primary-action').filter({ visible: true }).first().click(); await page.waitForTimeout(800); await press('button', /次の章/); }, 1200);
 await step('export-project', async () => omni('>プロジェクト'), 1800);
-await step('export-project-press', async () => page.getByRole('button', { name: /書き出し/ }).filter({ visible: true }).first().click(), 3000);
+await step('patch-export', async () => omni('>書き出し'), 2500);
+await step('ask-hp-again', async () => { for (let i = 0; i < 3; i++) await esc(); await nav('調べる'); const box = page.locator('.ui-route-host').getByRole('textbox').or(page.locator('.ui-route-host').getByRole('searchbox')).filter({ visible: true }).first(); await box.fill('体力を減らす'); await box.press('Enter'); await page.waitForFunction(() => !/解析しています|確認しています|探しています/.test(document.querySelector('.sheet:not(.parked)')?.innerText || ''), null, { timeout: 90000 }); }, 3000);
+await step('side-filter', async () => { for (let i = 0; i < 2; i++) await esc(); await fnUrl('0x100025110', 'pseudocode'); await openSourceList(page); const f = page.getByRole('searchbox', { name: '関数を絞り込む' }).filter({ visible: true }).first(); await f.fill('exp'); await page.waitForTimeout(1200); });
+await step('side-filter-enter', async () => page.getByRole('searchbox', { name: '関数を絞り込む' }).filter({ visible: true }).first().press('Enter'), 2500);
 await step('before-reload', async () => { for (let i = 0; i < 3; i++) await esc(); await fnUrl('0x100025110', 'pseudocode'); }, 4000);
 await step('reload', async () => { await page.reload(); await page.waitForFunction(() => !!window.__app?.store?.get('fileInfo'), null, { timeout: 60000 }); }, 5000);
 await step('reload-20s', async () => { await page.waitForTimeout(20000); return page.evaluate(() => ({ name: window.__app.symbols.nameAt(0x100025110n), patches: window.__app.patches.size, marks: window.__app.bookmarks.count })); });
+// Pictures travel in the log: the artifact host is not reachable for the reviewer.
+const { execFileSync } = await import('node:child_process');
+execFileSync('tar', ['czf', '/tmp/use.tgz', '-C', '/tmp', 'use']);
+const b64 = fs.readFileSync('/tmp/use.tgz').toString('base64');
+for (let i = 0; i < b64.length; i += 4000) console.log('B64 ' + b64.slice(i, i + 4000));
 await browser.close(); server.close();
