@@ -1,23 +1,60 @@
 // @ts-check
-import { autoWasmRequired, isWasmTrapError, recordFallback } from './wasm-telemetry.js';
+import { getHexEngineExports, getHexEngineWasmModule, initHexEngineWasmAsync, invalidateHexEngineInstanceOnTrap } from './hex-engine-wasm.js';
+import { autoWasmRequired, bindLegacyWasmOwner, claimWasmTrap, isRetiredEngine, recordFallback, retireEngine } from './wasm-telemetry.js';
 
-export { autoWasmRequired };
+export { autoWasmRequired, isRetiredEngine, retireEngine };
+
+// REG-WASM-OWNER (tests/wasm-trap-recovery.test.mjs): the pre-train
+// loader publishes module and exports together. Never call the resolving
+// getter when the cache is empty, including after direct invalidation.
+export const legacyWasmLoader = bindLegacyWasmOwner(invalidateHexEngineInstanceOnTrap, () => {
+  if (!getHexEngineWasmModule()) return null;
+  return getHexEngineExports({ _engine: 'wasm' }) || null;
+});
+
+// REG-WASM-STREAM-JOIN (tests/wasm-loader-dedup-and-async.test.mjs):
+// Swift and HexSig must join a pending bridge preload instead of compiling
+// malformed embedded bytes. Standalone scans can use the loader directly.
+// Register here to keep the bridge's re-exports free of circular imports.
+let initializeEngine = initHexEngineWasmAsync;
+export function registerBridgeInitializer(initialize) {
+  initializeEngine = initialize;
+}
+export async function ensureSharedEngineReady(domain) {
+  try {
+    const ex = await initializeEngine();
+    return !!ex && !isRetiredEngine(ex);
+  } catch (error) {
+    recordFallback(domain + ':init_failed', { isWasmTrap: false });
+    return false;
+  }
+}
+
+// REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): a foreground
+// scan or owner query has separate memory. Mark it before init so traps
+// during setup, calls and cleanup cannot evict the parked shared scan.
+const privateEngines = new WeakSet();
+export function createPrivateEngine(module) {
+  const ex = /** @type {any} */ (new WebAssembly.Instance(module).exports);
+  privateEngines.add(ex);
+  return ex;
+}
 
 // REG-WASM-CLEANUP (wasm-loader-dedup-and-async.test.mjs): a JS copy
 // error used to evict a healthy engine, while a reset trap was invisible.
 // The loader already observes trap notifications. Remember the retired
 // exports so finally blocks and multi-phase calls never re-enter them.
-const retired = new WeakSet();
-export function isRetiredEngine(ex) {
-  return retired.has(ex);
-}
-export function recordBridgeFailure(ex, reason, error) {
-  const isWasmTrap = isWasmTrapError(error);
-  if (isWasmTrap) retired.add(ex);
-  recordFallback(reason, { isWasmTrap });
+export function recordBridgeFailure(ex, reason, error, resolvedMemory = undefined) {
+  // A constructor can trap before exports exist. Likewise, a duplicate
+  // report for retired exports must never evict their replacement.
+  const trapped = claimWasmTrap(error) && !!ex && !isRetiredEngine(ex);
+  // REG-WASM-VERIFIER-MEMORY (tests/audit-9993-batch-report.test.mjs):
+  // an ABI trap must retire the checked memory without a second getter call.
+  const trapMemory = trapped ? retireEngine(ex, resolvedMemory) : null;
+  recordFallback(reason, { isWasmTrap: !!trapMemory && !privateEngines.has(ex), trapMemory });
 }
 export function resetScratchSafe(ex, domain) {
-  if (retired.has(ex)) return false;
+  if (isRetiredEngine(ex)) return false;
   try {
     ex.hex_engine_scratch_reset();
     return true;

@@ -5,14 +5,19 @@ namespace core {
 
 namespace {
 
-uint32_t normalize_soft_limit_pages(uint32_t profile_tier, uint32_t soft_limit_bytes) {
+// REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the native
+// desktop default is 256 MiB, but WASM cannot grow past 1,280 pages.
+constexpr uint32_t kWasmMaxPages = HEX_WASM_MAX_MEMORY_BYTES / kWasmPageBytes;
+
+uint32_t normalize_soft_limit_pages(uint32_t profile_tier, uint32_t soft_limit_bytes, bool wasm) {
   const uint32_t effective_bytes =
       (soft_limit_bytes == 0u) ? PageBroker::default_soft_limit_for_profile(profile_tier)
                                : soft_limit_bytes;
   if (effective_bytes < kWasmPageBytes) {
     return 0u;
   }
-  return effective_bytes / kWasmPageBytes;
+  const uint32_t pages = effective_bytes / kWasmPageBytes;
+  return wasm && pages > kWasmMaxPages ? kWasmMaxPages : pages;
 }
 
 bool is_valid_profile_tier(uint32_t profile_tier) {
@@ -68,7 +73,7 @@ HexStatus PageBroker::init_native(uint8_t* backing,
   if (!backing || backing_bytes < kWasmPageBytes || !is_valid_profile_tier(profile_tier)) {
     return HEX_ERR_INVALID_ARG;
   }
-  const uint32_t limit_pages = normalize_soft_limit_pages(profile_tier, soft_limit_bytes);
+  const uint32_t limit_pages = normalize_soft_limit_pages(profile_tier, soft_limit_bytes, false);
   if (limit_pages == 0u) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -114,7 +119,7 @@ HexStatus PageBroker::init_wasm_at(uint32_t min_start_page,
   if (!is_valid_profile_tier(profile_tier)) {
     return HEX_ERR_INVALID_ARG;
   }
-  const uint32_t limit_pages = normalize_soft_limit_pages(profile_tier, soft_limit_bytes);
+  const uint32_t limit_pages = normalize_soft_limit_pages(profile_tier, soft_limit_bytes, true);
   if (limit_pages == 0u) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -142,7 +147,7 @@ HexStatus PageBroker::init_wasm_at(uint32_t min_start_page,
   base_page_ = start_page;
   committed_pages_ = start_page;
   next_page_ = start_page;
-  capacity_pages_ = 65536u;  // 4 GiB wasm32 architectural ceiling
+  capacity_pages_ = kWasmMaxPages;
   grow_count_ = 0u;
   wasm_mode_ = true;
   initialized_ = true;
@@ -158,7 +163,7 @@ HexStatus PageBroker::init_wasm_at(uint32_t min_start_page,
 HexStatus PageBroker::set_profile(uint32_t profile_tier, uint32_t soft_limit_bytes) {
   if (!initialized_) return HEX_ERR_INTERNAL;
   if (!is_valid_profile_tier(profile_tier)) return HEX_ERR_INVALID_ARG;
-  const uint32_t limit_pages = normalize_soft_limit_pages(profile_tier, soft_limit_bytes);
+  const uint32_t limit_pages = normalize_soft_limit_pages(profile_tier, soft_limit_bytes, wasm_mode_);
   if (limit_pages == 0u) return HEX_ERR_INVALID_ARG;
   profile_tier_ = profile_tier;
   soft_limit_pages_ = limit_pages;
@@ -168,7 +173,7 @@ HexStatus PageBroker::set_profile(uint32_t profile_tier, uint32_t soft_limit_byt
 HexStatus PageBroker::set_soft_limit_bytes(uint32_t soft_limit_bytes) {
   if (!initialized_) return HEX_ERR_INTERNAL;
   if (soft_limit_bytes < kWasmPageBytes) return HEX_ERR_INVALID_ARG;
-  soft_limit_pages_ = soft_limit_bytes / kWasmPageBytes;
+  soft_limit_pages_ = normalize_soft_limit_pages(profile_tier_, soft_limit_bytes, wasm_mode_);
   return HEX_OK;
 }
 
