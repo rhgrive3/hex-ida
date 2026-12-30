@@ -546,6 +546,36 @@ if (!pw) {
         }
       });
 
+      if (name === 'phone') await check('REG-WARNING-ORIGINALS: grouped warnings keep original text available on demand', async () => {
+        await page.setViewportSize({ width: 320, height: 568 });
+        const warning = page.locator('#integrity-banner');
+        const messages = Array.from({length:12}, (_, i) => `Ignored Mach-O initializer offset at 0x${(0x10+i).toString(16)} (raw 0x${(0x40+i).toString(16)}): fixture warning`);
+        try {
+          await page.evaluate(warnings => window.__app._renderIntegrityBanner({warnings}), messages);
+          const summary = warning.locator('.integrity-banner-body > summary');
+          await summary.press('Enter');
+          const detail = warning.locator('.integrity-banner-detail');
+          const grouped = detail.locator(':scope > p');
+          assert.equal(await grouped.count(), 2, 'title and one grouped warning remain compact');
+          assert.match(await grouped.last().innerText(), /11 件あります/);
+          const originals = detail.locator('.integrity-banner-originals');
+          const toggle = originals.locator(':scope > summary');
+          const raw = originals.locator('pre');
+          assert.ok(await raw.isHidden(), 'original warnings are collapsed by default');
+          await toggle.press('Enter');
+          assert.ok(await raw.isVisible());
+          assert.equal(await raw.textContent(), messages.join('\n'));
+          assert.ok(await toggle.evaluate(n => document.activeElement === n), 'native disclosure keeps keyboard focus');
+          assert.ok(await detail.evaluate(n => n.clientHeight <= innerHeight * 0.31 && n.scrollHeight > n.clientHeight && n.scrollWidth <= n.clientWidth + 1), 'originals scroll inside the existing bounded disclosure');
+          await toggle.press('Space');
+          assert.ok(await raw.isHidden());
+          assert.ok(await grouped.last().isVisible());
+        } finally {
+          await page.evaluate(() => window.__app._renderIntegrityBanner(null));
+          await page.setViewportSize({ width, height });
+        }
+      });
+
       await check(`${name}: REG-UI-10172-PATCH: a change has a single preview`, async () => {
         await page.evaluate(async fn => {
           const { showPatchEditor } = await import('/js/tools.js');
