@@ -5474,7 +5474,7 @@ export class App {
       /* end の証明はしない。局所的な境界（証明済み end か同一領域内の次開始）
          で締めた解析窓として返し、complete:false で未証明を正直に伝える。 */
       const loaderWindow=this.symbols?.functionAnalysisWindow?.(fn.start)??null;
-      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??null;
+      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??this.symbols?.largeFunctionWindowBound?.(fn.start)??null;
       const regionEnd=region.vmAddr+region.size;
       if(windowEnd==null||windowEnd<=fn.start||windowEnd>regionEnd)return {ok:false,reason:'function-end-unproven',function:fn,region};
       if(loaderWindow){

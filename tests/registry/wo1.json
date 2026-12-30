@@ -748,6 +748,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_large_function_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_status2_memory_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
