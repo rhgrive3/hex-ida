@@ -1,6 +1,6 @@
 // @ts-check
 import { countUtf8Bytes } from '../core/utf8.js';
-import { placeReferencesWasm, poolLengthsWasm, textsAtWasm } from './evidence-strings-wasm.js';
+import { placeReferencesWasm, poolLengthsWasm, textsAtWasm, wordsWasm } from './evidence-strings-wasm.js';
 
 /*
  * The texts that the program uses, for ranking and evidence.
@@ -147,6 +147,10 @@ export function poolLengths(rows, uses) {
       inner ||= starts.has(stop);
     }
     if (!inner || links.size < 2) for (const i of own) out[i] = 0;
+    // One address with several lengths: all of its users have the shortest text.
+    const least = new Map();
+    for (const i of own) if (out[i]) least.set(uses[i].target, Math.min(out[i], least.get(uses[i].target) ?? out[i]));
+    for (const i of own) if (out[i]) out[i] = least.get(uses[i].target);
   }
   return out;
 }
@@ -188,6 +192,9 @@ function textAt({ address, length, first, loaded, last, odd, unit, code, window 
 
 /** @param {Place[]} places */
 export const textsAt = places => places.map(textAt);
+
+/** Which of these bytes are a text of at least two characters. @param {Uint8Array[]} texts */
+export const words = texts => texts.map(text => characters(text) >= 2);
 
 const show = (encoding, bytes) => new TextDecoder(encoding, { ignoreBOM:true }).decode(bytes).replace(/[\t\r\n]/g, c => ESCAPES[c]);
 
@@ -301,12 +308,12 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
     uses = uses.filter(({ run }) => total.get(run) <= USES);
     uses.sort((a, b) => (a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
     const code = await bytesAt(readOrNone, check, uses);
-    const words = uses.map((use, i) => {
+    const calls = uses.map((use, i) => {
       const bytes = new Uint8Array(CODE);
       bytes.set(code[i] ?? []);
       return { target:use.target, code:new Uint32Array(bytes.buffer) };
     });
-    const lengths = (automatic ? poolLengthsWasm : poolLengths)(runs, words);
+    const lengths = (automatic ? poolLengthsWasm : poolLengths)(runs, calls);
     const pools = new Map();                             // run: its texts as start, length
     uses.forEach(({ run, target }, i) => {
       if (!lengths[i]) return;
@@ -315,12 +322,14 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
       pools.get(run).set(start + ':' + lengths[i], [start, lengths[i]]);
     });
     const texts = await bytesAt(readOrNone, check, [...pools.keys()].map(run => ({ address:run.address, size:run.length })));
-    [...pools].forEach(([run, parts], k) => {
+    const own = [...pools].flatMap(([run, parts], k) => {
       const bytes = texts[k];
-      if (bytes?.length !== run.length) return;
-      out.set(run.index, [...parts.values()].map(([start, size]) => [start, bytes.subarray(start, start + size)])
-        .filter(([, own]) => characters(own) >= 2).map(([start, own]) => part(run, start, own)));
+      if (bytes?.length !== run.length) return [];
+      out.set(run.index, []);
+      return [...parts.values()].map(([start, size]) => ({ run, start, bytes:bytes.subarray(start, start + size) }));
     });
+    const good = (automatic ? wordsWasm : words)(own.map(text => text.bytes));
+    own.forEach(({ run, start, bytes }, i) => { if (good[i]) out.get(run.index).push(part(run, start, bytes)); });
   }
 
   const single = used.filter(entry => !out.has(entry.index));
@@ -344,7 +353,9 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
     });
   }
   // The code takes the address of the first cell and picks one by number, so
-  // each string of a table belongs to that address (`oneOf`). The index has cut
+  // each string of a table belongs to that address and to no other (`oneOf`):
+  // code that points at the second cell does not use the first, although that
+  // text is longer than the eight bytes between them. The index has cut
   // the same bytes at the borders of the cells: those rows are parts of these.
   for (const [start, { index, row, cells }] of tables) {
     const end = start + BigInt(cells.length * 16);

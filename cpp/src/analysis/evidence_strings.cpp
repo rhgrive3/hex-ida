@@ -281,6 +281,16 @@ int32_t pools(B* data, U total, U n, U m) {
       linked = use.target;
     }
     if (links < 2 || !inner) for (U k = from; k < to; ++k) uses[k].length = 0;
+    // REG-EVIDENCE-SHORTEST (tests/evidence-strings.test.mjs): one function
+    // passes "gameScore", another its first four bytes. A reference has an
+    // address only, so both would cite "gameScore". The shortest text is what
+    // all users of the address have.
+    for (U k = from; k < to;) {
+      U least = 0, stop = k;
+      for (; stop < to && uses[stop].target == uses[k].target; ++stop)
+        if (uses[stop].length && (!least || uses[stop].length < least)) least = uses[stop].length;
+      for (; k < stop; ++k) if (uses[k].length) uses[k].length = least;
+    }
     // A use without a length keeps 0. Where its text ends is not known, and an
     // end at the next used address gave "serialization_failedsrc/lib.rs".
     from = to;
@@ -288,13 +298,31 @@ int32_t pools(B* data, U total, U n, U m) {
   return from == m ? int32_t(n) : -1;
 }
 
+// n lengths, then from the next multiple of eight on the m bytes of the texts.
+// A length becomes 0 where the bytes are not a text of at least two characters.
+int32_t words(B* data, U total, U n, U m) {
+  const V head = (V(n) * 4 + 7) & ~V(7);
+  if (head + m != total) return -1;
+  auto* lengths = reinterpret_cast<U*>(data);
+  const B* text = data + head;
+  U left = m;
+  for (U i = 0; i < n; ++i) {
+    const U length = lengths[i];
+    if (length > left) return -1;
+    if (characters(text, length) < 2) lengths[i] = 0;
+    text += length; left -= length;
+  }
+  return left ? -1 : int32_t(n);
+}
+
 }  // namespace
 
 // op 0: place the references in the rows. op 1: the text at each referenced
-// place. op 2: the strings of pools without end marks. See js/analysis/evidence-strings.js, which holds the same rules for
-// the JavaScript mode. -1: invalid input.
+// place. op 2: the strings of pools without end marks. op 3: which bytes are a
+// text. See js/analysis/evidence-strings.js, which holds the same rules for the JavaScript mode. -1: invalid input.
 extern "C" HEX_WASM_EXPORT("hex_evidence_strings")
 int32_t hex_evidence_strings(uint8_t* data, uint32_t total, uint32_t op, uint32_t n, uint32_t m) {
   if (!valid_block(data, total) || !n || n > 0x7fffffffu) return -1;
-  return op == 0 ? place(data, total, n, m) : op == 1 ? texts(data, total, n, m) : op == 2 ? pools(data, total, n, m) : -1;
+  return op == 0 ? place(data, total, n, m) : op == 1 ? texts(data, total, n, m) : op == 2 ? pools(data, total, n, m)
+    : op == 3 ? words(data, total, n, m) : -1;
 }

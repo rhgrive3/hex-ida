@@ -59,6 +59,14 @@ int main() {
   uint64_t odd[8] = {};
   assert(hex_evidence_strings(reinterpret_cast<uint8_t*>(odd) + 1, 48, 0, 1, 0) == -1);
   assert(hex_evidence_strings(nullptr, 48, 0, 1, 0) == -1);
+  // Which bytes are a text: two characters, one, a cut one. The lengths must cover the bytes.
+  std::vector<uint8_t> some(16);
+  for (const uint8_t b : {0x61, 0x62, 0xe6, 0xb0, 0xb4, 0x61, 0xe6}) some.push_back(b);
+  put(some, 0, 2); put(some, 4, 3); put(some, 8, 2);
+  assert(run(some, 3, 3, 7, &out) == 3 && get(out, 0) == 2 && get(out, 4) == 0 && get(out, 8) == 0);
+  assert(run(some, 3, 3, 6) == -1 && run(some, 3, 2, 7) == -1 && run(some, 3, 0x7fffffff, 7) == -1);
+  put(some, 8, 3);
+  assert(run(some, 3, 3, 7) == -1);
   // Random packets.
   uint32_t seed = 7;
   auto next = [&seed] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };

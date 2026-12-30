@@ -10,8 +10,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileGoal } from '../js/goalc.js';
-import { evidenceStrings, placeReferences, poolLengths, textsAt } from '../js/analysis/evidence-strings.js';
-import { placeReferencesWasm, poolLengthsWasm, textsAtWasm } from '../js/analysis/evidence-strings-wasm.js';
+import { evidenceStrings, placeReferences, poolLengths, textsAt, words } from '../js/analysis/evidence-strings.js';
+import { placeReferencesWasm, poolLengthsWasm, textsAtWasm, wordsWasm } from '../js/analysis/evidence-strings-wasm.js';
 import { InvestigationService } from '../js/analysis/investigation-service.js';
 import { extractCandidateReasons } from '../js/analysis/pinpoint-evidence-store.js';
 import { runAutoBatch } from '../js/core/wasm-auto-batch.js';
@@ -157,6 +157,21 @@ test('REG-EVIDENCE-STRINGS: Rust strings have lengths and no end marks', async (
   assert.equal(await both(input, { arm64:false }), input.rows);
 });
 
+test('REG-EVIDENCE-SHORTEST: an address passed with two lengths has the text that all its users share', async () => {
+  const s = new Section(), pool = s.put('gameScorelevel水\0');
+  for (let i = 0; i < 4; ++i) s.code.push(NOP);
+  for (const [offset, size] of [[0n, 4], [0n, 9], [9n, 5], [14n, 3]]) { s.use(pool + offset, 0, ADD_X1); s.code.push(movz(2, size), BL, NOP, NOP, NOP, NOP); }
+  const rows = await both(s.build());
+  assert.deepEqual(rows.map(r => [r.text, r.addr - pool]), [['game', 0n], ['level', 9n]], 'a single character is no evidence');
+});
+
+test('REG-EVIDENCE-STRINGS: engine and JavaScript mode agree on which bytes are a text', () => {
+  const some = [utf8('水'), utf8('スコア'), utf8('ab'), utf8('a'), Uint8Array.of(), Uint8Array.of(0x61, 0xe3, 0x82), Uint8Array.of(0x61, 7, 0x61), utf8('a\n')];
+  assert.deepEqual(words(some), [false, true, true, false, false, false, false, true]);
+  const many = Array.from({ length:70000 }, (_, i) => some[i % some.length]), wide = Array.from({ length:12 }, () => new Uint8Array(500000).fill(0x61));
+  for (const list of [some, many, wide, []]) assert.deepEqual(wordsWasm(list), words(list));
+});
+
 test('REG-EVIDENCE-STRINGS: engine and JavaScript mode agree on random uses of runs', () => {
   let seed = 5, known = 0;
   const next = n => (seed = Math.imul(seed ^ seed >>> 13, 0x5bd1e995) + 11 >>> 0) % n;
@@ -254,7 +269,7 @@ test('REG-EVIDENCE-STRINGS: a stopped request, a missing engine and a full packe
   for (let i = 0; i < size; ++i) large.use(large.align(4).put('?', 'score\0\0') + 1n);
   const short = large.build(), started = await evidenceStrings({ ...short, automatic:true });
   assert.ok(started.length === size && started.every(row => row.text === 'score'));
-  for (const [op, n, m] of [[0, 1e6, 0], [1, 1, 8], [1, 2, 256], [2, 1, 64], [2, 1e6, 0], [2, 0, 1], [3, 1, 0], [0, 0, 1]]) {
+  for (const [op, n, m] of [[0, 1e6, 0], [1, 1, 8], [1, 2, 256], [2, 1, 64], [2, 1e6, 0], [2, 0, 1], [3, 1, 0], [3, 1, 4088], [3, 2000, 0], [4, 1, 0], [0, 0, 1]]) {
     assert.equal(runAutoBatch('test', 'hex_evidence_strings', 4096, (run, buffer, ptr) => {
       new Uint8Array(buffer, ptr, 4096).fill(0xff);
       return run(ptr, 4096, op, n, m);
@@ -291,16 +306,19 @@ test('REG-EVIDENCE-STRINGS: engine and JavaScript mode agree on random bytes', (
 });
 
 test('REG-EVIDENCE-STRINGS: a question cites the texts of the program in both modes', async () => {
-  const s = new Section(), glued = s.put(floats(1), 'ガチャの確率を表示\0'), table = s.align().put(swiftTable(['gachaBox', 'gachaRate', 'x']));
+  const s = new Section(), glued = s.put(floats(1), 'ガチャの確率を表示\0'), table = s.align().put(swiftTable(['gachaMaximum', 'gachaRate', 'x']));
   s.use(glued + 4n);
   for (let i = 0; i < 15; ++i) s.code.push(op.nop);
   s.use(table);
   for (let i = 0; i < 15; ++i) s.code.push(op.nop);
+  // The second cell alone: eight bytes behind the start of a text of twelve.
+  s.use(table + 8n);
+  for (let i = 0; i < 15; ++i) s.code.push(op.nop);
   const { rows, scan, read, code, region } = s.build();
   const text = { id:'text', segment:'__TEXT', section:'__text', vmAddr:TEXT, size:BigInt(code.length), exec:true, fileOffset:0n };
   const regions = [text, region];
-  const funcs = BigUint64Array.of(TEXT, TEXT + 64n), start = a => (a >= TEXT + 64n ? TEXT + 64n : a >= TEXT ? TEXT : null);
-  const symbols = { funcs, functionCount:2, gen:1, nameAt:() => null, functionStartAt:start,
+  const funcs = BigUint64Array.of(TEXT, TEXT + 64n, TEXT + 128n), start = a => (a >= TEXT ? TEXT + (a >= TEXT + 128n ? 128n : a >= TEXT + 64n ? 64n : 0n) : null);
+  const symbols = { funcs, functionCount:3, gen:1, nameAt:() => null, functionStartAt:start,
     functionAt:a => (start(a) == null ? null : { start:start(a), end:start(a) + 64n }), functionRange:a => ({ start:start(a), end:start(a) + 64n }) };
   for (const mode of ['auto', 'js']) {
     globalThis.HEX_ENGINE = mode;
@@ -315,10 +333,11 @@ test('REG-EVIDENCE-STRINGS: a question cites the texts of the program in both mo
       service.buildProgram = async () => program;
       service.collectStrings = async () => rows;
       const { ranked, context } = await service.investigate(compileGoal('ガチャ').goal, { budget:{ pinpoint:2 } });
-      const cited = ranked.candidates.flatMap(c => (c.strings ?? []).map(x => `${c.addr === TEXT ? 'a' : 'b'} ${x.text ?? x}`));
-      assert.ok(cited.includes('a ガチャの確率を表示') && cited.includes('b gachaBox') && cited.includes('b gachaRate'), `${mode}: ${cited}`);
+      const cited = ranked.candidates.flatMap(c => (c.strings ?? []).map(x => `${'abc'[Number(c.addr - TEXT) / 64]} ${x.text ?? x}`));
+      assert.ok(cited.includes('a ガチャの確率を表示') && cited.includes('b gachaMaximum') && cited.includes('b gachaRate'), `${mode}: ${cited}`);
+      assert.ok(!cited.some(text => text.startsWith('c ')), `${mode}: ${cited}`);
       const all = JSON.stringify(ranked, (_, v) => (typeof v === 'bigint' ? String(v) : v));
-      assert.doesNotMatch(all, /\?ガチャ|gachaBoxgacha/, mode);
+      assert.doesNotMatch(all, /\?ガチャ|gachaMaximumgacha/, mode);
       assert.equal(context.strings, rows, 'the list of strings is the index');
     } finally { delete globalThis.HEX_ENGINE; }
   }
