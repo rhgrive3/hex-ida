@@ -1002,3 +1002,12 @@ test('main check inputs require successful same-repository main push and intact 
     fs.rmSync(tmp,{recursive:true, force:true});
   }
 });
+
+test('#10273: both native jobs bound package downloads as well as index requests', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/cpp-native-tests.yml', import.meta.url), 'utf8');
+  const setup = workflow.split('run: &native_setup |')[1]?.split('\n\n')[0] ?? '';
+  assert.match(workflow, /run: \*native_setup/);
+  assert.match(setup, /transport=\(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30\)/);
+  for (const phase of ['update','install']) assert.ok(setup.includes('sudo apt-get "${transport[@]}" '+phase));
+  assert.equal(spawnSync('bash',['-n'],{ input:setup }).status,0);
+});
