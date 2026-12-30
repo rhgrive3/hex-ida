@@ -946,6 +946,7 @@
 .product-ui-ready .ui-screen[data-screen="results"] .ui-empty-state .ui-actions { justify-content: flex-start; margin-top: 12px; }
 .product-ui-ready .ui-screen[data-screen="results"] .auto-secondary { border: 0; background: none; }
 .ui-result-jump { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 0 10px; }
+@media (max-width: 743.98px) { .app .ui-screen[data-screen="results"] .ui-result-jump { padding-inline: 16px; } }
 .ui-stack:has(> .nt-split) > :is(.ui-result-jump, .ui-partial-note) { padding: 8px 16px; }
 .product-ui-ready .ui-finding-detail .ui-reason-list { padding-left: 1.3em; display: grid; gap: 10px; }
 .product-ui-ready .ui-finding-detail .ui-reason-list li { font-size: 15px; line-height: 1.7; }

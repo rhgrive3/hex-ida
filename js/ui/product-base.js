@@ -83,7 +83,7 @@ import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { workspaceInferredName, inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -315,6 +315,12 @@ function addressText(value) {
     try { return addrHex(big); } catch { recordFallback('product-base:catch_L283'); }
   }
   return String(value || '—');
+}
+
+/** sub_10044CE34 already is the address; say what the engine read there instead. */
+function callSubtitle(app, addr) {
+  const inferred = isUnnamed(functionName(app, addr)) ? inferredNameAt(app, addr) : null;
+  return inferred ? inferredText(inferred.name) : addressText(addr);
 }
 
 function functionName(app, addr) {
@@ -6062,7 +6068,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (target == null) continue;
           list.append(listRow({
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
-            subtitle: addressText(target),
+            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
@@ -6091,7 +6097,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (target == null) continue;
           list.append(listRow({
             title: functionName(app, target),
-            subtitle: addressText(target),
+            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
           }));
@@ -8047,6 +8053,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const glyph = uiIcon('investigate', { size: 20 });
   if (glyph) form.append(glyph);
   form.append(input, hint, keys, go, results);
+  // REG-SEARCH-ICON (tests/ui/search-icon.test.mjs): on a phone the field is a
+  // 40px button that hides its overflow. Focusing the text scrolled it by 32px,
+  // and the magnifier stayed out of sight until a reload.
+  const showGlyph = () => { if (!form.contains(document.activeElement) && form.scrollLeft) form.scrollLeft = 0; };
+  form.addEventListener('scroll', showGlyph, { passive: true });
+  form.addEventListener('focusout', () => setTimeout(showGlyph, 0));
 
   let dropdownItems = [];
   let dropdownQuery = '';

@@ -268,7 +268,7 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
         app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
         findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
         programAutoWasm:() => false, renderGraph:(_nodes, edges) => h('div', 'graph', 'edges=' + edges.length),
       });
@@ -425,7 +425,7 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
         ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
         findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
         renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => e.to)); return new MockElement(); },
       });
@@ -671,7 +671,7 @@ for (const autoWasm of [false, true]) {
         ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
         findEntryPaths, ja:() => false, functionName:() => 'main',
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
         renderGraph:(_nodes, edges) => { graphs.push(edges); return new MockElement(); },
       });
@@ -765,7 +765,7 @@ for (const autoWasm of [false, true]) {
           ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, emptyState, callGraph,
           tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
           findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
-          safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+          safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
           graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
           renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => [BigInt(e.from), BigInt(e.to)])); return new MockElement(); },
         });
@@ -849,7 +849,7 @@ for (const autoWasm of [false, true]) {
         ...priority, app, content, addr, text:(_ja,en) => en, ja:() => false, h, card, uiButton, loadingState, listRow,
         callGraph, findEntryPaths, functionName:(_app, a) => app.symbols.nameAt(a) ?? '0x' + a.toString(16),
         tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(), renderGraph:() => new MockElement(),
       });
       const publication = ensureCurrentProgram(app, { autoWasm, priority:'background' });

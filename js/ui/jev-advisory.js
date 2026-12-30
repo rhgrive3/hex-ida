@@ -24,7 +24,7 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
   if (!hasAnonFieldMode && !hasFunctionMode) return;
   const actions = list();
   actions.append(tapRow(pick('Jevで候補を再判定（任意）', 'Re-rank candidates with Jev (optional)'), {
-    sub: pick('現在の結果を保ったまま、候補を高速比較します。', 'Compare recovered candidates without overwriting the local result.'),
+    sub: pick('外部のAIサービス Jev で候補の順位を比べ直します。APIキーが必要です。', 'Compares the candidates again with Jev, an external AI service. Needs an API key.'),
     onTap: () => {
       let activeController = null;
       let keyInput;
