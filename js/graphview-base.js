@@ -277,6 +277,8 @@ function saveGraphView(key, view) {
  */
 // REG-UI-FLOW-READ: 75% reduced 12.5px instructions to 9.4px.
 export const GRAPH_READABLE_SCALE = 1;
+// A Flow that fits at 10px text or more opens whole; a smaller one opens at its entry.
+const FLOW_WHOLE_SCALE = 0.8;
 
 function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showReadEntry = false } = {}) {
   const MIN = 0.2, MAX = 3;
@@ -288,6 +290,8 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
   let viewH = 0;
   let workspace = false;
   let autoFit = false;
+  // The view on open, until a zoom, a pan or a button replaces it.
+  let opened = false;
   let scrollLeft = 0;
   let scrollTop = 0;
   const readView = () => {
@@ -320,7 +324,7 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
   };
   const remember = () => {
     drawPosition();
-    if (viewKey && !autoFit) saveGraphView(viewKey, { w: layout.width, h: layout.height, scale, left: scrollLeft, top: scrollTop });
+    if (viewKey && !autoFit && !opened) saveGraphView(viewKey, { w: layout.width, h: layout.height, scale, left: scrollLeft, top: scrollTop });
   };
   const setScroll = (left, top) => {
     if (Number.isFinite(left)) { wrap.scrollLeft = left; scrollLeft = Math.max(0, left); }
@@ -359,6 +363,7 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     const gx = (wrap.scrollLeft + px) / scale;
     const gy = (wrap.scrollTop + py) / scale;
     autoFit = false;
+    opened = false;
     scale = clampZoom(next);
     apply();
     setScroll(gx * scale - px, gy * scale - py);
@@ -396,7 +401,8 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     scheduleFrame();
   };
 
-  const fit = () => {
+  const fit = (chosen = false) => {
+    opened = false;
     pendingZoom = null;
     pendingPanX = 0;
     pendingPanY = 0;
@@ -406,21 +412,35 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     // Recompute a fitted view when the panel changes size or is reopened.
     // Only explicit zoom/pan positions should be restored as fixed pixels.
     autoFit = workspace;
-    if (autoFit && viewKey) savedGraphViews.delete(viewKey);
+    if (autoFit && viewKey) {
+      if (chosen) saveGraphView(viewKey, { w: layout.width, h: layout.height, fit: true });
+      else savedGraphViews.delete(viewKey);
+    }
     scale = workspace ? fitScale(w, h) : Math.max(MIN, fitScale(w, h));
     apply();
     setScroll(Math.max(0, (layout.width * scale - w) / 2), 0);
   };
-  const showEntry = () => {
+  const showEntry = (onOpen = false) => {
     autoFit = false;
+    opened = onOpen;
     const w = viewW || 320;
     const h = viewH || 320;
     scale = GRAPH_READABLE_SCALE;
     apply();
     setScroll(
-      Math.max(0, Math.min((anchor.x + anchor.w / 2) * scale - w / 2, layout.width * scale - w)),
+      // A block wider than the panel starts at its left edge, where its text starts.
+      Math.max(0, Math.min(anchor.w * scale > w ? anchor.x * scale - 12 : (anchor.x + anchor.w / 2) * scale - w / 2, layout.width * scale - w)),
       Math.max(0, Math.min(anchor.y * scale - 12, layout.height * scale - h)),
     );
+  };
+  // REG-UI-FLOW-OPEN-READABLE (tests/ui/ui-light-p1-scroll-omnibox-graph.test.mjs):
+  // a Flow of 100 blocks opened below 20%, where no instruction can be read.
+  // Calls hold only names around one function and still open as a whole.
+  const openView = () => {
+    const readable = !anchor || fitScale(viewW || 320, viewH || 320) >= (workspace ? FLOW_WHOLE_SCALE : GRAPH_READABLE_SCALE);
+    if (readable || (workspace && !showReadEntry)) fit();
+    else showEntry(workspace);
+    opened = workspace;
   };
   const initialView = () => {
     pendingZoom = null;
@@ -428,14 +448,15 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     pendingPanY = 0;
     readView();
     const saved = viewKey ? savedGraphViews.get(viewKey) : null;
-    if (saved && saved.w === layout.width && saved.h === layout.height && Number.isFinite(saved.scale) && saved.scale > 0) {
+    const same = saved && saved.w === layout.width && saved.h === layout.height;
+    if (same && saved.fit) { fit(true); return; }
+    if (same && Number.isFinite(saved.scale) && saved.scale > 0) {
       scale = Math.min(MAX, saved.scale);
       apply();
       setScroll(saved.left, saved.top);
       return;
     }
-    if (workspace || !anchor || fitScale(viewW || 320, viewH || 320) >= GRAPH_READABLE_SCALE) fit();
-    else showEntry();
+    openView();
   };
 
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -460,11 +481,11 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     mk('－', pick('縮小', 'Zoom out'), () => zoomTo(scale - 0.2)),
     pctBtn,
     mk('＋', pick('拡大', 'Zoom in'), () => zoomTo(scale + 0.2)),
-    mk(pick('全体', 'Fit'), pick('全体を画面に収める', 'Fit graph to view'), fit));
-  // Preserve the full overview on open; offer a named, one-tap reading mode
+    mk(pick('全体', 'Fit'), pick('全体を画面に収める', 'Fit graph to view'), () => fit(true)));
+  // A named, one-tap way back to the entry block from anywhere in the graph,
   // rather than requiring users to discover that the percentage is clickable.
   if (anchor && viewKey && showReadEntry) {
-    bar.append(mk(pick('入口を読む', 'Read entry'), pick('先頭ブロックを等倍で読む', 'Read the entry block at 100%'), showEntry));
+    bar.append(mk(pick('入口を読む', 'Read entry'), pick('先頭ブロックを等倍で読む', 'Read the entry block at 100%'), () => showEntry()));
   }
   // REG-UI-FLOW-READ: keep the text at legible scale while showing where
   // the viewport sits in a large graph. The overview lives in the tool row,
@@ -602,6 +623,11 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     e.preventDefault();
   }, wheelOpts);
   wrap.addEventListener('scroll', () => {
+    // Placing the opening view scrolls too; only another position is a pan.
+    if (opened && (Math.abs(wrap.scrollLeft - scrollLeft) > 2 || Math.abs(wrap.scrollTop - scrollTop) > 2)) {
+      opened = false;
+      autoFit = false;
+    }
     scrollLeft = wrap.scrollLeft;
     scrollTop = wrap.scrollTop;
     remember();
@@ -614,7 +640,9 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
       const oldW = viewW, oldH = viewH;
       readView();
       if (!viewW) return; // hidden (e.g. its route is hidden): keep the last view
-      if (autoFit && (oldW !== viewW || oldH !== viewH)) { fit(); return; }
+      const resized = oldW !== viewW || oldH !== viewH;
+      if (opened && resized) { openView(); return; }
+      if (autoFit && resized) { fit(true); return; }
       syncFits();
       /* Shown again after being hidden: a hidden scroller forgets its offset. */
       if (!oldW && (scrollLeft || scrollTop)) {
