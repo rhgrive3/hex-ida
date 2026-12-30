@@ -1024,3 +1024,106 @@ test('REG-T3-SHIFTED-BSS: shifted thin Mach-O read stops at VA 188', async () =>
     assert.equal((await client.request({ t:'readAt', addr:184n, len:4 })).complete,true);
   } finally { client.close(); }
 });
+
+for (const fails of [false,true]) test('REG-T3-LATE-REGISTRATION: real legacy ' + (fails ? 'failure' : 'acknowledgement') + ' after commit', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const { ProductNodeWorker } = await import('../tools/validation/public-benchmark/node-worker.mjs');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const bytes = universal(...[92,91].map(value => machoBytes(new Uint8Array(65536).fill(value))));
+  const file = new File([bytes],'two-slices');
+  const backend = new Backend();
+  const legacy = new ProductNodeWorker(new URL('../js/worker.js',import.meta.url));
+  const platform = new ProductNodeWorker(new URL('../js/platform/worker.js',import.meta.url),{ type:'module' });
+  backend.legacyWorker = legacy;
+  backend.platformWorker = platform;
+  try {
+    await backend.open(file);
+    const regions = fileOffset => [backend.legacyInfo,backend.platformInfo].map(info => ({
+      ...info.slices[0].regions[0], vmAddr:0n, size:65536n, fileOffset,
+    }));
+    // Delay only delivery to the backend. Both workers execute the real
+    // open, remap and read handlers, with normal pending request IDs.
+    const deliver = legacy.onmessage;
+    const holdReply = () => {
+      const held = Promise.withResolvers();
+      legacy.onmessage = event => {
+        if (event.data.t !== 'ok' && event.data.t !== 'err') return deliver(event);
+        legacy.onmessage = deliver;
+        held.resolve(event);
+      };
+      return held.promise;
+    };
+    const staged = holdReply();
+    const opening = backend.open(file);
+    const openReply = await staged;
+    assert.equal(openReply.data.t,'ok');
+    await backend.registerRegions(regions(0x18000n));
+    const raw = name => backend._callTo(name,'readAt',{ addr:0n, len:256, text:false });
+    assert.equal((await raw('legacy')).bytes[104],91);
+    const held = holdReply();
+    const remap = regions(0x4000n);
+    // The platform ignores a null descriptor. Legacy rejects it before
+    // applying the remap, producing an actual error reply to hold.
+    if (fails) remap.unshift(null);
+    const registration = Promise.allSettled([backend.registerRegions(remap)]);
+    const reply = await held;
+    assert.equal(reply.data.t,fails ? 'err' : 'ok');
+    deliver(openReply);
+    await opening;
+    assert.equal((await raw('legacy')).bytes[104],fails ? 91 : 92);
+    assert.equal((await raw('platform')).bytes[104],92);
+    const read = ahead => backend.readAt(0n,ahead ? 65536 : 256,false,{ readAhead:ahead });
+    for (const ahead of [false,true]) await assert.rejects(read(ahead),{ name:'StaleRequestError' });
+    deliver(reply);
+    const [result] = await registration;
+    assert.equal(backend.pending.has(reply.data.id),false);
+    if (fails) {
+      assert.equal(result.status,'rejected');
+      assert.equal(result.reason.message,reply.data.error);
+      for (const ahead of [false,true]) await assert.rejects(read(ahead),{ name:'StaleRequestError' });
+      await backend.registerRegions(regions(0x4000n));
+    } else assert.equal(result.status,'fulfilled');
+    for (const ahead of [false,true]) {
+      const page = await read(ahead);
+      assert.equal(page.bytes[104],92);
+      assert.equal(page.complete,true);
+    }
+  } finally {
+    backend.dispose();
+    await Promise.all([legacy.terminate(),platform.terminate()]);
+  }
+});
+
+for (const section of [true,false]) test('REG-T3-UNMAPPED-BSS: read from VA 182 stops at ' + (section ? '__bss' : 'segment zero-fill') + ' at 188', async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const bytes = machoBytes(new Uint8Array(96)), view = new DataView(bytes.buffer);
+  const u64 = (at,n) => view.setBigUint64(at,BigInt(n),true);
+  u64(56,184); u64(64,8); u64(72,184); u64(80,section ? 8 : 4);
+  if (section) {
+    view.setUint32(20,152,true); view.setUint32(36,152,true); view.setUint32(96,1,true);
+    bytes.set(Buffer.from('__bss'),104); bytes.set(Buffer.from('__DATA'),120);
+    u64(136,188); u64(144,4); view.setUint32(168,1,true);
+  }
+  bytes.set([92,93,94,95,96,97,98,99],192);
+  const client = await workerClient(new URL('../js/platform/worker.js?outside-bss-' + section,import.meta.url));
+  try {
+    const opened = await client.request({ t:'open', file:{ size:bytes.length,
+      read:(off,n) => bytes.slice(Number(off),Number(off)+n) } });
+    const segment = opened.slices[0].regions.find(r => r.kind === 'segment' && r.vmAddr === 184n);
+    assert.ok(segment);
+    const region = { ...segment, vmAddr:182n, fileOffset:192n, size:8n };
+    await client.request({ t:'setRegions', regions:[region,{ ...region, id:'unrelated', vmAddr:400n }] });
+    const read = (addr,len) => client.request({ t:'readAt', addr, len });
+    const unrelated = await read(400n,8);
+    assert.equal(unrelated.complete,true);
+    assert.deepEqual([...unrelated.bytes],[92,93,94,95,96,97,98,99]);
+    assert.equal((await read(188n,2)).found,false);
+    const row = await read(182n,8);
+    assert.deepEqual([...row.bytes],[92,93,94,95,96,97]);
+    assert.equal(row.fileOffset,192n);
+    assert.equal(row.complete,false);
+    assert.equal(row.truncated,true);
+    assert.equal(row.truncationReason,'range-end');
+    assert.equal((await read(182n,6)).complete,true);
+  } finally { client.close(); }
+});

@@ -683,6 +683,11 @@ export class Backend {
     this._scanPool?.setIndexPriority?.(false);
     const stale = [];
     for (const [id, pending] of this.pending) {
+      // REG-T3-LATE-REGISTRATION (tests/macho-large-image-metadata.test.mjs):
+      // legacy may apply 0x4000 before commit but reply afterwards. Keep
+      // only that open's registrations alive to receive success or failure.
+      if (commitOpen && this._opening && pending.regionOpening === this._opening
+          && pending.transportEpoch === this.transportEpoch) pending.uiEpoch = this.gen;
       if (pending.uiEpoch === this.gen) continue;
       stale.push([id, pending]);
     }
@@ -1051,7 +1056,14 @@ export class Backend {
     try {
       const routes = this.formatId === 'macho' || this.arm64Bridge ? ['platform', 'legacy'] : [this._engineWorker('readAt')];
       const jobs = routes.map(async route => {
-        await this._callTo(route, 'setRegions', { regions });
+        // REG-T3-LATE-REGISTRATION (tests/macho-large-image-metadata.test.mjs):
+        // tie a delayed acknowledgement of byte 92 to this exact attempt.
+        const delivery = this._callTo(route, 'setRegions', { regions });
+        if (this._opening && delivery && 'requestId' in delivery) {
+          const pending = this.pending.get(delivery.requestId);
+          if (pending) pending.regionOpening = this._opening;
+        }
+        await delivery;
         map.confirmed.set(route, generation);
       });
       const results = await Promise.allSettled(jobs);

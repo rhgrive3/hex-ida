@@ -1081,15 +1081,42 @@ function vmRegionAt(at) {
   return null;
 }
 
+// REG-T3-UNMAPPED-BSS (tests/macho-large-image-metadata.test.mjs):
+// a registered read at 182 enters a segment at 184. Only bytes through
+// 187 are readable, whether 188 starts __bss or a segment's zero-fill tail.
+// resolveVirtualMapping built the canonical runs, including overlap winners.
+function clipUnmappedMachORead(at, hit, owner, requested) {
+  const runs = owner._mappingLookups.virtual?.runs;
+  if (!runs) return hit;
+  const end = at + (hit.available < requested ? hit.available : requested);
+  let lo = 0, hi = runs.starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (runs.starts[mid] <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let i = lo; i + 1 < runs.starts.length && runs.starts[i] < end; ++i) {
+    const mapping = runs.owners[i];
+    if (!mapping) continue;
+    const fileEnd = mapping.address + mapping.fileSize;
+    const zero = fileEnd > runs.starts[i] ? fileEnd : runs.starts[i];
+    if (zero < end && zero < runs.starts[i + 1]) return { ...hit, available:zero - at };
+  }
+  return hit;
+}
+
 /** @param {bigint} at */
-function vmToFile(at, hit, owner) {
+function vmToFile(at, hit, owner, requested) {
   const mapping = owner?.resolveVirtualMapping?.(at);
   // REG-T3-REGISTERED-FAT (tests/macho-large-image-metadata.test.mjs):
   // a registered 0x4068 must match VA 104 in that slice. Padding or a
   // mismatched 0x4067 cannot certify a file read at the requested address.
   if (hit && owner?.metadata?.fat && (mapping?.kind !== 'file'
     || owner.fileOffset + mapping.offset !== hit.offset)) return null;
-  if (!mapping) return hit; // explicitly registered regions outside a thin image
+  if (!mapping) {
+    return hit && owner?.format === 'macho' && !owner.metadata?.fat
+      ? clipUnmappedMachORead(at, hit, owner, BigInt(requested)) : hit;
+  }
   // REG-T3-ELF-REMAP (tests/macho-large-image-metadata.test.mjs):
   // VA 0x400000 moved from 0x1000 to 0x2000 must agree with chunk.
   // Keep canonical runs clipped and never expose Mach-O __bss bytes.
@@ -1141,13 +1168,13 @@ async function readAtAddress(msg, signal) {
       }
     }
   }
-  const hit = vmToFile(at, region, owner);
-  if (!hit) return { found: false };
   const rawLen = msg.len == null ? 256 : Number(msg.len);
   // REG-MACHO-READ-STATUS (tests/macho-large-image-metadata.test.mjs):
   // a 4-byte request at EOF-2 returns two usable bytes with explicit coverage.
   const requestedBytes = Math.max(0, Number.isFinite(rawLen) ? Math.floor(rawLen) : 256);
   const requested = Math.min(requestedBytes, 1 << 20);
+  const hit = vmToFile(at, region, owner, requested);
+  if (!hit) return { found: false };
   const remaining = source.size - hit.offset;
   const available = hit.available < remaining ? hit.available : remaining;
   if (hit.offset < 0n || available <= 0n) return { found: false };
