@@ -144,3 +144,47 @@ test('a failed open says what to do, not what the parser threw', (t) => {
   assert.equal(log.mock.callCount(), 1, 'the reason is still in the console');
   assert.match(openFailureText('NotReadableError'), /iCloud/);
 });
+
+// REG-HUD-STEPS-LEAVE: the 2.5 s of a finished line ended while its steps were
+// open. Closing them left 「解析が完了しました」 over the page until the next file.
+test('a finished line whose steps were open still leaves after they are closed', (t) => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: {} });
+  t.after(() => { if (before) Object.defineProperty(globalThis, 'document', before); else delete globalThis.document; });
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+  setLang('ja');
+  const done = { status: 'done' };
+  const attrs = new Map();
+  const wrap = { hidden: false, dataset: {}, setAttribute: (k, v) => attrs.set(k, v), removeAttribute: (k) => attrs.delete(k), contains: () => false };
+  const app = Object.create(App.prototype);
+  const state = { fileInfo: { name: 'x' }, symbolsReady: true };
+  app.store = { get: (key) => state[key], set: (patch) => Object.assign(state, patch) };
+  app.dom = { stAuto: wrap };
+  app._ensureAutoAnalysisStatusDom = () => wrap;
+  app.getAutoAnalysisState = () => run({ names: done, strings: done, callgraph: done, goals: done }, { status: 'done' });
+  app._renderAutoAnalysisStatus();
+  app._toggleAutoHudSteps(true);
+  t.mock.timers.tick(10_000);
+  assert.equal(wrap.hidden, false, 'it does not go while the reader looks at the steps');
+  app._toggleAutoHudSteps(false);
+  assert.equal(wrap.hidden, false);
+  t.mock.timers.tick(10_000);
+  assert.equal(wrap.hidden, true);
+});
+
+// REG-OPEN-ONE-CUT: the class that keeps the opening screen is on <html>, which
+// outlives the app. dispose() stopped the timer that takes it off.
+test('the opening screen is let go when the app is disposed while it holds it', () => {
+  const classes = new Set();
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, writable: true,
+    value: { documentElement: { classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) } } } });
+  try {
+    const { app } = appWithLoading();
+    app.dom.loading.dataset.kind = 'open';
+    app.holdOpening(() => false);
+    assert.deepEqual([...classes], ['is-landing']);
+    try { app.dispose(); } catch { /* this stand-in has none of the other parts */ }
+    assert.deepEqual([...classes], []);
+  } finally { if (before) Object.defineProperty(globalThis, 'document', before); else delete globalThis.document; }
+});

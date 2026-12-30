@@ -927,8 +927,9 @@ export class App {
     this._resizeTimer = null;
     if (this._busyTimer) clearInterval(this._busyTimer);
     this._busyTimer = null;
-    clearInterval(this._openHoldTimer);
+    this._releaseOpening?.();
     clearTimeout(this._autoHudHideTimer);
+    this._autoHudOutside?.abort();
     this._autoHudHideTimer = null;
     clearTimeout(this._autoHudPrepareTimer);
     this._autoHudPrepareTimer = null;
@@ -1151,12 +1152,14 @@ export class App {
     const root = typeof document !== 'undefined' ? document.documentElement : null;
     if (!root?.classList || this.dom?.loading?.dataset?.kind !== 'open') return;
     const HOLD = 2000;
-    clearInterval(this._openHoldTimer);
+    this._releaseOpening?.();
     const started = Date.now(); // clock-ok: limits how long the opening screen may cover the workbench (UI only)
     const epoch = this.backend?.gen;
-    const release = () => {
+    // Also called by dispose(): the class is on the page, which outlives the app.
+    const release = this._releaseOpening = () => {
       clearInterval(this._openHoldTimer);
       this._openHoldTimer = null;
+      this._releaseOpening = null;
       root.classList.remove('is-landing');
     };
     root.classList.add('is-landing');
@@ -2839,6 +2842,10 @@ export class App {
     this.dom.stAutoMain?.setAttribute?.('aria-expanded', String(next));
     this._autoHudOutside?.abort();
     this._autoHudOutside = null;
+    // REG-HUD-STEPS-LEAVE (tests/ui/progress-measured.test.mjs): the 2.5 s of a
+    // finished line can end while its steps are open. Start them again on
+    // closing, or "解析が完了しました" stays over the page for good.
+    if (!next && !wrap.hidden && this._autoHudFinishedKey) this._renderAutoAnalysisStatus();
     if (!next || typeof document?.addEventListener !== 'function') return;
     this._autoHudOutside = new AbortController();
     document.addEventListener('pointerdown', (event) => {
