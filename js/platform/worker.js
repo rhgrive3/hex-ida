@@ -476,10 +476,14 @@ async function openFile(msg, signal) {
     // offset 105 in a slice at 0x4000 means container byte 0x4069. Legacy
     // setRegions entries already use container offsets.
     for (const slice of candidateDescriptor.slices) {
+      // REG-T3-VM-RUN (tests/wave1-track-1.test.mjs): without explicit
+      // slice bounds a 32-byte image still has only eight bytes at offset 24.
+      const base = slice.offset ?? candidateImage.fileOffset ?? 0n;
+      const size = slice.size ?? candidateImage.fileSize;
       for (const region of slice.regions) {
         if (!region?.id) continue;
-        const remaining = slice.size - region.fileOffset;
-        candidateRegions.set(region.id, { ...region, fileOffset:slice.offset + region.fileOffset,
+        const remaining = size - region.fileOffset;
+        candidateRegions.set(region.id, { ...region, fileOffset:base + region.fileOffset,
           size:remaining < region.size ? (remaining > 0n ? remaining : 0n) : region.size });
       }
     }
@@ -574,7 +578,14 @@ async function completePointerImage(base, sliceIndex, signal) {
       ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
     }).then(selected => {
       entry.settled = true;
-      if (!controller.signal.aborted && owners === pointerImages) rememberScopedImage(owners, index, selected);
+      // REG-T3-PRIMARY-COVERAGE (tests/macho-large-image-metadata.test.mjs):
+      // opening partial FAT slices 1 and 2 must not evict slice 0's recovered
+      // site. Only discarded parses need the bounded projection cache.
+      if (!controller.signal.aborted && owners === pointerImages) {
+        if (selected.metadata?.chainedFixups?.bindingSitesComplete === true
+          && (base === image || owners.get(index) === base)) entry.selected = selected;
+        else rememberScopedImage(owners, index, selected);
+      }
       // REG-MACHO-RETRY (tests/macho-large-image-metadata.test.mjs):
       // a failed read or second cutoff must not become a permanent hit.
       if (selected.metadata?.chainedFixups?.bindingSitesComplete !== true) {
@@ -601,8 +612,10 @@ async function scopedApplePointer(msg, signal) {
   const ownerImage = image, ownerSource = source, ownerFile = file, epoch = currentEpoch;
   const fatIndex = selectedFatSliceIndex(ownerImage);
   // Never hide a full metadata reparse in an eight-byte query.
-  const selected = scopedImages.get(pointerImages)?.get(index)?.owner
-    ?? (fatIndex < 0 ? (index === 0 ? ownerImage : null) : pointerImages.get(index) ?? null);
+  const base = fatIndex < 0 ? (index === 0 ? ownerImage : null) : pointerImages.get(index) ?? null;
+  // REG-T3-PRIMARY-COVERAGE: use only the settled recovery for this owner.
+  // A scoped lookup after two secondary opens still reads just eight bytes.
+  const selected = pointerOnlyImages.get(base)?.selected ?? scopedImages.get(pointerImages)?.get(index)?.owner ?? base;
   const { projectScopedWorkerPointer } = await import('../analysis/apple/scoped-worker-pointer.js');
   return projectScopedWorkerPointer(msg.request, { image: selected, source: ownerSource,
     signal, limits: msg.scopedWorkLimits,
@@ -1037,8 +1050,8 @@ async function runSearch(msg, signal) {
 function lower(byte) { return byte >= 65 && byte <= 90 ? byte + 32 : byte; }
 function concat(a, b) { const out = new Uint8Array(a.length + b.length); out.set(a); out.set(b, a.length); return out; }
 
-function vmToFile(address) {
-  const at = BigInt(address);
+/** @param {bigint} at */
+function vmRegionAt(at) {
   const hit = entry => ({ region:entry.region, offset:entry.fileOffset + (at - entry.start), available:entry.end - at });
   if (vmRegionIndexDisjoint) {
     let lo = 0, hi = vmRegionIndex.length - 1;
@@ -1057,11 +1070,24 @@ function vmToFile(address) {
       if (at >= entry.start && at < entry.end) return hit(entry);
     }
   }
-  const mapping = image?.resolveVirtualMapping(at);
-  if (mapping?.kind !== 'file') return null;
-  const remaining = image.fileSize - mapping.offset;
-  return { region:null, offset:image.fileOffset + mapping.offset,
-    available:remaining < mapping.available ? remaining : mapping.available };
+  return null;
+}
+
+function vmToFile(address) {
+  const at = BigInt(address), hit = vmRegionAt(at);
+  const mapping = image?.resolveVirtualMapping?.(at);
+  if (!mapping) return hit; // explicitly registered regions outside the image
+  // REG-T3-VM-RUN (tests/macho-large-image-metadata.test.mjs): a FAT
+  // segment covers 0x1002..0x1006, but __bss owns 0x1004 onward. Both
+  // descriptor and fallback reads must stop after two file-backed bytes.
+  if (mapping.kind !== 'file') return null;
+  const offset = image.fileOffset + mapping.offset;
+  const boundary = image._nextMappingBoundary(at, mapping.mapping);
+  let available = BigInt(image.fileSize) - BigInt(mapping.offset);
+  if (mapping.available < available) available = mapping.available;
+  if (boundary != null && boundary - at < available) available = boundary - at;
+  if (hit?.offset === offset && hit.available < available) available = hit.available;
+  return { region:hit?.offset === offset ? hit.region : null, offset, available };
 }
 
 async function readAtAddress(msg, signal) {

@@ -360,3 +360,16 @@ test('REG-T3-OBJC-FIELD: a symbolic class bind discharges a numeric miss only wh
   assert.equal(bound.completeness.complete, true);
   assert.equal(bound.completeness.pointerFailures, undefined);
 });
+
+test('REG-T3-ZERO-CLASS: a readable category with cls=0 is retained but incomplete', async () => {
+  const result = await parseFixture({ rawClassPointer:0n, parserOptions:{
+    bindingAt:() => ({ name:'_OBJC_CLASS_$_NSString', complete:true }),
+  } });
+  const category = result.categories[0];
+  assert.equal(category.name, 'HexAudit');
+  assert.equal(category.targetClass, null);
+  assert.equal(category.methods[0].implementationProven, true);
+  assert.equal(category.completeness.complete, false);
+  assert.equal(result.completeness.complete, false);
+  assert.equal(result.completeness.pointerFailures.unresolved, 1);
+});

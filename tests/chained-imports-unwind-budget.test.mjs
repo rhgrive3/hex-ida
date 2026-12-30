@@ -500,3 +500,54 @@ test('REG-T3-POINTER-ENTRY: ambiguous sites and interrupted pages reach both dia
     assert.equal(count(), before + 2);
   }
 });
+
+test('REG-T3-LAST-PASS: an unused N_STAB string table cannot consume the final parser pass', async () => {
+  const table = 0x4000, file = new Uint8Array(table + 65536), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0, 2, 24, 0x100, 1, table, 65536].forEach((v,i) => view.setUint32(i*4, v, true));
+  file[0x104] = 0xe0; // N_STAB, no symbol name required
+  for (const prefetch of [false, true]) {
+    let speculative = 0;
+    const source = { size:BigInt(file.length), read(offset,n) {
+      if (offset >= BigInt(table)) { speculative++; throw new Error('unused string table'); }
+      return file.slice(Number(offset), Number(offset)+n);
+    } };
+    const image = await openBinarySource(source, { ranges:{ pageSize:4096, maxParserPasses:2, prefetch } });
+    assert.equal(image.metadata.machoMetadata.complete, true);
+    assert.equal(image.metadata.sourceReads.parserPasses, 2);
+    assert.equal(speculative, 0);
+  }
+});
+
+test('REG-T3-ZERO-WORD: zero at a recorded bind reports one stale word per lookup', async () => {
+  const { workerClient } = await import('./helpers/performance-worker.mjs');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const client = await workerClient(new URL('../js/platform/worker.js?zero-stale', import.meta.url));
+  const address = BASE + 0x4100n, count = () => getFallbackCount('macho-pointer:stale-raw-word');
+  try {
+    await client.open(bytes);
+    const before = count(), raw = new DataView(bytes.buffer).getBigUint64(0x4100, true);
+    assert.equal(await client.request({ t:'resolvePointer', address, raw, importName:true }), '_OBJC_CLASS_$_NSString');
+    assert.equal(count(), before);
+    for (const importName of [true, false]) {
+      assert.equal(await client.request({ t:'resolvePointer', address, raw:0n, importName }), null);
+      assert.equal(count(), before + (importName ? 1 : 2));
+    }
+    const batch = await client.request({ t:'resolvePointers', addresses:BigUint64Array.of(address, address, BASE + 8n),
+      raws:BigUint64Array.of(0n, raw, 0n) });
+    assert.deepEqual([...batch.resolved], [0, 0, 0]);
+    assert.deepEqual(batch.imports, [[1, '_OBJC_CLASS_$_NSString']]);
+    assert.equal(count(), before + 3);
+  } finally { client.close(); }
+});
+
+test('REG-T3-ZERO-WORD: zero cannot bypass incomplete page ownership', async () => {
+  const { resolveMachOPointer } = await import('../js/binary/macho-dyld.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const { file, last } = denseChains(4);
+  const image = await openBinarySource(file, { ranges:{ pageSize:0x4000, maxCachedBytes:0x9000, prefetch:false } });
+  const count = () => getFallbackCount('macho-pointer:incomplete-owned-page'), before = count();
+  assert.equal(resolveMachOPointer(image, 0n, { address:BASE + 8n }), null);
+  assert.equal(count(), before);
+  assert.equal(resolveMachOPointer(image, 0n, { address:BASE + last }), null);
+  assert.equal(count(), before + 1);
+});

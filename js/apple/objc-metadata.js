@@ -568,7 +568,10 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   const classPropertiesField = b.length >= L.readBytes ? await decodeField(L.classProperties) : { raw: 0n, decoded: null, failed: false };
   // REG-T3-OBJC-FIELD (tests/issue-6085-category-external-class.mjs):
   // an external NSString bind satisfies the class field without a local VA.
-  const missingClass = rawClassPointer !== 0n && classAddress == null && !className;
+  // REG-T3-ZERO-CLASS (tests/issue-6085-category-external-class.mjs):
+  // cls=0 cannot prove an owner. Keep the methods but flag the category
+  // as incomplete, even when all implementations are executable.
+  const missingClass = classAddress == null && !className;
   const failures = extendedObjcContext(get)?.pointerFailures;
   if (missingClass && failures) failures.unresolved++;
   const layoutComplete = !(missingClass || instanceMethodsField.failed || classMethodsField.failed || protocolsField.failed || instancePropertiesField.failed || classPropertiesField.failed);

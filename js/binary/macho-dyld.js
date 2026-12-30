@@ -605,8 +605,9 @@ export function resolveMachOPointer(image, rawValue, options = {}) {
     recordFallback('macho-pointer:invalid-input');
     return null;
   }
-  if (raw === 0n) return null;
-
+  // REG-T3-ZERO-WORD (tests/chained-imports-unwind-budget.test.mjs):
+  // zero at the NSString bind (BASE+0x4100) is stale. Check the site
+  // and page before accepting an ordinary null, including in batches.
   if (address != null) {
     const store = CHAINED_POINTER_SITES.get(image);
     const idx = store ? lookupSiteIndex(store, address) : -1;
@@ -616,7 +617,7 @@ export function resolveMachOPointer(image, rawValue, options = {}) {
       // is stale. A matching bind legitimately has no in-image target.
       if ((packed & META_DUP_BIT) !== 0) { recordFallback('macho-pointer:ambiguous-recorded-site'); return null; }
       if (store.raws[idx] !== raw) { recordFallback('macho-pointer:stale-raw-word'); return null; }
-      if ((packed & META_BIND_BIT) !== 0 || (packed & META_HAS_TARGET_BIT) === 0) return null;
+      if (raw === 0n || (packed & META_BIND_BIT) !== 0 || (packed & META_HAS_TARGET_BIT) === 0) return null;
       const target = store.targets[idx];
       if (image.sectionAt?.(target) || image.segmentAt?.(target)) return target;
       recordFallback('macho-pointer:unmapped-target');
@@ -631,6 +632,7 @@ export function resolveMachOPointer(image, rawValue, options = {}) {
   // happens to map into this image.
   const coverage = chainedPointerCoverageAt(image, address);
   if (coverage && !coverage.complete) { recordFallback('macho-pointer:incomplete-owned-page'); return null; }
+  if (raw === 0n) return null;
 
   // A metadata field that is defined by Swift as an absolute pointer may also
   // contain an ordinary materialized VA rather than a chained fixup. Accept it

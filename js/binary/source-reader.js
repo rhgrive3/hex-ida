@@ -331,6 +331,10 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
       const spans = sparse.missingSpans(start, start + length);
       if (!spans.length) return true;
+      // REG-T3-LAST-PASS (tests/chained-imports-unwind-budget.test.mjs):
+      // with two passes, an unused 64 KiB N_STAB string table must leave
+      // pass two free to finish parsing instead of forcing a third pass.
+      if (parserPasses >= maxParserPasses) return false;
       const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
         ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
       let bytes = 0, requests = 0;

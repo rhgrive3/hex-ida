@@ -280,7 +280,7 @@ function universal(...slices) {
   view.setUint32(0, 0xcafebabe);
   view.setUint32(4, slices.length);
   slices.forEach((bytes, i) => {
-    const subtype = slices.length > 1 && !i ? 2 : 0;
+    const subtype = slices.length > 1 ? [2, 0, 1][i] : 0;
     [0x0100000c, subtype, offsets[i], bytes.length, 14].forEach((v, j) => view.setUint32(8 + 20 * i + j * 4, v));
     file.set(bytes, offsets[i]);
     view.setUint32(offsets[i] + 8, subtype, true);
@@ -361,5 +361,66 @@ test('REG-T3-SCOPED-SLICE: a partial secondary slice keeps its recorded sites wi
     assert.equal(reads, before);
     await client.request({ t:'open', epoch:2, file:{ size:file.length, read:(off,n) => file.slice(Number(off),Number(off)+n) } });
     assert.equal((await client.request({ t:'scopedApplePointer', epoch:2, sliceIndex:1, request })).reason, 'current-macho-slice-owner-unavailable');
+  } finally { client.close(); }
+});
+
+for (const descriptor of [false, true]) test('REG-T3-VM-RUN: FAT read stops at __bss via ' + (descriptor ? 'descriptor' : 'fallback'), async () => {
+  const thin = new Uint8Array(0x108), view = new DataView(thin.buffer);
+  const u32 = (at, n) => view.setUint32(at, n, true);
+  const u64 = (at, n) => view.setBigUint64(at, BigInt(n), true);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 152, 0, 0, 0x19, 152].forEach((n, i) => u32(i * 4, n));
+  thin.set(Buffer.from('__DATA'), 40);
+  u64(56, 0x1000); u64(64, 8); u64(72, 0x100); u64(80, 8);
+  u32(88, 3); u32(92, 3); u32(96, 1);
+  thin.set(Buffer.from('__bss'), 104); thin.set(Buffer.from('__DATA'), 120);
+  u64(136, 0x1004); u64(144, 4); u32(168, 1); // S_ZEROFILL
+  thin.set([11, 22, 33, 44, 55, 66, 77, 88], 0x100);
+  const bytes = universal(thin);
+  const image = await openBinarySource(bytes);
+  assert.deepEqual([...await image.readVirtualAsync(0x1002n, 4)], [33, 44, 0, 0]);
+  const client = await workerClient(new URL('../js/platform/worker.js?zero-fill-' + descriptor, import.meta.url));
+  try {
+    await client.open(bytes);
+    if (descriptor) await client.request({ t:'setRegions', regions:[
+      { id:'data', name:'__DATA', kind:'segment', fileOffset:0x4100n, vmAddr:0x1000n, size:8n },
+    ] });
+    const row = await client.request({ t:'readAt', addr:0x1002n, len:4 });
+    assert.deepEqual([...row.bytes], [33, 44]);
+    assert.equal(row.region, descriptor ? '__DATA' : null);
+    assert.equal(row.fileOffset, 0x4102n);
+    assert.equal(row.complete, false);
+    assert.equal(row.truncationReason, 'range-end');
+    assert.equal((await client.request({ t:'readAt', addr:0x1004n, len:2 })).found, false);
+    assert.equal((await client.request({ t:'readAt', addr:0x1002n, len:2 })).complete, true);
+  } finally { client.close(); }
+});
+
+test('REG-T3-PRIMARY-COVERAGE: two partial FAT slices cannot displace recovered primary sites', async () => {
+  const { fixture } = await import('./scpa/helpers.mjs');
+  const { buildObjcImage } = await import('./helpers/objc-macho-image.mjs');
+  const { bytes, base, data, words } = largeImage();
+  const { bytes:other } = buildObjcImage({ unwindPages:1 });
+  const v = new DataView(other.buffer);
+  v.setUint32(v.getUint32(Buffer.from(other).indexOf('__unwind_info') + 48, true), 99, true);
+  const file = universal(bytes, other, other), address = base + BigInt(data);
+  const client = await workerClient(new URL('../js/platform/worker.js?primary-coverage', import.meta.url));
+  try {
+    await client.open(file);
+    const numeric = () => client.request({ t:'resolvePointer', sliceIndex:0, address, raw:words[0] });
+    const request = { ...fixture(), snapshotId:'snap', binaryId:'binary-scpa-test', sliceId:'slice-arm64', storageAddress:String(address) };
+    const scoped = () => client.request({ t:'scopedApplePointer', sliceIndex:0, request });
+    assert.equal(await numeric(), base + 0x1000n);
+    assert.equal((await scoped()).pointer.status, 'recorded-site');
+    for (const sliceIndex of [1, 2]) {
+      const { metadata } = await client.request({ t:'metadata', kind:'summary', sliceIndex });
+      assert.equal(metadata.machoMetadata.complete, false);
+      assert.equal(metadata.chainedFixups.bindingSitesComplete, true);
+    }
+    const retained = await scoped();
+    assert.equal(retained.pointer.status, 'recorded-site');
+    assert.equal(retained.pointer.decoded.target, base + 0x1000n);
+    assert.equal(retained.workerCost.used.bytesRead, 8);
+    assert.equal(await numeric(), base + 0x1000n);
+    assert.equal((await scoped()).pointer.status, 'recorded-site');
   } finally { client.close(); }
 });
