@@ -305,6 +305,7 @@
   .app .ui-code-status > :not(.ui-tok-nav) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); pointer-events: none; }
   .app .ui-code-status .ui-tok-nav:not([hidden]) { position: absolute; right: 8px; bottom: 0; padding: 0 4px; border: 1px solid var(--nt-hair); border-radius: 10px; background: var(--nt-bar); }
   .ui-code-frame-bar, .ui-code-frame-status { display: none; }
+  .app .ui-pseudocode .ui-decl-fold { padding-left: 34px; }
   .app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note:not(.ui-cut-code-note) { display: block; }
   .app .ui-code-split > .ui-decompiler-provenance > .ui-pseudocode.ui-pseudocode { margin-top: 0; padding-bottom: 56px; }
   .app .ui-code-split > .ui-decompiler-provenance { gap: 0; }
