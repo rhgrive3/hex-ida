@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        view: [desktop, phone, tablet]
+        view: [desktop, phone, tablet, phone-webkit]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,7 +25,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npx --no-install playwright install --with-deps chromium && sudo apt-get install -y -qq fonts-noto-cjk
+      - run: npx --no-install playwright install --with-deps chromium webkit && sudo apt-get install -y -qq fonts-noto-cjk
       - run: curl -fsSL -o /tmp/bainary-test https://github.com/rhgrive3/hex-ida/releases/download/fixtures-bainary-test/bainary-test && echo "b722a2a9c5162eb1a9972e8636ea94f00ba7cb5674c3352ab3247a2ec79431b8  /tmp/bainary-test" | sha256sum -c
       - run: node tests/ui/usage-review.mjs
         env:
