@@ -953,13 +953,18 @@ test('REG-CI-REUSE rejects missing or changed WASM before installing either file
 // #10273: main run 52825188963 loaded a pre-auto_fusion engine and compared
 // a new loader to yesterday's train. Only use the exact push's sync output.
 test('main check inputs require successful same-repository main push and intact artifacts', async () => {
-  const { selectProducer, installProjection } = await import('../../tools/ci/main-projection.mjs');
+  const { selectProducer, installProjection, cancelledSync } = await import('../../tools/ci/main-projection.mjs');
   const { projectionMetadata } = await import('../../tools/validation/generated-train.mjs');
   const repo = 'example/project';
   const run = { id: 123, run_attempt: 1, event:'push', head_branch:'main', head_sha:SHA,
     path:'.github/workflows/generated-userscript-main-sync.yml', head_repository:{full_name:repo},
     repository:{full_name:repo}, status:'completed', conclusion:'success' };
   assert.equal(selectProducer([run], repo, SHA)?.id, 123);
+  const cancelled = {...run, conclusion:'cancelled'};
+  assert.equal(cancelledSync([cancelled],repo,SHA),true);
+  assert.equal(cancelledSync([cancelled],repo,'d'.repeat(40)),false);
+  assert.equal(cancelledSync([{...cancelled, event:'pull_request'}],repo,SHA),false);
+  assert.equal(cancelledSync([{...cancelled, conclusion:'failure'}],repo,SHA),false);
   for (const override of [{head_sha:'b'.repeat(40)}, {head_branch:'other'}, {event:'pull_request'},
     {event:'workflow_dispatch'}, {path:'wrong.yml'}, {head_repository:{full_name:'fork/project'}},
     {repository:{full_name:'other/project'}}, {conclusion:'failure'}, {status:'in_progress'}]) {
@@ -1010,4 +1015,56 @@ test('#10273: both native jobs bound package downloads as well as index requests
   assert.match(setup, /transport=\(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30\)/);
   for (const phase of ['update','install']) assert.ok(setup.includes('sudo apt-get "${transport[@]}" '+phase));
   assert.equal(spawnSync('bash',['-n'],{ input:setup }).status,0);
+});
+
+// #10275 ran 52845229757 after 52841268772 had already completed on the
+// same head. A first transition from draft still needs the entire proof.
+test('ready events reuse only a complete exact PR accuracy proof', async () => {
+  const { readyProof } = await import('../../tools/ci/ready-accuracy.mjs');
+  const repo = { id:7 };
+  const meta = {repoId:repo.id, headSha:SHA, branch:'feature', opened:'2026-12-30T20:00:00Z'};
+  const run = {id:19,workflow_id:17,head_sha:SHA,head_branch:'feature',run_attempt:1,
+    repository:repo,head_repository:repo,path:'.github/workflows/cross-binary-accuracy.yml',
+    created_at:'2026-12-30T21:00:00Z',status:'completed',conclusion:'success',event:'workflow_dispatch'};
+  const steps = ['Require complete plan, prepare and measurement of every cache miss',
+    'Verify source projection proof','Validate all 24 raw partition results','Recombine canonical pseudoc samples and merge targets',
+    'Accuracy regression gate','Current-main baseline regression gate','Upload combined results'].map(name=>({name,conclusion:'success'}));
+  const jobs = ['accuracy','wo3-lobo','Notify final-head admission'].map((name,i) =>
+    ({id:i+1,name,status:'completed',conclusion:'success',steps:i===0?steps:[]}));
+  const artifact = {id:81,expired:false,size_in_bytes:500,name:'accuracy-results',workflow_run:{head_sha:SHA}};
+  const api = ({runs=[run], checks=jobs, file=artifact, latest=run}={}) => async route => {
+    if (route === 'actions/workflows/cross-binary-accuracy.yml') return {id:17,path:run.path};
+    if (route === 'actions/workflows/17/runs?event=workflow_dispatch&head_sha='+SHA+'&per_page=100') return {total_count:runs.length,workflow_runs:runs};
+    if (route === 'actions/runs/19/attempts/1/jobs?per_page=100') return {total_count:checks.length,jobs:checks};
+    if (route === 'actions/runs/19/artifacts?per_page=100') return {total_count:1,artifacts:[file]};
+    if (route === 'actions/runs/19') return latest;
+    throw Error('unexpected '+route);
+  };
+  assert.equal(await readyProof(api(),meta),19);
+  for (const invalid of [{runs:[]},{runs:[{...run,head_sha:'f'.repeat(40)}]},
+    {runs:[{...run,head_repository:{id:9}}]},{runs:[{...run,head_branch:'other'}]},
+    {runs:[{...run,status:'in_progress'}]}, {checks:jobs.slice(0,2)}, {checks:jobs.slice(1)},
+    {file:{...artifact,expired:true}}, {latest:{...run,run_attempt:2}}, {latest:{...run,created_at:'2026-12-29T00:00:00Z'}}]) {
+    assert.equal(await readyProof(api(invalid),meta),null);
+  }
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  assert.match(gate,/PR_ACTION.*ready_for_review.*GITHUB_BASE_REF.*main/);
+  assert.ok(gate.includes('git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"'));
+  assert.ok(gate.includes('git archive "$BASE_SHA" scripts/accuracy-reuse.mjs tools/ci/ready-accuracy.mjs'));
+});
+
+test('#10275: both UI engines consume only exact main push inputs while a train is pending', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/ui-regression.yml', import.meta.url), 'utf8');
+  const chromium = workflow.split('\n  chromium:\n')[1].split('\n  webkit:\n')[0];
+  const webkit = workflow.split('\n  webkit:\n')[1].split('\n  browser-matrix:\n')[0];
+  assert.match(chromium, /if: github.event_name == 'push'[\s\S]*?node tools\/ci\/main-projection.mjs --locate/);
+  assert.match(chromium, /actions\/download-artifact@[0-9a-f]{40}[\s\S]*?name: main-inputs-\$\{\{ github.sha \}\}[\s\S]*?run-id: \$\{\{ steps.producer.outputs.run \}\}/);
+  assert.match(chromium, /node tools\/ci\/main-projection.mjs --install-ui/);
+  assert.ok(chromium.includes("if: steps.producer.outputs.rebuild == 'true'"));
+  assert.ok(chromium.includes('HEX_CI_WASM_INVENTORY='));
+  assert.ok(chromium.includes('node scripts/build-wasm.mjs'));
+  for (const anchor of ['find_inputs','download_inputs','verify_inputs','rebuild_inputs']) {
+    assert.ok(chromium.includes('- &'+anchor));
+    assert.ok(webkit.includes('- *'+anchor));
+  }
 });
