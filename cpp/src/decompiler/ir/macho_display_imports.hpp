@@ -34,6 +34,52 @@ class MachoDisplayImports {
     return n;
   }
 
+  // REG-MACHO-GOT-CHKSTK-BLR (arm64-args/06):
+  // Collect PCs of exact adjacent ADRP x16 / LDR x16, [x16, #off] / BLR x16
+  // sequences whose GOT slot inside __DATA_CONST.__got is a strong (non-weak)
+  // chained bind to ___chkstk_darwin exported directly by /usr/lib/libSystem.B.dylib.
+  // Fails closed on weak binds, addends, non-System dylibs, or non-__got slots.
+  uint32_t collect_got_chkstk_blr(Caller caller, uint64_t* out_pcs, uint32_t max_out) const {
+    if (!caller.words || caller.count < 3u || !out_pcs || !max_out) return 0u;
+    if (!part_[Pointers] || !part_[Fixups] || !got_ || got_end_ <= got_ || got_ < data_) return 0u;
+    const auto* fixes = part_[Fixups];
+    uint32_t found = 0u;
+    for (uint32_t i = 2u; i < caller.count && found < max_out; ++i) {
+      const uint32_t w0 = caller.words[i - 2u];
+      const uint32_t w1 = caller.words[i - 1u];
+      const uint32_t w2 = caller.words[i];
+      if ((w0 & 0x9f00001fu) != 0x90000010u ||  // ADRP x16, #page
+          (w1 & 0xffc003ffu) != 0xf9400210u ||  // LDR  x16, [x16, #uimm]
+          w2 != 0xd63f0200u) {                  // BLR  x16
+        continue;
+      }
+      const uint64_t pc0 = caller.base + uint64_t(i - 2u) * 4u;
+      const int64_t imm = int64_t((((w0 >> 5) & 0x7ffffu) << 2) | ((w0 >> 29) & 3u));
+      const int64_t page_delta = ((imm & 0x100000ll) ? (imm - 0x200000ll) : imm) << 12;
+      const uint64_t slot_va = (pc0 & ~0xfffull) + uint64_t(page_delta) +
+                               uint64_t((w1 >> 10) & 0xfffu) * 8u;
+      if (slot_va < got_ || slot_va >= got_end_ || ((slot_va - got_) & 7u)) continue;
+      const uint64_t rel = slot_va - data_;
+      if (rel > uint64_t(UINT32_MAX) || rel + 8u > ranges_[Pointers].size) continue;
+      const auto offset = uint32_t(rel);
+      if (!bound(got_chain_, part_[Pointers], 0u, offset)) continue;
+      const uint64_t word = u64(part_[Pointers] + offset);
+      const uint32_t index = uint32_t(word & 0xffffffu);
+      if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) continue;
+      const uint32_t bind = u32(fixes + imports_ + index * 4u);
+      const uint32_t ordinal = bind & 0xffu;
+      const uint32_t start = names_ + (bind >> 9);
+      if ((bind & 0x100u) || !ordinal || ordinal > 0xf0u ||
+          libraries_[ordinal] != System || !direct_library_[ordinal] ||
+          start >= ranges_[Fixups].size) {
+        continue;
+      }
+      if (text(fixes + start, ranges_[Fixups].size - start) != "___chkstk_darwin") continue;
+      out_pcs[found++] = caller.base + uint64_t(i) * 4u;
+    }
+    return found;
+  }
+
   uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
                Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr,
                Caller caller = {nullptr, 0, 0}) {

@@ -238,6 +238,8 @@ inline HexStatus ensure_table_capacity(
 
 void UserDecompileContext::reset() {
   selref_count = objc_slot_count = 0u;
+  chkstk_blr_pcs = nullptr;
+  chkstk_blr_count = 0u;
   func_name_len = 0u;
   ret_type_len = 0u;
   func_name[0] = '\0';

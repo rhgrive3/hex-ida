@@ -462,7 +462,8 @@ enum DecPacOp : uint8_t {
 // DEC_BLR subop, also stored in OP_ICALL::subop. The decoder produces BLR_REG.
 enum DecBlrOp : uint8_t {
   BLR_REG = 0,
-  BLR_SVC = 1,  // SVC #imm_u rewritten by SsaBuildOptions::mark_unmodeled_insns
+  BLR_SVC = 1,            // SVC #imm_u rewritten by SsaBuildOptions::mark_unmodeled_insns
+  BLR_CHKSTK_DARWIN = 2,  // Verified __DATA_CONST.__got chained bind to libSystem ___chkstk_darwin
 };
 
 enum DecTrapOp : uint8_t {

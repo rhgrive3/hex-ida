@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "decompiler/ir/ir_sp_analysis.hpp"
+#include "decompiler/user_context.hpp"
 #include "hex_core/arena.hpp"
 #include "hex_core/types.hpp"
 
@@ -4737,6 +4738,24 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_BLR: {
+              // REG-MACHO-GOT-CHKSTK-BLR (arm64-args/06):
+              // Verified non-weak __DATA_CONST.__got chained bind to libSystem's
+              // ___chkstk_darwin. It reads only X9 (probe size), returns void, and
+              // preserves X0..X15, X19..X28, V0..V31, and SP.
+              if (d.subop == BLR_REG && hex::decompiler::get_user_decompile_context().is_chkstk_blr(d.pc)) {
+                const uint32_t probe_bytes = read_gp(b, 9u, 64u, d.pc, false);
+                if (probe_bytes == kNoVal) return HEX_ERR_OOM;
+                IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
+                call.subop = BLR_CHKSTK_DARWIN;
+                call.reg_class = REG_CLASS_GP;
+                call.src0 = probe_bytes;
+                call.src1 = kNoVal;
+                call.src2 = kNoVal;
+                call.mem_token = cur_val[kSlotMemToken];
+                const uint32_t cid = add_inst(*out, call);
+                if (cid == kNoVal) return HEX_ERR_OOM;
+                break;
+              }
               const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
               if (tgt == kNoVal) return HEX_ERR_OOM;
               IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);

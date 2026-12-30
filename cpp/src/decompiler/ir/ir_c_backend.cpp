@@ -3240,6 +3240,16 @@ struct LoweringCtx {
                     bool objc_args_unknown,
                     bool* out_narrowed_wide_simd = nullptr) const {
     const IrInst& ins = insts[idx];
+    // REG-MACHO-GOT-CHKSTK-BLR (arm64-args/06):
+    // Verified non-weak __DATA_CONST.__got chained bind to libSystem's
+    // ___chkstk_darwin. It reads only X9 (probe size), returns void, and
+    // preserves X0..X15, X19..X28, V0..V31, and SP.
+    if (ins.op == OP_ICALL && ins.subop == BLR_CHKSTK_DARWIN &&
+        ins.src0 != kNoVal && ins.src0 < inst_count) {
+      CExpr* arg = build_val_expr(ins.src0, depth + 1u);
+      return builder->make_call(hex::StringView("___chkstk_darwin"), &arg, 1u,
+                                CType::void_t(), ins.pc, ins.block);
+    }
     const bool self_call = self_addr_known &&
         (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
         ins.imm == self_addr;

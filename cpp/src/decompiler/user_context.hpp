@@ -196,6 +196,16 @@ struct UserDecompileContext {
   ObjcDisplaySlot objc_slots[HEX_MAX_OBJC_SLOTS];
   uint32_t selref_count;
   uint32_t objc_slot_count;
+  // Scoped per-emission list of verified __DATA_CONST.__got ___chkstk_darwin BLR PCs.
+  const uint64_t* chkstk_blr_pcs;
+  uint32_t chkstk_blr_count;
+  bool is_chkstk_blr(uint64_t pc) const {
+    if (!chkstk_blr_pcs || !pc) return false;
+    for (uint32_t i = 0u; i < chkstk_blr_count; ++i) {
+      if (chkstk_blr_pcs[i] == pc) return true;
+    }
+    return false;
+  }
 
   // Function-level overrides.
   uint16_t func_name_len;

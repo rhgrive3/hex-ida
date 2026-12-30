@@ -1031,10 +1031,20 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     // A rejected refinement must leave the original partial display intact.
     // An unconfigured session defaults to AAPCS64. The verified libSystem
     // call requires Darwin stack varargs only during this Mach-O emission.
+    uint64_t chkstk_pcs[64]{};
+    const uint32_t chkstk_count = imports.collect_got_chkstk_blr({words, count, base}, chkstk_pcs, 64u);
+    const uint64_t* prev_chkstk_pcs = ctx.chkstk_blr_pcs;
+    const uint32_t prev_chkstk_count = ctx.chkstk_blr_count;
+    if (chkstk_count) {
+      ctx.chkstk_blr_pcs = chkstk_pcs;
+      ctx.chkstk_blr_count = chkstk_count;
+    }
     const auto* previous = g_default_decomp_session.abi;
     if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
     const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
     g_default_decomp_session.abi = previous;
+    ctx.chkstk_blr_pcs = prev_chkstk_pcs;
+    ctx.chkstk_blr_count = prev_chkstk_count;
     for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
     ctx.name_count = names;
     ctx.call_proto_count = protos;

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/user_context.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -472,6 +473,75 @@ static void test_indirect_tailcall_excludes_target_reg_from_args() {
   }
 }
 
+// REG-MACHO-GOT-CHKSTK-BLR (arm64-args/06):
+// Positive: verified __DATA_CONST.__got ___chkstk_darwin BLR x16 passes X9,
+// returns void, preserves X0/X8, and emits zero guessed/unresolved markers.
+// Negative controls: unverified BLR x16 and mismatched PC remain unresolved.
+static void test_got_chkstk_darwin_blr() {
+  static uint8_t out_buf[512 * 1024];
+  static uint8_t scratch_buf[2 * 1024 * 1024];
+  auto run = [&](const uint32_t* words, uint32_t count, const char* name,
+                 uint64_t base, const uint64_t* chkstk_pcs, uint32_t chkstk_cnt,
+                 IrV2Result& res) {
+    hex::Arena out_arena;
+    hex::Arena scratch_arena;
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    auto& ctx = hex::decompiler::get_user_decompile_context();
+    const auto* prev_pcs = ctx.chkstk_blr_pcs;
+    const auto prev_cnt = ctx.chkstk_blr_count;
+    ctx.chkstk_blr_pcs = chkstk_pcs;
+    ctx.chkstk_blr_count = chkstk_cnt;
+    res = {};
+    run_decompile(words, count, base, name, &res, out_arena, scratch_arena);
+    ctx.chkstk_blr_pcs = prev_pcs;
+    ctx.chkstk_blr_count = prev_cnt;
+  };
+
+  constexpr uint64_t kBase = 0x100001000ull;
+  // str x0, [sp, #-16]! ; mov x9, x1 ; mov x8, x0 ; adrp x16, #0 ; ldr x16, [x16, #0] ; blr x16 ; add x0, x8, #1 ; add sp, sp, #16 ; ret
+  const uint32_t words[] = {
+      0xf81f0fe0u,  // str x0, [sp, #-16]!
+      0xaa0103e9u,  // mov x9, x1
+      0xaa0003e8u,  // mov x8, x0
+      0x90000010u,  // adrp x16, #0
+      0xf9400210u,  // ldr x16, [x16, #0]
+      0xd63f0200u,  // blr x16  (at kBase + 0x14)
+      0x91000500u,  // add x0, x8, #1
+      0x910043ffu,  // add sp, sp, #16
+      0xd65f03c0u,  // ret
+  };
+  constexpr uint64_t kBlrPc = kBase + 20u;
+
+  // Positive: verified PC resolves cleanly without guessed call or stack-arg note.
+  {
+    const uint64_t pcs[] = {kBlrPc};
+    IrV2Result res{};
+    run(words, 9u, "chkstk_verified", kBase, pcs, 1u, res);
+    CHECK(res.guessed_call_count == 0u);
+    CHECK(std::strstr(res.text, "___chkstk_darwin(") != nullptr);
+    CHECK(std::strstr(res.text, "unresolved stack arguments") == nullptr);
+    CHECK(std::strstr(res.text, "__hex_unknown_post_call_x") == nullptr);
+  }
+
+  // Negative control 1: unverified BLR x16 stays unresolved.
+  {
+    IrV2Result res{};
+    run(words, 9u, "chkstk_unverified", kBase, nullptr, 0u, res);
+    CHECK(res.guessed_call_count == 1u);
+    CHECK(std::strstr(res.text, "___chkstk_darwin(") == nullptr);
+  }
+
+  // Negative control 2: mismatched PC does not suppress BLR x16.
+  {
+    const uint64_t wrong_pcs[] = {kBlrPc + 4u};
+    IrV2Result res{};
+    run(words, 9u, "chkstk_wrong_pc", kBase, wrong_pcs, 1u, res);
+    CHECK(res.guessed_call_count == 1u);
+    CHECK(std::strstr(res.text, "___chkstk_darwin(") == nullptr);
+  }
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -480,6 +550,7 @@ int main() {
   test_unprototyped_wide128_and_fail_closed();
   test_void_ptr_icall_emits_func_ptr_cast();
   test_indirect_tailcall_excludes_target_reg_from_args();
+  test_got_chkstk_darwin_blr();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }
