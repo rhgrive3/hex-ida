@@ -1653,6 +1653,20 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(failed.status, 'done');
   assert.equal(failed.recoveredNamesSummary.named, 2);
   assert.equal((await rerun(async () => ({ ready: true }))).overviewFailed, false);
+  // onBinaryReady schedules an unref'ed idle timer. Keep Node alive until
+  // each overview callback runs, and fail if that callback never arrives.
+  async function waitForOverview(promise) {
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('auto-overview timeout')), 5000);
+      });
+      return await Promise.race([promise, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   for (const userStop of [false, true]) {
     const stopped = Promise.withResolvers();
     const stop = app._buildV6AutoProviders(1, 0);
@@ -1665,7 +1679,7 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
       signal.throwIfAborted();
     };
     app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
-    const [aborted, before, after] = await stopped.promise;
+    const [aborted, before, after] = await waitForOverview(stopped.promise);
     assert.equal(aborted, true);
     assert.deepEqual([before.overviewFailed, after.overviewFailed], [false, false]);
     assert.deepEqual([before.overviewRunning, after.overviewRunning], [true, false]);
@@ -1681,13 +1695,13 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
     return oldFinish.promise;
   };
   app.v6.onBinaryReady(app._currentDeltaFingerprint(), oldJob);
-  const oldSignal = await oldEntered.promise;
+  const oldSignal = await waitForOverview(oldEntered.promise);
   const nextEntered = Promise.withResolvers(), nextFinish = Promise.withResolvers();
   const nextJob = app._buildV6AutoProviders(1, 0);
   nextJob.cachedStagedAnalysis = null;
   nextJob.runAutoOverview = () => { nextEntered.resolve(); return nextFinish.promise; };
   app.v6.onBinaryReady(app._currentDeltaFingerprint(), nextJob);
-  await nextEntered.promise;
+  await waitForOverview(nextEntered.promise);
   assert.equal(oldSignal.aborted, true);
   oldFinish.resolve({ ready: true });
   await new Promise(resolve => setImmediate(resolve));
