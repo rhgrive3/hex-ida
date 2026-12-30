@@ -982,6 +982,13 @@ bool resolve_known_library_call_proto(
         fixed("_objc_moveWeak", RET_VOID, PK_PTR, PK_PTR),
         fixed("_objc_terminate", RET_VOID),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
+        fixed("_swift_getAssociatedConformanceWitness", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_unexpectedError", RET_VOID, PK_PTR, PK_PTR, PK_SIZE, PK_UINT, PK_SIZE),
+        fixed("_$sSo13os_log_type_ta0A0E5debugABvgZ", RET_UINT),
+        fixed("_$sSo13os_log_type_ta0A0E5errorABvgZ", RET_UINT),
+        fixed("_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", RET_PTR),
+        fixed("_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", RET_PTR, PK_LONG),
+        fixed("_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", RET_PTR, PK_UINT),
         // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
         // is two GP words. Mutating methods take an additional inout
         // receiver in swiftself, never the next available GP register.
@@ -1116,6 +1123,18 @@ bool resolve_known_library_call_proto(
     arg_buf[0].bits = 8u;
     arg_buf[0].bytes = 1u;
   }
+  if (verified_import && ks->param_count == 5u &&
+      hex::StringView(sym_name) == "_swift_unexpectedError") {
+    arg_buf[3].type_name = "bool";
+    arg_buf[3].bits = 8u;
+    arg_buf[3].bytes = 1u;
+  }
+  if (verified_import && ks->param_count == 1u &&
+      hex::StringView(sym_name) == "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF") {
+    arg_buf[0].type_name = "bool";
+    arg_buf[0].bits = 8u;
+    arg_buf[0].bytes = 1u;
+  }
   if (verified_import && ks->param_count &&
       (hex::StringView(sym_name) == "_$sSS6appendyySSF" ||
        hex::StringView(sym_name) == "_$ss11_StringGutsV4growyySiF" ||
@@ -1138,10 +1157,15 @@ bool resolve_known_library_call_proto(
        hex::StringView(sym_name) == "_objc_opt_respondsToSelector" ||
        hex::StringView(sym_name) == "_SecTrustEvaluateWithError" ||
        hex::StringView(sym_name) == "_CFNumberGetValue" ||
+       hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||
+       hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5errorABvgZ" ||
        hex::StringView(sym_name) == "_swift_dynamicCast")) {
     out->ret.bits = 8u;
     out->ret.bytes = 1u;
-    out->ret.type_name = hex::StringView(sym_name) == "_CFNumberGetValue" ? "uint8_t" : "bool";
+    const bool is_u8 = hex::StringView(sym_name) == "_CFNumberGetValue" ||
+                       hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||
+                       hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5errorABvgZ";
+    out->ret.type_name = is_u8 ? "uint8_t" : "bool";
   }
   return true;
 }

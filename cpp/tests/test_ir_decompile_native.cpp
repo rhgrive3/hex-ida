@@ -1195,6 +1195,8 @@ static void test_verified_macho_imports() {
       {"_objc_moveWeak", "void", "void*, void*"},
       {"_objc_terminate", "void", "void"},
       {"_swift_getObjectType", "const void*", "void*"},
+      {"_swift_getAssociatedConformanceWitness", "const void*", "const void*, const void*, const void*, const void*, const void*"},
+      {"_swift_unexpectedError", "void", "void*, const void*, __SIZE_TYPE__, bool, __SIZE_TYPE__"},
       {"_swift_initStaticObject", "void*", "const void*, void*"},
       {"_swift_retain_n", "void*", "void*, uint32_t"},
       {"_swift_conformsToProtocol", "const void*", "const void*, const void*"},
@@ -1347,6 +1349,34 @@ static void test_verified_macho_imports() {
         CHECK(!!std::strstr(body, "return ") == !!std::strcmp(c.result, "void"));
       }
     }
+  }
+  const struct { const char* name; const char* rendered; const char* result; const char* params; } swift_cases[] = {
+      {"_$sSo13os_log_type_ta0A0E5debugABvgZ", "__sSo13os_log_type_ta0A0E5debugABvgZ", "uint8_t", "void"},
+      {"_$sSo13os_log_type_ta0A0E5errorABvgZ", "__sSo13os_log_type_ta0A0E5errorABvgZ", "uint8_t", "void"},
+      {"_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", "__sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", "void*", "void"},
+      {"_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "__sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "void*", "int64_t"},
+      {"_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "__sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", "void*", "bool"},
+  };
+  for (const auto& c : swift_cases) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, c.name, std::strlen(c.name)) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, verified, nullptr, 0u) == HEX_OK);
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, tail, 1u, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    const auto* body = body_text(result.text);
+    CHECK(body && std::strstr(body, c.rendered));
+    CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+    const auto decl = std::string("extern ") + c.result + " " + c.rendered + "(" + c.params + ");";
+    CHECK(str_contains(result.text, result.text_len, decl.c_str()));
   }
 }
 

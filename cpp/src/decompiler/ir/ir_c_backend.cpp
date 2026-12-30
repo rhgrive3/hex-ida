@@ -355,6 +355,9 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType thread_value[] = {u64, cptr};
   static constexpr CType executor[] = {ptr, u64};
   static constexpr CType report_executor[] = {cbytes, size, CType::bool_t(), size, ptr, u64};
+  static constexpr CType assoc_conf_args[] = {cptr, cptr, cptr, cptr, cptr};
+  static constexpr CType unexpected_error_args[] = {ptr, cptr, size, CType::bool_t(), size};
+  static constexpr auto bool_ty = CType::bool_t();
   static constexpr CType gl_delete[] = {i32, gl_names};
   static constexpr CType error_text[] = {i32, str, size};
   static constexpr CType digest[] = {cptr, u32, ubytes};
@@ -382,6 +385,16 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   // lowering sees the C identifier. Both require the verified prototype.
   if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF")
     name = "__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
+  if (name == "_$sSo13os_log_type_ta0A0E5debugABvgZ")
+    name = "__sSo13os_log_type_ta0A0E5debugABvgZ";
+  if (name == "_$sSo13os_log_type_ta0A0E5errorABvgZ")
+    name = "__sSo13os_log_type_ta0A0E5errorABvgZ";
+  if (name == "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ")
+    name = "__sSo17OS_dispatch_queueC8DispatchE4mainABvgZ";
+  if (name == "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF")
+    name = "__sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+  if (name == "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF")
+    name = "__sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
   static constexpr CType assertion[] = {cstr, cstr, i32, cstr};
   static constexpr CType witness[] = {cptr, cptr, CType::custom("const void* const", 64u, 1u)};
   static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
@@ -560,6 +573,13 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_objc_moveWeak", {CType::void_t(), ptr_ptr_args, 2}},
       {"_objc_terminate", {CType::void_t(), nullptr, 0}},
       {"_swift_getObjectType", {cptr, objects, 1}},
+      {"_swift_getAssociatedConformanceWitness", {cptr, assoc_conf_args, 5}},
+      {"_swift_unexpectedError", {CType::void_t(), unexpected_error_args, 5}},
+      {"__sSo13os_log_type_ta0A0E5debugABvgZ", {CType::u(8u), nullptr, 0}},
+      {"__sSo13os_log_type_ta0A0E5errorABvgZ", {CType::u(8u), nullptr, 0}},
+      {"__sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", {ptr, nullptr, 0}},
+      {"__sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", {ptr, &i64, 1}},
+      {"__sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF", {ptr, &bool_ty, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",
        {.ret_type = CType::void_t(), .param_types = string_append, .param_count = 3, .swift_context_last = true}},

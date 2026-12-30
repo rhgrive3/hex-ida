@@ -216,7 +216,7 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency, UIKit };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency, UIKit, SwiftDispatch, SwiftOs };
   Library libraries_[254]{};
   bool direct_library_[254]{};
   Range ranges_[Parts]{};
@@ -464,7 +464,9 @@ class MachoDisplayImports {
         if (lib == "/usr/lib/libSystem.B.dylib") libraries_[ordinal] = System;
         if (lib == "/usr/lib/swift/libswift_Concurrency.dylib") libraries_[ordinal] = SwiftConcurrency;
         if (lib == "/usr/lib/swift/libswiftCore.dylib") libraries_[ordinal] = Swift;
+        if (lib == "/usr/lib/swift/libswiftDispatch.dylib") libraries_[ordinal] = SwiftDispatch;
         if (lib == "/usr/lib/swift/libswiftFoundation.dylib") libraries_[ordinal] = SwiftFoundation;
+        if (lib == "/usr/lib/swift/libswiftos.dylib") libraries_[ordinal] = SwiftOs;
         if (lib == "/System/Library/Frameworks/OpenGLES.framework/OpenGLES") libraries_[ordinal] = OpenGLES;
         if (lib == "/System/Library/Frameworks/CoreVideo.framework/CoreVideo") libraries_[ordinal] = CoreVideo;
         if (lib == "/System/Library/Frameworks/OpenAL.framework/OpenAL") libraries_[ordinal] = OpenAL;
@@ -587,8 +589,15 @@ class MachoDisplayImports {
         name == "_swift_projectBox" || name == "_swift_unknownObjectWeakAssign" ||
         name == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
         name == "_swift_isEscapingClosureAtFileLocation" ||
+        name == "_swift_getAssociatedConformanceWitness" ||
+        name == "_swift_unexpectedError" ||
         name == "_$ss6HasherV8_combineyys5UInt8VF" || name == "_$ss6HasherV8_combineyys6UInt64VF") return Swift;
-    if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF") return SwiftFoundation;
+    if (name == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||
+        name == "_$sSo13os_log_type_ta0A0E5errorABvgZ") return SwiftOs;
+    if (name == "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ") return SwiftDispatch;
+    if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF" ||
+        name == "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" ||
+        name == "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF") return SwiftFoundation;
     if (name == "_$sSS6appendyySSF" || name == "_$ss11_StringGutsV4growyySiF" ||
         name == "_$ss6HasherV8_combineyySuF") return Swift;
     // REG-SWIFT-DICTIONARY-BRIDGE (test_verified_swift_dictionary_bridge):
