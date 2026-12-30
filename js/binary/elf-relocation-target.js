@@ -178,44 +178,21 @@ function mappedRelocationTarget(image, address) {
  * published correction.
  */
 export function publishELFRelocationTargets(image) {
-  const kinds = POINTER_RELOCATIONS.get(`${Number(image?.metadata?.machine)}:${image?.bits}`);
-  // Linked images only: an ET_REL offset is not a virtual address.
-  if (!image || !kinds) {
-    if (image && !Array.isArray(image.relocationTargets)) image.relocationTargets = [];
-    return image?.relocationTargets ?? [];
-  }
+  if (!image) return [];
+  if (!Array.isArray(image.relocationTargets)) image.relocationTargets = [];
+  // Function discovery consumes these records on AArch64 only. Other machines
+  // read the same facts as columns: 500k records cost 270 MB for one library.
+  const kinds = POINTER_RELOCATIONS.get(`${Number(image.metadata?.machine)}:${image.bits}`);
+  if (Number(image.metadata?.machine) !== EM_AARCH64 || !kinds) return image.relocationTargets;
   const relocations = Array.isArray(image.relocations) ? image.relocations : [];
-  const indexes = relocationSymbolIndexes(Array.isArray(image.symbols) ? image.symbols : []);
+  const indexes = relocationSymbolIndexes(image.symbols);
   const out = [];
   for (let index = 0; index < relocations.length; index += 1) {
     const relocation = relocations[index];
     const type = Number(relocation?.type);
-    const kind = relocation?.type == null ? undefined : kinds.get(type);
-    if (kind === undefined) continue;
-    const symbolIndex = Number(relocation?.symbolIndex ?? 0);
-    let target = null;
-    let symbol = null;
-    const addend = relocationBigInt(relocation?.addend);
-
-    if (kind === 'relative' && symbolIndex === 0 && addend != null) {
-      target = BigInt.asUintN(image.bits, addend);
-    } else if (kind !== 'relative' && symbolIndex > 0) {
-      symbol = symbolForRelocation(relocation, indexes);
-      const symbolAddress = relocationBigInt(symbol?.address);
-      if (symbol?.defined !== true || symbolAddress == null) continue;
-      if (symbol.kind === 'indirect-function' || symbol.type === 10 || symbol.kind === 'tls' || symbol.type === 6) continue;
-      if (symbol.sectionIndex === 0xfff2) continue;
-      // A REL absolute word holds its addend in the file, so S alone is not the
-      // target; relocatedPointerSlots() adds the word where the data is read.
-      if (kind === 'absolute' && addend == null && image.bits === 32) continue;
-      target = BigInt.asUintN(image.bits, symbolAddress + (kind === 'slot' ? 0n : (addend ?? 0n)));
-    } else {
-      continue;
-    }
-
-    if (!mappedRelocationTarget(image, target)) continue;
-    const sourceAddress = relocationBigInt(relocation?.address);
-    if (sourceAddress == null || sourceAddress < 0n) continue;
+    const resolved = pointerTarget(image, relocation, kinds, indexes);
+    if (!resolved || resolved.inPlace) continue;
+    const { target, sourceAddress, symbol, addend } = resolved;
     out.push({
       address: target,
       sourceAddress,
@@ -234,6 +211,32 @@ export function publishELFRelocationTargets(image) {
   return out;
 }
 
+/** The address one record leaves in its word, or null when this image alone does not decide it. */
+function pointerTarget(image, relocation, kinds, indexes) {
+  const kind = relocation?.type == null ? undefined : kinds.get(Number(relocation.type));
+  if (kind === undefined) return null;
+  const symbolIndex = Number(relocation.symbolIndex ?? 0);
+  const addend = relocationBigInt(relocation.addend);
+  let target = null, symbol = null, inPlace = false;
+  if (kind === 'relative' && symbolIndex === 0 && addend != null) {
+    target = BigInt.asUintN(image.bits, addend);
+  } else if (kind !== 'relative' && symbolIndex > 0) {
+    symbol = symbolForRelocation(relocation, indexes);
+    const symbolAddress = relocationBigInt(symbol?.address);
+    if (symbol?.defined !== true || symbolAddress == null) return null;
+    if (symbol.kind === 'indirect-function' || symbol.type === 10 || symbol.kind === 'tls' || symbol.type === 6) return null;
+    if (symbol.sectionIndex === 0xfff2) return null;
+    // A REL absolute word holds its addend in the file, so S alone is not the
+    // target; readers of the slot add the word.
+    inPlace = kind === 'absolute' && addend == null && image.bits === 32;
+    target = BigInt.asUintN(image.bits, symbolAddress + (kind === 'slot' ? 0n : (addend ?? 0n)));
+  } else return null;
+  if (!mappedRelocationTarget(image, target)) return null;
+  const sourceAddress = relocationBigInt(relocation.address);
+  if (sourceAddress == null || sourceAddress < 0n) return null;
+  return { target, sourceAddress, symbol, addend, inPlace };
+}
+
 /**
  * The pointer-sized words whose file bytes differ from what the loader leaves
  * in memory, as two parallel address-ordered columns that cross the worker
@@ -248,31 +251,38 @@ export function publishELFRelocationTargets(image) {
  */
 export function relocatedPointerSlots(image) {
   if (image?.format !== 'elf') return null;
-  const rows = (image.relocationTargets || []).map((t) => [t.sourceAddress, t.address, 0]);
-  if (image.bits === 32) {
-    const kinds = POINTER_RELOCATIONS.get(`${Number(image.metadata?.machine)}:32`);
-    const indexes = kinds ? relocationSymbolIndexes(image.symbols) : null;
-    for (const relocation of kinds ? image.relocations || [] : []) {
-      if (relocation?.type == null || kinds.get(Number(relocation.type)) !== 'absolute' || relocation.addend != null) continue;
-      const symbol = Number(relocation.symbolIndex) > 0 ? symbolForRelocation(relocation, indexes) : null;
-      if (symbol?.defined !== true || typeof symbol.address !== 'bigint' || typeof relocation.address !== 'bigint') continue;
-      if (['indirect-function', 'tls'].includes(symbol.kind) || symbol.sectionIndex === 0xfff2) continue;
-      if (mappedRelocationTarget(image, symbol.address)) rows.push([relocation.address, symbol.address, 1]);
-    }
-    rows.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  }
-  if (!rows.length) return null;
-  const addresses = new BigUint64Array(rows.length), values = new BigUint64Array(rows.length), inPlace = new Uint8Array(rows.length);
-  let count = 0;
-  for (let i = 0; i < rows.length; i += 1) {
-    // Records from section headers and PT_DYNAMIC describe the same word twice.
-    // When two records disagree the later value is what the loader leaves.
-    if (count && addresses[count - 1] === rows[i][0]) count -= 1;
-    addresses[count] = rows[i][0]; values[count] = rows[i][1]; inPlace[count] = rows[i][2];
+  const kinds = POINTER_RELOCATIONS.get(`${Number(image.metadata?.machine)}:${image.bits}`);
+  const relocations = kinds ? image.relocations || [] : [];
+  if (!relocations.length) return null;
+  const indexes = relocationSymbolIndexes(image.symbols);
+  let addresses = new BigUint64Array(relocations.length), values = new BigUint64Array(relocations.length);
+  let inPlace = new Uint8Array(relocations.length), count = 0, sorted = true;
+  for (const relocation of relocations) {
+    const resolved = pointerTarget(image, relocation, kinds, indexes);
+    if (!resolved) continue;
+    if (count && addresses[count - 1] > resolved.sourceAddress) sorted = false;
+    addresses[count] = resolved.sourceAddress; values[count] = resolved.target; inPlace[count] = +resolved.inPlace;
     count += 1;
   }
+  if (!count) return null;
+  if (!sorted) {
+    const order = Uint32Array.from({ length:count }, (_, i) => i)
+      .sort((a, b) => (addresses[a] < addresses[b] ? -1 : addresses[a] > addresses[b] ? 1 : a - b));
+    addresses = BigUint64Array.from(order, (i) => addresses[i]);
+    const unsortedValues = values, unsortedPlace = inPlace;
+    values = BigUint64Array.from(order, (i) => unsortedValues[i]);
+    inPlace = Uint8Array.from(order, (i) => unsortedPlace[i]);
+  }
+  // Records from section headers and PT_DYNAMIC describe the same word twice.
+  // When two records disagree the later one is what the loader leaves.
+  let kept = 0;
+  for (let i = 0; i < count; i += 1) {
+    if (kept && addresses[kept - 1] === addresses[i]) kept -= 1;
+    addresses[kept] = addresses[i]; values[kept] = values[i]; inPlace[kept] = inPlace[i];
+    kept += 1;
+  }
   return {
-    addresses:addresses.slice(0, count), values:values.slice(0, count), inPlace:inPlace.slice(0, count),
+    addresses:addresses.slice(0, kept), values:values.slice(0, kept), inPlace:inPlace.slice(0, kept),
     bytes:image.bits / 8, littleEndian:image.endian !== 'big',
     // Words bound to another library, such as __cxa_pure_virtual in a vtable.
     imported:BigUint64Array.from(boundPointerAddresses(image)).sort(),

@@ -5,6 +5,9 @@
  * program opened with one function (its entry point) and no names, although
  * `.gopclntab` lists all of them. The parser existed, but nothing called it.
  */
+import { relocatedPointerSlots } from '../binary/elf-relocation-target.js';
+import { resolveMachOPointer } from '../binary/macho-dyld.js';
+import { relocatedPointerAt } from '../binary/relocated-slots.js';
 import { parseGoFunctions, parsePclntabHeader } from '../metadata/go.js';
 
 const MAX_TABLE_BYTES = 64 * 1024 * 1024;
@@ -23,7 +26,10 @@ const word = (view, at, width, little) => (width === 8 ? view.getBigUint64(at, l
  */
 function moduleText(bytes, address, tableAddress, width, little, pointerAt) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const read = (at) => pointerAt?.(address + BigInt(at)) ?? word(view, at, width, little);
+  const read = (at) => {
+    const raw = word(view, at, width, little);
+    return pointerAt(address + BigInt(at), raw) ?? raw;
+  };
   for (let at = 0; at + 24 * width <= bytes.length; at += width) {
     if (read(at) !== tableAddress) continue;
     const [minpc, maxpc, text, etext] = [20, 21, 22, 23].map((i) => read(at + i * width));
@@ -48,7 +54,7 @@ export async function readGoFunctions(image, readRange) {
   if (!header.valid || header.ptrSize * 8 !== image.bits || header.little !== (image.endian !== 'big')) return null;
 
   if (header.version === '1.18' || header.version === '1.20+') {
-    const targets = new Map((image.relocationTargets || []).map((t) => [t.sourceAddress, t.address]));
+    const slots = relocatedPointerSlots(image);
     let text = null;
     for (const name of MODULE_NAMES) {
       const section = text == null ? sections.find((s) => s?.name === name) : null;
@@ -56,7 +62,7 @@ export async function readGoFunctions(image, readRange) {
       if (!section || length < 24 * header.ptrSize || section.fileOffset == null) continue;
       const data = await readRange(BigInt(section.fileOffset), length);
       if (data) text = moduleText(data, section.address, table.address, header.ptrSize, header.little,
-        (address) => targets.get(address) ?? image.resolvePointer?.(address, header.ptrSize)?.target ?? null);
+        (address, raw) => (image.format === 'macho' ? resolveMachOPointer(image, raw, { address }) : relocatedPointerAt(slots, address, raw)));
     }
     if (text == null && header.textStart === 0n) return null;
     header.textStart = text ?? header.textStart;
