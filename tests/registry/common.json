@@ -1098,6 +1098,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/state-scan-workers.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/partial-reason.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
