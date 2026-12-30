@@ -5559,7 +5559,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
         const savedProto = savedPrototypeNotice(app, addr);
-        const cut = cutCodeNote(res.value?.warnings);
+        const cut = cutCodeNote(res.value?.warnings, app, currentArch, addr, next => {
+          if (!localSignal.aborted) router.navigate('/code/' + next.toString() + '?mode=asm');
+        });
         code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
@@ -7251,7 +7253,7 @@ const styleDeclined = warnings => Array.isArray(warnings) && warnings.some(w => 
  * toolbar that holds decompileNotice(). The C of YWP 0x100E91048 covers 11,851
  * of 80,488 instructions there and looked like the whole function.
  */
-function cutCodeNote(warnings) {
+function cutCodeNote(warnings, app, arch, addr, open) {
   const cut = (Array.isArray(warnings) ? warnings : []).map((w) => /^truncated-input:(\d+)\/(\d+)$/.exec(String(w))).find(Boolean);
   if (!cut) return null;
   const [shown, all] = [cut[1], cut[2]].map((n) => Number(n).toLocaleString('en-US'));
@@ -7259,6 +7261,20 @@ function cutCodeNote(warnings) {
     `先頭の ${shown} 命令だけの疑似Cです（全 ${all} 命令）。続きはアセンブリで確認してください。`,
     `Pseudo-C of the first ${shown} of ${all} instructions. Read the rest in Assembly.`));
   note.setAttribute('role', 'note');
+  // #10273: the function assembly tab is also a bounded model. Open
+  // the file listing at the first omitted word, only for fixed-width code
+  // with a valid count and four mapped bytes in the same executable region.
+  const count = Number(cut[1]), total = Number(cut[2]);
+  if ((arch === 'arm64' || arch === 'aarch64') && Number.isSafeInteger(total)
+      && Number.isSafeInteger(count) && count > 0 && count < total) {
+    const start = BigInt(addr);
+    const next = start + BigInt(count) * 4n;
+    const region = fileBackedRegionForAddress(app.store.get('regions') || [], start);
+    if (start % 4n === 0n && region?.exec && regionHasFileBackedBytesAt(region, next + 3n)) {
+      note.classList.remove('is-line');
+      note.append(button(text('続きの命令を開く', 'Open remaining instructions'), 'chip', () => open(next)));
+    }
+  }
   return note;
 }
 

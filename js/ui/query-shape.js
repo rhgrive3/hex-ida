@@ -1,4 +1,5 @@
 // @ts-check
+import { namedCallOperand } from '../format.js';
 /**
  * What a free-text query looks like, so a search box can send it to the
  * search that can answer it: spaced byte pairs go to the byte search,
@@ -42,6 +43,7 @@ export function looksLikeHexBytes(query) {
  */
 export function asmQueryShape(query) {
   const q = String(query ?? '').trim();
+  if (namedCallOperand(q)) return 'strong';
   if (!q || q.length > 80 || /[^\x20-\x7e]/.test(q)) return null;
   const m = /^([a-z][a-z0-9]*)(\.[a-z]{2})?(?:\s+(.*))?$/i.exec(q);
   if (!m) return null;

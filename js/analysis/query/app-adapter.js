@@ -1,8 +1,10 @@
+import { namedCallOperand } from '../../format.js';
 import { isPlainObject } from '../../core/validation.js';
 import { queryAddress as addressOf } from '../../core/address.js';
 import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
+import { prettyName } from '../../rtti.js';
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
@@ -1519,6 +1521,59 @@ function paged(values, page, completeness = 'complete', status = {}) {
     },
     status:{ ...status, completeness, paged:true },
   };
+}
+
+// #10273 (audit-9993-search-continuation): the listing substitutes a
+// symbol for a numeric BL operand. Searching decoder strings for that name
+// always missed. Filter the existing program index by the same display name;
+// no instruction decoding or new call inference belongs to this search.
+async function displayedCallPage(app, region, from, name, page, options) {
+  const { signal } = options;
+  throwIfAborted(signal);
+  const program = await app.ensureProgram({ signal, priority:'user-visible' });
+  throwIfAborted(signal);
+  const coverage = program?.graphCompleteness;
+  if (!coverage?.supported || !program.callFrom || !program.callTo || !app.symbols?.nameAt) {
+    return unsupportedPage(null, page, 'program-index-unavailable');
+  }
+  const start = BigInt(region.vmAddr);
+  const end = start + BigInt(region.size);
+  const lower = start + from;
+  const covered = program.regions?.some(r => r.id === region.id && BigInt(r.vmAddr) === start && BigInt(r.size) === BigInt(region.size));
+  if (!covered) return unsupportedPage(null, page, 'program-index-region-unavailable');
+  const needle = name.toLowerCase();
+  const labels = new Map();
+  const rows = [];
+  const first = program.callSiteLowerBound?.(lower) ?? 0;
+  const stop = program.callSiteLowerBound?.(end) ?? program.callCount;
+  const cap = 1000;
+  for (let i = first; i < stop; ++i) {
+    if (i > first && (i - first) % 16384 === 0) {
+      options.onProgress?.({done:i-first,all:stop-first,hits:rows.length});
+      await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield between display batches
+      throwIfAborted(signal);
+    }
+    const site = program.callFrom[i];
+    if (site < lower || site + 4n > end) continue;
+    // A tail or resolved indirect edge does not have a BL operand.
+    if (program.callKind && program.callKind[i] !== 0 && program.callKind[i] !== 'direct') continue;
+    const target = program.callTo[i];
+    let label = labels.get(target);
+    if (label === undefined) {
+      const raw = app.symbols.nameAt(target);
+      const shown = raw ? prettyName(raw) || raw : 'sub_' + target.toString(16).toUpperCase();
+      label = shown.toLowerCase().startsWith(needle) ? shown : null;
+      if (labels.size === 16384) labels.clear();
+      labels.set(target, label);
+    }
+    if (!label) continue;
+    if (rows.length === cap) return paged(rows, page, 'truncated', {reason:'search-result-cap'});
+    const byteOff = Number(site - start);
+    rows.push({addr:site, byteOff, row:byteOff / 4, text:'bl ' + label});
+  }
+  return coverage.callsComplete ? paged(rows, page) : paged(rows, page, 'partial', {
+    reason:program.queryIncompleteReason || 'program-analysis-incomplete',
+  });
 }
 
 function artifactVersions(app) {
@@ -3478,6 +3533,15 @@ export function createAppAnalysisQueryAdapter(app) {
             value?.reason ?? value?.unsupportedReason ?? value?.status?.reason ?? 'search-kind-unsupported');
         }
         return paged(Array.isArray(value) ? value : value?.results || [], page, completenessOf(value));
+      }
+      if (query?.kind === 'asm' && typeof app?.ensureProgram === 'function' && supportsArm64SemanticAnalysis(architectureOf(app))) {
+        const match = namedCallOperand(query.query);
+        const region = match && storeValue(app, 'regions')?.find(r => r.id === query.regionId);
+        const from = addressOf(query.from ?? 0);
+        if (region?.exec && region.vmAddr != null && region.size > 0n && region.size <= Number.MAX_SAFE_INTEGER
+            && from != null && from >= 0n && from % 4n === 0n) {
+          return displayedCallPage(app, region, from, match, page, options);
+        }
       }
       if (!query || typeof query !== 'object' || typeof app?.backend?.search !== 'function') return unsupported(null, 'typed-search-producer-unavailable');
       throwIfAborted(options.signal);

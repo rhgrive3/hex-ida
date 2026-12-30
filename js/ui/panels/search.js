@@ -1,7 +1,7 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
-import { addrText, parseAddress, parseHexPattern } from '../../format.js';
+import { addrText, parseAddress, parseHexPattern, namedCallOperand } from '../../format.js';
 import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
@@ -853,6 +853,13 @@ export function showSearch(app, opts = {}) {
     currentMatchCount = 0;
     results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
+      // #10273: building the program index can advance the analysis epoch.
+      // Take the search snapshot after that work, including on the first run.
+      if (kind === 'asm' && namedCallOperand(text) && targetRegions.some(r => r.exec)
+          && /^arm64(?:e|_32)?$/i.test(app.store.get('architecture')) && app.ensureProgram) {
+        await app.ensureProgram({ signal:controller.signal, priority:'user-visible' });
+        if (controller.signal.aborted || !isCurrentBinary() || !sheet.root.isConnected) return;
+      }
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
       if (controller.signal.aborted) return;
       const pager=targetRegions.length > 1

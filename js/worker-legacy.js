@@ -4161,6 +4161,18 @@ function compileLegacyBytePattern(pattern, mask, foldAscii) {
   };
 }
 
+// #10273 (audit-9993-legacy-worker): the same printed instruction may
+// have padded columns, tabs or no spaces after commas. Keep word boundaries,
+// in particular the space between a mnemonic and a register.
+function instructionSearchText(text) {
+  return text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/ ?([,\[\]]) ?/g, '$1');
+}
+
+// A search of millions of rows should not have to format them all over
+// again to display the same page. Keep just one bounded page per worker.
+// The key is the actual region object, replaced on registration/open.
+let lastInstructionPage = null;
+
 async function runSearch({ regionId, kind, query, hex, number, from, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
@@ -4285,35 +4297,56 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
       await yieldToQueue();
     }
   } else {
-    await initCapstone();
-    const needle = String(query || '').trim().toLowerCase();
+    const needle = instructionSearchText(String(query || ''));
     if (!needle) throw new Error('Enter text to search for.');
+    const stopped = () => cancelled(requestId, epoch) || regions.get(regionId) !== region;
+    if (stopped()) return { cancelled:true, results, scanned };
+    const ranges = typeof __dicRanges === 'function' ? __dicRanges(region) : null;
+    const previous = lastInstructionPage;
+    if (previous && previous.region === region && previous.epoch === currentEpoch
+        && previous.data === region.dataInCode && previous.dataLength === region.dataInCode?.length
+        && previous.startByte === startByte && previous.needle === needle) {
+      return { ...previous.page, results:previous.page.results.map(row => ({ ...row })) };
+    }
+    await initCapstone();
     let pos = Math.floor(startByte / INSN_SIZE) * INSN_SIZE;
+    const first = pos;
+    const hasSpacing = /[ ,\[\]]/.test(needle);
     while (pos < total) {
-      if (cancelled(requestId, epoch)) return { cancelled: true, results, scanned };
-      const want = Math.min(SEARCH_BLOCK_ASM, total - pos);
+      if (stopped()) return { cancelled:true, results, scanned };
+      // A common word can fill the page in a few KiB. Do not format 32K
+      // rows on the first read just to throw almost all of them away.
+      const want = Math.min(pos === first ? 4 * CHUNK_BYTES : SEARCH_BLOCK_ASM, total - pos);
       const blk = await readRange(region.fileOffset + BigInt(pos), want);
+      if (stopped()) return { cancelled:true, results, scanned };
       if (!blk.length) break;
       const addr = region.vmAddr + BigInt(pos);
-      const d = disasm(blk, addr);
-      const mns = d.mn, opss = d.ops;
-      for (let i = 0; i < mns.length; i++) {
-        const text = opss[i] ? mns[i] + ' ' + opss[i] : mns[i];
-        if (text.toLowerCase().indexOf(needle) >= 0) {
-          const byteOff = pos + i * INSN_SIZE;
-          results.push({
-            row: byteOff / INSN_SIZE,
-            addr: region.vmAddr + BigInt(byteOff),
-            text,
-          });
-          if (results.length >= SEARCH_LIMIT) { capped = true; break; }
-        }
+      const { mn, ops } = disasm(blk, addr);
+      for (let i = 0; i < mn.length; i++) {
+        const operands = ops[i];
+        if (hasSpacing) {
+          if (!operands || !instructionSearchText(mn[i] + ' ' + operands).includes(needle)) continue;
+        } else if (!mn[i].toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
+        const byteOff = pos + i * INSN_SIZE;
+        const at = region.vmAddr + BigInt(byteOff);
+        // #10273: filtering only in runSearchDataInCode lost the first
+        // genuine match whenever the first 1000 hits were data.
+        if (ranges?.length && __dicContains(region, at, BigInt(INSN_SIZE))) continue;
+        results.push({ row:byteOff / INSN_SIZE, addr:at, text:operands ? mn[i] + ' ' + operands : mn[i] });
+        if (results.length >= SEARCH_LIMIT) { capped = true; break; }
       }
       pos += blk.length;
       scanned = pos - startByte;
       if (capped) break;
       progress(scanned, total - startByte, results.length);
       await yieldToQueue();
+    }
+    if (stopped()) return { cancelled:true, results, scanned };
+    if (needle.length <= 1024 && (capped || pos === total)) {
+      lastInstructionPage = {
+        region, epoch:currentEpoch, data:region.dataInCode, dataLength:region.dataInCode?.length, startByte, needle,
+        page:{ results:results.map(row => ({ ...row })), scanned, capped, cancelled:false },
+      };
     }
   }
   return { results, scanned, capped, cancelled: false };

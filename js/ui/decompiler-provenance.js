@@ -1939,11 +1939,26 @@ export function createDecompilerProvenanceView(query, options = {}) {
         preludeAnchor = document.createTextNode('');
         code.append(preludeAnchor);
       }
+      // #10273 (large-function-view.browser): a 13,546-line result
+      // exceeded 60 s in layout. Offscreen groups can skip layout, but
+      // CSS counters do not cross their containment boundaries. Number
+      // rows once, including folded declarations and excluding the prelude.
+      let bodyNumber = 0;
+      const numberRow = (node) => {
+        if (digits > 3) node.setAttribute('data-display-line', String(++bodyNumber));
+        return node;
+      };
+      if (digits > 3 && fnComment && signature < 0) {
+        code.prepend(numberRow(makeCommentRow()));
+        commentInserted = true;
+      }
       const renderChunk = (startIdx, endIdx, late = false) => {
         const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
           ? document.createDocumentFragment()
           : null;
-        const container = frag || code;
+        const group = canDefer && !late && digits > 3 && startIdx >= activePrelude
+          ? h('span', 'ui-code-chunk') : null;
+        const container = group || frag || code;
         const foldState = late ? preludeCommentState : commentState;
         for (let index = startIdx; index < endIdx; index++) {
         const rawLine = activeLines[index];
@@ -1959,7 +1974,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (isSig) {
           rowClasses.push('is-sig');
           if (fnComment && !commentInserted) {
-            container.append(makeCommentRow());
+            container.append(numberRow(makeCommentRow()));
             commentInserted = true;
           }
         }
@@ -1971,9 +1986,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (index === returnOnlyEnd) {
           const note = h('span', 'ui-pseudocode-line is-body-note');
           note.append(h('span', 'tok-cmt', '    // ' + text('この関数は何もせずに戻ります（ret のみ）', 'This function does nothing and returns (ret only)')), h('span', null, '\n'));
-          container.append(note);
+          container.append(numberRow(note));
         }
         const row = h('span', rowClasses.join(' '));
+        if (index >= activePrelude) numberRow(row);
         if (isSig) row.setAttribute('data-certainty', uncertainty.uncertainReturn || uncertainty.fallback ? 'unknown' : 'inferred');
         if (matchIndices?.has(index)) {
           highlights.apply(row, index);
@@ -2068,6 +2084,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (appendFolded) appendFolded(container, index, row);
         else container.append(row);
       }
+        if (group && group.childElementCount) {
+          group.style.setProperty('--chunk-rows', String(group.childElementCount));
+          frag.append(group);
+        }
         if (frag) {
           if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
           else code.append(frag);
@@ -2156,7 +2176,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         setTimeout(pump, 0);
       }
       if (fnComment && !commentInserted) {
-        code.prepend(makeCommentRow());
+        code.prepend(numberRow(makeCommentRow()));
         commentInserted = true;
       }
       // Rebind Find after the synchronous slice and once after the last

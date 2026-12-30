@@ -160,6 +160,7 @@ test('query shapes', () => {
   assert.equal(looksLikeHexBytes('dead'), false);
   assert.equal(asmQueryShape('ret'), 'weak');
   assert.equal(asmQueryShape('bl 0x1234'), 'strong');
+  assert.equal(unifiedCodeSearchKind('bl _objc_msgSend'), 'asm-strong');
   assert.equal(asmQueryShape('ldr w8, [x0, #0x20]'), 'strong');
   assert.equal(asmQueryShape('b.eq 0x10'), 'strong');
   assert.equal(asmQueryShape('BC.EQ 0x10'), 'strong');

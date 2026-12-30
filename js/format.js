@@ -231,3 +231,9 @@ export function mnemonicClass(mn) {
   if (m.charCodeAt(0) === 106 /* j */ && /^j(?:mp|[a-z]{1,4})$/.test(m)) return 'flow';
   return '';
 }
+
+// #10273: the instruction view prints the symbol in place of a BL address.
+// Keep numeric operands on the ordinary instruction-text search path.
+export function namedCallOperand(text) {
+  return /^bl\s+([a-z_$][\w.$:]*)$/i.exec(String(text ?? '').trim())?.[1] ?? null;
+}

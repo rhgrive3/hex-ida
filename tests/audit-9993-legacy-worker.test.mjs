@@ -657,3 +657,55 @@ test('REG-OPEN-PURGE: after legacy-only Mach-O commit the real platform handler 
   assert.equal((await backend.cleanupMemory()).bytesCached, 0);
   assert.deepEqual(purges.map(m => m.epoch), [1,1,1,1,3]);
 });
+
+// #10273: use the production dispatch, including the public data-in-code layer.
+// Only the decoder's printable rows are synthetic.
+test('instruction search accepts display spacing, preserves token boundaries and reuses only valid pages', async () => {
+  const {ctx,request} = worker();
+  const load = (epoch) => request(open(10, epoch, 'a'.repeat(4 * 1500)));
+  await load(1);
+  vm.runInContext(`
+    cs = { M:{}, handle:1 };
+    let calls = 0;
+    disasm = bytes => {
+      calls++;
+      const n = bytes.length / 4;
+      return { mn:Array(n).fill('add'), ops:Array(n).fill('w8, w8, #1') };
+    };
+  `,ctx);
+  let id = 20;
+  const search = async (query,from=0,epoch=1) => {
+    const reply = await request({ t:'search', id:++id, requestId:id, epoch, regionId:'raw', kind:'asm', query, from });
+    assert.equal(reply.t,'ok',reply.error);
+    return reply.result;
+  };
+  const first = await search('ADD\t W8,W8, #1');
+  assert.equal(first.results.length,1000);
+  assert.equal(first.capped,true);
+  assert.equal(first.results[0].text,'add w8, w8, #1');
+  const calls = () => vm.runInContext('calls',ctx);
+  const before = calls();
+  assert.equal((await search('add w8 , w8 ,#1')).results.length,1000);
+  assert.equal(calls(),before);
+  assert.equal((await search('addw8')).results.length,0);
+  assert.equal((await search('add w8, w8, #1', 5996)).results[0].addr,5996n);
+  await load(2);
+  const reopened = calls();
+  await search('add w8, w8, #1',5996,2);
+  assert.ok(calls() > reopened, 'a file replacement invalidates identical text');
+});
+
+test('#10273: a thousand excluded data rows do not exhaust the instruction hit limit', async () => {
+  const {ctx, request} = worker();
+  await request(open(1,1,'x'.repeat(4004)));
+  vm.runInContext(`
+    cs = { M:{}, handle:1 };
+    regions.set('raw', {...regions.get('raw'), dataInCode:[{address:0n,length:4000n}]});
+    disasm = bytes => ({ mn:Array(bytes.length/4).fill('nop'), ops:Array(bytes.length/4).fill('') });
+  `,ctx);
+  const answer = await request({t:'search', id:2, epoch:1, regionId:'raw', kind:'asm', query:'nop'});
+  assert.equal(answer.t,'ok',answer.error);
+  assert.equal(answer.result.results.length,1);
+  assert.equal(answer.result.results[0].addr,4000n);
+  assert.equal(answer.result.capped,false);
+});

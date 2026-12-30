@@ -698,6 +698,11 @@ export class ProgramIndex {
     ProgramIndex.deprecatedApiUsage.indirectCallersOf = 0;
   }
   get callCount() { return this.callFrom.length; }
+  // #10273: restrict each section of an instruction search to its own
+  // sorted sites, using the same index and bounds as callees().
+  callSiteLowerBound(address) {
+    return lowerBoundDirect(this.callFrom, address, this[nativeIndex]);
+  }
   get refCount() { return this.refFrom.length; }
   get statsComplete() {
     if (this.unsupported || this.completeness.complete === false) return false;

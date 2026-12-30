@@ -308,6 +308,16 @@
   -webkit-user-select: none;
   pointer-events: none;
 }
+/* #10273: layout only the visible groups. Text, links and find targets
+   remain in the DOM. Unwrapped code must still scroll horizontally. */
+.product-ui-ready .ui-pseudocode > .ui-code-chunk {
+  display: block;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--chunk-rows) * max(24px, 1.55em));
+}
+.product-ui-ready .ui-pseudocode:not(.wrap) > .ui-code-chunk { width: max-content; min-width: 100%; }
+.product-ui-ready .ui-pseudocode.many-lines .ui-pseudocode-line[data-display-line] { counter-increment: none; }
+.product-ui-ready .ui-pseudocode.many-lines .ui-pseudocode-line[data-display-line]::before { content: attr(data-display-line); }
 .product-ui-ready .ui-pseudocode-line[role="button"] { cursor: pointer; min-height: 24px; min-width: 24px; }
 /* Subtle accent tint + left border keeps syntax tokens crisp and distinct from amber .tok-hit. */
 .product-ui-ready .ui-pseudocode-line.selected {

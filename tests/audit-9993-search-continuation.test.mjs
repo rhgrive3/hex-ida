@@ -954,3 +954,40 @@ test('#10273: number rows identify an indexed owner without guessing through unk
   assert.equal(numericResultOwner({symbols}, {addr:12n}), '');
   assert.match(numericResultOwner({symbols}, {addr:10n}), /drawTable/);
 });
+
+test('#10273: named BL text uses the displayed index, keeps scope, pagination and incomplete coverage', async () => {
+  const {createAppAnalysisQueryAdapter} = await import('../js/analysis/query/app-adapter.js');
+  const {ProgramIndex} = await import('../js/program.js');
+  const region = {id:'code', exec:true, vmAddr:0x1000n, size:24n};
+  const store = {get:k=>({regions:[region],architecture:'arm64'})[k]};
+  const symbols = {nameAt:addr => addr===0x3000n ? '_objc_msgSend' : '_other'};
+  const program = new ProgramIndex({
+    callFrom:BigUint64Array.of(0xffcn,0x1000n,0x1004n,0x1008n,0x100cn,0x1010n,0x1018n),
+    callTo:BigUint64Array.of(0x3000n,0x3000n,0x3000n,0x3000n,0x3000n,0x3004n,0x3000n),
+    callKind:Uint8Array.of(0,0,1,2,0,0,0),
+  }, symbols, region);
+  let rawCalls=0;
+  const app={symbols, store,ensureProgram:async()=>program,
+    backend:{gen:1,binaryId:'test-10273',search:async()=>{rawCalls++;return {results:[]};}}};
+  const adapter=createAppAnalysisQueryAdapter(app);
+  const query={kind:'asm',query:'bl _objc_msgSend',regionId:'code'};
+  const first=await adapter.search({},query,{limit:1});
+  assert.deepEqual(first.value.map(r=>[r.addr,r.byteOff,r.text]),[[0x1000n,0,'bl _objc_msgSend']]);
+  assert.equal(first.page.next,1);
+  assert.equal(first.status.completeness,'complete');
+  const last=await adapter.search({}, {...query,query:'BL   _OBJC_MSGSEND'}, {offset:1,limit:1});
+  assert.deepEqual(last.value.map(r=>r.addr),[0x100cn]);
+  assert.equal(last.page.next,null);
+  assert.equal(rawCalls,0);
+  const {installDemandDrivenAnalysis}=await import('../js/analysis/demand-driven-runtime.js');
+  installDemandDrivenAnalysis(app);
+  const api=app.analysisQueries;
+  const hit=await api.search(await api.snapshot(),{...query,from:4});
+  assert.deepEqual(hit.value.map(r=>r.addr),[0x100cn]);
+  assert.equal(rawCalls,0);
+  program.callsCapped=true;
+  assert.equal((await adapter.search({},query)).status.completeness,'partial');
+  await assert.rejects(adapter.search({},query,{}, {signal:AbortSignal.abort()}),{name:'AbortError'});
+  await adapter.search({}, {...query,query:'bl #0x3000'});
+  assert.equal(rawCalls,1);
+});

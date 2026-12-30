@@ -35,6 +35,8 @@ export {
 export const HEX_OK = 0;
 const HEX_ERR_INVALID_ARG = 1;
 const HEX_ERR_OOM = 2;
+const HEX_ERR_RESOURCE_LIMIT = 3;
+const ARM64_DECOMPILE_MAX_WORDS = 32768; // cpp/src/engine_runtime.hpp HEX_ENGINE_MAX_DECOMP_WORDS
 export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
@@ -9844,7 +9846,7 @@ let arm64DecompileStatus = 0;
 export function wasArm64DecompileRejected() { return arm64DecompileRejected; }
 /** The limit that ended the last ARM64 decompile: 'memory', 'size' or null. */
 export function arm64DecompileLimit() {
-  return arm64DecompileStatus === 2 ? 'memory' : arm64DecompileStatus === 3 ? 'size' : null;
+  return arm64DecompileStatus === HEX_ERR_OOM ? 'memory' : arm64DecompileStatus === HEX_ERR_RESOURCE_LIMIT ? 'size' : null;
 }
 
 export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
@@ -9902,6 +9904,15 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
     if (typeof w !== 'number' || !Number.isFinite(w)) {
       return noteFallback('decompile', 'invalid_word');
     }
+  }
+
+  // #10273 (large-function.test): mirror the unconditional input bound in
+  // hex_engine_decompile_arm64_core before preparing symbols, binary reads
+  // and WASM allocations that the rejected request can never consume.
+  if (count > ARM64_DECOMPILE_MAX_WORDS) {
+    arm64DecompileRejected = true;
+    arm64DecompileStatus = HEX_ERR_RESOURCE_LIMIT;
+    return noteFallback('decompile', 'word_limit');
   }
 
   try {
