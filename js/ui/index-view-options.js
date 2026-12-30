@@ -116,9 +116,12 @@ export function toggleIndexView(app, anchor, options = {}) {
             const box = other.getBoundingClientRect();
             if (at.clientY < box.top || at.clientY > box.bottom) continue;
             // Only when the pointer is past the middle: the rows must not flicker.
+            // REG-INDEX-VIEW (tests/ui/index-table.browser.mjs): the other rows
+            // walk past the grabbed one. Moving the grabbed one takes it out of
+            // the document for a moment, which ends its pointer capture.
             const down = row.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING;
-            if (down && at.clientY > box.top + box.height / 2) other.after(row);
-            else if (!down && at.clientY < box.top + box.height / 2) other.before(row);
+            if (down && at.clientY > box.top + box.height / 2) while (other.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_PRECEDING) row.before(/** @type {Node} */ (row.nextElementSibling));
+            else if (!down && at.clientY < box.top + box.height / 2) while (other.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) row.after(/** @type {Node} */ (row.previousElementSibling));
           }
         };
         const end = () => {

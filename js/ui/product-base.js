@@ -2021,7 +2021,7 @@ export function explorerSectionRow(app, router, item) {
 }
 
 export function sectionIndexRow(item, onSelect) {
-  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: (item.size ?? 0).toLocaleString() + ' B', onClick: onSelect });
+  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: (item.size ?? 0).toLocaleString() + ' bytes', onClick: onSelect });
   indexRow(row, { name: row.querySelector('.ui-list-row-title'), address: row.querySelector('.ui-list-row-subtitle'), size: row.querySelector('.ui-list-row-meta') });
   if (item.region.zerofill && item.region.declaredSize != null) {
     const meta = row.querySelector('.ui-list-row-meta');

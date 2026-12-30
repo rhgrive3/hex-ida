@@ -226,11 +226,14 @@ function renderSettings(app, router) {
       'Capstone ' + (app.capstoneVersion || '5'),
       pick('バイナリの解析はこの端末内で行います。AIへの質問は外部サービスを使用します。',
         'Binary analysis runs on this device. AI questions use an external service.'),
-    ].join('\n')), { hint: appVersionText(pick), opens: true, cls: 'ui-about-version' });
-    version.querySelector('.ui-row-hint')?.classList.add('ui-about-build');
+    ].join('\n')), { opens: true, cls: 'ui-about-version' });
     version.insertBefore(h('span', 'ui-row-value ui-list-row-meta', 'Capstone ' + (app.capstoneVersion || '5')), version.lastChild);
+    // Not inside the button: the build is there to be selected and compared.
+    const build = h('div', 'ui-row');
+    build.append(h('span', 'ui-about-build', appVersionText(pick)));
     s.body.append(rowGroup(pick('このアプリについて', 'About'), [
       version,
+      build,
       actionRow(pick('ヘルプ', 'Help'), () => router.navigate('/help'), { opens: true }),
       actionRow(pick('初回ガイドをもう一度表示', 'Show onboarding again'), async () => {
         try {
