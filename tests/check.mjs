@@ -1,7 +1,7 @@
 /*
  * Dependency-free syntax lint for every authored JavaScript module.
  *
- * All files parse in a single Node process via `vm.SourceTextModule`
+ * ESM files parse in a single Node process via `vm.SourceTextModule`
  * (package.json sets `"type": "module"`, so every `.js`/`.mjs` here is ESM and
  * the module-goal parse matches `node --check` acceptance — verified byte-for-
  * byte against the old spawn-per-file runner across the full tree). Parsing
@@ -39,7 +39,14 @@ if (typeof vm.SourceTextModule === 'function') {
   for (const file of files) {
     const source = fs.readFileSync(file, 'utf8');
     try {
-      new vm.SourceTextModule(source, { identifier:file });
+      // REG-LINT-CJS (tests/validation/issue-10194-audit-gates.test.mjs):
+      // reject "const broken = ;" in helper.cjs but allow a top-level return
+      // inside Node's CommonJS wrapper. Compile only, never run the script.
+      if (file.endsWith('.cjs')) {
+        vm.compileFunction(source, ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file });
+      } else {
+        new vm.SourceTextModule(source, { identifier:file });
+      }
     } catch (error) {
       failed++;
       process.stderr.write(`${file}: ${error.message}\n`);
@@ -62,6 +69,6 @@ function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(file);
-    else if (/\.(m?js)$/.test(entry.name)) files.push(file);
+    else if (/\.[cm]?js$/.test(entry.name)) files.push(file);
   }
 }

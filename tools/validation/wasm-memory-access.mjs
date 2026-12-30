@@ -42,7 +42,9 @@ function findGrowth(source, report) {
     if (!node) return false;
     if (node.kind === K.Identifier) return aliases.has(node.text) || /^(?:_?memory|wasmMemory)$/.test(node.text);
     const key = memberKey(node)?.text;
-    if (key === 'memory' || key === '_memory') return true;
+    // REG-WASM-PRIVATE (tests/validation/issue-10194-audit-gates.test.mjs):
+    // this.#memory.grow(1) must be rejected just like this.memory.grow(1).
+    if (key === 'memory' || key === '_memory' || key === '#memory') return true;
     const ctor = node.kind === K.NewExpression ? node.expression : key === 'prototype' ? node.expression : null;
     return memberKey(ctor)?.text === 'Memory' && ctor.expression.text === 'WebAssembly';
   }
@@ -62,8 +64,13 @@ function findGrowth(source, report) {
         }
       }
     } else if (node.kind === K.BinaryExpression && node.operatorToken.kind === K.EqualsToken &&
-               node.left.kind === K.Identifier && isMemory(node.right)) {
-      aliases.add(node.left.text);
+               node.left.kind === K.Identifier) {
+      // REG-WASM-PRIVATE: m = garden; m.grow() is ordinary. Inspect the
+      // RHS first so m = m.grow.bind(m) still catches the extraction.
+      visit(node.right);
+      if (isMemory(node.right)) aliases.add(node.left.text);
+      else aliases.delete(node.left.text);
+      return;
     }
     const key = memberKey(node);
     if (key?.text === 'grow' && isMemory(node.expression)) {

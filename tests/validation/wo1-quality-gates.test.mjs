@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { validateGoldenRebaseline } from '../../tools/validation/golden-rebaseline-gate.mjs';
 import { existsSync, readFileSync } from 'node:fs';
@@ -10,6 +14,7 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
 
   const missingChange = validateGoldenRebaseline({
     manifestData: { functions: [{ output_bytes: 10000 }] },
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json'],
     changeData: null,
   });
@@ -17,6 +22,7 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
 
   const byteDrop = validateGoldenRebaseline({
     manifestData: { functions: [{ output_bytes: 8000 }] },
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -27,6 +33,7 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
 
   const clangDrop = validateGoldenRebaseline({
     manifestData: { functions: [{ output_bytes: 10100 }] },
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -37,6 +44,7 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
 
   const valid = validateGoldenRebaseline({
     manifestData: { functions: [{ output_bytes: 10500 }] },
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 40, undeclaredNames: 5 },
@@ -76,6 +84,7 @@ test('Stage Q measure.mjs C-lexer detects undeclared identifiers, empty blocks, 
 test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest.json bytes (#9930)', () => {
   const nanMetric = validateGoldenRebaseline({
     manifestData: { functions: [{ output_bytes: 10000 }] },
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 'not-a-number', undeclaredNames: 0 },
@@ -86,6 +95,7 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
 
   const exact15Drop = validateGoldenRebaseline({
     manifestData: { functions: [{ output_bytes: 8500 }] },
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -95,6 +105,7 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
   assert.equal(exact15Drop.ok, false);
 
   const manifestMismatch = validateGoldenRebaseline({
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -105,6 +116,7 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
   assert.equal(manifestMismatch.ok, false);
 
   const manifestMatch = validateGoldenRebaseline({
+    baseManifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -322,6 +334,7 @@ uint64_t f(hex_s_example *a1) {
 test('REG-GOLDEN-MISSING a deleted or null manifest cannot substantiate CHANGE.json', () => {
   const metrics = { totalBytes: 100, clangPass: 1, undeclaredNames: 0 };
   const change = {
+    baseManifestData: { functions: [{ output_bytes: 100 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: { before: metrics, after: metrics },
   };
@@ -331,8 +344,45 @@ test('REG-GOLDEN-MISSING a deleted or null manifest cannot substantiate CHANGE.j
   assert.match(missing.errors.join('\n'), /manifest\.json/);
 });
 
-test('REG-FACTS-PR the fast job checks live facts even for ordinary source PRs', () => {
+test('REG-FACTS-PR the fast job checks live facts even for ordinary source PRs', t => {
   const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const commands = stepCommands(jobBody(yamlCodeLines(workflow), 'fast'));
-  assert.ok(commands.includes('node tools/docs/gen-facts.mjs --check'));
+  const command = 'node tools/docs/gen-facts.mjs --check';
+  const steps = jobBody(yamlCodeLines(workflow), 'fast').split(/(?=^      - )/m)
+    .filter(step => runStepCommands(step).some(lines => lines.includes(command)));
+  assert.equal(steps.length, 1);
+  assert.doesNotMatch(steps[0], /^        if:/m);
+  const [lines] = runStepCommands(steps[0]);
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-facts-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  for (const dir of ['tools/docs', 'wasm']) fs.mkdirSync(path.join(cwd, dir), { recursive: true });
+  for (const dir of ['tools/validation', 'tests', 'cpp']) fs.symlinkSync(path.resolve(dir), path.join(cwd, dir), 'dir');
+  const generator = 'tools/docs/gen-facts.mjs';
+  fs.copyFileSync(generator, path.join(cwd, generator));
+  fs.writeFileSync(path.join(cwd, 'wasm/hex_engine.wasm'), Buffer.from('0061736d01000000', 'hex'));
+  const generated = spawnSync(process.execPath, [generator], { cwd, encoding: 'utf8' });
+  assert.equal(generated.status, 0, generated.stderr);
+
+  // REG-FACTS-PR: preserve the actual shell control flow while isolating
+  // unrelated gates (including this test itself). A train-only if must fail.
+  const runStep = (labels, script = lines.join('\n')) => spawnSync('bash', ['-eo', 'pipefail', '-c',
+    'node() { if [[ "$1" == "tools/docs/gen-facts.mjs" ]]; then command node "$@"; fi; }\n' + script,
+  ], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, EVENT_NAME: 'pull_request', PR_LABELS: labels } });
+  for (const labels of ['', 'generated-train']) {
+    const clean = runStep(labels);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.match(clean.stdout, /\[gen-facts\] PASS/);
+  }
+  const facts = path.join(cwd, 'docs/generated/facts.json');
+  for (const corrupt of [() => fs.writeFileSync(facts, '{}'), () => fs.unlinkSync(facts)]) {
+    corrupt();
+    for (const labels of ['', 'generated-train']) {
+      const result = runStep(labels);
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, /\[gen-facts\] FAIL.*facts\.json/);
+    }
+  }
+  const mutant = lines.join('\n').replace(command, 'if [[ "$PR_LABELS" == generated-train ]]; then\n' + command + '\nfi');
+  const bypassed = runStep('', mutant);
+  assert.equal(bypassed.status, 0);
+  assert.doesNotMatch(bypassed.stdout, /\[gen-facts\]/);
 });

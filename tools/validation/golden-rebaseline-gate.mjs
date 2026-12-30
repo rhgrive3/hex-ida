@@ -7,9 +7,9 @@
  *  2. Total output bytes MUST NOT drop by >= 15%.
  *  3. clang -fsyntax-only pass count MUST NOT decrease.
  *  4. Undeclared identifier count MUST NOT increase without per-function reasons.
- *  5. CHANGE.json after.totalBytes MUST match the actual manifest.json total bytes.
+ *  5. Both totalBytes values MUST match their respective manifests.
  */
-import { spawnSync } from 'node:child_process';
+import { prComparison } from './pr-merge-base.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -44,7 +44,7 @@ export function computeManifestTotalBytes(manifestData) {
   return total;
 }
 
-export function validateGoldenRebaseline({ changedFiles = [], changeData = null, manifestData = null } = {}) {
+export function validateGoldenRebaseline({ changedFiles = [], changeData = null, manifestData = null, baseManifestData = null } = {}) {
   const norm = new Set((changedFiles || []).map((f) => String(f).replace(/\\/g, '/').replace(/^\.\//, '')));
   if (!norm.has(MANIFEST_REL)) {
     return { ok: true, manifestChanged: false, errors: [] };
@@ -68,6 +68,14 @@ export function validateGoldenRebaseline({ changedFiles = [], changeData = null,
   const beforeUndecl = parseFiniteMetric(before.undeclaredNames);
   const afterUndecl = parseFiniteMetric(after.undeclaredNames);
 
+  // REG-GOLDEN-BASE (tests/validation/wo2-gates.test.mjs): reject a
+  // fabricated 8000 -> 8000 claim when the actual base contains 10000 bytes.
+  const originalBytes = computeManifestTotalBytes(baseManifestData);
+  if (!Number.isFinite(originalBytes) || originalBytes <= 0) {
+    errors.push(`Invalid merge-base ${MANIFEST_REL}`);
+  } else if (beforeBytes !== originalBytes) {
+    errors.push(`${CHANGE_REL} before.totalBytes (${beforeBytes}) does not match merge-base ${MANIFEST_REL} totalBytes (${originalBytes})`);
+  }
   if (!Number.isFinite(beforeBytes) || !Number.isFinite(afterBytes) || beforeBytes <= 0 || afterBytes <= 0) {
     errors.push(`${CHANGE_REL} must provide positive finite numeric before.totalBytes and after.totalBytes`);
   } else if (afterBytes * 100 <= beforeBytes * 85) {
@@ -108,6 +116,7 @@ if (isMain) {
   const isPullRequest = process.env.GITHUB_EVENT_NAME === 'pull_request';
 
   let changedFiles = [];
+  let baseManifestData = null;
   if (isPullRequest && !baseRef) {
     console.error('[G-GOLDEN] FAIL: pull_request requires a non-empty --base ref or GITHUB_BASE_REF');
     process.exit(1);
@@ -115,13 +124,14 @@ if (isMain) {
   if (baseRef) {
     const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
     // REG-GOLDEN-MISSING: a rename away from manifest.json is a deletion too.
-    const diff = spawnSync('git', ['diff', '--name-only', '--no-renames', `${ref}...HEAD`], { cwd: DEFAULT_ROOT, encoding: 'utf8' });
-    if (diff.error || diff.status !== 0) {
-      const detail = (diff.stderr || diff.error?.message || '').trim();
-      console.error(`[G-GOLDEN] FAIL: git diff failed for base "${ref}" (status=${diff.status}): ${detail}`);
+    try {
+      const comparison = prComparison(DEFAULT_ROOT, ref);
+      changedFiles = comparison.diff(['--name-only', '--no-renames', '-z'], [MANIFEST_REL, CHANGE_REL]).split('\0').filter(Boolean);
+      if (changedFiles.includes(MANIFEST_REL)) baseManifestData = comparison.originalJson(MANIFEST_REL);
+    } catch (error) {
+      console.error(`[G-GOLDEN] FAIL: git diff failed or invalid merge-base manifest: ${error.message}`);
       process.exit(1);
     }
-    changedFiles = diff.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
   }
 
   const changePath = path.join(DEFAULT_ROOT, CHANGE_REL);
@@ -134,7 +144,7 @@ if (isMain) {
   if (fs.existsSync(manifestPath)) {
     try { manifestData = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch { manifestData = {}; }
   }
-  const res = validateGoldenRebaseline({ changedFiles, changeData, manifestData });
+  const res = validateGoldenRebaseline({ changedFiles, changeData, manifestData, baseManifestData });
   if (res.ok) {
     console.log(`[G-GOLDEN] PASS: manifestChanged=${res.manifestChanged}`);
   } else {

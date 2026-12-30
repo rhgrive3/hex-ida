@@ -17,6 +17,7 @@ import { spawnSync } from 'node:child_process';
 import {
   GENERATED_OUTPUT_FILE_CLASS,
   classifyGeneratedOutputPath,
+  isGeneratedGitArtifactPath,
   collectChangedFilesFromGit,
   validateGeneratedOutputPr,
 } from '../../tools/validation/generated-output-policy.mjs';
@@ -1158,8 +1159,8 @@ test('REG-STRENGTH-COUNT rejects missing files and malformed assertion and weake
   }
 });
 
-test('REG-GENERATED-RENAME tracks both sides when a train artifact is moved into source', t => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-rename-'));
+function gateRepo(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'validation-git-'));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const git = (...args) => {
     const res = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
@@ -1168,6 +1169,27 @@ test('REG-GENERATED-RENAME tracks both sides when a train artifact is moved into
     return res.stdout.trim();
   };
   git('init', '-q');
+  const put = (file, value) => {
+    fs.mkdirSync(path.join(cwd, path.dirname(file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), typeof value === 'string' ? value : JSON.stringify(value));
+  };
+  const commit = message => {
+    git('add', '.');
+    git('commit', '-qm', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const helper = 'tools/validation/pr-merge-base.mjs';
+  put(helper, fs.readFileSync(helper, 'utf8'));
+  const gate = (name, ...args) => {
+    const file = 'tools/validation/' + name + '.mjs';
+    put(file, fs.readFileSync(file, 'utf8'));
+    return spawnSync(process.execPath, [file, ...args], { cwd, encoding: 'utf8' });
+  };
+  return { cwd, git, put, commit, gate };
+}
+
+test('REG-GENERATED-RENAME tracks both sides when a train artifact is moved into source', t => {
+  const { cwd, git } = gateRepo(t);
   git('config', 'diff.renames', 'true');
   fs.writeFileSync(path.join(cwd, 'MANIFEST.json'), '{}');
   git('add', 'MANIFEST.json');
@@ -1179,4 +1201,77 @@ test('REG-GENERATED-RENAME tracks both sides when a train artifact is moved into
   assert.equal(diff.ok, true);
   assert.deepEqual(diff.changedFiles, ['MANIFEST.json', 'source.json']);
   assert.equal(validateGeneratedOutputPr({ changedFiles: diff.changedFiles }).ok, false);
+});
+
+test('REG-GIT-PATH a literal backslash in a Git filename cannot turn source into a train artifact', t => {
+  const { cwd, put, commit, gate } = gateRepo(t);
+  const check = base => gate('generated-output-policy', '--check-pr', '--base', base, '--labels', 'generated-train');
+  put('tools/validation/generated-output-policy.mjs', fs.readFileSync('tools/validation/generated-output-policy.mjs', 'utf8'));
+  put('MANIFEST.json', '{}');
+  const base = commit('base');
+  put('MANIFEST.json', '{"v":1}');
+  put('docs/generated/ordinary-source.mjs', 'export const generated = 1;');
+  commit('train');
+  assert.equal(check(base).status, 0);
+  const name = 'docs\\generated\\ordinary-source.mjs';
+  assert.equal(classifyGeneratedOutputPath(name), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(isGeneratedGitArtifactPath(name), false);
+  assert.equal(isGeneratedGitArtifactPath('docs/generated/ordinary-source.mjs'), true);
+  put(name, 'export const source = 1;');
+  commit('literal backslashes');
+  const diff = collectChangedFilesFromGit({ cwd, baseRef: base });
+  assert.ok(diff.changedFiles.includes(name));
+  const result = check(base);
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(name), result.stderr);
+  assert.deepEqual(validateGeneratedOutputPr({ changedFiles: diff.changedFiles, labels: ['generated-train'] }).sourceTouched, [name]);
+});
+
+test('REG-GOLDEN-BASE the merge-base manifest anchors the before size', t => {
+  const { git, put, commit, gate } = gateRepo(t);
+  const manifest = n => put('tests/fixtures/decomp-golden/manifest.json', { functions: [{ output_bytes: n }] });
+  const metrics = totalBytes => ({ totalBytes, clangPass: 1, undeclaredNames: 0 });
+  manifest(10000);
+  const common = commit('common');
+  manifest(8000);
+  const upstream = commit('advance base independently');
+  git('checkout', '-q', '--detach', common);
+  const check = (before, after) => {
+    manifest(after);
+    put('tests/fixtures/decomp-golden/CHANGE.json', { before: metrics(before), after: metrics(after) });
+    commit('candidate');
+    return gate('golden-rebaseline-gate', '--base', upstream);
+  };
+  const fabricated = check(8000, 8000);
+  assert.equal(fabricated.status, 1);
+  assert.match(fabricated.stderr, /before\.totalBytes.*10000/);
+  assert.match(check(10000, 8000).stderr, /dropped by 20/);
+  const allowed = check(10000, 9500);
+  assert.equal(allowed.status, 0, allowed.stderr);
+});
+
+test('REG-STRENGTH-BASE removing a baseline row cannot hide an assertion drop', t => {
+  const { git, put, commit, gate } = gateRepo(t);
+  const file = 'tests/a.test.mjs';
+  const other = 'tests/b.test.mjs';
+  const baseline = 'tools/validation/assert-strength-baseline.json';
+  const row = { assertions: 1, weakenings: 0 };
+  put(file, 'assert.ok(a);');
+  put(other, 'assert.ok(b);');
+  put(baseline, { schemaVersion: 1, files: { [file]: row, [other]: row } });
+  const common = commit('common');
+  put(baseline, { schemaVersion: 1, files: { [other]: row } });
+  const upstream = commit('independently removed row');
+  git('checkout', '-q', '--detach', common);
+  put(file, '// removed');
+  put(baseline, { schemaVersion: 1, files: { [other]: row } });
+  commit('drop row and assertion');
+  const check = () => gate('assert-strength', '--base', upstream);
+  const dropped = check();
+  assert.equal(dropped.status, 1);
+  assert.match(dropped.stderr, /a\.test\.mjs: assertions dropped 1 -> 0/);
+  put(other, 'assert.ok(b);\nassert.ok(a); // MIGRATED-FROM: tests/a.test.mjs:1');
+  commit('restore assertion in another file');
+  const migrated = check();
+  assert.equal(migrated.status, 0, migrated.stderr);
 });

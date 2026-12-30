@@ -753,7 +753,11 @@ function emptyOwner() { return { decision: 0, report: 0, clockOk: 0, files: {} }
 export function scanClockDecisions({ repoRoot = DEFAULT_ROOT, ownerOf = ownerForJsPath } = {}) {
   const owners = Object.fromEntries(OWNERS.map((o) => [o, emptyOwner()]));
   const files = {};
-  for (const rel of collectJsFiles(repoRoot)) {
+  // REG-CLOCK-EMPTY (tests/validation/no-clock-decisions.test.mjs): an empty
+  // or generated-only js/ tree must fail before --update writes zeroes.
+  const inventory = collectJsFiles(repoRoot);
+  if (!inventory.length) throw new Error('No eligible JavaScript files under js/');
+  for (const rel of inventory) {
     const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
     if (!/Date|performance|setTimeout|setInterval/.test(src)) continue;
     const reads = scanSourceForClockReads(src);

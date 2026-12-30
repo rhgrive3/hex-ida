@@ -8,7 +8,7 @@
  * Decreases in assertion count fail unless matched by `MIGRATED-FROM: <file>:<line>`
  * markers added in the same diff. Increases in skip/weakening patterns always fail.
  */
-import { spawnSync } from 'node:child_process';
+import { prComparison } from './pr-merge-base.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -206,9 +206,9 @@ export function checkAssertStrength({
       return { ok: false, regressions: [`Missing baseline ${BASELINE_REL}`], weakenRegressions: [] };
     }
     base = JSON.parse(fs.readFileSync(bp, 'utf8'))?.files;
-    if (!base || typeof base !== 'object' || Array.isArray(base) || !Object.keys(base).length) {
-      return { ok: false, regressions: [`Invalid files in ${BASELINE_REL}`], weakenRegressions: [] };
-    }
+  }
+  if (!base || typeof base !== 'object' || Array.isArray(base) || !Object.keys(base).length) {
+    return { ok: false, regressions: [`Invalid files in ${BASELINE_REL}`], weakenRegressions: [] };
   }
 
   const regressions = [];
@@ -275,28 +275,33 @@ if (isMain) {
   }
 
   let credits = new Map();
+  let original;
   if (baseRef) {
-    const diff = spawnSync('git', ['diff', '-U0', `${baseRef}...HEAD`, '--', 'tests/', 'cpp/tests/'], {
-      cwd: DEFAULT_ROOT,
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-    });
-    // REG-STRENGTH-DIFF (tests/validation/wo2-gates.test.mjs): an unresolved
-    // all-zero base SHA must fail, since no migration evidence was read.
-    if (diff.error || diff.status !== 0) {
-      console.error(`[G-STRENGTH] FAIL: git diff failed: ${diff.error?.message || diff.stderr || diff.signal}`);
+    // REG-STRENGTH-BASE (tests/validation/wo2-gates.test.mjs): deleting
+    // tests/a.test.mjs's row and its sole assertion must still fail unless
+    // the diff credits a migration. Check both baselines against one scan.
+    try {
+      const comparison = prComparison(DEFAULT_ROOT, baseRef);
+      credits = collectMigratedCreditsFromDiff(comparison.diff(['-U0'], ['tests/', 'cpp/tests/']));
+      original = comparison.originalJson(BASELINE_REL)?.files;
+      if (!original) throw new Error(`Invalid merge-base files in ${BASELINE_REL}`);
+    } catch (error) {
+      // REG-STRENGTH-DIFF: an unresolved all-zero SHA provides no evidence.
+      console.error(`[G-STRENGTH] FAIL: git diff failed or invalid merge-base evidence: ${error.message}`);
       process.exit(1);
     }
-    credits = collectMigratedCreditsFromDiff(diff.stdout);
   }
 
-  const res = checkAssertStrength({ migratedCredits: credits });
-  if (res.ok) {
-    console.log(`[G-STRENGTH] PASS: ${res.fileCount} test files verified (0 assertion drops, 0 skip increases)`);
+  const current = collectStrengthMap(DEFAULT_ROOT);
+  const check = baseline => checkAssertStrength({ baseline, current, migratedCredits: credits });
+  const results = [check(null)];
+  if (original) results.push(check(original));
+  if (results.every(result => result.ok)) {
+    console.log(`[G-STRENGTH] PASS: ${results[0].fileCount} test files verified (0 assertion drops, 0 skip increases)`);
   } else {
     console.error('[G-STRENGTH] FAIL:');
-    for (const r of res.regressions) console.error(`  - ${r}`);
-    for (const w of res.weakenRegressions) console.error(`  - ${w}`);
+    const failures = results.flatMap(result => [...result.regressions, ...result.weakenRegressions]);
+    for (const failure of new Set(failures)) console.error(`  - ${failure}`);
     process.exit(1);
   }
 }

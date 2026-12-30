@@ -136,7 +136,7 @@ test('REG-TSC-PIN refuses a stale compiler even when it reports success', t => {
   write('package.json', '{"devDependencies":{"typescript":"7.1.2"}}');
   write('node_modules/typescript/package.json', '{"version":"7.0.2"}');
   write('node_modules/.bin/tsc', '#!/usr/bin/env node\nprocess.exit(0);');
-  write('node_modules/typescript/bin/tsc', 'process.exit(0);');
+  write('node_modules/typescript/bin/tsc', 'if (process.argv[2] === "--version") console.log("Version 7.1.2");');
   const check = () => run('tools/validation/typecheck-ratchet.mjs', ['--root', dir, '--baseline', 'baseline.json', '--run']);
   const result = check();
   assert.equal(result.status, 1);
@@ -208,4 +208,61 @@ test('REG-WASM-INPUT rejects missing, empty and unparseable JS inputs', t => {
   assert.throws(() => scanWasmMemoryGrow(dir), /no .*files/i);
   fs.writeFileSync(path.join(dir, 'js/broken.js'), 'const broken = ;');
   assert.throws(() => scanWasmMemoryGrow(dir), /broken\.js/);
+});
+
+test('REG-WASM-PRIVATE private memory fields and reassigned aliases follow the receiver', t => {
+  const dir = temp(t);
+  fs.mkdirSync(path.join(dir, 'js'));
+  fs.writeFileSync(path.join(dir, 'js/calls.js'), [
+    'class Heap { #memory = new WebAssembly.Memory({ initial: 1 }); grow() { this.#memory.grow(1); } }',
+    'class Yard { #garden = garden; grow() { this.#garden.grow(); } }',
+    'let m = ex.memory; m = garden; m.grow();',
+    'm = ex.memory; m.grow(1);',
+    'm = m.grow.bind(m);',
+  ].join('\n'));
+  assert.deepEqual(scanWasmMemoryGrow(dir).violations.map(v => v.line), [1, 4, 5]);
+});
+
+test('REG-TSC-NATIVE the pinned wrapper must launch a matching compiler', t => {
+  const dir = temp(t);
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text, { mode: 0o755 });
+  };
+  write('js/a.js', '// @ts-check\n');
+  write('tsconfig.check.json', '{}');
+  write('baseline.json', '{"files":{"js/a.js":0}}');
+  write('package.json', '{"devDependencies":{"typescript":"7.1.2"}}');
+  write('node_modules/typescript/package.json', '{"version":"7.1.2"}');
+  write('node_modules/typescript/bin/tsc', 'require("../../@typescript/typescript-linux-x64/lib/tsc");');
+  const check = (version, status) => {
+    write('node_modules/@typescript/typescript-linux-x64/lib/tsc',
+      `if (process.argv[2] === "--version") { console.log("Version ${version}"); process.exit(${status}); }
+       require("node:fs").writeFileSync("checked", "yes");`);
+    return run('tools/validation/typecheck-ratchet.mjs', ['--root', dir, '--baseline', 'baseline.json', '--run']);
+  };
+  for (const [version, status] of [['7.0.2', 0], ['7.1.20', 0], ['7.1.2', 1]]) {
+    const result = check(version, status);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /compiler version/i);
+    assert.equal(fs.existsSync(path.join(dir, 'checked')), false);
+  }
+  assert.equal(check('7.1.2', 0).status, 0);
+  assert.equal(fs.readFileSync(path.join(dir, 'checked'), 'utf8'), 'yes');
+});
+
+test('REG-LINT-CJS parses CommonJS helpers using the Node wrapper syntax goal', t => {
+  const dir = temp(t);
+  for (const sub of ['tests', 'js', 'tools/validation', 'scripts']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  const lint = path.join(dir, 'tests/check.mjs');
+  fs.copyFileSync(path.join(root, 'tests/check.mjs'), lint);
+  const file = path.join(dir, 'scripts/helper.cjs');
+  fs.writeFileSync(file, 'const broken = ;');
+  const bad = run(lint, []);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /helper\.cjs/);
+  fs.writeFileSync(file, 'if (module.parent) return; module.exports = require("node:fs");');
+  assert.equal(run(lint, []).status, 0);
+  fs.writeFileSync(file, 'export const esm = 1;');
+  assert.equal(run(lint, []).status, 1);
 });

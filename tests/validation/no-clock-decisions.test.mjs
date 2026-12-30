@@ -220,6 +220,7 @@ test('ratchet: increase fails, decrease passes, --update only lowers unless --al
 
     fs.rmSync(path.join(root, 'js/decompiler/a.js'));
     fs.rmSync(path.join(root, 'js/decompiler/b.js'));
+    fs.writeFileSync(path.join(root, 'js/decompiler/clean.js'), 'export const f = () => 0;');
     assert.equal(runClockGate({ repoRoot: root }).ok, true, 'decrease passes');
     assert.equal(runClockGate({ repoRoot: root, update: true }).updated, true, 'lowering needs no flag');
     assert.equal(readBase().owners.wo1.decision, 0);
@@ -282,4 +283,23 @@ test('REG-CLOCK-INPUT a missing js directory cannot replace the baseline with ze
   fs.renameSync(path.join(repoRoot, 'js'), path.join(repoRoot, 'moved'));
   assert.throws(() => runClockGate({ repoRoot, update: true }), /js/);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('REG-CLOCK-EMPTY refuses to erase the baseline when no eligible JS remains', t => {
+  const repoRoot = makeRepo({ 'js/app.js': 'export const read = () => Date.now();' });
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  assert.equal(runClockGate({ repoRoot, update: true }).ok, true);
+  const file = path.join(repoRoot, BASELINE_REL);
+  const original = fs.readFileSync(file);
+  fs.unlinkSync(path.join(repoRoot, 'js/app.js'));
+  for (const update of [false, true]) {
+    assert.throws(() => runClockGate({ repoRoot, update }), /no .*files/i);
+    assert.deepEqual(fs.readFileSync(file), original);
+  }
+  fs.writeFileSync(path.join(repoRoot, 'js/empty.generated.js'), '');
+  assert.throws(() => runClockGate({ repoRoot, update: true, allowIncrease: true }), /no .*files/i);
+  assert.deepEqual(fs.readFileSync(file), original);
+  fs.writeFileSync(path.join(repoRoot, 'js/app.js'), 'export const read = () => 1;');
+  assert.equal(runClockGate({ repoRoot, update: true }).updated, true);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).totals.decision, 0);
 });

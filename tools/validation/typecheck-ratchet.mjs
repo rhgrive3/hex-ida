@@ -369,7 +369,16 @@ export function runTsc(repoRoot, tsconfigPath) {
     maxBuffer: 64 * 1024 * 1024,
   };
 
-  const res = spawnSync(process.execPath, [localBin, ...args], spawnOpts);
+  // REG-TSC-NATIVE (tests/validation/issue-10194-audit-gates.test.mjs):
+  // a 7.1.2 wrapper can resolve a 7.0.2 platform binary. Require the same
+  // launcher to confirm the exact compiler version before accepting diagnostics.
+  const invoke = argv => spawnSync(process.execPath, [localBin, ...argv], spawnOpts);
+  const probe = invoke(["--version"]);
+  if (probe.error || probe.status !== 0 || probe.stdout.trim() !== `Version ${expected}`) {
+    const detail = probe.error?.message || probe.stderr?.trim() || probe.stdout?.trim() || probe.signal;
+    throw new Error(`Expected compiler version ${expected}, got ${detail} (exit ${probe.status}). Run npm ci.`);
+  }
+  const res = invoke(args);
 
   if (res.error) {
     throw new Error(`Failed to execute tsc: ${res.error.message}`);
