@@ -5512,7 +5512,7 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n && !isStubRegion(r));
     if (text) return text;
     // REG-CODE-REGION-STUBS: open the file at code, not at a larger stub table.
     const every = regions.filter((r) => r.exec && r.size > 0n);
