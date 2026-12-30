@@ -5700,6 +5700,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/large-function.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/ida-call-conservation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

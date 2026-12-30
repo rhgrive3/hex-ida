@@ -23,7 +23,7 @@ import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
 import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
-import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
+import { entryIsNotCode, proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
 import { PatchSet, overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { DECOMPILE_PUBLIC_FIELDS, DECOMPILE_INTERNAL_FIELDS } from './decompile-dto-fields.js';
@@ -1808,6 +1808,13 @@ function descriptorMetadata(app) {
 // callbacks are not query values: AnalysisQueryAPI must be able to detach and
 // freeze every published result. The lookup is reconstructed only on the
 // app-owned presentation sidecar below, never published through the query API.
+/** The message code (js/ui/primitives.js) for a function that the engine did not turn into C. */
+function engineRejectionReason(error, model) {
+  if (error.operation === 'wasm_rejected' && entryIsNotCode(model)) return 'arm64-display-data';
+  if (error.limit) return 'arm64-display-limit';
+  return error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed';
+}
+
 function cloneableLegacyModel(model) {
   if (!model || typeof model !== 'object' || typeof model.blockOfRow !== 'function') return model;
   const { blockOfRow: _blockOfRow, ...data } = model;
@@ -2256,10 +2263,25 @@ export function createAppAnalysisQueryAdapter(app) {
           provenEnd = proof.provenEnd;
         }
       }
+      // REG-LARGE-FUNCTION-WORDS (tests/decompiler/large-function.test.mjs):
+      // prove the end from every instruction, not from the shorter model.
+      const { tailInstructions, ...analysed } = value ?? {};
+      let codeEndProven = false;
+      if (tailInstructions?.length && effectiveModel?.codeWords) {
+        codeEndProven = range.complete !== false;
+        const proof = codeEndProven ? null : proveFunctionEnd({ ...effectiveModel, truncated:false,
+          instructions:effectiveModel.instructions.concat(tailInstructions) }, range, symbols);
+        if (proof?.proven) {
+          codeEndProven = true;
+          const codeRows = Number((proof.provenEnd - range.start) / 4n);
+          effectiveModel = { ...effectiveModel, codeRows, codeWords:effectiveModel.codeWords.slice(0, codeRows) };
+        }
+      }
       const completeness = value?.truncated ? 'truncated' : !effectiveComplete ? 'partial' : 'complete';
       const queryValue = effectiveModel
         ? {
-            ...value,
+            ...analysed,
+            ...(codeEndProven ? { codeEndProven } : {}),
             ...(provenEnd != null ? { endRow: effectiveModel.endRow, endAddr: provenEnd - 4n } : {}),
             model: cloneableLegacyModel(effectiveModel),
           }
@@ -3195,8 +3217,10 @@ export function createAppAnalysisQueryAdapter(app) {
         offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },
       });
       } catch (error) {
-        if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
-        return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+        if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+        const reason = engineRejectionReason(error, result.value.model);
+        if (options.autoWasm) throw Object.assign(error, { displayReason:reason });
+        return unsupported(id, reason);
       }
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
@@ -3214,7 +3238,15 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         functionStatus.reason = 'macho-object-symbolic-imports';
       }
-      const publishedResult = publish(annotateCppDisplay(projection, cppDisplay), localProjection?.imports.size ? 'partial' : result.status?.completeness, functionStatus);
+      // REG-LARGE-FUNCTION-WORDS (tests/decompiler/large-function.test.mjs): the
+      // budget cut the instruction model, not the words that the engine read.
+      let bodyCompleteness = result.status?.completeness;
+      if (projection?.wholeFunction === true && functionStatus.reason === 'analysis-budget') {
+        const proven = result.value.codeEndProven === true;
+        bodyCompleteness = proven ? 'complete' : 'partial';
+        functionStatus.reason = proven ? null : 'function-end-unproven';
+      }
+      const publishedResult = publish(annotateCppDisplay(projection, cppDisplay), localProjection?.imports.size ? 'partial' : bodyCompleteness, functionStatus);
       if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
         decCache.set(cacheKey, publishedResult);
@@ -3376,8 +3408,10 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
           } catch (error) {
-            if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
-            return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+            if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+            const reason = engineRejectionReason(error, result.value.model);
+            if (options.autoWasm) throw Object.assign(error, { displayReason:reason });
+            return unsupported(id, reason);
           }
           if (cachedDecompiler && tuRebuildCacheMeta) {
             rebuiltDecompilerByCached.set(cachedDecompiler, { ...tuRebuildCacheMeta, projection: producer });

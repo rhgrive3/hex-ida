@@ -2229,10 +2229,12 @@ static void test_call_declaration_visit_budget() {
 
   // A real traversal-budget exhaustion remains a hard failure. Every node
   // is distinct and non-leaf, so cache hits cannot hide the boundary.
-  static CExpr unique[65537];
-  static CStmt unique_stmt[65537];
-  static CStmt* unique_ptr[65537];
-  for (uint32_t i = 0u; i < 65537u; ++i) {
+  // One more than ExprVisitGuard::kMaxSteps (REG-LARGE-FUNCTION-LINEAR moved it
+  // from 65536: a function of 9,000 words needs more).
+  static CExpr unique[262145];
+  static CStmt unique_stmt[262145];
+  static CStmt* unique_ptr[262145];
+  for (uint32_t i = 0u; i < 262145u; ++i) {
     unique[i].kind = CEXPR_CAST;
     unique[i].type = CType::u(64u);
     unique[i].lhs = leaf;
@@ -2243,7 +2245,7 @@ static void test_call_declaration_visit_budget() {
   CStmt root{};
   root.kind = CSTMT_BLOCK;
   root.stmts = unique_ptr;
-  root.stmt_count = 65537u;
+  root.stmt_count = 262145u;
   fn.body = &root;
   const auto exhausted = print_c_function(arena, fn, opts);
   assert(!exhausted.ok && exhausted.declaration_conflict);

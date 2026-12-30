@@ -845,6 +845,23 @@ export class SymbolIndex {
   }
 
   /**
+   * REG-WINDOW-OVER-256K (tests/decompiler/large-function.test.mjs): a function
+   * of 322 KB has no window under the guard of #464, so it could not be opened.
+   * A gap between guessed starts can hide other functions. LC_FUNCTION_STARTS
+   * lists every function of the image in order, so the entry after this one
+   * bounds the window. This never claims an end.
+   */
+  largeFunctionWindowBound(addr) {
+    const listed = (a) => {
+      const evidence = this.functionEvidence(a);
+      return evidence?.confirmed === true && evidence.source === 'function-starts';
+    };
+    if (!isCanonicalAddress(addr) || !this.isFunctionStart(addr) || this.functionWindowBound(addr) != null) return null;
+    const next = this.nextFunctionStart(addr);
+    return next != null && listed(addr) && listed(next) ? next : null;
+  }
+
+  /**
    * そのアドレスを含む関数の先頭（ containment ）。end（範囲の証明）は主張しない。
    *
    * functionAt は #2409 のとおり「範囲が未証明なら途中アドレスを返さない」。

@@ -33,4 +33,6 @@ export const DECOMPILE_INTERNAL_FIELDS = Object.freeze([
   'objcSyntax', 'globalEvidence', 'engine', 'fallbackReason', 'nativeWasmUserContext',
   // Engine-RPC limitation metadata; the public DTO carries lossFlags/lossReasons.
   'loss_flags', 'reasons',
+  // The engine read every word although the instruction model stopped early.
+  'wholeFunction',
 ]);

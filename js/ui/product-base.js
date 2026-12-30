@@ -5472,6 +5472,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       renderPseudocode({ model: res.model, cacheEpoch });
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      if (err?.displayReason && viewCurrent()) {
+        renderUnavailablePseudocode(err.displayReason);
+        return;
+      }
       if (err?.code === 'AUTO_WASM_REQUIRED' && viewCurrent()) {
         const assembly = uiButton(text('アセンブリで開く', 'Open in Assembly'), {
           cls:'ui-primary-action ui-open-assembly',
@@ -7058,6 +7062,7 @@ function renderAdvanced(app, router) {
  */
 const DECOMPILE_WARNING_TEXT = [
   [/^truncated-input$/, () => ['関数の末尾まで解析できていません。', 'Only part of the function was analysed.']],
+  [/^truncated-input:(\d+)\/(\d+)$/, (m) => [`この関数は大きいため、先頭の ${m[1]} 命令だけを疑似Cにしました（全 ${m[2]} 命令）。それより先へのジャンプは、関数呼び出しの形で表示されています。続きはアセンブリで確認してください。`, `This function is large. The pseudo-C covers its first ${m[1]} of ${m[2]} instructions. A jump past them appears as a function call. Read the rest in Assembly.`]],
   [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を欠損なく保持できなかったため、関数全体を簡易版の逆コンパイラで表示しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
