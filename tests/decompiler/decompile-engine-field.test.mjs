@@ -952,6 +952,29 @@ async function verifiedDispatch(selector, types, target, legacy = false, {
   return result.value;
 }
 
+test('REG-OBJC-STUB-MARKER: address-like selectors retain dispatch and the forwarded X2 argument', async () => {
+  for (const prefix of ['_objc_msgSend$', 'imp___stubs___objc_msgSend$']) {
+    const result = await verifiedDispatch('at:', '@24@0:8Q16', prefix + 'object_at_ab_x:', false, {autoWasm:true});
+    assert.match(result.pseudocode, /return \[v2 object_at_ab_x:a3\];/);
+    assert.doesNotMatch(result.pseudocode, /alias_at_/);
+  }
+  const {nativeOriginalName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const prefix of ['objc_msgSend$', '_objc_msgSendSuper2$', 'imp.objc_msgSendSuper$', 'j_imp__objc_msgSend$']) {
+    const name = prefix + 'object_at_ab_x:';
+    assert.equal(nativeOriginalName(name,0x100000100n),name);
+  }
+});
+
+test('REG-OBJC-ALIAS-STUB: user names cannot manufacture dispatch stubs during native packing', async () => {
+  const {sanitizePrimaryName,nativeOverlayOptions} = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const name of ['_objc_msgSend$run','imp___stubs___objc_msgSendSuper2$task<A,B>','j_objc_msgSend$copy']) {
+    const id = sanitizePrimaryName(name,0x20000n);
+    assert.match(id,/^alias_at_20000_/);
+    const notes = {names:new Map([[0x20000n,name]])};
+    assert.equal(nativeOverlayOptions({autoWasm:true,notes},0x10000n).notes.names.get(0x20000n),id);
+  }
+});
+
 test('#10212 a verified void IMP evaluates tail calls without returning X0', async () => {
   for (const [name, types, target] of [['clear','v16@0:8','removeAllObjects'], ['setValue:','v24@0:8@16','setValue:']]) {
     const result = await verifiedDispatch(name, types, '_objc_msgSend$' + target);
@@ -2063,6 +2086,22 @@ test('REG-VERSIONED-MARKER: versioned originals cannot shadow a saved template i
   }
   const {nativeOriginalName} = await import('../../js/decompiler/wasm-user-overlay.js');
   assert.equal(nativeOriginalName('printf@GLIBC_2.17',0x20000n),'printf@GLIBC_2.17');
+});
+
+test('REG-REJECTED-CALL-ALIAS: rejected display names never become direct calls in either query', async () => {
+  const notes = new NoteStore('rejected-call-alias',[],{memoryOnly:true});
+  const query = markerQuery(notes,new Map([[0x20000n,'Buffer_at_10000_A_B___size@GLIBC_2.17']]));
+  for (const label of ['bogus@GLIBC_2.17','return','x'.repeat(128)]) {
+    notes.setName(0x20000n,label);
+    for (const unit of [false,true]) {
+      for (const call of [false,true]) {
+        const code = await query(0x20000n,{unit,call});
+        assert.match(code,/\bsub_20000\(/,code);
+        assert.doesNotMatch(code,/\b(?:bogus|return|x+)\(/);
+      }
+    }
+    assert.equal(notes.nameOf(0x20000n),label);
+  }
 });
 
 test('REG-UNIT-MARKER: translation unit producers agree with WASM definitions and direct calls', async () => {

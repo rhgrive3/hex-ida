@@ -158,7 +158,15 @@ export function sanitizePrimaryName(raw, addr) {
   return nativeSymbolName(raw, addr, PRIMARY_NAME_BYTES);
 }
 
+// REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+// A 128-byte label rejected by the query declaration must not override
+// sub_20000 in the wider native call field or in the JS overlay.
+function nativeCallName(raw, addr, options) {
+  return nativeSymbolName(raw, addr, options.primaryNameLimitForCalls ? PRIMARY_NAME_BYTES : CALL_NAME_BYTES);
+}
+
 const ADDRESS_MARKER = /_at_[0-9a-f]+_/i;
+const OBJC_DISPATCH_STUB = /^(?:_*(?:imp___stubs__|imp_|imp\.|j_))*_*objc_msgSend(?:Super2?)?\$/;
 const foldSymbol = name => name.replace(/[^A-Za-z0-9_$]/g, '_');
 
 function addressMarker(addr) {
@@ -182,6 +190,9 @@ function escapeMarkedSymbol(folded, addr) {
 // even without a saved alias. Leave unrelated platform symbols untouched.
 export function nativeOriginalName(raw, addr) {
   if (typeof raw !== 'string' || !ADDRESS_MARKER.test(foldSymbol(raw))) return raw;
+  // REG-OBJC-STUB-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
+  // Preserve _objc_msgSend$object_at_ab_x: so dispatch forwards X2 as a3.
+  if (OBJC_DISPATCH_STUB.test(raw.trim())) return raw;
   // REG-VERSIONED-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
   // Buffer_at_10000_A_B___size@GLIBC_2.17 must retain _GLIBC_2_17 in
   // calls as well as definitions. Control bytes use only alias_at_20000_.
@@ -197,7 +208,9 @@ function nativeSymbolName(raw, addr, limit) {
   // at 20000 must stay distinct in both definitions and direct calls.
   // Reserve the first address marker, including after C punctuation folding.
   const folded = foldSymbol(name);
-  if (ADDRESS_MARKER.test(folded)) {
+  // REG-OBJC-ALIAS-STUB (tests/decompiler/decompile-engine-field.test.mjs):
+  // A saved _objc_msgSend$run must stay an ordinary call, even after folding.
+  if (ADDRESS_MARKER.test(folded) || OBJC_DISPATCH_STUB.test(folded)) {
     return name.length <= PRIMARY_NAME_BYTES ? escapeMarkedSymbol(folded, addr) : null;
   }
   if (!(name.includes('<') && /[,\- \t]/.test(name))) return name;
@@ -392,7 +405,7 @@ export function nativeOverlayOptions(options, addr) {
     }
     return new Map([...all,...specific]);
   };
-  const nativeName = (raw, va) => nativeSymbolName(raw, va, va === addr ? PRIMARY_NAME_BYTES : CALL_NAME_BYTES);
+  const nativeName = (raw, va) => va === addr ? sanitizePrimaryName(raw, va) : nativeCallName(raw, va, options);
   const wire={
     names:addressed(notes.names,nativeName),comments:addressed(notes.comments,nativeComment),
     structs:notes.structs,
@@ -2076,7 +2089,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     const sm = /^sub_([0-9a-fA-F]+)$/.exec(ident);
     if (!sm) continue;
     const calleeAddr = toBigIntSafe(`0x${sm[1]}`);
-    const renamed = nativeSymbolName(lookupName(notesIndex, calleeAddr, `0x${sm[1]}`), calleeAddr, CALL_NAME_BYTES);
+    const renamed = nativeCallName(lookupName(notesIndex, calleeAddr, `0x${sm[1]}`), calleeAddr, opts);
     if (renamed && renamed !== ident) {
       calleeRenameMap.set(ident, renamed);
     }

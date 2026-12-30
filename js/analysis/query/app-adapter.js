@@ -2470,8 +2470,12 @@ export function createAppAnalysisQueryAdapter(app) {
   // REG-UNIT-MARKER / REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
   // Buffer<A,B>::size and Buffer_at_10000_A_B___size@GLIBC_2.17 must
   // remain distinct in both the single-function and translation-unit queries.
-  const codeSymbolName = (selectedName, address) => {
+  const codeSymbolName = (selectedName, target) => {
     if (!selectedName) return selectedName;
+    // REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+    // Resolve saved names and fallback sub_20000 against the same numeric VA.
+    const address = addressOf(target);
+    if (address == null) return null;
     const names = app?.notes?.names;
     const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? app?.notes?.nameOf?.(address);
     if (selectedName !== alias) return nativeOriginalName(selectedName, address);
@@ -3193,7 +3197,10 @@ export function createAppAnalysisQueryAdapter(app) {
         // REG-MACHO-IMPORT-MARKER (tests/reg-macho-object-branch26.test.mjs):
         // _score_at_ab_x is a symbolic import. Escaping its temporary token
         // leaks a synthetic address and invalidates the relocation projection.
-        symbolFor:(a)=>localProjection?.imports.get(a) ?? nativeOriginalName(app?.symbols?.nameAt?.(a) ?? null, a),
+        // REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // A rejected bogus@GLIBC_2.17 must resolve to sub_20000, never bogus().
+        symbolFor:(a)=>localProjection?.imports.get(a) ?? codeSymbolName(app?.symbols?.nameAt?.(a) ?? null, a),
+        primaryNameLimitForCalls:true,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(analysisNotes ? { notes:analysisNotes } : {}),
