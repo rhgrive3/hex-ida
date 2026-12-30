@@ -399,7 +399,7 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
   let step = 0;
   let label = text;
   if (running) {
-    if (staged.overviewRunning && staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.DONE) label = choose('概要を作成中', 'Writing the overview');
+    if (staged.overviewRunning && staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.DONE) label = choose('概要を作成中', 'Writing overview');
     else {
       const id = order.includes(activeStage) ? activeStage : order.find(key => staged.stages[key]?.status === AUTO_ANALYSIS_STATUS.RUNNING);
       step = order.indexOf(id) + 1;
@@ -407,7 +407,7 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
         names: choose('名前を確認中', 'Finding names'),
         strings: choose('文字列を確認中', 'Finding strings'),
         callgraph: choose('呼び出し確認中', 'Finding calls'),
-        goals: choose('入口を選択中', 'Picking starting points'),
+        goals: choose('入口を選択中', 'Picking entries'),
       }[id] || choose('ファイルを確認中', 'Studying the file');
     }
   } else if (failed) label = choose('一部を調べられませんでした', 'Some steps failed');
