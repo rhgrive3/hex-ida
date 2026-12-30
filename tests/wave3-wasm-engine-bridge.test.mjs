@@ -209,29 +209,30 @@ test('ASRV under JS parity mode emits signed arithmetic right shift (not unsigne
   assert.match(res.pseudocode, />>/, 'ASRV must emit right shift');
 });
 
-test('wasmDecompileArm64Function: propagates rawLossFlags & 2 (unknown-call-arguments) and handles 8192-word boundary', () => {
+test('wasmDecompileArm64Function: propagates rawLossFlags & 2 (unknown-call-arguments) and handles the 32768-word boundary', () => {
   const ex = getHexEngineExports();
 
-  // 1. Direct WASM boundary check: 8192 words accepted, 8193 words -> HEX_ERR_RESOURCE_LIMIT (3)
+  // 1. Direct WASM boundary check: 32768 words accepted, 32769 words -> HEX_ERR_RESOURCE_LIMIT (3).
+  // REG-LARGE-FUNCTION-LINEAR moved the limit from 8192 (docs/ARCH_CONSOLIDATION_LEDGER.md).
   ex.hex_engine_scratch_reset();
-  const nOk = 8192;
+  const nOk = 32768;
   const ptrOk = ex.hex_engine_scratch_alloc(nOk * 4);
   assert.ok(ptrOk);
   const viewOk = new Uint32Array(ex.memory.buffer, ptrOk, nOk);
   viewOk.fill(0xd503201f); // NOP
   viewOk[nOk - 1] = 0xd65f03c0; // RET
-  const st8192 = ex.hex_engine_decompile_arm64(ptrOk, nOk, 0x1000n, 0, 0, 1);
-  assert.equal(st8192, HEX_OK, '8192-word function must succeed');
+  const stOk = ex.hex_engine_decompile_arm64(ptrOk, nOk, 0x1000n, 0, 0, 1);
+  assert.equal(stOk, HEX_OK, '32768-word function must succeed');
 
   ex.hex_engine_scratch_reset();
-  const nOver = 8193;
+  const nOver = 32769;
   const ptrOver = ex.hex_engine_scratch_alloc(nOver * 4);
   assert.ok(ptrOver);
   const viewOver = new Uint32Array(ex.memory.buffer, ptrOver, nOver);
   viewOver.fill(0xd503201f);
   viewOver[nOver - 1] = 0xd65f03c0;
-  const st8193 = ex.hex_engine_decompile_arm64(ptrOver, nOver, 0x1000n, 0, 0, 1);
-  assert.equal(st8193, 3, '8193-word function must return HEX_ERR_RESOURCE_LIMIT (3)');
+  const stOver = ex.hex_engine_decompile_arm64(ptrOver, nOver, 0x1000n, 0, 0, 1);
+  assert.equal(stOver, 3, '32769-word function must return HEX_ERR_RESOURCE_LIMIT (3)');
 
   // 2. Indirect call / external BL triggers rawLossFlags & 2 (unknown-call-arguments)
   // bl #0x2000 (pc=0x1000 -> delta=+0x1000 -> imm26=0x400 -> 0x94000400); ret
@@ -394,7 +395,7 @@ test('B10-002: invalid IR probes reject before committing dynamic pages', () => 
   const p = ex.hex_engine_scratch_alloc(4);
   assert.ok(p);
   const before = ex.memory.buffer.byteLength;
-  for (const [ptr, n, stage] of [[0, 0x100000, 1], [p, 0, 1], [p, 8193, 8]]) {
+  for (const [ptr, n, stage] of [[0, 0x100000, 1], [p, 0, 1], [p, 32769, 8]]) {
     assert.equal(ex.hex_engine_decompile_arm64_ir_v2_probe(ptr, n, 0x1000, 0), stage);
     assert.equal(ex.memory.buffer.byteLength, before);
   }

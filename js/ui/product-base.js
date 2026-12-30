@@ -65,7 +65,7 @@ import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIn
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import {
   probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
-  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, formatRuntimeWord,
+  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, runtimeStopText, formatRuntimeWord,
 } from '../analysis/io-probe.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
 import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenanceStatus } from './evidence-model.js';
@@ -83,7 +83,7 @@ import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -959,8 +959,12 @@ function listingAddress(app) {
   const viewer = app.viewer;
   const selected = viewer?.selectedRow ?? app.store.get('selectedRow');
   const top = viewer?.topRow?.();
-  const visible = viewer?.visibleRows?.();
-  const useSelection = selected != null && selected >= 0 && (top == null || visible == null ||
+  const hasSelection = selected != null && selected >= 0;
+  // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): only read
+  // visibleRows() (vp.clientHeight) when a row is actually selected; otherwise
+  // the boot update forced a synchronous layout for an unused value.
+  const visible = hasSelection ? viewer?.visibleRows?.() : null;
+  const useSelection = hasSelection && (top == null || visible == null ||
     (selected >= top && BigInt(selected) < BigInt(top) + BigInt(visible)));
   const row = useSelection ? selected : top;
   return (row != null ? viewer?.rowAddress?.(row) : null) ?? currentAddress(app);
@@ -1428,15 +1432,41 @@ function annotateCollection(items,{complete=true,total=items?.length||0,scannedC
 function installViewportBridge() {
   const root = uiRoot();
   const viewport = window.visualViewport;
+  let lastHeight = null;
+  let lastKeyboard = null;
+  let lastOpen = null;
+  let disposed = false;
+  let bootSyncFrame = 0;
   const sync = () => {
+    if (disposed || typeof window === 'undefined') return;
     const height = viewport ? viewport.height : window.innerHeight;
     const offset = viewport ? viewport.offsetTop : 0;
     const keyboard = Math.max(0, window.innerHeight - height - offset);
-    root.style.setProperty('--ui-visual-height', height + 'px');
-    root.style.setProperty('--ui-keyboard-inset', keyboard + 'px');
-    root.classList.toggle('ui-keyboard-open', keyboard > 120);
+    if (height !== lastHeight) {
+      lastHeight = height;
+      root.style.setProperty('--ui-visual-height', height + 'px');
+    }
+    if (keyboard !== lastKeyboard) {
+      lastKeyboard = keyboard;
+      root.style.setProperty('--ui-keyboard-inset', keyboard + 'px');
+    }
+    const open = keyboard > 120;
+    if (open !== lastOpen) {
+      lastOpen = open;
+      root.classList.toggle('ui-keyboard-open', open);
+    }
   };
-  sync();
+  // REG-FE-SWEEP-R2-T3-03 (tests/fe-sweep-r2-track-03.test.mjs): retain and
+  // cancel the deferred initial sync handle on cleanup so torn-down test envs
+  // never observe post-test async window access.
+  if (typeof requestAnimationFrame === 'function') {
+    bootSyncFrame = requestAnimationFrame(() => {
+      bootSyncFrame = 0;
+      sync();
+    });
+  } else {
+    sync();
+  }
   window.addEventListener('resize', sync, { passive: true });
   window.addEventListener('orientationchange', sync, { passive: true });
   viewport?.addEventListener('resize', sync, { passive: true });
@@ -1466,6 +1496,11 @@ function installViewportBridge() {
   };
   document.addEventListener('focusin', focus);
   return () => {
+    disposed = true;
+    if (bootSyncFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(bootSyncFrame);
+      bootSyncFrame = 0;
+    }
     if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
     window.removeEventListener('resize', sync);
     window.removeEventListener('orientationchange', sync);
@@ -3975,13 +4010,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): said beside every view,
-  // below the symbol and never in its place. The names arrive after the screen.
+  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
   const inferredNote = h('p', 'ui-hint ui-inferred-note');
   const syncInferredNote = () => {
-    const inferred = inferredNameAt(app, addr);
+    const inferred = workspaceInferredName(app, addr);
     inferredNote.hidden = !inferred;
-    if (!inferred) return;
+    if (!inferred) {
+      inferredNote.replaceChildren();
+      inferredNote.removeAttribute('title');
+      return;
+    }
     inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
     inferredNote.title = inferredGrounds(inferred).join('\n');
   };
@@ -4114,6 +4152,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
     lastSyncedName = liveName;
+    syncInferredNote();
     if (s.heading) {
       s.heading.textContent = liveName;
       s.heading.title = app.symbols?.nameAt?.(addr) || liveName;
@@ -4570,68 +4609,24 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
   const buildGoalBanner = (summary, highlightLines, jumpToFirst, preludeLength = 0) => {
     const banner = h('section', 'goal-candidate-summary');
-    if (banner.style) {
-      banner.style.borderLeft = '3px solid var(--accent, #f59e0b)';
-      banner.style.background = 'rgba(245, 158, 11, 0.08)';
-      banner.style.padding = '10px 12px';
-      banner.style.borderRadius = '6px';
-      banner.style.marginBottom = '10px';
-    }
     const topRow = h('div', 'goal-summary-head');
-    if (topRow.style) {
-      topRow.style.display = 'flex';
-      topRow.style.alignItems = 'center';
-      topRow.style.justifyContent = 'space-between';
-      topRow.style.gap = '8px';
-      topRow.style.marginBottom = '4px';
-    }
-    const titleText = summary.goalLabel
+    topRow.append(h('div', 'goal-summary-title', summary.goalLabel
       ? text(`目的との関連: ${summary.goalLabel}`, `Goal context: ${summary.goalLabel}`)
-      : text('目的候補の要約', 'Goal candidate summary');
-    const title = h('div', 'goal-summary-title', titleText);
-    if (title.style) {
-      title.style.fontSize = '12px';
-      title.style.fontWeight = '600';
-      title.style.opacity = '0.85';
-    }
-    topRow.append(title);
-    if (summary.verdictLabel) {
-      const badge = h('span', 'goal-summary-verdict', summary.verdictLabel);
-      if (badge.style) {
-        badge.style.fontSize = '11px';
-        badge.style.fontWeight = '600';
-        badge.style.padding = '2px 6px';
-        badge.style.borderRadius = '4px';
-        badge.style.background = 'rgba(245, 158, 11, 0.18)';
-      }
-      topRow.append(badge);
-    }
+      : text('目的候補の要約', 'Goal candidate summary')));
+    if (summary.verdictLabel) topRow.append(h('span', 'goal-summary-verdict', summary.verdictLabel));
     banner.append(topRow);
     const [primary, ...details] = summary.evidence;
-    const headline = h('div', 'goal-summary-headline', primary);
-    if (headline.style) {
-      headline.style.fontWeight = '600';
-      headline.style.marginBottom = details.length ? '6px' : '0';
-    }
-    if (primary) banner.append(headline);
+    if (primary) banner.append(h('div', 'goal-summary-headline', primary));
     if (details.length) {
       const ul = h('ul', 'goal-summary-list');
-      if (ul.style) {
-        ul.style.margin = '0';
-        ul.style.paddingLeft = '18px';
-      }
-      for (const item of details) {
-        ul.append(h('li', 'goal-summary-item', item));
-      }
+      for (const item of details) ul.append(h('li', 'goal-summary-item', item));
       banner.append(ul);
     }
     if (Array.isArray(highlightLines) && highlightLines.length && (highlightLines[0] >= 4 || highlightLines[0] < preludeLength) && jumpToFirst) {
-      const jumpBtn = uiButton(text('該当箇所へ移動', 'Jump to match'), {
+      banner.append(uiButton(text('該当箇所へ移動', 'Jump to match'), {
         cls: 'ui-secondary-action goal-jump-btn',
         onClick: jumpToFirst,
-      });
-      if (jumpBtn.style) jumpBtn.style.marginTop = '8px';
-      banner.append(jumpBtn);
+      }));
     }
     return banner;
   };
@@ -5450,7 +5445,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
         const savedProto = savedPrototypeNotice(app, addr);
-        code.before(findBar.root, ...(savedProto ? [savedProto] : []));
+        const cut = cutCodeNote(res.value?.warnings);
+        code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
         // The screen's own style pass can decline where the worker's did not.
@@ -5487,14 +5483,24 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       renderPseudocode({ model: res.model, cacheEpoch });
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      if (err?.displayReason && viewCurrent()) {
+        renderUnavailablePseudocode(err.displayReason);
+        return;
+      }
       if (err?.code === 'AUTO_WASM_REQUIRED' && viewCurrent()) {
         const assembly = uiButton(text('アセンブリで開く', 'Open in Assembly'), {
           cls:'ui-primary-action ui-open-assembly',
           onClick:() => router.navigate(functionTabPath(addr, 'assembly')),
         });
+        // The worker RPC preserves causeCode and this exact producer message,
+        // but not the domain/operation fields. Never infer rejection from size,
+        // an arbitrary error string, or contradictory typed fields.
+        const rejected = err.message === 'この関数は疑似Cに正しく直せませんでした（decompile:wasm_rejected）。アセンブリで確認してください。'
+          && ((err.domain === 'decompile' && err.operation === 'wasm_rejected')
+            || (err.domain == null && err.operation == null));
         content.replaceChildren(emptyState(
           text('WASMで疑似Cを生成できませんでした', 'WASM could not generate pseudocode'),
-          '', assembly,
+          rejected ? text('疑似Cに正しく変換できなかったため、表示を止めました。', 'Pseudocode was withheld because it could not be converted correctly.') : '', assembly,
         ));
         return;
       }
@@ -6335,7 +6341,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             : text('記録なし', 'Not recorded'),
           mono: true,
         }));
-        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: [stopReason(stop), detail].filter(Boolean).join(' · '), meta: code || '' }));
+        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: [stopReason(stop), runtimeStopText({ code, detail }, text) ?? [detail, code].filter(Boolean).join(' · ')].filter(Boolean).join(' · ') }));
         list.append(listRow({ title: text('実行命令数', 'Executed instructions'), meta: String(obs.steps ?? '—') }));
         list.append(listRow({ title: text('この試行の戻り値（x0）', 'Return register (x0) on this trial'), meta: stop === 'return' ? formatRuntimeWord(obs.returnValue) : '—', mono: true }));
         list.append(listRow({ title: text('分岐観測', 'Observed branches'), meta: String(obs.branches?.length || 0) }));
@@ -7073,6 +7079,7 @@ function renderAdvanced(app, router) {
  */
 const DECOMPILE_WARNING_TEXT = [
   [/^truncated-input$/, () => ['関数の末尾まで解析できていません。', 'Only part of the function was analysed.']],
+  [/^truncated-input:(\d+)\/(\d+)$/, (m) => [`この関数は大きいため、先頭の ${m[1]} 命令だけを疑似Cにしました（全 ${m[2]} 命令）。それより先へのジャンプは、関数呼び出しの形で表示されています。続きはアセンブリで確認してください。`, `This function is large. The pseudo-C covers its first ${m[1]} of ${m[2]} instructions. A jump past them appears as a function call. Read the rest in Assembly.`]],
   [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を欠損なく保持できなかったため、関数全体を簡易版の逆コンパイラで表示しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
@@ -7103,6 +7110,22 @@ const DECOMPILE_WARNING_TEXT = [
 
 /** The worker's style pass declined this body, so the screen shows it as it came. */
 const styleDeclined = warnings => Array.isArray(warnings) && warnings.some(w => String(w).startsWith('wasm-style-skipped:'));
+
+/**
+ * REG-CUT-CODE-NOTE (tests/ui/large-function-view.browser.mjs): phones hide the
+ * toolbar that holds decompileNotice(). The C of YWP 0x100E91048 covers 11,851
+ * of 80,488 instructions there and looked like the whole function.
+ */
+function cutCodeNote(warnings) {
+  const cut = (Array.isArray(warnings) ? warnings : []).map((w) => /^truncated-input:(\d+)\/(\d+)$/.exec(String(w))).find(Boolean);
+  if (!cut) return null;
+  const [shown, all] = [cut[1], cut[2]].map((n) => Number(n).toLocaleString('en-US'));
+  const note = h('p', 'ui-partial-note is-line ui-cut-code-note', text(
+    `先頭の ${shown} 命令だけの疑似Cです（全 ${all} 命令）。続きはアセンブリで確認してください。`,
+    `Pseudo-C of the first ${shown} of ${all} instructions. Read the rest in Assembly.`));
+  note.setAttribute('role', 'note');
+  return note;
+}
 
 function decompileNotice(res) {
   const value = res?.value || {};
@@ -7474,7 +7497,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     cls: 'addr-patches',
     onClick: () => requireFile(app, () => showPatches(app, curAddr != null ? BigInt(curAddr) : null)),
   });
-  const syncPatchButtons = () => {
+  const syncPatchButtons = ({ measure = true } = {}) => {
     const arch = String(app.store.get('architecture') || '').toLowerCase();
     const region = app.store.get('currentRegion');
     patchHere.hidden = !(region?.exec && (arch === 'arm64' || arch === 'arm64e'));
@@ -7484,7 +7507,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     patchList.textContent = text(`パッチ ${on}${on !== total ? '/' + total : ''}`, `Patches ${on}${on !== total ? '/' + total : ''}`);
     patchList.title = text('パッチの一覧（オン/オフ・保存・書き出し）', 'Patch list (enable/disable, save, export)');
     patchList.setAttribute('aria-label', patchList.title);
-    syncAddrbarOverflow();
+    if (measure) syncAddrbarOverflow();
   };
   // REG-UI-ADDRBAR-OVERFLOW: the address bar scrolls sideways on narrow
   // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
@@ -7533,7 +7556,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     patchHere.textContent = text('書き換え', 'Patch');
     patchHere.title = text('この行をその場で書き換える（A）', 'Patch this line in place (A)');
     patchHere.setAttribute('aria-label', patchHere.title);
-    syncPatchButtons();
+    syncPatchButtons({ measure: false });
     syncAddrbarOverflow();
   };
 
@@ -7590,7 +7613,9 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch || 'symbolsGen' in patch || 'symbolsReady' in patch)) return;
     scheduleUpdate();
   });
-  syncPatchButtons();
+  // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): placeModes()
+  // measures right below; avoid forcing an extra synchronous layout first.
+  syncPatchButtons({ measure: false });
   /* On a wide screen the アセンブリ/16進 switch and 解説 used to fill a whole
      row of their own above this bar; they now sit at its end, which gives
      the code that row back. Narrow screens keep the old row. */
@@ -7603,6 +7628,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
   const placeModes = () => {
     if (!modeSwitch || !explainBtn || !modeToolbar || !wideMq) return;
     const inBar = !!wideMq.matches;
+    let measured = false;
     if (inBar && modeSwitch.parentNode !== modes) {
       modes.append(modeSwitch, explainBtn);
       addrbar.append(modes);
@@ -7610,17 +7636,39 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       // width (language, 解説 state) would leave the overflow mark stale
       // while update() relies on tracksContent (REG-UI-ADDRBAR-OVERFLOW).
       observeAddrbarChild(modes);
+      measured = addrbarOverflowTracksContent;
     } else if (!inBar && modeSwitch.parentNode === modes) {
       modeToolbar.insertBefore(modeSwitch, modeHome);
       modeToolbar.insertBefore(explainBtn, modeHome);
       modes.remove();
     }
     modeToolbar.classList?.toggle?.('ui-modes-moved', inBar);
-    syncAddrbarOverflow();
+    if (!measured) syncAddrbarOverflow();
   };
-  placeModes();
+  // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): avoid
+  // forcing synchronous layout via clientWidth/scrollWidth during boot. Keep
+  // the DOM move synchronous to prevent layout shift, and measure on rAF.
+  let bootAddrbarFrame = 0;
+  if (typeof requestAnimationFrame === 'function') {
+    bootMeasureDeferred.add(addrbar);
+    try {
+      placeModes();
+    } finally {
+      bootMeasureDeferred.delete(addrbar);
+    }
+    bootAddrbarFrame = requestAnimationFrame(() => {
+      bootAddrbarFrame = 0;
+      syncAddrbarOverflow();
+    });
+  } else {
+    placeModes();
+  }
   wideMq?.addEventListener?.('change', placeModes);
   detachFns.push(() => {
+    if (bootAddrbarFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(bootAddrbarFrame);
+      bootAddrbarFrame = 0;
+    }
     wideMq?.removeEventListener?.('change', placeModes);
     if (modeSwitch && modeToolbar && modeSwitch.parentNode === modes) {
       modeToolbar.insertBefore(modeSwitch, modeHome);
@@ -7660,6 +7708,8 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
   return { refreshLanguage, destroy };
 }
 
+const bootMeasureDeferred = new WeakSet();
+
 /** REG-UI-ADDRBAR-OVERFLOW: whether a horizontally scrolling bar hides content past its right edge. */
 /**
  * @param {any} addrbar
@@ -7667,7 +7717,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
  */
 export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, win = undefined } = {}) {
   const sync = () => {
-    if (!addrbar?.dataset) return;
+    if (!addrbar?.dataset || bootMeasureDeferred.has(addrbar)) return;
     const next = addrbarHidesContentAtEnd(addrbar) ? 'true' : 'false';
     if (addrbar.dataset.overflowEnd !== next) addrbar.dataset.overflowEnd = next;
   };
@@ -7969,12 +8019,13 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const form = h('form', 'ui-command-center');
   const input = h('input', 'ui-global-command');
   input.type = 'search';
-  // The full hint is cut off mid-word on a phone; use a shorter one there.
-  const narrow = globalThis.matchMedia?.('(max-width: 1279px)');
+  // The field is 248px at most (css/native.css): a longer hint is cut mid-word,
+  // and a narrow window has room for the first word only.
+  const narrow = globalThis.matchMedia?.('(max-width: 1319px)');
   const setPlaceholder = () => {
     input.placeholder = narrow?.matches
       ? text('検索', 'Search')
-      : text('検索・アドレス・> コマンド・? AI に質問', 'Search, address, > command, ? ask AI');
+      : text('検索（> コマンド、? AI）', 'Search (> command, ? AI)');
   };
   setPlaceholder();
   narrow?.addEventListener?.('change', setPlaceholder);
@@ -8687,6 +8738,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
     if (!patch) return;
+    if ('backendGeneration' in patch) fileMap.resetFile();
     if ('fileInfo' in patch) syncFunctionSidebar();
     if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) onFunctionsChanged();
   });
@@ -9757,7 +9809,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     autoAsmForRoute = false;
     listedFunction = null;
     functionSidebar.reset();
-    fileMap.invalidate();
+    fileMap.resetFile();
     app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;

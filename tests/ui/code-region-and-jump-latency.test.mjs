@@ -72,3 +72,39 @@ test('AnalysisQueryAPI freezes nested objects returned by adapter', async () => 
   assert.equal(res.value.length, 1);
   assert.equal(res.value[0].name, 'test_fn');
 });
+
+// REG-CODE-REGION-STUBS: __objc_stubs of bainary-test-small holds 19,438 entries,
+// more than __text has functions, so the file map showed a table of jumps.
+test('the default code region is not a table of import stubs', () => {
+  const region = (id, section, count, size = 0x1000n) => ({ id, section, name:section, vmAddr:BigInt(id) * 0x10000n, size, count });
+  const pick = (regions, funcs = [1]) => App.prototype.codeRegion.call({
+    programRegions:() => regions, store:{ get:() => null },
+    symbols:{ funcs, functionCountIn:r => r.count },
+  })?.section;
+  for (const stubs of ['__objc_stubs', '__stubs', '__auth_stubs', '.plt', '.plt.sec']) {
+    assert.equal(pick([region(1, '__text', 40), region(2, stubs, 900)]), '__text', stubs);
+  }
+  assert.equal(pick([region(1, '__text', 40), region(2, 'game_code', 900)]), 'game_code', 'control: other code still wins by functions');
+  assert.equal(pick([region(1, '__text', 0), region(2, '__stubs', 5)]), '__stubs', 'nothing else has functions');
+  assert.equal(pick([region(1, '__stubs', 0)], []), '__stubs');
+});
+
+// The same rule decides what a file shows first, before its symbols are read.
+test('opening a file without __text starts at code, not at a larger stub table', () => {
+  const region = (section, size, extra) => ({ id:section, section, name:'__TEXT,' + section, exec:true, vmAddr:0x1000n, size, ...extra });
+  const first = regions => App.prototype.pickDefaultRegion(regions, { raw:null }).section;
+  for (const table of [region('__stubs', 0x2000n), region('__picsymbolstub4', 0x2000n), region('custom', 0x2000n, { stubs:true })]) {
+    assert.equal(first([region('game_code', 0x1000n), table]), 'game_code', table.section);
+    assert.equal(first([table]), table.section, 'nothing else to open');
+  }
+  assert.equal(first([region('game_code', 0x1000n), region('custom', 0x2000n)]), 'custom', 'control: other code still wins by size');
+  const ordinary = region('ordinary', 0x1000n);
+  for (const flaggedText of [
+    region('__text', 0x2000n, { stubs:true }),
+    region('custom', 0x2000n, { name:'.text', stubs:true }),
+  ]) {
+    assert.equal(first([flaggedText, ordinary]), 'ordinary', 'explicit table metadata overrides the text label');
+    assert.equal(first([flaggedText]), flaggedText.section, 'fallback retains the only available region');
+  }
+  assert.equal(first([ordinary, region('__text', 0x800n)]), '__text', 'ordinary text still has priority');
+});

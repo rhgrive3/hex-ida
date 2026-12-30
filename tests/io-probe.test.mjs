@@ -9,7 +9,7 @@ import { resetAppRuntime, traceAppFunction } from '../js/runtime/app-runtime.js'
 import { buildSampleBinary } from '../js/sample.js';
 import {
   probeFunction, summarize, arityFromPseudocode, asReturnInt, inputVectors,
-  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, formatRuntimeWord,
+  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, runtimeStopText, formatRuntimeWord,
 } from '../js/analysis/io-probe.js';
 
 const traceOf = (fn, extra = {}) => async (_app, _addr, { args }) => {
@@ -203,4 +203,12 @@ test('probe table uses raw x0 and canonical defaults as well as custom values', 
   assert.match(productBase, /const output = h\('td', 'mono', formatRuntimeWord\(r.rawOut\)\)/);
   assert.match(productBase, /if \(r.actual\) \{\s+const synthetic = !customInputs && r.args.length === 0 && r.actual.syntheticArg0/);
   assert.match(productBase, /!customInputs && r.out != null.*[\s\S]+?Signed view:/);
+});
+
+test('REG-RUNTIME-STOP-TEXT: a missing object is explained, other stops keep their own words', () => {
+  const ja = value => value;
+  assert.match(runtimeStopText({ code:'oob', detail:'unmapped read at 0xb88' }, ja), /^0xb88 を読もうと.*引数が違うか、.*かもしれません。$/);
+  assert.match(runtimeStopText({ code:'oob', detail:'unmapped write at 0x10' }, (_, en) => en), /^It tried to write to 0x10.* An argument may be wrong, or /);
+  assert.equal(runtimeStopText({ code:'oob', detail:'backing read failed at 0x10' }, ja), null);
+  assert.equal(runtimeStopText({ code:null, detail:null }, ja), null);
 });

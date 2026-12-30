@@ -27,7 +27,12 @@ export function clipAround(value, max, word = '') {
   const key = String(word ?? '').toLowerCase(), at = key ? s.toLowerCase().indexOf(key) : -1;
   if (at < 0 || at + key.length < max) return s.slice(0, max - 1) + '…';
   const room = max - 2, end = Math.min(s.length, Math.max(at + key.length, at + Math.ceil((room + key.length) / 2)));
-  const from = Math.max(0, end - room);
+  let from = Math.max(0, end - room);
+  // REG-EVIDENCE-CUT (tests/evidence-strings.test.mjs): `setVisible('gacha…`
+  // became "…Visible('gacha…". Start at a word when one begins before the match.
+  for (let i = from; from && i <= at; ++i) {
+    if (/[^\p{L}\p{N}]$/u.test(s.slice(0, i)) && /^[\p{L}\p{N}]/u.test(s.slice(i, i + 2))) { from = i; break; }
+  }
   return '…' + s.slice(from, end) + (end < s.length ? '…' : '');
 }
 

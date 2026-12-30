@@ -135,16 +135,25 @@ bool match_magic_div_mod(
 // 4. MBA Algebraic Simplification Bridge (delegating to mba_simplifier.cpp)
 // -----------------------------------------------------------------------------
 
+// Instruction ids [first, end) that contain every instruction of one block.
+struct IrBlockIdRange {
+  uint32_t first = 0u;
+  uint32_t end = 0u;
+};
+
 // Attempt to simplify an arithmetic/bitwise IR sub-DAG rooted at `root_idx` using
 // the 3-layer equivalence-proved linear MBA simplifier (`hex_mba_simplify`).
 // If simplified and strictly cheaper, appends new IR nodes (within `inst_cap`)
 // and rewrites `insts[root_idx]` (or marks copy/replacement) and returns true.
+// `block_ids` (indexed by block, optional) only bounds the searches for a free
+// slot or an equal constant. The result is the same with or without it.
 bool try_simplify_ir_mba(
     IrInst* insts,
     uint32_t* io_inst_count,
     uint32_t inst_cap,
     uint32_t root_idx,
-    uint32_t* out_new_root);
+    uint32_t* out_new_root,
+    const IrBlockIdRange* block_ids = nullptr);
 
 // -----------------------------------------------------------------------------
 // 5. Unified IR Expression Simplification Pass

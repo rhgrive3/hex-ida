@@ -418,15 +418,30 @@ test('Bug #9 Hubs URL 4-environment check: dev root uses dist/ prefix; Node, dis
     assert.equal(nodeP.hexsigManifestUrl, 'hexsig-hub/manifest.json');
     assert.equal(nodeP.hexsigBaseUrl, 'hexsig-hub');
 
-    // 2. Dev root (index.html with <script src="./js/app.js">)
+    // 2. Dev root (index.html with <script src="./js/app.js">): optional hubs stay
+    // disabled unless opted in (0ddf128a avoids 404s when dist/*-hub isn't built).
     globalThis.document = {
       querySelector: (sel) => (sel === 'script[src="./js/app.js"]' ? { tagName: 'SCRIPT' } : null),
     };
-    const devP = fakeApp._buildV6AutoProviders(1, 0);
-    assert.equal(devP.tilManifestUrl, 'dist/til-hub/manifest.json');
-    assert.equal(devP.tilBaseUrl, 'dist/til-hub');
-    assert.equal(devP.hexsigManifestUrl, 'dist/hexsig-hub/manifest.json');
-    assert.equal(devP.hexsigBaseUrl, 'dist/hexsig-hub');
+    const origDevHubs = globalThis.__HEX_ENABLE_DEV_HUBS__;
+    try {
+      delete globalThis.__HEX_ENABLE_DEV_HUBS__;
+      const devDefault = fakeApp._buildV6AutoProviders(1, 0);
+      assert.equal(devDefault.tilManifestUrl, null);
+      assert.equal(devDefault.tilBaseUrl, '');
+      assert.equal(devDefault.hexsigManifestUrl, null);
+      assert.equal(devDefault.hexsigBaseUrl, '');
+
+      globalThis.__HEX_ENABLE_DEV_HUBS__ = true;
+      const devP = fakeApp._buildV6AutoProviders(1, 0);
+      assert.equal(devP.tilManifestUrl, 'dist/til-hub/manifest.json');
+      assert.equal(devP.tilBaseUrl, 'dist/til-hub');
+      assert.equal(devP.hexsigManifestUrl, 'dist/hexsig-hub/manifest.json');
+      assert.equal(devP.hexsigBaseUrl, 'dist/hexsig-hub');
+    } finally {
+      if (origDevHubs === undefined) delete globalThis.__HEX_ENABLE_DEV_HUBS__;
+      else globalThis.__HEX_ENABLE_DEV_HUBS__ = origDevHubs;
+    }
 
     // 3. Production dist/index.html or Userscript (no ./js/app.js script tag)
     globalThis.document = { querySelector: () => null };

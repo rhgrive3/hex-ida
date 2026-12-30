@@ -21,13 +21,17 @@ import { collectInvestigationRtti } from './investigation-rtti.js';
 import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
+import { sharedEvidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
+import { QuestionGate } from './producer-wait.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
 const THRESHOLD_LEAD_LIMIT = 2;
+// The list that a question ranks and cites. `context.strings` is the index itself.
+const evidenceRows = context => context.evidenceStrings ?? context.strings;
 const FORM_LEAD_LIMIT = 8; // shown in the overview; a question lists all of them
 function manualStateChecks(operationCode, { program, symbols }, candidates) {
   const validated = prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes:32768n,allowExact:true});
@@ -634,6 +638,8 @@ function typedRankedCandidates(ranked, context) {
 }
 
 export class InvestigationService {
+  #questions = new QuestionGate();
+
   constructor(app) {
     this.app = app;
     this.shared = new Map();
@@ -723,7 +729,7 @@ export class InvestigationService {
    * the automatic path never falls back (AUTO_WASM_REQUIRED).
    */
   async #stateEvidence(context, options, kind, input, automatic = false) {
-    const { symbols, strings } = context;
+    const { symbols } = context, strings = evidenceRows(context);
     if (!/^arm64(?:e)?$/i.test(input?.architecture ?? '') || !input.codeBytes || input.textVa == null || !symbols?.functionCount) return null;
     const regions = storeValue(this.app, 'regions');
     // Not `input`: a code-only and a full projection hold the same code.
@@ -1368,6 +1374,11 @@ export class InvestigationService {
     const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
       await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
     abortIfNeeded(options.signal);
+    const usedStrings = await sharedEvidenceStrings({ rows:strings, program, automatic:options.autoWasm === true,
+      arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
+      read:typeof backend?.readAt === 'function'
+        ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
+      check:() => abortIfNeeded(options.signal) });
     if (epoch !== this.#syncEpoch() || sliceIndex !== strictInteger(storeValue(this.app, 'sliceIndex'), -1)) {
       throw Object.assign(new Error('investigation-analysis-binding-changed'), { code:'ANALYSIS_SNAPSHOT_STALE', stale:true });
     }
@@ -1383,6 +1394,7 @@ export class InvestigationService {
       snapshot,
       snapshotId:snapshot.snapshotId,
       strings,
+      evidenceStrings:usedStrings,
       program:binding.program,
       shapes:binding.shapes,
       cryptoScan,
@@ -1408,7 +1420,16 @@ export class InvestigationService {
     return /^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? '') && getEngineMode() !== 'js';
   }
 
-  async investigate(goal, options = {}) {
+  // The overview makes room for a question that a person waits for.
+  investigate(goal, options = {}) {
+    const answer = () => this.#investigate(goal, options);
+    return priorityOf(options) === 'background' ? answer() : this.#questions.run(answer);
+  }
+
+  /** Resolves when no question that a person waits for is running. */
+  questionsIdle(signal = null) { return this.#questions.idle(signal); }
+
+  async #investigate(goal, options) {
     this.#syncEpoch();
     const automatic = this.#automatic();
     if (automatic) {
@@ -1437,6 +1458,7 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
+    progress(options, { phase:'shapes', done:0, all:1 });
     let stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, stateFailed = false, stateComplete = true;
     const stateSources = [];
     let stateCuts = 0;
@@ -1450,10 +1472,11 @@ export class InvestigationService {
         stateSources.push(stateKeys);
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
+          progress(options, { phase:'shapes', done:1, all:2 });
           const index = await this.#stateEvidence(context, options, 'labels', input, automatic);
           const cut = { any:false };
           if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
-          valueForms = await index?.leads(quantities, options.signal, cut) ?? null;
+          valueForms = await index?.leads(quantities, options.signal, cut, fieldLabels) ?? null;
           // REG-MEMBER-ADDRESS: keys without an index of the labels are half the evidence.
           if (index ? cut.any || !index.complete : stateKeys) stateComplete = false;
           stateSources.push(index);
@@ -1472,6 +1495,7 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
+    progress(options, { phase:'goals', done:0, all:1 });
     /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
      *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
     let ranked;
@@ -1481,7 +1505,7 @@ export class InvestigationService {
       ? (engine = await import('./auto-query.js')).queryIndices(context) : context;
     const input = {
       goal,
-      strings:context.strings,
+      strings:evidenceRows(context),
       program,
       symbols,
       region:context.region,
@@ -1570,10 +1594,10 @@ export class InvestigationService {
         shapes:context.shapes,
         program,
         symbols,
-        strings:context.strings,
+        strings:evidenceRows(context),
         region:context.region,
         map:null,
-        textAt:stringLookup(context.strings || []),
+        textAt:stringLookup(evidenceRows(context) || []),
         signal:options.signal || null,
         analyze:analyzer,
         scanAccess:this.#globalAccessScanner(options.signal || null, automatic),
@@ -1610,7 +1634,7 @@ export class InvestigationService {
         abortIfNeeded(options.signal);
         if (undecided(candidate) && (semanticCandidates.length || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates,
-            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, context) }) }));
+            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, evidenceRows(context)) }) }));
           candidate = pickWithFunction(beats, fn, field, candidate);
         }
         if (automatic) candidate = preferSavedValue(candidate, pinGoal, semanticCandidates, { stateKeys, countdowns }, symbols);
@@ -1676,8 +1700,10 @@ export class InvestigationService {
     assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
     const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
-    const { autoIndices } = await import('./auto-structure-wasm.js');
-    const { program, symbols } = autoIndices(context.program,context.symbols);
+    const { queryIndices } = await import('./auto-query.js');
+    const { program, symbols } = queryIndices(context);
+    const turn = () => this.questionsIdle(options.signal ?? null);
+    await turn();
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({
@@ -1689,6 +1715,7 @@ export class InvestigationService {
       });
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
     await nextTurn();
+    await turn();
     abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
@@ -1723,7 +1750,7 @@ export class InvestigationService {
           if (!quantities.length) continue;
           const cut = { any:false };
           fieldLabels.set(goal.id, await index.rank(quantities, options.signal, cut));
-          valueForms.set(goal.id, await index.leads(quantities, options.signal, cut));
+          valueForms.set(goal.id, await index.leads(quantities, options.signal, cut, fieldLabels.get(goal.id)));
           if (cut.any) ++cuts;
         }
         forms = index?.shapes ?? [];
@@ -1740,10 +1767,13 @@ export class InvestigationService {
       }
     }
     const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, new Map(), true);
+    // Before the budget of one function starts, never within it.
+    const startup = pinpointWorkerStartup.get(overviewAnalyzer);
+    pinpointWorkerStartup.set(overviewAnalyzer, async (...args) => { await turn(); return startup(...args); });
     let report;
     try {
       report = await autoAnalyze({
-        strings:context.strings,
+        strings:evidenceRows(context),
         program,
         symbols,
         region:context.region,
@@ -1774,6 +1804,7 @@ export class InvestigationService {
         analyze:overviewAnalyzer,
         scanAccess:this.#globalAccessScanner(options.signal || null, true),
         isCancelled:() => !!options.signal?.aborted,
+        turn,
         onProgress:(value) => progress(options, value),
       });
     } finally {

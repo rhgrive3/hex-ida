@@ -8,13 +8,22 @@
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
-void initHexEngineWasmAsync();
+// REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): decoding
+// and compiling the embedded 4.7MB WASM synchronously during app.js module
+// evaluation added ~30ms (decodeBase64 + GC + compile start) to the boot long
+// task. Schedule browser pre-warming on the next task; callers requiring WASM
+// still await initHexEngineWasmAsync() directly.
+if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
+  setTimeout(() => { void initHexEngineWasmAsync(); }, 0);
+} else {
+  void initHexEngineWasmAsync();
+}
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, plainWarningText } from './i18n.js';
+import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, groupedWarningTexts, plainWarningText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
@@ -484,6 +493,13 @@ function rowStatusText(app, row, total) {
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
 }
 
+/** A table of jumps to imports. `stubs` is the Mach-O section type (js/macho.js); the names cover other readers. */
+const STUB_SECTION = /^(?:__stubs|__objc_stubs|__auth_stubs|__stub_helper|__(?:pic)?symbol_?stub\w*|\.iplt|\.plt(?:\..*)?)$/;
+const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => STUB_SECTION.test(String(n ?? '')));
+
+/** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
+const objcReads = new WeakMap();
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -694,6 +710,7 @@ export class App {
       rows: this.dom.rows,
       instructionDetail: $('instruction-detail'),
       backend: this.backend,
+      deferMeasure: true,
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
       // 選んである行をもう一度クリック／タップしたときだけ「この 1 行の意味」を開く。
@@ -774,17 +791,28 @@ export class App {
     installFunctionAnalysisPresentation(this);
     this._reinstallPresentationWrapper = () => installFunctionAnalysisPresentation(this);
 
+    this.layout();
     this.applyTheme(this.prefs.theme || 'system');
-    this.applyTextSize(this.prefs.textSize || 'm');
+    this.applyTextSize(this.prefs.textSize || 'm', { measure: false });
     this.store.set({ hexJoined: !!this.prefs.hexJoined });
     this.viewer.setHexJoined(!!this.prefs.hexJoined);
     if (this.prefs.explain == null) this.prefs.explain = true;   // 初心者向けなので既定でオン
-    this.viewer.setNotes(this.prefs.explain, this.prefs.noteStyle || 'ja');
+    this.viewer.setNotes(this.prefs.explain, this.prefs.noteStyle || 'ja', { measure: false });
 
     this.bind();
     this.applyLabels();
-    this.layout();
     this.updateChrome();
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): defer
+    // the initial style/layout read until the browser has finished the boot task
+    // and can coalesce it with the first frame.
+    if (typeof requestAnimationFrame === 'function') {
+      const bootMeasureFrame = requestAnimationFrame(() => {
+        if (!this.viewer?.disposed) this.viewer?.measure?.();
+      });
+      this._lifecycleController?.signal?.addEventListener?.('abort', () => cancelAnimationFrame(bootMeasureFrame), { once: true });
+    } else {
+      this.viewer.measure();
+    }
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
     this.startupRestoreReady = startupRestore;
@@ -1335,7 +1363,13 @@ export class App {
     }
     banner.textContent = '';
     const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-    const detail = [truncated && t('err.truncatedBannerDetail'), ...warnings.map(w => plainWarningText(w))].filter(Boolean).join(' / ');
+    const truncatedDetail = truncated && t('err.truncatedBannerDetail');
+    const grouped = groupedWarningTexts(warnings);
+    const detail = [truncatedDetail, ...grouped].filter(Boolean);
+    // The grouped view, and the new initializer translation, must not lose
+    // warning text that the previous disclosure contained.
+    const showOriginals = grouped.length < warnings.length || warnings.some(warning =>
+      warning.startsWith('Ignored Mach-O initializer offset at ') && plainWarningText(warning) !== warning);
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
       // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
@@ -1355,11 +1389,27 @@ export class App {
       if (labels.length) {
         summary.className = 'integrity-limits';
         summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
-      } else summary.textContent = warnings.length === 1 ? detail : `${bannerTitle} (${warnings.length})`;
+      } else summary.textContent = warnings.length === 1 ? detail.join(' / ') : `${bannerTitle} (${warnings.length})`;
       const explanation = doc.createElement('div');
       explanation.className = 'integrity-banner-detail';
       explanation.tabIndex = 0;
-      explanation.textContent = `${bannerTitle} — ${detail}`;
+      const heading = doc.createElement('p');
+      heading.textContent = bannerTitle;
+      explanation.append(heading, ...detail.map(line => {
+        const item = doc.createElement('p');
+        item.textContent = line;
+        return item;
+      }));
+      if (showOriginals) {
+        const originals = doc.createElement('details');
+        originals.className = 'integrity-banner-originals';
+        const originalSummary = doc.createElement('summary');
+        originalSummary.textContent = pick('すべての警告の原文を表示', 'Show all original warnings');
+        const originalText = doc.createElement('pre');
+        originalText.textContent = warnings.join('\n');
+        originals.append(originalSummary, originalText);
+        explanation.append(originals);
+      }
       disclosure.append(summary, explanation);
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
@@ -1404,7 +1454,10 @@ export class App {
         }, 9000);
       }
     } else {
-      banner.textContent = `${bannerTitle} — ${detail}`;
+      const fallback = showOriginals
+        ? [...detail, `${pick('すべての警告の原文', 'All original warnings')}: ${warnings.join(' / ')}`]
+        : detail;
+      banner.textContent = `${bannerTitle} — ${fallback.join(' / ')}`;
     }
     banner.hidden = false;
   }
@@ -1598,13 +1651,13 @@ export class App {
     this.saveSettings();
   }
 
-  applyTextSize(size) {
+  applyTextSize(size, { measure = true } = {}) {
     if (!APP_TEXT_SIZES.includes(size)) size = 'm';
     const root = uiRoot();
     if (root) {
       for (const s of APP_TEXT_SIZES) root.classList.toggle('size-' + s, s === size);
     }
-    if (this.viewer) this.viewer.measure();
+    if (measure && this.viewer) this.viewer.measure();
   }
 
   setHexJoined(on) {
@@ -1814,8 +1867,16 @@ export class App {
 
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
-    const regions=this.programRegions();
-    if(!regions.length)return this.store.get('currentRegion') || null;
+    const all=this.programRegions();
+    if(!all.length)return this.store.get('currentRegion') || null;
+    // REG-CODE-REGION-STUBS (tests/ui/code-region-and-jump-latency.test.mjs):
+    // bainary-test-small has more import stubs than functions, so __objc_stubs
+    // won the count below and the file map, call index and AI context were
+    // built for a table of jumps instead of __text.
+    const hasFunctions=(r)=>!this.symbols?.funcs?.length || (typeof this.symbols.functionCountIn==='function' ? this.symbols.functionCountIn(r)
+      : typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0)>0;
+    const code=all.filter(r=>!isStubRegion(r));
+    const regions=code.some(hasFunctions) ? code : all;
     const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
     if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
       let best=null, bestCount=-1;
@@ -3930,19 +3991,24 @@ export class App {
       try {
         const metaOf = (p, fallback) => p?.meta || (
           p && (p.addr != null || p.text != null || p.label != null || p.reason != null)
-            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
+            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null,
+                ...(p.lines ? { lines: p.lines } : {}), ...(p.source ? { source: p.source } : {}) }
             : fallback
         );
+        // REG-PATCH-PARKED (tests/answer-patch-site.test.mjs): a switched-off
+        // patch came back switched on, so the export contained it.
+        const restore = (p) => (p.enabled === false ? this.patches.addDisabled(offset, p.before, p.after, metaOf(p, entry.meta))
+          : this.patches.add(offset, p.before, p.after, metaOf(p, entry.meta)));
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;
             if (prev && typeof prev === 'object' && !ArrayBuffer.isView(prev) && !Array.isArray(prev) && prev.before && prev.after) {
-              this.patches.add(offset, prev.before, prev.after, metaOf(prev, entry.meta));
+              restore(prev);
             } else if (entry.origBytes) {
               this.patches.add(offset, entry.origBytes, prev, entry.meta);
             }
           } else if (entry.prevPatch && entry.prevPatch.before && entry.prevPatch.after) {
-            this.patches.add(offset, entry.prevPatch.before, entry.prevPatch.after, metaOf(entry.prevPatch, entry.meta));
+            restore(entry.prevPatch);
           } else {
             this.patches.remove(offset);
           }
@@ -5239,7 +5305,12 @@ export class App {
     if (!isCurrent()) return;
     const allRegions = this.store.get('regions') || [];
     const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
-    if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
+    // REG-OBJC-ONCE (tests/question-reuse.test.mjs): each question on a program with
+    // incomplete function starts read all Objective-C lists again (271 passes, 1.4 s)
+    // to add names that these symbols already had. Only a complete read counts.
+    const objcKey = [backend, epoch, capturedFile, slice, allRegions, capturedPatches, patchVersion, autoWasm];
+    const objcRead = objcReads.get(capturedSymbols);
+    if (hasObjc && !objcKey.every((x, i) => x === objcRead?.[i]) && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
       try {
         // #8712: keep the range reader out of the startup module graph.
         const { RangeReader } = await import('./bytesource/range-reader.js');
@@ -5283,6 +5354,7 @@ export class App {
               capturedSymbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
               capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
             }
+            if (objc?.completeness === 'complete') objcReads.set(capturedSymbols, objcKey);
           } finally {
             if (!(file instanceof RangeReader)) reader.clear();
           }
@@ -5621,7 +5693,7 @@ export class App {
       /* end の証明はしない。局所的な境界（証明済み end か同一領域内の次開始）
          で締めた解析窓として返し、complete:false で未証明を正直に伝える。 */
       const loaderWindow=this.symbols?.functionAnalysisWindow?.(fn.start)??null;
-      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??null;
+      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??this.symbols?.largeFunctionWindowBound?.(fn.start)??null;
       const regionEnd=region.vmAddr+region.size;
       if(windowEnd==null||windowEnd<=fn.start||windowEnd>regionEnd)return {ok:false,reason:'function-end-unproven',function:fn,region};
       if(loaderWindow){
@@ -5647,9 +5719,12 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n && !isStubRegion(r));
     if (text) return text;
-    const execs = regions.filter((r) => r.exec && r.size > 0n);
+    // REG-CODE-REGION-STUBS: open the file at code, not at a larger stub table.
+    const every = regions.filter((r) => r.exec && r.size > 0n);
+    const code = every.filter((r) => !isStubRegion(r));
+    const execs = code.length ? code : every;
     if (execs.length) {
       let largest = execs[0];
       for (let i = 1; i < execs.length; i++) if (BigInt(execs[i].size) > BigInt(largest.size)) largest = execs[i];

@@ -111,7 +111,10 @@ struct ExprVisitGuard {
   static constexpr uint32_t kCap = 2048u;
   static constexpr uint32_t kWays = 4u;
   static constexpr uint32_t kSets = kCap / kWays;
-  static constexpr uint32_t kMaxSteps = 65536u;
+  // Eight steps for each word of the longest function (kMaxSsaWords). At
+  // 65536 a function of 9,000 words was refused: REG-LARGE-FUNCTION-LINEAR
+  // (test_ir_large_function_native).
+  static constexpr uint32_t kMaxSteps = 262144u;
   const CExpr* slots[kCap]{};
   uint8_t next[kSets]{};
   uint32_t steps = 0u;
@@ -8127,6 +8130,7 @@ typedef struct {
           const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
           emit_call_arg(e, i, arg, depth);
         }
+        if (e->printf_inputs_unproven) emit_c(" /* variadic arguments not fully verified */");
         if (e->flags & kCExprFlagUnknownIndirectResult) emit_c(" /* unresolved X8 indirect result */");
         if (e->flags & kCExprFlagUnknownSimdArg) emit_c(" /* unresolved SIMD argument */");
         if (e->flags & kCExprFlagUnknownStackArgs) emit_c(" /* unresolved stack arguments */");

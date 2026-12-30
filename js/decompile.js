@@ -15,6 +15,7 @@ import {
   recordFallback,
   scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
+  arm64DecompileLimit,
   wasArm64DecompileRejected,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
@@ -588,7 +589,16 @@ function tryWasmDecompile(model, opts) {
     };
   }
 
-  const words = extractArm64Words(insns);
+  const modelWords = extractArm64Words(insns);
+  // REG-LARGE-FUNCTION-WORDS (tests/decompiler/large-function.test.mjs): the
+  // model of a 56 KB function ends after 6,000 instructions. C of that prefix
+  // turns every later branch target into a call. Use the whole function when
+  // the analysis kept its words and the model is a prefix of them.
+  const codeWords = modelWords && opts?.modelOnly !== true && model.truncated === true && model.codeWords instanceof Uint32Array
+    && model.codeWords.length > 0 && insns[0]?.address != null && toBigIntSafe(insns[0].address) === baseAddr
+    && modelWords.every((word, i) => i >= model.codeWords.length || word === model.codeWords[i])
+    ? model.codeWords : null;
+  let words = codeWords ?? modelWords;
   if (!words) {
     recordFallback('decompile:missing_arm64_words');
     return { result: null, fallbackReason: 'missing_arm64_words' };
@@ -621,7 +631,7 @@ function tryWasmDecompile(model, opts) {
     words,
     baseAddr,
     funcName,
-    insns,
+    insns: codeWords ? null : insns,
     arch,
     pointerSizeBytes,
     ilp32: isArm64Ilp32,
@@ -637,7 +647,7 @@ function tryWasmDecompile(model, opts) {
     // REG-VOID-SUPER-SELREF (decompile-engine-field): the verified v16@0:8
     // signature requires no user overrides. Slot evidence is independent.
     objcDisplaySlots: opts?.globalDataDisplay ? model?.objcDisplaySlots : null,
-    dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
+    dwarfLinkedGpCalls: (opts?.allowLinkedStorageDisplay === true || opts?.globalDataDisplay === true) ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     // #10212 (decompile-engine-field): #10208's two-register flag
     // requires an empty overlay. Otherwise carry the verified IMP through
@@ -662,10 +672,20 @@ function tryWasmDecompile(model, opts) {
   // #10195 (wasm-first-migration.test.mjs): a witnessed RET X0 needs its
   // input binding. Do not silently discard a rejected automatic overlay.
   if (identityOverlay && opts?.autoWasm) {
-    if (!wasmRes) autoWasmRequired('decompile', 'wasm_rejected');
+    if (!wasmRes) autoWasmRequired('decompile', 'wasm_rejected', arm64DecompileLimit());
     if (!wasmRes.userContextApplied) autoWasmRequired('user_context', 'native_overlay');
   }
   if (!wasmRes?.userContextApplied) wasmRes = wasmDecompileArm64Function(wasmArgs);
+  // REG-LARGE-FUNCTION-PREFIX (tests/decompiler/large-function.test.mjs): a
+  // 139 KB function does not fit in the 80 MB that the engine may use. Give the
+  // engine the longest prefix that it accepts, and say where the C stops.
+  while (!wasmRes && codeWords && words.length > modelWords.length && opts?.wholeOnly !== true
+    && wasArm64DecompileRejected() && !checkAbort()) {
+    const shorter = Math.floor(words.length * 2 / 3);
+    words = shorter > modelWords.length ? codeWords.subarray(0, shorter) : modelWords;
+    wasmRes = wasmDecompileArm64Function({ ...wasmArgs, words, insns: words === modelWords ? insns : null });
+  }
+  const wholeWords = codeWords != null && words.length === model.codeRows;
   if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
   if (checkAbort()) {
     return {
@@ -744,13 +764,14 @@ function tryWasmDecompile(model, opts) {
   const lossReasons = Array.isArray(wasmRes.lossReasons) ? wasmRes.lossReasons.slice() : [];
   // REG-ARM64-PREFIX (wasm-first-migration.test.mjs): after 6,000
   // instructions even a missing ADD/RET suffix can look like an empty body.
-  const capped = isArm64 && model.truncated === true;
+  const capped = isArm64 && model.truncated === true && !wholeWords;
   if (capped) lossReasons.unshift('truncated-input');
   const partial = capped || Boolean(wasmRes.partial);
   const completeness = capped ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
-    ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase() : reason);
+    ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase()
+    : reason === 'truncated-input' && codeWords ? `${reason}:${words.length}/${model.codeRows}` : reason);
   if (skippedStyle) warnings.push('wasm-style-skipped:' + skippedStyle);
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
@@ -770,6 +791,7 @@ function tryWasmDecompile(model, opts) {
     lossFlags,
     lossReasons,
     codeBreaks: arm64CodeBreaks(words, baseAddr, opts),
+    ...(wholeWords ? { wholeFunction:true } : {}),
     ...(returnsImmediately(words, 'arm64', opts) ? { returnsImmediately:true } : {}),
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
@@ -1110,9 +1132,10 @@ function decompileFast(model, opts) {
   // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs): the product
   // app names the rejection and offers Assembly. The JavaScript renderer runs
   // on ARM64 only when somebody asks for it.
-  if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason);
+  const limit = fallbackReason === 'wasm_rejected' ? arm64DecompileLimit() : null;
+  if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason, limit);
   // An engine that trapped or never loaded says nothing about the function.
-  if (opts?.engineOnly) autoWasmRequired('decompile', fallbackReason === 'wasm_rejected' && !wasArm64DecompileRejected() ? 'wasm_failed' : fallbackReason);
+  if (opts?.engineOnly) autoWasmRequired('decompile', fallbackReason === 'wasm_rejected' && !wasArm64DecompileRejected() ? 'wasm_failed' : fallbackReason, limit);
   return { result: null, fallbackReason };
 }
 

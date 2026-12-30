@@ -162,7 +162,12 @@ export function describeBinaryImage(image, options = {}) {
     isArm64: image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64ec',
     isArm64e: image.arch === 'arm64e',
     isArm64ec: image.arch === 'arm64ec',
-    textVM: (regions.find((r) => r.exec)?.vmAddr ?? image.imageBase ?? 0n),
+    // REG-OBJC-RANGE-BASE (tests/bytesource/objc-range-reader-parity.test.mjs):
+    // Mach-O textVM is the __TEXT segment base (0x100000000, matching macho.js),
+    // not the first executable section __text (+0x4000). Using __text shifted
+    // chained ObjC pointers into __text and caused 65-100% file reads.
+    // PE/ELF keep the first executable region address for compatibility.
+    textVM: ((image.format === 'macho' ? image.imageBase : null) ?? regions.find((r) => r.exec)?.vmAddr ?? image.imageBase ?? 0n),
     /* Parser evidence is the encryption authority: cryptid != 0 marks an
        encrypted (App Store FairPlay) image. Images without encryption
        metadata keep the legacy plaintext default (#4994). */

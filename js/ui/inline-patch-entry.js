@@ -7,7 +7,7 @@ import { showPatchEditor, stagePatchText } from '../tools.js';
 export function inlinePatchRow(app, row) {
   return openInlinePatch(app, row, {
     fallback: (addr) => showPatchEditor(app, addr, null),
-    stage: (a, addr, text) => stagePatchText(a, addr, text),
+    stage: (a, addr, text, options) => stagePatchText(a, addr, text, options),
     openStudio: (a, addr, seed) => showPatchEditor(a, addr, null, { seedText: seed }),
   });
 }

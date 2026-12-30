@@ -13,7 +13,7 @@ import { parseOperands, isCall, isReturn, categoryOf, referenceTarget, arm64Read
 import { arm64EncodingWord } from './targets/architecture/arm64/encoding-word.js';
 import { analysisAbortSignalMethods } from './analysis/producer-wait.js';
 import { pick } from './i18n.js';
-import { buildSemanticModel, attachTexts } from './blocks.js';
+import { buildSemanticModel, makeInstruction, attachTexts } from './blocks.js';
 import { LRU } from './lru.js';
 
 const MAX_INSTRUCTIONS = 40000;
@@ -256,6 +256,12 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
   // and set its own `truncated` flag; keeping the bound exact removes that
   // signal, so the fact is recorded here instead of inferred from a length.
   let modelRowsDropped = false;
+  // REG-LARGE-FUNCTION-WORDS (tests/decompiler/large-function.test.mjs): the
+  // engine reads machine words, not the model. Keep every word when the model
+  // stops at MAX_MODEL_ROWS, so that a longer function is not cut in the middle.
+  const codeWords = rows > MAX_MODEL_ROWS ? new Uint32Array(rows) : null;
+  let codeWordCount = 0;
+  const tailInstructions = [];
   const first = Math.floor(startRow / CHUNK_ROWS);
   const last = Math.floor(end / CHUNK_ROWS);
   const pageOf = new Map();
@@ -312,11 +318,15 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
       // machine-effect lifter must read those from the encoding rather than
       // guess or fail closed on an instruction it otherwise decodes exactly.
       const word = arm64EncodingWord(entry.bytes, idx);
+      if (codeWords && word != null && codeWordCount === row - startRow) codeWords[codeWordCount++] = word;
       const b = mn.toLowerCase();
       // `<=` before the push let the array reach MAX_MODEL_ROWS + 1. The bound
       // exists to cap model construction work, so it has to be exact (#1287).
       if (rawInsns.length < MAX_MODEL_ROWS) rawInsns.push({ row, address: addr, mn, ops: opsStr, word });
-      else modelRowsDropped = true;
+      else {
+        modelRowsDropped = true;
+        if (codeWords && !truncated) tailInstructions.push(makeInstruction({ row, address: addr, mn, ops: opsStr, word }));
+      }
       if (b.charCodeAt(0) === 46) { res.dataRows++; continue; }
       res.instructions++;
       spRows.push(row);
@@ -559,6 +569,12 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
     res.loops.push({ from, to });
   }
   if ((truncated || modelRowsDropped) && res.model) res.model.truncated = true;
+  if (codeWords && codeWordCount === rows && res.model) {
+    res.model.codeWords = codeWords;
+    res.model.codeRows = requestedRows;
+    // Only the proof of the function end reads these; the model does not.
+    res.tailInstructions = tailInstructions;
+  }
   res.truncated = truncated || !!res.model?.truncated;
   res.requestedRows = requestedRows;
   res.analyzedRows = rows;

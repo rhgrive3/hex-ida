@@ -207,7 +207,8 @@ test('hex_member_rank op 3 rejects a malformed block', () => {
     return { code:run(ptr, bytes, 3) };
   }).code;
   assert.equal(hinted([0, 1, 0], [0, .5, 1], [0xffffffff, 1, 0]), 1);
-  for (const bad of [[[0, 1, 3]], [[0, 1.5, 0]], [[0, NaN, 0]], [[0, -1, 0]], [[1, 1, 0], [0, 1, 0]]]) assert.ok(hinted(...bad) < 0, String(bad));
+  assert.equal(hinted([0, 1, 3]), 1);
+  for (const bad of [[[0, 1, 4]], [[0, 1.5, 0]], [[0, NaN, 0]], [[0, -1, 0]], [[1, 1, 0], [0, 1, 0]]]) assert.ok(hinted(...bad) < 0, String(bad));
   for (const [header, bytes, size] of [[[2, 1], 80, 72], [[2, 1, 1], 80], [[2, 1, 0xffffffff], 80], [[2, 1], 80, 88], [[0xffffffff, 1], 80], [[2, 0xffffffff], 80]]) {
     assert.ok(call(header, bytes, size) < 0, String(header));
   }

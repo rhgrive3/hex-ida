@@ -214,7 +214,7 @@ test('REG-AUTO-OBJC-C class methods respect manual mode, explicit opt-out and ma
 
 test('REG-AUTO-OBJC-C native resource rejection cannot retry with a JS-rewritten name', t => {
   const name = '-[Counter update:]';
-  const model = makeModel(Array(8193).fill({ word: 0xd503201f }), { name });
+  const model = makeModel(Array(32769).fill({ word: 0xd503201f }), { name });
   resetHexEngineForTest();
   t.after(resetHexEngineForTest);
   const Native = WebAssembly.Instance;

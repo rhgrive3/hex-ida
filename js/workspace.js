@@ -84,9 +84,9 @@ function abortError(reason = 'Operation aborted'){
   return error;
 }
 function throwIfAborted(signal){if(!signal?.aborted)return;throw abortError(signal.reason);}
-function applyWorkspaceAnalysisSettings(app,settings){
+function applyWorkspaceAnalysisSettings(app,settings,restoreLanguage){
   if(!settings||typeof settings!=='object'||Array.isArray(settings))return;
-  if(PROJECT_LANGUAGES.has(settings.language)){
+  if(restoreLanguage && PROJECT_LANGUAGES.has(settings.language)){
     if(typeof app?.setLanguage==='function')app.setLanguage(settings.language);
     else if(app?.prefs)app.prefs.lang=settings.language;
   }
@@ -295,7 +295,7 @@ export function snapshotWorkspace(app, identity){
   return project;
 }
 
-export function applyWorkspaceProject(app, project){
+export function applyWorkspaceProject(app, project, { restoreLanguage = true } = {}){
   const notes=app.notes;
   if(!notes||!notes.id)throw new Error('notes-unavailable');
   // Keep all navigation validation ahead of the first persistent mutation.
@@ -638,7 +638,7 @@ export function applyWorkspaceProject(app, project){
     // Commit durability before applying side-effecting UI/localStorage settings (#8961):
     // if notes.save fails, rollback restores memory cleanly without leaking prefs/DOM side effects.
     if(!notes.save({ replace: true }))throw new Error(notes.lastSaveError?.code||'notes-save-failed');
-    applyWorkspaceAnalysisSettings(app,project.analysis?.settings);
+    applyWorkspaceAnalysisSettings(app,project.analysis?.settings,restoreLanguage);
   } catch (error) {
     rollback();
     throw error;
@@ -939,7 +939,8 @@ export class ProductWorkspace{
     const project=await importHexProject(input);assertCurrent();
     const match=sameProjectIdentity(project,this.identity);
     if(!match.ok){const error=new Error(match.reason);error.code='HEX_PROJECT_BINARY_MISMATCH';error.detail=match;throw error;}
-    applyWorkspaceProject(this.app,project);this.project=project;this.app.project=project;this.autosave({immediate:true});return project;
+    // Portable files restore analysis and presentation settings, not the reader's UI language.
+    applyWorkspaceProject(this.app,project,{restoreLanguage:false});this.project=project;this.app.project=project;this.autosave({immediate:true});return project;
   }
   _localKey(identity){return LOCAL_PREFIX+identity.hash+':'+keyOf(identity.metadata?.sliceIndex)+':'+keyOf(identity.metadata?.uuid||identity.metadata?.architecture);}
   async _loadLocal(identity){

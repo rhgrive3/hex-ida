@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { showPinned, showAccuracyNotes, showFunctionReport } from '../js/panels-base.js';
 import { showGlobals, showLinkage, showIl2cpp, showTypes as showArmTypes } from '../js/tools-base.js';
 import { showTools, showTypes, showStructRecover, parseDebuggerArgument } from '../js/tools.js';
+import { NoteStore } from '../js/names.js';
 import { closeAllSheets } from '../js/ui.js';
 import { sectionIndexRow, openProductSection, explorerSectionRow } from '../js/ui/product-base.js';
 import { setLang } from '../js/i18n.js';
@@ -562,4 +563,105 @@ it('REG-SECTION-DETAIL: Product row opens Code, zero-fill displays VM bytes but 
   showSections(app);
   row('__text').click();
   assert.deepEqual(called, [['select','code',null]], 'legacy caller still selects without Product routing');
+});
+
+function installTypeFormDom() {
+  const mounted = installMiniDom('en');
+  Object.getPrototypeOf(mounted.overlays).getBoundingClientRect = () => ({
+    left:0, top:0, bottom:20, right:200, width:200, height:20,
+  });
+  return mounted;
+}
+
+class TypeNoteStorage {
+  constructor() { this.map = new Map(); }
+  get length() { return this.map.size; }
+  key(i) { return [...this.map.keys()][i] ?? null; }
+  getItem(k) { return this.map.get(k) ?? null; }
+  setItem(k, v) { this.map.set(String(k), String(v)); }
+  removeItem(k) { this.map.delete(String(k)); }
+}
+for (const scope of ['active', 'slice', 'epoch', 'store']) {
+  for (const action of ['change','clear']) {
+    it(`type form scope ${scope} ${action}`, async () => {
+      env = installTypeFormDom();
+      const storage = new TypeNoteStorage();
+      const options = {storage, enableSync:false};
+      const a = new NoteStore('type-a', [], options);
+      const b = new NoteStore('type-b', [], options);
+      const addr = 0x1234n;
+      let slice = 0;
+      const app = {
+        notes:a, backend:{gen:1}, symbols:{nameAt:()=> 'fixture'},
+        store:{get:k=>k==='sliceIndex'?slice:k==='currentRegion'?{}:null},
+        analyzeFunctionAt:async()=>({model:{instructions:[],argRegs:[]}}),
+      };
+      try {
+        assert.equal(a.setType(addr,'ret','int32'),true);
+        assert.equal(b.setType(addr,'ret','float'),true);
+        await showArmTypes(app, addr);
+        const rows = env.overlays.querySelectorAll('li');
+        const row = rows.find(r=>r.getAttribute('role') === 'button' && r.textContent.startsWith('int32'));
+        assert.ok(row, env.overlays.textContent);
+        row.click();
+        const buttons = env.overlays.querySelector('.menu').querySelectorAll('button');
+        const selection = action==='change' ? buttons.find(x=>x.textContent==='uint32') : buttons.find(x=>x.textContent==='Use inferred type');
+        assert.ok(selection);
+        if (scope==='slice') slice++;
+        if (scope==='epoch') app.backend.gen++;
+        if (scope==='store') app.notes=b;
+        selection.click();
+        const expected=scope==='active'?(action==='change'?'uint32':null):'int32';
+        assert.equal(a.typeOf(addr,'ret'),expected);
+        assert.equal(b.typeOf(addr,'ret'),'float');
+        const aReload=new NoteStore('type-a',[],options), bReload=new NoteStore('type-b',[],options);
+        try {
+          assert.equal(aReload.typeOf(addr,'ret'),expected);
+          assert.equal(bReload.typeOf(addr,'ret'),'float');
+        } finally { aReload.dispose(); bReload.dispose(); }
+      } finally { a.dispose(); b.dispose(); }
+    });
+  }
+}
+
+for (const scope of ['slice','epoch','store']) {
+  it(`type form scope stale row ${scope}`, async () => {
+    env = installTypeFormDom();
+    const a = new NoteStore('type-row-a', [], {memoryOnly:true});
+    const b = new NoteStore('type-row-b', [], {memoryOnly:true});
+    const addr = 0x1234n;
+    let slice = 0;
+    const app = {
+      notes:a, backend:{gen:1}, symbols:{nameAt:()=> 'fixture'},
+      store:{get:k=>k==='sliceIndex'?slice:k==='currentRegion'?{}:null},
+      analyzeFunctionAt:async()=>({model:{instructions:[],argRegs:[]}}),
+    };
+    try {
+      a.setType(addr,'ret','int32'); b.setType(addr,'ret','float');
+      await showArmTypes(app, addr);
+      const row = env.overlays.querySelectorAll('li').find(r=>r.getAttribute('role')==='button' && r.textContent.startsWith('int32'));
+      assert.ok(row);
+      if(scope==='slice')slice++;else if(scope==='epoch')app.backend.gen++;else app.notes=b;
+      row.click();
+      assert.equal(env.overlays.querySelector('.menu'),null);
+      assert.equal(a.typeOf(addr,'ret'),'int32');
+      assert.equal(b.typeOf(addr,'ret'),'float');
+    } finally { a.dispose(); b.dispose(); }
+  });
+}
+it('type form scope changed before model returns', async () => {
+  env = installTypeFormDom();
+  const a = new NoteStore('type-pending-a', [], {memoryOnly:true});
+  const b = new NoteStore('type-pending-b', [], {memoryOnly:true});
+  let resolveModel;
+  const app = { notes:a, backend:{gen:1}, symbols:{nameAt:()=> 'fixture'}, store:{get:k=>k==='currentRegion'?{}:null},
+    analyzeFunctionAt:()=>new Promise(resolve=>{resolveModel=resolve;}) };
+  try {
+    a.setType(0x1234n,'ret','int32'); b.setType(0x1234n,'ret','float');
+    const pending=showArmTypes(app,0x1234n);
+    app.notes=b;resolveModel({model:{instructions:[],argRegs:[]}});
+    await pending;
+    assert.equal(env.overlays.querySelectorAll('li').length,0);
+    assert.equal(b.typeOf(0x1234n,'ret'),'float');
+  } finally { a.dispose(); b.dispose(); }
 });

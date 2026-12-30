@@ -22,11 +22,11 @@ export const GRAPHICS_GROUPS = Object.freeze([
 ]);
 
 /**
- * @param {{ symbols?: any, program?: any, strings?: any[], isCancelled?: () => boolean }} input
+ * @param {{ symbols?: any, program?: any, strings?: any[], isCancelled?: () => boolean, turn?: (() => Promise<void>) | null }} input
  * @returns {Promise<Record<string, any> | null>} results by field, or null when cancelled
  */
-export async function classifyGraphics({ symbols = null, program = null, strings = [], isCancelled } = {}) {
-  const run = await paceSteps(graphicsSteps(GRAPHICS_GROUPS.map(group => group.spec), symbols, program, strings), { isCancelled });
+export async function classifyGraphics({ symbols = null, program = null, strings = [], isCancelled, turn = null } = {}) {
+  const run = await paceSteps(graphicsSteps(GRAPHICS_GROUPS.map(group => group.spec), symbols, program, strings), { isCancelled, turn });
   if (run.cancelled) return null;
   return Object.fromEntries(GRAPHICS_GROUPS.map(({ field }, index) => [field, run.value[index]]));
 }

@@ -505,3 +505,35 @@ test('#10247 File Info preserves distinct loader diagnostics behind localized wa
     sheetHost.replaceChildren();
   }
 });
+
+test('Results never reuses the preceding symbol generation’s split, even with the same total', async () => {
+  const { indexSummary } = await import('../js/ui/product-hardened.js');
+  const app = makeSyntheticApp({fnCount:2});
+  const staged = { status:'done', stages:{names:{status:'done', completed:2,total:2}}, overviewFailed:true, overviewFailure:'ANALYSIS_SNAPSHOT_STALE' };
+  app.getAutoAnalysisState = () => ({staged});
+  const listeners = new Set();
+  app.store.subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+  const emit = patch => { for (const fn of listeners) fn(null, patch); };
+  app.symbols.funcs = [16n,32n];
+  app.symbols.gen = 1;
+  app.symbols.nameAt = addr => (addr === 16n || app.symbols.gen === 2) ? 'std::vector<int>::size()' : 'my_widget';
+  setLang('en');
+  const view = indexSummary(app);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    const breakdown = view.root.querySelector('.ui-function-breakdown');
+    assert.match(breakdown.textContent,/Non-library 1.*Library 1/);
+    assert.match(view.root.textContent,/Analysis data changed before the report was ready/);
+    staged.status = 'running';
+    app.symbols.gen = 2;
+    emit({symbolsGen:2});
+    assert.match(breakdown.textContent,/Functions 2/);
+    assert.doesNotMatch(breakdown.textContent,/Non-library| · Library /);
+    staged.status = 'done';
+    staged.overviewFailure = 'AUTO_WASM_REQUIRED';
+    emit({symbolsReady:true});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(breakdown.textContent,/Non-library 0.*Library 2/);
+    assert.match(view.root.textContent,/a required WASM operation did not run/);
+  } finally { view.dispose(); setLang('ja'); }
+});
