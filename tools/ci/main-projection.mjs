@@ -2,7 +2,7 @@
 // of the daily train. Run 52825188963 failed issue-5109 and userscript sync
 // against stale inputs. Reuse files only, never another job's test verdict.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -38,10 +38,16 @@ export function installProjection(source, dest, sha, wasmOnly = false) {
   }
 }
 
-async function prepare(wasmOnly) {
+async function prepare(mode) {
   const {GITHUB_REPOSITORY:repo, GITHUB_SHA:sha, GITHUB_REF, GITHUB_EVENT_NAME, RUNNER_TEMP} = process.env;
   if (GITHUB_EVENT_NAME !== 'push' || GITHUB_REF !== 'refs/heads/main' || git('rev-parse','HEAD') !== sha) {
     throw Error('Expected exact main push checkout');
+  }
+  // #10275 (ci-hardening-and-workflows): the Playwright container has
+  // no guaranteed gh CLI. The pinned action transfers the same files.
+  if (mode === '--install-ui') {
+    installProjection(join(RUNNER_TEMP,'ui-inputs'), process.cwd(), sha, true);
+    return;
   }
   if (!needsProjection()) {
     console.log('Merged train already matches source and artifact blobs.');
@@ -50,14 +56,23 @@ async function prepare(wasmOnly) {
   const api = 'repos/'+repo+'/actions/workflows/'+workflow+'/runs?event=push&branch=main&head_sha='+sha;
   const gh = (...args) => execFileSync('gh',args,{encoding:'utf8',timeout:60000,maxBuffer:4*1024*1024});
   for (let attempt=0; attempt<60; ++attempt) {
-    const runs = JSON.parse(gh('api',api)).workflow_runs;
+    const response = await fetch('https://api.github.com/'+api, {
+      headers: {authorization:'Bearer '+process.env.GH_TOKEN, accept:'application/vnd.github+json'},
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw Error('Main sync lookup HTTP '+response.status);
+    const runs = (await response.json()).workflow_runs;
     const run = selectProducer(runs,repo,sha);
     if (run) {
+      if (mode === '--locate') {
+        appendFileSync(process.env.GITHUB_OUTPUT, 'run='+run.id+'\n');
+        return;
+      }
       const tmp = mkdtempSync(join(RUNNER_TEMP,'main-projection-'));
       try {
         console.log('Reusing verified main sync run '+run.id+' for '+sha);
         gh('run','download',String(run.id),'--repo',repo,'--name','main-inputs-'+sha,'--dir',tmp);
-        installProjection(tmp, process.cwd(), sha, wasmOnly);
+        installProjection(tmp, process.cwd(), sha, mode === '--wasm-only');
         return;
       } finally {
         rmSync(tmp,{recursive:true,force:true});
@@ -70,5 +85,5 @@ async function prepare(wasmOnly) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await prepare(process.argv[2] === '--wasm-only');
+  await prepare(process.argv[2]);
 }

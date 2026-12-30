@@ -403,7 +403,7 @@ jobs:
   # Replaces cross-binary-accuracy-pr-dispatch.yml. Cross-binary accuracy
   # (12+ runners on a full cache miss) starts only after the required `fast`
   # gate passed for this exact head, and not for draft PRs; marking a PR
-  # ready_for_review re-runs this workflow and dispatches then. Ready PRs keep
+  # ready_for_review dispatches if the exact proof is absent. Ready PRs keep
   # 100% accuracy coverage. Whether the diff matters is decided against
   # cross-binary-accuracy.yml on.push.paths (scripts/accuracy-trigger-paths.mjs).
   cross-binary-dispatch:
@@ -438,6 +438,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_OPENED: ${{ github.event.pull_request.created_at }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -447,6 +451,18 @@ jobs:
           if [[ "$actual" != "$HEAD_SHA" ]]; then
             echo "::error::PR head moved before accuracy dispatch (expected=$HEAD_SHA actual=$actual)"
             exit 1
+          fi
+          # #10275: a second ready event need not repeat the same proof.
+          # Use only main's verifier. Missing evidence, including an older
+          # verifier or a transient API error, falls through to measurement.
+          if [[ "${PR_ACTION:-}" == ready_for_review && "${GITHUB_BASE_REF:-}" == main && "$HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]] &&
+             git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+            trusted=$(mktemp -d "$RUNNER_TEMP/ready-proof.XXXXXX")
+            if git archive "$BASE_SHA" scripts/accuracy-reuse.mjs tools/ci/ready-accuracy.mjs | tar -x -C "$trusted" &&
+               proof=$(timeout 90s node "$trusted/tools/ci/ready-accuracy.mjs") && [[ "$proof" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Verified completed exact-head accuracy run $proof"
+              exit 0
+            fi
           fi
           dispatch_args=(-f ref="$HEAD_REF" -F 'inputs[pr_exact_head]=true')
           has_pr_number=$(node -e '

@@ -28,6 +28,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ui-regression-${{ github.event.pull_request.number || github.ref }}
@@ -70,6 +71,32 @@ jobs:
             echo 'Preinstalled runner libraries are insufficient; installing pinned Chromium OS dependencies.'
             npx --no-install playwright install-deps chromium
           fi
+      # #10275: both browsers timed out on a stale engine in 52839490384.
+      # A matching generated train runs against its committed files.
+      - &find_inputs
+        name: Locate verified main sync inputs
+        if: github.event_name == 'push'
+        id: producer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          node tools/ci/main-projection.mjs --locate
+      - &download_inputs
+        name: Download the exact UI engine
+        if: steps.producer.outputs.run != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: main-inputs-${{ github.sha }}
+          path: ${{ runner.temp }}/ui-inputs
+          run-id: ${{ steps.producer.outputs.run }}
+          github-token: ${{ github.token }}
+      - &verify_inputs
+        name: Verify provenance before using the UI engine
+        if: steps.producer.outputs.run != ''
+        shell: bash
+        run: node tools/ci/main-projection.mjs --install-ui
       - name: Run architecture and Chromium suites with complete diagnostics
         shell: bash
         run: |
@@ -165,6 +192,9 @@ jobs:
             await browser.close();
           }
           NODE
+      - *find_inputs
+      - *download_inputs
+      - *verify_inputs
       - name: Run all WebKit-required suites with complete diagnostics
         shell: bash
         run: |
