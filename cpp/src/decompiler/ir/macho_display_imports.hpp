@@ -91,6 +91,49 @@ class MachoDisplayImports {
     return found;
   }
 
+  // Returns true if caller contains an exact adjacent ADRP x16 / LDR x16, [x16, #off] / BLR x16
+  // sequence whose target slot lies inside __DATA_CONST.__got (8-byte aligned).
+  bool has_got_blr_candidate(Caller caller) const {
+    if (!caller.words || caller.count < 3u || !got_ || got_end_ <= got_ || got_ < data_) return false;
+    for (uint32_t i = 2u; i < caller.count; ++i) {
+      const uint32_t w0 = caller.words[i - 2u];
+      const uint32_t w1 = caller.words[i - 1u];
+      const uint32_t w2 = caller.words[i];
+      if ((w0 & 0x9f00001fu) != 0x90000010u ||  // ADRP x16, #page
+          (w1 & 0xffc003ffu) != 0xf9400210u ||  // LDR  x16, [x16, #uimm]
+          w2 != 0xd63f0200u) {                  // BLR  x16
+        continue;
+      }
+      const uint64_t pc0 = caller.base + uint64_t(i - 2u) * 4u;
+      const int64_t imm = int64_t((((w0 >> 5) & 0x7ffffu) << 2) | ((w0 >> 29) & 3u));
+      const int64_t page_delta = ((imm & 0x100000ll) ? (imm - 0x200000ll) : imm) << 12;
+      const uint64_t slot_va = (pc0 & ~0xfffull) + uint64_t(page_delta) +
+                               uint64_t((w1 >> 10) & 0xfffu) * 8u;
+      if (slot_va >= got_ && slot_va < got_end_ && !((slot_va - got_) & 7u)) return true;
+    }
+    return false;
+  }
+
+  // Fallback payload planner/loader for callers with a __DATA_CONST.__got BLR x16 candidate
+  // but no resolved direct stubs. Keeps the exact 6-Range payload ABI.
+  uint32_t run_got_only(const uint8_t* head, uint32_t size, Range* request,
+                        const uint8_t* bytes, uint32_t length, Caller caller) {
+    *this = {};
+    if (!head || size < 32 || !request || !caller.words || caller.count < 3u ||
+        !parse(head, size) || !has_got_blr_candidate(caller)) return 0;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < Parts; ++i) {
+      const Range r = ranges_[i];
+      if (r.size > payload_limit - total) return 0;
+      if (bytes && total + r.size <= length) part_[i] = bytes + total;
+      total += r.size;
+      request[i] = r;
+    }
+    if (!bytes) return total;
+    if (length < total || length > payload_limit || !parse_chains()) return 0;
+    return length;
+  }
+
   uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
                Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr,
                Caller caller = {nullptr, 0, 0}) {

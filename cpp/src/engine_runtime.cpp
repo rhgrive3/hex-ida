@@ -872,6 +872,9 @@ uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, 
     if (macho_first_callee_stub_row(header, file_size, &callee_row))
       size = MachoImports().run(header, file_size, &callee_row, 1u, plan, nullptr, 0);
   }
+  if (!size) {
+    size = MachoImports().run_got_only(header, file_size, plan, nullptr, 0, {words, count, base});
+  }
   if (size) hex::mem_copy(ranges, plan, sizeof(plan));
   return size;
 }
@@ -907,8 +910,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) {
     MachoImports::Row callee_row{};
     if (!macho_first_callee_stub_row(header, file_size, &callee_row) ||
-        !imports.run(header, file_size, &callee_row, 1u, plan, payload, payload_size, nullptr, {words, count, base}))
-      return emit();
+        !imports.run(header, file_size, &callee_row, 1u, plan, payload, payload_size, nullptr, {words, count, base})) {
+      if (!imports.run_got_only(header, file_size, plan, payload, payload_size, {words, count, base}))
+        return emit();
+    }
     n = 0;
   }
 

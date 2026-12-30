@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/macho_display_imports.hpp"
 #include "decompiler/user_context.hpp"
 
 using namespace hex::decompiler::ir;
@@ -542,6 +543,193 @@ static void test_got_chkstk_darwin_blr() {
   }
 }
 
+static void test_run_got_only_fallback() {
+  using M = MachoDisplayImports;
+  constexpr uint32_t kTextOff = 0x4000u;
+  constexpr uint32_t kDataOff = 0x8000u;
+  constexpr uint32_t kLinkOff = 0xc000u;
+  constexpr uint32_t kFileSize = 0x10000u;
+  constexpr uint64_t kImageBase = 0x100000000ull;
+
+  static uint8_t img[kFileSize];
+  std::memset(img, 0, sizeof(img));
+  auto w32 = [&](uint32_t off, uint32_t v) { std::memcpy(img + off, &v, 4); };
+  auto w16 = [&](uint32_t off, uint16_t v) { std::memcpy(img + off, &v, 2); };
+  auto w64 = [&](uint32_t off, uint64_t v) { std::memcpy(img + off, &v, 8); };
+  auto wstr = [&](uint32_t off, const char* s) { std::memcpy(img + off, s, std::strlen(s)); };
+
+  auto write_seg = [&](uint32_t off, const char* name, uint64_t vm, uint64_t vs,
+                       uint64_t fo, uint64_t fs, uint32_t prot, uint32_t nsects, uint32_t sflags = 0u) {
+    w32(off + 0, 0x19u);  // LC_SEGMENT_64
+    w32(off + 4, 72u + nsects * 80u);
+    wstr(off + 8, name);
+    w64(off + 24, vm);
+    w64(off + 32, vs);
+    w64(off + 40, fo);
+    w64(off + 48, fs);
+    w32(off + 56, prot);
+    w32(off + 60, prot);
+    w32(off + 64, nsects);
+    w32(off + 68, sflags);
+  };
+  auto write_sect = [&](uint32_t off, const char* sname, const char* segname,
+                        uint64_t addr, uint64_t sz, uint32_t fo, uint32_t sflags = 0u, uint32_t r2 = 0u) {
+    wstr(off + 0, sname);
+    wstr(off + 16, segname);
+    w64(off + 32, addr);
+    w64(off + 40, sz);
+    w32(off + 48, fo);
+    w32(off + 64, sflags);
+    w32(off + 72, r2);
+  };
+
+  // Header: 3 segments + LC_LOAD_DYLIB + LC_DYLD_CHAINED_FIXUPS + LC_SYMTAB + LC_DYSYMTAB
+  uint32_t cmd = 32u;
+  // Seg 0: __TEXT (__text, __stubs)
+  const uint32_t seg0_sz = 72u + 2u * 80u;
+  write_seg(cmd, "__TEXT", kImageBase, 0x8000u, 0u, 0x8000u, 5u, 2u);
+  write_sect(cmd + 72u, "__text", "__TEXT", kImageBase + kTextOff, 0x1000u, kTextOff, 0x80000400u);
+  write_sect(cmd + 152u, "__stubs", "__TEXT", kImageBase + kTextOff + 0x1000u, 12u, kTextOff + 0x1000u, 0x80000408u, 12u);
+  cmd += seg0_sz;
+  // Seg 1: __DATA_CONST (__got), SG_READ_ONLY (0x10)
+  const uint32_t seg1_sz = 72u + 80u;
+  write_seg(cmd, "__DATA_CONST", kImageBase + kDataOff, 0x4000u, kDataOff, 0x4000u, 3u, 1u, 0x10u);
+  write_sect(cmd + 72u, "__got", "__DATA_CONST", kImageBase + kDataOff, 16u, kDataOff, 6u);
+  cmd += seg1_sz;
+  // Seg 2: __LINKEDIT
+  const uint32_t seg2_sz = 72u;
+  write_seg(cmd, "__LINKEDIT", kImageBase + kLinkOff, 0x4000u, kLinkOff, 0x4000u, 1u, 0u);
+  cmd += seg2_sz;
+  // LC_LOAD_DYLIB (ordinal 1 = /usr/lib/libSystem.B.dylib)
+  const uint32_t dylib_sz = 56u;
+  w32(cmd + 0, 12u);
+  w32(cmd + 4, dylib_sz);
+  w32(cmd + 8, 24u);
+  wstr(cmd + 24u, "/usr/lib/libSystem.B.dylib");
+  cmd += dylib_sz;
+  // LC_DYLD_CHAINED_FIXUPS
+  const uint32_t fixups_sz = 128u;
+  w32(cmd + 0, 0x80000034u);
+  w32(cmd + 4, 16u);
+  w32(cmd + 8, kLinkOff);
+  w32(cmd + 12, fixups_sz);
+  cmd += 16u;
+  // LC_SYMTAB (1 symbol at kLinkOff + 0x200, strtab at kLinkOff + 0x240)
+  w32(cmd + 0, 2u);
+  w32(cmd + 4, 24u);
+  w32(cmd + 8, kLinkOff + 0x200u);
+  w32(cmd + 12, 1u);
+  w32(cmd + 16, kLinkOff + 0x240u);
+  w32(cmd + 20, 32u);
+  cmd += 24u;
+  // LC_DYSYMTAB (1 indirect sym at kLinkOff + 0x280)
+  w32(cmd + 0, 11u);
+  w32(cmd + 4, 80u);
+  w32(cmd + 56, kLinkOff + 0x280u);
+  w32(cmd + 60, 1u);
+  cmd += 80u;
+
+  w32(0, 0xfeedfacfu);
+  w32(4, 0x0100000cu);
+  w32(12, 2u);
+  w32(16, 7u);
+  w32(20, cmd - 32u);
+  w32(24, 0x80u);  // MH_TWOLEVEL
+
+  // Chained fixups header at kLinkOff
+  w32(kLinkOff + 0, 0u);   // fixups_version
+  w32(kLinkOff + 4, 28u);  // starts_offset
+  w32(kLinkOff + 8, 80u);  // imports_offset
+  w32(kLinkOff + 12, 84u); // symbols_offset
+  w32(kLinkOff + 16, 1u);  // imports_count
+  w32(kLinkOff + 20, 1u);  // imports_format = DYLD_CHAINED_IMPORT
+  w32(kLinkOff + 24, 0u);  // symbols_format
+  // starts_in_image: 3 segments, only seg 1 has starts
+  w32(kLinkOff + 28, 3u);
+  w32(kLinkOff + 32, 0u);
+  w32(kLinkOff + 36, 16u);  // relative to starts_offset (28+16=44)
+  w32(kLinkOff + 40, 0u);
+  // starts_in_segment at kLinkOff + 44
+  w32(kLinkOff + 44, 24u);      // size
+  w16(kLinkOff + 48, 16384u);   // page_size
+  w16(kLinkOff + 50, 6u);       // pointer_format = PTR_64_OFFSET
+  w64(kLinkOff + 52, kDataOff); // segment_offset
+  w32(kLinkOff + 60, 0u);       // max_valid_pointer
+  w16(kLinkOff + 64, 1u);       // page_count
+  w16(kLinkOff + 66, 0u);       // page_start[0] = offset 0
+  // Import entry 0: ordinal=1, weak=0, name_off=0 -> "___chkstk_darwin"
+  w32(kLinkOff + 80, 1u);
+  wstr(kLinkOff + 84, "___chkstk_darwin");
+  // GOT slot 0: bind=1, next=0, index=0
+  w64(kDataOff, 1ull << 63);
+
+  // Code at kImageBase + kTextOff: ADRP x16, +4 pages (0x100008000); LDR x16, [x16, #0]; BLR x16
+  const uint64_t kFnBase = kImageBase + kTextOff;
+  const uint32_t code[] = {
+      0x90000030u,  // adrp x16, #0x4000 -> 0x100008000
+      0xf9400210u,  // ldr  x16, [x16, #0]
+      0xd63f0200u,  // blr  x16
+  };
+  const uint32_t no_got[] = {
+      0xaa0003e8u,
+      0xaa0103e9u,
+      0xd63f0100u,  // blr x8
+  };
+  const uint32_t non_adj[] = {
+      0x90000030u,  // adrp x16, #0x4000
+      0xd503201fu,  // nop
+      0xf9400210u,  // ldr  x16, [x16, #0]
+      0xd63f0200u,  // blr  x16
+  };
+
+  auto load_payload = [&](const M::Range req[M::Parts], uint8_t* buf, uint32_t total) {
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < M::Parts; ++i) {
+      std::memcpy(buf + pos, img + req[i].offset, req[i].size);
+      pos += req[i].size;
+    }
+    CHECK(pos == total);
+  };
+
+  static uint8_t payload[65536];
+  // Positive: run_got_only succeeds and collect_got_chkstk_blr returns exact BLR PC.
+  {
+    M m;
+    M::Range req[M::Parts]{};
+    const uint32_t need = m.run_got_only(img, kFileSize, req, nullptr, 0, {code, 3u, kFnBase});
+    CHECK(need > 0u && need <= sizeof(payload));
+    load_payload(req, payload, need);
+    CHECK(m.run_got_only(img, kFileSize, req, payload, need, {code, 3u, kFnBase}) == need);
+    uint64_t pcs[4]{};
+    CHECK(m.collect_got_chkstk_blr({code, 3u, kFnBase}, pcs, 4u) == 1u);
+    CHECK(pcs[0] == kFnBase + 8u);
+  }
+  // Negative 1: non-GOT BLR returns 0.
+  {
+    M m;
+    M::Range req[M::Parts]{};
+    CHECK(m.run_got_only(img, kFileSize, req, nullptr, 0, {no_got, 3u, kFnBase}) == 0u);
+  }
+  // Negative 2: non-adjacent ADRP/LDR/BLR returns 0.
+  {
+    M m;
+    M::Range req[M::Parts]{};
+    CHECK(m.run_got_only(img, kFileSize, req, nullptr, 0, {non_adj, 4u, kFnBase}) == 0u);
+  }
+  // Negative 3: weak bind rejected by collect_got_chkstk_blr.
+  {
+    w32(kLinkOff + 80, 1u | 0x100u);  // weak = 1
+    M m;
+    M::Range req[M::Parts]{};
+    const uint32_t need = m.run_got_only(img, kFileSize, req, nullptr, 0, {code, 3u, kFnBase});
+    CHECK(need > 0u);
+    load_payload(req, payload, need);
+    CHECK(m.run_got_only(img, kFileSize, req, payload, need, {code, 3u, kFnBase}) == need);
+    uint64_t pcs[4]{};
+    CHECK(m.collect_got_chkstk_blr({code, 3u, kFnBase}, pcs, 4u) == 0u);
+  }
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -551,6 +739,7 @@ int main() {
   test_void_ptr_icall_emits_func_ptr_cast();
   test_indirect_tailcall_excludes_target_reg_from_args();
   test_got_chkstk_darwin_blr();
+  test_run_got_only_fallback();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }
