@@ -2002,3 +2002,54 @@ test('REG-TEMPLATE-CALL: converted definitions and direct calls agree without sh
     assert.equal(nativeOverlayOptions({autoWasm:true,notes},baseAddr).notes.names.get(target),identifiers[i]);
   }
 });
+
+function markerQuery(notes, originals = new Map()) {
+  return async (target, {call = false, globalDataDisplay = false} = {}) => {
+    const baseAddr = call ? target - 0x1000n : target;
+    const first = call ? {mn:'bl', ops:'#0x' + target.toString(16), word:0x94000400}
+      : {mn:'add', ops:'w0, w0, #1', word:0x11000400};
+    const {model} = makeArm64Fixture([first, {mn:'ret',word:0xd65f03c0}],
+      {baseAddr, name:'sub_' + baseAddr.toString(16)});
+    const adapter = createAppAnalysisQueryAdapter({
+      notes,
+      symbols:{
+        nameAt:a => notes.nameOf(a) ?? originals.get(a) ?? 'sub_' + a.toString(16),
+        originalExact:a => ({name:originals.get(a)}),
+      },
+      async analyzeFunction() { return {model,startAddress:baseAddr,completeness:{complete:true}}; },
+    });
+    const result = (await adapter.decompile(null,baseAddr,{autoWasm:true,globalDataDisplay})).value;
+    assert.equal(typeof result.pseudocode,'string');
+    return result.pseudocode;
+  };
+}
+
+test('REG-ORIGINAL-MARKER: a literal original symbol cannot shadow a saved template in definitions or calls', async () => {
+  const notes = new NoteStore('original-marker',[],{memoryOnly:true});
+  notes.setName(0x10000n,'Buffer<A,B>::size');
+  const literal = 'Buffer_at_10000_A_B___size';
+  const query = markerQuery(notes,new Map([[0x20000n,literal]]));
+  for (const [addr,id] of [[0x10000n,literal],[0x20000n,'alias_at_20000_' + literal]]) {
+    for (const call of [false,true]) {
+      const code = await query(addr,{call});
+      assert.match(code,new RegExp('\\b' + id + '\\('),code);
+    }
+  }
+});
+
+test('REG-COMPACT-MARKER: preserve literal aliases at the escape boundary and show the full label', async () => {
+  const notes = new NoteStore('compact-marker',[],{memoryOnly:true});
+  const query = markerQuery(notes);
+  const prefix = 'parse_at_dead_', marker = 'alias_at_20000_';
+  for (const length of [127 - marker.length,128 - marker.length,124]) {
+    const alias = prefix + 'x'.repeat(length - prefix.length);
+    notes.setName(0x20000n,alias);
+    const id = marker.length + length <= 127 ? marker + alias : marker;
+    for (const call of [false,true]) {
+      const code = await query(0x20000n,{call});
+      assert.match(code,new RegExp('\\b' + id + '\\('),code);
+    }
+    const display = await query(0x20000n,{globalDataDisplay:true});
+    assert.ok(display.includes(alias + '('),display);
+  }
+});

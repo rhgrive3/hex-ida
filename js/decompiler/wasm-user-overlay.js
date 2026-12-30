@@ -158,6 +158,17 @@ export function sanitizePrimaryName(raw, addr) {
   return nativeSymbolName(raw, addr, PRIMARY_NAME_BYTES);
 }
 
+const ADDRESS_MARKER = /_at_[0-9a-f]+_/i;
+const foldSymbol = name => name.replace(/[^A-Za-z0-9_$]/g, '_');
+
+// REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
+// A literal Buffer_at_10000_A_B___size at 20000 must escape the marker
+// even without a saved alias. Leave unrelated platform symbols untouched.
+export function nativeOriginalName(raw, addr) {
+  if (typeof raw !== 'string' || !ADDRESS_MARKER.test(foldSymbol(raw))) return raw;
+  return sanitizePrimaryName(raw, addr) ?? raw;
+}
+
 function nativeSymbolName(raw, addr, limit) {
   const name = sanitizeSymbolName(raw);
   if (!name || name.length > limit) return null;
@@ -165,15 +176,20 @@ function nativeSymbolName(raw, addr, limit) {
   // Buffer<A,B>::size at 10000 and literal Buffer_at_10000_A_B___size
   // at 20000 must stay distinct in both definitions and direct calls.
   // Reserve the first address marker, including after C punctuation folding.
-  const folded = name.replace(/[^A-Za-z0-9_$]/g, '_');
-  const reserved = /_at_[0-9a-f]+_/i.test(folded);
+  const folded = foldSymbol(name);
+  const reserved = ADDRESS_MARKER.test(folded);
   if (!reserved && !(name.includes('<') && /[,\- \t]/.test(name))) return name;
   const address = toBigIntSafe(addr);
   if (address == null || address < 0n) return null;
   const marker = '_at_' + address.toString(16) + '_';
   const native = reserved ? 'alias' + marker + folded
-    : name.replace('<', marker).replace(/[^A-Za-z0-9_$]/g, '_');
-  return native.length <= PRIMARY_NAME_BYTES ? native : null;
+    : foldSymbol(name.replace('<', marker));
+  if (native.length <= PRIMARY_NAME_BYTES) return native;
+  // REG-COMPACT-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
+  // parse_at_dead_ + 110 x's fits before escaping. Keep alias_at_20000_
+  // for both declaration and call, reserving the empty suffix for overflow.
+  const compact = 'alias' + marker;
+  return reserved && name.length <= PRIMARY_NAME_BYTES && compact.length <= PRIMARY_NAME_BYTES ? compact : null;
 }
 
 function sanitizeTypeString(raw) {

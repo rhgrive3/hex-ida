@@ -6,7 +6,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { sanitizePrimaryName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { sanitizePrimaryName, nativeOriginalName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -3164,6 +3164,11 @@ export function createAppAnalysisQueryAdapter(app) {
             ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address), address)
             ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name, address)
             ?? ('sub_' + address.toString(16));
+        } else {
+          // REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
+          // Buffer_at_10000_A_B___size at 20000 must use the same escape
+          // here and in symbolFor, keeping Buffer<A,B>::size at 10000 distinct.
+          codeName = nativeOriginalName(selectedName, address);
         }
       }
       let analysisNotes = app?.notes;
@@ -3188,7 +3193,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:codeName,
         addr:address,
-        symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
+        symbolFor:(a)=>nativeOriginalName(localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a) ?? null, a),
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(analysisNotes ? { notes:analysisNotes } : {}),
