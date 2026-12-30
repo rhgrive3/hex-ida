@@ -31,6 +31,19 @@ test('an undecided field with a matching name gives way to the saved value and i
   assert.equal(describeStrongestAnswer({}, goal, pin).title, '0x9000 + 0x18');
 });
 
+test('REG-SAVED-VALUE-FORM: a row that ranks by a label and a form does not hide the saved value', () => {
+  const formed = { addr:0x800n, score:123, reasons:[{ code:'field-label', points:55, detail:{ label:'coin' } }, { code:'value-form', points:50, detail:{ adds:true, answers:true } }] };
+  const said = { addr:0x900n, score:80, reasons:[{ code:'string-ref', points:20, detail:{} }] };
+  const answer = { kind:'function', verdict:VERDICT.AMBIGUOUS, namedValue:true, top:{ addr:0x800n } };
+  const pin = prefer(answer, [formed, row(0x100n, 60, 'coin')]);
+  assert.deepEqual([pin.kind, pin.verdict, pin.top.savedAs, pin.top.sites[0].addr], ['location', VERDICT.LIKELY, 'coin', 0x100n]);
+  assert.equal(prefer(null, [formed, row(0x100n, 60, 'coin'), row(0x500n, 58, 'gem')]).verdict, VERDICT.AMBIGUOUS, 'its rival still counts');
+  // Texts, a name or a class before it are other evidence, and no key is no saved value.
+  assert.equal(prefer(answer, [formed, said, row(0x100n, 60, 'coin')]), answer);
+  assert.equal(prefer(answer, [formed]), answer);
+  assert.equal(prefer(null, []), null);
+});
+
 test('a rival place and an unnamed shared timer stay undecided', () => {
   assert.equal(prefer(null, [row(0x100n, 60, 'coin'), row(0x500n, 58, 'gem')]).verdict, VERDICT.AMBIGUOUS);
   const timer = { addr:0x700n, site:0x740n, shared:true, writes:true, place:{ base:0x9100n, offset:4, size:4, indirect:true } };
