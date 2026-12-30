@@ -988,12 +988,33 @@ export function makeEmulator(app, options = {}) {
   const allRegions = app.store.get('regions') || [];
   const regions = allRegions.filter((r) => r.exec && r.size > 0n);
   const regionAt = (addr) => regionContainingAddress(regions, addr);
-  const readMemory = (addr, len) => app.backend.readAt(addr, len)
-    .then((r) => {
-      if (!r || !r.found || !r.bytes) return null;
-      if (!applyPatches || !(app?.patches?.size > 0)) return r.bytes;
-      return overlayStagedPatches(app.patches, allRegions, BigInt(addr), r.bytes);
-    }).catch(() => null);
+  const hasOverlappingRegion = (addr, len) => {
+    if (!allRegions.length) return true;
+    let start;
+    try { start = BigInt(addr); } catch { return true; }
+    const size = BigInt(Math.max(1, Number(len) || 1));
+    const end = start + size;
+    return allRegions.some((r) => {
+      if (!r || r.vmAddr == null || r.size == null) return false;
+      try {
+        const rStart = BigInt(r.vmAddr);
+        const rSize = BigInt(r.size);
+        return rSize > 0n && rStart < end && rStart + rSize > start;
+      } catch { return true; }
+    });
+  };
+  // REG-DEBUG-NULL-BASE (tests/ui/workbench-columns.browser.mjs): unmapped
+  // pages like 0x0..0xfff cannot be satisfied by worker-legacy vmToFile(); skip
+  // the IPC so NULL-deref diagnostics do not stall behind worker auto-analysis.
+  const readMemory = (addr, len) => {
+    if (!hasOverlappingRegion(addr, len)) return Promise.resolve(null);
+    return app.backend.readAt(addr, len)
+      .then((r) => {
+        if (!r || !r.found || !r.bytes) return null;
+        if (!applyPatches || !(app?.patches?.size > 0)) return r.bytes;
+        return overlayStagedPatches(app.patches, allRegions, BigInt(addr), r.bytes);
+      }).catch(() => null);
+  };
   return new Emulator({
     image: emulatorImage(app, undefined, applyPatches
       ? (addr, bytes, mask) => overlayStagedPatches(app.patches, allRegions, addr, bytes, mask) : null),

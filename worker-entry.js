@@ -548,6 +548,9 @@ async function protectedRuntime(request, env, url) {
   const token = raw.startsWith('Bearer ') ? raw.slice(7) : '';
   const payload = await verifyRuntimeSession(token, decodeBase64URL(RUNTIME_BUILD.signingKey));
   if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403, origin);
+  // REG-N1-3 (tests/deep-audit-track-01.test.mjs): missing RUNTIME_BOOTSTRAP
+  // must fail closed with CORS headers rather than throwing without CORS.
+  if (!env?.RUNTIME_BOOTSTRAP) return json({ error: 'runtime-unavailable' }, 503, origin);
   const state = runtimeState(env);
   const consumed = await state.consume({ sessionId: payload.sid, requestId: payload.rid });
   if (!consumed.ok) {
