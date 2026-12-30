@@ -734,7 +734,8 @@ class MachoDisplayImports {
         name == "_pthread_mutex_lock" || name == "_pthread_mutex_unlock" ||
         name == "_pthread_mutex_trylock" || name == "_pthread_mutex_destroy" ||
         name == "_os_unfair_lock_lock" || name == "_os_unfair_lock_unlock" ||
-        name == "_memset_pattern16") return System;
+        name == "_memset_pattern16" ||
+        name == "___sincosf_stret" || name == "___sincos_stret") return System;
     if (name == "___cxa_throw" || name == "___cxa_bad_typeid" ||
         name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt20bad_array_new_lengthC1Ev" ||
         name == "__ZNSt13runtime_errorC2EPKc" ||

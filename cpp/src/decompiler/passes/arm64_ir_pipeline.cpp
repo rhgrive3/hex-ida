@@ -1187,6 +1187,41 @@ bool resolve_known_library_call_proto(
       }
     }
   }
+  if (!ks && verified_import && sym_name) {
+    const hex::StringView sv(sym_name);
+    const bool is_f32 = (sv == hex::StringView("___sincosf_stret", 16u));
+    const bool is_f64 = (sv == hex::StringView("___sincos_stret", 15u));
+    if ((is_f32 || is_f64) && max_args >= 1u && arg_buf) {
+      const uint32_t eb = is_f32 ? 32u : 64u;
+      const uint32_t eby = is_f32 ? 4u : 8u;
+      static const hex::abi::MemberDesc kF32Members[2] = {
+          {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 0u, 0u, false},
+          {"float", 32u, 4u, 4u, 4u, nullptr, 0u, 0u, 0u, false},
+      };
+      static const hex::abi::MemberDesc kF64Members[2] = {
+          {"double", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u, false},
+          {"double", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u, false},
+      };
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 1u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(is_f32 ? hex_known_sigs::PK_FLOAT : hex_known_sigs::PK_DOUBLE);
+      out->args = arg_buf;
+      out->has_return = true;
+      out->ret.type_name = is_f32 ? "__float2" : "__double2";
+      out->ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+      out->ret.is_hfa = hex::abi::TriBool::TRUE_VAL;
+      out->ret.bits = 2u * eb;
+      out->ret.bytes = 2u * eby;
+      out->ret.alignment = eby;
+      out->ret.has_layout = true;
+      out->ret.members = is_f32 ? kF32Members : kF64Members;
+      out->ret.member_count = 2u;
+      return true;
+    }
+  }
   if (!ks) {
     if (!name.decorated && !verified_import) return false;
     auto equals = [&](const char* expected, uint32_t len) {

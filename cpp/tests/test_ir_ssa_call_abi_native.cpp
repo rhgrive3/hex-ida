@@ -9139,7 +9139,7 @@ static void run_entry_probe(const char* text, const char* assembly, bool local_w
   const std::string cmd = "cd " + dir.string() +
       " && (if command -v aarch64-linux-gnu-ld >/dev/null; then ld=aarch64-linux-gnu-ld; else ld=ld.lld; fi; "
       "if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
-      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -ffreestanding -include stdint.h -c entry.c && "
+      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -fno-strict-aliasing -ffreestanding -include stdint.h -c entry.c && "
       "$cc -target aarch64-linux-gnu -DBEFORE=" + (local_write ? "17" : "0") + " -c probe.S && "
       "$ld -static -o probe entry.o probe.o && qemu-aarch64 ./probe)";
   const int status = std::system(cmd.c_str());
