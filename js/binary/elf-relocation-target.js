@@ -244,7 +244,7 @@ export function publishELFRelocationTargets(image) {
  * in the file, so C++ class recovery found nothing in Android/Linux libraries.
  *
  * `inPlace[i]` marks a REL absolute word: the value is S plus the file word.
- * @returns {{addresses:BigUint64Array, values:BigUint64Array, inPlace:Uint8Array, bytes:number, littleEndian:boolean}|null}
+ * @returns {{addresses:BigUint64Array, values:BigUint64Array, inPlace:Uint8Array, bytes:number, littleEndian:boolean, imported:BigUint64Array}|null}
  */
 export function relocatedPointerSlots(image) {
   if (image?.format !== 'elf') return null;
@@ -274,7 +274,22 @@ export function relocatedPointerSlots(image) {
   return {
     addresses:addresses.slice(0, count), values:values.slice(0, count), inPlace:inPlace.slice(0, count),
     bytes:image.bits / 8, littleEndian:image.endian !== 'big',
+    // Words bound to another library, such as __cxa_pure_virtual in a vtable.
+    imported:BigUint64Array.from(boundPointerAddresses(image)).sort(),
   };
+}
+
+/** Data words bound to another library, also inside one of its objects (`sym + 16`, a C++ vptr). */
+function boundPointerAddresses(image) {
+  const out = [];
+  const kinds = POINTER_RELOCATIONS.get(`${Number(image.metadata?.machine)}:${image.bits}`);
+  if (!kinds) return out;
+  const imported = new Set((image.imports || []).map((entry) => entry?.name));
+  for (const relocation of image.relocations || []) {
+    if (relocation?.type == null || !relocation.symbol || typeof relocation.address !== 'bigint') continue;
+    if (kinds.get(Number(relocation.type)) === 'absolute' && imported.has(relocation.symbol)) out.push(relocation.address);
+  }
+  return out;
 }
 
 /** Data words the dynamic linker binds to a symbol of another library, by address. */

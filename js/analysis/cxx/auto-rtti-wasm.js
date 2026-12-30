@@ -208,7 +208,7 @@ export function planSlots(entries,tables,resolveVa,parse,countOf,width,format,ma
     markers[2*i]=address64(table);
     if(!type) continue;
     const encoding=v.encoding || (format===6?'chained_offset':'absolute');
-    rows[i]={type,table,encoding,count:countOf(v.entryCount) ?? 0};
+    rows[i]={type,table,encoding,count:countOf(v.entryCount) ?? 0,exact:v.exactEntryCount===true};
   }
   for(let start=0;start<n;start+=65536) {
     const count=Math.min(65536,n-start);
@@ -242,7 +242,9 @@ export function planSlots(entries,tables,resolveVa,parse,countOf,width,format,ma
     for(let i=0;i<count;++i) {
       const row=rows[start+i];
       if(!row) continue;
-      row.limit=result[i];
+      // A table the loader measured ends there: what follows may be a typeinfo
+      // bound to the runtime, whose words look like more slots.
+      row.limit=row.exact ? Math.min(result[i],row.count) : result[i];
       row.section=entries[result[count+i]-1];
       row.typeSection=result[2*count+i];
       row.minimum=result[3*count+i];

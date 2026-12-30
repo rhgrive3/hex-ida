@@ -322,6 +322,11 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
   const sliceInfo = slice?.info ?? null;
   const relocatedSlots = sliceInfo?.relocatedSlots ?? null;
+  // What the loader knows about the words of a data section, for scanVtables().
+  const loaderSlots = {
+    ...(relocatedSlots ? { relocatedSlots } : {}),
+    ...(sliceInfo?.cxxRuntimeSlots ? { cxxRuntimeSlots:sliceInfo.cxxRuntimeSlots } : {}),
+  };
   const architecture = app?.store?.get?.('architecture')
     || slice?.capability?.architecture
     || sliceInfo?.architecture
@@ -493,6 +498,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
                 name: displayName || sec,
                 bytes: sliceBytes.subarray(relOff, relOff + cappedLen),
                 va: vmAddr,
+                ...loaderSlots,
               });
               if (rawSections && r.write !== true && boundRegion(r)) rawSections.push(builtDataSections.at(-1));
             }
@@ -605,6 +611,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
               name: item.displayName || item.sec,
               bytes: packed.subarray(item.packedOff, item.packedOff + len),
               va: item.vmAddr,
+              ...loaderSlots,
             });
             if (item.raw) rawSections?.push(builtDataSections.at(-1));
           }

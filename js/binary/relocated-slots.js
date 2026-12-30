@@ -12,6 +12,11 @@ function lowerBound(addresses, address) {
   return lo;
 }
 
+/** Slot indexes [first, last) with an address in [from, to]. */
+export function relocatedSlotRange(slots, from, to) {
+  return [lowerBound(slots.addresses, from), lowerBound(slots.addresses, to + 1n)];
+}
+
 /** The pointer the loader leaves at `address`, or null when no slot covers it. */
 export function relocatedPointerAt(slots, address, raw = 0n) {
   if (!slots || typeof address !== 'bigint') return null;

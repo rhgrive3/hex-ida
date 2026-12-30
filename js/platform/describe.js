@@ -1,4 +1,5 @@
 import { isELFStringMetadata } from '../binary/region-lookup.js';
+import { cxxRuntimeSlots } from '../binary/cxx-runtime-slots.js';
 import { relocatedPointerSlots } from '../binary/elf-relocation-target.js';
 import { architectureCapability } from '../architecture/index.js';
 import { sectionHasMappedAddress } from '../binary/audit.js';
@@ -182,6 +183,8 @@ export function describeBinaryImage(image, options = {}) {
   };
   const relocatedSlots = relocatedPointerSlots(image);
   if (relocatedSlots) info.relocatedSlots = relocatedSlots;
+  const runtimeSlots = cxxRuntimeSlots(image);
+  if (runtimeSlots) info.cxxRuntimeSlots = runtimeSlots;
   const summary = image.summary();
   const formatMetadata = {
     format: image.format,

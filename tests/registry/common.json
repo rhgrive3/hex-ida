@@ -19725,6 +19725,11 @@
       "path": "tests/loader-cxx-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-cxx-vtables.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

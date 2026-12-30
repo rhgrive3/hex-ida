@@ -24,6 +24,7 @@ $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c nodes.cpp -o "$OUT/nodes.o"
 # Unlinked objects: .eh_frame, constructor slots and thread variables still carry relocations.
 for t in riscv64-linux-gnu i386-linux-gnu; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done
 for t in arm64-apple-macos11 x86_64-apple-macos11; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done
+g++-13 -fno-ident -fPIC -shared -nostdlib -O2 -s -Wl,--build-id=none abstract.cpp -o "$OUT/x64-gcc-abstract.so"
 S=$(mktemp -d); (P=$PWD; cd "$S"
   for v in 4 5; do clang++-18 -std=c++17 -nostdinc -fno-ident -ffile-prefix-map=$P=. --target=aarch64-linux-gnu -fPIC -O1 -g -gdwarf-$v -gsplit-dwarf -c "$P/mini.cpp" -o split$v.o
     ld.lld-18 -shared --build-id split$v.o -o split$v.so; mv split$v.so split$v.dwo "$P/$OUT"; done)
@@ -39,5 +40,7 @@ macho() { t=$1; a=$2; v=$3; n=$4; shift 4
   "$LDM/ld64.lld" -arch $a -platform_version macos $v $v -dylib -install_name @rpath/mini.dylib "$@" "$LDM/m.o" "$LDM/t.o" mini.tbd -o "$OUT/$n"; }
 macho arm64-apple-macos13 arm64 13 m64.dylib -fixup_chains
 macho x86_64-apple-macos10.13 x86_64 10.13 mx64.dylib -no_fixup_chains
+clang++-18 --target=arm64-apple-macos11 -nostdinc -fno-ident -O2 -c abstract.cpp -o "$LDM/m.o"
+"$LDM/ld64.lld" -arch arm64 -platform_version macos 11 11 -dylib -no_fixup_chains -install_name @rpath/a.dylib "$LDM/m.o" mini.tbd -undefined dynamic_lookup -o "$OUT/m64-abstract.dylib"
 rm -rf "$LDM"/*.o
 for f in "$OUT"/*.so "$OUT"/*.dylib "$OUT"/*.o "$OUT"/*.dwo "$OUT"/full.*; do case $f in *.gz) continue;; esac; [ -f "$f" ] && gzip -9nf "$f"; done

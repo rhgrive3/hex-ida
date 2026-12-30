@@ -3,6 +3,7 @@
  * identical chunked JS fallback and strict-overlap interval merge).
  */
 import { resolveRelative32Va, toU8, U64_MAX } from './common/scanner-input.js';
+import { loaderVtables, mergeLoaderVtables } from './cxx/loader-vtables.js';
 import { autoMerge, VTABLE } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -598,7 +599,26 @@ function runChunkedScan(u8, chunkSize, effOverlap, ptrSize, minLen, maxOut, scan
   return { vtables: merged, truncated };
 }
 
+/** Runs of code pointers in the bytes, joined with the tables the loader proves. */
 export function scanVtables(bytes, opts = {}) {
+  const result = scanVtableRuns(bytes, opts);
+  const { relocatedSlots, cxxRuntimeSlots } = opts || {};
+  if (!relocatedSlots && !cxxRuntimeSlots || opts.dataVa == null || opts.textLo == null || opts.textHi == null) return result;
+  const width = Number(opts.ptrSize ?? 8);
+  const maxOut = Math.max(0, Math.min(SAFE_MAX_OUT, Math.floor(Number(opts.maxOut ?? DEFAULT_MAX_OUT)) || 0));
+  const u8 = toU8(bytes);
+  if (!u8 || width !== 4 && width !== 8) return result;
+  const known = loaderVtables(u8, BigInt(opts.dataVa), {
+    relocatedSlots, cxxRuntimeSlots, width, maxOut,
+    imageBase:BigInt(opts.imageBase ?? 0n), textLo:BigInt(opts.textLo), textHi:BigInt(opts.textHi),
+  });
+  const vtables = mergeLoaderVtables(result.vtables, known, width);
+  const truncated = result.truncated || vtables.length > maxOut || known.length >= maxOut;
+  if (vtables.length > maxOut) vtables.length = maxOut;
+  return { ...result, vtables, truncated };
+}
+
+function scanVtableRuns(bytes, opts = {}) {
   const {
     textLo: rawTextLo = 0n,
     textHi: rawTextHi = 0n,

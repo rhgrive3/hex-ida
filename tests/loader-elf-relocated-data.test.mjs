@@ -9,12 +9,12 @@ import { workerClient } from './helpers/performance-worker.mjs';
 
 // REG-ELF-RELOCATED-DATA. mini.cpp declares Base{~Base, area}, Other{weight}
 // and Shape : Base, Other. The files store 0 in their vtable words.
-for (const name of ['a64-bti.so', 'x64.so', 'arm.so', 'i386.so']) {
+for (const name of ['a64-bti.so', 'x64.so', 'arm.so', 'i386.so', 'rv64.so']) {
   test(`C++ classes and bases are recovered from relocated data in ${name}`, async () => {
     const app = await openedApp(loaderTruth(name));
     const { rtti } = await collectInvestigationRtti(app, { symbols:app.symbols });
     const byName = new Map((rtti?.classes || []).map((c) => [c.className, c]));
-    assert.deepEqual([...byName.keys()].sort(), ['Base', 'Shape']);
+    assert.deepEqual([...byName.keys()].sort(), ['Base', 'Other', 'Shape']);
     assert.deepEqual(byName.get('Shape').baseClassNames.sort(), ['Base', 'Other']);
     const area = app.symbols.nameAt(byName.get('Shape')._eagerMethods.find((m) => m.slotIndex === 2).fnVa);
     assert.equal(area, '_ZN5Shape4areaEi');
