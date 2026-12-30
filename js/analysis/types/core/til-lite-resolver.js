@@ -168,7 +168,10 @@ export function getDefaultCoreTilView() {
 // ---------------------------------------------------------------------------
 export class TilLiteResolver {
   constructor({ coreTilView = null } = {}) {
-    this.coreView = coreTilView || getDefaultCoreTilView();
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): compiling
+    // Core TIL1 eagerly in V6Workbench startup added ~16ms inside app.js evaluation
+    // before any binary is opened. Compile on first coreView access instead.
+    this._coreView = coreTilView || null;
     this.packA = null; // Slot 1: { packId, view, meta }
     this.packB = null; // Slot 2: { packId, view, meta }
     this.userHeader = null; // Slot 3: { packId, view, deferredTable, meta }
@@ -176,13 +179,24 @@ export class TilLiteResolver {
     this.pinnedTypes = new Map(); // Dangling-ID protection (§10.1)
   }
 
+  get coreView() {
+    if (!this._coreView) {
+      this._coreView = getDefaultCoreTilView();
+    }
+    return this._coreView;
+  }
+
+  set coreView(view) {
+    this._coreView = view || null;
+  }
+
   mountCore(tilBufferOrView) {
-    const old = this.coreView;
-    this.coreView = tilBufferOrView instanceof Til1View
+    const old = this._coreView;
+    this._coreView = tilBufferOrView instanceof Til1View
       ? tilBufferOrView
       : new Til1View(tilBufferOrView, { tidBase: TIL_NS.CORE_MIN, packId: 'core-til-lite' });
-    if (old && old !== this.coreView) this._refreshViewPins(old);
-    this._refreshViewPins(this.coreView);
+    if (old && old !== this._coreView) this._refreshViewPins(old);
+    this._refreshViewPins(this._coreView);
   }
 
   mountPack(slot, tilBufferOrView, meta = {}) {

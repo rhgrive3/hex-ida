@@ -944,8 +944,12 @@ function listingAddress(app) {
   const viewer = app.viewer;
   const selected = viewer?.selectedRow ?? app.store.get('selectedRow');
   const top = viewer?.topRow?.();
-  const visible = viewer?.visibleRows?.();
-  const useSelection = selected != null && selected >= 0 && (top == null || visible == null ||
+  const hasSelection = selected != null && selected >= 0;
+  // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): only read
+  // visibleRows() (vp.clientHeight) when a row is actually selected; otherwise
+  // the boot update forced a synchronous layout for an unused value.
+  const visible = hasSelection ? viewer?.visibleRows?.() : null;
+  const useSelection = hasSelection && (top == null || visible == null ||
     (selected >= top && BigInt(selected) < BigInt(top) + BigInt(visible)));
   const row = useSelection ? selected : top;
   return (row != null ? viewer?.rowAddress?.(row) : null) ?? currentAddress(app);
@@ -1413,15 +1417,41 @@ function annotateCollection(items,{complete=true,total=items?.length||0,scannedC
 function installViewportBridge() {
   const root = uiRoot();
   const viewport = window.visualViewport;
+  let lastHeight = null;
+  let lastKeyboard = null;
+  let lastOpen = null;
+  let disposed = false;
+  let bootSyncFrame = 0;
   const sync = () => {
+    if (disposed || typeof window === 'undefined') return;
     const height = viewport ? viewport.height : window.innerHeight;
     const offset = viewport ? viewport.offsetTop : 0;
     const keyboard = Math.max(0, window.innerHeight - height - offset);
-    root.style.setProperty('--ui-visual-height', height + 'px');
-    root.style.setProperty('--ui-keyboard-inset', keyboard + 'px');
-    root.classList.toggle('ui-keyboard-open', keyboard > 120);
+    if (height !== lastHeight) {
+      lastHeight = height;
+      root.style.setProperty('--ui-visual-height', height + 'px');
+    }
+    if (keyboard !== lastKeyboard) {
+      lastKeyboard = keyboard;
+      root.style.setProperty('--ui-keyboard-inset', keyboard + 'px');
+    }
+    const open = keyboard > 120;
+    if (open !== lastOpen) {
+      lastOpen = open;
+      root.classList.toggle('ui-keyboard-open', open);
+    }
   };
-  sync();
+  // REG-FE-SWEEP-R2-T3-03 (tests/fe-sweep-r2-track-03.test.mjs): retain and
+  // cancel the deferred initial sync handle on cleanup so torn-down test envs
+  // never observe post-test async window access.
+  if (typeof requestAnimationFrame === 'function') {
+    bootSyncFrame = requestAnimationFrame(() => {
+      bootSyncFrame = 0;
+      sync();
+    });
+  } else {
+    sync();
+  }
   window.addEventListener('resize', sync, { passive: true });
   window.addEventListener('orientationchange', sync, { passive: true });
   viewport?.addEventListener('resize', sync, { passive: true });
@@ -1451,6 +1481,11 @@ function installViewportBridge() {
   };
   document.addEventListener('focusin', focus);
   return () => {
+    disposed = true;
+    if (bootSyncFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(bootSyncFrame);
+      bootSyncFrame = 0;
+    }
     if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
     window.removeEventListener('resize', sync);
     window.removeEventListener('orientationchange', sync);
@@ -7425,7 +7460,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     cls: 'addr-patches',
     onClick: () => requireFile(app, () => showPatches(app, curAddr != null ? BigInt(curAddr) : null)),
   });
-  const syncPatchButtons = () => {
+  const syncPatchButtons = ({ measure = true } = {}) => {
     const arch = String(app.store.get('architecture') || '').toLowerCase();
     const region = app.store.get('currentRegion');
     patchHere.hidden = !(region?.exec && (arch === 'arm64' || arch === 'arm64e'));
@@ -7435,7 +7470,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     patchList.textContent = text(`パッチ ${on}${on !== total ? '/' + total : ''}`, `Patches ${on}${on !== total ? '/' + total : ''}`);
     patchList.title = text('パッチの一覧（オン/オフ・保存・書き出し）', 'Patch list (enable/disable, save, export)');
     patchList.setAttribute('aria-label', patchList.title);
-    syncAddrbarOverflow();
+    if (measure) syncAddrbarOverflow();
   };
   // REG-UI-ADDRBAR-OVERFLOW: the address bar scrolls sideways on narrow
   // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
@@ -7484,7 +7519,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     patchHere.textContent = text('書き換え', 'Patch');
     patchHere.title = text('この行をその場で書き換える（A）', 'Patch this line in place (A)');
     patchHere.setAttribute('aria-label', patchHere.title);
-    syncPatchButtons();
+    syncPatchButtons({ measure: false });
     syncAddrbarOverflow();
   };
 
@@ -7541,7 +7576,9 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch || 'symbolsGen' in patch || 'symbolsReady' in patch)) return;
     scheduleUpdate();
   });
-  syncPatchButtons();
+  // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): placeModes()
+  // measures right below; avoid forcing an extra synchronous layout first.
+  syncPatchButtons({ measure: false });
   /* On a wide screen the アセンブリ/16進 switch and 解説 used to fill a whole
      row of their own above this bar; they now sit at its end, which gives
      the code that row back. Narrow screens keep the old row. */
@@ -7554,6 +7591,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
   const placeModes = () => {
     if (!modeSwitch || !explainBtn || !modeToolbar || !wideMq) return;
     const inBar = !!wideMq.matches;
+    let measured = false;
     if (inBar && modeSwitch.parentNode !== modes) {
       modes.append(modeSwitch, explainBtn);
       addrbar.append(modes);
@@ -7561,17 +7599,39 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       // width (language, 解説 state) would leave the overflow mark stale
       // while update() relies on tracksContent (REG-UI-ADDRBAR-OVERFLOW).
       observeAddrbarChild(modes);
+      measured = addrbarOverflowTracksContent;
     } else if (!inBar && modeSwitch.parentNode === modes) {
       modeToolbar.insertBefore(modeSwitch, modeHome);
       modeToolbar.insertBefore(explainBtn, modeHome);
       modes.remove();
     }
     modeToolbar.classList?.toggle?.('ui-modes-moved', inBar);
-    syncAddrbarOverflow();
+    if (!measured) syncAddrbarOverflow();
   };
-  placeModes();
+  // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): avoid
+  // forcing synchronous layout via clientWidth/scrollWidth during boot. Keep
+  // the DOM move synchronous to prevent layout shift, and measure on rAF.
+  let bootAddrbarFrame = 0;
+  if (typeof requestAnimationFrame === 'function') {
+    bootMeasureDeferred.add(addrbar);
+    try {
+      placeModes();
+    } finally {
+      bootMeasureDeferred.delete(addrbar);
+    }
+    bootAddrbarFrame = requestAnimationFrame(() => {
+      bootAddrbarFrame = 0;
+      syncAddrbarOverflow();
+    });
+  } else {
+    placeModes();
+  }
   wideMq?.addEventListener?.('change', placeModes);
   detachFns.push(() => {
+    if (bootAddrbarFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(bootAddrbarFrame);
+      bootAddrbarFrame = 0;
+    }
     wideMq?.removeEventListener?.('change', placeModes);
     if (modeSwitch && modeToolbar && modeSwitch.parentNode === modes) {
       modeToolbar.insertBefore(modeSwitch, modeHome);
@@ -7611,6 +7671,8 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
   return { refreshLanguage, destroy };
 }
 
+const bootMeasureDeferred = new WeakSet();
+
 /** REG-UI-ADDRBAR-OVERFLOW: whether a horizontally scrolling bar hides content past its right edge. */
 /**
  * @param {any} addrbar
@@ -7618,7 +7680,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
  */
 export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, win = undefined } = {}) {
   const sync = () => {
-    if (!addrbar?.dataset) return;
+    if (!addrbar?.dataset || bootMeasureDeferred.has(addrbar)) return;
     const next = addrbarHidesContentAtEnd(addrbar) ? 'true' : 'false';
     if (addrbar.dataset.overflowEnd !== next) addrbar.dataset.overflowEnd = next;
   };

@@ -574,7 +574,28 @@ function registryDescriptor(plugin, { generation = null, classifierDigest = null
   };
 }
 
+function ensureBindingDigests(binding) {
+  if (!binding) return binding;
+  if (binding.digest === null) {
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): eagerly
+    // hashing all 12 ABI plugin method sources with stableDigest at import time
+    // added ~16% of ux.js evaluation time on boot. Snapshots were already frozen
+    // eagerly before publication, so computing the exact digest on first read
+    // preserves identical tamper/identity checks with zero wasted boot work.
+    binding.classifierDigest = stableDigest(binding.classifierSnapshot);
+    binding.digest = `abi-registry:${stableDigest({
+      ...binding.preparedBase,
+      generation:binding.generation,
+      classifierDigest:binding.classifierDigest,
+    })}`;
+    binding.classifierSnapshot = null;
+    binding.preparedBase = null;
+  }
+  return binding;
+}
+
 function expectedRegistryDigest(plugin, binding) {
+  ensureBindingDigests(binding);
   return `abi-registry:${stableDigest(registryDescriptor(plugin, {
     generation:binding.generation,
     classifierDigest:binding.classifierDigest,
@@ -583,7 +604,7 @@ function expectedRegistryDigest(plugin, binding) {
 
 export function abiPluginRegistryDigest(plugin) {
   const binding = plugin && typeof plugin === 'object' ? ABI_REGISTRY_BINDINGS.get(plugin) : null;
-  return binding?.digest ?? null;
+  return binding ? ensureBindingDigests(binding).digest : null;
 }
 
 export function abiPluginRegistryGeneration(plugin) {
@@ -601,7 +622,7 @@ export function isRegisteredABIPlugin(plugin) {
   if (!plugin || typeof plugin !== 'object') return false;
   const binding = ABI_REGISTRY_BINDINGS.get(plugin);
   return !!binding && ABI_PLUGINS.get(binding.id) === plugin
-    && binding.digest === expectedRegistryDigest(plugin, binding);
+    && ensureBindingDigests(binding).digest === expectedRegistryDigest(plugin, binding);
 }
 
 export function registerABIPlugin(definition, { replace = false } = {}) {
@@ -620,8 +641,12 @@ export function registerABIPlugin(definition, { replace = false } = {}) {
   // Finish those operations before choosing the next generation or publishing
   // any registry state. The prepared descriptor is plain canonical data, so the
   // remaining digest step cannot re-enter provider hooks.
-  const classifierDigest = stableDigest(classifierDescriptor(plugin));
-  const preparedDescriptor = registryDescriptor(plugin, { classifierDigest });
+  const classifierSnapshot = Object.freeze(classifierDescriptor(plugin));
+  const rawBase = registryDescriptor(plugin);
+  const preparedBase = Object.freeze({
+    ...rawBase,
+    callingConventions:Object.freeze([...rawBase.callingConventions]),
+  });
   if (ABI_PLUGINS.get(id) !== incumbent) {
     throw new Error(`ABI registry changed during registration: ${id}`);
   }
@@ -629,8 +654,10 @@ export function registerABIPlugin(definition, { replace = false } = {}) {
   const binding = {
     id,
     generation,
-    classifierDigest,
-    digest:`abi-registry:${stableDigest({ ...preparedDescriptor, generation })}`,
+    classifierSnapshot,
+    preparedBase,
+    classifierDigest:null,
+    digest:null,
   };
 
   ABI_REGISTRY_BINDINGS.set(plugin, binding);
