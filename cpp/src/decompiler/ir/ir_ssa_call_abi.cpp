@@ -3188,8 +3188,43 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           proto.ret = word;
           s.word_accessor = true;
         } else if (r->proven_gp_contract && r->proven_gp_argc <= 8u) {
-          const bool ret_used = (ins.op == OP_CALL) &&
-              find_call_defined_value(fn, i, hex::abi::RegRef{hex::abi::RegBank::GP, 0u}) != kNoVal;
+          bool ret_used = false;
+          if (ins.op == OP_CALL && !r->proven_gp_returns_x0) {
+            for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
+              const auto& u = fn.insts[ui];
+              if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
+              if (u.reg_class == REG_CLASS_MEM) {
+                if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
+                    ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
+                  if (u.src0 == i) ret_used = true;
+                  else if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
+                            u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) && u.src1 == i) ret_used = true;
+                  else if (u.op == OP_ATOMIC_CAS && u.src2 == i) ret_used = true;
+                }
+                continue;
+              }
+              if (u.op == OP_PHI) {
+                if (u.reg_class == REG_CLASS_GP && fn.phi_args && u.phi_off <= fn.num_phi_args &&
+                    u.phi_cnt <= fn.num_phi_args - u.phi_off) {
+                  for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
+                    if (fn.phi_args[u.phi_off + j].val == i) { ret_used = true; break; }
+                  }
+                }
+              } else {
+                if (u.src0 == i || u.src1 == i || u.src2 == i) ret_used = true;
+                else if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
+                         u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+                  for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
+                    if (fn.call_args[u.call_arg_off + j] == i) { ret_used = true; break; }
+                  }
+                }
+              }
+            }
+            for (uint32_t b = 0u; fn.terms && b < fn.num_blocks && !ret_used; ++b) {
+              if ((!fn.cfg.reachable_mask || fn.cfg.reachable_mask[b]) && fn.terms[b].val == i)
+                ret_used = true;
+            }
+          }
           // Guard (REG-ARM64-GP-CONTRACT): if the proven contract is void
           // (no RET defines X0) and the caller reads X0 as a return value,
           // fail closed instead of inventing a return value.

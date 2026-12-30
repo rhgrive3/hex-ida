@@ -206,6 +206,15 @@ class MachoDisplayImports {
     return {reinterpret_cast<const char*>(part_[Fixups] + (row.offset - ranges_[Fixups].offset)), row.length};
   }
 
+  bool resolve_stub_symbol(uint64_t target, StringView* out_sym) const {
+    if (!stub(target)) return false;
+    Row row{target, 0, 0, nullptr, 0};
+    resolve(row);
+    if (!row.length) return false;
+    if (out_sym) *out_sym = symbol(row);
+    return true;
+  }
+
  private:
   enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency, UIKit };
   Library libraries_[254]{};

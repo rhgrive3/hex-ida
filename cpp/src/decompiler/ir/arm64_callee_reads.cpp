@@ -1036,13 +1036,24 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
       return e;
     }
     case DEC_ATOMIC_LDXR:
+      e.reads = gp(rn);
+      e.writes = gp(rd);
+      if (d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) e.writes |= gp(ra);
+      return e;
     case DEC_ATOMIC_STXR:
+      e.reads = gp(rn) | gp(rd);
+      if (d.subop == ATOMIC_STXP || d.subop == ATOMIC_STLXP) e.reads |= gp(ra);
+      if (d.subop != ATOMIC_STLR) e.writes = gp(rm);
+      return e;
     case DEC_ATOMIC_RMW:
     case DEC_ATOMIC_SWP:
+      e.reads = gp(rn) | gp(rm);
+      e.writes = gp(rd);
+      return e;
     case DEC_ATOMIC_CAS:
-      // Not worth separating per form: every named register counts as read.
+      // CAS/CASP: every named register counts as read; CASP writes Rs and Rs+1.
       e.reads = gp(rd) | gp(rn) | gp(rm) | gp(ra);
-      e.may_write = e.reads | gp(rm + 1u);  // CASP writes Rs and Rs+1.
+      e.may_write = e.reads | gp(rm + 1u);
       return e;
     case DEC_FP_BINOP:
     case DEC_FP_CSEL:

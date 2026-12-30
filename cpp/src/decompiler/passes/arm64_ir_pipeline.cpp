@@ -612,8 +612,11 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       const auto& ctx = hex::decompiler::get_user_decompile_context();
       hex::decompiler::ir::Arm64KnownCallee* known = nullptr;
       uint32_t known_count = 0u;
-      if (reads && ctx.call_proto_count > 0u) {
-        known = scratch_arena->alloc<hex::decompiler::ir::Arm64KnownCallee>(ctx.call_proto_count);
+      const uint32_t extra_cnt = (ctx.extra_known_callees && ctx.extra_known_callee_count)
+                                     ? ctx.extra_known_callee_count
+                                     : 0u;
+      if (reads && (ctx.call_proto_count > 0u || extra_cnt > 0u)) {
+        known = scratch_arena->alloc<hex::decompiler::ir::Arm64KnownCallee>(ctx.call_proto_count + extra_cnt);
         if (known) {
           for (uint32_t pi = 0u; pi < ctx.call_proto_count; ++pi) {
             const auto& pe = ctx.call_protos[pi];
@@ -645,6 +648,17 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               wmask = 1ULL;
             }
             known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask};
+          }
+          if (extra_cnt > 0u) {
+            const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
+            for (uint32_t ei = 0u; ei < extra_cnt; ++ei) {
+              if (!extras[ei].target) continue;
+              bool dup = false;
+              for (uint32_t ki = 0u; ki < known_count; ++ki) {
+                if (known[ki].target == extras[ei].target) { dup = true; break; }
+              }
+              if (!dup) known[known_count++] = extras[ei];
+            }
           }
         }
       }

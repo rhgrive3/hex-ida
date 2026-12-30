@@ -1058,10 +1058,68 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       ctx.chkstk_blr_pcs = chkstk_pcs;
       ctx.chkstk_blr_count = chkstk_count;
     }
+    hex::decompiler::ir::Arm64KnownCallee extra_known[256]{};
+    uint32_t extra_known_count = 0u;
+    const auto& callee_code = g_default_decomp_session.callee_code;
+    for (uint32_t ri = 0u; ri < callee_code.count && extra_known_count < 256u; ++ri) {
+      const auto& reg = callee_code.regions[ri];
+      if (!reg.words || !reg.count) continue;
+      uint64_t ctargets[64]{};
+      const uint32_t cn = hex::decompiler::ir::collect_arm64_direct_targets(
+          reg.words, reg.count, reg.va, ctargets, 64u);
+      for (uint32_t ci = 0u; ci < cn && extra_known_count < 256u; ++ci) {
+        const uint64_t t = ctargets[ci];
+        bool seen = false;
+        for (uint32_t k = 0u; k < extra_known_count; ++k) {
+          if (extra_known[k].target == t) { seen = true; break; }
+        }
+        if (seen) continue;
+        hex::StringView sym{};
+        if (!imports.resolve_stub_symbol(t, &sym) || sym.empty() || sym.size() >= 192u) continue;
+        char sym_buf[192]{};
+        hex::mem_copy(sym_buf, sym.data(), sym.size());
+        sym_buf[sym.size()] = '\0';
+        hex::abi::CallPrototype proto{};
+        hex::abi::TypeDesc arg_buf[8]{};
+        if (!hex::decompiler::passes::resolve_known_library_call_proto(
+                sym_buf, &proto, arg_buf, 8u, true)) continue;
+        if (proto.variadic || !proto.has_args || !proto.has_return || proto.arg_count > 8u) continue;
+        uint64_t rmask = 0u;
+        uint32_t gp_i = 0u, fp_i = 0u;
+        bool ok = true;
+        for (uint32_t a = 0u; a < proto.arg_count; ++a) {
+          const auto& ad = proto.args[a];
+          if (!ad.type_name || !ad.type_name[0]) { ok = false; break; }
+          const hex::StringView tn(ad.type_name);
+          if (tn == "double" || tn == "float") {
+            if (fp_i >= 8u) { ok = false; break; }
+            rmask |= 1ULL << (32u + fp_i++);
+          } else {
+            if (gp_i >= 8u) { ok = false; break; }
+            rmask |= 1ULL << gp_i++;
+          }
+        }
+        if (!ok) continue;
+        uint64_t wmask = 0u;
+        if (proto.ret.type_name) {
+          const hex::StringView rn(proto.ret.type_name);
+          if (rn != "void" && rn != "double" && rn != "float") wmask = 1ULL;
+        }
+        extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask};
+      }
+    }
+    const void* prev_extra_known = ctx.extra_known_callees;
+    const uint32_t prev_extra_known_count = ctx.extra_known_callee_count;
+    if (extra_known_count) {
+      ctx.extra_known_callees = extra_known;
+      ctx.extra_known_callee_count = extra_known_count;
+    }
     const auto* previous = g_default_decomp_session.abi;
     if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
     const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
     g_default_decomp_session.abi = previous;
+    ctx.extra_known_callees = prev_extra_known;
+    ctx.extra_known_callee_count = prev_extra_known_count;
     ctx.chkstk_blr_pcs = prev_chkstk_pcs;
     ctx.chkstk_blr_count = prev_chkstk_count;
     for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;

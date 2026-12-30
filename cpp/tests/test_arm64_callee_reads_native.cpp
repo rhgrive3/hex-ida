@@ -821,6 +821,92 @@ static void test_proven_leaf_contract() {
   CHECK((hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
 }
 
+static void test_atomic_effects_and_known_stubs() {
+  using namespace hex::decompiler::ir;
+  constexpr uint32_t kRet = 0xd65f03c0u;
+  auto check_fx = [](uint32_t w, uint64_t exp_r, uint64_t exp_w, const char* what) {
+    DecInsn d{};
+    CHECK(decode_arm64_word(w, 0x1000u, 0x1000u, 1u, &d));
+    const Arm64RegEffects fx = arm64_reg_effects(w, d);
+    if (fx.reads != exp_r || fx.writes != exp_w) {
+      std::fprintf(stderr, "%s: reads=0x%llx (exp 0x%llx) writes=0x%llx (exp 0x%llx)\n",
+                   what, (unsigned long long)fx.reads, (unsigned long long)exp_r,
+                   (unsigned long long)fx.writes, (unsigned long long)exp_w);
+      ++g_failures;
+    }
+  };
+  // LDAR W8, [X9] (0x88dffd28): reads X9, writes X8 (must NOT read X0 or X8).
+  check_fx(0x88dffd28u, (1ULL << 9), (1ULL << 8), "LDAR W8,[X9]");
+  // LDARB W8, [X8] (0x08dffd08): reads X8, writes X8 (must NOT read X0).
+  check_fx(0x08dffd08u, (1ULL << 8), (1ULL << 8), "LDARB W8,[X8]");
+  // STLR W8, [X9] (0x889ffd28): reads X8|X9, writes nothing (must NOT read X0).
+  check_fx(0x889ffd28u, (1ULL << 8) | (1ULL << 9), 0ULL, "STLR W8,[X9]");
+  // LDADD W10, W8, [X9] (0xb82a0128): reads X9|X10, writes X8 (must NOT read X0 or X8).
+  check_fx(0xb82a0128u, (1ULL << 9) | (1ULL << 10), (1ULL << 8), "LDADD W10,W8,[X9]");
+
+  // Negative control: callee doing LDAR W0, [X1]; RET reads X1 only (non-contiguous GP).
+  {
+    alignas(8) static uint8_t buf[1u << 21];
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    const uint32_t code[] = {0x88dffc20u, kRet};  // LDAR W0, [X1]; RET
+    const Arm64CodeRegion regions[] = {{0x2000u, code, 2u}};
+    const uint64_t targets[] = {0x2000u};
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].never_reads_gp(0u));
+    CHECK(!out[0].never_reads_gp(1u));
+    CHECK(!out[0].proven_gp_contract);
+  }
+
+  // Positive: magic-static-style 0-arg callee calling known ___cxa_guard_acquire/release.
+  // Negative control: same callee without known_callees fails closed.
+  {
+    alignas(8) static uint8_t buf[1u << 21];
+    const uint64_t kBase = 0x3000u;
+    const uint64_t kAcq = 0x4000u;
+    const uint64_t kRel = 0x4010u;
+    auto bl_to = [](uint64_t pc, uint64_t dst) {
+      const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+      return 0x94000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+    };
+    const uint32_t code[] = {
+      0x90000008u,                      // +00: adrp x8, #0
+      0x08dffd08u,                      // +04: ldarb w8, [x8]
+      0x36000068u,                      // +08: tbz w8, #0, +12 (-> +20)
+      0x90000000u,                      // +0c: adrp x0, #0
+      kRet,                             // +10: ret
+      0x90000000u,                      // +14: adrp x0, #0
+      bl_to(kBase + 0x18u, kAcq),       // +18: bl ___cxa_guard_acquire
+      0x34ffffa0u,                      // +1c: cbz w0, -12 (-> +0c)
+      0x90000000u,                      // +20: adrp x0, #0
+      bl_to(kBase + 0x24u, kRel),       // +24: bl ___cxa_guard_release
+      0x17fffff9u,                      // +28: b -28 (-> +0c)
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, static_cast<uint32_t>(sizeof(code) / 4u)}};
+    const uint64_t targets[] = {kBase};
+    const Arm64KnownCallee known[] = {
+      {kAcq, 1ULL, 1ULL},   // int ___cxa_guard_acquire(void*)
+      {kRel, 1ULL, 0ULL},   // void ___cxa_guard_release(void*)
+    };
+    hex::Arena arena1;
+    arena1.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out_ok[1]{};
+    CHECK(analyze_arm64_callee_reads(arena1, regions, 1u, targets, 1u, out_ok,
+                                     nullptr, 0u, nullptr, known, 2u) == HEX_OK);
+    CHECK(out_ok[0].proven_gp_contract);
+    CHECK(out_ok[0].proven_gp_argc == 0u);
+    CHECK(out_ok[0].proven_gp_returns_x0);
+
+    hex::Arena arena2;
+    arena2.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out_miss[1]{};
+    CHECK(analyze_arm64_callee_reads(arena2, regions, 1u, targets, 1u, out_miss,
+                                     nullptr, 0u, nullptr, nullptr, 0u) == HEX_OK);
+    CHECK(!out_miss[0].proven_gp_contract);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -837,6 +923,7 @@ int main() {
   test_trailing_unread_gp_dropped();
   test_proven_gp_contract();
   test_proven_leaf_contract();
+  test_atomic_effects_and_known_stubs();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

@@ -200,6 +200,10 @@ struct UserDecompileContext {
   // Scoped per-emission list of verified __DATA_CONST.__got ___chkstk_darwin BLR PCs.
   const uint64_t* chkstk_blr_pcs;
   uint32_t chkstk_blr_count;
+  // Scoped per-emission list of verified transitive Mach-O import stub summaries
+  // (hex::decompiler::ir::Arm64KnownCallee[]) called inside mapped callee_code regions.
+  const void* extra_known_callees;
+  uint32_t extra_known_callee_count;
   bool is_chkstk_blr(uint64_t pc) const {
     if (!chkstk_blr_pcs || !pc) return false;
     for (uint32_t i = 0u; i < chkstk_blr_count; ++i) {
