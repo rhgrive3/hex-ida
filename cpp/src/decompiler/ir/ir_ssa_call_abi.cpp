@@ -2022,23 +2022,50 @@ bool verified_darwin_printf_slots(const hex::abi::CallPrototype& proto, const Ss
   using Class = hex::abi::AbiClass;
   const auto& abi = site.abi;
   if (!proto.library_proto || proto.name_only || proto.caller_inferred || proto.callee_inferred ||
-      !proto.variadic || proto.fixed_param_count != 1 || !proto.args || proto.arg_count != 3u ||
-      !proto.has_return || abi.arg_count != 3u || abi.gp_arg_mask != 1u || abi.fp_arg_mask ||
-      abi.stack_arg_bytes != 16u || abi.uses_x8_sret || abi.ret.partial ||
-      abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 || !abi.ret.is_signed ||
-      abi.ret.bits != 32u || abi.gp_ret_mask != 1u || abi.fp_ret_mask) return false;
-  for (uint32_t i = 0; i < 3u; ++i) {
-    const auto& arg = abi.args[i];
-    if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
-        arg.is_variadic_anonymous != (i != 0u)) return false;
-    if (i == 0u ? arg.kind != Kind::REG :
-        (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
-    if (i == 2u && arg.abi_class == Class::INTEGER && arg.is_signed &&
-        arg.bits == 32u && arg.bytes == 4u) continue;
-    if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
-        !proto.args[i].type_name || hex::StringView(proto.args[i].type_name) != "const char *") return false;
+      !proto.variadic || proto.fixed_param_count != 1 || !proto.args || !proto.has_return ||
+      abi.arg_count != proto.arg_count || abi.gp_arg_mask != 1u || abi.fp_arg_mask ||
+      abi.uses_x8_sret || abi.ret.partial || abi.fp_ret_mask) return false;
+  // Exact _printf(%s,%s) / _printf(%s,%d) format proof.
+  if (abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1) {
+    if (proto.arg_count != 3u || abi.stack_arg_bytes != 16u || !abi.ret.is_signed ||
+        abi.ret.bits != 32u || abi.gp_ret_mask != 1u) return false;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+      const auto& arg = abi.args[i];
+      if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
+          arg.is_variadic_anonymous != (i != 0u)) return false;
+      if (i == 0u ? arg.kind != Kind::REG :
+          (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
+      if (i == 2u && arg.abi_class == Class::INTEGER && arg.is_signed &&
+          arg.bits == 32u && arg.bytes == 4u) continue;
+      if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
+          !proto.args[i].type_name || hex::StringView(proto.args[i].type_name) != "const char *") return false;
+    }
+    return true;
   }
-  return true;
+  // Exact _NSLog(NSString *fmt, ...) static __cfstring format proof.
+  if (abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
+    if (proto.arg_count < 1u || proto.arg_count > hex::abi::kMaxClassifierArgs ||
+        abi.gp_ret_mask != 0u || abi.stack_arg_bytes != (proto.arg_count - 1u) * 8u) return false;
+    for (uint32_t i = 0u; i < proto.arg_count; ++i) {
+      const auto& arg = abi.args[i];
+      if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
+          arg.is_variadic_anonymous != (i != 0u)) return false;
+      if (i == 0u ? arg.kind != Kind::REG :
+          (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
+      if (i == 0u) {
+        if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
+            !proto.args[0].type_name || hex::StringView(proto.args[0].type_name) != "void *") return false;
+        continue;
+      }
+      if (arg.abi_class == Class::POINTER && arg.bits == 64u && arg.bytes == 8u &&
+          proto.args[i].type_name && hex::StringView(proto.args[i].type_name) == "void *") continue;
+      if (arg.abi_class == Class::INTEGER && arg.is_signed &&
+          ((arg.bits == 32u && arg.bytes == 4u) || (arg.bits == 64u && arg.bytes == 8u))) continue;
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
@@ -3914,7 +3941,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // STP X8,X1,[SP] stores all eight bytes. The Darwin little-endian
         // %d consumes the low word. Require the full slot to reach this
         // call unchanged and a GP source. The C backend narrows it to int.
-        if (printf_slots && snap && a == 2u && expected_bytes == 4u && sv == kNoVal) {
+        if (printf_slots && snap && a >= 1u && expected_bytes == 4u && sv == kNoVal) {
           const uint32_t wide = resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, 8u, scratch);
           if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && fn.insts[wide].width == 64u)
             sv = wide;
@@ -3958,7 +3985,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         bool explicit_tail = false;
         for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
           if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;
-        s.variadic_extent_unknown = !explicit_tail || (adjacent_store && !printf_slots);
+        s.variadic_extent_unknown = !printf_slots && (!explicit_tail || adjacent_store);
         if (s.variadic_extent_unknown) partial = true;
       } else {
         for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {

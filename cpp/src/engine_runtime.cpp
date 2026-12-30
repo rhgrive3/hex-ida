@@ -1213,10 +1213,13 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         sp.arg_count = dp.argc;
         sp.ret_kind = dp.ret_kind;
         sp.proto_flags = dp.proto_flags;
+        sp.is_verified_nslog = dp.is_verified_nslog;
         for (uint32_t k = 0u; k < dp.argc; ++k) sp.arg_kinds[k] = dp.arg_kinds[k];
+        if (dp.is_verified_nslog && dp.argc >= 2u && hex_engine_decompile_get_abi_profile() != 2u) use_darwin = true;
         if (!ctx.lookup_name(dp.target)) {
-          const char* sym_name = dp.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
-          const uint32_t sym_len = dp.is_super2 ? 19u : 13u;
+          const char* sym_name = dp.is_verified_nslog ? "_NSLog"
+                                 : (dp.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend");
+          const uint32_t sym_len = dp.is_verified_nslog ? 6u : (dp.is_super2 ? 19u : 13u);
           ctx.add_name(dp.target, sym_name, sym_len);
         }
       }

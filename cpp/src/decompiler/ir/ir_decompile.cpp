@@ -1652,12 +1652,13 @@ static bool fill_objc_callsite_proto(const UserDecompileContext* uctx, const Ssa
   if (!uctx || !uctx->objc_callsite_proto_count || !fn || call_inst_id >= fn->num_insts ||
       !arg_buf || !out) return false;
   const auto* p = uctx->lookup_objc_callsite_proto(fn->insts[call_inst_id].pc);
-  if (!p || p->arg_count < 2u || p->arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
+  const uint8_t min_args = p && p->is_verified_nslog ? 1u : 2u;
+  if (!p || p->arg_count < min_args || p->arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
   *out = hex::abi::CallPrototype{};
   out->has_args = true;
   out->arg_count = p->arg_count;
-  out->variadic = false;
-  out->fixed_param_count = -1;
+  out->variadic = p->is_verified_nslog;
+  out->fixed_param_count = p->is_verified_nslog ? 1 : -1;
   out->library_proto = true;
   for (uint32_t i = 0u; i < p->arg_count; ++i) {
     arg_buf[i] = objc_site_param_desc(p->arg_kinds[i]);
