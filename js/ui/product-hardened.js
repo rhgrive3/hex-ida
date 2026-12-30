@@ -4,10 +4,11 @@ import { prettyName } from '../rtti.js';
 import { resultBadge } from './evidence-model.js';
 import { onResultSourceChange, unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, partialReasons, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
+import { groupReportRows, partialReasons, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
-import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
+export { stringsUsedIn };
+import { stringsUsedIn, installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText } from './primitives.js';
@@ -51,27 +52,6 @@ function relatedSubtitle(app, address) {
   if (!isUnnamed(currentFunctionName(app, address))) return addressText(address);
   const inferred = inferredNameAt(app, address);
   return inferred ? inferredText(inferred.name) : null;
-}
-
-/** The texts this function's own instructions refer to, each once, in code order. */
-export function stringsUsedIn(app, range, limit = 512) {
-  const index = app.stringIndex;
-  if (!Array.isArray(index) || !index.length || range?.start == null) return [];
-  const wanted = new Map();
-  for (const ref of app.program?.refsFrom?.(range.start, range.end, limit) || []) {
-    // REG-OVERVIEW-STRINGS-OPEN-END (tests/ui/overview-facts.test.mjs): in a
-    // file without symbols a function has no known end, and this card never
-    // appeared. As with callees, a reference belongs to the function it is in.
-    if (range.end == null && app.program.functionStartOf?.(ref.site) !== range.start) break;
-    if (ref.target != null && !wanted.has(ref.target)) wanted.set(ref.target, { site:ref.site, text:null });
-  }
-  if (!wanted.size) return [];
-  for (const item of index) {
-    const hit = item?.text && item.addr != null ? wanted.get(BigInt(item.addr)) : null;
-    if (hit && hit.text == null) hit.text = item.text;
-  }
-  const seen = new Set();
-  return [...wanted.values()].filter(({ text: value }) => value?.trim() && !seen.has(value) && seen.add(value));
 }
 
 function verdictBadge(verdict) {
@@ -1053,6 +1033,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }
         const site = claimCodeSite(app, claim);
         const c = card(claimTitle(claim), { subtitle:claimPlace(app, claim, site) });
+        const caution = serverDecisionNote(claim.source?.goal);
+        if (caution) c.body.append(h('p', 'ui-hint', caution));
         c.root.classList.add('ui-finding-detail');
         const verdict = resultBadge(verdictBadge(claim.verdict), text);
         c.root.prepend(verdict);
@@ -1224,6 +1206,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           uiButton(text('根拠をすべて見る', 'All evidence'), { cls:'ui-secondary-action', onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`) }),
         );
         pane.append(head, facts, actions);
+        const caution = serverDecisionNote(claim.source?.goal);
+        if (caution) pane.append(h('p', 'ui-hint', caution));
         const excerpt = findingExcerpt(app, site, 9);
         if (excerpt) pane.append(h('h3', 'nt-detail-label', text('命令', 'Instructions')), excerpt);
         if (reasons.length) {

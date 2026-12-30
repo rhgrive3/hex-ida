@@ -246,7 +246,9 @@ test('REG-ELF-DATA-GLOBALS (U19/U27): >400 named globals search finds tail symbo
   };
 
   // Warm the initial Explorer 400-item cache once, then reset counters.
-  dataItems(app, '');
+  const initial = dataItems(app, '').filter(item => item.kind === 'global');
+  assert.equal(initial.filter(item => item.name === 'g_var_1199').length, 1);
+  assert.equal(new Set(initial.map(item => item.addr)).size, initial.length);
   refSitesCalls = 0;
   refToReads = 0;
 
@@ -314,3 +316,14 @@ test('REG-ELF-DATA-GLOBALS (U19/U27): >400 named globals search finds tail symbo
   assert.equal(dV2[0].name, 'g_obj_v2');
 });
 
+
+test('#10273: unlabelled reference rows continue past the name preview without changing legacy callers', () => {
+  const regions = [region('__got', 0x3000n, 0x2000n)];
+  const refTo = Array.from({length: 1200}, (_, i) => 0x3000n + BigInt(i >> 1) * 8n);
+  const program = { refTo, refCount: refTo.length };
+  const app = { program, symbols:{ symbolList:() => [] }, store:{ get: k => k === 'regions' ? regions : null } };
+  assert.equal(findGlobals(app.symbols, program, regions, {limit:400}).length, 400);
+  const rows = dataItems(app, '').filter(r => r.kind === 'global');
+  assert.equal(rows.length, 600);
+  assert.equal(rows.at(-1).addr, 0x3000n + 599n * 8n);
+});

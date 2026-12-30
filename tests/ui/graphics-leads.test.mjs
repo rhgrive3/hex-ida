@@ -177,3 +177,15 @@ test('REG-T3-GRAPHICS-GAP: an unrelated lane cannot explain a partial fetch', as
   assert.deepEqual(graphicsFromReport(report).gaps, []);
   assert.deepEqual(graphicsFromReport({ ...report, partial:true, reasons:['short-source'] }).gaps, ['unknown']);
 });
+
+test('#10273: purchase and draw results disclose uncertainty about server decisions', async () => {
+  const { serverDecisionNote } = await import('../../js/ui/auto-report-view.js');
+  for (const lang of ['ja','en']) {
+    setLang(lang);
+    try {
+      for (const id of ['gacha','purchase','premium']) assert.match(serverDecisionNote({id}), /サーバー側|server/);
+      for (const text of ['課金','ガチャ','payment']) assert.match(serverDecisionNote({text}), /サーバー側|server/);
+      assert.equal(serverDecisionNote({id:'other'}), '');
+    } finally { setLang('ja'); }
+  }
+});

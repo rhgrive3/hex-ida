@@ -39,7 +39,7 @@ import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
-import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
+import { globalSlotLabels, loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, cfgInstructionText, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { MAX_CHARS, MAX_LINES, textUnits } from '../graph-routing.js';
@@ -2486,6 +2486,7 @@ export function classesIncomplete(app) {
 
 const EMPTY_DATA_LIST = Object.freeze([]);
 const DATA_GLOBAL_LIMIT = 400;
+const DATA_REFERENCE_LIMIT = 10000;
 let cachedDataRef = null;
 let cachedDataEntities = null;
 
@@ -2521,8 +2522,12 @@ function getDataEntities(app) {
 
   if (app.symbols) {
     try {
-      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: DATA_GLOBAL_LIMIT });
-      if (globals.length >= DATA_GLOBAL_LIMIT) Object.defineProperty(items, 'atLeast', { value: true });
+      const globals = findGlobals(app.symbols, app.program || null, regions, {
+        limit: DATA_GLOBAL_LIMIT, referenceLimit: DATA_REFERENCE_LIMIT,
+      });
+      if (globals.length >= DATA_REFERENCE_LIMIT || (globals.length === DATA_GLOBAL_LIMIT && globals.every(g => g.named))) {
+        Object.defineProperty(items, 'atLeast', { value: true });
+      }
       for (const g of globals) {
         if (!g) continue;
         const name = g.readable || (g.addr != null ? addressText(g.addr) : 'global');
@@ -2678,7 +2683,8 @@ function getNamedGlobalEntities(app) {
 export function dataItems(app, query) {
   const q = String(query || '').trim().toLowerCase();
   const all = getDataEntities(app);
-  if (!q) return all;
+  // #10273: the 400-row reference-count preview is not the named
+  // symbol index. Merge the cached tail for the unfiltered list too.
   const list = [];
   if (all.atLeast) Object.defineProperty(list, 'atLeast', { value: true });
   const seenGlobalAddrs = new Set();
@@ -3602,6 +3608,40 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'data') {
       const items = dataItems(app, q);
+      // #10273: reuse the initial-value sheet's labels for visible rows.
+      // Virtual rows are replaced on scroll. Never publish an old file's
+      // value or apply it to a row that was recycled during the read.
+      const labels = new Map();
+      let queued = new Map();
+      let loading = false;
+      const file = app.backend?.file ?? app.store.get('file');
+      const slice = app.store.get('sliceIndex');
+      const valid = () => current() && file === (app.backend?.file ?? app.store.get('file')) && slice === app.store.get('sliceIndex');
+      const paintLabel = (node, item, value) => {
+        if (value == null) return;
+        node.textContent = item.name + ' → ' + value;
+        node.title = text('ファイル上の初期値　', 'Initial value in file · ') + value;
+      };
+      const flushLabels = async () => {
+        if (loading || !valid()) return;
+        loading = true;
+        try {
+          while (queued.size && valid()) {
+            const batch = [...queued.entries()].filter(([node]) => node.isConnected).slice(0, 300);
+            if (!batch.length) { queued.clear(); break; }
+            for (const [node] of batch) queued.delete(node);
+            const values = await globalSlotLabels(app, batch.map(([, item]) => item), signal);
+            if (!valid()) return;
+            for (const [node, item] of batch) {
+              const value = values.get(item.addr);
+              labels.set(item.addr, value);
+              if (node.isConnected) paintLabel(node, item, value);
+            }
+          }
+        } catch (error) {
+          if (valid()) recordFallback('explorer:initial-values', error);
+        } finally { loading = false; }
+      };
       showRows(items, (item) => {
         const ref = item.refCount ? text('参照 ', 'Refs ') + item.refCount : '';
         const row = listRow({
@@ -3613,6 +3653,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
         });
         if (item.kind === 'global') {
           row.classList.add('ui-data-global');
+          const title = row.querySelector('.ui-list-row-title');
+          if (file && title && item.addr != null) {
+            if (labels.has(item.addr)) paintLabel(title, item, labels.get(item.addr));
+            else {
+              queued.set(title, item);
+              if (queued.size === 1 && !loading) queueMicrotask(flushLabels);
+            }
+          }
           const refs = row.querySelector('.ui-row-xrefs');
           if (refs) {
             refs.title = item.meta;
@@ -3873,6 +3921,27 @@ export async function loadX86Assembly(analysisQueries, addr, signal) {
   return null;
 }
 
+/** The texts this function's own instructions refer to, each once, in code order. */
+export function stringsUsedIn(app, range, limit = 512) {
+  const index = app.stringIndex;
+  if (!Array.isArray(index) || !index.length || range?.start == null) return [];
+  const wanted = new Map();
+  for (const ref of app.program?.refsFrom?.(range.start, range.end, limit) || []) {
+    // REG-OVERVIEW-STRINGS-OPEN-END (tests/ui/overview-facts.test.mjs): in a
+    // file without symbols a function has no known end, and this card never
+    // appeared. As with callees, a reference belongs to the function it is in.
+    if (range.end == null && app.program.functionStartOf?.(ref.site) !== range.start) break;
+    if (ref.target != null && !wanted.has(ref.target)) wanted.set(ref.target, { site:ref.site, text:null });
+  }
+  if (!wanted.size) return [];
+  for (const item of index) {
+    const hit = item?.text && item.addr != null ? wanted.get(BigInt(item.addr)) : null;
+    if (hit && hit.text == null) hit.text = item.text;
+  }
+  const seen = new Set();
+  return [...wanted.values()].filter(({ text: value }) => value?.trim() && !seen.has(value) && seen.add(value));
+}
+
 function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const rawAddrParam = route.params?.address;
   let addr = safeNonNegativeBigInt(rawAddrParam);
@@ -4028,6 +4097,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
     const copyReading = readingItems()[1];
     if (copyReading) viewItems.push(copyReading);
+    if (pseudoView) viewItems.push({ label:text('参照文字列', 'Referenced strings'), action:showFunctionStrings });
     menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4, e.currentTarget);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -4309,6 +4379,21 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const btn = uiButton(text('参照元', 'Xrefs'), { icon: 'callers', cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
     btn.title = text('この関数の参照元（呼び出し元）を見る（X）', 'Show what calls this function (X)');
     return btn;
+  };
+  // #10273 (overview-facts): C++ output can omit literals. Show the
+  // overview's existing references on demand, separate from generated code.
+  const showFunctionStrings = () => {
+    const sheet = new Sheet(text('参照文字列', 'Referenced strings'));
+    const rows = stringsUsedIn(app, app.program?.functionRange?.(addr));
+    sheet.body.append(h('p', 'ui-hint', rows.length
+      ? text('索引にある先頭512件の参照から表示しています。', 'From the first 512 indexed references.')
+      : text('先頭512件の参照で確認できた文字列はありません。', 'No indexed strings found in the first 512 references.')));
+    for (const row of rows) {
+      const line = h('p', 'mono');
+      line.style.overflowWrap = 'anywhere';
+      line.append(h('span', 'ui-hint', addressText(row.site) + '  '), visibleStringText(row.text).text);
+      sheet.body.append(line);
+    }
   };
   const onPseudocodeContextMenu = (event) => {
     const pseudoEl = event.target?.closest?.('.ui-pseudocode');
@@ -4992,6 +5077,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       notesToggle,
       findBtn,
       functionXrefsButton(),
+      uiButton(text('参照文字列', 'Referenced strings'), { cls: 'ui-secondary-action', onClick: showFunctionStrings }),
       hlBadge,
     );
     fallbackToolbarToggle = uiButton('', {
@@ -6448,7 +6534,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     io.body.append(custom, help, ioRun, ioHost);
     root.append(io.root, c.root);
 
-    const capability = card(text('実機のデバッガ', 'Live Debugger'), { subtitle: text('外部の Hex bridge に接続したときだけ使えます。', 'Needs an external Hex bridge.') });
+    // #10273: showDebugger opens the local emulator, with no bridge.
+    const capability = card(text('ブラウザ内デバッガ', 'Browser debugger'), {
+      subtitle: text('ARM64 エミュレータで関数をステップ実行します。', 'Step through the function in the browser’s ARM64 emulator.'),
+    });
     capability.body.append(uiButton(text('デバッガを開く', 'Open advanced debugger'), { cls: 'ui-secondary-action', onClick: () => showDebugger(app, addr) }));
     root.append(capability.root);
     content.replaceChildren(root);

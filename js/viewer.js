@@ -1683,6 +1683,12 @@ export class CodeViewer {
     if(patch)cls+=' patched'+(patch.first?' patched-first':'');
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
     if((userComment||inlineFn)&&this.mode==='asm')cls+=' has-comment';
+    // #10273: the visible text may be compacted. Clear the full note
+    // as well when the virtual row is reused for another address.
+    if (el._n && el._noteTitle !== el._note) {
+      el._n.title = el._note || '';
+      el._noteTitle = el._note;
+    }
     el._compact = compact;
     if (slot) cls+=' has-slot-comment';
     if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(sameRow(this._selLo,this._selHi))cls+=' sel-one';else{if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}

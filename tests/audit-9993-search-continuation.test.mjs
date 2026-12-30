@@ -944,3 +944,13 @@ test('REG-SIDEBAR-ENTER-OWNER: editing during a pending Enter never navigates th
     assert.deepEqual(opens,[2n,4n]);
   } finally {sidebar.destroy(); if(oldObserver) globalThis.ResizeObserver=oldObserver; else delete globalThis.ResizeObserver;}
 });
+
+test('#10273: number rows identify an indexed owner without guessing through unknown bounds', async () => {
+  const { numericResultOwner } = await import('../js/ui/panels/search.js');
+  const symbols = {functionAt:() => ({start:10n, end:14n}), nameAt:() => 'drawTable'};
+  assert.match(numericResultOwner({symbols}, {addr:12n}), /drawTable/);
+  assert.equal(numericResultOwner({symbols}, {addr:14n}), '');
+  symbols.functionAt = () => ({start:10n, end:null});
+  assert.equal(numericResultOwner({symbols}, {addr:12n}), '');
+  assert.match(numericResultOwner({symbols}, {addr:10n}), /drawTable/);
+});

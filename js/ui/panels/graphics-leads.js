@@ -257,8 +257,8 @@ export function showGraphicsLeads(app) {
   const host = el('div', 'graphics-leads');
   host.setAttribute('aria-live', 'polite');
   sheet.body.append(noteBox(pick(
-    '名前や文字列が一致しただけの候補です。その働きをするとは限りません。コードを開いて確かめてください。名前が残っていない処理は出ません。',
-    'These are name and string matches only. They do not prove what the code does, so open the code to check. Code without names is not listed.')), host);
+    '関数名・外部 API 名・文字列を手がかりにした候補です。名前のない関数も参照元として表示されます。描画処理かどうかは未確認です。',
+    'These leads come from function names, imported API names and strings. Unnamed functions can appear as callers or references. Their graphics role is unverified.')), host);
   const open = address => {
     if (!current()) return;
     sheet.close();

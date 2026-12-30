@@ -53,6 +53,18 @@ function toBigIntStrict(value) {
   return null;
 }
 
+// #10273: show the indexed owner only for an exact start or a proven
+// half-open extent. The previous label can belong to another function.
+export function numericResultOwner(app, item) {
+  const at = toBigIntStrict(item?.addr);
+  if (at == null || at < 0n || item?.region?.exec === false) return '';
+  const index = app?.symbols;
+  const owner = index?.functionAt?.(at);
+  const start = toBigIntStrict(owner?.start), end = toBigIntStrict(owner?.end);
+  if (start == null || start < 0n || (at !== start && !(start < at && end != null && at < end))) return '';
+  return pick('所属関数 ', 'Function ') + (index.nameAt?.(start) || 'sub_' + addrText(start, 1));
+}
+
 function formatAddrSub(addr) {
   const big = toBigIntStrict(addr);
   return big != null ? addrText(big) : String(addr);
@@ -961,7 +973,12 @@ export function showSearch(app, opts = {}) {
       more.remove();
       const firstNew = results.children.length;
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
-      for(;shown<end;shown++){const item=items[shown];const subText=item?.regionName?(item.regionName+(item?.text?' · '+item.text:'')):(item?.text??'');frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:subText,onTap:()=>navigateToAddress(item)}));}
+      for (; shown < end; shown++) {
+        const item = items[shown];
+        const owner = kind === 'num' ? numericResultOwner(app, item) : '';
+        const sub = [owner, item?.regionName, item?.text].filter(Boolean).join(' · ');
+        frag.append(tapRow(item?.addr != null ? addrText(item.addr) : '—', { sub, onTap:() => navigateToAddress(item) }));
+      }
       results.append(frag);addMore();
       if (followPage) (results.children[firstNew] || results.lastElementChild || sheet.root).focus({preventScroll:true});
     };

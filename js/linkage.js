@@ -186,7 +186,7 @@ export function isGlobalDataSection(section) {
  * @param {any} symbols SymbolIndex (symbolList / nameAt / renames)
  * @param {any} program ProgramIndex
  * @param {Array} regions
- * @param {{ limit?: number, minRefs?: number, namedOnly?: boolean, includeRefs?: boolean }} [opts]
+ * @param {{ limit?: number, referenceLimit?: number, minRefs?: number, namedOnly?: boolean, includeRefs?: boolean }} [opts]
  */
 export function findGlobals(symbols, program, regions, opts) {
   const o = opts || {};
@@ -292,7 +292,11 @@ export function findGlobals(symbols, program, regions, opts) {
   // (up to 2M refs) when callers only need named data symbols for search.
   if (!namedOnly && relationSupported && out.length < limit) {
     const hotRegions = dataRegions.filter((r) => !ELF_PE_READONLY_DATA_SECTION_RE.test(String(r.section || '')));
-    const hot = hotDataAddresses(program, hotRegions.concat(slotRegions), limit - out.length, minRefs);
+    // #10273 (reg-elf-data-globals): the Explorer can virtualize the longer
+    // list of already counted references without doing per-name lookups for
+    // thousands of symbols. Other callers keep their original row budget.
+    const referenceLimit = Math.max(limit, finiteOr(o.referenceLimit, limit));
+    const hot = hotDataAddresses(program, hotRegions.concat(slotRegions), referenceLimit - out.length, minRefs);
     for (const h of hot) {
       if (seen.has(h.addr.toString())) continue;
       seen.add(h.addr.toString());

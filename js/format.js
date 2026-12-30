@@ -17,6 +17,15 @@ export function addrText(v, pad = 8) {
   return (n < 0n ? '-' : '') + s;
 }
 
+// #10273: never present neighbouring NUL-separated or malformed strings
+// as one quotation. Preserve the stored evidence and only change its display.
+export function evidenceExcerpt(value, max, word = '') {
+  const parts = String(value ?? '').split(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]+/u).filter(s => s.trim());
+  const key = String(word ?? '').trim().toLowerCase();
+  const part = (key && parts.find(s => s.toLowerCase().includes(key))) || parts[0] || '';
+  return clipAround(part, max, word);
+}
+
 /** REG-MATCH-VISIBLE (tests/ui/investigation-candidate-presentation.test.mjs):
  * `Function::LF::LayerEventCard141::visit…clearUpperLevel…` was cut at 36
  * characters for a question about the level, so the row showed an unrelated

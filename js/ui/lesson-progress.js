@@ -1,3 +1,4 @@
+// @ts-check
 import { saveProgress } from '../learn.js';
 import { pick } from '../i18n.js';
 import { toast } from '../ui.js';

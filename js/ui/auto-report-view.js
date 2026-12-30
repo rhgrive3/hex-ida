@@ -4,6 +4,19 @@ import { pick } from '../i18n.js';
 import { canonicalClaimVerdict } from '../analysis/query/product-surface.js';
 import { reasonText } from './primitives.js';
 
+// #10273: client-side observations cannot establish a server decision.
+export function serverDecisionNote(goal) {
+  const id = goal?.id;
+  const query = String(goal?.text ?? '');
+  if (id === 'gacha' || /ガチャ|\bgacha\b/i.test(query)) return pick(
+    '抽選結果はサーバー側で決まる場合があります。このファイルだけでは判定場所を確認できません。',
+    'The server may determine the draw result. This file alone cannot establish where the decision is made.');
+  if (id === 'purchase' || id === 'premium' || /課金|購入|\b(?:purchase|payment|iap)\b/i.test(query)) return pick(
+    '購入の承認や利用権の確認はサーバー側で行われる場合があります。このファイルだけでは確認できません。',
+    'The server may verify payments or entitlements. This file alone cannot establish the outcome.');
+  return '';
+}
+
 // REG-RESULT-INVESTIGATION (tests/ui/browser.mjs and
 // tests/ui/investigation-candidate-presentation.test.mjs): a location
 // without an address still has a goal. Resolve its ID from the live

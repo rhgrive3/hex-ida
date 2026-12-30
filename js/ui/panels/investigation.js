@@ -1,8 +1,8 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { prettyName } from '../../rtti.js';
-import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
+import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
-import { addrHex, clipAround } from '../../format.js';
+import { addrHex, clipAround, evidenceExcerpt } from '../../format.js';
 import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
@@ -85,7 +85,7 @@ export function formatCandidateReason(reason) {
   if (typeof reason === 'string') return reasonLabel(reason);
   const code = String(reason.code || '');
   const d = (reason.detail && typeof reason.detail === 'object') ? reason.detail : {};
-  const strText = clipDetail(d.text ?? d.string ?? reason.text ?? reason.string ?? '', 36, d.term);
+  const strText = evidenceExcerpt(d.text ?? d.string ?? reason.text ?? reason.string ?? '', 36, d.term);
   const symName = clipDetail(prettyName(d.name ?? reason.name ?? ''), 36, d.term);
   const fieldName = clipDetail(d.field ?? reason.field ?? '');
   const callerName = clipDetail(prettyName(d.fromName ?? d.caller ?? reason.caller ?? (code === 'caller-name' && symName ? symName : null) ?? safeAddrHex(d.from)));
@@ -967,6 +967,8 @@ export function showCandidates(app, goal, previousCount = null) {
   const { initialGen, isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   const sheet = new Sheet(goalLabel(goal), { onClose:() => controller.abort('candidate-sheet-closed') });
+  const caution = serverDecisionNote(goal);
+  if (caution) sheet.body.append(el('p', 'hint cand-caution', caution));
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
   const host = el('div'); sheet.body.append(host);
   const actions = scanActions(app, host, sheet, controller.signal, isCurrentBinary, count => {

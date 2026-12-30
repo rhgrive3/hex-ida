@@ -430,15 +430,16 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     setScroll(
       // A block wider than the panel starts at its left edge, where its text starts.
       Math.max(0, Math.min(anchor.w * scale > w ? anchor.x * scale - 12 : (anchor.x + anchor.w / 2) * scale - w / 2, layout.width * scale - w)),
-      Math.max(0, Math.min(anchor.y * scale - 12, layout.height * scale - h)),
+      Math.max(0, Math.min(workspace && viewKey && !showReadEntry && anchor.h * scale < h
+        ? (anchor.y + anchor.h / 2) * scale - h / 2 : anchor.y * scale - 12, layout.height * scale - h)),
     );
   };
   // REG-UI-FLOW-OPEN-READABLE (tests/ui/ui-light-p1-scroll-omnibox-graph.test.mjs):
   // a Flow of 100 blocks opened below 20%, where no instruction can be read.
-  // Calls hold only names around one function and still open as a whole.
+  // #10273: large call graphs also need a readable initial view centered on the current function.
   const openView = () => {
     const readable = !anchor || fitScale(viewW || 320, viewH || 320) >= (workspace ? FLOW_WHOLE_SCALE : GRAPH_READABLE_SCALE);
-    if (readable || (workspace && !showReadEntry)) fit();
+    if (readable || (workspace && !viewKey && !showReadEntry)) fit();
     else showEntry(workspace);
     opened = workspace;
   };
@@ -484,6 +485,9 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showR
     mk(pick('全体', 'Fit'), pick('全体を画面に収める', 'Fit graph to view'), () => fit(true)));
   // A named, one-tap way back to the entry block from anywhere in the graph,
   // rather than requiring users to discover that the percentage is clickable.
+  if (anchor && viewKey && !showReadEntry) {
+    bar.append(mk(pick('中心へ', 'Center'), pick('現在の関数を等倍で読む', 'Read the current function at 100%'), () => showEntry()));
+  }
   if (anchor && viewKey && showReadEntry) {
     bar.append(mk(pick('入口を読む', 'Read entry'), pick('先頭ブロックを等倍で読む', 'Read the entry block at 100%'), () => showEntry()));
   }

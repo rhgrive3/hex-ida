@@ -291,14 +291,38 @@ export function createApi(app, out, options = {}) {
       if (!hasHostContext && !trailingContext && isExecutionContext(limit)) { userContext = limit; limit = 100000; }
       const signal = hasHostContext ? (trailingContext.signal ?? (options.signal ?? null)) : signalOf(trailingContext ?? userContext);
       throwIfAborted(signal);
-      const max=Math.max(1,Math.min(400000,Math.trunc(Number(limit)||100000)));
+      // #10273 (patch-studio-ui.test.mjs): {limit:5} and zero used to
+      // become 100000. Bound the host response before structured cloning.
+      const request = limit != null && typeof limit === 'object' ? limit : null;
+      const requested = Number(request ? request.limit ?? 100000 : limit);
+      if (!Number.isSafeInteger(requested) || requested < 0) throw new RangeError('Invalid function limit');
+      const max = Math.min(hasHostContext ? 4096 : 400000, requested);
+      if (request?.sort === 'size') {
+        // Reuse Explorer ordering, including its distinction between a known
+        // byte length and the estimated distance to the next indexed entry.
+        const symbols = app.symbols;
+        const epoch = app.backend?.gen;
+        return import('./ui/explorer-index.js').then(async ({ queryFunctionsFast }) => {
+          throwIfAborted(signal);
+          const result = await queryFunctionsFast(app, '', { limit:max, sort:'size', signal });
+          throwIfAborted(signal);
+          if (symbols !== app.symbols || epoch !== app.backend?.gen) throw new Error('Function index changed');
+          const capped = result.total != null && result.total > result.items.length;
+          const complete = result.complete && !capped;
+          return Object.assign(result.items, {
+            complete, completeness:complete ? 'complete' : 'partial',
+            total:result.complete ? result.total : null, capped, indexComplete:result.complete,
+            reason:result.reason || (capped ? 'function-limit' : null),
+          });
+        });
+      }
       const regions = app.store?.get?.('regions') || [];
       const execRegions = regions.filter((r) => r && r.exec);
       const rows = [];
-      for (const r of execRegions.length ? execRegions : [region()].filter(Boolean)) {
+      for (const r of max === 0 ? [] : execRegions.length ? execRegions : [region()].filter(Boolean)) {
         throwIfAborted(signal);
         const list = app.symbols.functionList(r, Math.max(0, max - rows.length));
-        for (let i = 0; i < list.length; i++) rows.push(list[i]);
+        for (let i = 0; i < list.length && rows.length < max; i++) rows.push(list[i]);
         if (rows.length >= max) break;
       }
       const total=Number(app.symbols?.funcs?.length ?? rows.length);
@@ -1100,22 +1124,24 @@ print(lines.join('\\n'));`; },
     get why() { return pick('知りたい言葉（login, damage, purchase…）で関数を絞り込みます。', 'Filter functions by a word such as login, damage, or purchase.'); },
     get code() { return `const word = 'init';
 let n = 0;
-for (const f of await hex.functions()) {
+const rows = await hex.functions();
+for (const f of rows) {
   if (f.name && f.name.toLowerCase().includes(word)) { print(hex.hex(f.addr), f.name); if (++n >= 30) break; }
 }
-print('${pick('見つかった数:', 'Matches')}', n);`; },
+print('${pick('見つかった数:', 'Matches')}', n);
+if (!rows.complete) print('${pick('索引の一部だけを検索しました。', 'Searched a partial list.')}');`; },
   },
   {
     get title() { return pick('逆コンパイル結果を見る', 'Decompile a function'); },
     get why() { return pick('アドレスを 1 つ決めて、C 風の書き方で読みます。', 'Read a function as C-like code.'); },
-    code: `const f = (await hex.functions())[0];
+    code: `const f = (await hex.functions(1))[0];
 print(hex.hex(f.addr), f.name || '');
 print(await hex.decompile(f.addr));`,
   },
   {
     get title() { return pick('動かしてみる（引数を変えて）', 'Run a function with different arguments'); },
     get why() { return pick('同じ関数に違う値を渡して、戻り値がどう変わるかを見ます。', 'Compare return values for different inputs.'); },
-    get code() { return `const addr = (await hex.functions())[0].addr;
+    get code() { return `const addr = (await hex.functions(1))[0].addr;
 for (const v of [0, 1, 100]) {
   const r = await hex.run(addr, [v], 5000);
   print('${pick('引数', 'Input')}', v, '${pick('→ 戻り値', '→ Return value')}', r.x0, '(' + r.steps + '${pick(' 命令)', ' instructions)')}');

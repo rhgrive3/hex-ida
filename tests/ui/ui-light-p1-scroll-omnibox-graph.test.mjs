@@ -590,7 +590,7 @@ test('REG-UI-GRAPH-AUTOFIT: a tall Flow never rounds to an invisible SVG or zero
   });
 });
 
-test('REG-UI-GRAPH-AUTOFIT: Calls on open, and Flow on 全体, fit the panel below 20% until manually zoomed', () => {
+test('REG-UI-GRAPH-AUTOFIT: Calls and Flow open readably, then 全体 fits below 20% until manually zoomed', () => {
   withGraphDom((flush) => {
     const previous = globalThis.ResizeObserver;
     let resize;
@@ -625,10 +625,11 @@ test('REG-UI-GRAPH-AUTOFIT: Calls on open, and Flow on 全体, fit the panel bel
           assert.ok(wrap.classList.contains('graph-fits-y'));
           return scale;
         };
-        if (kind === 'flow') tools.children[3].dispatch('click');
+        assert.equal(+svg.getAttribute('width'), w, kind + ' opens at 100% when the labels would be unreadable');
+        tools.children[3].dispatch('click');
         assert.ok(checkFit() < 0.2, kind + ' exercises the old zoom floor');
-        if (kind === 'flow') {
-          const read = tools.children.find(b => /Read the entry block|先頭ブロック/.test(b.getAttribute?.('aria-label') || ''));
+        {
+          const read = tools.children.find(b => /Read the entry block|先頭ブロック|Read the current function|現在の関数/.test(b.getAttribute?.('aria-label') || ''));
           assert.ok(read, 'a named control opens a legible view without guessing the percentage shortcut');
           read.dispatch('click');
           assert.equal(+svg.getAttribute('width'), w);
