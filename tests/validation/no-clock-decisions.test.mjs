@@ -260,3 +260,26 @@ test('TEST-R8-001 scalar conversions and computed time accessors propagate decis
   assert.equal(only('function f(){ let a=1,b=Date.now(); log(a,b); }').decision,false);
   assert.equal(only('function f(){ let a=1; a=2,b=Date.now(); }').decision,true);
 });
+
+test('REG-CLOCK-COUNT malformed counts cannot authorize extra clock decisions', t => {
+  const repoRoot = makeRepo({ 'js/app.js': 'export const read = () => Date.now();' });
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const scan = scanClockDecisions({ repoRoot });
+  const baseline = buildBaseline(scan);
+  assert.equal(compareToBaseline(scan, baseline).ok, true);
+  for (const count of ['invalid', '1', 1.5]) {
+    baseline.owners.wo5.decision = count;
+    assert.equal(compareToBaseline(scan, baseline).ok, false);
+  }
+});
+
+test('REG-CLOCK-INPUT a missing js directory cannot replace the baseline with zeroes', t => {
+  const repoRoot = makeRepo({ 'js/app.js': 'export const read = () => Date.now();' });
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  runClockGate({ repoRoot, update: true });
+  const file = path.join(repoRoot, BASELINE_REL);
+  const original = fs.readFileSync(file, 'utf8');
+  fs.renameSync(path.join(repoRoot, 'js'), path.join(repoRoot, 'moved'));
+  assert.throws(() => runClockGate({ repoRoot, update: true }), /js/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});

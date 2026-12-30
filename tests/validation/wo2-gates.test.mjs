@@ -1111,3 +1111,72 @@ test('REG-UI-ENGINE-PATHS (#10171): a push that only replaces the engine runs th
   const push = workflow.slice(workflow.indexOf('  push:'), workflow.indexOf('  workflow_dispatch:'));
   for (const path of ['wasm/**', 'js/core/hex-engine-wasm.js']) assert.ok(push.includes(`- '${path}'`), path);
 });
+
+test('REG-OWNER-COUNT rejects invalid allowances and refuses to publish an empty scan', t => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-count-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repoRoot, 'tools/validation'), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, 'js'));
+  const source = path.join(repoRoot, 'js/app.js');
+  fs.writeFileSync(source, 'try { f(); } catch {}');
+  checkOwnerBaselines({ repoRoot, update: true });
+  const file = path.join(repoRoot, 'tools/validation/silent-catch-baseline.wo5.json');
+  const original = fs.readFileSync(file, 'utf8');
+  const base = JSON.parse(original);
+  assert.equal(base.total, 1);
+  assert.equal(checkOwnerBaselines({ repoRoot }).ok, true);
+  for (const bad of [{ total: 'oops' }, { files: { 'js/app.js': 'oops' } }, { owner: 'WO1' }, { total: 2 }]) {
+    fs.writeFileSync(file, JSON.stringify({ ...base, ...bad }));
+    assert.equal(checkOwnerBaselines({ repoRoot }).ok, false, JSON.stringify(bad));
+  }
+  fs.writeFileSync(file, original);
+  fs.unlinkSync(source);
+  assert.throws(() => checkOwnerBaselines({ repoRoot, update: true }), /no .*files/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('REG-STRENGTH-DIFF rejects an unreadable base instead of assuming no migration credits', () => {
+  const result = spawnSync(process.execPath, ['tools/validation/assert-strength.mjs', '--base', '0'.repeat(40)], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /git diff failed/);
+});
+
+test('REG-STRENGTH-COUNT rejects missing files and malformed assertion and weakening counts', t => {
+  const file = 'tests/a.test.mjs';
+  const current = { [file]: { assertions: 1, weakenings: 0 } };
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'strength-count-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repoRoot, 'tools/validation'), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, 'tools/validation/assert-strength-baseline.json'), '{}');
+  assert.equal(checkAssertStrength({ repoRoot, current }).ok, false);
+  assert.equal(checkAssertStrength({ baseline: current, current }).ok, true);
+  for (const field of ['assertions', 'weakenings']) {
+    const baseline = { [file]: { ...current[file], [field]: 'oops' } };
+    const result = checkAssertStrength({ baseline, current });
+    assert.equal(result.ok, false);
+    assert.match(result.regressions.join('\n'), /invalid.*a\.test\.mjs/i);
+  }
+});
+
+test('REG-GENERATED-RENAME tracks both sides when a train artifact is moved into source', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-rename-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => {
+    const res = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+      '-c', 'commit.gpgSign=false', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  git('init', '-q');
+  git('config', 'diff.renames', 'true');
+  fs.writeFileSync(path.join(cwd, 'MANIFEST.json'), '{}');
+  git('add', 'MANIFEST.json');
+  git('commit', '-qm', 'base');
+  const baseRef = git('rev-parse', 'HEAD');
+  git('mv', 'MANIFEST.json', 'source.json');
+  git('commit', '-qm', 'rename');
+  const diff = collectChangedFilesFromGit({ cwd, baseRef });
+  assert.equal(diff.ok, true);
+  assert.deepEqual(diff.changedFiles, ['MANIFEST.json', 'source.json']);
+  assert.equal(validateGeneratedOutputPr({ changedFiles: diff.changedFiles }).ok, false);
+});

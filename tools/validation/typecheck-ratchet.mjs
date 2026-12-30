@@ -237,6 +237,9 @@ export function evaluateTypecheckRatchet({
   globalErrors: diagnostics = [],
 }) {
   const globalErrors = [...diagnostics];
+  // REG-TSC-COUNTS (tests/validation/issue-10194-audit-gates.test.mjs):
+  // a lost js/ tree must not turn every outstanding diagnostic into an improvement.
+  if (!targetFiles.length) globalErrors.push("No JavaScript files to typecheck");
   const baselineFiles = baseline && typeof baseline.files === "object" && baseline.files !== null
     ? baseline.files
     : {};
@@ -255,6 +258,11 @@ export function evaluateTypecheckRatchet({
 
   for (const file of Object.keys(baselineFiles).sort(cmpCodePoint)) {
     const expected = baselineFiles[file];
+    // REG-TSC-COUNTS: 1 > "oops" is false. Reject non-counts before comparing.
+    if (!Number.isSafeInteger(expected) || expected < 0) {
+      globalErrors.push(`Invalid typecheck allowance for ${file}`);
+      continue;
+    }
     baselineTotalErrors += expected;
     if (!targetSet.has(file)) {
       removedBaselineFiles.push({ file, baseline: expected });
@@ -344,11 +352,16 @@ export function evaluateTypecheckRatchet({
 }
 
 export function runTsc(repoRoot, tsconfigPath) {
-  const localBin = path.resolve(
-    repoRoot,
-    "node_modules/.bin",
-    process.platform === "win32" ? "tsc.cmd" : "tsc"
-  );
+  // REG-TSC-PIN (tests/validation/issue-10194-audit-gates.test.mjs): a stale
+  // 7.0.2 install can exit 0 under a 7.1.2 pin. Run that exact local package,
+  // independent of PATH, npx caches and the historical baseline's producer.
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const expected = pkg.devDependencies?.typescript;
+  const installed = detectTypeScriptVersion(repoRoot);
+  if (!installed || installed !== expected) {
+    throw new Error(`Expected TypeScript ${expected}, found ${installed ?? "no local install"}. Run npm ci.`);
+  }
+  const localBin = path.resolve(repoRoot, "node_modules/typescript/bin/tsc");
   const args = ["-p", tsconfigPath, "--noEmit", "--pretty", "false"];
   const spawnOpts = {
     cwd: repoRoot,
@@ -356,13 +369,7 @@ export function runTsc(repoRoot, tsconfigPath) {
     maxBuffer: 64 * 1024 * 1024,
   };
 
-  let res;
-  if (fs.existsSync(localBin)) {
-    res = spawnSync(localBin, args, spawnOpts);
-  } else {
-    const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
-    res = spawnSync(npxCmd, ["--no-install", "tsc", ...args], spawnOpts);
-  }
+  const res = spawnSync(process.execPath, [localBin, ...args], spawnOpts);
 
   if (res.error) {
     throw new Error(`Failed to execute tsc: ${res.error.message}`);

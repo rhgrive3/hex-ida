@@ -17,10 +17,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const files = [];
-for (const dir of ['js', 'tests', 'tools/validation']) {
-  const full = path.join(root, dir);
-  if (fs.existsSync(full)) walk(full);
-}
+// REG-LINT-SCRIPTS (tests/validation/issue-10194-audit-gates.test.mjs):
+// scripts/helper.mjs with "export const broken = ;" or an absent js/ must fail lint.
+for (const dir of ['js', 'tests', 'tools/validation', 'scripts']) walk(path.join(root, dir));
 
 let failed = 0;
 if (typeof vm.SourceTextModule !== 'function' && process.env.HEX_CHECK_VM_REEXEC !== '1') {

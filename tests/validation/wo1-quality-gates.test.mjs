@@ -9,12 +9,14 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
   assert.equal(validateGoldenRebaseline({ changedFiles: ['cpp/src/foo.cpp'] }).ok, true);
 
   const missingChange = validateGoldenRebaseline({
+    manifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json'],
     changeData: null,
   });
   assert.equal(missingChange.ok, false);
 
   const byteDrop = validateGoldenRebaseline({
+    manifestData: { functions: [{ output_bytes: 8000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -24,6 +26,7 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
   assert.equal(byteDrop.ok, false);
 
   const clangDrop = validateGoldenRebaseline({
+    manifestData: { functions: [{ output_bytes: 10100 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -33,6 +36,7 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
   assert.equal(clangDrop.ok, false);
 
   const valid = validateGoldenRebaseline({
+    manifestData: { functions: [{ output_bytes: 10500 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 40, undeclaredNames: 5 },
@@ -71,6 +75,7 @@ test('Stage Q measure.mjs C-lexer detects undeclared identifiers, empty blocks, 
 
 test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest.json bytes (#9930)', () => {
   const nanMetric = validateGoldenRebaseline({
+    manifestData: { functions: [{ output_bytes: 10000 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 'not-a-number', undeclaredNames: 0 },
@@ -80,6 +85,7 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
   assert.equal(nanMetric.ok, false);
 
   const exact15Drop = validateGoldenRebaseline({
+    manifestData: { functions: [{ output_bytes: 8500 }] },
     changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
     changeData: {
       before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
@@ -311,4 +317,22 @@ uint64_t f(hex_s_example *a1) {
   assert.deepEqual(broken.undeclaredNames, ['ghost_var']);
   assert.equal(broken.emptyBlocks, 0);
   assert.equal(analyzeDecompiledC(code.replace(' + ghost_var', '')).undeclaredCount, 0);
+});
+
+test('REG-GOLDEN-MISSING a deleted or null manifest cannot substantiate CHANGE.json', () => {
+  const metrics = { totalBytes: 100, clangPass: 1, undeclaredNames: 0 };
+  const change = {
+    changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
+    changeData: { before: metrics, after: metrics },
+  };
+  assert.equal(validateGoldenRebaseline({ ...change, manifestData: { functions: [{ output_bytes: 100 }] } }).ok, true);
+  const missing = validateGoldenRebaseline({ ...change, manifestData: null });
+  assert.equal(missing.ok, false);
+  assert.match(missing.errors.join('\n'), /manifest\.json/);
+});
+
+test('REG-FACTS-PR the fast job checks live facts even for ordinary source PRs', () => {
+  const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const commands = stepCommands(jobBody(yamlCodeLines(workflow), 'fast'));
+  assert.ok(commands.includes('node tools/docs/gen-facts.mjs --check'));
 });

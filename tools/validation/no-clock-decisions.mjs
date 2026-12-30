@@ -728,7 +728,8 @@ export function collectJsFiles(repoRoot) {
   const out = [];
   function walk(relDir) {
     const abs = path.join(repoRoot, relDir);
-    if (!fs.existsSync(abs)) return;
+    // REG-CLOCK-INPUT (tests/validation/no-clock-decisions.test.mjs): if js/
+    // was moved, let readdir fail before --update erases the recorded counts.
     for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
       const rel = `${relDir}/${entry.name}`;
@@ -809,7 +810,12 @@ export function compareToBaseline(scan, baseline) {
   for (const owner of allOwners) {
     const cur = scan.owners[owner] || emptyOwner();
     const base = baseOwners[owner] || null;
-    const baseDecision = base ? Number(base.decision || 0) : 0;
+    // REG-CLOCK-COUNT (tests/validation/no-clock-decisions.test.mjs):
+    // decision: "invalid" coerces to NaN, so even one new decision would pass.
+    if (base && (!Number.isSafeInteger(base.decision) || base.decision < 0)) {
+      failures.push(`${owner.toUpperCase()}: invalid clock decision count`);
+    }
+    const baseDecision = base?.decision ?? 0;
     summary[owner] = {
       decision: cur.decision,
       baseline: baseDecision,

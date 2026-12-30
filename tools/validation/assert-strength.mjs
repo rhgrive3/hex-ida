@@ -205,7 +205,10 @@ export function checkAssertStrength({
     if (!fs.existsSync(bp)) {
       return { ok: false, regressions: [`Missing baseline ${BASELINE_REL}`], weakenRegressions: [] };
     }
-    base = JSON.parse(fs.readFileSync(bp, 'utf8')).files || {};
+    base = JSON.parse(fs.readFileSync(bp, 'utf8'))?.files;
+    if (!base || typeof base !== 'object' || Array.isArray(base) || !Object.keys(base).length) {
+      return { ok: false, regressions: [`Invalid files in ${BASELINE_REL}`], weakenRegressions: [] };
+    }
   }
 
   const regressions = [];
@@ -213,8 +216,14 @@ export function checkAssertStrength({
 
   for (const [file, prev] of Object.entries(base)) {
     const next = cur[file];
-    const prevAsserts = Number(prev?.assertions || 0);
-    const prevWeaken = Number(prev?.weakenings || 0);
+    // REG-STRENGTH-COUNT (tests/validation/wo2-gates.test.mjs): an absent
+    // files map or assertions: "oops" must not disable drop detection.
+    const { assertions: prevAsserts, weakenings: prevWeaken } = prev ?? {};
+    if (!Number.isSafeInteger(prevAsserts) || prevAsserts < 0 ||
+        !Number.isSafeInteger(prevWeaken) || prevWeaken < 0) {
+      regressions.push(`Invalid assertion or weakening count for ${file}`);
+      continue;
+    }
     const credit = migratedCredits.get(file) || 0;
 
     if (!next) {
@@ -272,7 +281,13 @@ if (isMain) {
       encoding: 'utf8',
       maxBuffer: 32 * 1024 * 1024,
     });
-    if (diff.status === 0) credits = collectMigratedCreditsFromDiff(diff.stdout);
+    // REG-STRENGTH-DIFF (tests/validation/wo2-gates.test.mjs): an unresolved
+    // all-zero base SHA must fail, since no migration evidence was read.
+    if (diff.error || diff.status !== 0) {
+      console.error(`[G-STRENGTH] FAIL: git diff failed: ${diff.error?.message || diff.stderr || diff.signal}`);
+      process.exit(1);
+    }
+    credits = collectMigratedCreditsFromDiff(diff.stdout);
   }
 
   const res = checkAssertStrength({ migratedCredits: credits });

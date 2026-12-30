@@ -196,7 +196,9 @@ export function collectChangedFilesFromGit({ baseRef = '', cwd = process.cwd() }
   const ref = trimmedBase.startsWith('origin/') || /^[0-9a-f]{40}$/i.test(trimmedBase)
     ? trimmedBase
     : `origin/${trimmedBase}`;
-  const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], {
+  // REG-GENERATED-RENAME (tests/validation/wo2-gates.test.mjs): moving
+  // MANIFEST.json to source.json must still report the train-only deletion.
+  const diff = spawnSync('git', ['diff', '--name-only', '--no-renames', '-z', `${ref}...HEAD`], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
@@ -217,8 +219,7 @@ export function collectChangedFilesFromGit({ baseRef = '', cwd = process.cwd() }
     };
   }
   const changedFiles = String(diff.stdout || '')
-    .split('\n')
-    .map((s) => s.trim())
+    .split('\0')
     .filter(Boolean);
   return { ok: true, changedFiles, error: null };
 }

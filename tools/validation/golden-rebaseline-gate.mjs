@@ -87,13 +87,13 @@ export function validateGoldenRebaseline({ changedFiles = [], changeData = null,
     errors.push(`Golden undeclaredNames increased (${beforeUndecl} -> ${afterUndecl})`);
   }
 
-  if (manifestData !== null) {
-    const actualTotalBytes = computeManifestTotalBytes(manifestData);
-    if (!Number.isFinite(actualTotalBytes) || actualTotalBytes <= 0) {
-      errors.push(`${MANIFEST_REL} is invalid or missing output_bytes for verification`);
-    } else if (Number.isFinite(afterBytes) && afterBytes !== actualTotalBytes) {
-      errors.push(`${CHANGE_REL} after.totalBytes (${afterBytes}) does not match actual ${MANIFEST_REL} totalBytes (${actualTotalBytes})`);
-    }
+  // REG-GOLDEN-MISSING (tests/validation/wo1-quality-gates.test.mjs): a
+  // deleted or JSON-null manifest cannot verify a claimed 100-byte output.
+  const actualTotalBytes = computeManifestTotalBytes(manifestData);
+  if (!Number.isFinite(actualTotalBytes) || actualTotalBytes <= 0) {
+    errors.push(`${MANIFEST_REL} is invalid or missing output_bytes for verification`);
+  } else if (Number.isFinite(afterBytes) && afterBytes !== actualTotalBytes) {
+    errors.push(`${CHANGE_REL} after.totalBytes (${afterBytes}) does not match actual ${MANIFEST_REL} totalBytes (${actualTotalBytes})`);
   }
 
   return { ok: errors.length === 0, manifestChanged: true, errors };
@@ -114,7 +114,8 @@ if (isMain) {
   }
   if (baseRef) {
     const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
-    const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], { cwd: DEFAULT_ROOT, encoding: 'utf8' });
+    // REG-GOLDEN-MISSING: a rename away from manifest.json is a deletion too.
+    const diff = spawnSync('git', ['diff', '--name-only', '--no-renames', `${ref}...HEAD`], { cwd: DEFAULT_ROOT, encoding: 'utf8' });
     if (diff.error || diff.status !== 0) {
       const detail = (diff.stderr || diff.error?.message || '').trim();
       console.error(`[G-GOLDEN] FAIL: git diff failed for base "${ref}" (status=${diff.status}): ${detail}`);

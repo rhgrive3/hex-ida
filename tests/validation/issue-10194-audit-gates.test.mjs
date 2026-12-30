@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { parseCheckSteps, runCheckParallel } from '../../scripts/run-check-parallel.mjs';
+import { scanWasmMemoryGrow } from '../../tools/validation/wasm-memory-access.mjs';
 import { runPhase12Tests } from '../phase12/run.mjs';
 import { evaluateTypecheckRatchet } from '../../tools/validation/typecheck-ratchet.mjs';
 import { discoverTestFiles, publishRegistryBaseline } from '../../tools/validation/test-registry-check.mjs';
@@ -95,4 +97,115 @@ test('#10196 publish registry baseline atomically and clean up failed writes', t
   assert.deepEqual(fs.readdirSync(dir), ['baseline.json']);
   publishRegistryBaseline(out, { files: [] });
   assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), { files: [] });
+});
+
+test('REG-CHECK-EMPTY-STEP rejects malformed chains before running any command', async t => {
+  const runCommand = t.mock.fn(async () => ({ ok: true, durationMs: 0 }));
+  for (const checkScript of ['&& npm test', 'npm test &&', 'npm test &&  && npm run lint']) {
+    await assert.rejects(runCheckParallel({ checkScript, runCommand }), /empty command/);
+  }
+  assert.equal(runCommand.mock.callCount(), 0);
+  assert.deepEqual(parseCheckSteps('echo "&&" && npm test'), ['echo "&&"', 'npm test']);
+});
+
+test('REG-LINT-SCRIPTS rejects syntax errors in development scripts and missing source roots', t => {
+  const dir = temp(t);
+  for (const sub of ['tests', 'js', 'tools/validation', 'scripts']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  const lint = path.join(dir, 'tests/check.mjs');
+  fs.copyFileSync(path.join(root, 'tests/check.mjs'), lint);
+  const file = path.join(dir, 'scripts/helper.mjs');
+  fs.writeFileSync(file, 'export const broken = ;');
+  const invalid = run(lint, []);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /helper\.mjs/);
+  fs.writeFileSync(file, 'export const fixed = 1;');
+  assert.equal(run(lint, []).status, 0);
+  fs.rmdirSync(path.join(dir, 'js'));
+  assert.equal(run(lint, []).status, 1);
+});
+
+test('REG-TSC-PIN refuses a stale compiler even when it reports success', t => {
+  const dir = temp(t);
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text, { mode: 0o755 });
+  };
+  write('js/a.js', '// @ts-check\n');
+  write('tsconfig.check.json', '{}');
+  write('baseline.json', '{"files":{"js/a.js":0}}');
+  write('package.json', '{"devDependencies":{"typescript":"7.1.2"}}');
+  write('node_modules/typescript/package.json', '{"version":"7.0.2"}');
+  write('node_modules/.bin/tsc', '#!/usr/bin/env node\nprocess.exit(0);');
+  write('node_modules/typescript/bin/tsc', 'process.exit(0);');
+  const check = () => run('tools/validation/typecheck-ratchet.mjs', ['--root', dir, '--baseline', 'baseline.json', '--run']);
+  const result = check();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /7\.1\.2.*7\.0\.2/);
+  write('node_modules/typescript/package.json', '{"version":"7.1.2"}');
+  assert.equal(check().status, 0);
+});
+
+test('REG-TSC-COUNTS invalid allowances and an empty scan cannot count as improvements', t => {
+  const repoRoot = temp(t);
+  const file = 'js/a.js';
+  fs.mkdirSync(path.join(repoRoot, 'js'));
+  fs.writeFileSync(path.join(repoRoot, file), '// @ts-check\n');
+  const check = (count, targetFiles = [file]) => evaluateTypecheckRatchet({
+    repoRoot, targetFiles, baseline: { files: { [file]: count } },
+    errorCounts: new Map(targetFiles.map(f => [f, 1])),
+  });
+  assert.equal(check(1).ok, true);
+  for (const bad of ['oops', '1', 1.5, -1, null]) {
+    assert.match(check(bad).globalErrors.join('\n'), /invalid.*js\/a\.js/i);
+  }
+  assert.equal(check(1, []).ok, false);
+});
+
+test('REG-WASM-GROW detects memory aliases, indirect calls and computed access in executable code', t => {
+  const dir = temp(t);
+  fs.mkdirSync(path.join(dir, 'js/core'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'js/core/wasm-page-broker.js'), 'memory.grow(1);');
+  fs.writeFileSync(path.join(dir, 'js/caller.js'), [
+    'const m = ex.memory;',
+    'm /* resize */ .grow(1);',
+    'ex.memory?.["grow"]?.(1);',
+    'Reflect.apply(WebAssembly.Memory.prototype.grow, m, [1]);',
+    'const { grow: resize } = m; resize.call(m, 1);',
+    'const { memory: other } = ex; Reflect.apply(other.grow, other, [1]);',
+    'const url = "https://example.org"; memory.grow(1);',
+    'memory /* comment */',
+    '  .grow(1);',
+    'const pages = new WebAssembly.Memory({initial: 1}); pages.grow(1);',
+    'let alias; alias = m; const resizeAgain = alias.grow.bind(alias);',
+    'ex.memory["gr\\u006fw"](1);',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'js/second.mjs'), "ex['memory']['grow'](1);");
+  const hits = scanWasmMemoryGrow(dir).violations;
+  assert.deepEqual(hits.map(v => [v.file, v.line]), [
+    ...[2, 3, 4, 5, 6, 7, 9, 10, 11, 12].map(line => ['js/caller.js', line]),
+    ['js/second.mjs', 1],
+  ]);
+});
+
+test('REG-WASM-GROW ignores examples, other objects and feature detection', t => {
+  const dir = temp(t);
+  fs.mkdirSync(path.join(dir, 'js'));
+  fs.writeFileSync(path.join(dir, 'js/clean.js'), [
+    '/* memory.grow(1); */',
+    'const example = "memory.grow(2)";',
+    'const text = `memory.grow(3)`;',
+    'const pattern = /memory.grow(4)/;',
+    'if (typeof ex.memory.grow === "function") garden.grow(1);',
+    'const m = ex.memory; function update(m) { m.grow(1); }',
+  ].join('\n'));
+  assert.deepEqual(scanWasmMemoryGrow(dir).violations, []);
+});
+
+test('REG-WASM-INPUT rejects missing, empty and unparseable JS inputs', t => {
+  const dir = temp(t);
+  assert.throws(() => scanWasmMemoryGrow(dir), /js/);
+  fs.mkdirSync(path.join(dir, 'js'));
+  assert.throws(() => scanWasmMemoryGrow(dir), /no .*files/i);
+  fs.writeFileSync(path.join(dir, 'js/broken.js'), 'const broken = ;');
+  assert.throws(() => scanWasmMemoryGrow(dir), /broken\.js/);
 });
