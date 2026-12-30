@@ -314,8 +314,7 @@ html:not(.is-landing) .loading[hidden] {
 }
 html.product-ui-ready.nt-side-hidden:not(:has(.selbar:not([hidden]))):has(.auto-hud:not([hidden])) .toast { bottom: calc(76px + var(--ui-safe-bottom)); }
 /* REG-TOAST-ACTIONS (tests/ui/opening-file.browser.mjs): on an upright tablet the actions of a line are the
-   last row of the pane, where a message on the left covered 参照元 and 書き換え. It stands above them, at the
-   end of the row of facts. */
+   last row of the pane, where a message on the left covered 参照元 and 書き換え. It stands above them. */
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
-  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):not(:has(.ui-delta-strip:not([hidden]))) .toast.toast { left: auto; right: 16px; bottom: calc(80px + var(--ui-safe-bottom)); }
+  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):not(:has(.ui-delta-strip:not([hidden]))) .toast.toast { bottom: calc(80px + var(--ui-safe-bottom)); }
 }
