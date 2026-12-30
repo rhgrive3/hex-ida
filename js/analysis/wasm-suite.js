@@ -40,7 +40,7 @@ import { runSteps } from '../core/steps.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { isRetiredEngine, recordBridgeFailure } from '../core/wasm-scratch.js';
-import { isWasmTrapError } from '../core/wasm-telemetry.js';
+import { isRetiredWasmMemory, isWasmTrapError } from '../core/wasm-telemetry.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
 
@@ -1853,15 +1853,16 @@ function resolveFieldVerifierExports(opts) {
     recordFallback('field_access_verifier:no_bulk_memory');
     return { ex: null, detail: 'no-bulk-memory' };
   }
-  let ex;
+  let ex, memory;
   try {
-    ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
+    ex = opts?.wasmExports || getHexEngineExports(engineOpts);
+    // REG-WASM-VERIFIER-MEMORY (tests/audit-9993-batch-report.test.mjs):
+    // a new wrapper may return retired memory or throw on the second read.
+    // Resolve once, before the ABI probe, and use this identity throughout.
+    memory = ex && !isRetiredEngine(ex) ? ex.memory : null;
     if (
-      // REG-WASM-FIELD-OWNER (tests/audit-9993-batch-report.test.mjs):
-      // a second batch with trapped injected exports must make zero calls.
-      !ex || isRetiredEngine(ex)
-      || !ex.memory
-      || !(ex.memory.buffer instanceof ArrayBuffer)
+      !memory || isRetiredWasmMemory(memory)
+      || !(memory.buffer instanceof ArrayBuffer)
       || typeof ex.hex_verify_field_access_batch !== 'function'
       || typeof ex.hex_engine_scratch_alloc !== 'function'
       || typeof ex.hex_engine_scratch_reset !== 'function'
@@ -1876,12 +1877,13 @@ function resolveFieldVerifierExports(opts) {
       recordFallback('field_access_verifier:abi_mismatch');
       return { ex: null, detail: 'abi-mismatch' };
     }
-    return { ex, detail: null };
+    return { ex, memory, detail: null };
   } catch (error) {
     // REG-WASM-VERIFIER-ABI (tests/audit-9993-batch-report.test.mjs):
     // a trap reading the ABI version must retire that memory before a
     // second batch can call the version export again.
-    recordBridgeFailure(ex, 'field_access_verifier:init_error', error);
+    // A throwing memory getter supplies no owner to retire or re-read.
+    recordBridgeFailure(memory ? ex : null, 'field_access_verifier:init_error', error, memory);
     return { ex: null, detail: 'init-error' };
   }
 }
@@ -1904,7 +1906,7 @@ function resolveFieldVerifierExports(opts) {
  */
 function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = null, opts = null) {
   const list = Array.isArray(tasks) ? tasks : [];
-  const { ex, detail } = resolveFieldVerifierExports(opts);
+  const { ex, memory, detail } = resolveFieldVerifierExports(opts);
   if (!ex) {
     return {
       ok: false,
@@ -1975,6 +1977,17 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     };
   }
 
+  // REG-WASM-VERIFIER-MEMORY (tests/audit-9993-batch-report.test.mjs):
+  // an injected allocator may retire memory on its first call. Skip
+  // subsequent allocations, writes, execution, output reads and cleanup.
+  function requireLiveMemory() {
+    if (isRetiredWasmMemory(memory)) throw new Error('field verifier memory retired');
+  }
+  function allocate(bytes) {
+    requireLiveMemory();
+    return ex.hex_engine_scratch_alloc(bytes) >>> 0;
+  }
+
   let failureDetail = null;
   let cursor = 0;
   let lastFailureReason = null;
@@ -2016,7 +2029,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
 
     // REG-WASM-FIELD-OWNER (tests/audit-9993-batch-report.test.mjs):
     // a cleanup trap after chunk one must leave the remaining rows unavailable.
-    if (isRetiredEngine(ex)) {
+    if (isRetiredEngine(ex) || isRetiredWasmMemory(memory)) {
       for (let i = cursor; i < normTasks.length; i++) results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       lastFailureReason ||= 'wasm-exception';
       failureDetail ||= 'wasm-exception';
@@ -2024,11 +2037,11 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     }
     try {
       ex.hex_engine_scratch_reset();
-      const codePtr = ex.hex_engine_scratch_alloc(allocCodeLen) >>> 0;
-      const reqPtr = ex.hex_engine_scratch_alloc(reqBytes) >>> 0;
-      const helperPtr = helperBytes > 0 ? (ex.hex_engine_scratch_alloc(helperBytes) >>> 0) : 0;
-      const ivarPtr = ivarBytes > 0 ? (ex.hex_engine_scratch_alloc(ivarBytes) >>> 0) : 0;
-      const outPtr = ex.hex_engine_scratch_alloc(resBytes) >>> 0;
+      const codePtr = allocate(allocCodeLen);
+      const reqPtr = allocate(reqBytes);
+      const helperPtr = helperBytes > 0 ? (allocate(helperBytes)) : 0;
+      const ivarPtr = ivarBytes > 0 ? (allocate(ivarBytes)) : 0;
+      const outPtr = allocate(resBytes);
 
       if (
         codePtr === 0
@@ -2047,7 +2060,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         continue;
       }
 
-      const memBuf = ex.memory.buffer;
+      requireLiveMemory();
+      const memBuf = memory.buffer;
       const codeU8 = new Uint8Array(memBuf, codePtr, allocCodeLen);
       const reqDv = new DataView(memBuf, reqPtr, reqBytes);
 
@@ -2097,6 +2111,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         }
       }
 
+      requireLiveMemory();
       const processed = ex.hex_verify_field_access_batch(
         codePtr,
         allocCodeLen >>> 0,
@@ -2110,8 +2125,9 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         chunkCount >>> 0,
       ) >>> 0;
 
-      // Re-read ex.memory.buffer after WASM call in case memory grew.
-      const outDv = new DataView(ex.memory.buffer, outPtr, resBytes);
+      // Refresh the buffer after growth, keeping the checked memory.
+      requireLiveMemory();
+      const outDv = new DataView(memory.buffer, outPtr, resBytes);
       for (let j = 0; j < chunkCount; j++) {
         if (j >= processed) {
           results[cursor + j] = makeUnavailableFieldVerifyResult('wasm-unavailable');
@@ -2171,15 +2187,15 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       // Attribute it once to A so a delayed report cannot evict B.
       if (trapped) chunkEnd = normTasks.length;
       lastFailureReason = lastFailureReason || 'wasm-exception';
-      recordBridgeFailure(ex, 'field_access_verifier:wasm_exception', err);
+      recordBridgeFailure(ex, 'field_access_verifier:wasm_exception', err, memory);
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
       if (!failureDetail) failureDetail = 'wasm-exception';
     } finally {
-      if (!trapped && !isRetiredEngine(ex)) {
+      if (!trapped && !isRetiredEngine(ex) && !isRetiredWasmMemory(memory)) {
         try { ex.hex_engine_scratch_reset(); } catch (error) {
-          recordBridgeFailure(ex, 'field_access_verifier:scratch_reset_failed', error);
+          recordBridgeFailure(ex, 'field_access_verifier:scratch_reset_failed', error, memory);
         }
       }
     }

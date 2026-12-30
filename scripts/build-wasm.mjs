@@ -791,6 +791,7 @@ let cachedInitFailed = false;
 let cachedSource = null;
 let lastInitError = null;
 let initPromise = null;
+let streaming = false;
 let bulkMemorySupported = null;
 let initGeneration = 0;
 let recoveryGeneration = 0;
@@ -964,7 +965,6 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   if (cachedExports !== null) return cachedExports;
   if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return failEngineInit(initGeneration, new Error('WebAssembly unavailable'));
-  if (initPromise) return initPromise;
 
   const canStream = typeof fetch === 'function' &&
     typeof WebAssembly.instantiateStreaming === 'function' &&
@@ -976,6 +976,18 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   }
 
   const gen = initGeneration;
+  // REG-WASM-DIRECT-FIRST (tests/wasm-loader-dedup-and-async.test.mjs):
+  // malformed embedded bytes may already be compiling. If that direct
+  // attempt fails, let one waiter fetch the valid URL. Concurrent preloads
+  // share that stream, and a recovery while waiting cancels the old URL.
+  if (initPromise) {
+    if (streaming) return initPromise;
+    await initPromise;
+    if (gen !== initGeneration || trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
+    if (cachedExports !== null) return cachedExports;
+    if (initPromise) return initPromise;
+  }
+  streaming = true;
   initPromise = (async () => {
     try {
       try {
@@ -999,6 +1011,7 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
       }
     } finally {
       if (gen === initGeneration) {
+        streaming = false;
         initPromise = null;
       }
     }
@@ -1026,6 +1039,7 @@ export function invalidateHexEngineInstanceOnTrap() {
   cachedModule = null;
   cachedExports = null;
   cachedInitFailed = false;
+  streaming = false;
   initPromise = null;
   if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) {
     cachedInitFailed = true;

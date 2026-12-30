@@ -1184,3 +1184,98 @@ it('REG-WASM-STREAM-BUDGET: exhausting retries while fetch waits cancels streami
   assert.equal(bridge.getFallbackCount('hex_engine_init:stream_failed'), 0);
   assert.equal(bridgeGetLastError().name, 'WasmTrapRecoveryExhausted');
 });
+
+it('REG-WASM-DIRECT-PROBE: bridge status during direct validation does not reenter the validator', async t => {
+  const { loader } = await recoveryFixture(t);
+  let nested, calls = 0;
+  t.mock.method(WebAssembly, 'validate', () => {
+    if (++calls === 1) nested = bridgeGetStatus();
+    return true;
+  });
+  assert.ok(await loader.initHexEngineWasmAsync());
+  assert.equal(calls, 1);
+  assert.equal(nested.ready, false);
+  assert.equal(nested.bulkMemorySupported, false);
+  assert.equal(bridgeGetStatus().bulkMemorySupported, true);
+});
+
+for (const next of ['bridge', 'loader']) {
+  it('REG-WASM-DIRECT-PROBE: recovery during direct validation allows the next ' + next + ' init', async t => {
+    const { bridge, loader } = await recoveryFixture(t);
+    const validate = t.mock.method(WebAssembly, 'validate', () => {
+      bridge.recoverHexEngineAfterTrap();
+      throw new Error('obsolete direct validation');
+    });
+    assert.equal(await loader.initHexEngineWasmAsync(), null);
+    validate.mock.restore();
+    assert.equal(validate.mock.callCount(), 1);
+    assert.ok(await (next === 'bridge' ? bridge : loader).initHexEngineWasmAsync());
+    assert.equal(bridgeGetLastError(), null);
+  });
+}
+
+it('REG-WASM-DIRECT-FIRST: concurrent preloads fetch once after a malformed direct compile', async t => {
+  const { bridge, loader } = await recoveryFixture(t);
+  productionHttpLocation(t, bridge);
+  globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => productionResponse());
+  const direct = loader.initHexEngineWasmAsync();
+  const first = bridge.preloadHexEngineWasm('good.wasm');
+  const second = bridge.preloadHexEngineWasm('good.wasm');
+  assert.equal(await direct, null);
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.ok(a && a === b && a === getHexEngineExports());
+  assert.equal(bridgeGetStatus().source, 'streaming-fetch');
+  assert.equal(bridgeGetLastError(), null);
+});
+
+for (const count of [1, 8]) {
+  it('REG-WASM-KEEP-MODULE: recovery reuses a streamed module after ' + count + ' traps', async t => {
+    const { bridge, loader } = await recoveryFixture(t);
+    productionHttpLocation(t, bridge);
+    globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+    t.mock.method(globalThis, 'fetch', async () => productionResponse());
+    const original = await bridge.preloadHexEngineWasm();
+    assert.ok(original);
+    const module = getHexEngineWasmModule();
+    for (let i = 0; i < count; ++i) {
+      assert.ok(getHexEngineExports());
+      loader.invalidateHexEngineInstanceOnTrap();
+    }
+    if (count === 8) assert.equal(bridgeGetLastError().name, 'WasmTrapRecoveryExhausted');
+    bridge.recoverHexEngineAfterTrap();
+    const fresh = await bridgeInitAsync();
+    assert.ok(fresh && fresh !== original);
+    assert.ok(getHexEngineWasmModule() === module);
+    assert.equal(bridgeGetStatus().source, 'streaming-fetch');
+    assert.equal(bridgeGetLastError(), null);
+  });
+}
+
+it('REG-WASM-RECOVERY-STATUS: direct recovery inside onDegraded clears the obsolete bridge diagnostic', async t => {
+  const { recover } = await recoveryFixture(t);
+  let called = 0;
+  assert.equal(await bridgeInitAsync({
+    get _engine() { throw new Error('obsolete config'); },
+    onDegraded() { ++called; recover(); },
+  }), null);
+  assert.equal(called, 1);
+  assert.equal(bridgeGetLastError(), null);
+  assert.equal(bridgeGetStatus().failed, false);
+  assert.equal(bridgeGetStatus().error, null);
+});
+
+it('REG-WASM-DIRECT-FIRST: a bridge compile rejection also lets pending preload use its URL', async t => {
+  const { bridge } = await recoveryFixture(t);
+  productionHttpLocation(t, bridge);
+  globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => productionResponse());
+  const direct = bridgeInitAsync();
+  const preload = bridge.preloadHexEngineWasm('good.wasm');
+  assert.equal(await direct, null);
+  assert.ok(await preload);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(bridgeGetStatus().source, 'streaming-fetch');
+  assert.equal(bridgeGetLastError(), null);
+});

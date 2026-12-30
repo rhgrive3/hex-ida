@@ -44,11 +44,13 @@ export function createPrivateEngine(module) {
 // error used to evict a healthy engine, while a reset trap was invisible.
 // The loader already observes trap notifications. Remember the retired
 // exports so finally blocks and multi-phase calls never re-enter them.
-export function recordBridgeFailure(ex, reason, error) {
+export function recordBridgeFailure(ex, reason, error, resolvedMemory = undefined) {
   // A constructor can trap before exports exist. Likewise, a duplicate
   // report for retired exports must never evict their replacement.
   const trapped = claimWasmTrap(error) && !!ex && !isRetiredEngine(ex);
-  const trapMemory = trapped ? retireEngine(ex) : null;
+  // REG-WASM-VERIFIER-MEMORY (tests/audit-9993-batch-report.test.mjs):
+  // an ABI trap must retire the checked memory without a second getter call.
+  const trapMemory = trapped ? retireEngine(ex, resolvedMemory) : null;
   recordFallback(reason, { isWasmTrap: !!trapMemory && !privateEngines.has(ex), trapMemory });
 }
 export function resetScratchSafe(ex, domain) {

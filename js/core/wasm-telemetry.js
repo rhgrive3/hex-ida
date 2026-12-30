@@ -19,7 +19,12 @@ export function isRetiredEngine(ex) {
   // REG-EMU-SCRATCH-BOUNDS (tests/wasm-loader-dedup-and-async.test.mjs):
   // reject oversized input without invoking an injected memory getter.
   // WASM exports and their spread copies expose memory as an own value.
-  const memory = Object.getOwnPropertyDescriptor(ex, 'memory')?.value ?? ex;
+  return isRetiredWasmMemory(Object.getOwnPropertyDescriptor(ex, 'memory')?.value ?? ex);
+}
+// REG-WASM-VERIFIER-MEMORY (tests/audit-9993-batch-report.test.mjs):
+// a fresh accessor wrapper has no own memory value. Once admitted, check
+// its resolved memory directly, including legacy direct invalidations.
+export function isRetiredWasmMemory(memory) {
   if (retired.has(memory)) return true;
   if (legacyMemories.has(memory) && legacyOwner()?.memory !== memory) {
     retired.add(memory);
@@ -27,9 +32,9 @@ export function isRetiredEngine(ex) {
   }
   return false;
 }
-export function retireEngine(ex) {
+export function retireEngine(ex, resolvedMemory = undefined) {
   if (!ex || retired.has(ex)) return;
-  const memory = ex.memory;
+  const memory = resolvedMemory ?? ex.memory;
   retired.add(ex);
   if (memory && typeof memory === 'object') retired.add(memory);
   return memory;
