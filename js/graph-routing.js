@@ -42,11 +42,42 @@ function rankingEdges(nodes, edges, byId) {
   // Nothing is above the entry, not even unreachable code that jumps to it.
   const inner = edges.filter((e) => byId.has(e.from) && byId.has(e.to) && e.from !== e.to && e.to !== entry);
   const reached = new Set(inner.filter((e) => e.kind !== 'back').map((e) => e.to));
+  const skipped = new Map();
   for (const e of inner) {
     // A backward jump can also be the only way into a block. It then places
     // the block. A call graph has no entry, and keeps its tags as they are.
-    if (e.kind === 'back' && (entry === undefined || reached.has(e.to))) continue;
+    if (e.kind === 'back' && (entry === undefined || reached.has(e.to))) {
+      if (entry !== undefined) {
+        if (!skipped.has(e.from)) skipped.set(e.from, []);
+        skipped.get(e.from).push(e.to);
+      }
+      continue;
+    }
     succ.get(e.from).push(e.to);
+  }
+  // A non-back predecessor in a different (or cyclic) component may not
+  // actually connect it to the entry. Keep the already chosen layout edges
+  // and admit an omitted tagged edge only when it reaches an otherwise
+  // unplaced part of the entry's graph. The rendered edge list is unchanged.
+  if (entry !== undefined && skipped.size) {
+    const placed = new Set([entry]), queue = [entry];
+    let expanded = 0;
+    const admit = (to) => { placed.add(to); queue.push(to); };
+    const expand = () => {
+      while (expanded < queue.length) {
+        for (const to of succ.get(queue[expanded++])) if (!placed.has(to)) admit(to);
+      }
+    };
+    expand();
+    for (let i = 0; i < queue.length; i++) {
+      const from = queue[i];
+      for (const to of skipped.get(from) || []) {
+        if (placed.has(to)) continue;
+        succ.get(from).push(to);
+        admit(to);
+        expand();
+      }
+    }
   }
   const open = new Set(), done = new Set();
   for (const root of entry === undefined ? nodes.map((n) => n.id) : [entry, ...nodes.map((n) => n.id)]) {

@@ -72,3 +72,24 @@ test('ordinary graphs keep their rows', () => {
   const loose = layout(['a', 'b', 'x', 'y'], [['a', 'b'], ['x', 'y'], ['y', 'x']]);
   assert.deepEqual(['a', 'b', 'x', 'y'].map(loose.at), [0, 1, 0, 1], 'an unreachable loop still gets rows');
 });
+
+
+test('a tagged bridge to a later visual group does not strand its nodes on the first row', () => {
+  const ids = ['start', 'left', 'right', 'third', 'fourth'];
+  const g = layout(ids, [
+    ['start', 'left', 'back'], ['left', 'right'], ['right', 'left'],
+    ['right', 'third', 'back'], ['third', 'fourth'], ['fourth', 'third'],
+  ]);
+  assert.deepEqual(ids.map(g.at), [0, 1, 2, 3, 4]);
+  assert.deepEqual(g.rows.get(0), ['start']);
+  assert.equal(routeEdges(g.edges, g).length, g.edges.length);
+});
+
+test('an unnecessary tagged edge leaves already connected visual rows unchanged', () => {
+  const ids = ['start', 'left', 'right', 'finish'];
+  const forward = [['start', 'left'], ['start', 'right'], ['left', 'finish'], ['right', 'finish']];
+  const g = layout(ids, [...forward, ['left', 'right', 'back']]);
+  assert.deepEqual(ids.map(g.at), ids.map(layout(ids, forward).at));
+  assert.deepEqual(g.rows.get(0), ['start']);
+  assert.equal(routeEdges(g.edges, g).length, g.edges.length);
+});
