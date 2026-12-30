@@ -1545,11 +1545,10 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
                        (x0_void_only || f.x0_ret == 2u || x0_mixed_nonret);
     const bool v0_poisoned = (f.v0_ret & 4u) != 0u;
     const bool v0_void_only = (f.v0_ret == 1u || f.v0_ret == 8u || f.v0_ret == 9u);
-    const bool v0_mixed_nonret = !out[i].stack && ((f.v0_ret & ~11u) == 0u) && (f.v0_ret != 0u);
     const bool v0_scalar_ret = !v0_poisoned &&
                                (f.v0_ret == 2u || (!out[i].stack && f.v0_ret == 3u && vec_mask != 0u)) &&
                                (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u);
-    const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret || v0_mixed_nonret));
+    const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret));
     const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) ||
                          (f.sp_exit == kNoExit && f.x0_ret == 0u);
     if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&

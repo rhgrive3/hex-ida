@@ -803,7 +803,7 @@ static void test_proven_gp_contract() {
     CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, &kVa, 1u, &out, nullptr, 0u, &missing, known, 1u) == HEX_OK);
     CHECK(missing == 0u);
     CHECK(!out.proven_gp_returns_x0);
-    CHECK(!out.proven_gp_contract);
+    CHECK(out.proven_gp_contract && out.proven_gp_argc == 1u);
   }
   // Positive & Negative: Display-only pure leaf X8 sret contract (W11-4A + W11-4B guards)
   {
