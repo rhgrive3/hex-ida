@@ -1333,6 +1333,85 @@ static void test_post_index_writeback_and_named_noreturn() {
   }
 }
 
+static void test_pac_hint_effects_and_bcond_tail_contract() {
+  // Positive: PACIASP/AUTIASP/PACIBSP/AUTIBSP/PACIAZ/AUTIAZ/PACIBZ/AUTIBZ/XPACLRI
+  // operate on X30 only (never X16/X17).
+  const uint32_t x30_only[] = {
+      0xD503231Fu, // paciaz
+      0xD503233Fu, // paciasp
+      0xD503235Fu, // pacibz
+      0xD503237Fu, // pacibsp
+      0xD503239Fu, // autiaz
+      0xD50323BFu, // autiasp
+      0xD50323DFu, // autibz
+      0xD50323FFu, // autibsp
+      0xD50320FFu, // xpaclri
+  };
+  for (uint32_t w : x30_only) {
+    DecInsn d{};
+    CHECK(decode_arm64_for_lifting(w, 0x1000u, 0x1000u, 1u, &d));
+    const Arm64RegEffects e = arm64_reg_effects(w, d);
+    CHECK(e.reads == (1ULL << 30u));
+    CHECK(e.may_write == (1ULL << 30u));
+  }
+  // Negative/soundness: PACIA1716/PACIB1716/AUTIA1716/AUTIB1716 still read X16|X17
+  // and may_write X17.
+  const uint32_t x1716[] = {
+      0xD503211Fu, // pacia1716
+      0xD503215Fu, // pacib1716
+      0xD503219Fu, // autia1716
+      0xD50321DFu, // autib1716
+  };
+  for (uint32_t w : x1716) {
+    DecInsn d{};
+    CHECK(decode_arm64_for_lifting(w, 0x1000u, 0x1000u, 1u, &d));
+    const Arm64RegEffects e = arm64_reg_effects(w, d);
+    CHECK(e.reads == ((1ULL << 16u) | (1ULL << 17u)));
+    CHECK(e.may_write == (1ULL << 17u));
+  }
+  // Positive: out-of-function B.cond tailcall to a PACIASP..AUTIASP pure leaf
+  // gets a proven GP contract (previously poisoned by fake X16|X17 reads).
+  constexpr uint64_t kBase = 0x100000000ull;
+  constexpr uint64_t kLeaf = 0x100000100ull;
+  constexpr uint64_t kBadLeaf = 0x100000200ull;
+  const uint32_t caller[] = {
+      0xF100041Fu, // cmp x0, #1
+      0x540007E1u, // b.ne +0xfc -> kLeaf (0x100000100)
+      0xD2800000u, // mov x0, #0
+      0xD65F03C0u, // ret
+  };
+  const uint32_t leaf[] = {
+      0xD503233Fu, // paciasp
+      0x8B010000u, // add x0, x0, x1
+      0xD50323BFu, // autiasp
+      0xD65F03C0u, // ret
+  };
+  const uint32_t bad_leaf[] = {
+      0xD503211Fu, // pacia1716 (reads X16/X17)
+      0x8B010000u, // add x0, x0, x1
+      0xD65F03C0u, // ret
+  };
+  uint64_t targets[4]{};
+  const uint32_t nt = collect_arm64_direct_targets(caller, 4u, kBase, targets, 4u);
+  CHECK(nt == 1u);
+  CHECK(targets[0] == kLeaf);
+  const Arm64CodeRegion regions[] = {
+      {kLeaf, leaf, 4u},
+      {kBadLeaf, bad_leaf, 3u},
+  };
+  const uint64_t query[2] = {kLeaf, kBadLeaf};
+  Arm64CalleeReads reads[2]{};
+  std::vector<uint8_t> buf(4u * 1024u * 1024u);
+  hex::Arena arena;
+  arena.init_fixed(buf.data(), buf.size());
+  CHECK(analyze_arm64_callee_reads(arena, regions, 2u, query, 2u, reads, nullptr, 0u, nullptr) == HEX_OK);
+  CHECK(reads[0].proven_gp_contract);
+  CHECK(reads[0].proven_gp_argc == 2u);
+  CHECK(reads[0].proven_gp_returns_x0);
+  CHECK(!reads[0].stack);
+  CHECK(!reads[1].proven_gp_contract);
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1354,6 +1433,7 @@ int main() {
   test_noreturn_known_callee_and_trap();
   test_x0_ret_lattice_propagation();
   test_post_index_writeback_and_named_noreturn();
+  test_pac_hint_effects_and_bcond_tail_contract();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

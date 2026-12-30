@@ -1152,9 +1152,22 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
       return e;
     case DEC_PAC:
       if ((w & 0xFFFFF01Fu) == 0xD503201Fu) {
-        // Hint forms work on X30 or X17 with SP, XZR or X16.
-        e.reads = gp(16u) | gp(17u) | gp(30u);
-        e.may_write = gp(17u) | gp(30u);
+        // Hint-space PAC encodings (ARM DDI 0487, System Hint instructions):
+        // - CRm=3 (PACIAZ/PACIASP/PACIBZ/PACIBSP/AUTIAZ/AUTIASP/AUTIBZ/AUTIBSP)
+        //   and XPACLRI (0xD50320FF) operate on X30 (with SP/XZR), never X16/X17.
+        // - CRm=1 (PACIA1716/PACIB1716/AUTIA1716/AUTIB1716) operate on X17 using X16.
+        const uint32_t crm = (w >> 8u) & 0xFu;
+        const uint32_t op2 = (w >> 5u) & 0x7u;
+        if (crm == 3u || (crm == 0u && op2 == 7u)) {
+          e.reads = gp(30u);
+          e.may_write = gp(30u);
+        } else if (crm == 1u) {
+          e.reads = gp(16u) | gp(17u);
+          e.may_write = gp(17u);
+        } else {
+          e.reads = gp(16u) | gp(17u) | gp(30u);
+          e.may_write = gp(17u) | gp(30u);
+        }
         return e;
       }
       // DEC-R9-001: PACGA X2,X3,X4 (0x9ac43062) defines X2 without
