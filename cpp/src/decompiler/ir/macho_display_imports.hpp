@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hex_core/hex_core.hpp>
+#include "decompiler/known_call_sigs_table.hpp"
 #include "ir_objc_swift.hpp"
 #include "arm64_decode.hpp"
 
@@ -13,7 +14,17 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false, plain_nullary = false; };
+  struct Row {
+    uint64_t target;
+    uint32_t offset, length;
+    const char* selector;
+    char format_arg;
+    uint64_t veneer = 0;
+    uint8_t class_argc = 0, instance_argc = 0;
+    bool strong_objc = false, plain_nullary = false;
+    uint8_t objc_ret_kind = 0, objc_proto_flags = 0;
+    uint8_t objc_arg_kinds[5]{};
+  };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
@@ -97,6 +108,8 @@ class MachoDisplayImports {
       rows[i].format_arg = 0;
       rows[i].class_argc = rows[i].instance_argc = 0;
       rows[i].strong_objc = rows[i].plain_nullary = false;
+      rows[i].objc_ret_kind = rows[i].objc_proto_flags = 0;
+      for (uint8_t& k : rows[i].objc_arg_kinds) k = 0;
       if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
           !stub(rows[i].veneer)) rows[i].veneer = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
@@ -157,18 +170,34 @@ class MachoDisplayImports {
   // id result, an unverified ARC name or a partial set of BL sites.
   void instance_methods(Row* rows, uint32_t count, Caller c, const bool* trusted) const {
     if (count > batch || !c.words || !c.count || c.count > 256) return;
+    struct Rule { const char* sel; uint8_t argc; uint32_t req_args; const char* factory; uint8_t factory_argc; };
+    static constexpr Rule rules[] = {
+      {"addObject:", 3, 4u, "arrayWithCapacity:", 3},
+      {"addObject:", 3, 4u, "array", 2},
+      {"setObject:forKey:", 4, 12u, "dictionaryWithCapacity:", 3},
+      {"setObject:forKey:", 4, 12u, "dictionary", 2},
+      {"setObject:forKeyedSubscript:", 4, 12u, "dictionaryWithCapacity:", 3},
+      {"setObject:forKeyedSubscript:", 4, 12u, "dictionary", 2},
+      {"removeObjectForKey:", 3, 4u, "dictionaryWithCapacity:", 3},
+      {"removeObjectForKey:", 3, 4u, "dictionary", 2},
+      {"postNotificationName:object:userInfo:", 5, 28u, "defaultCenter", 2},
+    };
     for (uint32_t i = 0; i < count; ++i) {
       auto& row = rows[i];
       if (!trusted[i] || !row.selector || !row.strong_objc) continue;
       const StringView sel(row.selector, row.length);
-      const bool array = sel == "addObject:";
-      if (!array && sel != "postNotificationName:object:userInfo:") continue;
-      const auto factory = array ? "arrayWithCapacity:" : "defaultCenter";
-      for (uint32_t f = 0; f < count; ++f) {
-        if (!trusted[f] || !rows[f].selector || !rows[f].strong_objc || rows[f].class_argc != (array ? 3 : 2) ||
-            StringView(rows[f].selector, rows[f].length) != StringView(factory)) continue;
-        if (instance_receiver(rows, count, trusted, c, f, i, array ? 4u : 28u))
-          row.instance_argc = array ? 3 : 5;
+      for (const auto& rule : rules) {
+        if (sel != rule.sel) continue;
+        for (uint32_t f = 0; f < count; ++f) {
+          if (!trusted[f] || !rows[f].selector || !rows[f].strong_objc ||
+              rows[f].class_argc != rule.factory_argc ||
+              StringView(rows[f].selector, rows[f].length) != rule.factory) continue;
+          if (instance_receiver(rows, count, trusted, c, f, i, rule.req_args)) {
+            row.instance_argc = rule.argc;
+            break;
+          }
+        }
+        if (row.instance_argc) break;
       }
     }
   }
@@ -178,7 +207,7 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency, UIKit };
   Library libraries_[254]{};
   bool direct_library_[254]{};
   Range ranges_[Parts]{};
@@ -433,6 +462,7 @@ class MachoDisplayImports {
         if (lib == "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") libraries_[ordinal] = CoreFoundation;
         if (lib == "/System/Library/Frameworks/QuartzCore.framework/QuartzCore") libraries_[ordinal] = QuartzCore;
         if (lib == "/System/Library/Frameworks/Security.framework/Security") libraries_[ordinal] = Security;
+        if (lib == "/System/Library/Frameworks/UIKit.framework/UIKit") libraries_[ordinal] = UIKit;
       }
     }
     if (off != end || !stubs_ || !got_ || !link || !ranges_[Fixups].size ||
@@ -830,7 +860,7 @@ class MachoDisplayImports {
   // ones, before relying on either of the first two instructions. This
   // proves only the receiver of a nullary SDK send, never a later use.
   static constexpr uint32_t factory_words = 1024;
-  static uint64_t adjacent_factory(Caller c, uint64_t target) {
+  static uint64_t adjacent_factory(Caller c, uint64_t target, bool allow_arg_setup = false) {
     if (c.count > factory_words) return 0;
     constexpr uint8_t entry = 1, send = 2;
     uint8_t marks[factory_words]{};
@@ -849,21 +879,44 @@ class MachoDisplayImports {
       if (d.kind != DEC_BL && d.kind != DEC_B && d.kind != DEC_B_TAIL && d.kind != DEC_B_COND &&
           d.kind != DEC_CBZ && d.kind != DEC_CBNZ && d.kind != DEC_TBZ && d.kind != DEC_TBNZ) return 0;
       if (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc) return 0;
-      if (d.kind == DEC_BL) {
-        if (d.target_idx != kInvalidTargetIdx) return 0;
+      if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
+        if (d.kind == DEC_BL && d.target_idx != kInvalidTargetIdx) return 0;
         if (d.target_addr == target) marks[i] |= send;
+        else if (d.kind == DEC_B_TAIL && d.target_idx < c.count) marks[d.target_idx] |= entry;
       } else if (d.target_addr == target) return 0;
       else if (d.target_idx < c.count) marks[d.target_idx] |= entry;
-      else if (d.kind != DEC_B_TAIL) return 0;
+      else return 0;
     }
+    const auto is_arg_setup = [&](uint32_t w, uint64_t pc) {
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return false;
+      // Only allow pure register/immediate writes to X2..X4 (or W2..W4)
+      // that cannot touch X0, X1, SP, memory, flags, or control flow.
+      if (d.rd >= 2 && d.rd <= 4) {
+        if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) return true; // MOV Xd/Wd, Xm/Wm
+        if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN) return true;
+        if (d.kind == DEC_ADD_IMM || d.kind == DEC_ADRP) return true;
+      }
+      return false;
+    };
     uint64_t common = 0;
     for (uint32_t i = 0; i < c.count; ++i) {
       if (!(marks[i] & send)) continue;
-      if (i < 2 || ((marks[i] | marks[i-1]) & entry)) return 0;
-      const auto pc = c.base + 4 * (i-2);
-      const auto load = c.words[i-1];
+      if (i < 2 || (marks[i] & entry)) return 0;
+      uint32_t ldr_idx = i - 1;
+      uint32_t skipped = 0;
+      while (allow_arg_setup && skipped < 2 && ldr_idx >= 1 &&
+             (c.words[ldr_idx] & 0xffc0001fu) != 0xf9400000u) {
+        if (marks[ldr_idx] & entry) return 0;
+        if (!is_arg_setup(c.words[ldr_idx], c.base + 4 * ldr_idx)) return 0;
+        --ldr_idx;
+        ++skipped;
+      }
+      if (ldr_idx < 1 || (marks[ldr_idx] & entry)) return 0;
+      const auto pc = c.base + 4 * (ldr_idx - 1);
+      const auto load = c.words[ldr_idx];
       DecInsn page{};
-      if (!decode_arm64_word(c.words[i-2], pc, c.base, c.count, &page) ||
+      if (!decode_arm64_word(c.words[ldr_idx - 1], pc, c.base, c.count, &page) ||
           page.kind != DEC_ADRP || page.rd >= 31 ||
           (load & 0xffc003ffu) != (0xf9400000u | (uint32_t(page.rd) << 5))) return 0;
       if (page.imm_s < 0 ? page.target_addr > (pc & ~4095ull) : page.target_addr < (pc & ~4095ull)) return 0;
@@ -877,16 +930,17 @@ class MachoDisplayImports {
   }
 
   // REG-OBJC-SDK-CLASS (test_objc_dispatch_display_native): a target-wide signature
-  // is valid only if every direct BL uses the same classref. For example,
+  // is valid only if every direct BL / tail B uses the same classref. For example,
   // two arrayWithCapacity: sends can reload X0 from the page held in X23.
   // A CBZ into the second setup, a different slot, an unmodeled write or
   // an indirect edge must not inherit the first send's declaration.
-  static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc) {
+  static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc, uint32_t gp_required = UINT32_MAX) {
     constexpr uint32_t max_words = 256;
-    if (c.count > max_words) return 0;
+    if (c.count > max_words || argc < 2 || argc > 5) return 0;
     uint64_t pages[31]{}, receiver = 0, common = 0;
     uint32_t args = 0;
     bool entry[max_words]{};
+    const uint32_t required = gp_required == UINT32_MAX ? (1u << (argc - 2)) - 1u : gp_required;
     for (uint32_t i = 0; i < c.count; ++i) {
       const auto pc = c.base + 4 * i;
       const auto w = c.words[i];
@@ -902,11 +956,17 @@ class MachoDisplayImports {
         continue;
       }
       if (d.kind == DEC_RET) return i + 1 == c.count && d.rn == 30 ? common : 0;
-      if (d.kind == DEC_BL) {
+      if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
         if (d.target_idx != kInvalidTargetIdx || (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
         if (d.target_addr == target) {
-          if (!receiver || (common && receiver != common) || args != (1u << (argc - 2)) - 1) return 0;
+          if (!receiver || (common && receiver != common) || (args & required) != required) return 0;
           common = receiver;
+        }
+        if (d.kind == DEC_B_TAIL) {
+          if (i + 1 == c.count) return common;
+          for (auto& p : pages) p = 0;
+          receiver = args = 0;
+          continue;
         }
         for (uint32_t r = 0; r < 19; ++r) pages[r] = 0;
         pages[30] = 0;
@@ -925,7 +985,7 @@ class MachoDisplayImports {
       if (d.rd >= 31) return 0;
       uint64_t page = 0;
       if (d.rd == 0) receiver = 0;
-      if (d.rd == 2 || d.rd == 3) args &= ~(1u << (d.rd - 2));
+      if (d.rd >= 2 && d.rd <= 4) args &= ~(1u << (d.rd - 2));
       if (d.kind == DEC_ADRP) {
         if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return 0;
         page = d.target_addr;
@@ -935,10 +995,10 @@ class MachoDisplayImports {
           if (pages[d.rn] > UINT64_MAX - delta) return 0;
           receiver = pages[d.rn] + delta;
         }
-      } else if ((w & 0xffe0ffe0u) == 0xaa0003e0u) { // MOV Xd,Xm
-        if (argc == 4 && (d.rd == 2 || d.rd == 3)) args |= 1u << (d.rd - 2);
-      } else if (d.kind == DEC_MOVZ) {
-        if (argc == 3 && d.rd == 2) args |= 1;
+      } else if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) { // MOV Xd/Wd, Xm/Wm
+        if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
+      } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN) {
+        if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
       } else if (d.kind != DEC_ADD_IMM && d.kind != DEC_FP_FROM_SP) return 0;
       pages[d.rd] = page;
     }
@@ -1163,10 +1223,10 @@ class MachoDisplayImports {
     return text(p.at(type, 8), 8) == "@16@0:8";
   }
 
-  // REG-OBJC-SDK-CLASS: iOS Foundation NSArray.h, NSDictionary.h and
-  // NSNotification.h declare these object-returning class methods.
-  // Check a strong class bind independently of the selector and dispatch
-  // binds. Use its declaration only, never replace the mutable X0 load.
+  // REG-OBJC-SDK-CLASS: official Apple SDK headers declare these fixed-ABI,
+  // non-variadic, non-struct-by-value class methods. Check a strong class
+  // bind independently of the selector and dispatch binds. Use its
+  // declaration only, never replace the mutable X0 load.
   uint32_t class_methods(Row* rows, uint32_t count, Caller c, const Chain& info,
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
@@ -1177,27 +1237,211 @@ class MachoDisplayImports {
     const auto code = 4 * c.count;
     if (classes_.size > 65536 || code + skip + classes_.size > limit) return 0;
     const auto size = code + skip + classes_.size;
+
+    using namespace hex_known_sigs;
+    struct SdkClassMethod {
+      Library lib;
+      const char* owner;
+      const char* sel;
+      uint8_t argc;
+      uint8_t ret_kind;
+      uint8_t proto_flags;
+      uint8_t a2, a3, a4;
+    };
+    static constexpr SdkClassMethod sdk_table[] = {
+      // CoreFoundation — NSArray / NSMutableArray
+      {CoreFoundation, "_OBJC_CLASS_$_NSArray", "array", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSArray", "arrayWithObject:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSArray", "arrayWithArray:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSArray", "arrayWithObjects:count:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableArray", "array", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableArray", "arrayWithCapacity:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableArray", "arrayWithObject:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableArray", "arrayWithArray:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableArray", "arrayWithObjects:count:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      // CoreFoundation — NSDictionary / NSMutableDictionary
+      {CoreFoundation, "_OBJC_CLASS_$_NSDictionary", "dictionary", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDictionary", "dictionaryWithObject:forKey:", 4, RET_PTR, 0, PK_PTR, PK_PTR, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDictionary", "dictionaryWithObjects:forKeys:", 4, RET_PTR, 0, PK_PTR, PK_PTR, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDictionary", "dictionaryWithDictionary:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDictionary", "dictionaryWithObjects:forKeys:count:", 5, RET_PTR, 0, PK_PTR, PK_PTR, PK_SIZE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableDictionary", "dictionary", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableDictionary", "dictionaryWithCapacity:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableDictionary", "dictionaryWithObject:forKey:", 4, RET_PTR, 0, PK_PTR, PK_PTR, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableDictionary", "dictionaryWithObjects:forKeys:", 4, RET_PTR, 0, PK_PTR, PK_PTR, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableDictionary", "dictionaryWithDictionary:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableDictionary", "dictionaryWithObjects:forKeys:count:", 5, RET_PTR, 0, PK_PTR, PK_PTR, PK_SIZE},
+      // CoreFoundation — NSSet / NSMutableSet
+      {CoreFoundation, "_OBJC_CLASS_$_NSSet", "set", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSSet", "setWithObject:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSSet", "setWithArray:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSSet", "setWithSet:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSSet", "setWithObjects:count:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableSet", "set", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableSet", "setWithCapacity:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableSet", "setWithObject:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableSet", "setWithArray:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableSet", "setWithSet:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableSet", "setWithObjects:count:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      // CoreFoundation — NSData / NSMutableData
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "data", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "dataWithBytes:length:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "dataWithBytesNoCopy:length:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "dataWithBytesNoCopy:length:freeWhenDone:", 5, RET_PTR, 0, PK_PTR, PK_SIZE, PK_INT},
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "dataWithData:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "dataWithContentsOfFile:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSData", "dataWithContentsOfURL:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableData", "data", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableData", "dataWithCapacity:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableData", "dataWithLength:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableData", "dataWithBytes:length:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSMutableData", "dataWithData:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      // CoreFoundation — NSDate / NSURL / NSLocale / NSTimeZone / NSUserDefaults / NSRunLoop
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "date", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "now", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "distantPast", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "distantFuture", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "dateWithTimeIntervalSince1970:", 3, RET_PTR, 0, PK_DOUBLE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "dateWithTimeIntervalSinceNow:", 3, RET_PTR, 0, PK_DOUBLE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "dateWithTimeIntervalSinceReferenceDate:", 3, RET_PTR, 0, PK_DOUBLE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSDate", "timeIntervalSinceReferenceDate", 2, RET_DOUBLE, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSURL", "URLWithString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSURL", "URLWithString:relativeToURL:", 4, RET_PTR, 0, PK_PTR, PK_PTR, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSURL", "fileURLWithPath:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSURL", "fileURLWithPath:isDirectory:", 4, RET_PTR, 0, PK_PTR, PK_INT, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSLocale", "currentLocale", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSLocale", "systemLocale", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSLocale", "autoupdatingCurrentLocale", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSLocale", "preferredLanguages", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSLocale", "availableLocaleIdentifiers", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSLocale", "localeWithLocaleIdentifier:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSTimeZone", "localTimeZone", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSTimeZone", "systemTimeZone", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSTimeZone", "defaultTimeZone", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSTimeZone", "knownTimeZoneNames", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSTimeZone", "timeZoneWithName:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSTimeZone", "timeZoneForSecondsFromGMT:", 3, RET_PTR, 0, PK_LONG, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSUserDefaults", "standardUserDefaults", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSRunLoop", "currentRunLoop", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {CoreFoundation, "_OBJC_CLASS_$_NSRunLoop", "mainRunLoop", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      // Foundation — NSNumber
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithBool:", 3, RET_PTR, 0, PK_INT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithChar:", 3, RET_PTR, 0, PK_INT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithUnsignedChar:", 3, RET_PTR, 0, PK_UINT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithShort:", 3, RET_PTR, 0, PK_INT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithUnsignedShort:", 3, RET_PTR, 0, PK_UINT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithInt:", 3, RET_PTR, 0, PK_INT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithUnsignedInt:", 3, RET_PTR, 0, PK_UINT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithLong:", 3, RET_PTR, 0, PK_LONG, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithUnsignedLong:", 3, RET_PTR, 0, PK_UINT64, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithLongLong:", 3, RET_PTR, 0, PK_LONG, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithUnsignedLongLong:", 3, RET_PTR, 0, PK_UINT64, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithInteger:", 3, RET_PTR, 0, PK_LONG, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithUnsignedInteger:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithFloat:", 3, RET_PTR, 0, PK_FLOAT, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSNumber", "numberWithDouble:", 3, RET_PTR, 0, PK_DOUBLE, PK_NONE, PK_NONE},
+      // Foundation — NSString / NSMutableString (no variadic stringWithFormat:)
+      {Foundation, "_OBJC_CLASS_$_NSString", "string", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSString", "stringWithUTF8String:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSString", "stringWithString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSString", "stringWithCString:encoding:", 4, RET_PTR, 0, PK_PTR, PK_SIZE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSString", "stringWithContentsOfFile:encoding:error:", 5, RET_PTR, 0, PK_PTR, PK_SIZE, PK_PTR},
+      {Foundation, "_OBJC_CLASS_$_NSString", "stringWithContentsOfURL:encoding:error:", 5, RET_PTR, 0, PK_PTR, PK_SIZE, PK_PTR},
+      {Foundation, "_OBJC_CLASS_$_NSMutableString", "string", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSMutableString", "stringWithCapacity:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSMutableString", "stringWithUTF8String:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSMutableString", "stringWithString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      // Foundation — NSError / NSBundle / NSFileManager / NSProcessInfo / NSThread / NSOperationQueue
+      {Foundation, "_OBJC_CLASS_$_NSError", "errorWithDomain:code:userInfo:", 5, RET_PTR, 0, PK_PTR, PK_LONG, PK_PTR},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "mainBundle", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "allBundles", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "allFrameworks", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "bundleWithPath:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "bundleWithURL:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "bundleWithIdentifier:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSBundle", "bundleForClass:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSFileManager", "defaultManager", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSProcessInfo", "processInfo", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSThread", "currentThread", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSThread", "mainThread", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSThread", "isMainThread", 2, RET_UINT, 8u, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSThread", "sleepForTimeInterval:", 3, RET_VOID, 0, PK_DOUBLE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSThread", "callStackSymbols", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSOperationQueue", "mainQueue", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSOperationQueue", "currentQueue", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      // Foundation — NSNotificationCenter / NSJSONSerialization / NSCharacterSet / NSUUID
+      {Foundation, "_OBJC_CLASS_$_NSNotificationCenter", "defaultCenter", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSJSONSerialization", "dataWithJSONObject:options:error:", 5, RET_PTR, 0, PK_PTR, PK_SIZE, PK_PTR},
+      {Foundation, "_OBJC_CLASS_$_NSJSONSerialization", "JSONObjectWithData:options:error:", 5, RET_PTR, 0, PK_PTR, PK_SIZE, PK_PTR},
+      {Foundation, "_OBJC_CLASS_$_NSJSONSerialization", "isValidJSONObject:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "whitespaceCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "whitespaceAndNewlineCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "newlineCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "decimalDigitCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "letterCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "alphanumericCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "URLQueryAllowedCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "URLPathAllowedCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "URLHostAllowedCharacterSet", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSCharacterSet", "characterSetWithCharactersInString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSUUID", "UUID", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      // UIKit — UIDevice / UIApplication / UIScreen / UIColor / UIImage
+      {UIKit, "_OBJC_CLASS_$_UIDevice", "currentDevice", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIApplication", "sharedApplication", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIScreen", "mainScreen", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIScreen", "screens", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "clearColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "blackColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "whiteColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "redColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "greenColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "blueColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "grayColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "lightGrayColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "darkGrayColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "yellowColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "orangeColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "purpleColor", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIColor", "colorWithWhite:alpha:", 4, RET_PTR, 0, PK_DOUBLE, PK_DOUBLE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIImage", "imageNamed:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIImage", "imageWithData:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIImage", "imageWithData:scale:", 4, RET_PTR, 0, PK_PTR, PK_DOUBLE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIImage", "imageWithContentsOfFile:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {UIKit, "_OBJC_CLASS_$_UIImage", "systemImageNamed:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+    };
+
+    const auto is_fp_pk = [](uint8_t k) { return k == PK_DOUBLE || k == PK_FLOAT; };
+
     uint32_t candidate = count, obj = 0;
     bool requested = false, ambiguous = false;
     for (uint32_t i = 0; i < count; ++i) {
       if (!rows[i].selector) continue;
       const StringView sel(rows[i].selector, rows[i].length);
-      const bool array = sel == "arrayWithCapacity:";
-      const bool dict = sel == "dictionaryWithObjects:forKeys:";
-      const bool empty_array = sel == "array";
-      const bool empty_dict = sel == "dictionary";
-      const bool factory = empty_array || empty_dict || sel == "defaultCenter";
+      bool any_sel = false, any_nullary_sdk = false;
+      uint8_t sel_argc = 0;
+      uint32_t gp_mask = 0;
+      for (const auto& m : sdk_table) {
+        if (sel != m.sel) continue;
+        any_sel = true;
+        if (m.argc == 2) any_nullary_sdk = true;
+        if (!sel_argc) {
+          sel_argc = m.argc;
+          const uint8_t ak[] = {m.a2, m.a3, m.a4};
+          for (uint32_t p = 0; p + 2 < m.argc && p < 3; ++p)
+            if (!is_fp_pk(ak[p])) gp_mask |= 1u << p;
+        }
+      }
       // REG-OBJC-FACTORY-BATCH (sdk_class_methods): +dictionary at
       // 0x1016e4920 is one of 38 direct targets. Once all selector batches
       // are present, the adjacent proof checks the whole caller without
       // indexing the single-batch local method slots or tracking ARC.
-      if (count > batch && !factory) continue;
+      if (count > batch && !any_sel) continue;
       const bool nullary = local_sections() && rows[i].strong_objc && sel.find(':') == StringView::npos;
-      if (!array && !dict && !factory && !nullary) continue;
-      const uint32_t argc = array ? 3 : dict ? 4 : 2;
-      const auto general = count <= batch ? class_receiver(c, rows[i].target, argc) : 0;
+      if (!any_sel && !nullary) continue;
+      const uint32_t argc = sel_argc ? sel_argc : 2u;
+      const auto general = count <= batch ? class_receiver(c, rows[i].target, argc, sel_argc ? gp_mask : 0u) : 0;
       auto slot = general;
-      if (!slot && factory && rows[i].strong_objc) slot = adjacent_factory(c, rows[i].target);
+      if (!slot && any_sel && rows[i].strong_objc) slot = adjacent_factory(c, rows[i].target, sel_argc >= 3);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
       if (extra && !length) {
         extra[0] = {uint32_t(c.base - image_), code};
@@ -1222,17 +1466,23 @@ class MachoDisplayImports {
       const auto* f = part_[Fixups];
       const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
       const auto pos = names_ + (bind >> 9);
-      if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size ||
-          libraries_[ordinal] != (array || empty_array || dict || empty_dict ? CoreFoundation : Foundation)) continue;
+      if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size) continue;
       const auto owner = text(f + pos, ranges_[Fixups].size - pos);
-      // NSDictionary.h declares +dictionary on NSDictionary, inherited
-      // by NSMutableDictionary. Keep the adjacent proof out of ARC tracking.
-      if ((empty_dict && owner == "_OBJC_CLASS_$_NSMutableDictionary") ||
-          ((array || empty_array) && owner == "_OBJC_CLASS_$_NSMutableArray") ||
-          (dict && owner == "_OBJC_CLASS_$_NSDictionary") ||
-          (sel == "defaultCenter" && owner == "_OBJC_CLASS_$_NSNotificationCenter")) {
-        if (general && !empty_dict) rows[i].class_argc = uint8_t(argc);
-        else rows[i].plain_nullary = true;
+      for (const auto& m : sdk_table) {
+        if (libraries_[ordinal] != m.lib || sel != m.sel || owner != m.owner) continue;
+        rows[i].objc_ret_kind = m.ret_kind;
+        rows[i].objc_proto_flags = m.proto_flags;
+        rows[i].objc_arg_kinds[0] = PK_PTR;
+        rows[i].objc_arg_kinds[1] = PK_PTR;
+        rows[i].objc_arg_kinds[2] = m.a2;
+        rows[i].objc_arg_kinds[3] = m.a3;
+        rows[i].objc_arg_kinds[4] = m.a4;
+        // NSDictionary.h declares +dictionary on NSDictionary, inherited
+        // by NSMutableDictionary. Keep the adjacent proof out of ARC tracking.
+        const bool empty_dict_mut = (sel == "dictionary" && owner == "_OBJC_CLASS_$_NSMutableDictionary");
+        if (m.argc == 2 && (!general || empty_dict_mut)) rows[i].plain_nullary = true;
+        else rows[i].class_argc = m.argc;
+        break;
       }
     }
     if (count <= batch && candidate < count && !ambiguous) {

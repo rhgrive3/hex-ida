@@ -932,12 +932,15 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           using namespace hex_known_sigs;
           const auto instance = rows[i].instance_argc;
           const auto argc = instance ? instance : rows[i].class_argc;
-          const uint8_t kinds[] = {PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR};
+          uint8_t default_kinds[] = {PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR};
+          const uint8_t* kinds = (!instance && rows[i].objc_ret_kind) ? rows[i].objc_arg_kinds : default_kinds;
+          const uint8_t ret_kind = instance ? RET_VOID : (rows[i].objc_ret_kind ? rows[i].objc_ret_kind : RET_PTR);
+          const uint8_t pflags = instance ? 0u : rows[i].objc_proto_flags;
           const auto* entry = ctx.lookup_name_entry(va);
-          if (!entry || argc < 2 || argc > sizeof(kinds)) continue;
+          if (!entry || argc < 2 || argc > sizeof(default_kinds)) continue;
           indices[changed] = uint32_t(proto - ctx.call_protos);
           saved[changed++] = *proto;
-          if (ctx.add_call_proto(va, argc, instance ? RET_VOID : RET_PTR, 0, kinds, argc) != HEX_OK) continue;
+          if (ctx.add_call_proto(va, argc, ret_kind, pflags, kinds, argc) != HEX_OK) continue;
           if (!entry->supplies_x1) {
             const auto index = uint32_t(entry - ctx.names);
             named_stubs[named_count++] = index;
@@ -989,7 +992,9 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           if ((rows[i].class_argc == 2 || rows[i].plain_nullary) && rows[i].strong_objc && entry.nullary_selector &&
               (flags & HEX_EMIT_FLAG_FOLD_GLOBALS)) {
             const uint8_t arg = hex_known_sigs::PK_PTR;
-            if (ctx.add_call_proto(va, 1, hex_known_sigs::RET_PTR, 0, &arg, 1) != HEX_OK)
+            const uint8_t ret_kind = rows[i].objc_ret_kind ? rows[i].objc_ret_kind : hex_known_sigs::RET_PTR;
+            const uint8_t pflags = rows[i].objc_ret_kind ? rows[i].objc_proto_flags : 0u;
+            if (ctx.add_call_proto(va, 1, ret_kind, pflags, &arg, 1) != HEX_OK)
               installed = false;
           }
         }

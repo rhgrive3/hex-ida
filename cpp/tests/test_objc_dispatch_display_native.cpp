@@ -109,7 +109,7 @@ void sdk_class_methods() {
       }
       put(0xc06c, 1); put(0xc070, (16u << 9) | 2u | (is("weak") ? 0x100u : 0u));
       const auto strings = instance ? 0xc078u : 0xc074u;
-      text(strings, "_objc_msgSend"); text(strings+16, is("class") ? "_OBJC_CLASS_$_NSArray" : owner);
+      text(strings, "_objc_msgSend"); text(strings+16, is("class") ? (array && !std::strcmp(sel, "array") ? "_OBJC_CLASS_$_NSDate" : "_OBJC_CLASS_$_NSArray") : owner);
       wide(0x4100, 1ull << 63); wide(0x8100, 0x2400 | (is("unchained") ? 0 : 2ull << 51));
       wide(0x8108, (1ull << 63) | (2ull << 51) | 1); wide(0x8110, (1ull << 63) | 1);
       text(0x2400, is("selector") ? "description" : sel);
