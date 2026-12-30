@@ -979,6 +979,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     isCancelled: () => signal?.aborted === true,
   };
   let recordCount = 0;
+  let foreignUnits = 0;
   let complete = true;
   let cancelled = false;
 
@@ -1121,6 +1122,15 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     const unit = { start: unitStart, version, addressSize, offsetSize, abbrevOffset, unitType, strOffsetsBase: null, addrBase: null, littleEndian,
       ...(skeletons ? { split: true } : {}), ...(dwoId != null ? { dwoId } : {}) };
     if (typeSignature != null && !typeUnits.has(typeSignature)) typeUnits.set(typeSignature, unitStart + typeOffset);
+    // REG-DWARF-FOREIGN-SPLIT-UNIT (tests/loader-dwarf-sections.test.mjs): one
+    // `.dwo` can hold units of several builds. A unit no skeleton names is not
+    // read: its types would describe another program and spend the budget.
+    if (skeletons && dwoId != null && !skeletons.has(dwoId)) {
+      foreignUnits += 1;
+      cursor.offset = unitEnd;
+      cursor.limit = info.length;
+      continue;
+    }
     if (skeletons && dwoId != null) unit.addrBase = skeletons.get(dwoId)?.addrBase ?? null;
     let abbrev;
     let duplicateCode = false;
@@ -1184,6 +1194,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
 
     const stack = [];
     let rootDie = null;
+    let foreign = false;
     let unitComplete = true;
     // A structural violation (wrong root tag, extra top-level DIE) fails the
     // unit closed but does not stop the walk: later DIE offsets and their
@@ -1368,6 +1379,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       }
       if (skeletons && unit.dwoId == null && attributes.has(DW_AT.gnu_dwo_id)) {
         unit.dwoId = bigNumeric(attributes.get(DW_AT.gnu_dwo_id).value);
+        if (!skeletons.has(unit.dwoId)) { foreign = true; break; }
         unit.addrBase = skeletons.get(unit.dwoId)?.addrBase ?? null;
       }
       try {
@@ -1513,6 +1525,13 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       if (die.parent != null) dies.get(die.parent)?.children.push(dieOffset);
       if (declaration.hasChildren) stack.push(dieOffset);
     }
+    if (foreign) {
+      // DWARF 4 keeps the id on the root DIE, which is not stored yet.
+      foreignUnits += 1;
+      cursor.offset = unitEnd;
+      cursor.limit = info.length;
+      continue;
+    }
     // A unit whose bytes exactly fill its declared length can still end with a
     // child/sibling chain that was never closed by its terminating null entry;
     // physical truncation and structural truncation are different defects and
@@ -1593,6 +1612,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     }
     die.complete = ownComplete && resolved;
   }
+  if (foreignUnits) dropUnusedTypeUnits(dies, units);
   const root = dies.get(rangeRoot);
   if (root?.childrenComplete && units.length === 1 && !structurallyMalformedUnits.size &&
       !cancelled && cursor.offset === info.length && !signal?.aborted) {
@@ -1614,6 +1634,27 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     }
   };
   return { dies, units, diagnostics, complete, cancelled, rangesOf };
+}
+
+/** Beside foreign units, a type unit counts only when an accepted unit refers to it. */
+function dropUnusedTypeUnits(dies, units) {
+  const isType = (unit) => unit.unitType === DW_UT.type || unit.unitType === DW_UT.split_type;
+  const byUnit = new Map();
+  for (const die of dies.values()) {
+    const list = byUnit.get(die.unit);
+    if (list) list.push(die); else byUnit.set(die.unit, [die]);
+  }
+  const used = new Set(units.filter((unit) => !isType(unit))), queue = [...used];
+  while (queue.length) {
+    for (const die of byUnit.get(queue.pop()) || []) {
+      for (const { form, value } of die.attributes.values()) {
+        const owner = form === DW_FORM.ref_addr && typeof value === 'bigint' ? dies.get(Number(value))?.unit : null;
+        if (owner && !used.has(owner)) { used.add(owner); queue.push(owner); }
+      }
+    }
+  }
+  for (const [offset, die] of dies) if (!used.has(die.unit)) dies.delete(offset);
+  units.splice(0, units.length, ...units.filter((unit) => used.has(unit)));
 }
 
 const MAX_RANGE_ENTRIES = 4096;

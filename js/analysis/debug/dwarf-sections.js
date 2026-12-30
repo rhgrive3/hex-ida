@@ -189,13 +189,17 @@ export function parseDwarfForests({ main, splits = [] }, { endian = 'little', bu
   const skeletons = skeletonFacts(forests[0]);
   if (!skeletons.size) return forests;
   let records = budget.maxRecords - forests[0].dies.size;
+  // Files that turn out to belong to another build spend this instead.
+  let refused = budget.maxRecords;
   for (const split of splits) {
     if (!split?.debug_info) continue;
     for (const unit of packageUnits(split, endian !== 'big')) {
-      if (records <= 0) return forests;
+      if (records <= 0 || refused <= 0) return forests;
       const parsed = parseWithTypes({ ...unit, debug_addr:main.debug_addr }, { endian, budget:{ ...budget, maxRecords:records }, skeletons });
-      records -= parsed.dies.size;
-      if (parsed.units.some((u) => u.dwoId != null && skeletons.has(u.dwoId))) forests.push(parsed);
+      if (parsed.units.some((u) => u.dwoId != null && skeletons.has(u.dwoId))) {
+        records -= parsed.dies.size;
+        forests.push(parsed);
+      } else refused -= parsed.dies.size + 1;
     }
   }
   return forests;

@@ -21,6 +21,8 @@ so armv7a-linux-gnueabihf arm-dw5.so -O1 -g -gdwarf-5
 $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -gdwarf-5 -c mini.cpp -o "$OUT/a64-dw5.o"
 gcc-13 -ffile-prefix-map=$PWD=. -fno-ident -fPIC -O2 -g -gz -gdwarf-5 -c opt.c -o "$OUT/x64-gcc-gz.o"
 $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c nodes.cpp -o "$OUT/nodes.o"
+$CXX --target=i386-linux-gnu -O1 -g -gdwarf-5 -c mini.cpp -o "$OUT/i386-dw5.o"
+$CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c members.cpp -o "$OUT/members.o"
 # Unlinked objects: .eh_frame, constructor slots and thread variables still carry relocations.
 for t in riscv64-linux-gnu i386-linux-gnu; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done
 for t in arm64-apple-macos11 x86_64-apple-macos11; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done

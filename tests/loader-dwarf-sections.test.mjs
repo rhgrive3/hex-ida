@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { analyzedFixture, debugRows } from './helpers/loader-dwarf.mjs';
 import { loaderTruth } from './helpers/loader-truth.mjs';
 import { workerClient } from './helpers/performance-worker.mjs';
-import { extractFunctionPrototypes, parseDebugInfo } from '../js/analysis/debug/dwarf.js';
-import { dwarfSectionKey, prepareDwarfSections } from '../js/analysis/debug/dwarf-sections.js';
+import { DEBUG_DEFAULT_BUDGET, extractFunctionPrototypes, parseDebugInfo } from '../js/analysis/debug/dwarf.js';
+import { dwarfSectionKey, parseDwarfForests, prepareDwarfSections } from '../js/analysis/debug/dwarf-sections.js';
 
 // REG-DWARF-RAW-SECTIONS. One source, five containers: the same facts.
 const signatures = (analysis) => Object.values(analysis.funcPrototypes).map((p) => p.signature).sort();
@@ -30,6 +30,40 @@ test('REG-ELF-COMPRESSED-RELOCS relocations of a compressed section are not rang
   assert.equal(image.warnings.some((w) => /relocation offset/.test(w)), false);
   assert.ok(image.compressedSectionRelocations.length > 20);
 });
+
+test('REG-DWARF-OBJECT32 a 32-bit object keeps the canonical addresses', async () => {
+  const wide = await analyzedFixture('a64-dw5.o'), object = await analyzedFixture('i386-dw5.o');
+  assert.deepEqual(signatures(object.analysis), signatures(wide.analysis));
+  assert.equal(object.signature('_ZN5Shape4areaEi'), 'int area(struct Shape * this, int k)');
+  assert.ok(object.analysis.functionDwarfTypes[String(object.address('_ZN5Shape4areaEi'))]);
+  assert.equal(object.analysis.dwarfGlobals.get(object.address('global_point').toString(16)).name, 'global_point');
+});
+
+// REG-DWARF-FOREIGN-SPLIT-UNIT: a second unit with an id that no skeleton has.
+for (const version of [4, 5]) {
+  test(`split DWARF ${version}: units of another build are neither read nor charged`, async () => {
+    const program = await analyzedFixture(`split${version}.so`), dwo = await analyzedFixture(`split${version}.dwo`);
+    const main = prepareDwarfSections(program.image, debugRows(program.image, program.bytes)).main;
+    const split = prepareDwarfSections(null, debugRows(dwo.image, dwo.bytes)).split;
+    const alone = parseDwarfForests({ main, splits:[split] });
+    const own = alone[1].units.find((unit) => unit.dwoId != null);
+    const id = new Uint8Array(8); new DataView(id.buffer).setBigUint64(0, own.dwoId, true);
+    const foreign = split.debug_info.slice();
+    const at = foreign.findIndex((_, i) => id.every((byte, j) => foreign[i + j] === byte));
+    assert.ok(at > 0);
+    foreign[at] ^= 0xff;
+    const mixedInfo = new Uint8Array(foreign.length * 2);
+    mixedInfo.set(foreign); mixedInfo.set(split.debug_info, foreign.length);
+    const mixed = parseDwarfForests({ main, splits:[{ ...split, debug_info:mixedInfo }] });
+    assert.equal(mixed.length, 2);
+    assert.equal(mixed[1].dies.size, alone[1].dies.size);
+    assert.equal([...mixed[1].dies.keys()].every((offset) => offset >= foreign.length), true);
+    // The refused file came first and used up nothing the right one needs.
+    const budget = { ...DEBUG_DEFAULT_BUDGET, maxRecords:alone[0].dies.size + alone[1].dies.size };
+    const late = parseDwarfForests({ main, splits:[{ ...split, debug_info:foreign }, split] }, { budget });
+    assert.equal(late[1]?.dies.size, alone[1].dies.size);
+  });
+}
 
 async function session(name, run) {
   const client = await workerClient(new URL(`../js/platform/worker.js?dwarf-${name}`, import.meta.url));

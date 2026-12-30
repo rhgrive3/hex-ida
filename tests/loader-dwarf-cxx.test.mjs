@@ -53,3 +53,12 @@ test('a template instance has members although its name is not a C identifier', 
   assert.equal(structName, 'Vec_short_4');
   assert.deepEqual(fields(analysis.dwarfTypes[structName]), ['0 int16_t[4] data', '8 int32_t used']);
 });
+
+test('REG-DWARF-SAME-NAME layouts that differ only in member types or bases stay apart', async () => {
+  const { analysis, address } = await analyzedFixture('members.o');
+  const pointee = (symbol) => analysis.dwarfTypes[Object.values(analysis.functionDwarfTypes[String(address(symbol))].params)[0].structName];
+  assert.equal(pointee('_ZN2ui5firstEPNS_4PairE').fields[0].isPointer, true);
+  assert.equal(pointee('_ZN3net6secondEPNS_4PairE').fields[0].type, 'double');
+  assert.equal(pointee('_ZN1a4leftEPNS_4LeafE').fields[0].inheritedFrom, 'Left');
+  assert.equal(pointee('_ZN1b5rightEPNS_4LeafE').fields[0].inheritedFrom, 'Right');
+});

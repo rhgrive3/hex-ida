@@ -529,8 +529,24 @@ export function extractDwarfStructTypesAndFunctions(parsed, knownShapes = new Ma
   const structNameByOffset = new Map();
   const structDieByName = new Map();
   const engineDieByName = new Map();
+  // What a member's type is, spelled the same by every unit that includes the
+  // header. A base type counts by encoding and size: C says `long int` where
+  // C++ says `long`. A record counts by name, whether declared or complete.
+  const typeShape = (die, depth = 0) => {
+    const type = dwarfTypeTarget(die, dies);
+    if (!type || depth > 8) return '';
+    const name = dwarfAttr(type, DWARF_AT.name);
+    if (type.tag === DWARF_TAG.base_type) return `${dwarfAttr(type, DWARF_AT.encoding)}/${dwarfAttr(type, DWARF_AT.byte_size)}`;
+    if (type.tag === DWARF_TAG.typedef || type.tag === DWARF_TAG.const_type || type.tag === DWARF_TAG.volatile_type) return typeShape(type, depth + 1);
+    if (typeof name === 'string') return scopedLayoutName(type, name, dies) ?? name;
+    const counts = (subrangesByParent.get(type.offset) || []).map((s) => dwarfAttr(s, DWARF_AT.count) ?? dwarfAttr(s, DWARF_AT.upper_bound) ?? '');
+    return `${type.tag}[${counts.join(',')}](${typeShape(type, depth + 1)})`;
+  };
+  const memberShape = (m) => [dwarfAttr(m, DWARF_AT.name), dwarfMemberOffset(m, true), dwarfAttr(m, DWARF_AT.bit_size) ?? '',
+    dwarfAttr(m, DWARF_AT.data_bit_offset) ?? dwarfAttr(m, DWARF_AT.bit_offset) ?? '', typeShape(m)].join('@');
   const layoutShape = (die) => [die.tag === DWARF_TAG.union_type, dwarfAttr(die, DWARF_AT.byte_size),
-    ...(membersByParent.get(die.offset) || []).map((m) => `${dwarfAttr(m, DWARF_AT.name)}@${dwarfMemberOffset(m, true)}`)].join('|');
+    ...(basesByParent.get(die.offset) || []).map((base) => `:${memberShape(base)}`),
+    ...(membersByParent.get(die.offset) || []).map(memberShape)].join('|');
   for (const die of dies.values()) {
     if (die.tag !== DWARF_TAG.structure_type && die.tag !== DWARF_TAG.union_type && die.tag !== DWARF_TAG.class_type) continue;
     const isDecl = Boolean(dwarfAttr(die, DWARF_AT.declaration));
@@ -1133,6 +1149,19 @@ function extractDwarfInfoForImage(image, dwarfSections, companions) {
       for (const key of ['dwarfGlobals', 'engineDwarfTypes', 'dwarfEnums']) {
         for (const [name, value] of next[key]) if (!out[key].has(name)) out[key].set(name, value);
       }
+    }
+    // REG-DWARF-OBJECT32 (tests/loader-dwarf-sections.test.mjs): the canonical
+    // addresses of an unlinked object start at 4 GiB, and a 32-bit DW_FORM_addr
+    // keeps only the low half.
+    if (!debugFile && image.format === 'elf' && image.bits === 32 && image.metadata?.type === 1) {
+      const move = (key) => (BigInt(key) + 0x100000000n).toString();
+      for (const key of ['funcPrototypes', 'functionDwarfTypes']) {
+        out[key] = Object.fromEntries(Object.entries(out[key]).map(([address, value]) => [move(address), value]));
+      }
+      out.dwarfGlobals = new Map([...out.dwarfGlobals].map(([address, value]) => {
+        const moved = BigInt(move(`0x${address}`)).toString(16);
+        return [moved, value.indexedInt === address ? { ...value, indexedInt:moved } : value];
+      }));
     }
     attachInitialIntStorage(image, out.dwarfGlobals);
     return out;
