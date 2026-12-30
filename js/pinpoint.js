@@ -1061,7 +1061,10 @@ async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
       burstSignal: opts.signal, remainingTotalMs: deadline.remaining });
     const result = await Promise.race([stage, stop]);
     if (deadline.expired) expire();
-    return deadline.expired ? exhausted(result, deadline) : result;
+    // #10273 (pinpoint-precision-tempo): no-class-table and no-match
+    // return before verification can mark a stopped lookup as cancelled.
+    const outcome = callerStopped ? { ...result, cancelled: true } : result;
+    return deadline.expired ? exhausted(outcome, deadline) : outcome;
   } catch (error) {
     if (!deadline.expired || error?.name !== 'AbortError') throw error;
     return exhausted(empty, deadline);

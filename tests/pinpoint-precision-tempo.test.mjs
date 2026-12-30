@@ -991,6 +991,13 @@ test('#10273: pre-cancelled field lookup retains the name but never starts verif
   assert.equal(result.top?.field.name, '_highscore');
   assert.equal(result.checked, 0);
   assert.equal(result.cancelled, true);
+  const blank = { ...options, fields: undefined };
+  const stopped = await pinpointField(blank);
+  assert.equal(stopped.cancelled, true);
+  assert.equal(stopped.top, null);
+  assert.deepEqual(stopped.missing, ['no-class-table']);
+  const ordinary = await pinpointField({ ...blank, isCancelled: () => false });
+  assert.ok(!ordinary.cancelled);
   const aborted = await pinpointField({ ...options, signal: AbortSignal.abort() });
   assert.equal(aborted.top, null);
   assert.equal(aborted.cancelled, true);
