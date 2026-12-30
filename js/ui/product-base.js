@@ -83,12 +83,14 @@ import {
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
 import { createAssemblyPane } from './assembly-pane.js';
+import { codeFrame, createCodeSplit } from './code-split.js';
 import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { inferredForRow, inferredText, isUnnamed } from './inferred-name.js';
+import { mountInferredLabel } from './inferred-label.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -3989,21 +3991,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
-  const inferredNote = h('p', 'ui-hint ui-inferred-note');
-  const syncInferredNote = () => {
-    const inferred = workspaceInferredName(app, addr);
-    inferredNote.hidden = !inferred;
-    if (!inferred) {
-      inferredNote.replaceChildren();
-      inferredNote.removeAttribute('title');
-      return;
-    }
-    inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
-    inferredNote.title = inferredGrounds(inferred).join('\n');
-  };
-  syncInferredNote();
-  s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
     if (next === 'pseudocode' && next === tab) {
       const items = readingItems();
@@ -4025,6 +4012,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     router.navigate(functionTabPath(addr, next), { replace: true });
   }, { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
+  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
+  const inferredLabel = mountInferredLabel(app, s, addr);
   // REG-READING-LABELS (pseudocode-layout.browser.mjs): the phone title
   // mirrors this tab. Keep its route and the original C clipboard unchanged.
   const labelReadingMode = (enabled, copyButton) => {
@@ -4043,7 +4032,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     label.textContent = enabled ? text('Cをコピー', 'Copy C') : text('コピー', 'Copy');
   };
   const content = tabPanel(tabbar, 'ui-workspace-content');
-  content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
+  if (tab !== 'pseudocode') content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
   s.body.append(content);
   let disposed = false;
   let pendingPseudoState = routeContext?.restoredState || null;
@@ -4099,7 +4088,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   const isPatched = address => overlapsPatch(address, 4n);
   if (showPatchStatus) syncPatchStatus();
+  let activeSplit = null;
   const disposeProvenanceView = () => {
+    activeSplit?.destroy();
+    activeSplit = null;
     fallbackReader?.reading.destroy();
     fallbackReader = null;
     activeAssemblyPane?.destroy();
@@ -4131,7 +4123,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
     lastSyncedName = liveName;
-    syncInferredNote();
+    inferredLabel.sync();
     if (s.heading) {
       s.heading.textContent = liveName;
       s.heading.title = app.symbols?.nameAt?.(addr) || liveName;
@@ -4191,7 +4183,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
-  document.addEventListener('hex:wasm-analysis-updated', syncInferredNote);
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
@@ -4956,6 +4947,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
       initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
     const savedProto = savedPrototypeNotice(app, addr);
+    content.classList.remove('ui-code-split');
     content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, ...(savedProto ? [savedProto] : []), foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
@@ -4978,13 +4970,24 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const cacheEpoch = app.backend?.uiSuspended ? null : app.backend?.cacheEpoch;
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
-    disposeProvenanceView();
+    /* REG-STEADY-CODE (tests/ui/function-press-sync.browser.mjs): a rename, a
+       note or a finished analysis pass draws the code again. The screen went
+       blank, then came back at line 1 with nothing selected. The view that is
+       there stays, dimmed after a moment, until the next one can take its
+       place at the same line. */
+    const previous = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
+    if (!previous) disposeProvenanceView();
+    const put = (...nodes) => {
+      disposeProvenanceView();
+      content.classList.remove('ui-code-split');
+      content.replaceChildren(...nodes);
+    };
     if (!viewCurrent() || routeSignal.aborted) return;
 
     if (!app.analysisQueries) {
       const map = rowMapper();
       if (!map.supported) {
-        content.replaceChildren(unsupportedPseudocodeState());
+        put(unsupportedPseudocodeState());
         return;
       }
     }
@@ -5027,7 +5030,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         cleanup();
         localController.abort('user-cancelled');
         if (viewCurrent() && !routeSignal.aborted) {
-          content.replaceChildren(emptyState(
+          put(emptyState(
             text('逆コンパイルをキャンセルしました', 'Decompilation cancelled'),
             text('解析を中断しました。必要なときに再試行できます。', 'Analysis was stopped. You can retry whenever you are ready.'),
             uiButton(text('再試行', 'Retry'), {
@@ -5035,7 +5038,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               onClick: () => {
                 void renderPseudocodeTab().catch((retryErr) => {
                   if (viewCurrent() && !routeSignal.aborted) {
-                    content.replaceChildren(errorState(text('表示できませんでした', 'Could not render this view'), String(retryErr && retryErr.message || retryErr)));
+                    put(errorState(text('表示できませんでした', 'Could not render this view'), String(retryErr && retryErr.message || retryErr)));
                   }
                 });
               },
@@ -5045,7 +5048,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     loadingEl.append(cancelBtn);
-    content.replaceChildren(loadingEl);
+    if (previous) content.setAttribute('aria-busy', 'true');
+    else {
+      content.replaceChildren(...codeFrame(loadingEl, { assembly: app.prefs?.sideAssembly !== false }));
+      content.classList.add('ui-code-split');
+      content.dataset.asm = app.prefs?.sideAssembly !== false ? 'open' : 'closed';
+    }
 
     const renderUnavailablePseudocode = (reason) => {
       const actions = h('div', 'ui-actions');
@@ -5063,7 +5071,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         'このアドレスの関数情報を取得できませんでした。アセンブリ表示または関数一覧から確認できます。',
         'Function information could not be resolved at this address. You can inspect it in Assembly or pick a function from Explorer.',
       );
-      content.replaceChildren(emptyState(
+      put(emptyState(
         text('このアドレスの疑似Cを表示できません', 'Pseudocode is unavailable at this address'),
         body,
         actions,
@@ -5080,13 +5088,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
       if (elapsedSec >= 2 && labelEl) {
         labelEl.textContent = text(`${activeLoadingBase}（${elapsedSec} 秒）`, `${activeLoadingBase} (${elapsedSec}s)`);
+        const answer = previous && activeSplit?.bar.querySelector('[role="status"]');
+        if (answer) answer.textContent = labelEl.textContent;
       }
     }, 500);
 
     try {
       const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
       if (requiresAssemblyView(currentArch)) {
-        content.replaceChildren(unsupportedPseudocodeState());
+        put(unsupportedPseudocodeState());
         return;
       }
       if (app.store?.get?.('symbolsReady') === false && app.analysisBaseSymbolsReady) {
@@ -5141,7 +5151,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
           if (reason.startsWith('function-analysis-unsupported-architecture:') || (!reason && !rowMapper().supported)) {
-            content.replaceChildren(unsupportedPseudocodeState());
+            put(unsupportedPseudocodeState());
             return;
           }
           renderUnavailablePseudocode(reason);
@@ -5212,12 +5222,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;
-        const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
+        const assemblyStrip = uiButton('', { cls: 'ui-asm-strip', icon: 'side-pane', iconOnly: true, ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
         assemblyStrip.title = assemblyStrip.getAttribute('aria-label');
-        const assemblySide = () => assemblyPane?.root || assemblyStrip;
+        const split = createCodeSplit({
+          content, text, width: app.prefs?.sideAssemblyWidth ?? null,
+          onWidth: (px) => { if (app.prefs) { app.prefs.sideAssemblyWidth = px; app.saveSettings?.('sideAssemblyWidth'); } },
+        });
         // `class NSString` for an instruction that loads that class reference.
         let slotComments = new Map();
-        const makeAssemblyPane = () => createAssemblyPane({
+        const makeAssemblyPane = (seed = null) => createAssemblyPane({
+          seed,
           isPatched: isInstructionPatched,
           text,
           load: async () => {
@@ -5232,10 +5246,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           nameAt: instructionNameAt,
           commentAt: (a) => [slotComments.get(String(a)), app.notes?.comment?.(a)].filter(Boolean).join(' · '),
-          onSelect: (a) => {
+          onSelect: (a, at) => {
             askedFromAssembly = a;
             setSyncAddress(app, addr, a);
-            provenanceViewRef?.lookupAddress?.(a, { scroll: 'nearest' });
+            if (!provenanceViewRef?.lookupAddress?.(a, { scroll: 'nearest', from: 'assembly', at })) askedFromAssembly = null;
           },
           onOpenTarget: (a) => { openAddressTarget(app, router, a, { preferTab: 'pseudocode' }); },
           onOpenCode: (a) => {
@@ -5244,26 +5258,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           onClose: () => { setAssemblyShown(false); assemblyStrip.focus?.(); },
         });
-        const setAssemblyShown = (shown, { remember = true } = {}) => {
+        const setAssemblyShown = (shown, { remember = true, seed = null } = {}) => {
           if (shown === !!assemblyPane) return;
           if (shown) {
-            assemblyPane = activeAssemblyPane = makeAssemblyPane();
-            const selected = provenanceViewRef?.selectedAddress?.();
-            if (selected != null) assemblyPane.mark([selected]);
-            if (assemblyStrip.isConnected) assemblyStrip.replaceWith(assemblyPane.root);
+            assemblyStrip.remove();
+            assemblyPane = activeAssemblyPane = makeAssemblyPane(seed);
+            assemblyPane.mark(provenanceViewRef?.selectedAddresses() ?? []);
+            split.open(assemblyPane.root, { animate: remember });
           } else {
-            assemblyPane.root.replaceWith(assemblyStrip);
-            assemblyPane.destroy();
+            const leaving = assemblyPane;
             assemblyPane = activeAssemblyPane = null;
+            split.close(() => leaving.destroy());
+            content.append(assemblyStrip);
           }
           if (remember && app.prefs) { app.prefs.sideAssembly = shown; app.saveSettings?.('sideAssembly'); }
         };
+        const pressedLineTop = () => provenanceViewRef?.code.querySelector('.ui-pseudocode-line.selected')?.getBoundingClientRect().top ?? null;
         const onLineSelected = (selected, addresses = [selected]) => {
           const asked = askedFromAssembly;
           askedFromAssembly = null;
           setSyncAddress(app, addr, asked ?? selected);
           if (!assemblyPane) return;
-          if (asked == null) { assemblyPane.mark(addresses, { reveal: true }); return; }
+          if (asked == null) { assemblyPane.mark(addresses, { reveal: true, at: pressedLineTop() }); return; }
           assemblyPane.mark([asked, ...addresses.filter((a) => a !== asked)]);
           // Selecting the line focuses it; keep the arrow keys in the pane the reader is in.
           const from = document.activeElement;
@@ -5326,8 +5342,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }
           return { indices, apply: applyGoalLineHighlight };
         } : undefined;
+        // Taken now, not when the work began: the reader may have moved since.
+        const place = previous?.root.isConnected ? previous.takePlace() : null;
+        const assemblySeed = place ? activeAssemblyPane?.seed() : null;
         disposeProvenanceView();
-        setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
+        activeSplit = split;
         const provenanceView = createDecompilerProvenanceView(res, {
           dwarf: dwarfDisplayOptions(app, addr),
           isPatched: patchRanges.length ? isInstructionPatched : null,
@@ -5365,8 +5384,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           engineOnly: engineRequired(app),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
-          initialAddr,
+          initialAddr: place ? null : initialAddr,
+          statusHost: split.bar,
           onSelectAddress:onLineSelected,
+          onSelectNothing: () => { assemblyPane?.mark([]); },
           // Nothing in the pseudo-C stands for this instruction: show it in the
           // assembly beside it instead of lighting up an unrelated line.
           onUnmappedAddress:(a) => {
@@ -5374,11 +5395,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             askedFromAssembly = null;
             setSyncAddress(app, addr, a);
             assemblyPane?.mark([a], { reveal: !fromPane });
-            // The pane lists this function only; code behind its last `ret` is in the full listing.
-            toast(text(`${addressText(a)} の命令は、この疑似Cには出ていません。`, `The instruction at ${addressText(a)} does not appear in this pseudocode.`), fromPane ? {} : {
-              action: { label: text('命令を見る', 'Show it'), onClick: () => router.navigate(functionTabPath(a, 'assembly')) },
-              duration: 8000,
-            });
+            // The bar below the code says so, with a way to the full listing.
           },
           onBookmarkAddress:(targetAddr) => {
             if (targetAddr == null) return;
@@ -5426,8 +5443,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const savedProto = savedPrototypeNotice(app, addr);
         const cut = cutCodeNote(res.value?.warnings);
         code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
+        content.classList.add('ui-code-split');
+        content.dataset.asm = 'closed';
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
-        content.append(assemblySide());
+        content.append(split.bar);
+        if (app.prefs?.sideAssembly !== false) setAssemblyShown(true, { remember: false, seed: assemblySeed });
+        else content.append(assemblyStrip);
         // The screen's own style pass can decline where the worker's did not.
         const skipped = provenanceViewRef?.styleSkipped?.();
         const notice = decompileNotice(skipped && !styleDeclined(res.value?.warnings)
@@ -5440,7 +5461,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           else if (innerToolbar) innerToolbar.after(notice);
           else provenanceView.root.prepend(notice);
         }
-        if (pendingPseudoState) applyPseudoState(pendingPseudoState);
+        if (place) {
+          assemblyPane?.showSeed();
+          provenanceView.putPlace(place);
+          assemblyPane?.mark(provenanceView.selectedAddresses());
+        } else if (pendingPseudoState) applyPseudoState(pendingPseudoState);
         return;
       }
 
@@ -5450,7 +5475,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const res = await app.analyzeFunctionAt(addr, { signal: localSignal });
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-      if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
+      if (!res || !res.model) { put(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
       let imageOptions = {};
       try {
         const { imageDecompilerOptionsForApp } = await import('../analysis/query/app-adapter.js');
@@ -5477,7 +5502,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const rejected = err.message === 'この関数は疑似Cに正しく直せませんでした（decompile:wasm_rejected）。アセンブリで確認してください。'
           && ((err.domain === 'decompile' && err.operation === 'wasm_rejected')
             || (err.domain == null && err.operation == null));
-        content.replaceChildren(emptyState(
+        put(emptyState(
           text('WASMで疑似Cを生成できませんでした', 'WASM could not generate pseudocode'),
           rejected ? text('疑似Cに正しく変換できなかったため、表示を止めました。', 'Pseudocode was withheld because it could not be converted correctly.') : '', assembly,
         ));
@@ -5490,6 +5515,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       throw err;
     } finally {
       cleanup();
+      // A later pass owns the dimming when this one was replaced by it.
+      if (!activeDecompileCleanup) content.removeAttribute('aria-busy');
     }
   };
 
@@ -5541,12 +5568,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     content.replaceChildren(mode);
   };
 
+  /** Repeats a read that the background index overtook, a few times. */
+  const currentRead = async (signal, read) => {
+    for (let attempt = 1; ; attempt++) {
+      try { return await read(); } catch (error) {
+        const stale = error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'analysis-snapshot-stale';
+        if (!stale || attempt >= 6 || signal.aborted) throw error;
+        await new Promise(resolve => setTimeout(resolve, 60 * attempt)); // clock-ok: let the publication settle
+      }
+    }
+  };
+
   const renderFlowTab = async () => {
     const tabSignal = tabRenderScope.spawn('render-flow');
     if (app.analysisQueries) {
       try {
-        const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
-        const res = await app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        // REG-FLOW-STALE (tests/ui/function-overview.browser.mjs): opening the
+        // flow of sub_61F2C while its file was still being indexed ended on
+        // "Snapshot became stale during query". Read it again, as pseudo-C does.
+        const res = await currentRead(tabSignal, async () => {
+          const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
+          return app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        });
         if (!viewCurrent() || tabSignal.aborted) return;
         const canonical = res.completeness !== 'unsupported' && !!res.value;
         if (!canonical && !rowMapper().supported) {
@@ -5716,7 +5759,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.replaceChildren(emptyState(text('このアーキテクチャのCFG表示は未対応です', 'CFG view is unavailable for this architecture'), text('このファイルの命令の長さが固定ではないため、図を正しく描けません。表示を止めています。', 'This view is disabled rather than assuming fixed four-byte instruction rows.')));
       return;
     }
-    const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+    const res = await currentRead(tabSignal, () => app.analyzeFunctionAt(addr, { signal: tabSignal }));
     if (!viewCurrent() || tabSignal.aborted) return;
     if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
     renderFlow(res);
@@ -6108,7 +6151,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const legend = graphLegend('call');
       const graphWrap = renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') });
       try {
-        shell.append(listsGrid, origin.root, callsActions, graphWrap, legend);
+        const side = h('div', 'ui-call-side');
+        side.append(listsGrid, origin.root);
+        shell.append(side, callsActions, graphWrap, legend);
         if (previewHint) shell.prepend(previewHint);
         // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): even the DOM
         // swap can fail. Keep the previous wrappers tracked until it commits.
@@ -6270,10 +6315,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     custom.maxLength = 384;
     custom.placeholder = '0x22, -3';
     custom.setAttribute('aria-label', text('試す整数引数', 'Integer arguments to test'));
-    const help = h('p', null, text(
-      '1行につき整数を最大4個、最大4行。10進数または0x付き16進数を指定できます。空欄なら既定値、単発の観測は先頭行を使います。',
-      'Up to four integer arguments per line and four lines. Enter decimal or 0x hexadecimal. Leave blank for defaults. Local observation uses the first line.',
-    ));
+    const help = h('p', 'ui-runtime-help', text('1行に最大4個、4行まで', 'Up to four per line, four lines'));
+    help.append(noteButton(text(
+      '10進数か、0x を付けた16進数で書きます。空欄なら既定値を使います。「実行記録」は1行目の値で動かします。',
+      'Write decimal numbers, or hexadecimal with 0x. Leave blank for defaults. The execution trace uses the first line.',
+    ), { label:text('入力の書き方', 'How to write the inputs') }));
     const readArguments = host => {
       const inputs = parseRuntimeInputs(custom.value);
       if (inputs === null) host.replaceChildren(errorState(
@@ -6449,6 +6495,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     } catch (err) {
       if (viewCurrent() && !routeSignal.aborted) {
+        content.classList.remove('ui-code-split');
         if (isBinaryUnboundError(err) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
         else content.replaceChildren(errorState(text('表示できませんでした', 'Could not render this view'), String(err && err.message || err)));
       }
@@ -6497,7 +6544,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
-      document.removeEventListener('hex:wasm-analysis-updated', syncInferredNote);
+      inferredLabel.dispose();
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();

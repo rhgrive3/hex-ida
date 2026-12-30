@@ -10,7 +10,8 @@ import { tidyDeclinedLines } from '../decompiler/declined-tidy.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
-import { h, uiButton, plainTextInput } from './primitives.js';
+import { h, noteButton, uiButton, plainTextInput } from './primitives.js';
+import { glideTo } from './view-sync.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
 import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
@@ -974,6 +975,15 @@ export function applyUserVarNames(lines, names) {
   return single ? out.join('\n') : out;
 }
 
+/** Whether a line of C does something, as opposed to a brace, a label or `uint64_t v1;`. */
+export function lineComputes(line, kind = 'stmt') {
+  if (kind === 'sig' || kind === 'blank' || kind === 'comment') return false;
+  const c = String(line ?? '').replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\*.*?\*\//g, '').replace(/\/\/.*$/, '').trim();
+  if (/^(?:\}\s*)?(?:else|do)?\s*[{}]*;?$/.test(c) || /^(?:default|case\b.*|[A-Za-z_]\w*)\s*:$/.test(c)) return false;
+  if (/^(?:#|typedef\b|extern\b)/.test(c)) return false;
+  return /[()]|\+\+|--|[^=!<>]=[^=]|^(?:return|goto|break|continue)\b/.test(c);
+}
+
 export function createDecompilerProvenanceView(query, options = {}) {
   // A mapped instruction is an explicit Assembly target. Token address links
   // remain generic; preserve the callback contract for standalone consumers.
@@ -995,6 +1005,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
   foldBar.setAttribute('aria-expanded', 'false');
   foldBar.setAttribute('aria-controls', codeId);
   if (options.hostViewMenu) foldBar.classList.add('in-toolbar');
+  /* REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): the answer to
+     a press, the instruction chip and the occurrence counter stand in a bar of
+     fixed height that the host gives. In the toolbar and under the code they
+     changed the height of the pane the reader had just pressed. */
+  const statusHost = options.statusHost ?? null;
   const status = h('p', 'ui-hint');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
@@ -1002,6 +1017,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const toolbarAddr = h('span', 'ui-toolbar-addr');
   toolbarAddr.hidden = true;
   let currentSelectedAddr = null;
+  let selectedAddrs = [];
   /* Each clickable code row's own select action, so a menu opened on a row
      (right click / long press) can act on that row, not the one selected
      before. */
@@ -1028,12 +1044,67 @@ export function createDecompilerProvenanceView(query, options = {}) {
   // A later render chunk can contain more rows for an already selected origin.
   let selectedOrigIndices = null;
   let ensureRenderedThrough = null;
+  /** The pressed row when it stands for no original line (a brace, a note). */
+  let looseRow = null;
   let nextScroll = 'center';
+  /** Viewport height the reader's finger is at, for a line asked for from the assembly. */
+  let nextAt = null;
+  /** An instruction pressed in the assembly beside the code asks for its line. */
+  let fromAssembly = null;
+  /** Display position of an original line below the preamble; set by each render. */
+  let positionOfOrig = null;
+  /** Rows that compute something, so that their missing instructions are a gap. */
+  const computingRows = new WeakSet();
   const declarations = createDeclarationFold(codeId, text);
+  // The element that scrolls the code: the pane itself, the sheet, or on a
+  // phone the whole route.
+  const scrollerOfCode = () => {
+    const own = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+    return own === code && code.scrollHeight <= code.clientHeight ? code.closest?.('.ui-route-host') ?? code : own;
+  };
+  /** The first visible line and how far below the top edge it starts. */
+  const takePlace = () => {
+    const scroller = code.isConnected ? scrollerOfCode() : null;
+    if (typeof scroller?.getBoundingClientRect !== 'function') return null;
+    const place = { top: scroller.scrollTop, left: code.scrollLeft, line: null, offset: 0, loose: looseRow ? rows.indexOf(looseRow) : -1 };
+    if (!place.top) return place;
+    const edge = scroller.getBoundingClientRect().top;
+    for (const [idx, row] of rows.entries()) {
+      const box = row?.getBoundingClientRect();
+      if (!box?.height || box.bottom <= edge) continue;
+      return { ...place, line: idx, offset: box.top - edge };
+    }
+    return place;
+  };
+  const putPlace = (place) => {
+    const scroller = place && code.isConnected ? scrollerOfCode() : null;
+    if (typeof scroller?.getBoundingClientRect !== 'function') return;
+    ensureRenderedThrough?.([place.line, place.loose].filter((idx) => idx != null && idx >= 0));
+    const loose = place.loose >= 0 ? rows[place.loose] : null;
+    if (loose) pressLoose(loose, computingRows.has(loose), { quiet: true });
+    scroller.scrollTop = place.top;
+    code.scrollLeft = place.left;
+    const box = place.line == null ? null : rows[place.line]?.getBoundingClientRect();
+    if (box?.height) scroller.scrollTop += box.top - scroller.getBoundingClientRect().top - place.offset;
+  };
+  /* A drag that marks text is not a press on the line. Text that was already
+     marked is: an iPad keeps the old selection until after the click, so the
+     next tap on any line did nothing. */
+  let markedAtPress = '';
+  const markedText = () => (typeof window === 'undefined' ? '' : window.getSelection?.()?.toString() || '');
+  code.addEventListener('pointerdown', () => { markedAtPress = markedText(); }, true);
+  const pressIsNotForLine = (event, row) => {
+    const marked = markedText();
+    if (marked && marked !== markedAtPress) return true;
+    const link = event?.target?.closest?.('.tok-fn-link, .tok-addr-link');
+    return !!link && row.contains?.(link) === true;
+  };
   const scrollRowIntoView = (row) => {
     declarations.reveal(row);
     const block = nextScroll;
+    const at = nextAt;
     nextScroll = 'center';
+    nextAt = null;
     if (!row || typeof row.scrollIntoView !== 'function') return;
     const doScroll = () => {
       if (options.signal?.aborted || options.isCurrent?.() === false) return;
@@ -1043,17 +1114,21 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.scrollIntoView({ block });
         return;
       }
-      let scroller = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
       // REG-PSEUDO-PHONE-REVEAL (tests/ui/patch-editor-safety.browser.mjs): on a
       // phone the code pane grows with its text and the route scrolls, so
       // `?addr=` selected a line 70px below the screen and showed the top.
-      if (scroller === code && code.scrollHeight <= code.clientHeight) scroller = code.closest?.('.ui-route-host') ?? code;
+      const scroller = scrollerOfCode();
       // Tapping a line that is on screen must leave the page where it is.
       const still = block === 'nearest' || (scroller !== code && scroller.classList.contains('ui-route-host'));
       if (scroller.scrollHeight <= scroller.clientHeight) return;
       const pane = scroller.getBoundingClientRect();
       const line = row.getBoundingClientRect();
       if (still && line.top >= pane.top && line.bottom <= pane.bottom) return;
+      if (at != null) {
+        // Beside the instruction that was pressed, so the eye moves straight across.
+        glideTo(scroller, scroller.scrollTop + line.top - Math.max(pane.top, Math.min(at, pane.bottom - line.height)));
+        return;
+      }
       scroller.scrollTop += block === 'nearest'
         ? (line.top < pane.top ? line.top - pane.top : line.bottom - pane.bottom)
         : line.top - pane.top - (pane.height - line.height) / 2;
@@ -1110,14 +1185,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
     toolbarAddr.append(chip);
     toolbarAddr.hidden = false;
   };
-  const show = outcome => {
-    details.replaceChildren();
-    history.replaceChildren();
-    setToolbarAddresses([], null);
-    const active = new Set(outcome.entities.map(entity => entity.lineIndex));
+  /** Mark the rows of these original lines, plus one row that has none. */
+  const paintSelection = (active, loose = null) => {
+    if (looseRow && looseRow !== loose) {
+      looseRow.classList.remove('selected');
+      looseRow.setAttribute('aria-current', 'false');
+    }
+    looseRow = loose;
     selectedOrigIndices = active;
-    const selectedRows = new Set();
-    for (const [origKey, group] of rowsByOrig) {
+    const selectedRows = new Set(loose ? [loose] : []);
+    if (active) for (const [origKey, group] of rowsByOrig) {
       if (active.has(origKey)) {
         for (const row of group) selectedRows.add(row);
       }
@@ -1132,9 +1209,48 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
     }
+    if (loose) {
+      loose.classList.add('selected');
+      loose.setAttribute('aria-current', 'true');
+    }
+  };
+  /** The words in the fixed bar; `certainty` is confirmed, inferred, none or unknown. */
+  const say = (certainty, words) => {
+    status.setAttribute('data-certainty', certainty);
+    status.textContent = words;
+    if (statusHost) status.title = words;
+  };
+  /* REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): pressing `{`,
+     the signature or `uint64_t v1;` did nothing at all. Every line now takes
+     the selection. "None" is only said of a line that computes nothing; a
+     statement whose instructions the engine did not record is "not known". */
+  const reportUnmappedWords = () => say('none', text('この命令は疑似Cに現れません', 'This instruction does not appear in the pseudo-C'));
+  const pressLoose = (row, computes, { quiet = false } = {}) => {
+    action++;
+    details.replaceChildren();
+    history.replaceChildren();
+    setToolbarAddresses([], null);
+    currentSelectedAddr = null;
+    paintSelection(null, row);
+    if (computes) say('unknown', text('この行に対応する命令は分かっていません', 'The instructions of this line are not known'));
+    else say('none', text('この行に対応する命令はありません', 'This line has no instructions of its own'));
+    if (!quiet) try { options.onSelectNothing?.(); } catch { recordFallback('decompiler-provenance:select-nothing'); }
+  };
+  code.addEventListener('click', (event) => {
+    const row = event?.target?.closest?.('.ui-pseudocode-line');
+    if (!row || rowSelectors.has(row) || pressIsNotForLine(event, row)) return;
+    pressLoose(row, computingRows.has(row));
+  });
+  const show = outcome => {
+    details.replaceChildren();
+    history.replaceChildren();
+    setToolbarAddresses([], null);
+    paintSelection(new Set(outcome.entities.map(entity => entity.lineIndex)));
     // REG-RESULT-LOSS: an invalid lookup after a selection must also
     // clear the address used by bookmark and assembly actions.
     currentSelectedAddr = null;
+    const asked = fromAssembly;
+    fromAssembly = null;
     if (outcome.state !== 'ready') {
       status.setAttribute('data-certainty', 'unknown');
       status.textContent = unknownResult(text) + ' · ' + reasonText(outcome.reason);
@@ -1186,6 +1302,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (offset + 16 < recordsWithHistory.length) history.append(uiButton(text('次の履歴', 'Next history'), { onClick:() => changeHistoryPage(offset + 16) }));
     };
     showHistory(0);
+    if (!outcome.entities.length && statusHost && asked != null && !recordsWithHistory.length) {
+      reportUnmappedWords();
+      return;
+    }
     if (!outcome.entities.length) {
       currentSelectedAddr = null;
       status.textContent = recordsWithHistory.length && recordsWithHistory.every(record => record.suppressedRender)
@@ -1195,9 +1315,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
         : text('この命令に対応する表示行はありません。', 'No rendered line maps to this instruction.');
       return;
     }
-    status.textContent = `${outcome.entities.length} ` + text('行が対応しています。下のアドレスを押すと元の命令へ移動します。', 'matching lines. Press an address below to jump to its instruction.');
+    if (statusHost) say('confirmed', text(`${outcome.entities.length} 行が対応します`, `${outcome.entities.length} matching line${outcome.entities.length === 1 ? '' : 's'}`));
+    else status.textContent = `${outcome.entities.length} ` + text('行が対応しています。下のアドレスを押すと元の命令へ移動します。', 'matching lines. Press an address below to jump to its instruction.');
     const addresses = [...new Set(outcome.entities.flatMap(entity => Array.isArray(entity?.origins?.addresses) ? entity.origins.addresses : []).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
+    selectedAddrs = addresses.map(safeBigInt).filter((value) => value != null);
     if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr, addresses.map(safeBigInt).filter((value) => value != null)); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
     setToolbarAddresses(addresses, async (value) => {
       const serial = ++action;
@@ -1245,7 +1367,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
     };
     renderAddresses(0);
   };
-  const select = async operation => {
+  // REG-PRESS-STILL (tests/ui/function-press-sync.browser.mjs): pressing line 40
+  // of sub_61F2C centred it under the finger. `reveal` is for a line somebody
+  // asked for from elsewhere; a pressed line is already where the reader looks.
+  const select = async (operation, { reveal = true } = {}) => {
     const serial = ++action;
     const outcome = await operation();
     if (serial !== action) return;
@@ -1256,7 +1381,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (outcome.state === 'ready' && outcome.entities.length) {
       const targetEntity = outcome.entities.find((e) => rows[e.lineIndex]);
       const row = targetEntity ? rows[targetEntity.lineIndex] : null;
-      scrollRowIntoView(row);
+      if (reveal) scrollRowIntoView(row);
       row?.focus?.({ preventScroll:true });
     }
   };
@@ -1297,32 +1422,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return out;
   };
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
-  const selectSource = (idx, mergedIdxs = null, preferredAddress = null) => {
+  /** The number printed beside an original line. */
+  const lineNumberOf = (idx) => {
+    const at = positionOfOrig?.(idx);
+    return at == null ? null : at + 1;
+  };
+  const selectSource = (idx, mergedIdxs = null, preferredAddress = null, { reveal = true, quiet = false } = {}) => {
     action++;
+    const asked = fromAssembly;
+    fromAssembly = null;
     const idxList = Array.isArray(mergedIdxs) && mergedIdxs.length ? mergedIdxs : [idx];
     ensureRenderedThrough?.(idxList);
     details.replaceChildren();
     history.replaceChildren();
     setToolbarAddresses([], null);
     const addrs = sourceAddrsOf(idx, idxList);
-    const activeSet = new Set(idxList);
-    selectedOrigIndices = activeSet;
-    const selectedRows = new Set();
-    for (const [origKey, group] of rowsByOrig) {
-      if (activeSet.has(origKey)) {
-        for (const row of group) selectedRows.add(row);
-      }
-    }
-    const seenRows = new Set();
-    for (const group of rowsByOrig.values()) {
-      for (const row of group) {
-        if (seenRows.has(row)) continue;
-        seenRows.add(row);
-        const on = selectedRows.has(row);
-        row.classList.toggle('selected', on);
-        row.setAttribute('aria-current', on ? 'true' : 'false');
-      }
-    }
+    paintSelection(new Set(idxList));
     if (!addrs.length) {
       currentSelectedAddr = null;
       status.setAttribute('data-certainty', 'unknown');
@@ -1343,8 +1458,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       if (at > 0) addrs.unshift(...addrs.splice(at, 1));
     }
+    const exact = asked == null || addrs.includes(asked);
     currentSelectedAddr = addrs[0];
-    try { options.onSelectAddress?.(currentSelectedAddr, addrs); } catch { recordFallback('decompiler-provenance:catch_L803'); }
+    selectedAddrs = addrs;
+    if (!quiet) try { options.onSelectAddress?.(currentSelectedAddr, addrs); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
     });
@@ -1352,13 +1469,21 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.textContent = addrs.length > 1
       ? text(`対応する命令（${addrs.length}件）`, `Source instructions (${addrs.length})`)
       : text('対応する命令', 'Source instruction');
-    if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); status.title = navigation.reason; }
+    if (statusHost) {
+      const at = lineNumberOf(idx);
+      if (asked == null) say('inferred', text(`対応する命令 ${addrs.length}件`, `${addrs.length} matching instruction${addrs.length === 1 ? '' : 's'}`));
+      else if (exact) say('inferred', at == null ? text('疑似Cの対応する行です', 'This is its line in the pseudo-C') : text(`疑似Cの ${at} 行目に対応します`, `Matches pseudo-C line ${at}`));
+      // The line before an instruction is only its neighbour, and is said to be one.
+      else say('unknown', at == null ? text('この命令そのものの行はありません。直前の行を示しています', 'No line of its own. Showing the line before it')
+        : text(`この命令そのものの行はありません。直前の ${at} 行目を示しています`, `No line of its own. Showing line ${at}, just before it`));
+    }
+    if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); if (!statusHost) status.title = navigation.reason; }
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {
         if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
       } }));
     }
-    scrollRowIntoView(rows[idx]);
+    if (reveal) scrollRowIntoView(rows[idx]);
   };
   // The nearest line before an address only stands for it while control can run
   // from one to the other. REG-UNMAPPED-INSN: 0x100007728 in sub_10000761C is a
@@ -1400,8 +1525,18 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return visibleNearest >= 0 ? visibleNearest : hiddenNearest;
   };
   const reportUnmapped = (address) => {
-    status.setAttribute('data-certainty', 'unknown');
-    status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
+    const asked = fromAssembly;
+    fromAssembly = null;
+    if (statusHost) {
+      setToolbarAddresses([address], (value) => {
+        if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
+      });
+      if (asked != null) reportUnmappedWords();
+      else say('none', text(`${label(address)} の命令は疑似Cに現れません`, `The instruction at ${label(address)} does not appear in the pseudo-C`));
+    } else {
+      status.setAttribute('data-certainty', 'unknown');
+      status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
+    }
     try { options.onUnmappedAddress?.(address); } catch { recordFallback('decompiler-provenance:unmapped'); }
   };
   const find = uiButton(text('行へ', 'Go to line'), { cls:'ui-secondary-action ui-addr-lookup-go', ariaLabel:text('命令アドレスの行へ移動', 'Go to the line for this instruction address'), onClick:() => {
@@ -1420,13 +1555,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         details.replaceChildren();
         history.replaceChildren();
         setToolbarAddresses([], null);
-        selectedOrigIndices = null;
-        for (const group of rowsByOrig.values()) {
-          for (const row of group) {
-            row.classList.remove('selected');
-            row.setAttribute('aria-current', 'false');
-          }
-        }
+        paintSelection(null);
         currentSelectedAddr = null;
         reportUnmapped(address);
       }
@@ -1548,7 +1677,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   });
   const tokActions = h('span', 'ui-tok-actions');
   tokNav.append(tokCount, tokPrev, tokNext, tokActions);
-  controls.append(tokNav);
+  if (!statusHost) controls.append(tokNav);
   const syncTokActions = (token) => {
     tokActions.replaceChildren();
     if (!token || typeof options.tokenActions !== 'function') return;
@@ -1745,7 +1874,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           notesOn = !cleanViewOn;
           notesToggle.setAttribute('aria-pressed', String(notesOn));
         }
-        renderActiveLines();
+        redraw();
       },
     });
     addViewToggle(cleanToggle);
@@ -1756,7 +1885,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (reading.enabled) root.insertBefore(reading.hint, code);
       else reading.hint.remove();
       options.onReadingChange?.(reading.enabled);
-      renderActiveLines();
+      redraw();
     };
     const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
       cls: 'ui-secondary-action',
@@ -1765,7 +1894,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         notesOn = !notesOn;
         notesTouched = true;
         notesToggle.setAttribute('aria-pressed', String(notesOn));
-        renderActiveLines();
+        redraw();
       },
     });
     addViewToggle(notesToggle);
@@ -1793,20 +1922,30 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (destroyed || options.signal?.aborted) return;
       const fn = typeof nextStringAt === 'function' ? nextStringAt : null;
       if (fn === stringAt && nextSlots === dataSlots) return;
-      const prevAddr = currentSelectedAddr;
       stringAt = fn;
       dataSlots = nextSlots;
       noteCache.clear();
       literalAddr.clear();
       cleanLines = styleLines();
+      redraw();
+    };
+    /* REG-PRESS-STILL (tests/ui/function-press-sync.browser.mjs): names of
+       strings arrive after the first paint and draw every row again. The pane
+       went back to the top, then jumped to centre the selected line, and the
+       assembly was told about a press nobody made. Keep the first visible row
+       where it is, and put the selection back without a word. */
+    const redraw = () => {
+      const place = takePlace();
+      const prevAddr = currentSelectedAddr;
       renderActiveLines();
       if (prevAddr != null) {
-        if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
+        if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr), { reveal: false });
         else if (sourceMap) {
           const idx = sourceLineFor(prevAddr);
-          if (idx >= 0) selectSource(idx, null, prevAddr);
+          if (idx >= 0) selectSource(idx, null, prevAddr, { reveal: false, quiet: true });
         }
       }
+      putPlace(place);
     };
     const renderActiveLines = () => {
       action++;
@@ -1824,6 +1963,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rowsByOrig.clear();
       patchTitles.clear();
       selectedOrigIndices = null;
+      looseRow = null;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
@@ -1861,6 +2001,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (!activeLineByOrig.has(oi)) activeLineByOrig.set(oi, activeLines[i]);
         }
       }
+      positionOfOrig = (oi) => {
+        const at = origToActivePos.get(oi);
+        return at == null || at < activePrelude ? null : at - activePrelude;
+      };
       let commentInserted = false;
       const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
@@ -1992,6 +2136,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           }
           if (hasTail) row.append(h('span', null, '\n'));
         }
+        if (!isSig && index >= activePrelude && lineComputes(content, line.kind)) computingRows.add(row);
         const mergedOrigIdxs = origIndicesOf(line);
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
@@ -2010,13 +2155,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.setAttribute('role', 'button');
             row.setAttribute('aria-label', text('行の根拠を見る: ', 'Inspect line origins: ') + content.trim());
             const invokeSelect = () => (semanticIdxs.length > 1
-              ? select(() => navigation.selectLines(semanticIdxs))
-              : select(() => navigation.selectLine(semanticIdxs[0])));
+              ? select(() => navigation.selectLines(semanticIdxs), { reveal: false })
+              : select(() => navigation.selectLine(semanticIdxs[0]), { reveal: false }));
             rowSelectors.set(row, invokeSelect);
             row.addEventListener('click', (event) => {
-              if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
-              const tokEl = event?.target?.closest?.('[data-tok]');
-              if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
+              if (pressIsNotForLine(event, row)) return;
               return invokeSelect();
             });
             row.addEventListener('keydown', event => {
@@ -2027,16 +2170,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.tabIndex = 0;
             row.setAttribute('role', 'button');
             row.classList.add('has-source');
-            rowSelectors.set(row, () => selectSource(primaryOrigIdx, mergedOrigIdxs));
+            rowSelectors.set(row, () => selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false }));
             row.addEventListener('click', (event) => {
-              if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
-              const tokEl = event?.target?.closest?.('[data-tok]');
-              if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-              selectSource(primaryOrigIdx, mergedOrigIdxs);
+              if (pressIsNotForLine(event, row)) return;
+              selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false });
             });
             row.addEventListener('keydown', event => {
               if (event.defaultPrevented) return;
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs); }
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false }); }
             });
           }
           if (selectedOrigIndices?.size && mergedOrigIdxs.some(oi => selectedOrigIndices.has(oi))) {
@@ -2184,11 +2325,27 @@ export function createDecompilerProvenanceView(query, options = {}) {
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
   status.setAttribute('data-certainty', navigation.available ? 'confirmed' : 'unknown');
   status.textContent = navigation.available ? statusMessage : unknownResult(text) + ' · ' + statusMessage;
+  /* The short state stays in the bar; what it rests on is behind the ⓘ, with
+     every instruction of the line when there are more than the chip can show. */
+  if (statusHost) {
+    const mapped = navigation.available || sourceMap;
+    say(mapped ? 'none' : 'unknown', mapped ? text('行を押すと、対応する命令を示します', 'Press a line to see its instructions')
+      : text('この関数では、行と命令の対応を示せません', 'Lines cannot be matched to instructions in this function'));
+    const note = noteButton(navigation.available
+      ? text('行と命令の対応は、疑似Cを作るときの記録から示しています。', 'Lines are matched to instructions from the record kept while the pseudo-C was made.')
+      : sourceMap ? [
+        text('対応は、エンジンが各行に残した命令の位置から示しています。正しいと確かめたものではありません。', 'Lines are matched by the instruction positions the engine left on each line. The match has not been checked.'),
+        text('読みやすく並べ替えられた行では、前後の命令とずれることがあります。', 'Where lines were rearranged for reading, neighbouring instructions can be off.'),
+      ] : reasonText(navigation.reason), { label: text('行と命令の対応について', 'About matching lines and instructions') });
+    note.querySelector('.ui-note-popover')?.append(details, history);
+    statusHost.replaceChildren(status, tokNav, toolbarAddr, note);
+  }
   if (!navigation.available && navigation.reason) {
     status.setAttribute('data-reason', navigation.reason);
     status.title = navigation.reason;
   }
-  controls.append(toolbarAddr, viewMenu);
+  if (!statusHost) controls.append(toolbarAddr);
+  controls.append(viewMenu);
   /* A host screen that already has its own "•••" menu shows the display
      toggles there (see viewMenuItems) instead of a second "More" menu. The
      address lookup is left out: the host's Find bar accepts 0x… too. */
@@ -2197,9 +2354,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
      a thin bar of its own above the code: a full 44px touch target that
      costs no extra row. */
   if (options.hostViewMenu) {
-    if (typeof toolbarAddr.before === 'function') toolbarAddr.before(foldBar);
+    if (typeof viewMenu.before === 'function') (statusHost ? viewMenu : toolbarAddr).before(foldBar);
     else controls.append(foldBar);
-    root.append(controls, code, status, details, history);
+    root.append(controls, code, ...(statusHost ? [] : [status, details, history]));
   } else {
     root.append(controls, foldBar, code, status, details, history);
   }
@@ -2251,6 +2408,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
+    /** Every instruction of the selected line, the current one first. */
+    selectedAddresses: () => (currentSelectedAddr == null ? [] : [currentSelectedAddr, ...selectedAddrs.filter((a) => a !== currentSelectedAddr)]),
     /** Select the code row that holds `el` (as a click on it would) and
      * resolve to its instruction address; null when that row has none. */
     selectLineAt: async (el) => {
@@ -2274,14 +2433,34 @@ export function createDecompilerProvenanceView(query, options = {}) {
     addressLookup: Object.freeze({ input, button:find }),
     /** Select the line(s) for an instruction address; false when unavailable.
         `scroll: 'nearest'` leaves the screen alone when the line is visible. */
-    lookupAddress: (address, { scroll = 'center' } = {}) => {
-      if (find.disabled) return false;
+    lookupAddress: (address, { scroll = 'center', from = null, at = null } = {}) => {
       const big = safeBigInt(address);
-      if (big == null || big < 0n) return false;
+      if (find.disabled || big == null || big < 0n) {
+        if (from === 'assembly') {
+          paintSelection(null);
+          currentSelectedAddr = null;
+          details.replaceChildren();
+          setToolbarAddresses([], null);
+          say('unknown', text('この命令に対応する行は分かっていません', 'The line of this instruction is not known'));
+        }
+        return false;
+      }
       input.value = addrHex(big);
       nextScroll = scroll;
+      nextAt = at;
+      fromAssembly = from === 'assembly' ? big : null;
       find.click();
       return true;
+    },
+    /** Where the reader is, to hand over to the view that replaces this one. */
+    takePlace: () => ({ ...takePlace(), selected: currentSelectedAddr }),
+    putPlace: (place) => {
+      if (!place) return;
+      if (place.selected != null && sourceMap && !navigation.available) {
+        const idx = sourceLineFor(place.selected);
+        if (idx >= 0) selectSource(idx, null, place.selected, { reveal: false, quiet: true });
+      }
+      putPlace(place);
     },
     destroy: () => {
       destroyed = true;

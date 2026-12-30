@@ -26,7 +26,8 @@ import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '..
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns, bindIndexColumns, addressRow, refsButton } from './index-columns.js';
-import { inferredNameAt, workspaceInferredName, inferredGrounds, inferredText, isUnnamed } from './inferred-name.js';
+import { inferredNameAt, inferredText, isUnnamed } from './inferred-name.js';
+import { mountInferredLabel } from './inferred-label.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -249,7 +250,22 @@ async function withCurrentSnapshot(queries, signal, operation, attempts = 3) {
     try {
       return await operation(snapshot);
     } catch (error) {
+      // REG-OVERVIEW-PAGE: while the file is still being indexed, a file-wide
+      // pass ends with RECOGNITION_INPUTS_CHANGED (js/analysis/demand-driven-runtime.js),
+      // which is the same news: read it again, a few times.
+      const moved = staleSnapshot(error) || error?.code === 'RECOGNITION_INPUTS_CHANGED';
+      if (!moved || attempt >= attempts || signal?.aborted) throw error;
+    }
+  }
+}
+
+// Reading a function meets the same moving snapshot, without one of its own.
+// The background pass can advance several times in a second.
+async function retryStale(operation, signal, attempts = 6) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await operation(); } catch (error) {
       if (!staleSnapshot(error) || attempt >= attempts || signal?.aborted) throw error;
+      await new Promise(resolve => setTimeout(resolve, 60 * attempt)); // clock-ok: let the publication settle
     }
   }
 }
@@ -340,7 +356,7 @@ function evidenceList(items) {
     if (kind === 'system-library' && detail) return text(`システムライブラリ: ${detail}`, `system library: ${detail}`);
     if (kind === 'vendor' && detail) return text(`ライブラリ: ${detail}`, `library: ${detail}`);
     return raw;
-  }).join(' · ');
+  }).join(text('、', ', '));
 }
 
 function confidenceText(value) {
@@ -412,7 +428,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     }
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
-    syncInferredName();
+    inferredLabel.sync();
   };
   const bindNotesSub = () => {
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
@@ -429,203 +445,265 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(functionTabPath(address, next), { replace: next !== 'assembly' }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
-  content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
+  content.append(loadingState(text('関数を読んでいます…', 'Reading the function…')));
   s.body.append(content);
 
-  // Use the same annotation visibility policy as the other function views.
-  let addressRow = null, inferredRows = [];
-  let renderedForRow = null, renderedHint = '';
-  const syncInferredName = () => {
-    if (overviewDisposed || !addressRow) return;
-    const inferred = workspaceInferredName(app, address);
-    const groundsText = inferred ? inferredGrounds(inferred) : [];
-    const label = text('推定名', 'Inferred name');
-    const whyLabel = text('推定名の根拠', 'Why this name');
-    const key = inferred ? JSON.stringify([inferred.name, label, whyLabel, groundsText]) : '';
-    // Do not collapse the explanation for a note edit that did not change it.
-    if (renderedForRow === addressRow && renderedHint === key) return;
-    renderedForRow = addressRow;
-    renderedHint = key;
-    for (const node of inferredRows.splice(0)) node.remove();
-    if (!inferred) return;
-    const name = listRow({ title:label, meta:inferred.name, mono:true });
-    name.classList.add('ui-inferred-fact');
-    const grounds = h('details', 'ui-raw-symbol ui-inferred-grounds');
-    grounds.append(h('summary', null, whyLabel),
-      ...groundsText.map(line => h('p', null, line)));
-    inferredRows = [name, grounds];
-    addressRow.after(name, grounds);
-  };
+  const inferredLabel = mountInferredLabel(app, s, address);
   bindNotesSub();
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
-  document.addEventListener('hex:wasm-analysis-updated', syncInferredName);
 
   const signal = signalOf(meta);
+  // REG-OVERVIEW-PAGE (tests/ui/function-overview.browser.mjs): the overview
+  // waited for the classification, a pass over the whole file, behind a
+  // spinner, and then showed five counts in a column beside an empty page.
+  // What the function does and its lists come from its own instructions and the
+  // index, so they stand at once; the classification fills its row when ready.
+  const page = h('div', 'ui-overview');
+  const about = h('section', 'ui-overview-about');
+  const facts = h('dl', 'ui-overview-facts');
+  const origin = h('section', 'ui-overview-origin');
+  const relations = h('div', 'ui-overview-relations');
+  page.append(about, facts, origin, relations);
+  const live = () => !overviewDisposed && !signal?.aborted;
+
+  const drawAbout = (local) => {
+    const summary = local?.beginnerSummary;
+    const inferred = summary?.technicalDetails?.certainty === 'inferred';
+    const headline = String(summary?.headline || text('この関数の役割は不明です。', 'What this function does is unknown.'));
+    const title = h('h2', 'ui-overview-headline', headline.replace(/^(?:推定：|Inferred: )/, ''));
+    const line = h('div', 'ui-overview-headline-row');
+    if (inferred) line.append(h('span', 'ui-inferred-state', text('推定', 'Inferred')));
+    else line.dataset.certainty = 'unknown';
+    line.append(title);
+    if (inferred) line.append(noteButton(text('呼び出す関数、使っている文字列、命令の形から推定した説明です。', 'Worked out from the functions it calls, the texts it uses and the shape of its instructions.'), { label:text('この説明の根拠', 'How this was worked out') }));
+    about.replaceChildren(line, ...(Array.isArray(summary?.whatItDoes) ? summary.whatItDoes : []).slice(0, 3).map(words => h('p', null, String(words))));
+  };
+  const drawFacts = (local, counted) => {
+    const range = app.program?.functionRange?.(address);
+    const start = local?.startAddress ?? range?.start, end = local?.endAddress ?? range?.end;
+    const size = start != null && end != null && end > start ? Number(BigInt(end) - BigInt(start)) : 0;
+    const read = local?.model?.facts;
+    const instructions = local?.instructions ?? counted?.instructions ?? null;
+    const blocks = counted?.blocks ?? local?.model?.basicBlocks?.length ?? null;
+    const unknown = unknownResult(text);
+    const partial = !!local && (local.truncated === true || local.completeness?.complete === false);
+    // A count of the part that was read is not the count of the function.
+    const count = value => value == null ? unknown : Number(value).toLocaleString() + (partial ? '+' : '');
+    const registers = Array.isArray(local?.argRegs) ? local.argRegs : null;
+    const arm64 = local?.architectureId === 'arm64';
+    const rows = [
+      [text('アドレス', 'Address'), addressText(address), true],
+      [text('サイズ', 'Size'), size ? (local?.completeness?.provenEnd === false ? '~' : '') + size.toLocaleString() + ' B' : unknown],
+      [text('命令', 'Instructions'), count(instructions)],
+      [text('ブロック', 'Blocks'), blocks == null ? unknown : formatBlockCount(blocks, { instructions, size })],
+      ...(read ? [
+        [text('分岐', 'Branches'), count(read.conditionals)],
+        [text('ループ', 'Loops'), count(read.loops)],
+      ] : []),
+      ...(local?.frameBytes != null ? [[text('スタック', 'Stack'), Number(local.frameBytes).toLocaleString() + ' B']] : []),
+      ...(registers ? [[text('引数', 'Arguments'), !registers.length ? text('なし', 'None') : arm64 ? registers.map(n => 'x' + n).join(' ') : String(registers.length), arm64 && registers.length > 0]] : []),
+    ];
+    facts.replaceChildren(...rows.map(([label, value, mono]) => {
+      const fact = h('div');
+      const data = h('dd', mono ? 'mono' : null, value);
+      if (value === unknown) data.dataset.certainty = 'unknown';
+      fact.append(h('dt', null, label), data);
+      return fact;
+    }));
+  };
+  const originLine = (label, ...nodes) => {
+    const line = h('div', 'ui-overview-line');
+    const body = h('div', 'ui-overview-value');
+    body.append(...nodes.filter(Boolean));
+    line.append(h('h3', null, label), body);
+    return line;
+  };
+  const drawOrigin = (result) => {
+    const lines = [];
+    const raw = app.symbols?.nameAt?.(address);
+    if (raw && raw !== prettyName(raw)) lines.push(originLine(text('元のシンボル名', 'Original symbol'), h('code', 'mono', raw)));
+    if (!result) {
+      lines.push(originLine(text('役割の分類', 'Role classification'), h('span', 'ui-overview-wait', text('確認しています…', 'Checking…'))));
+      origin.replaceChildren(...lines);
+      return;
+    }
+    const value = result.value || {};
+    const roleClass = value.classification || 'UNKNOWN';
+    const role = listRow({
+      title:classificationLabel(value.classification),
+      badge:roleClass === 'UNKNOWN' ? null : resultBadge('likely', text),
+    });
+    role.classList.add('ui-role-summary');
+    const reasons = h('div', 'ui-role-reasons', evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'));
+    const confidence = value.confidenceCertainty === 'unknown' ? null : confidenceText(value.confidence);
+    const score = h('span', null, text('確からしさ ', 'Confidence ') + (confidence ?? unknownResult(text)));
+    score.dataset.certainty = confidence == null ? 'unknown' : 'confirmed';
+    reasons.append(score);
+    // How the two passes agreed is a remark on the class, not a list under it.
+    const passes = [];
+    if (value.base) passes.push(text('基本の分類: ', 'Base classification: ') + classificationLabel(value.base.classification) + text('（', ' (') + resultBadge(baseClassificationBadge(value, result), text).textContent + text('）', ')'));
+    if (value.refinement && value.refinementReason) passes.push(text('意味解析による確認: ', 'Semantic refinement: ') + refinementLabel(value.refinementReason));
+    const why = noteButton(passes, { label:text('分類の根拠', 'Why this class') });
+    if (roleClass === 'UNKNOWN') why.querySelector('.ui-note-popover')?.prepend(reasons);
+    const status = formatAnalysisStatus(result.completeness, roleClass);
+    lines.push(roleClass === 'UNKNOWN'
+      ? originLine(text('解析の完了度', 'Completeness'), status.badge, why)
+      : originLine(text('役割の分類', 'Role classification'), role, why, reasons));
+    if (roleClass !== 'UNKNOWN') lines.push(originLine(text('解析の完了度', 'Completeness'), status.badge));
+    // Nothing inferred has no line of its own.
+    const systems = (value.subsystems || []).slice(0, 5);
+    if (systems.length) lines.push(originLine(text('関連サブシステム', 'Subsystems'), ...systems.map(item => {
+      const line = h('div', 'ui-overview-system');
+      line.append(h('span', null, item.subsystem), h('span', 'ui-overview-more',
+        [evidenceList(item.evidence), text('確からしさ ', 'confidence ') + (confidenceText(item.confidence) ?? unknownResult(text))].filter(Boolean).join(text('、', ', '))));
+      return line;
+    })));
+    origin.replaceChildren(...lines);
+  };
+  let local = null;
+  /** The relationships already indexed for this file, and nothing that is not. */
+  let related = '';
+  const drawRelations = () => {
+    const indexed = app.program?.functionRange?.(address);
+    // The index knows where _apply_damage starts, not where it ends; reading
+    // its instructions found the end.
+    const range = indexed && { start:indexed.start, end:indexed.end ?? (local && !local.truncated ? local.endAddress : null) };
+    const endProven = indexed?.end != null || local?.completeness?.provenEnd === true;
+    if (!range) {
+      const ready = app.store?.get?.('programReady') === true || !!app.program;
+      relations.replaceChildren(h('p', 'ui-overview-wait', ready ? text('呼び出し関係は不明です。', 'Callers and callees: Unknown.')
+        : text('ファイルの索引ができると、呼び出し元と呼び出し先が出ます。', 'Callers and callees appear when the file is indexed.')));
+      return;
+    }
+    // A wide window has the height for a table; a phone gets the first few.
+    const most = globalThis.matchMedia?.(WIDE_WINDOW)?.matches ? 24 : 5;
+    const sections = [];
+    const section = (cls, label, rows, more, note = null) => {
+      const box = h('section', 'ui-related' + cls);
+      const head = h('div', 'ui-related-head');
+      head.append(h('h3', null, label), ...(note ? [h('span', 'ui-overview-more', note[0]), noteButton(note[1], { label:note[0] })] : []), ...(more ? [more] : []));
+      box.append(head, ...rows);
+      sections.push(box);
+    };
+    // REG-OVERVIEW-WALL (tests/ui/overview-facts.test.mjs): in a file without
+    // symbols this screen was 48 rows of sub_… with the same address under
+    // each. The texts a function uses say what it does; show them first.
+    const strings = stringsUsedIn(app, range);
+    if (strings.length) section(' ui-related-strings', text('使っている文字列', 'Strings used'), strings.slice(0, most).map(item => listRow({
+      title:visibleStringText(clipAround(item.text, 80)).text, subtitle:addressText(item.site), mono:true,
+      onClick:() => router.navigate(`/code/${item.site.toString()}`),
+    })), strings.length > most ? h('span', 'ui-overview-more', text(`ほかに ${strings.length - most} 件`, `${strings.length - most} more`)) : null);
+    const callers = app.program.callersOf?.(address, most + 1) || [];
+    const callees = app.program.calleesOf?.(range.start, range.end, most + 1) || [];
+    for (const [label, none, found] of [
+      [text('呼び出し元', 'Callers'), text('直接呼び出す関数は見つかっていません', 'No direct caller found'), callers],
+      [text('呼び出し先', 'Callees'), text('ほかの関数は呼び出していません', 'Calls no other function'), callees],
+    ]) {
+      // REG-OVERVIEW-CALLER-SITE (tests/ui/function-overview.browser.mjs): the
+      // only caller of _apply_damage in the sample is known by its call,
+      // 0x100000528, and not by a function start. It was left out here.
+      const linked = found.filter(entry => entry.addr != null || (found === callers && entry.site != null));
+      const openEnd = found === callees && (!endProven || found.reason === 'function-end-unproven');
+      const partial = openEnd || (found.reason && found.reason !== 'query-limit');
+      const rows = linked.slice(0, most).map(entry => {
+        if (entry.addr == null) return listRow({ title:bookmarkLabel(app, entry.site), subtitle:addressText(entry.site), mono:true,
+          onClick:() => router.navigate(`/code/${entry.site.toString()}`) });
+        const row = listRow({
+          title:currentFunctionName(app, entry.addr), subtitle:relatedSubtitle(app, entry.addr), mono:true,
+          onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
+        });
+        row.classList.toggle('is-unnamed', isUnnamed(currentFunctionName(app, entry.addr)));
+        return row;
+      });
+      const empty = h('p', 'ui-overview-wait', partial ? text('見つかっていません', 'None found') : none);
+      if (partial) empty.dataset.certainty = 'unknown';
+      section('', label, rows.length ? rows : [empty],
+        linked.length > most ? uiButton(text('すべて見る', 'Show all'), { cls:'ui-overview-all', onClick:() => router.navigate(functionTabPath(address, 'calls'), { replace:true }) }) : null,
+openEnd ? [text('末尾は未確定', 'End not certain'), text('関数の終わりが確定していないため、呼び出し先が足りない可能性があります。', 'The end of this function is not certain, so callees may be missing.')]
+          : partial ? [text('一部のみ', 'Partial'), text('ファイルの一部だけを調べた結果です。ほかにもある可能性があります。', 'Only part of the file was searched. There may be more.')] : null);
+    }
+    // The same lists again must not take the focus or a press away.
+    const key = sections.map(box => box.textContent).join('\n');
+    if (key === related) return;
+    related = key;
+    relations.replaceChildren(...sections);
+  };
+
   let overviewController = null;
+  let classified = null;
+  let standing = false;
   const loadOverview = async () => {
     if (overviewDisposed || signal?.aborted) return;
     overviewController?.abort('overview-refreshed');
     const localController = new AbortController();
     overviewController = localController;
+    const current = () => live() && !localController.signal.aborted;
     const onParentAbort = () => {
       if (!localController.signal.aborted) localController.abort(signal?.reason || 'route-aborted');
     };
-    if (signal) {
-      if (signal.aborted) {
-        onParentAbort();
-        return;
-      }
-      if (typeof signal.addEventListener === 'function') {
-        signal.addEventListener('abort', onParentAbort, { once: true });
-      }
-    }
+    signal?.addEventListener?.('abort', onParentAbort, { once: true });
+    const show = () => {
+      if (!current()) return;
+      drawAbout(local);
+      drawFacts(local, classified?.value?.facts);
+      drawOrigin(classified);
+      if (!standing) { standing = true; drawRelations(); content.replaceChildren(page); }
+    };
+    // The instructions of one function are read in a moment. If they are not,
+    // the page stands with what the index knows instead of a spinner.
+    const late = setTimeout(show, 600); // clock-ok: first paint of what is known
+    const reading = typeof app.analyzeFunctionAt !== 'function' ? Promise.resolve()
+      : retryStale(() => app.analyzeFunctionAt(address, { signal:localController.signal }), localController.signal)
+        .then(result => { local = result; }, () => { /* the classification reports a function that cannot be read */ });
     try {
+      await reading;
+      show();
       const result = await withCurrentSnapshot(
         queries,
         localController.signal,
         (snapshot) => queries.classification(snapshot, address, { signal: localController.signal }),
+        6,
       );
-      if (overviewDisposed || localController.signal.aborted || signal?.aborted) return;
-      const value = result.value || {};
-      const grid = h('div', 'ui-card-grid ui-overview-grid');
-      const facts = card(text('基本情報', 'Basic facts'));
-      facts.root.classList.add('ui-facts');
-      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? unknownResult(text)) }));
-      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:value.facts?.blocks == null ? unknownResult(text) : formatBlockCount(value.facts.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
-      addressRow = listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true });
-      facts.body.append(addressRow);
-      syncInferredName();
-      // The address is in the heading; the size is what the counts leave open.
-      if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
-      const raw = app.symbols?.nameAt?.(address);
-      if (raw && raw !== prettyName(raw)) {
-        const symbol = h('details', 'ui-raw-symbol');
-        symbol.append(h('summary', null, text('元のシンボル名', 'Original symbol')), h('code', 'mono', raw));
-        facts.body.append(symbol);
-      }
-      const roleClass = value.classification || 'UNKNOWN';
-      const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
-      facts.body.append(listRow({
-        title: text('解析の完了度', 'Completeness'),
-        badge: unifiedStatus.badge,
-      }));
-      grid.append(facts.root);
-
-      const identity = card(text('役割の分類', 'Role classification'));
-      const role = listRow({
-        title: classificationLabel(value.classification),
-        badge: resultBadge(roleClass === 'UNKNOWN' ? 'unverified' : 'likely', text),
-      });
-      role.classList.add('ui-role-summary');
-      const reasons = h('div', 'ui-role-reasons', evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'));
-      const confidence = value.confidenceCertainty === 'unknown' ? null : confidenceText(value.confidence);
-      const score = h('span', null, text('確からしさ ', 'Confidence ') + (confidence ?? unknownResult(text)));
-      score.dataset.certainty = confidence == null ? 'unknown' : 'confirmed';
-      reasons.append(score);
-      identity.body.append(role, reasons);
-      if (value.base || value.refinement) {
-        const diagnostics = h('details', 'ui-diagnostics-disclosure');
-        diagnostics.append(h('summary', null, text('分類の内訳', 'Classification details')));
-        const diagList = h('div', 'ui-list');
-        if (value.base) {
-          diagList.append(listRow({
-            title:text('基本の分類', 'Base classification'),
-            subtitle:classificationLabel(value.base.classification),
-            meta:'',
-            badge:resultBadge(baseClassificationBadge(value, result), text),
-          }));
-        }
-        if (value.refinement) {
-          diagList.append(listRow({
-            title:text('意味解析による確認', 'Semantic refinement'),
-            subtitle:[refinementLabel(value.refinementReason), evidenceList(value.refinement.evidence)].filter(Boolean).join(' — '),
-            badge:resultBadge(result.completeness === 'complete' ? 'confirmed' : 'likely', text),
-          }));
-        }
-        diagnostics.append(diagList);
-        identity.body.append(diagnostics);
-      }
-      if (roleClass === 'UNKNOWN') {
-        const disclosure = h('details', 'ui-role-disclosure');
-        disclosure.append(h('summary', '', text('分類の詳細', 'Classification details')), identity.root);
-        facts.body.append(disclosure);
-      } else grid.append(identity.root);
-
-      const subsystems = card(text('関連サブシステム', 'Subsystems'));
-      const rows = value.subsystems || [];
-      for (const item of rows.slice(0, 5)) {
-        subsystems.body.append(listRow({
-          title:item.subsystem,
-          subtitle:[evidenceList(item.evidence), text('確からしさ ', 'confidence ') + (confidenceText(item.confidence) ?? unknownResult(text))].filter(Boolean).join(' · '),
-          badge:resultBadge(item.confidence >= 0.72 ? 'likely' : 'unverified', text),
-        }));
-      }
-      // Nothing inferred is not a card of its own.
-      if (rows.length) grid.append(subsystems.root);
-
-      // Read only the relationships already indexed for this binary.
-      const range = app.program?.functionRange?.(address);
-      if (range) {
-        // A wide window has the height for a table; a phone gets the first few.
-        const most = globalThis.matchMedia?.(WIDE_WINDOW)?.matches ? 24 : 4;
-        const callers = app.program.callersOf?.(address, most) || [];
-        const callees = app.program.calleesOf?.(range.start, range.end, most) || [];
-        // REG-OVERVIEW-WALL (tests/ui/overview-facts.test.mjs): in a file without
-        // symbols this screen was 48 rows of sub_… with the same address under
-        // each. The texts a function uses say what it does; show them first.
-        const strings = stringsUsedIn(app, range);
-        if (strings.length) {
-          const used = card(text('使っている文字列', 'Strings used'));
-          used.root.classList.add('ui-related', 'ui-related-strings');
-          for (const item of strings.slice(0, most)) used.body.append(listRow({
-            title:visibleStringText(clipAround(item.text, 80)).text, subtitle:addressText(item.site), mono:true,
-            onClick:() => router.navigate(`/code/${item.site.toString()}`),
-          }));
-          if (strings.length > most) used.body.append(h('p', 'ui-hint', text(`ほかに ${strings.length - most} 件`, `${strings.length - most} more`)));
-          grid.append(used.root);
-        }
-        for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
-          const linked = entries.filter(entry => entry.addr != null);
-          if (!linked.length) continue;
-          const related = card(label);
-          related.root.classList.add('ui-related');
-          for (const entry of linked) {
-            const row = listRow({
-              title:currentFunctionName(app, entry.addr), subtitle:relatedSubtitle(app, entry.addr), mono:true,
-              onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
-            });
-            row.classList.toggle('is-unnamed', isUnnamed(currentFunctionName(app, entry.addr)));
-            related.body.append(row);
-          }
-          grid.append(related.root);
-        }
-      }
-      content.replaceChildren(grid);
+      if (!current()) return;
+      classified = result;
+      show();
+      drawRelations();
     } catch (error) {
       if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted) {
-        if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
-        else content.replaceChildren(errorState(text('分類を表示できませんでした', 'Could not render classification'), String(error?.message || error)));
+        if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) { standing = false; content.replaceChildren(renderBinaryUnboundCard(app)); }
+        else if (standing && !classified) {
+          // The rest of the page stands on its own.
+          const failed = h('span', 'ui-overview-wait', text('不明です', 'Unknown'));
+          failed.dataset.certainty = 'unknown';
+          origin.replaceChildren(originLine(text('役割の分類', 'Role classification'), failed,
+            noteButton(text('分類を最後まで確認できませんでした。', 'The classification could not be completed.') + ' ' + String(error?.message || error), { label:text('理由', 'Reason') }),
+            uiButton(text('再試行', 'Retry'), { cls:'ui-overview-all', onClick:() => { drawOrigin(null); void loadOverview(); } })));
+        } else if (!standing) content.replaceChildren(errorState(text('分類を表示できませんでした', 'Could not render classification'), String(error?.message || error)));
       }
     } finally {
-      if (typeof signal?.removeEventListener === 'function') {
-        signal.removeEventListener('abort', onParentAbort);
-      }
+      clearTimeout(late); // clock-ok: paired with the timer above
+      signal?.removeEventListener?.('abort', onParentAbort);
     }
   };
+  // The index is read after the file opens; its lists join the page then.
+  const unsubProgram = app.store?.subscribe?.((_state, patch) => {
+    if (live() && patch && ('programReady' in patch || 'stringsReady' in patch) && standing) drawRelations();
+  }) || null;
   const onAnalysisPropagated = (e) => {
-    if (overviewDisposed || signal?.aborted) return;
+    if (!live()) return;
     const detail = e?.detail || {};
     const affected = Boolean(detail.bulk)
       || (Array.isArray(detail.affectedAddrs) && detail.affectedAddrs.some((a) => safeNonNegativeBigInt(a) === address));
     if (!affected) return;
     syncLiveName();
+    if (standing) drawRelations();
     void loadOverview();
   };
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); document.removeEventListener('hex:symbol-renamed', onSymbolRenamed); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); if (typeof unsubProgram === 'function') unsubProgram(); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); inferredLabel.dispose(); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); document.removeEventListener('hex:symbol-renamed', onSymbolRenamed); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 export function indexSummary(app) {

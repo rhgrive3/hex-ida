@@ -19737,6 +19737,22 @@
       "needs": [
         "playwright"
       ]
+    },
+    {
+      "path": "tests/ui/function-overview.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/function-press-sync.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     }
   ]
 }

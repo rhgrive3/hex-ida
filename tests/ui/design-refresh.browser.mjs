@@ -163,16 +163,22 @@ if (!pw) {
             sheet.append(view.root);
             view.code.style.cssText = 'height:auto;max-height:none;overflow:hidden';
             const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+            // REG-PRESS-STILL (function-press-sync.browser.mjs): a press
+            // scrolled the text away under the finger. It leaves the sheet
+            // still now; a line looked up from elsewhere is still brought in.
             rows[60].click();
+            const pressed = sheet.scrollTop;
+            view.lookupAddress(1060n);
             const legacy = sheet.scrollTop;
             sheet.classList.add('ui-workspace-content');
             sheet.scrollTop = 0;
-            rows[55].click();
-            return [legacy, sheet.scrollTop];
+            view.lookupAddress(1055n);
+            return [legacy, sheet.scrollTop, pressed];
           } finally { abort.abort(); sheet.remove(); }
         });
         assert.ok(positions[0] > 0);
         assert.equal(positions[1], 0);
+        assert.equal(positions[2], 0);
       });
       await review.evaluate(() => window.__app.openSample());
       await check('#10172: desktop recovery focuses a visible control inside the dialog', async () => {
