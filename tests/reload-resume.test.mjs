@@ -248,6 +248,49 @@ test('REG-RELOAD-SCREEN: when the browser cannot reopen the file it says which o
   assert.deepEqual(page.calls.slice(-2), [['render', '/explorer/classes?q=Layer', { routeScroll:400 }], ['sheet', 'LayerView']]);
 });
 
+test('REG-BOOKMARK-NOTE-LIMIT: the instruction menu also rejects overflow without losing the editable note', async () => {
+  const { instructionMenu } = await import('../js/panels-base.js');
+  const { BookmarkStore } = await import('../js/cache/delta-session.js');
+  const overlay = document.getElementById('overlays');
+  const createElement = document.createElement;
+  document.createElement = (tag) => {
+    const node = createElement(tag);
+    node.getBoundingClientRect = () => ({ width:180, height:240, top:0, left:0 });
+    return node;
+  };
+  try {
+    const address = 17n;
+    const bookmarks = new BookmarkStore();
+    bookmarks.setNote(address, { note:'unchanged' });
+    const app = { bookmarks, viewer:{ rowData:() => ({ address }) }, store:{ get:() => null } };
+    const choose = (label) => {
+      const item = overlay.querySelector('.menu')?.querySelectorAll('button').find((b) => label.test(b.textContent));
+      assert.ok(item, 'menu choice must exist');
+      item.click();
+    };
+    instructionMenu(app, 0, 120, 120);
+    choose(/^(その他|More)/);
+    choose(/^(編集|Edit)/);
+    choose(/^(ブックマークメモを編集|Edit bookmark note)/);
+    const input = overlay.querySelector('input');
+    const save = overlay.querySelector('.chip');
+    const tooLong = 'a'.repeat(499) + '😀';
+    input.value = tooLong;
+    save.click();
+    assert.equal(bookmarks.get(address)?.note, 'unchanged');
+    assert.equal(overlay.querySelector('input'), input);
+    assert.equal(input.value, tooLong);
+    assert.equal(input.getAttribute('aria-invalid'), 'true');
+    assert.match(overlay.textContent, /501 \/ 500/);
+    const fits = 'a'.repeat(498) + '😀';
+    input.value = fits;
+    save.click();
+    assert.equal(bookmarks.get(address)?.note, fits);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(overlay.querySelector('input'), null);
+  } finally { document.createElement = createElement; }
+});
+
 test('REG-RELOAD-SCREEN: a sample, a private tab and a file without an identity leave no note', () => {
   const page = reloadedPage();
   page.state.fileInfo = { name:'game' };
@@ -255,4 +298,61 @@ test('REG-RELOAD-SCREEN: a sample, a private tab and a file without an identity 
   assert.equal(captureScreenNote({ ...page.app, sampleOpen:true }, '/results'), null);
   assert.equal(captureScreenNote({ ...page.app, _isEphemeralMode:() => true }, '/results'), null);
   assert.equal(captureScreenNote({ ...page.app, backend:{ gen:1, binaryId:null } }, '/results'), null);
+});
+
+test('REG-RELOAD-SLICE-CANCEL: a slice change settles the held screen even before the old task completes', async () => {
+  for (const chosenPath of [null, '/results']) {
+    const page = reloadedPage({ chosenPath });
+    const old = Promise.withResolvers();
+    page.app.analysisResumeReady = old.promise;
+    let listener = null;
+    page.app.store.subscribe = cb => { listener = cb; return () => { listener = null; }; };
+    const calls = page.calls;
+    let deferred = false;
+    page.router.deferFileHistory = () => { deferred = true; };
+    const reset = page.router.resetFileHistory;
+    page.router.resetFileHistory = path => { deferred = false; reset(path); };
+    await page.open();
+    assert.equal(deferred, true);
+    page.app.backend.gen++;
+    page.state.sliceIndex = 1;
+    listener?.(page.state, { backendGeneration:page.app.backend.gen });
+    await Promise.resolve();
+    assert.equal(page.restore.pending, false);
+    assert.equal(deferred, false);
+    assert.equal(listener, null);
+    assert.deepEqual(calls.at(-1), ['reset', chosenPath || '/code']);
+    page.restore.save();
+    assert.equal(readScreenNote(page.storage)?.sliceIndex, 1);
+    const count = calls.length;
+    old.resolve(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, count, 'the late operation must not reapply the previous screen');
+  }
+});
+
+test('REG-BOOKMARK-NOTE-LIMIT: keep overlong input intact and allow a corrected save', async () => {
+  const { editBookmarkNote } = await import('../js/ui/product-base.js');
+  const { BookmarkStore } = await import('../js/cache/delta-session.js');
+  const overlay = document.getElementById('overlays');
+  const bookmarks = new BookmarkStore();
+  const address = 17n;
+  bookmarks.setNote(address, { note:'unchanged' });
+  editBookmarkNote({ bookmarks }, address, 'example');
+  const input = overlay.querySelector('input');
+  const save = overlay.querySelector('.chip');
+  const tooLong = 'a'.repeat(499) + '😀';
+  input.value = tooLong;
+  save.click();
+  assert.equal(bookmarks.get(address)?.note, 'unchanged');
+  assert.equal(overlay.querySelector('input'), input);
+  assert.equal(input.value, tooLong);
+  assert.equal(input.getAttribute('aria-invalid'), 'true');
+  assert.match(overlay.textContent, /501 \/ 500/);
+  const fits = 'a'.repeat(498) + '😀';
+  input.value = fits;
+  save.click();
+  assert.equal(bookmarks.get(address)?.note, fits);
+  await new Promise(resolve => setTimeout(resolve, 0)); // Sheet.close disposes its parked chain next task.
+  assert.equal(overlay.querySelector('input'), null);
 });

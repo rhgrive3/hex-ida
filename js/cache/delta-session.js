@@ -18,6 +18,7 @@ export const DELTA_SESSION_FORMAT = 'hex-delta-session';
 export const DELTA_SESSION_VERSION = 2;
 export const SUPPORTED_DELTA_VERSIONS = new Set([1, 2]);
 export const MAX_BOOKMARKS = 500;
+export const MAX_BOOKMARK_NOTE_UNITS = 500;
 export const MAX_RECENT_DELTAS = 25;
 export const MAX_DELTA_ENTRY_BYTES = 512 * 1024;      // 512 KiB per-binary
 export const MAX_DELTA_TOTAL_BYTES = 2 * 1024 * 1024; // 2 MiB total localStorage budget
@@ -198,6 +199,16 @@ function normalizeStringMap(input, { addressKeys = false, maxValueLen }) {
   return out;
 }
 
+// REG-BOOKMARK-NOTE-LIMIT: never split a surrogate pair or silently drop
+// part of a note; reject before mutating the existing bookmark or storage.
+function bookmarkNoteValue(raw) {
+  const note = String(raw ?? '').trim();
+  if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
+    throw new DeltaValidationError('DELTA_ANNOTATION_TOO_LONG', `Bookmark note exceeds ${MAX_BOOKMARK_NOTE_UNITS} UTF-16 units`);
+  }
+  return note;
+}
+
 function normalizeBookmarkForStorage(entry) {
   if (!entry || typeof entry !== 'object') return null;
   const addrStr = toAddressDecimalString(entry.addr ?? entry.address);
@@ -205,7 +216,7 @@ function normalizeBookmarkForStorage(entry) {
   const name = entry.name != null && String(entry.name).trim()
     ? String(entry.name).trim().slice(0, 120)
     : null;
-  const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
+  const note = bookmarkNoteValue(entry.note);
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
   const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
   return { addr: addrStr, name, note, tag, createdAt };
@@ -218,7 +229,7 @@ function hydrateBookmark(entry) {
   const name = entry.name != null && String(entry.name).trim()
     ? String(entry.name).trim().slice(0, 120)
     : null;
-  const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
+  const note = bookmarkNoteValue(entry.note);
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
   const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
   return { addr, name, note, tag, createdAt };
@@ -817,6 +828,7 @@ export class BookmarkStore {
       this._notify({ type: 'remove', addr: big, item: prev ? { ...prev } : null });
       return false;
     }
+    const note = bookmarkNoteValue(meta?.note);
     if (this.items.size >= this._maxEntries) {
       const oldestKey = this.items.keys().next().value;
       if (oldestKey !== undefined) this.items.delete(oldestKey);
@@ -826,7 +838,7 @@ export class BookmarkStore {
       name: meta?.name != null && String(meta.name).trim()
         ? String(meta.name).trim().slice(0, 120)
         : null,
-      note: meta?.note != null ? String(meta.note).slice(0, 500).trim() : '',
+      note,
       tag: meta?.tag != null ? String(meta.tag).slice(0, 40).trim() : '',
       createdAt: (meta?.createdAt != null && meta.createdAt !== '' && Number.isFinite(Number(meta.createdAt))) ? Number(meta.createdAt) : Date.now(),
     };
@@ -839,6 +851,7 @@ export class BookmarkStore {
     const big = toBigIntAddress(addr);
     if (big == null) return null;
     const k = big.toString();
+    const nextNote = note === undefined ? undefined : bookmarkNoteValue(note);
     let item = this.items.get(k);
     if (!item) {
       if (this.items.size >= this._maxEntries) {
@@ -854,7 +867,7 @@ export class BookmarkStore {
       };
       this.items.set(k, item);
     }
-    if (note !== undefined) item.note = note != null ? String(note).slice(0, 500).trim() : '';
+    if (nextNote !== undefined) item.note = nextNote;
     if (tag !== undefined) item.tag = tag != null ? String(tag).slice(0, 40).trim() : '';
     if (name !== undefined) {
       item.name = name != null && String(name).trim() ? String(name).trim().slice(0, 120) : null;
@@ -883,18 +896,16 @@ export class BookmarkStore {
   }
 
   restore(items, { silent = false } = {}) {
+    const entries = Array.isArray(items) ? items.slice(-this._maxEntries).map(hydrateBookmark) : [];
     this.items.clear();
-    if (Array.isArray(items)) {
-      for (const raw of items.slice(-this._maxEntries)) {
-        const hydrated = hydrateBookmark(raw);
-        if (!hydrated) continue;
-        const k = hydrated.addr.toString();
-        if (this.items.size >= this._maxEntries && !this.items.has(k)) {
-          const oldestKey = this.items.keys().next().value;
-          if (oldestKey !== undefined) this.items.delete(oldestKey);
-        }
-        this.items.set(k, hydrated);
+    for (const hydrated of entries) {
+      if (!hydrated) continue;
+      const k = hydrated.addr.toString();
+      if (this.items.size >= this._maxEntries && !this.items.has(k)) {
+        const oldestKey = this.items.keys().next().value;
+        if (oldestKey !== undefined) this.items.delete(oldestKey);
       }
+      this.items.set(k, hydrated);
     }
     if (!silent) this._notify({ type: 'restore', count: this.items.size });
     return this.items.size;

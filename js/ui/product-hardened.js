@@ -56,9 +56,13 @@ function relatedSubtitle(app, address) {
 /** The texts this function's own instructions refer to, each once, in code order. */
 export function stringsUsedIn(app, range, limit = 512) {
   const index = app.stringIndex;
-  if (!Array.isArray(index) || !index.length || range?.start == null || range?.end == null) return [];
+  if (!Array.isArray(index) || !index.length || range?.start == null) return [];
   const wanted = new Map();
   for (const ref of app.program?.refsFrom?.(range.start, range.end, limit) || []) {
+    // REG-OVERVIEW-STRINGS-OPEN-END (tests/ui/overview-facts.test.mjs): in a
+    // file without symbols a function has no known end, and this card never
+    // appeared. As with callees, a reference belongs to the function it is in.
+    if (range.end == null && app.program.functionStartOf?.(ref.site) !== range.start) break;
     if (ref.target != null && !wanted.has(ref.target)) wanted.set(ref.target, { site:ref.site, text:null });
   }
   if (!wanted.size) return [];

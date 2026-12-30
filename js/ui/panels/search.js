@@ -68,20 +68,31 @@ function formatOffsetSub(offset) {
 
 function collectFunctions(app, seenClasses) {
   const out = [];
-  const seen = new Set();
-  const pushFn = (name, addr) => {
+  const seen = new Map();
+  const pushName = (name, addr, isFunction = true) => {
     if (!name || typeof name !== 'string') return;
     const key = `${name}@${addr != null ? String(addr) : ''}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({
-      kind: 'function',
-      category: 'function',
-      badge: SEARCH_CATEGORIES.function,
+    const existing = seen.get(key);
+    if (existing) {
+      // REG-SEARCH-ROW-KIND: a later function record can confirm an untyped
+      // name without inserting a duplicate or moving the original result.
+      if (isFunction && existing.category !== 'function') {
+        existing.kind = existing.category = 'function';
+        existing.badge = SEARCH_CATEGORIES.function;
+      }
+      return;
+    }
+    const category = isFunction ? 'function' : 'symbol';
+    const row = {
+      kind: category,
+      category,
+      badge: isFunction ? SEARCH_CATEGORIES.function : pick('シンボル', 'Symbol'),
       name,
       addr: addr ?? null,
       sub: addr != null ? formatAddrSub(addr) : '',
-    });
+    };
+    seen.set(key, row);
+    out.push(row);
     // Also surface C++ class/namespace prefixes (e.g. Player::getHP -> Player)
     const sep = name.indexOf('::');
     if (sep > 0) {
@@ -98,7 +109,7 @@ function collectFunctions(app, seenClasses) {
       for (const fn of fns) {
         if (!fn) continue;
         const name = fn.name || (fn.addr != null ? app.symbols?.nameAt?.(fn.addr) : null);
-        if (name) pushFn(name, fn.addr);
+        if (name) pushName(name, fn.addr);
       }
     }
   } catch { recordFallback('search:catch_L72'); }
@@ -107,14 +118,14 @@ function collectFunctions(app, seenClasses) {
     if (typeof app?.symbols?.symbolList === 'function') {
       const syms = app.symbols.symbolList({ max: UNIFIED_COLLECT_LIMIT }) || [];
       for (const sym of syms) {
-        if (sym?.name) pushFn(sym.name, sym.addr);
+        if (sym?.name) pushName(sym.name, sym.addr, false);
       }
     }
   } catch { recordFallback('search:catch_L81'); }
 
   if (Array.isArray(app?.functions)) {
     for (const fn of app.functions) {
-      if (fn?.name) pushFn(fn.name, fn.addr);
+      if (fn?.name) pushName(fn.name, fn.addr);
     }
   }
 
@@ -616,13 +627,14 @@ export function showSearch(app, opts = {}) {
   });
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
-  function setKind(next, {initial = false} = {}) {
+  function setKind(next, {initial = false, carryInput = false} = {}) {
     const safeKind = chipEls.has(next) ? next : 'unified';
     if (!initial) {
       if (safeKind === kind) return;
       retireResults('search-kind-changed');
       modeDrafts.set(draftKey(kind), input.value);
-      input.value = modeDrafts.get(draftKey(safeKind)) || '';
+      // REG-SEARCH-SUBMIT-DRAFT: only an explicit submit carries text across modes.
+      if (!carryInput) input.value = modeDrafts.get(draftKey(safeKind)) || '';
     }
     kind = safeKind; app.store?.set?.({ searchKind: safeKind, searchQuery:input.value });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
@@ -807,9 +819,9 @@ export function showSearch(app, opts = {}) {
       // contain `C0 03 5F D6`, and a bare mnemonic (`ret`) that names nothing
       // is an instruction search.
       const codeKind = unifiedCodeSearchKind(text);
-      if (codeKind === 'hex' || codeKind === 'asm-strong') { setKind(codeKind === 'hex' ? 'hex' : 'asm'); return run(); }
+      if (codeKind === 'hex' || codeKind === 'asm-strong') { setKind(codeKind === 'hex' ? 'hex' : 'asm', {carryInput:true}); return run(); }
       const unified = unifiedSearch(app, text);
-      if (codeKind === 'asm-weak' && !unified.items.length && !unified.goalAction) { setKind('asm'); return run(); }
+      if (codeKind === 'asm-weak' && !unified.items.length && !unified.goalAction) { setKind('asm', {carryInput:true}); return run(); }
       renderUnified(unified);
       return;
     }

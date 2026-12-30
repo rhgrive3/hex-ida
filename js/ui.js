@@ -553,10 +553,30 @@ function armMenuDismiss(entry) {
     closeMenu();
   };
   const key = (e) => {
+    if (e.defaultPrevented || e.isComposing || openMenu !== entry) return;
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       closeMenu();
+      return;
     }
+    if (e.ctrlKey || e.metaKey || e.altKey || !['Tab', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    /** @type {HTMLElement[]} */
+    const items = Array.from(entry.m.querySelectorAll('button:not([disabled])'));
+    const at = items.findIndex(item => item === document.activeElement);
+    if (e.key === 'Tab') {
+      // Permit normal Tab within the menu. On leaving, close it first so
+      // focus cannot move into the page behind a still-visible menu.
+      if (at < 0 || (e.shiftKey ? at === 0 : at === items.length - 1)) closeMenu();
+      return;
+    }
+    if (!items.length) return;
+    const end = items.length - 1;
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? end
+      : e.key === 'ArrowDown' ? (at + 1) % items.length : (at <= 0 ? end : at - 1);
+    e.preventDefault();
+    e.stopPropagation();
+    items[next].focus();
   };
   const move = (e) => {
     if (e && containsNode(entry.m, e.target)) return;
@@ -675,7 +695,7 @@ export function menu(items, x, y, anchor = null, { wrapLabels = false } = {}) {
   backdrop.addEventListener('click', () => closeMenu());
   armMenuDismiss(entry);
   requestAnimationFrame(() => {
-    if (openMenu !== entry || !m.isConnected) return;
+    if (openMenu !== entry || !m.isConnected || containsNode(m, document.activeElement)) return;
     const first = m.querySelector('button:not([disabled])');
     if (first) first.focus({ preventScroll: true });
   });
@@ -707,9 +727,14 @@ let dialogSerial = 0;
  */
 export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel, signal } = {}) {
   if (signal?.aborted) return;
-  const dialogKey = `${title ?? ''}\0${message ?? ''}`;
+  const dialogKey = JSON.stringify([title, message, confirmLabel, onConfirm ? cancelLabel : null, !!onCancel]);
   const existing = openDialogs.find((node) => node.isConnected !== false && node._dialogKey === dialogKey);
-  if (existing) return existing;
+  if (existing) {
+    // Coalesce identical prompts, not decisions. One click must not approve
+    // two independent operations, nor leave a duplicate caller waiting.
+    onCancel?.();
+    return existing;
+  }
   closeMenu();
   const backdrop = el('div', 'backdrop');
   const d = el('div', 'dialog');

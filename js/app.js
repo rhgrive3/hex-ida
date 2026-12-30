@@ -5684,9 +5684,20 @@ export class App {
   }
 
   async exportProjectFile(){
-    if(!this.store.get('fileInfo'))throw new Error('open-file-first');
-    if(!this.workspace.identity)this.activeProject=await this.workspace.bind();
-    return this.workspace.exportProject();
+    const info=this.store.get('fileInfo');
+    if(!info)throw new Error('open-file-first');
+    const ws=this.workspace, slice=this.store.get('sliceIndex'), epoch=this.backend.gen;
+    if(!ws.isBoundForReset()){
+      const pending=ws.bind(), sequence=ws.bindSequence;
+      const project=await pending;
+      // REG-EXPORT-BIND: an A->B switch must not export B's notes or clear B's activeProject.
+      if(!project || ws.bindSequence!==sequence || this.store.get('fileInfo')!==info ||
+         this.store.get('sliceIndex')!==slice || this.backend.gen!==epoch){
+        throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
+      }
+      this.activeProject=project;
+    }
+    return ws.exportProject();
   }
 
   async importProjectFile(file){

@@ -229,6 +229,14 @@ export class ProductRouter {
         restoreUrl();
         return;
       }
+      // REG-ROUTER-FORWARD-RELOAD: a Back destination predates the entries
+      // ahead of it. Remember the live bound only on this verified native entry.
+      const entry = history.state;
+      if (rendered && state && entry?.key === state.key && entry.depth === this.depth
+          && this.current?.fullPath === path && entry.maxDepth !== this.maxDepth) {
+        try { history.replaceState({ ...entry, maxDepth: this.maxDepth }, '', window.location.href); }
+        catch { recordFallback('router:retain-forward-depth'); }
+      }
       this._lastPopPath = path;
       this._lastPopKey = history.state?.key ?? null;
     };
@@ -388,7 +396,7 @@ export class ProductRouter {
     const state = raw && ownedState(raw) ? raw : null;
     this._fileScope = state?.hexFileScope ?? null;
     if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { recordFallback('router:catch_L209'); } }
-    else { this.serial = Math.max(this.serial, Number(state.key) || 0); this.depth = state.depth; this.maxDepth = Math.max(this.maxDepth, state.depth); }
+    else { this.serial = Math.max(this.serial, Number(state.key) || 0); this.depth = state.depth; this.maxDepth = Math.max(state.depth, Number.isSafeInteger(state.maxDepth) ? state.maxDepth : 0); }
     this._render(path, { replace: true, historyNavigation: true });
   }
 
@@ -479,7 +487,7 @@ export class ProductRouter {
         // Only the final successful destination of a synchronous redirect chain
         // owns a browser-history entry. Intermediate views never create one.
         if (pending && !this._stopped && pending.generation === this._commitGeneration && this.current?.fullPath === pending.path) {
-          const state = { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: pending.depth, viewState: null };
+          const state = { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: pending.depth, maxDepth: this.maxDepth, viewState: null };
           try { history[pending.replace ? 'replaceState' : 'pushState'](state, '', routeHistoryUrl(pending.path, window.location)); }
           catch { window.location.hash = pending.path; }
         }
