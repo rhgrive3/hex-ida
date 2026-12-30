@@ -5,6 +5,7 @@
  */
 import { pick } from '../i18n.js';
 import { clipAround } from '../format.js';
+import { reasonText } from '../narrate.js';
 
 function toBigIntOrNull(value) {
   if (value == null) return null;
@@ -140,6 +141,13 @@ function reasonFromEvidenceItem(ev) {
   return null;
 }
 
+/** REG-EVIDENCE-RAW-CODES: "calls-match: calls-match" told the reader nothing. */
+function describeReason(r) {
+  const d = r.detail && typeof r.detail === 'object' ? r.detail : {};
+  const unnamed = addr => { const at = toBigIntOrNull(addr); return at == null ? undefined : 'sub_' + at.toString(16).toUpperCase(); };
+  return reasonText({ ...r, detail:{ ...d, toName:d.toName ?? unnamed(d.to), fromName:d.fromName ?? unnamed(d.from) } });
+}
+
 export function extractCandidateReasons(candidate) {
   if (!candidate || typeof candidate !== 'object') return [];
   if (Array.isArray(candidate.pinpointReasons) && candidate.pinpointReasons.length) {
@@ -162,7 +170,7 @@ export function extractCandidateReasons(candidate) {
         : (r.code === 'store' ? 'store' : (r.code === 'name' || r.code === 'field' ? 'field-name' : String(r.code || 'string-ref')));
       const text = r.detail?.text
         ? `"${clipAround(r.detail.text, 48, r.detail.term)}"`
-        : String(r.code || kind);
+        : describeReason(r) || String(r.code || kind);
       out.push({
         kind,
         text,
