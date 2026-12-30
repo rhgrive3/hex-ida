@@ -20,6 +20,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
+import { queryAddress as addressOf } from '../core/address.js';
 import { arm64FieldOffset, arm64FieldSize } from '../core/hex-engine-bridge.js';
 import { isCKeyword, isPseudocodeVarName, isReservedIdentifier } from './ida-style-lines.js';
 import { NoteStore } from '../names.js';
@@ -150,6 +151,28 @@ export function sanitizeSymbolName(raw) {
   const trimmed = raw.trim();
   if (/[\r\n\u2028\u2029]/.test(trimmed)) return null;
   return VALID_OBJC_METHOD_RE.test(trimmed) ? trimmed : sanitizeCxxSymbolName(trimmed);
+}
+
+// REG-UNIT-MARKER / REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
+// Buffer<A,B>::size and Buffer_at_10000_A_B___size@GLIBC_2.17 must
+// remain distinct in both the single-function and translation-unit queries.
+export function resolveCodeSymbolName(selectedName, target, context) {
+  if (!selectedName) return selectedName;
+  const { notes, symbols } = context;
+  // REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+  // Resolve saved names and fallback sub_20000 against the same numeric VA.
+  const address = addressOf(target);
+  if (address == null) return null;
+  const names = notes?.names;
+  const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? notes?.nameOf?.(address);
+  if (selectedName !== alias) return nativeOriginalName(selectedName, address);
+  // REG-PRIMARY-ALIAS / REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
+  // Reject "return" and 128-byte aliases before the bridge rewrites or
+  // truncates them. Free-form labels remain available to publish().
+  return sanitizePrimaryName(alias, address)
+    ?? sanitizePrimaryName(symbols?.recoveredNames?.get(address), address)
+    ?? sanitizePrimaryName(symbols?.originalExact?.(address)?.name, address)
+    ?? ('sub_' + address.toString(16));
 }
 
 // REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):

@@ -131,6 +131,68 @@ test('real worker: the off-thread JS fallback publishes the same result as the m
   }
 });
 
+test('REG-QUERY-WORKER-NAMES: the adapter fallback resolves calls identically in a real worker', async () => {
+  const client = createEngineClient({ maxWorkers: 1 });
+  const call = client.call;
+  const replies = [];
+  client.call = async (method, args, options) => {
+    const reply = await call(method, args, options);
+    if (method === 'decompile.fallback') replies.push({ opts:args.opts, reply });
+    return reply;
+  };
+  setDecompileFallbackClientForTest(client);
+  const previous = globalThis.__HEX_DECOMPILE_OFFTHREAD__;
+  try {
+    const versioned = 'Buffer_at_10000_A_B___size@GLIBC_2.17';
+    for (const [original, alias, recovered, expected] of [
+      [versioned, 'bogus@GLIBC_2.17', null, /\bsub_20000\(/],
+      [versioned, null, null, /\balias_at_20000_Buffer_at_10000_A_B___size_GLIBC_2_17\(/],
+      ['_objc_msgSend$object_at_ab_x:', null, null, /\[x19 object_at_ab_x:a1\]/],
+      ['original_fn', 'return', 'recovered_fn', /\brecovered_fn\(/],
+      ['original_fn', 'return', null, /\boriginal_fn\(/],
+    ]) {
+      const symbols = new SymbolIndex({ addrs: BigUint64Array.of(BASE, 0x20000n), names: ['sub_10000', original] });
+      const notes = new NoteStore(null, [], { memoryOnly:true });
+      if (alias) {
+        symbols.rename(0x20000n, alias);
+        notes.names.set(String(0x20000n), alias);
+      }
+      if (recovered) symbols.setRecoveredFunctionNames(new Map([[0x20000n, recovered]]));
+      const run = () => createAppAnalysisQueryAdapter({
+        symbols, notes,
+        async analyzeFunction() {
+          return { model:arm64Model(fallbackEntries), startAddress:BASE, completeness:{ complete:true } };
+        },
+      }).decompile(null, BASE);
+      globalThis.__HEX_DECOMPILE_OFFTHREAD__ = false;
+      const main = await run();
+      assert.match(main.value.pseudocode, expected);
+      globalThis.__HEX_DECOMPILE_OFFTHREAD__ = true;
+      const worker = await run();
+      assert.equal(replies.length, 1, 'the eligible query used the worker');
+      const { opts, reply } = replies.pop();
+      assert.equal(opts.primaryNameLimitForCalls, true);
+      assert.equal(reply.ok, true);
+      assert.equal(reply.value.pseudocode, main.value.pseudocode);
+      assert.deepEqual(plain(worker), plain(main));
+      if (alias && !recovered) {
+        // A custom lookup cannot be reconstructed from the worker's arrays.
+        symbols.originalExact = () => ({ name:'custom_original' });
+        assert.match((await run()).value.pseudocode, /\bcustom_original\(/);
+        delete symbols.originalExact;
+        symbols.recoveredNames.get = () => 'custom_recovered';
+        assert.match((await run()).value.pseudocode, /\bcustom_recovered\(/);
+        assert.equal(replies.length, 0);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.__HEX_DECOMPILE_OFFTHREAD__;
+    else globalThis.__HEX_DECOMPILE_OFFTHREAD__ = previous;
+    setDecompileFallbackClientForTest(null);
+    await client.dispose();
+  }
+});
+
 function fakeClient(handler) {
   const calls = [];
   return {

@@ -6,7 +6,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { sanitizePrimaryName, nativeOriginalName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { resolveCodeSymbolName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -2467,26 +2467,7 @@ export function createAppAnalysisQueryAdapter(app) {
     return {address,returnsValue,projectionIr,cxxEvidence};
   };
 
-  // REG-UNIT-MARKER / REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
-  // Buffer<A,B>::size and Buffer_at_10000_A_B___size@GLIBC_2.17 must
-  // remain distinct in both the single-function and translation-unit queries.
-  const codeSymbolName = (selectedName, target) => {
-    if (!selectedName) return selectedName;
-    // REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
-    // Resolve saved names and fallback sub_20000 against the same numeric VA.
-    const address = addressOf(target);
-    if (address == null) return null;
-    const names = app?.notes?.names;
-    const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? app?.notes?.nameOf?.(address);
-    if (selectedName !== alias) return nativeOriginalName(selectedName, address);
-    // REG-PRIMARY-ALIAS / REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
-    // Reject "return" and 128-byte aliases before the bridge rewrites or
-    // truncates them. Free-form labels remain available to publish().
-    return sanitizePrimaryName(alias, address)
-      ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address), address)
-      ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name, address)
-      ?? ('sub_' + address.toString(16));
-  };
+  const codeSymbolName = (selectedName, target) => resolveCodeSymbolName(selectedName, target, app);
 
   const adapter = {
     async currentIdentity(options = {}) {
@@ -3217,7 +3198,7 @@ export function createAppAnalysisQueryAdapter(app) {
         signal:options.signal ?? null,
         // A slow JS-fallback decompile runs in a worker so the page stays
         // responsive; `symbols` is the table behind `symbolFor` above. The
-        // worker rebuilds symbolFor from that table alone, so a local
+        // worker rebuilds symbolFor from that table and notes, so a local
         // projection's import names (looked up first above) keep the call on
         // the main thread (REG-DECOMPILE-OFFTHREAD-LOCAL-IMPORTS).
         offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },

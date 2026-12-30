@@ -20,6 +20,7 @@ import { getHexEngineWasmModule } from '../core/hex-engine-wasm.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { SymbolIndex } from '../symbols.js';
 import { NoteStore } from '../names.js';
+import { resolveCodeSymbolName } from '../decompiler/wasm-user-overlay.js';
 import { DECOMPILE_INTERNAL_FIELDS } from '../analysis/query/decompile-dto-fields.js';
 
 export function extractDecompileLimitationMeta(result, extraReasons = []) {
@@ -262,13 +263,22 @@ function hasPrototypeMethods(obj, proto, names) {
   return true;
 }
 
+// REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+// A rejected alias can fall back to custom_original or custom_recovered.
+// Structured clone copies map entries, not an overridden get or originalExact.
+function isPlainNameMap(names) {
+  return names instanceof Map && hasPrototypeMethods(names, Map.prototype, ['get']);
+}
+
 function isPlainSymbolIndex(symbols) {
   return symbols instanceof SymbolIndex
-    && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', '_floor']);
+    && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', 'originalExact', '_floor'])
+    && isPlainNameMap(symbols.renames) && isPlainNameMap(symbols.recoveredNames);
 }
 
 function isPlainNoteStore(notes) {
   return notes instanceof NoteStore
+    && Object.hasOwn(notes, 'names') && isPlainNameMap(notes.names)
     && hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS);
 }
 
@@ -288,6 +298,9 @@ function isPlainNoteStore(notes) {
 // tests/platform/decompile-offthread-fallback.test.mjs ("identity-bearing
 // options stay on the main thread").
 const FALLBACK_WORKER_PLAIN_KEYS = new Set([
+  // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+  // The query's true flag must still allow the x19 fallback to run off-thread.
+  'primaryNameLimitForCalls',
   'name', 'addr', 'architectureId', 'objcSyntax', 'allowGeneralObjcWasm', 'returnsValue',
   'symbols', 'sections', 'regions', 'relocations', 'addressRefs',
   'functionPrototype', 'dwarfTypes', 'functionDwarfTypes', 'dwarfGlobals',
@@ -311,8 +324,9 @@ function isPlainDataValue(value) {
 /**
  * Which calls may run in the worker: every option key must be known plain
  * data (above), `symbolFor`, `notes` or `fileBytes`. `offThreadFallback.symbols`
- * is the symbol table behind the caller's `symbolFor` closure, which must be
- * exactly `(a) => symbols?.nameAt?.(a) ?? null`.
+ * is the symbol table behind the caller's `symbolFor` closure. Queries with
+ * primaryNameLimitForCalls use resolveCodeSymbolName on the nameAt result.
+ * Other callers use the nameAt result directly.
  */
 function fallbackWorkerEligible(opts, fallbackReason, rpcOpts) {
   if (globalThis.__HEX_DECOMPILE_OFFTHREAD__ === false) return false;
@@ -624,6 +638,7 @@ export function reduceDecompileResultForTransfer(out) {
 export function runDecompileFallbackInWorker(args, host) {
   const opts = {};
   const keyOrder = Array.isArray(args?.keyOrder) ? args.keyOrder : Object.keys(args?.opts || {});
+  const notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
   let symbolFor;
   if (args?.symbols) {
     if (args.symbols.data) {
@@ -633,7 +648,13 @@ export function runDecompileFallbackInWorker(args, host) {
       throw fallbackStateMissing();
     }
     const index = workerSymbols.index;
-    symbolFor = (a) => index.nameAt(a) ?? null;
+    // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+    // Resolve bogus@GLIBC_2.17 to sub_20000 in both threads. Only queries
+    // opt into this policy, and each call supplies its own notes snapshot.
+    const context = { notes, symbols:index };
+    symbolFor = args.opts?.primaryNameLimitForCalls === true
+      ? (a) => resolveCodeSymbolName(index.nameAt(a), a, context)
+      : (a) => index.nameAt(a) ?? null;
   } else {
     symbolFor = () => null;
   }
@@ -641,7 +662,7 @@ export function runDecompileFallbackInWorker(args, host) {
     if (key === 'symbolFor') {
       opts.symbolFor = symbolFor;
     } else if (key === 'notes') {
-      opts.notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
+      opts.notes = notes;
     } else if (key === 'fileBytes') {
       const bytes = host.getStoredBinary(String(args.fileBytesId));
       if (!bytes) throw fallbackStateMissing();
