@@ -254,7 +254,7 @@ class MachoDisplayImports {
   static uint32_t u32(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }
   static uint64_t u64(const uint8_t* p) { return u32(p) | (uint64_t(u32(p + 4)) << 32); }
   static StringView text(const uint8_t* p, uint32_t n) {
-    for (uint32_t i = 0; i < n && i < 96; ++i)
+    for (uint32_t i = 0; i < n && i < 256; ++i)
       if (!p[i]) return {reinterpret_cast<const char*>(p), i};
     return {};
   }
@@ -519,7 +519,7 @@ class MachoDisplayImports {
     // D2 destructors of classes with virtual bases (ostream/iostream) and
     // sret-returning overloads (to_string) are intentionally excluded.
     if (name == "_log10" || name == "_ldexp" || name == "_expf" || name == "_powf" ||
-        name == "_atan2f" || name == "__exit" || name == "_exit") return System;
+        name == "_atan2f" || name == "__exit" || name == "_exit" || name == "_signal") return System;
     if (name == "___cxa_throw" || name == "___cxa_bad_typeid" ||
         name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt13runtime_errorC2EPKc" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev" ||
@@ -530,7 +530,8 @@ class MachoDisplayImports {
         name == "__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv" ||
         name == "__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv" ||
         name == "__ZNSt3__16chrono12steady_clock3nowEv" ||
-        name == "__ZNSt3__16chrono12system_clock11from_time_tEl") return Cxx;
+        name == "__ZNSt3__16chrono12system_clock11from_time_tEl" ||
+        name == "__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE") return Cxx;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||

@@ -1173,6 +1173,8 @@ static void test_verified_macho_imports() {
       {"__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", "void", "const void*"},
       {"__ZNSt3__16chrono12steady_clock3nowEv", "int64_t", "void"},
       {"__ZNSt3__16chrono12system_clock11from_time_tEl", "int64_t", "int64_t"},
+      {"__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", "int64_t", "const void*"},
+      {"_signal", "void*", "int32_t, void*"},
       {"_swift_getObjectType", "const void*", "void*"},
       {"_swift_initStaticObject", "void*", "const void*, void*"},
       {"_swift_retain_n", "void*", "void*, uint32_t"},

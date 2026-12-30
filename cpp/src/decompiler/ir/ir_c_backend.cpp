@@ -372,6 +372,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType f32_one[] = {CType::f(32u)};
   static constexpr CType f32_two[] = {CType::f(32u), CType::f(32u)};
   static constexpr CType cxa_throw_args[] = {ptr, cptr, ptr};
+  static constexpr CType signal_args[] = {i32, ptr};
   if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
     name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
   // Forwarded-return validation sees the loader spelling. Expression
@@ -535,6 +536,8 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", {CType::void_t(), compare, 1}},
       {"__ZNSt3__16chrono12steady_clock3nowEv", {i64, nullptr, 0}},
       {"__ZNSt3__16chrono12system_clock11from_time_tEl", {i64, &i64, 1}},
+      {"__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", {i64, compare, 1}},
+      {"_signal", {ptr, signal_args, 2}},
       {"_swift_getObjectType", {cptr, objects, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",

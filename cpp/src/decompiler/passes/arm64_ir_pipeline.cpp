@@ -879,6 +879,8 @@ bool resolve_known_library_call_proto(
         fixed("__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv", RET_VOID, PK_PTR),
         fixed("__ZNSt3__16chrono12steady_clock3nowEv", RET_LONG),
         fixed("__ZNSt3__16chrono12system_clock11from_time_tEl", RET_LONG, PK_LONG),
+        fixed("__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", RET_LONG, PK_PTR),
+        fixed("_signal", RET_PTR, PK_INT, PK_PTR),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
         // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
         // is two GP words. Mutating methods take an additional inout
