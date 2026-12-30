@@ -2170,6 +2170,8 @@ class MachoDisplayImports {
       {Foundation, "_OBJC_CLASS_$_NSThread", "isMainThread", 2, RET_UINT, 8u, PK_NONE, PK_NONE, PK_NONE},
       {Foundation, "_OBJC_CLASS_$_NSNotificationCenter", "defaultCenter", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {Foundation, "_OBJC_CLASS_$_NSUUID", "UUID", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {Foundation, "_OBJC_CLASS_$_NSTextCheckingResult", "regularExpressionCheckingResultWithRanges:count:regularExpression:", 5, RET_PTR, 0, PK_PTR, PK_SIZE, PK_PTR},
+      {Foundation, "_OBJC_CLASS_$_NSInvocation", "invocationWithMethodSignature:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
       {UIKit, "_OBJC_CLASS_$_UIDevice", "currentDevice", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {UIKit, "_OBJC_CLASS_$_UIApplication", "sharedApplication", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {UIKit, "_OBJC_CLASS_$_UIScreen", "mainScreen", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
@@ -2186,6 +2188,46 @@ class MachoDisplayImports {
         out_kinds[4] = m.a4;
         return true;
       }
+    }
+    return false;
+  }
+
+  // Universal @protocol NSObject / NSObject / @protocol NSFastEnumeration /
+  // NSKeyValueCoding selectors whose ARM64 ABI is invariant across every
+  // conformer in Apple's runtime and in local classes.
+  // Excludes: description (negative-control test), count (heterogeneous
+  // encodings in local classes), and variadic stringWithFormat:.
+  static bool match_universal_objc_proto(StringView sel,
+                                         uint8_t* out_argc, uint8_t* out_ret,
+                                         uint8_t* out_pflags, uint8_t* out_kinds) {
+    using namespace hex_known_sigs;
+    struct UniversalProtoMethod {
+      const char* sel;
+      uint8_t argc, ret_kind, proto_flags, a2, a3, a4;
+    };
+    static constexpr UniversalProtoMethod proto_table[] = {
+      {"countByEnumeratingWithState:objects:count:", 5, RET_SIZE, 0, PK_PTR, PK_PTR, PK_SIZE},
+      {"isKindOfClass:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"isEqual:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"init", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"new", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"copy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"mutableCopy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+    };
+    for (const auto& pm : proto_table) {
+      if (sel != pm.sel) continue;
+      *out_argc = pm.argc;
+      *out_ret = pm.ret_kind;
+      *out_pflags = pm.proto_flags;
+      out_kinds[0] = PK_PTR;
+      out_kinds[1] = PK_PTR;
+      out_kinds[2] = pm.a2;
+      out_kinds[3] = pm.a3;
+      out_kinds[4] = pm.a4;
+      return true;
     }
     return false;
   }
@@ -2611,14 +2653,122 @@ class MachoDisplayImports {
       return !out_owner->empty();
     };
 
+    // Phase 2b: prefetch local objc_class, metaclass, class_ro_t, and methodLists pages across sites
+    // so multiple local class/super sites fit inside the caller's round-trip payload budget.
+    if (local_sections()) {
+      auto valid_local = [](uint64_t w) {
+        return w && !(w >> 63) && !(w & 0x8007ffff00000000ull);
+      };
+      for (uint32_t i = 0u; i < n; ++i) {
+        if (!sel_len[i] || !sites[i].clsref_va) continue;
+        bool ok = false;
+        const uint64_t cw = read_data_u64(sites[i].clsref_va, &ok);
+        if (!ok || !valid_local(cw)) continue;
+        const uint32_t coff = uint32_t(cw);
+        if (coff < objects_.offset || !fits(coff - objects_.offset, 40u, objects_.size)) continue;
+        if (!p.add(page(coff), data.page_size)) break;
+        if (p.num - p.start >= batch && !p.ready()) return extra ? p.request : p.used;
+      }
+      if (!p.ready()) return extra ? p.request : p.used;
+
+      for (uint32_t i = 0u; i < n; ++i) {
+        if (!sel_len[i] || !sites[i].clsref_va) continue;
+        bool ok = false;
+        const uint64_t cw = read_data_u64(sites[i].clsref_va, &ok);
+        if (!ok || !valid_local(cw)) continue;
+        uint32_t coff = uint32_t(cw);
+        if (coff < objects_.offset || !fits(coff - objects_.offset, 40u, objects_.size)) continue;
+        const uint32_t cpg = page(coff);
+        const uint8_t* cbuf = p.at(cpg, data.page_size);
+        if (!cbuf) continue;
+        if (!sites[i].is_super2) {
+          if (!bound(data, cbuf, cpg - segment, coff - segment)) continue;
+          const uint64_t mw = u64(cbuf + (coff - cpg));
+          if (!valid_local(mw)) continue;
+          coff = uint32_t(mw);
+          if (coff < objects_.offset || !fits(coff - objects_.offset, 40u, objects_.size)) continue;
+          if (!p.add(page(coff), data.page_size)) break;
+        } else {
+          if (!bound(data, cbuf, cpg - segment, coff + 8u - segment)) continue;
+          const uint64_t sw = u64(cbuf + (coff + 8u - cpg));
+          if (!valid_local(sw)) continue;
+          coff = uint32_t(sw);
+          if (coff < objects_.offset || !fits(coff - objects_.offset, 40u, objects_.size)) continue;
+          if (!p.add(page(coff), data.page_size)) break;
+        }
+        if (p.num - p.start >= batch && !p.ready()) return extra ? p.request : p.used;
+      }
+      if (!p.ready()) return extra ? p.request : p.used;
+
+      for (uint32_t i = 0u; i < n; ++i) {
+        if (!sel_len[i] || !sites[i].clsref_va || sites[i].is_super2) continue;
+        bool ok = false;
+        const uint64_t cw = read_data_u64(sites[i].clsref_va, &ok);
+        if (!ok || !valid_local(cw)) continue;
+        const uint32_t coff = uint32_t(cw);
+        if (coff < objects_.offset || !fits(coff - objects_.offset, 40u, objects_.size)) continue;
+        const uint32_t cpg = page(coff);
+        const uint8_t* cbuf = p.at(cpg, data.page_size);
+        if (!cbuf || !bound(data, cbuf, cpg - segment, coff - segment)) continue;
+        const uint64_t mw = u64(cbuf + (coff - cpg));
+        if (!valid_local(mw)) continue;
+        const uint32_t moff = uint32_t(mw);
+        if (moff < objects_.offset || !fits(moff - objects_.offset, 40u, objects_.size)) continue;
+        const uint32_t mpg = page(moff);
+        const uint8_t* mbuf = p.at(mpg, data.page_size);
+        if (!mbuf || !bound(data, mbuf, mpg - segment, moff + 32u - segment)) continue;
+        const uint64_t rw = u64(mbuf + (moff + 32u - mpg));
+        if (!valid_local(rw)) continue;
+        const uint32_t roff = uint32_t(rw);
+        if (roff < ro_.offset || !fits(roff - ro_.offset, 72u, ro_.size)) continue;
+        if (!p.add(page(roff), data.page_size)) break;
+        if (p.num - p.start >= batch && !p.ready()) return extra ? p.request : p.used;
+      }
+      if (!p.ready()) return extra ? p.request : p.used;
+
+      for (uint32_t i = 0u; i < n; ++i) {
+        if (!sel_len[i] || !sites[i].clsref_va || sites[i].is_super2) continue;
+        bool ok = false;
+        const uint64_t cw = read_data_u64(sites[i].clsref_va, &ok);
+        if (!ok || !valid_local(cw)) continue;
+        const uint32_t coff = uint32_t(cw);
+        if (coff < objects_.offset || !fits(coff - objects_.offset, 40u, objects_.size)) continue;
+        const uint32_t cpg = page(coff);
+        const uint8_t* cbuf = p.at(cpg, data.page_size);
+        if (!cbuf || !bound(data, cbuf, cpg - segment, coff - segment)) continue;
+        const uint64_t mw = u64(cbuf + (coff - cpg));
+        if (!valid_local(mw)) continue;
+        const uint32_t moff = uint32_t(mw);
+        if (moff < objects_.offset || !fits(moff - objects_.offset, 40u, objects_.size)) continue;
+        const uint32_t mpg = page(moff);
+        const uint8_t* mbuf = p.at(mpg, data.page_size);
+        if (!mbuf || !bound(data, mbuf, mpg - segment, moff + 32u - segment)) continue;
+        const uint64_t rw = u64(mbuf + (moff + 32u - mpg));
+        if (!valid_local(rw)) continue;
+        const uint32_t roff = uint32_t(rw);
+        if (roff < ro_.offset || !fits(roff - ro_.offset, 72u, ro_.size)) continue;
+        const uint32_t rpg = page(roff);
+        const uint8_t* rbuf = p.at(rpg, data.page_size);
+        if (!rbuf || !bound(data, rbuf, rpg - segment, roff + 32u - segment)) continue;
+        const uint64_t lw = u64(rbuf + (roff + 32u - rpg));
+        if (!valid_local(lw)) continue;
+        const uint32_t loff = uint32_t(lw);
+        if ((loff & 3u) || loff < methodLists_.offset ||
+            !fits(loff - methodLists_.offset, 20u, methodLists_.size)) continue;
+        const uint32_t rem = methodLists_.offset + methodLists_.size - loff;
+        constexpr uint32_t kMaxBytes = 8u + 12u * 128u;
+        const uint32_t fetch = rem < kMaxBytes ? rem : kMaxBytes;
+        if (!p.add(loff, fetch)) break;
+        if (p.num - p.start >= batch && !p.ready()) return extra ? p.request : p.used;
+      }
+      if (!p.ready()) return extra ? p.request : p.used;
+    }
+
     uint32_t emitted = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
-      if (!sel_len[i] || !sites[i].clsref_va) continue;
+      if (!sel_len[i]) continue;
       const StringView sel = text(p.at(sel_off[i], sel_len[i]), sel_len[i]);
       if (sel.empty()) continue;
-      bool ok = false;
-      const uint64_t cls_word = read_data_u64(sites[i].clsref_va, &ok);
-      if (!ok) continue;
 
       DirectDispatchProto dp{};
       dp.pc = sites[i].pc;
@@ -2627,21 +2777,35 @@ class MachoDisplayImports {
       bool resolved = false;
 
       if (!sites[i].is_super2) {
-        if (cls_word >> 63) {
-          Library lib = Other;
-          StringView owner{};
-          if (decode_ext_class(cls_word, &lib, &owner)) {
-            resolved = match_sdk_direct_class_method(lib, owner, sel,
-                &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds);
+        if (sites[i].clsref_va) {
+          bool ok = false;
+          const uint64_t cls_word = read_data_u64(sites[i].clsref_va, &ok);
+          if (ok) {
+            if (cls_word >> 63) {
+              Library lib = Other;
+              StringView owner{};
+              if (decode_ext_class(cls_word, &lib, &owner)) {
+                resolved = match_sdk_direct_class_method(lib, owner, sel,
+                    &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds);
+              }
+            } else if (cls_word && !(cls_word & 0x8007ffff00000000ull)) {
+              bool need = false;
+              resolved = lookup_local_method(uint32_t(cls_word), true, sel,
+                  &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds,
+                  nullptr, nullptr, nullptr, &need);
+              if (need && extra) return p.request;
+            }
           }
-        } else if (cls_word && !(cls_word & 0x8007ffff00000000ull)) {
-          bool need = false;
-          resolved = lookup_local_method(uint32_t(cls_word), true, sel,
-              &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds,
-              nullptr, nullptr, nullptr, &need);
-          if (need) return extra ? p.request : p.used;
+        }
+        if (!resolved) {
+          resolved = match_universal_objc_proto(sel,
+              &dp.argc, &dp.ret_kind, &dp.proto_flags, dp.arg_kinds);
         }
       } else {
+        if (!sites[i].clsref_va) continue;
+        bool ok = false;
+        const uint64_t cls_word = read_data_u64(sites[i].clsref_va, &ok);
+        if (!ok) continue;
         // _objc_msgSendSuper2: superrefs points to current class C; start lookup at C->superclass.
         uint64_t cur_word = cls_word;
         bool skip_self = sites[i].is_superref;
@@ -2667,15 +2831,21 @@ class MachoDisplayImports {
               resolved = true;
               break;
             }
-            if (need) return extra ? p.request : p.used;
+            if (need) {
+              if (extra) return p.request;
+              break;
+            }
           } else {
             // Only read superclass link at offset +8.
             const uint32_t coff = uint32_t(cur_word);
             if (!local_sections() || coff < objects_.offset ||
                 !fits(coff - objects_.offset, 40u, objects_.size)) break;
             const uint32_t cpg = page(coff);
-            if (!p.add(cpg, data.page_size)) return 0u;
-            if (!p.ready()) return extra ? p.request : p.used;
+            if (!p.add(cpg, data.page_size)) break;
+            if (!p.ready()) {
+              if (extra) return p.request;
+              break;
+            }
             const uint8_t* cbuf = p.at(cpg, data.page_size);
             if (!cbuf || !bound(data, cbuf, cpg - segment, coff + 8u - segment)) break;
             const uint64_t sw = u64(cbuf + (coff + 8u - cpg));

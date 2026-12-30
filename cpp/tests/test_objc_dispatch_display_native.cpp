@@ -1051,6 +1051,205 @@ void non_nullary_supplies_x1_stub() {
   }
 }
 
+void direct_objc_dispatch_proto_and_super2() {
+  constexpr uint64_t base = 0x100000000ull;
+  constexpr uint32_t size = 0x10000;
+  struct DirectCase {
+    const char* name;
+    bool is_super2;
+    const char* sel;
+    const char* owner;       // nullptr => no classref load (universal proto_table test)
+    const char* provider;
+    bool expect_resolved;
+    bool expect_bool_ret;
+  };
+  static constexpr DirectCase cases[] = {
+      {"msgSend_class_proto", false, "class", nullptr, nullptr, true, false},
+      {"msgSend_init_proto", false, "init", nullptr, nullptr, true, false},
+      {"msgSend_isEqual_proto", false, "isEqual:", nullptr, nullptr, true, true},
+      {"msgSend_fastenum_proto", false, "countByEnumeratingWithState:objects:count:", nullptr, nullptr, true, false},
+      {"msgSend_description_neg", false, "description", nullptr, nullptr, false, false},
+      {"msgSend_count_neg", false, "count", nullptr, nullptr, false, false},
+      {"msgSend_textchecking_sdk", false, "regularExpressionCheckingResultWithRanges:count:regularExpression:",
+       "_OBJC_CLASS_$_NSTextCheckingResult", "/System/Library/Frameworks/Foundation.framework/Foundation", true, false},
+      {"msgSend_invocation_sdk", false, "invocationWithMethodSignature:",
+       "_OBJC_CLASS_$_NSInvocation", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", true, false},
+      {"msgSendSuper2_init_pos", true, "init",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", true, false},
+      {"msgSendSuper2_unknown_neg", true, "unknownLocalSelector:",
+       "_OBJC_CLASS_$_NSObject", "/usr/lib/libobjc.A.dylib", false, false},
+  };
+  for (const auto& tc : cases) {
+    hex_engine_user_ctx_reset();
+    hex_engine_scratch_reset();
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t x) { std::memcpy(f + at, &x, 4); };
+    auto wide = [&](uint32_t at, uint64_t x) { std::memcpy(f + at, &x, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s)); };
+
+    const bool has_owner = tc.owner != nullptr;
+    const bool owner_is_objc = has_owner && !std::strcmp(tc.provider, "/usr/lib/libobjc.A.dylib");
+    const uint32_t num_dylibs = (has_owner && !owner_is_objc) ? 2u : 1u;
+
+    auto adrp = [&](uint32_t from_off, uint32_t to_page, uint32_t rd) -> uint32_t {
+      const int64_t pd = (int64_t(to_page & ~0xfffu) - int64_t(from_off & ~0xfffu)) >> 12;
+      const uint32_t imm = uint32_t(pd) & 0x1fffffu;
+      return 0x90000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | (rd & 31u);
+    };
+
+    // Mach-O 64 header: 4 segments + dylibs + LC_DYLD_CHAINED_FIXUPS (matches sdk_class_methods layout)
+    put(0, 0xfeedfacf); put(4, 0x100000c); put(12, 2);
+    put(16, 4u + num_dylibs + 1u);
+    put(24, 0x80);
+    uint32_t cmd = 32;
+    auto segment = [&](const char* name, uint32_t start, uint32_t prot, uint32_t n) {
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * n); text(cmd + 8, name);
+      wide(cmd + 24, base + start); wide(cmd + 32, 0x4000);
+      put(cmd + 40, start); put(cmd + 48, 0x4000);
+      put(cmd + 60, prot); put(cmd + 64, n);
+      if (start == 0x4000) put(cmd + 68, 16);
+      for (unsigned i = 0; i < n; ++i) text(cmd + 72 + 80 * i + 16, name);
+      cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t n, uint32_t flags) {
+      text(cmd, name); wide(cmd + 32, base + at); put(cmd + 40, n);
+      put(cmd + 48, at); put(cmd + 64, flags);
+      cmd += 80;
+    };
+
+    segment("__TEXT", 0, 5, 4);
+    section("__text", 0x1000, 128, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 32, 0x80000400);
+    section("__objc_methname", 0x2400, 128, 2);
+
+    segment("__DATA_CONST", 0x4000, 3, 1);
+    section("__got", 0x4100, 8, 6);
+
+    segment("__DATA", 0x8000, 3, has_owner ? 2u : 1u);
+    section("__objc_selrefs", 0x8100, 8, 0x10000005);
+    if (has_owner) section("__objc_classrefs", 0x8108, 8, 0x10000000);
+
+    segment("__LINKEDIT", 0xc000, 1, 0);
+    put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
+    text(cmd + 24, "/usr/lib/libobjc.A.dylib"); cmd += 112;
+    if (num_dylibs == 2u) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24);
+      text(cmd + 24, tc.provider); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+
+    // Chained fixups: import 0 = _objc_msgSend / _objc_msgSendSuper2; import 1 = owner (if any).
+    const uint32_t import_count = has_owner ? 2u : 1u;
+    const uint32_t sym_off = 108u + import_count * 4u;
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, sym_off);
+    put(0xc010, import_count); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    const char* stub_name = tc.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
+    const uint32_t name0_off = 0u;
+    const uint32_t name1_off = uint32_t(std::strlen(stub_name)) + 1u;
+    put(0xc06c, (name0_off << 9) | 1u);
+    if (has_owner) put(0xc06c + 4, (name1_off << 9) | (owner_is_objc ? 1u : 2u));
+    text(0xc000 + sym_off + name0_off, stub_name);
+    if (has_owner) text(0xc000 + sym_off + name1_off, tc.owner);
+
+    // __DATA_CONST.__got[0] -> bind import 0 (stub target)
+    wide(0x4100, 1ull << 63);
+    // __TEXT.__stubs[0]: adrp x16, #0x4000; ldr x16, [x16, #0x100]; br x16
+    put(0x2000, adrp(0x2000u, 0x4000u, 16u));
+    put(0x2004, 0xf9408210u);
+    put(0x2008, 0xd61f0200u);
+    // __TEXT.__objc_methname selector string
+    text(0x2400, tc.sel);
+    // __DATA.__objc_selrefs[0] -> rebase to 0x2400 (with chain next=2 if classrefs follows)
+    wide(0x8100, 0x2400ull | (has_owner ? (2ull << 51) : 0ull));
+    // __DATA.__objc_classrefs[0] -> bind import 1 (owner)
+    if (has_owner) wide(0x8108, (1ull << 63) | 1ull);
+
+    // Build caller at 0x100001000 (allocate from scratch arena for live_display_input):
+    auto* code = static_cast<uint32_t*>(hex_engine_scratch_alloc(64));
+    assert(code);
+    std::memset(code, 0, 64);
+    uint32_t n = 0;
+    auto bl_to = [&](uint32_t from_idx, uint32_t to_off) -> uint32_t {
+      const int32_t delta = (int32_t(to_off) - int32_t(0x1000u + from_idx * 4u)) / 4;
+      return 0x94000000u | (uint32_t(delta) & 0x3ffffffu);
+    };
+    if (!tc.is_super2) {
+      code[n++] = 0xa9bf7bfdu; // stp x29, x30, [sp, #-16]!
+      code[n++] = 0x910003fdu; // mov x29, sp
+      if (has_owner) {
+        code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+        code[n++] = 0xf9408500u; // ldr x0, [x8, #0x108] (__objc_classrefs[0])
+      }
+      code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+      code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+      code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSend
+      code[n++] = 0xa8c17bfdu; // ldp x29, x30, [sp], #16
+      code[n++] = 0xd65f03c0u; // ret
+    } else {
+      code[n++] = 0xd10083ffu; // sub sp, sp, #32
+      code[n++] = 0xa9017bfdu; // stp x29, x30, [sp, #16]
+      code[n++] = 0x910043fdu; // add x29, sp, #16
+      code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+      code[n++] = 0xf9408508u; // ldr x8, [x8, #0x108] (__objc_classrefs[0] = NSObject)
+      code[n++] = 0xa90023e0u; // stp x0, x8, [sp, #0] (objc_super{self, class})
+      code[n++] = 0x910003e0u; // mov x0, sp
+      code[n] = adrp(0x1000u + n * 4u, 0x8000u, 8u); ++n;
+      code[n++] = 0xf9408101u; // ldr x1, [x8, #0x100] (__objc_selrefs[0])
+      code[n] = bl_to(n, 0x2000u); ++n; // bl _objc_msgSendSuper2
+      code[n++] = 0xa9417bfdu; // ldp x29, x30, [sp, #16]
+      code[n++] = 0x910083ffu; // add sp, sp, #32
+      code[n++] = 0xd65f03c0u; // ret
+    }
+    std::memcpy(f + 0x1000, code, n * 4u);
+
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(264));
+    assert(plan);
+    std::memset(plan, 0, 264);
+    uint32_t psize = hex_engine_macho_display_ranges(code, n, base + 0x1000, f, size, plan);
+    assert(psize > 0);
+    auto* payload = static_cast<uint8_t*>(hex_engine_scratch_alloc(0x40000));
+    assert(payload);
+    uint32_t pos = 0;
+    for (int k = 0; k < 6; ++k) {
+      std::memcpy(payload + pos, f + plan[2 * k], plan[2 * k + 1]);
+      pos += plan[2 * k + 1];
+    }
+    for (int step = 0; step < 8; ++step) {
+      std::memset(plan, 0, 264);
+      const uint32_t more = hex_engine_macho_selector_ranges(code, n, base + 0x1000, f, size, payload, psize, plan);
+      if (!more) break;
+      for (int k = 0; k < 33; ++k) {
+        if (!plan[2 * k + 1]) continue;
+        std::memcpy(payload + pos, f + plan[2 * k], plan[2 * k + 1]);
+        pos += plan[2 * k + 1];
+      }
+      psize += more;
+    }
+    assert(pos == psize);
+    const auto st = hex_engine_decompile_arm64_macho_display(
+        code, n, base + 0x1000, tc.name, std::strlen(tc.name), display, f, size, payload, psize);
+    assert(st == HEX_OK);
+    const uint32_t flags = hex_engine_decompile_get_loss_flags();
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    (void)tc.expect_bool_ret;
+    if (tc.expect_resolved) {
+      assert((flags & 2u) == 0u);
+      assert(out.find(stub_name) != std::string::npos);
+    } else {
+      assert((flags & 2u) != 0u);
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1058,6 +1257,7 @@ int main() {
   tail();
   sdk_class_methods();
   non_nullary_supplies_x1_stub();
+  direct_objc_dispatch_proto_and_super2();
   indirect_forwarding();
   verified_boolean_tail();
   forwarded();
