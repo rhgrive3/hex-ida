@@ -266,7 +266,7 @@ function materializeLabels(ctx, id, flags) {
   for (const [i, m] of ctx.labelHits.get(id)) {
     const s = ctx.labels[i];
     const item = {addr:s.addr, text:s.text, score:m.score, diagFactor:m.diagFactor,
-      effectiveScore:m.effectiveScore, byteLength:s.byteLength, term:m.term, region:s.region};
+      effectiveScore:m.effectiveScore, byteLength:s.oneOf ? 1 : s.byteLength, term:m.term, region:s.region};
     rows.push({...makePick(s.addr, s.addr, s.text, m, 0), item});
   }
   return pick(rows, 0, flags);

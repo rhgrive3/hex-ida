@@ -65,6 +65,17 @@ test('REG-MEMBER-ROLE: a limit is half a label of the quantity, not none', async
   near(points('raise'), TOP / 2);
 });
 
+test('REG-MEMBER-ASSET: the name of a picture, a sound or a film is a weaker label than a name', async () => {
+  const p = new Objects(), texts = ['medal_get000.mamodel', 'sounds/medal.wav', 'all_num_medal01_0_3_1', 'medal_get', 'player.medal', 'medal2', 'Medals: %d', 'title.mp4', 'theme.mp3', 'mp_panel'];
+  for (const text of texts) p.text(text);
+  p.fn('texts', p.strings.map(s => [p.literalKey(s.text), op.bl('draw')]), op.ret);
+  const { index } = await rankProgram(p, 'medal');
+  const weight = (id, text) => index.labels.get(id).find(l => index.texts[l.text] === text)?.weight;
+  const near = (value, expected, text) => assert.ok(Math.abs(value - expected) < 1e-6, `${text}: ${value}`);
+  for (const [text, expected] of [['medal_get000.mamodel', .4], ['sounds/medal.wav', .4], ['all_num_medal01_0_3_1', .4], ['medal_get', 1], ['player.medal', 1], ['medal2', 1], ['Medals: %d', 1]]) near(weight('medal', text), expected, text);
+  assert.deepEqual(['title.mp4', 'theme.mp3', 'mp_panel'].map(text => weight('mp', text)), [undefined, undefined, 1]);
+});
+
 test('REG-MEMBER-CAMEL: the words of a joined name count like those of a separated one', async () => {
   const p = new Objects().show('purse', 'Gold', 0x40).show('panel', 'btnClearUpperGold', 0x144).gain('earn', 0x40).gain('press', 0x144);
   const pairs = [['btnClearUpperGold', 'btn_clear_upper_gold'], ['playerGoldText', 'player_gold_text'], ['heroGold', 'hero_gold'], ['GOLDIcon', 'gold icon']];

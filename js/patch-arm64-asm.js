@@ -403,6 +403,7 @@ function loadStore(mn, ops, at, ctx) {
     const disp = mem.mode === 'pre' ? (mem.disp?.value ?? 0n) : (mem.writebackDisp?.value ?? null);
     if (disp == null) return fail('書き戻しの量が読めません。', 'Cannot read the writeback amount.');
     if (!signedFits(disp, 9)) return fail('書き戻しの量は -256〜255 です。', 'Writeback amount must be -256–255.');
+    if (!spec.v && rt !== 31 && rt === baseReg.num) return writebackOverlap(mn, ops[0], mem.base);
     return { word: common | 0x38000000 | (field(disp, 9) << 12) | ((mem.mode === 'pre' ? 3 : 1) << 10) };
   }
   const disp = mem.disp?.value ?? 0n;
@@ -412,6 +413,15 @@ function loadStore(mn, ops, at, ctx) {
   }
   if (signedFits(disp, 9)) return { word: common | 0x38000000 | (field(disp, 9) << 12) };
   return fail(`オフセット ${hex(disp)} は ${mn} で表せません（0〜${(4095n << scale).toString()} の ${1n << scale} の倍数か、-256〜255）。`, `Offset ${hex(disp)} is not encodable for ${mn} (multiple of ${1n << scale} up to ${(4095n << scale).toString()}, or -256–255).`);
+}
+
+// REG-PATCH-UNPREDICTABLE (tests/patch-encoding-guards.test.mjs): the editor
+// accepted `str w30, [x30], #12` and `ldp x0, x0, [x3]`. The architecture
+// leaves their result open, and llvm-mc refuses them. The zero register and sp
+// share number 31 but never overlap.
+function writebackOverlap(mn, reg, base) {
+  return fail(`${mn} の書き戻しでは、${reg.text} と書き戻すベース ${base.text ?? 'レジスタ'} を同じレジスタにできません（動作が CPU 次第になります）。`,
+    `${mn} with writeback cannot use ${reg.text} as both data and base (${base.text ?? 'register'}): the result is unpredictable.`);
 }
 
 function loadStorePair(mn, ops) {
@@ -443,6 +453,12 @@ function loadStorePair(mn, ops) {
   if (disp % unit !== 0n) return fail(`${mn} のオフセットは ${unit} の倍数です。`, `${mn}: offset must be a multiple of ${unit}.`);
   const imm7 = disp / unit;
   if (!signedFits(imm7, 7)) return fail(`${mn} のオフセットは ${-64n * unit}〜${63n * unit} です。`, `${mn}: offset must be ${-64n * unit}–${63n * unit}.`);
+  if (load && ops[0].num === ops[1].num) {
+    return fail(`${mn} の読み込み先に同じレジスタ（${ops[0].text}）を 2 回は使えません（動作が CPU 次第になります）。`, `${mn} cannot load into the same register (${ops[0].text}) twice: the result is unpredictable.`);
+  }
+  if (!v && mode !== 2 && baseReg.num !== 31 && (ops[0].num === baseReg.num || ops[1].num === baseReg.num)) {
+    return writebackOverlap(mn, ops[0].num === baseReg.num ? ops[0] : ops[1], mem.base);
+  }
   const word = (opc << 30) | 0x28000000 | (v << 26) | (mode << 23) | ((load ? 1 : 0) << 22) | (field(imm7, 7) << 15) | (ops[1].num << 10) | (baseReg.num << 5) | ops[0].num;
   return { word };
 }
@@ -549,7 +565,7 @@ const FIXED = Object.freeze({
   yield: 0xD503203F, wfe: 0xD503205F, wfi: 0xD503207F, sev: 0xD503209F, sevl: 0xD50320BF,
   isb: 0xD5033FDF, paciasp: 0xD503233F, pacibsp: 0xD503237F, autiasp: 0xD50323BF, autibsp: 0xD50323FF,
   paciaz: 0xD503231F, pacibz: 0xD503235F, autiaz: 0xD503239F, autibz: 0xD50323DF, xpaclri: 0xD50320FF,
-  retaa: 0xD65F0BFF, retab: 0xD65F0FFF, eret: 0xD69F03E0, drps: 0xD6BF03E0, clrex: 0xD503305F,
+  retaa: 0xD65F0BFF, retab: 0xD65F0FFF, eret: 0xD69F03E0, drps: 0xD6BF03E0, clrex: 0xD5033F5F,
 });
 const BARRIER_OPTIONS = Object.freeze({ oshld: 1, oshst: 2, osh: 3, nshld: 5, nshst: 6, nsh: 7, ishld: 9, ishst: 10, ish: 11, ld: 13, st: 14, sy: 15 });
 

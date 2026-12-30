@@ -1078,6 +1078,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/member-joint-answer.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/member-masked-value.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1358,6 +1363,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/large-function-view.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/pseudocode-first-view.browser.mjs",
       "runner": "node-script",
       "lane": "browser",
@@ -1449,6 +1462,11 @@
     {
       "path": "tests/evidence-canonical-roundtrip.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/evidence-strings.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -5705,6 +5723,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/large-function.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/ida-call-conservation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -7377,6 +7400,21 @@
       "path": "tests/patch-emulate-ux.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/patch-encoding-guards.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/patch-hazards.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/answer-patch-site.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/patch-studio-assembler.test.mjs",

@@ -150,6 +150,14 @@ const REASONS = {
     'この関数は、疑似Cに正しく直せない命令や値の受け渡しを含むため、表示を止めました。アセンブリで確認できます。',
     'This function has an instruction or a value transfer that could not be turned into correct pseudo-C. You can read it in Assembly.',
   ],
+  'arm64-display-data': [
+    'この範囲の先頭は命令として読めません。関数ではなく、コード領域に置かれた定数表などのデータの可能性が高いです。アセンブリで中身を確認してください。',
+    'This range does not start with an instruction. It is probably data in the code section, such as a table of constants, and not a function. Check its contents in Assembly.',
+  ],
+  'arm64-display-limit': [
+    'この関数は大きすぎて、解析エンジンが使えるメモリ（80 MB）に収まりません。アセンブリかフローで、読みたい部分を選んで確認してください。',
+    'This function is too large for the memory that the analysis engine may use (80 MB). Read the part you need in Assembly or Flow.',
+  ],
   'arm64-engine-failed': [
     '解析エンジンを実行できず、疑似Cを作れませんでした。もう一度開くか、ページを再読み込みしてください。',
     'The analysis engine could not run, so there is no pseudo-C. Open the function again or reload the page.',

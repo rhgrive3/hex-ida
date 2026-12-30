@@ -10,7 +10,7 @@ namespace hex::decompiler::ir {
 
 namespace {
 
-static constexpr uint32_t kMaxIrV2Words = 8192u;
+static constexpr uint32_t kMaxIrV2Words = kMaxSsaWords;
 static constexpr uint32_t kMaxAstWalkDepth = 128u;
 
 // #10016, test_joined_call_results_q_copy and test_joined_checked_x1_pair.
