@@ -1530,8 +1530,13 @@ function matchingLabel(symbols, target, called, filter) {
   const raw = symbols.nameAt(target);
   const shown = raw ? prettyName(raw) || raw
     : (called || symbols.isFunctionStart?.(target) ? 'sub_' : 'loc_') + target.toString(16).toUpperCase();
+  const normalize = name => name.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (filter.rawLabel) {
+    return raw && normalize(shown) === filter.label && normalize(raw) === filter.rawLabel
+      ? shown + ' ; ' + raw : null;
+  }
   const matches = name => {
-    const key = name.toLowerCase().replace(/\s+/g, ' ');
+    const key = normalize(name);
     if (!filter.mnemonic) return key.includes(filter.label);
     return key.startsWith(filter.label) || (key.startsWith('_') && key.slice(1).startsWith(filter.label));
   };

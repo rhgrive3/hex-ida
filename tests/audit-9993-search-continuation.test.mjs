@@ -1025,6 +1025,13 @@ test('#10273: instruction text matches bare labels, annotations and display name
   assert.deepEqual(await rows('objc_msgSend',4*1002,{limit:1,offset:1}),[1006]);
   assert.deepEqual(await rows('Foo::render'),[1004]);
   assert.deepEqual(await rows('_ZN3Foo6renderEv'),[1004]);
+  const copied = (await search('_ZN3Foo6renderEv')).value[0].text;
+  assert.equal(copied,'bl Foo::render ; _ZN3Foo6renderEv');
+  assert.deepEqual(await rows(copied),[1004]);
+  assert.deepEqual(await rows(copied.replace('bl ', 'bl 0x3008 ; ')),[1004]);
+  assert.deepEqual(await rows(copied.replace('bl ', 'bl 0x3004 ; ')),[]);
+  assert.deepEqual(await rows(copied.replace('Foo::render','Other')),[]);
+  assert.deepEqual(await rows(copied + 'Wrong'),[]);
   assert.deepEqual(await rows('bl -[Panel setTitle:]'),[1005]);
   assert.deepEqual(await rows('setTitle:'),[1005]);
   const capped = await search('_other_call');
@@ -1045,4 +1052,6 @@ test('#10273: instruction text matches bare labels, annotations and display name
   assert.deepEqual(await rows('ld'), [1,1001,1003,1006], 'keep raw matches and deduplicate annotated sites');
   assert.deepEqual(await rows('ld',0,{offset:1,limit:2}),[1001,1003]);
   assert.deepEqual(await rows('ld',4008),[1003,1006]);
+  app.backend.search=async()=>({results:[{addr:0x1000n,row:0,text:'mrs x0, tpidr_el0'}]});
+  for (const q of ['tpidr_el0','_el0','idr_el','tpidr_']) assert.deepEqual(await rows(q),[0],q);
 });

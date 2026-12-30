@@ -257,7 +257,12 @@ export function instructionLabelQuery(text) {
   let label = prefix ? q.slice(prefix[0].length) : q;
   const annotation = /^(?:#?0x([0-9a-f]{1,16}) *)?; */.exec(label);
   if (annotation) label = label.slice(annotation[0].length);
-  if (!label || /[;\x00-\x1f]/.test(label)) return null;
+  // #10273 (audit-9993-search-continuation): a copied demangled result
+  // carries both spellings after any optional numeric target.
+  const parts = label.split(';');
+  if (parts.length > 2 || parts.some(part => !part.trim() || /[\x00-\x1f]/.test(part))) return null;
+  label = parts[0].trim();
+  const rawLabel = parts[1]?.trim();
   if (!annotation && !prefix) {
     // Standalone instructions should not rebuild the index or match
     // unrelated names such as "address" when searching for "add".
@@ -266,9 +271,11 @@ export function instructionLabelQuery(text) {
     if (!/^[-+]\[/.test(label) && !/^[\p{L}_$][\p{L}\p{N}_$.:@]*$/u.test(label)) return null;
   } else if (!annotation && !/^(?:[\p{L}_$]|[-+]\[)/u.test(label)) return null;
   return {
-    mnemonic:prefix?.[1] ?? null, label,
+    mnemonic:prefix?.[1] ?? null, label, rawLabel,
     target:annotation?.[1] ? BigInt('0x' + annotation[1]) : null,
-    // An unqualified word can also occur in a decoded mnemonic or operand.
-    includeDecoder:!prefix && !annotation && /^[a-z][a-z0-9.]*$/.test(label),
+    // #10273 (audit-9993-search-continuation): fragments of system
+    // registers such as tpidr_el0 are also decoded operands.
+    includeDecoder:!prefix && !annotation && !rawLabel &&
+      (/^[a-z][a-z0-9.]*$/.test(label) || /^[a-z0-9]*_(?:e(?:l[0-3]?)?)?$/.test(label)),
   };
 }

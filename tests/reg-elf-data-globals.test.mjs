@@ -345,6 +345,11 @@ test('#10273: a full named preview still leaves space for distinct references', 
   assert.equal(rows.filter(r => r.kind === 'global').length, 401);
   assert.ok(rows.some(row => row.addr === base + 3200n && row.named === false));
   assert.equal(findGlobals(preview.symbols, preview.program, regions, { limit: 400 }).length, 400);
+  const overlap = makeApp(401, 401);
+  for (const query of ['', 'v400']) {
+    const matches = dataItems(overlap, query).filter(row => row.addr === base + 3200n);
+    assert.deepEqual(matches.map(r => [r.name, r.named, r.refCount]), [['v400', true, '2']]);
+  }
   const limited = dataItems(makeApp(1, 10001), '');
   assert.equal(limited.filter(r => r.kind === 'global').length, 10000);
   assert.equal(limited.atLeast, true);

@@ -2627,7 +2627,7 @@ let cachedNamedGlobalEntities = null;
 function getNamedGlobalEntities(app) {
   const regions = app?.store?.get?.('regions') || EMPTY_DATA_LIST;
   const symbols = app?.symbols || null;
-  if (!symbols) return [];
+  if (!symbols) return new Map();
   const symbolsGen = symbols.gen ?? null;
   const renameSize = symbols.renames instanceof Map
     ? symbols.renames.size
@@ -2653,7 +2653,7 @@ function getNamedGlobalEntities(app) {
   ) {
     return cachedNamedGlobalEntities;
   }
-  const items = [];
+  const items = new Map();
   try {
     const label = text('グローバル変数', 'Global Variable');
     const globals = findGlobals(symbols, null, regions, {
@@ -2664,7 +2664,7 @@ function getNamedGlobalEntities(app) {
     for (const g of globals) {
       if (g.named === false || g.addr == null) continue;
       const name = String(g.readable || addressText(g.addr));
-      items.push({
+      items.set(String(g.addr), {
         name,
         normalizedName: (name + ' ' + (g.region || '')).toLowerCase(),
         kind: 'global',
@@ -2688,14 +2688,18 @@ export function dataItems(app, query) {
   const list = [];
   if (all.atLeast) Object.defineProperty(list, 'atLeast', { value: true });
   const seenGlobalAddrs = new Set();
-  for (const item of all) {
+  const namedGlobals = getNamedGlobalEntities(app);
+  // #10273 (reg-elf-data-globals): a reference past the 400-name
+  // preview can still have a symbol. Keep the count and filter by its name.
+  for (const row of all) {
+    const named = row.named === false && namedGlobals.get(String(row.addr));
+    const item = named ? { ...row, named: true, name: named.name, normalizedName: named.normalizedName } : row;
     if (item.normalizedName.includes(q)) {
       list.push(item);
       if (item.kind === 'global' && item.addr != null) seenGlobalAddrs.add(String(item.addr));
     }
   }
-  const namedGlobals = getNamedGlobalEntities(app);
-  for (const item of namedGlobals) {
+  for (const item of namedGlobals.values()) {
     if (!item.normalizedName.includes(q)) continue;
     const key = String(item.addr);
     if (seenGlobalAddrs.has(key)) continue;
