@@ -14,7 +14,7 @@ import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, plainWarningText } from './i18n.js';
+import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, groupedWarningTexts, plainWarningText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
@@ -1213,7 +1213,13 @@ export class App {
     }
     banner.textContent = '';
     const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-    const detail = [truncated && t('err.truncatedBannerDetail'), ...warnings.map(w => plainWarningText(w))].filter(Boolean).join(' / ');
+    const truncatedDetail = truncated && t('err.truncatedBannerDetail');
+    const grouped = groupedWarningTexts(warnings);
+    const detail = [truncatedDetail, ...grouped].filter(Boolean);
+    // The grouped view, and the new initializer translation, must not lose
+    // warning text that the previous disclosure contained.
+    const showOriginals = grouped.length < warnings.length || warnings.some(warning =>
+      warning.startsWith('Ignored Mach-O initializer offset at ') && plainWarningText(warning) !== warning);
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
       // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
@@ -1233,11 +1239,27 @@ export class App {
       if (labels.length) {
         summary.className = 'integrity-limits';
         summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
-      } else summary.textContent = warnings.length === 1 ? detail : `${bannerTitle} (${warnings.length})`;
+      } else summary.textContent = warnings.length === 1 ? detail.join(' / ') : `${bannerTitle} (${warnings.length})`;
       const explanation = doc.createElement('div');
       explanation.className = 'integrity-banner-detail';
       explanation.tabIndex = 0;
-      explanation.textContent = `${bannerTitle} — ${detail}`;
+      const heading = doc.createElement('p');
+      heading.textContent = bannerTitle;
+      explanation.append(heading, ...detail.map(line => {
+        const item = doc.createElement('p');
+        item.textContent = line;
+        return item;
+      }));
+      if (showOriginals) {
+        const originals = doc.createElement('details');
+        originals.className = 'integrity-banner-originals';
+        const originalSummary = doc.createElement('summary');
+        originalSummary.textContent = pick('すべての警告の原文を表示', 'Show all original warnings');
+        const originalText = doc.createElement('pre');
+        originalText.textContent = warnings.join('\n');
+        originals.append(originalSummary, originalText);
+        explanation.append(originals);
+      }
       disclosure.append(summary, explanation);
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
@@ -1282,7 +1304,10 @@ export class App {
         }, 9000);
       }
     } else {
-      banner.textContent = `${bannerTitle} — ${detail}`;
+      const fallback = showOriginals
+        ? [...detail, `${pick('すべての警告の原文', 'All original warnings')}: ${warnings.join(' / ')}`]
+        : detail;
+      banner.textContent = `${bannerTitle} — ${fallback.join(' / ')}`;
     }
     banner.hidden = false;
   }
