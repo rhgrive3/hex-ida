@@ -1024,7 +1024,10 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         return;
       }
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
-      const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps)].filter(Boolean);
+      const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps),
+        // The scans read the code of the opened file, so a finding can name an instruction that was replaced.
+        result.hasReport && app.patches?.size > 0 && text('書き換えた命令は、この解析に反映されていません。元のファイルのコードの結果です。',
+          'Patched instructions are not part of this analysis. It reads the code of the original file.')].filter(Boolean);
       if (!claims.length) {
         resetResults();
         // Inside the empty state: beside it, a third child breaks the two-column grid.
