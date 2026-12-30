@@ -202,10 +202,9 @@ for (const [form, encoded] of [
 }
 
 // 4c. A distinct late contribution cannot trigger repeated full scans that
-// bypass the global per-header budget. With two headers available, the first
-// lookup consumes one header and the late lookup can inspect only the first
-// header before it must fail closed; the old per-lookup accounting incorrectly
-// resolved the second contribution here.
+// bypass the global per-header budget. Each header is read once for all bases
+// (REG-DWARF-LINEAR-CONTRIBUTIONS), so one header of budget serves the first
+// unit only and the late lookup must fail closed.
 {
   const firstTable = debugAddrSection([ADDRESS]);
   const secondBase = firstTable.length + 8;
@@ -215,7 +214,7 @@ for (const [form, encoded] of [
     debug_info: concat(first.debug_info, second.debug_info),
     debug_abbrev: first.debug_abbrev,
     debug_addr: concat(firstTable, debugAddrSection([ADDRESS])),
-  }, { maxRecords: 10, maxAddrContributionScans: 2 });
+  }, { maxRecords: 10, maxAddrContributionScans: 1 });
   const subprograms = [...parsed.dies.values()].filter((die) => die.tag === DW_TAG_subprogram);
   assert.equal(subprograms.length, 2);
   assert.equal(subprograms[0].attributes.get(DW_AT_low_pc).value, ADDRESS);

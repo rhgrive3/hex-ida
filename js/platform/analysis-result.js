@@ -407,6 +407,12 @@ function dwarfTypeTarget(die, dies) {
   return eff ? dwarfRefTarget(eff.entry, eff.owner, dies) : null;
 }
 
+function dwarfIdentifier(name) {
+  if (typeof name !== 'string' || !name || name.length > 256) return null;
+  const word = name.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+  return !word ? null : /^\d/.test(word) ? `_${word}` : word;
+}
+
 /** `_vptr$Base` (Clang) and `_vptr.Base` (GCC) as the C identifier `_vptr_Base`. */
 function dwarfFieldName(name) {
   return typeof name === 'string' && /^_vptr[$.]/.test(name) ? name.replace(/[$.]/g, '_') : name;
@@ -533,9 +539,10 @@ export function extractDwarfStructTypesAndFunctions(parsed, knownShapes = new Ma
     if (isDecl || byteSize == null || !(members?.length || basesByParent.has(die.offset))) continue;
     const rawName = dwarfAttr(die, DWARF_AT.name);
     const tdNames = typedefsByTarget.get(die.offset) || [];
+    // `Vec<int, 4>` and Go's `main.Player` have members but no C spelling.
     let canonical = (typeof rawName === 'string' && DWARF_IDENT_RE.test(rawName))
       ? rawName
-      : (tdNames[0] || null);
+      : (tdNames[0] || dwarfIdentifier(rawName));
     if (!canonical) continue;
     const scoped = scopedLayoutName(die, canonical, dies);
     if (scoped && !engineDieByName.has(scoped)) engineDieByName.set(scoped, die);
@@ -928,7 +935,9 @@ export function extractDwarfStructTypesAndFunctions(parsed, knownShapes = new Ma
       ? decodeDwarfFrameBase(frameBaseBytes, endian)
       : null;
 
-    const paramDies = receivedFormals(die, paramsByParent.get(die.offset), dies) || [];
+    // Go spreads slices, strings and structs over registers by its own ABI, so
+    // counting C argument registers would bind members to the wrong values.
+    const paramDies = die.unit.language === 0x16 ? [] : receivedFormals(die, paramsByParent.get(die.offset), dies) || [];
     const varDies = collectSubprogramVars(die);
     const params = {};
     const locals = {};

@@ -45,3 +45,11 @@ test('REG-DWARF-SAME-NAME two layouts named Node do not share members', async ()
   assert.deepEqual(pointee('_ZN2ui4leftEPNS_4NodeE').fields.map((f) => f.name), ['x', 'y', 'child']);
   assert.deepEqual(pointee('_ZN3net7peer_ofEPNS_4NodeE').fields.map((f) => f.name), ['peer', 'name']);
 });
+
+test('a template instance has members although its name is not a C identifier', async () => {
+  const { analysis, address, signature } = await analyzedFixture('nodes.o');
+  assert.equal(signature('_Z4lastR3VecIsLi4EE'), 'int last(struct Vec<short, 4> & v)');
+  const { structName } = analysis.functionDwarfTypes[String(address('_Z4lastR3VecIsLi4EE'))].params.v;
+  assert.equal(structName, 'Vec_short_4');
+  assert.deepEqual(fields(analysis.dwarfTypes[structName]), ['0 int16_t[4] data', '8 int32_t used']);
+});

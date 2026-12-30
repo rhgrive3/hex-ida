@@ -92,6 +92,7 @@ const DW_AT = Object.freeze({
   count: 0x37,
   data_member_location: 0x38,
   declaration: 0x3c,
+  variable_parameter: 0x4b,
   encoding: 0x3e,
   external: 0x3f,
   frame_base: 0x40,
@@ -177,8 +178,10 @@ function debugExtentBetween(low, high) {
 // type-signature namespace rather than the section-offset namespace (#4240).
 // Until those resolvers exist, both classes fail closed on numeric collisions.
 const NON_CURRENT_DIE_OFFSET_REFERENCE_FORMS = Object.freeze([DW_FORM.ref_sup4, DW_FORM.ref_sup8, DW_FORM.ref_sig8, DW_FORM.gnu_ref_alt]);
-const DEFAULT_MAX_ADDR_CONTRIBUTION_SCANS = 4096;
-const DEFAULT_MAX_STR_OFFSETS_CONTRIBUTION_SCANS = 4096;
+const DEFAULT_MAX_ADDR_CONTRIBUTION_SCANS = 65536;
+const DEFAULT_MAX_STR_OFFSETS_CONTRIBUTION_SCANS = 65536;
+
+const DW_LANG_GO = 0x16;
 
 const DW_UT = Object.freeze({
   compile: 0x01,
@@ -675,9 +678,12 @@ function strOffsetsContributionAtBase(table, base, expectedOffsetSize, state = n
   if (!table || !Number.isSafeInteger(base) || base < 0 || base > table.length) return null;
   const cacheKey = `${base}:${expectedOffsetSize}`;
   if (state?.cache?.has(cacheKey)) return state.cache.get(cacheKey);
-  let start = 0;
-  let resolved = null;
-  while (start < table.length) {
+  // REG-DWARF-LINEAR-CONTRIBUTIONS: see debugAddrContributionAtBase.
+  const walk = state ? (state.walk ||= { next: 0, seen: new Map() }) : { next: 0, seen: new Map() };
+  const known = walk.seen.get(base);
+  let start = walk.next;
+  let resolved = known?.entrySize === expectedOffsetSize ? known : null;
+  while (known == null && start <= base && start < table.length) {
     if (state && state.scans >= state.maxScans) {
       state.exhausted = true;
       break;
@@ -685,6 +691,8 @@ function strOffsetsContributionAtBase(table, base, expectedOffsetSize, state = n
     if (state) state.scans += 1;
     const contribution = strOffsetsContributionAt(table, start, littleEndian);
     if (!contribution) break;
+    walk.seen.set(contribution.entriesStart, contribution);
+    walk.next = contribution.end;
     if (base === contribution.entriesStart) {
       resolved = contribution.entrySize === expectedOffsetSize ? contribution : null;
       break;
@@ -745,14 +753,25 @@ function strxString(index, unit, sections, contributionState = null, strings = n
  * the base is not a header/interior offset and binds it to the header fields
  * that define the entry layout (#6184).
  */
-function debugAddrContributionAtBase(table, base, state = null, littleEndian = true) {
+function debugAddrContributionAtBase(table, base, state = null, littleEndian = true, sharedTable = false) {
   if (!table || !Number.isSafeInteger(base) || base < 0 || base > table.length) return null;
   const view = new DataView(table.buffer, table.byteOffset, table.byteLength);
-  let offset = 0;
-  while (offset < table.length) {
-    // A lookup for a later contribution re-inspects earlier headers. Charge
-    // each header before reading it so the shared parse-wide budget bounds the
-    // actual work across all distinct addrBase values, not just lookup count.
+  // REG-DWARF-LINEAR-CONTRIBUTIONS (tests/loader-dwarf-sections.test.mjs): each
+  // unit has its own base. Walking from the section start for every one spent
+  // the 4,096-header budget at unit 90 of a 189-unit Go binary, and 6,100 of
+  // its 6,144 functions lost their address. One walk serves all bases.
+  const walk = state ? (state.walk ||= { next: 0, seen: new Map() }) : { next: 0, seen: new Map() };
+  if (walk.seen.has(base)) return walk.seen.get(base);
+  // REG-DWARF-GO-SHARED-ADDR (tests/loader-dwarf-sections.test.mjs): the Go
+  // linker writes one contribution for the program and lets every unit's
+  // base point at its own first entry inside it.
+  const holds = (c) => sharedTable && base > c.entriesStart && base < c.end && (base - c.entriesStart) % c.addressSize === 0;
+  if (base < walk.next) {
+    for (const c of sharedTable ? walk.seen.values() : []) if (holds(c)) return c;
+    return null;
+  }
+  let offset = walk.next;
+  while (offset <= base && offset < table.length) {
     if (state && state.scans >= state.maxScans) {
       state.exhausted = true;
       return null;
@@ -791,10 +810,12 @@ function debugAddrContributionAtBase(table, base, state = null, littleEndian = t
       addressSize: view.getUint8(bodyStart + 2),
       segmentSelectorSize: view.getUint8(bodyStart + 3),
     };
+    walk.seen.set(entriesStart, contribution);
+    walk.next = end;
     if (base === entriesStart) return contribution;
     // A base inside this contribution but not at its first entry is not the
     // authority described by this header (including header/interior offsets).
-    if (base >= offset && base < end) return null;
+    if (base >= offset && base < end) return holds(contribution) ? contribution : null;
     offset = end;
   }
   return null;
@@ -816,7 +837,7 @@ function addrxAddress(index, unit, sections, state = null) {
     // The shared state is charged by contribution header below, not once per
     // lookup: a late base may otherwise make a fresh full-section walk for
     // every distinct CU and exceed the global work budget (#6184).
-    contribution = debugAddrContributionAtBase(table, base, state, unit.littleEndian);
+    contribution = debugAddrContributionAtBase(table, base, state, unit.littleEndian, unit.language === DW_LANG_GO);
     if (state?.cache) state.cache.set(base, contribution);
   }
   if (!contribution
@@ -1330,6 +1351,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           complete = false;
         }
       }
+      if (stack.length === 0) unit.language = Number(attributes.get(DW_AT.language)?.value ?? 0);
       if (attributes.has(DW_AT.addr_base)) {
         const rawBig = bigNumeric(attributes.get(DW_AT.addr_base).value);
         const base = rawBig != null && rawBig >= 0n && rawBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rawBig) : null;
@@ -1896,7 +1918,7 @@ function describeType(die, dies, depth = 0, seen = new Set(), work = { left: 512
     case DW_TAG.structure_type: case DW_TAG.class_type: case DW_TAG.union_type: {
       const keyword = die.tag === DW_TAG.union_type ? 'union' : die.tag === DW_TAG.class_type ? 'class' : 'struct';
       return {
-        name: name ? `${keyword} ${name}` : `${keyword} <anonymous>`,
+        name: name ? (die.unit.language === DW_LANG_GO ? name : `${keyword} ${name}`) : `${keyword} <anonymous>`,
         sizeBytes: byteSize,
         // A DW_AT_declaration DIE is a forward declaration: it names the type
         // but says nothing about its layout, so it is not a complete fact.
@@ -2982,6 +3004,13 @@ export function extractFunctionPrototypes(parsed) {
     }
 
     if (paramDies && paramDies === paramsByParent.get(die.offset)) paramDies = receivedFormals(die, paramDies, dies);
+    // Go lists results as formals with DW_AT_variable_parameter set.
+    if (paramDies && die.unit.language === DW_LANG_GO) {
+      const results = paramDies.filter((p) => attributeFlag(p, DW_AT.variable_parameter))
+        .map((p) => { const { name } = describeType(referencedType(p, dies), dies); return name === 'unknown' ? 'uint64' : name; });
+      if (results.length) returnType = results.length === 1 ? results[0] : `(${results.join(', ')})`;
+      paramDies = paramDies.filter((p) => !attributeFlag(p, DW_AT.variable_parameter));
+    }
     const params = [];
     if (paramDies) {
       for (let i = 0; i < paramDies.length; i += 1) {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { analyzedFixture, debugRows } from './helpers/loader-dwarf.mjs';
 import { loaderTruth } from './helpers/loader-truth.mjs';
 import { workerClient } from './helpers/performance-worker.mjs';
+import { extractFunctionPrototypes, parseDebugInfo } from '../js/analysis/debug/dwarf.js';
 import { dwarfSectionKey, prepareDwarfSections } from '../js/analysis/debug/dwarf-sections.js';
 
 // REG-DWARF-RAW-SECTIONS. One source, five containers: the same facts.
@@ -72,4 +73,43 @@ test('section names, corrupt compression and foreign relocations stay bounded', 
   const cut = prepareDwarfSections(image, rows);
   assert.ok(cut.diagnostics.some((d) => /could not be decompressed/.test(d)));
   assert.equal(prepareDwarfSections(image, debugRows(image, bytes), { maxBytes:16 }).main?.debug_info, undefined);
+});
+
+// `count` DWARF 5 units, each with one function reached by DW_FORM_addrx 0.
+function indexedUnits(count, { shared = false } = {}) {
+  const u32 = (n) => [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24];
+  const abbrev = Uint8Array.from([1, 0x11, 1, 0x13, 0x0b, 0x73, 0x17, 0, 0, 2, 0x2e, 0, 0x03, 0x08, 0x11, 0x1b, 0, 0,
+    3, 0x2e, 1, 0x03, 0x08, 0x11, 0x1b, 0, 0, 4, 0x05, 0, 0x03, 0x08, 0x49, 0x13, 0x4b, 0x0c, 0, 0, 5, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, 0]);
+  const info = [], addr = shared ? [...u32(4 + count * 8), 5, 0, 8, 0] : [];
+  for (let i = 0; i < count; i += 1) {
+    if (!shared) addr.push(...u32(12), 5, 0, 8, 0);
+    const base = addr.length;
+    addr.push(...u32(0x1000 + i * 16), 0, 0, 0, 0);
+    const head = [5, 0, 1, 8, 0, 0, 0, 0, 1, shared ? 0x16 : 0x0c, ...u32(base)];
+    const int = 4 + head.length;
+    const body = shared
+      ? [...head, 5, 0x69, 0, 8, 5, 3, 0x66, 0, 0, 4, 0x61, 0, ...u32(int), 0, 4, 0x72, 0, ...u32(int), 1, 0, 0]
+      : [...head, 2, 0x66, 0, 0, 0];
+    info.push(...u32(body.length), ...body);
+  }
+  return { debug_info:Uint8Array.from(info), debug_abbrev:abbrev, debug_addr:Uint8Array.from(addr) };
+}
+
+test('REG-DWARF-LINEAR-CONTRIBUTIONS every unit finds its address table', () => {
+  const parsed = parseDebugInfo(indexedUnits(200), undefined, { endian:'little' });
+  const prototypes = extractFunctionPrototypes(parsed);
+  assert.equal(Object.keys(prototypes).length, 200);
+  assert.equal(prototypes[String(0x1000 + 199 * 16)].name, 'f');
+  assert.equal(parsed.complete, true);
+});
+
+test('REG-DWARF-GO-SHARED-ADDR Go units share one table, and results are not arguments', () => {
+  const sections = indexedUnits(3, { shared:true });
+  const prototypes = extractFunctionPrototypes(parseDebugInfo(sections, undefined, { endian:'little' }));
+  assert.deepEqual(Object.keys(prototypes), ['4096', '4112', '4128']);
+  assert.equal(prototypes['4112'].signature, 'i f(i a)');
+  // The same bytes from another producer stay unresolved (#6184).
+  sections.debug_info = sections.debug_info.slice();
+  for (let at = 0; at < sections.debug_info.length; at += 4 + sections.debug_info[at]) sections.debug_info[at + 13] = 0x0c;
+  assert.deepEqual(Object.keys(extractFunctionPrototypes(parseDebugInfo(sections, undefined, { endian:'little' }))), ['4096']);
 });
