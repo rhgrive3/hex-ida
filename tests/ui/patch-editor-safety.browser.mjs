@@ -31,9 +31,12 @@ try {
   const code = (addr) => page.evaluate((a) => window.__hexUi.router.navigate('/code/' + a), String(addr));
   const staged = () => page.evaluate(() => window.__app.patches.listAll().map((p) => [Number(p.addr & 0xfffn), p.text, p.enabled]));
   const input = page.locator('.inline-patch-input');
-  const inline = async (addr) => {
+  const select = async (addr) => {
     await code(addr);
     await page.waitForFunction((a) => window.__app.viewer.rowAddress(window.__app.viewer.selectedRow) === BigInt(a), String(addr));
+  };
+  const inline = async (addr) => {
+    await select(addr);
     await page.locator('.nt-ins-action[data-action="patch"]').tap();
     await input.waitFor();
   };
@@ -92,6 +95,29 @@ try {
   await page.waitForFunction(() => window.__app.patches.size === 2);
   await page.keyboard.press('Escape');
   await page.evaluate(() => window.__app.undoEdit());
+
+  // PR #10261, comment 5094964314: without function bounds only the staging step
+  // reads all replaced bytes. Its reason was dropped, and the next Enter patched.
+  const before = await staged();
+  await select(SUB);
+  await select(FN);
+  await page.evaluate(() => {
+    const { symbols } = window.__app;
+    for (const name of ['functionAt', 'functionStartAt']) symbols[name] = () => null;
+  });
+  await page.locator('.nt-ins-action[data-action="patch"]').tap();
+  await input.waitFor();
+  await input.fill('nop; nop');
+  assert.doesNotMatch(await page.locator('.inline-patch-hint').innerText(), /スタックポインタ/, 'the condition this guards');
+  await input.press('Enter');
+  await again.waitFor();
+  assert.match(await page.locator('.inline-patch-hint').innerText(), /まだ登録していません[\s\S]*スタックポインタ/);
+  assert.deepEqual(await staged(), before);
+  await input.fill('add x0, x0, #1; nop');
+  assert.doesNotMatch(await page.locator('.inline-patch-hint').innerText(), /スタックポインタ/, 'a new text is judged again');
+  await input.press('Escape');
+  await input.waitFor({ state: 'detached' });
+  await page.evaluate(() => { for (const name of ['functionAt', 'functionStartAt']) delete window.__app.symbols[name]; });
 
   // The full editor asks as well, for typed text and for one-tap edits.
   await page.evaluate(async (a) => (await import('/js/tools.js')).showPatchEditor(window.__app, BigInt(a), null), String(FN));

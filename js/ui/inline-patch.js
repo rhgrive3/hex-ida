@@ -119,6 +119,7 @@ export async function openInlinePatch(app, row, hooks = {}, { text: typed = '' }
   let completions = [];
   let context = /** @type {any} */ (null);
   let confirming = /** @type {string | null} */ (null);
+  let refused = /** @type {{ level: 'danger' | 'warn', code: string, text: string }[]} */ ([]);
   const file = app.store?.get?.('file');
   let settled = false;
   const close = (refocus = false) => {
@@ -224,6 +225,10 @@ export async function openInlinePatch(app, row, hooks = {}, { text: typed = '' }
         addr, bytes: built.bytes, original: n === 1 && known?.length === 4 ? Uint8Array.from(known) : null,
         context, statements: built.statements ?? null, lost: [originalText, ...lost],
       });
+      // PR #10261 comment 5094964314 (tests/ui/patch-editor-safety.browser.mjs):
+      // `nop; nop` over a frame setup without known function bounds. Only the
+      // staging step had read both replaced instructions, so its reasons stay.
+      if (confirming === text.trim()) hazards.unshift(...refused.filter((hazard) => !hazards.some((known) => known.code === hazard.code)));
       if (overwrites && !hazards.some((hazard) => hazard.code === 'expanded')) hint.append(overwrites);
       for (const hazard of hazards) notes.append(el('div', hazard.level === 'danger' ? 'inline-patch-error' : 'inline-patch-warn', hazard.text));
       if (confirming === text.trim()) {
@@ -297,6 +302,7 @@ export async function openInlinePatch(app, row, hooks = {}, { text: typed = '' }
       if (res?.stale) { settled = true; close(false); return; }
       if (res?.hazards) {
         confirming = text;
+        refused = res.hazards;
         render();
         input.focus({ preventScroll: true });
         return;

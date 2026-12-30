@@ -57,6 +57,20 @@ function linkEffect(w) {
   return (w >>> 22) & 1 ? -1 : 1;
 }
 
+/**
+ * Where the instruction saves or reloads x30, as `+slot` or `-slot`: bytes from
+ * sp at the access. How sp itself moves is stackEffect().
+ */
+function linkSlot(w) {
+  const effect = linkEffect(w);
+  if (!effect) return null;
+  let slot;
+  if ((w & 0xfe000000) >>> 0 === 0xa8000000) slot = (((w >>> 23) & 3) === 1 ? 0 : signed((w >>> 15) & 0x7f, 7) * 8) + ((w & 31) === 30 ? 0 : 8);
+  else if ((w & 0xff000000) >>> 0 === 0xf9000000) slot = ((w >>> 10) & 0xfff) * 8;
+  else slot = ((w >>> 10) & 3) === 1 ? 0 : signed((w >>> 12) & 0x1ff, 9);
+  return (effect > 0 ? '+' : '-') + slot;
+}
+
 const registerBranch = (w) => ((w & 0xfe000000) >>> 0 === 0xd6000000 ? (w >>> 21) & 15 : -1);
 export const isCall = (w) => w >>> 26 === 0x25 || registerBranch(w) === 1 || registerBranch(w) === 9;
 const isReturn = (w) => registerBranch(w) === 2;
@@ -74,17 +88,18 @@ export function branchOffset(w) {
 /**
  * The stack on every path from the function start to instruction `at`.
  * `depth` is the number of bytes in use; null when no direct path leads there
- * or sp was computed. `saved` says whether x30 is kept on the stack.
+ * or sp was computed. `saved` says whether x30 is kept on the stack, and
+ * `called` whether a call has overwritten the register since.
  * @param {Uint32Array} words @param {number} at
- * @returns {{ depth: number | null, saved: boolean } | null}
+ * @returns {{ depth: number | null, saved: boolean, called: boolean } | null}
  */
 export function stackStateAt(words, at) {
   const seen = new Uint8Array(words.length);
-  const work = [{ i: 0, depth: /** @type {number | null} */ (0), frame: /** @type {number | null} */ (null), saved: false }];
+  const work = [{ i: 0, depth: /** @type {number | null} */ (0), frame: /** @type {number | null} */ (null), saved: false, called: false }];
   while (work.length) {
-    let { i, depth, frame, saved } = /** @type {any} */ (work.pop());
+    let { i, depth, frame, saved, called } = /** @type {any} */ (work.pop());
     for (; i >= 0 && i < words.length && !seen[i]; i++) {
-      if (i === at) return { depth, saved };
+      if (i === at) return { depth, saved, called };
       seen[i] = 1;
       const w = words[i];
       if ((w & 0xff8003ff) >>> 0 === 0x910003fd) frame = depth == null ? null : depth - ((w >>> 10) & 0xfff);
@@ -94,8 +109,10 @@ export function stackStateAt(words, at) {
       else if (move && depth != null) depth -= move.delta ?? 0;
       const link = linkEffect(w);
       if (link) saved = link > 0;
+      if (link < 0) called = false;
+      if (isCall(w)) called = true;
       const jump = branchOffset(w);
-      if (jump != null) work.push({ i: i + jump / 4, depth, frame, saved });
+      if (jump != null) work.push({ i: i + jump / 4, depth, frame, saved, called });
       if (isExit(w)) break;
     }
   }
@@ -183,6 +200,13 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
   const leaves = exit >= 0 && (isReturn(next[exit]) || outside(target, exit));
   const wasExit = exit >= 0 && exit < before.length && (isReturn(before[exit]) || outside(branchOffset(before[exit]), exit));
   const moved = movement(done);
+  const slots = [...done].map(linkSlot).filter(Boolean);
+  // REG-PATCH-LINK (tests/patch-hazards.test.mjs, PR #10261 comment 5094964296):
+  // nop over `stp x29, x30, [sp, #0x10]` or its reload moves no sp and was staged
+  // without a question, and then the function returns to a wrong address.
+  const linkLost = () => danger('return-address',
+    '戻り先（x30）の保存か復元がなくなります。関数を抜けるときに元の場所へ戻れず、クラッシュします。',
+    'The return address (x30) is no longer saved or restored here. The function cannot return to its caller, so it crashes.');
 
   if (replacesFunction || (leaves && !wasExit)) {
     const rest = moved.endsWith('/') ? Number(moved.slice(0, -1)) : null;
@@ -190,6 +214,8 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
       danger('leaves-frame',
         `関数の途中で抜けますが、スタックが ${state.depth - rest} バイトずれたままです。元の値も戻らないため、呼び出し元でクラッシュします。`,
         `Leaves the function while the stack is still off by ${state.depth - rest} bytes, so the caller crashes.`);
+    } else if (state?.saved && state.called && !slots.some((slot) => slot?.startsWith('-'))) {
+      linkLost();
     } else if (!replacesFunction && (state?.depth == null || rest == null)) {
       out.push({ level: 'warn', code: 'leaves-unknown', text: pick('関数の途中で抜けます。スタックや保存した値を戻す命令を飛ばしていないか確かめてください。',
         'Leaves in the middle of the function. Check that it does not skip the instructions that restore the stack.') });
@@ -198,12 +224,18 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
     danger('stack',
       'スタックポインタ（sp）を動かす命令が変わります。関数を抜けるときに位置がずれ、クラッシュします。',
       'Changes an instruction that moves the stack pointer (sp). The stack no longer matches when the function returns, so it crashes.');
+  } else if (!(inside && exit >= 0 && next[exit] >>> 26 === 5 && !leaves)
+    && [...(exit >= 0 ? before.subarray(0, exit + 1) : before)].map(linkSlot).some((slot) => slot && !slots.includes(slot))) {
+    // A branch to another place in this function may reach another reload.
+    linkLost();
   }
 
   const after = words?.[at + next.length];
   const lastNew = next[next.length - 1], lastOld = before[next.length - 1];
-  const constant = (w) => w != null && ((w >>> 23) & 0x3f) === 0x25;
-  if (constant(after) && ((/** @type {number} */ (after) >>> 29) & 3) === 3 && constant(lastOld) && constant(lastNew)
+  // PR #10261 comment 5094964307: `mov w1, #0xff00ff` assembles to
+  // `orr w1, wzr, #0xff00ff`, not to a wide move. It loads a constant as well.
+  const constant = (w) => w != null && (((w >>> 23) & 0x3f) === 0x25 || (w & 0x7f8003e0) >>> 0 === 0x320003e0);
+  if (after != null && ((after >>> 23) & 0xff) === 0xe5 && constant(lastOld) && constant(lastNew)
     && (lastOld & 31) === (Number(after) & 31) && (lastNew & 31) === (Number(after) & 31)) {
     // `mov w1, #5` over the first half of a mov + movk pair still loads the
     // upper half, so the register does not hold what was typed.

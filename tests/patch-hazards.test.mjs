@@ -70,8 +70,8 @@ test('a saved return address allows a call, and a pair is one stack move', () =>
   assert.deepEqual(dangers(FRAME, 5, 'nop'), ['stack']);
   assert.deepEqual(dangers(FRAME, 6, 'nop'), ['falls-through']);
   const words = context(FRAME).words;
-  assert.deepEqual(stackStateAt(words, 4), { depth: 0x20, saved: true });
-  assert.deepEqual(stackStateAt(words, 6), { depth: 0, saved: false });
+  assert.deepEqual(stackStateAt(words, 4), { depth: 0x20, saved: true, called: false });
+  assert.deepEqual(stackStateAt(words, 6), { depth: 0, saved: false, called: false });
 });
 
 test('half of a mov + movk constant is not the typed value', () => {
@@ -79,6 +79,40 @@ test('half of a mov + movk constant is not the typed value', () => {
   assert.deepEqual(dangers(PAIR, 0, 'mov w1, #5'), ['half-constant']);
   assert.deepEqual(dangers(PAIR, 0, 'mov w1, #5; nop'), []);
   assert.deepEqual(dangers(PAIR, 0, 'mov w1, #70001'), ['expanded']);
+});
+
+// PR #10261, comment 5094964307: `mov w1, #0xff00ff` is one `orr w1, wzr, #imm`.
+// The movk that stays behind it makes the value 0xf00ff, and nothing said so.
+test('a constant that assembles to orr is checked against the movk after it', () => {
+  const PAIR = ['mov w1, #0x423f', 'movk w1, #0xf, lsl #16', 'str w1, [x0]', 'ret'];
+  assert.equal(instructionWords(code(['mov w1, #0xff00ff']))[0], 0x32009fe1, 'orr w1, wzr, #0xff00ff');
+  assert.deepEqual(dangers(PAIR, 0, 'mov w1, #0xff00ff'), ['half-constant']);
+  assert.deepEqual(dangers(['mov w1, #0xff00ff', ...PAIR.slice(1)], 0, 'mov w1, #5'), ['half-constant']);
+  assert.deepEqual(check(PAIR, 0, 'mov w2, #0xff00ff'), []);
+  assert.deepEqual(check(PAIR, 0, 'orr w1, w2, #0xff00ff'), [], 'not a constant');
+});
+
+// PR #10261, comment 5094964296: a save or reload of x30 that does not move sp
+// could be removed without a question. Most frames above 0x200 bytes and many
+// small ones look like this.
+test('the saved return address of a frame is protected', () => {
+  const FRAME = ['sub sp, sp, #0x20', 'stp x29, x30, [sp, #0x10]', 'cbz x0, 0x10000bae0', 'bl 0x10000b8bc', 'nop', 'nop',
+    'ldp x29, x30, [sp, #0x10]', 'add sp, sp, #0x20', 'ret'];
+  assert.deepEqual(dangers(FRAME, 1, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(FRAME, 1, 'stp x29, x30, [sp]'), ['return-address'], 'another place than the reload');
+  assert.deepEqual(dangers(FRAME, 6, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(FRAME, 6, 'ldp x29, x30, [sp]'), ['return-address']);
+  assert.deepEqual(dangers(FRAME, 4, 'add sp, sp, #0x20; ret'), ['return-address'], 'leaves after a call without the reload');
+  const SINGLE = ['sub sp, sp, #0x10', 'str x30, [sp, #8]', 'bl 0x10000b8bc', 'ldr x30, [sp, #8]', 'add sp, sp, #0x10', 'ret'];
+  assert.deepEqual(dangers(SINGLE, 1, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(SINGLE, 3, 'nop'), ['return-address']);
+  // Without a known function the replaced bytes are enough.
+  assert.deepEqual(patchHazards({ addr: START, bytes: code(['nop']), original: code(['str x30, [sp, #8]']) }).map((h) => h.code), ['return-address']);
+  // The same places are kept, x30 was not overwritten yet, or another way out reloads it.
+  assert.deepEqual(dangers(FRAME, 1, 'str x30, [sp, #0x18]'), []);
+  assert.deepEqual(dangers(FRAME, 2, 'add sp, sp, #0x20; ret'), []);
+  assert.deepEqual(dangers([...FRAME.slice(0, 6), 'ldp x29, x30, [sp, #0x10]', 'add sp, sp, #0x20', 'ret', 'ldp x29, x30, [sp, #0x10]', 'add sp, sp, #0x20', 'ret'], 6, 'b 0x10000baec'), []);
+  for (const index of [3, 4, 5]) assert.deepEqual(dangers(FRAME, index, 'mov w0, #1'), [], String(index));
 });
 
 test('without a known function only the edit itself is judged', () => {
