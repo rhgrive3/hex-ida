@@ -670,22 +670,104 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   return verifyRankedFields(candidates, opts, false);
 }
 
-// REG-PIN-ISOLATION (pinpoint-precision-tempo.test.mjs): changing
-// evidence[0].code or adding getter evidence at 20 ms must leave a
-// 10 ms result untouched. Recreate factory records because cloning alone
-// loses their WeakMap provenance, including explicit vs table likelihoods.
-function verificationDraft(candidate) {
-  // REG-PIN-DRAFT-METADATA (pinpoint-precision-tempo.test.mjs): a
-  // 20 ms hook on a 10 ms request changed the next request's +0x10
-  // field to +0x44 and its width from 4 to 8. Clone the whole graph
-  // together so field, type and class aliases stay inside the draft.
-  const { evidence: items, sites = [], verifications = [], ...metadata } = candidate;
-  const { rows } = automaticEvidenceInputs(items, {});
-  const copy = structuredClone({ ...metadata, sites, verifications, evidence: rows });
-  copy.evidence = copy.evidence.map(row => row.staticFactory
-    ? evidence(row.code, row.strength, row.detail, row.explicitLr ? row.lr : undefined)
-    : adapterEvidence(row.code, row.strength, row.detail, row.lr));
-  return copy;
+// REG-PIN-DRAFT-EXTENSION (pinpoint-precision-tempo.test.mjs):
+// formatDisplayValue() on a field made structuredClone skip both hooks.
+// Copy data once per graph, retaining functions and branded instances.
+function verificationDrafts(candidates, diagnostics) {
+  const seen = new Map();
+  function copyBuffer(source) {
+    if (seen.has(source)) return seen.get(source);
+    const buffer = new ArrayBuffer(source.byteLength);
+    new Uint8Array(buffer).set(new Uint8Array(source, 0, buffer.byteLength));
+    seen.set(source, buffer);
+    return buffer;
+  }
+  function copy(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return seen.get(value);
+    try {
+      // REG-PIN-DRAFT-BUFFER (pinpoint-precision-tempo.test.mjs):
+      // a 20 ms hook writing 8 to a shared view under a 10 ms budget
+      // must leave the original byte at 4. Rebuild overlapping views
+      // over a single private copy of the entire backing store.
+      if (ArrayBuffer.isView(value)) {
+        const View = Object.getPrototypeOf(value).constructor;
+        const length = value.byteLength / (View.BYTES_PER_ELEMENT || 1);
+        const view = new View(copyBuffer(value.buffer), value.byteOffset, length);
+        seen.set(value, view);
+        return view;
+      }
+      // REG-PIN-DRAFT-BUFFER: a foreign realm's SharedArrayBuffer
+      // fails instanceof. Its raw reference must match the cloned view.
+      const proto = Object.getPrototypeOf(value);
+      const array = Array.isArray(value);
+      const plain = proto === null || proto === Object.prototype;
+      const tag = plain || array ? null : Object.prototype.toString.call(value);
+      if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return copyBuffer(value);
+      if (tag === '[object Map]') {
+        const map = new Map();
+        seen.set(value, map);
+        for (const [key, item] of value) map.set(copy(key), copy(item));
+        return map;
+      }
+      if (tag === '[object Set]') {
+        const set = new Set();
+        seen.set(value, set);
+        for (const item of value) set.add(copy(item));
+        return set;
+      }
+      // REG-PIN-DRAFT-METADATA: changes to field.offset (+0x10 to
+      // +0x44) and type.bytes (4 to 8) must stay inside the draft,
+      // including aliases through the class and context.
+      if (!array && !plain && Object.getPrototypeOf(proto) !== null) return value;
+      const out = array ? new Array(value.length) : Object.create(proto);
+      seen.set(value, out);
+      for (const key of Reflect.ownKeys(value)) {
+        if (array && key === 'length') continue;
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if (!desc) continue;
+        if ('value' in desc) {
+          desc.value = copy(desc.value);
+          desc.writable = true;
+        }
+        Object.defineProperty(out, key, desc);
+      }
+      return out;
+    } catch (error) {
+      // REG-PIN-DRAFT-EXTENSION: a proxy refusing ownKeys must not
+      // prevent copying its siblings or dispatching the verifier.
+      diagnostics.push({ phase: 'verify-metadata', message: String(error?.message || error) });
+      seen.set(value, value);
+      return value;
+    }
+  }
+
+  // REG-PIN-ISOLATION (pinpoint-precision-tempo.test.mjs): changing
+  // evidence[0].code at 20 ms must leave a 10 ms result untouched.
+  // Seed the graph before copying details to preserve cycles, factory
+  // provenance and explicit vs table likelihoods on every alias.
+  const details = new Map();
+  for (const candidate of candidates) {
+    const items = (candidate.evidence || []).filter(item => item?.code);
+    const { rows } = automaticEvidenceInputs(items, {});
+    for (const [i, row] of rows.entries()) {
+      if (seen.has(items[i])) continue;
+      const record = row.staticFactory
+        ? evidence(row.code, row.strength, null, row.explicitLr ? row.lr : undefined)
+        : adapterEvidence(row.code, row.strength, null, row.lr);
+      seen.set(items[i], record);
+      details.set(record, row.detail);
+    }
+  }
+  for (const [record, detail] of details) record.detail = copy(detail);
+  const drafts = candidates.map(candidate => {
+    const draft = copy(candidate);
+    draft.sites ??= [];
+    draft.verifications ??= [];
+    draft.evidence ??= [];
+    return draft;
+  });
+  return { drafts, copy };
 }
 
 // Only the private handoff from rankFields has already been scored, sorted
@@ -753,7 +835,7 @@ async function verifyRankedFields(candidates, opts, ordered) {
       // REG-PIN-ISOLATION: a late accessor must not confirm the live
       // field. Keep the draft-to-candidate mapping even if the hook sorts.
       const drafts = batchFn === verifyFieldAccessesBatch ? null
-        : new Map(ranked.map(c => [verificationDraft(c), c]));
+        : new Map(verificationDrafts(ranked, diagnostics).drafts.map((draft, i) => [draft, ranked[i]]));
       const verified = isCancelled() ? null : await batchFn(drafts ? [...drafts.keys()] : ranked, batchCtx);
       // REG-PIN-PUBLISH (pinpoint-precision-tempo.test.mjs): a getter
       // returned at 20 ms for a 10 ms budget cannot confirm or count.
@@ -762,12 +844,12 @@ async function verifyRankedFields(candidates, opts, ordered) {
       else {
         // REG-PIN-ISOLATION: a hook retaining its draft or getter must
         // not change published proofs at 20 ms after a timely return.
-        const updates = Array.from(drafts, ([draft, candidate]) => [candidate, verificationDraft(draft)]);
-        const slots = verified?.byCandidate?.map(({ candidate, ...slot }) =>
-          ({ ...structuredClone(slot), candidate: drafts.get(candidate) ?? candidate }));
+        const { drafts: updates, copy } = verificationDrafts([...drafts.keys()], diagnostics);
+        const slots = verified?.byCandidate?.map(slot =>
+          ({ ...copy(slot), candidate: drafts.get(slot.candidate) ?? slot.candidate }));
         if (isCancelled()) aborted = true;
         else {
-          for (const [candidate, update] of updates) Object.assign(candidate, update);
+          for (const [i, update] of updates.entries()) Object.assign(ranked[i], update);
           batchResult = slots ? { ...verified, byCandidate: slots } : verified;
         }
       }
@@ -824,22 +906,28 @@ async function verifyRankedFields(candidates, opts, ordered) {
       }
 
       const next = contenders[0].candidate;
-      deepChecks++;
-      chargeBudget(o);
       onProgress({ phase: 'verify', done: checked, all: checked + contenders.length });
 
       const beforeLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
+      let dispatched = false;
       try {
         // REG-PIN-PUBLISH / REG-PIN-ISOLATION: changing the first code
         // at 20 ms, even through a retained draft, must not invalidate
         // a 10 ms result. The built-in only appends and retains nothing.
-        const draft = customDeep ? verificationDraft(next)
+        const draft = customDeep ? verificationDrafts([next], diagnostics).drafts[0]
           : { ...next, evidence: [...(next.evidence || [])],
             sites: [...(next.sites || [])], verifications: [...(next.verifications || [])] };
         if (isCancelled()) { aborted = true; break; }
-        await deepFn(draft, { deep: true, goal: o.goal, rank: ranked.indexOf(next), signal: o.signal });
+        // REG-PIN-CHECK-DISPATCH (pinpoint-precision-tempo.test.mjs):
+        // a mutated evidence code rejected before dispatch consumes
+        // zero checks and leaves the candidate unverified.
+        const context = { deep: true, goal: o.goal, rank: ranked.indexOf(next), signal: o.signal };
+        chargeBudget(o);
+        deepChecks++;
+        dispatched = true;
+        await deepFn(draft, context);
         if (isCancelled()) { aborted = true; break; }
-        const update = customDeep ? verificationDraft(draft) : draft;
+        const update = customDeep ? verificationDrafts([draft], diagnostics).drafts[0] : draft;
         if (isCancelled()) { aborted = true; break; }
         Object.assign(next, update);
       } catch (err) {
@@ -851,6 +939,7 @@ async function verifyRankedFields(candidates, opts, ordered) {
         }
         if (isCancelled()) { aborted = true; break; }
         diagnostics.push({ phase: 'verify-field-deep', key: next.key, message: String(err?.message || err) });
+        if (!dispatched) break;
       }
       deepChecked.add(next.key);
       checked++;

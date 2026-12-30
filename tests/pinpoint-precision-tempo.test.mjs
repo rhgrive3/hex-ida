@@ -826,3 +826,155 @@ for (const mode of ['accessor', 'deep']) {
     }
   });
 }
+
+function extensionScoreFields(extra) {
+  return makeFieldIndex([{ name: 'GameScoreBoard',
+    ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: { ...INT4 }, ...extra }],
+    methods: [{ sel: 'highscore', addr: 0x1000n }],
+  }]);
+}
+
+for (const mode of ['accessor', 'deep']) {
+  test('REG-PIN-DRAFT-EXTENSION: function metadata permits one timely ' + mode + ' check', async () => {
+    class Label { #text = 'High score'; read() { return this.#text; } }
+    const label = new Label();
+    const formatDisplayValue = () => label.read();
+    const metadata = Object.create(null);
+    metadata.refs = new Map([[metadata, new Set([metadata, 1n])]]);
+    const fields = extensionScoreFields({ formatDisplayValue, label, metadata });
+    let draft;
+    const result = await pinpointField({
+      fields, goal: goalFromPreset('score'), skipAccessorBatch: mode === 'deep',
+      verifyAccessorsBatch: async candidates => {
+        draft = candidates[0];
+        return { byCandidate: [{ candidate: draft, getter: { verified: true, getter: true, formatDisplayValue } }] };
+      },
+      verifyDeepCandidate: mode === 'deep' ? async candidate => {
+        draft = candidate;
+        draft.verified = true;
+        draft.evidence.push(evidence('getter-verified', 1, { formatDisplayValue }));
+      } : undefined,
+    });
+    assert.ok(draft, 'verification hook ran');
+    assert.equal(result.checked, 1);
+    assert.equal(result.top.verified, true);
+    for (const field of [draft.field, result.top.field]) {
+      assert.equal(field.formatDisplayValue, formatDisplayValue);
+      assert.equal(field.formatDisplayValue(), 'High score');
+      assert.equal(field.label, label);
+      assert.equal(field.label.read(), 'High score');
+      assert.notEqual(field.metadata, metadata);
+      assert.equal(Object.getPrototypeOf(field.metadata), null);
+      const refs = field.metadata.refs.get(field.metadata);
+      assert.ok(refs.has(field.metadata) && refs.has(1n));
+    }
+    const detail = mode === 'deep' ? result.top.evidence.at(-1).detail : result.top.verifications[0].result;
+    assert.equal(detail.formatDisplayValue, formatDisplayValue);
+  });
+
+  for (const late of [true, false]) {
+    test('REG-PIN-DRAFT-BUFFER: ' + (late ? 'expired ' : 'timely ') + mode + ' owns shared view bytes', async t => {
+      let now = 0, draft;
+      t.mock.method(performance, 'now', () => now);
+      const backing = new SharedArrayBuffer(16);
+      const layout = new Uint8Array(backing, 5, 3);
+      layout[0] = 4;
+      const type = { ...INT4, layout, backing, view: new DataView(backing, 4, 6),
+        words: new Uint16Array(backing, 4, 3), aliases: [layout] };
+      const common = { fields: extensionScoreFields({ type }), goal: goalFromPreset('score'), totalBudgetMs: 10 };
+      const edit = candidate => {
+        draft = candidate;
+        if (late) now = 20;
+        candidate.type.layout[0] = 8;
+        candidate.verified = true;
+      };
+      const result = await pinpointField({
+        ...common, skipAccessorBatch: mode === 'deep',
+        verifyAccessorsBatch: async candidates => {
+          edit(candidates[0]);
+          return { byCandidate: [{ candidate: draft, getter: { verified: true, getter: true } }] };
+        },
+        verifyDeepCandidate: mode === 'deep' ? async candidate => edit(candidate) : undefined,
+      });
+      assert.ok(draft);
+      assert.equal(result.checked, late ? 0 : 1);
+      assert.equal(result.top.verified, !late);
+      if (late) assert.equal(result.partialReason, 'total-budget-exceeded');
+      assert.equal(layout[0], 4);
+      const fresh = await pinpointField({ ...common, skipAccessorBatch: true });
+      assert.equal(fresh.top.type.layout[0], 4);
+      assert.equal(result.top.type.layout[0], late ? 4 : 8);
+      for (const snapshot of late ? [draft.type] : [draft.type, result.top.type]) {
+        assert.ok(snapshot.backing instanceof ArrayBuffer);
+        assert.equal(snapshot.backing.byteLength, 16);
+        assert.equal(snapshot.layout, snapshot.aliases[0]);
+        assert.ok(snapshot.words instanceof Uint16Array);
+        assert.ok(snapshot.view instanceof DataView);
+        assert.equal(snapshot.view.getUint8(1), 8);
+        for (const [view, offset, length] of [[snapshot.layout, 5, 3], [snapshot.view, 4, 6], [snapshot.words, 4, 6]]) {
+          assert.equal(view.buffer, snapshot.backing);
+          assert.equal(view.byteOffset, offset);
+          assert.equal(view.byteLength, length);
+        }
+      }
+      draft.type.view.setUint8(1, 12);
+      assert.equal(result.top.type.layout[0], late ? 4 : 8);
+      assert.equal(layout[0], 4);
+    });
+  }
+}
+
+test('REG-PIN-CHECK-DISPATCH: rejected evidence before deep dispatch consumes no check', async () => {
+  const { runStoppingRuleVerification } = await import('../js/pinpoint/rank-core.js');
+  const item = evidence('getter-verified', 1);
+  item.code = 'setter-verified';
+  const candidate = { key: 'score', offset: 16, fusion: { logOdds: 1 }, evidence: [item] };
+  const budget = { left: 1 };
+  let calls = 0;
+  const result = await runStoppingRuleVerification([candidate], {
+    budget, verifyDeepCandidate: async () => { ++calls; },
+  });
+  assert.equal(calls, 0);
+  assert.equal(result.diagnostics[0].message, 'evidence-code-mutated');
+  assert.equal(result.checked, 0);
+  assert.equal(budget.left, 1);
+  assert.equal(result.unverifiedContenderCount, 1);
+});
+
+test('REG-PIN-DRAFT-EXTENSION: an opaque extension preserves only its own identity', async () => {
+  const opaque = new Proxy({}, { ownKeys() { throw new Error('opaque extension'); } });
+  const nested = { width: 4 };
+  const fields = extensionScoreFields({ opaque, nested });
+  const result = await pinpointField({
+    fields, goal: goalFromPreset('score'), skipAccessorBatch: true,
+    verifyDeepCandidate: async draft => {
+      draft.field.nested.width = 8;
+      draft.verified = true;
+    },
+  });
+  assert.equal(result.checked, 1);
+  assert.equal(result.top.verified, true);
+  assert.equal(result.top.field.opaque, opaque);
+  assert.equal(result.top.field.nested.width, 8);
+  assert.equal(nested.width, 4);
+  assert.ok(result.diagnostics.some(d => d.phase === 'verify-metadata' && d.message === 'opaque extension'));
+});
+
+test('REG-PIN-DRAFT-BUFFER: views from another realm also receive private storage', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const layout = runInNewContext('new Uint8Array(new SharedArrayBuffer(8), 2, 4)');
+  layout[0] = 4;
+  const fields = extensionScoreFields({ type: { ...INT4, backing: layout.buffer, layout } });
+  const result = await pinpointField({
+    fields, goal: goalFromPreset('score'), skipAccessorBatch: true,
+    verifyDeepCandidate: async draft => {
+      draft.type.layout[0] = 8;
+      draft.verified = true;
+    },
+  });
+  assert.equal(result.top.verified, true);
+  assert.equal(result.top.type.layout[0], 8);
+  assert.equal(layout[0], 4);
+  assert.equal(result.top.type.layout.buffer, result.top.type.backing);
+  assert.ok(result.top.type.backing instanceof ArrayBuffer);
+});
