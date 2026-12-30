@@ -1468,7 +1468,7 @@ async function showVtable(app, cls) {
   const status = el('div', 'hint', pick('読み込んでいます…', 'Loading…'));
   sheet.body.append(status);
   const read = (a, len) => app.backend.readAt(a, len).then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
-  const pointerContext = rttiPointerContextForSlice(
+  const fileContext = rttiPointerContextForSlice(
     app.currentSlice?.(),
     app.pointerResolutionContextFor?.(cls.vtable) ?? {},
   );
@@ -1480,11 +1480,12 @@ async function showVtable(app, cls) {
     return { binding:await app.backend.resolvePointerImport?.(raw, { address, sliceIndex:snap.sliceIndex }) ?? null };
   };
   const code = app.executableRegions?.() || [];
-  const vt = await readVtable(read, cls.vtable, app.symbols, 64, {
-    ...pointerContext,
+  const pointerContext = {
+    ...fileContext,
     ...(typeof app.backend.resolvePointer === 'function' ? { resolvePointer } : {}),
     ...(code.length ? { isExecutable:(a) => code.some((r) => a >= r.vmAddr && a < r.vmAddr + r.size) } : {}),
-  });
+  };
+  const vt = await readVtable(read, cls.vtable, app.symbols, 64, pointerContext);
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!vt || !vt.slots.length) { status.textContent = pick('仮想関数の表を読めませんでした。', 'Could not read the virtual method table.'); return; }
   status.remove();
