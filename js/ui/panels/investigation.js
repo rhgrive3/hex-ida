@@ -1215,7 +1215,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     showOverview(app, options, count);
   }, true);
 
-  investigationServiceFor(app).overview({
+  // REG-RESULTS-AFTER-EDIT (tests/claude-review-agent-b.test.mjs): saving an edit
+  // moves the snapshot while the new analysis runs. The file is the same, so
+  // ask again here, as a question does, instead of "the analysis changed".
+  let reruns = 0;
+  const run = () => investigationServiceFor(app).overview({
     completeScan:true,
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
@@ -1347,8 +1351,13 @@ export function showOverview(app, options = {}, previousCount = null) {
         : pick('該当する結果はありません', 'No matches')));
     }
   }).catch((error) => {
+    if (error?.stale && reruns < 2 && !controller.signal.aborted && sheet.root.isConnected && isCurrentBinary()) {
+      reruns++;
+      return run();
+    }
     progress.done();
     actions.failed(error);
   });
+  void run();
   return sheet;
 }
