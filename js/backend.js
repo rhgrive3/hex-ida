@@ -2619,6 +2619,14 @@ export class Backend {
     return awaitCancellableProducer(this._callTo('platform', 'dataReferencesTo', { target, sliceIndex, limit }), signal);
   }
 
+  /**
+   * Offers a separate debug file (.debug, dSYM, .dwo, .dwp) for the open image.
+   * Answers `{ matched, identity | reason }`; analyze again after a match.
+   */
+  attachDebugFile(file, sliceIndex = null) {
+    return this._callTo('platform', 'attachDebugFile', { file, sliceIndex });
+  }
+
   /** Name of the imported symbol a pointer is bound to, or null. */
   resolvePointerImport(raw, context = {}) {
     return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null, importName: true });

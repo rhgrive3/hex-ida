@@ -14,6 +14,20 @@ so i386-linux-gnu i386.so -O2 -Wl,-s
 so x86_64-linux-gnu x64.so -O2 -Wl,-s
 so x86_64-linux-gnu x64-ibt.so -O2 -fcf-protection=full -Wl,-s
 so riscv64-linux-gnu rv64.so -O2 -march=rv64gc -mabi=lp64d -Wl,-s
+# Debug information. -fdebug-types-section, -gz, split units and unlinked objects.
+so aarch64-linux-gnu a64-dw5.so -O1 -g -gdwarf-5
+so aarch64-linux-gnu a64-types-gz.so -O1 -g -gdwarf-4 -fdebug-types-section -gz
+so armv7a-linux-gnueabihf arm-dw5.so -O1 -g -gdwarf-5
+$CXX --target=aarch64-linux-gnu -fPIC -O1 -g -gdwarf-5 -c mini.cpp -o "$OUT/a64-dw5.o"
+gcc-13 -ffile-prefix-map=$PWD=. -fno-ident -fPIC -O2 -g -gz -gdwarf-5 -c opt.c -o "$OUT/x64-gcc-gz.o"
+$CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c nodes.cpp -o "$OUT/nodes.o"
+S=$(mktemp -d); (P=$PWD; cd "$S"
+  for v in 4 5; do clang++-18 -std=c++17 -nostdinc -fno-ident -ffile-prefix-map=$P=. --target=aarch64-linux-gnu -fPIC -O1 -g -gdwarf-$v -gsplit-dwarf -c "$P/mini.cpp" -o split$v.o
+    ld.lld-18 -shared --build-id split$v.o -o split$v.so; mv split$v.so split$v.dwo "$P/$OUT"; done)
+$CXX --target=aarch64-linux-gnu -fPIC -shared -nostdlib -fuse-ld=lld-18 -Wl,--build-id -O1 -g mini.cpp -o "$S/full"
+llvm-objcopy-18 --only-keep-debug "$S/full" "$OUT/full.debug"
+llvm-objcopy-18 --strip-all "$S/full" "$OUT/full.stripped"
+rm -r "$S"
 LDM=$(mktemp -d); trap 'rm -rf "$LDM"' EXIT; ln -s "$(command -v ld64.lld-18 || command -v lld-18)" "$LDM/ld64.lld"
 macho() { t=$1; a=$2; v=$3; n=$4; shift 4
   $CXX --target=$t -O2 -c mini.cpp -o "$LDM/m.o"
@@ -23,4 +37,4 @@ macho() { t=$1; a=$2; v=$3; n=$4; shift 4
 macho arm64-apple-macos13 arm64 13 m64.dylib -fixup_chains
 macho x86_64-apple-macos10.13 x86_64 10.13 mx64.dylib -no_fixup_chains
 rm -rf "$LDM"/*.o
-for f in "$OUT"/*.so "$OUT"/*.dylib "$OUT"/*.o; do [ -f "$f" ] && gzip -9nf "$f"; done
+for f in "$OUT"/*.so "$OUT"/*.dylib "$OUT"/*.o "$OUT"/*.dwo "$OUT"/full.*; do case $f in *.gz) continue;; esac; [ -f "$f" ] && gzip -9nf "$f"; done

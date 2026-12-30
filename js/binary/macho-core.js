@@ -1,3 +1,4 @@
+import { uuidHex } from './debug-identity.js';
 import { ByteView } from './reader.js';
 import { readBoundedRange } from './source.js';
 import { trackSourceOperations } from './source-reader.js';
@@ -295,6 +296,7 @@ const LC_REEXPORT_DYLIB = 0x8000001f;
 const LC_LAZY_LOAD_DYLIB = 0x20;
 const LC_LOAD_UPWARD_DYLIB = 0x80000023;
 const LC_SEGMENT_64 = 0x19;
+const LC_UUID = 0x1b;
 const LC_CODE_SIGNATURE = 0x1d;
 const LC_DYLD_INFO = 0x22;
 const LC_DYLD_INFO_ONLY = 0x80000022;
@@ -521,6 +523,9 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
       else if (DYLIB_COMMANDS.has(cmd) || cmd === LC_ID_DYLIB) {
         if (cmdsize < 24) throw new Error(`invalid dylib command size ${cmdsize}`);
         parseDylib(r, p, cmdsize, image, cmd === LC_ID_DYLIB);
+      }
+      else if (cmd === LC_UUID) {
+        if (cmdsize >= 24) image.metadata.uuid = uuidHex(r.slice(p + 8, 16));
       }
       else if (cmd === LC_MAIN) {
         requireExactCommandSize(cmdsize, 24, 'LC_MAIN');

@@ -19700,6 +19700,21 @@
       "path": "tests/loader-elf-relocated-data.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-dwarf-cxx.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-dwarf-optimized.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-dwarf-sections.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

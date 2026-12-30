@@ -1,12 +1,15 @@
 // Narrow imports instead of the js/binary/index.js barrel, which statically
 // pulls in every format parser; source-loaders.js imports the one needed.
-import { asByteSource, ByteSourceRangeError } from '../binary/source.js';
+import { asByteSource, ByteSourceRangeError, readBoundedRange } from '../binary/source.js';
 import { detectBinary } from '../binary/detect.js';
+import { sliceArchName } from '../binary/macho-fat.js';
 import { openBinarySource } from '../binary/source-loaders.js';
 import { parseMachOSource, waitForMachOProducer } from '../binary/macho-source-cache.js';
 import { RangeReader, DEFAULT_PAGE_SIZE, MAX_CONTIGUOUS_PAGE_SIZE, DEFAULT_MAX_CACHED_BYTES } from '../bytesource/range-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { describeBinaryImage } from './describe.js';
+import { openDebugCompanion } from './debug-companion.js';
+import { dwarfSectionKey } from '../analysis/debug/dwarf-sections.js';
 import { fingerprintVendors } from '../knowledge/index.js';
 import { hashByteSource } from './hash.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
@@ -317,6 +320,7 @@ async function handle(msg, signal, owner) {
     case 'setRegions': return setRegions(msg.regions);
     case 'chunk': return getChunk(msg, signal);
     case 'analyze': return analyzeImage(msg, signal);
+    case 'attachDebugFile': return attachDebugFile(msg, signal);
     case 'semanticFunction': {
       const scoped = msg.scopedCanonicalProjection === true || msg.scopedLocalProjection != null;
       if (msg.scopedCanonicalProjection != null && typeof msg.scopedCanonicalProjection !== 'boolean') {
@@ -776,78 +780,73 @@ async function getChunk({ regionId, chunk }, signal) {
   return { regionId, chunk, bytes: copy, mn: '', ops: '', rows: Math.ceil(copy.length / ROW_BYTES), __transfer: [copy.buffer] };
 }
 
-const DWARF_SECTION_KEYS = new Set([
-  'debug_info',
-  'debug_abbrev',
-  'debug_str',
-  'debug_str_offsets',
-  'debug_addr',
-  'debug_rnglists',
-  'debug_line_str',
-]);
 const DWARF_PREFETCH_MAX_BYTES = 64 * 1024 * 1024;
-
-function normalizeDwarfSectionKey(sec) {
-  if (!sec || typeof sec.name !== 'string') return null;
-  const raw = sec.name;
-  if (raw.startsWith('.debug_')) {
-    const key = raw.slice(1);
-    return DWARF_SECTION_KEYS.has(key) ? key : null;
-  }
-  if (raw.startsWith('__debug_')) {
-    if (sec.segment && sec.segment !== '__DWARF') return null;
-    const key = raw.slice(2);
-    return DWARF_SECTION_KEYS.has(key) ? key : null;
-  }
-  if (raw.startsWith('__DWARF,__debug_')) {
-    const key = raw.slice('__DWARF,__'.length);
-    return DWARF_SECTION_KEYS.has(key) ? key : null;
-  }
-  return null;
-}
 
 async function prefetchDwarfSections(selected, signal) {
   const sections = Array.isArray(selected?.sections) ? selected.sections : [];
-  if (sections.length === 0) return null;
   const matched = [];
   let hasDebugInfo = false;
   let totalBytes = 0n;
-  for (const sec of sections) {
-    const key = normalizeDwarfSectionKey(sec);
-    if (!key) continue;
-    const rawSize = sec.bytes instanceof Uint8Array
-      ? BigInt(sec.bytes.byteLength)
-      : BigInt(sec.fileSize ?? sec.size ?? 0);
-    if (rawSize <= 0n) continue;
-    totalBytes += rawSize;
-    if (totalBytes > BigInt(DWARF_PREFETCH_MAX_BYTES)) {
-      recordFallback('dwarf_prefetch:size-limit');
-      return null;
+  // Sections only some units need come last and are given up first.
+  for (const optional of [false, true]) {
+    for (const sec of sections) {
+      const kind = dwarfSectionKey(sec?.name, sec?.segment ?? null);
+      if (!kind || kind.optional !== optional || sec.type === 8) continue;
+      const rawSize = sec.bytes instanceof Uint8Array
+        ? BigInt(sec.bytes.byteLength)
+        : BigInt(sec.fileSize ?? sec.size ?? 0);
+      if (rawSize <= 0n) continue;
+      if (totalBytes + rawSize > BigInt(DWARF_PREFETCH_MAX_BYTES)) {
+        recordFallback('dwarf_prefetch:size-limit');
+        if (optional) continue;
+        return null;
+      }
+      totalBytes += rawSize;
+      if (kind.key === 'debug_info' && !kind.dwo) hasDebugInfo = true;
+      matched.push({ sec, size: Number(rawSize) });
     }
-    if (key === 'debug_info') hasDebugInfo = true;
-    matched.push({ key, sec, size: Number(rawSize) });
   }
-  if (!hasDebugInfo || matched.length === 0) return null;
+  if (!hasDebugInfo) return null;
 
   const baseOffset = BigInt(selected?.fileOffset ?? 0);
-  const dwarfSections = {};
+  const rows = [];
   try {
-    for (const { key, sec, size } of matched) {
+    for (const { sec, size } of matched) {
       if (signal?.aborted) throw new Error('Analysis cancelled');
-      if (sec.bytes instanceof Uint8Array) {
-        dwarfSections[key] = sec.bytes;
-        continue;
+      let bytes = sec.bytes instanceof Uint8Array ? sec.bytes : null;
+      if (!bytes) {
+        if (!source || sec.fileOffset == null) continue;
+        bytes = await readFileRange(baseOffset + BigInt(sec.fileOffset), size, signal);
       }
-      if (!source || sec.fileOffset == null) continue;
-      const bytes = await readFileRange(baseOffset + BigInt(sec.fileOffset), size, signal);
-      dwarfSections[key] = bytes;
+      rows.push({ name:sec.name, segment:sec.segment ?? null, index:sec.index, flags:sec.flags, bytes });
     }
   } catch (err) {
     if (signal?.aborted) throw err;
     console.warn('[hex-worker] DWARF section prefetch skipped:', err?.message || err);
     return null;
   }
-  return dwarfSections.debug_info ? dwarfSections : null;
+  return rows;
+}
+
+// Debug files accepted for an open image; they go away with it.
+const debugCompanions = new WeakMap();
+
+async function attachDebugFile(msg, signal) {
+  if (!image) return { matched:false, reason:'no-image' };
+  const selected = await pointerImageForSlice(msg.sliceIndex, signal);
+  const input = createSource(msg.file);
+  try {
+    // A dSYM is often universal: take the slice of the open image.
+    const slices = selected.format === 'macho' ? (await openBinarySource(input, { signal })).metadata?.fat?.slices : null;
+    const at = slices?.findIndex((slice) => sliceArchName(slice) === selected.arch) ?? -1;
+    const companion = await openBinarySource(input, { signal, ...(at >= 0 ? { sliceIndex:at } : {}) });
+    const accepted = await openDebugCompanion(selected, companion, (offset, length) => readBoundedRange(input, offset, length, signal));
+    if (!accepted.matched) return accepted;
+    const list = debugCompanions.get(selected) || [];
+    list.push(accepted);
+    debugCompanions.set(selected, list);
+    return { matched:true, identity:accepted.identity, split:accepted.split };
+  } finally { input.clear?.(); }
 }
 
 async function analyzeImage(msg, signal) {
@@ -860,7 +859,7 @@ async function analyzeImage(msg, signal) {
   if (signal.aborted) throw new Error('Analysis cancelled');
   const dwarfSections = await prefetchDwarfSections(selected, signal);
   if (signal.aborted) throw new Error('Analysis cancelled');
-  return analysisFromBinaryImage(selected, { dwarfSections });
+  return analysisFromBinaryImage(selected, { dwarfSections, companions:debugCompanions.get(selected) || [] });
 }
 
 function genericFunctionSeeds(autoWasm=false) {

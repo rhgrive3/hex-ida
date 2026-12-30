@@ -6,6 +6,7 @@ import { createELFMetadataBudget, markELFMetadataPartial } from './elf-budget.js
 import { elfExactFunctionStartRejection, elfFunctionExtentRejection, elfInstructionStartAlignmentRejection, elfInstructionTargetRejection, elfLoaderEntrySectionAnalysisWindow, elfSectionFileSpanConsistentWithLoads, executableELFRange } from './elf-mapping.js';
 import { publishELFRelocationTargets, relocationFieldWidth } from './elf-relocation-target.js';
 import { attachELFPltStubs } from './elf-plt-stubs.js';
+import { attachELFDebugIdentity } from './debug-identity.js';
 import { isRiscvMappingSymbolRecord, parseRiscvAttributes, parseRiscvMappingSymbol } from './riscv-isa.js';
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
 
@@ -222,6 +223,9 @@ export function parseELF(input, options = {}) {
       throw error;
     }
   };
+
+  runOptionalCacheBounded('debug-identity:source-cache-budget', 'ELF build id not read: source cache limit',
+    () => attachELFDebugIdentity(r, image, rawSections, programHeaders));
 
   const symbolTables = rawSections.filter((s) => s.type === SHT_SYMTAB || s.type === SHT_DYNSYM);
   let dynsymAuthoritative = false;
@@ -1278,6 +1282,15 @@ function parseRelocations(r, sec, sections, image, bits, elfType, budget, indexe
     }
     let address=offset,fileOffset=image.addressToOffset(offset),addressDomain='virtual';
     if(elfType===ET_REL){
+      if((target.flags&0x800n)!==0n){
+        // REG-ELF-COMPRESSED-RELOCS (tests/loader-dwarf-sections.test.mjs):
+        // r_offset counts uncompressed bytes. Checked against the smaller
+        // sh_size, 163 valid records of a `gcc -gz` object were rejected and the
+        // whole image was reported partial. They address no byte of the file.
+        const sym=byIndex.get(symIndex);
+        if(sym)(image.compressedSectionRelocations||=[]).push({type,symbolIndex:symIndex,symbolTableIndex:sec.link,addend,sectionRelative:{sectionIndex:sec.info,offset}});
+        continue;
+      }
       if(target.syntheticAddr==null){budget.partial(`relocations:${sec.index}:target-section-alignment`,`ELF ET_REL relocation target section ${target.index} has no canonical synthetic address because its sh_addralign is invalid`);continue;}
       if(offset>=target.size){budget.partial(`relocations:${sec.index}:offset-range`,`ELF ET_REL relocation offset ${offset} is outside target section ${target.index}`);continue;}
       const fieldWidth=relocationFieldWidth(Number(image.metadata.machine),type,bits);

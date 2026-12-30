@@ -1,6 +1,8 @@
 import { functionSeedConfidence, isExactFunctionSeed } from './worker-validation.js';
+import { functionSeed } from '../binary/model.js';
 import { elfLoaderEntrySectionAnalysisWindow } from '../binary/elf-mapping.js';
-import { DEBUG_DEFAULT_BUDGET, decodeDwarfFrameBase, decodeDwarfLocation, extractFunctionPrototypes, parseDebugInfo } from '../analysis/debug/dwarf.js';
+import { decodeDwarfFrameBase, decodeDwarfLocation, extractFunctionPrototypes, receivedFormals, subprogramEntry } from '../analysis/debug/dwarf.js';
+import { dwarfSectionKey, parseDwarfForests, prepareDwarfSections } from '../analysis/debug/dwarf-sections.js';
 import { resolveStrippedObjcMethods } from '../analysis/apple/objc-method-resolver.js';
 
 function provenance(source, confidence = 1) {
@@ -279,62 +281,23 @@ function canonicalNameIsStronger(candidate, incumbent) {
 }
 
 
-const DWARF_NORMALIZED_KEYS = new Set([
-  'debug_info',
-  'debug_abbrev',
-  'debug_str',
-  'debug_str_offsets',
-  'debug_addr',
-  'debug_rnglists',
-  'debug_line_str',
-]);
-
-function normalizeDwarfKeyName(name, segment = null) {
-  if (typeof name !== 'string') return null;
-  if (DWARF_NORMALIZED_KEYS.has(name)) return name;
-  if (name.startsWith('.debug_')) {
-    const k = name.slice(1);
-    return DWARF_NORMALIZED_KEYS.has(k) ? k : null;
-  }
-  if (name.startsWith('__debug_')) {
-    if (segment && segment !== '__DWARF') return null;
-    const k = name.slice(2);
-    return DWARF_NORMALIZED_KEYS.has(k) ? k : null;
-  }
-  if (name.startsWith('__DWARF,__debug_')) {
-    const k = name.slice('__DWARF,__'.length);
-    return DWARF_NORMALIZED_KEYS.has(k) ? k : null;
-  }
-  return null;
-}
-
+/** Raw debug sections from the caller, or else from an image that holds them. */
 function collectDwarfSections(image, dwarfSections) {
-  const out = {};
-  if (dwarfSections && typeof dwarfSections === 'object') {
-    for (const [rawKey, value] of Object.entries(dwarfSections)) {
-      const key = normalizeDwarfKeyName(rawKey);
-      if (key && value instanceof Uint8Array && value.byteLength > 0) {
-        out[key] = value;
-      }
+  const rows = [];
+  const add = (row) => {
+    if (row?.bytes instanceof Uint8Array && row.bytes.byteLength > 0 && dwarfSectionKey(row.name, row.segment ?? null)) rows.push(row);
+  };
+  const addAll = (value) => {
+    if (Array.isArray(value)) value.forEach(add);
+    else if (value && typeof value === 'object') {
+      for (const [name, item] of Object.entries(value)) add(item instanceof Uint8Array ? { name, bytes:item } : { name, ...item });
     }
-  }
-  if (!out.debug_info && image?.debugSections && typeof image.debugSections === 'object') {
-    for (const [rawKey, value] of Object.entries(image.debugSections)) {
-      const key = normalizeDwarfKeyName(rawKey);
-      if (key && value instanceof Uint8Array && value.byteLength > 0 && !out[key]) {
-        out[key] = value;
-      }
-    }
-  }
-  if (!out.debug_info && Array.isArray(image?.sections)) {
-    for (const sec of image.sections) {
-      const key = normalizeDwarfKeyName(sec?.name, sec?.segment ?? null);
-      if (key && sec?.bytes instanceof Uint8Array && sec.bytes.byteLength > 0 && !out[key]) {
-        out[key] = sec.bytes;
-      }
-    }
-  }
-  return out.debug_info ? out : null;
+  };
+  const hasInfo = () => rows.some((row) => dwarfSectionKey(row.name)?.key === 'debug_info');
+  addAll(dwarfSections);
+  if (!hasInfo()) addAll(image?.debugSections);
+  if (!hasInfo()) addAll(image?.sections);
+  return hasInfo() ? rows : null;
 }
 
 function resolveDwarfEndian(image) {
@@ -353,12 +316,19 @@ const DWARF_TAG = Object.freeze({
   member: 0x0d,
   pointer_type: 0x0f,
   compile_unit: 0x11,
-  partial_unit: 0x12,
+  partial_unit: 0x3c,
   structure_type: 0x13,
   subroutine_type: 0x15,
   typedef: 0x16,
   union_type: 0x17,
+  inheritance: 0x1c,
   inlined_subroutine: 0x1d,
+  enumerator: 0x28,
+  reference_type: 0x10,
+  rvalue_reference_type: 0x42,
+  ptr_to_member_type: 0x1f,
+  restrict_type: 0x37,
+  atomic_type: 0x47,
   subrange_type: 0x21,
   base_type: 0x24,
   const_type: 0x26,
@@ -385,6 +355,8 @@ const DWARF_AT = Object.freeze({
   specification: 0x47,
   type: 0x49,
   data_bit_offset: 0x6b,
+  const_value: 0x1c,
+  virtuality: 0x4c,
 });
 
 const DWARF_UNIT_REL_FORMS = new Set([0x11, 0x12, 0x13, 0x14, 0x15]);
@@ -404,8 +376,8 @@ function dwarfRefTarget(entry, owner, dies) {
   if (!entry || entry.value == null || DWARF_NON_LOCAL_REF_FORMS.has(entry.form)) return null;
   const raw = dwarfNumeric(entry.value);
   if (raw == null) return null;
-  const target = DWARF_UNIT_REL_FORMS.has(entry.form) && owner?.unit ? owner.unit.start + raw : raw;
-  return dies.get(target) ?? null;
+  const target = dies.get(DWARF_UNIT_REL_FORMS.has(entry.form) && owner?.unit ? owner.unit.start + raw : raw);
+  return target?.signatureTarget ?? target ?? null;
 }
 
 function dwarfAttr(die, attr) {
@@ -435,6 +407,11 @@ function dwarfTypeTarget(die, dies) {
   return eff ? dwarfRefTarget(eff.entry, eff.owner, dies) : null;
 }
 
+/** `_vptr$Base` (Clang) and `_vptr.Base` (GCC) as the C identifier `_vptr_Base`. */
+function dwarfFieldName(name) {
+  return typeof name === 'string' && /^_vptr[$.]/.test(name) ? name.replace(/[$.]/g, '_') : name;
+}
+
 function dwarfMemberOffset(die, isUnion) {
   const entry = die.attributes?.get(DWARF_AT.data_member_location);
   if (!entry || entry.value == null) return isUnion ? 0 : null;
@@ -461,7 +438,8 @@ function dwarfCBaseType(name, size, encoding) {
   if (n === 'double' || (encoding === 0x04 && size === 8)) return 'double';
   if (n === '_Bool' || n === 'bool' || encoding === 0x02) return 'bool';
   const unsigned = encoding === 0x07 || encoding === 0x08 || /\bunsigned\b/.test(n);
-  if (size === 1) return unsigned ? 'uint8_t' : (n === 'char' ? 'char' : 'int8_t');
+  // Plain char is unsigned on Arm Linux and Android; it is still text.
+  if (size === 1) return n === 'char' ? 'char' : unsigned ? 'uint8_t' : 'int8_t';
   if (size === 2) return unsigned ? 'uint16_t' : 'int16_t';
   if (size === 4) return unsigned ? 'uint32_t' : 'int32_t';
   if (size === 8) return unsigned ? 'uint64_t' : 'int64_t';
@@ -488,7 +466,7 @@ function scopedLayoutName(die, name, dies) {
   return name;
 }
 
-export function extractDwarfStructTypesAndFunctions(parsed) {
+export function extractDwarfStructTypesAndFunctions(parsed, knownShapes = new Map()) {
   const dwarfTypes = {};
   const functionDwarfTypes = {};
   const dwarfGlobals = new Map();
@@ -500,6 +478,12 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
   const paramsByParent = new Map();
   const varsByParent = new Map();
   const typedefsByTarget = new Map();
+  const basesByParent = new Map();
+  const enumeratorsByParent = new Map();
+  const collect = (map, die) => {
+    const list = map.get(die.parent);
+    if (list) list.push(die); else map.set(die.parent, [die]);
+  };
 
   for (const die of dies.values()) {
     if (die.tag === DWARF_TAG.member && die.parent != null) {
@@ -518,6 +502,10 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
       let list = varsByParent.get(die.parent);
       if (!list) { list = []; varsByParent.set(die.parent, list); }
       list.push(die);
+    } else if (die.tag === DWARF_TAG.inheritance && die.parent != null) {
+      collect(basesByParent, die);
+    } else if (die.tag === DWARF_TAG.enumerator && die.parent != null) {
+      collect(enumeratorsByParent, die);
     } else if (die.tag === DWARF_TAG.typedef) {
       const tdName = dwarfAttr(die, DWARF_AT.name);
       if (typeof tdName === 'string' && DWARF_IDENT_RE.test(tdName)) {
@@ -535,26 +523,62 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
   const structNameByOffset = new Map();
   const structDieByName = new Map();
   const engineDieByName = new Map();
+  const layoutShape = (die) => [die.tag === DWARF_TAG.union_type, dwarfAttr(die, DWARF_AT.byte_size),
+    ...(membersByParent.get(die.offset) || []).map((m) => `${dwarfAttr(m, DWARF_AT.name)}@${dwarfMemberOffset(m, true)}`)].join('|');
   for (const die of dies.values()) {
     if (die.tag !== DWARF_TAG.structure_type && die.tag !== DWARF_TAG.union_type && die.tag !== DWARF_TAG.class_type) continue;
     const isDecl = Boolean(dwarfAttr(die, DWARF_AT.declaration));
     const byteSize = dwarfNumeric(dwarfAttr(die, DWARF_AT.byte_size));
     const members = membersByParent.get(die.offset);
-    if (isDecl || byteSize == null || !members || members.length === 0) continue;
+    if (isDecl || byteSize == null || !(members?.length || basesByParent.has(die.offset))) continue;
     const rawName = dwarfAttr(die, DWARF_AT.name);
     const tdNames = typedefsByTarget.get(die.offset) || [];
-    const canonical = (typeof rawName === 'string' && DWARF_IDENT_RE.test(rawName))
+    let canonical = (typeof rawName === 'string' && DWARF_IDENT_RE.test(rawName))
       ? rawName
       : (tdNames[0] || null);
     if (!canonical) continue;
     const scoped = scopedLayoutName(die, canonical, dies);
     if (scoped && !engineDieByName.has(scoped)) engineDieByName.set(scoped, die);
+    // REG-DWARF-SAME-NAME (tests/loader-dwarf-cxx.test.mjs): `ui::Node {x,y}`
+    // and `net::Node {fd}` share the C name Node. Pointers to the second one
+    // showed the members of the first. A different layout keeps its own name.
+    const shape = layoutShape(die);
+    const free = (name) => !knownShapes.has(name) || knownShapes.get(name) === shape;
+    if (!free(canonical)) {
+      const qualified = scoped ? scoped.replaceAll('::', '_') : canonical;
+      let unique = qualified;
+      for (let n = 2; !free(unique); n += 1) unique = `${qualified}_${n}`;
+      canonical = unique;
+    }
+    knownShapes.set(canonical, shape);
     structNameByOffset.set(die.offset, canonical);
     if (!structDieByName.has(canonical)) structDieByName.set(canonical, die);
     for (const alias of tdNames) {
       if (!structDieByName.has(alias)) structDieByName.set(alias, die);
     }
   }
+
+  const dwarfEnums = new Map();
+  const enumNameByOffset = new Map();
+  for (const [offset, enumerators] of enumeratorsByParent) {
+    const die = dies.get(offset);
+    if (die?.tag !== DWARF_TAG.enumeration_type) continue;
+    const rawName = dwarfAttr(die, DWARF_AT.name) ?? typedefsByTarget.get(offset)?.[0];
+    if (typeof rawName !== 'string' || !DWARF_IDENT_RE.test(rawName)) continue;
+    const name = scopedLayoutName(die, rawName, dies) ?? rawName;
+    enumNameByOffset.set(offset, name);
+    if (dwarfEnums.has(name)) continue;
+    const values = [];
+    for (const item of enumerators) {
+      const label = dwarfAttr(item, DWARF_AT.name), value = dwarfAttr(item, DWARF_AT.const_value);
+      if (typeof label === 'string' && (typeof value === 'bigint' || Number.isSafeInteger(value))) values.push({ name:label, value:BigInt(value) });
+    }
+    if (values.length) dwarfEnums.set(name, { name, kind:'enum', byteSize:dwarfNumeric(dwarfAttr(die, DWARF_AT.byte_size)) ?? 4, enumerators:values });
+  }
+
+  // A C++ reference parameter is passed and dereferenced exactly like a pointer.
+  const isPointerTag = (tag) => tag === DWARF_TAG.pointer_type
+    || tag === DWARF_TAG.reference_type || tag === DWARF_TAG.rvalue_reference_type;
 
   const unwrapQualsAndTypedefs = (die) => {
     let cur = die;
@@ -565,7 +589,8 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
       if (cur.tag === DWARF_TAG.const_type) {
         isConst = true;
         cur = dwarfTypeTarget(cur, dies);
-      } else if (cur.tag === DWARF_TAG.volatile_type || cur.tag === DWARF_TAG.typedef) {
+      } else if (cur.tag === DWARF_TAG.volatile_type || cur.tag === DWARF_TAG.typedef
+        || cur.tag === DWARF_TAG.restrict_type || cur.tag === DWARF_TAG.atomic_type) {
         cur = dwarfTypeTarget(cur, dies);
       } else {
         break;
@@ -591,10 +616,15 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
       return { type: dwarfCBaseType(name, size, enc), size, isFloat, isSigned };
     }
     if (base.tag === DWARF_TAG.enumeration_type) {
-      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 4;
-      return { type: dwarfCBaseType('int', size, 0x05), size, isSigned: true };
+      // `enum class Mode : unsigned char { Done = 200 }` compares unsigned.
+      const underlying = dwarfTypeTarget(base, dies);
+      const carrier = underlying && depth < 12 ? resolveFieldType(underlying, depth + 1) : null;
+      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? carrier?.size ?? 4;
+      const enumName = enumNameByOffset.get(base.offset);
+      const isSigned = carrier?.size === size && !carrier.isFloat && !carrier.isPointer ? carrier.isSigned !== false : true;
+      return { type: dwarfCBaseType('int', size, isSigned ? 0x05 : 0x07), size, isSigned, ...(enumName ? { enumName } : {}) };
     }
-    if (base.tag === DWARF_TAG.pointer_type) {
+    if (isPointerTag(base.tag)) {
       const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? addrSize;
       const target = dwarfTypeTarget(base, dies);
       if (!target) return { type: 'void *', size, isPointer: true, isConst };
@@ -676,8 +706,36 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
         ...(elemInfo.pointeeStruct ? { elemPointeeStruct: elemInfo.pointeeStruct } : {}),
       };
     }
+    if (base.tag === DWARF_TAG.ptr_to_member_type) {
+      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size))
+        ?? (dwarfTypeTarget(base, dies)?.tag === DWARF_TAG.subroutine_type ? addrSize * 2 : addrSize);
+      return { type: addrSize === 4 ? 'int32_t' : 'int64_t', size, isSigned: true };
+    }
     return { type: 'uint64_t', size: 0 };
   };
+
+  // `struct node { union { int i; float f; } u; }`: the union has no C name of
+  // its own, so `node->u.i` had no type to follow. Name it after its member.
+  const isAggregate = (die) => die != null && [DWARF_TAG.structure_type, DWARF_TAG.union_type, DWARF_TAG.class_type].includes(die.tag);
+  for (let pass = 0, added = true; added && pass < 8; pass += 1) {
+    added = false;
+    for (const [parent, members] of membersByParent) {
+      const owner = structNameByOffset.get(parent);
+      if (!owner) continue;
+      for (const member of members) {
+        const label = dwarfAttr(member, DWARF_AT.name);
+        if (typeof label !== 'string' || !DWARF_IDENT_RE.test(label)) continue;
+        let type = unwrapQualsAndTypedefs(dwarfTypeTarget(member, dies)).die;
+        if (type?.tag === DWARF_TAG.array_type) type = unwrapQualsAndTypedefs(dwarfTypeTarget(type, dies)).die;
+        if (!isAggregate(type) || structNameByOffset.has(type.offset) || dwarfAttr(type, DWARF_AT.name) != null) continue;
+        const name = `${owner}_${label}`;
+        if (!membersByParent.has(type.offset) || structDieByName.has(name)) continue;
+        structNameByOffset.set(type.offset, name);
+        structDieByName.set(name, type);
+        added = true;
+      }
+    }
+  }
 
   const layouts = new Map();
   function layoutFor(die) {
@@ -687,22 +745,56 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     const byteSize = dwarfNumeric(dwarfAttr(die, DWARF_AT.byte_size)) ?? 0;
     const rawMembers = membersByParent.get(die.offset) || [];
     const fields = [];
+    layouts.set(die, null); // a malformed inheritance cycle ends here
+    // REG-DWARF-BASE-MEMBERS (tests/loader-dwarf-cxx.test.mjs): `shape->id` is
+    // declared in Base. Inherited members keep their names at their offset in
+    // the derived object; a base may reuse tail padding, so nesting would not
+    // describe the same bytes. A virtual base has no constant offset.
+    const taken = new Set(rawMembers.map((m) => dwarfFieldName(dwarfAttr(m, DWARF_AT.name))));
+    for (const link of basesByParent.get(die.offset) || []) {
+      const baseDie = unwrapQualsAndTypedefs(dwarfTypeTarget(link, dies)).die;
+      const at = dwarfNumeric(dwarfAttr(link, DWARF_AT.virtuality)) ? null : dwarfMemberOffset(link, false);
+      const inherited = baseDie && at != null && structNameByOffset.has(baseDie.offset) ? layoutFor(baseDie) : null;
+      for (const field of inherited?.fields || []) {
+        const name = taken.has(field.name) ? `${inherited.name}_${field.name}` : field.name;
+        if (taken.has(name)) continue;
+        taken.add(name);
+        fields.push({ ...field, name, offset:field.offset + at, inheritedFrom:field.inheritedFrom ?? inherited.name });
+      }
+    }
     for (const mDie of rawMembers) {
-      const mName = dwarfAttr(mDie, DWARF_AT.name);
+      const mName = dwarfFieldName(dwarfAttr(mDie, DWARF_AT.name));
+      if (mName == null) {
+        // C11 anonymous member: its fields belong to the enclosing object.
+        const inner = unwrapQualsAndTypedefs(dwarfTypeTarget(mDie, dies)).die;
+        const at = dwarfMemberOffset(mDie, kind === 'union');
+        const anonymous = at != null && isAggregate(inner) ? layoutFor(inner) : null;
+        for (const field of anonymous?.fields || []) {
+          if (taken.has(field.name)) continue;
+          taken.add(field.name);
+          fields.push({ ...field, offset:field.offset + at });
+        }
+        continue;
+      }
       if (typeof mName !== 'string' || !DWARF_IDENT_RE.test(mName)) continue;
       const isBitfield = mDie.attributes?.has(DWARF_AT.bit_size)
         || mDie.attributes?.has(DWARF_AT.bit_offset)
         || mDie.attributes?.has(DWARF_AT.data_bit_offset);
-      const offset = dwarfMemberOffset(mDie, kind === 'union');
-      if (offset == null) continue;
       const mTypeDie = dwarfTypeTarget(mDie, dies);
       const ft = resolveFieldType(mTypeDie);
+      const bits = dwarfNumeric(dwarfAttr(mDie, DWARF_AT.data_bit_offset));
+      // DWARF 5 places a bit field by bit number only: show its storage unit.
+      const offset = bits != null && !mDie.attributes.has(DWARF_AT.data_member_location) && ft.size > 0
+        ? Math.floor(bits / (ft.size * 8)) * ft.size
+        : dwarfMemberOffset(mDie, kind === 'union');
+      if (offset == null) continue;
       fields.push({
         name: mName,
         offset,
         size: ft.size,
         type: ft.type,
         ...(isBitfield ? { isBitfield: true } : {}),
+        ...(ft.enumName ? { enumName: ft.enumName } : {}),
         ...(ft.isFloat ? { isFloat: true } : {}),
         ...(ft.isPointer ? { isPointer: true } : {}),
         ...(ft.isFuncPtr ? { isFuncPtr: true } : {}),
@@ -720,6 +812,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
         } : {}),
       });
     }
+    if (basesByParent.has(die.offset)) fields.sort((a, b) => a.offset - b.offset);
     const def = fields.length ? { name:canonical, kind, byteSize, fields } : null;
     layouts.set(die, def);
     return def;
@@ -740,7 +833,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     if (!typeDie) return null;
     const { die: base } = unwrapQualsAndTypedefs(typeDie);
     if (!base) return null;
-    if (base.tag === DWARF_TAG.pointer_type) {
+    if (isPointerTag(base.tag)) {
       const target = dwarfTypeTarget(base, dies);
       if (!target) return null;
       const { die: pointee, isConst } = unwrapQualsAndTypedefs(target);
@@ -775,7 +868,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     const addrHex = loc.addrHex.toLowerCase();
     const cu = dies.get(die.parent);
     const intWitness = typeof indexed === 'bigint' && !seenGlobalAddresses.has(addrHex) &&
-      die.complete && typeDie.complete && dwarfAttr(die, 0x3f) && // DW_AT_external
+      die.complete && typeDie.complete && !die.attributes.get(DWARF_AT.location).indexedOffset && dwarfAttr(die, 0x3f) && // DW_AT_external
       [1, 2, 0x0c, 0x1d, 0x2c].includes(dwarfNumeric(dwarfAttr(cu, 0x13))) && // C dialect
       cu?.tag === DWARF_TAG.compile_unit && cu.complete && cu.childrenComplete &&
       die.unit === cu.unit && typeDie.unit === cu.unit && typeDie.tag === DWARF_TAG.base_type &&
@@ -784,10 +877,9 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
       dwarfAttr(typeDie, DWARF_AT.name) === 'int' && ft.size === 4 &&
       dwarfNumeric(dwarfAttr(typeDie, DWARF_AT.encoding)) === 5;
     seenGlobalAddresses.add(addrHex);
-    // Preserve previous behavior for other indexed variables.
     if (dwarfGlobals.has(addrHex)) {
       delete dwarfGlobals.get(addrHex).indexedInt;
-    } else if (indexed == null || intWitness) {
+    } else {
       dwarfGlobals.set(addrHex, {
         ...(intWitness ? { indexedInt:addrHex } : {}),
         name: vName,
@@ -826,12 +918,8 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
 
   for (const die of dies.values()) {
     if (die.tag !== DWARF_TAG.subprogram) continue;
-    const lowPc = dwarfAttr(die, DWARF_AT.low_pc);
-    if (lowPc == null) continue;
-    let lowPcBig = null;
-    if (typeof lowPc === 'bigint') lowPcBig = lowPc;
-    else if (typeof lowPc === 'number' && Number.isSafeInteger(lowPc) && lowPc >= 0) lowPcBig = BigInt(lowPc);
-    if (lowPcBig == null || lowPcBig < 0n) continue;
+    const lowPcBig = subprogramEntry(die, parsed);
+    if (lowPcBig == null) continue;
 
     const endian = dieEndian(die);
     const addrSize = dieAddrSize(die);
@@ -840,7 +928,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
       ? decodeDwarfFrameBase(frameBaseBytes, endian)
       : null;
 
-    const paramDies = paramsByParent.get(die.offset) || [];
+    const paramDies = receivedFormals(die, paramsByParent.get(die.offset), dies) || [];
     const varDies = collectSubprogramVars(die);
     const params = {};
     const locals = {};
@@ -978,7 +1066,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     }
   }
 
-  return { dwarfTypes, functionDwarfTypes, dwarfGlobals, engineDwarfTypes };
+  return { dwarfTypes, functionDwarfTypes, dwarfGlobals, engineDwarfTypes, dwarfEnums };
 }
 
 // REG-GLOBAL-INITIAL-ID. Per-file display evidence, not a value-propagation
@@ -1014,18 +1102,33 @@ function attachInitialIntStorage(image, globals) {
   }
 }
 
-function extractDwarfInfoForImage(image, dwarfSections) {
-  const sections = collectDwarfSections(image, dwarfSections);
-  if (!sections) return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
+function extractDwarfInfoForImage(image, dwarfSections, companions) {
+  const empty = () => ({ funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() });
+  const rows = collectDwarfSections(image, dwarfSections);
+  // A verified debug file replaces what the image lost to `strip`.
+  const debugFile = rows ? null : companions.find((c) => !c.split);
+  if (!rows && !debugFile) return empty();
   try {
     const endian = resolveDwarfEndian(image);
-    const parsed = parseDebugInfo(sections, DEBUG_DEFAULT_BUDGET, { endian });
-    const funcPrototypes = extractFunctionPrototypes(parsed);
-    const extracted = extractDwarfStructTypesAndFunctions(parsed);
-    attachInitialIntStorage(image, extracted.dwarfGlobals);
-    return { funcPrototypes, ...extracted };
+    const prepared = prepareDwarfSections(debugFile?.image ?? image, rows ?? debugFile.rows, { endian });
+    const splits = [prepared.split, ...companions.filter((c) => c.split).map((c) => prepareDwarfSections(null, c.rows, { endian }).split)];
+    const forests = parseDwarfForests({ main:prepared.main, splits }, { endian });
+    if (!forests.length) return empty();
+    const knownShapes = new Map();
+    const out = { funcPrototypes: extractFunctionPrototypes(forests[0]), ...extractDwarfStructTypesAndFunctions(forests[0], knownShapes) };
+    for (const parsed of forests.slice(1)) {
+      const next = extractDwarfStructTypesAndFunctions(parsed, knownShapes);
+      out.funcPrototypes = { ...extractFunctionPrototypes(parsed), ...out.funcPrototypes };
+      out.dwarfTypes = { ...next.dwarfTypes, ...out.dwarfTypes };
+      out.functionDwarfTypes = { ...next.functionDwarfTypes, ...out.functionDwarfTypes };
+      for (const key of ['dwarfGlobals', 'engineDwarfTypes', 'dwarfEnums']) {
+        for (const [name, value] of next[key]) if (!out[key].has(name)) out[key].set(name, value);
+      }
+    }
+    attachInitialIntStorage(image, out.dwarfGlobals);
+    return out;
   } catch {
-    return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
+    return empty();
   }
 }
 
@@ -1072,7 +1175,7 @@ function resolveResidentBytes(image) {
   return null;
 }
 
-export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
+export function analysisFromBinaryImage(image, { dwarfSections = null, companions = [] } = {}) {
   if (!image) return emptyAnalysis();
   const entries = new Map();
   const add = (address, name, kind, exported, prov, priority, record) => {
@@ -1104,6 +1207,21 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     for (const site of imp.sites || []) {
       if (site?.address == null) continue;
       add(site.address, imp.name, 2, false, provenance(site.kind || imp.source || 'dyld-bind', 1), 30, imp);
+    }
+  }
+
+  // Symbols of a verified debug file (openDebugCompanion): the same build, so
+  // the same addresses. They rank below names the image itself still carries.
+  const companionSeeds = [];
+  for (const companion of companions) {
+    for (const symbol of companion.image?.symbols || []) {
+      if (symbol?.defined !== true || typeof symbol.address !== 'bigint' || !symbol.name || symbol.name.startsWith('$')) continue;
+      if (!image.segmentAt?.(symbol.address)) continue;
+      add(symbol.address, symbol.name, 0, false, provenance('debug-file-symbol', 0.99), 5, symbol);
+      if (symbol.kind === 'function' && image.sectionAt?.(symbol.address)?.perms?.execute !== false) {
+        companionSeeds.push(functionSeed(symbol.address, { size:symbol.size || null, name:symbol.name, source:'symbol', confidence:0.99,
+          exactFunctionStart:true, functionStartEvidence:'function symbol of the debug file with the same build identity' }));
+      }
     }
   }
 
@@ -1238,7 +1356,7 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
   const seedByAddress = new Map();
   const exactEndByAddress = new Map();
   const conflictingExactEnds = new Set();
-  const seedSnapshots = (image.functions || []).map(snapshotFunctionSeed);
+  const seedSnapshots = [...(image.functions || []), ...companionSeeds].map(snapshotFunctionSeed);
 
   // Duplicate seeds for one address must merge by evidence quality, not by
   // input order: last-write-wins let a trailing heuristic seed demote exact
@@ -1299,7 +1417,7 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     symbolCount: addrs.length, funcCount: funcs.length, capped: false,
     allSeedsExact, discoveryComplete, functionStartsExact: discoveryComplete && allSeedsExact,
     functionDiscovery: { complete: discoveryComplete, capped: false, reasons: discoveryComplete ? [] : ['platform-function-seeds-not-exhaustive'] },
-    ...extractDwarfInfoForImage(image, dwarfSections),
+    ...extractDwarfInfoForImage(image, dwarfSections, companions),
     symbolTruth: binarySymbolTruth(image),
     __transfer: [addrs.buffer, kinds.buffer, flags.buffer, funcs.buffer, funcEnds.buffer],
   };
