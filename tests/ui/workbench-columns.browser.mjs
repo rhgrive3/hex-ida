@@ -1145,6 +1145,49 @@ async function largeList() {
     assert.match(seen.foot, /190,000/);
     assert.equal(seen.after, seen.before);
   });
+  // REG-SIDEBAR-GROW: a large file first lists its 54 named functions and two
+  // seconds later all 10,461. At the top of the list nothing was held: the
+  // open function went from the first row to row 5,000, out of view.
+  await check('desktop: REG-SIDEBAR-GROW: the list grows around the function that is open, or the row the reader scrolled to', async () => {
+    const seen = await page.evaluate(async () => {
+      const t = window.__big; const root = document.querySelector('#big-list'); const body = root.querySelector('.ui-function-list-body');
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const every = (step) => t.all(Math.ceil(10_800 / step), 16 * step);
+      const show = async (rows) => {
+        t.rows = rows; t.sidebar.invalidate();
+        for (let i = 0; i < 400 && !root.querySelector('.ui-function-list-foot').textContent.startsWith(rows.length.toLocaleString() + ' '); i++) await pause(20);
+      };
+      const at = (address) => {
+        const row = root.querySelector(`[data-address="${address}"]`); const box = body.querySelector('.ui-virtual-list').getBoundingClientRect();
+        return row && row.getBoundingClientRect().bottom > box.top && row.getBoundingClientRect().top < box.bottom ? Math.round(row.getBoundingClientRect().top - box.top) : null;
+      };
+      t.sidebar.reset(); t.current = null;
+      const named = every(200);
+      t.current = named[20].addr; t.sidebar.setLanding(t.current);
+      await show(named);
+      const scroller = () => body.querySelector('.ui-virtual-list');
+      const out = { top: scroller().scrollTop, open: [at(t.current)] };
+      root.querySelector(`[data-address="${t.current}"]`).focus({ preventScroll: true });
+      for (const step of [20, 1]) { await show(every(step)); out.open.push(at(t.current)); }
+      out.focus = document.activeElement.dataset?.address === t.current.toString();
+      // Scrolled a little: the open function is still in view, and what the
+      // reader put at the top counts.
+      await show(every(20));
+      scroller().scrollTop += 137; await pause(60);
+      const box = scroller().getBoundingClientRect();
+      const first = [...root.querySelectorAll('.ui-function-list-row')].find((row) => row.getBoundingClientRect().bottom > box.top + 1).dataset.address;
+      out.openInView = at(t.current) != null;
+      out.first = [at(first)];
+      for (const step of [4, 1]) { await show(every(step)); out.first.push(at(first)); }
+      return out;
+    });
+    assert.equal(seen.top, 0);
+    assert.ok(seen.open[0] > 0);
+    assert.deepEqual(seen.open, [seen.open[0], seen.open[0], seen.open[0]], 'the open function stays where it is');
+    assert.equal(seen.focus, true, 'the focus stays on its function');
+    assert.equal(seen.openInView, true);
+    assert.deepEqual(seen.first, [seen.first[0], seen.first[0], seen.first[0]], 'the first row the reader sees stays');
+  });
   await check('desktop: REG-SIDEBAR-OBJC-NAMES: methods of one class can be told apart', async () => {
     const shown = await page.evaluate(async () => {
       const t = window.__big; const root = document.querySelector('#big-list'); const input = root.querySelector('input');

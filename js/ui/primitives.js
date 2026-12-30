@@ -828,7 +828,10 @@ export class VirtualList {
     this.root.scrollTop = next.maxVirtualRow > 0 ? (clampedRow / next.maxVirtualRow) * next.maxScroll : 0;
   }
 
-  setItems(items) {
+  /** `at` puts one row at an offset in the view instead of starting at the
+   * top, so the rows are built once.
+   * @param {any} items @param {{ index: number, offset: number } | null} [at] */
+  setItems(items, at = null) {
     this.items = Array.isArray(items) || validLazySource(items) ? items : [];
     const totalHeight = sourceLength(this.items) * this.rowHeight;
     const spacerHeight = Number.isFinite(totalHeight) ? Math.min(totalHeight, MAX_SPACER_HEIGHT) : MAX_SPACER_HEIGHT;
@@ -842,7 +845,8 @@ export class VirtualList {
     this._lastTranslateY = null;
     this._renderedAnchorRow = null;
     this._renderedAtBottom = false;
-    this.render(true);
+    if (at && at.index >= 0 && at.index < sourceLength(this.items)) this.placeRow(at.index, at.offset);
+    else this.render(true);
   }
 
   render(reset = false) {
@@ -866,6 +870,7 @@ export class VirtualList {
     const maxScroll = Math.max(0, spacerHeight - height);
     const rawScrollTop = Number(this.root.scrollTop);
     const scrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(maxScroll, rawScrollTop)) : 0;
+    this.renderedTop = scrollTop; // reading it back after the rows changed would force a layout
     let first;
     let translateY;
     let offsetInRow = 0;
