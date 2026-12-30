@@ -123,11 +123,17 @@ export const SYNCED_GENERATED_DOC_PATHS = Object.freeze([
 ]);
 
 export function classifyGeneratedOutputPath(filePath) {
-  const norm = normalizeRepoPath(filePath);
-  if (SYNCED_GENERATED_DOC_PATHS.includes(norm)) {
+  return classifyGitPath(normalizeRepoPath(filePath));
+}
+
+// REG-GIT-PATH (tests/validation/wo2-gates.test.mjs): Git separates path
+// components only with '/'. A root file named docs\generated\ordinary-source.mjs
+// must count as source even when the PR also changes MANIFEST.json.
+function classifyGitPath(file) {
+  if (SYNCED_GENERATED_DOC_PATHS.includes(file)) {
     return GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC;
   }
-  if (ALL_GENERATED_ARTIFACT_PATHS.includes(norm) || norm.startsWith('docs/generated/')) {
+  if (ALL_GENERATED_ARTIFACT_PATHS.includes(file) || file.startsWith('docs/generated/')) {
     return GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED;
   }
   return GENERATED_OUTPUT_FILE_CLASS.SOURCE;
@@ -137,19 +143,23 @@ export function isGeneratedArtifactPath(filePath) {
   return classifyGeneratedOutputPath(filePath) === GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED;
 }
 
+export function isGeneratedGitArtifactPath(file) {
+  return classifyGitPath(file) === GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED;
+}
+
 export function isSyncedGeneratedDocPath(filePath) {
   return classifyGeneratedOutputPath(filePath) === GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC;
 }
 
 export function validateGeneratedOutputPr({ changedFiles = [], labels = [] } = {}) {
-  const normFiles = [...new Set((changedFiles || []).map(normalizeRepoPath).filter(Boolean))];
+  const gitFiles = new Set(changedFiles.filter(Boolean));
   const labelSet = new Set((labels || []).map((l) => String(l).trim().toLowerCase()));
   const generatedTouched = [];
   const syncedDocsTouched = [];
   const sourceTouched = [];
 
-  for (const file of normFiles) {
-    const fileClass = classifyGeneratedOutputPath(file);
+  for (const file of gitFiles) {
+    const fileClass = classifyGitPath(file);
     if (fileClass === GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED) {
       generatedTouched.push(file);
     } else if (fileClass === GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC) {
@@ -196,7 +206,9 @@ export function collectChangedFilesFromGit({ baseRef = '', cwd = process.cwd() }
   const ref = trimmedBase.startsWith('origin/') || /^[0-9a-f]{40}$/i.test(trimmedBase)
     ? trimmedBase
     : `origin/${trimmedBase}`;
-  const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], {
+  // REG-GENERATED-RENAME (tests/validation/wo2-gates.test.mjs): moving
+  // MANIFEST.json to source.json must still report the train-only deletion.
+  const diff = spawnSync('git', ['diff', '--name-only', '--no-renames', '-z', `${ref}...HEAD`], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
@@ -217,8 +229,7 @@ export function collectChangedFilesFromGit({ baseRef = '', cwd = process.cwd() }
     };
   }
   const changedFiles = String(diff.stdout || '')
-    .split('\n')
-    .map((s) => s.trim())
+    .split('\0')
     .filter(Boolean);
   return { ok: true, changedFiles, error: null };
 }

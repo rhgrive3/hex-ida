@@ -1122,7 +1122,12 @@ export class InvestigationService {
 
   ensureMetadata(options = {}) {
     const epoch = this.#syncEpoch();
-    const sharedKey = `metadata:${epoch}`;
+    // REG-METADATA-PATCH (tests/results-after-edit.test.mjs): the
+    // class models are read again after a patch. Keyed by the epoch alone, a new
+    // full analysis bound the replaced ones and always ended as stale.
+    const patchVersion = this.app.patches?.version;
+    const sharedKey = `metadata:${epoch}${patchVersion ? ':' + patchVersion : ''}`;
+    for (const key of this.shared.keys()) if (key.startsWith('metadata:') && key !== sharedKey) this.shared.delete(key);
     const settled = this.shared.get(sharedKey);
     if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
       this.shared.delete(sharedKey);

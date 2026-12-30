@@ -61,6 +61,116 @@ if (!pw) {
         assert.notEqual(ring[1], 'none');
         assert.notEqual(ring[2], ring[3]);
       });
+      // REG-SHELL-INTERACTIONS: ordinary UI only; no analysis fixture needed.
+      await check('context menu: arrows skip separators/disabled items; Tab at the edge dismisses', async () => {
+        await review.evaluate(async () => {
+          const { menu } = await import('/js/ui.js');
+          const anchor = document.createElement('button');
+          anchor.id = 'reg-kbd-anchor';
+          anchor.style.cssText = 'position:fixed;left:8px;top:8px';
+          document.body.append(anchor);
+          anchor.focus();
+          menu([{label: 'First', action() {}}, '-', {label: 'Off', disabled: true, action() {}},
+            {header: 'Section'}, {label: 'Last', checked: true, action() {}}], 100, 100, anchor);
+        });
+        const focusText = () => review.evaluate(() => document.activeElement?.textContent);
+        await review.waitForFunction(() => document.activeElement?.textContent === 'First');
+        for (const [key, expected] of [['ArrowDown', '✓Last'], ['ArrowDown', 'First'], ['End', '✓Last'],
+          ['Home', 'First'], ['ArrowUp', '✓Last']]) {
+          await review.keyboard.press(key);
+          assert.equal(await focusText(), expected, key);
+        }
+        await review.keyboard.press('Home');
+        await review.keyboard.press('Shift+Tab');
+        assert.equal(await review.getByRole('menu').count(), 0);
+        await review.evaluate(() => document.getElementById('reg-kbd-anchor')?.remove());
+      });
+      await check('context menu: pending initial focus does not undo an early keypress', async () => {
+        const focus = await review.evaluate(async () => {
+          const { menu, closeMenu } = await import('/js/ui.js');
+          const anchor = document.createElement('button');
+          document.body.append(anchor);
+          anchor.focus();
+          // Delay only the menu's initial focus callback to reproduce an
+          // early keyboard event deterministically, without timer races.
+          const requestFrame = window.requestAnimationFrame;
+          let pending;
+          try {
+            window.requestAnimationFrame = callback => { pending = callback; return 1; };
+            menu([{label: 'First', action() {}}, {label: 'Last', action() {}}], 100, 100, anchor);
+          } finally {
+            window.requestAnimationFrame = requestFrame;
+          }
+          try {
+            document.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true, cancelable: true}));
+            const chosen = document.activeElement?.textContent;
+            pending(performance.now());
+            return [chosen, document.activeElement?.textContent];
+          } finally {
+            closeMenu();
+            anchor.remove();
+          }
+        });
+        assert.deepEqual(focus, ['Last', 'Last']);
+      });
+      await check('duplicate confirmations never grant two operations or strand the later caller', async () => {
+        const outcomes = await review.evaluate(async () => {
+          const { alertDialog } = await import('/js/ui.js');
+          const ask = (op) => new Promise(resolve => {
+            alertDialog('Review item', 'Same text', {
+              confirmLabel: 'Allow', cancelLabel: 'Cancel',
+              onConfirm: () => resolve(op + ':yes'), onCancel: () => resolve(op + ':no'),
+            });
+          });
+          const again = async (accept) => {
+            const first = ask('first'), second = ask('second');
+            const ds = document.querySelectorAll('#overlays [role="alertdialog"]');
+            const actions = ds[0].querySelectorAll('button');
+            actions[accept ? actions.length - 1 : 0].click();
+            return [ds.length, ...await Promise.race([Promise.all([first, second]), new Promise(r => setTimeout(() => r(['pending']), 100))])];
+          };
+          const ok = await again(true), cancel = await again(false);
+          const notice = alertDialog('Review item', 'Same text');
+          const sameNotice = alertDialog('Review item', 'Same text');
+          const explicit = ask('confirm');
+          const dialogs = document.querySelectorAll('#overlays [role="alertdialog"]');
+          dialogs[dialogs.length - 1].querySelector('button').click();
+          const distinct = [notice === sameNotice, dialogs.length, await Promise.race([explicit, new Promise(r => setTimeout(() => r('pending'), 100))])];
+          if (notice.isConnected) notice.querySelector('button').click();
+          return [ok, cancel, distinct];
+        });
+        assert.deepEqual(outcomes, [[1, 'first:yes', 'second:no'], [1, 'first:no', 'second:no'], [true, 2, 'confirm:no']]);
+      });
+      await check('settings About names and describes the alert to assistive technology', async () => {
+        await review.evaluate(() => window.__hexUi.router.navigate('/settings'));
+        await review.locator('.ui-about-version').click();
+        const named = review.getByRole('alertdialog', { name: /App information|アプリ情報/ });
+        assert.equal(await named.count(), 1);
+        const description = await named.evaluate(dialog => {
+          return document.getElementById(dialog.getAttribute('aria-describedby'))?.textContent?.trim();
+        });
+        assert.ok(description, 'dialog must reference a nonempty description');
+        assert.equal(description, await named.locator('p').textContent());
+        await review.keyboard.press('Escape');
+        await review.evaluate(() => window.__hexUi.router.navigate('/code'));
+      });
+      await check('phone title is interactive only where it has a menu; semantics track route and width', async () => {
+        await review.setViewportSize({width:390, height:820});
+        try {
+          for (const [route, screen, active] of [['/settings', 'settings', false], ['/results', 'results', false],
+            ['/explorer/functions', 'explorer', false], ['/code', 'code', true]]) {
+            await review.evaluate(r => window.__hexUi.router.navigate(r), route);
+            await review.waitForFunction(s => document.querySelector('#app')?.dataset.at === s, screen);
+            const title = review.locator('.nt-title');
+            assert.equal(await title.getAttribute('role'), active ? 'button' : null, route);
+            assert.equal(await title.getAttribute('tabindex'), active ? '0' : null, route);
+            assert.equal(await title.getAttribute('aria-haspopup'), active ? 'menu' : null, route);
+          }
+        } finally { await review.setViewportSize({width:1200,height:800}); }
+        await review.waitForFunction(() => document.querySelector('.nt-title')?.getAttribute('aria-hidden') === 'true');
+        assert.equal(await review.locator('.nt-title').getAttribute('role'), null);
+      });
+      // END-REG-SHELL-INTERACTIONS
       await check('#10172: the map follows Hex language while the host stays English', async () => {
         const titles = await review.evaluate(async () => {
           const { createFileMap } = await import('/js/ui/file-map.js');
@@ -1045,6 +1155,9 @@ if (!pw) {
             const graph = page.locator('.ui-graph-host .graphwrap');
             await graph.locator('.g-line').first().waitFor();
             await afterPaint();
+            // REG-UI-FLOW-OPEN-READABLE: text of 10px or more on open.
+            assert.ok(parseInt(await graph.locator('.graph-tools button').nth(1).innerText(), 10) >= 80);
+            await graph.getByRole('button', { name: '全体を画面に収める' }).click();
             assert.ok(await graph.evaluate(n => {
               const bounds = n.getBoundingClientRect();
               const bottom = n.querySelector('.graph-tools').getBoundingClientRect().top;
@@ -1056,26 +1169,29 @@ if (!pw) {
             }));
           } finally { await page.setViewportSize({ width: 320, height: 667 }); }
         });
-        await check('REG-UI-FLOW-READ: open fitted, then read the entry block at full size', async () => {
+        await check('REG-UI-FLOW-READ: open on the entry block at full size, then show the whole graph', async () => {
           await go('/function/' + damage + '/flow');
           const graph = page.locator('.ui-graph-host .graphwrap');
           await graph.locator('.g-line').first().waitFor();
           await afterPaint();
           const pct = graph.locator('.graph-tools button').nth(1);
+          const whole = graph.getByRole('button', { name: '全体を画面に収める' });
+          const entryVisible = () => graph.evaluate(n => {
+            const first = n.querySelector('.g-line').getBoundingClientRect();
+            const bounds = n.getBoundingClientRect();
+            return first.left >= bounds.left && first.top >= bounds.top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
+          });
+          // The frame test before this one left the function on 全体.
+          await graph.getByRole('button', { name: '先頭ブロックを等倍で読む' }).click();
+          assert.equal(await pct.innerText(), '100%');
+          assert.ok(await entryVisible());
+          await whole.click();
           const fitted = await pct.innerText();
           assert.ok(parseInt(fitted, 10) > 0 && parseInt(fitted, 10) < 100, fitted);
           assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
           await pct.click();
           assert.equal(await pct.innerText(), '100%');
-          assert.ok(await graph.evaluate(n => {
-            const first = n.querySelector('.g-line').getBoundingClientRect();
-            return first.top >= n.getBoundingClientRect().top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
-          }));
-          await graph.getByRole('button', { name: '全体を画面に収める' }).click();
-          assert.equal(await pct.innerText(), fitted);
-          assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
-          await pct.click();
-          assert.equal(await pct.innerText(), '100%');
+          assert.ok(await entryVisible());
         });
         await check('REG-UI-FLOW-SWIPE: a continuous drag on a block reaches the last instruction', async () => {
           const graph = page.locator('.ui-graph-host .graphwrap');

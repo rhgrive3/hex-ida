@@ -167,6 +167,9 @@ export function loadTimings(repoRoot = DEFAULT_ROOT, file = null) {
 
 /** Weight of one entry: table value, else the table median (deterministic). */
 export function entryWeight(entry, timings) {
+  // REG-CI-CORPUS: hosted children have no process of their own. Their
+  // old standalone timings would charge the same work to a second shard.
+  if (entry.suiteHost) return 0;
   const known = timings?.durations?.get(entry.path);
   const base = known !== undefined ? known : timings.fallbackMs;
   return entry.serial ? base * SERIAL_WEIGHT_FACTOR : base;

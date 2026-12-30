@@ -217,7 +217,9 @@ export function showSections(app, { openRegion = (region) => app.selectRegion(re
         sub: s.error ? s.error : sizeText(s.size) + " at " + addrHex(s.offset),
         right: i === app.store.get("sliceIndex") ? "✓" : "",
         disabled: !!s.error,
-        onTap: () => { sheet.close(); app.selectSlice(i); },
+        // REG-SLICE-PICKER (tests/fe-sweep-r4-track-04.test.mjs): tapping
+        // checked arm64 must not ask selectSlice to reset notes and indexes.
+        onTap: () => { sheet.close(); if (i !== app.store.get("sliceIndex")) app.selectSlice(i); },
       }));
     });
   }
@@ -368,7 +370,7 @@ const CMD_HINTS = {
   LC_LOAD_DYLINKER: ["動的リンカ（インタプリタ）", "which program sets everything up"],
   LC_MAIN: ["エントリポイント", "start executing here"],
   LC_UUID: ["ビルド識別子（UUID）", "a unique id for this build"],
-  LC_CODE_SIGNATURE: ["コード署名", "proof the file was not tampered with"],
+  LC_CODE_SIGNATURE: ["コード署名データの位置（署名はここでは検証しません）", "location of code-signature data; this view does not verify the signature"],
   LC_FUNCTION_STARTS: ["関数境界テーブル", "where each function begins"],
   LC_BUILD_VERSION: ["対象 OS・最小バージョン", "which OS this was built for"],
   LC_ENCRYPTION_INFO_64: ["暗号化されている範囲", "which part is encrypted"],

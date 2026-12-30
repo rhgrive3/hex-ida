@@ -89,6 +89,9 @@ export function groupSilentCatchesByOwner(scanResult) {
 
 export function checkOwnerBaselines({ repoRoot = DEFAULT_ROOT, update = false } = {}) {
   const raw = scanSilentCatches({ repoRoot });
+  // REG-OWNER-COUNT (tests/validation/wo2-gates.test.mjs): an empty js/ tree
+  // must fail before --update can replace all five baselines with zeroes.
+  if (!raw.totalScannedFiles) throw new Error('No JavaScript files scanned under js/');
   const scan = buildBaselineObject(raw);
   const grouped = groupSilentCatchesByOwner(scan);
   const failures = [];
@@ -120,15 +123,25 @@ export function checkOwnerBaselines({ repoRoot = DEFAULT_ROOT, update = false } 
       continue;
     }
     const base = JSON.parse(fs.readFileSync(abs, 'utf8'));
-    const baseTotal = Number(base.total || 0);
-    const baseFiles = base.files || {};
+    // REG-OWNER-COUNT: "oops" compares as NaN and would admit any increase.
+    // Require the same typed owner and counts that --update writes.
+    const entries = Object.entries(base?.files ?? {});
+    if (base?.schemaVersion !== 1 || base.owner !== owner.toUpperCase() ||
+        !base.files || typeof base.files !== 'object' || Array.isArray(base.files) ||
+        base.fileCount !== entries.length || !Number.isSafeInteger(base.total) ||
+        entries.some(([file, n]) => ownerForJsPath(file) !== owner || !Number.isSafeInteger(n) || n < 0) ||
+        entries.reduce((sum, [, n]) => sum + n, 0) !== base.total) {
+      failures.push(`Invalid owner or silent-catch counts in ${rel}`);
+      continue;
+    }
+    const { total: baseTotal, files: baseFiles } = base;
     summary[owner] = { current: cur.total, baseline: baseTotal, delta: cur.total - baseTotal };
 
     if (cur.total > baseTotal) {
       failures.push(`${owner.toUpperCase()}: total silent catches increased ${baseTotal} -> ${cur.total} (+${cur.total - baseTotal})`);
     }
     for (const [file, count] of Object.entries(cur.files)) {
-      const prev = Number(baseFiles[file] || 0);
+      const prev = baseFiles[file] ?? 0;
       if (count > prev) {
         failures.push(`${owner.toUpperCase()} ${file}: silent catches increased ${prev} -> ${count} (+${count - prev})`);
       }

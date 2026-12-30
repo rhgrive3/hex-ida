@@ -97,7 +97,7 @@ jobs:
 
       - name: Install clang++, ccache, and AArch64 differential oracle
         if: steps.changes.outputs.run == 'true' && env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
-        run: |
+        run: &native_setup |
           set -euo pipefail
           pkgs=()
           if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
@@ -107,8 +107,11 @@ jobs:
             pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
           fi
           if (( ${#pkgs[@]} > 0 )); then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+            # #10273 (ci-hardening-and-workflows): run 52825188964 spent
+            # 37 minutes in setup. Bound stalled transfers in both phases.
+            transport=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            sudo apt-get "${transport[@]}" update -qq
+            sudo apt-get "${transport[@]}" install -y -qq --no-install-recommends "${pkgs[@]}"
           fi
           clang++-18 --version
           ccache --version
@@ -191,23 +194,7 @@ jobs:
 
       - name: Install clang++, ccache, and AArch64 differential oracle
         if: env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
-        run: |
-          set -euo pipefail
-          pkgs=()
-          if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
-          if ! dpkg-query -W -f='${Status}' libclang-rt-18-dev 2>/dev/null | grep -Fx 'install ok installed' >/dev/null; then pkgs+=(libclang-rt-18-dev); fi
-          if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
-          if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
-            pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
-          fi
-          if (( ${#pkgs[@]} > 0 )); then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
-          fi
-          clang++-18 --version
-          ccache --version
-          aarch64-linux-gnu-gcc --version
-          qemu-aarch64 --version
+        run: *native_setup
 
       - name: Restore read-only sanitize ccache (non-main-push)
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'

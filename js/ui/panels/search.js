@@ -1,7 +1,7 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
-import { addrText, parseAddress, parseHexPattern } from '../../format.js';
+import { addrText, parseAddress, parseHexPattern, instructionLabelQuery } from '../../format.js';
 import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
@@ -53,6 +53,18 @@ function toBigIntStrict(value) {
   return null;
 }
 
+// #10273: show the indexed owner only for an exact start or a proven
+// half-open extent. The previous label can belong to another function.
+export function numericResultOwner(app, item) {
+  const at = toBigIntStrict(item?.addr);
+  if (at == null || at < 0n || item?.region?.exec === false) return '';
+  const index = app?.symbols;
+  const owner = index?.functionAt?.(at);
+  const start = toBigIntStrict(owner?.start), end = toBigIntStrict(owner?.end);
+  if (start == null || start < 0n || (at !== start && !(start < at && end != null && at < end))) return '';
+  return pick('所属関数 ', 'Function ') + (index.nameAt?.(start) || 'sub_' + addrText(start, 1));
+}
+
 function formatAddrSub(addr) {
   const big = toBigIntStrict(addr);
   return big != null ? addrText(big) : String(addr);
@@ -68,20 +80,31 @@ function formatOffsetSub(offset) {
 
 function collectFunctions(app, seenClasses) {
   const out = [];
-  const seen = new Set();
-  const pushFn = (name, addr) => {
+  const seen = new Map();
+  const pushName = (name, addr, isFunction = true) => {
     if (!name || typeof name !== 'string') return;
     const key = `${name}@${addr != null ? String(addr) : ''}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({
-      kind: 'function',
-      category: 'function',
-      badge: SEARCH_CATEGORIES.function,
+    const existing = seen.get(key);
+    if (existing) {
+      // REG-SEARCH-ROW-KIND: a later function record can confirm an untyped
+      // name without inserting a duplicate or moving the original result.
+      if (isFunction && existing.category !== 'function') {
+        existing.kind = existing.category = 'function';
+        existing.badge = SEARCH_CATEGORIES.function;
+      }
+      return;
+    }
+    const category = isFunction ? 'function' : 'symbol';
+    const row = {
+      kind: category,
+      category,
+      badge: isFunction ? SEARCH_CATEGORIES.function : pick('シンボル', 'Symbol'),
       name,
       addr: addr ?? null,
       sub: addr != null ? formatAddrSub(addr) : '',
-    });
+    };
+    seen.set(key, row);
+    out.push(row);
     // Also surface C++ class/namespace prefixes (e.g. Player::getHP -> Player)
     const sep = name.indexOf('::');
     if (sep > 0) {
@@ -98,7 +121,7 @@ function collectFunctions(app, seenClasses) {
       for (const fn of fns) {
         if (!fn) continue;
         const name = fn.name || (fn.addr != null ? app.symbols?.nameAt?.(fn.addr) : null);
-        if (name) pushFn(name, fn.addr);
+        if (name) pushName(name, fn.addr);
       }
     }
   } catch { recordFallback('search:catch_L72'); }
@@ -107,14 +130,14 @@ function collectFunctions(app, seenClasses) {
     if (typeof app?.symbols?.symbolList === 'function') {
       const syms = app.symbols.symbolList({ max: UNIFIED_COLLECT_LIMIT }) || [];
       for (const sym of syms) {
-        if (sym?.name) pushFn(sym.name, sym.addr);
+        if (sym?.name) pushName(sym.name, sym.addr, false);
       }
     }
   } catch { recordFallback('search:catch_L81'); }
 
   if (Array.isArray(app?.functions)) {
     for (const fn of app.functions) {
-      if (fn?.name) pushFn(fn.name, fn.addr);
+      if (fn?.name) pushName(fn.name, fn.addr);
     }
   }
 
@@ -616,13 +639,14 @@ export function showSearch(app, opts = {}) {
   });
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
-  function setKind(next, {initial = false} = {}) {
+  function setKind(next, {initial = false, carryInput = false} = {}) {
     const safeKind = chipEls.has(next) ? next : 'unified';
     if (!initial) {
       if (safeKind === kind) return;
       retireResults('search-kind-changed');
       modeDrafts.set(draftKey(kind), input.value);
-      input.value = modeDrafts.get(draftKey(safeKind)) || '';
+      // REG-SEARCH-SUBMIT-DRAFT: only an explicit submit carries text across modes.
+      if (!carryInput) input.value = modeDrafts.get(draftKey(safeKind)) || '';
     }
     kind = safeKind; app.store?.set?.({ searchKind: safeKind, searchQuery:input.value });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
@@ -807,9 +831,9 @@ export function showSearch(app, opts = {}) {
       // contain `C0 03 5F D6`, and a bare mnemonic (`ret`) that names nothing
       // is an instruction search.
       const codeKind = unifiedCodeSearchKind(text);
-      if (codeKind === 'hex' || codeKind === 'asm-strong') { setKind(codeKind === 'hex' ? 'hex' : 'asm'); return run(); }
+      if (codeKind === 'hex' || codeKind === 'asm-strong') { setKind(codeKind === 'hex' ? 'hex' : 'asm', {carryInput:true}); return run(); }
       const unified = unifiedSearch(app, text);
-      if (codeKind === 'asm-weak' && !unified.items.length && !unified.goalAction) { setKind('asm'); return run(); }
+      if (codeKind === 'asm-weak' && !unified.items.length && !unified.goalAction) { setKind('asm', {carryInput:true}); return run(); }
       renderUnified(unified);
       return;
     }
@@ -829,6 +853,13 @@ export function showSearch(app, opts = {}) {
     currentMatchCount = 0;
     results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
+      // #10273: building the program index can advance the analysis epoch.
+      // Take the search snapshot after that work, including on the first run.
+      if (kind === 'asm' && instructionLabelQuery(text) && targetRegions.some(r => r.exec)
+          && /^arm64(?:e|_32)?$/i.test(app.store.get('architecture')) && app.ensureProgram) {
+        await app.ensureProgram({ signal:controller.signal, priority:'user-visible' });
+        if (controller.signal.aborted || !isCurrentBinary() || !sheet.root.isConnected) return;
+      }
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
       if (controller.signal.aborted) return;
       const pager=targetRegions.length > 1
@@ -949,7 +980,12 @@ export function showSearch(app, opts = {}) {
       more.remove();
       const firstNew = results.children.length;
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
-      for(;shown<end;shown++){const item=items[shown];const subText=item?.regionName?(item.regionName+(item?.text?' · '+item.text:'')):(item?.text??'');frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:subText,onTap:()=>navigateToAddress(item)}));}
+      for (; shown < end; shown++) {
+        const item = items[shown];
+        const owner = kind === 'num' ? numericResultOwner(app, item) : '';
+        const sub = [owner, item?.regionName, item?.text].filter(Boolean).join(' · ');
+        frag.append(tapRow(item?.addr != null ? addrText(item.addr) : '—', { sub, onTap:() => navigateToAddress(item) }));
+      }
       results.append(frag);addMore();
       if (followPage) (results.children[firstNew] || results.lastElementChild || sheet.root).focus({preventScroll:true});
     };

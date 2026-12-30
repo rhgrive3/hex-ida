@@ -69,7 +69,7 @@ let committedEpoch = 0; // Epoch owning the file, not a skipped or failed replac
 // The backend may need both workers to open the same file. Hold just the
 // previous session until it acknowledges or discards this tentative result.
 let stagedOpen = null;
-/** @type {{id: unknown, epoch: number, cancelled: boolean} | null} */
+/** @type {{id: unknown, epoch: number, cancelled: boolean, transactional: boolean} | null} */
 let latestOpen = null;
 let openChain = Promise.resolve();
 const activeRequests = new Map();             // "${epoch}:${id}" -> { id, epoch }
@@ -102,16 +102,51 @@ self.onmessage = async (e) => {
     if (msg.epoch === currentEpoch) setBackendIndexPaused(msg.paused === true);
     return;
   }
+  // REG-OPEN-ACK (tests/audit-9993-legacy-worker.test.mjs): after
+  // adopting byte 55, a peer can still fail its commit. Keep byte 11
+  // and its epoch recoverable until both exact requests acknowledge.
+  if (msg.t === 'releaseOpen') {
+    if (stagedOpen?.confirmed && stagedOpen.id === msg.openRequestId && stagedOpen.epoch === msg.epoch) {
+      stagedOpen = null;
+    }
+    return;
+  }
+  if (msg.t === 'cancel' && msg.openOutcome === 'commit') {
+    const { id, epoch, openRequestId } = msg;
+    // REG-LEGACY-OWNER (tests/audit-9993-legacy-worker.test.mjs):
+    // an unidentified commit cannot consume id 13's rollback snapshot.
+    if (openRequestId == null) return;
+    if (epoch !== currentEpoch || stagedOpen?.epoch !== epoch || stagedOpen.id !== openRequestId) {
+      post({ t:'err', id, epoch, error:'Staged open no longer belongs to this request.' });
+      return;
+    }
+    committedEpoch = epoch;
+    stagedOpen.confirmed = true;
+    post({ t:'ok', id, epoch, result:{ openRequestId } });
+    return;
+  }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
+    // REG-LEGACY-OWNER (tests/audit-9993-legacy-worker.test.mjs): a
+    // delayed epoch-2 rollback for id 12 must neither cancel id 13's IO
+    // nor restore 0x11 over its confirmed 0x33. Check before waking jobs.
+    if (msg.openOutcome === 'rollback') {
+      const owner = stagedOpen ?? (latestOpen?.transactional ? latestOpen : null);
+      if (!owner || msg.openRequestId == null || msg.openRequestId !== owner.id ||
+          msg.epoch !== owner.epoch || msg.epoch !== currentEpoch) return;
+    }
     if (msg.requestId == null && msg.epoch === currentEpoch) setBackendIndexPaused(false);
     else globalThis.HexScanCore?.wakeIndex?.();
-    if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
-      if (stagedOpen && msg.epoch === stagedOpen.epoch) {
-        if (msg.openOutcome === 'commit') committedEpoch = msg.epoch;
-        else restoreOpen(stagedOpen.previous);
+    // REG-OPEN-PARTICIPANT (tests/capstone-lazy-load.test.mjs): cancel
+    // can cross the open reply. Restore the prior epoch only for the
+    // staged request itself, never for a different RPC in the same epoch.
+    const cancelStaged = !stagedOpen?.confirmed && msg.requestId != null && msg.requestId === stagedOpen?.id && msg.epoch === stagedOpen.epoch;
+    if (cancelStaged || msg.openOutcome === 'rollback') {
+      if (stagedOpen) {
+        committedEpoch = stagedOpen.previousEpoch;
+        restoreOpen(stagedOpen.previous);
         stagedOpen = null;
       }
-      if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+      currentEpoch = committedEpoch;
     }
     for (const entry of scheduledRequests) {
       if ((msg.requestId == null || msg.requestId === entry.id) &&
@@ -136,12 +171,19 @@ self.onmessage = async (e) => {
   const isOpen = msg.t === 'open';
   const background = msg.analysisPriority === 'background'
     && (msg.t === 'scanProgram' || msg.t === 'guessFunctions' || msg.t === 'classifyExecutableCoverage');
-  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false, background };
+  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false, background, transactional: isOpen && !!msg.transactional };
   if (isOpen) {
     if (reqEpoch < currentEpoch) {
       if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: 'Stale analysis request.' });
       else post({ t: 'fatal', error: 'Stale analysis request.' });
       return;
+    }
+    // REG-LATE-OPEN-CANCEL (tests/capstone-lazy-load.test.mjs): resolve
+    // epoch 2 before epoch 3 reads its 16 bytes. A late cancel for 2
+    // must never restore the 9-byte file over the active read.
+    if (stagedOpen) {
+      if (!stagedOpen.confirmed) restoreOpen(stagedOpen.previous);
+      stagedOpen = null;
     }
     setBackendIndexPaused(false);
     currentEpoch = reqEpoch;
@@ -384,7 +426,7 @@ function initCapstone() {
       });
     } catch (err) {
       csError = 'Could not start the disassembler engine (capstone.js or capstone.wasm failed to load). ' +
-                'Make sure capstone.js and capstone.wasm are both deployed next to index.html.';
+                'Make sure capstone.js and capstone.wasm are both deployed next to index.html. ' + errText(err);
       throw new Error(csError);
     }
     const hp = M._malloc(4);
@@ -392,25 +434,31 @@ function initCapstone() {
       csError = 'Capstone handle allocation failed.';
       throw new Error(csError);
     }
-    const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'],
-                       [M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN, hp]);
-    if (rc !== 0) {
+    // REG-DECODE-DIAGNOSTIC (tests/capstone-lazy-load.test.mjs): a
+    // throwing cs_option must close the handle before the next retry.
+    let opened = false;
+    try {
+      const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'],
+                         [M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN, hp]);
+      if (rc !== 0) throw new Error('Capstone could not open an ARM64 handle (error ' + rc + ').');
+      opened = true;
+      const handle = M.getValue(hp, 'i32');
+      // SKIPDATA keeps a 1:1 row↔address mapping for undecodable words.
+      const option = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
+      if (option !== 0) throw new Error('Capstone cannot enable skipdata (error ' + option + ').');
+      const out = M._malloc(4);
+      if (!out) {
+        throw new Error('Capstone output pointer allocation failed.');
+      }
+      cs = { M, handle, hp, buf: 0, bufSize: 0, out };
+    } catch (error) {
+      if (opened) {
+        try { M.ccall('cs_close', 'number', ['pointer'], [hp]); }
+        catch (failure) { console.warn('[legacy] Capstone close failed', failure); }
+      }
       M._free(hp);
-      csError = 'Capstone could not open an ARM64 handle (error ' + rc + ').';
-      throw new Error(csError);
+      throw error;
     }
-    const handle = M.getValue(hp, 'i32');
-    // SKIPDATA keeps a 1:1 row↔address mapping: undecodable words come back as
-    // ".byte" entries of 4 bytes instead of ending the run.
-    M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
-    const out = M._malloc(4);
-    if (!out) {
-      try { M.ccall('cs_close', 'number', ['pointer'], [hp]); } catch { /* preserve allocation failure */ }
-      M._free(hp);
-      csError = 'Capstone output pointer allocation failed.';
-      throw new Error(csError);
-    }
-    cs = { M, handle, hp, buf: 0, bufSize: 0, out };
     return cs;
   })();
   csPromise.catch(() => { csPromise = null; csError = null; });
@@ -454,29 +502,40 @@ function disasm(u8, addr) {
         'cs_disasm', 'number',
         ['number', 'number', 'number', 'number', 'number', 'number'],
         [handle, cs.buf + done, whole - done, addr + BigInt(done), 0, cs.out]);
-      if (!count) break;
+      // REG-LEGACY-ZERO-COUNT (tests/audit-9993-legacy-worker.test.mjs):
+      // cs_disasm returning zero for four bytes at 0x1234 must report
+      // that address instead of publishing a successful .byte row.
+      if (!count) throw new Error('Capstone could not decode arm64 at 0x' + (addr + BigInt(done)).toString(16));
       const base = M.getValue(cs.out, 'i32');
       let consumed = 0;
-      for (let i = 0; i < count; i++) {
-        const p = base + i * CS_INSN_STRUCT;
-        const size = M.getValue(p + OFF_SIZE, 'i16');
-        const row = (done + consumed) / INSN_SIZE;
-        if (Number.isInteger(row) && row < rows) {
-          mn[row] = M.UTF8ToString(p + OFF_MNEMONIC);
-          ops[row] = M.UTF8ToString(p + OFF_OP_STR);
+      try {
+        for (let i = 0; i < count; i++) {
+          const p = base + i * CS_INSN_STRUCT;
+          const size = M.getValue(p + OFF_SIZE, 'i16');
+          // REG-LEGACY-ROW-SIZE (tests/audit-9993-legacy-worker.test.mjs):
+          // an 8-byte nop for 4 supplied bytes must fail before publication.
+          // Check each fixed-width row inside the cs_free finally scope.
+          if (size !== INSN_SIZE || size > whole - done - consumed) {
+            throw new Error('Capstone returned an invalid ARM64 instruction size.');
+          }
+          const row = (done + consumed) / INSN_SIZE;
+          if (Number.isInteger(row) && row < rows) {
+            mn[row] = M.UTF8ToString(p + OFF_MNEMONIC);
+            ops[row] = M.UTF8ToString(p + OFF_OP_STR);
+          }
+          consumed += size;
         }
-        consumed += size;
+      } finally {
+        M.ccall('cs_free', 'void', ['number', 'number'], [base, count]);
       }
-      M.ccall('cs_free', 'void', ['number', 'number'], [base, count]);
-      if (consumed <= 0) break;
+      if (consumed <= 0) throw new Error('Capstone returned invalid ARM64 instruction sizes');
       done += consumed;
       // Realign: ARM64 instructions are always 4-byte aligned.
       if (done % INSN_SIZE) done += INSN_SIZE - (done % INSN_SIZE);
     }
   }
 
-  // Anything Capstone would not cover (tail bytes, engine hiccup) is shown as
-  // raw data rather than silently dropped.
+  // Tail bytes cannot form a full ARM64 instruction. Keep them visible.
   for (let r = 0; r < rows; r++) {
     if (mn[r] === '') {
       const o = r * INSN_SIZE;
@@ -660,10 +719,14 @@ async function openFile(f, request = null) {
   for (const s of out.slices) registerRegions(s.regions);
   slices = out.slices;
 
-    if (request?.id != null && cancelledRequests.has(requestKey(request.epoch, request.id))) {
+    // REG-LATE-OPEN-CANCEL (tests/capstone-lazy-load.test.mjs): if 3
+    // arrived before 2 finished reading, 2 cannot stage a new snapshot.
+    // Standalone opens still commit in queue order (audit-9993-legacy-worker).
+    const superseded = request?.transactional && (request.epoch !== currentEpoch || request.id !== latestOpen?.id);
+    if (superseded || (request?.id != null && cancelledRequests.has(requestKey(request.epoch, request.id)))) {
       throw new Error('Analysis request cancelled.');
     }
-    if (request?.transactional) stagedOpen = { epoch: request.epoch, previous };
+    if (request?.transactional) stagedOpen = { id: request.id, epoch: request.epoch, previous, previousEpoch:committedEpoch, confirmed:false };
     return out;
   } catch (error) {
     restoreOpen(previous);
@@ -2798,6 +2861,14 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
           if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
           continue;
         }
+        // REG-PAC-PROVENANCE (scan-parallel-equivalence.test.mjs):
+        // ADRP X17; PACIA1716; LDR [X17,#8] cannot reference 0x5008.
+        if (kind === Words.KIND.SYS) {
+          const pacWords = /** @type {HexWordsGlobal & { pauthDestination(word: number): number }} */ (Words);
+          const dest = pacWords.pauthDestination(w);
+          if (dest < 31) provenance.kill(dest);
+          continue;
+        }
         if (Words.writesFpDestination(w, kind)) continue;
         if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
       }
@@ -3805,7 +3876,12 @@ async function readAtAddress({ addr, len, text }) {
   const at = BigInt(addr);
   const hit = vmToFile(at);
   if (!hit) return { found: false };
-  const max = Math.min(Number(len) || 256, 1 << 20);   // ページ単位でまとめて読むことがある
+  // REG-T3-LEGACY-READ (tests/macho-large-image-metadata.test.mjs):
+  // at EOF-2 a four-byte Mach-O read returns two bytes and a range-end
+  // gap. Measure the returned bytes even if the region extends past EOF.
+  const rawLen = len == null ? 256 : Number(len);
+  const requestedBytes = Math.max(0, Number.isFinite(rawLen) ? Math.floor(rawLen) : 256);
+  const max = Math.min(requestedBytes, 1 << 20);
   const avail = Number(hit.region.vmAddr + hit.region.size - at);
   const bytes = await readRange(hit.offset, Math.min(max, avail));
   const result = {
@@ -3813,6 +3889,8 @@ async function readAtAddress({ addr, len, text }) {
     region: hit.region.name,
     fileOffset: hit.offset,
     bytes: new Uint8Array(bytes),
+    requestedBytes, complete: bytes.length === requestedBytes, truncated: bytes.length < requestedBytes,
+    truncationReason: bytes.length < max ? 'range-end' : bytes.length < requestedBytes ? 'read-limit' : null,
   };
   if (text) {
     /*
@@ -4083,6 +4161,18 @@ function compileLegacyBytePattern(pattern, mask, foldAscii) {
   };
 }
 
+// #10273 (audit-9993-legacy-worker): the same printed instruction may
+// have padded columns, tabs or no spaces after commas. Keep word boundaries,
+// in particular the space between a mnemonic and a register.
+function instructionSearchText(text) {
+  return text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/ ?([,\[\]]) ?/g, '$1');
+}
+
+// A search of millions of rows should not have to format them all over
+// again to display the same page. Keep just one bounded page per worker.
+// The key is the actual region object, replaced on registration/open.
+let lastInstructionPage = null;
+
 async function runSearch({ regionId, kind, query, hex, number, from, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
@@ -4207,35 +4297,56 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
       await yieldToQueue();
     }
   } else {
-    await initCapstone();
-    const needle = String(query || '').trim().toLowerCase();
+    const needle = instructionSearchText(String(query || ''));
     if (!needle) throw new Error('Enter text to search for.');
+    const stopped = () => cancelled(requestId, epoch) || regions.get(regionId) !== region;
+    if (stopped()) return { cancelled:true, results, scanned };
+    const ranges = typeof __dicRanges === 'function' ? __dicRanges(region) : null;
+    const previous = lastInstructionPage;
+    if (previous && previous.region === region && previous.epoch === currentEpoch
+        && previous.data === region.dataInCode && previous.dataLength === region.dataInCode?.length
+        && previous.startByte === startByte && previous.needle === needle) {
+      return { ...previous.page, results:previous.page.results.map(row => ({ ...row })) };
+    }
+    await initCapstone();
     let pos = Math.floor(startByte / INSN_SIZE) * INSN_SIZE;
+    const first = pos;
+    const hasSpacing = /[ ,\[\]]/.test(needle);
     while (pos < total) {
-      if (cancelled(requestId, epoch)) return { cancelled: true, results, scanned };
-      const want = Math.min(SEARCH_BLOCK_ASM, total - pos);
+      if (stopped()) return { cancelled:true, results, scanned };
+      // A common word can fill the page in a few KiB. Do not format 32K
+      // rows on the first read just to throw almost all of them away.
+      const want = Math.min(pos === first ? 4 * CHUNK_BYTES : SEARCH_BLOCK_ASM, total - pos);
       const blk = await readRange(region.fileOffset + BigInt(pos), want);
+      if (stopped()) return { cancelled:true, results, scanned };
       if (!blk.length) break;
       const addr = region.vmAddr + BigInt(pos);
-      const d = disasm(blk, addr);
-      const mns = d.mn, opss = d.ops;
-      for (let i = 0; i < mns.length; i++) {
-        const text = opss[i] ? mns[i] + ' ' + opss[i] : mns[i];
-        if (text.toLowerCase().indexOf(needle) >= 0) {
-          const byteOff = pos + i * INSN_SIZE;
-          results.push({
-            row: byteOff / INSN_SIZE,
-            addr: region.vmAddr + BigInt(byteOff),
-            text,
-          });
-          if (results.length >= SEARCH_LIMIT) { capped = true; break; }
-        }
+      const { mn, ops } = disasm(blk, addr);
+      for (let i = 0; i < mn.length; i++) {
+        const operands = ops[i];
+        if (hasSpacing) {
+          if (!operands || !instructionSearchText(mn[i] + ' ' + operands).includes(needle)) continue;
+        } else if (!mn[i].toLowerCase().includes(needle) && !operands?.toLowerCase().includes(needle)) continue;
+        const byteOff = pos + i * INSN_SIZE;
+        const at = region.vmAddr + BigInt(byteOff);
+        // #10273: filtering only in runSearchDataInCode lost the first
+        // genuine match whenever the first 1000 hits were data.
+        if (ranges?.length && __dicContains(region, at, BigInt(INSN_SIZE))) continue;
+        results.push({ row:byteOff / INSN_SIZE, addr:at, text:operands ? mn[i] + ' ' + operands : mn[i] });
+        if (results.length >= SEARCH_LIMIT) { capped = true; break; }
       }
       pos += blk.length;
       scanned = pos - startByte;
       if (capped) break;
       progress(scanned, total - startByte, results.length);
       await yieldToQueue();
+    }
+    if (stopped()) return { cancelled:true, results, scanned };
+    if (needle.length <= 1024 && (capped || pos === total)) {
+      lastInstructionPage = {
+        region, epoch:currentEpoch, data:region.dataInCode, dataLength:region.dataInCode?.length, startByte, needle,
+        page:{ results:results.map(row => ({ ...row })), scanned, capped, cancelled:false },
+      };
     }
   }
   return { results, scanned, capped, cancelled: false };

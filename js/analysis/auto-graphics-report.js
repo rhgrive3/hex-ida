@@ -33,6 +33,17 @@ export async function classifyGraphics({ symbols = null, program = null, strings
 
 // What the classifiers read. A gap in the Swift metadata, for example, makes
 // the report partial but cannot hide a name or a string from them.
+// REG-GRAPHICS-PARTIAL (tests/ui/graphics-leads.test.mjs): a partial
+// string index or report may carry status alone, with no nested lanes.
+function fetchPartial(value) {
+  return value?.complete === false || value?.partial === true || value?.truncated === true
+    || value?.status === 'partial' || value?.completeness === 'partial';
+}
+
+function isPartial(value) {
+  return fetchPartial(value) || value?.completeness?.complete === false;
+}
+
 const INPUT_LANES = new Set(['strings', 'string-reads', 'program']);
 
 /**
@@ -45,8 +56,9 @@ export function graphicsFromReport(report) {
   if (!report || GRAPHICS_GROUPS.some(({ field }) => !Array.isArray(report[field]?.matches))) return null;
   const lanes = Array.isArray(report.completeness?.lanes) ? report.completeness.lanes : [];
   const gaps = lanes.filter(row => INPUT_LANES.has(row?.lane)).map(row => row.lane);
-  // A partial result without lanes does not say what is missing: keep it partial.
-  if (report.completeness?.complete === false && !lanes.length) gaps.push('unknown');
+  // REG-T3-GRAPHICS-GAP (tests/ui/graphics-leads.test.mjs): a Swift
+  // metadata gap alone is unrelated, but cannot explain a short fetch.
+  if (!gaps.length && (fetchPartial(report) || (!lanes.length && report.completeness?.complete === false))) gaps.push('unknown');
   if (report.stats?.capped === true || report.stats?.statsComplete === false) gaps.push('program');
   return { groups:Object.fromEntries(GRAPHICS_GROUPS.map(({ field }) => [field, report[field]])), gaps:[...new Set(gaps)] };
 }
@@ -89,9 +101,9 @@ export async function runGraphics(app, { signal = null, onProgress = null } = {}
     isCancelled:() => signal?.aborted === true || !sameFile(started, bindingOf(app)) });
   if (!groups) throw aborted();
   const gaps = [];
-  if (!strings || strings.complete === false || strings.truncated) gaps.push('strings');
+  if (!strings || isPartial(strings)) gaps.push('strings');
   const graph = program?.graphCompleteness;
-  if (!program || program.completeness?.complete === false || program.statsComplete === false
+  if (!program || isPartial(program) || program.statsComplete === false
       || graph?.callsComplete === false || graph?.refsComplete === false || program.callsCapped || program.refsCapped) gaps.push('program');
   const result = { groups, gaps };
   manualRuns.set(app, { binding, result });

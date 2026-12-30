@@ -219,6 +219,7 @@ async function auditCodeComponents(page, origin) {
         { address: 0x1000n, mnemonic: 'b', operands: '0x1004', branchTarget: 0x1004n },
         { address: 0x1004n, mnemonic: 'ret' },
       ],
+      commentAt: addr => addr === 0x1000n ? 'long note '.repeat(100) : '',
       nameAt: () => null, onSelect() {}, onOpenCode() {}, onOpenTarget() {}, onClose() {},
     });
     pane.root.style.display = 'block';
@@ -242,11 +243,13 @@ async function auditCodeComponents(page, origin) {
       focusMoved: document.activeElement === rows[1],
       separateRole: jump.tagName === 'BUTTON' && !jump.parentElement.closest('[role="button"]'),
       parsed: markHandled && rows[0].classList.contains('selected'),
+      fullNote: document.querySelector('.ui-asm-comment')?.textContent === 'long note '.repeat(100),
     };
   });
   check('Assembly nested jump preserves separate native button semantics', assembly.separateRole);
   check('Assembly Down from jump moves focus to next instruction', assembly.focusMoved);
   check('Assembly accepts hexadecimal marking and skips malformed addresses', assembly.parsed);
+  check('Selected assembly comment remains readable in full', assembly.fullNote);
 
   await page.evaluate(async () => {
     const { createFunctionSidebar } = await import('/js/ui/function-sidebar.js');

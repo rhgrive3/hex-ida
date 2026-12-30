@@ -9,7 +9,7 @@
  * - One row of frame above the workbench, and nothing floating over it.
  */
 import assert from 'node:assert/strict';
-import { openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
+import { openSourceList, openTitleMenu, openFunctionMenu, titleItem } from './phone-shell.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -758,6 +758,17 @@ async function controls() {
         }
       } finally { await page.setViewportSize({ width, height }); }
     });
+    if (name === 'phone') await check('#10273: indexed references are readable separately from pseudo-C', async () => {
+      await pseudocode(page, '_apply_damage');
+      const before = await page.locator('.ui-pseudocode').first().textContent();
+      await openFunctionMenu(page);
+      await titleItem(page, '参照文字列').tap();
+      const sheet = page.locator('#overlays .sheet:not(.parked)').last();
+      await sheet.locator('.sheet-title').filter({ hasText: /^参照文字列$/ }).waitFor();
+      assert.match(await sheet.textContent(), /512件の参照/);
+      await sheet.locator('.sheet-done').tap();
+      assert.equal(await page.locator('.ui-pseudocode').first().textContent(), before);
+    });
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
       await pseudocode(page, '_apply_damage');
       const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
@@ -1291,7 +1302,7 @@ async function inspector() {
     const priority = tablet.page.locator('.nt-column[data-column="priority"]');
     await priority.click();
     await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
-    assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
+    assert.equal(await tablet.page.getByLabel('並び順', { exact: true }).evaluate((node) => node.value), 'priority');
   });
   await check('tablet: #10214: the inspector needs a proven instruction in the open function', () => lastFunctionInspector(tablet.page));
   await tablet.close();

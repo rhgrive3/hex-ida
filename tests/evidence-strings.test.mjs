@@ -353,3 +353,10 @@ test('REG-EVIDENCE-CUT: a shortened text says so and starts at a word', () => {
   assert.equal(clipAround("PopupWindowController::setVisible('button_gacha_move', true)", 32, 'gacha'), "…button_gacha_move', true)");
   assert.equal(clipAround('x'.repeat(60) + 'level', 36, 'level'), '…' + 'x'.repeat(29) + 'level');
 });
+
+test('#10273: one quoted text cannot span a terminator or decoding error', async () => {
+  const { evidenceExcerpt } = await import('../js/format.js');
+  assert.equal(evidenceExcerpt('unrelated\0Total score\0next', 36, 'score'), 'Total score');
+  assert.equal(evidenceExcerpt('one\ufffdtwo', 36), 'one');
+  assert.equal(evidenceExcerpt('通常の文章', 36), '通常の文章');
+});

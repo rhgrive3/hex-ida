@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { App } from '../js/app.js';
+import { lang, setLang } from '../js/i18n.js';
 import { SymbolIndex } from '../js/symbols.js';
 
 function fixture() {
@@ -467,4 +468,83 @@ test('ordinary settings controls in an older tab do not erase newer layout or sh
     assert.equal(app.saveSettings(key),true);
     assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:true});
   }
+});
+
+test('appearance setters report whether their current-tab choice reached durable preferences', t => {
+  const {app} = fixture(), s = layoutStore();
+  const previousLang = lang();
+  t.after(() => setLang(previousLang));
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: s});
+  t.after(() => descriptor ? Object.defineProperty(globalThis, 'localStorage', descriptor) : delete globalThis.localStorage);
+  app.applyTextSize = app.applyTheme = app.applyLabels = () => {};
+  app.prefs = {};
+  const setters = [['theme', 'light', 'dark', x => app.setTheme(x)],
+    ['textSize', 's', 'xl', x => app.setTextSize(x)], ['lang', 'en', 'ja', x => app.setLanguage(x)]];
+  for (const [, first,, set] of setters) assert.equal(set(first), true);
+  const original = s.getItem('hexviewer.prefs.v1');
+  s.setItem = () => { throw new DOMException('Storage quota reached', 'QuotaExceededError'); };
+  for (const [field,, last, set] of setters) {
+    assert.equal(set(last), false);
+    assert.equal(app.prefs[field], last, 'failed saves still apply in this tab');
+    assert.equal(s.getItem('hexviewer.prefs.v1'), original, 'durable values are unchanged');
+  }
+});
+
+test('another storage success cannot clear an unconfirmed fallback draft warning', () => {
+  const {app,state} = fixture();
+  let key = 'ordinary';
+  app._currentDeltaKey = () => key;
+  let pending = {code:'DELTA_FALLBACK_CONFLICT'};
+  app.deltaSession = {
+    get hasPendingFallbackErrors() { return pending !== null; },
+    getPendingFallbackError: key => key === 'ordinary' ? pending : null,
+  };
+  app._lastSaveErrorToastAt = Date.now();
+  app._reportSaveError(pending);
+  const text=state.saveError;
+  app._clearSaveError();
+  assert.equal(state.saveError,text);
+  assert.equal(app._hasPendingFallbackError(),true);
+  // A second storage failure replaces the global status before that storage
+  // reports success. The first, unresolved fallback warning must return.
+  app._reportSaveError({code:'UNRELATED_STORAGE_ERROR'});
+  app._clearSaveError();
+  assert.equal(state.saveError,text);
+  assert.equal(app._lastSaveError,pending);
+  // A different binding never shows the previous binding's warning.
+  key='other';
+  app._clearSaveError();
+  assert.equal(state.saveError,null);
+  assert.equal(app._hasPendingFallbackError(),false);
+  assert.ok(pending);
+  key='ordinary';
+  app._clearSaveError();
+  assert.equal(state.saveError,text);
+  pending = null;
+  app._clearSaveError();
+  assert.equal(state.saveError,null);
+});
+
+test('#10273: selecting a slice restores only its own outstanding save warning', async () => {
+  const {app,state} = fixture();
+  state.fileInfo = {slices:[{},{}]};
+  state.sliceIndex = 0;
+  app.backend.advanceEpoch = function () { this.gen++; };
+  const warning = {code:'DELTA_FALLBACK_UNVERIFIED'};
+  Object.assign(app, {
+    flushDeltaSave(){}, forgetSemantics(){}, _resetDeltaReadiness(){},
+    clearUndoHistory(){}, _createPatchSet(){}, _emitUiResumeChanged(){},
+    applySlice(index){ state.sliceIndex=index; }, attachNotes:async()=>null,
+    _startV6AutoAnalysis(){}, _currentDeltaKey:()=>state.sliceIndex,
+    _lastSaveErrorToastAt:Date.now(),
+    deltaSession:{hasPendingFallbackErrors:true, getPendingFallbackError:key=>key===1 ? warning : null},
+  });
+  await app.selectSlice(1);
+  await app.analysisResumeReady;
+  assert.equal(app._lastSaveError,warning);
+  assert.ok(state.saveError);
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  assert.equal(state.saveError,null);
 });

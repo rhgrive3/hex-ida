@@ -590,7 +590,7 @@ test('all admission writers share the exact-head lock and status events remain l
   // GitHub workflow reruns still invalidate previous admission immediately.
   assert.match(workflow, /types: \[in_progress, completed\]/);
   assert.doesNotMatch(workflow, /github\.event\.state/);
-  for (const name of ['PR fast gate', 'C\\+\\+ Native Tests', 'Test registry']) {
+  for (const name of ['PR fast gate', 'C\\+\\+ Native Tests', 'Test registry', 'Pinned CI Toolchain Image']) {
     assert.match(workflow, new RegExp(`^      - ${name.replace(/[\\+]/g, '\\$&')}$`, 'm'));
   }
   assert.doesNotMatch(workflow, /^      - C\+\+ Native Tests$/m, 'unescaped + in workflow_run filter triggers startup_failure');

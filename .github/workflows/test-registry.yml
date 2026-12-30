@@ -34,6 +34,9 @@ env:
 
 jobs:
   pr-full:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     name: registry pr-full
     runs-on: ubuntu-24.04
@@ -131,6 +134,18 @@ jobs:
           name: registry-nightly
           path: .cache/registry/nightly.json
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Benchmark local workspace snapshots (synthetic text)
+        run: |
+          mkdir -p .cache/workspace-bench
+          npm run --silent benchmark:workspace-snapshots > .cache/workspace-bench/snapshots.json
+      - name: Retain workspace snapshot metrics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-snapshot-benchmark
+          path: .cache/workspace-bench/snapshots.json
+          if-no-files-found: error
           retention-days: 30
 
   browser:

@@ -1301,7 +1301,17 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/evidence-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/overview-facts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/search-icon.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1385,6 +1395,11 @@
     },
     {
       "path": "tests/ui/pseudocode-light-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/goal-line-selected.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -5719,6 +5734,11 @@
     },
     {
       "path": "tests/reload-resume.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/results-after-edit.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -17993,7 +18013,7 @@
       "path": "tests/semantic-v2/integration-current-corpus.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "serial": true
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/integration-decoder-identity.test.mjs",
@@ -18019,7 +18039,8 @@
     {
       "path": "tests/semantic-v2/integration-memory.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/integration-pipeline.test.mjs",

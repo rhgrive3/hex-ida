@@ -5,7 +5,13 @@ namespace hex::condition_flow {
 using U = uint32_t;
 using namespace hex::arm64;
 constexpr U MaxWords = 1024;
-constexpr U Predicate = 1, Candidate = 2, Forward = 4, Equal = 8, Unequal = 16, Virtual = 32;
+constexpr U Predicate = 1, Candidate = 2, Forward = 4, Equal = 8, Unequal = 16, Virtual = 32, SiteLimit = 64;
+// Pass 8 detail: relation [1:0], depth [4:2], matched sites [11:5],
+// indirect calls [22:12], probe exhaustion [31]. See condition-flow-wasm.js.
+constexpr U ProbeLimit = 1u << 31;
+static_assert(MaxWords < (1u << 11));
+constexpr U MaxSites = 64;
+static_assert(MaxSites < (1u << 7));
 
 // REG-CONDITION-FLOW (tests/wasm-rtti-xref-pipeline.test.mjs). Walk only
 // ordinary reachable edges. RET can be followed by a cold branch target
@@ -18,7 +24,10 @@ inline int delta(U w) {
 
 inline bool direct(U w) { return (w >> 26) == 0x25; }
 inline bool normal_return(U w) {
-  return w == 0xd65f03c0u || (w & 0xfffffbffu) == 0xd65f0bffu;
+  return w == 0xd65f03c0u || (w & 0xfffffbe0u) == 0xd65f0be0u || is_ret_sppc_imm(w);
+}
+inline bool indirect_call(U w) {
+  return (w & 0xfffffc1fu) == 0xd63f0000u || is_pauth_blr(w);
 }
 
 struct Graph {
@@ -72,10 +81,16 @@ struct Graph {
   // the caller belongs to a class with that slot. Reject joins and any
   // intervening call, possible aliasing store or receiver reassignment.
   bool table_call(U i, uint64_t va, uint64_t& table, U& slot) const {
-    if (i < 3 || (word(i) & 0xfffffc1fu) != 0xd63f0000u || target[i]) return false;
+    // REG-FLOW-PAC (tests/wasm-rtti-xref-pipeline.test.mjs): BLRAA X9,X10
+    // calls X9 just like BLR X9. X10 is only the authentication modifier.
+    if (i < 3 || !indirect_call(word(i)) || target[i]) return false;
     const U fn = (word(i) >> 5) & 31, load = word(i-1);
-    if (fn == 31 || (load & 0xffc0001fu) != (0xf9400000u | fn) || target[i-1]) return false;
-    slot = (load >> 10) & 4095;
+    if (fn == 31 || (load & 31) != fn || target[i-1]) return false;
+    if ((load & 0xffc00000u) == 0xf9400000u) slot = (load >> 10) & 4095;
+    // LDRAA X9,[X8,#8] uses signed scaled imm10. Reject negative offsets
+    // and writeback so they cannot alias a valid positive slot.
+    else if (is_ldraa_ldrab_insn(load) && !(load & 0x00400800u)) slot = (load >> 12) & 511;
+    else return false;
     U reg = (load >> 5) & 31;
     if (reg == 31) return false;
     U j = i-2;
@@ -108,6 +123,9 @@ struct Graph {
       if ((w & 0xffff0fffu) == 0x1a9f07e0u && ((w >> 12) & 15) < 14) return Predicate | comparison(i);
       // REG-DEEP-CONDITION: Clang 18 emits AND W0,W0,#1 in bool
       // wrappers. Only accept it on paths proven to end at CSET (0 or 1).
+      // REG-FLOW-PAC: CSET W0; AUTIASP; RET preserves W0. Only the
+      // LR-specific AUTI hints and XPACLRI qualify, never AUTIA X0,X1.
+      if ((w & 0xffffff9fu) == 0xd503239fu || w == 0xd50320ffu) continue;
       if (forwarding && w == 0x12000000u) continue;
       if (forwarding && direct(w)) { *forwarding = i; return Forward; }
       const U pair = w & 0xffc003e0u;
@@ -194,28 +212,36 @@ struct Context {
   }
 
   // Duplicate slot entries with conflicting targets must stay unresolved.
-  bool lookup(uint64_t table, U slot, U& offset, U insert = 0) {
-    if (!numSlots) return false;
+  // REG-FLOW-PROBE (tests/wasm-rtti-xref-pipeline.test.mjs and
+  // test_auto_scan_edges_native.cpp). A 65th colliding key exceeds the
+  // bounded work allowance on both insertion and search. It is not a miss.
+  enum class Lookup { Missing, Found, Inserted, Exhausted };
+  Lookup lookup(uint64_t table, U slot, U& offset, U insert = 0) {
+    if (!numSlots) return Lookup::Missing;
     U pos = ((U(table >> 3) * 2654435761u) ^ (slot * 2246822519u)) % (2*numSlots);
     for (U i = 0; i < 64; ++i) {
       const U index = buckets[pos];
-      if (!index) { buckets[pos] = insert; return false; }
+      if (!index) {
+        if (!insert) return Lookup::Missing;
+        buckets[pos] = insert;
+        return Lookup::Inserted;
+      }
       U* row = slots + 4*(index-1);
       if (row[0] == U(table) && row[1] == U(table >> 32) && row[2] == slot) {
         if (insert && offset != row[3]) row[3] = UINT32_MAX;
         offset = row[3];
-        return offset != UINT32_MAX;
+        return offset != UINT32_MAX ? Lookup::Found : Lookup::Missing;
       }
       pos = (pos+1) % (2*numSlots);
     }
-    return false;
+    return Lookup::Exhausted;
   }
 };
 
 inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Context* ctx = nullptr) {
   U returns = UINT32_MAX;
   struct Site { U callee, handler, polarity, relation, depth, indirect; };
-  Site sites[64];
+  Site sites[MaxSites];
   U used = 0;
   auto resolve = [&](U i, U& dest) {
     const int64_t offset = int64_t(start) + 4*int64_t(i) + 4*(int32_t(g.word(i) << 6) >> 6);
@@ -228,7 +254,7 @@ inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Contex
   if (ctx && !ctx->keys && g.count == 1 && (g.word(0) >> 26) == 5)
     return resolve(0, ctx->extra) && ctx->extra != start ? Forward : 0;
   if (!g.walk()) return 0;
-  U flags = 0, indirectCalls = 0;
+  U flags = 0, indirectCalls = 0, status = 0;
   for (U i = 0; i < g.count; ++i) {
     if (!g.seen[i]) continue;
     const U w = g.word(i);
@@ -246,7 +272,7 @@ inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Contex
     }
     const bool indirect = !direct(w);
     if (indirect) {
-      if (!ctx || ((w & 0xfffffc1fu) != 0xd63f0000u && !is_pauth_blr(w))) continue;
+      if (!ctx || !indirect_call(w)) continue;
       ++indirectCalls;
     }
     Site s{};
@@ -257,23 +283,32 @@ inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Contex
       U slot;
       if (!g.table_call(i, ctx->base + start, table, slot)) continue;
       flags |= Virtual;
-      if (ctx->keys && !ctx->lookup(table, slot, s.callee)) continue;
+      if (ctx->keys) {
+        const auto lookup = ctx->lookup(table, slot, s.callee);
+        if (lookup == Context::Lookup::Exhausted) status |= ProbeLimit;
+        if (lookup != Context::Lookup::Found) continue;
+      }
       s.indirect = 1;
     } else if (!resolve(i, s.callee)) continue;
     if (s.handler == start || ((!indirect || ctx->keys) && (s.callee == start || s.callee == s.handler))) continue;
     if (ctx && ctx->keys) {
       if (!ctx->trace(s.callee, s.relation, s.depth) || s.callee == start || s.callee == s.handler) continue;
     } else if (predicates && !contains(predicates, num, s.callee)) continue;
-    if (used == 64) return 0;
+    // REG-FLOW-LIMIT: a 65th guarded call makes scoring incomplete.
+    // Keep independent return evidence but never rank a truncated group.
+    if (used == MaxSites) { flags |= SiteLimit; continue; }
     sites[used++] = s;
   }
   if (!predicates && (!ctx || !ctx->keys)) {
+    if (flags & SiteLimit) return ctx ? returns | SiteLimit : 0;
     if (!ctx) returns &= Predicate;
     return returns | (used >= 2 ? Candidate | flags : 0);
   }
   // REG-CONDITION-FLOW: repeated calls to one predicate, opposite senses
   // and unrelated guarded callees do not establish distinct common checks.
-  U best = 0, detail = 0;
+  if (flags & SiteLimit) return 0;
+  U best = 0;
+  uint64_t winners = 0;
   // REG-CALL-WHEN-ALL-SITES (tests/wasm-rtti-xref-pipeline.test.mjs), found in
   // the review of PR #10230. Two CBNZ and one CBZ skip the same BL after CMP +
   // CSET EQ: the handler runs on equality and on inequality. The group below
@@ -281,34 +316,42 @@ inline U analyze(Graph& g, U start, U length, const U* predicates, U num, Contex
   // of the handler must agree before a condition is reported; 0 is undecided.
   // The same sites give the depth and the RTTI count: a CSET NE + CBZ check
   // through a vtable supports "unequal", but was listed as 0 matched calls.
-  auto evidence = [&](U handler) {
-    U all = 3, depth = 0, virtualSites = 0;
-    for (U k = 0; k < used; ++k) {
-      if (sites[k].handler != handler) continue;
-      const U r = sites[k].relation;
-      // TBNZ/CBNZ skips the handler for a true predicate.
-      all &= r != Equal && r != Unequal ? 0 : (r == Equal) != bool(sites[k].polarity) ? 1 : 2;
-      if (sites[k].depth > depth) depth = sites[k].depth;
-      virtualSites += sites[k].indirect;
-    }
-    return all | (depth << 2) | (virtualSites << 5);
-  };
+  // REG-FLOW-TIE (tests/wasm-rtti-xref-pipeline.test.mjs): two
+  // equally strong CBZ/CBNZ groups may share a handler. Score each complete
+  // group once, then count sites of winning handlers once across polarities.
   for (U i = 0; i < used; ++i) {
-    U distinct = 0, total = 0, keys[64];
-    for (U j = i; j < used; ++j) {
-      if (sites[i].handler != sites[j].handler || sites[i].polarity != sites[j].polarity) continue;
+    U distinct = 0, total = 0, keys[MaxSites];
+    uint64_t handler = 0;
+    for (U j = 0; j < used; ++j) {
+      if (sites[i].handler != sites[j].handler) continue;
+      handler |= uint64_t(1) << j;
+      if (sites[i].polarity != sites[j].polarity) continue;
+      if (j < i) break;
       ++total;
       U k = 0;
       while (k < distinct && keys[k] != sites[j].callee) ++k;
       if (k == distinct) keys[distinct++] = sites[j].callee;
     }
+    if (distinct < 2) continue;
     const U score = (distinct << 16) | total;
-    if (distinct >= 2 && score > best) {
-      best = score;
-      detail = evidence(sites[i].handler) | (indirectCalls << 12);
-    } else if (score == best) detail = 0; // ambiguous common group
+    if (score > best) { best = score; winners = handler; }
+    else if (score == best) winners |= handler;
   }
-  if (ctx) ctx->extra = detail;
+  if (ctx) {
+    U all = 3, depth = 0, virtualSites = 0, handler = UINT32_MAX;
+    for (U k = 0; k < used; ++k) {
+      if (!(winners & (uint64_t(1) << k))) continue;
+      const Site& s = sites[k];
+      if (handler != UINT32_MAX && handler != s.handler) all = 0;
+      handler = s.handler;
+      const U r = s.relation;
+      all &= r != Equal && r != Unequal ? 0 : (r == Equal) != bool(s.polarity) ? 1 : 2;
+      if (s.depth > depth) depth = s.depth;
+      virtualSites += s.indirect;
+    }
+    ctx->extra = status | (indirectCalls << 12) | (virtualSites << 5) | (depth << 2) |
+                 (best && !status ? all : 0);
+  }
   return best;
 }
 
@@ -344,6 +387,10 @@ inline HexStatus deep_batch(U* buf, U bytes, U n, U num, U length, uint64_t base
       (pass == 7 && (num || buf[0])) || (pass == 8 && !num)) return HEX_ERR_INVALID_ARG;
   const U slots = buf[0];
   if (slots > 131072 || 1 + 3*num + 6*slots + 4*n > bytes/4) return HEX_ERR_INVALID_ARG;
+  // REG-FLOW-PROTOCOL (test_auto_scan_edges_native.cpp): legacy pass 7
+  // succeeds for RET but leaves header 0. Mark revised tie/probe semantics
+  // in the output only, keeping the pass 8 slot count contract unchanged.
+  if (pass == 7) buf[0] = 1u << 30;
   U* keys = buf+1;
   for (U i = 0; i < num; ++i)
     if ((keys[3*i]&3) || keys[3*i] >= length || (i && keys[3*i-3] >= keys[3*i])) return HEX_ERR_INVALID_ARG;
@@ -353,7 +400,8 @@ inline HexStatus deep_batch(U* buf, U bytes, U n, U num, U length, uint64_t base
   for (U i = 0; i < slots; ++i) {
     U* r = tables + 4*i;
     U offset = r[3];
-    ctx.lookup(r[0] | (uint64_t(r[1])<<32), r[2], offset, i+1);
+    if (ctx.lookup(r[0] | (uint64_t(r[1])<<32), r[2], offset, i+1) == Context::Lookup::Exhausted)
+      buf[0] |= ProbeLimit; // pass 8 batch status, separate from per-caller lookup failures
   }
   U* rows = tables + 6*slots;
   auto* code = reinterpret_cast<const uint8_t*>(rows + 4*n);

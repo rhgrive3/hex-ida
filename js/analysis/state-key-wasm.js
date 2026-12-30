@@ -144,7 +144,7 @@ export class StateKeyScan {
    */
   async blocks(plan, bytes, signal = this.signal) {
     const queue = [], waiting = new Set();
-    let from = 0, partial = 0;
+    let from = 0, partial = 0, stopped;
     // Also the block whose answer is awaited: the pool is needed for the next question.
     const stop = () => { for (const job of waiting) job.cancel(); };
     const start = block => {
@@ -158,9 +158,15 @@ export class StateKeyScan {
       job.settled = false;
       job.cancel = () => task.cancel?.();
       waiting.add(job);
-      job.result = Promise.resolve(task).then(value => { settle(); return value; }, () => {
-        // The pool lost a worker or cannot start one. This thread's engine takes the block.
+      job.result = Promise.resolve(task).then(value => { settle(); return value; }, error => {
         settle();
+        // REG-STATE-SCAN-WORKERS (tests/state-scan-workers.test.mjs): losing a
+        // worker allows local retry. Losing the file or backend ends the scan.
+        // Observe even queued rejections here, then throw in the consumer.
+        if (error?.stale || error?.code === 'BACKEND_DISPOSED' || error?.name === 'AbortError') {
+          stopped ??= error;
+          return null;
+        }
         if (!signal?.aborted) { this.remote = null; recordFallback(block.spec.domain + ':worker'); }
         return null;
       });
@@ -183,6 +189,7 @@ export class StateKeyScan {
         const { block } = job, { spec } = block;
         let result = await job.result;
         signal?.throwIfAborted();
+        if (stopped) throw stopped;
         result ??= this.batch(spec.domain, spec.name, spec.bytes, (run, buffer, ptr) => {
           block.fill(buffer, ptr);
           return callEngineBlock(run, buffer, ptr, spec);

@@ -17,7 +17,7 @@
 import {
   pinpointFunction as legacyPinpointFunction,
   pinpointLocation as legacyPinpointLocation,
-  groupSites,
+  groupSites, VERDICT,
 } from './pinpoint/location-function.js';
 import {
   narrowedPriorCount,
@@ -46,8 +46,8 @@ const MAX_ACCESS_SCAN_TIMEOUT_MS = 120_000;
  * goals, so the function that applies damage (0x100036588) was never opened.
  * In three real games a check takes 4 ms (75 ms at most), so 480 fit. A check
  * that reaches its time limit costs 9 units: a stuck analyzer stops after 54
- * functions, or 80 s (72 s before). Only that limit reads the clock, so the
- * speed of the machine does not decide which functions are checked. */
+ * functions, or 80 s (72 s before). A separate watchdog cancels the
+ * entire run if otherwise successful checks take too long. */
 const AUTO_ANALYSIS_UNITS = 480;
 const TIMEOUT_UNITS = 9;
 const MAX_AUTO_UNIQUE_ANALYSES = 256;
@@ -568,9 +568,12 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
         recordBudgetExceeded(budgetTracker, args[0], elapsedMs, ms);
         throw timeoutError(ms);
       }
-      if (res != null && !controller.signal.aborted && !opts?.isCancelled?.() && !argSignal?.aborted) {
-        cacheAnalyzeResult(resultCache, cacheKey, res);
-      }
+      // REG-PIN-TOTAL (pinpoint-check-allowance.test.mjs): a second
+      // synchronous 1400 ms result misses a 2000 ms run deadline before
+      // the timer can fire. Never verify or cache that late result.
+      if (controller.signal.aborted || opts?.isCancelled?.() || argSignal?.aborted)
+        throw abortError(controller.signal.reason ?? argSignal?.reason);
+      if (res != null) cacheAnalyzeResult(resultCache, cacheKey, res);
       return res;
     } catch (error) {
       if (error?.code === 'pinpoint-analysis-timeout' || error?.reason === PER_FUNCTION_BUDGET_EXCEEDED_REASON) {
@@ -696,7 +699,7 @@ async function waitWithSignal(promise, signal) {
 
 // #5213: arm the deadline before calling scanAccess. A synchronous throw
 // must release the timer and abort listener just like a settled async scan.
-function startAccessScan(scanAccess, requested, controller, ms) {
+function startAccessScan(scanAccess, requested, controller, ms, reason = 'pinpoint-access-timeout') {
   let operation;
   let timer;
   let timedOut = false;
@@ -704,7 +707,7 @@ function startAccessScan(scanAccess, requested, controller, ms) {
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
-      if (!controller.signal.aborted) controller.abort('pinpoint-access-timeout');
+      if (!controller.signal.aborted) controller.abort(reason);
       safeCancelOperation(operation);
       reject(accessTimeoutError(ms));
     }, ms);
@@ -774,6 +777,13 @@ function batchedScanAccess(scanAccess, opts) {
       const toScan = missingOffsets(state, opts, requested);
       if (!toScan.length) break;
 
+      // REG-PIN-SCAN-RETRY (pinpoint-precision-tempo.test.mjs): a
+      // deferred 10 ms scan can still be settling at the next request.
+      // Detach it so a fresh request with the same shapes starts scan #2.
+      if (state.inFlight?.expired()) {
+        state.inFlight.controller.abort(TOTAL_REASON);
+        state.promise = state.inFlight = null;
+      }
       if (state.promise && state.inFlight) {
         if (opts?.deferAccessScan === true && !state.groups) {
           state.promise.catch(() => {});
@@ -792,28 +802,47 @@ function batchedScanAccess(scanAccess, opts) {
         waiters: new Set(),
         parentAborted: false,
         deferred: false,
+        expired: () => controller.signal.reason === TOTAL_REASON || opts.remainingTotalMs() <= 0,
       };
+      // REG-PIN-BACKEND (pinpoint-precision-tempo.test.mjs): the field
+      // can return while its deferred scan is pending. Keep the original
+      // caller linked until settlement, including cancellation after return.
+      const unlink = linkParentSignal(controller, opts.deferAccessScan ? opts.burstSignal : null);
       let scan;
       try {
-        scan = startAccessScan(scanAccess, toScan, controller, ms);
+        // REG-PIN-TOTAL (pinpoint-precision-tempo.test.mjs): a deferred
+        // 1000 ms scan survives stage cleanup. Bound its own timer to the
+        // remaining 50 ms even if no later goal waits for the result.
+        const left = opts.remainingTotalMs();
+        scan = left <= ms
+          ? startAccessScan(scanAccess, toScan, controller, Math.max(1, Math.ceil(left)), TOTAL_REASON)
+          : startAccessScan(scanAccess, toScan, controller, ms);
       } catch (error) {
-        state.failed = true;
+        unlink();
+        if (!entry.expired()) state.failed = true;
         throw error;
       }
       const inFlight = scan.promise
         .then((groups) => {
-          if (scan.timedOut || entry.parentAborted || controller.signal.aborted) return state.groups || emptyGroups();
+          // REG-PIN-SCAN-RETRY: 0x1300 returned at 20 ms for a 10 ms
+          // request cannot seed the next request's 0x2400 cache entry.
+          if (entry.expired() || scan.timedOut || entry.parentAborted || controller.signal.aborted) {
+            return state.groups || emptyGroups();
+          }
           mergeScannedGroups(state, toScan, groups);
           return state.groups;
         })
         .catch((error) => {
           if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-          if (scan.timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted())) {
+          // REG-PIN-SCAN-RETRY: a deferred 10 ms total timeout cancels
+          // this request only. An ordinary worker timeout still ends reuse.
+          if (!entry.expired() && (scan.timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted()))) {
             state.failed = true;
           }
           return state.groups || emptyGroups();
         })
         .finally(() => {
+          unlink();
           scan.dispose();
           if (state.promise === inFlight) {
             state.promise = null;
@@ -948,7 +977,125 @@ function hydrateShapeChangeSites(pin, opts) {
   return pin;
 }
 
+// REG-PIN-TOTAL (tests/pinpoint-check-allowance.test.mjs). 480 successful
+// 1.4 s checks fit the unit allowance but take over 11 minutes. Leave room
+// for 480 x 400 ms plus one access scan, then cancel and report partial work.
+export const DEFAULT_TOTAL_BUDGET_MS = 240_000;
+const TOTAL_REASON = 'total-budget-exceeded';
+
+// REG-PIN-REQUEST (pinpoint-check-allowance.test.mjs): reusing the
+// same shapes and analyzer for a 600 s query after a 5 ms query must
+// start a fresh deadline. Only explicit bursts share one across calls.
+export function createPinpointDeadline(opts = {}) {
+  const requested = Number(opts.totalBudgetMs ?? opts.maxTotalMs);
+  const budgetMs = Number.isFinite(requested) && requested > 0
+    ? Math.max(1, Math.min(600_000, Math.floor(requested))) : DEFAULT_TOTAL_BUDGET_MS;
+  // clock-ok: monotonic cancellation watchdog, independent of wall-clock adjustments.
+  const end = performance.now() + budgetMs;
+  let stopped = false;
+  return {
+    budgetMs,
+    // clock-ok: check for deadline expiry between synchronous callbacks and goals.
+    remaining: () => stopped ? 0 : Math.max(0, end - performance.now()),
+    get expired() { return this.remaining() <= 0; },
+    expire() { stopped = true; },
+  };
+}
+
+function deadlineFor(opts) {
+  return opts.pinpointDeadline ?? createPinpointDeadline(opts);
+}
+
+function exhausted(result, deadline) {
+  const reasons = [...new Set([...(result.completeness?.reasons || []), TOTAL_REASON])];
+  const budgetExceeded = (result.budgetExceeded || []).filter(item => item.reason !== TOTAL_REASON);
+  budgetExceeded.push({ reason: TOTAL_REASON, budgetMs: deadline.budgetMs, scope: 'total' });
+  return {
+    ...result, partial: true, partialReason: TOTAL_REASON, budgetExhausted: true, budgetExceeded,
+    missing: [...new Set([...(result.missing || []), TOTAL_REASON])],
+    completeness: { ...result.completeness, complete: false, partial: true, reasons },
+  };
+}
+
+async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
+  const controller = new AbortController();
+  const unlink = linkParentSignal(controller, opts.signal);
+  // REG-PIN-BACKEND (pinpoint-precision-tempo.test.mjs): a getter with
+  // its own signal must also stop on caller cancellation, in either order.
+  const unlinkVerification = linkParentSignal(controller, kind === 'field' ? opts.verifyCtx?.signal : null);
+  const { signal } = controller;
+  let timer, release, finished = false;
+  const expire = () => {
+    if (signal.aborted) return;
+    deadline.expire();
+    controller.abort(TOTAL_REASON);
+  };
+  let callerStopped = false;
+  const cancelled = () => {
+    if (!signal.aborted && deadline.expired) expire();
+    return signal.aborted || (callerStopped ||= !!opts.isCancelled?.());
+  };
+  const empty = { goal: opts.goal, kind, verdict: VERDICT.NONE, top: null, candidates: [], checked: 0, changeSites: [] };
+  let onAbort;
+  try {
+    // #10273 (tests/run.js, pinpoint-precision-tempo.test.mjs): a stopped
+    // field search may return a name already in memory. Keep the stop
+    // latched for verification. Signals and expired deadlines stop all work.
+    if (cancelled()) {
+      if (deadline.expired) return exhausted(empty, deadline);
+      if (signal.aborted || kind !== 'field') return { ...empty, cancelled: true };
+    }
+    const stop = new Promise(resolve => {
+      // Let cooperative stages return their completed evidence first. A custom
+      // startup/read/verification hook can ignore abort and never settle.
+      // REG-PIN-TOTAL (pinpoint-precision-tempo.test.mjs): an access
+      // scan expiring at 50 ms already has a ranked field. Drain the abort
+      // listeners before scheduling the fallback so that result survives.
+      onAbort = () => queueMicrotask(() => {
+        if (!finished) release = setTimeout(() => resolve({ ...empty, cancelled: true }), 0);
+      });
+      signal.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(expire, Math.ceil(deadline.remaining()));
+    });
+    const stage = run({ ...opts, signal, isCancelled: cancelled,
+      burstSignal: opts.signal, remainingTotalMs: deadline.remaining });
+    const result = await Promise.race([stage, stop]);
+    if (deadline.expired) expire();
+    // #10273 (pinpoint-precision-tempo): no-class-table and no-match
+    // return before verification can mark a stopped lookup as cancelled.
+    const outcome = callerStopped ? { ...result, cancelled: true } : result;
+    return deadline.expired ? exhausted(outcome, deadline) : outcome;
+  } catch (error) {
+    if (!deadline.expired || error?.name !== 'AbortError') throw error;
+    return exhausted(empty, deadline);
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+    clearTimeout(release);
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    unlinkVerification();
+    unlink();
+  }
+}
+
+// REG-PIN-DEEP-DEADLINE (pinpoint-check-allowance.test.mjs): startup
+// and analysis share one signal. Startup finishing at 6000 ms must not
+// launch analysis under a 5000 ms burst, even before the timer fires.
+export function analyzePinpointDeep(opts, addr, end) {
+  return runStage(opts, 'deep', async ({ analyze, signal, isCancelled }) => {
+    const startup = pinpointWorkerStartup.get(analyze);
+    if (startup) await startup(addr, end, { signal });
+    if (isCancelled()) return { model: null };
+    const model = await analyze(addr, end, { signal });
+    return { model: isCancelled() ? null : model };
+  });
+}
+
 export async function pinpointField(opts = {}) {
+  return runStage(opts, 'field', runField);
+}
+
+async function runField(opts) {
   const requestedLimit = resultLimit(opts.limit);
   const budgetTracker = new Map();
   const prepared = preparedOptions(opts, budgetTracker);
@@ -975,6 +1122,10 @@ export async function pinpointField(opts = {}) {
 }
 
 export async function pinpointLocation(opts = {}) {
+  return runStage(opts, 'location', runLocation);
+}
+
+async function runLocation(opts) {
   const requestedLimit = resultLimit(opts.limit, 10);
   const budgetTracker = new Map();
   const result = await legacyPinpointLocation({ ...preparedOptions(opts, budgetTracker), limit: requestedLimit });
@@ -982,6 +1133,10 @@ export async function pinpointLocation(opts = {}) {
 }
 
 export async function pinpointFunction(opts = {}) {
+  return runStage(opts, 'function', runFunction);
+}
+
+async function runFunction(opts) {
   const requestedLimit = resultLimit(opts.limit, 12);
   const budgetTracker = new Map();
   const result = await legacyPinpointFunction({ ...preparedOptions(opts, budgetTracker), limit: requestedLimit });
@@ -990,36 +1145,39 @@ export async function pinpointFunction(opts = {}) {
 
 export async function pinpoint(opts = {}) {
   const o = opts || {};
-  const cancelled = () => Boolean(o.signal?.aborted || o.isCancelled?.());
-  let field = await pinpointField(o);
+  const deadline = deadlineFor(o);
+  const cancelled = () => Boolean(deadline.expired || o.signal?.aborted || o.isCancelled?.());
+  let field = await runStage(o, 'field', runField, deadline);
 
   if (!cancelled() && !field.top && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size))) {
-    const loc = await pinpointLocation(o);
+    const loc = await runStage(o, 'location', runLocation, deadline);
     if (loc.top) field = loc;
   }
 
   let fn = null;
   if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal || Boolean(o.cxxRtti?.classes?.length || o.wasmAnalysis?.cxxRtti?.classes?.length))) {
-    fn = await pinpointFunction(Object.assign({}, o, {
+    fn = await runStage({
+      ...o,
       // Offset-only function verification cannot establish a C++ owner.
       field: field.top && field.top.source !== 'cxx' && field.top.offset != null ? {
         offset: field.top.offset, className: field.top.className,
         plain: field.top.plain, name: field.top?.field?.name ?? null,
       } : null,
-    }));
+    }, 'function', runFunction, deadline);
   }
 
   const budgetExceeded = [
     ...(Array.isArray(field?.budgetExceeded) ? field.budgetExceeded : []),
     ...(Array.isArray(fn?.budgetExceeded) ? fn.budgetExceeded : []),
-  ];
-  return {
+  ].filter(item => item.reason !== TOTAL_REASON);
+  const result = {
     goal: o.goal,
     field,
     function: fn,
     verdict: bestVerdict(field, fn),
     ...(budgetExceeded.length ? { budgetExceeded, unconfirmedFunctions: budgetExceeded } : {}),
   };
+  return deadline.expired ? exhausted(result, deadline) : result;
 }
 
 export { guardedAnalyze as __guardedAnalyzeForTests };

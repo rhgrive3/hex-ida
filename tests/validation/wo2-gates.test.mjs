@@ -17,6 +17,7 @@ import { spawnSync } from 'node:child_process';
 import {
   GENERATED_OUTPUT_FILE_CLASS,
   classifyGeneratedOutputPath,
+  isGeneratedGitArtifactPath,
   collectChangedFilesFromGit,
   validateGeneratedOutputPr,
 } from '../../tools/validation/generated-output-policy.mjs';
@@ -81,13 +82,13 @@ test('G-STRENGTH: rejects assertion drops without MIGRATED-FROM and allows migra
   assert.equal(failRes.ok, false);
   assert.equal(failRes.regressions.length, 1);
 
-  const diff = [
-    '+// MIGRATED-FROM: tests/foo.test.mjs:10',
-    '+// MIGRATED-FROM: tests/foo.test.mjs:20',
-    '+// MIGRATED-FROM: tests/foo.test.mjs:30',
-    '+// MIGRATED-FROM: tests/foo.test.mjs:40',
-  ].join('\n');
-  const credits = collectMigratedCreditsFromDiff(diff);
+  const destination = [10, 20, 30, 40].map(n => `assert.ok(value${n}); // MIGRATED-FROM: tests/foo.test.mjs:${n}`);
+  const diff = 'D\0tests/foo.test.mjs\0A\0tests/bar.test.mjs\0';
+  const source = Array.from({ length: 40 }, (_, i) => (i + 1) % 10 ? '' : 'assert.ok(value' + (i + 1) + ');');
+  const credits = collectMigratedCreditsFromDiff(diff, file => file === 'tests/foo.test.mjs'
+    ? { before: source.join('\n'), after: '', patch: '@@ -1,40 +0,0 @@' }
+    : { before: '', after: destination.join('\n'), patch: '@@ -0,0 +1,4 @@' });
+  assert.equal(credits.get('tests/foo.test.mjs'), 4);
   const passRes = checkAssertStrength({ baseline, current: dropped, migratedCredits: credits });
   assert.equal(passRes.ok, true);
 
@@ -1114,3 +1115,714 @@ test('REG-UI-ENGINE-PATHS (#10171): a push that only replaces the engine runs th
   const push = workflow.slice(workflow.indexOf('  push:'), workflow.indexOf('  workflow_dispatch:'));
   for (const path of ['wasm/**', 'js/core/hex-engine-wasm.js']) assert.ok(push.includes(`- '${path}'`), path);
 });
+
+test('REG-OWNER-COUNT rejects invalid allowances and refuses to publish an empty scan', t => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-count-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repoRoot, 'tools/validation'), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, 'js'));
+  const source = path.join(repoRoot, 'js/app.js');
+  fs.writeFileSync(source, 'try { f(); } catch {}');
+  checkOwnerBaselines({ repoRoot, update: true });
+  const file = path.join(repoRoot, 'tools/validation/silent-catch-baseline.wo5.json');
+  const original = fs.readFileSync(file, 'utf8');
+  const base = JSON.parse(original);
+  assert.equal(base.total, 1);
+  assert.equal(checkOwnerBaselines({ repoRoot }).ok, true);
+  for (const bad of [{ total: 'oops' }, { files: { 'js/app.js': 'oops' } }, { owner: 'WO1' }, { total: 2 }]) {
+    fs.writeFileSync(file, JSON.stringify({ ...base, ...bad }));
+    assert.equal(checkOwnerBaselines({ repoRoot }).ok, false, JSON.stringify(bad));
+  }
+  fs.writeFileSync(file, original);
+  fs.unlinkSync(source);
+  assert.throws(() => checkOwnerBaselines({ repoRoot, update: true }), /no .*files/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('REG-STRENGTH-DIFF rejects an unreadable base instead of assuming no migration credits', () => {
+  const result = spawnSync(process.execPath, ['tools/validation/assert-strength.mjs', '--base', '0'.repeat(40)], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /git diff failed/);
+});
+
+test('REG-STRENGTH-COUNT rejects missing files and malformed assertion and weakening counts', t => {
+  const file = 'tests/a.test.mjs';
+  const current = { [file]: { assertions: 1, weakenings: 0 } };
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'strength-count-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repoRoot, 'tools/validation'), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, 'tools/validation/assert-strength-baseline.json'), '{}');
+  assert.equal(checkAssertStrength({ repoRoot, current }).ok, false);
+  assert.equal(checkAssertStrength({ baseline: current, current }).ok, true);
+  for (const field of ['assertions', 'weakenings']) {
+    const baseline = { [file]: { ...current[file], [field]: 'oops' } };
+    const result = checkAssertStrength({ baseline, current });
+    assert.equal(result.ok, false);
+    assert.match(result.regressions.join('\n'), /invalid.*a\.test\.mjs/i);
+  }
+});
+
+function gateRepo(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'validation-git-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => {
+    const res = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+      '-c', 'commit.gpgSign=false', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  git('init', '-q');
+  // The copied strength CLI parses migration calls with the installed compiler.
+  fs.appendFileSync(path.join(cwd, '.git/info/exclude'), '\n/node_modules\n');
+  fs.symlinkSync(path.resolve('node_modules'), path.join(cwd, 'node_modules'), 'junction');
+  const put = (file, value) => {
+    fs.mkdirSync(path.join(cwd, path.dirname(file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), typeof value === 'string' ? value : JSON.stringify(value));
+  };
+  const commit = message => {
+    git('add', '.');
+    git('commit', '-qm', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const helper = 'tools/validation/pr-merge-base.mjs';
+  put(helper, fs.readFileSync(helper, 'utf8'));
+  const gate = (name, ...args) => {
+    const file = 'tools/validation/' + name + '.mjs';
+    put(file, fs.readFileSync(file, 'utf8'));
+    return spawnSync(process.execPath, [file, ...args], { cwd, encoding: 'utf8' });
+  };
+  return { cwd, git, put, commit, gate };
+}
+
+test('REG-GENERATED-RENAME tracks both sides when a train artifact is moved into source', t => {
+  const { cwd, git } = gateRepo(t);
+  git('config', 'diff.renames', 'true');
+  fs.writeFileSync(path.join(cwd, 'MANIFEST.json'), '{}');
+  git('add', 'MANIFEST.json');
+  git('commit', '-qm', 'base');
+  const baseRef = git('rev-parse', 'HEAD');
+  git('mv', 'MANIFEST.json', 'source.json');
+  git('commit', '-qm', 'rename');
+  const diff = collectChangedFilesFromGit({ cwd, baseRef });
+  assert.equal(diff.ok, true);
+  assert.deepEqual(diff.changedFiles, ['MANIFEST.json', 'source.json']);
+  assert.equal(validateGeneratedOutputPr({ changedFiles: diff.changedFiles }).ok, false);
+});
+
+test('REG-GIT-PATH a literal backslash in a Git filename cannot turn source into a train artifact', t => {
+  const { cwd, put, commit, gate } = gateRepo(t);
+  const check = base => gate('generated-output-policy', '--check-pr', '--base', base, '--labels', 'generated-train');
+  put('tools/validation/generated-output-policy.mjs', fs.readFileSync('tools/validation/generated-output-policy.mjs', 'utf8'));
+  put('MANIFEST.json', '{}');
+  const base = commit('base');
+  put('MANIFEST.json', '{"v":1}');
+  put('docs/generated/ordinary-source.mjs', 'export const generated = 1;');
+  commit('train');
+  assert.equal(check(base).status, 0);
+  const name = 'docs\\generated\\ordinary-source.mjs';
+  assert.equal(classifyGeneratedOutputPath(name), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(isGeneratedGitArtifactPath(name), false);
+  assert.equal(isGeneratedGitArtifactPath('docs/generated/ordinary-source.mjs'), true);
+  put(name, 'export const source = 1;');
+  commit('literal backslashes');
+  const diff = collectChangedFilesFromGit({ cwd, baseRef: base });
+  assert.ok(diff.changedFiles.includes(name));
+  const result = check(base);
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(name), result.stderr);
+  assert.deepEqual(validateGeneratedOutputPr({ changedFiles: diff.changedFiles, labels: ['generated-train'] }).sourceTouched, [name]);
+});
+
+test('REG-GOLDEN-BASE the merge-base manifest anchors the before size', t => {
+  const { git, put, commit, gate } = gateRepo(t);
+  const manifest = n => put('tests/fixtures/decomp-golden/manifest.json', { functions: [{ output_bytes: n }] });
+  const metrics = totalBytes => ({ totalBytes, clangPass: 1, undeclaredNames: 0 });
+  manifest(10000);
+  const common = commit('common');
+  manifest(8000);
+  const upstream = commit('advance base independently');
+  git('checkout', '-q', '--detach', common);
+  const check = (before, after) => {
+    manifest(after);
+    put('tests/fixtures/decomp-golden/CHANGE.json', { before: metrics(before), after: metrics(after) });
+    commit('candidate');
+    return gate('golden-rebaseline-gate', '--base', upstream);
+  };
+  const fabricated = check(8000, 8000);
+  assert.equal(fabricated.status, 1);
+  assert.match(fabricated.stderr, /before\.totalBytes.*10000/);
+  assert.match(check(10000, 8000).stderr, /dropped by 20/);
+  const allowed = check(10000, 9500);
+  assert.equal(allowed.status, 0, allowed.stderr);
+});
+
+test('REG-STRENGTH-BASE removing a baseline row cannot hide an assertion drop', t => {
+  const { git, put, commit, gate } = gateRepo(t);
+  const file = 'tests/a.test.mjs';
+  const other = 'tests/b.test.mjs';
+  const baseline = 'tools/validation/assert-strength-baseline.json';
+  const row = { assertions: 1, weakenings: 0 };
+  put(file, 'assert.ok(a);');
+  put(other, 'assert.ok(b);');
+  put(baseline, { schemaVersion: 1, files: { [file]: row, [other]: row } });
+  const common = commit('common');
+  put(baseline, { schemaVersion: 1, files: { [other]: row } });
+  const upstream = commit('independently removed row');
+  git('checkout', '-q', '--detach', common);
+  put(file, '// removed');
+  put(baseline, { schemaVersion: 1, files: { [other]: row } });
+  commit('drop row and assertion');
+  const check = () => gate('assert-strength', '--base', upstream);
+  const dropped = check();
+  assert.equal(dropped.status, 1);
+  assert.match(dropped.stderr, /a\.test\.mjs: assertions dropped 1 -> 0/);
+  put(other, 'assert.ok(b);\nassert.ok(a); // MIGRATED-FROM: tests/a.test.mjs:1');
+  commit('restore assertion in another file');
+  const migrated = check();
+  assert.equal(migrated.status, 0, migrated.stderr);
+});
+
+function strengthRepo(t, count = 1) {
+  const fixture = gateRepo(t);
+  const { put, commit } = fixture;
+  const source = 'tests/a.test.mjs';
+  const destination = 'tests/b.test.mjs';
+  const baseline = 'tools/validation/assert-strength-baseline.json';
+  const kept = { [destination]: { assertions: 1, weakenings: 0 } };
+  put(source, Array.from({ length: count }, (_, i) => 'assert.ok(a' + i + ');').join('\n'));
+  put(destination, 'assert.ok(b);');
+  put(baseline, { schemaVersion: 1, files: { ...kept, [source]: { assertions: count, weakenings: 0 } } });
+  const base = commit('original assertions');
+  put(baseline, { schemaVersion: 1, files: kept });
+  put(source, '// removed');
+  return { ...fixture, source, destination, base };
+}
+
+test('REG-STRENGTH-DEST self-credit, comments, strings and unscanned files cannot replace an assertion', t => {
+  const { source, destination, put, commit, base, gate } = strengthRepo(t);
+  const marker = '// MIGRATED-FROM: ' + source + ':1';
+  const check = () => gate('assert-strength', '--base', base);
+  put(source, marker);
+  commit('self credit');
+  assert.equal(check().status, 1);
+  put(source, '// removed');
+  put('tests/notes.md', 'assert.ok(a0); ' + marker);
+  put(destination, ['assert.ok(b);', marker, '// assert.ok(a0); ' + marker,
+    '"assert.ok(a0);"; ' + marker, '/*', 'assert.ok(a0); ' + marker, '*/'].join('\n'));
+  commit('markers without executable tests');
+  assert.equal(check().status, 1);
+  put(destination, 'assert.ok(b); ' + marker);
+  put('tests/notes.md', 'notes');
+  commit('annotate an unchanged assertion');
+  assert.equal(check().status, 1);
+  put(destination, ['assert.ok(b);', marker, 'assert.ok(a0);'].join('\n'));
+  commit('real destination');
+  assert.equal(check().status, 0);
+});
+
+test('REG-STRENGTH-UNIQUE two migration markers cannot spend the same added assertion twice', t => {
+  const { source, destination, put, commit, base, gate } = strengthRepo(t, 2);
+  const marker = line => '// MIGRATED-FROM: ' + source + ':' + line;
+  put(destination, ['assert.ok(b);', marker(1), 'assert.ok(a0); ' + marker(2)].join('\n'));
+  commit('duplicate destination');
+  const duplicate = gate('assert-strength', '--base', base);
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /MIGRATED-FROM credits: 1/);
+  put(destination, ['assert.ok(b);', 'assert.ok(a0); ' + marker(1), 'assert.ok(a1); ' + marker(2)].join('\n'));
+  commit('distinct destinations');
+  const valid = gate('assert-strength', '--base', base);
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test('REG-STRENGTH-PR an empty --base in a PR must resolve the target branch or fail', t => {
+  const { cwd, commit, git, base, gate } = strengthRepo(t);
+  commit('drop assertion and row');
+  const validBase = gate('assert-strength', '--base', base);
+  assert.equal(validBase.status, 1);
+  const check = ref => spawnSync(process.execPath, ['tools/validation/assert-strength.mjs', '--base', ''], {
+    cwd, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_BASE_REF: ref },
+  });
+  assert.equal(check('').status, 1);
+  git('update-ref', 'refs/remotes/origin/main', base);
+  const fallback = check('main');
+  assert.equal(fallback.status, 1);
+  assert.match(fallback.stderr, /a\.test\.mjs: assertions dropped/);
+  git('update-ref', 'refs/remotes/origin/clean', git('rev-parse', 'HEAD'));
+  assert.equal(check('clean').status, 0);
+});
+
+test('REG-PR-CRISS-CROSS rejects competing merge bases but accepts a unique ancestor', t => {
+  const { git, commit, gate, put } = gateRepo(t);
+  put('tools/validation/assert-strength-baseline.json', { schemaVersion: 1, files: {
+    'tests/a.test.mjs': { assertions: 1, weakenings: 0 },
+  } });
+  put('tests/a.test.mjs', 'assert.ok(a);');
+  const common = commit('root');
+  const tree = git('rev-parse', 'HEAD^{tree}');
+  const make = (label, ...parents) => git('commit-tree', tree, '-m', label, ...parents.flatMap(id => ['-p', id]));
+  const a = make('a', common), b = make('b', common);
+  const left = make('left', a, b), right = make('right', b, a);
+  git('checkout', '--detach', '-q', left);
+  assert.deepEqual(git('merge-base', '--all', left, right).split('\n').sort(), [a, b].sort());
+  for (const name of ['assert-strength', 'golden-rebaseline-gate']) {
+    const conflict = gate(name, '--base', right);
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /exactly one merge base/);
+    const valid = gate(name, '--base', a);
+    assert.equal(valid.status, 0, valid.stderr);
+  }
+});
+
+test('REG-STRENGTH-SOURCE only removed source calls can be spent, once per span', t => {
+  const { source, destination, put, commit, gate } = strengthRepo(t, 3);
+  put(source, 'assert.ok(a0);\nassert.ok(a1);\nassert.ok(a2);\n// comment');
+  put('tools/validation/assert-strength-baseline.json', { files: {
+    [source]: { assertions: 3, weakenings: 0 }, [destination]: { assertions: 1, weakenings: 0 },
+  } });
+  const base = commit('three source calls');
+  put(source, 'assert.ok(a2);');
+  const attempt = line => {
+    put(destination, 'assert.ok(b);\nassert.ok(a0); // MIGRATED-FROM: ' + source + ':1\n' +
+      'assert.ok(a1); // MIGRATED-FROM: ' + source + ':' + line);
+    commit('marker ' + line);
+    return gate('assert-strength', '--base', base);
+  };
+  for (const line of [999, 4, 3, 1]) {
+    const invalid = attempt(line);
+    assert.equal(invalid.status, 1, 'accepted line ' + line);
+    assert.match(invalid.stderr, /MIGRATED-FROM credits: 1/);
+  }
+  const valid = attempt(2);
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test('REG-STRENGTH-CALL declarations and retained assertions cannot earn migration credits', t => {
+  const { source, destination, put, commit, gate, base } = strengthRepo(t);
+  const marker = ' // MIGRATED-FROM: ' + source + ':1';
+  const attempt = code => {
+    put(destination, code);
+    commit('candidate destination');
+    return gate('assert-strength', '--base', base);
+  };
+  for (const code of [
+    'assert.ok(b);\nfunction assert() {}' + marker,
+    'assert.ok(b);' + marker + '\nassert.ok(c);',
+    'assert.ok(c);\nassert.ok ( b );' + marker,
+    'assert.ok(b);\nclass Fake { assert() {} }' + marker,
+  ]) {
+    const invalid = attempt(code);
+    assert.equal(invalid.status, 1, code);
+    assert.match(invalid.stderr, /MIGRATED-FROM credits: 0/);
+  }
+  const valid = attempt('assert.ok(b);\nassert.ok(a0);' + marker);
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test('REG-STRENGTH-PATH handles quoted Git paths and multiline assertion calls', t => {
+  const { source, destination, put, commit, gate, base, git } = strengthRepo(t);
+  git('config', 'core.quotePath', 'true');
+  const marker = '// MIGRATED-FROM: ' + source + ':1';
+  const japanese = 'tests/日本語.test.mjs';
+  for (const [file, code] of [[japanese, 'assert.ok(a0);'], [destination, 'assert.ok\n(a0);'], [japanese, 'assert.ok\n(a0);']]) {
+    put(japanese, '');
+    put(destination, 'assert.ok(b);');
+    put(file, (file === destination ? 'assert.ok(b);\n' : '') + marker + '\n' + code);
+    commit('real moved call');
+    const result = gate('assert-strength', '--base', base);
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test('REG-STRENGTH-SOURCE deleted calls cannot be claimed twice across destination files', t => {
+  const { cwd, source, destination, put, commit, gate, base } = strengthRepo(t, 2);
+  fs.unlinkSync(path.join(cwd, source));
+  put(destination, 'assert.ok(b);\nassert.ok(a0); // MIGRATED-FROM: ' + source + ':1');
+  for (const line of [1, 2]) {
+    put('tests/second.test.mjs', 'assert.ok(a1); // MIGRATED-FROM: ' + source + ':' + line);
+    commit('second destination ' + line);
+    const result = gate('assert-strength', '--base', base);
+    assert.equal(result.status, line === 1 ? 1 : 0, result.stderr);
+    if (line === 1) assert.match(result.stderr, /deleted with 2 assertions .*credits: 1/);
+  }
+});
+
+function migrationCase(t, original = 'assert.ok(a);', existing = 'assert.ok(b);', source = 'tests/a.test.mjs', count = 1) {
+  const fixture = gateRepo(t);
+  const { put, commit, gate, cwd } = fixture;
+  const destination = 'tests/b.test.mjs';
+  const baseline = 'tools/validation/assert-strength-baseline.json';
+  const kept = { [destination]: { assertions: existing.includes('(') ? 1 : 0, weakenings: 0 } };
+  put(source, original);
+  put(destination, existing);
+  put(baseline, { files: { ...kept, [source]: { assertions: count, weakenings: 0 } } });
+  const base = commit('migration base');
+  fs.unlinkSync(path.join(cwd, source));
+  put(baseline, { files: kept });
+  const marker = '// MIGRATED-FROM: ' + source + ':1';
+  const check = () => gate('assert-strength', '--base', base);
+  const attempt = (code, expected, file = destination) => {
+    put(file, code);
+    commit('candidate assertion');
+    const result = check();
+    assert.equal(result.status, expected, code + '\n' + result.stderr);
+    if (expected) assert.match(result.stderr, /deleted with .* assertions/);
+  };
+  return { ...fixture, marker, check, attempt, source, destination, baseline };
+}
+
+test('REG-STRENGTH-IDENTITY redundant parentheses and trivia cannot disguise a retained call', t => {
+  const { attempt, marker } = migrationCase(t);
+  attempt('assert.ok((b)); ' + marker + '\nassert.ok(c);', 1);
+  attempt('(assert.ok)(/* note */ ((b))); ' + marker + '\nassert.ok(c);', 1);
+  attempt('assert.ok(b);\nassert.ok((a)); ' + marker, 0);
+  const literal = migrationCase(t, 'assert.ok("a b");', 'assert.ok("ab");');
+  literal.attempt('assert.ok("a b"); ' + literal.marker + '\nassert.ok("ab");', 0);
+});
+
+test('REG-STRENGTH-TERMINAL requires executable macro calls and completed expect matchers', t => {
+  const native = migrationCase(t);
+  const file = 'cpp/tests/move_native.cpp';
+  native.attempt('void CHECK(int); ' + native.marker, 1, file);
+  native.attempt('void f(){ void CHECK(int); ' + native.marker + '\n}', 1, file);
+  native.attempt('void f(){ CHECK(a); ' + native.marker + '\n}', 0, file);
+  const { attempt, marker } = migrationCase(t, 'expect(a).toBe(true);');
+  attempt('assert.ok(b);\nexpect(a); ' + marker, 1);
+  attempt('assert.ok(b);\nexpect(a).not; ' + marker, 1);
+  attempt('assert.ok(b);\nexpect(a)\n.not.toBe(false); ' + marker, 0);
+});
+
+test('REG-STRENGTH-SNAPSHOT committed tests and baseline determine PR evidence', t => {
+  const { put, commit, check, marker, destination, baseline } = migrationCase(t);
+  put(destination, 'assert.ok(b);\nconst unrelated=1;');
+  commit('uncredited deletion');
+  assert.equal(check().status, 1);
+  put(destination, 'assert.ok(b);\nassert.ok(a); ' + marker);
+  assert.equal(check().status, 1);
+  commit('committed migration');
+  assert.equal(check().status, 0);
+  put(baseline, { files: {} });
+  put(destination, '// local edit');
+  assert.equal(check().status, 0);
+});
+
+test('REG-STRENGTH-TOKEN parses exact positive lines and resolves spaces or colons in changed paths', t => {
+  const { attempt, marker } = migrationCase(t);
+  for (const suffix of ['.5', 'e3', ':2']) attempt('assert.ok(b);\nassert.ok(a); ' + marker + suffix, 1);
+  for (const path of ['tests/a file.test.mjs', 'tests/a:colon.test.mjs']) {
+    const valid = migrationCase(t, 'assert.ok(a);', 'assert.ok(b);', path);
+    valid.attempt('assert.ok(b);\nassert.ok(a); ' + valid.marker, 0);
+  }
+});
+
+test('REG-STRENGTH-INTERSECT includes changed call tails and real template interpolation comments', t => {
+  const tail = migrationCase(t, 'assert.ok(a);', 'assert.ok\n');
+  tail.attempt('assert.ok\n(a); ' + tail.marker, 0);
+  const { attempt, marker } = migrationCase(t);
+  attempt('assert.ok(b);\nconst s = `raw ' + marker + '\nassert.ok(a);`;', 1);
+  attempt('assert.ok(b);\nconst s = `value ${\n' + marker + '\nassert.ok(a)\n}`;', 0);
+});
+
+test('REG-STRENGTH-SAMELINE spends two distinct calls on one source line independently', t => {
+  const { attempt, marker } = migrationCase(t, 'assert.ok(a); assert.ok(c);', 'assert.ok(b);', undefined, 2);
+  attempt('assert.ok(b);\nassert.ok(a); ' + marker, 1);
+  attempt('assert.ok(b);\nassert.ok(a); ' + marker + '\nassert.ok(c); ' + marker, 0);
+});
+
+test('REG-STRENGTH-ACTIVE requires supported matchers and active native macro statements', t => {
+  const { attempt, marker } = migrationCase(t);
+  attempt('assert.ok(b);\nexpect(a).toString(); ' + marker, 1);
+  attempt('assert.ok(b);\nexpect(a).toInvented(); ' + marker, 1);
+  attempt('assert.ok(b);\nexpect(a).toBeTruthy(); ' + marker, 0);
+});
+
+test('REG-STRENGTH-ACTIVE native disabled code cannot repay a deleted assertion', t => {
+  const { attempt, marker } = migrationCase(t);
+  const native = 'cpp/tests/active_native.cpp';
+  attempt('#if 0\nvoid f(){ CHECK(a); ' + marker + '\n}\n#endif', 1, native);
+  attempt('void f(){\n#if 0\nCHECK(a); ' + marker + '\n#endif\n}', 1, native);
+  attempt('void f(){ if (true) CHECK(a); ' + marker + '\n}', 0, native);
+});
+
+test('REG-STRENGTH-ELIGIBLE same-file strings and unfinished expectations cannot satisfy the live floor', t => {
+  for (const [original, replacement] of [
+    ['assert.ok(a);', 'const note = "assert.ok(a)";'],
+    ['expect(a).toBe(true);', 'expect(a);'],
+    ['assert.ok(a);', 'function assert() {}'],
+  ]) {
+    const { source, put, commit, check } = migrationCase(t, original);
+    put(source, replacement);
+    commit('lost real call');
+    const invalid = check();
+    assert.equal(invalid.status, 1, replacement);
+    assert.match(invalid.stderr, /eligible assertions dropped/);
+    put(source, 'assert.ok(c);');
+    commit('real call restored');
+    assert.equal(check().status, 0);
+  }
+});
+
+test('REG-STRENGTH-RETAINED optional calls and redundant native parentheses retain identity', t => {
+  const js = migrationCase(t);
+  js.attempt('assert.ok?.(b); ' + js.marker + '\nassert.ok(c);', 1);
+  js.attempt('assert.ok?.(b);\nassert.ok(c); ' + js.marker, 0);
+});
+
+test('REG-STRENGTH-RETAINED native grouping cannot buy another credit', t => {
+  const { put, commit, gate, cwd } = gateRepo(t);
+  const src = 'tests/a.test.mjs', dest = 'cpp/tests/move_native.cpp';
+  const row = { assertions: 1, weakenings: 0 };
+  put('tools/validation/assert-strength-baseline.json', { files: { [src]: row, [dest]: row } });
+  put(src, 'assert.ok(a);');
+  put(dest, 'void f(){ CHECK(b); }');
+  const base = commit('before migration');
+  fs.unlinkSync(path.join(cwd, src));
+  put(dest, 'void f(){ CHECK((b)); // MIGRATED-FROM: tests/a.test.mjs:1\nCHECK(c); }');
+  commit('mark retained call');
+  assert.equal(gate('assert-strength', '--base', base).status, 1);
+  put(dest, 'void f(){ CHECK((b)); CHECK(c); // MIGRATED-FROM: tests/a.test.mjs:1\n}');
+  commit('mark added call');
+  assert.equal(gate('assert-strength', '--base', base).status, 0);
+});
+
+test('REG-STRENGTH-LONGEST resolves a source path containing colon, digits and a space', t => {
+  const { attempt, marker } = migrationCase(t, 'assert.ok(a);', 'assert.ok(b);', 'tests/a:1 strange.test.mjs');
+  attempt('assert.ok(b);\nassert.ok(a); ' + marker, 0);
+  attempt('assert.ok(b);\nassert.ok(a); ' + marker + '.5', 1);
+});
+
+test('REG-GOLDEN-COMMIT unstaged manifest and CHANGE cannot replace committed evidence', t => {
+  const { cwd, put, commit, gate } = gateRepo(t);
+  const dir = 'tests/fixtures/decomp-golden/';
+  const metrics = totalBytes => ({ totalBytes, clangPass: 1, undeclaredNames: 0 });
+  const write = bytes => {
+    put(dir + 'manifest.json', { functions: [{ output_bytes: bytes }] });
+    put(dir + 'CHANGE.json', { before: metrics(10000), after: metrics(bytes) });
+  };
+  write(10000);
+  const base = commit('initial');
+  const check = () => gate('golden-rebaseline-gate', '--base', base);
+  write(8000);
+  commit('20 percent drop');
+  assert.equal(check().status, 1);
+  write(9500);
+  assert.equal(check().status, 1);
+  commit('5 percent drop');
+  write(8000);
+  assert.equal(check().status, 0);
+  write(9500);
+  fs.unlinkSync(path.join(cwd, dir + 'CHANGE.json'));
+  commit('deleted evidence');
+  write(9500);
+  assert.equal(check().status, 1);
+});
+
+test('REG-PR-PIN moving HEAD after comparison creation cannot change candidate evidence', async t => {
+  const { prComparison } = await import('../../tools/validation/pr-merge-base.mjs');
+  const { cwd, put, commit } = gateRepo(t);
+  put('data.json', { n: 10000 });
+  const base = commit('base');
+  put('data.json', { n: 8000 });
+  const head = commit('candidate');
+  const comparison = prComparison(cwd, base);
+  put('data.json', { n: 9500 });
+  put('later.json', {});
+  commit('later commit');
+  assert.equal(comparison.head, head);
+  assert.deepEqual(comparison.candidateJson('data.json'), { n: 8000 });
+  assert.deepEqual(comparison.originalJson('data.json'), { n: 10000 });
+  assert.equal(comparison.diff(['--name-only'], ['.']).trim(), 'data.json');
+  assert.throws(() => comparison.candidateJson('later.json'));
+});
+
+test('REG-STRENGTH-METHODS inherited methods cannot earn migration credits', t => {
+  const { attempt, marker } = migrationCase(t);
+  for (const fake of ['assert.toString(false)', 't.assert.valueOf()', 'assert.constructor(false)', 'assert.unknown(a)']) {
+    attempt('assert.ok(b);\n' + fake + '; ' + marker, 1);
+  }
+  attempt('assert.ok(b);\nt.assert.strictEqual(a, true); ' + marker, 0);
+  attempt('assert.ok(b);\nassert.deepStrictEqual(a, true); ' + marker, 0);
+});
+
+test('REG-STRENGTH-METHODS same-file eligible counts reject inherited methods', t => {
+  const { source, put, commit, check } = migrationCase(t);
+  for (const [code, status] of [['assert.toString(false);', 1], ['t.assert.toString(false);', 1], ['assert.ok(a);', 0]]) {
+    put(source, code);
+    commit('replace method');
+    const result = check();
+    assert.equal(result.status, status, code + result.stderr);
+    if (status) assert.match(result.stderr, /eligible assertions dropped/);
+  }
+});
+
+test('REG-STRENGTH-SPLICE continued preprocessor conditions preserve physical probe lines', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/continued_native.cpp';
+  const body = 'void f(){ CHECK(a); ' + marker + '\n}\n#endif';
+  attempt('#if 1 \\\n&& 0\n' + body, 1, file);
+  attempt('#if 0 \\\n|| 1\n' + body, 0, file);
+  attempt('#if 0 \\\r\n|| 1\r\n' + body, 0, file);
+});
+
+test('REG-STRENGTH-EXPANSION only active nonempty local macro expansions earn credit', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/local_native.cpp';
+  const body = '\nvoid f(){ CHECK(true); ' + marker + '\n}';
+  for (const replacement of ['((void)0)', '', 'do {} while (0)', '(void)(x)', 'EMPTY(x)']) {
+    attempt('#define EMPTY(x)\n#define CHECK(x) ' + replacement + body, 1, file);
+  }
+  attempt('#define CHECK(x) \\\n  do { if (!(x)) abort(); } while (0)' + body, 0, file);
+  attempt('#define CHECK(x) assert(x)' + body, 0, file);
+  attempt(body, 0, file);
+});
+
+test('REG-STRENGTH-RAW literal text cannot open a directive or provide a marker', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/literals_native.cpp';
+  const real = 'void f(){ CHECK(a); ' + marker + '\n}';
+  attempt('const char* s = R"(\n#if 0\n)";\n' + real, 0, file);
+  attempt('void f(){ const char* s = R"tag(" ; CHECK(b); ")tag"; ' + marker + '\n}', 1, file);
+  attempt("#if 'a' == 'b'\n" + real + '\n#endif', 1, file);
+  const raw = [
+    'const char* s = R"tag(before " // embedded quote',
+    '#if 0', 'void fake(){ CHECK(b); ' + marker, '}', ')tag";',
+    '/* block\n#if 0\n*/', '// #if 0', 'const char hash = \'#\';',
+    'const char* line = "escaped \\" #if 0";',
+  ].join('\n');
+  attempt(raw + '\nvoid f(){ CHECK(a); }', 1, file);
+  attempt(raw + '\n' + real, 0, file);
+});
+
+test('REG-STRENGTH-PHYSICAL continued statements use the physical macro token lines', t => {
+  for (const newline of ['\n', '\r\n']) {
+    const file = 'cpp/tests/continued_native.cpp';
+    const { attempt, source } = migrationCase(t, [
+      '#define CHECK(x) assert(x)', 'void f() { \\', '/* prefix */ CHECK(true);', '}',
+    ].join(newline), 'assert.ok(b);', file);
+    const moved = 'assert.ok(b);\nassert.ok(a); // MIGRATED-FROM: ' + source + ':';
+    attempt(moved + '2', 1);
+    attempt(moved + '3', 0);
+  }
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/end_native.cpp';
+  attempt('void f(){ CHECK(a); \\\nint other = 0; ' + marker + '\n}', 1, file);
+  attempt('void f(){ CHECK(\\\na); ' + marker + '\n}', 0, file);
+});
+
+test('REG-STRENGTH-DISCARD void casts and pure comparisons cannot replace assertions', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/discard_native.cpp';
+  const body = '\nvoid f(int a, int b){ CHECK(a == b); ' + marker + '\n}';
+  attempt('#define CHECK(x) (void)(x)' + body, 1, file);
+  attempt('#define CHECK(x) ((x) ? (void)0 : abort())' + body, 0, file);
+  attempt('#define CHECK(x) do { if (!(x)) fail(); } while (0)' + body, 0, file);
+});
+
+test('REG-STRENGTH-RAW-SPLICE raw delimiters cannot be assembled across physical lines', () => {
+  const source = 'cpp/tests/raw_native.cpp', destination = 'tests/moved.test.mjs';
+  const diff = ['D', source, 'A', destination, ''].join('\0');
+  for (const newline of ['\n', '\r\n']) {
+    for (const prefix of ['', 'u8', 'u', 'U', 'L']) {
+      const before = [
+        'void g() { CHECK(true); }',
+        'const auto* s = ' + prefix + 'R"tag(', ')ta\\', 'g"', '#if 0', ')tag";',
+        'void f() { \\', 'CHECK(true);', '}',
+      ].join(newline);
+      const credits = line => collectMigratedCreditsFromDiff(diff, file => file === source
+        ? { before, after: '', patch: '@@ -1,9 +0,0 @@' }
+        : { before: '', after: 'assert.ok(true); // MIGRATED-FROM: ' + source + ':' + line, patch: '@@ -0,0 +1 @@' });
+      assert.equal(credits(8).get(source), 1, before);
+      assert.equal(credits(7).has(source), false, before);
+    }
+  }
+});
+
+test('REG-STRENGTH-RAW-DEFINE losing a check after a multiline raw token is a regression', t => {
+  const body = '\nvoid verify(bool);\nvoid f(){ CHECK(true); }';
+  const { source, put, commit, check } = migrationCase(t,
+    '#define CHECK(x) ((void)R"tag(a\\\nb)tag", verify(x))' + body, 'assert.ok(b);', 'cpp/tests/raw_define_native.cpp');
+  put(source, '#define CHECK(x) (void)(x)' + body);
+  commit('drop verification after raw string');
+  const result = check();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /eligible assertions dropped 1 -> 0/);
+});
+
+test('REG-STRENGTH-RAW-DEFINE keep every replacement suffix and subsequent physical markers', () => {
+  checkMacroCredits([
+    ['((void)u8R"tag(a\\\r\nb)tag", (void)R"(\n#if 0\n)", verify(x))', true],
+    ['((void)R"(\nverify(x)\n)", (void)(x))', false],
+    ['((void)R"(a\nb)", verify(x))', true],
+  ]);
+});
+
+test('REG-STRENGTH-UNEVALUATED sizeof and type queries never run the apparent failure path', () => {
+  checkMacroCredits([
+    ['(void)sizeof((x) || (abort(), false))', false],
+    ['(void)decltype((x) || (abort(), false)){}', false],
+    ['(void)alignof(decltype((x) || (abort(), false)))', false],
+    ['(void)((x) || (abort(), false))', true],
+    ['((void)sizeof(++a), verify(x))', true],
+  ]);
+});
+
+test('REG-STRENGTH-UNEVALUATED noexcept suppresses only its own operand', () => {
+  checkMacroCredits([
+    ['static_cast<void>(noexcept((x) || (abort(), false)))', false],
+    ['static_cast<void>((x) || (abort(), false))', true],
+    ['static_cast<void>((noexcept(verify(x)), verify(x)))', true],
+  ]);
+});
+
+test('REG-STRENGTH-DISCARD recognizes whole expansions across wrappers and nested operands', () => {
+  checkMacroCredits([
+    ['(void)x', false], ['((void)(((x) && (a != b))))', false],
+    ['do { static_cast<void>((x) || a < b); } while (0)', false],
+    ['do { (void)(x); } while (0)', false], ['(x)', false],
+    ['((a + b) * 2 >= b)', false], ['a', false], ['123', false],
+    ['assert(x)', true], ['do { if (!(x)) fail(); } while (0)', true],
+    ['((x) ? (void)0 : abort())', true], ['(void)0, verify(x)', true],
+  ]);
+});
+
+test('REG-STRENGTH-VOID-EFFECTS comma chains of discarded values have no effect', () => {
+  checkMacroCredits([
+    ['((void)(x), (void)0)', false],
+    ['do { { (void)(x); static_cast<void>(x); } } while (0)', false],
+    ['((void)(x), (void)0, (void)(x))', false],
+    ['do { (void)(x); verify(x); } while (false)', true],
+  ]);
+});
+
+test('REG-STRENGTH-VOID-EFFECTS a C-style cast preserves a conditional failure', () => {
+  checkMacroCredits([
+    ['(void)((x) || (abort(), false))', true],
+    ['(void)((x) ? 0 : throw 1)', true],
+    ['(void)((x) || ++a)', true],
+    ['(void)((x) || (a = 1))', true],
+  ]);
+});
+
+test('REG-STRENGTH-VOID-EFFECTS a static cast preserves a conditional failure', () => {
+  checkMacroCredits([
+    ['static_cast<void>((x) || (abort(), false))', true],
+    ['static_cast<void>(((void)(x), (void)0))', false],
+    ['static_cast<void>(((void)(x), verify(x)))', true],
+  ]);
+});
+
+function checkMacroCredits(cases) {
+  const destination = 'cpp/tests/wrappers_native.cpp';
+  const sources = cases.map((_, i) => 'tests/source' + i + '.test.mjs');
+  const after = cases.map(([replacement], i) => [
+    '#define CHECK(x) ' + replacement,
+    'void f' + i + '(int a, int b){ CHECK(a == b); // MIGRATED-FROM: ' + sources[i] + ':1',
+    '}', '#undef CHECK',
+  ].join('\n')).join('\n');
+  const diff = [...sources.flatMap(file => ['D', file]), 'A', destination, ''].join('\0');
+  const credits = collectMigratedCreditsFromDiff(diff, file => file === destination
+    ? { before: '', after, patch: '@@ -0,0 +1,' + after.split('\n').length + ' @@' }
+    : { before: 'assert.ok(a);', after: '', patch: '@@ -1 +0,0 @@' });
+  for (const [i, [replacement, expected]] of cases.entries()) {
+    assert.equal(credits.get(sources[i]) ?? 0, Number(expected), replacement);
+  }
+}

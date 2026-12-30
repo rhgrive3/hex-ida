@@ -699,15 +699,23 @@ export function createTypeEditPopoverController(options = {}) {
     return publishEdit(tx, nextState, onCommit, null, undoStack);
   }
 
+  // REG-IDB-HISTORY (tests/a3-type-var-edit-undo.test.mjs): emit the
+  // updated history only after a variable name write succeeds.
+  function historyResult(result, reason) {
+    const finish = res => {
+      const ok = typeof res === 'object' ? Boolean(res?.ok) : Boolean(res);
+      if (!ok) return { ok:false, reason:res?.reason || reason };
+      emit();
+      return typeof res === 'object' ? res : { ok:true };
+    };
+    return result instanceof Promise ? result.then(finish) : finish(result);
+  }
+
   function undo() {
     if (history) {
       if (!history.canUndo?.()) return { ok: false, reason: 'nothing_to_undo' };
       abortInFlight('undo-redo');
-      const res = history.undo?.();
-      const ok = typeof res === 'object' ? Boolean(res?.ok) : Boolean(res);
-      if (!ok) return { ok: false, reason: res?.reason || 'nothing_to_undo' };
-      emit();
-      return typeof res === 'object' ? res : { ok: true };
+      return historyResult(history.undo?.(), 'nothing_to_undo');
     }
     if (undoStack.length === 0) return { ok: false, reason: 'nothing_to_undo' };
     abortInFlight('undo-redo');
@@ -735,11 +743,7 @@ export function createTypeEditPopoverController(options = {}) {
     if (history) {
       if (!history.canRedo?.()) return { ok: false, reason: 'nothing_to_redo' };
       abortInFlight('undo-redo');
-      const res = history.redo?.();
-      const ok = typeof res === 'object' ? Boolean(res?.ok) : Boolean(res);
-      if (!ok) return { ok: false, reason: res?.reason || 'nothing_to_redo' };
-      emit();
-      return typeof res === 'object' ? res : { ok: true };
+      return historyResult(history.redo?.(), 'nothing_to_redo');
     }
     if (redoStack.length === 0) return { ok: false, reason: 'nothing_to_redo' };
     abortInFlight('undo-redo');

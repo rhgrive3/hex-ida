@@ -2,6 +2,8 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/phase8/render-provenance.js';
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
+import { isPseudocodeVarName } from '../decompiler/ida-style-lines.js';
+import { scanLineCodeState, objcSelectorOffsets } from '../decompiler/wasm-user-overlay.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
@@ -15,6 +17,8 @@ import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
 import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
+
+export { isPseudocodeVarName };
 
 const EMPTY = Object.freeze([]);
 
@@ -874,69 +878,52 @@ export function literalAddressFromRaw(raw) {
   try { return BigInt(cleaned); } catch { return null; }
 }
 
-// Replace whole identifiers outside string/char literals and comments.
-// `fn(ident)` returns the replacement or null to keep it.
-function mapIdentifiers(src, fn) {
-  const s = String(src ?? '');
-  let out = '';
-  let i = 0;
-  let changed = false;
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch === '"' || ch === '\'') {
-      let j = i + 1;
-      while (j < s.length && s[j] !== ch) j += s[j] === '\\' ? 2 : 1;
-      out += s.slice(i, j + 1);
-      i = j + 1;
-      continue;
-    }
-    if (ch === '/' && s[i + 1] === '/') { out += s.slice(i); break; }
-    if (ch === '/' && s[i + 1] === '*') {
-      const end = s.indexOf('*/', i + 2);
-      const j = end < 0 ? s.length : end + 2;
-      out += s.slice(i, j);
-      i = j;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
-      let j = i + 1;
-      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
-      const ident = s.slice(i, j);
-      const next = fn(ident);
-      if (next != null && next !== ident) { out += next; changed = true; } else out += ident;
-      i = j;
-      continue;
-    }
-    out += ch;
-    i++;
+// REG-LOGICAL-RENAME / REG-LEX-BINDINGS (tests/ui/ipad-comfort.test.mjs):
+// v1 /* c */ ::item is qualified, [p\nv1:v1] has one local argument,
+// and a spliced literal or // comment hides the next physical line.
+// Remove splices before lexing and retain original offsets for edits.
+function localIdentifiers(source) {
+  const splices = [];
+  let removed = 0;
+  const logical = source.replace(/(?:\\|\?\?\/)\r?\n/g, (splice, at) => {
+    splices.push({ at:at - removed, size:splice.length });
+    removed += splice.length;
+    return '';
+  });
+  const mask = new Uint8Array(logical.length);
+  const literals = logical.includes('[') ? new Uint8Array(logical.length) : null;
+  let block = false, offset = 0;
+  for (const row of logical.split('\n')) {
+    const state = scanLineCodeState(row, block, false, literals?.subarray(offset));
+    mask.set(state.mask, offset);
+    block = state.nextInBlockComment;
+    offset += row.length + 1;
   }
-  return changed ? out : s;
+  // Blanking trivia keeps selector offsets aligned with the token stream.
+  const code = logical.replace(/[\s\S]/g, (ch, i) => mask[i] ? ch : ' ');
+  // REG-QUOTED-SELECTOR (tests/ui/ipad-comfort.test.mjs): [p v1:"x"]
+  // needs an argument for selector parsing. Keep literals out of code.
+  // REG-LEX-BINDINGS: blank a preceding // note too, or 'note' makes
+  // the following [p v1:arg] look like an array subscript.
+  const selectors = literals ? objcSelectorOffsets(
+    logical.replace(/[\s\S]/g, (ch, i) => mask[i] || literals[i] ? ch : ' '), mask) : null;
+  const spans = [];
+  let member = false, spliceIndex = 0, shift = 0;
+  for (const token of code.matchAll(/([\p{ID_Continue}$]+)|::|->|\S/gu)) {
+    const i = token.index, id = token[1];
+    while (spliceIndex < splices.length && splices[spliceIndex].at <= i) shift += splices[spliceIndex++].size;
+    if (id && !member && !selectors?.has(i) && !/^\s*::/.test(code.slice(i + id.length))) {
+      // Never collapse physical rows when an identifier itself is split.
+      const split = spliceIndex < splices.length && splices[spliceIndex].at < i + id.length;
+      spans.push({ id, start:i + shift, split });
+    }
+    member = token[0] === '.' || token[0] === '->' || token[0] === '::';
+  }
+  return spans;
 }
 
-/** True when `name` is a whole identifier in `src` (outside string/char
- * literals and comments). */
 export function codeTextHasIdentifier(src, name) {
-  if (!name || !String(src ?? '').includes(name)) return false;
-  let found = false;
-  mapIdentifiers(src, (id) => { if (id === name) found = true; return null; });
-  return found;
-}
-
-// The names the decompiler's own overlay accepts for a variable
-// (wasm-user-overlay sanitizeIdentifier): a plain C identifier, not a keyword.
-const C_VAR_KEYWORDS = new Set([
-  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
-  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
-  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
-  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
-  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
-  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
-]);
-
-/** Whether `name` is a variable name the pseudo-C view can show. */
-export function isPseudocodeVarName(name) {
-  const n = String(name ?? '');
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n) && !C_VAR_KEYWORDS.has(n);
+  return !!name && localIdentifiers(String(src ?? '')).some(span => span.id === name);
 }
 
 /** Apply the user's variable names to identifiers the decompiler left
@@ -951,25 +938,34 @@ export function applyUserVarNames(lines, names) {
   const single = typeof lines === 'string';
   const list = single ? lines.split('\n') : lines;
   if (!Array.isArray(list)) return lines;
-  const idents = new Set();
-  for (const line of list) {
-    const t = typeof line === 'string' ? line : line?.text;
-    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; });
-  }
+  const texts = list.map(line => typeof line === 'string' ? line : line?.text ?? '');
+  const spans = localIdentifiers(texts.join('\n'));
+  const idents = new Set(spans.map(span => span.id));
+  const split = new Set(spans.filter(span => span.split).map(span => span.id));
   const apply = new Map();
   for (const [from, to] of names) {
-    if (!from || !to || from === to || !idents.has(from)) continue;
+    // REG-SPLIT-IDENT (tests/ui/ipad-comfort.test.mjs): v\\\n1 followed
+    // by v1 must keep both spellings to avoid a partially renamed local.
+    if (!isPseudocodeVarName(from) || split.has(from) || !to || from === to || !idents.has(from)) continue;
     if (!isPseudocodeVarName(to) || idents.has(to)) continue;
     idents.add(to);
     apply.set(from, to);
   }
   if (apply.size === 0) return lines;
-  const rename = (id) => apply.get(id) ?? null;
-  const out = list.map((line) => {
-    if (typeof line === 'string') return mapIdentifiers(line, rename);
-    if (!line || typeof line !== 'object' || !line.text) return line;
-    const next = mapIdentifiers(line.text, rename);
-    return next === line.text ? line : { ...line, text: next };
+  let base = 0, cursor = 0;
+  const out = list.map((line, index) => {
+    const text = texts[index];
+    let next = '', from = 0;
+    while (cursor < spans.length && spans[cursor].start < base + text.length) {
+      const { start, id } = spans[cursor++];
+      if (!apply.has(id)) continue;
+      next += text.slice(from, start - base) + apply.get(id);
+      from = start - base + id.length;
+    }
+    base += text.length + 1;
+    if (!from) return line;
+    next += text.slice(from);
+    return typeof line === 'string' ? next : { ...line, text:next };
   });
   return single ? out.join('\n') : out;
 }
@@ -1149,6 +1145,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (current.state !== 'ready') show(current);
       else showHistory(offset);
     };
+    // REG-HISTORY-COLON (tests/phase8/provenance/navigation.test.mjs):
+    // adding zero with one shared source leaves no elided references.
+    // Omit empty labels rather than printing "Elided expression origins: ".
+    const historyLine = (label, refs) => refs.length ? label + refs.join(', ') + '\n' : '';
     const showHistory = offset => {
       history.replaceChildren();
       for (const record of recordsWithHistory.slice(offset, offset + 16)) {
@@ -1156,7 +1156,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         item.append(h('summary', 'ui-hint', `${record.rule} (${record.proof})`));
         if (record.suppressedRender) {
           item.append(h('p', 'ui-hint', text('初期表示で省略: ', 'Omitted during initial rendering: ') + record.suppressedRender.reason));
-          item.append(h('pre', 'mono', text('元の命令: ', 'Original instructions: ') + record.origin.ir.join(', ') + '\n'
+          item.append(h('pre', 'mono', historyLine(text('元の命令: ', 'Original instructions: '), record.origin.ir)
             + text('対応する変換前のC行はありません。意味上の削除や等価性の証明ではありません。',
               'No pre-transform C line exists. This is not proof of semantic deletion or equivalence.')));
           history.append(item);
@@ -1172,9 +1172,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
             + (record.removedRefs?.length ? '' : text(' — 対応未確定', ' — binding unresolved'))));
         }
         item.append(h('pre', 'mono',
-          text('変換前: ', 'Consumed: ') + origins.consumedRefs.join(', ') + '\n'
-          + text('変換後: ', 'Produced: ') + origins.producedRefs.join(', ') + '\n'
-          + text('式の出典から除去: ', 'Elided expression origins: ') + origins.elidedRefs.join(', ') + '\n'
+          historyLine(text('変換前: ', 'Consumed: '), origins.consumedRefs)
+          + historyLine(text('変換後: ', 'Produced: '), origins.producedRefs)
+          + historyLine(text('式の出典から除去: ', 'Elided expression origins: '), origins.elidedRefs)
           + (record.renderedBinding === 'producer-bound'
             ? text('この式を使う表示行に対応しています。IRの削除を意味しません。',
               'Bound to the rendered consumer of this expression. This does not mean canonical IR was deleted.')
@@ -1666,10 +1666,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
     /* The lines on screen, folded preamble included (those rows are plain
        text, without per-name tokens), for the rename clash check. */
     let shownLines = [];
-    identifierCheckers.set(code, (name) => shownLines.some((line) => {
-      const lineText = typeof line === 'string' ? line : line?.text;
-      return typeof lineText === 'string' && codeTextHasIdentifier(lineText, name);
-    }));
+    // REG-RENAME-LEX: run the clash check across lines too, so a note
+    // containing score cannot block renaming v1 to score in the editor.
+    identifierCheckers.set(code, name => codeTextHasIdentifier(
+      shownLines.map(line => typeof line === 'string' ? line : line?.text).join('\n'), name));
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,
@@ -1865,6 +1865,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
+      const REVEAL_LINES_BELOW = 80;
       // One set of highlight callbacks for the whole view, not one per line.
       const highlightOpts = {
         isSig: false,
@@ -1906,8 +1907,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const jumpToFirst = () => {
         if (renderEpoch !== renderSeq || options.signal?.aborted || !highlights?.indices.length) return;
         if (highlights.indices[0] < activePrelude && !preludeShown) togglePrelude();
-        if (firstMatch) scrollRowIntoView(firstMatch);
+        if (firstMatch) revealMatch();
         else jumpPending = true;
+      };
+      // Choosing the line also shows its instructions in the assembly beside it.
+      const revealMatch = () => {
+        scrollRowIntoView(firstMatch);
+        void rowSelectors.get(firstMatch)?.();
       };
       const highlights = options.prepareLineHighlights?.(activeLines.map((line, i) => {
         const note = notesOn && i >= activePrelude && line && typeof line === 'object' ? noteFor(line) : null;
@@ -1933,11 +1939,26 @@ export function createDecompilerProvenanceView(query, options = {}) {
         preludeAnchor = document.createTextNode('');
         code.append(preludeAnchor);
       }
+      // #10273 (large-function-view.browser): a 13,546-line result
+      // exceeded 60 s in layout. Offscreen groups can skip layout, but
+      // CSS counters do not cross their containment boundaries. Number
+      // rows once, including folded declarations and excluding the prelude.
+      let bodyNumber = 0;
+      const numberRow = (node) => {
+        if (digits > 3) node.setAttribute('data-display-line', String(++bodyNumber));
+        return node;
+      };
+      if (digits > 3 && fnComment && signature < 0) {
+        code.prepend(numberRow(makeCommentRow()));
+        commentInserted = true;
+      }
       const renderChunk = (startIdx, endIdx, late = false) => {
         const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
           ? document.createDocumentFragment()
           : null;
-        const container = frag || code;
+        const group = canDefer && !late && digits > 3 && startIdx >= activePrelude
+          ? h('span', 'ui-code-chunk') : null;
+        const container = group || frag || code;
         const foldState = late ? preludeCommentState : commentState;
         for (let index = startIdx; index < endIdx; index++) {
         const rawLine = activeLines[index];
@@ -1953,7 +1974,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (isSig) {
           rowClasses.push('is-sig');
           if (fnComment && !commentInserted) {
-            container.append(makeCommentRow());
+            container.append(numberRow(makeCommentRow()));
             commentInserted = true;
           }
         }
@@ -1965,9 +1986,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (index === returnOnlyEnd) {
           const note = h('span', 'ui-pseudocode-line is-body-note');
           note.append(h('span', 'tok-cmt', '    // ' + text('この関数は何もせずに戻ります（ret のみ）', 'This function does nothing and returns (ret only)')), h('span', null, '\n'));
-          container.append(note);
+          container.append(numberRow(note));
         }
         const row = h('span', rowClasses.join(' '));
+        if (index >= activePrelude) numberRow(row);
         if (isSig) row.setAttribute('data-certainty', uncertainty.uncertainReturn || uncertainty.fallback ? 'unknown' : 'inferred');
         if (matchIndices?.has(index)) {
           highlights.apply(row, index);
@@ -2062,6 +2084,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (appendFolded) appendFolded(container, index, row);
         else container.append(row);
       }
+        if (group && group.childElementCount) {
+          group.style.setProperty('--chunk-rows', String(group.childElementCount));
+          frag.append(group);
+        }
         if (frag) {
           if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
           else code.append(frag);
@@ -2069,6 +2095,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (jumpPending && firstMatch) {
           jumpPending = false;
           scrollRowIntoView(firstMatch);
+          // Selecting can render further rows: wait until this chunk is counted.
+          queueMicrotask(() => { if (renderEpoch === renderSeq && !options.signal?.aborted) void rowSelectors.get(firstMatch)?.(); });
         }
         tokenHighlight?.refresh?.();
       };
@@ -2124,8 +2152,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (pos < activePrelude && pos > maxPreludePos) maxPreludePos = pos;
         }
         if (maxPreludePos >= preludeNext) renderPreludeThrough(maxPreludePos + 1);
-        if (maxPos >= nextIdx) {
-          const targetEnd = Math.min(activeLines.length, maxPos + 1);
+        if (maxPos >= 0 && nextIdx < activeLines.length && maxPos + REVEAL_LINES_BELOW >= nextIdx) {
+          // REG-REVEAL-CENTRE (tests/ui/decompiler-provenance-initial-jump.test.mjs): with
+          // nothing below the line yet, it could only be scrolled to the last
+          // row of the pane, and the goal banner pushed it out of sight.
+          const targetEnd = Math.min(activeLines.length, maxPos + 1 + REVEAL_LINES_BELOW);
           renderChunk(nextIdx, targetEnd);
           nextIdx = targetEnd;
         }
@@ -2145,7 +2176,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         setTimeout(pump, 0);
       }
       if (fnComment && !commentInserted) {
-        code.prepend(makeCommentRow());
+        code.prepend(numberRow(makeCommentRow()));
         commentInserted = true;
       }
       // Rebind Find after the synchronous slice and once after the last

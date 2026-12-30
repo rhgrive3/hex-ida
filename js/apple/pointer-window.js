@@ -19,7 +19,7 @@ const MAX_WINDOWS = 256;
  * @param {{
  *   read: (address: bigint, length: number) => Promise<Uint8Array | null>,
  *   resolveMany: (request: { addresses: BigUint64Array, raws: BigUint64Array }) =>
- *     Promise<{ resolved: Uint8Array, targets: BigUint64Array, imports?: [number, string][] } | null>,
+ *     Promise<{ resolved: Uint8Array, targets: BigUint64Array, imports?: [number, string][], complete?: boolean, partial?: boolean, truncated?: boolean } | null>,
  *   resolveOne: (raw: bigint, context: any) => Promise<any>,
  *   importOne?: (raw: bigint, context: any) => Promise<string | null>,
  *   boundsOf?: (address: bigint) => { start: bigint, end: bigint } | null,
@@ -27,7 +27,7 @@ const MAX_WINDOWS = 256;
  * }} io
  */
 export function createPointerWindowResolver({ read, resolveMany, resolveOne, importOne = async () => null, boundsOf = () => null, pointerBytes = 8 }) {
-  /** @type {Map<bigint, Promise<Map<bigint, { raw: bigint, target: bigint | null, name: string | null | undefined }> | null>>} */
+  /** @type {Map<bigint, ReturnType<typeof load>>} */
   const windows = new Map();
 
   // Only a cancellation ends the build. Any other failure says nothing about
@@ -51,8 +51,16 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
     const reply = await resolveMany({ addresses:BigUint64Array.from(addresses), raws:BigUint64Array.from(raws) }).catch(unlessCancelled);
     if (!reply || reply.resolved?.length !== raws.length || reply.targets?.length !== raws.length) return null;
     const names = reply.imports ? new Map(reply.imports) : null;
-    return new Map(addresses.map((address, i) =>
-      [address, { raw:raws[i], target:reply.resolved[i] ? reply.targets[i] : null, name:names ? names.get(i) ?? null : undefined }]));
+    const complete = reply.complete !== false && !reply.partial && !reply.truncated;
+    const rows = new Map();
+    for (let i = 0; i < addresses.length; i++) {
+      // REG-T3-WINDOW (tests/swift-pointer-window.test.mjs): a cut chain
+      // gives no negative answer for an unresolved target or import.
+      if (!complete && !reply.resolved[i] && !names?.has(i)) continue;
+      rows.set(addresses[i], { raw:raws[i], target:reply.resolved[i] ? reply.targets[i] : null,
+        name:names ? names.get(i) ?? null : undefined });
+    }
+    return { rows, complete };
   }
 
   // The block's answer for this storage word, or null when it has none.
@@ -72,9 +80,11 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
     if (!pending) {
       pending = load(base, Number(end - base));
       windows.set(base, pending);
+      const forget = () => { if (windows.get(base) === pending) windows.delete(base); };
+      pending.then(result => { if (!result?.complete) forget(); }, forget);
       if (windows.size > MAX_WINDOWS) windows.delete(windows.keys().next().value);
     }
-    const row = (await pending)?.get(address);
+    const row = (await pending)?.rows.get(address);
     // Patched or relocated input: answer for the word the caller really read.
     return row && row.raw === rawValue ? row : null;
   }

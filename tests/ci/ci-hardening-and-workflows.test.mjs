@@ -949,3 +949,65 @@ test('REG-CI-REUSE rejects missing or changed WASM before installing either file
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// #10273: main run 52825188963 loaded a pre-auto_fusion engine and compared
+// a new loader to yesterday's train. Only use the exact push's sync output.
+test('main check inputs require successful same-repository main push and intact artifacts', async () => {
+  const { selectProducer, installProjection } = await import('../../tools/ci/main-projection.mjs');
+  const { projectionMetadata } = await import('../../tools/validation/generated-train.mjs');
+  const repo = 'example/project';
+  const run = { id: 123, run_attempt: 1, event:'push', head_branch:'main', head_sha:SHA,
+    path:'.github/workflows/generated-userscript-main-sync.yml', head_repository:{full_name:repo},
+    repository:{full_name:repo}, status:'completed', conclusion:'success' };
+  assert.equal(selectProducer([run], repo, SHA)?.id, 123);
+  for (const override of [{head_sha:'b'.repeat(40)}, {head_branch:'other'}, {event:'pull_request'},
+    {event:'workflow_dispatch'}, {path:'wrong.yml'}, {head_repository:{full_name:'fork/project'}},
+    {repository:{full_name:'other/project'}}, {conclusion:'failure'}, {status:'in_progress'}]) {
+    assert.equal(selectProducer([{...run,...override}], repo, SHA), undefined);
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'main-projection-'));
+  const source = path.join(tmp, 'inputs'), dest = path.join(tmp, 'dest');
+  try {
+    const trainProjection = projectionMetadata();
+    const read = file => fs.readFileSync(new URL('../../.github/' + file, import.meta.url), 'utf8');
+    const sync = read('workflows/generated-userscript-main-sync.yml');
+    const upload = sync.split('      - name: Upload main check inputs')[1].split('      - name:')[0];
+    assert.match(upload, /if: github.event_name == 'push' && steps.plan.outputs.build == 'true'/);
+    assert.ok(upload.includes('name: main-inputs-${{ github.sha }}'));
+    for (const file of ['MANIFEST.json', ...Object.keys(trainProjection.artifactBlobs)]) {
+      assert.ok(upload.includes('            '+file+'\n'), file);
+    }
+    assert.match(read('workflows/invariant-gates.yml'), /if: github.event_name == 'push' && matrix.prepareGenerated == 'true'[\s\S]+?run: node tools\/ci\/main-projection.mjs/);
+    assert.match(read('actions/registry-full/action.yml'), /node tools\/ci\/main-projection.mjs --wasm-only[\s\S]+?steps.main-wasm.outputs.ready != 'true'/);
+    const files = Object.keys(trainProjection.artifactBlobs);
+    for (const file of files) {
+      for (const dir of [source, dest]) fs.mkdirSync(path.dirname(path.join(dir,file)),{recursive:true});
+      fs.copyFileSync(file, path.join(source,file));
+    }
+    const manifest = (baseCommit = SHA.slice(0,12)) => fs.writeFileSync(path.join(source,'MANIFEST.json'),
+      JSON.stringify({baseCommit,trainProjection}));
+    manifest('bad');
+    assert.throws(() => installProjection(source, dest, SHA), /identity/);
+    manifest();
+    fs.writeFileSync(path.join(source,files.at(-1)), 'corrupt');
+    assert.throws(() => installProjection(source, dest, SHA), /blob/);
+    assert.ok(!fs.existsSync(path.join(dest,files[0])));
+    fs.copyFileSync(files.at(-1), path.join(source, files.at(-1)));
+    installProjection(source, dest, SHA, true);
+    assert.ok(fs.existsSync(path.join(dest,'wasm/hex_engine.wasm')));
+    assert.ok(!fs.existsSync(path.join(dest,'userscript/hex.user.template.js')));
+    installProjection(source, dest, SHA);
+    for (const file of files) assert.deepEqual(fs.readFileSync(path.join(dest,file)),fs.readFileSync(file));
+  } finally {
+    fs.rmSync(tmp,{recursive:true, force:true});
+  }
+});
+
+test('#10273: both native jobs bound package downloads as well as index requests', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/cpp-native-tests.yml', import.meta.url), 'utf8');
+  const setup = workflow.split('run: &native_setup |')[1]?.split('\n\n')[0] ?? '';
+  assert.match(workflow, /run: \*native_setup/);
+  assert.match(setup, /transport=\(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30\)/);
+  for (const phase of ['update','install']) assert.ok(setup.includes('sudo apt-get "${transport[@]}" '+phase));
+  assert.equal(spawnSync('bash',['-n'],{ input:setup }).status,0);
+});

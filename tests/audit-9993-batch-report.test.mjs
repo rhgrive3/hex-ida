@@ -79,7 +79,12 @@ test('187 a runtime trap retires the cached engine; allocation refusal does not'
   assert.equal(getHexEngineExports({ _engine: 'wasm' }).hex_engine_version(), 0x00010000);
   fixture('oom').run([{}]);
   assert.equal(getHexEngineStatus().ready, true);
-  fixture(new WebAssembly.RuntimeError('trap')).run([{}]);
+  // Exercise a trap on the cached memory itself. An independently
+  // injected verifier owns different memory and must leave this one live.
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const wasmExports = { ...shared, hex_verify_field_access_batch() { throw new WebAssembly.RuntimeError('trap'); } };
+  const batch = verifyFieldAccessBatch([{}], null, null, { wasmExports, engine: 'wasm' });
+  assert.equal(batch.detail, 'wasm-exception');
   assert.equal(getHexEngineStatus().ready, false);
 });
 
@@ -162,4 +167,192 @@ test('REG-WASM-TRAP-STACK-CLEANUP: stack exhaustion inside the field verifier re
   assert.deepEqual(calls, [1]);
   assert.equal(resets, 1);
   assert.deepEqual(result.results.map(r => r.engine), ['none', 'none', 'none']);
+});
+
+test('REG-WASM-FIELD-OWNER: delayed field-verifier reports cannot retire the replacement', async t => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { invalidateHexEngineInstanceOnTrap } = await import('../js/core/hex-engine-wasm.js');
+  const { recordFallback, getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const first = getHexEngineExports({ _engine: 'wasm' });
+  const trap = new WebAssembly.RuntimeError('field verifier');
+  let replacement;
+  const wasmExports = { ...first, hex_verify_field_access_batch() {
+    invalidateHexEngineInstanceOnTrap();
+    replacement = getHexEngineExports({ _engine: 'wasm' });
+    throw trap;
+  } };
+  const batch = verifyFieldAccessBatch([{}], null, null, { wasmExports, engine: 'wasm' });
+  assert.equal(batch.detail, 'wasm-exception');
+  assert.ok(replacement && replacement !== first);
+  recordFallback('test:delayed_field', trap);
+  assert.equal(getFallbackCount('test:delayed_field'), 1);
+  assert.equal(isRetiredEngine(replacement), false);
+  assert.ok(getHexEngineExports({ _engine: 'wasm' }) === replacement);
+  recordFallback('test:independent_trap', new WebAssembly.RuntimeError('new trap'));
+  assert.equal(isRetiredEngine(replacement), true, 'a distinct failure on the replacement still retires it');
+});
+
+test('REG-WASM-FIELD-OWNER: an injected verifier only retires its own memory', async t => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const { options, run, calls } = fixture(new WebAssembly.RuntimeError('independent'));
+  assert.equal(run([{}]).detail, 'wasm-exception');
+  assert.equal(isRetiredEngine(options.wasmExports), true);
+  assert.equal(run([{}]).engine, 'none');
+  assert.deepEqual(calls, [1]);
+  assert.ok(getHexEngineExports({ _engine: 'wasm' }) === shared);
+});
+
+test('REG-WASM-FIELD-OWNER: a scratch teardown trap blocks the next field chunk', () => {
+  const { options, calls, run } = fixture(1);
+  const ex = options.wasmExports;
+  ex.memory.buffer = new ArrayBuffer(2 * 1024 * 1024);
+  let resets = 0;
+  ex.hex_engine_scratch_reset = () => {
+    if (++resets === 2) throw new WebAssembly.RuntimeError('teardown');
+  };
+  const task = { bytes: new Uint8Array(700 * 1024) };
+  const batch = run([task, task]);
+  assert.deepEqual(calls, [1]);
+  assert.equal(resets, 2);
+  assert.deepEqual(batch.results.map(r => r.engine), ['wasm', 'none']);
+});
+
+test('REG-WASM-VERIFIER-ABI: a trapping ABI probe retires its memory before a second batch', async t => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const before = getFallbackCount('field_access_verifier:init_error');
+  let calls = 0;
+  const wasmExports = { ...shared, hex_field_verifier_abi_version() {
+    ++calls;
+    throw new WebAssembly.RuntimeError('ABI query trap');
+  } };
+  const run = () => verifyFieldAccessBatch([{}], null, null, { wasmExports, engine: 'wasm' });
+  const first = run();
+  assert.equal(first.detail, 'init-error');
+  assert.equal(first.engine, 'none');
+  assert.equal(calls, 1);
+  const second = run();
+  assert.equal(second.engine, 'none');
+  assert.equal(second.detail, 'exports-missing');
+  assert.equal(calls, 1);
+  assert.equal(getFallbackCount('field_access_verifier:init_error'), before + 1);
+  assert.equal(isRetiredEngine(wasmExports), true);
+  assert.equal(isRetiredEngine(shared), true);
+  assert.equal(getHexEngineStatus().ready, false);
+  const replacement = getHexEngineExports({ _engine: 'wasm' });
+  assert.ok(replacement && replacement !== shared);
+});
+
+test('REG-WASM-VERIFIER-MEMORY: a fresh getter wrapper over retired memory never probes or runs', async t => {
+  const { invalidateHexEngineInstanceOnTrap } = await import('../js/core/hex-engine-wasm.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const memory = shared.memory;
+  invalidateHexEngineInstanceOnTrap();
+  const { options, calls, run } = fixture(1);
+  let getters = 0, probes = 0;
+  Object.defineProperty(options.wasmExports, 'memory', { get() { ++getters; return memory; } });
+  options.wasmExports.hex_field_verifier_abi_version = () => { ++probes; return 1; };
+  const batch = run([{}]);
+  assert.equal(batch.detail, 'exports-missing');
+  assert.equal(batch.engine, 'none');
+  assert.equal(getters, 1);
+  assert.equal(probes, 0);
+  assert.deepEqual(calls, []);
+});
+
+test('REG-WASM-VERIFIER-MEMORY: a live getter is resolved once across ABI, batch and output reads', () => {
+  const { options, run, calls } = fixture(1);
+  const memory = options.wasmExports.memory;
+  let getters = 0;
+  Object.defineProperty(options.wasmExports, 'memory', { get() {
+    if (++getters > 1) throw new Error('memory read twice');
+    return memory;
+  } });
+  assert.equal(run([{}]).engine, 'wasm');
+  assert.deepEqual(calls, [1]);
+  assert.equal(getters, 1);
+});
+
+test('REG-WASM-VERIFIER-MEMORY: a throwing memory getter cannot be re-read during trap handling', () => {
+  const { options, run, calls } = fixture(1);
+  let getters = 0;
+  Object.defineProperty(options.wasmExports, 'memory', { get() {
+    ++getters;
+    throw new WebAssembly.RuntimeError('unavailable memory');
+  } });
+  assert.equal(run([{}]).engine, 'none');
+  assert.deepEqual(calls, []);
+  assert.equal(getters, 1);
+});
+
+test('REG-WASM-VERIFIER-MEMORY: an ABI trap retires the single resolved getter value', async () => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { options, run, calls } = fixture(1);
+  const memory = options.wasmExports.memory;
+  let getters = 0;
+  Object.defineProperty(options.wasmExports, 'memory', { get() {
+    if (++getters > 1) throw new Error('stale getter');
+    return memory;
+  } });
+  options.wasmExports.hex_field_verifier_abi_version = () => { throw new WebAssembly.RuntimeError('ABI trap'); };
+  assert.equal(run([{}]).detail, 'init-error');
+  assert.ok(isRetiredEngine({ memory }));
+  assert.equal(run([{}]).detail, 'exports-missing');
+  assert.equal(getters, 1);
+  assert.deepEqual(calls, []);
+});
+
+test('REG-WASM-VERIFIER-MEMORY: retirement during allocation blocks batch, writes and cleanup', async () => {
+  const { retireEngine } = await import('../js/core/wasm-scratch.js');
+  const { options, run, calls } = fixture(1);
+  const ex = options.wasmExports;
+  const memory = ex.memory;
+  Object.defineProperty(ex, 'memory', { get() { return memory; } });
+  const alloc = ex.hex_engine_scratch_alloc;
+  let resets = 0, allocations = 0;
+  ex.hex_engine_scratch_reset = () => { ++resets; };
+  ex.hex_engine_scratch_alloc = n => {
+    ++allocations;
+    retireEngine({ memory });
+    return alloc(n);
+  };
+  assert.equal(run([{ bytes: Uint8Array.of(0xaa) }]).engine, 'none');
+  assert.equal(allocations, 1);
+  assert.equal(new Uint8Array(memory.buffer)[8], 0);
+  assert.deepEqual(calls, []);
+  assert.equal(resets, 1);
+});
+
+test('REG-WASM-ABI-LOOKUP: a getter retiring verifier memory cannot hand out a callable ABI probe', async t => {
+  const { invalidateHexEngineInstanceOnTrap } = await import('../js/core/hex-engine-wasm.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const memory = getHexEngineExports({ _engine: 'wasm' }).memory;
+  let reads = 0, lookups = 0, calls = 0, allocations = 0, resets = 0;
+  const wasmExports = {
+    get memory() { ++reads; return memory; },
+    get hex_field_verifier_abi_version() {
+      ++lookups;
+      invalidateHexEngineInstanceOnTrap();
+      return () => { ++calls; return 1; };
+    },
+    hex_engine_scratch_alloc() { ++allocations; return 8; },
+    hex_engine_scratch_reset() { ++resets; },
+    hex_verify_field_access_batch() { ++calls; return 1; },
+  };
+  const result = verifyFieldAccessBatch([{ bytes: new Uint8Array(4) }], null, null,
+    { autoWasm: true, _engine: 'wasm', wasmExports });
+  assert.equal(calls, 0);
+  assert.deepEqual([reads, lookups, allocations, resets], [1, 1, 0, 0]);
+  assert.equal(result.detail, 'exports-missing');
 });
