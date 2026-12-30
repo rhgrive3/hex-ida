@@ -474,6 +474,10 @@ export function applyWorkspaceProject(app, project){
           vars:previous.vars,
           structs:previous.structs,
         },{replaceVars,save:false});
+        // REG-VAR-ROLLBACK (tests/workspace-resilience.test.mjs): after a
+        // failed save, the trusted snapshot must retain even "4096:a1" →
+        // "delete", which a new import correctly rejects.
+        if(replaceVars)restoreMaps(notes.vars, previous.vars);
       }catch{
         restoreMaps(notes.names, previous.names);
         restoreMaps(notes.comments, previous.comments);

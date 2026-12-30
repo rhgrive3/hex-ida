@@ -1529,6 +1529,8 @@ export class NoteStore {
     }
     if (replaceVars) {
       for (const [k, v] of iterEntries(vars)) {
+        // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // a bulk replacement must reject "delete" just like a new edit.
         if (isPseudocodeVarName(v)) this.vars.set(String(k), v);
       }
     }
@@ -1624,14 +1626,20 @@ export class NoteStore {
 
   varName(func, k) { return this.vars.get(key(func) + ':' + k) || null; }
 
-  setVarName(func, k, name, { save = true } = {}) {
+  setVarName(func, k, name, { save = true, fromHistory = false } = {}) {
     const kk = key(func) + ':' + k;
     if (!key(func)) return this._saveFailure('INVALID_KEY');
-    const clean = cleanName(name);
+    // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): undoing
+    // "delete" → "fixed" restores the saved spelling verbatim, including
+    // aliases predating the editor's validation rules.
+    const clean = fromHistory ? name : cleanName(name);
     // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
-    // reject 'delete' before touching the prior value. Empty edits still
-    // remove legacy aliases, including invalid ones read from local storage.
-    if (clean && !isPseudocodeVarName(clean)) return this._saveFailure('INVALID_VAR_NAME');
+    // reject a new "delete" edit without touching the previous spelling.
+    if (!fromHistory && clean && !isPseudocodeVarName(clean)) return this._saveFailure('INVALID_VAR_NAME');
+    const prior = this.vars.get(kk);
+    const dirtyKey = 'vars:' + kk;
+    const previousDelta = this._localDirty.get(dirtyKey);
+    const wasDirty = this.dirty;
     if (clean) this.vars.set(kk, clean);
     else this.vars.delete(kk);
     const meta = this._markLocalDirty('vars', kk, clean || null);
@@ -1641,6 +1649,16 @@ export class NoteStore {
       return true;
     }
     const ok = this._persistDelta('vars', kk, clean || null, meta);
+    // REG-VAR-HISTORY: a failed Undo must leave "fixed" and any pending
+    // delta intact, so the caller can retry the same history entry.
+    if (!ok && fromHistory) {
+      if (prior === undefined) this.vars.delete(kk);
+      else this.vars.set(kk, prior);
+      if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
+      else this._localDirty.delete(dirtyKey);
+      this.dirty = wasDirty;
+      return false;
+    }
     this._notifyChange('var', { key: kk, value: clean || null });
     return ok;
   }
@@ -1791,6 +1809,8 @@ export class NoteStore {
       for (const [k, v] of Object.entries(vars)) {
         if (typeof v !== 'string') continue;
         const clean = cleanName(v);
+        // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // importing "delete" must leave the prior valid alias unchanged.
         if (!isPseudocodeVarName(clean)) continue;
         this.vars.set(k, clean);
         this._markLocalDirty('vars', k, clean);

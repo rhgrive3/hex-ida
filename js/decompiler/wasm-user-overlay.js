@@ -91,6 +91,12 @@ function sanitizeIdentifier(raw) {
   return isPseudocodeVarName(trimmed) ? trimmed : null;
 }
 
+// REG-ALIAS-CAP (tests/decompiler/decompile-engine-field.test.mjs):
+// 128 ASCII bytes overflow the native primary symbol (including NUL).
+// Call targets have a separate 512-byte field. Never truncate a name into
+// another symbol. The accepted symbol grammar is entirely ASCII.
+const PRIMARY_NAME_BYTES = 127;
+const CALL_NAME_BYTES = 511;
 const VALID_OBJC_METHOD_RE = /^[-+]\[[A-Za-z_$][A-Za-z0-9_$.]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?[ \t]+(?:[A-Za-z_$][A-Za-z0-9_$]*|(?:[A-Za-z_$][A-Za-z0-9_$]*:)+)\]$/;
 const TEMPLATE_TYPE = /^(?:bool|char|short|int|long|float|double|void|signed|unsigned|wchar_t|char8_t|char16_t|char32_t)$/;
 
@@ -115,7 +121,13 @@ function sanitizeCxxSymbolName(raw) {
       if (destructor) return depth === 0 && at === name.length;
       if (name[at] === '<') {
         at++;
-        if (!qualified(depth + 1) || name[at] !== '>') return false;
+        // REG-INTEGER-TEMPLATE (tests/decompiler/decompile-engine-field.test.mjs):
+        // Buffer<16>::size is valid. Consume digits only in the argument
+        // position, so Buffer<16bad> and Buffer<16 remain invalid.
+        if (/[0-9]/.test(name[at])) {
+          while (at < name.length && /[0-9]/.test(name[at])) at++;
+        } else if (!qualified(depth + 1)) return false;
+        if (name[at] !== '>') return false;
         at++;
       }
       if (!name.startsWith('::', at)) return true;
@@ -300,7 +312,7 @@ export function nativeOverlayOptions(options, addr) {
     if (values==null) return values;
     const result=new Map();
     for (const [key,value] of iterateKeyValue(values)) {
-      const va=address(key), text=clean(value);
+      const va=address(key), text=clean(value, va);
       if (va!=null && text) result.set(va,text);
     }
     return result;
@@ -318,8 +330,12 @@ export function nativeOverlayOptions(options, addr) {
     }
     return new Map([...all,...specific]);
   };
+  const nativeName = (raw, va) => {
+    const name = sanitizeSymbolName(raw);
+    return name && name.length <= (va === addr ? PRIMARY_NAME_BYTES : CALL_NAME_BYTES) ? name : null;
+  };
   const wire={
-    names:addressed(notes.names,sanitizeSymbolName),comments:addressed(notes.comments,nativeComment),
+    names:addressed(notes.names,nativeName),comments:addressed(notes.comments,nativeComment),
     structs:notes.structs,
     types:scoped(notes.types,sanitizeTypeString),vars:scoped(notes.vars,sanitizeIdentifier),
   };
@@ -627,9 +643,12 @@ export function displayAliases(opts, model) {
   const aliases = new Map();
   const remaining = new Map(names);
   for (const [key, alias] of names) {
-    if (!/[^\x00-\x7F]/.test(alias)) continue;
+    // REG-ALIAS-CAP: display the full 128-byte saved label over the
+    // original declaration, just as for a Unicode display-only name.
+    if (typeof alias !== 'string' || (alias.length <= PRIMARY_NAME_BYTES && !/[^\x00-\x7F]/.test(alias))) continue;
     const addr = toBigIntSafe(key);
     if (addr == null) continue;
+    if (addr !== toBigIntSafe(opts.addr) && alias.length <= CALL_NAME_BYTES && !/[^\x00-\x7F]/.test(alias)) continue;
     aliases.set(String(addr), alias);
     remaining.delete(key);
   }

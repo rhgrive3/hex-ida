@@ -86,16 +86,24 @@ function pageStatus(previous, current) {
 // REG-CLAIM-PREFIX / REG-STRING-PREFIX (tests/partial-reason.test.mjs):
 // a continuation cannot reduce a known total from 3 to 2 or replace the
 // first page with rows from the wrong offset. Legacy claims omit counts.
-function validPage(page, offset, limit, count, previousTotal, legacy = false) {
-  if (!page || !Object.hasOwn(page, 'next') || count > limit) return false;
-  const matches = (field, expected) => field === expected || (legacy && field === undefined);
+// REG-PAGE-IDENTITY (tests/partial-reason.test.mjs): offset 99 cannot
+// supply the first row at offset 0. A missing envelope or broken next
+// cursor alone still permits standalone observations (#4864 and #5079).
+function consistentRows(page, offset, limit, count) {
+  if (page == null) return true;
+  const matches = (field, expected) => field === undefined || field === expected;
   if (!matches(page.offset, offset) || !matches(page.limit, limit) || !matches(page.returned, count)) return false;
   const end = offset + count;
-  const total = page.total ?? previousTotal;
-  if (page.total === undefined && !legacy) return false;
+  return page.total == null || (Number.isSafeInteger(page.total) &&
+    (page.next === null ? page.total === end : page.total >= end));
+}
+
+function validPage(page, offset, limit, count, previousTotal, legacy = false) {
+  if (!page || !Object.hasOwn(page, 'next') || !consistentRows(page, offset, limit, count)) return false;
+  if (!legacy && [page.offset, page.limit, page.returned, page.total].includes(undefined)) return false;
   if (previousTotal != null && page.total !== previousTotal) return false;
-  if (total != null && (!Number.isSafeInteger(total) || (page.next === null ? total !== end : total <= end))) return false;
-  return page.next === null || (count > 0 && page.next === end);
+  const end = offset + count;
+  return page.next === null || (count > 0 && page.next === end && (page.total == null || page.total > end));
 }
 
 function validRows(rows, limit) {
@@ -140,7 +148,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
       // can stand alone without a cursor. Never extend a verified prefix.
       if (!offset) {
         status = result?.status;
-        if (usable) value.push(...rows);
+        if (usable && consistentRows(page, offset, CLAIM_PAGE_SIZE, rows.length)) value.push(...rows);
       }
       return finish();
     }
@@ -201,12 +209,23 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     // A missing response must leave the old one-row page intact.
     const usable = validRows(rows, STRING_PAGE_SIZE);
     const matched = result?.status?.matchedCount;
-    if (!usable || !validPage(page, offset, STRING_PAGE_SIZE, rows.length, offset ? lastPage?.total : null) ||
-        (matched != null && (!Number.isSafeInteger(matched) || matched < offset + rows.length ||
-          (page.total != null && matched !== page.total)))) {
-      // #5079 permits standalone first-page rows even without usable paging.
-      if (!lastPage && usable) value.push(...rows);
+    const consistentCount = usable && (matched == null || (Number.isSafeInteger(matched) &&
+      matched >= offset + rows.length && (page?.total == null || matched === page.total)));
+    if (!consistentCount || !validPage(page, offset, STRING_PAGE_SIZE, rows.length, offset ? lastPage?.total : null)) {
+      if (!lastPage && consistentCount && consistentRows(page, offset, STRING_PAGE_SIZE, rows.length)) value.push(...rows);
       return partial();
+    }
+    // REG-CURSOR-ORDER (tests/partial-reason.test.mjs): alternating
+    // (byte, accepted) = (1,1) and (2,0) must stop before replacing (1,1).
+    // Only moving to a new region allows either local coordinate to reset.
+    const cursor = result.status?.cursor;
+    let advanced = false;
+    if (!offset && options.continueScan && validCursor(resumeCursor) && validCursor(cursor) && !result.status.epochReset) {
+      const region = cursor.regionIndex - resumeCursor.regionIndex;
+      const bytes = (cursor.byteOffset ?? 0) - (resumeCursor.byteOffset ?? 0);
+      const accepted = (cursor.acceptedInRegion ?? 0) - (resumeCursor.acceptedInRegion ?? 0);
+      if (region < 0 || (!region && (bytes < 0 || accepted < 0))) return partial();
+      advanced = region > 0 || bytes > 0 || accepted > 0;
     }
     if (!offset) value.length = 0;
     value.push(...rows.slice(0, MAX_CANONICAL_ITEMS - value.length));
@@ -222,18 +241,12 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     // stopped at 3/15. Even a zero-hit 64 MiB region advances by prefix.
     // Refresh only page zero until the cursor stops, then page the final
     // table once. Scan batches must not consume the display page budget.
-    if (offset === 0 && options.continueScan && validCursor(resumeCursor) && result.completeness === 'partial') {
-      const cursor = result.status?.cursor;
-      const advanced = validCursor(cursor) && (cursor.regionIndex > resumeCursor.regionIndex
-        || (cursor.regionIndex === resumeCursor.regionIndex && (cursor.byteOffset > resumeCursor.byteOffset
-          || cursor.acceptedInRegion > resumeCursor.acceptedInRegion)));
-      if (advanced && status.canContinue === true && !status.epochReset) {
-        resumeCursor = cursor;
-        onProgress?.(status);
-        await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield to cancellation and rendering
-        if (options.signal?.aborted) return partial();
-        continue;
-      }
+    if (advanced && result.completeness === 'partial' && status.canContinue === true) {
+      resumeCursor = cursor;
+      onProgress?.(status);
+      await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield to cancellation and rendering
+      if (options.signal?.aborted) return partial();
+      continue;
     }
     pages += 1;
     if (result.completeness !== 'complete') completeness = 'partial';

@@ -82,7 +82,8 @@ for (const pageOverride of [
   };
   const result = await loadCanonicalStrings(queries, { id:'contradictory-page' }, {});
   assert.deepEqual(calls, [0], 'contradictory page envelope must stop before another query');
-  assert.equal(result.value.length, 200, 'already returned rows remain usable when page metadata contradicts the response');
+  assert.deepEqual(result.value, [], 'REG-PAGE-IDENTITY: contradictory row metadata cannot establish a first page');
+  assert.equal(result.page, null, 'rejected counts must not reach the rendered list');
   assert.equal(result.completeness, 'partial', 'contradictory offset/limit/returned/total/next metadata must fail closed');
 }
 

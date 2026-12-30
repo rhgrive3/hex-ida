@@ -189,7 +189,7 @@ function symbolsGenerationOf(app) { return app?.symbols?.gen ?? 0; }
 // Epoch and persistent binary ID can temporarily be identical while the
 // backing File/worker is replaced. Keep in-flight AND completed artifact
 // entries scoped to the actual source, even during that transition.
-function artifactSourceGeneration(app) {
+export function artifactSourceGeneration(app) {
   // Store weak identity tokens, not references that pin an old 170 MiB File.
   const backend = sourceObjectId(app.backend);
   const file = sourceObjectId(storeValue(app, 'file'));
@@ -197,6 +197,15 @@ function artifactSourceGeneration(app) {
   const patches = sourceObjectId(app.patches);
   const patchVersion = app.patches?.version;
   const prev = ARTIFACT_SOURCES.get(app);
+  // REG-STAGE-SOURCE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // export the producer's live generation to synchronous stage checks
+  // without eagerly importing this module. After patch 0 → 1 a cached
+  // generation must no longer compare equal, even on the same slice.
+  if (!prev && Object.isExtensible(app)) {
+    Object.defineProperty(app, 'artifactSourceGeneration', {
+      configurable:true, get:() => artifactSourceGeneration(app),
+    });
+  }
   if (prev && prev.backend === backend && prev.file === file
     && prev.backendFile === backendFile && prev.patches === patches && prev.patchVersion === patchVersion) return prev.generation;
   const generation = (prev?.generation ?? 0) + 1;

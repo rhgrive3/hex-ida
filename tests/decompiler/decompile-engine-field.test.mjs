@@ -1867,3 +1867,44 @@ test('REG-VAR-ALIAS: storage, import, editor and native packing share the 63-byt
     assert.equal(notes.vars.has(key), false);
   }
 });
+
+test('REG-ALIAS-CAP: primary names have 127 bytes and calls have 511, preserving the display label', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const notes = new NoteStore('alias-cap', [], { memoryOnly:true });
+  for (const size of [128, 127, 256]) {
+    const name = 'x'.repeat(size);
+    notes.setName(opts.addr, name);
+    const result = decompile(model, { ...opts, notes, autoWasm:true });
+    assert.equal(result.engine, 'wasm');
+    assert.match(result.pseudocode, /return a1 \+ 1;/);
+    assert.equal(notes.nameOf(opts.addr), name);
+    const displayed = decompile(model, { ...opts, notes, name, autoWasm:true, globalDataDisplay:true });
+    assert.ok(displayed.pseudocode.includes(name + '('), displayed.pseudocode);
+    const names = new Map([[opts.addr,name],[0x11000n,'y'.repeat(511)],[0x12000n,'z'.repeat(512)]]);
+    const packed = nativeOverlayOptions({autoWasm:true, notes:{ names }}, opts.addr).notes.names;
+    assert.equal(packed.has(opts.addr), size === 127);
+    assert.equal(packed.get(0x11000n), 'y'.repeat(511));
+    assert.equal(packed.has(0x12000n), false);
+  }
+});
+
+test('REG-INTEGER-TEMPLATE: query modes preserve Buffer<16>::size and reject broken arguments', async () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  for (const alias of ['Buffer<16>::size','Buffer<16bad>::size','Buffer<16>bad','Buffer<16','Buffer<>::size']) {
+    const notes = new NoteStore('integer-template', [], {memoryOnly:true});
+    notes.setName(opts.addr, alias);
+    const adapter = createAppAnalysisQueryAdapter({
+      notes, symbols:{nameAt:() => notes.nameOf(opts.addr), originalExact:() => ({name:opts.name})},
+      async analyzeFunction() { return {model, startAddress:opts.addr, completeness:{complete:true}}; },
+    });
+    for (const autoWasm of [true,false]) {
+      const result = (await adapter.decompile(null, opts.addr, {autoWasm})).value;
+      assert.match(result.pseudocode, alias === 'Buffer<16>::size' ? / Buffer_16___size\(/ : / sub_10000\(/, result.pseudocode);
+    }
+  }
+});

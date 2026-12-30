@@ -1892,3 +1892,42 @@ test('REG-LIVE-ARTIFACT: the installed producer retries one failed region after 
   assert.equal(reads, 2);
   assert.equal(app.program.completeness.regionCount, 2);
 });
+
+test('REG-STAGE-SOURCE: a patch version change invalidates live stages and both producer shortcuts', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let graphs = 0, strings = 0;
+  app.patches.version = 0;
+  app.backend.scanProgram = async regionId => { graphs++; return {regionId, callCount:0, refCount:0}; };
+  app.backend.strings = async ({maxBytes}) => ({
+    complete:true, scannedBytes:maxBytes, results:[{addr:0x1000n, text:'read-' + ++strings}],
+  });
+  installSharedAppArtifacts(app);
+  const providers = () => app._buildV6AutoProviders(1,0);
+  const live = providers();
+  assert.equal((await live.indexStrings()).partial, false);
+  assert.equal((await live.indexCallGraph()).partial, false);
+  const cache = normalizeStagedAutoAnalysis({version:2, stages:{
+    names:{completed:true}, strings:{completed:true, count:1},
+    callgraph:{completed:true, autoWasm:true, callCount:0, refCount:0}, goals:{completed:true, count:1},
+  }, goalCandidatesSummary:[{vaHex:'0x1000',name:'old',score:90}]});
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => cache;
+  assert.deepEqual([strings,graphs], [1,1]);
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, true);
+  app.patches.version++;
+  const next = providers().cachedStagedAnalysis;
+  for (const stage of ['strings','callgraph','goals']) assert.equal(next.stages[stage].completed, false, stage);
+  assert.deepEqual(next.goalCandidatesSummary, []);
+  await live.indexCallGraph();
+  await live.indexStrings();
+  assert.deepEqual([strings,graphs], [2,2]);
+  assert.equal(app.stringIndex[0].text, 'read-2');
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, true);
+  await live.indexCallGraph();
+  await live.indexStrings();
+  assert.deepEqual([strings,graphs], [2,2]);
+});

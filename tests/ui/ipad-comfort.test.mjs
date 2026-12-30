@@ -1024,3 +1024,18 @@ test('REG-LEX-BINDINGS: only local uses change across scopes, selectors, Unicode
   assert.equal(codeTextHasIdentifier(untouched.join('\n'), 'v1'), false);
   assert.equal(codeTextHasIdentifier(input.join('\n'), 'v1'), true);
 });
+
+test('REG-LOGICAL-RENAME: qualifiers, multiline selectors and spliced literals keep original source spans', async () => {
+  const { codeTextHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  const unchanged = ['v1 /* c */ ::item;', 'v1 /*', 'comment */ ::item;', '[p', 'v1:arg];', 'puts("x\\', 'v1");'];
+  assert.equal(codeTextHasIdentifier(unchanged.join('\n'), 'v1'), false);
+  const input = [...unchanged, '[p', 'v1:v1];', 'return v1;'];
+  const expected = [...unchanged, '[p', 'v1:score];', 'return score;'];
+  assert.equal(codeTextHasIdentifier(input.join('\n'), 'v1'), true);
+  const names = new Map([['v1','score']]);
+  assert.equal(applyUserVarNames(input.join('\n'), names), expected.join('\n'));
+  const records = input.map((text, row) => ({text,row}));
+  const out = applyUserVarNames(records, names);
+  assert.deepEqual(out, expected.map((text,row) => ({text,row})));
+  assert.equal(out[0], records[0]);
+});

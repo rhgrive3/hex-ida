@@ -147,6 +147,10 @@ function stagedCacheForProgram(cache, program, app = null) {
 // an index on the same slice. Check producer stamps when present, preserving
 // compatibility with unstamped restored checkpoints.
 function currentIndex(app, index, graph = false) {
+  // REG-STAGE-SOURCE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // patches.version 0 → 1 invalidates both shortcuts and their dependent
+  // goals. Only the first source can accept unstamped legacy checkpoints.
+  if ((index.__hexSourceGeneration ?? 1) !== (app.artifactSourceGeneration ?? 1)) return false;
   if (graph && ((index.gen != null && index.gen !== app.symbols?.gen) ||
       hasStaleDiscoveryReason(index, app.symbols))) return false;
   if (index.__hexEpoch == null && index.__hexArtifact == null) return true;
@@ -3795,7 +3799,10 @@ export class App {
       try { funcAddr = BigInt(entry.addr); } catch { return false; }
       if (!entry.varKey) return false;
       const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
-      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setVarName(funcAddr, entry.varKey, value);
+      // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): never
+      // announce Undo of "fixed" when restoring "delete" failed to save.
+      if (!this.notes || this.notes === EMPTY_NOTES ||
+          this.notes.setVarName(funcAddr, entry.varKey, value, { fromHistory:true }) === false) return false;
       /** @type {any} */ (this)._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
       this.updateChrome?.();
       if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -3940,6 +3947,8 @@ export class App {
     this._applyingUndo = true;
     try {
       const ok = this._applyUndoEntry(entry, 'undo');
+      // REG-VAR-HISTORY: keep failed variable writes available for retry.
+      if (!ok && entry.type === 'var') this._undoStack.push(entry);
       if (ok) {
         this._redoStack.push(entry);
         if (this._redoStack.length > this._undoLimit) {
@@ -3967,6 +3976,8 @@ export class App {
     this._applyingUndo = true;
     try {
       const ok = this._applyUndoEntry(entry, 'redo');
+      // REG-VAR-HISTORY: keep failed variable writes available for retry.
+      if (!ok && entry.type === 'var') this._redoStack.push(entry);
       if (ok) {
         entry._seq = this.nextEditSeq();
         entry._ts = Date.now(); // clock-ok: undo/redo timestamp fallback for UI ordering; not an analysis result

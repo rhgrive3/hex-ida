@@ -205,3 +205,43 @@ test('REG-STRING-PREFIX: absent or malformed cursors cannot schedule another sea
     assert.equal(result.status?.canContinue, false);
   }
 });
+
+test('REG-PAGE-IDENTITY: reject wrong initial rows but keep standalone legacy observations', async () => {
+  for (const kind of ['claims','strings']) {
+    const limit = kind === 'claims' ? 500 : 200;
+    const row = {text:'observation'};
+    const load = page => {
+      const api = { [kind]:async () => ({value:[row], completeness:'complete', page}) };
+      return kind === 'claims' ? loadCanonicalClaims(api,{}) : loadCanonicalStrings(api,{});
+    };
+    for (const patch of [{offset:99,total:100}, {limit:limit-1}, {returned:3}, {total:0}, {total:2}]) {
+      const result = await load({offset:0, returned:1, limit, total:1, next:null, ...patch});
+      assert.deepEqual(result.value, [], kind + JSON.stringify(patch));
+      assert.equal(result.completeness, 'partial');
+    }
+    for (const page of [undefined,{}, {offset:0,returned:1,limit,total:2,next:7}]) {
+      const result = await load(page);
+      assert.deepEqual(result.value, [row]);
+      assert.equal(result.completeness, 'partial');
+    }
+  }
+});
+
+test('REG-CURSOR-ORDER: neither byte offset nor accepted count may regress while draining a region', async () => {
+  for (const [byteOffset,acceptedInRegion] of [[2,0],[0,2]]) {
+    let calls = 0;
+    const start = {regionIndex:0,byteOffset:0,acceptedInRegion:0};
+    const first = {regionIndex:0,byteOffset:1,acceptedInRegion:1};
+    const result = await loadCanonicalStrings({ async strings() {
+      calls++;
+      const cursor = calls % 2 ? first : {regionIndex:0,byteOffset,acceptedInRegion};
+      return {value:[{text:'row-' + calls}], completeness:'partial',
+        page:{offset:0,limit:200,returned:1,total:null,next:null},
+        status:{matchedCount:calls, canContinue:calls < 5, cursor}};
+    } }, {}, {}, {continueScan:true}, start);
+    assert.equal(calls, 2);
+    assert.deepEqual(result.value, [{text:'row-1'}]);
+    assert.deepEqual(result.status.cursor, first);
+    assert.equal(result.status.matchedCount, 1);
+  }
+});

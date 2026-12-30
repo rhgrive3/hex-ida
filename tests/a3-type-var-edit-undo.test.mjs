@@ -175,7 +175,7 @@ test('A3-03: unified chronological Undo/Redo orders type edits, renames, and loc
   const prevDoc = globalThis.document;
   globalThis.document = makeFakeDoc();
   try {
-  const notes = new NoteStore('test-a3-03', [], { storage: null, enableSync: false });
+  const notes = new NoteStore('test-a3-03', [], { memoryOnly:true });
   const app = Object.assign(Object.create(App.prototype), {
     notes,
     symbols: { rename() {} },
@@ -202,7 +202,7 @@ test('A3-03: unified chronological Undo/Redo orders type edits, renames, and loc
   const seqName = app._undoStack[0]._seq;
 
   // 3. Local variable rename (var)
-  notes.setVarName(0x100000490n, 'a1', 'target_entity');
+  assert.equal(notes.setVarName(0x100000490n, 'a1', 'target_entity'), true);
   app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'target_entity' });
   const seqVar = app._undoStack[1]._seq;
 
@@ -276,7 +276,7 @@ test('A3-06: QA P0 repro — type edit -> global Undo -> var edit -> reopen type
   const prevDoc = globalThis.document;
   globalThis.document = makeFakeDoc();
   try {
-    const notes = new NoteStore('test-a3-06', [], { storage: null, enableSync: false });
+    const notes = new NoteStore('test-a3-06', [], { memoryOnly:true });
     const app = Object.assign(Object.create(App.prototype), {
       notes,
       symbols: { rename() {} },
@@ -307,7 +307,7 @@ test('A3-06: QA P0 repro — type edit -> global Undo -> var edit -> reopen type
     assert.equal(app.canRedoEdit(), true);
 
     // 3. New variable edit via recordUndo -> must atomically discard ALL redo
-    notes.setVarName(0x100000490n, 'a1', 'target_hp');
+    assert.equal(notes.setVarName(0x100000490n, 'a1', 'target_hp'), true);
     app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'target_hp' });
     assert.equal(app.canRedoEdit(), false);
 
@@ -331,7 +331,7 @@ test('A3-07: mixed type / var / comment / patch / name edits undo & redo in exac
   const prevDoc = globalThis.document;
   globalThis.document = makeFakeDoc();
   try {
-    const notes = new NoteStore('test-a3-07', [], { storage: null, enableSync: false });
+    const notes = new NoteStore('test-a3-07', [], { memoryOnly:true });
     const patchMap = new Map();
     const patches = {
       add(off, before, after, meta) { patchMap.set(off.toString(), { before, after, meta }); },
@@ -360,7 +360,7 @@ test('A3-07: mixed type / var / comment / patch / name edits undo & redo in exac
     wb.typeEditController.setDraft('int32_t _apply_damage(int64_t a1)');
     wb.typeEditController.commit();
     // 2. Var rename
-    notes.setVarName(0x100000490n, 'a1', 'dmg');
+    assert.equal(notes.setVarName(0x100000490n, 'a1', 'dmg'), true);
     app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'dmg' });
     // 3. Comment
     notes.setComment(0x100000490n, 'damage calc');
@@ -438,4 +438,44 @@ test('A3-08: clearUndoHistory on binary/slice switch clears both stacks; invalid
   assert.equal(wb.typeTx.canUndo(), false);
   assert.equal(wb.typeTx.canRedo(), false);
   wb.dispose();
+});
+
+test('REG-VAR-HISTORY: legacy values survive Undo and failed writes leave the edit retryable', () => {
+  const prev = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  try {
+    const notes = new NoteStore('history-vars', [], {memoryOnly:true});
+    const app = Object.assign(Object.create(App.prototype), {notes, _undoStack:[], _redoStack:[], _undoLimit:20, updateChrome() {}});
+    notes.vars.set('4096:a1','delete');
+    assert.equal(notes.setVarName(4096n, 'a1', 'fixed'), true);
+    app.recordUndo({type:'var', addr:4096n, varKey:'a1', before:'delete', after:'fixed'});
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.varName(4096n,'a1'), 'delete');
+    assert.equal(app.redoEdit(), true);
+    const persist = notes._persistDelta.bind(notes);
+    notes._persistDelta = () => false;
+    assert.equal(app.undoEdit(), false);
+    assert.equal(notes.varName(4096n,'a1'), 'fixed');
+    assert.equal(app.canUndoEdit(), true);
+    assert.equal(app.canRedoEdit(), false);
+    notes._persistDelta = persist;
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.varName(4096n,'a1'), 'delete');
+    assert.equal(notes.setVarName(4096n,'a1','delete'), false);
+  } finally { globalThis.document = prev; }
+});
+
+test('REG-VAR-IMPORT-GUARDS: bulk imports reject delete with a local REG-VAR-ALIAS reference at both writes', () => {
+  const notes = new NoteStore('import-guards', [], {memoryOnly:true});
+  const vars = {'4096:a1':'delete', '4096:a2':'fixed'};
+  for (const load of [() => notes.replaceAll({vars}), () => notes.fromJSON(JSON.stringify({vars}))]) {
+    notes.vars.clear();
+    load();
+    assert.deepEqual([...notes.vars], [['4096:a2','fixed']]);
+  }
+  const source = fs.readFileSync(new URL('../js/names.js', import.meta.url), 'utf8');
+  for (const method of ['  replaceAll(', '  fromJSON(']) {
+    const guard = source.indexOf('isPseudocodeVarName(', source.indexOf(method));
+    assert.match(source.slice(guard - 300,guard), /REG-VAR-ALIAS[^]*decompile-engine-field\.test\.mjs[^]*delete/);
+  }
 });

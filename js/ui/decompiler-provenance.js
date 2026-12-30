@@ -878,50 +878,46 @@ export function literalAddressFromRaw(raw) {
   try { return BigInt(cleaned); } catch { return null; }
 }
 
-// Replace whole identifiers outside string/char literals and comments.
-// `fn(ident)` returns the replacement or null to keep it.
-// REG-RENAME-LEX (tests/ui/ipad-comfort.test.mjs): score on line two
-// of a block comment is neither an occurrence nor a clash. Both passes
-// carry the same state. A local v1 never owns p->v1 or data.v1.
-// REG-LEX-BINDINGS (tests/ui/ipad-comfort.test.mjs): v1::item, v1é and
-// the selector of [p v1:v1] are not local uses. A spliced // comment
-// still hides the next physical line, even in an array of source records.
-function mapIdentifiers(src, fn, state = { block:false, member:false, splice:false }) {
-  const line = String(src ?? '');
-  if (line.includes('\n')) return line.split('\n').map(row => mapIdentifiers(row, fn, state)).join('\n');
-  const spliced = /(?:\\|\?\?\/)\r?$/.test(line);
-  if (state.splice) {
-    state.splice = spliced;
-    return line;
+// REG-LOGICAL-RENAME / REG-LEX-BINDINGS (tests/ui/ipad-comfort.test.mjs):
+// v1 /* c */ ::item is qualified, [p\nv1:v1] has one local argument,
+// and a spliced literal or // comment hides the next physical line.
+// Remove splices before lexing and retain original offsets for edits.
+function localIdentifiers(source) {
+  const splices = [];
+  let removed = 0;
+  const logical = source.replace(/(?:\\|\?\?\/)\r?\n/g, (splice, at) => {
+    splices.push({ at:at - removed, size:splice.length });
+    removed += splice.length;
+    return '';
+  });
+  const mask = new Uint8Array(logical.length);
+  let block = false, offset = 0;
+  for (const row of logical.split('\n')) {
+    const state = scanLineCodeState(row, block);
+    mask.set(state.mask, offset);
+    block = state.nextInBlockComment;
+    offset += row.length + 1;
   }
-  const { mask, nextInBlockComment, lineCommentStart } = scanLineCodeState(line, state.block);
-  state.block = nextInBlockComment;
-  state.splice = lineCommentStart >= 0 && spliced;
-  const selectors = line.includes('[') ? objcSelectorOffsets(line, mask) : null;
-  let out = '', start = 0;
-  for (const token of line.matchAll(/([\p{ID_Continue}$]+)|::|->|\S/gu)) {
-    const i = token.index;
-    if (!mask[i]) continue;
-    const word = token[1];
-    if (word && !state.member && !selectors?.has(i) && !/^\s*::/.test(line.slice(i + word.length))) {
-      const next = fn(word);
-      if (next != null && next !== word) {
-        out += line.slice(start, i) + next;
-        start = i + word.length;
-      }
+  // Blanking trivia keeps selector offsets aligned with the token stream.
+  const code = logical.replace(/[\s\S]/g, (ch, i) => mask[i] ? ch : ' ');
+  const selectors = code.includes('[') ? objcSelectorOffsets(code, mask) : null;
+  const spans = [];
+  let member = false, spliceIndex = 0, shift = 0;
+  for (const token of code.matchAll(/([\p{ID_Continue}$]+)|::|->|\S/gu)) {
+    const i = token.index, id = token[1];
+    while (spliceIndex < splices.length && splices[spliceIndex].at <= i) shift += splices[spliceIndex++].size;
+    if (id && !member && !selectors?.has(i) && !/^\s*::/.test(code.slice(i + id.length))) {
+      // Never collapse physical rows when an identifier itself is split.
+      const split = spliceIndex < splices.length && splices[spliceIndex].at < i + id.length;
+      spans.push({ id, start:i + shift, split });
     }
-    state.member = token[0] === '.' || token[0] === '->' || token[0] === '::';
+    member = token[0] === '.' || token[0] === '->' || token[0] === '::';
   }
-  return start ? out + line.slice(start) : line;
+  return spans;
 }
 
-/** True when `name` is a whole identifier in `src` (outside string/char
- * literals and comments). */
 export function codeTextHasIdentifier(src, name) {
-  if (!name || !String(src ?? '').includes(name)) return false;
-  let found = false;
-  mapIdentifiers(src, (id) => { if (id === name) found = true; return null; });
-  return found;
+  return !!name && localIdentifiers(String(src ?? '')).some(span => span.id === name);
 }
 
 /** Apply the user's variable names to identifiers the decompiler left
@@ -936,27 +932,32 @@ export function applyUserVarNames(lines, names) {
   const single = typeof lines === 'string';
   const list = single ? lines.split('\n') : lines;
   if (!Array.isArray(list)) return lines;
-  const idents = new Set();
-  const scan = { block:false, member:false, splice:false };
-  for (const line of list) {
-    const t = typeof line === 'string' ? line : line?.text;
-    mapIdentifiers(t, (id) => { idents.add(id); return null; }, scan);
-  }
+  const texts = list.map(line => typeof line === 'string' ? line : line?.text ?? '');
+  const spans = localIdentifiers(texts.join('\n'));
+  const idents = new Set(spans.map(span => span.id));
+  const split = new Set(spans.filter(span => span.split).map(span => span.id));
   const apply = new Map();
   for (const [from, to] of names) {
-    if (!isPseudocodeVarName(from) || !to || from === to || !idents.has(from)) continue;
+    if (!isPseudocodeVarName(from) || split.has(from) || !to || from === to || !idents.has(from)) continue;
     if (!isPseudocodeVarName(to) || idents.has(to)) continue;
     idents.add(to);
     apply.set(from, to);
   }
   if (apply.size === 0) return lines;
-  const replace = { block:false, member:false, splice:false };
-  const rename = (id) => apply.get(id) ?? null;
-  const out = list.map((line) => {
-    if (typeof line === 'string') return mapIdentifiers(line, rename, replace);
-    const next = mapIdentifiers(line?.text, rename, replace);
-    if (!line || typeof line !== 'object' || !line.text) return line;
-    return next === line.text ? line : { ...line, text: next };
+  let base = 0, cursor = 0;
+  const out = list.map((line, index) => {
+    const text = texts[index];
+    let next = '', from = 0;
+    while (cursor < spans.length && spans[cursor].start < base + text.length) {
+      const { start, id } = spans[cursor++];
+      if (!apply.has(id)) continue;
+      next += text.slice(from, start - base) + apply.get(id);
+      from = start - base + id.length;
+    }
+    base += text.length + 1;
+    if (!from) return line;
+    next += text.slice(from);
+    return typeof line === 'string' ? next : { ...line, text:next };
   });
   return single ? out.join('\n') : out;
 }
