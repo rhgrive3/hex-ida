@@ -27,7 +27,7 @@
    `100dvh - 100px` high, whatever stood above and below them, so the last
    line of the page went under the function map. */
 .ui-code-split {
-  --code-bar: 40px;
+  --code-bar: 36px;
   --code-foot: 34px;
   --code-pad: 10px;
   --asm-w: clamp(240px, var(--asm-width, 34cqw), 100cqw - 380px);
@@ -145,7 +145,7 @@
 @keyframes ui-late-in { from { opacity: 0; } }
 .ui-code-split > .ui-decompiler-provenance, .ui-code-split > .ui-asm-pane { transition: opacity 160ms ease; }
 .ui-code-split[aria-busy="true"] > :is(.ui-decompiler-provenance, .ui-asm-pane) { opacity: .5; transition-delay: 150ms; }
-.app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note { display: none; }
+.app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note:not(.ui-cut-code-note) { display: none; }
 
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   /* The row above the actions says it here (js/ui/native-shell.js); the
@@ -154,7 +154,7 @@
   .app .ui-code-status > :not(.ui-tok-nav) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); pointer-events: none; }
   .app .ui-code-status .ui-tok-nav:not([hidden]) { position: absolute; right: 8px; bottom: 0; padding: 0 4px; border: 1px solid var(--nt-hair); border-radius: 10px; background: var(--nt-bar); }
   .ui-code-frame-bar, .ui-code-frame-status { display: none; }
-  .app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note { display: block; }
+  .app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note:not(.ui-cut-code-note) { display: block; }
   .app .ui-code-split > .ui-decompiler-provenance > .ui-pseudocode { padding-bottom: 56px; }
   .app[data-at="function"]:not(:has(#empty:not([hidden]))) > .nt-inspector.is-function { grid-template: auto auto / minmax(0, 1fr) auto; }
   .is-function > .nt-ins-code { display: none; }

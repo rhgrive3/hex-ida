@@ -194,7 +194,9 @@ test('assembly is a function tab between 疑似C and フロー, and opens the co
 test('explicit assembly fallbacks and the Space toggle carry their view intent; numeric links stay generic', () => {
   const base = read('js/ui/product-base.js');
   // The third Assembly action covers an ARM64 refusal without a JS retry.
-  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 3], ['Show it', 1]]) {
+  // 'Show it' stood in a toast. REG-PRESS-ANSWER (function-press-sync.browser.mjs)
+  // answers in the bar under the code, whose chip uses onOpenInstruction below.
+  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 3]]) {
     const entries = [...base.matchAll(new RegExp("'" + label + "'", 'g'))];
     assert.equal(entries.length, count, label);
     for (const entry of entries) assert.match(base.slice(entry.index, entry.index + 190), /router\.navigate\(functionTabPath\((?:addr|a), 'assembly'\)\)/);

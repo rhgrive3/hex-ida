@@ -424,7 +424,8 @@ async function columns() {
   await check('desktop: REG-WORKBENCH-COLUMNS: both columns can be put away, and that is remembered', async () => {
     await list.getByRole('button', { name: '関数一覧を隠す' }).click();
     await pane.getByRole('button', { name: 'アセンブリを隠す' }).click();
-    assert.equal(await pane.count(), 0);
+    // The pane slides out (js/ui/code-split.js), then leaves the document.
+    await pane.waitFor({ state: 'detached' });
     assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('ui-asm-strip')), 'focus stays where the pane was');
     await load(page);
     await pseudocode(page, '_apply_damage');
@@ -471,7 +472,7 @@ async function narrower() {
     // A tablet has the sidebar of a desktop window; the assembly column needs more room.
     ['tablet', 820, 1180, {}, { list: true, pane: false }],
     ['small desktop', 1100, 800, {}, { list: true, pane: true }],
-    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44 }],
+    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44, code: 24 }],
   ]) {
     const { page, errors, close } = await open(width, height, options);
     if (name === 'phone') await check('phone: #10182 keeps the jump and its full address in view', async () => {
@@ -504,7 +505,12 @@ async function narrower() {
           return values.every(height => height > 0) && values;
         }, rows);
         const values = await heights.jsonValue();
-        for (const [index, row] of rows.entries()) assert.ok(values[index] >= wants.row, row);
+        // REG-ASM-BASELINE (function-press-sync.browser.mjs): 44px rows of
+        // assembly stood beside 24px lines of C, so the two could not be read
+        // across. A row is a line of code now; the list keeps its 44px.
+        const line = await page.locator('.ui-pseudocode-line').filter({ hasText: 'return' }).first().evaluate(n => n.getBoundingClientRect().height);
+        for (const [index, least] of [wants.code, wants.row].entries()) assert.ok(values[index] >= least, rows[index]);
+        assert.ok(Math.abs(values[0] - line) <= 1, `row ${values[0]} beside line ${line}`);
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);

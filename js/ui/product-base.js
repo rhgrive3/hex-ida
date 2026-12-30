@@ -5474,7 +5474,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
         content.classList.add('ui-code-split');
         content.dataset.asm = 'closed';
-        content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root, split.bar);
+        content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
+        content.append(split.bar);
         if (app.prefs?.sideAssembly !== false) setAssemblyShown(true, { remember: false, seed: assemblySeed });
         else content.append(assemblyStrip);
         // The screen's own style pass can decline where the worker's did not.
