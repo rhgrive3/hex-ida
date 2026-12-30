@@ -7,10 +7,11 @@ export { autoWasmRequired, isRetiredEngine, retireEngine };
 // REG-WASM-OWNER (tests/wasm-trap-recovery.test.mjs): the pre-train
 // loader publishes module and exports together. Never call the resolving
 // getter when the cache is empty, including after direct invalidation.
-export const legacyWasmLoader = bindLegacyWasmOwner(invalidateHexEngineInstanceOnTrap, () => {
+function sharedOwner() {
   if (!getHexEngineWasmModule()) return null;
   return getHexEngineExports({ _engine: 'wasm' }) || null;
-});
+}
+export const legacyWasmLoader = bindLegacyWasmOwner(invalidateHexEngineInstanceOnTrap, sharedOwner);
 
 // REG-WASM-STREAM-JOIN (tests/wasm-loader-dedup-and-async.test.mjs):
 // Swift and HexSig must join a pending bridge preload instead of compiling
@@ -34,9 +35,15 @@ export async function ensureSharedEngineReady(domain) {
 // scan or owner query has separate memory. Mark it before init so traps
 // during setup, calls and cleanup cannot evict the parked shared scan.
 const privateEngines = new WeakSet();
+const privateMemories = new WeakSet();
+export function isUnifiedEngineMemory(memory) {
+  return privateMemories.has(memory) || sharedOwner()?.memory === memory;
+}
 export function createPrivateEngine(module) {
   const ex = /** @type {any} */ (new WebAssembly.Instance(module).exports);
   privateEngines.add(ex);
+  const memory = Object.getOwnPropertyDescriptor(ex, 'memory')?.value;
+  if (memory && typeof memory === 'object') privateMemories.add(memory);
   return ex;
 }
 

@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { HEX_ENGINE_MAX_MEMORY_BYTES } from '../scripts/build-wasm.mjs';
 import { DEFAULT_MOBILE_SOFT_LIMIT_BYTES, WASM_MAX_MEMORY_BYTES } from '../js/core/wasm-page-broker.js';
-import { getHexEngineExports, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
+import { getHexEngineExports, getHexEngineWasmModule, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
 import { readWasmMemoryLimits } from '../tools/docs/gen-facts.mjs';
 
 const source = path => fs.readFileSync(new URL('../' + path, import.meta.url), 'utf8');
@@ -78,6 +78,23 @@ test('REG-WASM-PROFILE: both tiers and broker overrides respect the unified link
   assert.equal(broker.softLimitBytes, ceiling);
   assert.throws(() => broker.ensureCapacity(ceiling + 1), { code: 'WASM_MEMORY_SOFT_LIMIT' });
   resetHexEngineForTest();
+});
+
+test('REG-WASM-PROFILE: private engine and standalone memory keep distinct limits', async () => {
+  const { createPrivateEngine } = await import('../js/core/wasm-scratch.js');
+  const { getPageBroker } = await import('../js/core/wasm-page-broker.js');
+  const options = { softLimitBytes: 256 * 1024 ** 2 };
+  getHexEngineExports({ _engine: 'wasm' });
+  const { memory } = createPrivateEngine(getHexEngineWasmModule());
+  resetHexEngineForTest();
+  const broker = getPageBroker(memory, options);
+  assert.equal(broker.softLimitBytes, ceiling);
+  broker.setSoftLimitBytes(ceiling + 1);
+  assert.throws(() => broker.ensureCapacity(ceiling + 1), { code: 'WASM_MEMORY_SOFT_LIMIT' });
+  const standalone = getPageBroker(new WebAssembly.Memory({ initial: 1 }), options);
+  assert.equal(standalone.softLimitBytes, options.softLimitBytes);
+  standalone.setSoftLimitBytes(ceiling + 1);
+  assert.equal(standalone.softLimitBytes, ceiling + 1);
 });
 
 test('REG-WASM-OWNER: production C++ broker clamps WASM only, including profile changes', async () => {

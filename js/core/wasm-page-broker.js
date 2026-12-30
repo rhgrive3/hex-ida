@@ -6,7 +6,7 @@
  * post-grow `memory.buffer` view re-acquisition across `js/`.
  */
 
-import { isRetiredEngine } from './wasm-scratch.js';
+import { isRetiredEngine, isUnifiedEngineMemory } from './wasm-scratch.js';
 import { WASM_MAX_MEMORY_BYTES } from './budgets/runtime-profile.js';
 
 export const WASM_PAGE_BYTES = 65536;
@@ -78,9 +78,12 @@ export class WasmPageBroker {
       : 0;
     // REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): a 256 MiB
     // override cannot raise the unified module above its linker maximum.
+    // A08-20 (tests/audit-fix-lane07.test.mjs): standalone memories
+    // can have a different maximum and accept larger explicit budgets.
+    this._maxBytes = isUnifiedEngineMemory(memory) ? WASM_MAX_MEMORY_BYTES : MAX_WASM32_ADDR + 1;
     this._softLimitBytes =
       Number.isFinite(opts.softLimitBytes) && /** @type {number} */ (opts.softLimitBytes) >= WASM_PAGE_BYTES
-        ? Math.min(WASM_MAX_MEMORY_BYTES, /** @type {number} */ (opts.softLimitBytes))
+        ? Math.min(this._maxBytes, /** @type {number} */ (opts.softLimitBytes))
         : DEFAULT_MOBILE_SOFT_LIMIT_BYTES;
     this._generation = 0;
     this._lastBuffer = memory.buffer;
@@ -133,7 +136,7 @@ export class WasmPageBroker {
     if (!Number.isFinite(limitBytes) || limitBytes < WASM_PAGE_BYTES) {
       throw makeBrokerError('WASM_MEMORY_INVALID_LIMIT', `Invalid softLimitBytes: ${limitBytes}`);
     }
-    this._softLimitBytes = Math.min(WASM_MAX_MEMORY_BYTES, Math.floor(limitBytes));
+    this._softLimitBytes = Math.min(this._maxBytes, Math.floor(limitBytes));
   }
 
   /**
