@@ -1185,6 +1185,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           if (!is_nr && proto.ret.type_name) {
             const hex::StringView rn(proto.ret.type_name);
             if (rn == "double" || rn == "float") wmask = 1ULL << 32u;
+            else if (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
+                     proto.ret.member_count >= 1u && proto.ret.member_count <= 4u) {
+              wmask = ((1ULL << proto.ret.member_count) - 1ULL) << 32u;
+            }
             else if (rn != "void") wmask = 1ULL;
           }
           extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr};
@@ -1253,8 +1257,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       hex::abi::TypeDesc args[8]{};
       if (!rows[i].selector && hex::decompiler::passes::resolve_known_library_call_proto(
               imports.symbol(rows[i]).data(), &proto, args, 8, true) && proto.has_return &&
-          proto.ret.type_name && (hex::StringView(proto.ret.type_name) == "double" ||
-                                  hex::StringView(proto.ret.type_name) == "float")) {
+          ((proto.ret.type_name && (hex::StringView(proto.ret.type_name) == "double" ||
+                                    hex::StringView(proto.ret.type_name) == "float")) ||
+           (proto.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
+            proto.ret.member_count >= 2u && proto.ret.member_count <= 4u))) {
         rows[i].length = 0;
         skip_fp = true;
       } else {

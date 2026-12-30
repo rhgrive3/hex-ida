@@ -780,6 +780,31 @@ static void test_proven_gp_contract() {
     CHECK(missing == 0u);
     CHECK(out.proven_gp_contract && out.proven_gp_argc == 1u && !out.proven_gp_returns_x0);
   }
+  // Negative: mixed void known callee + mov x0, #1 must NOT claim proven_gp_returns_x0
+  // (void callee clobbers X0 rather than preserving entry X0 passthrough).
+  {
+    constexpr uint64_t kImport = kVa + 0x1000ull;
+    const std::vector<uint32_t> code = {
+        0xb40000a0u,  // cbz x0, +20 (idx 5)
+        0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+        0x94000000u | (static_cast<uint32_t>((kImport - (kVa + 8u)) >> 2u) & 0x3ffffffu),
+        0xa8c17bfdu,  // ldp x29, x30, [sp], #16
+        ret,
+        0xd2800020u,  // mov x0, #1
+        ret,
+    };
+    const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+    hex::Arena arena;
+    arena.init_fixed(mem.get(), 16u << 20);
+    const Arm64CodeRegion reg{kVa, code.data(), static_cast<uint32_t>(code.size())};
+    const Arm64KnownCallee known[] = {{kImport, 1ULL, 0ULL}};  // void imp(void*)
+    Arm64CalleeReads out{};
+    uint32_t missing = 0u;
+    CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, &kVa, 1u, &out, nullptr, 0u, &missing, known, 1u) == HEX_OK);
+    CHECK(missing == 0u);
+    CHECK(!out.proven_gp_returns_x0);
+    CHECK(!out.proven_gp_contract);
+  }
   // Positive & Negative: direct tail-call B in Display mode vs Recompile mode
   {
     const std::vector<uint32_t> callee = {0xf9000001u, ret};  // void(uint64_t, uint64_t)

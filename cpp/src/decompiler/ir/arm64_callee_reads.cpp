@@ -442,8 +442,10 @@ struct BodyWalk {
       vec_arg_widths = merge_vec_widths(vec_arg_widths, masked);
     }
     s.written |= k.written;
-    s.x0_state = (k.written & 1ULL) ? 2u : 1u;
-    s.v0_state = (k.written & vec(0u)) ? 4u : 1u;
+    // AAPCS64: a known callee that does not return in X0/V0 clobbers them (8u),
+    // never preserves caller entry passthrough (1u).
+    s.x0_state = (k.written & 1ULL) ? 2u : 8u;
+    s.v0_state = (k.written & vec(0u)) ? 4u : 8u;
     s.v0_bits = (k.written & vec(0u)) ? 4u : 0u;
     s.flags_defined = false;
     for (uint32_t r = 0u; r < 31u; ++r) {
@@ -1493,14 +1495,18 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     const uint32_t vec_mask = static_cast<uint32_t>((f.reads >> 32u) & 0xFFu);
     const bool contiguous_gp = ((gp_mask + 1u) & gp_mask) == 0u;
     const bool contiguous_vec = ((vec_mask + 1u) & vec_mask) == 0u;
-    const bool x0_poisoned = (f.x0_ret & 4u) != 0u;
+    const bool x0_clobbered_mixed = ((f.x0_ret & 8u) != 0u) && ((f.x0_ret & 2u) != 0u);
+    const bool x0_poisoned = ((f.x0_ret & 4u) != 0u) || x0_clobbered_mixed;
+    const bool x0_void_only = (f.x0_ret == 1u || f.x0_ret == 8u || f.x0_ret == 9u);
     const bool x0_ok = !x0_poisoned &&
-                       (f.x0_ret == 1u || f.x0_ret == 2u || (!out[i].stack && f.x0_ret == 3u));
-    const bool v0_poisoned = (f.v0_ret & 4u) != 0u;
+                       (x0_void_only || f.x0_ret == 2u || (!out[i].stack && f.x0_ret == 3u));
+    const bool v0_clobbered_mixed = ((f.v0_ret & 8u) != 0u) && ((f.v0_ret & 2u) != 0u);
+    const bool v0_poisoned = ((f.v0_ret & 4u) != 0u) || v0_clobbered_mixed;
+    const bool v0_void_only = (f.v0_ret == 1u || f.v0_ret == 8u || f.v0_ret == 9u);
     const bool v0_scalar_ret = !v0_poisoned &&
                                (f.v0_ret == 2u || (!out[i].stack && f.v0_ret == 3u && vec_mask != 0u)) &&
                                (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u);
-    const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (f.v0_ret == 1u || v0_scalar_ret));
+    const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret));
     const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) ||
                          (f.sp_exit == kNoExit && f.x0_ret == 0u);
     if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
