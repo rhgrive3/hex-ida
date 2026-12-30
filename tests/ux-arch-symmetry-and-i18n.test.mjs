@@ -202,3 +202,42 @@ test('file warnings that differ only in an address are counted on one line', () 
     assert.match(groupedWarningTexts([skipped(0x10, 'unmapped'), skipped(0x20, 'unmapped')])[0], /Ignored Mach-O.*1 more like this/);
   } finally { setLang(prior); }
 });
+
+test('file warning groups preserve unknown names, raw values and known reasons', () => {
+  const prior = lang();
+  try {
+    for (const locale of ['ja','en']) {
+      setLang(locale);
+      // Section names are diagnostic data, not addresses to normalize.
+      const unknown = [
+        'section data at 0x1 has invalid alignment exponent 64',
+        'section data at 0x2 has invalid alignment exponent 64',
+        'Warning: raw 0x10 bytes requested',
+        'Warning: raw 0x20 bytes requested',
+      ];
+      assert.deepEqual(groupedWarningTexts(unknown), unknown);
+      const twoReasons = [
+        'Ignored Mach-O initializer offset at 0x10 (raw 0x20): invalid value at 0x3',
+        'Ignored Mach-O initializer offset at 0x11 (raw 0x21): invalid value at 0x4',
+      ];
+      assert.equal(groupedWarningTexts(twoReasons).length,2);
+      // Known repeated address fields still group, without grouping distinct kinds.
+      const known = [
+        ...['initializer offset','constructor pointer','terminator pointer','TLV initializer pointer']
+          .map(kind => a => `Ignored Mach-O ${kind} at 0x${a} (raw 0x${a}): unmapped`),
+        a => `Ignored Mach-O interpose tuple at 0x${a}: unmapped`,
+        ...['CIE','FDE'].map(kind => a => `.eh_frame: ${kind} at 0x${a} rejected: unavailable`),
+      ];
+      const lines=groupedWarningTexts(known.flatMap(make=>[make('10'),make('20')]));
+      assert.equal(lines.length,known.length);
+      const count=locale==='ja'?/ほかに 1 件/:/1 more like this/;
+      for(const line of lines) assert.match(line,count);
+      assert.match(groupedWarningTexts([unknown[0],unknown[0]])[0],count);
+      assert.equal(groupedWarningTexts([
+        ...unknown,
+        ...twoReasons,
+        ...known.flatMap(make=>[make('10'),make('20')]),
+      ]).length,unknown.length+twoReasons.length+known.length);
+    }
+  } finally { setLang(prior); }
+});

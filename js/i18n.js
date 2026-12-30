@@ -1158,15 +1158,21 @@ export function plainWarningText(message, summary = false) {
  * REG-WARNING-WALL (tests/ux-arch-symmetry-and-i18n.test.mjs): bainary-test
  * reports 193 skipped initializers that differ only in their address, and the
  * banner joined them into one paragraph. One line per kind, with its first
- * place and how many more there are. Only the place is ignored ("at 0x…", "raw
- * 0x…"): a load command 0xc and 0xd, or two sizes, are different warnings.
+ * place and how many more there are. Only fields that are known to be
+ * source locations in a specific diagnostic format are ignored. Section names
+ * and arbitrary reason text may contain "at 0x…" or "raw 0x…" themselves.
  * @param {unknown[]} messages
  */
 export function groupedWarningTexts(messages) {
   const groups = new Map();
   for (const message of messages) {
     const m = String(message || '');
-    const kind = m.replace(/\b(at|raw) 0x[0-9a-f]+/gi, '$1 0x');
+    const location = /^(Ignored Mach-O (?:initializer offset|(?:constructor|terminator|TLV initializer) pointer) at )0x[0-9a-f]+ \(raw 0x[0-9a-f]+\): (.+)$/.exec(m)
+      || /^(Ignored Mach-O interpose tuple at )0x[0-9a-f]+: (.+)$/.exec(m)
+      || /^(\.eh_frame: (?:CIE|FDE) at )0x[0-9a-f]+ rejected: (.+)$/.exec(m);
+    // Keep unknown warning strings and the entire reason of known warnings
+    // distinct. Tag the keys to avoid collisions with literal diagnostics.
+    const kind = JSON.stringify(location ? ['location', location[1], location[2]] : ['literal', m]);
     const group = groups.get(kind);
     if (group) group.count++;
     else groups.set(kind, { first:plainWarningText(m), count:1 });
