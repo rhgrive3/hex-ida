@@ -447,7 +447,9 @@ function initCapstone() {
       const option = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
       if (option !== 0) throw new Error('Capstone cannot enable skipdata (error ' + option + ').');
       const out = M._malloc(4);
-      if (!out) throw new Error('Capstone output pointer allocation failed.');
+      if (!out) {
+        throw new Error('Capstone output pointer allocation failed.');
+      }
       cs = { M, handle, hp, buf: 0, bufSize: 0, out };
     } catch (error) {
       if (opened) {
