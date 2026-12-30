@@ -19685,6 +19685,16 @@
       "path": "tests/audit-track-07-managed-sandbox.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-macho-unwind-tail.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-elf-plt-stubs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

@@ -5,6 +5,7 @@ import { dynamicSymbolKind, parseProgramDynamic } from './elf-dynamic.js';
 import { createELFMetadataBudget, markELFMetadataPartial } from './elf-budget.js';
 import { elfExactFunctionStartRejection, elfFunctionExtentRejection, elfInstructionStartAlignmentRejection, elfInstructionTargetRejection, elfLoaderEntrySectionAnalysisWindow, elfSectionFileSpanConsistentWithLoads, executableELFRange } from './elf-mapping.js';
 import { publishELFRelocationTargets, relocationFieldWidth } from './elf-relocation-target.js';
+import { attachELFPltStubs } from './elf-plt-stubs.js';
 import { isRiscvMappingSymbolRecord, parseRiscvAttributes, parseRiscvMappingSymbol } from './riscv-isa.js';
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
 
@@ -303,6 +304,13 @@ export function parseELF(input, options = {}) {
   );
   if (!dynsymAuthoritative) reconcileDynamicSymbolFallbackEvidence(image);
   publishELFRelocationTargets(image);
+  if (!metadataBudget.stopped) {
+    runOptionalCacheBounded(
+      'plt-stubs:source-cache-budget',
+      'ELF PLT stub names truncated by source cache limit',
+      () => attachELFPltStubs(image),
+    );
+  }
   if (!metadataBudget.stopped) validateSectionRiscvVariantCcTag(image, rawSections);
   const rawEhFrameHdr = rawSections.find((s) => s.name === '.eh_frame_hdr') || null;
   let ehFrameHdr = rawEhFrameHdr;
