@@ -6,7 +6,7 @@
  * それに panels.js のシート群をつなぐ。
  */
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
-import { Store, loadPrefs, savePrefs } from './state.js';
+import { Store, loadPrefs, persistPrefFields, fileIntegrityDiagnostics } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
 // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): decoding
 // and compiling the embedded 4.7MB WASM synchronously during app.js module
@@ -40,7 +40,7 @@ import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
-import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
+import { NoteStore, typeBeforeEdit, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
 import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
@@ -989,6 +989,10 @@ export class App {
     // an instruction selected, Enter and Space belong to the disclosure
     // and paging keys must scroll its diagnostics instead of the listing.
     if (target?.closest?.('button, a, [role="button"], [role="tab"], .integrity-banner-body')) return;
+    // REG-NAV-KEYS: the product shell owns these plain keys, including when the
+    // user disabled or reassigned them. Do not reopen legacy Help/Jump on bubble.
+    if (!meta && !e.altKey && (e.key === '?' || e.key === '/' || (!e.shiftKey && e.key?.toLowerCase() === 'g'))
+      && uiRoot()?.classList.contains('product-ui-ready')) return;
     if (!meta && !e.altKey && e.key === '?') { e.preventDefault(); showHelp(this); return; }
     if (!this.store.get('currentRegion')) return;
     // Viewer shortcuts must not consume native button activation or scroll
@@ -1155,7 +1159,8 @@ export class App {
       return;
     }
     const msg = formatProjectError(error, lang());
-    this.store?.set?.({ restoreError: msg || null });
+    const original = typeof error === 'string' ? error : error.message || error.code;
+    this.store?.set?.({ restoreError: msg || null, restoreErrorOriginal: typeof original === 'string' && original !== msg ? original : null });
     const now = Date.now(); // clock-ok: rate-limits the restore-error toast (UI notification only)
     if (!this._lastRestoreErrorToastAt || now - this._lastRestoreErrorToastAt >= 10000) {
       this._lastRestoreErrorToastAt = now;
@@ -1207,18 +1212,7 @@ export class App {
     const banner = this.dom?.integrityBanner || (typeof document !== 'undefined' ? document.getElementById?.('integrity-banner') : null);
     if (!banner) return;
     clearTimeout(this._integrityHideTimer);
-    const truncated = Boolean(info?.truncated || slice?.info?.truncated || slice?.truncated);
-    const warnings = [];
-    const seen = new Set();
-    for (const src of [info?.warnings, slice?.warnings, slice?.info?.diagnostics, slice?.error ? [slice.error] : null]) {
-      if (!Array.isArray(src)) continue;
-      for (const item of src) {
-        const text = String(item || '').trim();
-        if (!text || seen.has(text)) continue;
-        seen.add(text);
-        warnings.push(text);
-      }
-    }
+    const { truncated, warnings } = fileIntegrityDiagnostics(info, slice);
     const raw = isRawFile(info);
     // REG-WARNING-READ (design-refresh.browser): rendering again rebuilt
     // a dismissed banner. Match the original diagnostics, not translations.
@@ -1456,7 +1450,7 @@ export class App {
   _maybeShowRowDetailHint() {
     if (this._rowDetailHintShown || this.prefs?.rowDetailHintSeen) return;
     this._rowDetailHintShown = true;
-    if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
+    if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.('rowDetailHintSeen'); }
     const pointer = this.viewer?.lastPointerType;
     const touch = pointer ? pointer !== 'mouse' : globalThis.matchMedia?.('(pointer: coarse)')?.matches;
     toast(touch
@@ -1502,13 +1496,36 @@ export class App {
 
   /* ── 設定 ─────────────────────────────────────────────────── */
 
-  saveSettings() { savePrefs(this.prefs); }
+  saveSettings(field) {
+    if (typeof field !== 'string' || !Object.hasOwn(this.prefs, field)) return false;
+    return persistPrefFields({[field]: this.prefs[field]}, this.prefs);
+  }
+
+  setLayoutPanel(key, visible) {
+    if ((key !== 'functionList' && key !== 'sideAssembly') || typeof visible !== 'boolean') return false;
+    if (!persistPrefFields({[key]: visible}, this.prefs)) return false;
+    this.prefs[key] = visible;
+    return true;
+  }
+
+  applyLayoutProfile(layout) {
+    const { theme, textSize, functionList, sideAssembly } = layout;
+    if (!APP_THEMES.includes(theme) || !APP_TEXT_SIZES.includes(textSize) ||
+        typeof functionList !== 'boolean' || typeof sideAssembly !== 'boolean') return false;
+    const fields = {theme, textSize, functionList, sideAssembly};
+    if (!persistPrefFields(fields, this.prefs)) return false;
+    const resize = this.prefs.textSize !== textSize;
+    Object.assign(this.prefs, fields);
+    this.applyTheme(theme);
+    if (resize) this.applyTextSize(textSize);
+    return true;
+  }
 
   setTheme(theme) {
     if (!APP_THEMES.includes(theme)) return;
     this.applyTheme(theme);
     this.prefs.theme = theme;
-    this.saveSettings();
+    this.saveSettings('theme');
   }
 
   applyTheme(theme) {
@@ -1522,7 +1539,7 @@ export class App {
     if (!APP_TEXT_SIZES.includes(size)) return;
     this.applyTextSize(size);
     this.prefs.textSize = size;
-    this.saveSettings();
+    this.saveSettings('textSize');
   }
 
   applyTextSize(size, { measure = true } = {}) {
@@ -1538,28 +1555,28 @@ export class App {
     this.store.set({ hexJoined: on });
     this.viewer.setHexJoined(on);
     this.prefs.hexJoined = on;
-    this.saveSettings();
+    this.saveSettings('hexJoined');
   }
 
   setExplain(on) {
     this.prefs.explain = !!on;
     this.viewer.setNotes(!!on, this.prefs.noteStyle || 'ja');
     this.dom.explain.setAttribute('aria-pressed', String(!!on));
-    this.saveSettings();
+    this.saveSettings('explain');
   }
 
   setNoteStyle(style) {
     if (!APP_NOTE_STYLES.includes(style)) return;
     this.prefs.noteStyle = style;
     this.viewer.setNotes(this.prefs.explain, style);
-    this.saveSettings();
+    this.saveSettings('noteStyle');
   }
 
   setLanguage(l) {
     this.prefs.lang = l;
     setLang(l);
     clearBriefCache();
-    this.saveSettings();
+    this.saveSettings('lang');
     this.applyLabels();
     this.viewer.setSymbols(this.symbols);   // 解説を作り直させる
     // Semantic Model は言語に依存しないので、見出しだけ作り直せばよい
@@ -3914,17 +3931,7 @@ export class App {
     if (!appUndoTop) return true;
     const typeTx = this.v6.typeTx;
     const typeUndoTop = typeTx.undoStack?.[typeTx.undoStack.length - 1];
-    if (typeof typeUndoTop?._seq === 'number' && typeof appUndoTop?._seq === 'number') {
-      return typeUndoTop._seq >= appUndoTop._seq;
-    }
-    // Type transactions committed outside the bridge carry no edit sequence:
-    // order them by the typeTx revision observed when the app entry was recorded.
-    if (appUndoTop._typeTxRevisionAtRecord != null && typeof typeTx.revision === 'number') {
-      return typeTx.revision > appUndoTop._typeTxRevisionAtRecord;
-    }
-    const typeTs = Number(typeUndoTop?.committedAt ?? typeUndoTop?.startedAt ?? 0);
-    const appTs = Number(appUndoTop._ts ?? 0);
-    return typeTs > appTs;
+    return typeBeforeEdit(appUndoTop, typeUndoTop, typeTx.revision);
   }
 
   _shouldUseTypeRedo() {
@@ -3957,11 +3964,12 @@ export class App {
       }
     }
     if (!this._undoStack.length) return false;
-    const entry = this._undoStack.pop();
+    const entry = this._undoStack.at(-1);
     this._applyingUndo = true;
     try {
       const ok = this._applyUndoEntry(entry, 'undo');
       if (ok) {
+        this._undoStack.pop();
         this._redoStack.push(entry);
         if (this._redoStack.length > this._undoLimit) {
           this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
@@ -5689,10 +5697,10 @@ export class App {
     return this.workspace.exportProject();
   }
 
-  async importProjectFile(file){
+  async importProjectFile(file, options = {}){
     if(!this.store.get('fileInfo'))throw new Error('open-file-first');
     if(!this.workspace.identity)await this.workspace.bind();
-    const project = await this.workspace.importProject(file);
+    const project = await this.workspace.importProject(file, options);
     // REG-IMPORT-HISTORY (tests/ui/project-settings-import.browser.mjs):
     // failed imports keep the current undo and redo stacks intact.
     this.clearUndoHistory();

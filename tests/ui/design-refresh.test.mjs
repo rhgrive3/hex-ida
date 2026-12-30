@@ -83,3 +83,95 @@ test('REG-UI-DESIGN-GRAPH-TITLE: Japanese graph titles are measured at their rea
   assert.equal(routing.textUnits?.('ループの先頭'), 12);
   assert.equal(routing.textUnits?.('0x100000458'), 11);
 });
+
+
+test('REG-NAV-KEYS: keep defaults; accept only unique, unmodified navigation letters', async () => {
+  const { readNavBindings, changeNavBinding: set, navigationKey: read } = await import('../../js/ui/navigation-keys.js');
+  const key = (k, prefs, flags = {}) => read({ key: k, ...flags }, prefs);
+  for (const [k, action] of [['/', 'search'], ['g', 'search'], ['?', 'help'], ['h', '']]) {
+    assert.equal(key(k), action);
+  }
+  for (const invalid of ['constructor', 'backspace', 'ctrl+r', 'n', '?', 'shift+e', '__proto__']) {
+    assert.equal(set({}, 'help', invalid), null);
+  }
+  const one = set({}, 'help', 'h');
+  assert.equal(key('h', one), 'help');
+  assert.equal(key('?', one), '');
+  assert.equal(set(one, 'settings', 'h'), null);
+  assert.equal(set(one, 'invalid', 'l'), null);
+  const two = set(one, 'settings', 'j');
+  assert.equal(key('j', two), 'settings');
+  for (const flags of [{ shiftKey: true }, { ctrlKey:true }, { metaKey:true }, { altKey:true },
+    { isComposing:true }, { keyCode:229 }, { repeat:true }, { defaultPrevented:true }, { getModifierState: k => k === 'AltGraph' }]) {
+    assert.equal(key('j', two, flags), '');
+  }
+  assert.equal(key('?', {}, { shiftKey:true }), 'help');
+  const off = set(two, 'search', 'off');
+  assert.equal(key('g', off), '');
+  assert.equal(key('/', off), '');
+  assert.equal(key('?', set(two, 'help', 'default')), 'help');
+  assert.deepEqual(readNavBindings({ search:'o', help:'o', results:'r', bad:'h' }), { search:'o' });
+  assert.deepEqual(readNavBindings(Object.create({ search:'off' })), {});
+  assert.deepEqual(readNavBindings([]), {});
+});
+
+
+test('REG-NAV-KEYS: rejected storage leaves shortcuts and unrelated preferences unchanged', async () => {
+  const { saveNavigationBinding: save } = await import('../../js/ui/navigation-keys.js');
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  try {
+    let durable;
+    let reject = false;
+    Object.defineProperty(globalThis, 'localStorage', { configurable:true, value:{
+      getItem() { return durable ? JSON.stringify(durable) : null; },
+      setItem(_key, text) { if (reject) throw Error('quota'); durable = JSON.parse(text); },
+    }});
+    const prefs = { theme:'light' };
+    assert.equal(await save(prefs, 'help', 'h'), 'saved');
+    const expected = { theme:'light', navigationKeys:{help:'h'} };
+    assert.deepEqual(durable, expected);
+    reject = true;
+    assert.equal(await save(prefs, 'help', 'k'), 'failed');
+    assert.equal(await save(prefs, null), 'failed');
+    assert.deepEqual(prefs, expected);
+    assert.deepEqual(durable, expected);
+    reject = false;
+    durable.theme = 'dark'; // A different tab edited the theme after this App loaded.
+    assert.equal(await save(prefs, null), 'saved');
+    assert.deepEqual(durable, {theme:'dark'});
+    assert.deepEqual(prefs, {theme:'light'});
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+  }
+});
+
+
+test('REG-NAV-KEYS: stale tabs merge different actions and recheck live collisions', async t => {
+  const { saveNavigationBinding: save } = await import('../../js/ui/navigation-keys.js');
+  let stored = JSON.stringify({theme:'dark'}), writes = 0;
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+  });
+  Object.defineProperty(globalThis, 'localStorage', { configurable:true, value:{
+    getItem() { return stored; },
+    setItem(_key, text) { stored = text; writes++; },
+  }});
+  const a = {}, b = {}, c = {};
+  assert.equal(await save(a, 'help', 'h'), 'saved');
+  assert.equal(await save(b, 'settings', 'j'), 'saved');
+  assert.deepEqual(JSON.parse(stored), {theme:'dark', navigationKeys:{help:'h',settings:'j'}});
+  assert.equal(await save(c, 'results', 'h'), 'unavailable');
+  assert.deepEqual(c.navigationKeys, {help:'h',settings:'j'});
+  assert.equal(writes, 2);
+  assert.equal(await save(a, 'help', 'default'), 'saved');
+  assert.deepEqual(JSON.parse(stored).navigationKeys, {settings:'j'});
+  assert.equal(await save(c, null), 'saved');
+  assert.deepEqual(JSON.parse(stored), {theme:'dark'});
+  stored = '{invalid';
+  assert.equal(await save(a, 'results', 'h'), 'failed');
+  assert.equal(stored, '{invalid');
+  assert.deepEqual(a.navigationKeys, {settings:'j'});
+});

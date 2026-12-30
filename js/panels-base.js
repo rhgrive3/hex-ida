@@ -6045,7 +6045,7 @@ export function showWelcome(app, force) {
   if (!force && app.prefs.guideSeen) return;
   let page = 0;
   const sheet = new Sheet(t('guide.title'), {
-    onClose: () => { app.prefs.guideSeen = true; app.saveSettings(); },
+    onClose: () => { app.prefs.guideSeen = true; app.saveSettings('guideSeen'); },
   });
   sheet.root.classList.add('welcome-sheet');
   sheet.body.tabIndex = 0;

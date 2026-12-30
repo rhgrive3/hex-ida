@@ -218,7 +218,10 @@ if (!pw) {
       } finally { await page.close(); }
     });
     for (const [name, width, height] of [['phone', 393, 852], ['landscape', 844, 390], ['desktop', 1440, 900]]) {
-      const page = await browser.newPage({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 });
+      // The shortcut persistence check opens two real tabs in one storage origin.
+      // browser.newPage() creates a single-page-owned context, not a shareable one.
+      const viewportContext = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 });
+      const page = await viewportContext.newPage();
       // #10172: exercise the 25/120 ms search debounces under a controlled
       // clock. A timeout on the host says nothing about a busy page's timers.
       await page.clock.install();
@@ -350,6 +353,97 @@ if (!pw) {
         });
       }
 
+      if (name === 'desktop') await check('REG-NAV-KEYS: remap, reload, input ownership and restore', async () => {
+        await go('/settings');
+        const field = page.locator('select[data-nav-key=help]');
+        await field.selectOption('h');
+        await page.getByText('ヘルプ / ショートカット: H', { exact:true }).waitFor();
+        assert.ok(await page.locator('select[data-nav-key=settings] option[value=h]').isDisabled());
+        await page.reload();
+        await field.waitFor();
+        assert.equal(await field.inputValue(), 'h');
+        const fire = flags => page.evaluate(init => {
+          const event = new KeyboardEvent('keydown', { key:'h', bubbles:true, cancelable:true, ...init });
+          return document.body.dispatchEvent(event);
+        }, flags);
+        await page.evaluate(() => {
+          window.__navStorageWrite = Storage.prototype.setItem;
+          window.__navStorageAttempts = 0;
+          Storage.prototype.setItem = () => { window.__navStorageAttempts++; throw new DOMException('Quota', 'QuotaExceededError'); };
+        });
+        try {
+          await field.selectOption('k');
+          await page.getByText('キー設定を保存できませんでした。変更前の割り当てを使用します。').waitFor();
+          assert.equal(await field.inputValue(), 'h', 'storage failure retains the active binding');
+          await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+          await page.waitForFunction(() => window.__navStorageAttempts >= 2);
+          assert.equal(await field.inputValue(), 'h');
+          assert.ok(await page.getByText('キー設定を保存できませんでした。変更前の割り当てを使用します。').isVisible());
+        } finally {
+          await page.evaluate(() => { Storage.prototype.setItem = window.__navStorageWrite; delete window.__navStorageWrite; delete window.__navStorageAttempts; });
+        }
+        await field.focus();
+        await page.keyboard.press('h');
+        assert.ok(await field.isVisible(), 'typing into a select must not navigate');
+        assert.equal(await fire({ isComposing:true }), true);
+        assert.equal(await fire({ key:'?', shiftKey:true }), true, 'old binding released');
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press('h');
+        const help = page.locator('[data-screen=help]');
+        await help.waitFor();
+        assert.equal(await help.locator('.ui-shortcut').filter({ hasText:'ヘルプ / ショートカット' }).locator('kbd').innerText(), 'H');
+        await go('/settings');
+        await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+        await page.getByText('キーを既定に戻しました。', { exact:true }).waitFor();
+        assert.equal(await field.inputValue(), 'default');
+        assert.equal(await page.locator('select[data-nav-key=settings] option[value=h]').isDisabled(), false);
+        assert.equal(await fire({ key:'h' }), true);
+        assert.equal(await fire({ key:'?', shiftKey:true }), false);
+        await help.waitFor();
+      });
+      if (name === 'desktop') await check('REG-NAV-KEYS: cross-tab merge, live collision, rerender while saving', async () => {
+        await go('/settings');
+        const other = await page.context().newPage();
+        const field = (tab, id) => tab.locator('select[data-nav-key=' + id + ']');
+        const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('hexviewer.prefs.v1')).navigationKeys || {});
+        const theme = await page.evaluate(() => window.__app.store.get('theme') || 'system');
+        const chooseTheme = key => page.locator('[data-setting-group=theme]').getByRole('radio', {
+          name: { light:'ライト', dark:'ダーク', system:'端末に合わせる' }[key], exact:true,
+        });
+        try {
+          await other.goto(new URL('/#/settings', page.url()).href);
+          await field(other, 'settings').waitFor();
+          // Hold the same-origin lock in the other tab. This creates a
+          // deterministic pending write without arbitrary sleeps.
+          await other.evaluate(() => {
+            navigator.locks.request('hexviewer.navigation-keys.v1', () => new Promise(resolve => { window.__keyUnlock = resolve; }));
+          });
+          await other.waitForFunction(() => !!window.__keyUnlock);
+          await field(page, 'help').selectOption('h');
+          await page.waitForFunction(async () => (await navigator.locks.query()).pending.some(l => l.name === 'hexviewer.navigation-keys.v1'));
+          await chooseTheme(theme === 'light' ? 'dark' : 'light').click();
+          const checkedTheme = page.locator('[data-setting-group=theme] [aria-checked=true]');
+          await checkedTheme.focus();
+          assert.equal(await field(page, 'help').inputValue(), 'default');
+          await other.evaluate(() => window.__keyUnlock());
+          await page.getByText('ヘルプ / ショートカット: H', { exact:true }).waitFor();
+          assert.equal(await field(page, 'help').inputValue(), 'h');
+          assert.equal(await checkedTheme.evaluate(node => document.activeElement === node), true);
+          await field(other, 'settings').selectOption('h');
+          await other.getByText('このキーは使用できません。', { exact:true }).waitFor();
+          assert.deepEqual(await stored(), {help:'h'});
+          assert.equal(await field(other, 'help').inputValue(), 'h');
+          await field(other, 'settings').selectOption('j');
+          await other.getByText('設定: J', { exact:true }).waitFor();
+          assert.deepEqual(await stored(), {help:'h', settings:'j'});
+        } finally {
+          await other.evaluate(() => window.__keyUnlock?.()).catch(() => {});
+          await other.close();
+          await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+          await page.getByText('キーを既定に戻しました。', { exact:true }).waitFor();
+          await chooseTheme(theme).click();
+        }
+      });
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
@@ -1375,7 +1469,7 @@ if (!pw) {
         }
         assert.deepEqual(errors, []);
       });
-      await page.close();
+      await viewportContext.close();
     }
   } finally { await browser.close(); }
 }

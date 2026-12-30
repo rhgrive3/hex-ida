@@ -42,6 +42,158 @@ function serveSource(request, response) {
   fs.createReadStream(file).pipe(response);
 }
 
+// REG-NAMED-HISTORY: full UI, same-name files with different content, a clean
+// reload, and the saved bookmark folder. No third-party binary or network.
+async function verifyNamedHistory(browser, url, pinChecks = false) {
+  const ctx=await browser.newContext({viewport:{width:390,height:844},locale:'en-US'});
+  const p=await ctx.newPage();
+  // These are on-demand panel modules, not prerequisites for opening a file or
+  // recording an ordinary edit. Observe actual script requests, not the SW cache.
+  const historyScripts = new Set(['/js/project/edit-history.js','/js/project/named-versions.js','/js/ui/project-history.js']);
+  const requested = new Set();
+  p.on('request', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (req.resourceType() === 'script' && historyScripts.has(pathname)) requested.add(pathname);
+  });
+  const sheet=()=>p.locator('.sheet:not(.parked)').last();
+  const open=async (different=false) => {
+    await p.waitForFunction(()=>!!window.__app);
+    await p.evaluate(async different=>{
+      const a=window.__app;
+      const {buildSampleBinary}=await import('/js/sample.js');
+      const parts=[buildSampleBinary()];
+      if(different)parts.push(new Uint8Array([99]));
+      await a.openFile(new File(parts,'history-fixture.bin'));
+      await a.analysisResumeReady;
+      await a.workspace.bind();
+      a.setLanguage('en');
+    },different);
+  };
+  const show=async()=>{
+    await p.evaluate(()=>window.__hexUi.router.navigate('/advanced'));
+    await p.getByText('Snapshots & edit history',{exact:true}).first().click();
+  };
+  const close=()=>sheet().getByRole('button',{name:'Done',exact:true}).click();
+  const edit=async value=>p.evaluate(value=>{
+    const a=window.__app, addr=0x100000490n, before=a.notes.comment(addr)||'';
+    a.notes.setComment(addr,value);a.recordUndo({type:'comment',addr,before,after:value});
+  },value);
+  try {
+    await p.goto(url);await open();await edit('first');
+    await p.evaluate(()=>{
+      const a=window.__app;a.setTextSize('s');
+      a.bookmarks.toggle(0x100000490n,{name:'toy',folder:'Saved folder'});
+    });
+    assert.deepEqual([...requested], [], 'history panel code loaded before first use');
+    // A slow first open must not overlay a different screen after the user leaves.
+    let resume;
+    const suspended = new Promise(resolve => { resume = resolve; });
+    const historyModule = '**/js/ui/project-history.js';
+    const requestSeen = p.waitForRequest(historyModule, { timeout: 10000 });
+    await p.route(historyModule, async route => {
+      await suspended; await route.continue();
+    });
+    try {
+      await show();
+      await requestSeen;
+      await p.evaluate(() => window.__hexUi.router.navigate('/settings'));
+    } finally { resume(); }
+    await p.evaluate(async () => {
+      await import('/js/ui/project-history.js');
+      await new Promise(requestAnimationFrame);
+    });
+    await p.unroute(historyModule);
+    assert.deepEqual([...requested].sort(), [...historyScripts].sort(), 'first use loads the history panel and both data modules');
+    assert.equal(await sheet().getByRole('textbox',{name:'Snapshot name'}).count(),0);
+    await show();await sheet().getByRole('textbox',{name:'Snapshot name'}).fill('Before edit');
+    const pinnedMessage='Cannot save or restore a snapshot while a type is pinned. Your current edits have not changed.';
+    // Pins are intentionally persisted by the app; isolate their fixture from
+    // the ordinary reload/restore path in a separate browser storage context.
+    if(pinChecks){
+      // A benign synthetic UI flag, not an analysis or binary editing fixture.
+      await p.evaluate(()=>{window.__app.v6.pinnedMasks.__snapshotTest=1;});
+      await sheet().getByRole('button',{name:'Save current state'}).click();
+      await sheet().getByText(pinnedMessage,{exact:true}).waitFor();
+      assert.equal(await sheet().getByRole('button',{name:'Restore',exact:true}).count(),0);
+      await p.evaluate(()=>{delete window.__app.v6.pinnedMasks.__snapshotTest;});
+    }
+    await sheet().getByRole('button',{name:'Save current state'}).click();
+    await sheet().getByText('Saved.',{exact:true}).waitFor();await close();
+    await edit('second');await edit('third');await show();
+    if(pinChecks){
+      // Reproduce a new pin appearing after the sheet's checks but before import
+      // applies. The callback at the mutation boundary preserves notes AND undo.
+      await p.evaluate(()=>{
+        const a=window.__app, ws=a.workspace, importProject=ws.importProject;
+        ws.importProject=function(...args){
+          delete this.importProject;
+          a.v6.pinnedMasks.__snapshotTest=1;
+          return importProject.apply(this,args);
+        };
+      });
+      await sheet().getByRole('button',{name:'Restore',exact:true}).click();
+      await p.getByRole('alertdialog').getByRole('button',{name:'OK',exact:true}).click();
+      await sheet().getByText(pinnedMessage,{exact:true}).waitFor();
+      assert.deepEqual(await p.evaluate(()=>{
+        const a=window.__app, pin=a.v6.pinnedMasks.__snapshotTest;
+        delete a.v6.pinnedMasks.__snapshotTest;
+        return [a.notes.comment(0x100000490n), a.canUndoEdit(), pin];
+      }), ['third',true,1]);
+      return;
+    }
+    await sheet().getByRole('combobox',{name:'Undo destination'}).selectOption('2');
+    await sheet().getByRole('button',{name:'Undo to selected point'}).click();
+    await sheet().getByText('Undid 2 edits.',{exact:true}).waitFor();
+    assert.equal(await p.evaluate(()=>window.__app.notes.comment(0x100000490n)),'first');
+    await close();
+    assert.ok(await p.evaluate(()=>window.__app.redoEdit()));
+    await p.reload();await open(true);await show();
+    await sheet().getByText('No snapshots yet.',{exact:true}).waitFor();await close();
+    await open();await edit('changed again');
+    await p.evaluate(()=>{
+      const a=window.__app;a.setTextSize('xl');a.bookmarks.moveToFolder(0x100000490n,'Edited folder');
+    });
+    await show();
+    // Delay exactly one snapshot-read digest, then leave and return to the
+    // same connected sheet. Neither DOM attachment nor current visibility
+    // alone can distinguish the stale restore from a newly confirmed one.
+    await p.evaluate(() => {
+      const proto = SubtleCrypto.prototype, original = proto.digest;
+      proto.digest = function(...args) {
+        proto.digest = original;
+        return new Promise(resolve => { window.__releaseHistoryRead = resolve; })
+          .then(() => original.apply(this, args));
+      };
+    });
+    await sheet().getByRole('button',{name:'Restore',exact:true}).click();
+    assert.ok(await sheet().getByRole('button',{name:'Delete',exact:true}).isDisabled());
+    await p.getByRole('alertdialog').getByRole('button',{name:'OK',exact:true}).click();
+    await p.waitForFunction(() => !!window.__releaseHistoryRead);
+    try {
+      const history = sheet();
+      assert.ok(await history.getByRole('button',{name:'Restore',exact:true}).isDisabled());
+      await p.evaluate(async () => {
+        const {Sheet}=await import('/js/ui.js'); new Sheet('Regression child view');
+      });
+      await sheet().getByRole('button',{name:'Back',exact:true}).click();
+    } finally {
+      await p.evaluate(() => { window.__releaseHistoryRead?.(); delete window.__releaseHistoryRead; });
+    }
+    await sheet().getByRole('status').getByText(/file or history changed/i).waitFor();
+    assert.equal(await p.evaluate(()=>window.__app.notes.comment(0x100000490n)),'changed again');
+    await sheet().getByRole('button',{name:'Restore',exact:true}).click();
+    await p.getByRole('alertdialog').getByRole('button',{name:'OK',exact:true}).click();
+    await sheet().getByText('Restored and saved.',{exact:true}).waitFor();
+    assert.deepEqual(await p.evaluate(()=>{
+      const a=window.__app, addr=0x100000490n;
+      return [a.notes.comment(addr),a.bookmarks.get(addr)?.folder,a.prefs.textSize,a.canUndoEdit()];
+    }),['first','Saved folder','xl',false]);
+    await sheet().getByRole('button',{name:'Delete',exact:true}).click();
+    await p.getByRole('alertdialog').getByRole('button',{name:'OK',exact:true}).click();
+    await sheet().getByText('No snapshots yet.',{exact:true}).waitFor();
+  } finally {await ctx.close();}
+}
+
 async function run() {
   const server = http.createServer(serveSource);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -50,6 +202,8 @@ async function run() {
   const context = await browser.newContext({ viewport: { width: 1024, height: 768 }, locale: 'ja-JP' });
   const page = await context.newPage();
   try {
+    await verifyNamedHistory(browser, `http://127.0.0.1:${port}/`, true);
+    await verifyNamedHistory(browser, `http://127.0.0.1:${port}/`);
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!window.__app, null, { timeout: 10000 });
     await page.route('**/js/sample.js', route => route.fulfill({ status: 404, body: '' }));

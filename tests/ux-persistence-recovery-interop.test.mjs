@@ -194,3 +194,43 @@ test('#9993: canonical interop VAs preserve exact identity and obey JSON budget'
   assert.equal(validateInteropJson({...payload,functions:[{va:2**53,name:'entry'}]}).valid,false);
   assert.equal(validateInteropJson({...payload,structs:[{name:'T',members:[{name:'a',type:'int',offset:1n}]}]}).valid,false);
 });
+
+test('diagnostic list distinguishes unreported from cleared and preserves independent originals', async () => {
+  const { diagnosticGroups } = await import('../js/ui/app-diagnostics.js');
+  const state = new Map();
+  const app = { store: { get: key => state.get(key) } };
+  const read = host => Object.fromEntries(diagnosticGroups(app, host).map(g => [g.key, g]));
+  let groups = read();
+  assert.deepEqual(Object.values(groups).map(g => g.count), [null, null, null, null, null]);
+  state.set('fileInfo', {warnings: []});
+  state.set('saveError', null);
+  groups = read();
+  assert.deepEqual(Object.values(groups).map(g => g.count), [0, 0, null, null, null]);
+  state.set('fileInfo', {warnings: ['<b>not markup</b>', 'second', 'second'], slices: [
+    { warnings:['second', 'slice warning'], info:{diagnostics:['slice warning','slice detail'],truncated:true},error:'slice error' },
+    { warnings:['wrong slice'] },
+  ]});
+  state.set('sliceIndex',0);
+  state.set('engineDegraded',true);
+  state.set('saveError', 'Could not save');
+  state.set('restoreError', 'Could not restore');
+  state.set('restoreErrorOriginal', 'original restore error');
+  Object.assign(app, {_lastSaveErrorMessage:'Could not save', _lastSaveError: new Error('quota details')});
+  const row = { closest: () => null, querySelector: selector => ({textContent: {
+    '.ui-state-title':'Render failed', '.ui-state-text':'View unavailable', '.ui-state-code':'VIEW_LIMIT',
+  }[selector]}) };
+  groups = read({isConnected:true, hidden:false, querySelectorAll:() => [row, {closest:()=>({})}]});
+  assert.deepEqual(Object.values(groups).map(g => g.count), [6,1,1,1,1]);
+  assert.ok(groups.file.row(0).message);
+  assert.equal(groups.file.row(1).original, '<b>not markup</b>');
+  assert.deepEqual([2,3,4,5].map(i=>groups.file.row(i).original), ['second','slice warning','slice detail','slice error']);
+  assert.equal(groups.save.row(0).original, 'quota details');
+  assert.deepEqual(groups.restore.row(0), {message:'Could not restore', original:'original restore error'});
+  assert.deepEqual(groups.view.row(0), {message:'Render failed\nView unavailable', original:'VIEW_LIMIT'});
+  state.set('fileLoading', true);
+  state.set('saveError', 'New error');
+  groups = read({isConnected:true,hidden:true});
+  assert.equal(groups.file.count, null);
+  assert.equal(groups.view.count, null);
+  assert.equal(groups.save.row(0).original, undefined);
+});

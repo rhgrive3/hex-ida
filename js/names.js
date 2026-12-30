@@ -26,6 +26,15 @@ import {
 } from './project/limits.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 
+// Both the history picker and one-step Undo must use the same ordering.
+export function typeBeforeEdit(edit, type, revision) {
+  if (!type) return false;
+  if (!edit) return true;
+  if (typeof type._seq === 'number' && typeof edit._seq === 'number') return type._seq >= edit._seq;
+  if (edit._typeTxRevisionAtRecord != null && typeof revision === 'number') return revision > edit._typeTxRevisionAtRecord;
+  return Number(type.committedAt ?? type.startedAt ?? 0) > Number(edit._ts ?? 0);
+}
+
 const PREFIX = 'hex.notes.';
 export const MAX_NOTES_BYTES = MAX_PROJECT_BYTES;   // 16 MiB（MAX_PROJECT_BYTES と統一）
 export { MAX_NAME_LENGTH, MAX_COMMENT_LENGTH, MAX_TYPE_LENGTH };
@@ -1603,7 +1612,7 @@ export class NoteStore {
   setComment(addr, text, { save = true } = {}) {
     const k = key(addr);
     if (!k) return this._saveFailure('INVALID_KEY');
-    const clean = (text || '').toString().slice(0, MAX_COMMENT_LENGTH).trim();
+    const clean = cleanComment(text);
     if (clean) this.comments.set(k, clean);
     else this.comments.delete(k);
     const meta = this._markLocalDirty('comments', k, clean || null);
@@ -1775,7 +1784,7 @@ export class NoteStore {
         if (typeof v !== 'string') continue;
         const nk = key(k);
         if (!nk) continue;
-        const clean = v.slice(0, MAX_COMMENT_LENGTH).trim();
+        const clean = cleanComment(v);
         if (!clean) continue;
         this.comments.set(nk, clean);
         this._markLocalDirty('comments', nk, clean);
@@ -1819,6 +1828,11 @@ export function cleanName(name) {
   if (!s) return '';
   if (s.length > MAX_NAME_LENGTH) s = s.slice(0, MAX_NAME_LENGTH);
   return s;
+}
+
+// Storage and editor history must agree, including trimming after the cap.
+export function cleanComment(text) {
+  return (text || '').toString().slice(0, MAX_COMMENT_LENGTH).trim();
 }
 
 /** 何も保存しない置き場（ファイル未選択のとき）。 */
