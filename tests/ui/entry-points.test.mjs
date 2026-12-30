@@ -50,6 +50,13 @@ test('every action is found by its own words, in both languages', () => {
   assert.equal(buildOmniboxCandidatesSync({ store: { get: () => null } }, '>', { ja: () => true }).items.length, COMMANDS.length);
 });
 
+test('the class tree is offered once the file has one; its home is the index', () => {
+  const find = (has) => buildOmniboxCandidatesSync({ store: { get: () => null } }, '>クラスツリー', { ja: () => true, hasVirtualTree: () => has }).items.some((item) => item.command === 'classtree');
+  assert.deepEqual([find(true), find(false)], [true, false]);
+  assert.match(run, /case 'classtree':/);
+  assert.match(base, /classTreeBtn = uiButton/);
+});
+
 test('no two actions answer to the same word', () => {
   const words = ['undo', '元に戻す', 'bytes', 'バイト検索', '履歴', 'レポート', 'エラー', 'サイドバー', 'サイドバーを編集', '変更点を書き出す', 'フロー', '呼び出し', '概要', '根拠', '実行', 'メモ', 'セクション', '構造', '解析ツール', '区画', 'リセット'];
   for (const word of words) {
