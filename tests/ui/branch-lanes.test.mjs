@@ -134,6 +134,28 @@ test('a shorter listing of the same code does not keep a drawing that reaches pa
   assert.ok(parseFloat(layer.style.top) + parseFloat(layer.style.height) <= 19 * viewer.rowH, layer.style.height);
 });
 
+test('x86: a jump keeps its lane when more instructions are decoded around it', () => {
+  // Two-byte jumps and three-byte fillers: rows are not a fixed number of bytes.
+  const decode = (from, to) => {
+    const rows = [];
+    for (let i = from; i < to; i++) {
+      const address = VMA + BigInt(i) * 3n;
+      const target = i === 40 ? 30 : i === 44 ? 25 : i === 26 ? 50 : null;
+      rows.push({ address, length: 3, bytes: new Uint8Array(3), mnemonic: target == null ? 'nop' : i === 44 ? 'jmp' : 'jne', opStr: target == null ? '' : '0x' + (VMA + BigInt(target) * 3n).toString(16) });
+    }
+    return Object.freeze(rows);
+  };
+  const lanes = (from, to) => {
+    const { viewer } = mount();
+    const blocks = (viewer.variableRows = decode(from, to), viewer._variableBranchBlocks('x86_64'));
+    return Object.fromEntries(blocks.flatMap(({ at, layout }) => layout.lines.map(line => [String(viewer.variableRows[at + line.from[0]].address), line.lane])));
+  };
+  const alone = lanes(0, 80);
+  assert.equal(Object.keys(alone).length, 3);
+  assert.deepEqual(lanes(0, 1200)[String(VMA + 120n)], alone[String(VMA + 120n)]);
+  assert.deepEqual(Object.entries(lanes(0, 1200)).slice(0, 3), Object.entries(alone).slice(0, 3));
+});
+
 test('lanes never overlap, and far or leaving jumps are stubs', async () => {
   const { layoutBranches, BRANCH_REACH, UP_LANE, DOWN_LANE } = await import('../../js/viewer/architecture-presentation.js');
   // 1024 deterministic jumps, most of them more crowded than any real function.

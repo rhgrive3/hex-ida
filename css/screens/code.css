@@ -53,6 +53,7 @@
   :root:not(.with-notes) .app .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(22ch, 1fr) fit-content(16ch); }
   :root:not(.with-notes) .app .mode-asm .rows > .row .c-hex { display: block; }
   :root:not(.with-notes) .app .mode-asm .rows > .row .c-note.c-note { grid-column: 5; }
+  :root:not(.with-notes) .app .mode-asm .rows > .row:not(.has-comment) .c-note .fnname.fnname { margin: 0; }
 }
 @container code-canvas (max-width: 579px) {
   .app .mode-asm .rows > .row,
@@ -84,9 +85,17 @@
 .app:not(:has(.viewport.mode-hex)) > .addrbar > :is(.addr-pseudo, .addr-xrefs, .addr-patch) { display: none; }
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .app > .addrbar.addrbar { padding: 0 14px; }
+  .app > .addrbar > :is(.addr-region, .addr-cur, .addr-star, .addr-search, .addr-more) { flex: none; }
+  .app > .addrbar > .addr-fn:not([hidden]) { display: block; flex: 0 1 auto; min-width: 0; line-height: var(--crumb-h, 22px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .app > .addrbar > .addr-star { margin-right: auto; }
   .app > .addrbar > .addr-pseudo { margin-left: 0; }
   .app > .addrbar > .addr-more { margin-right: -10px; }
+}
+
+@media (min-width: 1000px) and (any-pointer: coarse), (min-width: 744px) and (min-height: 500px) and (any-pointer: coarse) {
+  .app > .addrbar { --crumb-h: 44px; }
+  /* REG-TOUCH-PLATE: 44px to touch, painted as high as the switch beside it. */
+  .app .addr-modes #btn-explain { height: 44px; border: 0 solid transparent; border-block-width: var(--plate-y); border-radius: 8px / 13px; background-clip: padding-box; }
 }
 
 /* ── hex ──────────────────────────────────────────────────────────────────
@@ -180,7 +189,7 @@
   .nt-inspector { grid-area: 8 / 1 / 9 / -1; display: none; padding-bottom: var(--ui-safe-bottom); background: var(--nt-bar); }
   .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { display: block; }
   .nt-ins-body { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .nt-ins-code { padding: 8px 16px 0; }
+  .nt-ins-code { padding: 10px 16px 0; }
   .nt-ins-note { margin: 4px 16px 0; font-size: 14px; line-height: 21px; }
   .nt-inspector:not(.is-function) .nt-ins-note { height: 42px; }
   .nt-inspector .nt-ins-facts { padding: 0 16px; column-gap: 16px; }
@@ -199,6 +208,8 @@
 }
 /* On its side a phone has 390px for everything: one line. */
 @media (min-width: 520px) and (max-width: 999.98px) and (max-height: 499.98px) {
+  /* the rail that stood here is gone; its 66px stayed empty */
+  .app.ui-code-route > .viewwrap.viewwrap { margin-right: var(--ui-safe-right, 0px); }
   .nt-ins-body { grid-template: auto / auto minmax(0, 1fr) auto; align-items: center; }
   .nt-ins-code { display: none; } .nt-ins-actions { grid-area: 1 / 1; border: 0; flex-wrap: nowrap; } .nt-ins-action { flex: none; min-width: 52px; }
   .nt-ins-note.nt-ins-note, .nt-inspector:not(.is-function) .nt-ins-note { grid-area: 1 / 2; display: block; height: auto; margin: 0; padding: 0 8px; font-size: 13px; line-height: 1.4; white-space: nowrap; text-overflow: ellipsis; }
