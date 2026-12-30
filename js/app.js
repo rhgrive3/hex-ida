@@ -3776,19 +3776,24 @@ export class App {
       try {
         const metaOf = (p, fallback) => p?.meta || (
           p && (p.addr != null || p.text != null || p.label != null || p.reason != null)
-            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
+            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null,
+                ...(p.lines ? { lines: p.lines } : {}), ...(p.source ? { source: p.source } : {}) }
             : fallback
         );
+        // REG-PATCH-PARKED (tests/answer-patch-site.test.mjs): a switched-off
+        // patch came back switched on, so the export contained it.
+        const restore = (p) => (p.enabled === false ? this.patches.addDisabled(offset, p.before, p.after, metaOf(p, entry.meta))
+          : this.patches.add(offset, p.before, p.after, metaOf(p, entry.meta)));
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;
             if (prev && typeof prev === 'object' && !ArrayBuffer.isView(prev) && !Array.isArray(prev) && prev.before && prev.after) {
-              this.patches.add(offset, prev.before, prev.after, metaOf(prev, entry.meta));
+              restore(prev);
             } else if (entry.origBytes) {
               this.patches.add(offset, entry.origBytes, prev, entry.meta);
             }
           } else if (entry.prevPatch && entry.prevPatch.before && entry.prevPatch.after) {
-            this.patches.add(offset, entry.prevPatch.before, entry.prevPatch.after, metaOf(entry.prevPatch, entry.meta));
+            restore(entry.prevPatch);
           } else {
             this.patches.remove(offset);
           }

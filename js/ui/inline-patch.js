@@ -8,6 +8,7 @@
  *   A / ダブルクリック / メニュー「ここで書き換える」 … 開く
  *   入力すると、その場で機械語に組み立てて ✓ / ✗ を出す
  *   Enter … 登録して次の行へ（続けて何行でも直せる）
+ *           壊れるおそれがあるときは理由を出し、もう一度 Enter で登録する
  *   ↑ / ↓ … 登録せずに上下の行へ
  *   Tab … 命令名の候補を入れる（候補がなければ Enter と同じ）
  *   Shift+Enter … 詳しい編集画面（Patch Studio）で続ける
@@ -16,11 +17,12 @@
  * ARM64 以外や 16 進表示のときは、詳しい編集画面に切り替える。
  */
 
-import { el, button } from '../ui.js';
+import { el, button, toast } from '../ui.js';
 import { pick } from '../i18n.js';
 import { buildPatchInput, explainPatchLine, looksLikeHexInput } from './patch-studio-model.js';
 import { arm64SyntaxHelp } from '../patch-arm64-asm.js';
 import { hexOf, patchedInstructionDisplay } from '../patch.js';
+import { loadPatchContext, patchHazards } from './patch-hazards.js';
 
 /** @type {null | { close: (refocus?: boolean) => void, row: any }} */
 let active = null;
@@ -45,10 +47,11 @@ export function inlinePatchOpen() { return !!active; }
 /**
  * @param {any} app
  * @param {number|bigint} row
- * @param {{ fallback?: (addr: bigint) => any, stage?: (app:any, addr:bigint, text:string) => Promise<any>, openStudio?: (app:any, addr:bigint, seed:string) => any, resolveSymbol?: (name:string) => any }} hooks
+ * @param {{ fallback?: (addr: bigint) => any, stage?: (app:any, addr:bigint, text:string, options?: { confirmed?: boolean }) => Promise<any>, openStudio?: (app:any, addr:bigint, seed:string) => any, resolveSymbol?: (name:string) => any }} hooks
+ * @param {{ text?: string }} [options] text typed before the editor closed
  * @returns {Promise<boolean>} true when the inline editor opened
  */
-export async function openInlinePatch(app, row, hooks = {}) {
+export async function openInlinePatch(app, row, hooks = {}, { text: typed = '' } = {}) {
   const viewer = app?.viewer;
   if (!viewer || viewer.disposed || row == null || row < 0) return false;
   closeInlinePatch(false);
@@ -89,7 +92,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
   box.style.height = rowH + 'px';
   const input = el('input', 'inline-patch-input mono');
   input.type = 'text';
-  input.value = seed;
+  input.value = typed || seed;
   input.setAttribute('autocapitalize', 'off');
   input.setAttribute('autocomplete', 'off');
   input.setAttribute('autocorrect', 'off');
@@ -114,9 +117,24 @@ export async function openInlinePatch(app, row, hooks = {}) {
   let closed = false;
   let busy = false;
   let completions = [];
+  let context = /** @type {any} */ (null);
+  let confirming = /** @type {string | null} */ (null);
+  const file = app.store?.get?.('file');
+  let settled = false;
   const close = (refocus = false) => {
     if (closed) return;
     closed = true;
+    // REG-INLINE-DRAFT (tests/ui/patch-editor-safety.browser.mjs): scrolling,
+    // tapping elsewhere or hiding the phone keyboard dropped the typed text
+    // without a word. Offer it again. Esc and a staged edit settle it.
+    const draft = input.value.trim();
+    if (!settled && draft && draft !== seed) {
+      toast(pick(`登録していません: ${draft}`, `Not applied: ${draft}`), { action: {
+        label: pick('続ける', 'Continue'), onClick: () => {
+          if (app.store?.get?.('file') === file) void openInlinePatch(app, row, hooks, { text: draft });
+        },
+      }, duration: 8000 });
+    }
     box.remove();
     hint.remove();
     rowEl.classList.remove('inline-editing');
@@ -153,6 +171,9 @@ export async function openInlinePatch(app, row, hooks = {}) {
     const hex = looksLikeHexInput(text);
     const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, { resolveSymbol });
     hint.replaceChildren();
+    // What needs a decision comes first: the end of a long hint is below the
+    // edge of a phone screen.
+    const notes = el('div');
     completions = [];
     if (!hex) {
       const help = arm64SyntaxHelp(text.split(';').pop() || '');
@@ -174,8 +195,9 @@ export async function openInlinePatch(app, row, hooks = {}) {
     }
     if (built.ok) {
       status.className = 'inline-patch-status mono ok';
-      status.textContent = '✓ ' + hexOf(built.bytes);
       const n = Math.ceil(built.bytes.length / 4);
+      // Eight or more bytes of hex left no room for the input on a phone.
+      status.textContent = '✓ ' + (n > 1 ? pick(`${n} 命令`, `${n} instructions`) : hexOf(built.bytes));
       (built.lines || []).forEach((line, k) => {
         const why = line ? explainPatchLine(line, addr + BigInt(k * 4)) : '';
         if (why || n > 1) {
@@ -184,28 +206,60 @@ export async function openInlinePatch(app, row, hooks = {}) {
           hint.append(d);
         }
       });
+      const lost = [];
+      let overwrites = null;
       if (n > 1) {
-        const lost = [];
         for (let k = 1; k < n; k++) {
           const next = viewer.rowData?.(typeof row === 'bigint' ? row + BigInt(k) : row + k);
           const o = next?.patched && next.original ? next.original : next;
           if (o?.mnemonic) lost.push(((o.mnemonic || '') + ' ' + (o.operands || '')).trim());
         }
-        hint.append(el('div', 'inline-patch-warn', pick(
+        overwrites = el('div', 'inline-patch-warn', pick(
           `次の ${n - 1} 命令も上書きします: ${lost.join(' / ') || '…'}`,
           `Also overwrites the next ${n - 1}: ${lost.join(' / ') || '…'}`,
-        )));
+        ));
+      }
+      const known = data.original?.bytes ?? data.bytes;
+      const hazards = patchHazards({
+        addr, bytes: built.bytes, original: n === 1 && known?.length === 4 ? Uint8Array.from(known) : null,
+        context, statements: built.statements ?? null, lost: [originalText, ...lost],
+      });
+      if (overwrites && !hazards.some((hazard) => hazard.code === 'expanded')) hint.append(overwrites);
+      for (const hazard of hazards) notes.append(el('div', hazard.level === 'danger' ? 'inline-patch-error' : 'inline-patch-warn', hazard.text));
+      if (confirming === text.trim()) {
+        notes.prepend(el('div', 'inline-patch-error', pick('まだ登録していません。それでも書き換えるなら、もう一度実行してください。',
+          'Not applied yet. Apply again to patch anyway.')));
       }
     } else {
       status.className = 'inline-patch-status ' + (built.empty ? '' : 'bad');
       status.textContent = built.empty ? '' : '✗';
       if (!built.empty) hint.append(el('div', 'inline-patch-error', built.error));
     }
+    // A phone keyboard may have no obvious Enter, and the key hints are hidden there.
+    const actions = el('div', 'chips inline-patch-actions');
+    const act = (label, run) => {
+      const b = button(label, 'chip', run);
+      b.addEventListener('pointerdown', (e) => e.preventDefault());
+      actions.append(b);
+      return b;
+    };
+    act(confirming != null && confirming === text.trim() ? pick('それでも書き換える', 'Patch anyway') : pick('登録', 'Apply'), () => apply()).disabled = !built.ok;
+    act(pick('詳細画面', 'Full editor'), () => openStudio());
+    if (completions.length) hint.append(actions);
+    else hint.prepend(actions);
+    if (notes.childNodes.length) hint.prepend(notes);
     hint.append(el('div', 'inline-patch-keys', pick(
       'Enter 登録して次へ · ↑↓ 行を移動 · Tab 候補 · Shift+Enter 詳細画面 · Esc キャンセル',
       'Enter apply & next · ↑↓ move · Tab complete · Shift+Enter full editor · Esc cancel',
     )));
     return built;
+  };
+
+  const openStudio = () => {
+    const text = input.value;
+    settled = true;
+    close(false);
+    hooks.openStudio?.(app, addr, text);
   };
 
   const complete = (word) => {
@@ -237,9 +291,16 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (!built.ok) { input.focus({ preventScroll: true }); return; }
     busy = true;
     try {
-      const res = await (hooks.stage ? hooks.stage(app, addr, text) : Promise.resolve({ ok: false, error: 'no stage hook' }));
+      const res = await (hooks.stage ? hooks.stage(app, addr, text, { confirmed: confirming === text }) : Promise.resolve({ ok: false, error: 'no stage hook' }));
+      if (res?.ok) settled = true;
       if (closed) return;
-      if (res?.stale) { close(false); return; }
+      if (res?.stale) { settled = true; close(false); return; }
+      if (res?.hazards) {
+        confirming = text;
+        render();
+        input.focus({ preventScroll: true });
+        return;
+      }
       if (!res?.ok) {
         status.className = 'inline-patch-status bad';
         status.textContent = '✗';
@@ -253,16 +314,14 @@ export async function openInlinePatch(app, row, hooks = {}) {
     }
   };
 
-  input.addEventListener('input', () => render());
+  input.addEventListener('input', () => { confirming = null; render(); });
   input.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     e.stopPropagation();
-    if (e.key === 'Escape') { e.preventDefault(); close(true); return; }
+    if (e.key === 'Escape') { e.preventDefault(); settled = true; close(true); return; }
     if (e.key === 'Enter' && e.shiftKey) {
       e.preventDefault();
-      const text = input.value;
-      close(false);
-      hooks.openStudio?.(app, addr, text);
+      openStudio();
       return;
     }
     if (e.key === 'Enter') { e.preventDefault(); apply(); return; }
@@ -279,6 +338,10 @@ export async function openInlinePatch(app, row, hooks = {}) {
     setTimeout(() => { if (!closed && typeof document !== 'undefined' && document.activeElement !== input && !busy) close(false); }, 180);
   });
   render();
+  void loadPatchContext(app, addr).then((loaded) => {
+    context = loaded;
+    if (!closed) render();
+  });
   input.focus({ preventScroll: true });
   try { input.select(); } catch { /* best effort */ }
   // Snapshot after focus/select so their queued scroll event is harmless

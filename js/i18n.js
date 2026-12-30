@@ -1132,6 +1132,13 @@ export function plainWarningText(message, summary = false) {
         'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
     }
   }
+  // REG-UNWIND-TEXT (tests/answer-patch-site.test.mjs): YWP showed this in English.
+  const unwind = /^compact unwind: (?:page (\d+) (?:produced|first)|(.+))/.exec(m);
+  if (unwind) {
+    if (summary) return pick('関数の範囲は一部のみ', 'Partial function ranges');
+    const where = unwind[1] ? `ページ ${unwind[1]} に正しくない項目があります` : unwind[2];
+    return pick(`関数の範囲表（compact unwind）を完全には読み取れませんでした（${where}）。一部の関数の範囲が分からない場合がありますが、解析は続行できます。`, m);
+  }
   const segment = /^(?:chained-fixups: )?segment (\d+) uses unsupported pointer format (\d+)$/.exec(m);
   if (segment && !summary) return pick(`セグメント ${segment[1]} のポインタ形式 ${segment[2]} には対応していません。ポインタ補正は一部のみです。`, m);
   if (m === 'Mach-O symbol table is truncated' && !summary) return pick('Mach-O のシンボル表は末尾が欠けています。', m);

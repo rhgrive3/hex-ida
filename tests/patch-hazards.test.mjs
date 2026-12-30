@@ -1,0 +1,125 @@
+/*
+ * REG-PATCH-HAZARDS / REG-PATCH-RANGE: an edit that breaks the code around it.
+ *
+ * Failing input: battlecats 0x10000BAC8. `mov w1, #999999` at 0x10000BB04 also
+ * replaced the `add sp, sp, #0x10` after it, and one-tap nop on the first line
+ * removed `sub sp, sp, #0x10`. Both were staged without a warning.
+ * The function below has the same shape. Words are from llvm-mc 18.
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { assemble } from '../js/patch.js';
+import { SymbolIndex } from '../js/symbols.js';
+import { editedFunction, instructionWords, loadPatchContext, patchHazards, stackStateAt, startsFunction } from '../js/ui/patch-hazards.js';
+import { buildPatchInput, planPatchPreview } from '../js/ui/patch-studio-model.js';
+import { valueProducer } from '../js/ui/value-producer.js';
+
+const START = 0x10000bac8n;
+const code = (lines, at = START) => {
+  const built = assemble(lines.join('\n'), at);
+  assert.equal(built.error, undefined);
+  return built.bytes;
+};
+// A leaf that adds to a value and hands it on with a tail call.
+const LEAF = ['sub sp, sp, #0x10', 'mov x8, #0', 'str wzr, [sp, #0xc]', 'cmp x8, #4', 'b.ne 0x10000bad4',
+  'ldr w8, [sp, #0xc]', 'add w1, w8, w1', 'add sp, sp, #0x10', 'b 0x10000b8bc'];
+const at = (index, start = START) => start + BigInt(index * 4);
+const context = (lines, start = START) => ({ start, end: at(lines.length, start), words: instructionWords(code(lines, start)) });
+const check = (lines, index, text) => {
+  const input = buildPatchInput('asm', text, at(index));
+  assert.ok(input.ok, text);
+  return patchHazards({ addr: at(index), bytes: input.bytes, context: context(lines), statements: input.statements, lost: lines.slice(index) });
+};
+const dangers = (lines, index, text) => check(lines, index, text).filter((h) => h.level === 'danger').map((h) => h.code);
+
+test('ordinary value edits raise nothing', () => {
+  for (const text of ['add w1, w8, #5', 'mov w1, #100', 'nop', 'sub w1, w8, w1', 'add w1, w8, w1, lsl #1']) assert.deepEqual(check(LEAF, 6, text), [], text);
+  assert.deepEqual(check(LEAF, 0, 'mov w0, #1; ret'), []);
+  assert.deepEqual(check(LEAF, 0, 'mov x0, #999999; ret'), [], 'the rest of the function is not reached');
+  assert.deepEqual(check(LEAF, 0, 'ret'), []);
+  assert.deepEqual(check(LEAF, 4, 'nop'), []);
+  assert.deepEqual(check(LEAF, 4, 'b 0x10000bad4'), []);
+});
+
+test('a constant that grows over the next instruction names what is lost', () => {
+  assert.deepEqual(dangers(LEAF, 6, 'mov w1, #999999'), ['expanded', 'stack']);
+  const [first] = check(LEAF, 6, 'mov w1, #999999');
+  assert.match(first.text, /add sp, sp, #0x10/);
+  assert.match(first.text, /#983040, #1048576/);
+  assert.deepEqual(check(LEAF, 1, 'mov x8, #0; str wzr, [sp, #0xc]'), []);
+});
+
+test('the stack pointer and the way out are protected', () => {
+  assert.deepEqual(dangers(LEAF, 0, 'nop'), ['stack']);
+  assert.deepEqual(dangers(LEAF, 0, 'sub sp, sp, #0x20'), ['stack']);
+  assert.deepEqual(dangers(LEAF, 7, 'nop'), ['stack']);
+  assert.deepEqual(dangers(LEAF, 8, 'nop'), ['falls-through']);
+  assert.deepEqual(dangers(LEAF, 8, 'bl 0x10000b8bc'), ['falls-through', 'return-address']);
+  assert.deepEqual(dangers(LEAF, 8, 'b 0x10000b000'), []);
+  assert.deepEqual(dangers(LEAF, 8, 'ret'), []);
+  assert.deepEqual(dangers(LEAF, 5, 'mov w0, #1; ret'), ['leaves-frame']);
+  assert.deepEqual(dangers(LEAF, 5, 'add sp, sp, #0x10; ret'), []);
+  assert.deepEqual(dangers(LEAF, 5, 'bl 0x10000b8bc'), ['return-address']);
+  assert.deepEqual(dangers(LEAF, 8, 'mov w0, #1; ret'), ['past-end']);
+  assert.deepEqual(dangers(LEAF, 2, 'nop; nop'), ['jumped-into']);
+});
+
+test('a saved return address allows a call, and a pair is one stack move', () => {
+  const FRAME = ['stp x29, x30, [sp, #-0x20]!', 'mov x29, sp', 'cbz x0, 0x10000badc', 'ldr w0, [x0]', 'nop', 'ldp x29, x30, [sp], #0x20', 'ret'];
+  assert.deepEqual(dangers(FRAME, 4, 'bl 0x10000b8bc'), []);
+  assert.deepEqual(dangers(FRAME, 5, 'nop'), ['stack']);
+  assert.deepEqual(dangers(FRAME, 6, 'nop'), ['falls-through']);
+  const words = context(FRAME).words;
+  assert.deepEqual(stackStateAt(words, 4), { depth: 0x20, saved: true });
+  assert.deepEqual(stackStateAt(words, 6), { depth: 0, saved: false });
+});
+
+test('half of a mov + movk constant is not the typed value', () => {
+  const PAIR = ['mov w1, #0x423f', 'movk w1, #0xf, lsl #16', 'str w1, [x0]', 'ret'];
+  assert.deepEqual(dangers(PAIR, 0, 'mov w1, #5'), ['half-constant']);
+  assert.deepEqual(dangers(PAIR, 0, 'mov w1, #5; nop'), []);
+  assert.deepEqual(dangers(PAIR, 0, 'mov w1, #70001'), ['expanded']);
+});
+
+test('without a known function only the edit itself is judged', () => {
+  const original = code(['add sp, sp, #0x10'], START);
+  const hazards = patchHazards({ addr: START, bytes: code(['nop']), original });
+  assert.deepEqual(hazards.map((h) => h.code), ['stack']);
+  assert.deepEqual(patchHazards({ addr: START, bytes: code(['nop']) }), []);
+});
+
+test('the preview shows the hazards to both editors', () => {
+  const plan = planPatchPreview({ addr: at(7), bytes: code(['nop']), lines: ['nop'], originals: [{ mnemonic: 'add', operands: 'sp, sp, #0x10' }], context: context(LEAF) });
+  assert.deepEqual(plan.warnings.map((w) => w.level), ['danger']);
+});
+
+test('the function is found without a declared end', async () => {
+  const next = START + 0x40n;
+  const symbols = new SymbolIndex({ funcs: new BigUint64Array([START, next]) });
+  assert.equal(symbols.functionAt(at(6)), null, 'the condition this guards');
+  assert.deepEqual(editedFunction(symbols, at(6)), { start: START, end: next });
+  assert.equal(startsFunction(symbols, START), true);
+  assert.equal(startsFunction(symbols, at(6)), false);
+  assert.equal(startsFunction(null, at(6)), true, 'no function table: nothing to compare with');
+  const file = new Uint8Array(0x40);
+  file.set(code(LEAF));
+  const staged = [{ addr: at(6), offset: 24n, after: code(['nop']) }, { addr: START, offset: 0n, after: code(['nop']) }];
+  const app = { symbols, patches: { list: () => staged }, store: { get: () => [] }, backend: { readAt: async () => ({ found: true, bytes: file }) } };
+  const loaded = await loadPatchContext(app, at(6));
+  assert.equal(loaded.words[0], 0xd503201f, 'other staged edits count');
+  assert.equal(loaded.words[6], instructionWords(code(LEAF))[6], 'the edit being replaced does not');
+});
+
+test('the instruction that calculates a stored value', () => {
+  const words = (lines) => instructionWords(code(lines));
+  assert.equal(valueProducer(words(LEAF), 8, 1), 6);
+  assert.equal(valueProducer(words(['ldr w8, [x0, #8]', 'add w8, w8, #1', 'str w8, [x0, #8]', 'ret']), 2), 1);
+  assert.equal(valueProducer(words(['add w9, w8, w1', 'mov w1, w9', 'mov x0, x20', 'bl 0x10000b8bc']), 3, 1), 0);
+  assert.equal(valueProducer(words(['mov w1, #0x423f', 'movk w1, #0xf, lsl #16', 'str w1, [x0]']), 2), 0);
+  assert.equal(valueProducer(words(['fadd s0, s1, s0', 'fcmp s0, s2', 'str s0, [x0]']), 2), 0);
+  // A parameter, a load, a call result and a joining path are not calculated here.
+  assert.equal(valueProducer(words(['nop', 'str w1, [x0]']), 1), -1);
+  assert.equal(valueProducer(words(['ldr w1, [x2]', 'str w1, [x0]']), 1), -1);
+  assert.equal(valueProducer(words(['add w1, w1, #1', 'bl 0x10000b8bc', 'str w1, [x0]']), 2), -1);
+  assert.equal(valueProducer(words(['cbz x0, 0x10000bad0', 'add w1, w1, #1', 'str w1, [x0]', 'ret']), 2), -1);
+});
