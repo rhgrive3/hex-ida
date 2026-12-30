@@ -155,7 +155,12 @@ void sdk_class_methods() {
         if (is("ordinal")) put(0xc070, (16u << 9) | 3);
         put(0x8300, 0x80); put(0x8350, is("instance") ? 0x80 : 0x81);
         text(0x2600, is("collision") ? "NSMutableArray" : "Sample");
-        text(0x2680, is("scalar") ? "B16@0:8" : "@16@0:8");
+        text(0x2680, is("scalar") ? "B16@0:8"
+             : is("struct") ? "{CGSize=dd}16@0:8"
+             : is("union") ? "(U=iq)16@0:8"
+             : is("unknown-enc") ? "X16@0:8"
+             : is("colon-mismatch") ? "@24@0:8@16"
+             : "@16@0:8");
         put(0x2500, 0x8000000c); put(0x2504, is("duplicate") || alias ? 2 : 1);
         if (is("overflow")) put(0x2504, UINT32_MAX);
         if (alias) {
@@ -310,6 +315,13 @@ void sdk_class_methods() {
             constexpr auto call = "_assemble((void*)*(uint64_t*)unk_100008108)";
             const auto first = c.find(call);
             assert(first != std::string::npos && c.find(call, first+1) != std::string::npos);
+          } else if (is("scalar")) {
+            assert(!loss);
+            assert(c.find("extern uint8_t objc_0000000100002200_assemble();") != std::string::npos);
+            constexpr auto call = "_assemble(*(uint64_t*)unk_100008108)";
+            const auto first = c.find(call);
+            assert(first != std::string::npos && c.find(call, first+1) != std::string::npos);
+            assert(c.find("return (uint8_t)objc_0000000100002200_assemble(") != std::string::npos);
           } else {
             assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
             assert(c.find(decl) == std::string::npos);
@@ -361,6 +373,7 @@ void sdk_class_methods() {
     };
     if (local) {
       for (auto* c : {"", "unlisted", "isa", "gap", "category", "ordinal", "collision", "scalar",
+                      "struct", "union", "unknown-enc", "colon-mismatch",
                       "instance", "duplicate", "wrong-ref", "bad-imp", "short", "stale", "skip", "different",
                       "alias", "other", "unterminated", "overflow"})
         run(c);
