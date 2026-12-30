@@ -4,6 +4,7 @@
  * 目的検索（Pinpoint）1 回分の上位候補と根拠を保持し、L5 がダックタイピングで読む。
  */
 import { pick } from '../i18n.js';
+import { clipAround } from '../format.js';
 import { reasonText } from '../narrate.js';
 
 function toBigIntOrNull(value) {
@@ -56,7 +57,9 @@ function reasonFromEvidenceItem(ev) {
   const sourceAddress = toBigIntOrNull(d.sourceAddress ?? d.site ?? d.to ?? d.addr);
 
   if (code === 'fn-string-ref' || code === 'fn-string-exclusive') {
-    const snippet = d.text ? String(d.text).slice(0, 48) : '';
+    // REG-EVIDENCE-CUT (tests/evidence-strings.test.mjs): a silent cut at 48
+    // showed "… Webview url is not v" as if the program held that text.
+    const snippet = d.text ? clipAround(d.text, 48, d.term) : '';
     return {
       kind: 'string-ref',
       text: snippet
@@ -166,7 +169,7 @@ export function extractCandidateReasons(candidate) {
       const kind = r.code === 'string-ref' || r.code === 'formula' ? 'string-ref'
         : (r.code === 'store' ? 'store' : (r.code === 'name' || r.code === 'field' ? 'field-name' : String(r.code || 'string-ref')));
       const text = r.detail?.text
-        ? pick(`"${String(r.detail.text).slice(0, 48)}"`, `"${String(r.detail.text).slice(0, 48)}"`)
+        ? `"${clipAround(r.detail.text, 48, r.detail.term)}"`
         : describeReason(r) || String(r.code || kind);
       out.push({
         kind,

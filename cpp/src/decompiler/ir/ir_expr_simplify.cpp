@@ -1828,7 +1828,8 @@ bool try_simplify_ir_mba(
     uint32_t* io_inst_count,
     uint32_t inst_cap,
     uint32_t root_idx,
-    uint32_t* out_new_root) {
+    uint32_t* out_new_root,
+    const IrBlockIdRange* block_ids) {
   if (!insts || !io_inst_count || root_idx >= *io_inst_count) return false;
   const IrInst& root = insts[root_idx];
   if (root.dead) return false;
@@ -1893,7 +1894,10 @@ bool try_simplify_ir_mba(
         if (ref >= saved_count && ref < saved_count + limit) return remap[ref - saved_count];
         return ref;
       };
-      uint32_t next_dead_scan = 0u;
+      // REG-LARGE-FUNCTION-LINEAR (test_ir_large_function_native): only ids of
+      // the root's block (and of block 0 for constants) can match below.
+      const uint32_t own_first = block_ids ? block_ids[root.block].first : 0u;
+      uint32_t next_dead_scan = own_first;
       auto next_dead_slot = [&](uint32_t min_after) -> uint32_t {
         if (next_dead_scan < min_after) next_dead_scan = min_after;
         while (next_dead_scan < root_idx) {
@@ -1904,14 +1908,23 @@ bool try_simplify_ir_mba(
       };
       for (uint32_t j = 0u; j < extra; ++j) {
         if (staged[j].op == OP_CONST) {
-          uint32_t reused = kNoVal;
-          for (uint32_t s = 0u; s < root_idx; ++s) {
-            if (!insts[s].dead && insts[s].op == OP_CONST &&
-                insts[s].width == staged[j].width && insts[s].imm == staged[j].imm &&
-                (insts[s].block == root.block || insts[s].block == 0u)) {
-              reused = s;
-              break;
+          auto first_const = [&](uint32_t from, uint32_t to) -> uint32_t {
+            for (uint32_t s = from; s < to; ++s) {
+              if (!insts[s].dead && insts[s].op == OP_CONST &&
+                  insts[s].width == staged[j].width && insts[s].imm == staged[j].imm &&
+                  (insts[s].block == root.block || insts[s].block == 0u)) return s;
             }
+            return kNoVal;
+          };
+          uint32_t reused = kNoVal;
+          if (block_ids) {
+            const uint32_t entry_end = block_ids[0].end < root_idx ? block_ids[0].end : root_idx;
+            reused = first_const(block_ids[0].first, entry_end);
+            const uint32_t limit = reused < root_idx ? reused : root_idx;
+            const uint32_t own = first_const(own_first, limit);
+            if (own != kNoVal) reused = own;
+          } else {
+            reused = first_const(0u, root_idx);
           }
           if (reused != kNoVal) {
             remap[j] = reused;
@@ -2066,11 +2079,28 @@ void simplify_ir_expressions(
     return kNoVal;
   };
 
+  // Every in-place rewrite below keeps the block of the slot it reuses, so the
+  // id range of a block stays valid for one iteration. Small functions keep the
+  // plain scan: it is as fast, and a tight arena needs no extra room.
+  IrBlockIdRange* block_ids =
+      (cfg.enable_mba && outputs && outputs->sparse_arena && *io_inst_count > kMaxUseTrackInsts)
+          ? outputs->sparse_arena->alloc<IrBlockIdRange>(block_count)
+          : nullptr;
+
   // 1. Fixed-point algebraic, constant-folding, MBA, and magic-division passes.
   for (uint32_t iter = 0u; iter < max_iters; ++iter) {
     bool changed = false;
     const uint32_t n = *io_inst_count;
     for (uint32_t k = 0u; k < kConstCacheCap; ++k) const_cache[k].valid = 0u;
+    if (block_ids) {
+      for (uint32_t b = 0u; b < block_count; ++b) block_ids[b] = IrBlockIdRange{};
+      for (uint32_t k = 0u; k < n; ++k) {
+        if (insts[k].block >= block_count) { block_ids = nullptr; break; }
+        IrBlockIdRange& r = block_ids[insts[k].block];
+        if (r.first >= r.end) r.first = k;
+        r.end = k + 1u;
+      }
+    }
 
     // Monotonic dead-slot cursor for the active block (amortized O(N) total).
     uint32_t cur_dead_blk = kNoVal;
@@ -2387,7 +2417,7 @@ void simplify_ir_expressions(
       // MBA algebraic simplification via mba_simplifier.cpp
       if (cfg.enable_mba) {
         uint32_t new_root = kNoVal;
-        if (try_simplify_ir_mba(insts, io_inst_count, inst_cap, i, &new_root)) {
+        if (try_simplify_ir_mba(insts, io_inst_count, inst_cap, i, &new_root, block_ids)) {
           // MBA rewrite may reuse existing OP_CONST slots or dead slots; refresh use_bits if needed.
           use_bits_ready = false;
           stats.mba_simplifications++;

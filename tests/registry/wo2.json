@@ -911,6 +911,14 @@
       ]
     },
     {
+      "path": "tests/ui/patch-editor-safety.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/project-settings-import.browser.mjs",
       "runner": "node-script",
       "lane": "browser",

@@ -14,6 +14,9 @@ import { proofText, reasonText as candidateReason, valueForm } from '../../narra
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
+import { answerInstruction } from '../finding-site.js';
+import { patchStart } from '../value-producer.js';
+import { editedFunction } from '../patch-hazards.js';
 import { leaveSheet } from '../kept-sheet.js';
 import { notifyMission } from '../mission.js';
 import { pinpointMatchesAddress, validatedLocationSiteAddresses, verdictDisplayLabel } from '../function-analysis-presentation.js';
@@ -499,12 +502,13 @@ function productRouter() {
 /* The answer is a function, so open its workspace. goToFunction alone only
    moved the hidden code view: the sheet closed and the screen stayed on
    Investigate, so the tap looked like it did nothing. */
-function openFunction(app, sheet, address, tab = 'overview', isCurrent = null) {
+function openFunction(app, sheet, address, tab = 'overview', isCurrent = null, at = null) {
   if (address == null) return;
   const target = BigInt(address);
   const router = productRouter();
   if (router && isCurrent) {
-    leaveSheet(sheet, () => router.navigate(`/function/${target.toString()}/${tab}`), isCurrent);
+    const query = at == null || BigInt(at) === target ? '' : `?addr=${BigInt(at).toString()}`;
+    leaveSheet(sheet, () => router.navigate(`/function/${target.toString()}/${tab}${query}`), isCurrent);
     return;
   }
   sheet.close();
@@ -687,7 +691,7 @@ function maskedValue({ offset, key, size, reversed, callers }, open) {
   for (const { addr, site, adds, subtracts } of callers.slice(0, 8)) {
     const where = adds === subtracts ? pick('変える場所 ', 'Changed at ') : adds ? pick('増やす場所 ', 'Raised at ') : pick('減らす場所 ', 'Lowered at ');
     rows.append(tapRow(where + safeAddrHex(site), {
-      sub:pick('関数 ', 'Function ') + safeAddrHex(addr), right:'›', onTap:() => open(addr),
+      sub:pick('関数 ', 'Function ') + safeAddrHex(addr), right:'›', onTap:() => open(addr, site),
     }));
   }
   const more = callers.length - 8;
@@ -997,7 +1001,7 @@ export function showCandidates(app, goal, previousCount = null) {
       const target = navigableAddress(targetAddr);
       return target == null ? null : functionCandidates.find((c) => navigableAddress(c.addr) === target) || null;
     };
-    const openCandidateFunction = (targetAddr, candidate = null, tab = 'pseudocode') => {
+    const openCandidateFunction = (targetAddr, candidate = null, tab = 'pseudocode', at = null) => {
       targetAddr = navigableAddress(targetAddr);
       if (targetAddr == null) return;
       const resolvedCandidate = candidate || findCandidateByAddr(targetAddr);
@@ -1011,7 +1015,7 @@ export function showCandidates(app, goal, previousCount = null) {
         setAt: Date.now(),
       };
       notifyMission();
-      openFunction(app, sheet, targetAddr, tab, isCurrentBinary);
+      openFunction(app, sheet, targetAddr, tab, isCurrentBinary, at);
     };
     const resolveAnswer = (answerPin) => {
       const top = answerPin?.top;
@@ -1081,23 +1085,32 @@ export function showCandidates(app, goal, previousCount = null) {
         if (storeCall != null) {
           answer.append(el('div', 'hint', pick('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + safeAddrHex(storeCall)));
         }
+        // REG-ANSWER-PATCH-SITE (tests/answer-patch-site.test.mjs): Patch
+        // opened at the function start, `sub sp, sp, #0x10` for the money
+        // answer of battlecats. The reasons name the instruction.
+        const code = answerInstruction(top, BigInt(jumpAddress), { ownerStart:address => editedFunction(app.symbols, address)?.start ?? null });
+        if (!isLocation && code?.recorded) {
+          answer.append(el('div', 'hint', pick('値を扱う命令: ', 'Instruction that handles the value: ') + safeAddrHex(code.address)));
+        }
         if (isLocation) {
           answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
         }
-        if (isLocation && top.masked) answer.append(...maskedValue(top.masked, addr => openCandidateFunction(addr, null, 'pseudocode')));
+        if (isLocation && top.masked) answer.append(...maskedValue(top.masked, (addr, at) => openCandidateFunction(addr, null, 'pseudocode', at)));
         const quick = el('div', 'inv-actions-row');
         const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
         pseudoBtn.type = 'button';
-        pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode'));
+        pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode', code?.address));
         const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
         asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? storeCall ?? jumpAddress, isCurrentBinary));
+        asmBtn.addEventListener('click', () => openAddress(app, sheet, code?.address ?? jumpAddress, isCurrentBinary));
         const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
         patchBtn.type = 'button';
-        patchBtn.addEventListener('click', () => {
-          const target = BigInt(writeAddress ?? jumpAddress);
-          openAddress(app, sheet, target, isCurrentBinary);
-          showPatchEditor(app, target);
+        patchBtn.addEventListener('click', async () => {
+          const site = BigInt(code?.address ?? jumpAddress);
+          const start = code?.recorded ? await patchStart(app, site, code.argument) : { address:site };
+          if (!isCurrentBinary()) return;
+          openAddress(app, sheet, start.address, isCurrentBinary);
+          showPatchEditor(app, start.address, null, { valueSite:site, argument:code?.argument });
         });
         const callsBtn = el('button', 'btn sm', pick('呼び出し', 'Calls'));
         callsBtn.type = 'button';

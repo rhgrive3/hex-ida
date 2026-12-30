@@ -56,6 +56,8 @@ import { pick, lang, t } from './i18n.js';
 import { plainTextInput } from './ui/primitives.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+import { patchHazards, loadPatchContext, editedFunction, startsFunction } from './ui/patch-hazards.js';
+import { patchStart } from './ui/value-producer.js';
 
 function captureAppEpoch(app) {
   return { epoch: app?.backend?.gen, sliceIndex: app?.store?.get?.('sliceIndex') };
@@ -2188,15 +2190,7 @@ export function showPatches(app, targetAddr = null) {
       }));
     }
     body.append(more);
-    const info = app?.store?.get?.('fileInfo');
-    const slice = app?.currentSlice?.();
-    const fmt = String(
-      info?.formatId
-      || info?.capability?.format
-      || slice?.capability?.format
-      || info?.detection?.formatId
-      || ''
-    ).toLowerCase();
+    const fmt = patchFileFormat(app);
     if (fmt === 'macho') {
       body.append(noteBox(t('patches.signing')));
     }
@@ -2223,6 +2217,17 @@ export function showPatches(app, targetAddr = null) {
 
   sheet.body.append(body);
   render();
+}
+
+function patchFileFormat(app) {
+  const info = app?.store?.get?.('fileInfo');
+  return String(
+    info?.formatId
+    || info?.capability?.format
+    || app?.currentSlice?.()?.capability?.format
+    || info?.detection?.formatId
+    || ''
+  ).toLowerCase();
 }
 
 function patchImageBase(app) {
@@ -2362,9 +2367,10 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const safeInstructionAt = (at) => instructionAt(app, at).catch(() => null);
   const original = activePatch || !insnArg?.bytes ? await safeInstructionAt(addr) : null;
   const insn = activePatch ? original || insnArg : insnArg || original;
+  const context = asmSupported ? await loadPatchContext(app, addr) : null;
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
-  const fnRange = app.symbols?.functionAt?.(addr);
+  const fnRange = editedFunction(app.symbols, addr);
   const fnLabel = prettyName(app.symbols?.label?.(addr)) || null;
   sheet.body.append(el('div', 'hint mono patch-where', addrHex(addr) + (fnLabel ? '  ·  ' + fnLabel : '') + pick('  ·  ファイル +0x', '  ·  file +0x') + fileOffset.toString(16)));
   if (insn) {
@@ -2375,6 +2381,19 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     } catch { recordFallback('tools-base:catch_L1909'); /* 説明が作れなくても続ける */ }
     sheet.body.append(b);
   }
+
+  // REG-PATCH-SHARED (tests/ui/patch-editor-safety.browser.mjs): one edit changes
+  // the function for every caller, which the editor never mentioned.
+  let callers = [];
+  try { callers = (fnRange?.start != null && app.program?.callersOf?.(BigInt(fnRange.start), 100)) || []; } catch { recordFallback('tools-base:patch-callers'); }
+  if (callers.length > 1) {
+    const count = callers.length >= 100 ? pick('100 か所以上', '100 or more places') : pick(`${callers.length} か所`, `${callers.length} places`);
+    sheet.body.append(el('div', 'hint patch-callers', pick(`この関数は ${count}から呼ばれています。書き換えは、そのすべてに効きます。`,
+      `This function is called from ${count}. The edit applies to all of them.`)));
+  }
+  const related = el('div', 'patch-related');
+  sheet.body.append(related);
+  if (asmSupported) void showRelatedInstructions();
 
   if (activePatch) {
     const activeBlock = block(pick('適用中のパッチ', 'Active patch'));
@@ -2398,7 +2417,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const fnRem = fnRange && fnRange.end != null && BigInt(fnRange.end) > addr ? Number(BigInt(fnRange.end) - addr) : regionRem;
   const availableBytes = Math.max(0, Math.min(regionRem, fileRem, fnRem));
 
-  const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === BigInt(addr);
+  const atFunctionStart = startsFunction(app.symbols, addr);
   const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
 
   /* ワンタップの書き換え（Never / Always / Invert branch など）。表示はエディタの下。 */
@@ -2516,7 +2535,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
       ? pick(`${n} 命令 · ${candidate.bytes.length} バイト`, `${n} instruction${n === 1 ? '' : 's'} · ${candidate.bytes.length} bytes`)
       : pick(`${candidate.bytes.length} バイト`, `${candidate.bytes.length} byte${candidate.bytes.length === 1 ? '' : 's'}`);
     if (originals.length < n) ensureOriginals(n);
-    const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null });
+    const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null, context, statements: candidate.statements ?? null });
     if (!activePatch && plan.rows.length && plan.rows.every(row => row.unchanged)) {
       applyBtn.disabled = true;
       status.textContent = pick('変更はありません。', 'No changes.');
@@ -2577,13 +2596,34 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   });
   refresh();
 
+  /* 値を計算する命令と、その値を保存する命令を行き来できるようにする。 */
+  async function showRelatedInstructions() {
+    const site = typeof options?.valueSite === 'bigint' ? options.valueSite : addr;
+    const start = await patchStart(app, site, options?.argument).catch(() => null);
+    // Which argument of an arbitrary call matters is only known from an answer.
+    if (!start || (site === addr && (start.producer == null || (start.call && options?.valueSite == null))) || !isAppEpochCurrent(app, snap, sheet)) return;
+    const rows = list();
+    const row = async (at, label) => {
+      if (at == null || at === addr) return;
+      const found = await safeInstructionAt(at);
+      if (!found || !isAppEpochCurrent(app, snap, sheet)) return;
+      rows.append(tapRow(label, { sub: addrHex(at) + '  ' + (found.mnemonic + ' ' + found.operands).trim(), right: '›', onTap: () => {
+        closeChildSheet(sheet);
+        showPatchEditor(app, at, null, { ...options, valueSite: site });
+      } }));
+    };
+    await row(start.producer, pick('値を計算する命令', 'Calculates the value'));
+    if (site !== addr) await row(site, start.call ? pick('値を保存する処理を呼ぶ命令', 'Calls the code that stores it') : pick('値を書き込む命令', 'Writes the value'));
+    if (rows.children.length) related.append(rows);
+  }
+
   function applyEditor() {
     if (mode === 'asm' && !capability.supported) { toast(capability.reason); return; }
     candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol, alignment: asmSupported ? 4 : 1 });
     if (!candidate.ok) { refresh(); toast(candidate.error); return; }
     const kind = candidate.kind;
     const text = kind === 'hex' ? hexOf(candidate.bytes) : candidate.lines.join('; ');
-    commit(candidate.bytes, text, { rawHex: kind === 'hex' && !asmSupported, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null });
+    commit(candidate.bytes, text, { rawHex: kind === 'hex' && !asmSupported, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null, statements: candidate.statements ?? null });
   }
 
   function applyRawHex(text) {
@@ -2600,12 +2640,12 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   }
 
   let committing = false;
-  async function commit(bytes, text, { rawHex = false, lines = null, source = null } = {}) {
+  async function commit(bytes, text, { rawHex = false, lines = null, source = null, statements = null } = {}) {
     if (committing) return;
     committing = true;
     try {
-      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, replacing: activePatch, snap, sheet });
-      if (staged.stale) return;
+      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, statements, confirm: confirmHazards, replacing: activePatch, snap, sheet });
+      if (staged.stale || staged.hazards) return;
       if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return; }
       onChange?.();
       closeChildSheet(sheet);
@@ -2619,9 +2659,10 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 /**
  * Validate, read the original bytes, and stage one patch (with undo record).
  * Shared by the editor, one-tap menu actions and keyboard shortcuts.
- * Returns { ok:true, offset } | { ok:false, error } | { stale:true }.
+ * Returns { ok:true, offset } | { ok:false, error } | { stale:true }, or
+ * { ok:false, error, hazards } when a dangerous edit was not confirmed.
  */
-async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, replacing = null, snap = null, sheet = null }) {
+async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, statements = null, confirm = null, replacing = null, snap = null, sheet = null }) {
   const file = app.store.get('file');
   const valid = rawHex
     ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
@@ -2629,14 +2670,30 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
       ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
       : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
   if (valid.error) return { ok: false, error: pick(valid.error, valid.errorEn || valid.error) };
-  const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
+  const prevPatch = app.patches?.anyAt?.(valid.fileOffset) || app.patches?.at?.(valid.fileOffset) || null;
   // Replacing our own patch at the same start: drop it first so "before"
   // stays the original file bytes and the new patch may change length.
+  // REG-PATCH-PARKED (tests/answer-patch-site.test.mjs): a switched-off patch
+  // here was deleted without a record, so undo could not bring it back.
+  const wasEnabled = !prevPatch || app.patches?.isEnabled?.(valid.fileOffset) !== false;
   const replaced = replacing && replacing.offset === valid.fileOffset ? replacing : (prevPatch || null);
   const before = await app.backend.readAt(addr, bytes.length)
     .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
   if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
   if (!before || before.length !== bytes.length) return { ok: false, error: pick('元のバイトを読み取れませんでした。', 'Could not read original bytes.') };
+  if (!rawHex && bytes.length % 4 === 0) {
+    const context = await loadPatchContext(app, addr);
+    const lost = [];
+    for (let at = 0; statements && bytes.length > statements.length * 4 && at < bytes.length; at += 4) {
+      const insn = await instructionAt(app, addr + BigInt(at)).catch(() => null);
+      lost.push(insn ? (insn.mnemonic + ' ' + insn.operands).trim() : '');
+    }
+    const hazards = patchHazards({ addr, bytes, original: before, context, statements, lost }).filter((hazard) => hazard.level === 'danger');
+    if (hazards.length && !(typeof confirm === 'function' && await confirm(hazards))) {
+      return { ok: false, hazards, error: hazards.map((hazard) => hazard.text).join('\n') };
+    }
+    if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
+  }
   const meta = { addr, text };
   if (Array.isArray(lines) && lines.every((x) => typeof x === 'string')) meta.lines = lines.slice();
   if (source) meta.source = source;
@@ -2645,10 +2702,11 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
     try {
       app.patches.add(valid.fileOffset, before, bytes, meta);
     } catch (err) {
-      if (replaced) app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      if (replaced && wasEnabled) app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      else if (replaced) app.patches.addDisabled(replaced.offset, replaced.before, replaced.after, replaced);
       throw err;
     }
-    app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced, meta });
+    app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced && !wasEnabled ? { ...replaced, enabled: false } : replaced, meta });
     app.store?.set?.({ patches: app.patches.size });
   } catch (err) {
     return { ok: false, error: userError(err, pick('既存のパッチと重なっています。先のパッチを元に戻してからお試しください。', 'Overlaps an existing patch. Undo the previous patch first.')) };
@@ -2671,8 +2729,7 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
   const snap = captureAppEpoch(app);
   const insn = await instructionAt(app, a).catch(() => null) || insnArg;
   if (!isAppEpochCurrent(app, snap)) return false;
-  const fnRange = app.symbols?.functionAt?.(a);
-  const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === a;
+  const atFunctionStart = startsFunction(app.symbols, a);
   const action = patchQuickActions(insn, { addr: a, availableBytes: 8, atFunctionStart, arch: capability.architecture }).find((x) => x.id === actionId);
   if (!action) {
     if (capability.supported !== true) { toast(capability.reason); return false; }
@@ -2684,11 +2741,22 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
   if (!action.hex && capability.supported !== true) { toast(capability.reason); return false; }
   const built = action.hex ? { bytes: parseHexBytes(action.text), lines: null } : assemble(action.text, a);
   if (built.error || !built.bytes) { toast(pick(built.error || '組み立てられません', built.errorEn || 'Assembly error')); return false; }
-  const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, snap });
-  if (staged.stale) return false;
+  const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, confirm: confirmHazards, snap });
+  if (staged.stale || staged.hazards) return false;
   if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return false; }
   undoToast(app, pick(`${action.label} — 登録しました`, `${action.label} — staged`));
   return true;
+}
+
+/** Ask once more before an edit that breaks the code around it. @returns {Promise<boolean>} */
+function confirmHazards(hazards) {
+  return new Promise((resolve) => {
+    alertDialog(pick('動かなくなるおそれがあります', 'This edit is likely to crash'), hazards.map((hazard) => hazard.text).join('\n\n'), {
+      confirmLabel: pick('それでも書き換える', 'Patch anyway'),
+      onConfirm: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
 }
 
 /** 「元に戻す」ボタン付きのお知らせ。⌘Z / Ctrl+Z と同じ動き。 */
@@ -2704,8 +2772,9 @@ function undoToast(app, message) {
  * 行内エディタ用: アセンブリか 16 進を 1 つ受け取って、その場で登録する。
  * いまの位置にあるパッチは置き換える。
  * Returns { ok:true, bytes, lines } | { ok:false, error } | { stale:true }.
+ * A dangerous edit returns { ok:false, error, hazards } until `confirmed`.
  */
-export async function stagePatchText(app, addr, text, { hex = null } = {}) {
+export async function stagePatchText(app, addr, text, { hex = null, confirmed = false } = {}) {
   const capability = instructionPatchCapability(app);
   const mode = hex === true || (hex == null && looksLikeHexInput(text)) ? 'hex' : 'asm';
   if (mode !== 'hex' && capability.supported !== true) return { ok: false, error: capability.reason };
@@ -2726,6 +2795,8 @@ export async function stagePatchText(app, addr, text, { hex = null } = {}) {
     rawHex: mode === 'hex' && !asmSupported,
     lines: mode === 'asm' ? built.lines : null,
     source: mode === 'asm' ? String(text).trim() : null,
+    statements: built.statements ?? null,
+    confirm: confirmed ? () => Promise.resolve(true) : null,
     replacing, snap,
   });
   if (staged.stale) return staged;
@@ -2773,7 +2844,9 @@ async function savePatched(app) {
   try {
     const blob = await app.patches.apply(file);
     downloadBlob(blob, (file.name || 'patched') + '.patched');
-    toast(pick('保存しました', 'Saved'));
+    toast(patchFileFormat(app) === 'macho'
+      ? pick('保存しました。実機で動かすには再署名が必要です。', 'Saved. Re-sign it before running it on a device.')
+      : pick('保存しました', 'Saved'));
   } catch (err) {
     alertDialog(pick('保存できません', 'Cannot save'), userError(err, pick('ブラウザの保存設定を確認して、もう一度お試しください。', 'Check your browser download settings and try again.')));
   }

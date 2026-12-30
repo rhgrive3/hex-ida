@@ -51,10 +51,11 @@ export async function nextTurn() {
  * first step that ends after `budgetMs` of continuous work.
  * @template T
  * @param {Generator<void, T, void>} steps
- * @param {{ isCancelled?: () => boolean, budgetMs?: number }} [options]
+ * @param {{ isCancelled?: () => boolean, budgetMs?: number, turn?: (() => Promise<void>) | null }} [options]
+ *   `turn`: awaited after each pause, for a pass that gives way to another one.
  * @returns {Promise<{ cancelled: false, value: T } | { cancelled: true, value: null }>}
  */
-export async function paceSteps(steps, { isCancelled = () => false, budgetMs = 12 } = {}) {
+export async function paceSteps(steps, { isCancelled = () => false, budgetMs = 12, turn = null } = {}) {
   const turns = createTurnQueue();
   const cancelSteps = () => {
     try {
@@ -78,6 +79,7 @@ export async function paceSteps(steps, { isCancelled = () => false, budgetMs = 1
       // clock-ok: decides only when to yield, never what is computed
       if (performance.now() - began < budgetMs) continue;
       await turns.wait();
+      if (turn) await turn();
       if (isCancelled()) return cancelSteps();
       // clock-ok: decides only when to yield, never what is computed
       began = performance.now();

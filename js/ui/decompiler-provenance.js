@@ -1043,11 +1043,17 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.scrollIntoView({ block });
         return;
       }
-      const scroller = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+      let scroller = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+      // REG-PSEUDO-PHONE-REVEAL (tests/ui/patch-editor-safety.browser.mjs): on a
+      // phone the code pane grows with its text and the route scrolls, so
+      // `?addr=` selected a line 70px below the screen and showed the top.
+      if (scroller === code && code.scrollHeight <= code.clientHeight) scroller = code.closest?.('.ui-route-host') ?? code;
+      // Tapping a line that is on screen must leave the page where it is.
+      const still = block === 'nearest' || (scroller !== code && scroller.classList.contains('ui-route-host'));
       if (scroller.scrollHeight <= scroller.clientHeight) return;
       const pane = scroller.getBoundingClientRect();
       const line = row.getBoundingClientRect();
-      if (block === 'nearest' && line.top >= pane.top && line.bottom <= pane.bottom) return;
+      if (still && line.top >= pane.top && line.bottom <= pane.bottom) return;
       scroller.scrollTop += block === 'nearest'
         ? (line.top < pane.top ? line.top - pane.top : line.bottom - pane.bottom)
         : line.top - pane.top - (pane.height - line.height) / 2;
@@ -1821,6 +1827,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
+      // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of
+      // YWP 0x100E91048 has 13,546 lines, and "2023" broke into "202" and "3".
+      const digits = String(activeLines.length - activePrelude).length;
+      code.classList.toggle('many-lines', digits > 3);
+      if (digits > 3) code.style.setProperty('--line-digits', String(digits));
       const signature = displaySignatureIndex(activeLines, activePrelude);
       const appendFolded = declarations.prepare(activeLines, signature);
       const returnOnlyEnd = query.value.returnsImmediately === true ? emptyBodyEnd(activeLines, signature) : -1;

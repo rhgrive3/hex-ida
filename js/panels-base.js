@@ -3399,11 +3399,11 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
 }
 
 /**
- * REG-NAMED-VALUE-FIRST: an answer chosen for a value next to its name has no
- * share of its own. Its rivals' shares count texts, so none is shown either.
+ * REG-NAMED-VALUE-FIRST: an answer chosen for a value next to its name, or changed
+ * by a call beside it (REG-MEMBER-JOINT), has no share of its own. Its rivals' shares count texts, so none is shown either.
  */
 function pinConfidenceText(pin) {
-  return pin.namedValue ? pick('推定（値の名前と、増減のしかたから）', 'inferred from the name and the change of the value') : probabilityText(pinStrength(pin));
+  return pin.namedValue ? pick('推定（目的の言葉との近さと、値の変え方から）', 'inferred from words about it and the way the value changes') : probabilityText(pinStrength(pin));
 }
 
 export function showPinned(app, pin) {

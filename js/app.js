@@ -372,6 +372,9 @@ function rowStatusText(app, row, total) {
 const STUB_SECTION = /^(?:__stubs|__objc_stubs|__auth_stubs|__stub_helper|__(?:pic)?symbol_?stub\w*|\.iplt|\.plt(?:\..*)?)$/;
 const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => STUB_SECTION.test(String(n ?? '')));
 
+/** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
+const objcReads = new WeakMap();
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -3834,19 +3837,24 @@ export class App {
       try {
         const metaOf = (p, fallback) => p?.meta || (
           p && (p.addr != null || p.text != null || p.label != null || p.reason != null)
-            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
+            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null,
+                ...(p.lines ? { lines: p.lines } : {}), ...(p.source ? { source: p.source } : {}) }
             : fallback
         );
+        // REG-PATCH-PARKED (tests/answer-patch-site.test.mjs): a switched-off
+        // patch came back switched on, so the export contained it.
+        const restore = (p) => (p.enabled === false ? this.patches.addDisabled(offset, p.before, p.after, metaOf(p, entry.meta))
+          : this.patches.add(offset, p.before, p.after, metaOf(p, entry.meta)));
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;
             if (prev && typeof prev === 'object' && !ArrayBuffer.isView(prev) && !Array.isArray(prev) && prev.before && prev.after) {
-              this.patches.add(offset, prev.before, prev.after, metaOf(prev, entry.meta));
+              restore(prev);
             } else if (entry.origBytes) {
               this.patches.add(offset, entry.origBytes, prev, entry.meta);
             }
           } else if (entry.prevPatch && entry.prevPatch.before && entry.prevPatch.after) {
-            this.patches.add(offset, entry.prevPatch.before, entry.prevPatch.after, metaOf(entry.prevPatch, entry.meta));
+            restore(entry.prevPatch);
           } else {
             this.patches.remove(offset);
           }
@@ -5150,7 +5158,12 @@ export class App {
     if (!isCurrent()) return;
     const allRegions = this.store.get('regions') || [];
     const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
-    if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
+    // REG-OBJC-ONCE (tests/question-reuse.test.mjs): each question on a program with
+    // incomplete function starts read all Objective-C lists again (271 passes, 1.4 s)
+    // to add names that these symbols already had. Only a complete read counts.
+    const objcKey = [backend, epoch, capturedFile, slice, allRegions, capturedPatches, patchVersion, autoWasm];
+    const objcRead = objcReads.get(capturedSymbols);
+    if (hasObjc && !objcKey.every((x, i) => x === objcRead?.[i]) && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
       try {
         // #8712: keep the range reader out of the startup module graph.
         const { RangeReader } = await import('./bytesource/range-reader.js');
@@ -5194,6 +5207,7 @@ export class App {
               capturedSymbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
               capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
             }
+            if (objc?.completeness === 'complete') objcReads.set(capturedSymbols, objcKey);
           } finally {
             if (!(file instanceof RangeReader)) reader.clear();
           }
@@ -5532,7 +5546,7 @@ export class App {
       /* end の証明はしない。局所的な境界（証明済み end か同一領域内の次開始）
          で締めた解析窓として返し、complete:false で未証明を正直に伝える。 */
       const loaderWindow=this.symbols?.functionAnalysisWindow?.(fn.start)??null;
-      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??null;
+      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??this.symbols?.largeFunctionWindowBound?.(fn.start)??null;
       const regionEnd=region.vmAddr+region.size;
       if(windowEnd==null||windowEnd<=fn.start||windowEnd>regionEnd)return {ok:false,reason:'function-end-unproven',function:fn,region};
       if(loaderWindow){

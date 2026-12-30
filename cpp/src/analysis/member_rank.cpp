@@ -157,6 +157,23 @@ struct Label {
       if (find_bytes(text, length, reinterpret_cast<const uint8_t*>(role), length_of(role)) < length) return true;
     return false;
   }
+  // REG-MEMBER-ASSET (tests/member-label-rank.test.mjs): "medal_get000.mamodel" is
+  // a picture and "all_num_lv01_0_3_1" one of a numbered series of them. Beside a call
+  // they were as clear as "Medals", and named two unrelated functions of 2 games
+  // the medals and the level. The one that adds a coin also plays "coin.wav", so halve.
+  // "player.score" ends in the quantity itself and is a name, not a file.
+  bool asset(U at) const {
+    if (!key) return false;
+    U dot = length, numbers = 0;
+    for (U i = 0; i < length; ++i) if (text[i] == '.') dot = i;
+    for (U i = 0; i < token_count; ++i) numbers += digit(text[tokens[i].at]);
+    if (dot < length && dot > at && length - dot >= 3 && length - dot <= 9 && letter(text[dot + 1])) {
+      U i = dot + 1;
+      while (i < length && (letter(text[i]) || digit(text[i]))) ++i;
+      if (i == length) return true;
+    }
+    return numbers >= 2;
+  }
   void slot(U at, Hit& hit) const {
     hit.item = hit.integer = hit.real = -1;
     if (!format_count) return;
@@ -204,7 +221,7 @@ int32_t match(U* data, U size) {
       // REG-MEMBER-ROLE (tests/member-label-rank.test.mjs): "max_gold" is
       // about the limit. It may stand beside the value, so halve, not drop.
       const float role = label.other_role() ? .5f : 1.f;
-      hit = {i, term.quantity, label.clarity * role, -1, -1, -1, label.key};
+      hit = {i, term.quantity, label.clarity * role * (label.asset(at) ? .5f : 1.f), -1, -1, -1, label.key};
       label.slot(at, hit);
     }
   }
@@ -221,6 +238,7 @@ enum RowFlag : uint8_t { Vector = 1, Global = 2, Indexed = 4 };
 constexpr U kOffsets = 16384;
 constexpr U kLabels = 64;
 constexpr double kPoints = 55, kClear = .2;
+constexpr U kOther = 0xffffffffu;                       // no row; Mention.text: names another quantity
 constexpr double kLead = 50, kLeadHalf = 15;            // best form without a label, places until half
 
 template <class Less> void sort_rows(U* order, U n, Less less) {
@@ -557,24 +575,39 @@ struct Caller { U function, site; };
 struct Hint { U function; float weight; U kind, text; };       // the function has a text, or is called by one that has
 struct Lead { double points; U row, hint; };
 static_assert(sizeof(Shape) == 16 && sizeof(Hint) == 16 && sizeof(Lead) == 16 && sizeof(Caller) == 8);
-enum HintKind : U { OwnText, CallerText, OtherText };           // OtherText: its callers name another quantity beside the call
+// OtherText: its callers name another quantity beside the call. FieldText: rank() (op 1) found the value it changes beside a label.
+enum HintKind : U { OwnText, CallerText, OtherText, FieldText };
 
 // REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): the form says that a value
 // changes, not which. pickup() prints "+%d gold" and calls give(n);
 // give() itself has no text. A quantity named in the function or in a direct
 // caller tells money from hit points. Both count alike, in the units of kShape.
 constexpr float kContext = 2;
-float context(U function, const Hint* h, U hints, U& strongest) {
+// REG-MEMBER-JOINT (tests/member-joint-answer.test.mjs): the label beside the
+// field and the form of the change were two lists, each with the same points for
+// its best row. A game over screen that copies the score beside "Score %d" came
+// before add_score(n), whose field the same screen reads. One sum orders both.
+// Among 152 questions about 82 programs with known functions, the first form
+// that something ties to the quantity was right 35 times without the label and
+// 41 with it (counted before faint labels were no tie); from 1.2 to 1.6 the weight
+// gives 40 or 41.
+constexpr float kFieldText = 1.4f;
+float context(U function, const Hint* h, U hints, U& strongest, bool& tied) {
   U lo = 0, hi = hints;
   while (lo < hi) { const U mid = (lo + hi) / 2; if (h[mid].function < function) lo = mid + 1; else hi = mid; }
-  float best[3] = {};
-  U source[3] = {};
+  float best[4] = {};
+  U source[4] = {};
   for (; lo < hints && h[lo].function == function; ++lo) if (h[lo].weight > best[h[lo].kind]) {
     best[h[lo].kind] = h[lo].weight;
     source[h[lo].kind] = lo + 1;
   }
   strongest = source[OwnText] ? source[OwnText] : source[CallerText];
-  return kContext * (best[OwnText] + best[CallerText] - best[OtherText]);
+  // A faint label (the clearest of the program has 1) is no tie. In YWP a function
+  // with .09 from the picture 「all_num_hp01_」 was the answer for the hit points.
+  tied = strongest || best[FieldText] >= kClear;
+  // What stands beside the field itself says more than the words of its callers.
+  if (best[FieldText] > 0) best[OtherText] = 0;
+  return kContext * (best[OwnText] + best[CallerText] - best[OtherText] + kFieldText * best[FieldText]);
 }
 
 // REG-MEMBER-LEADS (tests/member-shape.test.mjs): thousands of functions of a
@@ -584,6 +617,8 @@ float context(U function, const Hint* h, U hints, U& strongest) {
 // [0] shapes, [1] capacity, [2] hints, [3] edges. Shapes and hints ascend
 // by function. Shape scores are updated in place. After the leads, optional
 // edges and caller records keep the writer's hint separate from a relay.
+// Out: [4] rows, [5] 1 + the row that answers the question, 0 without one: the
+// first form that a text or a label ties to the quantity (REG-MEMBER-JOINT).
 int32_t leads(U* data, U size) {
   const U count = data[0], capacity = data[1], hints = data[2];
   const U edge_count = data[3];
@@ -592,14 +627,16 @@ int32_t leads(U* data, U size) {
   auto* s = reinterpret_cast<Shape*>(data + 8);
   const auto* h = reinterpret_cast<const Hint*>(s + count);
   auto* out = reinterpret_cast<Lead*>(const_cast<Hint*>(h + hints));
-  for (U i = 0; i < hints; ++i) if (h[i].kind > OtherText || !(h[i].weight >= 0 && h[i].weight <= 1) || (i && h[i].function < h[i - 1].function)) return -1;
+  for (U i = 0; i < hints; ++i) if (h[i].kind > FieldText || !(h[i].weight >= 0 && h[i].weight <= 1) || (i && h[i].function < h[i - 1].function)) return -1;
   const auto before = [&](U a, U b) {
     return s[a].score != s[b].score ? s[a].score > s[b].score : s[a].function < s[b].function;
   };
-  U used = 0;
+  U used = 0, answer = kOther, answer_hint = 0;
   for (U i = 0; i < count; ++i) {
     U hint = 0;
-    if (hints) s[i].score += context(s[i].function, h, hints, hint);
+    bool tied = false;
+    if (hints) s[i].score += context(s[i].function, h, hints, hint, tied);
+    if (tied && (answer == kOther || before(i, answer))) { answer = i; answer_hint = hint; }
     if (used == capacity && (!used || !before(i, out[used - 1].row))) continue;
     U at = used < capacity ? used++ : used - 1;
     for (; at && before(i, out[at - 1].row); --at) out[at] = out[at - 1];
@@ -609,6 +646,15 @@ int32_t leads(U* data, U size) {
     // Equal forms are equally likely: they share the place of the first one.
     if (i && s[out[i].row].score != s[out[i - 1].row].score) place = i;
     out[i].points = kLead / (1 + place / kLeadHalf);
+  }
+  // Clearer forms that nothing ties to the quantity must not push the answer out
+  // of the list: openmw's setLevel() is the 17th form, and got 24 points for it.
+  if (answer != kOther && used) {
+    U at = 0;
+    while (at < used - 1 && out[at].row != answer) ++at;
+    const Lead chosen{kLead, answer, answer_hint};
+    for (; at; --at) out[at] = out[at - 1];
+    out[0] = chosen;
   }
   if (edge_count) {
     const auto* edges = reinterpret_cast<const Edge*>(out + capacity);
@@ -659,11 +705,12 @@ int32_t leads(U* data, U size) {
     }
   }
   data[4] = used;
+  data[5] = 0;
+  for (U i = 0; i < used && !data[5]; ++i) if (out[i].row == answer) data[5] = i + 1;
   return int32_t(used);
 }
 
 // ---- op 4: who is called by code that names the quantity ----
-constexpr U kOther = 0xffffffffu;        // Mention.text: names another quantity
 struct Mention { U function, site; float weight; U text; };
 struct Called { U function, site, callee, callers; };   // callers: functions of the whole program that call it
 static_assert(sizeof(Mention) == 16 && sizeof(Called) == 16);

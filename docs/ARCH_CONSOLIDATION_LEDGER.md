@@ -22,7 +22,7 @@
 
 | Category | Constant / Flag | Location | Value | Reason |
 |---|---|---|---|---|
-| Decompiler max words | `HEX_ENGINE_MAX_DECOMP_WORDS` | `cpp/src/engine_runtime.hpp` | `8192u` | `hex_engine_decompile_arm64` cap (`HEX_ERR_RESOURCE_LIMIT`); unified IR SSA handles up to 8192 words & irreducible CFGs |
+| Decompiler max words | `HEX_ENGINE_MAX_DECOMP_WORDS` | `cpp/src/engine_runtime.hpp` | `32768u` | `hex_engine_decompile_arm64` cap (`HEX_ERR_RESOURCE_LIMIT`); unified IR SSA handles irreducible CFGs. It was `8192u`: functions above 32 KB had no pseudo-C (`REG-LARGE-FUNCTION-LINEAR`). Up to 8192 words the memory tiers are unchanged. Above that one function may take the rest of the 80 MiB WASM memory, so the app runs it in a worker with its own engine (`REG-LARGE-FUNCTION-WORKER`) and falls back to a marked prefix (`truncated-input:N/M`) |
 | Legacy ARM64 caps | `kMaxGeneralWords` / `kMaxParityWords` | *(retired in P6b)* | N/A | `arm64_general_emit.cpp` and T0 Resident IR emitter retired |
 | IR pipeline output caps | `kMaxTextBytes` / `kMaxLineMap` | `cpp/src/decompiler/passes/arm64_ir_pipeline.cpp` | `256 KiB` / `2048u` | Arena-backed output bounds |
 | ABI scanner v2 | `kMaxFuncInsns` / 56 B record | `cpp/src/analysis/abi_param_scanner.cpp` | `4096u` | Explicit `truncated` completeness flag (no silent clamp; P3) |
