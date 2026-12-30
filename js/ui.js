@@ -856,6 +856,14 @@ export function toast(text, { action = null, duration = null } = {}) {
   toastTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, duration ?? (action ? 5000 : 1900));
 }
 
+/** Appearance changes may still be useful in the current tab when browser storage is full. */
+export function reportAppearanceSave(saved) {
+  if (saved === false) toast(pickUi(
+    'この設定は現在のタブにのみ適用しました。ブラウザに保存できていません。',
+    'Applied in this tab only. This setting could not be saved for your next visit.',
+  ), {duration: 5500});
+}
+
 /** Keep technical exceptions in the console and return copy suitable for UI. */
 export function userError(err, fallback) {
   console.error('[hex] operation failed', err);

@@ -7,8 +7,8 @@ export function resolveUserscriptReleaseVersion(previous, { releaseIdentity, bui
   if (typeof serial !== 'number' || !Number.isSafeInteger(serial) || serial < 1 || serial > 9_999_999_999) {
     throw new Error('Userscript release serial is invalid or exhausted.');
   }
-  const identity = String(releaseIdentity || '').toLowerCase();
-  const runtimeBuildId = String(buildId || '').toLowerCase();
+  const identity = typeof releaseIdentity === 'string' ? releaseIdentity.toLowerCase() : '';
+  const runtimeBuildId = typeof buildId === 'string' ? buildId.toLowerCase() : '';
   if (!IDENTITY.test(identity)) throw new Error('Userscript release identity must be SHA-256 hex.');
   if (!BUILD_ID.test(runtimeBuildId)) throw new Error('Userscript runtime buildId must be 24 lowercase hex characters.');
 

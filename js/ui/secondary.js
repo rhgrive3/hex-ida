@@ -1,5 +1,5 @@
 import { NAV_ACTIONS, NAV_KEYS, navActionKeys, readNavBindings, changeNavBinding, saveNavigationBinding } from './navigation-keys.js';
-import { alertDialog } from '../ui.js';
+import { alertDialog, reportAppearanceSave } from '../ui.js';
 import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
@@ -171,14 +171,14 @@ function renderSettings(app, router) {
         ['system', pick('自動', 'Auto'), pick('端末に合わせる', 'Follow system')],
         ['light', pick('ライト', 'Light')],
         ['dark', pick('ダーク', 'Dark')],
-      ], app.store.get('theme') || app.prefs.theme || 'system', (key) => { app.setTheme(key); render(); }),
+      ], app.store.get('theme') || app.prefs.theme || 'system', (key) => { reportAppearanceSave(app.setTheme(key)); render(); }),
       settingRow(pick('文字サイズ', 'Text size'), 'text-size', [
         ['s', 'S'], ['m', 'M'], ['l', 'L'], ['xl', 'XL'],
-      ], app.prefs.textSize || 'm', (key) => { app.setTextSize(key); render(); }),
+      ], app.prefs.textSize || 'm', (key) => { reportAppearanceSave(app.setTextSize(key)); render(); }),
       settingRow(pick('言語', 'Language'), 'language', [
         ['ja', '日本語'], ['en', 'English'],
       ], app.prefs?.lang || lang() || 'ja', (key) => {
-        app.setLanguage(key);
+        reportAppearanceSave(app.setLanguage(key));
         router.navigate('/settings?lang=' + key, { replace: true });
       }),
     );

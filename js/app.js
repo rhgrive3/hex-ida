@@ -1310,7 +1310,22 @@ export class App {
     ));
   }
 
-  _clearSaveError() {
+  _pendingFallbackError() {
+    if (!this.deltaSession?.hasPendingFallbackErrors) return null;
+    return this.deltaSession.getPendingFallbackError(this._currentDeltaKey());
+  }
+
+  _hasPendingFallbackError() { return Boolean(this._pendingFallbackError()); }
+
+  _clearSaveError({ force = false } = {}) {
+    const pending = !force && this._pendingFallbackError();
+    if (pending) {
+      // Another mirror can report success, even after an unrelated error
+      // replaced the status text. Restore the current file's unresolved
+      // fallback warning instead of clearing it.
+      if (!this._saveErrorActive || this._lastSaveError !== pending) this._reportSaveError(pending);
+      return;
+    }
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
     this._lastSaveError = null;
@@ -1657,7 +1672,7 @@ export class App {
     if (!APP_THEMES.includes(theme)) return;
     this.applyTheme(theme);
     this.prefs.theme = theme;
-    this.saveSettings('theme');
+    return this.saveSettings('theme');
   }
 
   applyTheme(theme) {
@@ -1671,7 +1686,7 @@ export class App {
     if (!APP_TEXT_SIZES.includes(size)) return;
     this.applyTextSize(size);
     this.prefs.textSize = size;
-    this.saveSettings('textSize');
+    return this.saveSettings('textSize');
   }
 
   applyTextSize(size, { measure = true } = {}) {
@@ -1708,7 +1723,7 @@ export class App {
     this.prefs.lang = l;
     setLang(l);
     clearBriefCache();
-    this.saveSettings('lang');
+    const saved = this.saveSettings('lang');
     this.applyLabels();
     this.viewer.setSymbols(this.symbols);   // 解説を作り直させる
     // Semantic Model は言語に依存しないので、見出しだけ作り直せばよい
@@ -1718,6 +1733,7 @@ export class App {
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:language-changed', { detail: { lang: l } }));
     }
+    return saved;
   }
 
   /* ── 意味の層 ─────────────────────────────────────────────── */
@@ -4636,7 +4652,11 @@ export class App {
       const pending = this.deltaSession.save(deltaKey, record);
       if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
       const saved = await pending;
-      if (!saved && this.deltaSession.lastError && isCurrent()) this._reportSaveError(this.deltaSession.lastError);
+      if (isCurrent()) {
+        if (!saved && this.deltaSession.lastError) this._reportSaveError(this.deltaSession.lastError);
+        else if (saved && (this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT'
+            || this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED')) this._clearSaveError();
+      }
       return saved;
     } catch (error) {
       if (isCurrent()) this._reportSaveError(error);
@@ -5024,7 +5044,7 @@ export class App {
       resolvedOpenEpoch = openEpoch;
       this.analysisResumeReady = Promise.resolve(false);
       this.workspace?.invalidate();
-      this._clearSaveError();
+      this._clearSaveError({ force: true });
       this.activeProject=null;
       closeAllSheets();
       this.sampleOpen=sampleOpen;
@@ -5783,7 +5803,7 @@ export class App {
     void this.persistAnalysisSession();
     this.workspace?.autosave({ immediate: true });
     this.workspace?.invalidate();
-    this._clearSaveError();
+    this._clearSaveError({ force: true });
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();

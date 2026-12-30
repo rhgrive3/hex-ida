@@ -461,6 +461,14 @@ export function normalizeStagedAutoAnalysis(raw) {
   };
 }
 
+function isSupportedStoredDelta(raw) {
+  return !!raw && raw.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(raw.version);
+}
+
+function isSupportedLocalDelta(raw) {
+  return isSupportedStoredDelta(raw) && !hasForbiddenJsonKeys(raw);
+}
+
 function normalizeDeltaForStorage(input) {
   const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
   const rawDelta = src.delta && typeof src.delta === 'object' && !Array.isArray(src.delta) ? src.delta : {};
@@ -976,6 +984,7 @@ export class DeltaSessionStore {
     this._rejectedLs = new Set();
     /** @type {Map<string, ReturnType<typeof normalizeDeltaForStorage>>} */
     this._pendingUnsaved = new Map();
+    this._pendingFallbackErrors = new Map();
     this.lastError = null;
     this.storageFailureCount = 0;
     this.lastStorageFailure = null;
@@ -989,6 +998,14 @@ export class DeltaSessionStore {
   getPendingUnsaved(deltaKey) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
     return this._pendingUnsaved.get(deltaKey.trim()) ?? null;
+  }
+
+  get hasPendingFallbackErrors() { return this._pendingFallbackErrors.size > 0; }
+
+  getPendingFallbackError(deltaKey) {
+    if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
+    const key = deltaKey.trim();
+    return this._pendingUnsaved.has(key) ? this._pendingFallbackErrors.get(key) ?? null : null;
   }
 
   isSaveBlocked(deltaKey) {
@@ -1281,6 +1298,45 @@ export class DeltaSessionStore {
     return true;
   }
 
+  // An IDB write failure is not permission to overwrite an unrelated,
+  // newer fallback copy, or to report a local write that normal load() hides.
+  async _fallbackCopy(db, key) {
+    const tx = db.transaction([SESSIONS_STORE], 'readonly');
+    const done = txDone(tx);
+    const [raw] = await Promise.all([idbRequest(tx.objectStore(SESSIONS_STORE).get(key)), done]);
+    if (!raw) return null;
+    if (!isSupportedStoredDelta(raw)) {
+      throw new DeltaValidationError('DELTA_FALLBACK_UNVERIFIED', 'The existing saved session could not be confirmed.');
+    }
+    return hydrateDeltaRecord(raw);
+  }
+
+  _fallbackLocalCopy(key) {
+    if (!this.localStorage) return null;
+    const text = this.localStorage.getItem(this._lsKey(key));
+    if (!text) return null;
+    const raw = JSON.parse(text);
+    if (!isSupportedLocalDelta(raw)) {
+      throw new DeltaValidationError('DELTA_FALLBACK_UNVERIFIED', 'The existing local session could not be confirmed.');
+    }
+    return hydrateDeltaRecord(raw);
+  }
+
+  _fallbackSameContent(a, b) {
+    if (!a || !b) return false;
+    // Compare the actual ordinary read representation on both sides.
+    const wanted = hydrateDeltaRecord(b);
+    const equal = (x, y) => {
+      if (x === y) return true;
+      if (!x || !y || typeof x !== 'object' || typeof y !== 'object'
+          || Array.isArray(x) !== Array.isArray(y)) return false;
+      const keys = Object.keys(x);
+      return keys.length === Object.keys(y).length
+        && keys.every(key => Object.hasOwn(y, key) && equal(x[key], y[key]));
+    };
+    return equal(a.fingerprint, wanted.fingerprint) && equal(a.delta, wanted.delta) && equal(a.resume, wanted.resume);
+  }
+
   async save(deltaKey, payload) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) {
       this.lastError = { code: 'INVALID_DELTA_KEY', message: 'deltaKey is required' };
@@ -1334,16 +1390,65 @@ export class DeltaSessionStore {
       if (db) {
         try {
           const ok = await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
-          if (ok) this._pendingUnsaved.delete(cleanKey);
+          if (ok) {
+            this._pendingUnsaved.delete(cleanKey);
+            this._pendingFallbackErrors.delete(cleanKey);
+          }
           return ok;
         } catch {
           this._noteStorageFailure('IDB_WRITE_FAILED');
           // Fall back to localStorage if IDB transaction fails.
         }
       }
+      const fallbackFailed = (code, message) => {
+        this.lastError = { code, message };
+        this._pendingUnsaved.set(cleanKey, storageRecord);
+        this._pendingFallbackErrors.set(cleanKey, this.lastError);
+        return false;
+      };
+      // Only do the additional reads on the fallback of a failed IDB write;
+      // successful IDB and IDB-unavailable local-only saves keep their path.
+      if (db) {
+        try {
+          const primary = await this._fallbackCopy(db, cleanKey);
+          const local = this._fallbackLocalCopy(cleanKey);
+          const preferred = local && (!primary || local.updatedAt > primary.updatedAt) ? local : primary;
+          if (preferred && preferred.updatedAt >= storageRecord.updatedAt
+              && this._fallbackSameContent(preferred, storageRecord)) {
+            this._pendingUnsaved.delete(cleanKey);
+            this._pendingFallbackErrors.delete(cleanKey);
+            this.lastError = null;
+            return true;
+          }
+          // load() prefers IDB on equal timestamps; localStorage does not
+          // have that tie-break against its own replacement. Keep existing
+          // same-timestamp local editing behavior, checking actual readback.
+          if ((primary && primary.updatedAt >= storageRecord.updatedAt)
+              || (local && local.updatedAt > storageRecord.updatedAt)) {
+            return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'A different saved session takes precedence over the proposed fallback.');
+          }
+        } catch {
+          return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'Existing saved copies could not be checked safely.');
+        }
+      }
       const ok = this._saveLocalStorage(cleanKey, storageRecord, json, bytes, recentEntry);
+      if (ok && db) {
+        // A different tab may have committed since the first read. Verify
+        // the normal read precedence before claiming this fallback is saved.
+        try {
+          const primary = await this._fallbackCopy(db, cleanKey);
+          const local = this._fallbackLocalCopy(cleanKey);
+          const preferred = local && (!primary || local.updatedAt > primary.updatedAt) ? local : primary;
+          if (!this._fallbackSameContent(preferred, storageRecord)) {
+            return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'Another saved copy currently takes precedence over the fallback.');
+          }
+        } catch {
+          return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'The fallback was written, but the preferred saved copy could not be confirmed.');
+        }
+      }
       if (ok) {
         this._pendingUnsaved.delete(cleanKey);
+        this._pendingFallbackErrors.delete(cleanKey);
       } else {
         // Keep the latest failed record in memory so UI/retry can distinguish
         // an unpersisted draft from an older copy still on disk.
@@ -1375,7 +1480,7 @@ export class DeltaSessionStore {
         const tx = db.transaction([SESSIONS_STORE], 'readonly');
         const done = txDone(tx);
         const [raw] = await Promise.all([idbRequest(tx.objectStore(SESSIONS_STORE).get(cleanKey)), done]);
-        if (raw && raw.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(raw.version)) {
+        if (isSupportedStoredDelta(raw)) {
           idbRecord = hydrateDeltaRecord(raw);
         }
         this._rejectedIdb.delete(cleanKey);
@@ -1396,7 +1501,7 @@ export class DeltaSessionStore {
         rawText = this.localStorage.getItem(lsKey);
         if (rawText) {
           const parsed = JSON.parse(rawText);
-          if (parsed && !hasForbiddenJsonKeys(parsed) && parsed.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(parsed.version)) {
+          if (isSupportedLocalDelta(parsed)) {
             lsRecord = hydrateDeltaRecord(parsed);
           } else {
             try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1237'); /* ignore */ }
@@ -1504,7 +1609,10 @@ export class DeltaSessionStore {
           return false;
         }
       }
-      if (removed) this._pendingUnsaved.delete(cleanKey);
+      if (removed) {
+        this._pendingUnsaved.delete(cleanKey);
+        this._pendingFallbackErrors.delete(cleanKey);
+      }
       return removed && !this.isSaveBlocked(cleanKey);
     };
     const pending = this._writeChain.then(task, task);
@@ -1576,7 +1684,9 @@ export class DeltaSessionStore {
           cleared = true;
         } catch { recordFallback('delta-session:catch_L1342'); /* ignore */ }
       }
-      return cleared && !this._rejectedIdb.size && !this._rejectedLs.size;
+      const success = cleared && !this._rejectedIdb.size && !this._rejectedLs.size;
+      if (success) this._pendingFallbackErrors.clear();
+      return success;
     };
     const pending = this._writeChain.then(task, task);
     this._writeChain = pending.catch(() => false);

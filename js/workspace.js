@@ -809,7 +809,7 @@ export class ProductWorkspace{
     if(!this.isBoundForReset() || !this.autosave({immediate:true}))return 'failed';
     const saved=this.idb?.saveProject ? await this.flushAutosave() : true;
     if(revision!==this.bindingRevision || sequence!==this.bindSequence || !this.isBoundForReset())return 'stale';
-    return saved ? 'saved' : 'failed';
+    return saved && !this.app?._hasPendingFallbackError?.() ? 'saved' : 'failed';
   }
   persistReset(){
     if(!this.isBoundForReset() || !this.autosave({immediate:true}))return false;
