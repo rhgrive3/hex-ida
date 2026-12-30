@@ -377,6 +377,7 @@ export class Backend {
     this._opening = null;
     this._fileSession = 0;
     this._committedWorkers = new Map();
+    this._platformEpochs = new WeakMap();
     this._scanEpoch = 0;
     this.pending = new Map();
     this.memoryProfile = ipadMemoryProfile(options.navigator);
@@ -609,9 +610,14 @@ export class Backend {
     }
     const pending = this.pending.get(message.id);
     if (!pending || pending.workerName !== workerName) return;
+    // REG-OPEN-PURGE (tests/audit-9993-legacy-worker.test.mjs): only
+    // the ELF port at epoch 1 can answer its purge after Mach-O epoch 2.
+    // The backend generation and transport must still match independently.
+    if (pending.platformPurge && pending.platformPurge.worker !== sourceWorker) return;
     this.pending.delete(message.id);
     if (this._platformPurgePending && workerName === 'platform') this._flushPlatformPurge();
-    if (pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) {
+    const expectedEpoch = pending.platformPurge?.epoch ?? pending.transportEpoch;
+    if (pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== expectedEpoch) {
       pending.reject(new StaleRequestError());
       return;
     }
@@ -660,13 +666,17 @@ export class Backend {
     const transportEpoch = this.transportEpoch;
     const promise = new Promise((resolve, reject) => {
       const indexing = workerName === 'legacy' && t === 'scanProgram' && payload.analysisPriority === 'background';
-      const isPlatformPurge = workerName === 'platform' && t === 'cleanupMemory';
       const opening = options?.opening;
-      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, isPlatformPurge, opening });
       try {
         const worker = this._worker(workerName);
+        // REG-OPEN-PURGE (tests/audit-9993-legacy-worker.test.mjs):
+        // after a legacy-only epoch 2, clean the platform's epoch-1 ELF.
+        // A fresh port owns epoch 0. File reads keep the backend epoch.
+        const platformPurge = workerName === 'platform' && t === 'cleanupMemory'
+          ? { worker, epoch:this._platformEpochs.get(worker) ?? 0 } : null;
+        this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, platformPurge, opening });
         if (opening && t === 'open') opening.participants.set(workerName, { worker, id });
-        worker.postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
+        worker.postMessage({ ...payload, t, id, requestId:id, epoch:platformPurge?.epoch ?? transportEpoch }, transfer || []);
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -794,7 +804,7 @@ export class Backend {
     for (const [, pending] of stale) {
       // REG-IPAD-PURGE (ipad-comfort.test.mjs): slice cancellation can
       // evict the last reader or the purge already posted after pagehide.
-      if (pending.isPlatformPurge) this._platformPurgePending = true;
+      if (pending.platformPurge) this._platformPurgePending = true;
       try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
       pending.reject(new StaleRequestError());
     }
@@ -1075,6 +1085,9 @@ export class Backend {
       // after a timeout, only the acknowledged ELF port gets releaseOpen.
       if (inactive || !confirmed) continue;
       this._committedWorkers.set(name, worker);
+      // REG-OPEN-PURGE: advance the port's epoch only on publication.
+      // A failed Mach-O parse must leave the previous ELF epoch intact.
+      if (name === 'platform') this._platformEpochs.set(worker, openTransportEpoch);
       try { worker.postMessage({ t:'releaseOpen', epoch:openTransportEpoch, openRequestId:id }); }
       catch (error) { recordFallback('backend:release-open-snapshot', error); }
     }
@@ -1209,7 +1222,8 @@ export class Backend {
     if (typeof pending.onCancel === 'function') {
       try { pending.onCancel(); } catch { recordFallback('backend:catch_L860'); /* local settlement is authoritative */ }
     } else {
-      try { this._worker(pending.workerName).postMessage({ t: 'cancel', requestId, epoch: pending.transportEpoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
+      const epoch = pending.platformPurge?.epoch ?? pending.transportEpoch;
+      try { this._worker(pending.workerName).postMessage({ t:'cancel', requestId, epoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
     }
     pending.reject(cancelledRequestError());
     if (this._platformPurgePending && pending.workerName === 'platform') this._flushPlatformPurge();
@@ -2625,7 +2639,7 @@ export class Backend {
   // reply back to its consumer. Main-thread caches are invalidated immediately.
   _platformBusy() {
     for (const request of this.pending.values()) {
-      if (request.workerName === 'platform' && !request.isPlatformPurge) return true;
+      if (request.workerName === 'platform' && !request.platformPurge) return true;
     }
     return false;
   }

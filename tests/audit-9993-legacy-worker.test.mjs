@@ -578,3 +578,63 @@ test('REG-LEGACY-ZERO-COUNT: a four-byte decode with no ARM64 row reports its ad
   assert.equal(reply.t, 'err');
   assert.match(reply.error, /arm64.*0x1234/i);
 });
+
+test('REG-OPEN-PURGE: after legacy-only Mach-O commit the real platform handler purges its accepted ELF epoch', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const { makeMachO64Fixture } = await import('./universal-binary.mjs');
+  const backend = new Backend({ navigator:{ userAgent:'iPad', maxTouchPoints:5 } });
+  const replacement = new Blob([makeMachO64Fixture()]);
+  const parseStarted = Promise.withResolvers(), purges = [];
+  const scope = await platformScope(t, data => platform.onmessage({ data }));
+  const platform = backend.platformWorker = { postMessage(data) {
+    if (data.t === 'open' && data.file === replacement) {
+      parseStarted.resolve(data);
+      return;
+    }
+    if (data.t === 'cleanupMemory') purges.push(data);
+    void scope.onmessage({ data });
+  } };
+  const { send } = worker({ postMessage:data => legacy.onmessage({ data }) });
+  const legacy = backend.legacyWorker = { postMessage:data => { void send(data); } };
+  t.after(() => backend.dispose());
+  await backend.open(listingElf(0x11));
+  assert.equal(backend.transportEpoch, 1);
+  assert.ok((await backend.memoryStats()).bytesCached > 0);
+
+  const opening = backend.open(replacement);
+  const parse = await parseStarted.promise;
+  const cleanup = backend.cleanupMemory();
+  const result = cleanup.then(stats => ({ stats }), error => ({ error }));
+  assert.equal(backend.cleanupMemory(), cleanup);
+  assert.equal(purges.length, 0);
+  // Fail only the platform parse. Both handlers retain their real commit
+  // and rollback behavior, and the classic worker parses the intact Mach-O.
+  await scope.onmessage({ data:{ ...parse, file:new Blob() } });
+  const descriptor = await opening;
+  assert.equal(descriptor.formatId, 'macho');
+  assert.equal(descriptor.platform.compatibility, 'legacy-macho');
+  assert.equal(backend.transportEpoch, 2);
+  const { stats, error } = await result;
+  assert.ifError(error);
+  assert.equal(stats.bytesCached, 0);
+  assert.deepEqual(purges.map(m => m.epoch), [1]);
+  assert.equal(backend.pending.size, 0);
+
+  // A direct purge follows the same platform owner. Reject an epoch-2
+  // reply even though that is the generation of the active Mach-O.
+  const direct = backend.cleanupMemory();
+  const reply = { id:direct.requestId, t:'ok', epoch:1, result:{ bytesCached:99 } };
+  backend._onMessage(reply, 'platform', {});
+  backend._onMessage(reply, 'platform');
+  assert.ok(backend.pending.has(direct.requestId));
+  platform.onmessage({ data:{ ...reply, epoch:2 } });
+  await assert.rejects(direct, { stale:true });
+  // Even a real epoch-1 reply cannot cross the backend generation.
+  const stale = backend.cleanupMemory();
+  backend.analysisEpoch++;
+  await assert.rejects(stale, { stale:true });
+  assert.equal((await backend.cleanupMemory()).bytesCached, 0);
+  await backend.open(listingElf(0x33));
+  assert.equal((await backend.cleanupMemory()).bytesCached, 0);
+  assert.deepEqual(purges.map(m => m.epoch), [1,1,1,1,3]);
+});
