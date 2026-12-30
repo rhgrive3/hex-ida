@@ -484,6 +484,27 @@ test('REG-OBJECT-DISPLAY: import names are symbolic and never change raw bytes o
   assert.match(branch.error, /macho-object-relocations-unapplied/);
 });
 
+test('REG-MACHO-IMPORT-MARKER: symbolic imports preserve _score_at_ab_x without leaking the relocation token', async t => {
+  const ext = await runFixture(t, 'external.o', bytes => {
+    const offset = bytes.indexOf('_compute_extra\0');
+    assert.ok(offset >= 0);
+    assert.equal(bytes.write('_score_at_ab_x',offset),'_compute_extra'.length);
+  });
+  const name = '_unknown_call_probe';
+  const view = await ext.invoke('decompile_function', {name,style:'ida',includeCallSites:true});
+  assert.ok(!view.error,view.error);
+  assert.equal(view.representation,'symbolic-pseudocode');
+  assert.equal(view.completeness,'partial');
+  assert.match(view.code,/\b_*score_at_ab_x\(/);
+  assert.doesNotMatch(view.code,/alias_at_|40000[0-9a-f]{2}/i);
+  assert.deepEqual(view.callSites.map(s => s.symbol),['_score_at_ab_x']);
+  const {query} = ext.session.runtime;
+  const address = ext.session.image.functions.find(f => f.name === name).address;
+  const unit = await query.translationUnit(await query.snapshot(),[address],{allowLinkedStorageDisplay:true});
+  assert.equal(unit.value,null);
+  assert.equal(unit.status.reason,'macho-object-relocations-unapplied');
+});
+
 test('REG-MACHO-OBJECT-BRANCH26: a missing relocation table cannot prove any local BL', async (t) => {
   for (const remaining of [0, 1]) {
     const { session, decompile } = await runFixture(t, 't1.o', bytes => {

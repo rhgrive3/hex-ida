@@ -138,6 +138,13 @@ test('REG-RELOAD-STAGES: a finished stage counts only when its data came back fr
   assert.deepEqual(await restore({ saved:'version-0' }), [], 'another app version');
   assert.deepEqual(await restore({ saved:undefined, restored:false }), [], 'the analysis itself did not come back');
   assert.deepEqual(await restore({ strings:null }), ['names', 'callgraph'], 'continue from the missing index');
+  // REG-RESUME-PARTIAL: a newer partial checkpoint supersedes the older completion flag.
+  for (const flags of [{ complete:false }, { truncated:true }, { __hexAutoWasm:false }]) {
+    assert.deepEqual(await restore({ strings:Object.assign([], flags) }), ['names', 'callgraph'], JSON.stringify(flags));
+  }
+  for (const flags of [{ completeness:{ complete:false } }, { refsCapped:true }, { graphCompleteness:{ callsComplete:false } }]) {
+    assert.deepEqual(await restore({ program:{ __hexAutoWasm:true, ...flags } }), ['names', 'strings'], JSON.stringify(flags));
+  }
 });
 
 test('REG-RELOAD-CLASSES: class information is "being read again" until it is there, has failed or was stopped', () => {

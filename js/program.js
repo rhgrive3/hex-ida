@@ -6,6 +6,54 @@
 import { toBigIntAddress as toBigIntAddr } from './core/address.js';
 import './words.js';
 
+// REG-SOURCE-LEAF / REG-SEALED-SOURCE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// a sealed app with preloaded indexes must detect patch 0 → 1 before
+// either producer runs. Stage checks and producers share these weak keys.
+const ARTIFACT_SOURCES = new WeakMap();
+const SOURCE_OBJECT_IDS = new WeakMap();
+let nextSourceObjectId = 0;
+export function sourceObjectId(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  let id = SOURCE_OBJECT_IDS.get(value);
+  if (id === undefined) { id = `source:${++nextSourceObjectId}`; SOURCE_OBJECT_IDS.set(value, id); }
+  return id;
+}
+// REG-PATCH-RESTORE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// clearing an empty PatchSet increments its revision but changes no bytes.
+// Compare the sorted active patches only when their revision changes.
+export function artifactPatchKey(app) {
+  return (app.patches?.list?.() ?? []).map(patch =>
+    String(patch.offset) + ':' + Array.from(patch.after ?? []).join(',')).join('|');
+}
+
+// Epoch and persistent binary ID can temporarily be identical while the
+// backing File/worker is replaced. Keep in-flight AND completed artifact
+// entries scoped to the actual source, even during that transition.
+export function artifactSourceGeneration(app) {
+  // Store weak identity tokens, not references that pin an old 170 MiB File.
+  const backend = sourceObjectId(app.backend);
+  const file = sourceObjectId(app.store?.get?.('file') ?? null);
+  const backendFile = sourceObjectId(app.backend?.file);
+  const patches = sourceObjectId(app.patches);
+  const patchVersion = app.patches?.version;
+  const prev = ARTIFACT_SOURCES.get(app);
+  const sameSource = prev && prev.backend === backend && prev.file === file
+    && prev.backendFile === backendFile && prev.patches === patches;
+  if (sameSource && prev.patchVersion === patchVersion) return prev.generation;
+  const patchKey = typeof app.patches?.listAll === 'function' ? artifactPatchKey(app) : null;
+  if (sameSource && patchKey !== null && patchKey === prev.patchKey) {
+    prev.patchVersion = patchVersion;
+    return prev.generation;
+  }
+  // REG-PATCH-PRELOAD (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // generation 1 is reserved for legacy unpatched rows. A first lookup
+  // after add(4,[0],[1]) cannot certify an unstamped graph or strings.
+  const patched = patchKey !== null ? patchKey !== '' : !!(app.patches?.size || patchVersion);
+  const generation = prev ? prev.generation + 1 : patched ? 2 : 1;
+  ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, patchKey, generation });
+  return generation;
+}
+
 const nativeIndex = Symbol.for('hex.autoIndex');
 const Words = globalThis.Words;
 export const KIND = Words.KIND;

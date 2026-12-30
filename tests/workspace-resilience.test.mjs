@@ -625,3 +625,21 @@ describe('Track 5: ProductWorkspace resilience & SHA-256 identity', () => {
   });
 });
 
+
+it('REG-VAR-ROLLBACK: a failed import restores legacy variable aliases verbatim in memory and storage', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const app = createMockApp();
+  const storage = createMemoryStorage();
+  const notes = app.notes = new NoteStore('rollback-vars', [], {storage, enableSync:false});
+  notes.vars.set('4096:a1', 'delete');
+  assert.equal(notes.save({replace:true}), true);
+  const save = notes.save.bind(notes);
+  let attempts = 0;
+  notes.save = options => ++attempts === 1 ? false : save(options);
+  const project = createHexProject({binary:binaryIdentity(app)});
+  project.user.vars = [{key:'4096:a1',value:'fixed'}];
+  assert.throws(() => applyWorkspaceProject(app,project), /notes-save-failed/);
+  assert.equal(attempts,2);
+  assert.equal(notes.varName(4096n,'a1'), 'delete');
+  assert.equal(new NoteStore('rollback-vars', [], {storage, enableSync:false}).varName(4096n,'a1'), 'delete');
+});

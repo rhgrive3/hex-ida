@@ -16,6 +16,7 @@
  * （内容fingerprint・active slice UUID/archで見分ける）。どこにも送信しません。
  */
 
+import { isPseudocodeVarName } from './decompiler/ida-style-lines.js';
 import { asByteSource } from './binary/source.js';
 import { hashByteSource, sha256TreeByteSource } from './platform/hash.js';
 import {
@@ -320,6 +321,7 @@ export class NoteStore {
     this._revCounter = 0;
     this._idbRevision = 0;
     this._idbPendingWrites = 0;
+    this._pendingVarHistory = new Set();
     this._hydrateSeq = 0;
     this._localDirty = new Map();
     this._pingKey = this.id ? `${PREFIX}ping.${this.id}` : null;
@@ -1312,6 +1314,7 @@ export class NoteStore {
         (result) => {
           const cur = this._localDirty.get(dirtyKey);
           if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
+          meta?.commit?.();
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
           this._broadcastSync({
             op: 'delta',
@@ -1443,16 +1446,28 @@ export class NoteStore {
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);
       const dirtySnapshot = new Map(this._localDirty);
+      // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs):
+      // a full save queued behind fixed → delete must include delete only
+      // if that write committed. Preserve edits made after this save request.
+      const history = [...this._pendingVarHistory];
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
       this.dirty = false;
       this.lastMutationSaved = true;
       this._queueIdbWrite(
-        () => this._idb.replaceStore(
-          this.id,
-          { ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot },
-          { replace },
-        ),
+        () => {
+          for (const pending of history) {
+            if (!pending.committed || dirtySnapshot.get(pending.dirtyKey)?.rev > pending.rev) continue;
+            if (pending.value) snapshot.vars[pending.key] = pending.value;
+            else delete snapshot.vars[pending.key];
+            dirtySnapshot.delete(pending.dirtyKey);
+          }
+          return this._idb.replaceStore(
+            this.id,
+            { ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot },
+            { replace },
+          );
+        },
         (result) => {
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
@@ -1528,7 +1543,9 @@ export class NoteStore {
     }
     if (replaceVars) {
       for (const [k, v] of iterEntries(vars)) {
-        if (v != null && v !== '') this.vars.set(String(k), String(v));
+        // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // a bulk replacement must reject "delete" just like a new edit.
+        if (isPseudocodeVarName(v)) this.vars.set(String(k), v);
       }
     }
     this.structs = Array.isArray(structs) ? structs.slice() : [];
@@ -1623,10 +1640,51 @@ export class NoteStore {
 
   varName(func, k) { return this.vars.get(key(func) + ':' + k) || null; }
 
-  setVarName(func, k, name, { save = true } = {}) {
+  setVarName(func, k, name, { save = true, fromHistory = false } = {}) {
     const kk = key(func) + ':' + k;
     if (!key(func)) return this._saveFailure('INVALID_KEY');
-    const clean = cleanName(name);
+    // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): undoing
+    // "delete" → "fixed" restores the saved spelling verbatim, including
+    // aliases predating the editor's validation rules.
+    const clean = fromHistory ? name : cleanName(name);
+    // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+    // reject a new "delete" edit without touching the previous spelling.
+    if (!fromHistory && clean && !isPseudocodeVarName(clean)) return this._saveFailure('INVALID_VAR_NAME');
+    // REG-SAME-VAR (tests/a3-type-var-edit-undo.test.mjs): defer direct
+    // writes to 4096:a1 until its pending history receipt settles. A write
+    // to 4096:a2 can still proceed independently.
+    for (const pending of this._pendingVarHistory) {
+      if (pending.key === kk) return pending.receipt.then(() =>
+        this._disposed ? false : this.setVarName(func, k, name, {save, fromHistory}));
+    }
+    const prior = this.vars.get(kk);
+    const dirtyKey = 'vars:' + kk;
+    const previousDelta = this._localDirty.get(dirtyKey);
+    const wasDirty = this.dirty;
+    // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs): until
+    // delete commits, expose fixed and let any earlier write clear its own
+    // dirty revision. Rejection must never resurrect a committed delta.
+    if (fromHistory && save && !this._transactionDepth && this._useIdb) {
+      const pending = {key:kk, dirtyKey, value:clean, rev:++this._revCounter, committed:false};
+      const commit = () => {
+        pending.committed = true;
+        if (this._localDirty.get(dirtyKey)?.rev > pending.rev) return;
+        this._localDirty.delete(dirtyKey);
+        if (clean) this.vars.set(kk, clean);
+        else this.vars.delete(kk);
+        this._notifyChange('var', {key:kk, value:clean || null});
+      };
+      if (!this._persistDelta('vars', kk, clean || null, {rev:pending.rev, commit})) return false;
+      this._pendingVarHistory.add(pending);
+      this.lastMutationSaved = false;
+      this.dirty = true;
+      pending.receipt = this._idbQueue.then(saved => {
+        this._pendingVarHistory.delete(pending);
+        if (!saved) this.dirty = this._localDirty.size > 0 || (wasDirty && !previousDelta);
+        return saved && pending.committed;
+      });
+      return pending.receipt;
+    }
     if (clean) this.vars.set(kk, clean);
     else this.vars.delete(kk);
     const meta = this._markLocalDirty('vars', kk, clean || null);
@@ -1636,6 +1694,16 @@ export class NoteStore {
       return true;
     }
     const ok = this._persistDelta('vars', kk, clean || null, meta);
+    // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): a
+    // synchronous failure restores fixed and its pending delta for retry.
+    if (!ok && fromHistory) {
+      if (prior === undefined) this.vars.delete(kk);
+      else this.vars.set(kk, prior);
+      if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
+      else this._localDirty.delete(dirtyKey);
+      this.dirty = wasDirty;
+      return false;
+    }
     this._notifyChange('var', { key: kk, value: clean || null });
     return ok;
   }
@@ -1786,7 +1854,9 @@ export class NoteStore {
       for (const [k, v] of Object.entries(vars)) {
         if (typeof v !== 'string') continue;
         const clean = cleanName(v);
-        if (!clean) continue;
+        // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // importing "delete" must leave the prior valid alias unchanged.
+        if (!isPseudocodeVarName(clean)) continue;
         this.vars.set(k, clean);
         this._markLocalDirty('vars', k, clean);
         n++;

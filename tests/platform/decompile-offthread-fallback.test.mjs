@@ -131,6 +131,132 @@ test('real worker: the off-thread JS fallback publishes the same result as the m
   }
 });
 
+test('REG-QUERY-WORKER-NAMES: the adapter fallback resolves calls identically in a real worker', async () => {
+  const client = createEngineClient({ maxWorkers: 1 });
+  const call = client.call;
+  const replies = [];
+  client.call = async (method, args, options) => {
+    const reply = await call(method, args, options);
+    if (method === 'decompile.fallback') replies.push({ opts:args.opts, reply });
+    return reply;
+  };
+  setDecompileFallbackClientForTest(client);
+  const previous = globalThis.__HEX_DECOMPILE_OFFTHREAD__;
+  try {
+    const versioned = 'Buffer_at_10000_A_B___size@GLIBC_2.17';
+    for (const [original, alias, recovered, expected] of [
+      [versioned, 'bogus@GLIBC_2.17', null, /\bsub_20000\(/],
+      [versioned, null, null, /\balias_at_20000_Buffer_at_10000_A_B___size_GLIBC_2_17\(/],
+      ['_objc_msgSend$object_at_ab_x:', null, null, /\[x19 object_at_ab_x:a1\]/],
+      ['original_fn', 'return', 'recovered_fn', /\brecovered_fn\(/],
+      ['original_fn', 'return', null, /\boriginal_fn\(/],
+    ]) {
+      const symbols = new SymbolIndex({ addrs: BigUint64Array.of(BASE, 0x20000n), names: ['sub_10000', original] });
+      const notes = new NoteStore(null, [], { memoryOnly:true });
+      if (alias) {
+        symbols.rename(0x20000n, alias);
+        notes.names.set(String(0x20000n), alias);
+      }
+      if (recovered) symbols.setRecoveredFunctionNames(new Map([[0x20000n, recovered]]));
+      const run = () => createAppAnalysisQueryAdapter({
+        symbols, notes,
+        async analyzeFunction() {
+          return { model:arm64Model(fallbackEntries), startAddress:BASE, completeness:{ complete:true } };
+        },
+      }).decompile(null, BASE);
+      globalThis.__HEX_DECOMPILE_OFFTHREAD__ = false;
+      const main = await run();
+      assert.match(main.value.pseudocode, expected);
+      globalThis.__HEX_DECOMPILE_OFFTHREAD__ = true;
+      const worker = await run();
+      assert.equal(replies.length, 1, 'the eligible query used the worker');
+      const { opts, reply } = replies.pop();
+      assert.equal(opts.primaryNameLimitForCalls, true);
+      assert.equal(reply.ok, true);
+      assert.equal(reply.value.pseudocode, main.value.pseudocode);
+      assert.deepEqual(plain(worker), plain(main));
+      if (alias && !recovered) {
+        // A custom lookup cannot be reconstructed from the worker's arrays.
+        symbols.originalExact = () => ({ name:'custom_original' });
+        assert.match((await run()).value.pseudocode, /\bcustom_original\(/);
+        delete symbols.originalExact;
+        symbols.recoveredNames.get = () => 'custom_recovered';
+        assert.match((await run()).value.pseudocode, /\bcustom_recovered\(/);
+        assert.equal(replies.length, 0);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.__HEX_DECOMPILE_OFFTHREAD__;
+    else globalThis.__HEX_DECOMPILE_OFFTHREAD__ = previous;
+    setDecompileFallbackClientForTest(null);
+    await client.dispose();
+  }
+});
+
+function observeFallbackRequests(t) {
+  const client = createEngineClient({ maxWorkers: 1 });
+  const call = client.call;
+  const requests = [];
+  client.call = (method, args, options) => {
+    if (method === 'decompile.fallback') requests.push(method);
+    return call(method, args, options);
+  };
+  setDecompileFallbackClientForTest(client);
+  t.after(async () => {
+    setDecompileFallbackClientForTest(null);
+    await client.dispose();
+  });
+  return requests;
+}
+
+test('REG-WORKER-NOTE-MAPS: custom NoteStore lookups stay on the caller and retain the return type', async t => {
+  const requests = observeFallbackRequests(t);
+  const symbols = symbolTable();
+  for (const field of ['types', 'vars', 'comments']) {
+    const notes = userNotes();
+    notes[field].get = key => key === String(BASE) + ':ret' ? 'custom_return_t' : null;
+    const result = await createAppAnalysisQueryAdapter({
+      symbols, notes,
+      async analyzeFunction() {
+        return { model:arm64Model(fallbackEntries), startAddress:BASE, completeness:{ complete:true } };
+      },
+    }).decompile(null, BASE);
+    if (field === 'types') assert.match(result.value.pseudocode, /custom_return_t my_function\(void\)/);
+    assert.equal(requests.length, 0, field);
+  }
+});
+
+test('REG-WORKER-IMP-NOTES: a renamed IMP keeps its filtered renderer notes and original call context on the caller', async t => {
+  const requests = observeFallbackRequests(t);
+  const name = '-[Bag last]';
+  const alias = 'bogus@GLIBC_2.17';
+  const symbols = new SymbolIndex({ addrs:BigUint64Array.of(BASE, 0x20000n), names:[name, 'helper'] });
+  symbols.rename(BASE, alias);
+  const notes = new NoteStore(null, [], { memoryOnly:true });
+  notes.setName(BASE, alias, { save:false });
+  notes.setComment(BASE + 4n, 'saved comment', { save:false });
+  notes.setVarName(BASE, 'a1', 'receiver_note', { save:false });
+  const entries = [
+    { mn:'ptrue', ops:'p0.b', word:0x2518e3e0 },
+    fallbackEntries[0],
+    { mn:'bl', ops:'#0x10000', word:0x97fffffe },
+    fallbackEntries[2],
+  ];
+  const result = await createAppAnalysisQueryAdapter({
+    symbols, notes,
+    store:{ get:k => k === 'architecture' ? 'arm64' : null },
+    objcRuntime:{ methodsByIMP:new Map([[String(BASE), [{ imp:BASE, selector:'last', types:'@16@0:8',
+      raw:{ name, implementationProven:true } }]]]) },
+    backend:{ gen:1, formatId:'macho', platformInfo:{ capability:{ architecture:'arm64' } } },
+    async analyzeFunction() {
+      return { model:arm64Model(entries), startAddress:BASE, completeness:{ complete:true } };
+    },
+  }).decompile(null, BASE, { globalDataDisplay:true });
+  assert.match(result.value.pseudocode, /Bag_last\(x19\)/);
+  assert.match(result.value.pseudocode, /display name: bogus@GLIBC_2\.17/);
+  assert.equal(requests.length, 0, 'do not dispatch an incomplete snapshot and retry on the caller');
+});
+
 function fakeClient(handler) {
   const calls = [];
   return {
