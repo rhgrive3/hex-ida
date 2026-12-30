@@ -61,51 +61,15 @@ await step('start', async () => { await page.goto(`http://127.0.0.1:${server.add
 await step('open-file', async () => { await page.setInputFiles('#file-input', '/tmp/bainary-test'); await page.waitForFunction(() => /bainary/.test(window.__app.store.get('fileInfo')?.name || '')); });
 const report = () => page.evaluate(() => ({ report: !!window.__app.autoReport?.report, pinned: window.__app.autoReport?.report?.pinned?.length, staged: window.__app.getAutoAnalysisState?.()?.staged?.status, running: !!window.__app.getAutoAnalysisState?.()?.staged?.overviewRunning }));
 await step('indexed', async () => { await page.waitForFunction(() => ['done', 'error'].includes(window.__app.getAutoAnalysisState?.()?.staged?.status) && !!window.__app.autoReport?.report, null, { timeout: 300000 }); return report(); });
-const seen = () => page.evaluate(() => {
-  const lum = (c) => { const v = (c.match(/[\d.]+/g) || []).slice(0, 3).map((x) => { x /= 255; return x <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }); return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]; };
-  const host = document.querySelector('.ui-route-host'); const box = host.getBoundingClientRect();
-  return [...document.querySelectorAll('.ui-pseudocode-line.selected')].slice(0, 3).map((n) => {
-    const r = n.getBoundingClientRect(), cs = getComputedStyle(n), a = lum(cs.color), b = lum(cs.backgroundColor);
-    return { cls: n.className, top: Math.round(r.top), bottom: Math.round(r.bottom), hostBottom: Math.round(box.bottom), color: cs.color, bg: cs.backgroundColor, contrast: +((Math.max(a, b) + .05) / (Math.min(a, b) + .05)).toFixed(2) };
-  });
-});
-for (const goal of ['所持金・コイン', 'レベル・経験値', 'スコア', 'メダル']) {
-  await step('fresh-' + goal, async () => { await nav('結果'); await press('button', goal + 'のコードを開く'); await page.locator('.ui-pseudocode-line.selected').first().waitFor({ state: 'attached' }); await page.waitForTimeout(2500); return seen(); });
-}
-const ask = async (q) => {
-  for (let i = 0; i < 3; i++) await esc();
-  await nav('調べる');
-  const box = page.locator('.ui-route-host').getByRole('textbox').or(page.locator('.ui-route-host').getByRole('searchbox')).filter({ visible: true }).first();
-  await box.fill(q); await box.press('Enter'); await page.waitForTimeout(400);
-  await page.waitForFunction(() => { const s = [...document.querySelectorAll('.sheet:not(.parked)')].at(-1); return s && !/キャンセル/.test(s.innerText); }, null, { timeout: 120000 });
-};
-await step('goal-open', async () => { await ask('コインを増やす'); await page.locator('.sheet:not(.parked)').last().getByRole('button', { name: /sub_1001A5384/ }).first().click(); }, 3000);
-await step('goal-jump', async () => press('button', /該当箇所へ移動/), 1200);
-await step('goal-tap-line', async () => { await page.locator('.ui-pseudocode-line').filter({ hasText: /sub_1001A5E90/ }).first().locator('.ui-code-ln, [class*=num], span').first().click({ position: { x: 3, y: 3 } }).catch(() => {}); if (!await page.locator('.ui-pseudocode-line.selected').count()) await page.locator('.ui-pseudocode-line').filter({ hasText: /sub_1001A5E90/ }).first().click({ position: { x: 20, y: 5 } }); await page.waitForTimeout(500); return seen(); });
-await step('goal-tap-dark', async () => { await page.emulateMedia({ colorScheme: 'dark' }); await page.waitForTimeout(400); const r = await seen(); return r; });
-await page.emulateMedia({ colorScheme: 'light' });
-await step('goal-results-code', async () => { await nav('結果'); await press('button', '所持金・コインのコードを開く'); await page.waitForTimeout(3000); return seen(); });
-const status = async () => ({ ...(await report()), note: (await page.locator('.ui-route-host .ui-partial-note').first().innerText().catch(() => '')).slice(0, 60), rows: await page.locator('.ui-route-host .ui-finding-row, .ui-route-host .ui-list-row').count(), empty: await page.getByText('全体解析の結果はまだありません').count() });
-await step('assembly-pane', async () => page.evaluate(() => { const r = document.querySelector('.ui-asm-row.selected'); const h = document.querySelector('.ui-asm-body')?.getBoundingClientRect(); const b = r?.getBoundingClientRect(); return r ? { text: r.textContent.slice(0, 30), top: Math.round(b.top), pane: [Math.round(h.top), Math.round(h.bottom)] } : null; }));
-await step('comment', async () => { await page.evaluate(() => { window.__app.notes.setComment ? window.__app.notes.setComment(0x1001A5AD8n, 'ここ') : window.__app.setComment?.(0x1001A5AD8n, 'ここ'); }); await nav('結果'); await page.waitForTimeout(1500); return status(); });
-await step('rename', async () => { await fnUrl('0x1001A5384', 'overview'); await page.waitForTimeout(1500); await page.evaluate(() => document.activeElement?.blur?.()); await page.keyboard.press('n'); const i = page.locator('.sheet:not(.parked) input, .dialog input').filter({ visible: true }).first(); await i.waitFor({ timeout: 6000 }); await i.fill('addCoin'); await i.press('Enter'); await page.waitForTimeout(1500); return page.evaluate(() => window.__app.symbols.nameAt(0x1001A5384n)); });
-await step('rename-results', async () => { await nav('結果'); await page.waitForTimeout(1500); return status(); });
-await step('rename-undo-results', async () => { await page.evaluate(() => window.__app.undoEdit()); await nav('コード'); await nav('結果'); await page.waitForTimeout(1500); return status(); });
-await step('patch', async () => { await page.evaluate(() => { window.__hexUi.router.navigate('/code/' + 0x1001A5AD8n); }); await page.waitForTimeout(1500); await page.locator('.nt-ins-action[data-action="patch"]').filter({ visible: true }).first().click(); const i = page.locator('.inline-patch-input'); await i.waitFor(); await i.fill('mvo w0, #1'); await i.press('Enter'); await page.waitForTimeout(600); });
-await step('patch-nop', async () => { const i = page.locator('.inline-patch-input'); await i.fill('nop'); await i.press('Enter'); await page.waitForTimeout(500); await esc(); await page.waitForTimeout(1500); return report(); });
-await step('patch-results', async () => { await nav('結果'); await page.waitForTimeout(1500); return status(); });
-await step('patch-finding', async () => { await page.evaluate(() => window.__hexUi.router.navigate('/finding/claim-2')); await page.waitForTimeout(1200); });
-await step('patch-undo-results', async () => { await page.evaluate(() => window.__app.undoEdit()); await page.waitForTimeout(500); await nav('結果'); await page.waitForTimeout(1500); return status(); });
-await page.evaluate(async () => { const m = await import('/js/analysis/investigation-service.js'); const v = m.investigationServiceFor(window.__app); const old = v.overview.bind(v); window.__ov = []; v.overview = (o) => { const t = Date.now(); return old(o).then((r) => { window.__ov.push('ok ' + (Date.now() - t)); return r; }, (e) => { window.__ov.push((Date.now() - t) + ' ' + String(e?.stack || e).slice(0, 300)); throw e; }); }; }).catch(() => {});
-await step('patch-redo-rerun', async () => { await page.evaluate(() => window.__app.redoEdit()); await nav('コード'); await nav('結果'); await page.waitForTimeout(1500); const before = await status(); const t = Date.now(); await press('button', /再解析|ファイル全体を解析/); await page.waitForFunction(() => { const x = document.querySelector('.sheet:not(.parked)')?.innerText || ''; return /完了できませんでした/.test(x) || (!!window.__app.autoReport?.report && !/解析しています/.test(x)); }, null, { timeout: 120000 }).catch(() => {}); await page.waitForTimeout(2000); return { ms: Date.now() - t, ov: await page.evaluate(() => window.__ov), coin: await page.evaluate(() => JSON.stringify((window.__app.autoReport?.report?.goals || []).map((g) => [String(g.goal?.id || g.id), g.verdict || g.pinned?.verdict, String(g.pinned?.top?.addr ?? g.pinned?.top?.sites?.[0]?.firstStore ?? g.top?.sites?.[0]?.firstStore ?? '')]).slice(0, 14), (k, v) => typeof v === 'bigint' ? '0x' + v.toString(16) : v)), before: before.rows, after: await status() }; });
-await step('rerun-closed', async () => { for (let i = 0; i < 3; i++) await esc(); await page.waitForTimeout(800); return status(); });
-await step('reload', async () => { await page.reload(); await page.waitForFunction(() => !!window.__app?.store?.get('fileInfo'), null, { timeout: 60000 }); await page.waitForTimeout(45000); return status(); });
-await step('evidence', async () => { await ask('コインを増やす'); await page.locator('.sheet:not(.parked)').last().getByRole('button', { name: /sub_1001A5384/ }).first().click(); await page.waitForTimeout(1500); await fnUrl('0x1001A5384', 'evidence'); await page.waitForTimeout(2000); return (await page.locator('.ui-route-host').innerText()).match(/順位[^·\n]*/)?.[0]; });
-await step('calls', async () => { await fnUrl('0x1001A5384', 'calls'); await page.waitForTimeout(2500); });
-await step('overview-strings', async () => { await fnUrl('0x1001A5384', 'overview'); await page.waitForTimeout(2500); const m = page.locator('.ui-more-strings'); const n = await m.count(); if (n) { await m.scrollIntoViewIfNeeded(); await m.click(); } await page.waitForTimeout(500); return { more: n, rows: await page.locator('.ui-related-strings .ui-list-row').count() }; });
-await step('overview-blank', async () => { await fnUrl('0x100004A54', 'overview'); await page.waitForTimeout(2000); });
-await step('search-icon', async () => { await omni('0x100025110').catch((e) => String(e).slice(0, 60)); await page.waitForTimeout(1500); return page.evaluate(() => { const f = document.querySelector('.ui-command-center'), i = f.querySelector('.ui-icon').getBoundingClientRect(), b = f.getBoundingClientRect(); return { left: f.scrollLeft, icon: Math.round(i.x), box: Math.round(b.x) }; }); });
-// Pictures travel in the log: the artifact host is not reachable for the reviewer.
+const flowSeen = () => page.evaluate(() => { const g = document.querySelector('.ui-graph-host .graphwrap'); if (!g) return null; const b = g.getBoundingClientRect(), t = g.querySelector('.graph-tools').getBoundingClientRect(), f = g.querySelector('.g-line'), l = f.getBoundingClientRect(); return { zoom: g.querySelector('.graph-tools button:nth-child(2)').textContent, blocks: g.querySelectorAll('.g-node').length, linePx: Math.round(l.height * 10) / 10, firstShown: l.left >= b.left && l.top >= b.top && l.bottom <= t.top, first: f.textContent, scroll: [Math.round(g.scrollLeft), Math.round(g.scrollTop)] }; });
+await step('flow-big', async () => { await fnUrl('0x1001A5384', 'flow'); await page.locator('.ui-graph-host .g-line').first().waitFor({ timeout: 60000 }); await page.waitForTimeout(1500); return flowSeen(); });
+await step('flow-big-turn', async () => { const v = page.viewportSize(); await page.setViewportSize({ width: Math.max(500, v.width - 200), height: v.height }); await page.waitForTimeout(700); const r = await flowSeen(); await page.setViewportSize(v); await page.waitForTimeout(700); return [r, await flowSeen()]; });
+await step('flow-big-whole', async () => { await page.locator('.ui-graph-host .graph-tools button').nth(3).click(); await page.waitForTimeout(500); return flowSeen(); });
+await step('flow-again', async () => { await fnUrl('0x1001A5384', 'overview'); await page.waitForTimeout(800); await fnUrl('0x1001A5384', 'flow'); await page.waitForTimeout(2000); return flowSeen(); });
+await step('flow-entry', async () => { await page.locator('.ui-graph-host .graph-tools button').nth(4).click(); await page.waitForTimeout(500); return flowSeen(); });
+await step('flow-mid', async () => { await fnUrl('0x100004A54', 'flow'); await page.waitForTimeout(3000); return flowSeen(); });
+await step('flow-small', async () => { await fnUrl('0x100004000', 'flow'); await page.waitForTimeout(3000); return flowSeen(); });
+await step('calls-graph', async () => { await fnUrl('0x1001A5384', 'calls'); await page.waitForTimeout(2500); return page.evaluate(() => document.querySelector('.ui-graph-shell .graph-tools button:nth-child(2)')?.textContent); });
 const { execFileSync } = await import('node:child_process');
 execFileSync('tar', ['czf', '/tmp/use.tgz', '-C', '/tmp', 'use']);
 const b64 = fs.readFileSync('/tmp/use.tgz').toString('base64');
