@@ -1122,7 +1122,7 @@ export class InvestigationService {
 
   ensureMetadata(options = {}) {
     const epoch = this.#syncEpoch();
-    // REG-METADATA-PATCH (tests/investigation-metadata-readiness.test.mjs): the
+    // REG-METADATA-PATCH (tests/results-after-edit.test.mjs): the
     // class models are read again after a patch. Keyed by the epoch alone, a new
     // full analysis bound the replaced ones and always ended as stale.
     const patchVersion = this.app.patches?.version;
