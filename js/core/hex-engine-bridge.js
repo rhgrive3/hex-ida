@@ -122,35 +122,6 @@ let legacyProbing = false;
 let legacyProbeSupported = false;
 let pendingProbeReset = false;
 
-// REG-WASM-IMMEDIATE-RETRY (tests/wasm-loader-dedup-and-async.test.mjs):
-// the pre-train loader can cache false *after* direct validate calls
-// recovery. A second init in the same turn reads our optional engine
-// mode before that cache, ahead of the cleanup microtask. Observe just
-// that read, without replacing configured modes or host WASM methods.
-const legacyModeKey = '__HEX_ENGINE_MODE__';
-function clearLegacyRetryCheck() {
-  if (Object.getOwnPropertyDescriptor(globalThis, legacyModeKey)?.get === readLegacyMode) {
-    Reflect.deleteProperty(globalThis, legacyModeKey);
-  }
-}
-function readLegacyMode() {
-  finishLegacyRecovery();
-  return undefined;
-}
-function deferLegacyProbeReset() {
-  pendingProbeReset = true;
-  if (!(legacyModeKey in globalThis) && Object.isExtensible(globalThis)) {
-    Object.defineProperty(globalThis, legacyModeKey, {
-      configurable: true,
-      get: readLegacyMode,
-      set(value) {
-        Object.defineProperty(globalThis, legacyModeKey, { value, writable: true, enumerable: true, configurable: true });
-      },
-    });
-  }
-  queueMicrotask(finishLegacyRecovery);
-}
-
 // REG-WASM-DIRECT-PROBE / REG-WASM-KEEP-MODULE
 // (tests/wasm-loader-dedup-and-async.test.mjs): a direct validation may
 // cache an obsolete denial after bridge recovery returns. Once it unwinds,
@@ -158,7 +129,6 @@ function deferLegacyProbeReset() {
 // streamed module whose saved code is lost on a full reset.
 function finishLegacyRecovery() {
   if (!pendingProbeReset || legacyProbing) return;
-  clearLegacyRetryCheck();
   pendingProbeReset = false;
   if (wasmModuleApi.getHexEngineWasmModule() || wasmModuleApi.getHexEngineLastError()) return;
   const generation = recoveryGeneration;
@@ -528,7 +498,6 @@ function resetBridgeInitialization() {
   bridgeInitError = null;
   legacyProbeError = null;
   legacyProbeSupported = false;
-  if (pendingProbeReset) clearLegacyRetryCheck();
   pendingProbeReset = false;
   legacyLoaderError = null;
   legacyFlight = null;
@@ -556,7 +525,16 @@ export function recoverHexEngineAfterTrap() {
   const unknownProbe = legacyWasmLoader && !wasmModuleApi.getHexEngineWasmModule()
     && !wasmModuleApi.getHexEngineLastError();
   wasmModuleApi.recoverHexEngineAfterTrap();
-  if (unknownProbe) deferLegacyProbeReset();
+  // REG-WASM-MODE-SCOPE / REG-WASM-IMMEDIATE-RETRY
+  // (tests/wasm-loader-dedup-and-async.test.mjs): openBinary in JS mode
+  // snapshots even a temporary mode property and can restore it as an
+  // own undefined value. Keep recovery private. Same-turn retries must
+  // enter through checkLegacyProbe until the generated loader can reject
+  // an obsolete validation result using its own generation.
+  if (unknownProbe) {
+    pendingProbeReset = true;
+    queueMicrotask(finishLegacyRecovery);
+  }
 }
 
 export function resetHexEngineForTest() {

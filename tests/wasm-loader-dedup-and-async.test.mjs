@@ -1024,7 +1024,7 @@ async function recoveryFixture(t) {
   const { legacyWasmLoader } = await import('../js/core/wasm-scratch.js');
   bridge.resetHexEngineForTest();
   t.after(bridge.resetHexEngineForTest);
-  return { bridge, loader, recover: (legacyWasmLoader ? bridge : loader).recoverHexEngineAfterTrap };
+  return { bridge, loader, legacyWasmLoader, recover: (legacyWasmLoader ? bridge : loader).recoverHexEngineAfterTrap };
 }
 
 it('REG-WASM-PROBE-DESCRIPTOR: a validation rejection changing writable preserves the original method and error', async t => {
@@ -1309,9 +1309,9 @@ for (const first of ['loader', 'bridge']) {
   });
 }
 
-for (const next of ['loader', 'bridge']) {
-  it('REG-WASM-IMMEDIATE-RETRY: direct validation recovery permits a same-turn ' + next + ' retry', async t => {
-    const { bridge, loader } = await recoveryFixture(t);
+for (const opts of [undefined, { _engine: 'auto' }]) {
+  it('REG-WASM-IMMEDIATE-RETRY: same-turn recovery with ' + (opts ? 'explicit auto' : 'default mode'), async t => {
+    const { bridge, loader, legacyWasmLoader } = await recoveryFixture(t);
     const validate = WebAssembly.validate;
     const mode = Object.getOwnPropertyDescriptor(globalThis, '__HEX_ENGINE_MODE__');
     let calls = 0, first;
@@ -1321,16 +1321,47 @@ for (const next of ['loader', 'bridge']) {
         bridge.recoverHexEngineAfterTrap();
         throw new Error('obsolete direct validation');
       };
-      first = loader.initHexEngineWasmAsync();
+      first = loader.initHexEngineWasmAsync(opts);
     } finally {
       WebAssembly.validate = validate;
     }
-    const retry = (next === 'loader' ? loader : bridge).initHexEngineWasmAsync();
     assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, '__HEX_ENGINE_MODE__'), mode);
-    const [obsolete, fresh] = await Promise.all([first, retry]);
+    // The checked-in loader needs the bridge to clear its private failed
+    // probe. Exercise the generated loader directly before the bridge joins.
+    const [start, join] = legacyWasmLoader ? [bridge, loader] : [loader, bridge];
+    const retry = start.initHexEngineWasmAsync(opts);
+    const concurrent = join.initHexEngineWasmAsync(opts);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, '__HEX_ENGINE_MODE__'), mode);
+    const [obsolete, fresh, joined] = await Promise.all([first, retry, concurrent]);
     assert.equal(calls, 1);
     assert.equal(obsolete, null);
-    assert.ok(fresh && fresh === await loader.initHexEngineWasmAsync());
+    assert.ok(fresh && fresh === joined);
+    assert.ok(fresh === await loader.initHexEngineWasmAsync(opts));
     assert.equal(bridgeGetLastError(), null);
   });
 }
+
+it('REG-WASM-MODE-SCOPE: JS openBinary during recovery leaves the engine mode absent', async t => {
+  const { openBinary } = await import('../js/binary/index.js');
+  const elf = await readFile(new URL('./phase5/corpus/fixtures/vertical-sysv-amd64.elf', import.meta.url));
+  const { bridge, loader } = await recoveryFixture(t);
+  const key = '__HEX_ENGINE_MODE__';
+  const saved = Object.getOwnPropertyDescriptor(globalThis, key);
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, key, saved);
+    else delete globalThis[key];
+  });
+  delete globalThis[key];
+  const original = await bridgeInitAsync();
+  assert.ok(original);
+  loader.invalidateHexEngineInstanceOnTrap();
+  bridge.recoverHexEngineAfterTrap();
+  const pending = Object.getOwnPropertyDescriptor(globalThis, key);
+  const image = openBinary(elf, { _engine: 'js' });
+  assert.equal(image.format, 'elf');
+  assert.equal(Object.hasOwn(globalThis, key), false);
+  assert.equal(pending, undefined);
+  const fresh = await bridgeInitAsync({ _engine: 'auto' });
+  assert.ok(fresh && fresh !== original);
+  assert.equal(Object.hasOwn(globalThis, key), false);
+});
