@@ -1338,6 +1338,7 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   // information this summary cannot convey.
   bool flags_defined = false;
   bool writes_result = false, has_ccmp = false;
+  bool fp_mem_load = false;
   uint8_t fp_width = 0u;
   for (uint32_t i = 0; i < n; ++i) {
     const auto& op = fn.dec[i];
@@ -1363,14 +1364,24 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       return HEX_ERR_UNSUPPORTED;
     switch (op.kind) {
       case DEC_FP_BINOP: case DEC_FP_MADD: case DEC_FP_UNOP:
-        if (!fn.ret_is_fp || (op.width != 32u && op.width != 64u) ||
+        if (!fn.ret_is_fp || fp_mem_load || (op.width != 32u && op.width != 64u) ||
             (fp_width && fp_width != op.width)) return HEX_ERR_UNSUPPORTED;
         fp_width = op.width;
+        break;
+      case DEC_MEM_LOAD:
+        if (fn.ret_is_fp && (op.flags & DEC_FLAG_FP_SIMD)) {
+          if (op.rd != 0u || (op.width != 32u && op.width != 64u) ||
+              (fp_width && fp_width != op.width)) return HEX_ERR_UNSUPPORTED;
+          fp_width = op.width;
+          fp_mem_load = true;
+          break;
+        }
+        if (fn.ret_is_fp || (op.flags & DEC_FLAG_FP_SIMD)) return HEX_ERR_UNSUPPORTED;
         break;
       case DEC_ADD_IMM: case DEC_SUB_IMM: case DEC_ADD_REG: case DEC_SUB_REG:
       case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_MADD: case DEC_MSUB:
       case DEC_UDIV: case DEC_SDIV: case DEC_SHIFTV: case DEC_BITOP:
-      case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK: case DEC_MEM_LOAD:
+      case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK:
       case DEC_COND_SEL:
         if (fn.ret_is_fp || (op.flags & DEC_FLAG_FP_SIMD)) return HEX_ERR_UNSUPPORTED;
         break;
@@ -1389,6 +1400,7 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
     }
   }
   uint32_t mask = 0u;
+  const uint8_t want_param_class = (fp_width && !fp_mem_load) ? REG_CLASS_VEC : REG_CLASS_GP;
   for (uint32_t i = 0; i < fn.num_insts; ++i) {
     const auto& ins = fn.insts[i];
     const uint32_t inputs[] = {ins.src0, ins.src1, ins.src2};
@@ -1397,7 +1409,7 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       const auto& input = fn.insts[id];
       if (input.op == OP_CALLEE_SAVED) return HEX_ERR_UNSUPPORTED;
       if (input.op != OP_PARAM || input.reg_class == REG_CLASS_MEM) continue;
-      if (input.reg_class != (fp_width ? REG_CLASS_VEC : REG_CLASS_GP) || input.imm >= 8u)
+      if (input.reg_class != want_param_class || input.imm >= 8u)
         return HEX_ERR_UNSUPPORTED;
       mask |= 1u << input.imm;
     }
@@ -1408,7 +1420,8 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   uint8_t args[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
   uint32_t count = 0;
   for (; mask; mask >>= 1u)
-    args[count++] = fp_width == 32u ? PK_FLOAT : fp_width ? PK_DOUBLE : PK_UINT64;
+    args[count++] = (!fp_mem_load && fp_width == 32u) ? PK_FLOAT :
+                    (!fp_mem_load && fp_width) ? PK_DOUBLE : PK_UINT64;
   const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE :
                    has_ccmp && fn.dec[n-1u].width == 32u ? RET_UINT : RET_UINT64;
   const auto status = ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);

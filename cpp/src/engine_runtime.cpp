@@ -844,9 +844,9 @@ static uint32_t macho_first_callee_stub_row(const uint8_t* header, uint32_t file
     if (!reg.words || !reg.count || (reg.va & 3) ||
         (reinterpret_cast<uintptr_t>(reg.words) & 3) ||
         !live_display_input(reg.words, 4 * reg.count)) continue;
-    uint64_t targets[64]{};
+    uint64_t targets[128]{};
     const uint32_t tn = hex::decompiler::ir::collect_arm64_direct_targets(
-        reg.words, reg.count, reg.va, targets, 64u);
+        reg.words, reg.count, reg.va, targets, 128u);
     if (!tn) continue;
     MachoImports::Row tmp[kMachoTargets]{};
     const uint32_t sn = checker.direct_stubs(header, file_size, targets, tn, tmp);
@@ -1103,9 +1103,9 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     for (uint32_t ri = 0u; ri < callee_code.count && extra_known_count < 256u; ++ri) {
       const auto& reg = callee_code.regions[ri];
       if (!reg.words || !reg.count) continue;
-      uint64_t ctargets[64]{};
+      uint64_t ctargets[128]{};
       const uint32_t cn = hex::decompiler::ir::collect_arm64_direct_targets(
-          reg.words, reg.count, reg.va, ctargets, 64u);
+          reg.words, reg.count, reg.va, ctargets, 128u);
       for (uint32_t ci = 0u; ci < cn && extra_known_count < 256u; ++ci) {
         const uint64_t t = ctargets[ci];
         bool seen = false;

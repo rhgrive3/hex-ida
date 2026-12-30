@@ -12,6 +12,7 @@
 #include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 
 using namespace hex::decompiler::ir;
 using hex::abi::Arm64AbiVariant;
@@ -11166,7 +11167,64 @@ static void test_default_name_is_upper_case() {
   CHECK(str_contains(text, text_len, "sub_101AA6418("));
 }
 
+static void test_scalar_fp_mem_getter_proven_leaf() {
+  constexpr uint64_t kCallee = 0x10090de18ULL;
+  constexpr uint64_t kCaller = 0x10090de00ULL;
+  // Positive 1: ldr s0, [x0, #4]; ret -> float(uint64_t), proven_leaf
+  const uint32_t ldr_s0[] = {0xbd400400u, 0xd65f03c0u};
+  // Positive 2: ldr d0, [x0, #8]; ret -> double(uint64_t), proven_leaf
+  const uint32_t ldr_d0[] = {0xfd400400u, 0xd65f03c0u};
+  // Negative controls: 128-bit load, post-index, writes S1, reads X1
+  const uint32_t ldr_q0[] = {0x3dc00000u, 0xd65f03c0u};
+  const uint32_t ldr_s0_post[] = {0xbc404400u, 0xd65f03c0u};
+  const uint32_t ldr_s1[] = {0xbd400401u, 0xd65f03c0u};
+  const uint32_t ldr_s0_x1[] = {0xbd400420u, 0xd65f03c0u};
+
+  hex::Arena scratch, emit;
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+
+  hex::decompiler::UserDecompileContext uctx{};
+  uctx.reset();
+  CHECK(hex::decompiler::passes::infer_arm64_leaf_proto(scratch, uctx, kCallee, ldr_s0, 2u) == HEX_OK);
+  const auto* entry = uctx.lookup_call_proto(kCallee);
+  CHECK(entry != nullptr);
+  CHECK(entry->proven_leaf);
+  CHECK(entry->arg_count == 1u);
+  CHECK(entry->arg_kinds[0] == hex_known_sigs::PK_UINT64);
+  CHECK(entry->ret_kind == hex_known_sigs::RET_FLOAT);
+
+  // Caller calling kCallee with BL must have no UNKNOWN_CALL_ARGS loss.
+  // stp x29, x30, [sp, #-16]!; bl kCallee; ldp x29, x30, [sp], #16; ret
+  const uint32_t caller[] = {0xa9bf7bfdu, enc_bl(5), 0xa8c17bfdu, 0xd65f03c0u};
+  hex::decompiler::DecompSession session{};
+  session.emit = &emit;
+  session.scratch = &scratch;
+  session.uctx = &uctx;
+  session.emit_flags = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+  CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+            session, caller, 4u, kCaller, "fp_getter_caller", 16u) == HEX_OK);
+  CHECK((session.result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == 0u);
+  CHECK(str_contains(session.result.text, session.result.text_len, "return "));
+
+  uctx.reset();
+  scratch.reset();
+  CHECK(hex::decompiler::passes::infer_arm64_leaf_proto(scratch, uctx, kCallee, ldr_d0, 2u) == HEX_OK);
+  entry = uctx.lookup_call_proto(kCallee);
+  CHECK(entry != nullptr && entry->proven_leaf && entry->arg_count == 1u);
+  CHECK(entry->arg_kinds[0] == hex_known_sigs::PK_UINT64);
+  CHECK(entry->ret_kind == hex_known_sigs::RET_DOUBLE);
+
+  for (const uint32_t* neg : {ldr_q0, ldr_s0_post, ldr_s1, ldr_s0_x1}) {
+    uctx.reset();
+    scratch.reset();
+    CHECK(hex::decompiler::passes::infer_arm64_leaf_proto(scratch, uctx, kCallee, neg, 2u) == HEX_ERR_UNSUPPORTED);
+    CHECK(uctx.lookup_call_proto(kCallee) == nullptr);
+  }
+}
+
 int main() {
+  test_scalar_fp_mem_getter_proven_leaf();
   test_default_name_is_upper_case();
   test_vec128_return_inference();
   test_x0_writeback_return_inference();
