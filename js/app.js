@@ -359,6 +359,9 @@ function rowStatusText(app, row, total) {
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
 }
 
+/** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
+const objcReads = new WeakMap();
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -5092,7 +5095,12 @@ export class App {
     if (!isCurrent()) return;
     const allRegions = this.store.get('regions') || [];
     const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
-    if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
+    // REG-OBJC-ONCE (tests/question-reuse.test.mjs): each question on a program with
+    // incomplete function starts read all Objective-C lists again (271 passes, 1.4 s)
+    // to add names that these symbols already had. Only a complete read counts.
+    const objcKey = [backend, epoch, capturedFile, slice, allRegions, capturedPatches, patchVersion, autoWasm];
+    const objcRead = objcReads.get(capturedSymbols);
+    if (hasObjc && !objcKey.every((x, i) => x === objcRead?.[i]) && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
       try {
         // #8712: keep the range reader out of the startup module graph.
         const { RangeReader } = await import('./bytesource/range-reader.js');
@@ -5136,6 +5144,7 @@ export class App {
               capturedSymbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
               capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
             }
+            if (objc?.completeness === 'complete') objcReads.set(capturedSymbols, objcKey);
           } finally {
             if (!(file instanceof RangeReader)) reader.clear();
           }

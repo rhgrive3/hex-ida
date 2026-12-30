@@ -291,8 +291,8 @@ export function findings(strings, program, symbols, limit = 50) {
  * restored after a reload runs only this part again.
  */
 export async function autoStructuralAnalysis(o, { program, symbols, strings, cancelled, diagnose }) {
-  const [{ autoStringsByFunction }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
-    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-structure-wasm.js'),
+  const [{ stringsByFunction }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+    import('./analysis/auto-query.js'), import('./analysis/auto-structure-wasm.js'),
     import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
   ]);
   let stringsByFunc=o.stringsByFunc ?? null;
@@ -343,7 +343,7 @@ export async function autoStructuralAnalysis(o, { program, symbols, strings, can
       const textHi = o.textHi ?? (o.region?.vmAddr != null && o.region?.size != null
         ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
         : imgTextHi);
-      stringsByFunc ??= autoStringsByFunction(program,strings);
+      stringsByFunc ??= stringsByFunction(program,strings);
       const paced = await paceSteps(wasmStructuralSteps({
         autoWasm: true, autoStructure, autoTree, autoXref, autoObjc, codeBytes,
         dataBytes,
@@ -369,7 +369,7 @@ export async function autoStructuralAnalysis(o, { program, symbols, strings, can
         accessesByFunc: o.accessesByFunc ?? null,
         program,
         symbols,
-      }), { isCancelled: cancelled });
+      }), { isCancelled: cancelled, turn: o.turn });
       if (paced.cancelled) {
         return { cancelled:true, wasmAnalysis:null, stringsByFunc };
       }
@@ -435,9 +435,14 @@ export async function autoAnalyze(opts) {
     report.diagnostics.push({ phase, type, message, retryable, detail });
   };
 
+  // `o.turn` waits while a question runs (REG-QUESTION-FIRST in producer-wait.js).
+  const turn = typeof o.turn === 'function' ? o.turn : null;
+  const pace = { isCancelled: cancelled, turn };
+  const tick = async () => { await nextTurn(); if (turn) await turn(); };
+
   progress({ phase: 'features', done: 0, all: 1 });
   await tick();
-  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), { isCancelled: cancelled });
+  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), pace);
   if (summary.cancelled) {
     report.notes.push('cancelled');
     return report;
@@ -452,7 +457,7 @@ export async function autoAnalyze(opts) {
   // PR #10225: use the engine matches for the automatic report. The manual
   // findings() regexes are not a fallback for a missing native operation.
   const { GRAPHICS_GROUPS, classifyGraphics } = await import('./analysis/auto-graphics-report.js');
-  const graphics = await classifyGraphics({ symbols, program, strings, isCancelled:cancelled });
+  const graphics = await classifyGraphics({ symbols, program, strings, ...pace });
   if (!graphics) {
     report.notes.push('cancelled');
     return report;
@@ -495,7 +500,7 @@ export async function autoAnalyze(opts) {
   const prepared = await paceSteps(prepareRankContextSteps({
     strings, symbols, region, vendors, classOwners, program,
     stateKeys: o.stateKeys ?? null, fieldLabels: o.fieldLabels ?? null, valueForms: o.valueForms ?? null, autoWasm: true,
-  }), { isCancelled: cancelled });
+  }), pace);
   if (prepared.cancelled) { report.notes.push('cancelled'); return report; }
   let sharedRankCtx = prepared.value;
   for (let i = 0; i < GOALS.length; i++) {
@@ -504,7 +509,7 @@ export async function autoAnalyze(opts) {
     const goal = goalFromPreset(GOALS[i].id, { autoWasm: true });
     const pacedRank = await paceSteps(rankAutoCandidatesSteps({
       goal, limit: 12, cryptoConstants, sharedContext: sharedRankCtx,
-    }), { isCancelled: cancelled });
+    }), pace);
     if (pacedRank.cancelled) {
       sharedRankCtx = null;
       report.notes.push('cancelled');
@@ -679,9 +684,6 @@ export function autoNextSteps(report) {
   steps.push({ code: 'verify-runtime', detail: null });
   return steps;
 }
-
-// clock-ok: cooperative event-loop yield (never alters analysis results)
-function tick() { return nextTurn(); }
 
 /*
  * Cache only successful, non-null analysis. Rejections/nulls are retryable.
