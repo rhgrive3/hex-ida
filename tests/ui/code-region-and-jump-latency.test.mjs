@@ -72,3 +72,19 @@ test('AnalysisQueryAPI freezes nested objects returned by adapter', async () => 
   assert.equal(res.value.length, 1);
   assert.equal(res.value[0].name, 'test_fn');
 });
+
+// REG-CODE-REGION-STUBS: __objc_stubs of bainary-test-small holds 19,438 entries,
+// more than __text has functions, so the file map showed a table of jumps.
+test('the default code region is not a table of import stubs', () => {
+  const region = (id, section, count, size = 0x1000n) => ({ id, section, name:section, vmAddr:BigInt(id) * 0x10000n, size, count });
+  const pick = (regions, funcs = [1]) => App.prototype.codeRegion.call({
+    programRegions:() => regions, store:{ get:() => null },
+    symbols:{ funcs, functionCountIn:r => r.count },
+  })?.section;
+  for (const stubs of ['__objc_stubs', '__stubs', '__auth_stubs', '.plt', '.plt.sec']) {
+    assert.equal(pick([region(1, '__text', 40), region(2, stubs, 900)]), '__text', stubs);
+  }
+  assert.equal(pick([region(1, '__text', 40), region(2, 'game_code', 900)]), 'game_code', 'control: other code still wins by functions');
+  assert.equal(pick([region(1, '__text', 0), region(2, '__stubs', 5)]), '__stubs', 'nothing else has functions');
+  assert.equal(pick([region(1, '__stubs', 0)], []), '__stubs');
+});

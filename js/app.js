@@ -1688,8 +1688,17 @@ export class App {
 
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
-    const regions=this.programRegions();
-    if(!regions.length)return this.store.get('currentRegion') || null;
+    const all=this.programRegions();
+    if(!all.length)return this.store.get('currentRegion') || null;
+    // REG-CODE-REGION-STUBS (tests/ui/code-region-and-jump-latency.test.mjs):
+    // bainary-test-small has more import stubs than functions, so __objc_stubs
+    // won the count below and the file map, call index and AI context were
+    // built for a table of jumps instead of __text.
+    const isStubs=(r)=>[r.section,r.name].some(n=>/^(?:__stubs|__objc_stubs|__auth_stubs|__stub_helper|__symbol_stub\w*|\.iplt|\.plt(?:\..*)?)$/.test(String(n??'')));
+    const hasFunctions=(r)=>!this.symbols?.funcs?.length || (typeof this.symbols.functionCountIn==='function' ? this.symbols.functionCountIn(r)
+      : typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0)>0;
+    const code=all.filter(r=>!isStubs(r));
+    const regions=code.some(hasFunctions) ? code : all;
     const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
     if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
       let best=null, bestCount=-1;
