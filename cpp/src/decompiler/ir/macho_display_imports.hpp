@@ -24,6 +24,7 @@ class MachoDisplayImports {
     bool strong_objc = false, plain_nullary = false;
     uint8_t objc_ret_kind = 0, objc_proto_flags = 0;
     uint8_t objc_arg_kinds[5]{};
+    uint64_t arc_helper_va = 0;
   };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   struct DirectDispatchProto {
@@ -166,6 +167,7 @@ class MachoDisplayImports {
       rows[i].strong_objc = rows[i].plain_nullary = false;
       rows[i].objc_ret_kind = rows[i].objc_proto_flags = 0;
       for (uint8_t& k : rows[i].objc_arg_kinds) k = 0;
+      rows[i].arc_helper_va = 0;
       if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
           !stub(rows[i].veneer)) rows[i].veneer = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
@@ -1592,6 +1594,7 @@ class MachoDisplayImports {
     const uint32_t count = u32(m+4);
     if (u32(m) != 0x8000000c || count == 0 || count > kMaxLocalMethods || 8+12*count > left) return false;
     uint32_t type = 0;
+    uint32_t other_off[kMaxLocalMethods]{}, other_len[kMaxLocalMethods]{}, other_count = 0;
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t delta = 8 + 12*i;
       const auto rel = [&](uint32_t field) -> uint32_t {
@@ -1608,8 +1611,12 @@ class MachoDisplayImports {
         const auto w = u64(selectors + slot - first_ref);
         if ((w & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(w), 1)) return false;
         const auto len = methods_.offset + methods_.size - uint32_t(w);
+        const uint32_t fetch = len < 96 ? len : 96;
         if (p.num - p.start >= batch && !p.ready()) return false;
-        if (!p.add(uint32_t(w), len < 96 ? len : 96)) return false;
+        if (!p.add(uint32_t(w), fetch)) return false;
+        other_off[other_count] = uint32_t(w);
+        other_len[other_count] = fetch;
+        ++other_count;
         continue;
       }
       const auto imp = rel(8);
@@ -1618,10 +1625,8 @@ class MachoDisplayImports {
       if (!contains(types_, type, 8)) return false;
     }
     if (!type || !p.add(type, 8) || !p.ready()) return false;
-    for (unsigned i = 0; i < p.num; ++i) {
-      const auto r = p.plan[i];
-      if (!contains(methods_, r.offset, r.size)) continue;
-      const auto other = text(p.at(r.offset, r.size), r.size);
+    for (uint32_t i = 0; i < other_count; ++i) {
+      const auto other = text(p.at(other_off[i], other_len[i]), other_len[i]);
       if (other.empty() || other == selector) return false;
     }
     return text(p.at(type, 8), 8) == "@16@0:8";
@@ -1834,16 +1839,146 @@ class MachoDisplayImports {
       {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
       {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
       {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"alloc", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"init", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"new", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"copy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
       {"mutableCopy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
     };
 
+    // Known Apple SDK instance classes for return-class must-dataflow propagation.
+    enum SdkClass : uint8_t {
+      ClsNone = 0,
+      ClsNSString,
+      ClsNSMutableString,
+      ClsNSArray,
+      ClsNSMutableArray,
+      ClsNSDictionary,
+      ClsNSMutableDictionary,
+      ClsNSSet,
+      ClsNSMutableSet,
+      ClsNSData,
+      ClsNSMutableData,
+      ClsNSNumber,
+      ClsNSURL,
+      ClsNSDate,
+      ClsNSNotificationCenter,
+      ClsNSError,
+    };
+    const auto owner_to_cls = [](StringView owner) -> uint8_t {
+      if (owner == "_OBJC_CLASS_$_NSString") return ClsNSString;
+      if (owner == "_OBJC_CLASS_$_NSMutableString") return ClsNSMutableString;
+      if (owner == "_OBJC_CLASS_$_NSArray") return ClsNSArray;
+      if (owner == "_OBJC_CLASS_$_NSMutableArray") return ClsNSMutableArray;
+      if (owner == "_OBJC_CLASS_$_NSDictionary") return ClsNSDictionary;
+      if (owner == "_OBJC_CLASS_$_NSMutableDictionary") return ClsNSMutableDictionary;
+      if (owner == "_OBJC_CLASS_$_NSSet") return ClsNSSet;
+      if (owner == "_OBJC_CLASS_$_NSMutableSet") return ClsNSMutableSet;
+      if (owner == "_OBJC_CLASS_$_NSData") return ClsNSData;
+      if (owner == "_OBJC_CLASS_$_NSMutableData") return ClsNSMutableData;
+      if (owner == "_OBJC_CLASS_$_NSNumber") return ClsNSNumber;
+      if (owner == "_OBJC_CLASS_$_NSURL") return ClsNSURL;
+      if (owner == "_OBJC_CLASS_$_NSDate") return ClsNSDate;
+      if (owner == "_OBJC_CLASS_$_NSNotificationCenter") return ClsNSNotificationCenter;
+      if (owner == "_OBJC_CLASS_$_NSError") return ClsNSError;
+      return ClsNone;
+    };
+    // Subclass-safe matching: mutable subclasses inherit immutable class methods.
+    const auto cls_matches = [](uint8_t actual, uint8_t required) -> bool {
+      if (actual == required) return true;
+      if (required == ClsNSString && actual == ClsNSMutableString) return true;
+      if (required == ClsNSArray && actual == ClsNSMutableArray) return true;
+      if (required == ClsNSDictionary && actual == ClsNSMutableDictionary) return true;
+      if (required == ClsNSSet && actual == ClsNSMutableSet) return true;
+      if (required == ClsNSData && actual == ClsNSMutableData) return true;
+      return false;
+    };
+    struct SdkInstanceMethod {
+      uint8_t cls;
+      const char* sel;
+      uint8_t argc;
+      uint8_t ret_kind;
+      uint8_t proto_flags;
+      uint8_t a2, a3, a4;
+      uint8_t ret_cls;
+    };
+    static constexpr SdkInstanceMethod sdk_instance_table[] = {
+      // NSString / NSMutableString
+      {ClsNSString, "length", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "isEqualToString:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "UTF8String", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "cStringUsingEncoding:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "lengthOfBytesUsingEncoding:", 3, RET_SIZE, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "componentsSeparatedByString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNSArray},
+      {ClsNSString, "boolValue", 2, RET_UINT, 8u, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "integerValue", 2, RET_LONG, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "intValue", 2, RET_INT, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "doubleValue", 2, RET_DOUBLE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "floatValue", 2, RET_FLOAT, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "longLongValue", 2, RET_LONG, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "hasPrefix:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "hasSuffix:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSString, "stringByAppendingString:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSString, "substringFromIndex:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSString, "substringToIndex:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNSString},
+      // NSDictionary / NSMutableDictionary
+      {ClsNSDictionary, "objectForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSDictionary, "objectForKeyedSubscript:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSDictionary, "count", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSDictionary, "allKeys", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSArray},
+      {ClsNSDictionary, "allValues", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSArray},
+      {ClsNSMutableDictionary, "setObject:forKey:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE, ClsNone},
+      {ClsNSMutableDictionary, "setObject:forKeyedSubscript:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE, ClsNone},
+      {ClsNSMutableDictionary, "removeObjectForKey:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableDictionary, "removeAllObjects", 2, RET_VOID, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      // NSArray / NSMutableArray
+      {ClsNSArray, "count", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSArray, "objectAtIndex:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSArray, "objectAtIndexedSubscript:", 3, RET_PTR, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSArray, "firstObject", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSArray, "lastObject", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSArray, "containsObject:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableArray, "addObject:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableArray, "removeObjectAtIndex:", 3, RET_VOID, 0, PK_SIZE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableArray, "removeAllObjects", 2, RET_VOID, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      // NSNumber
+      {ClsNSNumber, "boolValue", 2, RET_UINT, 8u, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "integerValue", 2, RET_LONG, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "intValue", 2, RET_INT, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "doubleValue", 2, RET_DOUBLE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "floatValue", 2, RET_FLOAT, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "longLongValue", 2, RET_LONG, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSNumber, "stringValue", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      // NSURL
+      {ClsNSURL, "absoluteString", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSURL, "path", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSURL, "host", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSURL, "scheme", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      // NSData / NSMutableData
+      {ClsNSData, "length", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSData, "bytes", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      // NSSet / NSMutableSet
+      {ClsNSSet, "count", 2, RET_SIZE, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSSet, "allObjects", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSArray},
+      {ClsNSSet, "containsObject:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableSet, "addObject:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSMutableSet, "removeObject:", 3, RET_VOID, 0, PK_PTR, PK_NONE, PK_NONE, ClsNone},
+      // NSNotificationCenter
+      {ClsNSNotificationCenter, "postNotificationName:object:userInfo:", 5, RET_VOID, 0, PK_PTR, PK_PTR, PK_PTR, ClsNone},
+      {ClsNSNotificationCenter, "postNotificationName:object:", 4, RET_VOID, 0, PK_PTR, PK_PTR, PK_NONE, ClsNone},
+      // NSError
+      {ClsNSError, "code", 2, RET_LONG, 0, PK_NONE, PK_NONE, PK_NONE, ClsNone},
+      {ClsNSError, "domain", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSError, "localizedDescription", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSString},
+      {ClsNSError, "userInfo", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE, ClsNSDictionary},
+    };
+
     const auto is_fp_pk = [](uint8_t k) { return k == PK_DOUBLE || k == PK_FLOAT; };
 
-    uint32_t candidate = count, obj = 0;
-    bool requested = false, ambiguous = false;
+    uint8_t row_ret_cls[max_targets]{};
+    uint32_t local_candidates[batch]{}, local_objs[batch]{};
+    uint32_t local_count = 0;
+    bool requested = false;
     for (uint32_t i = 0; i < count; ++i) {
       if (!rows[i].selector) continue;
       const StringView sel(rows[i].selector, rows[i].length);
@@ -1904,9 +2039,11 @@ class MachoDisplayImports {
       if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
       const auto word = u64(bytes + code + skip + (slot - class_va_));
       if (general && nullary && word && !(word & 0x8007ffff00000000ull)) {
-        ambiguous |= candidate != count;
-        candidate = i;
-        obj = uint32_t(word);
+        if (local_count < batch) {
+          local_candidates[local_count] = i;
+          local_objs[local_count] = uint32_t(word);
+          ++local_count;
+        }
         continue;
       }
       const auto index = uint32_t(word & 0xffffff);
@@ -1925,6 +2062,7 @@ class MachoDisplayImports {
         rows[i].objc_arg_kinds[2] = m.a2;
         rows[i].objc_arg_kinds[3] = m.a3;
         rows[i].objc_arg_kinds[4] = m.a4;
+        if (m.ret_kind == RET_PTR) row_ret_cls[i] = owner_to_cls(owner);
         // NSDictionary.h declares +dictionary on NSDictionary, inherited
         // by NSMutableDictionary. Keep the adjacent proof out of ARC tracking.
         const bool empty_dict_mut = (sel == "dictionary" && owner == "_OBJC_CLASS_$_NSMutableDictionary");
@@ -1933,12 +2071,371 @@ class MachoDisplayImports {
         break;
       }
     }
-    if (count <= batch && candidate < count && !ambiguous) {
+
+    // Return-class must-dataflow propagation: track proven SDK instance classes
+    // from verified factory calls (+[Class ...], +[Class alloc/new], -[Class init])
+    // through _objc_retainAutoreleasedReturnValue / _objc_retain / MOV / callee-saved
+    // registers, and resolve verified Apple SDK instance methods when every call site
+    // of a selector stub agrees on a compatible instance class.
+    const auto propagate_instance_classes = [&]() {
+      bool any_factory = false;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (row_ret_cls[i] != ClsNone) { any_factory = true; break; }
+      }
+      if (!any_factory || c.count > 8192) return;
+
+      // Also detect alloc/new on verified external classrefs if present.
+      if (requested && length >= size) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (row_ret_cls[i] != ClsNone || !rows[i].selector || !rows[i].strong_objc) continue;
+          const StringView sel(rows[i].selector, rows[i].length);
+          if (sel != "alloc" && sel != "new") continue;
+          const uint64_t slot = class_receiver(c, rows[i].target, 2u, 0u);
+          if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
+          if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
+          const auto word = u64(bytes + code + skip + (slot - class_va_));
+          const auto index = uint32_t(word & 0xffffff);
+          if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) continue;
+          const auto* f = part_[Fixups];
+          const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
+          const auto pos = names_ + (bind >> 9);
+          if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size) continue;
+          row_ret_cls[i] = owner_to_cls(text(f + pos, ranges_[Fixups].size - pos));
+        }
+      }
+
+      // Build basic block table for CFG must-dataflow.
+      constexpr uint32_t kMaxWords = 8192, kMaxBB = 1024;
+      uint64_t leader[kMaxWords / 64]{};
+      auto mark_l = [&](uint32_t idx) { if (idx < c.count) leader[idx >> 6] |= uint64_t(1) << (idx & 63); };
+      auto is_l = [&](uint32_t idx) { return (leader[idx >> 6] & (uint64_t(1) << (idx & 63))) != 0; };
+      mark_l(0);
+      for (uint32_t i = 0; i < c.count; ++i) {
+        DecInsn d{};
+        if (!decode_arm64_word(c.words[i], c.base + 4 * i, c.base, c.count, &d)) return;
+        if (d.kind == DEC_BR || d.kind == DEC_BLR) return;
+        if (d.kind == DEC_B_TAIL) {
+          if (d.target_idx < c.count) mark_l(d.target_idx);
+          mark_l(i + 1);
+        } else if (d.kind == DEC_B || d.kind == DEC_B_COND || d.kind == DEC_CBZ ||
+                   d.kind == DEC_CBNZ || d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+          if (d.target_idx >= c.count) return;
+          mark_l(d.target_idx);
+          mark_l(i + 1);
+        } else if (d.kind == DEC_RET || d.kind == DEC_TRAP) {
+          mark_l(i + 1);
+        }
+      }
+      uint16_t bb_start[kMaxBB]{};
+      uint32_t num_bb = 0;
+      for (uint32_t i = 0; i < c.count; ++i) {
+        if (!is_l(i)) continue;
+        if (num_bb >= kMaxBB) return;
+        bb_start[num_bb++] = uint16_t(i);
+      }
+      auto find_bb = [&](uint32_t idx) -> uint32_t {
+        uint32_t lo = 0, hi = num_bb;
+        while (lo + 1 < hi) {
+          const uint32_t mid = (lo + hi) >> 1;
+          if (bb_start[mid] <= idx) lo = mid;
+          else hi = mid;
+        }
+        return lo;
+      };
+
+      // Lookup helper for stub row index by target VA.
+      auto find_row = [&](uint64_t dst) -> uint32_t {
+        for (uint32_t k = 0; k < count; ++k) if (rows[k].target == dst) return k;
+        return count;
+      };
+      auto is_retain_helper = [&](uint32_t k) -> bool {
+        if (k >= count || rows[k].selector || !rows[k].strong_objc || !rows[k].length) return false;
+        const auto nm = symbol(rows[k]);
+        return nm == "_objc_retainAutoreleasedReturnValue" || nm == "_objc_retain";
+      };
+
+      struct InstState { uint8_t cls[31]; uint8_t args; uint8_t pending_cls; uint8_t void_mask; uint8_t visited; uint64_t arc_va[31]; uint64_t pending_arc; };
+      auto step = [&](uint32_t i, InstState& st, uint8_t* seen_cls, uint8_t* seen_args,
+                      uint64_t* seen_arc, uint8_t* seen_void_read, bool collect) -> bool {
+        const uint32_t w = c.words[i];
+        DecInsn d{};
+        if (!decode_arm64_word(w, c.base + 4 * i, c.base, c.count, &d)) return false;
+        if (d.kind == DEC_B || d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+            d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+          if (collect && st.void_mask && (d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+              d.kind == DEC_TBZ || d.kind == DEC_TBNZ) && d.rd == 0) {
+            *seen_void_read |= st.void_mask;
+          }
+          return true;
+        }
+        if (d.kind == DEC_RET || d.kind == DEC_TRAP) return true;
+        if (w == 0xaa1d03fdu) return true; // MOV X29, X29 (ARC marker)
+        if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
+          const uint32_t k = find_row(d.target_addr);
+          if (collect && k < count && rows[k].selector && rows[k].strong_objc &&
+              !rows[k].plain_nullary && !rows[k].class_argc && !rows[k].instance_argc) {
+            uint8_t rcls = st.cls[0];
+            if (rcls != ClsNone && (st.cls[2] == rcls || st.cls[3] == rcls || st.cls[4] == rcls))
+              rcls = ClsNone;
+            if (seen_cls[k] == 0xffu) { seen_cls[k] = rcls; seen_arc[k] = rcls != ClsNone ? st.arc_va[0] : 0; }
+            else if (seen_cls[k] != rcls) { seen_cls[k] = ClsNone; seen_arc[k] = 0; }
+            else if (!seen_arc[k]) seen_arc[k] = st.arc_va[0];
+            seen_args[k] &= st.args;
+          }
+          uint8_t next_pending = ClsNone;
+          uint64_t next_arc = 0;
+          uint8_t next_void = 0;
+          if (k < count && rows[k].strong_objc) {
+            if (is_retain_helper(k) && st.pending_cls != ClsNone) {
+              next_pending = st.pending_cls;
+              next_arc = rows[k].target;
+            } else if (row_ret_cls[k] != ClsNone) {
+              next_pending = row_ret_cls[k];
+              next_arc = rows[k].arc_helper_va;
+            } else if (rows[k].selector && StringView(rows[k].selector, rows[k].length) == "init" &&
+                       st.cls[0] != ClsNone) {
+              next_pending = st.cls[0];
+              next_arc = st.arc_va[0];
+            }
+            if (rows[k].selector && k < 8) {
+              const StringView msel(rows[k].selector, rows[k].length);
+              if (msel == "addObject:" || msel == "setObject:forKey:" ||
+                  msel == "setObject:forKeyedSubscript:" || msel == "removeObjectForKey:" ||
+                  msel == "removeAllObjects" || msel == "removeObjectAtIndex:" ||
+                  msel == "removeObject:" || msel == "postNotificationName:object:userInfo:" ||
+                  msel == "postNotificationName:object:") {
+                next_void = uint8_t(1u << k);
+              }
+            }
+          }
+          if (d.kind == DEC_BL) {
+            for (uint32_t r = 0; r < 19; ++r) { st.cls[r] = ClsNone; st.arc_va[r] = 0; }
+            st.cls[30] = ClsNone; st.arc_va[30] = 0;
+            st.cls[0] = next_pending;
+            st.arc_va[0] = next_arc;
+            st.pending_cls = next_pending;
+            st.pending_arc = next_arc;
+            st.void_mask = next_void;
+            st.args = 0;
+          }
+          return true;
+        }
+        st.pending_cls = ClsNone;
+        st.pending_arc = 0;
+        if (d.kind == DEC_SVC) {
+          for (uint32_t r = 0; r < 19; ++r) { st.cls[r] = ClsNone; st.arc_va[r] = 0; }
+          st.void_mask = 0;
+          st.args = 0;
+          return true;
+        }
+        if (d.kind == DEC_STP) {
+          if (collect && st.void_mask && (d.rd == 0 || d.rm == 0 || d.rn == 0)) *seen_void_read |= st.void_mask;
+          if (d.rn < 31 && ((w >> 23) & 3u) != 2u) {
+            st.cls[d.rn] = ClsNone; st.arc_va[d.rn] = 0;
+            if (d.rn >= 2 && d.rn <= 4) st.args &= uint8_t(~(1u << (d.rn - 2)));
+          }
+          return true;
+        }
+        if (d.kind == DEC_LDP) {
+          if (collect && st.void_mask && d.rn == 0) *seen_void_read |= st.void_mask;
+          if (d.rd == 0 || d.rm == 0) st.void_mask = 0;
+          if (d.rd < 31) { st.cls[d.rd] = ClsNone; st.arc_va[d.rd] = 0; if (d.rd >= 2 && d.rd <= 4) st.args &= uint8_t(~(1u << (d.rd - 2))); }
+          if (d.rm < 31) { st.cls[d.rm] = ClsNone; st.arc_va[d.rm] = 0; if (d.rm >= 2 && d.rm <= 4) st.args &= uint8_t(~(1u << (d.rm - 2))); }
+          if (d.rn < 31 && ((w >> 23) & 3u) != 2u) {
+            st.cls[d.rn] = ClsNone; st.arc_va[d.rn] = 0;
+            if (d.rn >= 2 && d.rn <= 4) st.args &= uint8_t(~(1u << (d.rn - 2)));
+          }
+          return true;
+        }
+        if (d.kind == DEC_MEM_STORE) {
+          if (collect && st.void_mask && (d.rd == 0 || d.rn == 0)) *seen_void_read |= st.void_mask;
+          if (d.rn < 31 && (w & 0x3b000000u) != 0x39000000u) {
+            st.cls[d.rn] = ClsNone; st.arc_va[d.rn] = 0;
+            if (d.rn >= 2 && d.rn <= 4) st.args &= uint8_t(~(1u << (d.rn - 2)));
+          }
+          return true;
+        }
+        if (d.flags & DEC_FLAG_FP_SIMD) {
+          if (d.kind == DEC_FP_BINOP || d.kind == DEC_FP_MADD || d.kind == DEC_FP_UNOP ||
+              d.kind == DEC_FP_CVT || d.kind == DEC_FP_CMP || d.kind == DEC_FP_CCMP ||
+              d.kind == DEC_FP_CSEL || d.kind == DEC_SIMD_BINOP || d.kind == DEC_SIMD_UNOP ||
+              d.kind == DEC_SIMD_DUP || d.kind == DEC_SIMD_MOVI || d.kind == DEC_SIMD_LANE ||
+              d.kind == DEC_SIMD_TBL) return true;
+          if (d.kind == DEC_FP_MOV &&
+              ((w & 0x5f201c00u) == 0x1e201000u || (w & 0x5f3ffc00u) == 0x1e204000u ||
+               (w & 0x5f3ffc00u) == 0x1e270000u)) return true;
+          if (d.kind == DEC_MEM_LOAD && (w & 0x3f000000u) == 0x3d000000u) return true;
+        }
+        if ((w & 0xbf8003ffu) == 0x910003ffu) return true;
+        if (d.rd >= 31) return true;
+        if (collect && st.void_mask) {
+          const bool mov = (w & 0xffe0ffe0u) == 0xaa0003e0u;
+          const bool load = (w & 0xffc00000u) == 0xf9400000u;
+          const bool add = (w & 0xff800000u) == 0x91000000u;
+          if ((mov && d.rm == 0) || ((load || add || d.kind == DEC_ADD_IMM || d.kind == DEC_SUB_IMM) && d.rn == 0)) {
+            *seen_void_read |= st.void_mask;
+          }
+        }
+        if (d.rd == 0) st.void_mask = 0;
+        uint8_t new_cls = ClsNone;
+        uint64_t new_arc = 0;
+        if (d.rd >= 2 && d.rd <= 4) st.args &= uint8_t(~(1u << (d.rd - 2)));
+        if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) { // MOV Xd/Wd, Xm/Wm
+          if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
+          if ((w & 0xffe0ffe0u) == 0xaa0003e0u && d.rm < 31) {
+            new_cls = st.cls[d.rm];
+            new_arc = st.arc_va[d.rm];
+          }
+        } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN || d.kind == DEC_MOVK ||
+                   d.kind == DEC_ADD_IMM || d.kind == DEC_SUB_IMM ||
+                   d.kind == DEC_MEM_LOAD || d.kind == DEC_ADRP) {
+          if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
+        }
+        st.cls[d.rd] = new_cls;
+        st.arc_va[d.rd] = new_arc;
+        return true;
+      };
+
+      for (uint32_t pass = 0; pass < 2; ++pass) {
+        InstState in_st[kMaxBB]{};
+        uint16_t wl[kMaxBB]{};
+        uint8_t in_wl[kMaxBB]{};
+        uint32_t wl_head = 0, wl_tail = 0, wl_count = 0;
+        auto push_wl = [&](uint32_t bb) {
+          if (in_wl[bb] || wl_count >= kMaxBB) return;
+          wl[wl_tail] = uint16_t(bb);
+          wl_tail = (wl_tail + 1u) % kMaxBB;
+          in_wl[bb] = 1;
+          ++wl_count;
+        };
+        auto merge_into = [&](uint32_t dst_bb, const InstState& out) {
+          auto& dst = in_st[dst_bb];
+          if (!dst.visited) {
+            dst = out;
+            dst.visited = 1;
+            push_wl(dst_bb);
+            return;
+          }
+          bool ch = false;
+          for (uint32_t r = 0; r < 31; ++r) {
+            if (dst.cls[r] != out.cls[r]) { dst.cls[r] = ClsNone; dst.arc_va[r] = 0; ch = true; }
+            else if (!dst.arc_va[r] && out.arc_va[r]) { dst.arc_va[r] = out.arc_va[r]; ch = true; }
+          }
+          const uint8_t na = uint8_t(dst.args & out.args);
+          if (na != dst.args) { dst.args = na; ch = true; }
+          if (dst.pending_cls != out.pending_cls) { dst.pending_cls = ClsNone; dst.pending_arc = 0; ch = true; }
+          const uint8_t nvm = uint8_t(dst.void_mask | out.void_mask);
+          if (nvm != dst.void_mask) { dst.void_mask = nvm; ch = true; }
+          if (ch) push_wl(dst_bb);
+        };
+        in_st[0].visited = 1;
+        push_wl(0);
+        const uint32_t max_steps = num_bb * 16u + 64u;
+        uint32_t steps = 0;
+        while (wl_count && steps < max_steps) {
+          ++steps;
+          const uint32_t b = wl[wl_head];
+          wl_head = (wl_head + 1u) % kMaxBB;
+          in_wl[b] = 0;
+          --wl_count;
+          InstState cur = in_st[b];
+          const uint32_t s = bb_start[b];
+          const uint32_t e = (b + 1 < num_bb) ? bb_start[b + 1] : c.count;
+          for (uint32_t i = s; i < e; ++i) {
+            if (!step(i, cur, nullptr, nullptr, nullptr, nullptr, false)) return;
+          }
+          const uint32_t last = e - 1;
+          DecInsn d{};
+          if (!decode_arm64_word(c.words[last], c.base + 4 * last, c.base, c.count, &d)) return;
+          if (d.kind == DEC_RET || d.kind == DEC_TRAP) continue;
+          if (d.kind == DEC_B_TAIL) {
+            if (d.target_idx < c.count) merge_into(find_bb(d.target_idx), cur);
+            continue;
+          }
+          if (d.kind == DEC_B) {
+            merge_into(find_bb(d.target_idx), cur);
+            continue;
+          }
+          if (d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+              d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+            merge_into(find_bb(d.target_idx), cur);
+            if (b + 1 < num_bb) merge_into(b + 1, cur);
+            continue;
+          }
+          if (b + 1 < num_bb) merge_into(b + 1, cur);
+        }
+        if (wl_count) return;
+
+        uint8_t seen_cls[max_targets]{};
+        uint8_t seen_args[max_targets]{};
+        uint64_t seen_arc[max_targets]{};
+        uint8_t seen_void_read = 0;
+        for (uint32_t k = 0; k < count; ++k) { seen_cls[k] = 0xffu; seen_args[k] = 0x7u; }
+        for (uint32_t b = 0; b < num_bb; ++b) {
+          const uint32_t s = bb_start[b];
+          const uint32_t e = (b + 1 < num_bb) ? bb_start[b + 1] : c.count;
+          InstState cur = in_st[b].visited ? in_st[b] : InstState{};
+          for (uint32_t i = s; i < e; ++i) {
+            if (!step(i, cur, seen_cls, seen_args, seen_arc, &seen_void_read, true)) return;
+          }
+        }
+
+        bool any_new = false;
+        for (uint32_t k = 0; k < count; ++k) {
+          if (!rows[k].selector || !rows[k].strong_objc ||
+              rows[k].plain_nullary || rows[k].class_argc || rows[k].instance_argc) continue;
+          const uint8_t cls = seen_cls[k];
+          if (cls == ClsNone || cls == 0xffu) continue;
+          const StringView sel(rows[k].selector, rows[k].length);
+          for (const auto& im : sdk_instance_table) {
+            if (!cls_matches(cls, im.cls) || sel != im.sel) continue;
+            if (im.ret_kind == RET_VOID && k < 8 && (seen_void_read & uint8_t(1u << k))) break;
+            // Verify required GP argument registers are defined on all incoming paths.
+            uint32_t req = 0;
+            const uint8_t ak[] = {im.a2, im.a3, im.a4};
+            for (uint32_t p = 0; p + 2 < im.argc && p < 3; ++p)
+              if (!is_fp_pk(ak[p])) req |= 1u << p;
+            if ((seen_args[k] & req) != req) break;
+            rows[k].objc_ret_kind = im.ret_kind;
+            rows[k].objc_proto_flags = im.proto_flags;
+            rows[k].objc_arg_kinds[0] = PK_PTR;
+            rows[k].objc_arg_kinds[1] = PK_PTR;
+            rows[k].objc_arg_kinds[2] = im.a2;
+            rows[k].objc_arg_kinds[3] = im.a3;
+            rows[k].objc_arg_kinds[4] = im.a4;
+            rows[k].arc_helper_va = seen_arc[k];
+            if (im.argc == 2) rows[k].plain_nullary = true;
+            else rows[k].class_argc = im.argc;
+            if (im.ret_cls != ClsNone) row_ret_cls[k] = im.ret_cls;
+            any_new = true;
+            break;
+          }
+        }
+        if (!any_new) break;
+      }
+    };
+    propagate_instance_classes();
+
+    if (count <= batch && local_count && (!out_consumed || local_count == 1)) {
       Pages pages{bytes + size, length - size, limit - size, extra};
-      auto& row = rows[candidate];
-      const bool lm_ok = local_method(pages, info, obj, slots[candidate], selectors, StringView(row.selector, row.length));
-      if (lm_ok && (out_consumed || pages.used == length - size))
-        row.plain_nullary = true;
+      if (local_count == 1) {
+        const uint32_t ci = local_candidates[0];
+        auto& row = rows[ci];
+        const bool lm_ok = local_method(pages, info, local_objs[0], slots[ci], selectors, StringView(row.selector, row.length));
+        if (lm_ok && (out_consumed || pages.used == length - size))
+          row.plain_nullary = true;
+      } else {
+        for (uint32_t lc = 0; lc < local_count; ++lc) {
+          const uint32_t ci = local_candidates[lc];
+          auto& row = rows[ci];
+          const bool lm_ok = local_method(pages, info, local_objs[lc], slots[ci], selectors, StringView(row.selector, row.length));
+          if (pages.request || pages.length < pages.end) {
+            if (out_consumed) *out_consumed = size + pages.used;
+            return extra ? pages.request : (out_consumed ? size + pages.used : length);
+          }
+          if (lm_ok) row.plain_nullary = true;
+        }
+      }
       if (out_consumed) *out_consumed = size + pages.used;
       return extra ? pages.request : (out_consumed ? size + pages.used : length);
     }

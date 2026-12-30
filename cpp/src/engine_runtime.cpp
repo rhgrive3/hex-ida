@@ -948,6 +948,17 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     }
     imports.instance_methods(rows, n, {words, count, base}, trusted);
   }
+  bool arc_trusted[kMachoTargets]{};
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint64_t arc_va = rows[i].arc_helper_va;
+    if (!arc_va) { arc_trusted[i] = true; continue; }
+    const auto* ap = ctx.lookup_call_proto(arc_va);
+    if (ap && (ap->proto_flags != inferred || ap->leaf_evidence)) continue;
+    const auto* an = ctx.lookup_name(arc_va);
+    if (an && hex::StringView(an) != "_objc_retainAutoreleasedReturnValue" &&
+        hex::StringView(an) != "_objc_retain") continue;
+    arc_trusted[i] = true;
+  }
   bool added[kMachoTargets]{};
   const auto refined = [&]() {
     uint32_t changed = 0;
@@ -973,7 +984,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         const auto* proto = ctx.lookup_call_proto(va);
         // REG-OBJC-SDK-CLASS: the classref and SDK declaration prove the
         // argument kinds only for this emission. Never override a user ABI.
-        if ((rows[i].class_argc || rows[i].instance_argc) && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
+        if ((rows[i].class_argc || rows[i].instance_argc) && arc_trusted[i] &&
+            (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
             old && hex::StringView(old) == hex::StringView(label, len) &&
             proto && proto->proto_flags == inferred && !proto->leaf_evidence) {
           using namespace hex_known_sigs;
@@ -1036,7 +1048,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           entry.nullary_selector = sel.find(':') == hex::StringView::npos;
           // REG-OBJC-ARRAY-CLASS: for a verified zero-argument class
           // method the plain C stub consumes only X0. It reloads X1.
-          if ((rows[i].class_argc == 2 || rows[i].plain_nullary) && rows[i].strong_objc && entry.nullary_selector &&
+          if ((rows[i].class_argc == 2 || rows[i].plain_nullary) && rows[i].strong_objc &&
+              arc_trusted[i] && entry.nullary_selector &&
               (flags & HEX_EMIT_FLAG_FOLD_GLOBALS)) {
             const uint8_t arg = hex_known_sigs::PK_PTR;
             const uint8_t ret_kind = rows[i].objc_ret_kind ? rows[i].objc_ret_kind : hex_known_sigs::RET_PTR;
@@ -1044,7 +1057,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             if (ctx.add_call_proto(va, 1, ret_kind, pflags, &arg, 1) != HEX_OK)
               installed = false;
           } else if (((rows[i].class_argc >= 3 && rows[i].objc_ret_kind) || rows[i].instance_argc >= 3) &&
-                     rows[i].strong_objc && !entry.nullary_selector &&
+                     rows[i].strong_objc && arc_trusted[i] &&
+                     !entry.nullary_selector &&
                      (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
             using namespace hex_known_sigs;
             const auto instance = rows[i].instance_argc;

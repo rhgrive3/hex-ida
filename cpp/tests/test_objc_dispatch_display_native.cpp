@@ -1250,6 +1250,163 @@ void direct_objc_dispatch_proto_and_super2() {
   }
 }
 
+void w4_return_class_propagation() {
+  // Verify return-class propagation through _objc_retainAutoreleasedReturnValue
+  // using a minimal Mach-O fixture with two __objc_stubs (factory + instance).
+  const auto run_case = [](const char* owner, const char* factory_sel, const char* inst_sel,
+                           bool override_arc, bool expect_resolved) {
+    hex_engine_user_ctx_reset();
+    constexpr uint64_t base = 0x100000000ull;
+    constexpr uint32_t size = 0x10000;
+    auto* f = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(f);
+    std::memset(f, 0, size);
+    auto put = [&](uint32_t at, uint32_t v) { std::memcpy(f + at, &v, 4); };
+    auto wide = [&](uint32_t at, uint64_t v) { std::memcpy(f + at, &v, 8); };
+    auto text = [&](uint32_t at, const char* s) { std::memcpy(f + at, s, std::strlen(s) + 1); };
+    put(0, 0xfeedfacf); put(4, 0x0100000c); put(12, 2); put(16, 7);
+    uint32_t cmd = 32;
+    auto segment = [&](const char* name, uint32_t vm, uint32_t nsec, uint32_t prot) {
+      put(cmd, 0x19); put(cmd + 4, 72 + 80 * nsec); text(cmd + 8, name);
+      wide(cmd + 24, base + vm); wide(cmd + 32, 0x4000); wide(cmd + 40, vm); wide(cmd + 48, 0x4000);
+      put(cmd + 56, prot); put(cmd + 60, prot); put(cmd + 64, nsec); cmd += 72;
+    };
+    auto section = [&](const char* name, uint32_t at, uint32_t len, uint32_t kind) {
+      text(cmd, name); wide(cmd + 32, base + at); wide(cmd + 40, len);
+      put(cmd + 48, at); put(cmd + 64, kind); cmd += 80;
+    };
+    segment("__TEXT", 0, 4, 5);
+    section("__text", 0x1000, 128, 0x80000400);
+    put(cmd + 72, 12); section("__stubs", 0x2000, 12, 0x80000008);
+    section("__objc_stubs", 0x2200, 64, 0x80000400);
+    section("__objc_methname", 0x2400, 192, 2);
+    segment("__DATA_CONST", 0x4000, 1, 3);
+    section("__got", 0x4100, 16, 6);
+    segment("__DATA", 0x8000, 2, 3);
+    section("__objc_selrefs", 0x80f8, 16, 0x10000005);
+    section("__objc_classrefs", 0x8108, 16, 0x10000000);
+    segment("__LINKEDIT", 0xc000, 1, 0);
+    for (const auto* lib : {"/usr/lib/libobjc.A.dylib", "/System/Library/Frameworks/Foundation.framework/Foundation"}) {
+      put(cmd, 12u); put(cmd + 4, 112); put(cmd + 8, 24); text(cmd + 24, lib); cmd += 112;
+    }
+    put(cmd, 0x80000034); put(cmd + 4, 16); put(cmd + 8, 0xc000); put(cmd + 12, 256);
+    put(20, cmd + 16 - 32);
+    put(0xc004, 32); put(0xc008, 108); put(0xc00c, 120); put(0xc010, 3); put(0xc014, 1);
+    put(0xc020, 4); put(0xc028, 20); put(0xc02c, 44);
+    for (uint32_t i : {0u, 1u}) {
+      const auto p = 0xc034 + 24 * i;
+      put(p, 24); put(p + 4, 0x64000); put(p + 8, 0x4000 * (1 + i)); put(p + 20, 0x01000001);
+    }
+    put(0xc060, 0x00f80001); put(0xc06c, 1);
+    put(0xc070, (16u << 9) | 2u);
+    put(0xc074, (64u << 9) | 1u);
+    text(0xc078, "_objc_msgSend");
+    text(0xc078 + 16, owner);
+    text(0xc078 + 64, "_objc_retainAutoreleasedReturnValue");
+    wide(0x4100, 1ull << 63);
+    wide(0x4108, (1ull << 63) | 2ull);
+    wide(0x80f8, (2ull << 51) | 0x2460);
+    wide(0x8100, (2ull << 51) | 0x2400);
+    wide(0x8108, (1ull << 63) | (2ull << 51) | 1);
+    text(0x2400, factory_sel);
+    text(0x2460, inst_sel);
+    // Stubs: 0x2000 -> _objc_retainAutoreleasedReturnValue, 0x2200 -> factory, 0x2220 -> instance
+    put(0x2000, 0xd0000010); put(0x2004, 0xf9408610); put(0x2008, 0xd61f0200);
+    put(0x2200, 0xd0000021); put(0x2204, 0xf9408021);
+    put(0x2208, 0xd0000010); put(0x220c, 0xf9408210); put(0x2210, 0xd61f0200);
+    put(0x2220, 0xd0000021); put(0x2224, 0xf9407c21);
+    put(0x2228, 0xd0000010); put(0x222c, 0xf9408210); put(0x2230, 0xd61f0200);
+
+    auto bind_stub = [&](uint64_t va, const char* nm, uint8_t pflags) {
+      assert(hex_engine_user_ctx_add_name(va, nm, std::strlen(nm)) == HEX_OK);
+      const uint8_t k = 1;
+      assert(hex_engine_user_ctx_add_call_proto(va, 1, 1, pflags, &k, 1) == HEX_OK);
+    };
+    const std::string f_name = std::string("_objc_msgSend$") + factory_sel;
+    const std::string i_name = std::string("_objc_msgSend$") + inst_sel;
+    bind_stub(base + 0x2000, "_objc_retainAutoreleasedReturnValue", override_arc ? 0u : 2u);
+    bind_stub(base + 0x2200, f_name.c_str(), 2u);
+    bind_stub(base + 0x2220, i_name.c_str(), 2u);
+
+    // Build caller:
+    //   STP X20, X19, [SP, #-32]!
+    //   STP X29, X30, [SP, #16]
+    //   MOV X19, X0            ; save arg for x2/x3
+    //   ADRP X0, 0x100008000
+    //   LDR X0, [X0, #0x108]   ; classref
+    //   BL factory (0x2200)
+    //   BL retain (0x2000)
+    //   MOV X20, X0            ; save instance
+    //   MOV X2, X19
+    //   MOV X3, X19
+    //   MOV X0, X20
+    //   BL instance (0x2220)
+    //   MOV W0, #1
+    //   LDP X29, X30, [SP, #16]
+    //   LDP X20, X19, [SP], #32
+    //   RET
+    uint32_t words[32]{}, n = 0;
+    words[n++] = 0xa9be4ff4u;
+    words[n++] = 0xa9017bfdu;
+    words[n++] = 0xaa0003f3u;
+    words[n++] = 0xf0000020u; // ADRP X0, +0x7000 -> 0x100008000
+    words[n++] = 0xf9408400u; // LDR X0, [X0, #0x108]
+    words[n] = 0x94000000u | (0x480u - n); ++n; // BL 0x2200
+    words[n] = 0x94000000u | (0x400u - n); ++n; // BL 0x2000
+    words[n++] = 0xaa0003f4u; // MOV X20, X0
+    words[n++] = 0xaa1303e2u; // MOV X2, X19
+    if (std::strcmp(inst_sel, "setObject:forKeyedSubscript:") == 0)
+      words[n++] = 0xaa1303e3u; // MOV X3, X19
+    words[n++] = 0xaa1403e0u; // MOV X0, X20
+    words[n] = 0x94000000u | (0x488u - n); ++n; // BL 0x2220
+    words[n++] = 0x52800020u; // MOV W0, #1
+    words[n++] = 0xa9417bfdu;
+    words[n++] = 0xa8c24ff4u;
+    words[n++] = 0xd65f03c0u;
+
+    auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33 * 8));
+    auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
+    assert(data && plan);
+    uint32_t used = 0;
+    for (unsigned i = 0; i <= 8; ++i) {
+      const auto more = i ? hex_engine_macho_selector_ranges(words, n, base + 0x1000, f, size, data, used, plan)
+                          : hex_engine_macho_display_ranges(words, n, base + 0x1000, f, size, plan);
+      if (!more) break;
+      const auto end = used + more;
+      for (unsigned j = 0; j < (i ? 33u : 6u); ++j) {
+        const auto at = plan[j * 2], len = plan[j * 2 + 1];
+        assert(len <= size - used && at <= size - len);
+        std::memcpy(data + used, f + at, len);
+        used += len;
+      }
+      assert(used == end);
+    }
+    const char* method = "-[W4Owner test]";
+    assert(hex_engine_decompile_arm64_macho_display(words, n, base + 0x1000, method, std::strlen(method),
+        display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
+    const auto loss = hex_engine_decompile_get_loss_flags();
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    if (expect_resolved) {
+      assert(c.find(factory_sel) != std::string::npos);
+      if (std::strcmp(inst_sel, "setObject:forKeyedSubscript:") == 0)
+        assert(c.find("setObject:self forKeyedSubscript:self];") != std::string::npos);
+      else if (std::strcmp(inst_sel, "removeObjectForKey:") == 0)
+        assert(c.find("removeObjectForKey:self];") != std::string::npos);
+      assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+    } else {
+      assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    }
+  };
+  // Positive: NSMutableDictionary +dictionary -> setObject:forKeyedSubscript:
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "setObject:forKeyedSubscript:", false, true);
+  // Positive: NSMutableDictionary +dictionary -> removeObjectForKey:
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "removeObjectForKey:", false, true);
+  // Negative: user-overridden _objc_retainAutoreleasedReturnValue must block propagation
+  run_case("_OBJC_CLASS_$_NSMutableDictionary", "dictionary", "setObject:forKeyedSubscript:", true, false);
+  // Negative: wrong receiver class (NSString does not respond to removeObjectForKey:)
+  run_case("_OBJC_CLASS_$_NSString", "stringWithUTF8String:", "removeObjectForKey:", false, false);
+}
+
 } // namespace
 
 int main() {
@@ -1258,6 +1415,7 @@ int main() {
   sdk_class_methods();
   non_nullary_supplies_x1_stub();
   direct_objc_dispatch_proto_and_super2();
+  w4_return_class_propagation();
   indirect_forwarding();
   verified_boolean_tail();
   forwarded();
