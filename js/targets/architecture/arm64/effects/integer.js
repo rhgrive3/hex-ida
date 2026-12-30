@@ -63,23 +63,29 @@ function buildLogicalImmediateMasks(widthBits) {
   return masks;
 }
 
-const LOGICAL_IMMEDIATE_MASKS = Object.freeze({
-  32: buildLogicalImmediateMasks(32),
-  64: buildLogicalImmediateMasks(64),
-});
+/** @type {Map<number, Set<string>>} */
+const logicalImmediateMasksCache = new Map();
+function logicalImmediateMasksFor(widthBits) {
+  let masks = logicalImmediateMasksCache.get(widthBits);
+  if (!masks) {
+    masks = buildLogicalImmediateMasks(widthBits);
+    logicalImmediateMasksCache.set(widthBits, masks);
+  }
+  return masks;
+}
 
 function logicalImmediateEncodable(op, widthBits) {
   if (op?.k !== 'imm' || (widthBits !== 32 && widthBits !== 64) || op.shift != null || op.extend != null) return false;
   let immediate;
   try { immediate = BigInt(op.value); } catch { return false; }
-  return LOGICAL_IMMEDIATE_MASKS[widthBits].has(BigInt.asUintN(widthBits, immediate).toString());
+  return logicalImmediateMasksFor(widthBits).has(BigInt.asUintN(widthBits, immediate).toString());
 }
 function movImmediateEncodable(op, widthBits) {
   if (op?.k !== 'imm' || (widthBits !== 32 && widthBits !== 64) || op.shift != null || op.extend != null) return false;
   const immediate = canonicalAddressValue(op.value);
   if (immediate == null) return false;
   const pattern = BigInt.asUintN(widthBits, immediate);
-  return singleWideMoveEncodable(pattern, widthBits) || LOGICAL_IMMEDIATE_MASKS[widthBits].has(pattern.toString());
+  return singleWideMoveEncodable(pattern, widthBits) || logicalImmediateMasksFor(widthBits).has(pattern.toString());
 }
 
 

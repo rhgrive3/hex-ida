@@ -11,7 +11,7 @@ import { installProductUI as installBaseProductUI, functionActionMenuItems, make
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText } from './primitives.js';
-import { addrHex } from '../format.js';
+import { addrHex, clipAround } from '../format.js';
 import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
 
@@ -23,7 +23,7 @@ import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '..
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
-import { workspaceInferredName, inferredGrounds } from './inferred-name.js';
+import { inferredNameAt, workspaceInferredName, inferredGrounds, inferredText, isUnnamed } from './inferred-name.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -44,6 +44,30 @@ function addressText(value) {
 
 function currentFunctionName(app, address) {
   return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
+}
+
+/** sub_10044CE34 already is the address; say what the engine read there instead. */
+function relatedSubtitle(app, address) {
+  if (!isUnnamed(currentFunctionName(app, address))) return addressText(address);
+  const inferred = inferredNameAt(app, address);
+  return inferred ? inferredText(inferred.name) : null;
+}
+
+/** The texts this function's own instructions refer to, each once, in code order. */
+export function stringsUsedIn(app, range, limit = 512) {
+  const index = app.stringIndex;
+  if (!Array.isArray(index) || !index.length || range?.start == null || range?.end == null) return [];
+  const wanted = new Map();
+  for (const ref of app.program?.refsFrom?.(range.start, range.end, limit) || []) {
+    if (ref.target != null && !wanted.has(ref.target)) wanted.set(ref.target, { site:ref.site, text:null });
+  }
+  if (!wanted.size) return [];
+  for (const item of index) {
+    const hit = item?.text && item.addr != null ? wanted.get(BigInt(item.addr)) : null;
+    if (hit && hit.text == null) hit.text = item.text;
+  }
+  const seen = new Set();
+  return [...wanted.values()].filter(({ text: value }) => value?.trim() && !seen.has(value) && seen.add(value));
 }
 
 function verdictBadge(verdict) {
@@ -544,15 +568,33 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         const most = globalThis.matchMedia?.(WIDE_WINDOW)?.matches ? 24 : 4;
         const callers = app.program.callersOf?.(address, most) || [];
         const callees = app.program.calleesOf?.(range.start, range.end, most) || [];
+        // REG-OVERVIEW-WALL (tests/ui/overview-facts.test.mjs): in a file without
+        // symbols this screen was 48 rows of sub_… with the same address under
+        // each. The texts a function uses say what it does; show them first.
+        const strings = stringsUsedIn(app, range);
+        if (strings.length) {
+          const used = card(text('使っている文字列', 'Strings used'));
+          used.root.classList.add('ui-related', 'ui-related-strings');
+          for (const item of strings.slice(0, most)) used.body.append(listRow({
+            title:visibleStringText(clipAround(item.text, 80)).text, subtitle:addressText(item.site), mono:true,
+            onClick:() => router.navigate(`/code/${item.site.toString()}`),
+          }));
+          if (strings.length > most) used.body.append(h('p', 'ui-hint', text(`ほかに ${strings.length - most} 件`, `${strings.length - most} more`)));
+          grid.append(used.root);
+        }
         for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
           const linked = entries.filter(entry => entry.addr != null);
           if (!linked.length) continue;
           const related = card(label);
           related.root.classList.add('ui-related');
-          for (const entry of linked) related.body.append(listRow({
-            title:currentFunctionName(app, entry.addr), subtitle:addressText(entry.addr), mono:true,
-            onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
-          }));
+          for (const entry of linked) {
+            const row = listRow({
+              title:currentFunctionName(app, entry.addr), subtitle:relatedSubtitle(app, entry.addr), mono:true,
+              onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
+            });
+            row.classList.toggle('is-unnamed', isUnnamed(currentFunctionName(app, entry.addr)));
+            related.body.append(row);
+          }
           grid.append(related.root);
         }
       }
