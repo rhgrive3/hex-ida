@@ -79,7 +79,12 @@ test('187 a runtime trap retires the cached engine; allocation refusal does not'
   assert.equal(getHexEngineExports({ _engine: 'wasm' }).hex_engine_version(), 0x00010000);
   fixture('oom').run([{}]);
   assert.equal(getHexEngineStatus().ready, true);
-  fixture(new WebAssembly.RuntimeError('trap')).run([{}]);
+  // Exercise a trap on the cached memory itself. An independently
+  // injected verifier owns different memory and must leave this one live.
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const wasmExports = { ...shared, hex_verify_field_access_batch() { throw new WebAssembly.RuntimeError('trap'); } };
+  const batch = verifyFieldAccessBatch([{}], null, null, { wasmExports, engine: 'wasm' });
+  assert.equal(batch.detail, 'wasm-exception');
   assert.equal(getHexEngineStatus().ready, false);
 });
 
@@ -162,4 +167,57 @@ test('REG-WASM-TRAP-STACK-CLEANUP: stack exhaustion inside the field verifier re
   assert.deepEqual(calls, [1]);
   assert.equal(resets, 1);
   assert.deepEqual(result.results.map(r => r.engine), ['none', 'none', 'none']);
+});
+
+test('REG-WASM-FIELD-OWNER: delayed field-verifier reports cannot retire the replacement', async t => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { invalidateHexEngineInstanceOnTrap } = await import('../js/core/hex-engine-wasm.js');
+  const { recordFallback, getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const first = getHexEngineExports({ _engine: 'wasm' });
+  const trap = new WebAssembly.RuntimeError('field verifier');
+  let replacement;
+  const wasmExports = { ...first, hex_verify_field_access_batch() {
+    invalidateHexEngineInstanceOnTrap();
+    replacement = getHexEngineExports({ _engine: 'wasm' });
+    throw trap;
+  } };
+  const batch = verifyFieldAccessBatch([{}], null, null, { wasmExports, engine: 'wasm' });
+  assert.equal(batch.detail, 'wasm-exception');
+  assert.ok(replacement && replacement !== first);
+  recordFallback('test:delayed_field', trap);
+  assert.equal(getFallbackCount('test:delayed_field'), 1);
+  assert.equal(isRetiredEngine(replacement), false);
+  assert.ok(getHexEngineExports({ _engine: 'wasm' }) === replacement);
+  recordFallback('test:independent_trap', new WebAssembly.RuntimeError('new trap'));
+  assert.equal(isRetiredEngine(replacement), true, 'a distinct failure on the replacement still retires it');
+});
+
+test('REG-WASM-FIELD-OWNER: an injected verifier only retires its own memory', async t => {
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const shared = getHexEngineExports({ _engine: 'wasm' });
+  const { options, run, calls } = fixture(new WebAssembly.RuntimeError('independent'));
+  assert.equal(run([{}]).detail, 'wasm-exception');
+  assert.equal(isRetiredEngine(options.wasmExports), true);
+  assert.equal(run([{}]).engine, 'none');
+  assert.deepEqual(calls, [1]);
+  assert.ok(getHexEngineExports({ _engine: 'wasm' }) === shared);
+});
+
+test('REG-WASM-FIELD-OWNER: a scratch teardown trap blocks the next field chunk', () => {
+  const { options, calls, run } = fixture(1);
+  const ex = options.wasmExports;
+  ex.memory.buffer = new ArrayBuffer(2 * 1024 * 1024);
+  let resets = 0;
+  ex.hex_engine_scratch_reset = () => {
+    if (++resets === 2) throw new WebAssembly.RuntimeError('teardown');
+  };
+  const task = { bytes: new Uint8Array(700 * 1024) };
+  const batch = run([task, task]);
+  assert.deepEqual(calls, [1]);
+  assert.equal(resets, 2);
+  assert.deepEqual(batch.results.map(r => r.engine), ['wasm', 'none']);
 });

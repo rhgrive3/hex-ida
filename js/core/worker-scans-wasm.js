@@ -41,7 +41,9 @@ function scanBlock(ex, input, flags, min, budget, previous, filter, base) {
   // Only the address-ordered narrow scan can overfetch unconditionally.
   const limit = Math.min(500001, budget + (filter?.reserve ?? 0));
   const n = input.length;
-  if (n > 1050624 || input.buffer === ex.memory.buffer) return null;
+  // REG-WASM-STRING-INPUT (tests/wasm-trap-recovery.test.mjs):
+  // reserve returning 0 after a nested trap must cause zero WASM reads.
+  if (n > 1050624 || isRetiredEngine(ex) || input.buffer === ex.memory.buffer) return null;
   const offset = (64 + 2*n + 7) & ~7;
   // Each UTF-16 candidate consumes at least min code units plus a
   // separator, except for a full 400-character run. Four parity/endian passes.
@@ -137,17 +139,28 @@ export async function scanWorkerStrings(getEngine, {
     const block = remainder ?? await read(pos, Number(total-pos > BigInt(blockSize) ? BigInt(blockSize) : total-pos));
     remainder = null;
     if (cancelled()) return stopped();
-    if (!block.length) break;
-    const input = carry.length ? new Uint8Array(carry.length + block.length) : block;
-    if (carry.length) { input.set(carry); input.set(block, carry.length); }
+    // REG-WASM-STRING-INPUT (tests/wasm-trap-recovery.test.mjs):
+    // buffer/offset and filter getters may trap. Snapshot them before
+    // the live check so scratch and both native scans see plain values.
+    const { length, buffer, byteOffset } = block;
+    if (!length) break;
+    const view = new Uint8Array(buffer, byteOffset, length);
+    const input = carry.length ? new Uint8Array(carry.length + length) : view;
+    if (carry.length) { input.set(carry); input.set(view, carry.length); }
     const base = pos - BigInt(carry.length);
-    pos += BigInt(block.length);
+    pos += BigInt(length);
     const ex = getEngine();
-    if (isRetiredEngine(ex) || !ex?.hex_worker_strings) return null;
     // At min >= 4 even escaped two-byte matches need a separator.
     // The native 500001 limit therefore covers a complete 1 MiB block.
     const last = pos >= total && !(paging && partialInput);
-    const active = filter && base < filter.end && pos > filter.start ? filter : null;
+    let active = null;
+    if (filter) {
+      const { start, end } = filter;
+      if (base < end && pos > start) {
+        active = { start, end, reserve: Number(filter.reserve ?? 0), exclude: filter.exclude.bind(filter) };
+      }
+    }
+    if (isRetiredEngine(ex) || !ex?.hex_worker_strings) return null;
     const result = scanBlock(ex, input, flags | (last ? 2 : 0), min,
       paging ? 500001 : threshold - rows.length, pending, active, base);
     if (!result) { recordFallback(domain + ':rejected'); return null; }

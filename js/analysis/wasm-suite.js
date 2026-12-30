@@ -37,8 +37,9 @@ import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { conditionFlowSteps } from './condition-flow-wasm.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { runSteps } from '../core/steps.js';
-import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+import { isRetiredEngine, recordBridgeFailure } from '../core/wasm-scratch.js';
 import { isWasmTrapError } from '../core/wasm-telemetry.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
@@ -1855,7 +1856,9 @@ function resolveFieldVerifierExports(opts) {
   try {
     const ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
     if (
-      !ex
+      // REG-WASM-FIELD-OWNER (tests/audit-9993-batch-report.test.mjs):
+      // a second batch with trapped injected exports must make zero calls.
+      !ex || isRetiredEngine(ex)
       || !ex.memory
       || !(ex.memory.buffer instanceof ArrayBuffer)
       || typeof ex.hex_verify_field_access_batch !== 'function'
@@ -2007,6 +2010,14 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     const reqBytes = chunkCount * HEX_FIELD_REQ_BYTES;
     const resBytes = chunkCount * HEX_FIELD_RES_BYTES;
 
+    // REG-WASM-FIELD-OWNER (tests/audit-9993-batch-report.test.mjs):
+    // a cleanup trap after chunk one must leave the remaining rows unavailable.
+    if (isRetiredEngine(ex)) {
+      for (let i = cursor; i < normTasks.length; i++) results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+      lastFailureReason ||= 'wasm-exception';
+      failureDetail ||= 'wasm-exception';
+      break;
+    }
     try {
       ex.hex_engine_scratch_reset();
       const codePtr = ex.hex_engine_scratch_alloc(allocCodeLen) >>> 0;
@@ -2151,19 +2162,21 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       // REG-WASM-TRAP-STACK-CLEANUP (tests/audit-9993-batch-report.test.mjs):
       // stack exhaustion is a RangeError and corrupts the instance as well.
       trapped = isWasmTrapError(err);
-      if (trapped) {
-        invalidateHexEngineInstanceOnTrap();
-        chunkEnd = normTasks.length;
-      }
+      // REG-WASM-FIELD-OWNER (tests/audit-9993-batch-report.test.mjs):
+      // an inner catch can replace A before this catch sees A's error.
+      // Attribute it once to A so a delayed report cannot evict B.
+      if (trapped) chunkEnd = normTasks.length;
       lastFailureReason = lastFailureReason || 'wasm-exception';
-      recordFallback('field_access_verifier:wasm_exception', err);
+      recordBridgeFailure(ex, 'field_access_verifier:wasm_exception', err);
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
       if (!failureDetail) failureDetail = 'wasm-exception';
     } finally {
-      if (!trapped) {
-        try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
+      if (!trapped && !isRetiredEngine(ex)) {
+        try { ex.hex_engine_scratch_reset(); } catch (error) {
+          recordBridgeFailure(ex, 'field_access_verifier:scratch_reset_failed', error);
+        }
       }
     }
 

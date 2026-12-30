@@ -512,3 +512,79 @@ test('REG-WASM-OWNER: verified-import callback retires exports before prototype 
   }), false);
   assert.deepEqual([names, checks, protos], [1, 1, 0]);
 });
+
+test('REG-WASM-STRING-INPUT: worker accessors retire the engine before scratch or memory access', async () => {
+  const { scanWorkerStrings } = await import('../js/core/worker-scans-wasm.js');
+  const { recordBridgeFailure } = await import('../js/core/wasm-scratch.js');
+  for (const key of ['reserve', 'start', 'end', 'exclude', 'buffer', 'byteOffset', 'length']) {
+    const native = getHexEngineExports(wasm);
+    const reads = [];
+    let trapped = false;
+    const ex = { ...native,
+      get memory() { if (trapped) reads.push('memory'); return native.memory; },
+      hex_worker_strings(...args) { if (trapped) reads.push('worker'); return native.hex_worker_strings(...args); },
+      hex_engine_scratch_reset() { if (trapped) reads.push('reset'); native.hex_engine_scratch_reset(); },
+      hex_engine_scratch_alloc(n) { if (trapped) reads.push('alloc'); return native.hex_engine_scratch_alloc(n); },
+    };
+    const bytes = new TextEncoder().encode('ABCDEFG\0');
+    const filter = { start: 0n, end: 8n, reserve: 0, exclude: () => false };
+    const target = key in filter ? filter : bytes;
+    const value = target[key];
+    Object.defineProperty(target, key, { get() {
+      if (!trapped) recordBridgeFailure(ex, 'test:worker_input', new WebAssembly.RuntimeError(key));
+      trapped = true;
+      return value;
+    } });
+    const result = await scanWorkerStrings(() => ex, {
+      vmAddr: 0n, total: 8n, blockSize: 8, min: 4, cap: 5, cancelled: () => false,
+      read: async () => bytes, filter, progress() {}, yieldTask() {},
+    });
+    assert.equal(trapped, true, key);
+    assert.deepEqual(reads, [], key);
+    assert.equal(result, null, key);
+  }
+});
+
+test('REG-WASM-SETUP: entryKills and map size getters leave no scratch or native calls after retirement', t => {
+  const Native = WebAssembly.Instance;
+  let retired = false;
+  const calls = [];
+  t.mock.method(WebAssembly, 'Instance', function(module, imports) {
+    const ex = new Native(module, imports).exports;
+    return { exports: { ...ex,
+      hex_engine_scratch_reset() { if (retired) calls.push('reset'); ex.hex_engine_scratch_reset(); },
+      hex_engine_scratch_alloc(n) { if (retired) calls.push('alloc'); return ex.hex_engine_scratch_alloc(n); },
+      hex_arm64_program_scan_init(...args) {
+        if (retired) calls.push('init');
+        return ex.hex_arm64_program_scan_init(...args);
+      },
+      hex_arm64_program_scan_add_func_starts(...args) {
+        if (retired) calls.push('starts');
+        return ex.hex_arm64_program_scan_add_func_starts(...args);
+      },
+      get hex_arm64_program_scan_add_entry_kills() {
+        if (retired) calls.push('lookup');
+        return (...args) => {
+          if (retired) calls.push('entry_kills');
+          return ex.hex_arm64_program_scan_add_entry_kills(...args);
+        };
+      },
+    } };
+  });
+  for (const key of ['rangeStart', 'functionStarts', '0', 'entryKills', 'entries', 'size']) {
+    retired = false;
+    const map = new Map([[scanOptions.rangeStart, [1]]]);
+    const starts = [scanOptions.rangeStart];
+    const opts = { ...scanOptions, entryKills: map, functionStarts: starts };
+    const target = key === '0' ? starts : key in map ? map : opts;
+    const value = target[key];
+    Object.defineProperty(target, key, { get() {
+      recordFallback('test:setup', new WebAssembly.RuntimeError(key));
+      retired = true;
+      return value;
+    } });
+    assert.equal(wasmCreateArm64ProgramScanSession(opts), null);
+    assert.equal(retired, true);
+    assert.deepEqual(calls, [], key);
+  }
+});
