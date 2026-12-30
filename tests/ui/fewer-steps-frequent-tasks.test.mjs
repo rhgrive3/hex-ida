@@ -175,7 +175,8 @@ test('query shapes', () => {
 
 test('search sheet: 「すべて」 runs byte and instruction searches; バイト検索 opens on 16進バイト', () => {
   const src = read('js/ui/panels/search.js');
-  assert.match(src, /if \(codeKind === 'hex' \|\| codeKind === 'asm-strong'\) \{ setKind\(codeKind === 'hex' \? 'hex' : 'asm'\); return run\(\); \}/);
+  // Submitting from All must carry the typed query into the selected tab.
+  assert.match(src, /if \(codeKind === 'hex' \|\| codeKind === 'asm-strong'\) \{ setKind\(codeKind === 'hex' \? 'hex' : 'asm', \{carryInput:true\}\); return run\(\); \}/);
   assert.match(src, /export function showSearch\(app, opts = \{\}\)/);
   const pb = read('js/ui/product-base.js');
   assert.match(pb, /showSearchPanel\(app, \{ kind: 'hex' \}\)/);
