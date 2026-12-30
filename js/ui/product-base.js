@@ -83,7 +83,7 @@ import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -3960,13 +3960,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): said beside every view,
-  // below the symbol and never in its place. The names arrive after the screen.
+  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
   const inferredNote = h('p', 'ui-hint ui-inferred-note');
   const syncInferredNote = () => {
-    const inferred = inferredNameAt(app, addr);
+    const inferred = workspaceInferredName(app, addr);
     inferredNote.hidden = !inferred;
-    if (!inferred) return;
+    if (!inferred) {
+      inferredNote.replaceChildren();
+      inferredNote.removeAttribute('title');
+      return;
+    }
     inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
     inferredNote.title = inferredGrounds(inferred).join('\n');
   };
@@ -4099,6 +4102,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
     lastSyncedName = liveName;
+    syncInferredNote();
     if (s.heading) {
       s.heading.textContent = liveName;
       s.heading.title = app.symbols?.nameAt?.(addr) || liveName;
@@ -5438,9 +5442,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           cls:'ui-primary-action ui-open-assembly',
           onClick:() => router.navigate(functionTabPath(addr, 'assembly')),
         });
+        // The worker RPC preserves causeCode and this exact producer message,
+        // but not the domain/operation fields. Never infer rejection from size,
+        // an arbitrary error string, or contradictory typed fields.
+        const rejected = err.message === 'この関数は疑似Cに正しく直せませんでした（decompile:wasm_rejected）。アセンブリで確認してください。'
+          && ((err.domain === 'decompile' && err.operation === 'wasm_rejected')
+            || (err.domain == null && err.operation == null));
         content.replaceChildren(emptyState(
           text('WASMで疑似Cを生成できませんでした', 'WASM could not generate pseudocode'),
-          '', assembly,
+          rejected ? text('疑似Cに正しく変換できなかったため、表示を止めました。', 'Pseudocode was withheld because it could not be converted correctly.') : '', assembly,
         ));
         return;
       }
@@ -8651,6 +8661,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
     if (!patch) return;
+    if ('backendGeneration' in patch) fileMap.resetFile();
     if ('fileInfo' in patch) syncFunctionSidebar();
     if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) onFunctionsChanged();
   });
@@ -9721,7 +9732,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     autoAsmForRoute = false;
     listedFunction = null;
     functionSidebar.reset();
-    fileMap.invalidate();
+    fileMap.resetFile();
     app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;

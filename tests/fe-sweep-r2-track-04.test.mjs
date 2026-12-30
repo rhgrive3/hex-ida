@@ -64,9 +64,14 @@ test('R2-T4-04: showPatches goAddr and showPlugins URL import do not call close(
 });
 
 test('R2-T4-05: showPlugins runPlugin updates status hint on completion and catches rejections', () => {
-  assert.match(toolsBaseSrc, /const status = el\('div', 'hint', t\('plugins\.running'\)\);\s*const out = el\('div', 'codeview small'\);\s*s\.body\.append\(status, out\);/);
-  assert.match(toolsBaseSrc, /status\.textContent = t\('plugins\.finished'\);/);
-  assert.match(toolsBaseSrc, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;\s*status\.textContent = t\('plugins\.error'\);/);
+  const start = toolsBaseSrc.indexOf('  function runPlugin(p) {');
+  const end = toolsBaseSrc.indexOf("\n  const body = el('div');", start);
+  assert.ok(start >= 0 && end > start, 'plugin runner scope must be present');
+  const run = toolsBaseSrc.slice(start, end);
+  assert.match(run, /const status = el\('div', 'hint', t\('plugins\.running'\)\);\s*status\.setAttribute\('role', 'status'\);\s*const out = el\('div', 'codeview small'\);\s*out\.setAttribute\('role', 'region'\);\s*out\.setAttribute\('aria-label', t\('plugins\.outputLabel'\)\);\s*out\.setAttribute\('tabindex', '0'\);\s*s\.body\.append\(status, out\);/);
+  assert.match(run, /const finishStatus = \(label\) => \{\s*terminal = true;\s*status\.textContent = label \+ ' ' \+ t\('plugins\.outputEntries', \{ n: outputEntries \}\)\s*\+ \(outputEntries \? ' ' \+ t\('plugins\.outputScroll'\) : ''\);\s*\};/);
+  assert.match(run, /app\.plugins\.run\(p\.id, print, \{ signal:controller\.signal \}\)\.then\(\(res\) => \{\s*if \(!isCurrent\(\)\) return;\s*if \(res\?\.error\) \{\s*finishStatus\(t\('plugins\.error'\)\);\s*write\('⚠ ' \+ \(res\.timedOut \? t\('plugins\.runTimeout'\) : res\.error\), true\);\s*\} else \{\s*finishStatus\(t\('plugins\.finished'\)\);\s*write\(t\('plugins\.done'\)\);\s*\}/);
+  assert.match(run, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;\s*finishStatus\(t\('plugins\.error'\)\);\s*write\('⚠ ' \+ userError\(err, t\('plugins\.runFailed'\)\), true\);/);
 });
 
 test('R2-T4-06: showPatchEditor commit and showPlugins install buttons guard against concurrent re-entry', () => {

@@ -14,12 +14,14 @@ const runEnd = tools.indexOf('\n  const body = el(\'div\');', runStart);
 assert.ok(runStart >= 0 && runEnd > runStart, 'plugin runner scope must be present');
 const pluginRun = tools.slice(runStart, runEnd);
 assert.match(pluginRun, /plugin-run-replaced/);
-assert.match(pluginRun, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.signal \}\)/);
+assert.match(pluginRun, /const finishStatus = \(label\) => \{\s*terminal = true;/);
+assert.match(pluginRun, /const print = \(line\) => \{ if \(!terminal && write\(line\)\) outputEntries\+\+; \};/);
+assert.match(pluginRun, /app\.plugins\.run\(p\.id, print, \{ signal:controller\.signal \}\)/);
 // Both parent and output sheets must still be present; a resolved or rejected
 // callback from a superseded run may not change output or the status line.
 assert.match(pluginRun, /const isCurrent = \(\) => \(\s*!controller\.signal\.aborted\s*&& runController === controller\s*&& s\.root\.isConnected\s*&& sheet\.root\.isConnected\s*\);/);
-assert.match(pluginRun, /const write = \(line(?:, isError = false)?\) => \{\s*if \(!isCurrent\(\)\) return;/);
-assert.match(pluginRun, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.signal \}\)\.then\(\(res\) => \{\s*if \(!isCurrent\(\)\) return;/);
+assert.match(pluginRun, /const write = \(line, isError = false\) => \{\s*if \(!isCurrent\(\)\) return false;/);
+assert.match(pluginRun, /app\.plugins\.run\(p\.id, print, \{ signal:controller\.signal \}\)\.then\(\(res\) => \{\s*if \(!isCurrent\(\)\) return;/);
 assert.match(pluginRun, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;/);
 assert.match(pluginRun, /if \(!controller\.signal\.aborted\) controller\.abort\('plugin-output-sheet-closed'\);/);
 assert.match(sandbox, /export function runInSandbox\(\{[\s\S]*signal/);

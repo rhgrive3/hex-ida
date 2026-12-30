@@ -23,7 +23,7 @@ import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '..
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
-import { inferredNameAt, inferredGrounds, inferredText, isUnnamed } from './inferred-name.js';
+import { inferredNameAt, workspaceInferredName, inferredGrounds, inferredText, isUnnamed } from './inferred-name.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -409,35 +409,53 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     }
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
+    syncInferredName();
   };
   const bindNotesSub = () => {
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
     unsubNotes = app.notes?.subscribe?.(syncLiveName) || null;
   };
-  bindNotesSub();
   const onNotesAttached = () => { if (!overviewDisposed) { bindNotesSub(); syncLiveName(); } };
-  document.addEventListener('hex:notes-attached', onNotesAttached);
+  // Notes can notify before the symbol index has applied the edit. Follow
+  // the post-rename event too, including undo/redo and bulk name changes.
+  const onSymbolRenamed = (e) => {
+    const detail = e?.detail || {};
+    if (overviewDisposed || (!detail.bulk && safeNonNegativeBigInt(detail.addr) !== address)) return;
+    syncLiveName();
+  };
   const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(functionTabPath(address, next), { replace: next !== 'assembly' }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
   s.body.append(content);
 
-  // REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): the overview
-  // showed neither the name the engine inferred for sub_1001A61B4 nor why.
+  // Use the same annotation visibility policy as the other function views.
   let addressRow = null, inferredRows = [];
+  let renderedForRow = null, renderedHint = '';
   const syncInferredName = () => {
+    if (overviewDisposed || !addressRow) return;
+    const inferred = workspaceInferredName(app, address);
+    const groundsText = inferred ? inferredGrounds(inferred) : [];
+    const label = text('推定名', 'Inferred name');
+    const whyLabel = text('推定名の根拠', 'Why this name');
+    const key = inferred ? JSON.stringify([inferred.name, label, whyLabel, groundsText]) : '';
+    // Do not collapse the explanation for a note edit that did not change it.
+    if (renderedForRow === addressRow && renderedHint === key) return;
+    renderedForRow = addressRow;
+    renderedHint = key;
     for (const node of inferredRows.splice(0)) node.remove();
-    const inferred = inferredNameAt(app, address);
-    if (!inferred || !addressRow) return;
-    const name = listRow({ title:text('推定名', 'Inferred name'), meta:inferred.name, mono:true });
+    if (!inferred) return;
+    const name = listRow({ title:label, meta:inferred.name, mono:true });
     name.classList.add('ui-inferred-fact');
     const grounds = h('details', 'ui-raw-symbol ui-inferred-grounds');
-    grounds.append(h('summary', null, text('推定名の根拠', 'Why this name')),
-      ...inferredGrounds(inferred).map(line => h('p', null, line)));
+    grounds.append(h('summary', null, whyLabel),
+      ...groundsText.map(line => h('p', null, line)));
     inferredRows = [name, grounds];
     addressRow.after(name, grounds);
   };
+  bindNotesSub();
+  document.addEventListener('hex:notes-attached', onNotesAttached);
+  document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
   document.addEventListener('hex:wasm-analysis-updated', syncInferredName);
 
   const signal = signalOf(meta);
@@ -604,14 +622,13 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); document.removeEventListener('hex:wasm-analysis-updated', syncInferredName); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); document.removeEventListener('hex:symbol-renamed', onSymbolRenamed); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
-function indexSummary(app) {
+export function indexSummary(app) {
   const root = h('div', 'ui-stack auto-index');
   const breakdown = h('p', 'ui-function-breakdown');
   let controller;
-  let split = null;
   const refreshCounts = async () => {
     controller?.abort();
     controller = new AbortController();
@@ -621,7 +638,7 @@ function indexSummary(app) {
     breakdown.textContent = functionBreakdown(app, null, text);
     try {
       const library = await libraryIndexFor(app, { signal });
-      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, split = library, text);
+      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, library, text);
     } catch (error) {
       if (!signal.aborted && error?.name !== 'AbortError') {
         breakdown.textContent += text(' · 内訳不明', ' · Breakdown unavailable');
@@ -680,8 +697,9 @@ function indexSummary(app) {
     } else if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     } else if (staged.overviewFailed && !app.autoReport) {
-      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: staged.overviewFailure === 'AUTO_WASM_REQUIRED'
-        ? text('失敗（必要なWASM処理が動きませんでした。ページを再読み込みしてください）', 'Failed (a required WASM operation did not run; reload the page)')
+      rows.push({ title: text('全体解析レポート', 'Full-file report'), meta: staged.overviewFailure === 'ANALYSIS_SNAPSHOT_STALE'
+        ? text('解析データが更新されたため未生成（再実行できます）', 'Analysis data changed before the report was ready (run again)')
+        : staged.overviewFailure === 'AUTO_WASM_REQUIRED' ? text('失敗（必要なWASM処理が動きませんでした。ページを再読み込みしてください）', 'Failed (a required WASM operation did not run; reload the page)')
         : text('失敗（再実行できます）', 'Failed (you can run it again)') });
     }
     const file = app.store?.get?.('fileInfo');
@@ -708,7 +726,7 @@ function indexSummary(app) {
     if (!patch || !('symbolsGen' in patch || 'symbolsReady' in patch)) return;
     if (!breakdown.hidden && getCanonicalCounts(app).functions.inProgress) {
       controller?.abort();
-      breakdown.textContent = functionBreakdown(app, split, text);
+      breakdown.textContent = functionBreakdown(app, null, text);
     } else void refreshCounts();
     update(app.getAutoAnalysisState?.());
   });
