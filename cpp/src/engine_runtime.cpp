@@ -905,9 +905,12 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   MachoImports imports;
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
+  MachoImports::DirectDispatchProto direct_protos[MachoImports::max_direct_dispatch_sites]{};
+  uint32_t direct_proto_count = 0u;
   bool fixed_only = false;
   auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
-  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) {
+  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base},
+                   direct_protos, MachoImports::max_direct_dispatch_sites, &direct_proto_count)) {
     MachoImports::Row callee_row{};
     if (!macho_first_callee_stub_row(header, file_size, &callee_row) ||
         !imports.run(header, file_size, &callee_row, 1u, plan, payload, payload_size, nullptr, {words, count, base})) {
@@ -1160,10 +1163,37 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       ctx.extra_known_callees = extra_known;
       ctx.extra_known_callee_count = extra_known_count;
     }
+    hex::decompiler::UserDecompileContext::ObjcCallSiteProto site_protos[MachoImports::max_direct_dispatch_sites]{};
+    uint32_t site_proto_count = 0u;
+    if (direct_proto_count && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
+      for (uint32_t di = 0u; di < direct_proto_count; ++di) {
+        const auto& dp = direct_protos[di];
+        if (!dp.argc || dp.argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
+        auto& sp = site_protos[site_proto_count++];
+        sp.pc = dp.pc;
+        sp.arg_count = dp.argc;
+        sp.ret_kind = dp.ret_kind;
+        sp.proto_flags = dp.proto_flags;
+        for (uint32_t k = 0u; k < dp.argc; ++k) sp.arg_kinds[k] = dp.arg_kinds[k];
+        if (!ctx.lookup_name(dp.target)) {
+          const char* sym_name = dp.is_super2 ? "_objc_msgSendSuper2" : "_objc_msgSend";
+          const uint32_t sym_len = dp.is_super2 ? 19u : 13u;
+          ctx.add_name(dp.target, sym_name, sym_len);
+        }
+      }
+    }
+    const auto* prev_objc_site_protos = ctx.objc_callsite_protos;
+    const uint32_t prev_objc_site_proto_count = ctx.objc_callsite_proto_count;
+    if (site_proto_count) {
+      ctx.objc_callsite_protos = site_protos;
+      ctx.objc_callsite_proto_count = site_proto_count;
+    }
     const auto* previous = g_default_decomp_session.abi;
     if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
     const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
     g_default_decomp_session.abi = previous;
+    ctx.objc_callsite_protos = prev_objc_site_protos;
+    ctx.objc_callsite_proto_count = prev_objc_site_proto_count;
     ctx.extra_known_callees = prev_extra_known;
     ctx.extra_known_callee_count = prev_extra_known_count;
     ctx.chkstk_blr_pcs = prev_chkstk_pcs;

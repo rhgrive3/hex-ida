@@ -200,6 +200,24 @@ struct UserDecompileContext {
   // Scoped per-emission list of verified __DATA_CONST.__got ___chkstk_darwin BLR PCs.
   const uint64_t* chkstk_blr_pcs;
   uint32_t chkstk_blr_count;
+  // Scoped per-emission table of verified direct _objc_msgSend / _objc_msgSendSuper2
+  // callsite prototypes keyed by exact BL/B instruction PC.
+  struct ObjcCallSiteProto {
+    uint64_t pc;
+    uint8_t arg_count;
+    uint8_t ret_kind;
+    uint8_t proto_flags;
+    uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
+  };
+  const ObjcCallSiteProto* objc_callsite_protos;
+  uint32_t objc_callsite_proto_count;
+  const ObjcCallSiteProto* lookup_objc_callsite_proto(uint64_t pc) const {
+    if (!objc_callsite_protos || !pc) return nullptr;
+    for (uint32_t i = 0u; i < objc_callsite_proto_count; ++i) {
+      if (objc_callsite_protos[i].pc == pc) return &objc_callsite_protos[i];
+    }
+    return nullptr;
+  }
   // Scoped per-emission list of verified transitive Mach-O import stub summaries
   // (hex::decompiler::ir::Arm64KnownCallee[]) called inside mapped callee_code regions.
   const void* extra_known_callees;

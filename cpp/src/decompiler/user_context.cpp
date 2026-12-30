@@ -240,6 +240,8 @@ void UserDecompileContext::reset() {
   selref_count = objc_slot_count = 0u;
   chkstk_blr_pcs = nullptr;
   chkstk_blr_count = 0u;
+  objc_callsite_protos = nullptr;
+  objc_callsite_proto_count = 0u;
   extra_known_callees = nullptr;
   extra_known_callee_count = 0u;
   func_name_len = 0u;

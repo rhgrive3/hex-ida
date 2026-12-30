@@ -4,6 +4,7 @@
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/ir_objc_swift.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -1589,12 +1590,114 @@ struct CallArgRootCtx {
   const SsaCallProtoLookup* protos;
 };
 
+static hex::abi::TypeDesc objc_site_param_desc(uint8_t pk) {
+  hex::abi::TypeDesc t{};
+  switch (pk) {
+    case hex_known_sigs::PK_INT:
+      t.type_name = "int"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_LONG:
+      t.type_name = "int64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_SIZE:
+      t.type_name = "size_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::PK_PTR:
+      t.type_name = "void *"; t.bits = 64u; t.bytes = 8u; t.is_pointer = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_DOUBLE:
+      t.type_name = "double"; t.bits = 64u; t.bytes = 8u; break;
+    case hex_known_sigs::PK_FLOAT:
+      t.type_name = "float"; t.bits = 32u; t.bytes = 4u; break;
+    case hex_known_sigs::PK_UINT:
+      t.type_name = "uint32_t"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::PK_CHAR:
+      t.type_name = "int8_t"; t.bits = 8u; t.bytes = 1u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::PK_UINT64:
+    default:
+      t.type_name = "uint64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+  }
+  return t;
+}
+
+static hex::abi::TypeDesc objc_site_ret_desc(uint8_t rk, uint8_t proto_flags) {
+  hex::abi::TypeDesc t{};
+  if (proto_flags == 8u && rk == hex_known_sigs::RET_UINT) {
+    t.type_name = "bool"; t.bits = 8u; t.bytes = 1u; t.is_signed = hex::abi::TriBool::FALSE_VAL;
+    return t;
+  }
+  switch (rk) {
+    case hex_known_sigs::RET_VOID:
+      t.type_name = "void"; t.is_void = true; break;
+    case hex_known_sigs::RET_INT:
+      t.type_name = "int"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::RET_LONG:
+      t.type_name = "int64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::RET_SIZE:
+      t.type_name = "size_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::RET_PTR:
+      t.type_name = "void *"; t.bits = 64u; t.bytes = 8u; t.is_pointer = hex::abi::TriBool::TRUE_VAL; break;
+    case hex_known_sigs::RET_DOUBLE:
+      t.type_name = "double"; t.bits = 64u; t.bytes = 8u; break;
+    case hex_known_sigs::RET_FLOAT:
+      t.type_name = "float"; t.bits = 32u; t.bytes = 4u; break;
+    case hex_known_sigs::RET_UINT:
+      t.type_name = "uint32_t"; t.bits = 32u; t.bytes = 4u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+    case hex_known_sigs::RET_UINT64:
+    default:
+      t.type_name = "uint64_t"; t.bits = 64u; t.bytes = 8u; t.is_signed = hex::abi::TriBool::FALSE_VAL; break;
+  }
+  return t;
+}
+
+static bool fill_objc_callsite_proto(const UserDecompileContext* uctx, const SsaFunction* fn,
+                                     uint32_t call_inst_id, hex::abi::TypeDesc* arg_buf,
+                                     hex::abi::CallPrototype* out) {
+  if (!uctx || !uctx->objc_callsite_proto_count || !fn || call_inst_id >= fn->num_insts ||
+      !arg_buf || !out) return false;
+  const auto* p = uctx->lookup_objc_callsite_proto(fn->insts[call_inst_id].pc);
+  if (!p || p->arg_count < 2u || p->arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
+  *out = hex::abi::CallPrototype{};
+  out->has_args = true;
+  out->arg_count = p->arg_count;
+  out->variadic = false;
+  out->fixed_param_count = -1;
+  out->library_proto = true;
+  for (uint32_t i = 0u; i < p->arg_count; ++i) {
+    arg_buf[i] = objc_site_param_desc(p->arg_kinds[i]);
+  }
+  out->args = arg_buf;
+  out->has_return = true;
+  out->ret = objc_site_ret_desc(p->ret_kind, p->proto_flags);
+  return true;
+}
+
+struct ObjcCallSiteProtoAdapter {
+  const SsaCallProtoLookup* inner;
+  const UserDecompileContext* uctx;
+  const SsaFunction* fn;
+  hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
+  static bool resolve(void* user, uint64_t target, uint32_t call_inst_id,
+                      hex::abi::CallPrototype* out) {
+    auto* self = static_cast<ObjcCallSiteProtoAdapter*>(user);
+    if (!self) return false;
+    if (fill_objc_callsite_proto(self->uctx, self->fn, call_inst_id, self->arg_buf, out)) {
+      return true;
+    }
+    return self->inner && self->inner->resolve &&
+           self->inner->resolve(self->inner->user, target, call_inst_id, out);
+  }
+};
+
 static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
-  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0ULL;
+  if (!ctx) return 0ULL;
 
+  hex::abi::TypeDesc site_args[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+  const bool from_site = ctx->display && ctx->display->output_intent == IrV2OutputIntent::Display &&
+      ctx->display->fold_global_addresses && ctx->display->user_ctx &&
+      !ctx->display->user_ctx->objc_c_syntax &&
+      fill_objc_callsite_proto(ctx->display->user_ctx, ctx->fn, call_inst_id, site_args, &proto);
+  if (!from_site &&
+      (!ctx->protos || !ctx->protos->resolve ||
+       !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args)) {
     return 0ULL;
   }
 
@@ -1623,9 +1726,14 @@ static bool resolve_call_arg_roots_v2(void* user,
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
   if (!ctx) return true;
 
+  hex::abi::TypeDesc site_args[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos || !ctx->protos->resolve ||
-      !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+  const bool from_site = ctx->display && ctx->display->output_intent == IrV2OutputIntent::Display &&
+      ctx->display->fold_global_addresses && ctx->display->user_ctx &&
+      !ctx->display->user_ctx->objc_c_syntax &&
+      fill_objc_callsite_proto(ctx->display->user_ctx, ctx->fn, call_inst_id, site_args, &proto);
+  if (!from_site && (!ctx->protos || !ctx->protos->resolve ||
+      !ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto))) {
     // REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): an observed
     // X0,X1 pair can extend MOV X0,#7; BL add. Require agreement with
     // every possible input except LR. A hole, X8, Vn or stack read does
@@ -2621,9 +2729,21 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   // (2) Materialize caller-side call ABI bindings.
+  ObjcCallSiteProtoAdapter site_adapter{};
+  SsaCallProtoLookup site_lookup{};
+  const SsaCallProtoLookup* call_protos = in.protos;
+  if (in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
+      in.user_ctx && !in.user_ctx->objc_c_syntax && in.user_ctx->objc_callsite_proto_count) {
+    site_adapter.inner = in.protos;
+    site_adapter.uctx = in.user_ctx;
+    site_adapter.fn = &fn;
+    site_lookup.resolve = ObjcCallSiteProtoAdapter::resolve;
+    site_lookup.user = &site_adapter;
+    call_protos = &site_lookup;
+  }
   SsaCallAbiTable table{};
   const HexStatus abi_st =
-      materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table, nullptr,
+      materialize_ssa_call_sites(fn, in.abi_variant, call_protos, scratch_arena, &table, nullptr,
                                  in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer,
                                  in.callee_reads, in.callee_reads_count,
                                  in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
