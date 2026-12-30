@@ -148,6 +148,36 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
     assert.equal(await order(), false);
   });
 
+  await check(`${name}: REG-INDEX-FOOT: the page number and its two arrows stand on one line`, async () => {
+    // Failed on the first version of this pager: a grid of css/mobile.css for the
+    // four controls of the old one put the arrows above and below the number.
+    await page.evaluate(() => {
+      const app = window.__app, queries = app.analysisQueries, funcs = app.symbols.funcs;
+      app.symbols.funcs = null; // no short cut past the query below
+      app.analysisQueries = {
+        async snapshot() { return {}; },
+        async functions(_snapshot, _filter, { offset, limit }) {
+          const end = Math.min(601, offset + limit);
+          const value = Array.from({ length: Math.max(0, end - offset) }, (_, i) => ({ address: 0x100004000n + BigInt(offset + i) * 4n, name: 'many-' + (offset + i), size: 4n }));
+          return { value, completeness: 'complete', page: { offset, limit, returned: value.length, total: 601, next: end < 601 ? end : null } };
+        },
+      };
+      window.__restore = () => { app.analysisQueries = queries; app.symbols.funcs = funcs; };
+      window.__hexUi.router.navigate('/explorer/functions?q=many');
+    });
+    try {
+      const pager = page.locator('.ui-explorer-pagination');
+      await pager.waitFor();
+      const boxes = await pager.locator('button, input').evaluateAll(nodes => nodes.map(n => { const b = n.getBoundingClientRect(); return { middle: b.top + b.height / 2, left: b.left, right: b.right, bottom: b.bottom }; }));
+      assert.equal(boxes.length, 3);
+      for (const [i, box] of boxes.entries()) {
+        assert.ok(Math.abs(box.middle - boxes[0].middle) <= 1 && box.right <= width && box.bottom <= height && (!i || box.left >= boxes[i - 1].right), JSON.stringify(boxes));
+      }
+      await page.getByRole('button', { name: '次のページ' }).click();
+      await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2');
+    } finally { await page.evaluate(() => window.__restore()); }
+  });
+
   if (!phone) await check(`${name}: dragging a grip moves its column`, async () => {
     await go('/explorer/functions', row);
     await openView();

@@ -104,7 +104,7 @@
     line-height: 1.35;
     padding-inline: 3px;
   }
-  .product-ui-ready .ui-library-filter-chip { grid-column: span 3; }
+
   .product-ui-ready .ui-explorer-sort { grid-column: 4 / -1; min-width: 0; width: 100%; }
   .product-ui-ready .ui-explorer-controls .ui-scope,
   .product-ui-ready .ui-workspace-head .ui-tab {
@@ -255,7 +255,6 @@
   .product-ui-ready .ui-graph-shell > .graph-host,
   .product-ui-ready .ui-graph-shell > svg { min-height: 230px; }
 }
-
 
 @media (max-width: 899px) and (orientation: landscape) and (max-height: 320px) {
   .product-ui-ready .titlebar,
@@ -491,24 +490,7 @@
 @media (max-width: 599px) {
   .product-ui-ready .ui-mission-card.ui-card { padding-inline: 0; border-radius: 0; }
   .product-ui-ready .ui-investigate-all { width: 100%; }
-  .product-ui-ready .ui-explorer-filter-bar .ui-library-filter-chip {
-    justify-content: flex-start;
-    padding-inline: 6px;
-    box-shadow: none;
-    border-color: transparent;
-    background: transparent;
-    color: var(--ui-text-muted);
-  }
-  .product-ui-ready .ui-library-filter-chip::before {
-    display: grid;
-    place-items: center;
-    content: "";
-    width: 16px;
-    height: 16px;
-    border: 1px solid var(--control-line);
-    border-radius: 4px;
-  }
-  .product-ui-ready .ui-library-filter-chip[aria-pressed="true"]::before { content: "✓"; background: var(--hex-solid); color: var(--hex-solid-text); }
+
   .product-ui-ready .ui-explorer-controls { gap: 5px; }
   .product-ui-ready .ui-code-toolbar > .ui-decompile-notice:has(.ui-notice-compact) { flex-shrink: 0; }
   .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-head .ui-workspace-tabs { padding-inline: 4px; gap: 0; }
@@ -674,8 +656,7 @@
   .product-ui-ready .ui-explorer-controls .ui-filter-toggle,
   .product-ui-ready .ui-explorer-content .ui-explorer-more { display: inline-flex; flex: none; }
   .product-ui-ready .ui-filter-toggle[aria-expanded="true"] { background: var(--ui-accent-soft); color: var(--ui-accent-strong); }
-  .product-ui-ready .ui-explorer-pagination { display: grid; grid-template-columns: 1fr 1fr minmax(48px, .7fr) auto; gap: 4px; }
-  .product-ui-ready .ui-explorer-pagination > :is(button, input) { width: 100%; min-width: 0; padding-inline: 6px; font-size: 13px; }
+
   .product-ui-ready .addrbar[data-overflow-end="true"] {
     mask-image: linear-gradient(to right, black calc(100% - 4px), transparent);
   }
