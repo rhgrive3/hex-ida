@@ -143,8 +143,10 @@ export class StateKeyScan {
    * functions. `accept` reads the rows and returns the functions cut short.
    */
   async blocks(plan, bytes, signal = this.signal) {
-    const queue = [];
+    const queue = [], waiting = new Set();
     let from = 0, partial = 0;
+    // Also the block whose answer is awaited: the pool is needed for the next question.
+    const stop = () => { for (const job of waiting) job.cancel(); };
     const start = block => {
       const job = { block, result:/** @type {any} */ (null), cancel:() => {}, settled:true };
       if (bytes < REMOTE_BYTES || !this.remote) return job;
@@ -152,16 +154,20 @@ export class StateKeyScan {
       block.fill(data, 0);
       const task = this.remote.run({ ...block.spec, block:data });
       if (!task) { this.remote = null; return job; }
+      const settle = () => { job.settled = true; waiting.delete(job); };
       job.settled = false;
       job.cancel = () => task.cancel?.();
-      job.result = Promise.resolve(task).then(value => { job.settled = true; return value; }, () => {
+      waiting.add(job);
+      job.result = Promise.resolve(task).then(value => { settle(); return value; }, () => {
         // The pool lost a worker or cannot start one. This thread's engine takes the block.
-        job.settled = true;
+        settle();
         if (!signal?.aborted) { this.remote = null; recordFallback(block.spec.domain + ':worker'); }
         return null;
       });
       return job;
     };
+    const watched = this.remote && bytes >= REMOTE_BYTES ? signal : null;
+    watched?.addEventListener('abort', stop);
     try {
       for (let first = true;; first = false) {
         for (const room = this.remote && bytes >= REMOTE_BYTES ? this.remote.blocks : 1; queue.length < room;) {
@@ -190,7 +196,7 @@ export class StateKeyScan {
         if (!queue.length) from = next;
         else { const rest = plan(next, block.to); if (rest) queue.unshift(start(rest)); }
       }
-    } finally { for (const job of queue) job.cancel(); }
+    } finally { watched?.removeEventListener('abort', stop); stop(); }
     this.gaps.partial = Math.max(this.gaps.partial, partial);
     return true;
   }

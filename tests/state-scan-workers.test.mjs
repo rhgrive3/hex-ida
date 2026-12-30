@@ -100,19 +100,24 @@ test('REG-STATE-SCAN-WORKERS: a lost worker returns its blocks to this thread', 
   remote.pool.dispose(); bare.pool.dispose();
 });
 
-test('REG-STATE-SCAN-WORKERS: cancelling stops the scan and the waiting blocks', async () => {
-  const controller = new AbortController(), remote = workers({ count:1 });
-  const run = remote.run.bind(remote), cancelled = [];
-  remote.run = task => {
-    const job = run(task), cancel = job.cancel;
-    job.cancel = () => { cancelled.push(1); cancel(); };
-    if (remote.seen.length === 3) controller.abort();
+test('REG-STATE-SCAN-WORKERS: cancelling frees the workers at once, also from the block that is awaited', async () => {
+  const controller = new AbortController(), sent = [], cancelled = new Set();
+  // Workers that never answer: only a cancellation settles a block.
+  const remote = { blocks:3, run(task) {
+    let fail;
+    const job = Object.assign(new Promise((_, reject) => { fail = reject; }), { cancel() { cancelled.add(task); fail(new Error('cancelled')); } });
+    if (sent.push(task) === 3) setTimeout(() => controller.abort(), 0);
     return job;
-  };
+  } };
   await assert.rejects(collectStateKeys({ ...input, automatic:true, remote, signal:controller.signal }), { name:'AbortError' });
-  assert.ok(cancelled.length >= 1);
-  assert.ok(remote.seen.length <= 3);
-  remote.pool.dispose();
+  assert.equal(sent.length, 3);
+  assert.equal(cancelled.size, 3);
+  // The same through the pool: the worker is idle again and nothing waits.
+  const real = workers({ count:1 }), again = new AbortController(), run = real.run.bind(real);
+  real.run = task => { const job = run(task); if (real.seen.length === 2) setTimeout(() => again.abort(), 0); return job; };
+  await assert.rejects(collectStateKeys({ ...input, automatic:true, remote:real, signal:again.signal }), { name:'AbortError' });
+  assert.equal(real.pool.queuedCount, 0);
+  real.pool.dispose();
 });
 
 test('REG-STATE-SCAN-WORKERS: small programs and explicit JavaScript mode use no worker', async () => {

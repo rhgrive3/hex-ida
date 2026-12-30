@@ -661,7 +661,7 @@ export class InvestigationService {
     /** @type {WeakMap<object, number>} */
     this.stateFactIds = new WeakMap();
     this.stateFactCount = 0;
-    /** @type {WeakMap<Uint8Array, Uint8Array|null>} */
+    /** @type {WeakMap<Uint8Array, {reader:AbortSignal|null, tail:Promise<Uint8Array|null>}>} */
     this.codeTails = new WeakMap();
   }
 
@@ -764,12 +764,24 @@ export class InvestigationService {
 
   /** Code behind the 32 MiB projection. Three scans of one file share one read. */
   async #codeTail(input, signal) {
-    if (input.codeBytes.length < MAX_CODE_BYTES) return null;
-    if (this.codeTails.has(input.codeBytes)) return this.codeTails.get(input.codeBytes);
-    const tail = await readCodeTail(this.app, input.textVa, input.codeBytes.length, signal);
-    abortIfNeeded(signal);
-    this.codeTails.set(input.codeBytes, tail);
-    return tail;
+    const { codeBytes } = input;
+    if (codeBytes.length < MAX_CODE_BYTES) return null;
+    for (;;) {
+      let read = this.codeTails.get(codeBytes);
+      if (!read) {
+        // REG-CODE-TAIL-SHARED (tests/state-scan-workers.test.mjs): the scans of
+        // keys and labels start together, and each read the same 6 to 32 MB.
+        const flight = read = { reader:signal, tail:readCodeTail(this.app, input.textVa, codeBytes.length, signal)
+          .then(tail => { if (!signal?.aborted) flight.reader = null; return tail; }) };
+        this.codeTails.set(codeBytes, read);
+      }
+      const forget = () => { if (this.codeTails.get(codeBytes) === read) this.codeTails.delete(codeBytes); };
+      const tail = await read.tail.catch(error => { forget(); if (!read.reader?.aborted) throw error; });
+      abortIfNeeded(signal);
+      if (!read.reader?.aborted) return tail ?? null;
+      // The scan that started the read was cancelled, this one was not.
+      forget();
+    }
   }
 
   #syncPinSnapshot(snapshotId) {
@@ -1473,9 +1485,7 @@ export class InvestigationService {
         const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score', automatic);
         const quantities = quantitiesOf(goal);
         const amounts = quantities.length > 0 || asksForAmount(goal);
-        // Both scans mostly wait for workers, so let them share those. The code
-        // behind the 32 MiB window (REG-STATE-KEY-TAIL) is read once for both.
-        if (amounts && input.codeBytes && /^arm64(?:e)?$/i.test(input.architecture ?? '')) await this.#codeTail(input, options.signal);
+        // Both scans mostly wait for workers, so let them share those.
         const labels = amounts ? this.#stateEvidence(context, options, 'labels', input, automatic) : null;
         labels?.catch(() => {});
         stateKeys = await this.#stateEvidence(context, options, 'keys', input, automatic);
