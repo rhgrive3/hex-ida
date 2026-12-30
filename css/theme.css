@@ -261,21 +261,6 @@
 .product-ui-ready .ui-learn-progress .ui-actions { margin-top: var(--ui-space-4); }
 
 /* ── results ───────────────────────────────────────────────────────────── */
-.product-ui-ready .auto-index .ui-card-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: var(--ui-space-3); }
-.product-ui-ready .auto-index .ui-card-body > .ui-list-row {
-  flex-direction: column-reverse;
-  align-items: flex-start;
-  justify-content: flex-end;
-  gap: 2px;
-  padding: 14px 16px;
-  border: 0;
-  border-radius: var(--ui-radius-md);
-  background: var(--ui-surface-2);
-}
-.product-ui-ready .auto-index .ui-list-row-main { flex: none; }
-.product-ui-ready .auto-index .ui-list-row-title { color: var(--ui-text-muted); font-size: var(--ui-font-sm); font-weight: 500; }
-.product-ui-ready .auto-index .ui-list-row-tail { max-width: 100%; }
-.product-ui-ready .auto-index .ui-list-row-meta { color: var(--ui-text); font-size: 1.25rem; font-weight: 700; text-align: start; }
 .product-ui-ready .ui-reason-list { display: grid; gap: var(--ui-space-2); margin: var(--ui-space-3) 0; padding: 0; list-style: none; }
 .product-ui-ready .ui-reason-list > li { position: relative; margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
 .product-ui-ready .ui-reason-list > li::before { content: ""; position: absolute; left: 4px; top: .62em; width: 7px; height: 7px; border-radius: 2px; background: var(--ui-accent); transform: rotate(45deg); }
@@ -340,15 +325,6 @@
 
 /* Addresses are something to read and copy, not decoration. */
 .product-ui-ready .rows > .row { --code-addr: var(--ui-text-muted); }
-
-/* ── results: the row explains, the button beside it opens the code ───── */
-.product-ui-ready .ui-finding-row { display: flex; align-items: center; background: var(--ui-surface); }
-.product-ui-ready .ui-finding-row > .ui-list-row { flex: 1 1 0; min-width: 0; }
-.product-ui-ready .ui-finding-code { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-right: var(--ui-space-3); }
-@media (max-width: 599px) {
-  .product-ui-ready .ui-finding-code { min-width: 44px; justify-content: center; padding-inline: 0; margin-right: var(--ui-space-2); }
-  .product-ui-ready .ui-finding-code > span { display: none; }
-}
 
 /* ── wide workbench: functions · pseudo-C · assembly ───────────────────── */
 /* Both side columns appear where the space left for the code allows it, not at

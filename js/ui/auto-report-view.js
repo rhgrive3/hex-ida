@@ -79,9 +79,9 @@ export function savedPlace(top) {
 
 export function reportSections(t) {
   return [
-    ['candidates', t('未確認の候補（判定不明）', 'Unverified candidates · Verdict: Unknown')],
+    ['candidates', t('未確認の候補', 'Unverified candidates')],
     ['references', t('参照のある手がかり', 'Referenced leads')],
-    ['secondary', t('参照元が未確認の手がかり（参照元不明）', 'Leads without known references · Source: Unknown')],
+    ['secondary', t('参照元が未確認の手がかり', 'Leads without known references')],
   ];
 }
 
