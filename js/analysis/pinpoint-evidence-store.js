@@ -142,9 +142,7 @@ function reasonFromEvidenceItem(ev) {
 function describeReason(r) {
   const d = r.detail && typeof r.detail === 'object' ? r.detail : {};
   const unnamed = addr => { const at = toBigIntOrNull(addr); return at == null ? undefined : 'sub_' + at.toString(16).toUpperCase(); };
-  try {
-    return reasonText({ ...r, detail:{ ...d, toName:d.toName ?? unnamed(d.to), fromName:d.fromName ?? unnamed(d.from) } });
-  } catch { return ''; }
+  return reasonText({ ...r, detail:{ ...d, toName:d.toName ?? unnamed(d.to), fromName:d.fromName ?? unnamed(d.from) } });
 }
 
 export function extractCandidateReasons(candidate) {
