@@ -783,6 +783,18 @@ export class ProductWorkspace{
     this.app.project=this.project;
     return this.project;
   }
+  // A sheet can outlive a binding, including a switch away and back to the
+  // same file. Bind all asynchronous generation actions to its actual epoch.
+  historyBinding() {
+    const identity=this.identity, revision=this.bindingRevision, seq=this.bindSequence;
+    const info=this.app.store.get('fileInfo'), gen=this.app.backend?.gen;
+    const guard=()=>{
+      if(!identity || this.identity!==identity || revision!==this.bindingRevision || seq!==this.bindSequence ||
+         info!==this.app.store.get('fileInfo') || gen!==this.app.backend?.gen || !this.isBoundForReset())throw staleWorkspaceError();
+    };
+    guard();
+    return {owner:identityKey(identity), guard};
+  }
   isBoundForReset(){
     const liveHash=resolvePrimaryHash(this.app?.backend);
     return Boolean(liveHash && this.identity && identityKey(binaryIdentity(this.app,liveHash))===identityKey(this.identity));
@@ -919,7 +931,7 @@ export class ProductWorkspace{
     return result;
   }
   exportProject(){const project=this.snapshot();if(!project)throw new Error('project-unbound');return exportHexProject(project,cleanName(this.identity?.metadata?.name)+'.hexproj');}
-  async importProject(input){
+  async importProject(input, {beforeApply = null} = {}){
     const liveHash=resolvePrimaryHash(this.app?.backend);
     const liveKey=liveHash?identityKey(binaryIdentity(this.app,liveHash)):'';
     if(!this.identity||!liveHash||identityKey(this.identity)!==liveKey)await this.bind();
@@ -939,6 +951,9 @@ export class ProductWorkspace{
     const project=await importHexProject(input);assertCurrent();
     const match=sameProjectIdentity(project,this.identity);
     if(!match.ok){const error=new Error(match.reason);error.code='HEX_PROJECT_BINARY_MISMATCH';error.detail=match;throw error;}
+    // Named restore may become stale or encounter an unsupported edit while
+    // reading the file. Recheck immediately before the first visible mutation.
+    beforeApply?.();
     // Portable files restore analysis and presentation settings, not the reader's UI language.
     applyWorkspaceProject(this.app,project,{restoreLanguage:false});this.project=project;this.app.project=project;this.autosave({immediate:true});return project;
   }

@@ -56,9 +56,9 @@ const MAX_DEPTH = 8;         // 重ねすぎ（＝DOM の持ちすぎ）を防�
 export class Sheet {
   /**
    * @param {string} title
-   * @param {{ onClose?: (() => void) | null, anchor?: string, dim?: string, size?: string }} [opts]
+   * @param {{ onClose?: (() => void) | null, onPark?: (() => void) | null, anchor?: string, dim?: string, size?: string }} [opts]
    */
-  constructor(title, { onClose, anchor, dim, size } = {}) {
+  constructor(title, { onClose, onPark, anchor, dim, size } = {}) {
     closeMenu();
     // A row hint has served its purpose when its inspector opens. Keep
     // actionable notifications (for example Undo) alive.
@@ -134,6 +134,7 @@ export class Sheet {
     this.root.append(head, this.trail, this.body);
 
     this.onClose = onClose;
+    this.onPark = onPark;
     /* 背景を押したときは 1 枚戻る。全部消えるより迷わない。 */
     this.backdrop.addEventListener('click', () => this.back());
     overlays().append(this.backdrop, this.root);
@@ -242,6 +243,7 @@ export class Sheet {
     this.root.setAttribute('inert', '');
     this.root.setAttribute('aria-hidden', 'true');
     if (openSheet === this) openSheet = null;
+    this.onPark?.();
   }
 
   /** 親として待たせていたものを、また表に出す。 */

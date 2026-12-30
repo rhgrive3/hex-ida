@@ -280,10 +280,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     timer = setTimeout(() => void refresh(), TYPING_DELAY); // clock-ok: debounces the filter field (UI only)
   };
 
-  function setCollapsed(next) {
+  function setCollapsed(next, remember = true) {
     collapsed = !!next;
     root.classList.toggle('is-collapsed', collapsed);
-    if (app.prefs) { app.prefs.functionList = !collapsed; app.saveSettings?.(); }
+    if (remember && app.prefs) { app.prefs.functionList = !collapsed; app.saveSettings?.('functionList'); }
     setLabels();
     if (!collapsed && stale) void refresh();
   }
@@ -375,7 +375,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   return {
     root,
     /** Show the list on screens that show code; `visible` is about the route, CSS decides about room. */
-    setVisible(visible) {
+    setVisible(visible, drawerOpen = false) {
+      // A compact drawer is explicitly opened; a desktop preset must not
+      // hide its rows or overwrite the user's desktop collapse preference.
+      const next = !drawerOpen && app.prefs?.functionList === false;
+      if (visible && collapsed !== next) setCollapsed(next, false);
       // Off the code screens it leaves the page: a hidden list would still be
       // the first list and the first field there for keyboard and scripts.
       if (visible && !mounted) {

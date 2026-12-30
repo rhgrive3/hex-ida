@@ -8,6 +8,7 @@
  * Never persists raw binary bytes or derived analysis caches.
  */
 
+import { folderName, folderFields } from '../project/limits.js';
 import { idbRequest, txDone } from './analysis-cache.js';
 import {
   MAX_COMMENT_LENGTH, MAX_NAME_LENGTH, MAX_TYPE_LENGTH, ProjectFormatError, validatePatchEntries,
@@ -208,7 +209,7 @@ function normalizeBookmarkForStorage(entry) {
   const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
   const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
-  return { addr: addrStr, name, note, tag, createdAt };
+  return { addr: addrStr, name, note, tag, createdAt, ...folderFields(entry.folder) };
 }
 
 function hydrateBookmark(entry) {
@@ -221,7 +222,7 @@ function hydrateBookmark(entry) {
   const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
   const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
-  return { addr, name, note, tag, createdAt };
+  return { addr, name, note, tag, createdAt, ...folderFields(entry.folder) };
 }
 
 function normalizePatchForStorage(entry) {
@@ -827,12 +828,42 @@ export class BookmarkStore {
         ? String(meta.name).trim().slice(0, 120)
         : null,
       note: meta?.note != null ? String(meta.note).slice(0, 500).trim() : '',
+      ...folderFields(meta?.folder),
       tag: meta?.tag != null ? String(meta.tag).slice(0, 40).trim() : '',
       createdAt: (meta?.createdAt != null && meta.createdAt !== '' && Number.isFinite(Number(meta.createdAt))) ? Number(meta.createdAt) : Date.now(),
     };
     this.items.set(k, item);
     this._notify({ type: 'add', addr: big, item: { ...item } });
     return true;
+  }
+
+  moveToFolder(addr, raw) {
+    const item = this.items.get(toAddressDecimalString(addr));
+    const folder = folderName(raw);
+    if (!item || folder === null) return false;
+    if ((item.folder || '') === folder) return true;
+    if (folder) item.folder = folder;
+    else delete item.folder;
+    this._notify({ type: 'update', addr: item.addr, item: { ...item } });
+    return true;
+  }
+
+  renameFolder(from, to) {
+    const source = folderName(from), dest = folderName(to);
+    if (!source || dest === null || source === dest) return 0;
+    const members = [];
+    for (const item of this.items.values()) {
+      if (dest && item.folder === dest) return 0;
+      if (item.folder === source) members.push(item);
+    }
+    if (!members.length) return 0;
+    for (const item of members) {
+      if (dest) item.folder = dest;
+      else delete item.folder;
+    }
+    // One autosave/invalidation for the entire folder, even at the 500-mark cap.
+    this._notify({ type: 'folders', addrs: members.map(item => item.addr) });
+    return members.length;
   }
 
   setNote(addr, { note, tag, name } = {}) {

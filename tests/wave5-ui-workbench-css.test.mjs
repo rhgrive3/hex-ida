@@ -461,12 +461,12 @@ test('V6Workbench [P2]: runDeobfuscationPass counts unique written insnVa for ov
 // 2. js/ui/product-base.js
 // ============================================================================
 
-test('product-base.js [P0]: y token type-edit shortcut is outside if (event.key === "?") and Ctrl+Z/Ctrl+Y unified under !hasOverlay', () => {
+test('product-base.js [P0]: y token type-edit shortcut precedes configurable navigation shortcuts and Ctrl+Z/Ctrl+Y unified under !hasOverlay', () => {
   const yIdx = productBaseSrc.indexOf("if (key === 'y' && !event.shiftKey && target?.closest?.('.tok-fn-link, .tok-addr-link, [data-entity-kind]') && app?.v6)");
-  const qIdx = productBaseSrc.indexOf("if (event.key === '?')");
+  const qIdx = productBaseSrc.indexOf("const navigation = navigationKey(event,");
   assert.ok(yIdx > 0, 'token y shortcut must exist');
-  assert.ok(qIdx > 0, '? shortcut must exist');
-  assert.ok(yIdx < qIdx, 'token y shortcut must appear BEFORE if (event.key === "?") so it is reachable');
+  assert.ok(qIdx > 0, 'product navigation dispatch must exist');
+  assert.ok(yIdx < qIdx, 'token y shortcut must appear before navigation handling so it is reachable');
 
   const undoMatches = productBaseSrc.match(/app\.v6\.undoTypeEdit\(\)/g) || [];
   assert.equal(undoMatches.length, 1, 'undoTypeEdit must be wired once inside the unified !hasOverlay block');

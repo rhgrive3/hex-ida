@@ -937,7 +937,7 @@ async function serializedQuotaBytes(fixtures) {
   assert.equal(parseDeltaJson(JSON.stringify({ ...base, extra: nested })).ok, false);
 }
 
-console.log('delta-session tests: PASS');
+
 
 // #10174: a failed replacement must keep its previous recents entry even
 // when the quota retry evicted a different session before giving up.
@@ -1143,3 +1143,39 @@ for (const stage of ['before-transaction', 'during-transaction']) {
   assert.equal(await dual.save('P1', { delta: { comments: { 16: 'saved-draft' } } }), true);
   assert.equal(dual.getPendingUnsaved('P1'), null, 'IDB save success must clear pending unsaved draft');
 }
+
+// REG-BOOKMARK-FOLDER: folders organize existing user marks; moving or deleting
+// a folder must never remove its members, change notes/tags, or make new marks.
+{
+  const changes = [], bm = new BookmarkStore({ onChange: e => changes.push(e) });
+  const original = { addr: 0x20000000000001n, name: 'Alpha', note: 'memo', tag: 'review', createdAt: 17 };
+  bm.restore([original, { ...original, addr: 2n }, { ...original, addr: 3n }]);
+  assert.equal(bm.moveToFolder(original.addr, ' 予\u5b9a '), true);
+  bm.moveToFolder(2n, '予定');
+  assert.deepEqual(bm.get(original.addr), { ...original, folder: '予定' });
+  assert.equal(bm.moveToFolder(99n, '予定'), false);
+  assert.equal(bm.moveToFolder(2n, 'X'.repeat(65)), false);
+  assert.equal(bm.moveToFolder(2n, 'a\nb'), false);
+  assert.equal(bm.moveToFolder(2n, '\u200b'), false, 'invisible-only name rejected');
+  assert.equal(bm.moveToFolder(2n, '\ud800'), false, 'lone surrogate rejected');
+  assert.equal(bm.moveToFolder(2n, '👩‍🔬'), true, 'valid emoji ZWJ retained');
+  assert.equal(bm.moveToFolder(2n, '予定'), true);
+  const before = changes.length;
+  assert.equal(bm.renameFolder('予定', '実測'), 2);
+  assert.equal(changes.length - before, 1, 'one notification per folder action, not per member');
+  assert.equal(bm.renameFolder('実測', 'X'.repeat(65)), 0);
+  assert.equal(bm.moveToFolder(3n, 'Other'), true);
+  assert.equal(bm.renameFolder('実測', 'Other'), 0, 'never merge folders implicitly');
+  const parsed = parseDeltaJson(serializeDeltaJson({ delta: { bookmarks: bm.list() } }));
+  assert.equal(parsed.ok, true);
+  const fresh = new BookmarkStore(); fresh.restore(parsed.record.delta.bookmarks);
+  assert.deepEqual(fresh.list(), bm.list(), 'delta JSON round trip');
+  assert.equal(fresh.renameFolder('実測', ''), 2, 'deleting folder unfiles members');
+  assert.deepEqual(fresh.get(original.addr), original);
+  assert.equal(fresh.get(3n).folder, 'Other');
+  assert.equal(fresh.count, 3);
+  fresh.restore([{ ...original, folder: { bad: true } }]);
+  assert.deepEqual(fresh.get(original.addr), original, 'invalid imported folder leaves mark intact');
+}
+
+console.log('delta-session tests: PASS');

@@ -1,3 +1,5 @@
+import { navigationKey } from './navigation-keys.js';
+import { createBookmarkFoldersBar } from './bookmark-folders.js';
 import { noFileActions, openFilePicker } from './no-file-actions.js';
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
@@ -2848,6 +2850,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       libraryChip.disabled = !libraryFilterApplicable;
     }
   };
+  let folders = null;
   const setHideLibrary = (next) => {
     if (filterMode !== 'all') return;
     hideLibrary = Boolean(next);
@@ -2860,6 +2863,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const setFilterMode = (next) => {
     if (!VALID_EXPLORER_FILTERS.has(next) || filterMode === next) return;
     filterMode = next;
+    if (folders) folders.root.hidden = next !== 'saved';
     queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
     app.setUiResume?.({ explorerFilter: filterMode });
@@ -2941,6 +2945,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
     syncFilterChips();
     filterBar.append(allChip, savedChip, editedChip, libraryChip, sortSelect);
     controls.append(filterBar);
+    folders = createBookmarkFoldersBar(app, () => { queryOffset = 0; pageLimit = pageSize; pendingVirtualState = null; void update(); });
+    folders.root.hidden = filterMode !== 'saved';
+    controls.append(folders.root);
   }
   // Do not eagerly read file bytes while scrolling the virtual index.
   if (scope === 'data') controls.append(uiButton(text('初期値を見る', 'Show initial values'), {
@@ -3250,7 +3257,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
 
       if (filterMode === 'saved') {
         const ql = q.toLowerCase();
-        const saved = bookmarkListOf(app).filter((bm) => {
+        const marks = bookmarkListOf(app);
+        folders.refresh(marks);
+        const saved = marks.filter((bm) => {
+          if (!folders.matches(bm)) return false;
           const bAddr = safeBigInt(bm?.addr);
           if (bAddr == null) return false;
           const liveName = isFunctionStart(app, bAddr)
@@ -5277,7 +5287,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             assemblyPane.destroy();
             assemblyPane = activeAssemblyPane = null;
           }
-          if (remember && app.prefs) { app.prefs.sideAssembly = shown; app.saveSettings?.(); }
+          if (remember && app.prefs) { app.prefs.sideAssembly = shown; app.saveSettings?.('sideAssembly'); }
         };
         const onLineSelected = (selected, addresses = [selected]) => {
           const asked = askedFromAssembly;
@@ -7033,6 +7043,22 @@ export function openProductSection(app, router, region) {
   return router.navigate('/code/' + address.toString());
 }
 
+function projectHistoryFromProduct(app, router) {
+  if (guardFileLoading(app)) return;
+  const route = router.current, info = app.store.get('fileInfo'), epoch = app.backend?.gen;
+  return import('./project-history.js').then(({ openProjectHistory }) => {
+    // A deliberate navigation cancels the old request; don't interrupt the new screen.
+    if (router.current !== route) return;
+    if (app.store.get('fileInfo') !== info || app.backend?.gen !== epoch) {
+      toast(text('対象のファイルが変わったため、履歴を開きませんでした。', 'The file changed; its history was not opened.'));
+      return;
+    }
+    openProjectHistory(app, text);
+  }).catch(error => {
+    if (router.current === route) toast(formatProjectError(error, i18nLang()));
+  });
+}
+
 function renderAdvanced(app, router) {
   const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced' });
   if (!app.store?.get?.('fileInfo')) {
@@ -7051,6 +7077,7 @@ function renderAdvanced(app, router) {
       { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
     [text('プロジェクト（.hexproj）', 'Project (.hexproj)'), [
+      { icon: 'history', title: text('保存世代と編集履歴', 'Snapshots & edit history'), onClick: file(() => projectHistoryFromProduct(app, router)) },
       { icon: 'export', title: text('プロジェクトを書き出す', 'Export project'), onClick: file(() => exportProjectFromProduct(app)) },
       { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
@@ -8724,7 +8751,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     const visible = !!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function');
     // On a phone the list slides in with the navigation, from any screen.
     const slidIn = document.getElementById('app')?.classList.contains('nt-side-open') === true;
-    functionSidebar.setVisible(visible || (slidIn && !!app.store?.get?.('fileInfo')));
+    functionSidebar.setVisible(visible || (slidIn && !!app.store?.get?.('fileInfo')), slidIn);
     fileMap.setVisible(visible);
     fileMap.markCurrent();
   };
@@ -9411,6 +9438,7 @@ export function installProductUI(app, { beforeStart } = {}) {
         ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
         { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
         { header: text('保存と共有', 'Save and share'), section: true },
+        { icon: menuIcon('history'), label: text('保存世代と編集履歴', 'Snapshots & edit history'), action: () => requireFile(app, () => projectHistoryFromProduct(app, router)) },
         { icon: menuIcon('export'), label: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
         { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
         { icon: menuIcon('report'), label: text('レポートを書き出す（HTML）', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
@@ -9418,6 +9446,12 @@ export function installProductUI(app, { beforeStart } = {}) {
         ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('エクスポート / インポート', 'Export / Import'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
         { header: text('アプリ', 'App'), section: true },
       ] : []),
+      { icon: menuIcon('report'), label: text('エラー・警告一覧', 'Errors and warnings'), action: () => {
+        const current = router.current;
+        void import('./app-diagnostics.js').then(({ showDiagnostics }) => {
+          if (chrome.isConnected && current === router.current) showDiagnostics(app, routeHost);
+        }).catch(() => toast(text('エラー一覧を開けませんでした。', 'Could not open the diagnostics list.')));
+      } },
       { icon: menuIcon('settings'), label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
       { icon: menuIcon('learn'), label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
       { icon: menuIcon('help'), label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
@@ -9557,16 +9591,12 @@ export function installProductUI(app, { beforeStart } = {}) {
       app.v6.openTypeEditPopover({ va: tokAddr, name: tokName, kind: tokEl.getAttribute('data-entity-kind') || 'function' });
       return;
     }
-    if (event.key === '?') {
-      if (interactiveControl) return;
+    const navigation = navigationKey(event, app.prefs?.navigationKeys);
+    if (navigation) {
+      if (interactiveControl || target?.closest?.('[role="textbox"], [role="combobox"], [role="tree"], [role="grid"], [role="slider"], [role="spinbutton"]')) return;
       event.preventDefault();
-      router.navigate('/help');
-      return;
-    }
-    if (key === '/' || (key === 'g' && !event.shiftKey)) {
-      if (interactiveControl) return;
-      event.preventDefault();
-      actions.run('command.focus');
+      if (navigation === 'search') actions.run('command.focus');
+      else router.navigate('/' + navigation);
       return;
     }
     // A pointer click on the Flow/Pseudocode tab leaves that tab focused.

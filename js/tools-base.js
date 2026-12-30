@@ -24,7 +24,7 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
-import { cleanName, MAX_NAME_LENGTH } from './names.js';
+import { cleanName, cleanComment, MAX_NAME_LENGTH } from './names.js';
 import { addrHex } from './format.js';
 import { arm64DisplayOptions, decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -1742,7 +1742,7 @@ export function showRename(app, addr) {
   sheet.body.append(heading(pick('メモ（覚えておきたいこと）', 'Comment')), memo);
   sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
     if (!currentEditor()) return;
-    const nextComment = memo.value.trim();
+    const nextComment = cleanComment(memo.value);
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     if (nextComment !== initialComment) {
       app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
@@ -1813,7 +1813,7 @@ export function showRename(app, addr) {
       try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { recordFallback('tools-base:catch_L1384'); /* ignore */ }
     }
     app.viewer.setSymbols(app.symbols);
-    const nextComment = memo.value.trim();
+    const nextComment = cleanComment(memo.value);
     const commentChanged = nextComment !== initialComment;
     let savedComment = true;
     if (commentChanged) {
@@ -1874,7 +1874,7 @@ export function showComment(app, addr) {
   const memo = textArea(before, 5);
   const save = () => {
     if (!guardEdit()) return;
-    const after = memo.value.trim();
+    const after = cleanComment(memo.value);
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     if (after !== before) {
       app.recordUndo?.({ type: 'comment', addr, before, after });
