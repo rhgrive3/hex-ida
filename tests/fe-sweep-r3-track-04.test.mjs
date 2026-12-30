@@ -2,7 +2,7 @@ import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { showPatchEditor, showNotes, showComment, showRename } from '../js/tools-base.js';
-import { NoteStore } from '../js/names.js';
+import { NoteStore, MAX_COMMENT_LENGTH, MAX_NAME_LENGTH } from '../js/names.js';
 import { closeAllSheets, Sheet, closeTopSheet } from '../js/ui.js';
 import { PatchSet } from '../js/patch.js';
 import { BookmarkStore } from '../js/cache/delta-session.js';
@@ -490,4 +490,93 @@ it('rename receipt sheet ownership duplicate alert after screen leave', () => {
     assert.equal(notes.nameOf(0x2000n),'duplicate label');
     assert.equal(calls.length,0);assert.equal(undo.length,0);assert.equal(survived,undefined);
   } finally {notes.dispose();}
+});
+
+// The persisted comment and its history row must use the same cap and trim order.
+// Use the ordinary note UI callbacks rather than manufacturing history rows.
+for (const mode of ['standalone', 'rename-note', 'rename-apply']) {
+  it('long note history matches persisted text: ' + mode, async () => {
+    const { App } = await import('../js/app.js');
+    const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+    env = installMiniDom();
+    const addr = 1n;
+    const notes = new NoteStore('canonical-comment', [], { memoryOnly: true });
+    const app = Object.assign(Object.create(App.prototype), {
+      notes, _undoStack: [], _redoStack: [], _undoLimit: 20, _editHistorySeq: 0,
+      backend: { gen: 1 }, symbols: { nameAt: () => null, rename() {} },
+      viewer: { setSymbols() {}, invalidate() {} }, updateChrome() {}, syncSymbolsStore() {},
+    });
+    const prefix = ' ' + 'あ'.repeat(MAX_COMMENT_LENGTH - 3) + '  ';
+    const expected = prefix.trim();
+    assert.equal(prefix.length, MAX_COMMENT_LENGTH);
+    function save(input, action = mode) {
+      if (action === 'standalone') showComment(app, addr);
+      else showRename(app, addr);
+      const sheet = env.overlays.querySelector('.sheet');
+      sheet.querySelector('textarea').value = input;
+      if (action === 'rename-apply') sheet.querySelector('input').value = 'ordinary label';
+      sheet.querySelectorAll('button').find(b => b.textContent === ({
+        standalone: '保存', 'rename-note': 'メモを保存', 'rename-apply': '決定',
+      })[action]).click();
+      closeAllSheets();
+    }
+    try {
+      notes.setComment(addr, 'original note');
+      save(prefix + 'truncated tail');
+      assert.equal(notes.comment(addr), expected);
+      assert.equal(app._undoStack.find(e => e.type === 'comment')?.after, expected);
+      const count = app._undoStack.length;
+      // A different tail discarded by storage must not add a phantom edit.
+      save(prefix + 'other discarded tail');
+      assert.equal(app._undoStack.length, count);
+      save('latest note', 'standalone');
+      const history = captureEditHistory(app);
+      // Independently changed text is still a conflict, never silently undone.
+      notes.setComment(addr, 'external note');
+      assert.throws(() => undoThrough(app, history, history.length, () => {}), { code:'HEX_UNDO_CONFLICT' });
+      assert.equal(notes.comment(addr), 'external note');
+      assert.equal(app._undoStack.length, history.length);
+      notes.setComment(addr, 'latest note');
+      assert.equal(undoThrough(app, history, history.length, () => {}), history.length);
+      assert.equal(notes.comment(addr), 'original note');
+      assert.equal(app._undoStack.length, 0);
+      assert.ok(app.redoEdit());
+      assert.equal(notes.comment(addr), expected);
+    } finally { notes.dispose(); }
+  });
+}
+
+it('ordinary label history records the accepted name and rejects overlong labels', async () => {
+  const { App } = await import('../js/app.js');
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  env = installMiniDom();
+  const addr = 1n, notes = new NoteStore('canonical-name', [], { memoryOnly: true });
+  const app = Object.assign(Object.create(App.prototype), {
+    notes, _undoStack: [], _redoStack: [], _undoLimit: 20, _editHistorySeq: 0,
+    backend: { gen: 1 }, symbols: { nameAt: () => null, rename() {} },
+    viewer: { setSymbols() {}, invalidate() {} }, updateChrome() {}, syncSymbolsStore() {},
+  });
+  try {
+    notes.setName(addr, 'original label');
+    showRename(app, addr);
+    const sheet = env.overlays.querySelector('.sheet');
+    const input = sheet.querySelector('input');
+    const save = sheet.querySelectorAll('button').find(b => b.textContent === '決定');
+    const label = 'あ'.repeat(MAX_NAME_LENGTH);
+    input.value = label + 'x';
+    save.click();
+    assert.equal(notes.nameOf(addr), 'original label');
+    assert.equal(app._undoStack.length, 0);
+    assert.equal(input.getAttribute('aria-invalid'), 'true');
+    input.value = ' ' + label + ' ';
+    save.click();
+    assert.equal(notes.nameOf(addr), label);
+    assert.equal(app._undoStack.length, 1);
+    assert.equal(app._undoStack[0].after, label);
+    const history = captureEditHistory(app);
+    assert.equal(undoThrough(app, history, 1, () => {}), 1);
+    assert.equal(notes.nameOf(addr), 'original label');
+    assert.ok(app.redoEdit());
+    assert.equal(notes.nameOf(addr), label);
+  } finally { notes.dispose(); }
 });
