@@ -1127,3 +1127,147 @@ for (const section of [true,false]) test('REG-T3-UNMAPPED-BSS: read from VA 182 
     assert.equal((await read(182n,6)).complete,true);
   } finally { client.close(); }
 });
+
+test('REG-T3-ACK-ORDER: registration delivery permutations with both worker transports', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const { ProductNodeWorker } = await import('../tools/validation/public-benchmark/node-worker.mjs');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const file = new File([universal(...[92,91].map(value => machoBytes(new Uint8Array(65536).fill(value))))],'ack-order');
+  const backend = new Backend();
+  const legacy = backend.legacyWorker = new ProductNodeWorker(new URL('../js/worker.js',import.meta.url));
+  const platform = backend.platformWorker = new ProductNodeWorker(new URL('../js/platform/worker.js',import.meta.url),{ type:'module' });
+  const regions = offset => [backend.legacyInfo,backend.platformInfo].map(info => ({
+    ...info.slices[0].regions[0], vmAddr:0n, size:65536n, fileOffset:offset,
+  }));
+  // Neither _callTo nor a worker handler is replaced. Hold only the
+  // terminal message after the worker has processed the request.
+  function hold(worker) {
+    const deliver = worker.onmessage;
+    return new Promise(resolve => {
+      worker.onmessage = event => {
+        if (!['ok','err'].includes(event.data.t)) return deliver(event);
+        worker.onmessage = deliver;
+        resolve({ ...event.data, release:() => deliver(event) });
+      };
+    });
+  }
+  async function stage() {
+    const held = Promise.all([hold(legacy),hold(platform)]);
+    const done = Promise.allSettled([backend.open(file)]);
+    const [reply,peer] = await held;
+    assert.equal(reply.t,'ok');
+    assert.equal(peer.t,'ok');
+    peer.release();
+    return { reply, done, epoch:backend.transportEpoch };
+  }
+  async function commit(open) {
+    open.reply.release();
+    assert.equal((await open.done)[0].status,'fulfilled');
+  }
+  const read = ahead => backend.readAt(0n,ahead ? 65536 : 256,false,{ readAhead:ahead });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  // L/P identify legacy/platform. Each digit is an issued generation.
+  // The failures column names the route which rejects that generation.
+  const orders = [
+    ['older success before commit', '--', 'P1 L2 P2 L1 commit'],
+    ['older success after commit', '--', 'P1 P2 L2 commit L1 L1'],
+    ['three generations across commit', 'LP-', 'L3 P3 P1 commit L2 L1 P2'],
+    ['latest legacy failure', '-L', 'P1 L2 commit P2 L1'],
+    ['latest platform failure', '-P', 'L1 P2 commit L2 P1'],
+    ['late success after rollback', '--', 'P1 L2 rollback P2 L1'],
+    ['rollback then reuse before old success', '--', 'P1 P2 reuse L2 L1'],
+    ['rollback then reuse before old failure', 'LP-', 'L2 P1 reuse L1 P2 P3 L3'],
+    ['supersession', '--', 'L1 P2 supersede P1 L2'],
+    ['dispose while opening', '--', 'P1 L2 dispose L1 P2'],
+  ];
+  try {
+    for (const [name,failures,order] of orders) await t.test(name, async () => {
+      await backend.open(file);
+      await backend.registerRegions(regions(0x18000n));
+      const open = await stage();
+      const replies = new Map(), jobs = [], sent = new Set();
+      for (let i = 1; i <= failures.length; ++i) {
+        const remap = regions(i === failures.length ? 0x4000n : 0x18000n);
+        // A null entry fails legacy before application. An invalid size
+        // fails platform's staged index before it replaces the old map.
+        if (failures[i-1] === 'L') remap.unshift(null);
+        if (failures[i-1] === 'P') remap.push({ id:'invalid', vmAddr:1n, size:'invalid', fileOffset:0n });
+        const held = Promise.all([hold(legacy),hold(platform)]);
+        jobs.push(Promise.allSettled([backend.registerRegions(remap)]));
+        const [l,p] = await held;
+        for (const [route,reply] of [['L',l],['P',p]]) {
+          assert.equal(reply.t,failures[i-1] === route ? 'err' : 'ok');
+          replies.set(route+i,reply);
+        }
+      }
+      const map = backend._resolveRegionState();
+      let abandoned = false, replacement = null, leaked = [], retired;
+      const highest = { L:0, P:0 };
+      for (const action of order.split(' ')) {
+        if (action === 'commit') await commit(open);
+        else if (replies.has(action)) {
+          const reply = replies.get(action);
+          reply.release();
+          sent.add(action);
+          if (!abandoned && reply.t === 'ok') highest[action[0]] = Math.max(highest[action[0]],Number(action[1]));
+        } else {
+          abandoned = true;
+          retired = new Map(map.confirmed);
+          if (action === 'dispose') backend.dispose();
+          else if (action === 'supersede') replacement = await stage();
+          else assert.equal(backend.cancel(open.reply.id),true);
+          assert.equal((await open.done)[0].status,'rejected');
+          leaked = [...replies.values()].filter(r => backend.pending.has(r.id)).map(r => r.id);
+          if (action === 'reuse') {
+            replacement = await stage();
+            assert.equal(replacement.epoch,open.epoch);
+          }
+          if (replacement) await backend.registerRegions(regions(0x18000n));
+        }
+        await tick();
+        if (abandoned) {
+          assert.equal(map.pending,0,'abandoned registrations settle without a reply');
+          assert.deepEqual(map.confirmed,retired,'late replies cannot update the retired state');
+          if (!backend.disposed) {
+            const live = backend._resolveRegionState();
+            assert.notEqual(live,map);
+            assert.equal(live.pending,0);
+            assert.equal(live.generation,1);
+            assert.equal(live.confirmed.get('legacy'),1);
+            assert.equal(live.confirmed.get('platform'),1);
+          }
+          continue;
+        }
+        const waiting = jobs.filter((_,i) => !sent.has('L'+(i+1)) || !sent.has('P'+(i+1))).length;
+        assert.equal(map.pending,waiting,action);
+        assert.equal(backend._resolveRegionState(),map);
+        for (const [key,route] of [['L','legacy'],['P','platform']]) {
+          assert.equal(map.confirmed.get(route) ?? 0,highest[key],action+' '+route);
+          // Exercise both routes through normal readAt dispatch.
+          backend.formatId = key === 'L' ? 'macho' : 'elf';
+          for (const ahead of [false,true]) {
+            if (waiting || highest[key] !== failures.length) await assert.rejects(read(ahead),{ name:'StaleRequestError' });
+            else assert.equal((await read(ahead)).bytes[104],92);
+          }
+          backend.formatId = 'macho';
+        }
+      }
+      if (replacement) await commit(replacement);
+      assert.deepEqual(leaked,[],'retire abandoned IDs before any late reply or epoch reuse');
+      for (const [i,job] of jobs.entries()) {
+        const [result] = await job;
+        if (abandoned) assert.equal(result.reason?.name,'StaleRequestError');
+        else assert.equal(result.status,failures[i] === '-' ? 'fulfilled' : 'rejected');
+      }
+      assert.equal(map.pending,0);
+      assert.equal(backend.pending.size,0);
+      if (abandoned && !backend.disposed) {
+        assert.notEqual(backend._resolveRegionState(),map);
+        for (const ahead of [false,true]) assert.equal((await read(ahead)).bytes[104],91);
+      }
+    });
+  } finally {
+    backend.dispose();
+    await Promise.all([legacy.terminate(),platform.terminate()]);
+  }
+});

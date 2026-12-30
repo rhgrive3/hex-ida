@@ -663,6 +663,18 @@ export class Backend {
   }
 
   _cancelTransport(epoch, openOutcome = null) {
+    // REG-T3-ACK-ORDER (tests/macho-large-image-metadata.test.mjs):
+    // B and C can both use epoch 2. Retire B's deliveries before rollback
+    // returns, even if C has already superseded B as the active opening.
+    const staged = this._stagedRegionState;
+    if (openOutcome === 'rollback' && staged?.epoch === epoch) {
+      this._stagedRegionState = null;
+      for (const [id, pending] of this.pending) {
+        if (pending.regionOpening !== staged.opening) continue;
+        this.pending.delete(id);
+        pending.reject(new StaleRequestError());
+      }
+    }
     this._indexPaused = false;
     for (const worker of [this._legacyWorker, this._platformWorker]) {
       if (!worker) continue;
@@ -1049,6 +1061,7 @@ export class Backend {
     // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
     // platform can apply 0x4000 while legacy still maps 0x18000. A
     // successful peer or an older acknowledgement cannot certify legacy.
+    const opening = this._opening;
     const map = this._resolveRegionState(true);
     const generation = ++map.generation;
     map.pending++;
@@ -1058,15 +1071,21 @@ export class Backend {
       const jobs = routes.map(async route => {
         // REG-T3-LATE-REGISTRATION (tests/macho-large-image-metadata.test.mjs):
         // tie a delayed acknowledgement of byte 92 to this exact attempt.
-        const delivery = this._callTo(route, 'setRegions', { regions });
-        if (this._opening && delivery && 'requestId' in delivery) {
+        const delivery = this._callTo(route, 'setRegions', { regions }, null, null, { opening });
+        if (opening && delivery && 'requestId' in delivery) {
           const pending = this.pending.get(delivery.requestId);
-          if (pending) pending.regionOpening = this._opening;
+          if (pending) pending.regionOpening = opening;
         }
         await delivery;
-        map.confirmed.set(route, generation);
+        // REG-T3-ACK-ORDER (tests/macho-large-image-metadata.test.mjs):
+        // legacy #1 can arrive after #2 already confirmed 0x4000. Only
+        // advance the live route, never overwrite #2 or certify a retry.
+        if (!this.disposed && this._resolveRegionState() === map && (map.confirmed.get(route) ?? 0) < generation) {
+          map.confirmed.set(route, generation);
+        }
       });
       const results = await Promise.allSettled(jobs);
+      if (this.disposed || this._resolveRegionState() !== map) throw new StaleRequestError();
       for (const result of results) if (result.status === 'rejected') throw result.reason;
       return { ok: true };
     } finally {
@@ -2583,7 +2602,9 @@ export class Backend {
     this.pending.clear();
     for (const pending of allPending) {
       try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
-      pending.reject(failure);
+      // REG-T3-ACK-ORDER (tests/macho-large-image-metadata.test.mjs):
+      // disposing B with legacy #1 held also retires its registration.
+      pending.reject(pending.regionOpening ? new StaleRequestError() : failure);
     }
     if (this._scanPool) {
       try { this._scanPool.dispose(); } catch { recordFallback('backend:catch_L2127'); /* best effort */ }
