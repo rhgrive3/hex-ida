@@ -1273,7 +1273,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen-body :is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading):is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading) { padding-inline: 16px; }
   .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title.ui-card-title, .app .ui-mission .ui-quickstart-heading.ui-quickstart-heading { font-size: 12px; font-weight: 600; color: var(--nt-label-2); }
   .app .ui-screen-body .ui-list, .app .ui-goal-suggestions { border-radius: 0; box-shadow: none; }
-  .app .ui-screen[data-screen="results"] .ui-stack > .ui-partial-note { padding-inline: 16px; }
+  .app .ui-screen:is([data-screen="results"], [data-screen="function"]) .ui-stack > .ui-partial-note { padding-inline: 16px; }
   .app .ui-screen-body .ui-list > .ui-list-row, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-setting-row, .app .ui-mission-step, .app .ui-faq-item > summary { padding-inline: 16px; }
   .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-mission-label { font-size: 14px; }
   .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form { box-sizing: border-box; width: 100%; margin: 0; padding: 10px 16px 6px; } .app .ui-goal-form.ui-goal-form > .ui-icon { left: 26px; } .app .ui-goal-form :is(.ui-command-input, .ui-primary-action) { height: 36px; min-height: 36px; font-size: 14px; } .app .ui-goal-form .ui-command-input.ui-command-input { font-size: 16px; padding-left: 34px; }
