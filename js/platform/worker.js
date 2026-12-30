@@ -172,6 +172,27 @@ function cancellationMatches(msg, entry) {
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.t !== 'string') return;
+  // REG-OPEN-ACK (tests/audit-9993-legacy-worker.test.mjs): after
+  // adopting byte 55, a peer can still fail its commit. Keep byte 11
+  // and its epoch recoverable until both exact requests acknowledge.
+  if (msg.t === 'releaseOpen') {
+    if (stagedOpen?.confirmed && stagedOpen.id === msg.openRequestId && stagedOpen.epoch === msg.epoch) {
+      stagedOpen.previous.source?.clear?.();
+      stagedOpen = null;
+    }
+    return;
+  }
+  if (msg.t === 'cancel' && msg.openOutcome === 'commit' && msg.openRequestId != null) {
+    const { id, epoch, openRequestId } = msg;
+    if (epoch !== currentEpoch || stagedOpen?.epoch !== epoch || stagedOpen.id !== openRequestId) {
+      post({ t:'err', id, epoch, error:'Staged open no longer belongs to this request.' });
+      return;
+    }
+    committedEpoch = epoch;
+    stagedOpen.confirmed = true;
+    post({ t:'ok', id, epoch, result:{ openRequestId } });
+    return;
+  }
   if (msg.t === 'cancel') {
     // A paired open can fail in the other worker *after* this one replied.
     // Do not release the previous source until the backend adopts this file.
@@ -182,6 +203,7 @@ self.onmessage = async (event) => {
           stagedOpen.previous.source?.clear?.();
         } else {
           source?.clear?.();
+          committedEpoch = stagedOpen.previousEpoch;
           restoreOpen(stagedOpen.previous);
         }
         stagedOpen = null;
@@ -494,7 +516,7 @@ async function openFile(msg, signal) {
       candidateDescriptor.platform.selectedSliceIndex = selectedSliceIndex;
       candidateDescriptor.platform.selectedSliceParseReused = true;
     }
-    if (msg.transactional) stagedOpen = { epoch: msg.epoch, previous };
+    if (msg.transactional) stagedOpen = { id:msg.id, epoch:msg.epoch, previous, previousEpoch:committedEpoch, confirmed:false };
     else previous.source?.clear?.();
     return candidateDescriptor;
   } catch (error) {

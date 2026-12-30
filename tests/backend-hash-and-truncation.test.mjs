@@ -13,6 +13,7 @@ class MockWorker {
   }
   postMessage(message) {
     this.sent.push(message);
+    if (message.openOutcome === 'commit') this.reply(message, { openRequestId:message.openRequestId });
   }
   terminate() {
     this.terminated = true;

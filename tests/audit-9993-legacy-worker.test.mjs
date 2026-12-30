@@ -333,9 +333,11 @@ test('a rejected paired open restores both real workers, including replies alrea
     const backend = new Backend();
     const first = elf(11), middle = elf(22), last = cancel ? elf(33) : file('');
     const ready = Promise.withResolvers();
+    let rejectCommit = null;
     let heldId, heldReply;
     const legacy = {
       postMessage(data) {
+        if (rejectCommit === 'legacy' && data.openOutcome === 'commit') throw new Error('legacy commit failed');
         if (data.t === 'open' && data.file === middle) heldId = data.id;
         void send(data);
       },
@@ -349,6 +351,7 @@ test('a rejected paired open restores both real workers, including replies alrea
     } });
     const platform = {
       postMessage(data) {
+        if (rejectCommit === 'platform' && data.openOutcome === 'commit') throw new Error('platform commit failed');
         void scope.onmessage({ data });
         if (cancel && data.t === 'open' && data.file === last) backend.cancel(data.id);
       },
@@ -372,6 +375,18 @@ test('a rejected paired open restores both real workers, including replies alrea
       const reply = await backend._callTo(name, 'chunk', { regionId: info.raw.id, chunk: 0 });
       assert.equal(reply.bytes[64], 11, name + ' must restore the original bytes');
     }
+    // REG-OPEN-ACK: a successful peer must still be able to restore
+    // the accepted 0x0b byte when the other commit cannot be sent.
+    for (rejectCommit of ['platform', 'legacy']) {
+      await assert.rejects(backend.open(elf(55)), /commit failed/);
+      assert.equal(backend.file, first);
+      assert.equal(backend.transportEpoch, epoch);
+      for (const name of ['legacy', 'platform']) {
+        const restored = await backend._callTo(name, 'chunk', { regionId:info.raw.id, chunk:0 });
+        assert.equal(restored.bytes[64], 11);
+      }
+    }
+    rejectCommit = null;
     const replacement = elf(44);
     await backend.open(replacement);
     assert.equal(backend.file, replacement);

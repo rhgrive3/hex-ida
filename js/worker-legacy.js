@@ -102,18 +102,41 @@ self.onmessage = async (e) => {
     if (msg.epoch === currentEpoch) setBackendIndexPaused(msg.paused === true);
     return;
   }
+  // REG-OPEN-ACK (tests/audit-9993-legacy-worker.test.mjs): after
+  // adopting byte 55, a peer can still fail its commit. Keep byte 11
+  // and its epoch recoverable until both exact requests acknowledge.
+  if (msg.t === 'releaseOpen') {
+    if (stagedOpen?.confirmed && stagedOpen.id === msg.openRequestId && stagedOpen.epoch === msg.epoch) {
+      stagedOpen = null;
+    }
+    return;
+  }
+  if (msg.t === 'cancel' && msg.openOutcome === 'commit' && msg.openRequestId != null) {
+    const { id, epoch, openRequestId } = msg;
+    if (epoch !== currentEpoch || stagedOpen?.epoch !== epoch || stagedOpen.id !== openRequestId) {
+      post({ t:'err', id, epoch, error:'Staged open no longer belongs to this request.' });
+      return;
+    }
+    committedEpoch = epoch;
+    stagedOpen.confirmed = true;
+    post({ t:'ok', id, epoch, result:{ openRequestId } });
+    return;
+  }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
     if (msg.requestId == null && msg.epoch === currentEpoch) setBackendIndexPaused(false);
     else globalThis.HexScanCore?.wakeIndex?.();
     // REG-OPEN-PARTICIPANT (tests/capstone-lazy-load.test.mjs): cancel
     // can cross the open reply. Restore the prior epoch only for the
     // staged request itself, never for a different RPC in the same epoch.
-    const cancelStaged = msg.requestId != null && msg.requestId === stagedOpen?.id && msg.epoch === stagedOpen.epoch;
+    const cancelStaged = !stagedOpen?.confirmed && msg.requestId != null && msg.requestId === stagedOpen?.id && msg.epoch === stagedOpen.epoch;
     const outcome = cancelStaged ? 'rollback' : msg.openOutcome;
     if (outcome === 'rollback' || outcome === 'commit') {
       if (stagedOpen && msg.epoch === stagedOpen.epoch) {
         if (outcome === 'commit') committedEpoch = msg.epoch;
-        else restoreOpen(stagedOpen.previous);
+        else {
+          committedEpoch = stagedOpen.previousEpoch;
+          restoreOpen(stagedOpen.previous);
+        }
         stagedOpen = null;
       }
       if (outcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
@@ -147,6 +170,13 @@ self.onmessage = async (e) => {
       if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: 'Stale analysis request.' });
       else post({ t: 'fatal', error: 'Stale analysis request.' });
       return;
+    }
+    // REG-LATE-OPEN-CANCEL (tests/capstone-lazy-load.test.mjs): resolve
+    // epoch 2 before epoch 3 reads its 16 bytes. A late cancel for 2
+    // must never restore the 9-byte file over the active read.
+    if (stagedOpen) {
+      if (!stagedOpen.confirmed) restoreOpen(stagedOpen.previous);
+      stagedOpen = null;
     }
     setBackendIndexPaused(false);
     currentEpoch = reqEpoch;
@@ -671,10 +701,14 @@ async function openFile(f, request = null) {
   for (const s of out.slices) registerRegions(s.regions);
   slices = out.slices;
 
-    if (request?.id != null && cancelledRequests.has(requestKey(request.epoch, request.id))) {
+    // REG-LATE-OPEN-CANCEL (tests/capstone-lazy-load.test.mjs): if 3
+    // arrived before 2 finished reading, 2 cannot stage a new snapshot.
+    // Standalone opens still commit in queue order (audit-9993-legacy-worker).
+    const superseded = request?.transactional && (request.epoch !== currentEpoch || request.id !== latestOpen?.id);
+    if (superseded || (request?.id != null && cancelledRequests.has(requestKey(request.epoch, request.id)))) {
       throw new Error('Analysis request cancelled.');
     }
-    if (request?.transactional) stagedOpen = { id: request.id, epoch: request.epoch, previous };
+    if (request?.transactional) stagedOpen = { id: request.id, epoch: request.epoch, previous, previousEpoch:committedEpoch, confirmed:false };
     return out;
   } catch (error) {
     restoreOpen(previous);

@@ -191,7 +191,11 @@ export class CodeViewer {
       // the page index converts an empty result into a generic marker.
       disassembleAt:async (address, options) => {
         const result = await this.backend.disassembleAt(address, options);
-        if (result?.error) throw new Error(result.error.message || String(result.error));
+        if (result?.error) {
+          const error = new Error(result.error.message || String(result.error));
+          if (result.found === false) error.code = 'UNMAPPED_ADDRESS';
+          throw error;
+        }
         return result;
       },
       onPublish:() => this._variablePublished(),
@@ -1086,14 +1090,18 @@ export class CodeViewer {
     if (!page || page.status !== 'ok') return;
     const generation = this.variableNavigation;
     this.variableIndex.ensurePage(page.nextAddress, { priority:'current', protect:false }).catch(error => {
-      if (generation === this.variableNavigation) this._reportBoundaryError(page.nextAddress, error);
+      if (generation === this.variableNavigation) this._reportBoundaryError('forward', page.nextAddress, error);
     });
   }
 
-  _reportBoundaryError(address, error) {
+  _reportBoundaryError(direction, address, error) {
     if (this.disposed || !this.isVariableAsm() || isAbort(error) || error?.stale) return;
     const status = error?.message || String(error);
-    if (this.onVariableBoundaryNotice) this.onVariableBoundaryNotice({ address, status });
+    // REG-BOUNDARY-NOTICE (tests/phase5/viewer/viewer-variable.test.mjs):
+    // a failed next page must identify forward IO, not a previous boundary.
+    if (this.onVariableBoundaryNotice) this.onVariableBoundaryNotice({
+      address:error?.decodeAddress ?? address, direction, status, cause:error?.cause ?? error,
+    });
     else console.warn('[viewer] disassembly failed', status);
   }
 
@@ -1139,18 +1147,20 @@ export class CodeViewer {
         const navGen = this.variableNavigation;
         const region = this.region;
         const controller = this._beginVariableNavigation('superseded-previous-boundary');
+        let readAddress = first.address;
         this.variableIndex.previousBoundary(first.address, { signal: controller.signal }).then(async (result) => {
           if (navGen !== this.variableNavigation || controller.signal.aborted || this.disposed || this.region !== region || !this.isVariableAsm()) return;
           if (result.status !== 'proven') {
             if (this.topRow() > 0) this.goToRow(0, 'top');
             if (typeof this.onVariableBoundaryNotice === 'function') {
-              this.onVariableBoundaryNotice({ address: first.address, status: result.status });
+              this.onVariableBoundaryNotice({ address:first.address, status:result.status, direction:'backward' });
             } else if (!this.variableRows.length) {
               this.variableError = { address: first.address, status: result.status, bytes: null };
               this.invalidate();
             }
             return;
           }
+          readAddress = result.address;
           await this.variableIndex.ensurePage(result.address, { priority:'current', protect:false, signal: controller.signal });
           if (navGen !== this.variableNavigation || controller.signal.aborted || this.disposed || this.region !== region || !this.isVariableAsm()) return;
           const prevFirstRow = findVariableRow(this.variableRows, first.address);
@@ -1160,7 +1170,7 @@ export class CodeViewer {
             this._goToKnownVariableAddress(result.address, 'top');
           }
         }).catch(error => {
-          if (navGen === this.variableNavigation && !controller.signal.aborted) this._reportBoundaryError(first.address, error);
+          if (navGen === this.variableNavigation && !controller.signal.aborted) this._reportBoundaryError('backward', readAddress, error);
         });
         return;
       }
@@ -1573,7 +1583,7 @@ export class CodeViewer {
     let chunkIdx=-1,entry=null,asmEntry=null;
     for(let r=startRow,i=0;r<endRow;r++,i++){
       const el=this.pool[i],c=big?Number(r/BigInt(CHUNK_ROWS)):Math.floor(r/CHUNK_ROWS);
-      if(c!==chunkIdx){chunkIdx=c;entry=this.backend.peek(this.region.id,c,false);asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;if(!entry||(wantAsm&&!asmEntry))this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});}
+      if(c!==chunkIdx){chunkIdx=c;entry=this.backend.peek(this.region.id,c,false);asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;if(!entry||(wantAsm&&!asmEntry&&!entry.error))this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});}
       const words = this.wordsPerLine || 1;
       const col = words === 1 ? 0 : big ? Number(r % BigInt(words)) : r % words;
       if (el._col !== col && el.dataset) { el._col = col; el.dataset.col = String(col); }

@@ -375,6 +375,7 @@ export class Backend {
     this.analysisEpoch = 0;
     this.transportEpoch = 0;
     this._opening = null;
+    this._fileSession = 0;
     this._scanEpoch = 0;
     this.pending = new Map();
     this.memoryProfile = ipadMemoryProfile(options.navigator);
@@ -462,10 +463,7 @@ export class Backend {
     if (worker === previous) return;
     // A caller-supplied port can be reused after replacement. Retire our own
     // workers, but detach borrowed ones without terminating them.
-    if (previous) {
-      if (this._opening) this._cancelWorker(previous, this.transportEpoch, 'rollback');
-      this._disposeWorker(name, this._createdWorkers.has(previous));
-    }
+    if (previous) this._disposeWorker(name);
     if (name === 'legacy') this._legacyWorker = worker;
     else this._platformWorker = worker;
     if (worker) {
@@ -521,19 +519,37 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
-  _disposeWorker(workerName, terminate = true) {
+  _disposeWorker(workerName) {
     const worker = workerName === 'legacy' ? this._legacyWorker : workerName === 'platform' ? this._platformWorker : null;
     if (!worker) return;
+    const opening = this._opening;
+    if (opening?.participants.get(workerName)?.worker === worker) {
+      // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): replacement
+      // after the platform reply invalidates the whole paired attempt.
+      opening.failure = workerFailureError(workerName, null, 'Open participant disconnected.');
+      this._cancelWorker(worker, this.transportEpoch, 'rollback');
+      this._rejectOpenPending(opening, opening.failure);
+    }
     worker.onmessage = null;
     worker.onerror = null;
     worker.onmessageerror = null;
-    if (terminate) {
+    // REG-PORT-OWNER (tests/audit-9993-backend.test.mjs): messageerror
+    // retires local jobs, but a borrowed worker still belongs to its caller.
+    if (this._createdWorkers.has(worker)) {
       try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
     }
     if (workerName === 'legacy') this._legacyWorker = null;
     else if (workerName === 'platform') {
       this._platformWorker = null;
       this._resetPlatformPurge();
+    }
+  }
+
+  _rejectOpenPending(opening, error) {
+    for (const [id, pending] of this.pending) {
+      if (pending.opening !== opening) continue;
+      this.pending.delete(id);
+      pending.reject(error);
     }
   }
 
@@ -620,9 +636,12 @@ export class Backend {
     const promise = new Promise((resolve, reject) => {
       const indexing = workerName === 'legacy' && t === 'scanProgram' && payload.analysisPriority === 'background';
       const isPlatformPurge = workerName === 'platform' && t === 'cleanupMemory';
-      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, isPlatformPurge });
+      const opening = options?.opening;
+      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, isPlatformPurge, opening });
       try {
-        this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
+        const worker = this._worker(workerName);
+        if (opening && t === 'open') opening.participants.set(workerName, { worker, id });
+        worker.postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -674,26 +693,43 @@ export class Backend {
     catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
   }
 
-  _cancelTransport(epoch, openOutcome = null) {
+  _cancelTransport(epoch, openOutcome = null, opening = null) {
     this._indexPaused = false;
-    this._cancelWorker(this._legacyWorker, epoch, openOutcome);
-    this._cancelWorker(this._platformWorker, epoch, openOutcome);
+    for (const [name, worker] of [['legacy', this._legacyWorker], ['platform', this._platformWorker]]) {
+      const participant = opening?.participants.get(name);
+      if (!participant || participant.worker === worker) this._cancelWorker(worker, epoch, openOutcome);
+    }
   }
 
-  advanceEpoch(commitOpen = false, { legacy = true, platform = true } = {}) {
+  async _confirmOpen(opening, name, required) {
+    if (opening !== this._opening) throw new StaleRequestError();
+    const participant = opening.participants.get(name);
+    if (!required) {
+      if (participant) this._cancelWorker(participant.worker, this.transportEpoch, 'rollback');
+      return;
+    }
+    // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): a replacement
+    // port never staged this descriptor. A successful send alone cannot
+    // confirm adoption, and a failed peer must still be able to roll back.
+    const worker = name === 'legacy' ? this._legacyWorker : this._platformWorker;
+    if (!participant || participant.worker !== worker || opening.failure) throw opening.failure || new StaleRequestError();
+    const openRequestId = participant.id;
+    const request = this._callTo(name, 'cancel', { openOutcome:'commit', openRequestId }, null, null,
+      { opening, trackLastRequest:false });
+    const timer = setTimeout(() => request.cancel(), 10000); // clock-ok: bound a missing worker acknowledgement
+    try {
+      const result = await request;
+      if (result?.openRequestId !== openRequestId) throw new Error('Wrong open commit acknowledgement.');
+      participant.confirmed = true;
+    } finally { clearTimeout(timer); }
+  }
+
+  advanceEpoch() {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
-    // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): CAFEBABE
-    // can finish legacy parsing before platform identifies a Java class.
-    // A request cancel cannot settle a completed open. Commit only the
-    // workers that will serve the file, including after setRegions fails.
-    if (commitOpen) {
-      this._indexPaused = false;
-      this._cancelWorker(this._legacyWorker, this.transportEpoch, legacy ? 'commit' : 'rollback');
-      this._cancelWorker(this._platformWorker, this.transportEpoch, platform ? 'commit' : 'rollback');
-    } else this._cancelTransport(this.transportEpoch);
+    this._cancelTransport(this.transportEpoch);
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     this._scanPool?.cancelEpoch(previousScanEpoch);
@@ -720,13 +756,14 @@ export class Backend {
       const error = new Error('Backend has been disposed.'); error.code = 'BACKEND_DISPOSED';
       throw error;
     }
+    this._fileSession++;
     const previousTransportEpoch = this.transportEpoch;
     // A queued or half-open file is never a rollback target. A unique attempt
     // also distinguishes delayed header reads after an epoch number is reused.
     const superseded = this._opening;
     superseded?.header?.abort(new StaleRequestError());
     superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
-    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity: null, header:null };
+    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity:null, header:null, participants:new Map(), failure:null };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
     this._resetPlatformPurge();
@@ -739,11 +776,12 @@ export class Backend {
         pending.reject(new StaleRequestError());
       }
     }
-    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null);
+    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null, superseded);
     this._scanPool?.cancelEpoch(previousScanEpoch);
     this._scanPool?.setIndexPriority?.(false);
     const assertCurrent = () => {
       if (this._opening !== opening || this.transportEpoch !== openTransportEpoch) throw new StaleRequestError();
+      if (opening.failure) throw opening.failure;
     };
     const step = async (promise) => {
       try {
@@ -782,7 +820,7 @@ export class Backend {
             if (typeof File === 'function' && file instanceof File && file.size <= 64 * 1024 * 1024) {
               opening.identity = this._startBinaryIdentity(file);
             }
-            speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true });
+            speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true }, null, null, { opening });
             speculativeLegacyOutcome = speculativeLegacyReq.then(
               (value) => ({ ok: true, value }),
               (error) => ({ ok: false, error }),
@@ -800,7 +838,6 @@ export class Backend {
         sniffedFormatId = 'elf';
       }
     }
-    assertCurrent();
     const awaitLegacyOpen = async () => {
       if (speculativeLegacyOutcome) {
         const pending = speculativeLegacyOutcome;
@@ -811,7 +848,7 @@ export class Backend {
         if (outcome.ok) return outcome.value;
         throw outcome.error;
       }
-      return step(this._callTo('legacy', 'open', { file, transactional: true }));
+      return step(this._callTo('legacy', 'open', { file, transactional: true }, null, null, { opening }));
     };
     const cancelSpeculativeLegacy = () => {
       if (speculativeLegacyReq) {
@@ -822,13 +859,14 @@ export class Backend {
     };
 
     try {
+    assertCurrent();
     let detection = null;
     let platformError = null;
     let initialPlatformInfo = null;
     // A platform open already performs source-backed format detection. Reuse that
     // parsed result instead of sending the same File through detect() and open().
     try {
-      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p)));
+      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p), { opening }));
       detection = initialPlatformInfo?.detection ?? initialPlatformInfo?.detected ?? {
         formatId: initialPlatformInfo?.formatId || initialPlatformInfo?.capability?.format || 'unknown',
       };
@@ -890,10 +928,12 @@ export class Backend {
         if (nextBridge) {
           try {
             await awaitLegacyOpen();
+            assertCurrent();
             const allRegions=[...(platformInfo.slices||[]).flatMap((slice)=>slice.regions||[]),platformInfo.raw].filter(Boolean);
-            const registered = await step(this._callTo('legacy','setRegions',{regions:allRegions}));
+            const registered = await step(this._callTo('legacy','setRegions',{regions:allRegions}, null, null, { opening }));
             if (registered?.ok === false) throw new Error(registered.error || 'Legacy region registration failed');
           } catch (error) {
+            assertCurrent();
             if (error?.stale || error?.name === 'AbortError') throw error;
             // REG-BRIDGE-INIT (tests/audit-9993-backend.test.mjs): a
             // rejected ARM64 region list leaves the platform file usable.
@@ -951,8 +991,20 @@ export class Backend {
       }
     }
     assertCurrent();
-    this.advanceEpoch(true, { legacy:!!nextLegacy || nextBridge, platform:!!initialPlatformInfo });
+    // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): the
+    // unused CAFEBABE stage rolls back even when its reply arrived first.
+    await Promise.all([
+      this._confirmOpen(opening, 'legacy', !!nextLegacy || nextBridge),
+      this._confirmOpen(opening, 'platform', !!initialPlatformInfo),
+    ]);
+    assertCurrent();
     this._opening = null;
+    for (const { worker, id, confirmed } of opening.participants.values()) {
+      if (!confirmed) continue;
+      try { worker.postMessage({ t:'releaseOpen', epoch:openTransportEpoch, openRequestId:id }); }
+      catch (error) { recordFallback('backend:release-open-snapshot', error); }
+    }
+    this.advanceEpoch();
     this.file=file;
     this.formatId=nextFormat;
     this._activeMachArchitecture=null;
@@ -977,7 +1029,8 @@ export class Backend {
     return result;
     } catch (openError) {
       if (this._opening === opening && this.transportEpoch === openTransportEpoch && !this.disposed) {
-        this._cancelTransport(openTransportEpoch, 'rollback');
+        this._cancelTransport(openTransportEpoch, 'rollback', opening);
+        this._rejectOpenPending(opening, openError);
         // REG-INDEX-RESTORE (#10211, scan-parallel-equivalence.test.mjs):
         // the legacy worker may already have restored the old file and
         // ignored the failed epoch's cancel. Resume both it and the pool.
@@ -2330,13 +2383,22 @@ export class Backend {
   }
 
   async disassembleAt(addr, options = {}) {
-    const uiEpoch = this.gen;
+    // REG-DECODE-SESSION (tests/audit-9993-backend.test.mjs): while
+    // probing A, B can stage 0xcc and roll back to A's numeric epoch.
+    // Fence admission, IO and publication across every open attempt.
+    const uiEpoch = this.gen, session = this._fileSession, transport = this.transportEpoch;
+    const file = this.file, port = this._platformWorker;
+    const assertSession = () => {
+      if (this._opening || this._fileSession !== session || this.file !== file || this.gen !== uiEpoch
+          || this.transportEpoch !== transport || (port && port !== this._platformWorker)) throw new StaleRequestError();
+    };
     const architecture = options.architecture || this.platformInfo?.capability?.architecture || 'arm64';
     if (this.disposed) throw disposedBackendError();
+    assertSession();
     if (options.signal?.aborted) throw cancelledRequestError('disassembly cancelled');
     const support = await awaitCancellableProducer(this.probeArchitectures(), options.signal);
     if (this.disposed) throw disposedBackendError();
-    if (uiEpoch !== this.gen) throw new StaleRequestError();
+    assertSession();
     // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
     // a missing capstone.wasm is retryable. Preserve the supported/found
     // contract for an unavailable CPU or unmapped address (#4075).
@@ -2361,7 +2423,7 @@ export class Backend {
     } else {
       read = await awaitCancellableProducer(this._callTo('platform', 'readAt', { addr, len: requestedLength, text: false }), options.signal ?? null);
     }
-    if (uiEpoch !== this.gen) throw new StaleRequestError();
+    assertSession();
     if (read?.error) throw new Error(read.error.message || String(read.error));
     if (!read?.found) return { supported:true, architecture, instructions:[], found:false, error:'No mapping at 0x' + addr.toString(16) };
     const readLength = Number(read.bytes?.length ?? 0);
@@ -2376,7 +2438,7 @@ export class Backend {
       riscvIsa, priority: options.priority, signal: options.signal,
       transferredOwnedBytes: read.transferredOwnedBytes === true,
     }), options.signal ?? null);
-    if (uiEpoch !== this.gen) throw new StaleRequestError();
+    assertSession();
     return { supported: true, architecture, found: true, region:read.region ?? null, fileOffset:read.fileOffset ?? null, ...(riscvIsa == null ? {} : { riscvIsa }), ...result, requestedLength, readLength, readComplete };
   }
 
@@ -2397,7 +2459,10 @@ export class Backend {
         this._disasmPending.delete(event.data.id);
         pending.cleanup?.();
         if (pending.uiEpoch !== this.gen) { pending.reject(new StaleRequestError()); return; }
-        if (!event.data.ok) pending.reject(new Error(event.data.error?.message || event.data.error || 'disassembly failed'));
+        if (!event.data.ok) pending.reject(Object.assign(
+          new Error(event.data.error?.message || event.data.error || 'disassembly failed'), { code:event.data.code }));
+        // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
+        // {ok:true} without instructions is malformed and must reject.
         else if (!Array.isArray(event.data.instructions)) pending.reject(new Error('Disassembler returned invalid instructions'));
         else pending.resolve(event.data);
       };
@@ -2537,7 +2602,7 @@ export class Backend {
     const failure = new Error('Backend has been disposed.'); failure.code = 'BACKEND_DISPOSED';
     // REG-WORKER-DETACH (tests/audit-9993-backend.test.mjs): dispose
     // during a staged open must restore a reusable port before detaching.
-    this._cancelTransport(this.transportEpoch, this._opening ? 'rollback' : null);
+    this._cancelTransport(this.transportEpoch, this._opening ? 'rollback' : null, this._opening);
     this.analysisEpoch++; this.transportEpoch++; this._scanEpoch++;
     this._opening?.header?.abort(failure);
     this._opening?.identity?.controller.abort(cancelledRequestError('Backend disposed.'));
@@ -2561,8 +2626,8 @@ export class Backend {
       try { this._scanPool.dispose(); } catch { recordFallback('backend:catch_L2127'); /* best effort */ }
       this._scanPool = null;
     }
-    this._disposeWorker('legacy', this._createdWorkers.has(this._legacyWorker));
-    this._disposeWorker('platform', this._createdWorkers.has(this._platformWorker));
+    this._disposeWorker('legacy');
+    this._disposeWorker('platform');
     this._artifactOrchestrator?.close?.().catch?.(err => recordFallback('backend:artifact-close', err));
     if (typeof document !== 'undefined' && this._memoryPressureHandler) {
       document.removeEventListener('visibilitychange', this._memoryPressureHandler);
@@ -2649,7 +2714,10 @@ export class Backend {
       return;
     }
     const cached = this.cache.get(key);
-    if (cached && !cached.error && (!wantAsm || cached.mn)) return;
+    // REG-CHUNK-ERROR (tests/audit-9993-backend.test.mjs): repainting
+    // a failed ARM64 chunk must not enqueue it again. Explicit fetchChunk
+    // or resetting the cache can retry it.
+    if (cached && (cached.error || !wantAsm || cached.mn)) return;
     const job = { regionId, chunk, wantAsm: !!wantAsm, priority, key, gen: this.gen, dispatchedWantAsm: null };
     this.inflight.set(key, job);
     const dispatched = this.inflight.size - this.queue.length;
@@ -2680,8 +2748,13 @@ export class Backend {
       this._drainChunkQueue();
       return;
     }
+    const storeError = failure => {
+      const prior = this.cache.get(job.key);
+      this.cache.set(job.key, { bytes:prior?.bytes ?? new Uint8Array(0), rows:prior?.rows ?? 0,
+        mn:null, ops:null, error:failure.message || String(failure) });
+    };
     if (error) {
-      this.cache.set(job.key, { bytes: new Uint8Array(0), rows: 0, mn: null, ops: null, error: error.message });
+      storeError(error);
       this.onChunk?.(job.regionId, job.chunk, error);
       this._drainChunkQueue();
       return;
@@ -2698,7 +2771,7 @@ export class Backend {
         this.queue.unshift(retry);
       }
     } catch (failure) {
-      this.cache.set(job.key, { bytes: new Uint8Array(0), rows: 0, mn: null, ops: null, error: failure.message });
+      storeError(failure);
       this.onChunk?.(job.regionId, job.chunk, failure);
     }
     this._drainChunkQueue();

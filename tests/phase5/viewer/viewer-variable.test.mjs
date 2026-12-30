@@ -227,3 +227,52 @@ test('REG-DECODE-DIAGNOSTIC: render decoder and byte-read errors at the failing 
     assert.equal(painted[6], 'missing capstone.js');
   } finally { viewer.dispose(); }
 });
+
+test('REG-RESYNC-ERROR: a failed unanchored decode cannot establish a unique boundary', async () => {
+  installDom();
+  const backend = makeViewerBackend();
+  backend.disassembleAt = async () => { throw new Error('decoder offline'); };
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:64n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    viewer._navigateVariable(0x1004n);
+    await settle();
+    assert.equal(viewer.rowData(0).address, 0x1004n);
+    assert.match(viewer.rowData(0).operands, /decoder offline/);
+    backend.disassembleAt = async start => {
+      if (start === 0x1001n) throw new Error('candidate offline');
+      return { instructions:start === 0x1000n ? [{ address:start, length:4, rawBytes:new Uint8Array(4) }] : [] };
+    };
+    await assert.rejects(viewer.variableIndex.previousBoundary(0x1004n), /candidate offline/);
+    const row = { address:0x1000n, length:4, rawBytes:new Uint8Array(4) };
+    backend.disassembleAt = async start => {
+      if (start === row.address) return { instructions:[row] };
+      throw Object.assign(new Error('partial instruction'), { code:'NO_INSTRUCTION' });
+    };
+    assert.equal((await viewer.variableIndex.previousBoundary(0x1004n)).address, row.address);
+    backend.disassembleAt = async start => ({ instructions:start === row.address ? [row] : [{ address:start, length:0 }] });
+    await assert.rejects(viewer.variableIndex.previousBoundary(0x1004n), /invalid-instruction-length/);
+  } finally { viewer.dispose(); }
+});
+
+test('REG-BOUNDARY-NOTICE: failed forward and backward reads identify direction, address and cause', async () => {
+  installDom();
+  const backend = makeViewerBackend(), notices = [];
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend, onVariableBoundaryNotice:n => notices.push(n) });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:0x10000n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    const last = viewer.variableRows.at(-1);
+    const next = viewer.variableIndex._pageContaining(last.address).nextAddress;
+    const cause = new Error('source offline');
+    viewer.variableIndex.ensurePage = async () => { throw cause; };
+    viewer._requestVariableForward();
+    await settle();
+    assert.deepEqual(notices[0], { direction:'forward', address:next, status:cause.message, cause });
+    viewer.variableIndex.previousBoundary = async () => { throw cause; };
+    viewer.scrollByRows(-1);
+    await settle();
+    assert.deepEqual(notices[1], { direction:'backward', address:0x1000n, status:cause.message, cause });
+  } finally { viewer.dispose(); }
+});

@@ -450,24 +450,31 @@ export class VariableInstructionIndex {
       const length=Math.min(this.resyncBytes,Number(span>BigInt(this.resyncBytes)?BigInt(this.resyncBytes):span));
       if(length<=0)continue;
       this._metrics.decodeRequestCount++; this._metrics.requestedDecodeBytes+=length;
-      let response;
-      try{response=await this.disassembleAt(start,{architecture:this.architecture,length,signal,priority:'current'});}catch(error){if(isAbort(error))throw error;continue;}
-      if(signal?.aborted)throw abortError(signal.reason);
-      if(generation!==this.generation||this.region!==region)throw abortError('region-changed');
-      let cursor=start,predecessor=null,valid=true;
-      for(const instruction of Array.isArray(response?.instructions)?response.instructions:[]){
-        let addr,size;
-        try{
-          addr=instructionAddress(instruction?.address,'variable-viewer-invalid-instruction-address');
-          size=instructionLength(instruction?.length??instruction?.size,'variable-viewer-invalid-instruction-length',1,X86_MAX_INSTRUCTION_BYTES);
-          freezeEntry(instruction,addr,size);
-        }catch{valid=false;break;}
-        if(addr!==cursor){valid=false;break;}
-        const end=addr+BigInt(size); if(end>target){valid=false;break;}
-        predecessor=freezeEntry(instruction,addr,size); cursor=end;
-        if(cursor===target)break;
+      // REG-RESYNC-ERROR (tests/phase5/viewer/viewer-variable.test.mjs):
+      // probing 0x1004 with a failed candidate at 0x1001 cannot prove
+      // 0x1000 uniquely. Only actual misses may eliminate candidates.
+      try {
+        const response = await this.disassembleAt(start, { architecture:this.architecture, length, signal, priority:'current' });
+        if(signal?.aborted)throw abortError(signal.reason);
+        if(generation!==this.generation||this.region!==region)throw abortError('region-changed');
+        if (response?.error || response?.supported === false) throw new Error(response.error || 'Decoder unsupported');
+        if (response?.found === false) continue;
+        if (!Array.isArray(response?.instructions)) throw new TypeError('variable-viewer-invalid-decoder-output');
+        let cursor=start,predecessor=null;
+        for(const instruction of response.instructions){
+          const addr=instructionAddress(instruction?.address);
+          const size=instructionLength(instruction?.length??instruction?.size);
+          if(addr!==cursor)throw new TypeError('variable-viewer-non-monotonic-decoder-output');
+          const end=addr+BigInt(size); if(end>target)break;
+          predecessor=freezeEntry(instruction,addr,size); cursor=end;
+          if(cursor===target)break;
+        }
+        if(cursor===target&&predecessor)candidates.push(predecessor);
+      } catch (error) {
+        if (isAbort(error) || error?.stale) throw error;
+        if (error?.code === 'NO_INSTRUCTION' || error?.code === 'UNMAPPED_ADDRESS') continue;
+        throw Object.assign(new Error(error?.message || String(error), { cause:error }), { decodeAddress:start });
       }
-      if(valid&&cursor===target&&predecessor&&predecessor.address<target)candidates.push(predecessor);
     }
     const unique=new Map(candidates.map((entry)=>[entry.address.toString(16),entry]));
     if(unique.size!==1)return Object.freeze({status:unique.size>1?'ambiguous':'unknown',address:target,candidates:Object.freeze(Array.from(unique.values()).map((entry)=>entry.address))});

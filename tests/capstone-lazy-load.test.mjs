@@ -229,6 +229,7 @@ test('REG-DECODE-DIAGNOSTIC: failed legacy decoder startup preserves the cause a
     _malloc:() => 8, _free:p => freed.push(p), getValue:() => 1,
     ccall(name) {
       if (name === 'cs_option') throw new Error('invalid decoder option');
+      if (name === 'cs_close') freed.push('close');
       return 0;
     },
   }) } });
@@ -236,5 +237,25 @@ test('REG-DECODE-DIAGNOSTIC: failed legacy decoder startup preserves the cause a
   const result = await worker.request('probe');
   assert.equal(result.t, 'err');
   assert.match(result.error, /invalid decoder option/);
-  assert.deepEqual(freed, [8]);
+  assert.deepEqual(freed, ['close', 8]);
+});
+
+test('REG-LATE-OPEN-CANCEL: epoch 2 cannot restore a snapshot during epoch 3 IO', async () => {
+  const worker = bootWorker();
+  await worker.request('open', { file:new Blob(['committed']) });
+  const staged = await worker.request('open', { epoch:2, transactional:true, file:new Blob(['staged']) });
+  const started = Promise.withResolvers(), gate = Promise.withResolvers();
+  const bytes = new TextEncoder().encode('third-file-bytes');
+  const file = { size:bytes.length, slice:() => ({ arrayBuffer() { started.resolve(); return gate.promise; } }) };
+  const third = worker.request('open', { epoch:3, transactional:true, file });
+  await started.promise;
+  await worker.request('cancel', { epoch:2, requestId:staged.id });
+  gate.resolve(bytes.buffer);
+  const reply = await third;
+  assert.equal(reply.result.size, 16n);
+  const chunk = await worker.request('chunk', { epoch:3, regionId:'raw', chunk:0 });
+  assert.deepEqual(Array.from(chunk.result.bytes), Array.from(bytes));
+  await worker.request('cancel', { epoch:3, openOutcome:'rollback' });
+  const prior = await worker.request('chunk', { regionId:'raw', chunk:0 });
+  assert.equal(new TextDecoder().decode(prior.result.bytes), 'committed');
 });

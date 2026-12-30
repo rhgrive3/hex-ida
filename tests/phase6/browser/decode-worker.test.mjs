@@ -201,5 +201,23 @@ test('REG-DECODE-DIAGNOSTIC: a non-empty ARM64 decode with no instruction report
     const reply = await decodeThroughWorker(scope, { id:5, architecture:'arm64', address:0x1234n, bytes:Uint8Array.of(1) });
     assert.equal(reply.ok, false);
     assert.match(reply.error, /arm64.*0x1234/);
+    assert.equal(reply.code, 'NO_INSTRUCTION');
+  } finally { cleanup(); }
+});
+
+test('REG-DECODE-SIZE: Capstone cannot consume eight bytes from a four-byte input', async () => {
+  const { scope, cleanup } = runClassicWorker();
+  try {
+    let freed = false;
+    scope.MCapstone = async () => ({
+      _malloc:() => 8, _free() {}, writeArrayToMemory() {},
+      ccall(name) { if (name === 'cs_free') freed = true; return name === 'cs_disasm' ? 1 : 0; },
+      getValue:(_, type) => type === 'i16' ? 8 : 1,
+      UTF8ToString:() => 'nop',
+    });
+    const reply = await decodeThroughWorker(scope, { id:6, architecture:'arm64', address:0n, bytes:new Uint8Array(4) });
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /invalid instruction size/);
+    assert.equal(freed, true);
   } finally { cleanup(); }
 });

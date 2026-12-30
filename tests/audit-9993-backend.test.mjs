@@ -6,7 +6,10 @@ import { Backend } from '../js/backend.js';
 class WorkerPort {
   sent = [];
   stops = 0;
-  postMessage(message) { this.sent.push(message); }
+  postMessage(message) {
+    this.sent.push(message);
+    if (message.openOutcome === 'commit') this.reply(message, { openRequestId:message.openRequestId });
+  }
   terminate() { this.stops++; }
   emit(data) { this.onmessage?.({ data }); }
   reply(request, result) { this.emit({ t: 'ok', id: request.id, epoch: request.epoch, result }); }
@@ -151,17 +154,20 @@ test('a displaced job can start a new request on the replacement during cleanup'
   assert.deepEqual(await retry, { value: 'ok' });
 });
 
-test('fatal and transport errors dispose each failed worker and settle its jobs', async t => {
-  const { b } = fixture(t);
+for (const owned of [false, true]) test('REG-PORT-OWNER: transport failures detach ' + (owned ? 'owned' : 'borrowed') + ' workers', async t => {
+  installWorker(t, WorkerPort);
+  const b = new Backend();
+  t.after(() => b.dispose());
   for (const name of ['legacy', 'platform']) {
     for (const event of ['fatal', 'onerror', 'onmessageerror']) {
-      const port = b[name + 'Worker'] = new WorkerPort();
+      const port = owned ? b._worker(name) : (b[name + 'Worker'] = new WorkerPort());
       port.terminate = () => { port.stops++; throw new Error('closed'); };
       const p = observe(b._callTo(name, 'chunk'));
       if (event === 'fatal') port.emit({ t: 'fatal', error: 'oops' });
       else port[event]({ message: 'oops' });
       assert.equal(b[name + 'Worker'], null);
-      assert.equal(port.stops, 1);
+      assert.equal(port.stops, owned ? 1 : 0);
+      assert.deepEqual([port.onmessage, port.onerror, port.onmessageerror], [null,null,null]);
       assert.equal(b.pending.size, 0);
       assert.equal((await p).error?.message, 'oops');
     }
@@ -558,4 +564,130 @@ test('REG-BRIDGE-INIT: a descriptor-only platform probe cannot hide a failed ARM
   const descriptor = platform.sent.find(m => m.t === 'probe');
   if (descriptor) platform.reply(descriptor, { ok:true });
   await assert.rejects(probe, /legacy decoder unavailable/);
+});
+
+for (const failure of ['replacement', 'crash', 'send', 'wrong acknowledgment']) {
+  test(`REG-OPEN-ACK: ${failure} cannot publish a stage on another port`, async t => {
+    const { b, platform, legacy } = fixture(t);
+    const accepted = b.file = new Blob(['accepted']);
+    const epoch = b.transportEpoch;
+    const opening = observe(b.open({ size:9 }));
+    const parse = platform.sent.find(m => m.t === 'open');
+    platform.reply(parse, { formatId:'elf', capability:{ architecture:'arm64' } });
+    await tick();
+    if (failure === 'replacement') b.platformWorker = new WorkerPort();
+    if (failure === 'crash') platform.onmessageerror({ message:'port disconnected' });
+    if (failure === 'send' || failure === 'wrong acknowledgment') {
+      const post = platform.postMessage.bind(platform);
+      platform.postMessage = m => {
+        if (m.openOutcome !== 'commit') return post(m);
+        if (failure === 'send') throw new Error('commit disconnected');
+        platform.reply(m, { openRequestId:parse.id + 1 });
+      };
+    }
+    legacy.reply(legacy.sent.find(m => m.t === 'open'), {});
+    await tick();
+    const regions = legacy.sent.find(m => m.t === 'setRegions');
+    if (regions) legacy.reply(regions, { ok:true });
+    const result = await opening;
+    assert.ok(result.error);
+    assert.equal(b.file, accepted);
+    assert.equal(b.transportEpoch, epoch);
+    assert.equal(b.pending.size, 0);
+    if (failure === 'replacement') assert.deepEqual(b.platformWorker.sent, []);
+    assert.ok(outcomes(legacy, parse.epoch).includes('rollback'));
+  });
+}
+
+test('REG-OPEN-ACK: publication waits for the staged request to acknowledge commit', async t => {
+  const { b, platform } = fixture(t);
+  const accepted = b.file = new Blob(['accepted']);
+  platform.postMessage = m => platform.sent.push(m);
+  const file = { size:8 };
+  const open = observe(b.open(file));
+  const parse = platform.sent.find(m => m.t === 'open');
+  platform.reply(parse, { formatId:'elf' });
+  await tick();
+  assert.equal(b.file, accepted);
+  const commit = platform.sent.find(m => m.openOutcome === 'commit');
+  assert.equal(commit.openRequestId, parse.id);
+  platform.reply(commit, { openRequestId:parse.id });
+  assert.equal((await open).value.formatId, 'elf');
+  assert.equal(b.file, file);
+});
+
+test('REG-DECODE-SESSION: a probe from A cannot read B while B is staged', async t => {
+  const { b, platform, legacy } = fixture(t);
+  b.file = new Blob(['A']);
+  b.formatId = 'elf';
+  const gate = Promise.withResolvers();
+  b.probeArchitectures = () => gate.promise;
+  b._disassembleBytes = async bytes => ({ instructions:[{ byte:bytes[0] }] });
+  const decode = observe(b.disassembleAt(0n));
+  const opening = observe(b.open({ size:8 }));
+  platform.reply(platform.sent.find(m => m.t === 'open'), { formatId:'elf', capability:{ architecture:'arm64' } });
+  await tick();
+  const concurrent = observe(b.disassembleAt(0n));
+  gate.resolve({ ok:true, support:{ arm64:true } });
+  await tick();
+  const reads = platform.sent.filter(m => m.t === 'readAt');
+  for (const read of reads) platform.reply(read, { found:true, bytes:Uint8Array.of(0xcc) });
+  b.cancel(legacy.sent.find(m => m.t === 'open').id);
+  assert.equal((await opening).error.name, 'AbortError');
+  assert.equal(reads.length, 0);
+  for (const outcome of await Promise.all([decode, concurrent])) assert.equal(outcome.error.stale, true);
+});
+
+test('REG-DECODE-SESSION: a pending decode is stale even after the transport epoch is reused', async t => {
+  const { b, platform } = fixture(t);
+  b.formatId = 'elf';
+  b.probeArchitectures = async () => ({ support:{ arm64:true } });
+  const gate = Promise.withResolvers();
+  b._disassembleBytes = () => gate.promise;
+  const decode = observe(b.disassembleAt(0n));
+  await tick();
+  platform.reply(platform.sent.find(m => m.t === 'readAt'), { found:true, bytes:Uint8Array.of(1) });
+  await tick();
+  const failed = observe(b.open(Uint8Array.of(0x7f,0x45,0x4c,0x46)));
+  platform.fail(platform.sent.find(m => m.t === 'open'), 'bad file');
+  assert.match((await failed).error.message, /bad file/);
+  gate.resolve({ instructions:[] });
+  assert.equal((await decode).error?.stale, true);
+});
+
+test('REG-CHUNK-ERROR: repaint and prefetch leave failed assembly settled with prior hex bytes', async t => {
+  const { b, legacy } = fixture(t);
+  const bytes = Uint8Array.of(1,2,3,4);
+  b.cache.set(b.key('text', 0), { bytes, rows:1 });
+  const chunks = () => legacy.sent.filter(m => m.t === 'chunk');
+  const paint = () => b.request('text', 0, true);
+  b.onChunk = paint;
+  paint();
+  legacy.fail(chunks()[0], 'decoder offline');
+  await tick();
+  b.request('text', 0, true, { priority:'prefetch' });
+  assert.equal(chunks().length, 1);
+  assert.deepEqual(b.peek('text', 0, false).bytes, bytes);
+  assert.equal(b.peek('text', 0, false).error, 'decoder offline');
+  const retry = b.fetchChunk('text', 0, true);
+  legacy.reply(chunks()[1], { bytes, rows:1, mn:'nop', ops:'' });
+  assert.equal((await retry).mn[0], 'nop');
+  b.resetCache();
+  paint();
+  assert.equal(chunks().length, 3);
+});
+
+test('REG-OPEN-ACK: a lost acknowledgment rejects and rolls back without a leaked RPC', async t => {
+  const { b, platform } = fixture(t);
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  platform.postMessage = m => platform.sent.push(m);
+  const open = observe(b.open({ size:8 }));
+  const parse = platform.sent.find(m => m.t === 'open');
+  platform.reply(parse, { formatId:'elf' });
+  await tick();
+  t.mock.timers.tick(10001);
+  assert.equal((await open).error?.name, 'AbortError');
+  assert.equal(b.pending.size, 0);
+  assert.equal(b.file, null);
+  assert.deepEqual(outcomes(platform, parse.epoch), ['commit', 'rollback']);
 });

@@ -181,7 +181,13 @@ async function decodeMessage(msg) {
       // REG-DECODE-DIAGNOSTIC (tests/phase6/browser/decode-worker.test.mjs):
       // one ARM64 byte at 0x1234 cannot yield a successful empty page.
       // An explicitly empty input remains a valid no-op.
-      if (!count && bytes.length) throw new Error(`Capstone could not decode ${msg.architecture} at 0x${baseAddress.toString(16)}`);
+      if (!count && bytes.length) {
+        const error = new Error(`Capstone could not decode ${msg.architecture} at 0x${baseAddress.toString(16)}`);
+        // REG-RESYNC-ERROR: a short candidate with CS_ERR_OK is a miss.
+        // A decoder error must still stop the search (viewer-variable.test.mjs).
+        if (M._cs_errno?.(handle) === 0) error.code = 'NO_INSTRUCTION';
+        throw error;
+      }
       const base = count ? M.getValue(out, 'i32') : 0;
       const instructions = [];
       let consumed = 0;
@@ -189,6 +195,8 @@ async function decodeMessage(msg) {
         for (let i = 0; i < count; i++) {
           const p = base + i * CS_INSN_STRUCT;
           const size = M.getValue(p + OFF_SIZE, 'i16');
+          // REG-DECODE-SIZE (tests/phase6/browser/decode-worker.test.mjs):
+          // reject an eight-byte row over four input bytes before parsing it.
           if (!(size > 0) || consumed + size > bytes.length) throw new Error('Capstone returned an invalid instruction size');
           const instructionAddress = baseAddress + BigInt(consumed);
           if (msg.architecture === 'x86_64') {
@@ -234,7 +242,7 @@ async function decodeMessage(msg) {
       return;
     }
     try {
-      self.postMessage({ id: msg.id, ok: false, error: error?.message || String(error) });
+      self.postMessage({ id:msg.id, ok:false, error:error?.message || String(error), code:error?.code });
     } catch (postErr) {
       if (typeof console !== 'undefined' && typeof console.warn === 'function') {
         console.warn('[capstone-disasm-worker] postMessage failed:', postErr?.message || String(postErr));
