@@ -161,3 +161,18 @@ test('#5312 concurrent program consumers share one producer', async () => {
   assert.equal(first, second);
   assert.equal(calls, 2, 'one run scans each region once');
 });
+
+test('REG-PROGRAM-FETCH-STATUS: a truncated region cannot certify a complete merged program', async () => {
+  let first = true;
+  const app = programApp(async regionId => {
+    if (!first) return { regionId };
+    first = false;
+    return { regionId, truncated:true, reasons:['short-source'] };
+  });
+  installSharedAppArtifacts(app);
+  const partial = await app.ensureProgram();
+  assert.equal(partial.completeness.complete, false);
+  assert.ok(partial.completeness.reasons.includes('t1:short-source'));
+  assert.equal(partial.globalReferenceStats.complete, false);
+  assert.equal((await app.ensureProgram()).completeness.complete, true);
+});

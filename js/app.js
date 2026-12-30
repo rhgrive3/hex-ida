@@ -597,7 +597,8 @@ export class App {
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
-      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
+      onVariableBoundaryNotice: ({ direction, address, cause, status }) => toast(cause ? pick(`${direction === 'forward' ? '次' : '前'}の命令を読み込めませんでした（0x${address.toString(16)}、${status}）。`, `Could not read the ${direction === 'forward' ? 'next' : 'previous'} instruction at 0x${address.toString(16)} (${status})`)
+        : pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.slotCommentsFor = (start, end) => this._listingSlotComments(start, end);

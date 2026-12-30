@@ -1,8 +1,9 @@
-import { ensureMachOMetadataBudget } from './macho-budget.js';
+import { ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
 import { machoInstructionUnit } from './macho-instruction-unit.js';
-import { functionSeed } from './model.js';
+import { BinaryImage, functionSeed } from './model.js';
 import { chainedPointerReservedBitsReason } from './macho-chained-pointer.js';
 import { authoritativeDyldSharedCacheBase } from '../apple/dyld-cache.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { Unzlib } from '../vendor/fflate.js';
 
 const MAX_COMPRESSED_SYMBOL_POOL_BYTES = 16 * 1024 * 1024;
@@ -79,6 +80,21 @@ function advancePointerMetadata(image) {
   CHAINED_POINTER_REVISIONS.set(image, (CHAINED_POINTER_REVISIONS.get(image) ?? 0n) + 1n);
 }
 /** Version of the existing loader-owned fixup site/coverage projection. */
+// REG-T3-SCOPED-SLICE (tests/macho-large-image-metadata.test.mjs):
+// a damaged unwind table must not discard a known bind. Share the finalized
+// site arrays and mappings without retaining the parser's symbols/functions.
+export function scopedPointerProjection(image) {
+  const { fileOffset, fileSize, format, bits, arch, endian, imageBase } = image;
+  const owner = new BinaryImage(null, { fileOffset, fileSize, format, bits, arch, endian, imageBase });
+  owner.sections = image.sections;
+  owner.segments = image.segments;
+  for (const table of [CHAINED_POINTER_SITES, CHAINED_POINTER_COVERAGE, CHAINED_POINTER_REVISIONS]) {
+    if (table.has(image)) table.set(owner, table.get(image));
+  }
+  return { owner, complete:image.metadata?.chainedFixups?.bindingSitesComplete !== false,
+    count:CHAINED_POINTER_SITES.get(image)?.count ?? 0 };
+}
+
 export function machOPointerMetadataRevision(image) {
   return (CHAINED_POINTER_REVISIONS.get(image) ?? 0n).toString();
 }
@@ -278,10 +294,15 @@ export function cloneChainedPointerMetadata(clone, producer) {
  * Retained key/diversity fields are encoded metadata, not the runtime PAC key
  * or the final discriminator after storage-address blending.
  */
-export function describeMachOPointerSite(image, rawValue, addressValue) {
-  let raw, address;
-  try { raw = BigInt(rawValue); address = BigInt(addressValue); } catch { return null; }
-  if (!image || raw < 0n || raw > 0xffffffffffffffffn || address < 0n || address > 0xffffffffffffffffn) return null;
+export function describeMachOPointerSite(image, rawValue, addressValue, reportFailure = true) {
+  // REG-MACHO-POINTER-DIAGNOSTICS (tests/chained-imports-unwind-budget.test.mjs):
+  // invalid words such as "garbage" have no site view. Record the failure
+  // without retaining untrusted inputs or the source image.
+  const raw = canonicalPointerScalar(rawValue), address = canonicalPointerScalar(addressValue);
+  if (!image || raw == null || raw > 0xffffffffffffffffn || address == null || address > 0xffffffffffffffffn) {
+    if (reportFailure) recordFallback('macho-pointer:invalid-input');
+    return null;
+  }
   const revision = machOPointerMetadataRevision(image);
   const store = CHAINED_POINTER_SITES.get(image);
   const idx = store ? lookupSiteIndex(store, address) : -1;
@@ -292,10 +313,12 @@ export function describeMachOPointerSite(image, rawValue, addressValue) {
   if (idx >= 0) {
     const packed = store.packedMeta[idx];
     if ((packed & META_DUP_BIT) !== 0) {
+      if (reportFailure) recordFallback('macho-pointer:ambiguous-recorded-site');
       return Object.freeze({ ...base, status: 'ambiguous-recorded-site', pointerFormat: null, decoded: null });
     }
     const storedRaw = store.raws[idx];
     if (storedRaw !== raw) {
+      if (reportFailure) recordFallback('macho-pointer:stale-raw-word');
       return Object.freeze({ ...base, status: 'stale-raw-word', decoded: null });
     }
     const specialSite = (packed & META_SPECIAL_BIT) !== 0 ? store.specials?.get(address) ?? null : null;
@@ -310,6 +333,7 @@ export function describeMachOPointerSite(image, rawValue, addressValue) {
         authenticationKey: decoded.authenticationKey ?? null, discriminator: decoded.discriminator ?? null,
         addressDiversity: decoded.addressDiversity ?? null }) : null });
   }
+  if (reportFailure && coverage && !coverage.complete) recordFallback('macho-pointer:incomplete-owned-page');
   return Object.freeze({ ...base, status: coverage && !coverage.complete ? 'incomplete-owned-page' : 'no-recorded-fixup',
     pointerFormat: null, decoded: null });
 }
@@ -574,22 +598,30 @@ function canonicalPointerScalar(value) {
 }
 
 export function resolveMachOPointer(image, rawValue, options = {}) {
-  if (!image) return null;
   const raw = canonicalPointerScalar(rawValue);
   const address = options.address == null ? null : canonicalPointerScalar(options.address);
-  if (raw == null || (options.address != null && address == null)) return null;
-  if (raw <= 0n || raw > 0xffffffffffffffffn) return null;
-
+  if (!image || raw == null || raw > 0xffffffffffffffffn
+      || (options.address != null && (address == null || address > 0xffffffffffffffffn))) {
+    recordFallback('macho-pointer:invalid-input');
+    return null;
+  }
+  // REG-T3-ZERO-WORD (tests/chained-imports-unwind-budget.test.mjs):
+  // zero at the NSString bind (BASE+0x4100) is stale. Check the site
+  // and page before accepting an ordinary null, including in batches.
   if (address != null) {
     const store = CHAINED_POINTER_SITES.get(image);
     const idx = store ? lookupSiteIndex(store, address) : -1;
     if (idx >= 0) {
       const packed = store.packedMeta[idx];
-      if ((packed & META_DUP_BIT) !== 0) return null;
-      if (store.raws[idx] !== raw) return null;
-      if ((packed & META_BIND_BIT) !== 0 || (packed & META_HAS_TARGET_BIT) === 0) return null;
+      // REG-MACHO-POINTER-DIAGNOSTICS: ordinal 2 at a recorded ordinal 1
+      // is stale. A matching bind legitimately has no in-image target.
+      if ((packed & META_DUP_BIT) !== 0) { recordFallback('macho-pointer:ambiguous-recorded-site'); return null; }
+      if (store.raws[idx] !== raw) { recordFallback('macho-pointer:stale-raw-word'); return null; }
+      if (raw === 0n || (packed & META_BIND_BIT) !== 0 || (packed & META_HAS_TARGET_BIT) === 0) return null;
       const target = store.targets[idx];
-      return image.sectionAt?.(target) || image.segmentAt?.(target) ? target : null;
+      if (image.sectionAt?.(target) || image.segmentAt?.(target)) return target;
+      recordFallback('macho-pointer:unmapped-target');
+      return null;
     }
   }
 
@@ -599,7 +631,8 @@ export function resolveMachOPointer(image, rawValue, options = {}) {
   // reinterpreted as an ordinary absolute VA merely because its numeric value
   // happens to map into this image.
   const coverage = chainedPointerCoverageAt(image, address);
-  if (coverage && !coverage.complete) return null;
+  if (coverage && !coverage.complete) { recordFallback('macho-pointer:incomplete-owned-page'); return null; }
+  if (raw === 0n) return null;
 
   // A metadata field that is defined by Swift as an absolute pointer may also
   // contain an ordinary materialized VA rather than a chained fixup. Accept it
@@ -616,7 +649,9 @@ const CHAINED_IMPORT_NAMES = new WeakMap(); // image -> Map(storage address -> n
  */
 export function machOPointerImport(image, rawValue, options = {}) {
   if (!image || options.address == null) return null;
-  const site = describeMachOPointerSite(image, canonicalPointerScalar(rawValue), canonicalPointerScalar(options.address));
+  // REG-T3-POINTER-ENTRY (tests/chained-imports-unwind-budget.test.mjs):
+  // report a stale bind on import-only reads, once if numeric lookup ran first.
+  const site = describeMachOPointerSite(image, rawValue, options.address, !options.afterNumeric);
   if (site?.status !== 'recorded-site' || site.decoded?.bind !== true || BigInt(site.decoded.addend ?? 0) !== 0n) return null;
   // Loading merges an import into its symbol-table row, so its ordinal in the
   // chained table can be gone. The recorded storage address stays.
@@ -818,7 +853,32 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
   return parsed;
 }
 
+// REG-MACHO-CACHE-CUT (tests/chained-imports-unwind-budget.test.mjs).
+// With 36 KiB cached the walk can stop before declaring the final segment.
+// Keep recorded sites, but never accept a mapped raw word as proof for a gap.
+export function interruptChainedBindingSites(image, segments, progress = {}) {
+  const status = image.metadata.chainedFixups ||= {};
+  status.complete = status.bindingSitesComplete = false;
+  status.bindingSitesPartialReason = 'source-cache-budget';
+  status.bindingSiteFailures = (status.bindingSiteFailures || 0) + 1;
+  // REG-T3-CHAIN-PREFIX (tests/chained-imports-unwind-budget.test.mjs):
+  // a later page miss leaves finished pages and zero starts authoritative.
+  progress.flush?.();
+  markUnvisitedSegments(image, segments, progress);
+}
+
+function markUnvisitedSegments(image, segments, progress) {
+  for (let i = progress.next ?? 0; i < segments.length; i++) {
+    if (progress.starts?.[i] === 0) continue;
+    const segment = segments[i];
+    if (!segment) continue;
+    const start = BigInt(segment.address ?? 0), size = BigInt(segment.size ?? 0);
+    if (size > 0n) rememberChainedPointerCoverage(image, start, start + size);
+  }
+}
+
 export function parseChainedBindingSites(r,dc,image,imports,segments=image.segments||[],sharedBudget=null){
+  const progress = dc?.bindingProgress ?? {};
   const internalIdentity = sharedBudget?.__machoResidentIdentity ?? null;
   const budget=ensureMachOMetadataBudget(image,sharedBudget);
   const base = dc?.offset;
@@ -836,7 +896,11 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
   const seenWarnings = new Set(image.warnings || []);
   const maxReasons = Math.max(1, budget.limits?.warnings ?? 2048);
   const fail = (message) => {
+    // REG-MACHO-CHAIN-FAILURE (tests/chained-imports-unwind-budget.test.mjs):
+    // an invalid bind ordinal must survive warning deduplication and summary projection.
+    if (failureEpoch === 0) markMachOMetadataPartial(image, 'chained-fixups:bindings-incomplete');
     failureEpoch++;
+    status.bindingSiteFailures = (status.bindingSiteFailures || 0) + 1;
     status.complete = false;
     status.bindingSitesComplete = false;
     if (!seenReasons.has(message) && status.bindingSiteReasons.length < maxReasons) {
@@ -852,22 +916,15 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
       }
     }
   };
-  const markSegmentsIncomplete = (items = segments) => {
-    for (const segment of items) {
-      if (!segment) continue;
-      const start = BigInt(segment.address ?? 0);
-      const size = BigInt(segment.size ?? 0);
-      if (size > 0n) rememberChainedPointerCoverage(image, start, start + size);
-    }
-  };
+  const markUnvisited = () => markUnvisitedSegments(image, segments, progress);
   if (!Number.isSafeInteger(base) || base < 0 || !Number.isSafeInteger(dc?.size) || dc.size < 28 || !Number.isSafeInteger(payloadEnd) || payloadEnd > r.length) {
-    markSegmentsIncomplete();
+    markUnvisited();
     fail('chained-fixups payload is missing or truncated');
     status.bindingSites = decoded;
     return status;
   }
   if (r.u32(base) !== 0) {
-    markSegmentsIncomplete();
+    markUnvisited();
     fail(`chained-fixups version ${r.u32(base)} is not supported`);
     status.bindingSites = decoded;
     return status;
@@ -877,7 +934,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
   }
   const startsOffset = r.u32(base + 4);
   if (!startsOffset || base + startsOffset + 4 > payloadEnd) {
-    markSegmentsIncomplete();
+    markUnvisited();
     fail('starts-in-image header is missing or truncated');
     status.bindingSites = decoded;
     return status;
@@ -885,7 +942,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
   const startsBase = base + startsOffset;
   const segCount = r.u32(startsBase);
   if (segCount > 4096 || startsBase + 4 + segCount * 4 > payloadEnd) {
-    markSegmentsIncomplete();
+    markUnvisited();
     fail('segment starts table is truncated or unreasonable');
     status.bindingSites = decoded;
     return status;
@@ -904,8 +961,11 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     }
   }
   const count = Math.min(segCount, segments.length);
+  progress.starts = [];
+  for (let i = 0; i < count; i++) progress.starts.push(r.u32(startsBase + 4 + i * 4));
   for (let segIndex = 0; segIndex < count; segIndex++) {
-    const rel = r.u32(startsBase + 4 + segIndex * 4);
+    progress.next = segIndex;
+    const rel = progress.starts[segIndex];
     if (!rel) continue;
     const seg = segments[segIndex];
     const segAddress = BigInt(seg?.address ?? 0);
@@ -997,7 +1057,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     }
     if (!ownershipExhausted && !flushOwnershipRun()) ownershipExhausted = true;
     if (ownershipExhausted) {
-      markSegmentsIncomplete(segments.slice(segIndex));
+      markUnvisited();
       fail(`segment ${segIndex} chained page coverage exceeded the shared metadata budget`);
       status.bindingSites = decoded;
       return status;
@@ -1042,6 +1102,10 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         completeRunEnd = null;
       }
     };
+    // Ownership is now known for this segment. Only completed pages
+    // need promotion, even if the next read interrupts the pending run.
+    progress.next = segIndex + 1;
+    progress.flush = () => { flushCompleteRun(); status.bindingSites = decoded; };
     const isResidentView = r.view != null && r.bytes != null;
     const rView = r.view;
     const rLE = r.littleEndian;
@@ -1049,7 +1113,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     for (let page = 0; page < pageCount; page++) {
       if (!budget.take(chainedPageCost, 'chained-page')) {
         flushCompleteRun();
-        markSegmentsIncomplete(segments.slice(segIndex));
+        markUnvisited();
         fail('shared metadata budget exhausted while decoding pages');
         status.bindingSites = decoded;
         return status;
@@ -1073,7 +1137,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         for (let guard = 0; guard < 4096 && oi < poolCount; guard++, oi++) {
           if (!budget.take({ inputBytes: 2, records: 1, operations: 1, estimatedHeapBytes: 16 }, 'chained-multi-start')) {
             flushCompleteRun();
-            markSegmentsIncomplete(segments.slice(segIndex));
+            markUnvisited();
             fail('shared metadata budget exhausted while decoding multi-start overflow');
             status.bindingSites = decoded;
             return status;
@@ -1085,7 +1149,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         if (!terminated) {
           flushCompleteRun();
           fail(`segment ${segIndex} page ${page} multi-start list is unterminated`);
-          if (budget.stopped) { markSegmentsIncomplete(segments.slice(segIndex)); status.bindingSites = decoded; return status; }
+          if (budget.stopped) { markUnvisited(); status.bindingSites = decoded; return status; }
           continue;
         }
       } else {
@@ -1139,7 +1203,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
       for (const chainStart of starts) {
         if (!budget.take({ operations: 1 }, 'chained-start-entry')) {
           flushCompleteRun();
-          markSegmentsIncomplete(segments.slice(segIndex));
+          markUnvisited();
           fail('shared metadata budget exhausted while processing chain starts');
           status.bindingSites = decoded;
           return status;
@@ -1149,7 +1213,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
           fail(`segment ${segIndex} page ${page} chain start 0x${chainStart.toString(16)} is outside file-backed page data`);
           if (budget.stopped) {
             flushCompleteRun();
-            markSegmentsIncomplete(segments.slice(segIndex));
+            markUnvisited();
             status.bindingSites = decoded;
             return status;
           }
@@ -1160,7 +1224,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         for (let guard = 0; guard < 100000; guard++) {
           if (!budget.take(chainedPtrCost, 'chained-pointer')) {
             flushCompleteRun();
-            markSegmentsIncomplete(segments.slice(segIndex));
+            markUnvisited();
             fail('shared metadata budget exhausted while decoding pointer chain');
             status.bindingSites = decoded;
             return status;
@@ -1186,7 +1250,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
           const duplicate = rememberChainedPointerSite(image, address, expectedOff, raw, pointerFormat, scratchDecoded, budget);
           if (duplicate === null) {
             flushCompleteRun();
-            markSegmentsIncomplete(segments.slice(segIndex));
+            markUnvisited();
             fail('shared metadata budget exhausted while storing chained pointer');
             status.bindingSites = decoded;
             return status;
@@ -1204,7 +1268,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
             } else {
               if (!budget.take(chainedBindSiteCost, 'chained-bind-site')) {
                 flushCompleteRun();
-                markSegmentsIncomplete(segments.slice(segIndex));
+                markUnvisited();
                 fail('shared metadata budget exhausted while recording bind site');
                 status.bindingSites = decoded;
                 return status;
@@ -1235,7 +1299,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         if (!terminated && failureEpoch === pageFailureEpoch && starts.length) fail(`segment ${segIndex} page ${page} chain exceeded iteration budget`);
         if (budget.stopped) {
           flushCompleteRun();
-          markSegmentsIncomplete(segments.slice(segIndex));
+          markUnvisited();
           status.bindingSites = decoded;
           return status;
         }

@@ -573,6 +573,7 @@ export class Backend {
         }
       } else {
         opening.failure = failure;
+        this._retireRegionOpening(this.transportEpoch, opening);
         this._rejectOpenPending(opening, failure);
       }
     }
@@ -760,7 +761,23 @@ export class Backend {
     catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
   }
 
+  _retireRegionOpening(epoch, opening) {
+    // REG-T3-ACK-ORDER (tests/macho-large-image-metadata.test.mjs):
+    // B and C can both use epoch 2. Retire B's deliveries before rollback
+    // returns, even if C has already superseded B as the active opening.
+    const staged = this._stagedRegionState;
+    if (opening && staged?.opening === opening && staged.epoch === epoch) {
+      this._stagedRegionState = null;
+      for (const [id, pending] of this.pending) {
+        if (pending.regionOpening !== staged.opening) continue;
+        this.pending.delete(id);
+        pending.reject(new StaleRequestError());
+      }
+    }
+  }
+
   _cancelTransport(epoch, openOutcome = null, opening = null) {
+    if (openOutcome === 'rollback') this._retireRegionOpening(epoch, opening);
     this._indexPaused = false;
     for (const [name, worker] of [['legacy', this._legacyWorker], ['platform', this._platformWorker]]) {
       const participant = opening?.participants.get(name);
@@ -820,7 +837,7 @@ export class Backend {
     } finally { clearTimeout(timer); }
   }
 
-  advanceEpoch() {
+  advanceEpoch(committingOpening = null) {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
     this.resetCache();
@@ -832,6 +849,11 @@ export class Backend {
     this._scanPool?.setIndexPriority?.(false);
     const stale = [];
     for (const [id, pending] of this.pending) {
+      // REG-T3-LATE-REGISTRATION (tests/macho-large-image-metadata.test.mjs):
+      // legacy may apply 0x4000 before commit but reply afterwards. Keep
+      // only that open's registrations alive to receive success or failure.
+      if (committingOpening && pending.regionOpening === committingOpening
+          && pending.transportEpoch === this.transportEpoch) pending.uiEpoch = this.gen;
       if (pending.uiEpoch === this.gen) continue;
       stale.push([id, pending]);
     }
@@ -873,6 +895,7 @@ export class Backend {
     if (!superseded) this._resetPlatformPurge();
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
+    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null, superseded);
     for (const [id, pending] of [...this.pending.entries()]) {
       if (pending.transportEpoch !== openTransportEpoch) {
         this.pending.delete(id);
@@ -880,7 +903,6 @@ export class Backend {
         pending.reject(new StaleRequestError());
       }
     }
-    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null, superseded);
     this._scanPool?.cancelEpoch(previousScanEpoch);
     this._scanPool?.setIndexPriority?.(false);
     const assertCurrent = () => {
@@ -1135,7 +1157,7 @@ export class Backend {
       try { worker.postMessage({ t:'releaseOpen', epoch:openTransportEpoch, openRequestId:id }); }
       catch (error) { recordFallback('backend:release-open-snapshot', error); }
     }
-    this.advanceEpoch();
+    this.advanceEpoch(opening);
     this.file=file;
     this.formatId=nextFormat;
     this._activeMachArchitecture=null;
@@ -1246,10 +1268,74 @@ export class Backend {
     return this._archProbe;
   }
 
-  registerRegions(regions) {
-    const jobs = [this._callTo('platform', 'setRegions', { regions })];
-    if (this.formatId === 'macho' || this.arm64Bridge) jobs.push(this._callTo('legacy', 'setRegions', { regions }));
-    return Promise.all(jobs).then(() => ({ ok: true }));
+  _resolveRegionState(create = false) {
+    if (!this._regionStateByEpoch) {
+      if (!create) return;
+      this._regionStateByEpoch = new Map();
+    }
+    // REG-T3-REMAP-COMMIT (tests/macho-large-image-metadata.test.mjs):
+    // when E2 commits after only platform mapped 0x4000, legacy still
+    // serves 0x18000. Carry the same confirmations and pending deliveries
+    // into the committed epoch, even if another open has already started.
+    const maps = this._regionStateByEpoch;
+    const opening = this._opening;
+    const committed = opening?.rollbackEpoch ?? this.transportEpoch;
+    const staged = this._stagedRegionState;
+    if (staged && staged.opening !== opening) {
+      this._stagedRegionState = null;
+      if (staged.epoch === committed && staged.startGen !== this.gen) maps.set(committed, staged.map);
+    }
+    // REG-T3-REMAP-ROLLBACK (tests/macho-large-image-metadata.test.mjs):
+    // E2 may register 0x4000 then roll back to E1, where legacy still
+    // serves 0x18000. Keep just the committed owner and one staged map.
+    for (const epoch of maps.keys()) if (epoch !== committed) maps.delete(epoch);
+    const current = opening ? this._stagedRegionState?.map : maps.get(committed);
+    if (current || !create) return current;
+    const map = { generation:0, pending:0, confirmed:new Map() };
+    if (opening) {
+      this._stagedRegionState = { opening, epoch:this.transportEpoch, startGen:this.gen, map };
+    } else maps.set(committed, map);
+    return map;
+  }
+
+  async registerRegions(regions) {
+    // REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
+    // if one peer rejects before the other maps VA 0 from 0x18000 to
+    // 0x4000, wait for both. No overlapping registration may expose 91
+    // as a complete read from the new map (92 at byte 104).
+    // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
+    // platform can apply 0x4000 while legacy still maps 0x18000. A
+    // successful peer or an older acknowledgement cannot certify legacy.
+    const opening = this._opening;
+    const map = this._resolveRegionState(true);
+    const generation = ++map.generation;
+    map.pending++;
+    this._readAtAhead = null;
+    try {
+      const routes = this.formatId === 'macho' || this.arm64Bridge ? ['platform', 'legacy'] : [this._engineWorker('readAt')];
+      const jobs = routes.map(async route => {
+        // REG-T3-LATE-REGISTRATION (tests/macho-large-image-metadata.test.mjs):
+        // tie a delayed acknowledgement of byte 92 to this exact attempt.
+        const delivery = this._callTo(route, 'setRegions', { regions }, null, null, { opening });
+        if (opening && delivery && 'requestId' in delivery) {
+          const pending = this.pending.get(delivery.requestId);
+          if (pending) pending.regionOpening = opening;
+        }
+        await delivery;
+        // REG-T3-ACK-ORDER (tests/macho-large-image-metadata.test.mjs):
+        // legacy #1 can arrive after #2 already confirmed 0x4000. Only
+        // advance the live route, never overwrite #2 or certify a retry.
+        if (!this.disposed && this._resolveRegionState() === map && (map.confirmed.get(route) ?? 0) < generation) {
+          map.confirmed.set(route, generation);
+        }
+      });
+      const results = await Promise.allSettled(jobs);
+      if (this.disposed || this._resolveRegionState() !== map) throw new StaleRequestError();
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      return { ok: true };
+    } finally {
+      map.pending--;
+    }
   }
 
   search(params, onProgress) {
@@ -2365,23 +2451,47 @@ export class Backend {
   }
   xrefs(params, onProgress) { return this.call('xrefs', params, null, onProgress); }
   readAt(addr, len, text, options = {}) {
+    // REG-T3-DIRECT-REGION / REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
+    // direct 256-byte reads and 64 KiB pages at VA 0 must both reject
+    // byte 91 when a registration remaps 0x18000 to 0x4000 (byte 92).
+    // A peer may still be applying the change after the other fails.
+    // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
+    // reject both direct and cached byte 91 on the unconfirmed route.
+    // A new file owns a new transport epoch. A rollback restores the old one.
+    const route = this._engineWorker('readAt');
+    const transportEpoch = this.transportEpoch;
+    // REG-T3-REMAP-ROLLBACK (tests/macho-large-image-metadata.test.mjs):
+    // E1 must still reject stale legacy byte 91 after a failed E2 open.
+    // A confirmed E1 must likewise never reuse E2's cached byte 92.
+    const owner = this._opening ?? transportEpoch;
+    const map = this._resolveRegionState();
+    if (map && (map.pending || map.confirmed.get(route) !== map.generation)) {
+      return carryCancellation(Promise.reject(new StaleRequestError()), null);
+    }
+    const regionGen = map?.generation;
+    const gen = this.gen;
+    const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
+      || owner !== (this._opening ?? this.transportEpoch) || map !== this._resolveRegionState()
+      || regionGen !== map?.generation || route !== this._engineWorker('readAt');
     const priority = options?.priority === 'background' ? 'background' : 'current';
     if (options?.readAhead === true && !text && len === 65536 && addr != null) {
       let at = null;
       try { at = BigInt(addr); } catch { at = null; }
       if (at != null && at >= 0n) {
-        const gen = this.gen;
-        if (!this._readAtAhead || this._readAtAhead.gen !== gen) {
-          this._readAtAhead = { gen, entries: new Map(), inflight: new Map() };
+        if (!this._readAtAhead || this._readAtAhead.gen !== gen
+            || this._readAtAhead.owner !== owner || this._readAtAhead.route !== route) {
+          this._readAtAhead = { gen, owner, route, entries: new Map(), inflight: new Map() };
         }
         const cache = this._readAtAhead;
-        const transportEpoch = this.transportEpoch;
         const pageKey = at.toString();
         const cached = cache.entries.get(pageKey);
         if (cached) {
           cache.entries.delete(pageKey);
           cache.entries.set(pageKey, cached);
-          const p = /** @type {any} */ (Promise.resolve(cached));
+          const p = /** @type {any} */ (Promise.resolve().then(() => {
+            if (isStale()) throw new StaleRequestError();
+            return cached;
+          }));
           p.cancel = () => {};
           return p;
         }
@@ -2416,8 +2526,11 @@ export class Backend {
           rejectCaller = reject;
           shared.req.then((res) => {
             if (done) return;
-            if (gen !== this.gen || transportEpoch !== this.transportEpoch) throw new StaleRequestError();
-            if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
+            if (isStale()) throw new StaleRequestError();
+            // REG-T3-EMPTY-PAGE (tests/macho-large-image-metadata.test.mjs):
+            // at EOF project even a zero-byte first page onto the requested
+            // 65,536 bytes. No page enters the cache for an empty block.
+            if (!res || !res.found || !res.bytes || (offset > 0 && offset >= res.bytes.length)) {
               if (offset === 0) return res || { found: false };
               fallback = this.call('readAt', { addr: at, len, text: false, priority });
               return fallback;
@@ -2425,30 +2538,30 @@ export class Backend {
             const fileOffset = res.fileOffset;
             const offsetAt = (delta) => typeof fileOffset === 'bigint'
               ? fileOffset + BigInt(delta) : fileOffset != null ? fileOffset + delta : undefined;
-            const sliceEnd = Math.min(offset + len, res.bytes.length);
-            const out = {
-              found: true,
-              region: res.region,
-              fileOffset: offsetAt(offset),
-              bytes: res.bytes.subarray(offset, sliceEnd),
+            // REG-T3-READ-PAGE (tests/macho-large-image-metadata.test.mjs):
+            // a block ending two bytes short has a complete first page
+            // and a 65,534-byte final page, both fresh and from cache.
+            const projectPage = off => {
+              const bytes = res.bytes.subarray(off, off + len);
+              const truncated = bytes.length < len;
+              return {
+                found: true, region: res.region, fileOffset: offsetAt(off), bytes,
+                requestedBytes: len, complete: !truncated, truncated,
+                truncationReason: truncated ? res.truncationReason ?? 'range-end' : null,
+              };
             };
+            const out = projectPage(offset);
             if (this._readAtAhead !== cache || this.uiSuspended) return out;
             for (let off = 0; off < res.bytes.length; off += len) {
               const k = (blockBase + BigInt(off)).toString();
-              const end = Math.min(off + len, res.bytes.length);
-              cache.entries.set(k, {
-                found: true,
-                region: res.region,
-                fileOffset: offsetAt(off),
-                bytes: res.bytes.subarray(off, end),
-              });
+              cache.entries.set(k, projectPage(off));
             }
             while (cache.entries.size > (this.memoryProfile?.readAheadPages ?? 64)) cache.entries.delete(cache.entries.keys().next().value);
             return out;
           }).then(
             value => {
               if (!release()) return;
-              if (gen !== this.gen || transportEpoch !== this.transportEpoch) reject(new StaleRequestError());
+              if (isStale()) reject(new StaleRequestError());
               else resolve(value);
             },
             error => { if (release()) reject(error); },
@@ -2469,7 +2582,13 @@ export class Backend {
         return callerPromise;
       }
     }
-    return this.call('readAt', { addr, len, text, priority });
+    // REG-T3-DIRECT-REGION: even a delayed text reply from 0x18000
+    // must reject after the remap. Keep the worker's request ID and cancel.
+    const request = this.call('readAt', { addr, len, text, priority });
+    return carryCancellation(request.then(result => {
+      if (isStale()) throw new StaleRequestError();
+      return result;
+    }), request);
   }
   dataReferencesTo(target, sliceIndex, limit, signal) {
     if (this.formatId !== 'macho' || !this.platformInfo?.normalizedDyldTruth ||
@@ -2773,7 +2892,9 @@ export class Backend {
     this.pending.clear();
     for (const pending of allPending) {
       try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
-      pending.reject(failure);
+      // REG-T3-ACK-ORDER (tests/macho-large-image-metadata.test.mjs):
+      // disposing B with legacy #1 held also retires its registration.
+      pending.reject(pending.regionOpening ? new StaleRequestError() : failure);
     }
     if (this._scanPool) {
       try { this._scanPool.dispose(); } catch { recordFallback('backend:catch_L2127'); /* best effort */ }
@@ -2797,6 +2918,11 @@ export class Backend {
     this.cache.clear();
     this.inflight.clear();
     this.queue.length = 0;
+    // REG-T3-REMAP-COMMIT (tests/macho-large-image-metadata.test.mjs):
+    // E2 can fail and the next open can reuse E2 without a single read.
+    // Reconcile read ownership while the committing attempt is identifiable,
+    // before its generation bump can be mistaken for the failed attempt's.
+    if (this._stagedRegionState) this._resolveRegionState();
     if (this._readAtAhead) {
       this._readAtAhead.entries?.clear?.();
       this._readAtAhead.inflight?.clear?.();

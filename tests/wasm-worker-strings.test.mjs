@@ -638,3 +638,17 @@ test('REG-SCAN-ORDER: automatic merge checks cross-page inversions, ties and log
     assert.deepEqual(result,mergeProgramScans([scan]));
   } finally { if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE=previous; }
 });
+
+test('REG-STRING-FETCH-STATUS: a partial-only backend response remains retryable with its region coverage', async () => {
+  let calls = 0;
+  const app = requestedIndexApp(async ({maxBytes}) => ++calls === 1
+    ? { results:[], status:'partial', scannedBytes:32, reasons:['short-source'] }
+    : { results:[], complete:true, scannedBytes:maxBytes });
+  app.store.get('regions')[0].size = 1024n;
+  const rows = await app.ensureStrings();
+  assert.equal(rows.complete, false);
+  assert.deepEqual(rows.partiallyScannedRegions, ['r']);
+  assert.ok(rows.reasons.includes('short-source'));
+  assert.equal((await app.ensureStrings()).complete, true);
+  assert.equal(calls, 2);
+});

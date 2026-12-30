@@ -174,3 +174,14 @@ const ROW_OVERHEAD = 64;
 }
 
 console.log('issue #8745 legacy Mach-O decoded-name budget + alias reuse: PASS');
+
+// REG-MACHO-NAME-CUT: an empty projection of a capped nlist is still partial.
+{
+  const { sym, table } = buildTable([1], [{ strx:1, text:'_name' }]);
+  const parsed = parseSymbols(sym, table, true, { maxDecodedBytes:1 });
+  assert.equal(parsed.capped, true);
+  for (const rows of [definedSymbols(parsed), globalThis.MachO.stubSymbols({ segments:[] }, new Uint8Array(4), parsed)]) {
+    assert.equal(rows.truncated, true);
+    assert.equal(rows.truncationReason, parsed.truncationReason);
+  }
+}

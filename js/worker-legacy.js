@@ -3866,7 +3866,12 @@ async function readAtAddress({ addr, len, text }) {
   const at = BigInt(addr);
   const hit = vmToFile(at);
   if (!hit) return { found: false };
-  const max = Math.min(Number(len) || 256, 1 << 20);   // ページ単位でまとめて読むことがある
+  // REG-T3-LEGACY-READ (tests/macho-large-image-metadata.test.mjs):
+  // at EOF-2 a four-byte Mach-O read returns two bytes and a range-end
+  // gap. Measure the returned bytes even if the region extends past EOF.
+  const rawLen = len == null ? 256 : Number(len);
+  const requestedBytes = Math.max(0, Number.isFinite(rawLen) ? Math.floor(rawLen) : 256);
+  const max = Math.min(requestedBytes, 1 << 20);
   const avail = Number(hit.region.vmAddr + hit.region.size - at);
   const bytes = await readRange(hit.offset, Math.min(max, avail));
   const result = {
@@ -3874,6 +3879,8 @@ async function readAtAddress({ addr, len, text }) {
     region: hit.region.name,
     fileOffset: hit.offset,
     bytes: new Uint8Array(bytes),
+    requestedBytes, complete: bytes.length === requestedBytes, truncated: bytes.length < requestedBytes,
+    truncationReason: bytes.length < max ? 'range-end' : bytes.length < requestedBytes ? 'read-limit' : null,
   };
   if (text) {
     /*

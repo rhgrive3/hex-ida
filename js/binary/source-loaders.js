@@ -215,7 +215,13 @@ async function withStrings(image, source, opts) {
   const scanOpts = typeof opts.strings === 'object' ? opts.strings : {};
   const result = await scanSourceStrings(image, source, { ...scanOpts, signal: scanOpts.signal ?? opts.signal });
   image.strings = result.results;
-  image.metadata.sourceStrings = { cancelled: result.cancelled, capped: result.capped, count: result.results.length };
+  // REG-MACHO-STRING-CUT (tests/chained-imports-unwind-budget.test.mjs):
+  // returning a one-row capped scan separately from its image must not
+  // make the rows appear exhaustive. Preserve the scan's original flags.
+  const reason = result.cancelled ? 'cancelled' : result.capped ? 'result-limit' : null;
+  const status = { complete:reason === null, truncated:reason !== null, truncationReason:reason };
+  if (reason) Object.assign(image.strings, status);
+  image.metadata.sourceStrings = { ...status, cancelled: result.cancelled, capped: result.capped, count: result.results.length };
   return image;
 }
 

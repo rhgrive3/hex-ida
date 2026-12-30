@@ -71,7 +71,7 @@ function createExtendedObjcBudget(opts = {}) {
       return true;
     },
   };
-  return { budget, strings: new Map(), names: new Map() };
+  return { budget, strings: new Map(), names: new Map(), pointerFailures:{ exceptions:0, unresolved:0 } };
 }
 
 function extendedObjcContext(get) { return get ? get.__objcExtended || null : null; }
@@ -126,16 +126,23 @@ function categoryLayout(pointerBytes) {
   };
 }
 
-async function decodedPointer(get, raw, storageAddress = null) {
+async function decodedPointer(get, raw, storageAddress = null, deferMiss = false) {
   if (!raw) return null;
-  if (typeof get.resolvePointer === 'function') {
-    try {
-      const resolved = await get.resolvePointer(raw, { address: storageAddress, imageBase: get.base });
-      if (resolved == null) return null;
-      return pointerTableAddress(resolved);
-    } catch { return null; }
+  // REG-OBJC-POINTER-FAILURE (tests/phase12/apple/issue-8691-objc-extended-metadata-budget.test.mjs):
+  // a thrown decoder at protocol slot 0x100 is distinct from a zero field
+  // or a nonzero reference that may still be resolved through a dyld bind.
+  const failures = extendedObjcContext(get)?.pointerFailures;
+  try {
+    const address = typeof get.resolvePointer === 'function'
+      ? pointerTableAddress(await get.resolvePointer(raw, { address:storageAddress, imageBase:get.base }))
+      : sanitizePointer(raw, get.base, get.pointerFormat);
+    if (address == null && failures && !deferMiss) failures.unresolved++;
+    return address;
+  } catch (error) {
+    if (isCancellationError(error)) throw error;
+    if (failures) failures.exceptions++;
+    return null;
   }
-  return sanitizePointer(raw, get.base, get.pointerFormat);
 }
 
 async function ptr(get, addr) { const b = await get(addr, pointerBytesOf(get)); return b ? decodedPointer(get, readWord(get, b, 0), addr) : null; }
@@ -232,6 +239,7 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
     if (!b || b.length < entryWidth) { unreadableEntries++; break; }
     scanned++;
     let nameAddr = null, typeAddr = null, imp = null;
+    let hasTypes = false, missingImp = false;
     if (relative) {
       const nameOffset = i32(b, 0);
       const typesOffset = i32(b, 4);
@@ -244,12 +252,16 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
         (addr) => ptr(get, addr),
       );
       if (nameAddr == null) { invalidEntries++; addReason('method-selector-unresolved'); continue; }
-      typeAddr = typesOffset !== 0 ? at + 4n + BigInt(typesOffset) : null;
+      hasTypes = typesOffset !== 0;
+      typeAddr = hasTypes ? at + 4n + BigInt(typesOffset) : null;
       imp = impOffset !== 0 ? at + 8n + BigInt(impOffset) : null;
     } else {
       nameAddr = await decodedPointer(get, readWord(get, b, 0), at);
-      typeAddr = await decodedPointer(get, readWord(get, b, pointerBytes), at + BigInt(pointerBytes));
-      imp = await decodedPointer(get, readWord(get, b, pointerBytes * 2), at + BigInt(pointerBytes * 2));
+      const rawTypes = readWord(get, b, pointerBytes), rawImp = readWord(get, b, pointerBytes * 2);
+      hasTypes = rawTypes !== 0n;
+      typeAddr = await decodedPointer(get, rawTypes, at + BigInt(pointerBytes));
+      imp = await decodedPointer(get, rawImp, at + BigInt(pointerBytes * 2));
+      missingImp = concrete && rawImp !== 0n && imp == null;
     }
     const sel = await cstring(get, nameAddr);
     if (!sel) { invalidEntries++; addReason('method-selector-invalid'); continue; }
@@ -259,6 +271,7 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
       if (!arityCheck.ok) { invalidEntries++; addReason(arityCheck.reason); continue; }
     }
     let implementationProven = false, implementationValidationReason = null;
+    let invalid = (hasTypes && !types) || missingImp;
     if (concrete) {
       let proof = null;
       if (imp != null && typeof get.validateImplementation === 'function') {
@@ -282,10 +295,15 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
           continue;
         }
       } else if (get.requireImplementationProof && !implementationProven) {
-        invalidEntries++;
+        invalid = true;
         addReason(implementationValidationReason || 'method-imp-unproven');
       }
     }
+    // REG-T3-OBJC-FIELD (tests/phase12/apple/issue-8691-objc-extended-metadata-budget.test.mjs):
+    // retain a readable selector but count its missing nonzero type once.
+    if (hasTypes && !types) addReason('method-types-unresolved');
+    if (missingImp) addReason('method-imp-unresolved');
+    if (invalid) invalidEntries++;
     // #8691 — reserve retained output before allocating the per-record object so a
     // sub-cap list cannot amplify the parse-wide ceiling; the derived display name
     // is interned so shared selector/owner combinations do not re-materialize.
@@ -533,7 +551,7 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   const nameField = await decodeField(L.name);
   const name = await cstring(get, nameField.decoded); if (!name) return null;
   const rawClassPointer = readWord(get, b, L.cls);
-  const classAddress = await decodedPointer(get, rawClassPointer, address + BigInt(L.cls));
+  const classAddress = await decodedPointer(get, rawClassPointer, address + BigInt(L.cls), true);
   const target = classAddress != null ? classByAddress.get(classAddress.toString()) : null;
   let className = target?.name || null;
   // Keep numeric pointer decoding fail-closed. Symbolic recovery is only
@@ -548,7 +566,18 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   const protocolsField = await decodeField(L.protocols);
   const instancePropertiesField = await decodeField(L.instanceProperties);
   const classPropertiesField = b.length >= L.readBytes ? await decodeField(L.classProperties) : { raw: 0n, decoded: null, failed: false };
-  const layoutComplete = !(instanceMethodsField.failed || classMethodsField.failed || protocolsField.failed || instancePropertiesField.failed || classPropertiesField.failed);
+  // REG-T3-OBJC-FIELD (tests/issue-6085-category-external-class.mjs):
+  // an external NSString bind satisfies the class field without a local VA.
+  // REG-T3-ZERO-CLASS (tests/issue-6085-category-external-class.mjs):
+  // cls=0 cannot prove an owner. Keep the methods but flag the category
+  // as incomplete, even when all implementations are executable.
+  // REG-T3-MAPPED-CLASS (tests/issue-6085-category-external-class.mjs):
+  // a decoded 0x4000 absent from the class index is still an unknown
+  // owner. Retain the address and methods in a partial category.
+  const missingClass = !className;
+  const failures = extendedObjcContext(get)?.pointerFailures;
+  if (missingClass && failures) failures.unresolved++;
+  const layoutComplete = !(missingClass || instanceMethodsField.failed || classMethodsField.failed || protocolsField.failed || instancePropertiesField.failed || classPropertiesField.failed);
   const methods = instanceMethodsField.failed ? invalidFieldList() : await methodList(get, instanceMethodsField.decoded, className, false, 'category', opts);
   const classMethods = classMethodsField.failed ? invalidFieldList() : await methodList(get, classMethodsField.decoded, className, true, 'category', opts);
   const protocols = protocolsField.failed ? invalidFieldList() : await protocolRefs(get, protocolsField.decoded, opts);
@@ -688,11 +717,13 @@ export async function parseObjcExtendedMetadata(read, sections = {}, opts = {}) 
   const protocolTable = await pointerTable(get, sections.protocolList, MAX_PROTOCOLS, (address) => parseProtocol(get, address, opts), opts);
   const categoryTable = await pointerTable(get, sections.categoryList, MAX_CATEGORIES, (address) => parseCategory(get, address, classByAddress, opts), opts);
   const budgetExhausted = extendedCtx.budget.exhausted;
+  const { pointerFailures } = extendedCtx;
   const completeness = {
     protocols: protocolTable.completeness,
     categories: categoryTable.completeness,
     ...(budgetExhausted ? { budgetExhausted: true, budgetReason: extendedCtx.budget.reason } : {}),
-    complete: !budgetExhausted && !opts?.signal?.aborted && protocolTable.completeness.complete && categoryTable.completeness.complete,
+    ...(pointerFailures.exceptions || pointerFailures.unresolved ? { pointerFailures } : {}),
+    complete: !pointerFailures.exceptions && !budgetExhausted && !opts?.signal?.aborted && protocolTable.completeness.complete && categoryTable.completeness.complete,
   };
   return { runtime: 'objc', protocols: protocolTable.items, categories: categoryTable.items, pointerBytes: pointerAbi.bytes, completeness };
 }
