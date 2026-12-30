@@ -195,11 +195,6 @@
 .product-ui-ready .menu .is-section .menu-header-title { color: var(--ui-text-muted); font-family: inherit; font-size: 12px; font-weight: 700; }
 @media (hover: hover) { .product-ui-ready .menu button:hover:not(:disabled) { background: var(--ui-surface-2); } }
 
-/* ── investigate ───────────────────────────────────────────────────────── */
-.product-ui-ready .ui-investigate-hero > .ui-card-title { font-size: 1.25rem; }
-.product-ui-ready .ui-mission-card > .ui-card-body { margin-top: 0; }
-.product-ui-ready .ui-mission-step.is-done { border-style: solid; background: var(--ui-surface-2); }
-
 /* ── settings ──────────────────────────────────────────────────────────── */
 .product-ui-ready .ui-setting-row {
   display: flex;

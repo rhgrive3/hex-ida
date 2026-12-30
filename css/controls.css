@@ -238,76 +238,11 @@
   .product-ui-ready .ui-virtual-row .ui-icon-action { min-width: 32px; min-height: 32px; padding: 0 6px; }
 }
 
-/* ── numbers and steps: one plate, divided ─────────────────────────────── */
-.product-ui-ready .ui-mission-steps { gap: 1px; overflow: hidden; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-border); grid-template-columns: repeat(6, minmax(0, 1fr)); }
-.product-ui-ready :is(.ui-mission-step, .ui-mission-step.is-done, .ui-mission-step.is-next) { border: 0; border-radius: 0; background: var(--ui-surface); }
-.product-ui-ready .ui-mission-step.is-next { box-shadow: inset 0 -2px 0 var(--ui-accent); font-weight: 700; }
-@media (max-width: 899px) { .product-ui-ready .ui-mission-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 599px) { .product-ui-ready .ui-mission-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-
 /* ── assistant ─────────────────────────────────────────────────────────── */
 .ai-panel .ai-seg { border-radius: 0; font-weight: 600; }
 .ai-panel .ai-seg.active { background: var(--control-fill); color: var(--ui-text); box-shadow: inset 0 -2px 0 var(--ui-accent); }
 .ai-panel .ai-send { border-color: var(--hex-solid); border-radius: var(--ui-radius-sm); background: var(--hex-solid); color: var(--hex-solid-text); }
 .ai-panel .ai-input { border-radius: var(--ui-radius-sm); }
-
-/* Investigation search and presets */
-.product-ui-ready .ui-investigate-hero { border: 0; padding: 0; background: transparent; }
-.product-ui-ready .ui-investigate-hero .ui-goal-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 6px 6px 16px;
-  border: 1px solid color-mix(in srgb, var(--ui-accent) 46%, var(--ui-border));
-  border-radius: var(--ui-radius-lg);
-  background: var(--ui-surface);
-  color: var(--ui-text-muted);
-}
-.product-ui-ready .ui-investigate-hero .ui-goal-form:focus-within { border-color: var(--ui-accent); outline: 2px solid var(--ui-accent); outline-offset: -2px; }
-.product-ui-ready .ui-investigate-hero .ui-command-input { flex: 1; min-width: 0; width: auto; min-height: 44px; padding: 0; border: 0; background: transparent; }
-.product-ui-ready .ui-investigate-hero .ui-command-input:focus-visible { outline: 0; box-shadow: none; }
-.product-ui-ready .ui-investigate-hero .ui-goal-form > .ui-primary-action { flex: none; width: auto; min-height: 44px; padding-inline: 20px; }
-.product-ui-ready .ui-goal-suggestions {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1px;
-  overflow: hidden;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-sm);
-  background: var(--ui-border);
-}
-.product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.product-ui-ready .ui-suggestion {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: var(--ui-touch);
-  padding: 8px 14px;
-  border: 0;
-  border-radius: 0;
-  background: var(--ui-surface);
-  color: var(--ui-text);
-  font-size: var(--ui-font-sm);
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-.product-ui-ready .ui-suggestion::after { content: ""; flex: none; width: 14px; height: 14px; background: var(--ui-text-muted); opacity: 0; -webkit-mask: var(--hex-arrow) center / contain no-repeat; mask: var(--hex-arrow) center / contain no-repeat; transform: translateX(-4px); transition: transform 140ms ease, opacity 140ms ease; }
-.product-ui-ready .ui-suggestion:focus-visible { outline-offset: -3px; }
-@media (hover: hover) {
-  .product-ui-ready .ui-suggestion:hover:not(:disabled) { background: var(--ui-surface-2); }
-  .product-ui-ready .ui-suggestion:is(:hover, :focus-visible):not(:disabled)::after { background: var(--ui-accent); opacity: 1; transform: none; }
-}
-@media (max-width: 899px) {
-  .product-ui-ready .ui-goal-suggestions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-@media (max-width: 599px) {
-  .product-ui-ready .ui-goal-suggestions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions { grid-template-columns: 1fr; }
-
-}
-/* What is not a whole row of cells must not show the lines as a grey slab. */
-.product-ui-ready .ui-goal-suggestions:not(.ui-investigate-hero *) > .ui-suggestion:last-child { grid-column-end: -1; }
 
 /* File picker. On short screens the actions take precedence over the artwork. */
 .empty {
@@ -440,11 +375,6 @@
 }
 
 /* The goal list and entity filters keep their labels aligned at every width. */
-.product-ui-ready .ui-investigate-hero > .ui-card-body { margin-top: 0; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-chip { justify-content: flex-start; min-height: 54px; gap: 12px; }
-.product-ui-ready .ui-purpose-chip > svg { flex: none; color: var(--ui-accent); }
-.product-ui-ready .ui-purpose-chip::after { margin-left: auto; }
-.product-ui-ready .ui-investigate-hero .ui-suggestion:hover { background: var(--ui-accent-soft); }
 .product-ui-ready .ui-explorer-filter-chip[aria-pressed="true"],
 .product-ui-ready .ui-segment-option[aria-checked="true"] {
   color: var(--ui-accent-strong);
@@ -460,42 +390,6 @@
 .product-ui-ready .ui-function-list-head .ui-function-filter { font-size: .8125rem; }
 
 .product-ui-ready .ui-screen[data-screen="diff"] .ui-state-title { font-family: var(--ui-mono); max-width: 100%; overflow-wrap: anywhere; }
-
-/* These examples populate the search field. */
-.product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions {
-  margin-top: 10px;
-  display: flex;
-  flex-wrap: wrap;
-  width: fit-content;
-  max-width: 100%;
-  border: 0;
-  background: transparent;
-  gap: 8px;
-}
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip) {
-  flex: 1 0 auto;
-  padding-inline: 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-md);
-  background: var(--ui-surface);
-  color: var(--ui-accent-strong);
-  justify-content: flex-start;
-}
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip)::after { display: none; }
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip):hover { background: var(--ui-accent-soft); }
-.product-ui-ready .ui-mission-card { padding-inline: 0; border: 0; border-block: 1px solid var(--ui-border); border-radius: 0; background: transparent; }
-.product-ui-ready .ui-mission-card .ui-mission-steps { gap: 4px; border: 0; background: transparent; }
-.product-ui-ready .ui-mission-step button {
-  flex: 0 1 auto; min-width: 0; max-width: calc(100% - 30px); padding-inline: 6px;
-  min-height: 44px; line-height: 1.4; white-space: normal;
-}
-.product-ui-ready .ui-mission-card .ui-mission-step { background: transparent; padding: 4px; box-shadow: none; }
-.product-ui-ready .ui-mission-card .ui-mission-mark { flex: none; width: 22px; height: 22px; border: 1px solid var(--control-line); border-radius: 50%; background: transparent; color: var(--ui-text-muted); }
-.product-ui-ready .ui-mission-card .is-next .ui-mission-mark { color: var(--ui-accent); border: 2px solid currentColor; background: var(--ui-surface); }
-.product-ui-ready .ui-mission-card .is-done .ui-mission-mark { background: var(--ui-confirmed); color: var(--ui-surface); border-color: var(--ui-confirmed); }
-.product-ui-ready .ui-investigate-all { color: var(--ui-accent-strong); }
-.product-ui-ready .ui-screen[data-screen="investigate"] .ui-section-heading { margin-top: 18px; }
-.product-ui-ready .ui-screen[data-screen="investigate"] .ui-mission-card { margin-top: 24px; }
 
 .product-ui-ready .ui-code-toolbar > .ui-quick-wrap { display: none; }
 
@@ -875,22 +769,6 @@
 }
 
 .ui-result-count { margin-inline-start: .35em; color: var(--ui-accent-strong); font-variant-numeric: tabular-nums; }
-
-.product-ui-ready .ui-investigate-hero .ui-goal-form { min-height: 68px; padding: 8px 10px 8px 18px; }
-.product-ui-ready .ui-investigate-hero .ui-command-input { font-size: clamp(16px,1.5vw,22px); }
-.product-ui-ready .ui-investigate-hero .ui-investigate-all { margin-block: 16px 22px; min-height: 46px; color: var(--hex-solid-text); padding-inline: 20px; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-presets { background: none; gap: 0 20px; border: 0; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-chip { background: none; border-bottom: 1px solid var(--ui-border); padding-inline: 5px; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-chip:nth-child(-n+4) { color: var(--ui-accent-strong); font-size: 1.05rem; font-weight: 650; }
-.product-ui-ready .ui-mission-card .ui-mission-steps { background: transparent; gap: 0; }
-.product-ui-ready .ui-mission-card .ui-mission-step { background: none; }
-.product-ui-ready .ui-mission-step.is-next button { background: none; border: 0; color: var(--ui-accent-strong); text-decoration: underline; text-underline-offset: 4px; }
-@media (max-width: 599px) {
-  .product-ui-ready .ui-investigate-hero .ui-goal-form { min-height: 52px; padding: 4px 6px 4px 12px; }
-  .product-ui-ready .ui-investigate-hero .ui-investigate-all { margin: 12px 0; }
-  .product-ui-ready .ui-investigate-hero .ui-purpose-presets { column-gap: 10px; }
-  .product-ui-ready .ui-investigate-hero .ui-purpose-chip { gap: 6px; min-height: 46px; }
-}
 
 /* Dialog geometry follows the task. Keep the code visible beside inspectors. */
 .product-ui-ready .sheet .sheet-title { text-align: left; }
