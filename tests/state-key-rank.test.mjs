@@ -12,7 +12,7 @@ import { storedValueNote } from '../js/ui/auto-report-view.js';
 import { lang, setLang } from '../js/i18n.js';
 import { InvestigationService } from '../js/analysis/investigation-service.js';
 import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
-import { FILLER, Program, helper } from './helpers/state-key-program.mjs';
+import { FILLER, Program, helper, op } from './helpers/state-key-program.mjs';
 
 const base = 0x100000000n, at = i => base + BigInt(i * 64);
 const use = (i, points, extra = {}) => ({ addr:at(i), site:at(i) + 4n, points, writes:points > 10, updates:points > 50,
@@ -170,11 +170,12 @@ test('the reasons are described without claiming a verified meaning', () => {
     formatCandidateReason({ code:'countdown', detail:{ shared:true } })]) assert.match(text, /未確認|unverified/);
 });
 
-function service() {
-  const p = helper(new Program());
+function service(pads = 0) {
+  const p = helper(new Program()), pad = new Uint32Array(16000).fill(op.nop);
+  for (let i = 0; i < pads; ++i) p.list.push({ name:'pad' + i, code:pad });
   p.saver('save', [...FILLER, ['medal', 0x180]]).bump('earn', 0x180).bump('other', 0x100);
   const input = p.build(), blob = new Blob([input.codeBytes]);
-  const regions = input.regions.map(r => r.exec ? { ...r, size:BigInt(input.codeBytes.length) } : r);
+  const regions = input.regions.map(r => r.exec ? { ...r, fileOffset:0n, size:BigInt(input.codeBytes.length) } : r);
   const symbolsFor = funcs => ({ ...input.symbols, funcs, functionCount:funcs.length, nameAt:() => null,
     functionAt:a => ({ start:a, end:a + 4n }), functionStartAt:a => funcs.findLast(f => f <= a) ?? null });
   const program = { gen:1, graphCompleteness:{ complete:true }, ...world([]).program };
@@ -207,6 +208,35 @@ test('REG-STATE-KEY-CACHE: one scan serves every goal, and a new function list i
   const again = await svc.investigate(goal, options);
   assert.ok(scans() > before, 'extents may have moved');
   assert.equal(again.candidates[0].addr, input.at.get('earn'));
+});
+
+test('REG-CODE-TAIL-SHARED: code behind the first 32 MiB is read once, and only when a scan needs it', async () => {
+  const { svc, app, input } = service(530), { file } = app.backend, from = 32 * 1024 * 1024;
+  assert.ok(input.codeBytes.length > from);
+  let reads = 0, onRead = () => {};
+  app.backend.file = { size:file.size, slice(a, b) { if (Number(a) === from) { ++reads; onRead(); } return file.slice(a, b); } };
+  const options = { budget:{ pinpoint:0 } };
+  // The keys and the labels start together. The reader is cancelled with the
+  // first question; the second one, which only needs the keys, still gets the code.
+  const controller = new AbortController();
+  onRead = () => { onRead = () => {}; queueMicrotask(() => controller.abort()); };
+  const [first, second] = await Promise.allSettled([svc.investigate(goalFromPreset('money'), { ...options, signal:controller.signal }),
+    svc.investigate(goalFromPreset('login'), options)]);
+  assert.deepEqual([first.status, second.status], ['rejected', 'fulfilled']);
+  assert.equal(svc.stateEvidence.keys.value.complete, true);
+  assert.ok(svc.stateEvidence.keys.value.items.some(item => item.key === 'medal'));
+  assert.equal(svc.stateEvidence.labels, undefined);
+
+  svc.stateEvidence = {}; svc.codeTails = new WeakMap(); reads = 0;
+  const { candidates } = await svc.investigate(goalFromPreset('battle-money'), options);
+  assert.ok(candidates && svc.stateEvidence.labels.value.complete);
+  assert.equal(reads, 1, 'one read for both scans');
+  // This question also needs the data sections, so the input is built again. The
+  // finished scans still answer it: nothing may read the code for them.
+  const input32 = svc.fileBackedInput.input;
+  await svc.investigate(goalFromPreset('score'), options);
+  assert.notEqual(svc.fileBackedInput.input, input32);
+  assert.equal(reads, 1);
 });
 
 test('REG-STATE-KEY-AUTOMATIC: the overview does not reuse an index that tolerates a missing engine', async () => {
