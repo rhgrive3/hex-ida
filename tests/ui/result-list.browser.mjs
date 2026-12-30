@@ -96,7 +96,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
   assert.match(await page.evaluate(() => location.hash), /\/calls$/);
   await returned(top);
   // The patch editor belongs to the code behind it, and closes with it.
-  top = await left(() => sheet.locator('.inv-actions-row button', { hasText:'パッチ' }).evaluate(b => b.click()));
+  top = await left(() => sheet.locator('.inv-actions-row button', { hasText:'書き換える' }).evaluate(b => b.click()));
   await page.locator('#overlays .sheet:not(.parked) .sheet-title', { hasText:'命令を書き換える' }).waitFor();
   await returned(top);
   // Closed on purpose, it stays closed.

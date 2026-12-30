@@ -113,17 +113,21 @@ function codeLines(lines, target) {
 
 /**
  * The place of a result as a piece of its code. The whole plate opens it.
+ * With `title`, that line stands above the code instead of name and address,
+ * and is all that is left when the code cannot be read.
  * @param {any} app
  * @param {{ address: bigint, functionStart: bigint }} site
- * @param {{ name: string, onOpen: () => void }} options
+ * @param {{ name: string, onOpen: () => void, title?: string }} options
  */
-export function codePlate(app, site, { name, onOpen }) {
+export function codePlate(app, site, { name, onOpen, title = '' }) {
   const plate = h('button', 'rs-code');
   plate.type = 'button';
   plate.setAttribute('aria-label', pick(`${name} をアセンブリで開く`, `Open ${name} in the assembly`));
   plate.addEventListener('click', onOpen);
   const head = h('span', 'rs-code-head');
-  head.append(h('strong', 'mono', name), h('span', 'mono', addrHex(site.address)), h('span', 'ui-chevron', '›'));
+  if (title) head.append(h('strong', null, title));
+  else head.append(h('strong', 'mono', name), h('span', 'mono', addrHex(site.address)));
+  head.append(h('span', 'ui-chevron', '›'));
   plate.append(head);
   // The first instruction of a function is where it starts, not the finding.
   const target = site.address === site.functionStart ? null : site.address;
