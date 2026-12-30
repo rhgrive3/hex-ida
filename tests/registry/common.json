@@ -19740,6 +19740,11 @@
       "path": "tests/loader-go-functions.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-cxx-vtables-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

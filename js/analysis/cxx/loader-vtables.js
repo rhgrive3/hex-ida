@@ -11,8 +11,8 @@
  * object itself is proved by the loader: its first word is bound to the C++
  * runtime, or, where the runtime is linked in, relocated with the name after it.
  *
- * JavaScript, not WASM: one linear pass with a filter on the low half of the
- * word, over columns that already live here (16 MiB section: about 25 ms).
+ * This is the manual-mode twin of hex_loader_vtables (vtable_rtti_scanner.cpp).
+ * Automatic analysis calls the engine through loader-vtables-wasm.js.
  */
 import { relocatedPointerAt, relocatedSlotRange } from '../../binary/relocated-slots.js';
 
