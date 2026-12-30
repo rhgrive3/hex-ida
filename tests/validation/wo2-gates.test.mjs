@@ -492,7 +492,7 @@ test('PR fast checks the candidate independently of main history', () => {
   assert.match(fast, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
   // Metadata events must not cancel code runs and must not re-run registry shards.
   assert.match(fast, /group: pr-fast-gate-[^\n]*'metadata' \|\| 'code'/);
-  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
+  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited","ready_for_review"\]'\), github\.event\.action\) \}\}/);
 });
 
 test('Standalone main history diagnostics still distinguish failed runs and invalid input', () => {
@@ -716,11 +716,14 @@ test('CI wiring: registry lanes, online G-EVIDENCE and path-based G-ORDER are in
   assert.match(fast, /phase-order\.mjs --base/);
 
   const reg = read('.github/workflows/test-registry.yml');
-  assert.match(reg, /run-registry\.mjs --lane pr-full --shard/);
+  const full = read('.github/actions/registry-full/action.yml');
+  assert.match(full, /run-registry\.mjs --lane pr-full --shard/);
+  for (const workflow of [fast, reg]) assert.match(workflow, /uses: \.\/\.github\/actions\/registry-full/);
   assert.match(reg, /run-registry\.mjs --lane nightly/);
   assert.match(reg, /schedule:/);
   assert.match(reg, /workflow_dispatch:/);
-  assert.match(reg, /pull_request:/);
+  assert.match(fast, /^  pull_request:[\s\S]*?^  pr-full:[\s\S]*?name: registry pr-full/m);
+  assert.doesNotMatch(reg, /^  pull_request:/m);
 });
 
 test('G-STRENGTH: strips comments and detects t.skip / { skip: "..." } (#9920)', () => {

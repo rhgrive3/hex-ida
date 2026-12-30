@@ -17,7 +17,7 @@ on:
       - 'tools/fetch-large-fixtures.mjs'
       - 'tests/large-fixtures.json'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
     paths:
       - 'tools/ci/toolchains/**'
       - '.github/workflows/toolchain-image.yml'
