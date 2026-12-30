@@ -1893,7 +1893,7 @@ test('REG-LIVE-ARTIFACT: the installed producer retries one failed region after 
   assert.equal(app.program.completeness.regionCount, 2);
 });
 
-test('REG-STAGE-SOURCE: a patch version change invalidates live stages and both producer shortcuts', async t => {
+test('REG-GOAL-INPUTS / REG-STAGE-SOURCE: a patch version change invalidates live stages and both producer shortcuts', async t => {
   const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
   const app = createHarnessApp();
   t.after(() => app.v6.dispose());
@@ -1926,8 +1926,61 @@ test('REG-STAGE-SOURCE: a patch version change invalidates live stages and both 
   await live.indexStrings();
   assert.deepEqual([strings,graphs], [2,2]);
   assert.equal(app.stringIndex[0].text, 'read-2');
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, false);
+  assert.deepEqual(providers().cachedStagedAnalysis.goalCandidatesSummary, []);
+  app.getBeginnerAutoGuide = () => ({starterFunctions:[{vaHex:'0x1000',name:'new',score:90}]});
+  const ranked = await live.rankGoalCandidates();
+  cache.goalCandidatesSummary = ranked.candidates;
   assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, true);
   await live.indexCallGraph();
   await live.indexStrings();
   assert.deepEqual([strings,graphs], [2,2]);
+});
+
+test('REG-SOURCE-LEAF: producer and stage checks share a tracker without app properties', async () => {
+  const shared = await import('../js/analysis/shared-app-artifacts.js');
+  const program = await import('../js/program.js');
+  const app = {patches:{version:0}};
+  assert.equal(shared.artifactSourceGeneration(app), 1);
+  assert.equal(Object.hasOwn(app,'artifactSourceGeneration'), false);
+  assert.equal(shared.artifactSourceGeneration,program.artifactSourceGeneration);
+  app.patches.version++;
+  assert.equal(program.artifactSourceGeneration(app),2);
+});
+
+for (const preload of [false,true]) test('REG-SEALED-SOURCE: patch after sealed ' + (preload ? 'preload' : 'scan'), async t => {
+  const {installSharedAppArtifacts} = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let graphs = 0, strings = 0;
+  app.patches.version = 0;
+  app.backend.scanProgram = async regionId => { graphs++; return {regionId,callCount:0,refCount:0}; };
+  app.backend.strings = async ({maxBytes}) => ({
+    complete:true, scannedBytes:maxBytes, results:[{addr:0x1000n,text:'read-' + ++strings}],
+  });
+  Object.assign(app,{programBusy:null,programBusyEpoch:-1,stringsBusy:null,stringsBusyEpoch:-1,programKey:null,
+    programScan:null,program:preload ? {__hexAutoWasm:true,callCount:0,refCount:0} : null,
+    stringIndex:preload ? Object.assign([{text:'preloaded'}],{__hexAutoWasm:true}) : null});
+  installSharedAppArtifacts(app);
+  Object.seal(app);
+  const providers = () => app._buildV6AutoProviders(1,0);
+  const live = providers();
+  await live.indexStrings();
+  await live.indexCallGraph();
+  const count = preload ? 0 : 1;
+  assert.deepEqual([strings,graphs],[count,count]);
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => normalizeStagedAutoAnalysis({version:2,stages:{
+    names:{completed:true}, strings:{completed:true,count:1},
+    callgraph:{completed:true,autoWasm:true,callCount:0,refCount:0},goals:{completed:true,count:1},
+  },goalCandidatesSummary:[{vaHex:'0x1000',name:'old',score:90}]});
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed,true);
+  app.patches.version++;
+  const next = providers().cachedStagedAnalysis;
+  for (const stage of ['strings','callgraph','goals']) assert.equal(next.stages[stage].completed,false,stage);
+  await live.indexCallGraph();
+  await live.indexStrings();
+  assert.deepEqual([strings,graphs],[count+1,count+1]);
 });

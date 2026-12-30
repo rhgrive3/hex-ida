@@ -102,11 +102,12 @@ const TEMPLATE_TYPE = /^(?:bool|char|short|int|long|float|double|void|signed|uns
 
 // REG-PRIMARY-ALIAS / REG-OVERLAY-NOTES (tests/decompiler/wasm-user-overlay.test.mjs):
 // balanced brackets alone admit Box<>bad and Game::~return. Parse the
-// supported single-argument template spelling and consume the entire name.
+// supported template argument lists and consume the entire name.
 function sanitizeCxxSymbolName(raw) {
   if (typeof raw !== 'string') return null;
   const name = raw.trim();
   const identifier = /[A-Za-z_$][A-Za-z0-9_$]*/y;
+  const literal = /(?:true|false|-?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?)(?=[,>])/y;
   let at = 0;
   const qualified = depth => {
     if (depth > 32) return false;
@@ -117,16 +118,17 @@ function sanitizeCxxSymbolName(raw) {
       const part = identifier.exec(name)?.[0];
       if (!part) return false;
       at += part.length;
-      if (isReservedIdentifier(part)) return depth > 0 && !destructor && TEMPLATE_TYPE.test(part) && name[at] === '>';
+      if (isReservedIdentifier(part)) return depth > 0 && !destructor && TEMPLATE_TYPE.test(part) && (name[at] === '>' || name[at] === ',');
       if (destructor) return depth === 0 && at === name.length;
       if (name[at] === '<') {
-        at++;
-        // REG-INTEGER-TEMPLATE (tests/decompiler/decompile-engine-field.test.mjs):
-        // Buffer<16>::size is valid. Consume digits only in the argument
-        // position, so Buffer<16bad> and Buffer<16 remain invalid.
-        if (/[0-9]/.test(name[at])) {
-          while (at < name.length && /[0-9]/.test(name[at])) at++;
-        } else if (!qualified(depth + 1)) return false;
+        // REG-TEMPLATE-LIST / REG-INTEGER-TEMPLATE (tests/decompiler/decompile-engine-field.test.mjs):
+        // accept Buffer<int,16> and Box<0x10>, reject Buffer<16bad> and Box<int,>.
+        do {
+          at++;
+          literal.lastIndex = at;
+          if (literal.test(name)) at = literal.lastIndex;
+          else if (!qualified(depth + 1)) return false;
+        } while (name[at] === ',');
         if (name[at] !== '>') return false;
         at++;
       }
@@ -143,6 +145,16 @@ export function sanitizeSymbolName(raw) {
   const trimmed = raw.trim();
   if (/[\r\n\u2028\u2029]/.test(trimmed)) return null;
   return VALID_OBJC_METHOD_RE.test(trimmed) ? trimmed : sanitizeCxxSymbolName(trimmed);
+}
+
+// REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
+// 127 x's plus a or b must not both become the same native declaration.
+export function sanitizePrimaryName(raw) {
+  const name = sanitizeSymbolName(raw);
+  if (!name || name.length > PRIMARY_NAME_BYTES) return null;
+  // REG-TEMPLATE-LIST: Buffer<-16>::size and Buffer<int,16>::size
+  // need C spellings because the native name filter rejects '-' and ','.
+  return name.includes('<') && /[,-]/.test(name) ? name.replace(/[^A-Za-z0-9_$]/g, '_') : name;
 }
 
 function sanitizeTypeString(raw) {
@@ -331,8 +343,9 @@ export function nativeOverlayOptions(options, addr) {
     return new Map([...all,...specific]);
   };
   const nativeName = (raw, va) => {
+    if (va === addr) return sanitizePrimaryName(raw);
     const name = sanitizeSymbolName(raw);
-    return name && name.length <= (va === addr ? PRIMARY_NAME_BYTES : CALL_NAME_BYTES) ? name : null;
+    return name && name.length <= CALL_NAME_BYTES ? name : null;
   };
   const wire={
     names:addressed(notes.names,nativeName),comments:addressed(notes.comments,nativeComment),
@@ -529,7 +542,7 @@ function lookupType(index, funcAddrBig, rawFuncAddr, slot) {
 
 /* ── String / Comment / Hex-Literal Safe Scanner ────────────────────────── */
 
-export function scanLineCodeState(str, initialInBlockComment = false, preserveQuotes = false) {
+export function scanLineCodeState(str, initialInBlockComment = false, preserveQuotes = false, literalMask = null) {
   const mask = new Uint8Array(str.length);
   let codeOnly = '';
   let inBlockComment = initialInBlockComment;
@@ -547,8 +560,10 @@ export function scanLineCodeState(str, initialInBlockComment = false, preserveQu
       continue;
     }
     if (inQuote) {
+      if (literalMask) literalMask[i] = 1;
       codeOnly += preserveQuotes ? ch : ' ';
       if (ch === '\\' && i + 1 < str.length) {
+        if (literalMask) literalMask[i + 1] = 1;
         codeOnly += preserveQuotes ? str[i + 1] : ' ';
         i += 1;
       } else if (ch === inQuote) {
@@ -558,6 +573,7 @@ export function scanLineCodeState(str, initialInBlockComment = false, preserveQu
     }
     if (ch === '"' || ch === "'") {
       inQuote = ch;
+      if (literalMask) literalMask[i] = 1;
       codeOnly += preserveQuotes ? ch : ' ';
       continue;
     }
@@ -673,7 +689,10 @@ export function displayAliases(opts, model) {
     const addr = toBigIntSafe(raw);
     if (addr == null) return;
     const alias = aliases.get(String(addr));
-    const original = alias ? opts.originalNameAt?.(addr) : currentName;
+    // REG-QUERY-CAP: without originalNameAt, original_name on the
+    // current declaration still identifies its full 128-byte display alias.
+    const original = alias ? opts.originalNameAt?.(addr)
+      ?? (addr === toBigIntSafe(opts.addr) && currentName !== alias ? currentName : null) : currentName;
     const hex = addr.toString(16);
     remember('sub_' + hex.toUpperCase(), addr, alias);
     remember('sub_' + hex, addr, alias);
@@ -682,7 +701,7 @@ export function displayAliases(opts, model) {
       remember(original.replace(/^_+/, ''), addr, alias);
     }
   };
-  register(opts.addr, opts.name);
+  register(opts.addr, opts.name ?? model?.name);
   for (const call of model?.calls || []) if (!call.indirect) register(call.target, call.name);
   const notes = Object.create(opts.notes, { names:{ value:remaining, enumerable:true } });
   // Keep decompile.js's resolver precedence. Otherwise an unrelated 計算
@@ -2049,7 +2068,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
 
   const combinedRenameMap = new Map([...calleeRenameMap, ...varRenameMap]);
 
-  const funcNameOverride = lookupName(notesIndex, funcAddrBig, rawFuncAddr);
+  const funcNameOverride = sanitizePrimaryName(lookupName(notesIndex, funcAddrBig, rawFuncAddr));
   const retTypeOverride = lookupType(notesIndex, funcAddrBig, rawFuncAddr, 'ret') || sanitizeTypeString(/** @type {any} */ (opts)?.functionPrototype?.returnType);
 
   const varTypeMap = new Map();

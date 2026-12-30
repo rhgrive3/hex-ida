@@ -1649,18 +1649,31 @@ export class NoteStore {
       return true;
     }
     const ok = this._persistDelta('vars', kk, clean || null, meta);
-    // REG-VAR-HISTORY: a failed Undo must leave "fixed" and any pending
-    // delta intact, so the caller can retry the same history entry.
-    if (!ok && fromHistory) {
-      if (prior === undefined) this.vars.delete(kk);
-      else this.vars.set(kk, prior);
-      if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
-      else this._localDirty.delete(dirtyKey);
-      this.dirty = wasDirty;
-      return false;
+    const finish = saved => {
+      // REG-IDB-HISTORY / REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs):
+      // rejected Undo of "fixed" restores that spelling and its pending
+      // delta, unless a newer edit has already superseded this revision.
+      if (!saved && fromHistory) {
+        if (this._localDirty.get(dirtyKey)?.rev === meta.rev) {
+          if (prior === undefined) this.vars.delete(kk);
+          else this.vars.set(kk, prior);
+          if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
+          else this._localDirty.delete(dirtyKey);
+          this.dirty = wasDirty || this._localDirty.size > 0;
+        }
+        return false;
+      }
+      this._notifyChange('var', { key: kk, value: clean || null });
+      return saved;
+    };
+    // _persistDelta synchronously enqueues exactly this putDelta. Capture
+    // its receipt now, before another write can replace the queue tail.
+    if (fromHistory && ok && this._useIdb) {
+      this.lastMutationSaved = false;
+      this.dirty = true;
+      return this._idbQueue.then(finish);
     }
-    this._notifyChange('var', { key: kk, value: clean || null });
-    return ok;
+    return finish(ok);
   }
 
   typeOf(func, k) { return this.types.get(key(func) + ':' + k) || null; }

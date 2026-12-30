@@ -245,3 +245,35 @@ test('REG-CURSOR-ORDER: neither byte offset nor accepted count may regress while
     assert.equal(result.status.matchedCount, 1);
   }
 });
+
+test('REG-STANDALONE-STATUS: standalone coverage survives independently of scan continuation', async () => {
+  const coverage = {scannedRegions:2, totalRegions:5, reason:'budget-exhausted'};
+  for (const cursor of [undefined, {regionIndex:-1}, {regionIndex:2}]) {
+    const status = {...coverage, canContinue:true, cursor};
+    const result = await loadCanonicalStrings({strings:async () => ({value:[{text:'row'}], completeness:'partial', status})}, {});
+    assert.deepEqual(result.value, [{text:'row'}]);
+    assert.equal(result.page, null);
+    assert.equal(result.completeness, 'partial');
+    assert.equal(result.status.canContinue, cursor?.regionIndex === 2);
+    for (const key of Object.keys(coverage)) assert.equal(result.status[key], coverage[key]);
+    if (result.status.canContinue) assert.deepEqual(result.status.cursor, cursor);
+  }
+});
+
+test('REG-CURSOR-STALLED: only terminal or reset batches may replace rows at the same cursor', async () => {
+  for (const mode of ['stalled','missing','terminal','reset']) {
+    let calls = 0;
+    const result = await loadCanonicalStrings({async strings() {
+      const terminal = ++calls > 1 && mode === 'terminal';
+      return {value:[{text:'row-' + calls}], completeness:terminal ? 'complete' : 'partial',
+        page:{offset:0,limit:200,returned:1,total:null,next:null}, status:{
+          canContinue:!terminal, epochReset:calls > 1 && mode === 'reset',
+          cursor:calls > 1 && mode === 'missing' ? undefined : {regionIndex:0,byteOffset:1,acceptedInRegion:1}, reason:'batch-' + calls}};
+    }}, {}, {}, {continueScan:true}, {regionIndex:0});
+    assert.equal(calls, 2);
+    const expected = mode === 'stalled' || mode === 'missing' ? 1 : 2;
+    assert.deepEqual(result.value, [{text:'row-' + expected}]);
+    assert.equal(result.status.reason, 'batch-' + expected);
+    assert.equal(result.completeness, mode === 'terminal' ? 'complete' : 'partial');
+  }
+});

@@ -3,7 +3,7 @@ import { engineRequired, requestUsesEngine } from '../core/hex-engine-bridge.js'
 import { isStringCandidate } from '../binary/region-lookup.js';
 import { globalReferenceBatches, scanOrderOps, referenceWindow } from './auto-structure-wasm.js';
 import { STRING_SCAN_BUDGET, StringCollectionBudget, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
-import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
+import { artifactSourceGeneration, sourceObjectId, ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { investigationServiceFor } from './investigation-service.js';
 import { buildNoreturnContinuationProposal } from './discovery/noreturn-refinement.js';
 import { commitFunctionTopologyRefinement } from './discovery/topology-refinement-transaction.js';
@@ -14,15 +14,6 @@ const STRING_ENTRIES = new WeakMap();
 const PROGRAM_ENTRIES = new WeakMap();
 const PROGRAM_ATTEMPTS = new WeakMap();
 const DISCOVERY_ONLY_GRAPHS = new WeakMap();
-const ARTIFACT_SOURCES = new WeakMap();
-const SOURCE_OBJECT_IDS = new WeakMap();
-let nextSourceObjectId = 0;
-function sourceObjectId(value) {
-  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
-  let id = SOURCE_OBJECT_IDS.get(value);
-  if (id === undefined) { id = `source:${++nextSourceObjectId}`; SOURCE_OBJECT_IDS.set(value, id); }
-  return id;
-}
 const REF_YIELD_EVERY = 16_384;
 
 function abortError(signal, fallback = 'Analysis consumer aborted') {
@@ -186,32 +177,7 @@ function sameArtifactOrSettled(initial, current) {
   return typeof initial === 'string' && initial.startsWith('|slice:') && typeof current === 'string' && current.endsWith(initial);
 }
 function symbolsGenerationOf(app) { return app?.symbols?.gen ?? 0; }
-// Epoch and persistent binary ID can temporarily be identical while the
-// backing File/worker is replaced. Keep in-flight AND completed artifact
-// entries scoped to the actual source, even during that transition.
-export function artifactSourceGeneration(app) {
-  // Store weak identity tokens, not references that pin an old 170 MiB File.
-  const backend = sourceObjectId(app.backend);
-  const file = sourceObjectId(storeValue(app, 'file'));
-  const backendFile = sourceObjectId(app.backend?.file);
-  const patches = sourceObjectId(app.patches);
-  const patchVersion = app.patches?.version;
-  const prev = ARTIFACT_SOURCES.get(app);
-  // REG-STAGE-SOURCE (tests/ux-review-51-staged-auto-analysis.test.mjs):
-  // export the producer's live generation to synchronous stage checks
-  // without eagerly importing this module. After patch 0 → 1 a cached
-  // generation must no longer compare equal, even on the same slice.
-  if (!prev && Object.isExtensible(app)) {
-    Object.defineProperty(app, 'artifactSourceGeneration', {
-      configurable:true, get:() => artifactSourceGeneration(app),
-    });
-  }
-  if (prev && prev.backend === backend && prev.file === file
-    && prev.backendFile === backendFile && prev.patches === patches && prev.patchVersion === patchVersion) return prev.generation;
-  const generation = (prev?.generation ?? 0) + 1;
-  ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, generation });
-  return generation;
-}
+export { artifactSourceGeneration };
 function programArchitecture(app) {
   return storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown';
 }

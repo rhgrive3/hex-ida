@@ -1039,3 +1039,22 @@ test('REG-LOGICAL-RENAME: qualifiers, multiline selectors and spliced literals k
   assert.deepEqual(out, expected.map((text,row) => ({text,row})));
   assert.equal(out[0], records[0]);
 });
+
+test('REG-QUOTED-SELECTOR: quoted arguments keep selectors out of rename and clash detection', async () => {
+  const { codeTextHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  for (const arg of ['"literal"', "'x'", '"score"', '""']) {
+    for (const selector of ['v1','score']) {
+      const send = '[p ' + selector + ':' + arg + '];';
+      assert.equal(codeTextHasIdentifier(send, selector), false, send);
+      assert.equal(applyUserVarNames(send + ' v1;', new Map([['v1','score']])), send + ' score;');
+    }
+  }
+});
+
+test('REG-SPLIT-IDENT: v and 1 joined by a splice and a later v1 stay unchanged together', () => {
+  const rows = ['v\\','1;', 'return v1;'];
+  assert.deepEqual(applyUserVarNames(rows, new Map([['v1','score']])), rows);
+  const src = fs.readFileSync(new URL('../../js/ui/decompiler-provenance.js', import.meta.url), 'utf8');
+  const at = src.indexOf('split.has(from)');
+  assert.match(src.slice(at - 300, at), /REG-SPLIT-IDENT[^]*ipad-comfort\.test\.mjs[^]*v1/);
+});

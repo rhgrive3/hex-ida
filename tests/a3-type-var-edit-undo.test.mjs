@@ -479,3 +479,52 @@ test('REG-VAR-IMPORT-GUARDS: bulk imports reject delete with a local REG-VAR-ALI
     assert.match(source.slice(guard - 300,guard), /REG-VAR-ALIAS[^]*decompile-engine-field\.test\.mjs[^]*delete/);
   }
 });
+
+test('REG-IDB-HISTORY: rejected variable Undo and Redo restore pending deltas and remain retryable', async () => {
+  const prev = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  let fail = false, stored;
+  const idb = {async putDelta(id, kind, key, value) {
+    if (fail) throw new Error('write failed');
+    stored = value;
+    return {revision:1};
+  }};
+  const notes = new NoteStore('history-idb', [], {idb,enableSync:false});
+  const app = Object.assign(Object.create(App.prototype), {notes, _undoStack:[], _redoStack:[], _undoLimit:20, updateChrome() {}});
+  const wb = app.v6 = new V6Workbench(app);
+  try {
+    assert.equal(notes.setVarName(4096n,'a1','fixed'), true);
+    await notes.flush();
+    assert.equal(stored, 'fixed');
+    app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'delete',after:'fixed'});
+    for (const undo of [true,false]) {
+      const current = undo ? 'fixed' : 'delete';
+      const action = () => undo ? app.undoEdit() : app.redoEdit();
+      if (!undo) notes.setVarName(4096n,'a1',current,{save:false,fromHistory:true});
+      const pending = [...notes._localDirty.entries()];
+      fail = true;
+      const result = action();
+      assert.equal(typeof result.then, 'function');
+      assert.equal(notes.lastMutationSaved,false);
+      assert.equal(action(), false);
+      assert.equal(app._undoStack.length, Number(undo));
+      assert.equal(app._redoStack.length, Number(!undo));
+      assert.equal(await result, false);
+      await notes.flush();
+      assert.equal(notes.varName(4096n,'a1'),current);
+      assert.equal(stored,current);
+      assert.deepEqual([...notes._localDirty.entries()],pending);
+      assert.equal(app.canUndoEdit(),undo);
+      assert.equal(app.canRedoEdit(),!undo);
+      const controller = wb.typeEditController;
+      const retry = undo ? controller.undo() : controller.redo();
+      assert.equal(typeof retry.then,'function');
+      assert.equal((await retry).ok,false);
+      fail = false;
+      assert.equal(await action(),true);
+      assert.equal(stored,undo ? 'delete' : 'fixed');
+      assert.equal(notes.varName(4096n,'a1'),stored);
+      assert.equal(app.canRedoEdit(),undo);
+    }
+  } finally { wb.dispose(); globalThis.document = prev; }
+});

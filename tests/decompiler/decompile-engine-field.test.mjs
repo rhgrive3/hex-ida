@@ -1908,3 +1908,49 @@ test('REG-INTEGER-TEMPLATE: query modes preserve Buffer<16>::size and reject bro
     }
   }
 });
+
+function queryAliasFixture() {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ], {name:'original_name'});
+  const notes = new NoteStore('primary-alias', [], {memoryOnly:true});
+  const adapter = createAppAnalysisQueryAdapter({
+    notes, symbols:{nameAt:() => notes.nameOf(opts.addr), originalExact:() => ({name:opts.name})},
+    async analyzeFunction() { return {model, startAddress:opts.addr, completeness:{complete:true}}; },
+  });
+  return {model,opts,notes,adapter};
+}
+
+test('REG-QUERY-CAP: two 128-byte aliases never emit their shared prefix as the declaration', async () => {
+  const {opts,notes,adapter} = queryAliasFixture();
+  for (const suffix of ['a','b']) {
+    notes.setName(opts.addr, 'x'.repeat(127) + suffix);
+    const result = (await adapter.decompile(null,opts.addr,{})).value;
+    assert.match(result.pseudocode, / original_name\(/, result.pseudocode);
+  }
+});
+
+test('REG-QUERY-CAP: direct display can label the verified declaration without originalNameAt', () => {
+  const {model,opts,notes} = queryAliasFixture();
+  const alias = 'x'.repeat(128);
+  notes.setName(opts.addr, alias);
+  const result = decompile(model,{...opts, notes, autoWasm:true, globalDataDisplay:true});
+  assert.ok(result.pseudocode.includes(alias + '('), result.pseudocode);
+});
+
+test('REG-TEMPLATE-LIST: nested types and literal arguments consume the entire saved name', async () => {
+  const {sanitizeSymbolName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const {opts,notes,adapter} = queryAliasFixture();
+  for (const arg of ['0x10','16u','true','false','-16','int,16','ns::Box<int,16>,false']) {
+    const alias = 'Buffer<' + arg + '>::size';
+    assert.equal(sanitizeSymbolName(alias), alias);
+    notes.setName(opts.addr, alias);
+    for (const autoWasm of [true,false]) {
+      const result = (await adapter.decompile(null,opts.addr,{autoWasm})).value;
+      assert.match(result.pseudocode, / Buffer_\w+size\(/, result.pseudocode);
+    }
+  }
+  for (const arg of ['0x','16uu','-','int,',',int','int,,16','16bad','Box<int,>','true!','int>oops']) {
+    assert.equal(sanitizeSymbolName('Buffer<' + arg + '>::size'), null, arg);
+  }
+});

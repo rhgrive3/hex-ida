@@ -211,10 +211,9 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     const matched = result?.status?.matchedCount;
     const consistentCount = usable && (matched == null || (Number.isSafeInteger(matched) &&
       matched >= offset + rows.length && (page?.total == null || matched === page.total)));
-    if (!consistentCount || !validPage(page, offset, STRING_PAGE_SIZE, rows.length, offset ? lastPage?.total : null)) {
-      if (!lastPage && consistentCount && consistentRows(page, offset, STRING_PAGE_SIZE, rows.length)) value.push(...rows);
-      return partial();
-    }
+    if (!consistentCount) return partial();
+    const standalone = !validPage(page, offset, STRING_PAGE_SIZE, rows.length, offset ? lastPage?.total : null);
+    if (standalone && (lastPage || !consistentRows(page, offset, STRING_PAGE_SIZE, rows.length))) return partial();
     // REG-CURSOR-ORDER (tests/partial-reason.test.mjs): alternating
     // (byte, accepted) = (1,1) and (2,0) must stop before replacing (1,1).
     // Only moving to a new region allows either local coordinate to reset.
@@ -227,9 +226,20 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
       if (region < 0 || (!region && (bytes < 0 || accepted < 0))) return partial();
       advanced = region > 0 || bytes > 0 || accepted > 0;
     }
+    // REG-CURSOR-STALLED (tests/partial-reason.test.mjs): a repeated
+    // (0,1,1) or missing cursor cannot replace a verified continuable batch.
+    if (!offset && lastPage && !advanced && result.completeness === 'partial' &&
+        result.status?.canContinue && !result.status.epochReset) return partial();
     if (!offset) value.length = 0;
     value.push(...rows.slice(0, MAX_CANONICAL_ITEMS - value.length));
     status = !offset && result.completeness === 'complete' ? result.status ?? null : pageStatus(status, result.status);
+    // REG-STANDALONE-STATUS (tests/partial-reason.test.mjs): a missing
+    // page still carries 2/5 regions and budget-exhausted. Only a valid
+    // scan cursor can enable continuation, independent of page metadata.
+    if (standalone) {
+      status = {...status, canContinue:status?.canContinue === true && validCursor(cursor)};
+      return partial();
+    }
     if (result.completeness !== 'complete' && (!status || (status.canContinue && !validCursor(result.status?.cursor)))) {
       status = { ...status, canContinue:false };
     }

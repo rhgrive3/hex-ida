@@ -891,16 +891,22 @@ function localIdentifiers(source) {
     return '';
   });
   const mask = new Uint8Array(logical.length);
+  const literals = logical.includes('[') ? new Uint8Array(logical.length) : null;
   let block = false, offset = 0;
   for (const row of logical.split('\n')) {
-    const state = scanLineCodeState(row, block);
+    const state = scanLineCodeState(row, block, false, literals?.subarray(offset));
     mask.set(state.mask, offset);
     block = state.nextInBlockComment;
     offset += row.length + 1;
   }
   // Blanking trivia keeps selector offsets aligned with the token stream.
   const code = logical.replace(/[\s\S]/g, (ch, i) => mask[i] ? ch : ' ');
-  const selectors = code.includes('[') ? objcSelectorOffsets(code, mask) : null;
+  // REG-QUOTED-SELECTOR (tests/ui/ipad-comfort.test.mjs): [p v1:"x"]
+  // needs an argument for selector parsing. Keep literals out of code.
+  // REG-LEX-BINDINGS: blank a preceding // note too, or 'note' makes
+  // the following [p v1:arg] look like an array subscript.
+  const selectors = literals ? objcSelectorOffsets(
+    logical.replace(/[\s\S]/g, (ch, i) => mask[i] || literals[i] ? ch : ' '), mask) : null;
   const spans = [];
   let member = false, spliceIndex = 0, shift = 0;
   for (const token of code.matchAll(/([\p{ID_Continue}$]+)|::|->|\S/gu)) {
@@ -938,6 +944,8 @@ export function applyUserVarNames(lines, names) {
   const split = new Set(spans.filter(span => span.split).map(span => span.id));
   const apply = new Map();
   for (const [from, to] of names) {
+    // REG-SPLIT-IDENT (tests/ui/ipad-comfort.test.mjs): v\\\n1 followed
+    // by v1 must keep both spellings to avoid a partially renamed local.
     if (!isPseudocodeVarName(from) || split.has(from) || !to || from === to || !idents.has(from)) continue;
     if (!isPseudocodeVarName(to) || idents.has(to)) continue;
     idents.add(to);

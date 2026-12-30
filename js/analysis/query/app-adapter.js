@@ -6,7 +6,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { sanitizeSymbolName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { sanitizePrimaryName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -3158,9 +3158,11 @@ export function createAppAnalysisQueryAdapter(app) {
       if (selectedName && !(renamedIMP && objcMethod)) {
         const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? app?.notes?.nameOf?.(address);
         if (selectedName === alias) {
-          codeName = sanitizeSymbolName(alias)
-            ?? sanitizeSymbolName(app?.symbols?.recoveredNames?.get(address))
-            ?? sanitizeSymbolName(app?.symbols?.originalExact?.(address)?.name)
+          // REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
+          // reject 128-byte labels here too, before the bridge truncates them.
+          codeName = sanitizePrimaryName(alias)
+            ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address))
+            ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name)
             ?? ('sub_' + address.toString(16));
         }
       }
