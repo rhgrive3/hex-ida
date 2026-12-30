@@ -13,6 +13,15 @@
 @import url("./controls.css") layer(base);
 @import url("./mobile.css") layer(base);
 @import url("./native.css");
+/* After native.css: the painted size of touch controls, then one file for each
+   part of the window. A rule about one screen belongs in that screen's file. */
+@import url("./touch.css");
+@import url("./screens/shell.css");
+@import url("./screens/code.css");
+@import url("./screens/function.css");
+@import url("./screens/results.css");
+@import url("./screens/library.css");
+@import url("./screens/progress.css");
 
 /* REG-IPAD-BUDGET (tests/ui/mobile-state.mjs). The native shell above is
    unlayered. Keep hit boxes and the virtualizer's CSS metrics together here. */
@@ -54,8 +63,8 @@
   .product-ui-ready .sheet-head { touch-action: pan-x pinch-zoom; }
   .product-ui-ready .app .ui-explorer-content :is(.ui-row-star, .ui-star-btn) { opacity: 1 !important; }
   .product-ui-ready .app .ui-explorer-content .ui-index-function .ui-row-star:not([hidden]) { display: inline-flex; }
-  .product-ui-ready .app :is(.ui-workspace-head, .ui-tab-rail, .ui-segment, .ui-segmented, .segmented, .nt-columns),
-  .product-ui-ready .sheet :is(.chips, .ui-segment, .ui-segmented) { min-height: 48px; }
+  .product-ui-ready .app :is(.ui-workspace-head, .ui-tab-rail, .nt-columns),
+  .product-ui-ready .sheet .chips { min-height: 48px; }
   .product-ui-ready .app .ui-tabs { padding-block: 2px; }
   .product-ui-ready .app .ui-tab::after, .product-ui-ready .app .nt-column::after { inset-block: 0; }
   .product-ui-ready .app .ui-code-toolbar { overflow-x: auto; }
