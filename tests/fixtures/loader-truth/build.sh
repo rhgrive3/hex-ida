@@ -21,6 +21,9 @@ so armv7a-linux-gnueabihf arm-dw5.so -O1 -g -gdwarf-5
 $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -gdwarf-5 -c mini.cpp -o "$OUT/a64-dw5.o"
 gcc-13 -ffile-prefix-map=$PWD=. -fno-ident -fPIC -O2 -g -gz -gdwarf-5 -c opt.c -o "$OUT/x64-gcc-gz.o"
 $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c nodes.cpp -o "$OUT/nodes.o"
+# Unlinked objects: .eh_frame, constructor slots and thread variables still carry relocations.
+for t in riscv64-linux-gnu i386-linux-gnu; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done
+for t in arm64-apple-macos11 x86_64-apple-macos11; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done
 S=$(mktemp -d); (P=$PWD; cd "$S"
   for v in 4 5; do clang++-18 -std=c++17 -nostdinc -fno-ident -ffile-prefix-map=$P=. --target=aarch64-linux-gnu -fPIC -O1 -g -gdwarf-$v -gsplit-dwarf -c "$P/mini.cpp" -o split$v.o
     ld.lld-18 -shared --build-id split$v.o -o split$v.so; mv split$v.so split$v.dwo "$P/$OUT"; done)

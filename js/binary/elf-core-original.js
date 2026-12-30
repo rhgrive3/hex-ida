@@ -341,7 +341,7 @@ export function parseELF(input, options = {}) {
       runOptionalCacheBounded(
         'eh-frame-section:source-cache-budget',
         'ELF .eh_frame metadata truncated by source cache limit',
-        () => parseEhFrameSection(r, ehFrameSec, image, bits, metadataBudget),
+        () => parseEhFrameSection(r, ehFrameSec, image, bits, metadataBudget, rawSections),
       );
     }
   }

@@ -2857,6 +2857,26 @@ function parseInterposingSections(r, image, bits, metadataBudget) {
   }
 }
 
+// REG-MACHO-OBJECT-CONSTRUCTORS (tests/loader-object-files.test.mjs): the
+// constructor slots of a `.o` hold zero plus a relocation until it is linked,
+// so its static initializer was reported as unresolved and stayed unnamed.
+function objectPointerTargets(image) {
+  if (image.metadata?.filetype !== 1) return null;
+  const targets = new Map();
+  for (const relocation of image.relocations) {
+    // ARM64_RELOC_UNSIGNED, X86_64_RELOC_UNSIGNED and GENERIC_RELOC_VANILLA.
+    if (relocation.type !== 0 || relocation.pcrel || !relocation.extern) continue;
+    targets.set(relocation.address, targets.has(relocation.address) ? null : relocation.symbol);
+  }
+  const definitions = new Map();
+  for (const symbol of image.symbols) {
+    if (symbol.imported || typeof symbol.address !== 'bigint') continue;
+    definitions.set(symbol.name, definitions.has(symbol.name) ? null : symbol.address);
+  }
+  for (const [slot, name] of targets) targets.set(slot, definitions.get(name) ?? null);
+  return targets;
+}
+
 function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
   const lifecycleSections = image.sections.filter((section) => {
     const type = section.flags & 0xff;
@@ -2876,6 +2896,7 @@ function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
   const instructionBytes = unit;
   const recoveredInitializers = new Set();
   const recoveredTerminators = new Set();
+  const objectTargets = objectPointerTargets(image);
 
   for (const sec of lifecycleSections) {
     const isTerminator = (sec.flags & 0xff) === S_MOD_TERM_FUNC_POINTERS;
@@ -2918,7 +2939,8 @@ function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
       const raw = ptrSize === 8 ? r.u64(slotFileOff) : BigInt(r.u32(slotFileOff));
 
       // Resolve under Mach-O pointer/rebase/chained-fixup authority.
-      const resolved = resolveMachOPointer(image, raw, { address: slotVa });
+      const definition = objectTargets?.get(slotVa);
+      const resolved = definition != null ? definition + raw : resolveMachOPointer(image, raw, { address: slotVa });
 
       let isValid = false;
       const target = resolved;

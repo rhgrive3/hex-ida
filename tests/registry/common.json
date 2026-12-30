@@ -19715,6 +19715,16 @@
       "path": "tests/loader-dwarf-sections.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-object-files.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-cxx-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

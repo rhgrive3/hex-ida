@@ -1,3 +1,5 @@
+import { demangleSymbol } from './analysis/types/core/symbol-demangler.js';
+
 const nullDict=(obj)=>Object.freeze(Object.assign(Object.create(null),obj));
 const BUILTIN=nullDict({v:'void',b:'bool',c:'char',a:'signed char',h:'unsigned char',s:'short',t:'unsigned short',i:'int',j:'unsigned int',l:'long',m:'unsigned long',x:'long long',y:'unsigned long long',n:'__int128',o:'unsigned __int128',f:'float',d:'double',e:'long double',z:'...',Ds:'char16_t',Di:'char32_t',Du:'char8_t',Dn:'decltype(nullptr)'});
 const SUBSTITUTIONS=nullDict({St:'std',Sa:'std::allocator',Sb:'std::basic_string',Ss:'std::string',Si:'std::istream',So:'std::ostream',Sd:'std::iostream'});
@@ -56,12 +58,18 @@ export function demangleCxx(name){
 }
 function readSpecial(p){const start=p.i,two=p.s.slice(p.i,p.i+2),hit=SPECIAL_MAP[two];if(!hit)return null;if(two==='Th'){p.i++;if(!readNonVirtualCallOffset(p)){p.i=start;return null;}}else p.i+=2;return hit;}
 function readNonVirtualCallOffset(p){if(p.s[p.i]!=='h')return false;p.i++;if(p.s[p.i]==='n')p.i++;const start=p.i;while(p.i<p.s.length&&isAsciiDigitCode(p.s.charCodeAt(p.i)))p.i++;if(p.i===start||p.s[start]==='0'&&p.i-start>1||p.s[p.i]!=='_')return false;p.i++;return true;}
-function finishFunctionArgs(p,out){const args=readArgs(p);if(args==null)return null;const m=FINISH_CVR_RE.exec(out);return m?`${m[1]}(${args})${m[2]}`:`${out}(${args})`;}
+// REG-CXX-TEMPLATE-RETURN (tests/loader-cxx-names.test.mjs): the encoding of a
+// template function starts with its return type, except for constructors and
+// destructors. `_ZN1A3fooIiEEvi` was shown as A::foo<int>(void, int), and
+// `_Z3addIiEiii` as add(<int>, int, int, int).
+function finishFunctionArgs(p,out){if(p.s[p.i]==='I'||p.templateFunction&&readType(p)==null)return null;const args=readArgs(p);if(args==null)return null;const m=FINISH_CVR_RE.exec(out);return m?`${m[1]}(${args})${m[2]}`:`${out}(${args})`;}
 function readName(p,isSub=true){const c=p.s[p.i];if(!c)return null;const cCode=c.charCodeAt(0);const two=p.s.slice(p.i,p.i+2);if(OPERATORS[two]&&!isAsciiDigitCode(cCode)){p.i+=2;return OPERATORS[two];}if(c==='N'){p.i++;return readNested(p,isSub);}if(c==='S'){if(two==='St'){p.i+=2;const tail=readName(p,false);if(!tail)return null;const out=`std::${tail}`;if(isSub)p.subs.push(out);return out;}return readSubstitution(p);}if(isAsciiDigitCode(cCode))return readSourceName(p,isSub);if(c==='L'){p.i++;return readName(p,isSub);}return null;}
 function readNested(p,isSub=true){
   const parts=[];
   const captureRole=p.captureFunctionRole===true&&p.i===3;
-  let finalRole='ordinary';
+  const atFunctionName=p.templateFunction===undefined;
+  if(atFunctionName)p.templateFunction=false;
+  let finalRole='ordinary',templateOwnerRole='ordinary';
   let cvr='',cvMask=0,cvLast=-1,currentPrefix='',lastUnqualified=null;
   while(p.i<p.s.length){
     const code=p.s[p.i],cvText=CVR_MAP[code];
@@ -71,13 +79,13 @@ function readNested(p,isSub=true){
     cvMask|=bit;cvLast=rank;cvr=cvText+cvr;p.i++;
   }
   while(p.i<p.s.length&&p.s[p.i]!=='E'){
-    const c=p.s[p.i],cCode=c.charCodeAt(0);let part=null,isSubst=false,updatesName=false;
+    const c=p.s[p.i],cCode=c.charCodeAt(0);let part=null,isSubst=false,updatesName=false;const previousRole=finalRole;
     finalRole='ordinary';
     if(isAsciiDigitCode(cCode)){part=readSourceName(p,false);updatesName=true;}
     else if(c==='S'){part=readSubstitution(p);isSubst=true;updatesName=true;}
     else if(c==='C'){if(p.i+2>p.s.length||captureRole&&!/[123]/.test(p.s[p.i+1]))return null;p.i+=2;if(!skipAbiTags(p))return null;part=lastUnqualified||'ctor';finalRole='constructor';}
     else if(c==='D'){if(p.i+2>p.s.length||captureRole&&!/[012]/.test(p.s[p.i+1]))return null;const dv=p.s[p.i+1];if(/[012]/.test(dv)&&!p.dtorVariant)p.dtorVariant='D'+dv;p.i+=2;if(!skipAbiTags(p))return null;part='~'+(lastUnqualified||'dtor');finalRole='destructor';}
-    else{const op=OPERATORS[p.s.slice(p.i,p.i+2)];if(op){part=op;p.i+=2;if(!skipAbiTags(p))return null;}else if(c==='I')part=readTemplateArgs(p);else return null;}
+    else{const op=OPERATORS[p.s.slice(p.i,p.i+2)];if(op){part=op;p.i+=2;if(!skipAbiTags(p))return null;}else if(c==='I'){templateOwnerRole=previousRole;part=readTemplateArgs(p);}else return null;}
 
     if(!part)return null;
     parts.push(part);
@@ -87,6 +95,7 @@ function readNested(p,isSub=true){
     if(!isSubst){if(p.s[p.i]!=='E')p.subs.push(currentPrefix);else if(isSub)p.subs.push(currentPrefix);}
   }
   if(p.s[p.i]!=='E'||!parts.length)return null;
+  if(atFunctionName)p.templateFunction=parts.at(-1).startsWith('<')&&templateOwnerRole==='ordinary';
   if(captureRole){
     p.functionRole={kind:parts.length>=2?finalRole:'ordinary',constQualified:(cvMask&4)!==0};
     // Preserve ABI name-component boundaries. A namespace inside a template
@@ -119,6 +128,7 @@ export function cxxAbiFunctionIdentity(name){
   const p={s,i:2,subs:[],depth:0,steps:0,outChars:0,captureFunctionRole:true};
   try{
     if(!readName(p,false)||!p.functionRole||p.i>=s.length)return null;
+    if(p.templateFunction&&readType(p)==null)return null;
     if(readArgs(p)==null||p.i!==s.length)return null;
     return Object.freeze({...p.functionRole,...p.functionIdentity});
   }catch{return null;}
@@ -156,7 +166,7 @@ function readIntegralTemplateArgument(p){
   return suffix?value+suffix:`(${type})${value}`;
 }
 function readArgs(p){const args=[];for(let guard=0;p.i<p.s.length;guard++){if(guard>=64)return null;const before=p.i,t=readType(p);if(!t||p.i<=before)return null;args.push(t);}if(!args.length)return null;return args.length===1&&args[0]==='void'?'':args.join(', ');}
-function readType(p){if(++p.depth>CXX_DEMANGLE_MAX_DEPTH)throw new Error('demangle-depth');try{demangleStep(p);const c=p.s[p.i];if(!c)return null;if(c==='P'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`${t} *`);p.subs.push(res);return res;}if(c==='R'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`${t} &`);p.subs.push(res);return res;}if(c==='O'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`${t} &&`);p.subs.push(res);return res;}if(c==='K'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`const ${t}`);p.subs.push(res);return res;}if(c==='V'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`volatile ${t}`);p.subs.push(res);return res;}if(c==='N'){p.i++;return demangleStep(p,readNested(p,true));}if(c==='S'){let res;if(p.s.slice(p.i,p.i+2)==='St'){p.i+=2;const tail=readName(p,false);if(!tail)return null;res=demangleStep(p,`std::${tail}`);p.subs.push(res);}else{res=readSubstitution(p);if(!res)return null;}if(p.s[p.i]==='I'){const ta=readTemplateArgs(p);if(!ta)return null;res=demangleStep(p,res+ta);p.subs.push(res);}return res;}if(c==='I')return demangleStep(p,readTemplateArgs(p));if(/\d/.test(c))return demangleStep(p,readSourceName(p,true));const two=p.s.slice(p.i,p.i+2);if(two.length===2&&BUILTIN[two]){p.i+=2;return BUILTIN[two];}if(BUILTIN[c]){p.i++;return BUILTIN[c];}return null;}finally{p.depth--;}}
+function readType(p){if(++p.depth>CXX_DEMANGLE_MAX_DEPTH)throw new Error('demangle-depth');try{demangleStep(p);const c=p.s[p.i];if(!c)return null;if(c==='P'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`${t} *`);p.subs.push(res);return res;}if(c==='R'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`${t} &`);p.subs.push(res);return res;}if(c==='O'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`${t} &&`);p.subs.push(res);return res;}if(c==='K'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`const ${t}`);p.subs.push(res);return res;}if(c==='V'){p.i++;const t=readType(p);if(!t)return null;const res=demangleStep(p,`volatile ${t}`);p.subs.push(res);return res;}if(c==='N'){p.i++;return demangleStep(p,readNested(p,true));}if(c==='S'){let res;if(p.s.slice(p.i,p.i+2)==='St'){p.i+=2;const tail=readName(p,false);if(!tail)return null;res=demangleStep(p,`std::${tail}`);p.subs.push(res);}else{res=readSubstitution(p);if(!res)return null;}if(p.s[p.i]==='I'){const ta=readTemplateArgs(p);if(!ta)return null;res=demangleStep(p,res+ta);p.subs.push(res);}return res;}if(c==='I')return demangleStep(p,readTemplateArgs(p));if(/\d/.test(c)){const res=demangleStep(p,readSourceName(p,true));if(res==null||p.s[p.i]!=='I')return res;const ta=readTemplateArgs(p);if(!ta)return null;const full=demangleStep(p,res+ta);p.subs.push(full);return full;}const two=p.s.slice(p.i,p.i+2);if(two.length===2&&BUILTIN[two]){p.i+=2;return BUILTIN[two];}if(BUILTIN[c]){p.i++;return BUILTIN[c];}return null;}finally{p.depth--;}}
 
 const SWIFT_KIND=nullDict({C:'class',V:'struct',O:'enum',P:'protocol',F:'func',vg:'getter',vs:'setter',fC:'init',fD:'deinit'});
 const SWIFT_KIND_LENGTHS=[...new Set(Object.keys(SWIFT_KIND).map((k)=>k.length))].sort((a,b)=>b-a);
@@ -197,7 +207,29 @@ function skipOperatorToken(s,i){if(s.slice(i,i+8)!=='operator')return 0;const pr
 function findTemplate(s,from=0){let open=-1;for(let i=from;i<s.length;i++){const skip=skipOperatorToken(s,i);if(skip){i+=skip-1;continue;}if(s[i]==='<'){open=i;break;}}if(open<0)return null;let depth=0;for(let i=open;i<s.length;i++){const skip=skipOperatorToken(s,i);if(skip){i+=skip-1;continue;}if(s[i]==='<')depth++;else if(s[i]==='>'&&!--depth)return{open,close:i};}return null;}
 const ALIAS=new Map([['std::basic_string|char','std::string'],['std::basic_string|wchar_t','std::wstring'],['std::basic_ostream|char','std::ostream'],['std::basic_istream|char','std::istream'],['std::basic_stringstream|char','std::stringstream']]);
 function simplifyStd(s){let out=s,cursor=0;for(let guard=0;guard<40;guard++){const t=findTemplate(out,cursor);if(!t)break;const head=/[\w:~]+$/.exec(out.slice(0,t.open));if(!head){cursor=t.open+1;continue;}const base=head[0],args=splitArgs(out.slice(t.open+1,t.close)).map(simplifyStd),alias=ALIAS.get(`${base}|${args[0]}`);let repl=alias||`${base}<${args.join(', ')}>`;if(!alias&&STD_SINGLE_ARG_RE.test(base)&&args.length>1)repl=`${base}<${args[0]}>`;if(!alias&&STD_PAIR_ARG_RE.test(base)&&args.length>2)repl=`${base}<${args.slice(0,2).join(', ')}>`;const start=t.open-base.length;out=out.slice(0,start)+repl+out.slice(t.close+1);cursor=start+repl.length;if(out.indexOf('<',cursor)<0)break;}return out;}
-export function readableName(name){if(typeof name!=='string'||!name)return name;const cacheable=name.length<=MAX_CACHE_KEY_LEN;if(cacheable&&readableNameCache.has(name))return readableNameCache.get(name);const cxx=demangleCxx(name);const out=cxx?simplifyStd(stripInline(cxx)):(demangleSwift(name)||name);return cacheable?cacheSet(readableNameCache,name,out):out;}
+// The bounded reader above leaves about one C++ name in eight unread (template
+// parameters, lambdas, packs, function pointers). The engine's demangler reads
+// them; its return type is dropped so both spell a function the same way.
+const CXX_SPECIAL_WORDS=/^(?:vtable|VTT|typeinfo(?: name)?|guard variable|reference temporary(?: #\d+)?|construction vtable|(?:non-virtual|virtual|covariant return) thunk|TLS (?:init|wrapper) function)\b/;
+function engineCxxName(name){
+  if(!/^_?_Z/.test(name)||name.length>CXX_DEMANGLE_MAX_INPUT)return null;
+  let text;try{text=demangleSymbol(name);}catch{return null;}
+  if(typeof text!=='string'||!text||text===name)return null;
+  text=text.replaceAll('(anonymous namespace)','_GLOBAL__N_1');
+  if(CXX_SPECIAL_WORDS.test(text))return text;
+  let depth=0,start=0;
+  for(let i=0;i<text.length;i++){
+    if(text.startsWith('operator',i)&&!/[\w$]/.test(text[i-1]??'')&&!/[\w$]/.test(text[i+8]??'')&&depth===0)break;
+    const skip=skipOperatorToken(text,i);if(skip){i+=skip-1;continue;}
+    const c=text[i];
+    if(c==='<'||c==='['||c==='{')depth++;
+    else if(c==='>'||c===']'||c==='}')depth--;
+    else if(depth===0&&c==='(')break;
+    else if(depth===0&&c===' ')start=i+1;
+  }
+  return text.slice(start);
+}
+export function readableName(name){if(typeof name!=='string'||!name)return name;const cacheable=name.length<=MAX_CACHE_KEY_LEN;if(cacheable&&readableNameCache.has(name))return readableNameCache.get(name);const cxx=demangleCxx(name)??engineCxxName(name);const out=cxx?simplifyStd(stripInline(cxx)):(demangleSwift(name)||name);return cacheable?cacheSet(readableNameCache,name,out):out;}
 export function cxxDestructorVariant(name){if(typeof name!=='string'||!name||name.length>CXX_DEMANGLE_MAX_INPUT)return null;const s=name.startsWith('__Z')?name.slice(1):name;if(!s.startsWith('_Z'))return null;const p={s,i:2,subs:[],depth:0,steps:0,outChars:0};try{readSpecial(p);readName(p,false);return p.dtorVariant||null;}catch{return null;}}
 export function demangleSwiftObjcBridgeName(name){if(typeof name!=='string'||!name.startsWith('_Tt'))return null;if(name.startsWith('_TtCs')){const m=/^_TtCs(\d+)(.+)$/.exec(name);if(!m)return null;const len=Number(m[1]);if(!(len>0)||m[2].length<len)return null;return `Swift.${m[2].slice(0,len)}`;}const prefix=/^_Tt(?:CC|GC|C[VOP]?)/.exec(name);if(!prefix)return null;let i=prefix[0].length;const parts=[];while(i<name.length&&parts.length<16){if(!isAsciiDigitCode(name.charCodeAt(i)))break;let len=0;while(i<name.length&&isAsciiDigitCode(name.charCodeAt(i))){len=len*10+(name.charCodeAt(i)-48);i++;if(len>1024)return null;}if(len<=0||i+len>name.length)return null;parts.push(name.slice(i,i+len));i+=len;}return parts.length>=2?parts.join('.'):null;}
 export function shortName(name,opts){if(typeof name!=='string'||!name)return name;const keepNs=!!(opts&&opts.keepNamespace);const cache=keepNs?shortNameKeepNsCache:shortNameCache;const cacheable=name.length<=MAX_CACHE_KEY_LEN;if(cacheable&&cache.has(name))return cache.get(name);let s=readableName(name);if(s===name){const out=name.replace(/^_+/,'')||name;return cacheable?cacheSet(cache,name,out):out;}const opCallIdx=s.indexOf('operator()');const paren=opCallIdx>=0?s.indexOf('(',opCallIdx+10):s.indexOf('(');if(paren>0)s=s.slice(0,paren);for(let guard=0;guard<40;guard++){const t=findTemplate(s);if(!t)break;s=s.slice(0,t.open)+s.slice(t.close+1);}s=s.replace(/\s+/g,' ').replace(/ const$/,'').trim();if(!keepNs){const parts=s.split('::');if(parts.length>2&&parts[0]!=='std')s=parts.slice(-2).join('::');}const dtorVar=s.includes('~')?cxxDestructorVariant(name):null;const out=(s||name)+(dtorVar==='D0'||dtorVar==='D2'?` [${dtorVar}]`:'');return cacheable?cacheSet(cache,name,out):out;}
