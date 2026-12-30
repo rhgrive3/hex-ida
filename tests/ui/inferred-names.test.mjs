@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { queryFunctionsFast } from '../../js/ui/explorer-index.js';
-import { inferredForRow, inferredNameAt, readInferredName } from '../../js/ui/inferred-name.js';
+import { inferredForRow, inferredNameAt, readInferredName, workspaceInferredName } from '../../js/ui/inferred-name.js';
 import { buildOmniboxCandidates } from '../../js/ui/omnibox-dispatch.js';
 import { V6Workbench } from '../../js/ui/v6-workbench-bridge.js';
 import { SymbolIndex } from '../../js/symbols.js';
@@ -72,6 +72,29 @@ test('a row shows the inferred name beside a missing symbol only', () => {
   assert.deepEqual(inferredNameAt(app, 0x1000n).reasons, ['所属クラス: Coin']);
   assert.equal(inferredNameAt({}, 0x1000n), null);
   assert.equal(readInferredName(null), null);
+});
+
+test('workspace suggestions defer to an exact file symbol or explicit rename, not a nearby label', () => {
+  const addr = 0x1170n;
+  let original = null, userName = null, reads = 0;
+  const app = {
+    symbols: {
+      originalExact: () => original ? { name:original } : null,
+      exact: () => userName ? { name:userName, mine:true } : null,
+      label: () => 'neighbor+0x10',
+    },
+    v6Workbench: { getSemanticName:() => { reads++; return card('sumValues'); } },
+  };
+  assert.equal(workspaceInferredName(app, addr)?.name, 'sumValues');
+  original = 'sub_1170';
+  assert.equal(workspaceInferredName(app, addr)?.name, 'sumValues');
+  original = 'main';
+  assert.equal(workspaceInferredName(app, addr), null);
+  original = null; userName = 'sum_inputs';
+  assert.equal(workspaceInferredName(app, addr), null);
+  userName = null;
+  assert.equal(workspaceInferredName(app, addr)?.name, 'sumValues');
+  assert.equal(reads, 3);
 });
 
 const omnibox = (functions, strings = []) => buildOmniboxCandidates(appWith([]), 'coin', {

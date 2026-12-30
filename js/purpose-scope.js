@@ -4,7 +4,7 @@ export { isGraphicsGoal, isRuntimeGoal };
 
 // These are likely integration roles, not proof of SDK/vendor identity. Match a
 // whole owner role, never a substring such as "ad" in "load" or "level" in a selector.
-const VALUE_SCOPE_GOALS = new Set(['hp', 'attack', 'defense', 'damage', 'money', 'level', 'stamina', 'item', 'score', 'gacha', 'speed', 'cooldown']);
+const VALUE_SCOPE_GOALS = new Set(['hp', 'attack', 'defense', 'damage', 'money', 'level', 'stamina', 'item', 'score', 'gacha', 'speed', 'cooldown', 'mp', 'ammo', 'lives', 'resource']);
 const EXTERNAL_VALUE_SCOPE_RE = /^(?:[a-z]{2,5} )?(?:(?:marketing ads?|ad network|advertising|ads?|billing|purchase|in app purchase|store kit) (?:(?:service|plugin|proxy|network|delegate|manager|adapter|bridge|helper|sdk)(?: |$))+(?:inventory|reward|manager|delegate|proxy)?|(?:purchase|billing|in app purchase) (?:result|product info))$/;
 const UI_DIAGNOSTIC_SCOPE_RE = /(?:^| )(?:hud|ui|view|view model|view controller|panel|widget|label|dialog|logger|diagnostics|telemetry)$|^(?:layer )?(?:dialog|panel|widget|view model|view controller) /;
 const AD_INVENTORY_SCOPE_RE = /^(?:marketing )?(?:ads?|advertising) inventory$/;

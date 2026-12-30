@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-29T19:12:10.000Z",
-  "baseCommit": "a9e48106064e",
+  "generatedAt": "2026-12-30T03:18:57.000Z",
+  "baseCommit": "afd25194969c",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "85e63e89c5627edbd0687c5ec3d4a07c65f10d42095c67cde13098bc6d539aed",
+    "sourceFingerprint": "ddf2efe4b59663c1341d54ee87748c3397348f3359781fa015a4188090eb812b",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "5e86d43413ef4e02b91827ade5e5e914ef9d4ec8",
-      "js/core/hex-engine-wasm.js": "eb1ea3f059047692534e42dbaec2dd85e4ebc7b6",
-      "userscript/hex.user.template.js": "9ffb8aee18676b4bb36410048093fde7d1c8c7be",
-      "userscript/release-version.json": "48f643e9b2e08ef9e436e6b3a06de84f1e8836f5"
+      "wasm/hex_engine.wasm": "7c36f8f79506417e90cd420a2d38237b3498b9d3",
+      "js/core/hex-engine-wasm.js": "678f30dc74e1aadcef40ff69b5ccfb2cdd836a18",
+      "userscript/hex.user.template.js": "9f2db21566a18488f48d15a83fa98691f9094499",
+      "userscript/release-version.json": "f547ad815e67ea2d05414e16a2363a78526de949"
     }
   },
   "summary": {
     "totalFiles": 1373,
-    "totalLines": 643626,
-    "totalFunctions": 16829,
+    "totalLines": 643823,
+    "totalFunctions": 16834,
     "totalClasses": 327,
-    "totalConstants": 8192,
-    "totalExports": 8184,
+    "totalConstants": 8194,
+    "totalExports": 8185,
     "totalGlobals": 253,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 117,
-        "lines": 105253,
-        "functions": 2358,
+        "lines": 105366,
+        "functions": 2360,
         "classes": 25
       },
       "agent": {
@@ -54,7 +54,7 @@
       },
       "analysis": {
         "files": 277,
-        "lines": 127080,
+        "lines": 127084,
         "functions": 3012,
         "classes": 64
       },
@@ -102,7 +102,7 @@
       },
       "core": {
         "files": 69,
-        "lines": 27051,
+        "lines": 27054,
         "functions": 654,
         "classes": 26
       },
@@ -168,13 +168,13 @@
       },
       "pinpoint": {
         "files": 5,
-        "lines": 5459,
-        "functions": 110,
+        "lines": 5489,
+        "functions": 111,
         "classes": 0
       },
       "platform": {
         "files": 27,
-        "lines": 9028,
+        "lines": 9033,
         "functions": 310,
         "classes": 7
       },
@@ -234,8 +234,8 @@
       },
       "targets": {
         "files": 111,
-        "lines": 40374,
-        "functions": 1450,
+        "lines": 40416,
+        "functions": 1452,
         "classes": 5
       },
       "trace": {
@@ -6550,7 +6550,7 @@
       "path": "js/analysis/auto-fusion-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 560,
+      "lines": 563,
       "dependencies": [
         "js/analysis/auto-location-wasm.js",
         "js/core/wasm-auto-batch.js",
@@ -10961,7 +10961,7 @@
       "path": "js/analysis/investigation-service.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1853,
+      "lines": 1854,
       "dependencies": [
         "js/analysis/conditioned-state-check.js",
         "js/analysis/investigation-rtti.js",
@@ -25929,7 +25929,7 @@
       "path": "js/core/hex-engine-wasm.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 330,
+      "lines": 333,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -35138,7 +35138,7 @@
       "path": "js/evidence.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1682,
+      "lines": 1694,
       "dependencies": [],
       "functions": [
         "groupOf",
@@ -35172,6 +35172,7 @@
         "decide",
         "objectUnknown",
         "pinStrength",
+        "pickWithFunction",
         "starsOf",
         "explain",
         "validCalibrationPoints",
@@ -35250,6 +35251,7 @@
         "decide",
         "objectUnknown",
         "pinStrength",
+        "pickWithFunction",
         "starsOf",
         "explain",
         "calibrateProbability",
@@ -35721,7 +35723,7 @@
       "path": "js/goalc.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 501,
+      "lines": 505,
       "dependencies": [
         "js/analysis/persistence-intent.js",
         "js/goals.js",
@@ -35777,7 +35779,7 @@
       "path": "js/goals.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1989,
+      "lines": 2043,
       "dependencies": [
         "js/analysis/common/regex-source.js",
         "js/i18n.js",
@@ -41289,7 +41291,7 @@
       "path": "js/panels-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6258,
+      "lines": 6267,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/analysis/auto-summary-wasm.js",
@@ -41427,6 +41429,7 @@
         "appendNumberFlow",
         "captureFlowHost",
         "attachIrFlow",
+        "pinConfidenceText",
         "showPinned",
         "vendorNoteFor",
         "pinnedRow",
@@ -42251,7 +42254,7 @@
       "path": "js/pinpoint/candidates.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 1078,
+      "lines": 1082,
       "dependencies": [
         "js/analysis/auto-rank-fields.js",
         "js/analysis/cxx/member-index.js",
@@ -42364,7 +42367,7 @@
       "path": "js/pinpoint/location-function.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 2130,
+      "lines": 2156,
       "dependencies": [
         "js/analysis/auto-control-wasm.js",
         "js/analysis/auto-purpose-wasm.js",
@@ -42418,6 +42421,7 @@
         "mixesOwners",
         "mergeByOffset",
         "shapeMatchCount",
+        "namedValue",
         "buildFunctionCandidate",
         "isFormulaString",
         "isFormulaOperand",
@@ -42938,7 +42942,7 @@
       "path": "js/platform/describe.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 227,
+      "lines": 232,
       "dependencies": [
         "js/architecture/index.js",
         "js/binary/audit.js",
@@ -46993,7 +46997,7 @@
       "path": "js/script.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1112,
+      "lines": 1142,
       "dependencies": [
         "js/analysis/investigation-service.js",
         "js/architecture/index.js",
@@ -49453,7 +49457,7 @@
       "path": "js/shapes.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 480,
+      "lines": 484,
       "dependencies": [],
       "functions": [
         "boundedLimit",
@@ -49498,7 +49502,9 @@
         "BIG_RATIO",
         "ROLE_MARGIN",
         "EMPTY_ENTRIES",
-        "FOLDED_INDEX_CACHE"
+        "FOLDED_INDEX_CACHE",
+        "DRAINED_GOALS",
+        "OWNED_GOALS"
       ],
       "exports": [
         "SHAPE",
@@ -54387,7 +54393,7 @@
       "path": "js/targets/architecture/arm64/effects/integer.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 316,
+      "lines": 322,
       "dependencies": [
         "js/targets/architecture/arm64/effects/common.js",
         "js/targets/architecture/arm64/effects/immediate-encoding.js",
@@ -54401,6 +54407,7 @@
         "isGpOrSp",
         "validImm12",
         "buildLogicalImmediateMasks",
+        "logicalImmediateMasksFor",
         "logicalImmediateEncodable",
         "movImmediateEncodable",
         "validExtendedSource",
@@ -54427,7 +54434,7 @@
         "CONDITIONAL_SELECT_MNEMONICS",
         "MOVE_WIDE_MNEMONICS",
         "BITFIELD_MNEMONICS",
-        "LOGICAL_IMMEDIATE_MASKS"
+        "logicalImmediateMasksCache"
       ],
       "exports": [
         "ARM64_INTEGER_EFFECT_MNEMONICS",
@@ -57111,7 +57118,7 @@
       "path": "js/targets/architecture/x86_64/effects/system.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1520,
+      "lines": 1556,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/common.js"
@@ -57139,6 +57146,7 @@
         "memorySummaryForOperand",
         "operandAddressRegisters",
         "liftDescriptorTable",
+        "liftSgdt",
         "liftTaskOrLdt",
         "liftCliSti",
         "liftHlt",

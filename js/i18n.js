@@ -35,6 +35,7 @@ const STRINGS = {
     'plugins.installExample': 'このサンプルを登録',
     'plugins.exampleOrigin': 'サンプル',
     'plugins.legacyExampleNotice': '旧版の同梱サンプルです。大きいファイルでは取得上限に達することがあります。',
+    'plugins.previousExampleNotice': '旧版の同梱サンプルです。一部のサイズが不明な場合の件数表示がありません。',
     'plugins.previewCurrentExample': '最新版のサンプルを見る',
     'plugins.installError': '登録できません',
     'plugins.installed': '登録しました',
@@ -46,6 +47,9 @@ const STRINGS = {
     'plugins.running': '実行しています…',
     'plugins.error': '実行中にエラーが発生しました。内容を確認してください。',
     'plugins.finished': '完了しました。',
+    'plugins.outputLabel': 'プラグインの出力',
+    'plugins.outputEntries': '出力 {n} 件。',
+    'plugins.outputScroll': '必要に応じて出力欄をスクロールできます。',
     'plugins.runTimeout': '制限時間を超えたため、プラグインを停止しました。',
     'plugins.done': '— 完了 —',
     'plugins.runFailed': 'プラグインの実行に失敗しました。',
@@ -70,6 +74,7 @@ const STRINGS = {
     'plugins.exampleDescription': '索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。',
     'plugins.exampleSampleScope': '索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。',
     'plugins.exampleNoFunctions': '索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。',
+    'plugins.examplePartialSizes': '対象{sampled}件のうちサイズが分かるのは{available}件です。その中から{shown}件を表示します。',
     'plugins.exampleUnknownSizes': 'この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。',
     'plugins.instructions': ' 命令',
 
@@ -560,6 +565,7 @@ const STRINGS = {
     'plugins.installExample': 'Install this example',
     'plugins.exampleOrigin': 'Example',
     'plugins.legacyExampleNotice': 'Older bundled sample. Large files may reach the response limit.',
+    'plugins.previousExampleNotice': 'Older bundled sample. It does not report the count when only some sizes are known.',
     'plugins.previewCurrentExample': 'Preview current example',
     'plugins.installError': 'Cannot install plugin',
     'plugins.installed': 'Plugin installed',
@@ -571,6 +577,9 @@ const STRINGS = {
     'plugins.running': 'Running…',
     'plugins.error': 'An error occurred while running the plugin. Check the output below.',
     'plugins.finished': 'Finished.',
+    'plugins.outputLabel': 'Plugin output',
+    'plugins.outputEntries': 'Output entries: {n}.',
+    'plugins.outputScroll': 'Scroll the output area if needed.',
     'plugins.runTimeout': 'The plugin stopped because it exceeded the time limit.',
     'plugins.done': '— Done —',
     'plugins.runFailed': 'Plugin execution failed.',
@@ -595,6 +604,7 @@ const STRINGS = {
     'plugins.exampleDescription': 'List up to 30 functions by byte size among up to the first 256 indexed functions.',
     'plugins.exampleSampleScope': 'Sample limited to the first 256 indexed functions. This is not a whole-file ranking.',
     'plugins.exampleNoFunctions': 'No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.',
+    'plugins.examplePartialSizes': 'Sizes are known for {available} of {sampled} sampled functions; showing {shown} of those.',
     'plugins.exampleUnknownSizes': 'Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size.',
     'plugins.instructions': ' instructions',
 
@@ -1145,9 +1155,40 @@ export function plainWarningText(message, summary = false) {
   if (nameless && !summary) {
     return pick(`Mach-O の間接シンボル ${Number(nameless[1]).toLocaleString()} 件に対応する有効な LC_SYMTAB エントリがありません。`, m);
   }
+  const initializer = /^Ignored Mach-O initializer offset at (0x[0-9a-f]+) \(raw 0x[0-9a-f]+\): (.+)$/.exec(m);
+  if (initializer && !summary) {
+    return pick(`起動時に呼ばれる関数の登録（${initializer[1]}）は、指す先が使えないため読み飛ばしました（${initializer[2]}）。`, m);
+  }
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';
   return translateKnownWarning(m);
+}
+
+/**
+ * REG-WARNING-WALL (tests/ux-arch-symmetry-and-i18n.test.mjs): bainary-test
+ * reports 193 skipped initializers that differ only in their address, and the
+ * banner joined them into one paragraph. One line per kind, with its first
+ * place and how many more there are. Only fields that are known to be
+ * source locations in a specific diagnostic format are ignored. Section names
+ * and arbitrary reason text may contain "at 0x…" or "raw 0x…" themselves.
+ * @param {unknown[]} messages
+ */
+export function groupedWarningTexts(messages) {
+  const groups = new Map();
+  for (const message of messages) {
+    const m = String(message || '');
+    const location = /^(Ignored Mach-O (?:initializer offset|(?:constructor|terminator|TLV initializer) pointer) at )0x[0-9a-f]+ \(raw 0x[0-9a-f]+\): (.+)$/.exec(m)
+      || /^(Ignored Mach-O interpose tuple at )0x[0-9a-f]+: (.+)$/.exec(m)
+      || /^(\.eh_frame: (?:CIE|FDE) at )0x[0-9a-f]+ rejected: (.+)$/.exec(m);
+    // Keep unknown warning strings and the entire reason of known warnings
+    // distinct. Tag the keys to avoid collisions with literal diagnostics.
+    const kind = JSON.stringify(location ? ['location', location[1], location[2]] : ['literal', m]);
+    const group = groups.get(kind);
+    if (group) group.count++;
+    else groups.set(kind, { first:plainWarningText(m), count:1 });
+  }
+  return [...groups.values()].map(({ first, count }) => count === 1 ? first
+    : first + pick(` 同じ内容がほかに ${(count - 1).toLocaleString()} 件あります。`, ` (${(count - 1).toLocaleString()} more like this)`));
 }
 
 /** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。

@@ -1106,8 +1106,11 @@ export async function pinpointFunction(opts) {
     const texts = functionTexts(result.top.addr, o);
     inPassing = native ? native.namedInPassing(result.top, texts) : namedInPassing(result.top, texts, goal);
   }
+  // The first ranked function, and how clearly it changes a value next to its name.
+  const first = goal.expects?.call || !ranked.length ? null
+    : { candidate:candidates.find(c => c.addr === ranked[0].addr), ...namedValue(ranked[0]) };
   const finished = o.autoWasm
-    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted, inPassing) : null;
+    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted, inPassing, first?.candidate ? first : null) : null;
   if (finished) result = finished.result;
   else if (o.analyze && result.verdict === VERDICT.CONFIRMED && candidates.length >= 2) {
     const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
@@ -1145,6 +1148,23 @@ export async function pinpointFunction(opts) {
     c.why = explain(c.fusion);
     c.pinpointReasons = extractCandidateReasons(c);
   }
+  const tiedVerified = finished ? finished.tiedVerified : dedupedCandidates.filter(
+    (c) => c.fusion && c.fusion.verified > 0 && c.fusion.probability >= CONFIRM_P).length;
+  // REG-NAMED-VALUE-FIRST: the rule and its counts are in finish_functions (auto_fusion.cpp).
+  const named = finished ? finished.named
+    : !!first?.candidate && verdictRank(result.verdict) <= verdictRank(VERDICT.AMBIGUOUS) && tiedVerified < 2
+      && first.name >= 12 && first.change >= 12;
+  if (named) {
+    const others = dedupedCandidates.filter(c => c !== first.candidate);
+    dedupedCandidates.splice(0, dedupedCandidates.length, first.candidate, ...others);
+    // The reasons are about the answer: that the texts of the function replaced here
+    // are about something else (need-text-focus) says nothing about this one.
+    const missing = result.top === first.candidate ? result.missing : [...decide([first.candidate, ...others.slice(0, 1)]).missing,
+      ...result.missing.filter(m => m === 'verification-budget')];
+    // "Nothing ties this to the goal" is not true of a value next to its name.
+    result = { ...result, missing:missing.filter(m => m !== 'need-name-evidence'), verdict:VERDICT.AMBIGUOUS, top:first.candidate, runnerUp:others[0] ?? null, margin:0, marginRatio:1 };
+    first.candidate.stars = stars(first.candidate.fusion, result.verdict);
+  }
   const finalCandidates = dedupedCandidates.slice(0, resultLimit(o.limit, 12));
   if (o.evidenceStore) {
     recordPinpointEvidence(o.evidenceStore, {
@@ -1165,8 +1185,6 @@ export async function pinpointFunction(opts) {
    * 分かれているのは、絞り込みの失敗ではなく、そういう作りだという答え。
    * 数えておいて、画面で言い分けられるようにする。
    */
-  const tiedVerified = finished ? finished.tiedVerified : dedupedCandidates.filter(
-    (c) => c.fusion && c.fusion.verified > 0 && c.fusion.probability >= CONFIRM_P).length;
   const uniqueBfsReasons = [...new Set(callerBfsReasons.filter(Boolean))];
 
   return {
@@ -1178,6 +1196,8 @@ export async function pinpointFunction(opts) {
     marginRatio: result.marginRatio,
     missing: result.missing,
     tiedVerified,
+    // The probabilities compare texts and forms, not the reason this answer was chosen for.
+    ...(named ? { namedValue: true } : null),
     candidates: finalCandidates,
     partial: callerBfsPartial,
     ...(uniqueBfsReasons.length ? { partialReason: uniqueBfsReasons[0], completeness: { complete: !callerBfsPartial, partial: callerBfsPartial, reasons: uniqueBfsReasons } } : { completeness: { complete: true, partial: false, reasons: [] } }),
@@ -1435,6 +1455,12 @@ const REASON_TO_EVIDENCE = {
   'value-form': 'fn-value-form',
   countdown: 'fn-countdown',
 };
+
+/** Points of a ranked function for the name or save key of a value, and for visibly changing one. */
+function namedValue(candidate) {
+  const reasons = candidate?.reasons ?? [], points = (...codes) => Math.max(0, ...reasons.filter(r => codes.includes(r.code)).map(r => r.points));
+  return { name:points('field-label', 'state-key'), change:points('value-form') };
+}
 
 function buildFunctionCandidate(c, goal, o) {
   const ev = [];

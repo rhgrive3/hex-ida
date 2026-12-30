@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { showPatchEditor, showNotes, showComment, showRename } from '../js/tools-base.js';
 import { NoteStore } from '../js/names.js';
-import { closeAllSheets } from '../js/ui.js';
+import { closeAllSheets, Sheet, closeTopSheet } from '../js/ui.js';
 import { PatchSet } from '../js/patch.js';
 import { BookmarkStore } from '../js/cache/delta-session.js';
 
@@ -347,4 +347,147 @@ it('preserves a stored alias when an invalid edit is submitted and permits Unico
   assert.equal(bookmarks.has(0x1000n), false);
   assert.deepEqual(undo, [{type:'name', addr:0x1000n, before:'元の名', after:'表示_更新'}]);
   notes.dispose();
+});
+
+for (const stale of [false, true]) {
+  for (const action of ['メモを保存', '付けた名前を消す']) {
+    it(`rename auxiliary action ${action} ${stale ? 'rejects stale scope' : 'saves in the active scope'}`, () => {
+      env = installMiniDom();
+      const addr = 0x1000n, undo = [];
+      const old = new NoteStore('first', [], { memoryOnly: true });
+      const next = new NoteStore('second', [], { memoryOnly: true });
+      try {
+        old.setName(addr, 'first'); old.setComment(addr, 'first note');
+        next.setName(addr, 'second'); next.setComment(addr, 'second note');
+        const app = { notes:old, backend:{gen:1}, symbols:{nameAt:()=>null,rename(){}},
+          viewer:{setSymbols(){}}, recordUndo(step){ undo.push(step); } };
+        showRename(app, addr);
+        const sheet = env.overlays.querySelector('.sheet');
+        sheet.querySelector('textarea').value = 'edited note';
+        if (stale) { app.notes = next; app.backend.gen++; }
+        sheet.querySelectorAll('button').find(b=>b.textContent === action).click();
+        assert.equal(next.nameOf(addr), 'second');
+        assert.equal(next.comment(addr), 'second note');
+        assert.equal(old.nameOf(addr), !stale && action === '付けた名前を消す' ? null : 'first');
+        assert.equal(old.comment(addr), !stale && action === 'メモを保存' ? 'edited note' : 'first note');
+        assert.equal(undo.length, stale ? 0 : 1);
+      } finally { old.dispose(); next.dispose(); }
+    });
+  }
+}
+
+for (const change of ['none','slice','epoch','store']) {
+  for (const action of ['保存','削除','Ctrl+Enter']) {
+    it(`standalone comment ${action}: ${change}`, () => {
+      env = installMiniDom();
+      const addr=0x1234n, undo=[];
+      const a=new NoteStore('owner-a',[],{memoryOnly:true}), b=new NoteStore('owner-b',[],{memoryOnly:true});
+      try {
+        a.setComment(addr,'A'); b.setComment(addr,'B');
+        let slice=0;
+        const app={notes:a,backend:{gen:5},store:{get:k=>k==='sliceIndex'?slice:undefined},recordUndo:x=>undo.push(x)};
+        showComment(app,addr);
+        const sheet=env.overlays.querySelector('.sheet'), memo=sheet.querySelector('textarea');
+        memo.value='changed';
+        if(change==='slice')slice++;
+        if(change==='epoch')app.backend.gen++;
+        if(change==='store')app.notes=b;
+        if(action==='Ctrl+Enter') {
+          const keys=memo._listeners.get('keydown')||[];
+          assert.ok(keys.length);
+          for(const fn of keys) fn({key:'Enter',ctrlKey:true,preventDefault(){}});
+        } else sheet.querySelectorAll('button').find(x=>x.textContent===action).click();
+        assert.equal(a.comment(addr),change==='none'?(action==='削除'?null:'changed'):'A');
+        assert.equal(b.comment(addr),'B');
+        assert.equal(undo.length,change==='none'?1:0);
+      } finally { a.dispose(); b.dispose(); }
+    });
+  }
+}
+
+for (const scenario of ['back-saved','active-saved','back-forward-saved','back-failed','dismissed-saved','stale-saved','stale-receipt','back-stale-saved','back-stale-receipt']) {
+  it('rename receipt sheet ownership '+scenario, async () => {
+    env=installMiniDom();
+    const addr=0x1000n, notes=new NoteStore('async-rename',[],{memoryOnly:true}), undo=[];
+    let finish, calls=0;
+    const app={notes,backend:{gen:1},symbols:{nameAt:()=>null,rename(){}},viewer:{setSymbols(){}},recordUndo:x=>undo.push(x),
+      workspace:{confirmEditSave(){calls++;return new Promise(r=>{finish=r;});}}};
+    try {
+      const parent=new Sheet('Parent control');
+      showRename(app,addr);
+      const child=env.overlays.querySelectorAll('.sheet').find(x=>x!==parent.root);
+      child.querySelector('input').value='saved label';
+      child.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+      assert.equal(calls,1);assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+      let unrelated=null;
+      if(scenario.startsWith('back')){
+        assert.equal(closeTopSheet(),true);
+        assert.equal(parent.root.classList.contains('parked'),false);
+        assert.equal(child.classList.contains('parked'),true);
+        if(scenario==='back-forward-saved')assert.equal(parent.goForward(),true);
+      }
+      if(scenario==='dismissed-saved'){closeAllSheets();unrelated=new Sheet('Unrelated');}
+      const sourceChanged=scenario.endsWith('stale-saved');
+      const staleReceipt=scenario.endsWith('stale-receipt');
+      if(sourceChanged){app.backend.gen++;}
+      finish(scenario==='back-failed'?'failed':staleReceipt?'stale':'saved');
+      await new Promise(r=>setTimeout(r,20));
+      assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+      if(['back-saved','back-failed','back-stale-saved','back-stale-receipt'].includes(scenario)){
+        assert.equal(parent.root.isConnected,true,'visible parent must survive child receipt');
+        assert.equal(parent.root.classList.contains('parked'),false);
+        assert.equal(child.classList.contains('parked'),true);
+        if(sourceChanged||staleReceipt){
+          // A delayed receipt must not make a parked editor actionable.
+          child.querySelector('input').value='not applied while parked';
+          child.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+          assert.equal(calls,1);assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+        }
+        assert.equal(parent.goForward(),true,'forward should still reopen the retained live child');
+        assert.equal(child.classList.contains('parked'),false);
+        assert.equal(child.querySelector('input').disabled,false);
+        assert.match(child.textContent,scenario==='back-failed'?/保存できていません/:sourceChanged||staleReceipt?/この画面では保存結果を確認できません/:/保存しました/);
+      } else if(scenario==='dismissed-saved'){
+        assert.equal(unrelated.root.isConnected,true);assert.equal(unrelated.root.classList.contains('parked'),false);
+      } else if(sourceChanged||staleReceipt){
+        assert.equal(child.isConnected,true);assert.equal(child.querySelector('input').disabled,false);
+        assert.match(child.textContent,/この画面では保存結果を確認できません/);
+      } else {
+        assert.equal(parent.root.isConnected,false);assert.equal(child.isConnected,false);
+      }
+      if(sourceChanged||staleReceipt){
+        assert.doesNotMatch(child.textContent,/保存中…/);
+        assert.equal(calls,1,'an unconfirmed receipt must not initiate another save');
+      }
+      if(sourceChanged){
+        child.querySelector('input').value='not applied to newer context';
+        child.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+        assert.equal(calls,1);assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+      }
+    } finally {notes.dispose();}
+  });
+}
+
+it('rename receipt sheet ownership duplicate alert after screen leave', () => {
+  env=installMiniDom();
+  const notes=new NoteStore('duplicate-route',[],{memoryOnly:true}),addr=0x1000n;
+  const undo=[],calls=[];
+  const app={notes,backend:{gen:1},symbols:{nameAt:()=>null,rename(...a){calls.push(a);}},viewer:{setSymbols(){}},recordUndo:x=>undo.push(x)};
+  try{
+    notes.setName(0x2000n,'duplicate label');notes.setName(addr,'original label');
+    showRename(app,addr);
+    const sheet=env.overlays.querySelector('.sheet');
+    sheet.querySelector('input').value='duplicate label';
+    sheet.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+    const getConfirm=()=>env.overlays.querySelectorAll('button').find(x=>x.textContent==='同じ名前を使う');
+    assert.ok(getConfirm());
+    closeAllSheets(); // Product route transition calls this even if note store + generation are unchanged.
+    const survived=getConfirm();
+    assert.equal(sheet.isConnected,false);
+    // If an old alert remains clickable, expose its real callback's erroneous mutation.
+    survived?.click();
+    assert.equal(notes.nameOf(addr),'original label');
+    assert.equal(notes.nameOf(0x2000n),'duplicate label');
+    assert.equal(calls.length,0);assert.equal(undo.length,0);assert.equal(survived,undefined);
+  } finally {notes.dispose();}
 });

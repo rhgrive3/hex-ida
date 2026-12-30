@@ -14,7 +14,7 @@ import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, plainWarningText } from './i18n.js';
+import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, groupedWarningTexts, plainWarningText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
@@ -358,6 +358,10 @@ function rowStatusText(app, row, total) {
   const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
 }
+
+/** A table of jumps to imports. `stubs` is the Mach-O section type (js/macho.js); the names cover other readers. */
+const STUB_SECTION = /^(?:__stubs|__objc_stubs|__auth_stubs|__stub_helper|__(?:pic)?symbol_?stub\w*|\.iplt|\.plt(?:\..*)?)$/;
+const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => STUB_SECTION.test(String(n ?? '')));
 
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
@@ -1209,7 +1213,13 @@ export class App {
     }
     banner.textContent = '';
     const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-    const detail = [truncated && t('err.truncatedBannerDetail'), ...warnings.map(w => plainWarningText(w))].filter(Boolean).join(' / ');
+    const truncatedDetail = truncated && t('err.truncatedBannerDetail');
+    const grouped = groupedWarningTexts(warnings);
+    const detail = [truncatedDetail, ...grouped].filter(Boolean);
+    // The grouped view, and the new initializer translation, must not lose
+    // warning text that the previous disclosure contained.
+    const showOriginals = grouped.length < warnings.length || warnings.some(warning =>
+      warning.startsWith('Ignored Mach-O initializer offset at ') && plainWarningText(warning) !== warning);
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
       // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
@@ -1229,11 +1239,27 @@ export class App {
       if (labels.length) {
         summary.className = 'integrity-limits';
         summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
-      } else summary.textContent = warnings.length === 1 ? detail : `${bannerTitle} (${warnings.length})`;
+      } else summary.textContent = warnings.length === 1 ? detail.join(' / ') : `${bannerTitle} (${warnings.length})`;
       const explanation = doc.createElement('div');
       explanation.className = 'integrity-banner-detail';
       explanation.tabIndex = 0;
-      explanation.textContent = `${bannerTitle} — ${detail}`;
+      const heading = doc.createElement('p');
+      heading.textContent = bannerTitle;
+      explanation.append(heading, ...detail.map(line => {
+        const item = doc.createElement('p');
+        item.textContent = line;
+        return item;
+      }));
+      if (showOriginals) {
+        const originals = doc.createElement('details');
+        originals.className = 'integrity-banner-originals';
+        const originalSummary = doc.createElement('summary');
+        originalSummary.textContent = pick('すべての警告の原文を表示', 'Show all original warnings');
+        const originalText = doc.createElement('pre');
+        originalText.textContent = warnings.join('\n');
+        originals.append(originalSummary, originalText);
+        explanation.append(originals);
+      }
       disclosure.append(summary, explanation);
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
@@ -1278,7 +1304,10 @@ export class App {
         }, 9000);
       }
     } else {
-      banner.textContent = `${bannerTitle} — ${detail}`;
+      const fallback = showOriginals
+        ? [...detail, `${pick('すべての警告の原文', 'All original warnings')}: ${warnings.join(' / ')}`]
+        : detail;
+      banner.textContent = `${bannerTitle} — ${fallback.join(' / ')}`;
     }
     banner.hidden = false;
   }
@@ -1688,8 +1717,16 @@ export class App {
 
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
-    const regions=this.programRegions();
-    if(!regions.length)return this.store.get('currentRegion') || null;
+    const all=this.programRegions();
+    if(!all.length)return this.store.get('currentRegion') || null;
+    // REG-CODE-REGION-STUBS (tests/ui/code-region-and-jump-latency.test.mjs):
+    // bainary-test-small has more import stubs than functions, so __objc_stubs
+    // won the count below and the file map, call index and AI context were
+    // built for a table of jumps instead of __text.
+    const hasFunctions=(r)=>!this.symbols?.funcs?.length || (typeof this.symbols.functionCountIn==='function' ? this.symbols.functionCountIn(r)
+      : typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0)>0;
+    const code=all.filter(r=>!isStubRegion(r));
+    const regions=code.some(hasFunctions) ? code : all;
     const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
     if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
       let best=null, bestCount=-1;
@@ -5500,9 +5537,12 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n && !isStubRegion(r));
     if (text) return text;
-    const execs = regions.filter((r) => r.exec && r.size > 0n);
+    // REG-CODE-REGION-STUBS: open the file at code, not at a larger stub table.
+    const every = regions.filter((r) => r.exec && r.size > 0n);
+    const code = every.filter((r) => !isStubRegion(r));
+    const execs = code.length ? code : every;
     if (execs.length) {
       let largest = execs[0];
       for (let i = 1; i < execs.length; i++) if (BigInt(execs[i].size) > BigInt(largest.size)) largest = execs[i];

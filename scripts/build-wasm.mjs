@@ -715,6 +715,9 @@ const BULK_MEMORY_PROBE_BYTES = new Uint8Array([
 
 function decodeBase64(b64) {
   if (!b64) return null;
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    return Uint8Array.fromBase64(b64);
+  }
   if (typeof Buffer === 'function') {
     const buf = Buffer.from(b64, 'base64');
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
