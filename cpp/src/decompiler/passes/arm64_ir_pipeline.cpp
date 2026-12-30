@@ -641,13 +641,15 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               }
             }
             if (!ok) continue;
+            const char* sym_name = ctx.lookup_name(pe.addr);
+            const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
             uint64_t wmask = 0u;
-            if (pe.ret_kind != hex_known_sigs::RET_VOID &&
+            if (!is_nr && pe.ret_kind != hex_known_sigs::RET_VOID &&
                 pe.ret_kind != hex_known_sigs::RET_DOUBLE &&
                 pe.ret_kind != hex_known_sigs::RET_FLOAT) {
               wmask = 1ULL;
             }
-            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask};
+            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr};
           }
           if (extra_cnt > 0u) {
             const auto* extras = static_cast<const hex::decompiler::ir::Arm64KnownCallee*>(ctx.extra_known_callees);
@@ -703,7 +705,33 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // REG-CALLEE-READS: some Recompile transfer plans (resumable frames,
     // register-bank bridges) forward every register and start from a call that
     // is still marked unknown. They do not need the proof, so a function they
-    // accept must not be lost by supplying it.
+    // accept must not be lost by supplying it. Before dropping all callee_reads
+    // proofs (including word_accessor), retry with only proven_gp_contract cleared.
+    if (v2_st == HEX_ERR_UNSUPPORTED && reads && reads_count > 0u) {
+      bool any_pgc = false;
+      for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+        if (reads[ri].proven_gp_contract) { any_pgc = true; break; }
+      }
+      if (any_pgc) {
+        output->restore(attempt_mark);
+        scratch_arena->restore(reads_mark);
+        if (session_budget) *session_budget = budget_before;
+        v2_res = {};
+        auto* safe_reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
+        if (safe_reads) {
+          for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+            safe_reads[ri] = reads[ri];
+            safe_reads[ri].proven_gp_contract = false;
+            safe_reads[ri].proven_gp_argc = 0u;
+            safe_reads[ri].proven_gp_returns_x0 = false;
+          }
+          v2_in.callee_reads = safe_reads;
+          v2_in.callee_reads_count = reads_count;
+          v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+              *output, *scratch_arena, v2_in, &v2_res);
+        }
+      }
+    }
     if ((v2_st == HEX_ERR_UNSUPPORTED || v2_st == HEX_ERR_OOM) && reads) run(true, false);
   }
 

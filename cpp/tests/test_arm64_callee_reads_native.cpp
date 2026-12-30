@@ -907,6 +907,101 @@ static void test_atomic_effects_and_known_stubs() {
   }
 }
 
+static void test_noreturn_known_callee_and_trap() {
+  alignas(8) static uint8_t buf[1u << 21];
+  constexpr uint32_t kRet = 0xd65f03c0u;
+  const uint64_t kBase = 0x5000u;
+  const uint64_t kThrow = 0x6000u;
+  const uint64_t kAbort = 0x6010u;
+  auto bl_to = [](uint64_t pc, uint64_t dst) {
+    const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+    return 0x94000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+  };
+  auto b_to = [](uint64_t pc, uint64_t dst) {
+    const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+    return 0x14000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+  };
+  const Arm64KnownCallee known_nr[] = {
+    {kThrow, 0x7ULL, 0ULL, true},  // void ___cxa_throw(void*, void*, void*) noreturn
+    {kAbort, 0ULL, 0ULL, true},    // void _abort(void) noreturn
+  };
+
+  // Positive 1: Error path calls noreturn ___cxa_throw (followed by dead code that
+  // would otherwise read X9 and break x0_ret). Normal path returns X0.
+  {
+    const uint32_t code[] = {
+      0xb4000060u,                      // +00: cbz x0, +12 (-> +0c)
+      0xf9400000u,                      // +04: ldr x0, [x0]
+      kRet,                             // +08: ret
+      0xd2800001u,                      // +0c: mov x1, #0
+      0xd2800002u,                      // +10: mov x2, #0
+      bl_to(kBase + 0x14u, kThrow),     // +14: bl ___cxa_throw (noreturn)
+      0xaa0903e0u,                      // +18: mov x0, x9 (dead after noreturn)
+      kRet,                             // +1c: ret (dead after noreturn)
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, static_cast<uint32_t>(sizeof(code) / 4u)}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out,
+                                     nullptr, 0u, nullptr, known_nr, 2u) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_argc == 1u);
+    CHECK(out[0].proven_gp_returns_x0);
+
+    // Negative control: without noreturn=true, dead fallthrough reads X9 and fails closed.
+    const Arm64KnownCallee known_ret[] = {
+      {kThrow, 0x7ULL, 0ULL, false},
+    };
+    hex::Arena arena2;
+    arena2.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out_bad[1]{};
+    CHECK(analyze_arm64_callee_reads(arena2, regions, 1u, targets, 1u, out_bad,
+                                     nullptr, 0u, nullptr, known_ret, 1u) == HEX_OK);
+    CHECK(!out_bad[0].proven_gp_contract);
+  }
+
+  // Positive 2: All-noreturn function (tail-call B to noreturn _abort) establishes
+  // a void proven_gp_contract with sp_exit == kNoExit and x0_ret == 0.
+  {
+    const uint32_t code[] = {
+      0xb4000040u,                      // +00: cbz x0, +8 (-> +08)
+      b_to(kBase + 0x04u, kAbort),      // +04: b _abort (noreturn)
+      0xd4200020u,                      // +08: brk #1
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, static_cast<uint32_t>(sizeof(code) / 4u)}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out,
+                                     nullptr, 0u, nullptr, known_nr, 2u) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_argc == 1u);
+    CHECK(!out[0].proven_gp_returns_x0);
+  }
+
+  // Negative: noreturn path that reads unpassed X20 before calling noreturn callee
+  // MUST retain X20 and fail closed (no proven_gp_contract).
+  {
+    const uint32_t code[] = {
+      0xb4000040u,                      // +00: cbz x0, +8 (-> +08)
+      kRet,                             // +04: ret
+      0xb9000281u,                      // +08: str w1, [x20]
+      bl_to(kBase + 0x0cu, kAbort),     // +0c: bl _abort (noreturn)
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, static_cast<uint32_t>(sizeof(code) / 4u)}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out,
+                                     nullptr, 0u, nullptr, known_nr, 2u) == HEX_OK);
+    CHECK(!out[0].proven_gp_contract);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -924,6 +1019,7 @@ int main() {
   test_proven_gp_contract();
   test_proven_leaf_contract();
   test_atomic_effects_and_known_stubs();
+  test_noreturn_known_callee_and_trap();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

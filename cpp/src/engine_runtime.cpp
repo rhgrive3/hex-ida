@@ -1122,7 +1122,9 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         hex::abi::TypeDesc arg_buf[8]{};
         if (!hex::decompiler::passes::resolve_known_library_call_proto(
                 sym_buf, &proto, arg_buf, 8u, true)) continue;
-        if (proto.variadic || !proto.has_args || !proto.has_return || proto.arg_count > 8u) continue;
+        const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
+            sym_buf, static_cast<uint32_t>(sym.size()));
+        if (proto.variadic || !proto.has_args || (!proto.has_return && !is_nr) || proto.arg_count > 8u) continue;
         uint64_t rmask = 0u;
         uint32_t gp_i = 0u, fp_i = 0u;
         bool ok = true;
@@ -1140,11 +1142,11 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         }
         if (!ok) continue;
         uint64_t wmask = 0u;
-        if (proto.ret.type_name) {
+        if (!is_nr && proto.ret.type_name) {
           const hex::StringView rn(proto.ret.type_name);
           if (rn != "void" && rn != "double" && rn != "float") wmask = 1ULL;
         }
-        extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask};
+        extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr};
       }
     }
     const void* prev_extra_known = ctx.extra_known_callees;

@@ -855,6 +855,10 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (d.kind == DEC_BL) {
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
           bw.apply_known_callee(s, *k);
+          if (k->noreturn) {
+            bw.leaders[l].returns = true;
+            break;
+          }
           continue;
         }
         const uint32_t n = node_for(c, d.target_addr);
@@ -866,7 +870,11 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
           bw.apply_known_callee(s, *k);
-          bw.leave(s);
+          if (k->noreturn) {
+            bw.leaders[l].returns = true;
+          } else {
+            bw.leave(s);
+          }
           break;
         }
         bw.flow(d.target_addr, s);
@@ -1262,8 +1270,10 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     // missing conforming RET, or inconsistent X0 definition across RETs exists.
     const uint32_t gp_mask = static_cast<uint32_t>(f.reads & 0xFFu);
     const bool contiguous_gp = ((gp_mask + 1u) & gp_mask) == 0u;
-    if (!out[i].stack && !f.uses_incoming_flags && f.sp_exit == 0 && out[i].never_reads_gp(8u) &&
-        out[i].never_reads_vec_args() && contiguous_gp && (f.x0_ret == 1u || f.x0_ret == 2u)) {
+    const bool exit_ok = (f.sp_exit == 0 && (f.x0_ret == 1u || f.x0_ret == 2u)) ||
+                         (f.sp_exit == kNoExit && f.x0_ret == 0u);
+    if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
+        out[i].never_reads_vec_args() && contiguous_gp) {
       uint8_t argc = 0u;
       for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
       out[i].proven_gp_contract = true;

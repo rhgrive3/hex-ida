@@ -48,6 +48,7 @@ struct Arm64KnownCallee {
   uint64_t target = 0u;
   uint64_t reads = 0u;
   uint64_t written = 0u;  // Bit 0 set iff the callee defines a GP/pointer return in X0.
+  bool noreturn = false;
 };
 
 // Architectural register effects of one decoded instruction. `reads` is a
