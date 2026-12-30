@@ -376,6 +376,7 @@ export class Backend {
     this.transportEpoch = 0;
     this._opening = null;
     this._fileSession = 0;
+    this._committedWorkers = new Map();
     this._scanEpoch = 0;
     this.pending = new Map();
     this.memoryProfile = ipadMemoryProfile(options.navigator);
@@ -470,10 +471,7 @@ export class Backend {
       worker.onmessage = (event) => this._onMessage(event.data, name, worker);
       const failed = (event) => {
         if ((name === 'legacy' ? this._legacyWorker : this._platformWorker) !== worker) return;
-        this._disposeWorker(name);
-        const error = workerFailureError(name, event);
-        this._rejectWorkerPending(name, error);
-        if (this.onFatal) this.onFatal(error.message);
+        this._failWorker(name, workerFailureError(name, event));
       };
       worker.onerror = failed;
       worker.onmessageerror = failed;
@@ -519,16 +517,34 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
-  _disposeWorker(workerName) {
+  _failWorker(name, error) {
+    const optional = name === 'legacy' && this._opening?.optionalLegacy
+      && this._opening.participants.has(name);
+    this._disposeWorker(name, error);
+    this._rejectWorkerPending(name, error);
+    if (!optional) this.onFatal?.(error.message);
+  }
+
+  _disposeWorker(workerName, error = null) {
     const worker = workerName === 'legacy' ? this._legacyWorker : workerName === 'platform' ? this._platformWorker : null;
     if (!worker) return;
+    if (this._committedWorkers.get(workerName) === worker) this._committedWorkers.set(workerName, null);
     const opening = this._opening;
     if (opening?.participants.get(workerName)?.worker === worker) {
       // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): replacement
       // after the platform reply invalidates the whole paired attempt.
-      opening.failure = workerFailureError(workerName, null, 'Open participant disconnected.');
+      const failure = error || workerFailureError(workerName, null, 'Open participant disconnected.');
       this._cancelWorker(worker, this.transportEpoch, 'rollback');
-      this._rejectOpenPending(opening, opening.failure);
+      // REG-BRIDGE-LOSS (tests/audit-9993-backend.test.mjs): fatal
+      // "legacy import failed" during ELF setup disables only the bridge.
+      // Required participants still fail the transaction during settlement.
+      if (workerName === 'legacy' && opening.optionalLegacy) {
+        opening.legacyFailure = failure;
+        opening.participants.delete(workerName);
+      } else {
+        opening.failure = failure;
+        this._rejectOpenPending(opening, failure);
+      }
     }
     worker.onmessage = null;
     worker.onerror = null;
@@ -582,10 +598,7 @@ export class Backend {
       return;
     }
     if (message.t === 'fatal') {
-      this._disposeWorker(workerName);
-      const error = workerFailureError(workerName, { message: message.error }, 'The analysis worker failed.');
-      this._rejectWorkerPending(workerName, error);
-      if (this.onFatal) this.onFatal(error.message);
+      this._failWorker(workerName, workerFailureError(workerName, { message: message.error }));
       return;
     }
     const pending = this.pending.get(message.id);
@@ -628,6 +641,12 @@ export class Backend {
   _callTo(workerName, t, payload = {}, transfer, onProgress, options = {}) {
     if (this.disposed) {
       return rejectedDisposedRequest();
+    }
+    // REG-LISTING-SESSION (tests/audit-9993-legacy-worker.test.mjs):
+    // during commit of B, even direct chunk calls would read B's 0x4c
+    // under A's generation. Reserve the tentative epoch for this open.
+    if ((options?.opening ?? null) !== this._opening) {
+      return carryCancellation(Promise.reject(new StaleRequestError()), null);
     }
     const id = this.seq++;
     if (options?.trackLastRequest !== false) this.lastRequestId = id;
@@ -757,13 +776,18 @@ export class Backend {
       throw error;
     }
     this._fileSession++;
+    this.queue.length = 0;
+    this.inflight.clear();
     const previousTransportEpoch = this.transportEpoch;
     // A queued or half-open file is never a rollback target. A unique attempt
     // also distinguishes delayed header reads after an epoch number is reused.
     const superseded = this._opening;
     superseded?.header?.abort(new StaleRequestError());
     superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
-    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity:null, header:null, participants:new Map(), failure:null };
+    const opening = {
+      rollbackEpoch:superseded?.rollbackEpoch ?? previousTransportEpoch, identity:null, header:null,
+      participants:new Map(), failure:null, optionalLegacy:true, legacyFailure:null,
+    };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
     this._resetPlatformPurge();
@@ -839,6 +863,7 @@ export class Backend {
       }
     }
     const awaitLegacyOpen = async () => {
+      if (opening.legacyFailure) throw opening.legacyFailure;
       if (speculativeLegacyOutcome) {
         const pending = speculativeLegacyOutcome;
         speculativeLegacyOutcome = null;
@@ -883,6 +908,7 @@ export class Backend {
     let result = null;
     if (detection?.formatId === 'macho') {
       nextFormat = 'macho';
+      opening.optionalLegacy = false;
       const legacy = await awaitLegacyOpen();
       const normalized = initialPlatformInfo;
       assertCurrent();
@@ -929,8 +955,10 @@ export class Backend {
           try {
             await awaitLegacyOpen();
             assertCurrent();
+            if (opening.legacyFailure) throw opening.legacyFailure;
             const allRegions=[...(platformInfo.slices||[]).flatMap((slice)=>slice.regions||[]),platformInfo.raw].filter(Boolean);
             const registered = await step(this._callTo('legacy','setRegions',{regions:allRegions}, null, null, { opening }));
+            if (opening.legacyFailure) throw opening.legacyFailure;
             if (registered?.ok === false) throw new Error(registered.error || 'Legacy region registration failed');
           } catch (error) {
             assertCurrent();
@@ -960,6 +988,7 @@ export class Backend {
           cancelSpeculativeLegacy();
           throw platformError || new Error('ELF open failed in platform worker.');
         }
+        opening.optionalLegacy = false;
         const legacy=await awaitLegacyOpen();
         const fallbackFormatId = legacyFallbackFormatId(legacy);
         assertCurrent();
@@ -993,14 +1022,17 @@ export class Backend {
     assertCurrent();
     // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): the
     // unused CAFEBABE stage rolls back even when its reply arrived first.
+    opening.optionalLegacy = !nextLegacy && !nextBridge;
     await Promise.all([
       this._confirmOpen(opening, 'legacy', !!nextLegacy || nextBridge),
       this._confirmOpen(opening, 'platform', !!initialPlatformInfo),
     ]);
     assertCurrent();
     this._opening = null;
-    for (const { worker, id, confirmed } of opening.participants.values()) {
+    this._committedWorkers.clear();
+    for (const [name, { worker, id, confirmed }] of opening.participants) {
       if (!confirmed) continue;
+      this._committedWorkers.set(name, worker);
       try { worker.postMessage({ t:'releaseOpen', epoch:openTransportEpoch, openRequestId:id }); }
       catch (error) { recordFallback('backend:release-open-snapshot', error); }
     }
@@ -2382,6 +2414,15 @@ export class Backend {
     return this.contentHash;
   }
 
+  _hasCommittedWorker(name) {
+    // REG-DECODE-PORT (tests/audit-9993-backend.test.mjs): after A's
+    // worker detaches, a borrowed port serving 0xcc must reopen A before
+    // any mapped read. A null entry records loss without retaining the port.
+    const owner = this._committedWorkers?.get(name);
+    if (owner === undefined) return true;
+    return owner !== null && owner === (name === 'platform' ? this._platformWorker : this._legacyWorker);
+  }
+
   async disassembleAt(addr, options = {}) {
     // REG-DECODE-SESSION (tests/audit-9993-backend.test.mjs): while
     // probing A, B can stage 0xcc and roll back to A's numeric epoch.
@@ -2390,7 +2431,8 @@ export class Backend {
     const file = this.file, port = this._platformWorker;
     const assertSession = () => {
       if (this._opening || this._fileSession !== session || this.file !== file || this.gen !== uiEpoch
-          || this.transportEpoch !== transport || (port && port !== this._platformWorker)) throw new StaleRequestError();
+          || this.transportEpoch !== transport || !this._hasCommittedWorker('platform')
+          || (port && port !== this._platformWorker)) throw new StaleRequestError();
     };
     const architecture = options.architecture || this.platformInfo?.capability?.architecture || 'arm64';
     if (this.disposed) throw disposedBackendError();
@@ -2661,15 +2703,21 @@ export class Backend {
   }
 
   fetchChunk(regionId, chunk, wantAsm, options = {}) {
+    if (this.disposed) return rejectedDisposedRequest();
     const signal = options?.signal ?? null;
     if (signal?.aborted) {
       const p = /** @type {any} */ (Promise.reject(cancelledRequestError('Chunk fetch cancelled.')));
       p.cancel = () => {};
       return p;
     }
+    const session = this._fileSession;
+    const owner = this._engineWorker('chunk');
+    if (this._opening || !this._hasCommittedWorker(owner)) {
+      return carryCancellation(Promise.reject(new StaleRequestError()), null);
+    }
     const key = this.key(regionId, chunk);
     const cached = this.cache.get(key);
-    if (cached && !cached.error && (!wantAsm || cached.mn)) {
+    if (cached && (wantAsm ? cached.mn : !cached.error || cached.bytes?.length)) {
       const p = /** @type {any} */ (Promise.resolve(cached));
       p.cancel = () => {};
       return p;
@@ -2683,7 +2731,11 @@ export class Backend {
       signal.addEventListener('abort', onAbort, { once: true });
     }
     const mapped = request.then((res) => {
+      // REG-LISTING-SESSION (tests/audit-9993-backend.test.mjs):
+      // a reply already resolved when B starts must not publish after rollback.
+      if (session !== this._fileSession || !this._hasCommittedWorker(owner)) throw new StaleRequestError();
       const entry = normalizeChunk(res, this.memoryProfile);
+      if (!wantAsm && cached?.missingBytes) entry.error = cached.error;
       if (gen === this.gen && cacheEpoch === this.cacheEpoch && !this.uiSuspended) this.cache.set(key, entry);
       return entry;
     }).finally(() => {
@@ -2695,9 +2747,14 @@ export class Backend {
   }
 
   request(regionId, chunk, wantAsm, options = {}) {
-    if (this.uiSuspended) return;
+    if (this.disposed || this.uiSuspended || this._opening || !this._hasCommittedWorker(this._engineWorker('chunk'))) return;
     const priority = options?.priority ?? 'visible';
     const key = this.key(regionId, chunk);
+    const cached = this.cache.get(key);
+    // REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs): cold
+    // "decoder offline" still needs one bytes-only fetch. Switching back
+    // must not upgrade that fetch into another failing assembly request.
+    if (cached?.error && (wantAsm || !cached.missingBytes)) return;
     const inflight = this.inflight.get(key);
     if (inflight) {
       if (wantAsm && !inflight.wantAsm) inflight.wantAsm = true;
@@ -2713,11 +2770,10 @@ export class Backend {
       }
       return;
     }
-    const cached = this.cache.get(key);
     // REG-CHUNK-ERROR (tests/audit-9993-backend.test.mjs): repainting
     // a failed ARM64 chunk must not enqueue it again. Explicit fetchChunk
     // or resetting the cache can retry it.
-    if (cached && (cached.error || !wantAsm || cached.mn)) return;
+    if (cached && (wantAsm ? cached.mn : !cached.missingBytes)) return;
     const job = { regionId, chunk, wantAsm: !!wantAsm, priority, key, gen: this.gen, dispatchedWantAsm: null };
     this.inflight.set(key, job);
     const dispatched = this.inflight.size - this.queue.length;
@@ -2744,13 +2800,14 @@ export class Backend {
     // by the same visible key must not let the old reply retire the new job.
     if (this.inflight.get(job.key) !== job) return;
     this.inflight.delete(job.key);
-    if (job.gen !== this.gen || error?.stale) {
+    if (job.gen !== this.gen || error?.stale || !this._hasCommittedWorker(this._engineWorker('chunk'))) {
       this._drainChunkQueue();
       return;
     }
     const storeError = failure => {
       const prior = this.cache.get(job.key);
       this.cache.set(job.key, { bytes:prior?.bytes ?? new Uint8Array(0), rows:prior?.rows ?? 0,
+        missingBytes:job.dispatchedWantAsm && !prior?.bytes?.length,
         mn:null, ops:null, error:failure.message || String(failure) });
     };
     if (error) {
@@ -2762,6 +2819,8 @@ export class Backend {
 
     try {
       const entry = normalizeChunk(result, this.memoryProfile);
+      const prior = this.cache.get(job.key);
+      if (!job.dispatchedWantAsm && prior?.missingBytes) entry.error = prior.error;
       this.cache.set(job.key, entry);
       this.onChunk?.(job.regionId, job.chunk);
 

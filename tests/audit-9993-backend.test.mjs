@@ -691,3 +691,96 @@ test('REG-OPEN-ACK: a lost acknowledgment rejects and rolls back without a leake
   assert.equal(b.file, null);
   assert.deepEqual(outcomes(platform, parse.epoch), ['commit', 'rollback']);
 });
+
+test('REG-LISTING-SESSION: resolved listing replies cannot cross the start of a new open', async t => {
+  const { b, legacy, platform } = fixture(t);
+  const fetched = observe(b.fetchChunk('raw', 0, false));
+  b.request('raw', 1, true);
+  for (const m of legacy.sent.filter(m => m.t === 'chunk')) legacy.reply(m, { bytes:Uint8Array.of(0xaa), rows:1 });
+  const failed = assert.rejects(b.open(Uint8Array.of(0x7f,0x45,0x4c,0x46)), /bad file/);
+  platform.fail(platform.sent.find(m => m.t === 'open'), 'bad file');
+  await failed;
+  assert.equal((await fetched).error?.stale, true);
+  assert.equal(b.peek('raw', 0, false), undefined);
+  assert.equal(b.peek('raw', 1, false), undefined);
+  assert.equal(b.inflight.size, 0);
+});
+
+test('REG-DECODE-PORT: only the port that accepted the file can serve mapped bytes', async t => {
+  const { b, platform } = fixture(t);
+  const file = { size:8 };
+  const accept = async port => {
+    const open = b.open(file);
+    port.reply(port.sent.findLast(m => m.t === 'open'), { formatId:'elf' });
+    await open;
+  };
+  await accept(platform);
+  b.platformWorker = null;
+  const gate = Promise.withResolvers();
+  b.probeArchitectures = () => gate.promise;
+  b._disassembleBytes = async bytes => ({ instructions:[{ byte:bytes[0] }] });
+  const pending = observe(b.disassembleAt(0n));
+  const other = b.platformWorker = new WorkerPort();
+  const post = other.postMessage.bind(other);
+  other.postMessage = m => {
+    post(m);
+    if (m.t === 'readAt') other.reply(m, { found:true, bytes:Uint8Array.of(0xcc) });
+  };
+  gate.resolve({ support:{ arm64:true } });
+  assert.equal((await pending).error?.stale, true);
+  await assert.rejects(b.disassembleAt(0n), { stale:true });
+  assert.equal(other.sent.some(m => m.t === 'readAt'), false);
+  await accept(other);
+  assert.equal((await b.disassembleAt(0n)).instructions[0].byte, 0xcc);
+});
+
+test('REG-HEX-RECOVERY: cold assembly failure allows a single hex load and keeps assembly settled', async t => {
+  const { CodeViewer } = await import('../js/viewer.js');
+  const { b, legacy } = fixture(t);
+  const chunks = () => legacy.sent.filter(m => m.t === 'chunk');
+  const paint = wantAsm => CodeViewer.prototype._renderFixed.call({
+    backend:b, region:{ id:'text' }, wantAsm:() => wantAsm, totalRows:1, pool:[{}],
+    baseRow:0, rowH:16, _paintFixedRow() {},
+  }, 0, 1);
+  paint(true);
+  legacy.fail(chunks()[0], 'decoder offline');
+  await tick();
+  paint(true);
+  assert.equal(chunks().length, 1);
+  paint(false);
+  paint(false);
+  assert.deepEqual(chunks().map(m => m.wantAsm), [true,false]);
+  paint(true);
+  legacy.reply(chunks()[1], { bytes:Uint8Array.of(0x11), rows:1 });
+  await tick();
+  paint(true);
+  paint(false);
+  assert.equal(chunks().length, 2);
+  assert.equal(b.peek('text', 0, false).bytes[0], 0x11);
+  assert.equal(b.peek('text', 0, false).error, 'decoder offline');
+});
+
+for (const stage of ['open','setRegions']) test('REG-BRIDGE-LOSS: fatal during optional ' + stage + ' preserves the platform file', async t => {
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const key = 'backend:arm64-bridge-init', before = getFallbackCount(key);
+  const { b, legacy, platform } = fixture(t);
+  const opening = b.open({ size:8 });
+  const parse = platform.sent.find(m => m.t === 'open');
+  platform.reply(parse, { formatId:'elf', capability:{ architecture:'arm64' } });
+  await tick();
+  if (stage === 'setRegions') {
+    legacy.reply(legacy.sent.find(m => m.t === 'open'), {});
+    await tick();
+    assert.ok(legacy.sent.some(m => m.t === 'setRegions'));
+  }
+  legacy.emit({ t:'fatal', error:'legacy import failed' });
+  const info = await opening;
+  assert.equal(info.formatId, 'elf');
+  assert.match(info.arm64BridgeError, /legacy import failed/);
+  assert.ok(info.warnings.includes(info.arm64BridgeError));
+  assert.equal(getFallbackCount(key) - before, 1);
+  assert.equal(b.arm64Bridge, false);
+  assert.deepEqual(outcomes(platform, parse.epoch), ['commit']);
+  assert.deepEqual(outcomes(legacy, parse.epoch), ['rollback']);
+  assert.equal(b.pending.size, 0);
+});

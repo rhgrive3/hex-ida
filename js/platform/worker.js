@@ -169,6 +169,18 @@ function cancellationMatches(msg, entry) {
     && (msg.epoch == null || msg.epoch === entry.epoch);
 }
 
+function settleStagedOpen(commit) {
+  if (commit) {
+    committedEpoch = stagedOpen.epoch;
+    stagedOpen.previous.source?.clear?.();
+  } else {
+    source?.clear?.();
+    committedEpoch = stagedOpen.previousEpoch;
+    restoreOpen(stagedOpen.previous);
+  }
+  stagedOpen = null;
+}
+
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.t !== 'string') return;
@@ -177,8 +189,7 @@ self.onmessage = async (event) => {
   // and its epoch recoverable until both exact requests acknowledge.
   if (msg.t === 'releaseOpen') {
     if (stagedOpen?.confirmed && stagedOpen.id === msg.openRequestId && stagedOpen.epoch === msg.epoch) {
-      stagedOpen.previous.source?.clear?.();
-      stagedOpen = null;
+      settleStagedOpen(true);
     }
     return;
   }
@@ -197,16 +208,8 @@ self.onmessage = async (event) => {
     // A paired open can fail in the other worker *after* this one replied.
     // Do not release the previous source until the backend adopts this file.
     if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
-      if (stagedOpen && msg.epoch === stagedOpen.epoch) {
-        if (msg.openOutcome === 'commit') {
-          committedEpoch = msg.epoch;
-          stagedOpen.previous.source?.clear?.();
-        } else {
-          source?.clear?.();
-          committedEpoch = stagedOpen.previousEpoch;
-          restoreOpen(stagedOpen.previous);
-        }
-        stagedOpen = null;
+      if (stagedOpen && currentEpoch === msg.epoch && msg.epoch === stagedOpen.epoch) {
+        settleStagedOpen(msg.openOutcome === 'commit');
       }
       if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
     }
@@ -230,6 +233,10 @@ self.onmessage = async (event) => {
       post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Stale or invalid platform epoch.' });
       return;
     }
+    // REG-PLATFORM-STAGE (tests/audit-9993-legacy-worker.test.mjs):
+    // before epoch 3 opens 0x33, retire the epoch 2 snapshot. A late
+    // rollback for 2 must never restore 0x11 over the standalone file.
+    if (stagedOpen) settleStagedOpen(stagedOpen.confirmed);
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();

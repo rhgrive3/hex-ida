@@ -276,3 +276,34 @@ test('REG-BOUNDARY-NOTICE: failed forward and backward reads identify direction,
     assert.deepEqual(notices[1], { direction:'backward', address:0x1000n, status:cause.message, cause });
   } finally { viewer.dispose(); }
 });
+
+test('REG-RESYNC-BOUNDS: malformed one-byte candidates cannot prove a unique predecessor', async () => {
+  const { VariableInstructionIndex } = await import('../../../js/viewer/variable-instruction-index.js');
+  let second;
+  const index = new VariableInstructionIndex({ disassembleAt:async address => address === 0x1000n
+    ? { instructions:[{ address, length:2, bytes:[1,2] }] } : second });
+  index.configureRegion({ vmAddr:0x1000n, size:16n });
+  second = { instructions:[{ address:0x1001n, length:2, bytes:[] }] };
+  await assert.rejects(index.previousBoundary(0x1002n), /byte-length-mismatch/);
+  second.instructions[0].bytes = [1,2];
+  await assert.rejects(index.previousBoundary(0x1002n), /partial-final-instruction|outside-request/);
+  second = { supported:true, found:false, error:'No mapping at 0x1001' };
+  assert.equal((await index.previousBoundary(0x1002n)).address, 0x1000n);
+  index.dispose();
+});
+
+test('REG-BOUNDARY-PAYLOAD: ordinary misses retain the original address and status notice', async () => {
+  installDom();
+  const backend = makeViewerBackend(), notices = [];
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend, onVariableBoundaryNotice:n => notices.push(n) });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:64n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    for (const status of ['ambiguous','unknown']) {
+      viewer.variableIndex.previousBoundary = async () => ({ status });
+      viewer.scrollByRows(-1);
+      await settle();
+      assert.deepEqual(notices.shift(), { address:0x1000n, status });
+    }
+  } finally { viewer.dispose(); }
+});

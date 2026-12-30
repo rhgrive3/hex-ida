@@ -1153,7 +1153,9 @@ export class CodeViewer {
           if (result.status !== 'proven') {
             if (this.topRow() > 0) this.goToRow(0, 'top');
             if (typeof this.onVariableBoundaryNotice === 'function') {
-              this.onVariableBoundaryNotice({ address:first.address, status:result.status, direction:'backward' });
+              // REG-BOUNDARY-PAYLOAD (tests/audit-abi-backend-worker-fixes.test.mjs):
+              // ambiguous at 0x1000 keeps the original two-field notice.
+              this.onVariableBoundaryNotice({ address:first.address, status:result.status });
             } else if (!this.variableRows.length) {
               this.variableError = { address: first.address, status: result.status, bytes: null };
               this.invalidate();
@@ -1583,7 +1585,16 @@ export class CodeViewer {
     let chunkIdx=-1,entry=null,asmEntry=null;
     for(let r=startRow,i=0;r<endRow;r++,i++){
       const el=this.pool[i],c=big?Number(r/BigInt(CHUNK_ROWS)):Math.floor(r/CHUNK_ROWS);
-      if(c!==chunkIdx){chunkIdx=c;entry=this.backend.peek(this.region.id,c,false);asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;if(!entry||(wantAsm&&!asmEntry&&!entry.error))this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});}
+      if(c!==chunkIdx){
+        chunkIdx=c;
+        entry=this.backend.peek(this.region.id,c,false);
+        asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;
+        // REG-HEX-RECOVERY (tests/audit-9993-backend.test.mjs): a cold
+        // decoder failure settles assembly only. Hex still needs the bytes.
+        if(!entry || (wantAsm ? !asmEntry && !entry.error : entry.missingBytes)){
+          this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});
+        }
+      }
       const words = this.wordsPerLine || 1;
       const col = words === 1 ? 0 : big ? Number(r % BigInt(words)) : r % words;
       if (el._col !== col && el.dataset) { el._col = col; el.dataset.col = String(col); }

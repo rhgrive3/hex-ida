@@ -457,17 +457,21 @@ export class VariableInstructionIndex {
         const response = await this.disassembleAt(start, { architecture:this.architecture, length, signal, priority:'current' });
         if(signal?.aborted)throw abortError(signal.reason);
         if(generation!==this.generation||this.region!==region)throw abortError('region-changed');
+        // REG-RESYNC-BOUNDS (tests/phase5/viewer/viewer-variable.test.mjs):
+        // a supported decoder with no mapping is a miss, even with a reason.
+        if (response?.found === false && response.supported !== false) continue;
         if (response?.error || response?.supported === false) throw new Error(response.error || 'Decoder unsupported');
-        if (response?.found === false) continue;
         if (!Array.isArray(response?.instructions)) throw new TypeError('variable-viewer-invalid-decoder-output');
         let cursor=start,predecessor=null;
         for(const instruction of response.instructions){
           const addr=instructionAddress(instruction?.address);
           const size=instructionLength(instruction?.length??instruction?.size);
           if(addr!==cursor)throw new TypeError('variable-viewer-non-monotonic-decoder-output');
-          const end=addr+BigInt(size); if(end>target)break;
-          predecessor=freezeEntry(instruction,addr,size); cursor=end;
-          if(cursor===target)break;
+          // REG-RESYNC-BOUNDS: two bytes claimed for the single byte at
+          // 0x1001 must reject, never prove the other candidate at 0x1000.
+          predecessor=freezeEntry(instruction,addr,size);
+          cursor=addr+BigInt(size);
+          if(cursor>start+BigInt(length))throw new RangeError('variable-viewer-partial-final-instruction');
         }
         if(cursor===target&&predecessor)candidates.push(predecessor);
       } catch (error) {

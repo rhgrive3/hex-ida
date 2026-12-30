@@ -398,3 +398,74 @@ test('a rejected paired open restores both real workers, including replies alrea
     backend.dispose();
   }
 });
+
+function listingElf(marker) {
+  const bytes = new Uint8Array(128), view = new DataView(bytes.buffer);
+  bytes.set([0x7f,0x45,0x4c,0x46,2,1,1]);
+  bytes[11] = marker;
+  view.setUint16(16, 2, true);
+  view.setUint16(18, 62, true);
+  view.setUint32(20, 1, true);
+  view.setUint16(52, 64, true);
+  return new Blob([bytes]);
+}
+
+async function platformScope(t, postMessage) {
+  const previous = globalThis.self;
+  t.after(() => { if (previous === undefined) delete globalThis.self; else globalThis.self = previous; });
+  const scope = globalThis.self = { postMessage };
+  await import('../js/platform/worker.js?listing=' + encodeURIComponent(t.name));
+  return scope;
+}
+
+test('REG-LISTING-SESSION: a rejected platform commit cannot cache staged 0x4c as accepted 0x11', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  const held = Promise.withResolvers(), sent = [];
+  let hold = false;
+  const scope = await platformScope(t, data => {
+    if (hold && data.t === 'ok' && data.result?.openRequestId != null) held.resolve(data);
+    else platform.onmessage({ data });
+  });
+  const platform = backend.platformWorker = { postMessage(data) {
+    sent.push(data);
+    void scope.onmessage({ data });
+  } };
+  t.after(() => backend.dispose());
+  const accepted = listingElf(0x11);
+  await backend.open(accepted);
+  hold = true;
+  const failed = assert.rejects(backend.open(listingElf(0x4c)), /refused/);
+  const ack = await held.promise;
+  const fetched = await backend.fetchChunk('raw', 0, false).catch(error => error);
+  backend.request('raw', 0, false);
+  const direct = await backend.call('chunk', { regionId:'raw', chunk:0 }).catch(error => error);
+  platform.onmessage({ data:{ ...ack, t:'err', error:'refused' } });
+  await failed;
+  assert.equal(backend.file, accepted);
+  const restored = await backend.call('chunk', { regionId:'raw', chunk:0 });
+  assert.equal(restored.bytes[11], 0x11);
+  assert.equal(backend.peek('raw', 0, false), undefined);
+  assert.equal(fetched.stale, true);
+  assert.equal(direct.stale, true);
+  assert.equal(sent.some(m => m.epoch === ack.epoch && m.t === 'chunk'), false);
+  assert.equal((await backend.fetchChunk('raw', 0, false)).bytes[11], 0x11);
+});
+
+test('REG-PLATFORM-STAGE: late epoch 2 rollback cannot replace the standalone epoch 3 bytes', async t => {
+  const replies = new Map();
+  const scope = await platformScope(t, data => replies.set(data.id, data));
+  const send = async data => {
+    await scope.onmessage({ data });
+    const reply = replies.get(data.id);
+    assert.equal(reply?.t, 'ok', reply?.error);
+    return reply.result;
+  };
+  for (const epoch of [1,2,3]) {
+    await send({ t:'open', id:epoch, epoch, transactional:epoch === 2, file:listingElf(epoch * 0x11) });
+  }
+  const read = id => send({ t:'chunk', id, epoch:3, regionId:'raw', chunk:0 });
+  assert.equal((await read(4)).bytes[11], 0x33);
+  await scope.onmessage({ data:{ t:'cancel', epoch:2, openOutcome:'rollback' } });
+  assert.equal((await read(5)).bytes[11], 0x33);
+});
