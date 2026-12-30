@@ -722,7 +722,7 @@
           avail=sec.size;
         }
         regions.push({id:'sec'+(id++),kind:'section',name:sec.segment+','+sec.name,segment:sec.segment,section:sec.name,
-          fileOffset,vmAddr:sec.addr,size:avail,declaredSize:sec.size,exec:sec.exec,zerofill:sec.zerofill,cstrings:!!sec.cstrings,truncated:false});
+          fileOffset,vmAddr:sec.addr,size:avail,declaredSize:sec.size,exec:sec.exec,zerofill:sec.zerofill,cstrings:!!sec.cstrings,truncated:false,...(sec.stubs?{stubs:true}:{})});
       }
       // Some valid legacy Mach-O images intentionally have an executable
       // segment with nsects=0. In that case section-derived authority is absent,
