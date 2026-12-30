@@ -88,3 +88,14 @@ test('the default code region is not a table of import stubs', () => {
   assert.equal(pick([region(1, '__text', 0), region(2, '__stubs', 5)]), '__stubs', 'nothing else has functions');
   assert.equal(pick([region(1, '__stubs', 0)], []), '__stubs');
 });
+
+// The same rule decides what a file shows first, before its symbols are read.
+test('opening a file without __text starts at code, not at a larger stub table', () => {
+  const region = (section, size, extra) => ({ id:section, section, name:'__TEXT,' + section, exec:true, vmAddr:0x1000n, size, ...extra });
+  const first = regions => App.prototype.pickDefaultRegion(regions, { raw:null }).section;
+  for (const table of [region('__stubs', 0x2000n), region('__picsymbolstub4', 0x2000n), region('custom', 0x2000n, { stubs:true })]) {
+    assert.equal(first([region('game_code', 0x1000n), table]), 'game_code', table.section);
+    assert.equal(first([table]), table.section, 'nothing else to open');
+  }
+  assert.equal(first([region('game_code', 0x1000n), region('custom', 0x2000n)]), 'custom', 'control: other code still wins by size');
+});
