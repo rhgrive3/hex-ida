@@ -5331,7 +5331,8 @@ HexStatus build_arm64_ssa(
                 bool vwt_void = false;
                 uint8_t vwt_ret_bits = 64u;
                 uint8_t meta_reg = 31u;
-                if (try_match_swift_vwt_blr(out->dec, out->blk_start[b], i,
+                if ((!opts.check_executable_return_abi) &&
+                    try_match_swift_vwt_blr(out->dec, out->blk_start[b], i,
                                             &vwt_off, &vwt_argc, &vwt_void,
                                             &vwt_ret_bits, &meta_reg)) {
                   const uint8_t self_reg = static_cast<uint8_t>(vwt_argc - 1u);

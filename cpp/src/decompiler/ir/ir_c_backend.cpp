@@ -3280,20 +3280,6 @@ struct LoweringCtx {
     return builder->make_var(hex::StringView("__unknown_gp"), CType::u(64u), ins.pc, ins.block);
   }
 
-  static bool is_darwin_arm64_zero_arg_svc(uint64_t sysno) {
-    switch (sysno) {
-      case 20u:  // SYS_getpid
-      case 24u:  // SYS_getuid
-      case 25u:  // SYS_geteuid
-      case 39u:  // SYS_getppid
-      case 43u:  // SYS_getegid
-      case 47u:  // SYS_getgid
-        return true;
-      default:
-        return false;
-    }
-  }
-
   CExpr* lower_call(uint32_t idx, uint32_t depth, const SsaCallSite* site,
                     bool objc_args_unknown,
                     bool* out_narrowed_wide_simd = nullptr) const {
@@ -3372,22 +3358,6 @@ struct LoweringCtx {
         (call_ret_plans && call_ret_plans->get(idx).kind != kRetPlanNone
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
-    // Verified pure Darwin/XNU ARM64 0-arg SVC #0x80 syscalls: emit exact
-    // 0-arg __hex_svc(0x80u, sysno) without guessed args or unmodeled markers.
-    if (ins.op == OP_ICALL && ins.subop == BLR_SVC && ins.imm == 0x80u &&
-        ins.src0 != kNoVal && ins.src0 < inst_count) {
-      const uint32_t sysno_id = follow_copies(insts, inst_count, ins.src0);
-      if (sysno_id < inst_count && !insts[sysno_id].dead &&
-          insts[sysno_id].op == OP_CONST &&
-          is_darwin_arm64_zero_arg_svc(insts[sysno_id].imm)) {
-        CExpr* svc_args[2] = {
-            builder->make_const_int(ins.imm, CType::u(32u), false, true, ins.pc, ins.block),
-            build_val_expr(ins.src0, depth + 1u),
-        };
-        return builder->make_call(hex::StringView("__hex_svc"), svc_args, 2u, ret_ty,
-                                  ins.pc, ins.block);
-      }
-    }
     // REG-MACHO-VOID-EXIT (test_verified_void_exits, idx 3220): a TBZ
     // skips BL __ZdlPv and carries a pointer in X0 to the join. That
     // inferred pointer cannot override the verified void declaration.
