@@ -332,3 +332,27 @@ test('REG-WASM-VERIFIER-MEMORY: retirement during allocation blocks batch, write
   assert.deepEqual(calls, []);
   assert.equal(resets, 1);
 });
+
+test('REG-WASM-ABI-LOOKUP: a getter retiring verifier memory cannot hand out a callable ABI probe', async t => {
+  const { invalidateHexEngineInstanceOnTrap } = await import('../js/core/hex-engine-wasm.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const memory = getHexEngineExports({ _engine: 'wasm' }).memory;
+  let reads = 0, lookups = 0, calls = 0, allocations = 0, resets = 0;
+  const wasmExports = {
+    get memory() { ++reads; return memory; },
+    get hex_field_verifier_abi_version() {
+      ++lookups;
+      invalidateHexEngineInstanceOnTrap();
+      return () => { ++calls; return 1; };
+    },
+    hex_engine_scratch_alloc() { ++allocations; return 8; },
+    hex_engine_scratch_reset() { ++resets; },
+    hex_verify_field_access_batch() { ++calls; return 1; },
+  };
+  const result = verifyFieldAccessBatch([{ bytes: new Uint8Array(4) }], null, null,
+    { autoWasm: true, _engine: 'wasm', wasmExports });
+  assert.equal(calls, 0);
+  assert.deepEqual([reads, lookups, allocations, resets], [1, 1, 0, 0]);
+  assert.equal(result.detail, 'exports-missing');
+});

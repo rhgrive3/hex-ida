@@ -1279,3 +1279,58 @@ it('REG-WASM-DIRECT-FIRST: a bridge compile rejection also lets pending preload 
   assert.equal(bridgeGetStatus().source, 'streaming-fetch');
   assert.equal(bridgeGetLastError(), null);
 });
+
+for (const first of ['loader', 'bridge']) {
+  it('REG-WASM-QUEUED-READY: Swift and HexSig await the valid stream queued behind a failed ' + first + ' compile', async t => {
+    const { bridge, loader } = await recoveryFixture(t);
+    productionHttpLocation(t, bridge);
+    globalThis.__HEX_ENGINE_WASM_BYTES__ = Uint8Array.of(0);
+    const response = Promise.withResolvers();
+    const fetch = t.mock.method(globalThis, 'fetch', () => response.promise);
+    const direct = (first === 'loader' ? loader : bridge).initHexEngineWasmAsync();
+    const a = bridge.preloadHexEngineWasm('good.wasm');
+    const b = bridge.preloadHexEngineWasm('good.wasm');
+    let ready;
+    const helpers = Promise.all([bridge.ensureHexSigWasmReady(), bridge.ensureSwiftWasmReady()])
+      .then(states => { ready = states; });
+    assert.equal(await direct, null);
+    await new Promise(resolve => setImmediate(resolve));
+    const premature = ready;
+    response.resolve(productionResponse());
+    const [one, two] = await Promise.all([a, b, helpers]);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(premature, undefined);
+    assert.deepEqual(ready, [true, true]);
+    assert.ok(one && one === two && one === getHexEngineExports());
+    assert.equal(bridgeGetStatus().source, 'streaming-fetch');
+    assert.equal(bridgeGetStatus().failed, false);
+    assert.equal(bridgeGetStatus().error, null);
+    assert.equal(bridgeGetLastError(), null);
+  });
+}
+
+for (const next of ['loader', 'bridge']) {
+  it('REG-WASM-IMMEDIATE-RETRY: direct validation recovery permits a same-turn ' + next + ' retry', async t => {
+    const { bridge, loader } = await recoveryFixture(t);
+    const validate = WebAssembly.validate;
+    const mode = Object.getOwnPropertyDescriptor(globalThis, '__HEX_ENGINE_MODE__');
+    let calls = 0, first;
+    try {
+      WebAssembly.validate = () => {
+        ++calls;
+        bridge.recoverHexEngineAfterTrap();
+        throw new Error('obsolete direct validation');
+      };
+      first = loader.initHexEngineWasmAsync();
+    } finally {
+      WebAssembly.validate = validate;
+    }
+    const retry = (next === 'loader' ? loader : bridge).initHexEngineWasmAsync();
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, '__HEX_ENGINE_MODE__'), mode);
+    const [obsolete, fresh] = await Promise.all([first, retry]);
+    assert.equal(calls, 1);
+    assert.equal(obsolete, null);
+    assert.ok(fresh && fresh === await loader.initHexEngineWasmAsync());
+    assert.equal(bridgeGetLastError(), null);
+  });
+}

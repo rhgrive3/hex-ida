@@ -795,7 +795,7 @@ let cachedInitFailed = false;
 let cachedSource = null;
 let lastInitError = null;
 let initPromise = null;
-let streaming = false;
+let preloadPromise = null;
 let bulkMemorySupported = null;
 let initGeneration = 0;
 let recoveryGeneration = 0;
@@ -947,6 +947,10 @@ export async function initHexEngineWasmAsync(opts = null) {
   if (cachedExports !== null) return cachedExports;
   if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return failEngineInit(initGeneration, new Error('WebAssembly unavailable'));
+  // REG-WASM-QUEUED-READY (tests/wasm-loader-dedup-and-async.test.mjs):
+  // after a bad embedded compile and two queued preloads, Swift and
+  // HexSig must wait for the stream, even while that compile is pending.
+  if (preloadPromise) return preloadPromise;
   if (initPromise) return initPromise;
 
   const gen = initGeneration;
@@ -984,16 +988,16 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   // malformed embedded bytes may already be compiling. If that direct
   // attempt fails, let one waiter fetch the valid URL. Concurrent preloads
   // share that stream, and a recovery while waiting cancels the old URL.
-  if (initPromise) {
-    if (streaming) return initPromise;
-    await initPromise;
-    if (gen !== initGeneration || trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
-    if (cachedExports !== null) return cachedExports;
-    if (initPromise) return initPromise;
-  }
-  streaming = true;
-  initPromise = (async () => {
+  if (preloadPromise) return preloadPromise;
+  // REG-WASM-QUEUED-READY: publish the pending preload before waiting
+  // for the direct attempt. Its cleanup only owns initPromise.
+  preloadPromise = (async () => {
     try {
+      if (initPromise) {
+        await initPromise;
+        if (gen !== initGeneration || trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
+        if (cachedExports !== null) return cachedExports;
+      }
       try {
         const resp = await fetch(url);
         if (gen !== initGeneration) return null;
@@ -1014,13 +1018,10 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
         return fallback;
       }
     } finally {
-      if (gen === initGeneration) {
-        streaming = false;
-        initPromise = null;
-      }
+      if (gen === initGeneration) preloadPromise = null;
     }
   })();
-  return initPromise;
+  return preloadPromise;
 }
 
 // Callers report one trap twice (directly and through telemetry); only the call
@@ -1043,7 +1044,7 @@ export function invalidateHexEngineInstanceOnTrap() {
   cachedModule = null;
   cachedExports = null;
   cachedInitFailed = false;
-  streaming = false;
+  preloadPromise = null;
   initPromise = null;
   if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) {
     cachedInitFailed = true;

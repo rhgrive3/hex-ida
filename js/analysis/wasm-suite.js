@@ -1870,10 +1870,15 @@ function resolveFieldVerifierExports(opts) {
       recordFallback('field_access_verifier:exports_missing');
       return { ex: null, detail: 'exports-missing' };
     }
-    if (
-      typeof ex.hex_field_verifier_abi_version === 'function'
-      && (ex.hex_field_verifier_abi_version() >>> 0) !== HEX_FIELD_VERIFIER_ABI_VERSION
-    ) {
+    // REG-WASM-ABI-LOOKUP (tests/audit-9993-batch-report.test.mjs):
+    // the ABI getter may retire memory and still return a function.
+    // Resolve once, check its owner again and never invoke a stale probe.
+    const abiVersion = ex.hex_field_verifier_abi_version;
+    if (isRetiredEngine(ex) || isRetiredWasmMemory(memory)) {
+      recordFallback('field_access_verifier:exports_missing');
+      return { ex: null, detail: 'exports-missing' };
+    }
+    if (typeof abiVersion === 'function' && (Reflect.apply(abiVersion, ex, []) >>> 0) !== HEX_FIELD_VERIFIER_ABI_VERSION) {
       recordFallback('field_access_verifier:abi_mismatch');
       return { ex: null, detail: 'abi-mismatch' };
     }

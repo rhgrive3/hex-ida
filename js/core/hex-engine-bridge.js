@@ -122,6 +122,35 @@ let legacyProbing = false;
 let legacyProbeSupported = false;
 let pendingProbeReset = false;
 
+// REG-WASM-IMMEDIATE-RETRY (tests/wasm-loader-dedup-and-async.test.mjs):
+// the pre-train loader can cache false *after* direct validate calls
+// recovery. A second init in the same turn reads our optional engine
+// mode before that cache, ahead of the cleanup microtask. Observe just
+// that read, without replacing configured modes or host WASM methods.
+const legacyModeKey = '__HEX_ENGINE_MODE__';
+function clearLegacyRetryCheck() {
+  if (Object.getOwnPropertyDescriptor(globalThis, legacyModeKey)?.get === readLegacyMode) {
+    Reflect.deleteProperty(globalThis, legacyModeKey);
+  }
+}
+function readLegacyMode() {
+  finishLegacyRecovery();
+  return undefined;
+}
+function deferLegacyProbeReset() {
+  pendingProbeReset = true;
+  if (!(legacyModeKey in globalThis) && Object.isExtensible(globalThis)) {
+    Object.defineProperty(globalThis, legacyModeKey, {
+      configurable: true,
+      get: readLegacyMode,
+      set(value) {
+        Object.defineProperty(globalThis, legacyModeKey, { value, writable: true, enumerable: true, configurable: true });
+      },
+    });
+  }
+  queueMicrotask(finishLegacyRecovery);
+}
+
 // REG-WASM-DIRECT-PROBE / REG-WASM-KEEP-MODULE
 // (tests/wasm-loader-dedup-and-async.test.mjs): a direct validation may
 // cache an obsolete denial after bridge recovery returns. Once it unwinds,
@@ -129,6 +158,7 @@ let pendingProbeReset = false;
 // streamed module whose saved code is lost on a full reset.
 function finishLegacyRecovery() {
   if (!pendingProbeReset || legacyProbing) return;
+  clearLegacyRetryCheck();
   pendingProbeReset = false;
   if (wasmModuleApi.getHexEngineWasmModule() || wasmModuleApi.getHexEngineLastError()) return;
   const generation = recoveryGeneration;
@@ -399,21 +429,22 @@ async function loadHexEngine(opts, url) {
     let flight;
     if (legacyWasmLoader) {
       flight = legacyFlight;
-      // REG-WASM-DIRECT-FIRST (tests/wasm-loader-dedup-and-async.test.mjs):
-      // if a bridge compile of invalid bytes started first, its rejection
-      // must not consume a preloader's URL. Join any stream already started
-      // by another waiter, and never retry across recovery.
-      if (flight?.promise && !flight.preload && canStreamLegacy(url)) {
-        const joined = await flight.promise;
-        if (generation !== currentRecovery()) return null;
-        if (!joined && !legacyProbeError) flight = legacyFlight;
-      }
-      if (!flight) {
-        const current = { promise: null, streamError: null, preload: url !== undefined };
-        flight = legacyFlight = current;
-        current.promise = loadLegacyEngine(current, options, url).finally(() => {
-          if (legacyFlight === current) legacyFlight = null;
+      // REG-WASM-DIRECT-FIRST / REG-WASM-QUEUED-READY
+      // (tests/wasm-loader-dedup-and-async.test.mjs): a bad compile
+      // followed by two preloads must expose the queued stream to Swift
+      // and HexSig immediately. Only the last promise may release it.
+      if (!flight || (flight.promise && !flight.preload && canStreamLegacy(url))) {
+        if (!flight) flight = legacyFlight = { promise: null, streamError: null, preload: false };
+        const direct = flight.promise;
+        flight.preload = url !== undefined;
+        const loading = direct ? direct.then(joined => {
+          if (generation !== currentRecovery() || legacyProbeError) return null;
+          return joined || loadLegacyEngine(flight, options, url);
+        }) : loadLegacyEngine(flight, options, url);
+        const pending = loading.finally(() => {
+          if (legacyFlight === flight && flight.promise === pending) legacyFlight = null;
         });
+        flight.promise = pending;
       }
     }
     const ex = await (flight ? flight.promise : url === undefined
@@ -497,6 +528,7 @@ function resetBridgeInitialization() {
   bridgeInitError = null;
   legacyProbeError = null;
   legacyProbeSupported = false;
+  if (pendingProbeReset) clearLegacyRetryCheck();
   pendingProbeReset = false;
   legacyLoaderError = null;
   legacyFlight = null;
@@ -524,10 +556,7 @@ export function recoverHexEngineAfterTrap() {
   const unknownProbe = legacyWasmLoader && !wasmModuleApi.getHexEngineWasmModule()
     && !wasmModuleApi.getHexEngineLastError();
   wasmModuleApi.recoverHexEngineAfterTrap();
-  if (unknownProbe) {
-    pendingProbeReset = true;
-    queueMicrotask(finishLegacyRecovery);
-  }
+  if (unknownProbe) deferLegacyProbeReset();
 }
 
 export function resetHexEngineForTest() {
