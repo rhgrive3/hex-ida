@@ -359,10 +359,10 @@
 
 @container hex-shell (min-width: 700px) {
   /* One row, also beside the docked assistant: the tabs scroll instead of pushing the actions down. */
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-tab-rail { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head .ui-tab,
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-screen-actions { flex: none; }
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-workspace-head > .ui-tab-rail { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-workspace-head .ui-tab,
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-workspace-head > .ui-screen-actions { flex: none; }
 }
 @container hex-shell (min-width: 1180px) {
   .ui-function-list {
@@ -377,8 +377,8 @@
   .ui-function-list.is-collapsed > .ui-function-list-body,
   .ui-function-list.is-collapsed > .ui-function-list-foot,
   .ui-function-list.is-collapsed .ui-function-filter { display: none; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: none; margin-inline: 0; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: min(100%, 1680px); }
+  .product-ui-ready .nt-source ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: none; margin-inline: 0; }
+  .product-ui-ready .nt-source ~ .ui-route-host > .ui-screen[data-screen="function"] { width: min(100%, 1680px); }
 }
 .ui-function-list-head { display: flex; gap: 4px; padding: 6px; }
 .ui-function-filter { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-bg); color: var(--ui-text); font: inherit; font-size: var(--ui-font-sm); }
@@ -674,8 +674,8 @@
 }
 @container hex-shell (min-width: 920px) {
   /* The function screen is a workbench: its panes meet the frame. */
-  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
+  .product-ui-ready .nt-source ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
+  .product-ui-ready .nt-source ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
   .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { margin-bottom: 0; min-height: 44px; }
   .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: round(nearest, 1.0625rem, 1px); }
   .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 0; }

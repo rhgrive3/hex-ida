@@ -19,6 +19,7 @@ import { nodeIndexForAddress, syncAddressFor } from './view-sync.js';
 import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
+import { installSourceList } from './source-list.js';
 import { menu } from '../ui.js';
 import { functionCountLabel, functionScopeText, getCanonicalCounts, growingNote, onFunctionIndexChange } from './canonical-counts.js';
 
@@ -288,54 +289,16 @@ export function installNativeShell(app, ui) {
     openTitleMenu();
   }, { signal });
 
-  /* ── the source list, on a phone ────────────────────────────────────── */
-  const sideButton = h('button', 'nt-side-button');
-  sideButton.type = 'button';
-  sideButton.append(icon('sidebar', { size: 21 }) || '');
-  chrome.prepend(sideButton);
-  const scrim = h('div', 'nt-side-scrim');
-  scrim.hidden = true;
-  shell.append(scrim);
-  const sideParts = () => [one('.titlebar'), nav, one('.ui-function-list'), scrim];
-  let sideOpen = false;
-  const setSide = (open, { focus = true } = {}) => {
-    if (open === sideOpen) return;
-    sideOpen = open;
-    shell.classList.toggle('nt-side-open', open);
-    scrim.hidden = !open;
-    sideButton.setAttribute('aria-expanded', String(open));
-    document.dispatchEvent(new CustomEvent('hex:source-list')); // the function list joins or leaves
-    const parts = sideParts();
-    for (const node of /** @type {Iterable<HTMLElement>} */ (/** @type {unknown} */ (shell.children))) node.inert = open && !parts.includes(node);
-    if (focus) (open ? nav.querySelector('[aria-current="page"], .ui-nav-item') : sideButton)?.focus({ preventScroll: true });
-  };
-  const labelSide = () => {
+  /* ── the source list (js/ui/source-list.js) ─────────────────────────── */
+  const source = installSourceList({ app, ui, shell, chrome, nav, wide, signal, root });
+  const labelWrap = () => {
     wrapButton.title = pick('折り返し', 'Wrap lines');
     wrapButton.setAttribute('aria-label', wrapButton.title);
-    const label = pick('一覧を開く', 'Show the source list');
-    sideButton.setAttribute('aria-label', label);
-    sideButton.title = label;
   };
-  labelSide();
-  sideButton.setAttribute('aria-expanded', 'false');
-  sideButton.addEventListener('click', () => setSide(true), { signal });
-  scrim.addEventListener('click', () => setSide(false), { signal });
-  shell.addEventListener('click', (event) => {
-    // Choosing something in the list closes it; its own controls do not.
-    if (sideOpen && /** @type {Element | null} */ (event.target)?.closest?.('.ui-nav-item, .ai-launcher, .ui-function-list-row, .titlebar button')) setSide(false, { focus: false });
-  }, { signal });
-  document.addEventListener('keydown', (event) => {
-    if (!sideOpen || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
-    if (document.querySelector('.menu, .sheet:not(.parked), .dialog, [aria-modal="true"][data-open="true"]')) return;
-    if (event.target instanceof HTMLInputElement && event.target.value) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setSide(false);
-  }, { signal, capture: true });
-  window.addEventListener('hashchange', () => setSide(false, { focus: false }), { signal });
+  labelWrap();
 
   labelInspector();
-  document.addEventListener('hex:language-changed', labelSide, { signal });
+  document.addEventListener('hex:language-changed', labelWrap, { signal });
   document.addEventListener('hex:language-changed', labelInspector, { signal });
   document.addEventListener('hex:file-opened', () => { selected = null; showSelected(); }, { signal });
 
@@ -348,14 +311,14 @@ export function installNativeShell(app, ui) {
     // append. Restore it after clearing the toolbar's inert state.
     const focused = launcher?.matches(':focus');
     if (wide.matches) {
-      if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== chrome) { launcher.classList.add('is-docked'); chrome.append(launcher); }
-      setSide(false, { focus: false });
+      source.place();
       if (focused) launcher.focus({ preventScroll: true });
     } else {
-      if (nav.parentNode !== shell) shell.append(nav);
+      const inSide = source.side.contains(document.activeElement);
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
-      if (!sideOpen && (focused || sideParts().some(part => part?.contains(document.activeElement)))) sideButton.focus({ preventScroll: true });
+      source.place();
+      if (!source.drawerOpen && (focused || inSide)) source.sideButton.focus({ preventScroll: true });
     }
     for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
       if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
@@ -472,9 +435,7 @@ export function installNativeShell(app, ui) {
     root.style.removeProperty('--nt-pane-h');
     abort.abort();
     if (app.viewer) app.viewer.onInstruction = null;
-    setSide(false, { focus: false });
-    sideButton.remove();
-    scrim.remove();
+    source.destroy();
     title.remove();
     wrapButton.remove();
     inspector.remove();

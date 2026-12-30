@@ -1,0 +1,281 @@
+/*
+ * The sidebar: hiding it, its width, editing it, and the drawer of a phone.
+ *
+ * REG-SOURCE-LIST-MOTION: hiding it animates the width of the content. Laid
+ * out frame by frame, the listing measured and drew itself some thirteen times
+ * per press. Expected: it gets its new width once.
+ * REG-SOURCE-LIST-HUD: with the sidebar hidden the progress of background work
+ * went with it. Expected: it stands in a line of its own below the content.
+ * REG-SOURCE-LIST-ONE-SELECTION: the place was marked grey and the function
+ * blue, both at once. Expected: one mark, on the innermost row.
+ * REG-DRAWER-CLOSE: the phone drawer slid in and vanished. Expected: it slides
+ * out again, taking no taps meanwhile.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json; charset=utf-8' };
+const KEY = 'hexviewer.source-list.v1';
+
+const server = http.createServer((req, res) => {
+  const file = path.resolve(ROOT, decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html');
+  if (!file.startsWith(ROOT + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+  fs.createReadStream(file).pipe(res);
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+const pw = await import('playwright');
+const lib = pw.chromium ? pw : pw.default;
+const engines = [];
+for (const engine of ['webkit', 'chromium']) {
+  try { engines.push([engine, await lib[engine].launch()]); } catch { console.log(`note  ${engine} is not installed here`); }
+}
+if (!engines.length) { console.error('no browser engine could be launched'); process.exit(1); }
+
+let failures = 0;
+const check = async (name, run) => {
+  try { await run(); console.log('ok    ' + name); } catch (error) { failures++; console.log(`FAIL  ${name} — ${String(error.message).split('\n').slice(0, 6).join(' ')}`); }
+};
+const sample = async (page) => {
+  await page.waitForFunction(() => !!window.__hexUi);
+  await page.locator('#overlays .sheet:not(.parked) .sheet-done').last().click({ timeout: 2000 }).catch(() => {});
+  await page.evaluate(async () => {
+    const app = window.__app;
+    await app.openSample();
+    await app.symbolsReady;
+    await app.ensureFunctions(app.codeRegion());
+    window.__hexUi.router.navigate('/code');
+  });
+  await page.waitForTimeout(600);
+};
+async function open(browser, width, height, options = {}) {
+  const context = await browser.newContext({ viewport: { width, height }, hasTouch: true, locale: 'ja-JP', ...options });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(String(error)));
+  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await sample(page);
+  return { page, errors, close: () => context.close() };
+}
+const go = async (page, route) => { await page.evaluate((to) => window.__hexUi.router.navigate(to), route); await page.waitForTimeout(400); };
+const settled = (page) => page.waitForFunction(() => !document.documentElement.classList.contains('nt-side-moving'));
+const width = (page) => page.evaluate(() => Math.round(document.querySelector('.nt-source').getBoundingClientRect().width));
+const contentLeft = (page) => page.evaluate(() => Math.round(document.querySelector('.viewwrap').getBoundingClientRect().left));
+const stored = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key))?.list, KEY);
+const placesShown = (page) => page.locator('.nt-source .ui-nav-item:visible .ui-nav-label').allTextContents();
+
+for (const [engine, browser] of engines) {
+  for (const [name, w, h] of /** @type {const} */ ([['landscape', 1180, 820], ['portrait', 820, 1180]])) {
+    const { page, errors, close } = await open(browser, w, h);
+    const toggle = page.locator('.nt-side-toggle');
+    await check(`${engine} ${name}: REG-SOURCE-LIST-MOTION: hidden and shown, the listing is laid out once each way`, async () => {
+      const at = await contentLeft(page);
+      assert.ok(at > 150);
+      const run = async () => {
+        await page.evaluate(() => {
+          const seen = window.__seen = { widths: [], lefts: [] };
+          const rows = document.querySelector('.viewwrap');
+          seen.observer = new ResizeObserver(([entry]) => seen.widths.push(Math.round(entry.contentRect.width)));
+          seen.observer.observe(rows);
+          const frame = () => { seen.lefts.push(Math.round(rows.getBoundingClientRect().left)); if (!seen.done) requestAnimationFrame(frame); };
+          requestAnimationFrame(frame);
+        });
+        await page.waitForTimeout(60);
+        await toggle.click();
+        await settled(page);
+        await page.waitForTimeout(80);
+        return page.evaluate(() => { const seen = window.__seen; seen.done = true; seen.observer.disconnect(); return { widths: seen.widths, lefts: [...new Set(seen.lefts)] }; });
+      };
+      const hiding = await run();
+      assert.ok(hiding.lefts.length > 4, `it moves: ${hiding.lefts}`);
+      assert.equal(await contentLeft(page), 0);
+      assert.ok(new Set(hiding.widths).size <= 2, `widths while hiding: ${hiding.widths}`); // the first is the width before
+      const showing = await run();
+      assert.ok(showing.lefts.length > 4, `it moves: ${showing.lefts}`);
+      assert.equal(await contentLeft(page), at);
+      assert.ok(new Set(showing.widths).size <= 2, `widths while showing: ${showing.widths}`);
+    });
+    await check(`${engine} ${name}: hidden, it takes no focus and stays hidden after a reload`, async () => {
+      await page.locator('.nt-source .ui-nav-item').first().focus();
+      await page.keyboard.press('Control+Meta+KeyS');
+      await settled(page);
+      assert.equal(await toggle.evaluate((node) => node === document.activeElement), true, 'the focus goes to the button that brings it back');
+      assert.deepEqual(await page.locator('.nt-source').evaluate((node) => [node.hidden, node.inert]), [true, true]);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      await page.reload();
+      await sample(page);
+      assert.equal(await contentLeft(page), 0);
+      assert.equal(await page.locator('.nt-source').isVisible(), false);
+    });
+    await check(`${engine} ${name}: hidden, the index brings its own tabs and the menu still has the settings`, async () => {
+      await go(page, '/explorer/strings');
+      assert.equal(await page.locator('.ui-screen[data-screen="explorer"] .ui-tab-rail').isVisible(), true);
+      await page.locator('.ui-more-button').click();
+      const items = await page.locator('.menu [role="menuitem"]').allTextContents();
+      for (const item of ['設定', 'サイドバーを編集', 'ヘルプ']) assert.ok(items.includes(item), item);
+      await page.keyboard.press('Escape');
+    });
+    await check(`${engine} ${name}: REG-SOURCE-LIST-HUD: background work stays in sight`, async () => {
+      const hud = page.locator('.auto-hud');
+      const was = await hud.evaluate((node) => { const before = node.hidden; node.hidden = false; return before; });
+      const [box, content] = await page.evaluate(() => ['.auto-hud', '.ui-route-host'].map((selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, height: r.height }; }));
+      assert.ok(box.height > 0 && box.bottom <= h && box.x >= 0 && box.right <= w, JSON.stringify(box));
+      assert.ok(content.bottom <= box.y + 1, 'it covers nothing');
+      await hud.evaluate((node, hidden) => { node.hidden = hidden; }, was);
+    });
+    await check(`${engine} ${name}: one place holds the categories while it is shown`, async () => {
+      await page.keyboard.press('Control+Alt+KeyS');
+      await settled(page);
+      assert.equal(await page.locator('.ui-screen[data-screen="explorer"] .ui-tab-rail').isVisible(), false);
+      assert.equal(await page.locator('[data-scope][aria-current="page"]').textContent(), '文字列');
+    });
+    await check(`${engine} ${name}: REG-SOURCE-LIST-ONE-SELECTION: one row is marked`, async () => {
+      const marked = () => page.evaluate(() => [...document.querySelectorAll('.nt-source :is(.ui-nav-item, .nt-source-row, .ui-function-list-row)')]
+        .filter((node) => node.getBoundingClientRect().height && !/^rgba\(0, 0, 0, 0\)$/.test(getComputedStyle(node).backgroundColor)).map((node) => node.textContent.trim()));
+      await page.mouse.move(w - 5, h / 2);
+      await page.waitForTimeout(250); // the colour of a row fades
+      assert.deepEqual(await marked(), ['文字列']);
+      const address = await page.evaluate(() => { const app = window.__app; return app.symbols.functionList(app.codeRegion(), 9)[1].addr.toString(); });
+      await go(page, `/function/${address}/pseudocode`);
+      await page.locator('.ui-function-list-row[aria-current="true"]').waitFor();
+      assert.equal((await marked()).length, 1);
+    });
+    await check(`${engine} ${name}: its edge makes it wider, by pointer and by keys, and that is kept`, async () => {
+      const from = await width(page);
+      const edge = await page.locator('.nt-source-edge').boundingBox();
+      await page.mouse.move(edge.x + edge.width / 2, h / 2);
+      await page.mouse.down();
+      await page.mouse.move(edge.x + edge.width / 2 + 60, h / 2, { steps: 5 });
+      await page.mouse.up();
+      assert.ok(Math.abs(await width(page) - from - 60) <= 1, String(await width(page)));
+      await page.locator('.nt-source-edge').focus();
+      await page.keyboard.press('ArrowLeft');
+      const now = await width(page);
+      assert.ok(Math.abs(now - from - 44) <= 1);
+      assert.equal((await stored(page)).width, now);
+      await page.locator('.nt-source-edge').dblclick();
+      await page.waitForTimeout(100);
+      assert.equal(await width(page), from);
+    });
+    await check(`${engine} ${name}: places and sections are moved, hidden, and brought back`, async () => {
+      await go(page, '/code');
+      assert.deepEqual((await placesShown(page)).slice(0, 4), ['調べる', 'コード', '索引', '結果']);
+      await page.getByRole('button', { name: 'サイドバーを編集', exact: true }).click();
+      const editor = page.locator('.nt-side-editor');
+      await editor.waitFor();
+      await page.waitForTimeout(400);
+      // by hand
+      const handle = (id) => editor.locator(`[data-id="${id}"] .nt-edit-handle`);
+      const start = await handle('results').boundingBox();
+      const target = await handle('investigate').boundingBox();
+      await page.mouse.move(start.x + 20, start.y + 24);
+      await page.mouse.down();
+      await page.mouse.move(target.x + 20, target.y + 20, { steps: 8 });
+      await page.mouse.up();
+      assert.deepEqual((await placesShown(page)).slice(0, 4), ['結果', '調べる', 'コード', '索引']);
+      // by keys, and the focus stays with what was moved
+      await handle('results').focus();
+      await page.keyboard.press('ArrowDown');
+      assert.deepEqual((await placesShown(page)).slice(0, 4), ['調べる', '結果', 'コード', '索引']);
+      assert.equal(await handle('results').evaluate((node) => node === document.activeElement), true);
+      assert.match(await editor.locator('[role="status"]').textContent(), /結果：\d+件中 2番目/);
+      // by the menu of the handle
+      await handle('settings').click();
+      await page.locator('.menu').getByRole('menuitem', { name: 'いちばん上へ' }).click();
+      await editor.locator('[data-id="settings"] input').check();
+      await editor.locator('[data-id="explorer"] input').uncheck();
+      await editor.locator('[data-id="functions"] input').uncheck();
+      assert.deepEqual((await placesShown(page)).slice(0, 4), ['設定', '調べる', '結果', 'コード']);
+      assert.equal(await page.locator('.ui-function-list').isVisible(), false);
+      await editor.locator('.sheet-done').click();
+      await page.reload();
+      await sample(page);
+      assert.deepEqual((await placesShown(page)).slice(0, 4), ['設定', '調べる', '結果', 'コード']);
+      await page.locator('.nt-source .ui-nav-item').filter({ hasText: '設定' }).click();
+      await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'settings');
+      assert.equal(await page.locator('.nt-source .ui-nav-item[aria-current="page"]').textContent(), '設定');
+      // 設定 asks for the editor with an event.
+      await page.evaluate(() => document.dispatchEvent(new CustomEvent('hex:edit-sidebar')));
+      await editor.getByRole('button', { name: '既定に戻す' }).click();
+      assert.deepEqual((await placesShown(page)).slice(0, 4), ['調べる', 'コード', '索引', '結果']);
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), KEY), null);
+      await editor.locator('.sheet-done').click();
+    });
+    await check(`${engine} ${name}: bookmarks appear when there are some`, async () => {
+      const marks = page.locator('.nt-source-bookmarks');
+      assert.equal(await marks.isVisible(), false);
+      await page.evaluate(() => { const app = window.__app; const [, second] = app.symbols.functionList(app.codeRegion(), 9); app.bookmarks.toggle(second.addr, { name: second.name }); });
+      await marks.locator('.nt-source-row').waitFor();
+      await marks.locator('.nt-source-row').click();
+      await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'code');
+      await page.evaluate(() => { const app = window.__app; const [, second] = app.symbols.functionList(app.codeRegion(), 9); app.bookmarks.toggle(second.addr, { name: second.name }); });
+      assert.equal(await marks.isVisible(), false);
+    });
+    await check(`${engine} ${name}: no page errors`, async () => assert.deepEqual(errors, []));
+    await close();
+  }
+  {
+    const { page, close } = await open(browser, 1180, 820, { reducedMotion: 'reduce' });
+    await check(`${engine}: with reduced motion it is gone at once`, async () => {
+      await page.locator('.nt-side-toggle').click();
+      assert.equal(await page.evaluate(() => document.documentElement.classList.contains('nt-side-moving')), false);
+      assert.equal(await contentLeft(page), 0);
+    });
+    await check(`${engine}: a store that cannot be read is said so and kept`, async () => {
+      await page.evaluate((key) => localStorage.setItem(key, '{"version":9}'), KEY);
+      await page.reload();
+      await sample(page);
+      assert.ok(await contentLeft(page) > 150, 'the default is shown');
+      await page.locator('.nt-side-toggle').click();
+      await page.evaluate(() => window.__hexUi.actions.run('sidebar.edit'));
+      await page.locator('.nt-edit-warning').waitFor();
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), KEY), '{"version":9}');
+    });
+    await close();
+  }
+  {
+    const { page, errors, close } = await open(browser, 393, 852, { isMobile: engine === 'chromium' });
+    await check(`${engine} phone: REG-DRAWER-CLOSE: the drawer slides out again`, async () => {
+      await page.locator('.nt-side-button').click();
+      await page.waitForTimeout(350);
+      const source = page.locator('.nt-source');
+      assert.equal(await source.evaluate((node) => Math.round(node.getBoundingClientRect().left)), 0);
+      const lefts = await page.evaluate(async () => {
+        const node = document.querySelector('.nt-source');
+        const seen = [];
+        /** @type {HTMLElement} */ (document.querySelector('.nt-side-scrim')).click();
+        while (node.getBoundingClientRect().width && seen.length < 90) {
+          seen.push(Math.round(node.getBoundingClientRect().left));
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+        return seen;
+      });
+      assert.ok(new Set(lefts).size > 4 && lefts.at(-1) < -100, `it moves: ${lefts}`);
+      assert.equal(await source.isVisible(), false);
+      assert.equal(await page.locator('.nt-side-scrim').isVisible(), false);
+      assert.equal(await page.locator('.nt-side-button').evaluate((node) => node === document.activeElement), true);
+      assert.equal(await page.locator('.viewwrap').evaluate((node) => !!node.closest('[inert]')), false);
+    });
+    await check(`${engine} phone: opened again while it closes, it stays open`, async () => {
+      await page.locator('.nt-side-button').click();
+      await page.waitForTimeout(300);
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(40);
+      await page.evaluate(() => /** @type {HTMLElement} */ (document.querySelector('.nt-side-button')).click());
+      await page.waitForTimeout(500);
+      assert.equal(await page.locator('.nt-source').isVisible(), true);
+      assert.ok(await page.locator('.nt-source .ui-function-list-row').count() > 0, 'its functions are there');
+    });
+    await check(`${engine} phone: no page errors`, async () => assert.deepEqual(errors, []));
+    await close();
+  }
+}
+for (const [, browser] of engines) await browser.close();
+server.close();
+console.log(failures ? `${failures} failure(s)` : 'source list: PASS');
+process.exit(failures ? 1 : 0);

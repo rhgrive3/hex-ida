@@ -47,7 +47,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   const search = h('input', 'ui-function-filter');
   search.type = 'search';
   plainTextInput(search, { enterKeyHint: 'go' });
-  const collapse = uiButton('', { cls: 'ui-icon-action ui-function-list-toggle', icon: 'explorer', iconOnly: true, onClick: () => setCollapsed(!collapsed) });
+  const collapse = uiButton('', { cls: 'ui-icon-action ui-function-list-toggle', icon: 'forward', iconOnly: true, onClick: () => setCollapsed(!collapsed) });
   head.append(search, collapse);
   const body = h('div', 'ui-function-list-body');
   const foot = h('div', 'ui-function-list-foot');
@@ -128,6 +128,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     const changed = next !== current;
     if (changed && current === landing) landing = null;
     current = next;
+    if (next == null) delete root.dataset.current; else root.dataset.current = 'true'; // css/screens/shell.css
     // Called for every scroll frame of the listing: do nothing for the same function.
     if (!list || !changed) return;
     for (const row of list.window.querySelectorAll('.ui-function-list-row')) {

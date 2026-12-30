@@ -1524,6 +1524,10 @@ export function instructionMenu(app, row, x, y) {
       label: pick('手動で復元する（Shift+Y）', 'Manual recovery (Shift+Y)'),
       action: () => v6.openManualRecoveryPopover({ va: fnStart }),
     }] : []),
+    ...(v6?.openTypeEditPopover && hasAddr ? [{
+      label: pick('型・署名を編集（Y）', 'Edit type / signature (Y)'),
+      action: () => v6.openTypeEditPopover({ va: fnStart }),
+    }] : []),
     '-',
     ...patchMenuItems(app, d, hasAddr, row),
   ];

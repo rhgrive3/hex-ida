@@ -135,7 +135,7 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
         value: intent.value,
       });
     }
-    return { items: cmdItems.slice(0, 10), autoSelectFirst: true, intent, syncHandled: true };
+    return { items: cmdItems, autoSelectFirst: true, intent, syncHandled: true };
   }
 
   if (intent.kind === 'ai' && intent.explicit) {
@@ -714,6 +714,16 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   // that the word names, below the row that Enter opens.
   const engine = hasFile ? deps.engineEntry?.(app, raw) : null;
   if (engine) out.splice(Math.min(1, out.length), 0, { kind: 'panel', badge: '', title: engine.title, note: engine.subtitle, open: engine.open });
+
+  // REG-COMMAND-WORDS (tests/ui/entry-points.test.mjs): 「設定」 typed without
+  // the > found nothing, although >設定 opens it. The whole name of an action
+  // offers that action: below the row Enter opens, or as that row when the
+  // file has nothing of this name.
+  const named = COMMANDS.find((command) => command.match.test(raw));
+  if (named) {
+    const nothing = !out.length || out[0].kind === 'no-results-next';
+    out.splice(nothing ? 0 : 1, 0, { kind: 'command', badge: '>', title: ja ? named.ja : named.en, subtitle: '>' + named.id, command: named.id });
+  }
 
   // Display-only matches must not displace existing results or win duplicate IDs.
   for (const bm of paddedBookmarkHits) {
