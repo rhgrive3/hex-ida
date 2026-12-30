@@ -392,9 +392,10 @@ class MachoDisplayImports {
       return nullptr;
     }
   };
-  Range classes_{}, supers_{};
+  Range classes_{}, supers_{}, cfstrings_{}, ivars_{};
   uint64_t class_va_ = 0, class_segment_ = 0;
   uint64_t super_va_ = 0, super_segment_ = 0;
+  uint64_t cfstring_va_ = 0;
   Range sends_{}, refs_{}, methods_{}, literals_{}, constants_{};
   uint64_t send_va_ = 0, ref_va_ = 0, method_va_ = 0, ref_segment_ = 0;
   uint32_t ref_index_ = 0;
@@ -532,6 +533,21 @@ class MachoDisplayImports {
               supers_ = {u32(s + 48), uint32_t(n)};
               super_va_ = addr;
               super_segment_ = va;
+            }
+            continue;
+          }
+          if (seg == "__DATA_CONST" && name == "__cfstring") {
+            if (!cfstrings_.size && n && !(n & 31) && fits(addr - va, n, bytes) &&
+                file + (addr - va) == u32(s + 48) && !u32(s + 56) && !u32(s + 60)) {
+              cfstrings_ = {u32(s + 48), uint32_t(n)};
+              cfstring_va_ = addr;
+            }
+            continue;
+          }
+          if (seg == "__DATA" && name == "__objc_ivar") {
+            if (!ivars_.size && n && !((addr | n) & 3) && fits(addr - va, n, bytes) &&
+                file + (addr - va) == u32(s + 48) && !u32(s + 56) && !u32(s + 60) && !u32(s + 64)) {
+              ivars_ = {u32(s + 48), uint32_t(n)};
             }
             continue;
           }
@@ -1999,6 +2015,33 @@ class MachoDisplayImports {
     for (uint32_t i = 0; i < count; ++i) {
       if (!rows[i].selector) continue;
       const StringView sel(rows[i].selector, rows[i].length);
+      if (rows[i].strong_objc && (sel == "alloc" || sel == "new") && row_ret_cls[i] == ClsNone) {
+        const uint64_t slot = class_receiver(c, rows[i].target, 2u, 0u);
+        if (slot >= class_va_ && slot - class_va_ < classes_.size) {
+          if (extra && !length) {
+            extra[0] = {uint32_t(c.base - image_), code};
+            extra[1] = {classes_.offset - skip, skip + classes_.size};
+            return size;
+          }
+          if (length < size) return 0;
+          if (!requested) {
+            for (uint32_t j = 0; j < c.count; ++j) if (u32(bytes + j * 4) != c.words[j]) return extra ? 0 : size;
+            requested = true;
+          }
+          if (bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) {
+            const auto word = u64(bytes + code + skip + (slot - class_va_));
+            const auto index = uint32_t(word & 0xffffff);
+            if ((word >> 63) && !(word & 0x0007ffffff000000ull) && index < count_) {
+              const auto* f = part_[Fixups];
+              const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
+              const auto pos = names_ + (bind >> 9);
+              if (ordinal && ordinal <= 0xf0 && direct_library_[ordinal] && !(bind & 0x100) && pos < ranges_[Fixups].size) {
+                row_ret_cls[i] = owner_to_cls(text(f + pos, ranges_[Fixups].size - pos));
+              }
+            }
+          }
+        }
+      }
       if (rows[i].strong_objc && (rows[i].plain_nullary || rows[i].class_argc)) continue;
       bool any_sel = false, any_nullary_sdk = false;
       uint8_t sel_argc = 0;
@@ -2073,36 +2116,82 @@ class MachoDisplayImports {
     }
 
     // Return-class must-dataflow propagation: track proven SDK instance classes
-    // from verified factory calls (+[Class ...], +[Class alloc/new], -[Class init])
+    // from verified factory calls (+[Class ...], +[Class alloc/new], -[Class init*],
+    // copy/mutableCopy), __cfstring literals, and verified local typed SDK ivars
     // through _objc_retainAutoreleasedReturnValue / _objc_retain / MOV / callee-saved
     // registers, and resolve verified Apple SDK instance methods when every call site
     // of a selector stub agrees on a compatible instance class.
-    const auto propagate_instance_classes = [&]() {
+    const auto is_init_sel = [](StringView sel) -> bool {
+      if (sel == "init") return true;
+      return sel.size() > 4 && sel[0] == 'i' && sel[1] == 'n' && sel[2] == 'i' && sel[3] == 't' &&
+             ((sel[4] >= 'A' && sel[4] <= 'Z') || sel[4] == ':');
+    };
+    const auto to_immutable_cls = [](uint8_t cls) -> uint8_t {
+      if (cls == ClsNSMutableString) return ClsNSString;
+      if (cls == ClsNSMutableArray) return ClsNSArray;
+      if (cls == ClsNSMutableDictionary) return ClsNSDictionary;
+      if (cls == ClsNSMutableSet) return ClsNSSet;
+      if (cls == ClsNSMutableData) return ClsNSData;
+      return cls;
+    };
+    const auto to_mutable_cls = [](uint8_t cls) -> uint8_t {
+      if (cls == ClsNSString || cls == ClsNSMutableString) return ClsNSMutableString;
+      if (cls == ClsNSArray || cls == ClsNSMutableArray) return ClsNSMutableArray;
+      if (cls == ClsNSDictionary || cls == ClsNSMutableDictionary) return ClsNSMutableDictionary;
+      if (cls == ClsNSSet || cls == ClsNSMutableSet) return ClsNSMutableSet;
+      if (cls == ClsNSData || cls == ClsNSMutableData) return ClsNSMutableData;
+      return ClsNone;
+    };
+    const auto ivar_type_to_cls = [](StringView enc) -> uint8_t {
+      if (enc == "@\"NSString\"") return ClsNSString;
+      if (enc == "@\"NSMutableString\"") return ClsNSMutableString;
+      if (enc == "@\"NSArray\"") return ClsNSArray;
+      if (enc == "@\"NSMutableArray\"") return ClsNSMutableArray;
+      if (enc == "@\"NSDictionary\"") return ClsNSDictionary;
+      if (enc == "@\"NSMutableDictionary\"") return ClsNSMutableDictionary;
+      if (enc == "@\"NSSet\"") return ClsNSSet;
+      if (enc == "@\"NSMutableSet\"") return ClsNSMutableSet;
+      if (enc == "@\"NSData\"") return ClsNSData;
+      if (enc == "@\"NSMutableData\"") return ClsNSMutableData;
+      if (enc == "@\"NSNumber\"") return ClsNSNumber;
+      if (enc == "@\"NSURL\"") return ClsNSURL;
+      if (enc == "@\"NSDate\"") return ClsNSDate;
+      if (enc == "@\"NSNotificationCenter\"") return ClsNSNotificationCenter;
+      if (enc == "@\"NSError\"") return ClsNSError;
+      if (enc == "@\"NSBundle\"") return ClsNSBundle;
+      return ClsNone;
+    };
+
+    struct LocalIvarSlot { uint64_t slot_va; uint8_t owner_cls; uint8_t sdk_cls; };
+    constexpr uint32_t kMaxLocalIvars = 64u;
+    constexpr uint32_t kMaxLocalVeto = 64u;
+    struct LocalObjcMeta {
+      uint8_t self_cls = ClsNone;
+      LocalIvarSlot ivars[kMaxLocalIvars]{};
+      uint32_t ivar_count = 0;
+      StringView veto_sels[kMaxLocalVeto]{};
+      uint32_t veto_count = 0;
+      bool veto_overflow = false;
+      bool is_vetoed(StringView sel) const {
+        if (veto_overflow) return true;
+        for (uint32_t i = 0; i < veto_count; ++i)
+          if (veto_sels[i] == sel) return true;
+        return false;
+      }
+      uint8_t find_ivar_cls(uint64_t slot_va) const {
+        for (uint32_t i = 0; i < ivar_count; ++i)
+          if (ivars[i].slot_va == slot_va) return ivars[i].sdk_cls;
+        return ClsNone;
+      }
+    };
+
+    const auto propagate_instance_classes = [&](const LocalObjcMeta& local_meta) {
       bool any_factory = false;
       for (uint32_t i = 0; i < count; ++i) {
         if (row_ret_cls[i] != ClsNone) { any_factory = true; break; }
       }
-      if (!any_factory || c.count > 8192) return;
-
-      // Also detect alloc/new on verified external classrefs if present.
-      if (requested && length >= size) {
-        for (uint32_t i = 0; i < count; ++i) {
-          if (row_ret_cls[i] != ClsNone || !rows[i].selector || !rows[i].strong_objc) continue;
-          const StringView sel(rows[i].selector, rows[i].length);
-          if (sel != "alloc" && sel != "new") continue;
-          const uint64_t slot = class_receiver(c, rows[i].target, 2u, 0u);
-          if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
-          if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
-          const auto word = u64(bytes + code + skip + (slot - class_va_));
-          const auto index = uint32_t(word & 0xffffff);
-          if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) continue;
-          const auto* f = part_[Fixups];
-          const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
-          const auto pos = names_ + (bind >> 9);
-          if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size) continue;
-          row_ret_cls[i] = owner_to_cls(text(f + pos, ranges_[Fixups].size - pos));
-        }
-      }
+      if ((!any_factory && !cfstrings_.size && !local_meta.ivar_count && local_meta.self_cls == ClsNone) ||
+          c.count > 8192) return;
 
       // Build basic block table for CFG must-dataflow.
       constexpr uint32_t kMaxWords = 8192, kMaxBB = 1024;
@@ -2110,10 +2199,17 @@ class MachoDisplayImports {
       auto mark_l = [&](uint32_t idx) { if (idx < c.count) leader[idx >> 6] |= uint64_t(1) << (idx & 63); };
       auto is_l = [&](uint32_t idx) { return (leader[idx >> 6] & (uint64_t(1) << (idx & 63))) != 0; };
       mark_l(0);
+      bool has_indirect_br = false;
       for (uint32_t i = 0; i < c.count; ++i) {
         DecInsn d{};
         if (!decode_arm64_word(c.words[i], c.base + 4 * i, c.base, c.count, &d)) return;
-        if (d.kind == DEC_BR || d.kind == DEC_BLR) return;
+        if (d.kind == DEC_BR) {
+          // Non-x16/x17 BR may be an internal jump table targeting arbitrary blocks.
+          if (d.rn != 16 && d.rn != 17) has_indirect_br = true;
+          mark_l(i + 1);
+          continue;
+        }
+        if (d.kind == DEC_BLR) continue;
         if (d.kind == DEC_B_TAIL) {
           if (d.target_idx < c.count) mark_l(d.target_idx);
           mark_l(i + 1);
@@ -2154,7 +2250,29 @@ class MachoDisplayImports {
         return nm == "_objc_retainAutoreleasedReturnValue" || nm == "_objc_retain";
       };
 
-      struct InstState { uint8_t cls[31]; uint8_t args; uint8_t pending_cls; uint8_t void_mask; uint8_t visited; uint64_t arc_va[31]; uint64_t pending_arc; };
+      // Compact ADRP page intern table to keep InstState small on stack (WASM safe).
+      uint64_t page_vals[64]{};
+      uint32_t num_pages = 1; // 0 = unknown
+      auto intern_page = [&](uint64_t p) -> uint8_t {
+        if (!p) return 0;
+        for (uint32_t k = 1; k < num_pages; ++k) if (page_vals[k] == p) return uint8_t(k);
+        if (num_pages >= 64) return 0;
+        page_vals[num_pages] = p;
+        return uint8_t(num_pages++);
+      };
+
+      struct InstState {
+        uint8_t cls[31];
+        uint8_t adrp_page[31];
+        uint8_t ivar_cls[31];
+        uint8_t is_self[31];
+        uint8_t args;
+        uint8_t pending_cls;
+        uint8_t void_mask;
+        uint8_t visited;
+        uint64_t arc_va[31];
+        uint64_t pending_arc;
+      };
       auto step = [&](uint32_t i, InstState& st, uint8_t* seen_cls, uint8_t* seen_args,
                       uint64_t* seen_arc, uint8_t* seen_void_read, bool collect) -> bool {
         const uint32_t w = c.words[i];
@@ -2168,8 +2286,19 @@ class MachoDisplayImports {
           }
           return true;
         }
-        if (d.kind == DEC_RET || d.kind == DEC_TRAP) return true;
+        if (d.kind == DEC_RET || d.kind == DEC_TRAP || d.kind == DEC_BR) return true;
         if (w == 0xaa1d03fdu) return true; // MOV X29, X29 (ARC marker)
+        if (d.kind == DEC_BLR) {
+          for (uint32_t r = 0; r < 19; ++r) {
+            st.cls[r] = ClsNone; st.arc_va[r] = 0; st.adrp_page[r] = 0; st.ivar_cls[r] = 0; st.is_self[r] = 0;
+          }
+          st.cls[30] = ClsNone; st.arc_va[30] = 0; st.adrp_page[30] = 0; st.ivar_cls[30] = 0; st.is_self[30] = 0;
+          st.pending_cls = ClsNone;
+          st.pending_arc = 0;
+          st.void_mask = 0;
+          st.args = 0;
+          return true;
+        }
         if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
           const uint32_t k = find_row(d.target_addr);
           if (collect && k < count && rows[k].selector && rows[k].strong_objc &&
@@ -2192,10 +2321,20 @@ class MachoDisplayImports {
             } else if (row_ret_cls[k] != ClsNone) {
               next_pending = row_ret_cls[k];
               next_arc = rows[k].arc_helper_va;
-            } else if (rows[k].selector && StringView(rows[k].selector, rows[k].length) == "init" &&
-                       st.cls[0] != ClsNone) {
-              next_pending = st.cls[0];
-              next_arc = st.arc_va[0];
+            } else if (rows[k].selector && st.cls[0] != ClsNone) {
+              const StringView msel(rows[k].selector, rows[k].length);
+              if (!local_meta.is_vetoed(msel)) {
+                if (is_init_sel(msel)) {
+                  next_pending = st.cls[0];
+                  next_arc = st.arc_va[0];
+                } else if (msel == "copy") {
+                  next_pending = to_immutable_cls(st.cls[0]);
+                  next_arc = st.arc_va[0];
+                } else if (msel == "mutableCopy") {
+                  next_pending = to_mutable_cls(st.cls[0]);
+                  next_arc = next_pending != ClsNone ? st.arc_va[0] : 0;
+                }
+              }
             }
             if (rows[k].selector && k < 8) {
               const StringView msel(rows[k].selector, rows[k].length);
@@ -2209,8 +2348,10 @@ class MachoDisplayImports {
             }
           }
           if (d.kind == DEC_BL) {
-            for (uint32_t r = 0; r < 19; ++r) { st.cls[r] = ClsNone; st.arc_va[r] = 0; }
-            st.cls[30] = ClsNone; st.arc_va[30] = 0;
+            for (uint32_t r = 0; r < 19; ++r) {
+              st.cls[r] = ClsNone; st.arc_va[r] = 0; st.adrp_page[r] = 0; st.ivar_cls[r] = 0; st.is_self[r] = 0;
+            }
+            st.cls[30] = ClsNone; st.arc_va[30] = 0; st.adrp_page[30] = 0; st.ivar_cls[30] = 0; st.is_self[30] = 0;
             st.cls[0] = next_pending;
             st.arc_va[0] = next_arc;
             st.pending_cls = next_pending;
@@ -2223,36 +2364,34 @@ class MachoDisplayImports {
         st.pending_cls = ClsNone;
         st.pending_arc = 0;
         if (d.kind == DEC_SVC) {
-          for (uint32_t r = 0; r < 19; ++r) { st.cls[r] = ClsNone; st.arc_va[r] = 0; }
+          for (uint32_t r = 0; r < 19; ++r) {
+            st.cls[r] = ClsNone; st.arc_va[r] = 0; st.adrp_page[r] = 0; st.ivar_cls[r] = 0; st.is_self[r] = 0;
+          }
           st.void_mask = 0;
           st.args = 0;
           return true;
         }
+        auto clear_r = [&](uint32_t r) {
+          if (r >= 31) return;
+          st.cls[r] = ClsNone; st.arc_va[r] = 0; st.adrp_page[r] = 0; st.ivar_cls[r] = 0; st.is_self[r] = 0;
+          if (r >= 2 && r <= 4) st.args &= uint8_t(~(1u << (r - 2)));
+        };
         if (d.kind == DEC_STP) {
           if (collect && st.void_mask && (d.rd == 0 || d.rm == 0 || d.rn == 0)) *seen_void_read |= st.void_mask;
-          if (d.rn < 31 && ((w >> 23) & 3u) != 2u) {
-            st.cls[d.rn] = ClsNone; st.arc_va[d.rn] = 0;
-            if (d.rn >= 2 && d.rn <= 4) st.args &= uint8_t(~(1u << (d.rn - 2)));
-          }
+          if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_r(d.rn);
           return true;
         }
         if (d.kind == DEC_LDP) {
           if (collect && st.void_mask && d.rn == 0) *seen_void_read |= st.void_mask;
           if (d.rd == 0 || d.rm == 0) st.void_mask = 0;
-          if (d.rd < 31) { st.cls[d.rd] = ClsNone; st.arc_va[d.rd] = 0; if (d.rd >= 2 && d.rd <= 4) st.args &= uint8_t(~(1u << (d.rd - 2))); }
-          if (d.rm < 31) { st.cls[d.rm] = ClsNone; st.arc_va[d.rm] = 0; if (d.rm >= 2 && d.rm <= 4) st.args &= uint8_t(~(1u << (d.rm - 2))); }
-          if (d.rn < 31 && ((w >> 23) & 3u) != 2u) {
-            st.cls[d.rn] = ClsNone; st.arc_va[d.rn] = 0;
-            if (d.rn >= 2 && d.rn <= 4) st.args &= uint8_t(~(1u << (d.rn - 2)));
-          }
+          clear_r(d.rd);
+          clear_r(d.rm);
+          if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_r(d.rn);
           return true;
         }
         if (d.kind == DEC_MEM_STORE) {
           if (collect && st.void_mask && (d.rd == 0 || d.rn == 0)) *seen_void_read |= st.void_mask;
-          if (d.rn < 31 && (w & 0x3b000000u) != 0x39000000u) {
-            st.cls[d.rn] = ClsNone; st.arc_va[d.rn] = 0;
-            if (d.rn >= 2 && d.rn <= 4) st.args &= uint8_t(~(1u << (d.rn - 2)));
-          }
+          if (d.rn < 31 && (w & 0x3b000000u) != 0x39000000u) clear_r(d.rn);
           return true;
         }
         if (d.flags & DEC_FLAG_FP_SIMD) {
@@ -2279,20 +2418,62 @@ class MachoDisplayImports {
         if (d.rd == 0) st.void_mask = 0;
         uint8_t new_cls = ClsNone;
         uint64_t new_arc = 0;
+        uint8_t new_page = 0;
+        uint8_t new_ivar_cls = ClsNone;
+        uint8_t new_is_self = 0;
         if (d.rd >= 2 && d.rd <= 4) st.args &= uint8_t(~(1u << (d.rd - 2)));
         if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) { // MOV Xd/Wd, Xm/Wm
           if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
           if ((w & 0xffe0ffe0u) == 0xaa0003e0u && d.rm < 31) {
             new_cls = st.cls[d.rm];
             new_arc = st.arc_va[d.rm];
+            new_page = st.adrp_page[d.rm];
+            new_ivar_cls = st.ivar_cls[d.rm];
+            new_is_self = st.is_self[d.rm];
+          }
+        } else if (d.kind == DEC_ADRP) {
+          if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
+          new_page = intern_page(d.target_addr);
+        } else if (d.kind == DEC_ADD_IMM) {
+          if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
+          if (cfstrings_.size && (w & 0xff800000u) == 0x91000000u && d.rn < 31 && st.adrp_page[d.rn]) {
+            const uint64_t delta = uint64_t((w >> 10) & 0xfffu) * (((w >> 22) & 1u) ? 4096u : 1u);
+            const uint64_t base_p = page_vals[st.adrp_page[d.rn]];
+            if (base_p <= UINT64_MAX - delta) {
+              const uint64_t addr = base_p + delta;
+              if (addr >= cfstring_va_ && addr - cfstring_va_ < cfstrings_.size &&
+                  ((addr - cfstring_va_) & 31u) == 0u) {
+                new_cls = ClsNSString;
+              }
+            }
+          }
+        } else if (d.kind == DEC_MEM_LOAD) {
+          if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
+          if (local_meta.ivar_count) {
+            // LDRSW xd, [xn, #uimm*4] or LDR xd, [xn, #uimm*8] loading __objc_ivar offset slot.
+            if (((w & 0xffc00000u) == 0xb9800000u || (w & 0xffc00000u) == 0xf9400000u) &&
+                d.rn < 31 && st.adrp_page[d.rn]) {
+              const uint64_t scale = ((w & 0xffc00000u) == 0xb9800000u) ? 4u : 8u;
+              const uint64_t delta = uint64_t((w >> 10) & 0xfffu) * scale;
+              const uint64_t base_p = page_vals[st.adrp_page[d.rn]];
+              if (base_p <= UINT64_MAX - delta) {
+                new_ivar_cls = local_meta.find_ivar_cls(base_p + delta);
+              }
+            } else if ((w & 0xffe0fc00u) == 0xf8606800u && d.rn < 31 && d.rm < 31 &&
+                       st.is_self[d.rn] && st.ivar_cls[d.rm] != ClsNone) {
+              // LDR Xd, [self, ivar_offset]
+              new_cls = st.ivar_cls[d.rm];
+            }
           }
         } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN || d.kind == DEC_MOVK ||
-                   d.kind == DEC_ADD_IMM || d.kind == DEC_SUB_IMM ||
-                   d.kind == DEC_MEM_LOAD || d.kind == DEC_ADRP) {
+                   d.kind == DEC_SUB_IMM) {
           if (d.rd >= 2 && d.rd <= 4) st.args |= uint8_t(1u << (d.rd - 2));
         }
         st.cls[d.rd] = new_cls;
         st.arc_va[d.rd] = new_arc;
+        st.adrp_page[d.rd] = new_page;
+        st.ivar_cls[d.rd] = new_ivar_cls;
+        st.is_self[d.rd] = new_is_self;
         return true;
       };
 
@@ -2309,6 +2490,7 @@ class MachoDisplayImports {
           ++wl_count;
         };
         auto merge_into = [&](uint32_t dst_bb, const InstState& out) {
+          if (has_indirect_br && dst_bb != 0) return;
           auto& dst = in_st[dst_bb];
           if (!dst.visited) {
             dst = out;
@@ -2320,6 +2502,9 @@ class MachoDisplayImports {
           for (uint32_t r = 0; r < 31; ++r) {
             if (dst.cls[r] != out.cls[r]) { dst.cls[r] = ClsNone; dst.arc_va[r] = 0; ch = true; }
             else if (!dst.arc_va[r] && out.arc_va[r]) { dst.arc_va[r] = out.arc_va[r]; ch = true; }
+            if (dst.adrp_page[r] != out.adrp_page[r]) { dst.adrp_page[r] = 0; ch = true; }
+            if (dst.ivar_cls[r] != out.ivar_cls[r]) { dst.ivar_cls[r] = ClsNone; ch = true; }
+            if (dst.is_self[r] != out.is_self[r]) { dst.is_self[r] = 0; ch = true; }
           }
           const uint8_t na = uint8_t(dst.args & out.args);
           if (na != dst.args) { dst.args = na; ch = true; }
@@ -2329,6 +2514,8 @@ class MachoDisplayImports {
           if (ch) push_wl(dst_bb);
         };
         in_st[0].visited = 1;
+        in_st[0].is_self[0] = 1;
+        if (local_meta.self_cls != ClsNone) in_st[0].cls[0] = local_meta.self_cls;
         push_wl(0);
         const uint32_t max_steps = num_bb * 16u + 64u;
         uint32_t steps = 0;
@@ -2347,7 +2534,7 @@ class MachoDisplayImports {
           const uint32_t last = e - 1;
           DecInsn d{};
           if (!decode_arm64_word(c.words[last], c.base + 4 * last, c.base, c.count, &d)) return;
-          if (d.kind == DEC_RET || d.kind == DEC_TRAP) continue;
+          if (d.kind == DEC_RET || d.kind == DEC_TRAP || d.kind == DEC_BR) continue;
           if (d.kind == DEC_B_TAIL) {
             if (d.target_idx < c.count) merge_into(find_bb(d.target_idx), cur);
             continue;
@@ -2414,7 +2601,154 @@ class MachoDisplayImports {
         if (!any_new) break;
       }
     };
-    propagate_instance_classes();
+
+    // P4: Collect bounded local ObjC metadata (typed SDK ivar offset slots + non-object
+    // return-encoding veto for local init*/copy/mutableCopy overrides) when available.
+    LocalObjcMeta local_meta{};
+    bool want_local_meta = false;
+    if (!local_count && local_sections() && requested && length >= size && lists_.size <= 4096) {
+      if (ivars_.size) want_local_meta = true;
+      for (uint32_t i = 0; i < count && !want_local_meta; ++i) {
+        if (!rows[i].selector || !rows[i].strong_objc) continue;
+        const StringView s(rows[i].selector, rows[i].length);
+        if (is_init_sel(s) || s == "copy" || s == "mutableCopy") want_local_meta = true;
+      }
+    }
+    if (want_local_meta && length > size) {
+      Pages lp{bytes + size, length - size, limit - size, nullptr};
+      const auto contains = [](Range r, uint32_t pos, uint32_t sz) {
+        return pos >= r.offset && fits(pos - r.offset, sz, r.size);
+      };
+      const uint32_t seg_off = uint32_t(ref_segment_ - image_);
+      const uint32_t const_off = uint32_t(data_ - image_);
+      const auto page_of = [](uint32_t pos, uint32_t start, const Chain& ch) {
+        return pos - (pos - start) % ch.page_size;
+      };
+      auto load_word = [&](uint32_t pos, bool table = false) -> uint64_t {
+        const auto& ch = table ? got_chain_ : info;
+        const auto start = table ? const_off : seg_off;
+        const auto first = page_of(pos, start, ch);
+        const auto* b = lp.at(first, pos - first + 8);
+        if (!b || !bound(ch, b, first - start, pos - start)) return 0;
+        return u64(b + pos - first);
+      };
+      auto load_local = [&](uint32_t pos, bool table = false) -> uint32_t {
+        const auto w = load_word(pos, table);
+        return (w & 0x8007ffff00000000ull) ? 0u : uint32_t(w);
+      };
+      const uint32_t lfirst = page_of(lists_.offset, const_off, got_chain_);
+      if (lp.add(lfirst, lists_.offset + lists_.size - lfirst) && lp.ready()) {
+        const uint32_t ncls = lists_.size / 8;
+        const uint32_t cap_cls = ncls < 64u ? ncls : 64u;
+        uint32_t cls_objs[64]{};
+        uint32_t cls_count = 0;
+        for (uint32_t ci = 0; ci < cap_cls; ++ci) {
+          const uint32_t obj = load_local(lists_.offset + ci * 8, true);
+          if (!obj || (obj & 7) || !contains(objects_, obj, 40) || obj < seg_off) continue;
+          const uint32_t pg = page_of(obj, seg_off, info);
+          const uint32_t n = objects_.offset + objects_.size - pg;
+          if (!fits(obj - pg, 40, info.page_size) || !lp.add(pg, n < info.page_size ? n : info.page_size)) continue;
+          cls_objs[cls_count++] = obj;
+        }
+        if (cls_count && lp.ready()) {
+          uint32_t ros[64]{};
+          uint32_t ro_count = 0;
+          for (uint32_t ci = 0; ci < cls_count; ++ci) {
+            const uint32_t rop = load_local(cls_objs[ci] + 32);
+            if (!rop || (rop & 7) || !contains(ro_, rop, 72) || rop < seg_off) continue;
+            const uint32_t pg = page_of(rop, seg_off, info);
+            const uint32_t n = ro_.offset + ro_.size - pg;
+            if (!fits(rop - pg, 72, info.page_size) || !lp.add(pg, n < info.page_size ? n : info.page_size)) continue;
+            ros[ro_count++] = rop;
+          }
+          if (ro_count && lp.ready()) {
+            const uint32_t sel_first = page_of(uint32_t(ref_va_ - image_), seg_off, info);
+            for (uint32_t ci = 0; ci < ro_count; ++ci) {
+              const uint32_t rop = ros[ci];
+              const uint32_t nm = load_local(rop + 24);
+              const uint32_t mlist = load_local(rop + 32);
+              const uint32_t ivlist = load_local(rop + 48);
+              uint8_t owner_cls = ClsNone;
+              if (contains(classNames_, nm, 1)) {
+                const uint32_t nleft = classNames_.offset + classNames_.size - nm;
+                const uint32_t nfetch = nleft < 64u ? nleft : 64u;
+                if (lp.add(nm, nfetch) && lp.ready()) {
+                  const StringView cn = text(lp.at(nm, nfetch), nfetch);
+                  if (cn == "NSString") owner_cls = ClsNSString;
+                  else if (cn == "NSMutableString") owner_cls = ClsNSMutableString;
+                  else if (cn == "NSArray") owner_cls = ClsNSArray;
+                  else if (cn == "NSMutableArray") owner_cls = ClsNSMutableArray;
+                  else if (cn == "NSDictionary") owner_cls = ClsNSDictionary;
+                  else if (cn == "NSMutableDictionary") owner_cls = ClsNSMutableDictionary;
+                }
+              }
+              if (mlist && !(mlist & 3) && contains(methodLists_, mlist, 20)) {
+                const uint32_t mleft = methodLists_.offset + methodLists_.size - mlist;
+                const uint32_t mfetch = mleft < (8u + 12u * 64u) ? mleft : (8u + 12u * 64u);
+                if (lp.add(mlist, mfetch) && lp.ready()) {
+                  const auto* mp = lp.at(mlist, mfetch);
+                  const uint32_t mcnt = u32(mp + 4);
+                  if (u32(mp) == 0x8000000cu && mcnt > 0 && mcnt <= 64u && 8u + 12u * mcnt <= mleft) {
+                    for (uint32_t mi = 0; mi < mcnt; ++mi) {
+                      const uint32_t delta = 8u + 12u * mi;
+                      const auto rel = [&](uint32_t field) -> uint32_t {
+                        const int64_t dst = int64_t(mlist + delta + field) + int32_t(u32(mp + delta + field));
+                        return (dst < 0 || dst > UINT32_MAX) ? 0u : uint32_t(dst);
+                      };
+                      const uint32_t slot = rel(0), typ = rel(4), imp = rel(8);
+                      if (owner_cls != ClsNone && imp == uint32_t(c.base - image_)) local_meta.self_cls = owner_cls;
+                      if ((slot & 7) || slot < uint32_t(ref_va_ - image_) || slot - uint32_t(ref_va_ - image_) >= refs_.size) continue;
+                      if (!contains(types_, typ, 1)) continue;
+                      if (!lp.add(typ, 1) || !lp.ready()) continue;
+                      const uint8_t tc = *lp.at(typ, 1);
+                      if (tc != '@' && tc != 0) {
+                        if (!bound(info, selectors, sel_first - seg_off, slot - seg_off)) continue;
+                        const uint64_t sw = u64(selectors + slot - sel_first);
+                        if ((sw & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(sw), 1)) continue;
+                        const uint32_t sleft = methods_.offset + methods_.size - uint32_t(sw);
+                        const uint32_t sfetch = sleft < 96u ? sleft : 96u;
+                        if (!lp.add(uint32_t(sw), sfetch) || !lp.ready()) continue;
+                        const StringView sname = text(lp.at(uint32_t(sw), sfetch), sfetch);
+                        if (!sname.empty() && (is_init_sel(sname) || sname == "copy" || sname == "mutableCopy")) {
+                          if (local_meta.veto_count < kMaxLocalVeto)
+                            local_meta.veto_sels[local_meta.veto_count++] = sname;
+                          else
+                            local_meta.veto_overflow = true;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              if (ivars_.size && ivlist && !(ivlist & 7) && contains(ro_, ivlist, 8)) {
+                const uint32_t ileft = ro_.offset + ro_.size - ivlist;
+                if (lp.add(ivlist, ileft < (8u + 32u * 32u) ? ileft : (8u + 32u * 32u)) && lp.ready()) {
+                  const auto* ip = lp.at(ivlist, 8);
+                  const uint32_t entsz = u32(ip), icnt = u32(ip + 4);
+                  if (entsz == 32u && icnt > 0 && icnt <= 32u && 8u + 32u * icnt <= ileft &&
+                      lp.at(ivlist, 8u + 32u * icnt)) {
+                    for (uint32_t ii = 0; ii < icnt && local_meta.ivar_count < kMaxLocalIvars; ++ii) {
+                      const uint32_t entry_pos = ivlist + 8u + 32u * ii;
+                      const uint32_t off_ptr = load_local(entry_pos);
+                      const uint32_t typ_ptr = load_local(entry_pos + 16u);
+                      if (!off_ptr || !contains(ivars_, off_ptr, 4) || !typ_ptr || !contains(types_, typ_ptr, 2)) continue;
+                      const uint32_t tleft = types_.offset + types_.size - typ_ptr;
+                      const uint32_t tfetch = tleft < 48u ? tleft : 48u;
+                      if (!lp.add(typ_ptr, tfetch) || !lp.ready()) continue;
+                      const uint8_t icls = ivar_type_to_cls(text(lp.at(typ_ptr, tfetch), tfetch));
+                      if (icls != ClsNone) {
+                        local_meta.ivars[local_meta.ivar_count++] = {image_ + off_ptr, owner_cls, icls};
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    propagate_instance_classes(local_meta);
 
     if (count <= batch && local_count && (!out_consumed || local_count == 1)) {
       Pages pages{bytes + size, length - size, limit - size, extra};
