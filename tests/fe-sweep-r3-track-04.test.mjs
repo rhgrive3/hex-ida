@@ -405,7 +405,7 @@ for (const change of ['none','slice','epoch','store']) {
   }
 }
 
-for (const scenario of ['back-saved','active-saved','back-forward-saved','back-failed','dismissed-saved','stale-saved']) {
+for (const scenario of ['back-saved','active-saved','back-forward-saved','back-failed','dismissed-saved','stale-saved','stale-receipt','back-stale-saved','back-stale-receipt']) {
   it('rename receipt sheet ownership '+scenario, async () => {
     env=installMiniDom();
     const addr=0x1000n, notes=new NoteStore('async-rename',[],{memoryOnly:true}), undo=[];
@@ -427,24 +427,42 @@ for (const scenario of ['back-saved','active-saved','back-forward-saved','back-f
         if(scenario==='back-forward-saved')assert.equal(parent.goForward(),true);
       }
       if(scenario==='dismissed-saved'){closeAllSheets();unrelated=new Sheet('Unrelated');}
-      if(scenario==='stale-saved'){app.backend.gen++;}
-      finish(scenario==='back-failed'?'failed':'saved');
+      const sourceChanged=scenario.endsWith('stale-saved');
+      const staleReceipt=scenario.endsWith('stale-receipt');
+      if(sourceChanged){app.backend.gen++;}
+      finish(scenario==='back-failed'?'failed':staleReceipt?'stale':'saved');
       await new Promise(r=>setTimeout(r,20));
       assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
-      if(['back-saved','back-failed'].includes(scenario)){
+      if(['back-saved','back-failed','back-stale-saved','back-stale-receipt'].includes(scenario)){
         assert.equal(parent.root.isConnected,true,'visible parent must survive child receipt');
         assert.equal(parent.root.classList.contains('parked'),false);
         assert.equal(child.classList.contains('parked'),true);
+        if(sourceChanged||staleReceipt){
+          // A delayed receipt must not make a parked editor actionable.
+          child.querySelector('input').value='not applied while parked';
+          child.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+          assert.equal(calls,1);assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
+        }
         assert.equal(parent.goForward(),true,'forward should still reopen the retained live child');
         assert.equal(child.classList.contains('parked'),false);
         assert.equal(child.querySelector('input').disabled,false);
-        assert.match(child.textContent,scenario==='back-failed'?/保存できていません/:/保存しました/);
+        assert.match(child.textContent,scenario==='back-failed'?/保存できていません/:sourceChanged||staleReceipt?/この画面では保存結果を確認できません/:/保存しました/);
       } else if(scenario==='dismissed-saved'){
         assert.equal(unrelated.root.isConnected,true);assert.equal(unrelated.root.classList.contains('parked'),false);
-      } else if(scenario==='stale-saved'){
+      } else if(sourceChanged||staleReceipt){
         assert.equal(child.isConnected,true);assert.equal(child.querySelector('input').disabled,false);
+        assert.match(child.textContent,/この画面では保存結果を確認できません/);
       } else {
         assert.equal(parent.root.isConnected,false);assert.equal(child.isConnected,false);
+      }
+      if(sourceChanged||staleReceipt){
+        assert.doesNotMatch(child.textContent,/保存中…/);
+        assert.equal(calls,1,'an unconfirmed receipt must not initiate another save');
+      }
+      if(sourceChanged){
+        child.querySelector('input').value='not applied to newer context';
+        child.querySelectorAll('button').find(x=>x.textContent==='決定').click();
+        assert.equal(calls,1);assert.equal(notes.nameOf(addr),'saved label');assert.equal(undo.length,1);
       }
     } finally {notes.dispose();}
   });

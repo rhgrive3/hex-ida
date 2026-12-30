@@ -1834,7 +1834,11 @@ export function showRename(app, addr) {
       try { receipt = await app.workspace.confirmEditSave(); }
       catch { recordFallback('tools-base:rename-confirm-save'); receipt = 'failed'; }
       finally { savingRename = false; nameIn.disabled = memo.disabled = false; }
-      if (!sheet.root.isConnected || !sourceCurrent() || receipt === 'stale') return;
+      if (!sheet.root.isConnected) return;
+      if (!sourceCurrent() || receipt === 'stale') {
+        feedback.textContent = pick('この画面では保存結果を確認できません。', 'The save result could not be confirmed in this view.');
+        return;
+      }
       if (receipt !== 'saved') {
         feedback.textContent = receipt === 'tab-only'
           ? pick('名前はこのタブにのみ反映されます。', 'Name applied in this tab only.')
