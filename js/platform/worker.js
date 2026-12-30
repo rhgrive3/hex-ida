@@ -1093,16 +1093,21 @@ function vmToFile(at, hit, owner) {
   // REG-T3-ELF-REMAP (tests/macho-large-image-metadata.test.mjs):
   // VA 0x400000 moved from 0x1000 to 0x2000 must agree with chunk.
   // Keep canonical runs clipped and never expose Mach-O __bss bytes.
-  if (hit && !owner.metadata?.fat && registeredRegions.has(hit.region)) {
-    if (mapping.kind === 'file' ? owner.fileOffset + mapping.offset !== hit.offset : owner.format === 'elf') return hit;
-  }
+  const registered = hit && !owner.metadata?.fat && registeredRegions.has(hit.region);
+  if (registered && owner.format === 'elf' && mapping.kind !== 'file') return hit;
   // REG-T3-VM-RUN (tests/macho-large-image-metadata.test.mjs): a FAT
   // segment covers 0x1002..0x1006, but __bss owns 0x1004 onward. Both
   // descriptor and fallback reads must stop after two file-backed bytes.
   if (mapping.kind !== 'file') return null;
-  const offset = owner.fileOffset + mapping.offset;
+  // REG-T3-SHIFTED-BSS (tests/macho-large-image-metadata.test.mjs):
+  // shifting thin Mach-O VA 184 to file offset 192 changes the bytes
+  // but __bss at VA 188 still ends the run after four bytes.
+  const canonical = owner.fileOffset + mapping.offset;
+  const shifted = registered && canonical !== hit.offset;
+  if (shifted && owner.format !== 'macho') return hit;
+  const offset = shifted ? hit.offset : canonical;
   const boundary = owner._nextMappingBoundary(at, mapping.mapping);
-  let available = BigInt(owner.fileSize) - BigInt(mapping.offset);
+  let available = shifted ? hit.available : BigInt(owner.fileSize) - BigInt(mapping.offset);
   if (mapping.available < available) available = mapping.available;
   if (boundary != null && boundary - at < available) available = boundary - at;
   if (hit?.offset === offset && hit.available < available) available = hit.available;

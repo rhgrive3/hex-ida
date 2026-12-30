@@ -922,3 +922,105 @@ test('REG-T3-ELF-REMAP: canonical thin Mach-O descriptor still stops at __bss', 
     assert.equal((await client.request({ t:'readAt', addr:188n, len:4 })).found,false);
   } finally { client.close(); }
 });
+
+function stagedRemap(backend) {
+  const opened = Promise.withResolvers(), delivery = Promise.withResolvers();
+  const offsets = new Map([['legacy',0x18000n],['platform',0x18000n]]);
+  backend.formatId = 'macho';
+  backend._callTo = async (name,type,payload) => {
+    if (type === 'open') return name === 'platform' ? opened.promise : { slices:[] };
+    if (type === 'setRegions') {
+      if (name === 'legacy') await delivery.promise;
+      offsets.set(name,payload.regions[0].fileOffset);
+      return { ok:true };
+    }
+    assert.equal(type,'readAt');
+    const fileOffset = offsets.get(name);
+    return { found:true, fileOffset, bytes:new Uint8Array(payload.len).fill(fileOffset === 0x4000n ? 92 : 91), complete:true };
+  };
+  const opening = backend.open(Uint8Array.of(0xcf,0xfa,0xed,0xfe));
+  const registration = backend.registerRegions([{ vmAddr:0n, size:65536n, fileOffset:0x4000n }]);
+  return { opened, delivery, offsets, opening, registration };
+}
+
+for (const ahead of [false,true]) test('REG-T3-REMAP-COMMIT: staged split map survives commit for ' + (ahead ? 'read-ahead' : 'direct reads'), async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  const read = () => backend.readAt(0n,ahead ? 65536 : 256,false,{ readAhead:ahead });
+  try {
+    const staged = stagedRemap(backend);
+    staged.delivery.reject(new Error('legacy missed map'));
+    await assert.rejects(staged.registration,/legacy missed map/);
+    assert.equal(staged.offsets.get('legacy'),0x18000n);
+    assert.equal(staged.offsets.get('platform'),0x4000n);
+    await assert.rejects(read(),{ name:'StaleRequestError' });
+    staged.opened.resolve({ formatId:'macho', slices:[] });
+    await staged.opening;
+    assert.equal(backend.formatId,'macho');
+    await assert.rejects(read(),{ name:'StaleRequestError' });
+  } finally { backend.dispose(); }
+});
+
+test('REG-T3-REMAP-COMMIT: registration in flight at commit remains pending until delivery', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  const staged = stagedRemap(backend);
+  try {
+    staged.opened.resolve({ formatId:'macho', slices:[] });
+    await staged.opening;
+    await assert.rejects(backend.readAt(0n,256,false),{ name:'StaleRequestError' });
+    staged.delivery.resolve();
+    await staged.registration;
+    assert.equal((await backend.readAt(0n,256,false)).bytes[104],92);
+  } finally { staged.delivery.resolve(); backend.dispose(); }
+});
+
+test('REG-T3-REMAP-COMMIT: a rollback and immediate epoch reuse cannot adopt a failed map', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  try {
+    const staged = stagedRemap(backend);
+    const epoch = backend.transportEpoch;
+    staged.delivery.reject(new Error('legacy missed map'));
+    await assert.rejects(staged.registration,/legacy missed map/);
+    staged.opened.reject(Object.assign(new Error('open failed'),{ formatId:'elf' }));
+    await assert.rejects(staged.opening,/open failed/);
+    // No intervening read or registration can clear the abandoned state.
+    const call = backend._callTo;
+    backend._callTo = (name,type,payload) => type === 'open'
+      ? Promise.resolve({ formatId:'macho', slices:[] }) : call(name,type,payload);
+    await backend.open(Uint8Array.of(0xcf,0xfa,0xed,0xfe));
+    assert.equal(backend.transportEpoch,epoch);
+    for (const ahead of [false,true]) {
+      const row = await backend.readAt(0n,ahead ? 65536 : 256,false,{ readAhead:ahead });
+      assert.equal(row.bytes[104],91);
+    }
+  } finally { backend.dispose(); }
+});
+
+test('REG-T3-SHIFTED-BSS: shifted thin Mach-O read stops at VA 188', async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const bytes = machoBytes(new Uint8Array(96)), view = new DataView(bytes.buffer);
+  view.setUint32(20,152,true); view.setUint32(36,152,true); view.setUint32(96,1,true);
+  bytes.set(Buffer.from('__bss'),104); bytes.set(Buffer.from('__DATA'),120);
+  view.setBigUint64(136,188n,true); view.setBigUint64(144,4n,true); view.setUint32(168,1,true);
+  bytes.fill(91,184,188);
+  bytes.set([92,93,94,95,96,97,98,99],192);
+  const client = await workerClient(new URL('../js/platform/worker.js?thin-shifted-bss',import.meta.url));
+  try {
+    const opened = await client.request({ t:'open', file:{ size:bytes.length,
+      read:(off,n) => bytes.slice(Number(off),Number(off)+n) } });
+    const segment = opened.slices[0].regions.find(r => r.kind === 'segment' && r.vmAddr === 0n);
+    assert.ok(segment);
+    const region = { ...segment, vmAddr:184n, fileOffset:192n, size:8n };
+    await client.request({ t:'setRegions', regions:[region] });
+    const row = await client.request({ t:'readAt', addr:184n, len:8 });
+    assert.equal(row.fileOffset,192n);
+    assert.deepEqual([...row.bytes],[92,93,94,95]);
+    assert.equal(row.complete,false);
+    assert.equal(row.truncated,true);
+    assert.equal(row.truncationReason,'range-end');
+    assert.equal((await client.request({ t:'readAt', addr:188n, len:4 })).found,false);
+    assert.equal((await client.request({ t:'readAt', addr:184n, len:4 })).complete,true);
+  } finally { client.close(); }
+});

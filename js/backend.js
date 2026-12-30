@@ -1006,6 +1006,36 @@ export class Backend {
     return this._archProbe;
   }
 
+  _resolveRegionState(create = false) {
+    if (!this._regionStateByEpoch) {
+      if (!create) return;
+      this._regionStateByEpoch = new Map();
+    }
+    // REG-T3-REMAP-COMMIT (tests/macho-large-image-metadata.test.mjs):
+    // when E2 commits after only platform mapped 0x4000, legacy still
+    // serves 0x18000. Carry the same confirmations and pending deliveries
+    // into the committed epoch, even if another open has already started.
+    const maps = this._regionStateByEpoch;
+    const opening = this._opening;
+    const committed = opening?.rollbackEpoch ?? this.transportEpoch;
+    const staged = this._stagedRegionState;
+    if (staged && staged.opening !== opening) {
+      this._stagedRegionState = null;
+      if (staged.epoch === committed && staged.startGen !== this.gen) maps.set(committed, staged.map);
+    }
+    // REG-T3-REMAP-ROLLBACK (tests/macho-large-image-metadata.test.mjs):
+    // E2 may register 0x4000 then roll back to E1, where legacy still
+    // serves 0x18000. Keep just the committed owner and one staged map.
+    for (const epoch of maps.keys()) if (epoch !== committed) maps.delete(epoch);
+    const current = opening ? this._stagedRegionState?.map : maps.get(committed);
+    if (current || !create) return current;
+    const map = { generation:0, pending:0, confirmed:new Map() };
+    if (opening) {
+      this._stagedRegionState = { opening, epoch:this.transportEpoch, startGen:this.gen, map };
+    } else maps.set(committed, map);
+    return map;
+  }
+
   async registerRegions(regions) {
     // REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
     // if one peer rejects before the other maps VA 0 from 0x18000 to
@@ -1014,21 +1044,7 @@ export class Backend {
     // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
     // platform can apply 0x4000 while legacy still maps 0x18000. A
     // successful peer or an older acknowledgement cannot certify legacy.
-    // REG-T3-REMAP-ROLLBACK (tests/macho-large-image-metadata.test.mjs):
-    // E2 may register 0x4000 then roll back to E1, where legacy still
-    // serves 0x18000. Keep only the active owner and its rollback target.
-    // An open attempt owns its temporary map because E2 can be reused.
-    const owner = this._opening ?? this.transportEpoch;
-    if (!this._regionStateByEpoch) this._regionStateByEpoch = new Map();
-    const maps = this._regionStateByEpoch;
-    for (const key of maps.keys()) {
-      if (key !== owner && key !== this._opening?.rollbackEpoch) maps.delete(key);
-    }
-    let map = maps.get(owner);
-    if (!map) {
-      map = { generation:0, pending:0, confirmed:new Map() };
-      maps.set(owner, map);
-    }
+    const map = this._resolveRegionState(true);
     const generation = ++map.generation;
     map.pending++;
     this._readAtAhead = null;
@@ -2171,14 +2187,14 @@ export class Backend {
     // E1 must still reject stale legacy byte 91 after a failed E2 open.
     // A confirmed E1 must likewise never reuse E2's cached byte 92.
     const owner = this._opening ?? transportEpoch;
-    const map = this._regionStateByEpoch?.get(owner);
+    const map = this._resolveRegionState();
     if (map && (map.pending || map.confirmed.get(route) !== map.generation)) {
       return carryCancellation(Promise.reject(new StaleRequestError()), null);
     }
     const regionGen = map?.generation;
     const gen = this.gen;
     const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
-      || owner !== (this._opening ?? this.transportEpoch) || map !== this._regionStateByEpoch?.get(owner)
+      || owner !== (this._opening ?? this.transportEpoch) || map !== this._resolveRegionState()
       || regionGen !== map?.generation || route !== this._engineWorker('readAt');
     const priority = options?.priority === 'background' ? 'background' : 'current';
     if (options?.readAhead === true && !text && len === 65536 && addr != null) {
@@ -2582,6 +2598,11 @@ export class Backend {
     this.cache.clear();
     this.inflight.clear();
     this.queue.length = 0;
+    // REG-T3-REMAP-COMMIT (tests/macho-large-image-metadata.test.mjs):
+    // E2 can fail and the next open can reuse E2 without a single read.
+    // Reconcile read ownership while the committing attempt is identifiable,
+    // before its generation bump can be mistaken for the failed attempt's.
+    if (this._stagedRegionState) this._resolveRegionState();
     if (this._readAtAhead) {
       this._readAtAhead.entries?.clear?.();
       this._readAtAhead.inflight?.clear?.();
