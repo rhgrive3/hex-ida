@@ -805,10 +805,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-screen[data-screen="function"] .ui-card:not(.ui-facts) > .ui-card-body:has(> .ui-list-row) { border-radius: 9px; background: var(--nt-cells); box-shadow: 0 0 0 .5px var(--nt-hair); overflow: hidden; }
 .app .ui-screen[data-screen="function"] .ui-card-body > .ui-list-row { position: relative; min-height: 32px; padding: 4px 14px; border: 0; border-radius: 0; background: transparent; }
 .app .ui-screen[data-screen="function"] .ui-card-body > .ui-list-row + .ui-list-row::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px; background: var(--nt-hair); }
-.app .ui-screen[data-screen="function"] .ui-facts > .ui-card-body { display: block; border-radius: 9px; background: var(--nt-cells); box-shadow: 0 0 0 .5px var(--nt-hair); overflow: hidden; }
-.app .ui-facts .ui-list-row { display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; } .app .ui-facts .ui-list-row-main { order: 0; flex: none; } .app .ui-facts .ui-list-row-tail { order: 1; min-width: 0; }
-.app .ui-screen[data-screen="function"] .ui-facts .ui-list-row-title { font-size: 13px; color: var(--nt-label-2); } .app .ui-facts .ui-list-row-meta { font: 400 13px var(--ui-sans); font-variant-numeric: tabular-nums; color: var(--nt-label); overflow-wrap: anywhere; }
-.app .ui-facts details { position: relative; margin: 0; border-top: 1px solid var(--nt-hair); padding: 0 14px; } .app .ui-facts details > summary { min-height: 32px; font-size: 12px; color: var(--nt-label-2); }
 
 /* call graph: the lists beside it, the drawing without a frame */
 .app .ui-calls .ui-call-summary { gap: 0; } .app .ui-calls .ui-call-summary .ui-card { padding: 14px 14px 6px; }
@@ -1201,23 +1197,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="results"] :has(> .ui-state) > .auto-index:not([hidden]) { grid-area: 1 / 2; margin: 0; padding: 24px 18px !important; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
   .app .ui-screen[data-screen="results"] :has(> .auto-index) > .ui-state { grid-area: 1 / 1; margin: auto; }
 
-  /* a function: who it calls as a table, what it is in the column */
   .app .ui-screen[data-screen="function"] .ui-workspace-content { --nt-tab-page: calc(var(--nt-page) - 40px); }
-  :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-overview-grid { max-width: none; min-height: var(--nt-tab-page); padding: 0; gap: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-auto-rows: max-content; align-content: start; }
-  :root .app .ui-screen[data-screen="function"] .ui-overview-grid.ui-card-grid:has(> .ui-facts) > .ui-card.ui-card { grid-column: 1; margin: 0; padding: 18px 24px 4px; }
-  :root .app .ui-screen[data-screen="function"] .ui-overview-grid.ui-card-grid > .ui-facts.ui-card.ui-card { grid-area: 1 / 2 / 9 / 3; min-height: var(--nt-tab-page); padding: 18px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
-  :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-card > .ui-card-body { border-radius: 0; background: transparent !important; box-shadow: none !important; }
-  .app .ui-overview-grid .ui-facts .ui-list-row { gap: 14px; } .app .ui-overview-grid .ui-facts .ui-list-row-tail { flex: 1; justify-content: flex-end; text-align: right; } .app .ui-overview-grid .ui-facts .evidence-badge { white-space: normal; text-align: right; color: var(--nt-label); }
-  :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-facts :is(.ui-list-row, details, summary) { padding-inline: 0; } :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-list-row + .ui-list-row::before { left: 0; right: 0; }
-  :root .app .ui-screen[data-screen="function"] .ui-related .ui-list-row { min-height: var(--index-row-h); padding: 0 8px; border-radius: 5px; }
-  :root .app .ui-screen[data-screen="function"] .ui-related .ui-list-row + .ui-list-row::before { content: none; }
-  .app .ui-related .ui-card-body > .ui-list-row:nth-child(even) { background: var(--nt-stripe); } .app .ui-related .ui-list-row:hover { background: var(--nt-fill-2) !important; }
-  .app .ui-related .ui-list-row .ui-list-row-main { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; } .app .ui-related .ui-list-row .ui-chevron { display: none; }
-  .app .ui-related .ui-list-row.is-unnamed .ui-list-row-main { grid-template-columns: 150px minmax(0, 1fr); }
-  .app .ui-related .ui-list-row :is(.ui-list-row-title, .ui-list-row-subtitle) { overflow: hidden; font: 400 12px var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
-
-  :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-card:not(.ui-related, .ui-facts) :is(.ui-list-row, .ui-role-reasons, summary) { padding-inline: 2px; }
-
   /* running it: one line of the form for each way */
   :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-runtime-grid { display: block; max-width: none; padding: 0 24px 24px; }
   :root .app .ui-screen[data-screen="function"] .ui-runtime-grid > .ui-card { display: grid; grid-template: auto auto / var(--nt-name) minmax(0, 1fr); gap: 0; padding: 20px 0; }
@@ -1285,8 +1265,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 
   /* function screens */
   .app .ui-screen[data-screen="function"] .ui-workspace-content > :is(.ui-card-grid, .ui-stack, .ui-evidence-stack) { padding: 12px 0 24px; gap: 18px; }
-  .app .ui-screen[data-screen="function"] .ui-card-body > .ui-role-summary { padding-inline: 16px; }
-  .app .ui-screen[data-screen="function"] .ui-role-reasons { padding: 2px 16px 10px; font-size: 13px; line-height: 1.6; color: var(--nt-label-2); }
   .app .ui-screen[data-screen="function"] .ui-card-body details > summary { padding-inline: 16px; }
   .app .ui-calls { padding: 12px 0 0; } .app .ui-calls > .ui-call-summary { display: block; margin: 0; } .app .ui-calls .ui-call-summary > .ui-card { padding: 0 0 12px; }
   .app .ui-calls .ui-call-summary :is(.ui-card-body, .ui-list) { margin: 0; padding: 0; border: 0; box-shadow: none; background: transparent; } .app .ui-calls .ui-call-summary .ui-card-body > p.ui-hint.ui-hint, .app .ui-calls .ui-call-summary .ui-card-body > p { padding-inline: 16px; }

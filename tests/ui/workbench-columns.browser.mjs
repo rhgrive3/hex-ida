@@ -1523,7 +1523,7 @@ async function readingScreens() {
     });
     await check(`${name}: REG-OVERVIEW-WALL: the overview fits, and no unnamed row repeats its address`, async () => {
       await go(page, `/function/${fn}/overview`);
-      await page.locator('.ui-overview-grid').waitFor();
+      await page.locator('.ui-overview').waitFor();
       const seen = await page.evaluate(() => ({ overflow:document.documentElement.scrollWidth - innerWidth,
         repeated:[...document.querySelectorAll('.ui-related .is-unnamed .ui-list-row-subtitle')].filter(n => /^0x/i.test(n.textContent)).length }));
       assert.ok(seen.overflow <= 1 && seen.repeated === 0, JSON.stringify(seen));
