@@ -894,6 +894,10 @@ test('PR registry shares only current-run WASM, retaining standalone builds', ()
   const full = read('actions/registry-full/action.yml');
   const reg = read('workflows/test-registry.yml');
   assert.doesNotMatch(reg, /^  pull_request:/m);
+  // #10274: a manual target can predate the action. Only one copy may run.
+  assert.match(reg, /ref: \$\{\{ github.sha \}\}\n          path: \.registry-workflow\n          sparse-checkout: \.github\/actions\/registry-full/);
+  assert.match(reg, /uses: \.\/\.registry-workflow\/\.github\/actions\/registry-full\n        if: inputs.sha && inputs.sha != github.sha/);
+  assert.match(reg, /uses: \.\/\.github\/actions\/registry-full\n        if: "!inputs.sha \|\| inputs.sha == github.sha"/);
   assert.match(reg, /github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch'/);
   assert.match(gate, /^  pr-full:\n    needs: registry-wasm[\s\S]*?rebuilt: \$\{\{ needs.registry-wasm.outputs.rebuilt \}\}/m);
   assert.match(gate, /sha256sum wasm\/hex_engine.wasm js\/core\/hex-engine-wasm.js/);

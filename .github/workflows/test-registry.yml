@@ -49,7 +49,21 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      # #10274: c5f91ca9 predates the action. Keep manual verification
+      # tooling at the workflow revision, separate from the exact target.
+      - name: Get the workflow's action for a historical target
+        if: inputs.sha && inputs.sha != github.sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .registry-workflow
+          sparse-checkout: .github/actions/registry-full
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.registry-workflow/.github/actions/registry-full
+        if: inputs.sha && inputs.sha != github.sha
       - uses: ./.github/actions/registry-full
+        if: "!inputs.sha || inputs.sha == github.sha"
 
   nightly:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
