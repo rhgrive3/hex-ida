@@ -267,6 +267,21 @@ static void test_pac_scan() {
   CHECK(hex::arm64::decode_reg_usage(0xd503211f).gp_read == (3u << 16));
   CHECK(kills(0xdac10020) & 1u); // pacia x0, x1
   CHECK(kills(0xd503211f) & (1u << 17)); // pacia1716
+  // REG-PAC-LINK: RETAASPPCR X16 consumes LR and X16, BLRAA writes LR.
+  const auto ret = hex::arm64::decode_reg_usage(0xd65f0bf0);
+  CHECK(ret.gp_read == 0x40010000 && ret.gp_write == 0);
+  const auto call = hex::arm64::decode_reg_usage(0xd73f092a);
+  CHECK(call.gp_read == 0x600 && call.gp_write == 0x40000000);
+  // REG-PAC-BASE: signing the base after LDR/ADD invalidates the RMW.
+  uint32_t rmw[] = {0xb9400801, 0x11000421, 0xdac10040, 0xb9000801};
+  uint32_t state[384]{}, events[9]{};
+  CHECK(hex_arm64_value_shapes(rmw, 4, state, events, 1) == 0);
+  rmw[2] = 0xdac10043; // changing unrelated X3 preserves the event
+  std::memset(state, 0, sizeof(state));
+  CHECK(hex_arm64_value_shapes(rmw, 4, state, events, 1) == 1);
+  const uint32_t amount[] = {0xb9400801, 0xb9400862, 0x0b020021, 0xdac10043, 0xb9000801};
+  std::memset(state, 0, sizeof(state));
+  CHECK(hex_arm64_value_shapes(amount, 5, state, events, 1) == 0);
   // LDRAA overwrites X1. UBFX must not reuse the previous field at +8.
   const uint32_t fields[] = {0xf9400401, 0xf8201421, 0xd3442c23, 0xd65f03c0};
   HexBitfieldAccess bf[4]{};
@@ -276,11 +291,21 @@ static void test_pac_scan() {
   CHECK(hex_bitfield_struct_scan(reinterpret_cast<const uint8_t*>(fields), sizeof(fields),
         bf, 4, candidates, 4, groups, 4, &summary) == HEX_OK);
   CHECK(summary.bf_count == 1 && bf[0].struct_offset == -1);
+  for (uint32_t op : {0xd73f092au, 0x94000000u, 0xd63f0120u}) {
+    const uint32_t lr[] = {0xf940041e, op, 0xd3442fc3, 0xd65f03c0};
+    CHECK(hex_bitfield_struct_scan(reinterpret_cast<const uint8_t*>(lr), sizeof(lr),
+          bf, 4, candidates, 4, groups, 4, &summary) == HEX_OK);
+    CHECK(summary.bf_count == 1 && bf[0].struct_offset == -1);
+  }
 }
 
 // REG-FLOW-PROBE: the 65th colliding address point exhausts insertion
 // even when the caller never queries that slot. Return a batch warning.
 static void test_probe_limit() {
+  // REG-FLOW-PROTOCOL: even a single RET must advertise revised pass 7.
+  uint32_t packet[] = {0, 0, 4, 0, 0, 0xd65f03c0};
+  CHECK(hex::condition_flow::deep_batch(packet, sizeof(packet), 1, 0, 4, 0, 7) == HEX_OK);
+  CHECK(packet[0] == 0x40000000u);
   constexpr uint32_t n = 65, index = 4 + 6*n;
   uint32_t buf[index+5]{};
   buf[0] = n;

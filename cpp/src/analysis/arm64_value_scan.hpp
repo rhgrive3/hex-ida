@@ -28,6 +28,15 @@ inline void forget(State& s, uint32_t r) {
   s.reg[r] = {};
   s.span[r] = 0;
 }
+// REG-PAC-BASE (test_auto_scan_edges_native.cpp): LDR/ADD using X0,
+// PACIA X0,X2, STR [X0,#8] cannot prove an RMW. Drop both the target
+// and the amount when their address depends on the changed register.
+inline void invalidate_base(State& s, uint32_t base) {
+  forget(s, base);
+  s.span[base] = 0;
+  for (auto& reg : s.reg)
+    if (reg.base == base + 1 || reg.amount_base == base + 1) reg = {};
+}
 inline void copy(State& s, uint32_t d, uint32_t src) {
   if (d == 31) return;
   s.reg[d] = s.reg[src];
@@ -83,12 +92,7 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
         forget(s, mem.reg);
         if (mem.pair) forget(s, mem.reg2);
       }
-      forget(s, mem.base);
-      s.span[mem.base] = 0;
-      for (auto& reg : s.reg) {
-        if (reg.base == uint32_t(mem.base) + 1 || reg.amount_base == uint32_t(mem.base) + 1)
-          reg = {};
-      }
+      invalidate_base(s, mem.base);
       return false;
     }
     const uint32_t base = mem.base, disp = static_cast<uint32_t>(mem.disp);
@@ -124,7 +128,7 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
   // REG-PAC-REGS: PACIA1716 changes X17 even though Rd bits are 31.
   if (kind == HEX_ARM64_KIND_SYS) {
     const uint32_t pac = hex::arm64::pauth_destination(w);
-    if (pac < 31) { forget(s, pac); return false; }
+    if (pac < 31) { invalidate_base(s, pac); return false; }
   }
   const uint32_t d = w & 31, a = (w >> 5) & 31, m = (w >> 16) & 31;
   // B9-001 (arm64_value_contracts): ADD XZR,X1,X0 discards its

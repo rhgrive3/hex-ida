@@ -575,6 +575,7 @@ function makeDefaultDeepVerifier(o, fields) {
       if (typeof o.isCancelled === 'function' && o.isCancelled()) break;
       chargeBudget(o);
       const model = await o.analyze(m.addr, endOf(m.addr));
+      if (o.isCancelled?.()) break;
       if (!model) continue;
       const use = o.autoWasm ? autoDeepProof(model, m.addr, offset)
         : verifyFunctionHandlesField(model, offset, { maxHeavyIrInsns: 120 });
@@ -678,7 +679,8 @@ async function verifyRankedFields(candidates, opts, ordered) {
     ? o.priorCandidates
     : o.autoWasm ? o.autoEvidence.fieldPrior(ranked, o.universe) : narrowedPriorCount(ranked, o.universe);
   const fuseOpts = buildFuseOpts(priorCandidates, o);
-  const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+  const isCancelled = () => !!(o.signal?.aborted || o.verifyCtx?.signal?.aborted ||
+    o.isCancelled?.() || o.verifyCtx?.isCancelled?.());
   const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
   const budget = o.budget || null;
 
@@ -710,8 +712,9 @@ async function verifyRankedFields(candidates, opts, ordered) {
       const baseCtx = o.verifyCtx ? {
         ...o.verifyCtx,
         ...(o.autoWasm ? { autoWasm: true } : {}),
-        signal: o.verifyCtx.signal ?? o.signal,
-        isCancelled: () => isCancelled() || !!o.verifyCtx.isCancelled?.(),
+        // runStage composes the parent, context and total watchdog.
+        signal: o.signal ?? o.verifyCtx.signal,
+        isCancelled,
       } : o;
       const rawAnalyze = typeof baseCtx?.analyze === 'function' ? baseCtx.analyze : null;
       const batchCtx = (rawAnalyze && budget && budget.left != null)
@@ -727,7 +730,11 @@ async function verifyRankedFields(candidates, opts, ordered) {
           },
         }
         : baseCtx;
-      batchResult = await batchFn(ranked, batchCtx);
+      const verified = await batchFn(ranked, batchCtx);
+      // REG-PIN-PUBLISH (pinpoint-precision-tempo.test.mjs): a getter
+      // returned at 20 ms for a 10 ms budget cannot confirm or count.
+      if (isCancelled()) aborted = true;
+      else batchResult = verified;
       if (batchResult && !batchResult.failClosed && Array.isArray(batchResult.byCandidate)) {
         const dirty = [];
         const slots = batchResult.byCandidate;
@@ -783,14 +790,19 @@ async function verifyRankedFields(candidates, opts, ordered) {
       }
 
       const next = contenders[0].candidate;
-      deepChecked.add(next.key);
       deepChecks++;
       chargeBudget(o);
       onProgress({ phase: 'verify', done: checked, all: checked + contenders.length });
 
       const beforeLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
       try {
-        await deepFn(next, { deep: true, goal: o.goal, rank: ranked.indexOf(next), signal: o.signal });
+        // REG-PIN-PUBLISH: isolate deep evidence, sites and verification
+        // records until the 20 ms hook passes the 10 ms deadline check.
+        const draft = { ...next, evidence: [...(next.evidence || [])],
+          sites: [...(next.sites || [])], verifications: [...(next.verifications || [])] };
+        await deepFn(draft, { deep: true, goal: o.goal, rank: ranked.indexOf(next), signal: o.signal });
+        if (isCancelled()) { aborted = true; break; }
+        Object.assign(next, draft);
       } catch (err) {
         if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
         if (isCancellationError(err)) {
@@ -798,8 +810,10 @@ async function verifyRankedFields(candidates, opts, ordered) {
           diagnostics.push({ phase: 'verify-field-deep', key: next.key, cancelled: true, message: String(err?.message || err) });
           break;
         }
+        if (isCancelled()) { aborted = true; break; }
         diagnostics.push({ phase: 'verify-field-deep', key: next.key, message: String(err?.message || err) });
       }
+      deepChecked.add(next.key);
       checked++;
 
       const afterLen = Array.isArray(next.evidence) ? next.evidence.length : 0;

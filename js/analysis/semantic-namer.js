@@ -433,6 +433,10 @@ class SemanticCard {
     this.folderPath = folderPath;
     this.slotIndex = slotIndex;
     this.evidence = evidence;
+    // REG-FLOW-WARNING (wasm-rtti-xref-pipeline.test.mjs): a 4100-byte
+    // body has a warning but no condition summary. Keep its original name.
+    const warning = bodies?.warnings?.get(addr);
+    if (warning) this.conditionFlowWarning = warning;
     const body = bodies?.get(addr);
     const shown = ownerClass && ownerClass === slotOwner
       ? displayVirtualName(naming, ownerClass, slotIndex, body) : naming;
@@ -1555,13 +1559,15 @@ export function* buildSemanticNamesSteps(opts = {}) {
   const tiny = o.tinyFunctions?.byAddress ?? virtualTree?.tinyFunctions?.byAddress;
   const shortBodies = tiny instanceof Map ? tiny : null;
   const flows = o.conditionFlows;
+  const warnings = flows?.warnings instanceof Map ? flows.warnings : null;
   const flowStats = flows?.partial ? {
+    ...(warnings ? { conditionFlowWarnings: warnings } : {}),
     conditionFlowPartial: true, conditionFlowUndecided: flows.undecided, conditionFlowReasons: flows.reasons,
   } : {};
   // REG-FLOW-PROBE (wasm-rtti-xref-pipeline.test.mjs): a size-only
   // "tiny" tag must not hide a proven condition or its RTTI warning.
-  const bodies = flows instanceof Map && flows.size
-    ? { get(va) {
+  const bodies = flows instanceof Map && (flows.size || warnings)
+    ? { warnings, get(va) {
         const body = shortBodies?.get(va);
         return body && body.kind !== 'tiny' ? body : flows.get(va) ?? body;
       } } : shortBodies;

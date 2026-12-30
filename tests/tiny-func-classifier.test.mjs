@@ -697,3 +697,15 @@ it('REG-PAC-REGS: authenticated pointers replace the original value and read the
   }
   assert.equal(decodeRegUsage(0xd503201f).gpWrite, 0);
 });
+
+it('REG-PAC-LINK: authenticated calls write LR and returns consume LR and the explicit register', async () => {
+  const { decodeRegUsage } = await import('../js/analysis/arm64-insn-bits.js');
+  for (const [word, read, write] of [
+    [0xd65f0bf0, 0x40010000, 0], [0xd65f0ff0, 0x40010000, 0],
+    [0xd65f0bff, 0x40000000, 0], [0x5500201f, 0x40000000, 0],
+    [0xd73f092a, 0x600, 0x40000000], [0xd63f093f, 0x200, 0x40000000],
+  ]) {
+    const usage = decodeRegUsage(word);
+    assert.deepEqual([usage.gpRead, usage.gpWrite], [read, write], word.toString(16));
+  }
+});

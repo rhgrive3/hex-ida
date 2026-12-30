@@ -796,6 +796,10 @@ function batchedScanAccess(scanAccess, opts) {
         parentAborted: false,
         deferred: false,
       };
+      // REG-PIN-BACKEND (pinpoint-precision-tempo.test.mjs): the field
+      // can return while its deferred scan is pending. Keep the original
+      // caller linked until settlement, including cancellation after return.
+      const unlink = linkParentSignal(controller, opts.deferAccessScan ? opts.burstSignal : null);
       let scan;
       try {
         // REG-PIN-TOTAL (pinpoint-precision-tempo.test.mjs): a deferred
@@ -803,9 +807,10 @@ function batchedScanAccess(scanAccess, opts) {
         // remaining 50 ms even if no later goal waits for the result.
         const left = opts.deferAccessScan ? opts.remainingTotalMs() : Infinity;
         scan = left <= ms
-          ? startAccessScan(scanAccess, toScan, controller, Math.max(1, left), TOTAL_REASON)
+          ? startAccessScan(scanAccess, toScan, controller, Math.max(1, Math.ceil(left)), TOTAL_REASON)
           : startAccessScan(scanAccess, toScan, controller, ms);
       } catch (error) {
+        unlink();
         state.failed = true;
         throw error;
       }
@@ -823,6 +828,7 @@ function batchedScanAccess(scanAccess, opts) {
           return state.groups || emptyGroups();
         })
         .finally(() => {
+          unlink();
           scan.dispose();
           if (state.promise === inFlight) {
             state.promise = null;
@@ -962,23 +968,28 @@ function hydrateShapeChangeSites(pin, opts) {
 // for 480 x 400 ms plus one access scan, then cancel and report partial work.
 export const DEFAULT_TOTAL_BUDGET_MS = 240_000;
 const TOTAL_REASON = 'total-budget-exceeded';
-const BURST_DEADLINES = new WeakMap();
 
-function deadlineFor(opts) {
+// REG-PIN-REQUEST (pinpoint-check-allowance.test.mjs): reusing the
+// same shapes and analyzer for a 600 s query after a 5 ms query must
+// start a fresh deadline. Only explicit bursts share one across calls.
+export function createPinpointDeadline(opts = {}) {
   const requested = Number(opts.totalBudgetMs ?? opts.maxTotalMs);
   const budgetMs = Number.isFinite(requested) && requested > 0
     ? Math.max(1, Math.min(600_000, Math.floor(requested))) : DEFAULT_TOTAL_BUDGET_MS;
-  // clock-ok: cancellation watchdog only, never a ranking or confidence input.
-  const create = () => ({ started: Date.now(), budgetMs, expired: false });
-  if (!isObjectKey(opts.shapes)) return create();
-  const callback = typeof opts.analyze === 'function' ? opts.analyze
-    : typeof opts.scanAccess === 'function' ? opts.scanAccess : opts.shapes;
-  return burstScopedState(BURST_DEADLINES, callback, opts, create);
+  // clock-ok: monotonic cancellation watchdog, independent of wall-clock adjustments.
+  const end = performance.now() + budgetMs;
+  let stopped = false;
+  return {
+    budgetMs,
+    // clock-ok: check for deadline expiry between synchronous callbacks and goals.
+    remaining: () => stopped ? 0 : Math.max(0, end - performance.now()),
+    get expired() { return this.remaining() <= 0; },
+    expire() { stopped = true; },
+  };
 }
 
-function remaining(deadline) {
-  // clock-ok: enforce the same cancellation deadline after synchronous work and between goals.
-  return deadline.budgetMs - Math.max(0, Date.now() - deadline.started);
+function deadlineFor(opts) {
+  return opts.pinpointDeadline ?? createPinpointDeadline(opts);
 }
 
 function exhausted(result, deadline) {
@@ -995,15 +1006,18 @@ function exhausted(result, deadline) {
 async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
   const controller = new AbortController();
   const unlink = linkParentSignal(controller, opts.signal);
+  // REG-PIN-BACKEND (pinpoint-precision-tempo.test.mjs): a getter with
+  // its own signal must also stop on caller cancellation, in either order.
+  const unlinkVerification = linkParentSignal(controller, kind === 'field' ? opts.verifyCtx?.signal : null);
   const { signal } = controller;
   let timer, release, finished = false;
   const expire = () => {
     if (signal.aborted) return;
-    deadline.expired = true;
+    deadline.expire();
     controller.abort(TOTAL_REASON);
   };
   const cancelled = () => {
-    if (!signal.aborted && (deadline.expired || remaining(deadline) <= 0)) expire();
+    if (!signal.aborted && deadline.expired) expire();
     return signal.aborted || !!opts.isCancelled?.();
   };
   const empty = { goal: opts.goal, kind, verdict: VERDICT.NONE, top: null, candidates: [], checked: 0, changeSites: [] };
@@ -1020,11 +1034,12 @@ async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
         if (!finished) release = setTimeout(() => resolve({ ...empty, cancelled: true }), 0);
       });
       signal.addEventListener('abort', onAbort, { once: true });
-      timer = setTimeout(expire, remaining(deadline));
+      timer = setTimeout(expire, Math.ceil(deadline.remaining()));
     });
-    const stage = run({ ...opts, signal, isCancelled: cancelled, remainingTotalMs: () => remaining(deadline) });
+    const stage = run({ ...opts, signal, isCancelled: cancelled,
+      burstSignal: opts.signal, remainingTotalMs: deadline.remaining });
     const result = await Promise.race([stage, stop]);
-    if (remaining(deadline) <= 0) expire();
+    if (deadline.expired) expire();
     return deadline.expired ? exhausted(result, deadline) : result;
   } catch (error) {
     if (!deadline.expired || error?.name !== 'AbortError') throw error;
@@ -1034,6 +1049,7 @@ async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
     clearTimeout(timer);
     clearTimeout(release);
     if (onAbort) signal.removeEventListener('abort', onAbort);
+    unlinkVerification();
     unlink();
   }
 }

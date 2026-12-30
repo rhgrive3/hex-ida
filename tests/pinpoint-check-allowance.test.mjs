@@ -2,6 +2,7 @@
 // The Battle Cats used up 48 quick checks before the damage goal had one.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as pinpointApi from '../js/pinpoint.js';
 import { pinpointFunction, pinpoint, pinpointWorkerStartup } from '../js/pinpoint.js';
 import { goalFromPreset } from '../js/goals.js';
 
@@ -57,13 +58,14 @@ test('an explicit limit still counts functions, not the timeouts of others', asy
 const ranked = Array.from({ length: 4 }, (_, i) => ({ addr: BigInt(0x4000 + 64*i), name: null,
   reasons: [{ code: 'string-ref', points: 20 }], strings: [{ text: 'damage', addr: 0x9000n, users: 1, score: 1 }] }));
 
-test('REG-PIN-TOTAL: successful sub-timeout checks share one deadline across goals and manual stages', async () => {
+test('REG-PIN-TOTAL: successful sub-timeout checks share one deadline across goals and manual stages', async t => {
   const now = Date.now;
   let clock = now(), calls = 0;
+  t.mock.method(performance, 'now', () => clock);
   Date.now = () => clock;
   const analyze = async () => { ++calls; clock += 1400; return { instructions: [] }; };
   try {
-    const options = { goal, ranked, analyze, totalBudgetMs: 2000, shapes: new Map(), functionCount: 1000 };
+    const options = { goal, ranked, analyze, pinpointDeadline: pinpointApi.createPinpointDeadline({ totalBudgetMs: 2000 }), shapes: new Map(), functionCount: 1000 };
     const result = await pinpointFunction(options);
     assert.equal(calls, 2);
     assert.equal(result.checked, 1, 'late evidence is discarded');
@@ -80,7 +82,7 @@ test('REG-PIN-TOTAL: successful sub-timeout checks share one deadline across goa
     assert.equal(manual.partial, true);
     assert.equal(manual.budgetExhausted, true);
     assert.equal(manual.function, null);
-    const fresh = await pinpointFunction({ ...options, shapes: new Map(), ranked: [ranked[0]] });
+    const fresh = await pinpointFunction({ ...options, pinpointDeadline: pinpointApi.createPinpointDeadline({ totalBudgetMs: 2000 }), shapes: new Map(), ranked: [ranked[0]] });
     assert.equal(calls, 5);
     assert.equal(fresh.partial, false);
   } finally { Date.now = now; }
@@ -88,6 +90,7 @@ test('REG-PIN-TOTAL: successful sub-timeout checks share one deadline across goa
 
 test('REG-PIN-TOTAL: cancel a pending analysis and release startup even if it ignores the signal', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
   for (const startup of [false, true]) {
     let reason, cancelled = 0, started;
     const entered = new Promise(resolve => { started = resolve; });
@@ -125,8 +128,9 @@ test('REG-PIN-TOTAL: an external abort remains distinct from exhaustion', async 
 
 test('REG-PIN-TOTAL: elapsed time between goals counts and the burst limit is bounded', async t => {
   t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
   for (const [requested, limit] of [[undefined, 240000], [Number.MAX_SAFE_INTEGER, 600000], [0.5, 1]]) {
-    const opts = { goal, shapes: new Map(), ranked: [], totalBudgetMs: requested };
+    const opts = { goal, shapes: new Map(), ranked: [], pinpointDeadline: pinpointApi.createPinpointDeadline({ totalBudgetMs: requested }) };
     await pinpointFunction(opts);
     t.mock.timers.tick(limit - 1);
     assert.ok(!(await pinpointFunction(opts)).budgetExhausted);
@@ -134,5 +138,57 @@ test('REG-PIN-TOTAL: elapsed time between goals counts and the burst limit is bo
     const expired = await pinpointFunction(opts);
     assert.equal(expired.partialReason, 'total-budget-exceeded');
     assert.equal(expired.budgetExceeded[0].budgetMs, limit);
+  }
+});
+
+test('REG-PIN-REQUEST: independent calls reusing shapes and analyzer get a fresh monotonic budget', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(Date, 'now', () => 1000 + now);
+  const opts = { goal, ranked: [], shapes: new Map(), analyze: async () => null };
+  await pinpointFunction({ ...opts, totalBudgetMs: 5 });
+  now += 20;
+  const fresh = await pinpointFunction({ ...opts, totalBudgetMs: 600000 });
+  assert.ok(!fresh.budgetExhausted);
+});
+
+test('REG-PIN-BURST: even without shapes a 5 ms deadline stops the automatic goal loop and deep analysis', async t => {
+  const { autoAnalyze } = await import('../js/auto.js');
+  const { GOALS } = await import('../js/goals.js');
+  let now = 0, calls = 0;
+  t.mock.method(performance, 'now', () => now);
+  const funcs = Array.from({ length: 6 }, (_, i) => 0x1000n + BigInt(i * 16));
+  const report = await autoAnalyze({
+    totalBudgetMs: 5,
+    strings: GOALS.map(({ ja, en }, i) => ({ addr: 0x8000n + BigInt(i * 256), text: ja + ' ' + en })),
+    symbols: { funcs, functionCount: funcs.length, nameAt: () => null, functionAt: a => ({ start: a, end: a + 4n }) },
+    program: {
+      functionRange: addr => ({ start: addr, end: addr + 4n }),
+      statsOf: () => ({ total: 1, numeric: 0, store: 0, load: 0, cmp: 0 }),
+      functionsReferencing: () => Object.assign(funcs.map(addr => ({ addr, site: addr })), { complete: true }),
+      callersOf: () => [], calleesOf: () => [], refsFrom: () => [], callCountOf: () => 0,
+      callCount: 0, refCount: 0, statsComplete: true, callsCapped: false, refsCapped: false,
+    },
+    region: { vmAddr: 0x1000n, size: 0x2000n },
+    analyze: async () => { ++calls; now += 10; return null; },
+  });
+  assert.equal(calls, 1);
+  assert.equal(report.truncated, true);
+  assert.ok(report.notes.includes('total-budget-exceeded'));
+  assert.equal(report.stats.goalsExamined, 0);
+  assert.deepEqual(report.unexamined.map(g => g.id).sort(), GOALS.map(g => g.id).sort());
+});
+
+test('REG-PIN-PUBLISH: function and location stages never count a cancelled analysis', async () => {
+  const stages = await import('../js/pinpoint/location-function.js');
+  for (const stage of [stages.pinpointFunction, stages.pinpointLocation]) {
+    let stopped = false;
+    const result = await stage({
+      goal, ranked: [ranked[0]], functionCount: 1000, isCancelled: () => stopped,
+      analyze: async () => { stopped = true; return { instructions: [] }; },
+    });
+    assert.equal(stopped, true);
+    assert.equal(result.checked, 0);
+    assert.ok(!result.top?.verifications?.length);
   }
 });

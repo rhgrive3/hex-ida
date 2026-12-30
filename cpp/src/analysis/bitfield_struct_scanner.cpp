@@ -287,6 +287,9 @@ HexStatus hex_bitfield_struct_scan(
       for (uint32_t r = 0u; r <= 18u; ++r) {
         regs[r] = empty_reg_track();
       }
+      // REG-PAC-LINK (test_auto_scan_edges_native.cpp): LDR X30,[X0,#8],
+      // BLRAA X9,X10, UBFX X3,X30 reads the link, so its offset is unknown.
+      regs[30] = empty_reg_track();
       continue;
     }
 

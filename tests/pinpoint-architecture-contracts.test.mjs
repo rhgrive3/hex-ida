@@ -334,3 +334,23 @@ test('REG-PIN-TOTAL: an aborted accessor batch never starts another backend read
   }), { name: 'AbortError' });
   assert.deepEqual(reads, [0x1000n]);
 });
+
+test('REG-PIN-BACKEND: abort during a null read prevents fallback analysis, even for tail thunks', async () => {
+  for (const result of [null, arm64Bytes([0x14000004])]) {
+    const controller = new AbortController();
+    let reads = 0, analyses = 0, received;
+    await assert.rejects(verifyFieldAccessesBatch([{ addr: 0x1000n, offset: 8, size: 4 }], {
+      signal: controller.signal,
+      readBytes: async (_addr, _len, opts) => {
+        ++reads;
+        received = opts?.signal;
+        controller.abort('cancel');
+        return result;
+      },
+      analyze: async () => { ++analyses; return null; },
+    }), { name: 'AbortError' });
+    assert.equal(reads, 1);
+    assert.equal(analyses, 0);
+    assert.equal(received, controller.signal);
+  }
+});

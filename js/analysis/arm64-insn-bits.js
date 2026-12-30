@@ -565,11 +565,22 @@ export function decodeRegUsage(w) {
     }
     return u;
   }
-  if (isRet(w)) { u.isRet = true; return u; }
+  if (isRet(w)) {
+    u.isRet = true;
+    // REG-PAC-LINK (tiny-func-classifier.test.mjs): RETAASPPCR X16
+    // reads X16 and LR. The immediate return reads only LR.
+    if (((w & 0xfffffbe0) >>> 0) === 0xd65f0be0) {
+      addGpR(30);
+      addGpR(w & 31);
+    } else if (((w & 0xffc0001f) >>> 0) === 0x5500001f) addGpR(30);
+    return u;
+  }
   if (((w & 0xFC000000) >>> 0) === 0x94000000) { u.isCall = true; return u; }
   if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || isPauthBlr(w)) {
     u.isCall = true;
     addGpR((w >>> 5) & 31);
+    // REG-PAC-LINK: BLRAA X9,X10 and BLRAAZ X9 both replace LR.
+    if (isPauthBlr(w)) addGpW(30, true);
     if (isPauthBlr(w) && (w & 0x01000000) !== 0) {
       addGpR(w & 31);
     }

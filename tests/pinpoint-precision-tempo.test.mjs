@@ -1,4 +1,5 @@
 import test from 'node:test';
+import * as pinpointApi from '../js/pinpoint.js';
 import assert from 'node:assert/strict';
 
 import { GOALS, expandTerms, goalFromPreset, matchField, matchText, parseGoal } from '../js/goals.js';
@@ -10,6 +11,7 @@ import {
   pinpointLocation,
 } from '../js/pinpoint.js';
 import { composePinpointFields } from '../js/pinpoint-fields.js';
+import { evidence } from '../js/evidence.js';
 import { FieldIndex } from '../js/fields.js';
 import { CxxMemberIndex } from '../js/analysis/cxx/member-index.js';
 import { createCppReceiverEvidence, createCppMemberEvidence } from '../js/analysis/cxx/object-evidence.js';
@@ -537,6 +539,7 @@ test('7. Finding 10: buildStringMap stratified sampling covers indices 4000..799
 
 test('REG-PIN-TOTAL: a hanging access scan stops at the run deadline and keeps the field result', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
   const fields = makeFieldIndex([
     { name: 'GameScoreBoard', ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: INT4 }] },
   ]);
@@ -560,12 +563,13 @@ test('REG-PIN-TOTAL: a hanging access scan stops at the run deadline and keeps t
 
 test('REG-PIN-TOTAL: a deferred scan cannot outlive the burst deadline', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
   const fields = makeFieldIndex([
     { name: 'GameScoreBoard', ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: INT4 }] },
   ]);
   let worker;
   const opts = {
-    goal: goalFromPreset('score'), fields, shapes: new Map(), totalBudgetMs: 50,
+    goal: goalFromPreset('score'), fields, shapes: new Map(), pinpointDeadline: pinpointApi.createPinpointDeadline({ totalBudgetMs: 50 }),
     accessScanTimeoutMs: 1000, deferAccessScan: true,
     scanAccess: (_request, { signal }) => { worker = signal; return new Promise(() => {}); },
   };
@@ -575,4 +579,76 @@ test('REG-PIN-TOTAL: a deferred scan cannot outlive the burst deadline', async t
   t.mock.timers.tick(50);
   assert.equal(worker.reason, 'total-budget-exceeded');
   assert.equal((await pinpointField(opts)).budgetExhausted, true);
+});
+
+function reviewScoreFields() {
+  return makeFieldIndex([{ name: 'GameScoreBoard',
+    ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: INT4 }],
+    methods: [{ sel: 'highscore', addr: 0x1000n }],
+  }]);
+}
+
+for (const mode of ['getter', 'deep']) {
+  test('REG-PIN-PUBLISH: a 20 ms ' + mode + ' result cannot confirm evidence after a 10 ms deadline', async t => {
+    let now = 0, calls = 0;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.method(Date, 'now', () => 1000 + now);
+    const result = await pinpointField({
+      goal: goalFromPreset('score'), fields: reviewScoreFields(), totalBudgetMs: 10,
+      skipAccessorBatch: mode === 'deep',
+      verifyAccessorsBatch: async candidates => {
+        ++calls; now += 20;
+        return { byCandidate: [{ candidate: candidates[0], getter: { verified: true, getter: true } }] };
+      },
+      verifyDeepCandidate: async candidate => {
+        ++calls; now += 20;
+        candidate.verified = true;
+        candidate.evidence.push(evidence('getter-verified', 1, { addr: 0x1000n }));
+        candidate.sites.push({ addr: 0x1000n });
+        candidate.verifications.push({ what: 'getter' });
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.partialReason, 'total-budget-exceeded');
+    assert.equal(result.checked, 0);
+    assert.equal(result.top.verified, false);
+    assert.deepEqual(result.top.verifications, []);
+    assert.deepEqual(result.top.sites, []);
+    assert.ok(!result.top.evidence.some(e => e.code === 'getter-verified'));
+  });
+}
+
+test('REG-PIN-BACKEND: verification observes cancellation from either the caller or its own context', async () => {
+  for (const source of ['caller', 'context']) {
+    const caller = new AbortController(), context = new AbortController();
+    let signal;
+    await pinpointField({
+      goal: goalFromPreset('score'), fields: reviewScoreFields(), signal: caller.signal,
+      verifyCtx: { signal: context.signal },
+      verifyAccessorsBatch: async (_candidates, ctx) => {
+        signal = ctx.signal;
+        (source === 'caller' ? caller : context).abort(source);
+        return null;
+      },
+    });
+    assert.equal(signal.reason, source);
+  }
+});
+
+test('REG-PIN-BACKEND: deferred scans remain cancellable after field return', async () => {
+  const parent = new AbortController();
+  let worker, finish;
+  const result = await pinpointField({
+    goal: goalFromPreset('score'), fields: reviewScoreFields(), shapes: new Map(),
+    signal: parent.signal, deferAccessScan: true,
+    scanAccess: (_request, { signal }) => {
+      worker = signal;
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  assert.equal(result.top.field.name, '_highscore');
+  assert.equal(worker.aborted, false);
+  parent.abort('cancel-after-field');
+  finish(new Map());
+  assert.equal(worker.reason, 'cancel-after-field');
 });

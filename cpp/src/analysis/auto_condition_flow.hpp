@@ -387,6 +387,10 @@ inline HexStatus deep_batch(U* buf, U bytes, U n, U num, U length, uint64_t base
       (pass == 7 && (num || buf[0])) || (pass == 8 && !num)) return HEX_ERR_INVALID_ARG;
   const U slots = buf[0];
   if (slots > 131072 || 1 + 3*num + 6*slots + 4*n > bytes/4) return HEX_ERR_INVALID_ARG;
+  // REG-FLOW-PROTOCOL (test_auto_scan_edges_native.cpp): legacy pass 7
+  // succeeds for RET but leaves header 0. Mark revised tie/probe semantics
+  // in the output only, keeping the pass 8 slot count contract unchanged.
+  if (pass == 7) buf[0] = 1u << 30;
   U* keys = buf+1;
   for (U i = 0; i < num; ++i)
     if ((keys[3*i]&3) || keys[3*i] >= length || (i && keys[3*i-3] >= keys[3*i])) return HEX_ERR_INVALID_ARG;

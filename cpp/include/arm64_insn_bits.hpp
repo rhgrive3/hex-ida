@@ -763,6 +763,12 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   }
   if (is_ret(w)) {
     u.is_ret = true;
+    // REG-PAC-LINK (test_auto_scan_edges_native.cpp): RETAASPPCR X16
+    // reads LR and X16. RETAA and immediate forms read only LR.
+    if ((w & 0xfffffbe0u) == 0xd65f0be0u) {
+      add_gp_r(30);
+      add_gp_r(w & 31u);
+    } else if (is_ret_sppc_imm(w)) add_gp_r(30);
     return u;
   }
   if ((w & 0xFC000000u) == 0x94000000u) { // BL
@@ -772,6 +778,8 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || is_pauth_blr(w)) { // BLR / BLRAA*
     u.is_call = true;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
+    // REG-PAC-LINK: BLRAA X9,X10 writes LR even with a zero modifier.
+    if (is_pauth_blr(w)) add_gp_w(30, true);
     if (is_pauth_blr(w) && (w & 0x01000000u) != 0u) {
       add_gp_r(static_cast<uint8_t>(w & 31u));
     }

@@ -868,6 +868,36 @@ test('REG-DEEP-CONDITION: Clang 18 Form predicates returned through bool wrapper
   assert.equal(scan(), undefined);
 });
 
+// REG-FLOW-PROTOCOL: check the actual pass 7 header independently of the
+// bridge so dropping a marker in either direction cannot select its own oracle.
+async function revisedFlowEngine() {
+  const { requireAutoBatch } = await import('../js/core/wasm-auto-batch.js');
+  const header = requireAutoBatch('auto_tiny.flow', 'hex_auto_tiny', 24, (run, buffer, ptr) => {
+    const packet = new Uint32Array(buffer, ptr, 6);
+    packet.set([0, 0, 4, 0, 0, 0xd65f03c0]);
+    assert.equal(run(ptr, 24, 1, 0, 4, 0n, 7), 0);
+    return packet[0];
+  });
+  assert.ok(header === 0 || header === 0x40000000);
+  if (process.env.HEX_FLOW_PROTOCOL) assert.equal(header, Number(process.env.HEX_FLOW_PROTOCOL));
+  return header === 0x40000000;
+}
+
+function assertPreTrain(flows) {
+  assert.equal(flows.partial, true);
+  assert.equal(flows.undecided, 'legacy-condition-flow');
+  assert.deepEqual(flows.reasons, ['legacy-condition-flow']);
+}
+
+test('REG-FLOW-PROTOCOL: successful pre-train calls explicitly report partial evidence', async () => {
+  const { scan } = await authenticatedFlow();
+  const flows = scan();
+  if (await revisedFlowEngine()) {
+    assert.equal(flows.partial, undefined);
+    assert.equal(flows.reasons, undefined);
+  } else assertPreTrain(flows);
+});
+
 async function authenticatedFlow() {
   const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
   const { runSteps } = await import('../js/core/steps.js');
@@ -894,6 +924,7 @@ async function authenticatedFlow() {
 
 test('REG-FLOW-TIE: opposite groups preserve all matched sites once and suppress ambiguous polarity', async () => {
   const { fn2, scan, call, write } = await authenticatedFlow();
+  if (!await revisedFlowEngine()) return assertPreTrain(scan());
   const expected = { kind: 'condition-check', predicates: 2, sites: 2, depth: 2, indirect: 1, virtualSites: 1 };
   assert.deepEqual(scan().get(fn2), expected);
   call(11, 36); call(14, 36); // equally strong different handlers
@@ -908,6 +939,10 @@ test('REG-FLOW-PAC: authenticated calls use Rn and LR-only epilogues preserve W0
   write(9, 0xd65f03c0);
   syn.functions[2].end += 4n;
   write(-5, 0xd65f03c0);
+  if (!await revisedFlowEngine()) {
+    write(3, 0xd73f092a);
+    return assertPreTrain(scan());
+  }
   for (const op of [0xd73f092a, 0xd73f0d2a, 0xd63f093f, 0xd63f0d3f]) {
     write(3, op);
     for (const auth of [0xd50323bf, 0xd50323ff, 0xd503239f, 0xd50323df, 0xd50320ff]) {
@@ -934,6 +969,7 @@ test('REG-FLOW-PAC: authenticated calls use Rn and LR-only epilogues preserve W0
 test('REG-FLOW-PROBE: exhausting a slot probe differs from a miss, even without a winning group', async () => {
   const { syn, fn2, scan, row, vt, call, write } = await authenticatedFlow();
   const collisions = Array.from({ length: 64 }, (_, i) => row(vt + (BigInt(i + 1) << 35n)));
+  if (!await revisedFlowEngine()) return assertPreTrain(scan(collisions));
   assert.equal(scan([...collisions.slice(1), row(vt)]).get(fn2).virtualSites, 1);
   for (const classes of [collisions, [...collisions, row(vt)]]) {
     const flows = scan(classes);
@@ -961,6 +997,10 @@ test('REG-FLOW-PROBE: exhausting a slot probe differs from a miss, even without 
   const limited = scan(collisions);
   assert.equal(limited.size, 0);
   assert.equal(limited.undecided, 'vtable-probe-limit');
+  assert.equal(limited.warnings.get(fn2), 'vtable-probe-limit');
+  const named = buildSemanticNames({ cxxRtti: { byFunction }, autoWasm: true, autoTree, conditionFlows: limited });
+  assert.equal(named.byFunction.get(fn2).conditionFlowWarning, 'vtable-probe-limit');
+  assert.doesNotMatch(named.byFunction.get(fn2).naming.nameEn, /^check/);
 });
 
 test('REG-FLOW-LIMIT: a 262145th predicate is an explicit partial scan', async () => {
@@ -995,5 +1035,28 @@ test('REG-FLOW-LIMIT: 64 guarded sites fit, 65 are reported without a truncated 
   assert.deepEqual(scan(64).get(20n), { kind: 'condition-check', sites: 64, predicates: 2, indirect: 826, virtualSites: 0 });
   const overflow = scan(65);
   assert.equal(overflow.size, 0);
+  if (!await revisedFlowEngine()) return assertPreTrain(overflow);
   assert.equal(overflow.undecided, 'guarded-site-limit');
+});
+
+test('REG-FLOW-WARNING: a 28-byte caller padded to 4100 bytes has an address-specific warning only', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { buildSemanticNames } = await import('../js/analysis/semantic-namer.js');
+  const code = new Uint32Array(1030);
+  code.set([0x1a9f17e0, 0xd65f03c0, 0x1a9f07e0, 0xd65f03c0, 0xd65f03c0,
+    0x97fffffb, 0x35000040, 0x97fffffd, 0x97fffffa, 0x35000040, 0x97fffffa, 0xd65f03c0]);
+  const scan = size => runSteps(conditionFlowSteps([[0,8],[8,16],[16,20],[20,20+size]]
+    .map(([start,end]) => ({ start: BigInt(start), end: BigInt(end) })), new Uint8Array(code.buffer), 0n, 'arm64'));
+  assert.equal(scan(28).get(20n).kind, 'condition-check');
+  const flows = scan(4100);
+  assert.equal(flows.size, 0);
+  assert.equal(flows.partial, true);
+  assert.equal(flows.warnings.get(20n), 'body-size-limit');
+  assert.ok(flows.reasons.includes('body-size-limit'));
+  const byFunction = new Map([[20n, { primaryOwner: 'Form', slotIndex: 0, isShared: false }]]);
+  const named = buildSemanticNames({ cxxRtti: { byFunction }, conditionFlows: flows });
+  assert.equal(named.stats.conditionFlowWarnings.get(20n), 'body-size-limit');
+  assert.equal(named.byFunction.get(20n).conditionFlowWarning, 'body-size-limit');
+  assert.doesNotMatch(named.byFunction.get(20n).naming.nameEn, /^check/);
 });
