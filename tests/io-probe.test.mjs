@@ -207,8 +207,8 @@ test('probe table uses raw x0 and canonical defaults as well as custom values', 
 
 test('REG-RUNTIME-STOP-TEXT: a missing object is explained, other stops keep their own words', () => {
   const ja = value => value;
-  assert.match(runtimeStopText({ code:'oob', detail:'unmapped read at 0xb88' }, ja), /^0xb88 を読もうと/);
-  assert.match(runtimeStopText({ code:'oob', detail:'unmapped write at 0x10' }, (_, en) => en), /^It wrote to 0x10/);
+  assert.match(runtimeStopText({ code:'oob', detail:'unmapped read at 0xb88' }, ja), /^0xb88 を読もうと.*引数が違うか、.*かもしれません。$/);
+  assert.match(runtimeStopText({ code:'oob', detail:'unmapped write at 0x10' }, (_, en) => en), /^It tried to write to 0x10.* An argument may be wrong, or /);
   assert.equal(runtimeStopText({ code:'oob', detail:'backing read failed at 0x10' }, ja), null);
   assert.equal(runtimeStopText({ code:null, detail:null }, ja), null);
 });
