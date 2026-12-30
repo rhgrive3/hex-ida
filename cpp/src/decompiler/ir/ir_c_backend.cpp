@@ -373,6 +373,9 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType f32_two[] = {CType::f(32u), CType::f(32u)};
   static constexpr CType cxa_throw_args[] = {ptr, cptr, ptr};
   static constexpr CType signal_args[] = {i32, ptr};
+  static constexpr CType ptr_size_args[] = {ptr, size};
+  static constexpr CType ptr_cstr_args[] = {ptr, cstr};
+  static constexpr CType ptr_ptr_args[] = {ptr, ptr};
   if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
     name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
   // Forwarded-return validation sees the loader spelling. Expression
@@ -538,6 +541,19 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"__ZNSt3__16chrono12system_clock11from_time_tEl", {i64, &i64, 1}},
       {"__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE", {i64, compare, 1}},
       {"_signal", {ptr, signal_args, 2}},
+      {"_arc4random", {u32, nullptr, 0}},
+      {"_arc4random_uniform", {u32, &u32, 1}},
+      {"_arc4random_buf", {CType::void_t(), ptr_size_args, 2}},
+      {"_pthread_mutex_lock", {i32, &ptr, 1}},
+      {"_pthread_mutex_unlock", {i32, &ptr, 1}},
+      {"_os_unfair_lock_lock", {CType::void_t(), &ptr, 1}},
+      {"_os_unfair_lock_unlock", {CType::void_t(), &ptr, 1}},
+      {"___cxa_free_exception", {CType::void_t(), &ptr, 1}},
+      {"___cxa_begin_catch", {ptr, &ptr, 1}},
+      {"___cxa_end_catch", {CType::void_t(), nullptr, 0}},
+      {"__ZSt9terminatev", {CType::void_t(), nullptr, 0}},
+      {"__ZNSt11logic_errorC2EPKc", {CType::void_t(), ptr_cstr_args, 2}},
+      {"_objc_moveWeak", {CType::void_t(), ptr_ptr_args, 2}},
       {"_swift_getObjectType", {cptr, objects, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",

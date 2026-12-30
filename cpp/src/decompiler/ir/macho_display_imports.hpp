@@ -559,7 +559,10 @@ class MachoDisplayImports {
     // D2 destructors of classes with virtual bases (ostream/iostream) and
     // sret-returning overloads (to_string) are intentionally excluded.
     if (name == "_log10" || name == "_ldexp" || name == "_expf" || name == "_powf" ||
-        name == "_atan2f" || name == "__exit" || name == "_exit" || name == "_signal") return System;
+        name == "_atan2f" || name == "__exit" || name == "_exit" || name == "_signal" ||
+        name == "_arc4random" || name == "_arc4random_buf" || name == "_arc4random_uniform" ||
+        name == "_pthread_mutex_lock" || name == "_pthread_mutex_unlock" ||
+        name == "_os_unfair_lock_lock" || name == "_os_unfair_lock_unlock") return System;
     if (name == "___cxa_throw" || name == "___cxa_bad_typeid" ||
         name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt13runtime_errorC2EPKc" ||
         name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev" ||
@@ -571,7 +574,9 @@ class MachoDisplayImports {
         name == "__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv" ||
         name == "__ZNSt3__16chrono12steady_clock3nowEv" ||
         name == "__ZNSt3__16chrono12system_clock11from_time_tEl" ||
-        name == "__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE") return Cxx;
+        name == "__ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE" ||
+        name == "___cxa_free_exception" || name == "___cxa_begin_catch" || name == "___cxa_end_catch" ||
+        name == "__ZSt9terminatev" || name == "__ZNSt11logic_errorC2EPKc") return Cxx;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
@@ -661,7 +666,7 @@ class MachoDisplayImports {
     if (name == "_objc_autoreleasePoolPop" || name == "_objc_autoreleasePoolPush" ||
         name == "_objc_retainAutoreleaseReturnValue" || name == "_objc_unsafeClaimAutoreleasedReturnValue" ||
         name == "_objc_alloc_init" || name == "_objc_allocWithZone" ||
-        name == "_objc_begin_catch" || name == "_objc_end_catch") return Objc;
+        name == "_objc_begin_catch" || name == "_objc_end_catch" || name == "_objc_moveWeak") return Objc;
     if (name == "_swift_errorRetain" || name == "_swift_errorRelease" ||
         name == "_swift_weakInit" || name == "_swift_weakLoadStrong" || name == "_swift_weakDestroy" ||
         name == "_swift_unknownObjectWeakInit" || name == "_swift_unknownObjectWeakLoadStrong" ||
