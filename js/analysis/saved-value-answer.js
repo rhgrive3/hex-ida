@@ -64,7 +64,7 @@ export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdow
   // Purchases and logins are routines. A saved "receipt" is not where they happen.
   if (goal?.expects?.call) return pin;
   const items = stateKeys?.items || [], timers = countdowns?.rows || [], places = (ranked || []).slice(0, 4096).map(c => savedPlace(c, items, timers)),
-    from = savedValueRow(places.map((place, i) => ({ saved:!!place, form:!!ranked[i].reasons?.some(r => r.code === 'value-form') }))), best = places[from];
+    from = savedValueRow(places.map((place, i) => ({ saved:!!place, form:!!ranked[i]?.reasons?.some(r => r.code === 'value-form') }))), best = places[from];
   if (!best) return pin;
   const cell = best.item.place, savedAs = best.item.key;
   // One row per write. The further writes of a function follow its listed one.

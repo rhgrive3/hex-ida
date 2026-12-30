@@ -589,7 +589,8 @@ constexpr float kContext = 2;
 // before add_score(n), whose field the same screen reads. One sum orders both.
 // Among 152 questions about 82 programs with known functions, the first form
 // that something ties to the quantity was right 35 times without the label and
-// 41 with it; from 1.2 to 1.6 the weight gives 40 or 41.
+// 41 with it (counted before faint labels were no tie); from 1.2 to 1.6 the weight
+// gives 40 or 41.
 constexpr float kFieldText = 1.4f;
 float context(U function, const Hint* h, U hints, U& strongest, bool& tied) {
   U lo = 0, hi = hints;
