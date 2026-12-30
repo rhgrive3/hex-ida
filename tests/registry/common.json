@@ -5733,6 +5733,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/results-after-edit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-bainary-L5-canonical-counts.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

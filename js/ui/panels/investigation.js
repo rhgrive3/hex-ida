@@ -14,7 +14,7 @@ import { proofText, reasonText as candidateReason, valueForm } from '../../narra
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
-import { answerInstruction } from '../finding-site.js';
+import { answerInstruction, candidateInstruction } from '../finding-site.js';
 import { patchStart } from '../value-producer.js';
 import { editedFunction } from '../patch-hazards.js';
 import { leaveSheet } from '../kept-sheet.js';
@@ -750,7 +750,8 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const row = shared => candidateRow({
       rank:(tag && !matches) || shared ? '' : `#${rank}`, tag:shared ? '' : tag, name, why:shared ? '' : why, meta,
       tie:shared || candidate.structuralOnly ? null : tieOf(candidate),
-      onTap:() => open(candidate.addr, candidate, 'pseudocode'),
+      onTap:() => open(candidate.addr, candidate, 'pseudocode', (leads ? lead.at : null)
+        ?? candidateInstruction(candidate, { ownerStart:at => editedFunction(app.symbols, at)?.start ?? null })),
     });
     const entry = {
       why,
@@ -1037,6 +1038,7 @@ export function showCandidates(app, goal, previousCount = null) {
       return { top, directAddress, strongest, answerField, isLocation, jumpAddress };
     };
     const { top, directAddress, strongest, answerField, isLocation, jumpAddress } = resolveAnswer(shown);
+    let leadInstruction = null;
     const hasAnswer = answerField || jumpAddress != null;
     if ((hasAnswer || functionCandidates.length) && shown?.verdict !== VERDICT.CONFIRMED
         && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED)) {
@@ -1089,6 +1091,7 @@ export function showCandidates(app, goal, previousCount = null) {
         // opened at the function start, `sub sp, sp, #0x10` for the money
         // answer of battlecats. The reasons name the instruction.
         const code = answerInstruction(top, BigInt(jumpAddress), { ownerStart:address => editedFunction(app.symbols, address)?.start ?? null });
+        if (code?.recorded) leadInstruction = code.address;
         if (!isLocation && code?.recorded) {
           answer.append(el('div', 'hint', pick('値を扱う命令: ', 'Instruction that handles the value: ') + safeAddrHex(code.address)));
         }
@@ -1166,7 +1169,7 @@ export function showCandidates(app, goal, previousCount = null) {
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
       lead:jumpAddress != null ? {
-        address:jumpAddress, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
+        address:jumpAddress, at:leadInstruction, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
         reasons:Array.isArray(top.reasons) ? top.reasons : [],
       } : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
@@ -1212,7 +1215,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     showOverview(app, options, count);
   }, true);
 
-  investigationServiceFor(app).overview({
+  // REG-RESULTS-AFTER-EDIT (tests/claude-review-agent-b.test.mjs): saving an edit
+  // moves the snapshot while the new analysis runs. The file is the same, so
+  // ask again here, as a question does, instead of "the analysis changed".
+  let reruns = 0;
+  const run = () => investigationServiceFor(app).overview({
     completeScan:true,
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
@@ -1344,8 +1351,13 @@ export function showOverview(app, options = {}, previousCount = null) {
         : pick('該当する結果はありません', 'No matches')));
     }
   }).catch((error) => {
+    if (error?.stale && reruns < 2 && !controller.signal.aborted && sheet.root.isConnected && isCurrentBinary()) {
+      reruns++;
+      return run();
+    }
     progress.done();
     actions.failed(error);
   });
+  void run();
   return sheet;
 }

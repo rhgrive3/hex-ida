@@ -1865,6 +1865,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
+      const REVEAL_LINES_BELOW = 80;
       // One set of highlight callbacks for the whole view, not one per line.
       const highlightOpts = {
         isSig: false,
@@ -1906,8 +1907,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const jumpToFirst = () => {
         if (renderEpoch !== renderSeq || options.signal?.aborted || !highlights?.indices.length) return;
         if (highlights.indices[0] < activePrelude && !preludeShown) togglePrelude();
-        if (firstMatch) scrollRowIntoView(firstMatch);
+        if (firstMatch) revealMatch();
         else jumpPending = true;
+      };
+      // Choosing the line also shows its instructions in the assembly beside it.
+      const revealMatch = () => {
+        scrollRowIntoView(firstMatch);
+        void rowSelectors.get(firstMatch)?.();
       };
       const highlights = options.prepareLineHighlights?.(activeLines.map((line, i) => {
         const note = notesOn && i >= activePrelude && line && typeof line === 'object' ? noteFor(line) : null;
@@ -2069,6 +2075,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (jumpPending && firstMatch) {
           jumpPending = false;
           scrollRowIntoView(firstMatch);
+          // Selecting can render further rows: wait until this chunk is counted.
+          queueMicrotask(() => { if (renderEpoch === renderSeq && !options.signal?.aborted) void rowSelectors.get(firstMatch)?.(); });
         }
         tokenHighlight?.refresh?.();
       };
@@ -2124,8 +2132,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (pos < activePrelude && pos > maxPreludePos) maxPreludePos = pos;
         }
         if (maxPreludePos >= preludeNext) renderPreludeThrough(maxPreludePos + 1);
-        if (maxPos >= nextIdx) {
-          const targetEnd = Math.min(activeLines.length, maxPos + 1);
+        if (maxPos >= 0 && nextIdx < activeLines.length && maxPos + REVEAL_LINES_BELOW >= nextIdx) {
+          // REG-REVEAL-CENTRE (tests/ui/decompiler-provenance-initial-jump.test.mjs): with
+          // nothing below the line yet, it could only be scrolled to the last
+          // row of the pane, and the goal banner pushed it out of sight.
+          const targetEnd = Math.min(activeLines.length, maxPos + 1 + REVEAL_LINES_BELOW);
           renderChunk(nextIdx, targetEnd);
           nextIdx = targetEnd;
         }

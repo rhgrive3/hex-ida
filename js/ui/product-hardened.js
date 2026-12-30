@@ -147,7 +147,7 @@ function validCursor(cursor) {
 
 export async function loadCanonicalClaims(queries, snapshot, detailId = null, options = {}) {
   if (detailId != null) {
-    return queries.claims(snapshot, { claimId:detailId }, { offset:0, limit:1 }, options);
+    return queries.claims(snapshot, { claimId:detailId, beforeEdit:true }, { offset:0, limit:1 }, options);
   }
   const value = [];
   let offset = 0;
@@ -156,6 +156,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
   const finish = (state = 'partial') => {
     const { notes, coverageGaps, coverage } = status ?? {};
     return { value, completeness:state, hasReport:status?.hasReport === true, unexamined:status?.unexamined ?? 0,
+      ...(status?.beforeEdit === true ? { beforeEdit:true } : null),
       ...(state === 'partial' && status ? { status } : null),
       ...(notes?.length ? { notes } : null), ...(coverageGaps ? { coverageGaps } : null), ...(coverage ? { coverage } : null) };
   };
@@ -163,7 +164,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
   for (let pages = 0; pages < MAX_CANONICAL_PAGES && value.length < MAX_CANONICAL_ITEMS; pages++) {
     let result;
     try {
-      result = await queries.claims(snapshot, {}, { offset, limit:CLAIM_PAGE_SIZE }, options);
+      result = await queries.claims(snapshot, { beforeEdit:true }, { offset, limit:CLAIM_PAGE_SIZE }, options);
     } catch (error) {
       if (staleSnapshot(error) || error?.name !== 'AbortError') throw error;
       return finish();
@@ -1003,8 +1004,14 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const partialNote = [unexamined > 0
         ? text(`未調査の項目が${unexamined}件あります。`, `${unexamined} goals were not examined.`)
         : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage ?? result.status?.coverage)].join(' ');
+      // REG-RESULTS-AFTER-EDIT (tests/results-after-edit.test.mjs): one patch
+      // used to replace thirteen findings by "No full-file results yet". Keep
+      // them, say what they are, and leave a new analysis to the reader.
+      const beforeEdit = (result.beforeEdit ?? result.status?.beforeEdit) === true;
       const partialNotice = () => {
-        const notice = h('p', 'ui-partial-note', partialNote + text('総件数は不明です。', ' Total: Unknown.'));
+        const notice = h('p', 'ui-partial-note', beforeEdit
+          ? text('編集する前の解析結果です。編集した内容は反映されていません。', 'Results from before your edits. The edits are not reflected.')
+          : partialNote + text('総件数は不明です。', ' Total: Unknown.'));
         notice.dataset.certainty = 'unknown';
         notice.append(uiButton(text('再解析', 'Run again'), {
           cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),
@@ -1104,7 +1111,10 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         return;
       }
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
-      const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps)].filter(Boolean);
+      const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps),
+        // The scans read the code of the opened file, so a finding can name an instruction that was replaced.
+        result.hasReport && app.patches?.size > 0 && text('書き換えた命令は、この解析に反映されていません。元のファイルのコードの結果です。',
+          'Patched instructions are not part of this analysis. It reads the code of the original file.')].filter(Boolean);
       if (!claims.length) {
         resetResults();
         // Inside the empty state: beside it, a third child breaks the two-column grid.

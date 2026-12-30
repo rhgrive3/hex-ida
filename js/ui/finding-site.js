@@ -103,6 +103,11 @@ export function findingCodeSite(claim, { ownerStart = () => null } = {}) {
   return null;
 }
 
+/** The reasons of a ranked candidate, under the codes the evidence of an answer uses. */
+function reasonEvidence(candidate) {
+  return listOf(candidate?.reasons).map((reason) => ({ code: `fn-${reason?.code}`, detail: reason?.detail }));
+}
+
 /**
  * The instruction the answer screen offers to edit: what the reasons of the
  * answer name, else the start of the function. `argument` is the register that
@@ -114,11 +119,28 @@ export function findingCodeSite(claim, { ownerStart = () => null } = {}) {
 export function answerInstruction(top, start, { ownerStart = () => null } = {}) {
   if (start == null) return null;
   const place = listOf(top?.sites).find((site) => toAddress(site?.addr) === start);
+  // A ranked candidate shown as the answer names its place in `reasons`.
+  const named = { evidence: [...listOf(top?.evidence), ...reasonEvidence(top)] };
   const recorded = [
     toAddress(place?.firstStore), toAddress(place?.storeCall),
-    ...(place ? [] : functionSites(top, start).map((site) => site.address)),
+    ...(place ? [] : functionSites(named, start).map((site) => site.address)),
   ].find((address) => address != null && (place != null || ownerStart(address) === start));
   const masked = listOf(top?.evidence).concat(listOf(top?.reasons)).find((entry) => entry?.detail?.masked)?.detail.masked;
   const argument = Number.isInteger(masked?.parameter) && masked.parameter >= 0 && masked.parameter < 8 ? masked.parameter : 1;
   return { address: recorded ?? start, argument, recorded: recorded != null };
+}
+
+/**
+ * The instruction named by the reasons of a listed candidate, or null.
+ * REG-CANDIDATE-SITE (tests/answer-patch-site.test.mjs): the first row of the
+ * coin answer opened sub_1001A5384 at line 1; the write is at line 255.
+ * @param {any} candidate
+ * @param {{ ownerStart?: (address: bigint) => (bigint | null) }} [options]
+ * @returns {bigint | null}
+ */
+export function candidateInstruction(candidate, { ownerStart = () => null } = {}) {
+  const start = toAddress(candidate?.addr);
+  if (start == null) return null;
+  return functionSites({ evidence: reasonEvidence(candidate) }, start).map((site) => site.address)
+    .find((address) => address !== start && ownerStart(address) === start) ?? null;
 }

@@ -147,6 +147,10 @@ test('initialAddr past INITIAL_SYNC_LINES resolves exact match instead of earlie
       { signal: controller.signal, initialAddr: 0x1001A5AD4n, isCurrent: () => true },
     );
 
+    // REG-REVEAL-CENTRE: without rows below it the line could only reach the
+    // bottom edge of the pane, and the goal banner then pushed it out of sight.
+    assert.ok(view.code.querySelectorAll('.ui-pseudocode-line').length >= 223 + 40, 'rows below the line are there before it is scrolled to');
+
     // Simulate product-base.js mounting provenanceView.root after creation.
     const docRoot = new dom.El('div');
     docRoot._isDocRoot = true;
