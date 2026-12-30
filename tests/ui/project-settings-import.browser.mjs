@@ -58,7 +58,15 @@ async function run() {
       await window.__app.openSample();
     });
     assert.equal(await page.locator('#overlays [role="alertdialog"]').count(), 1);
-    const sampleFailure = await page.locator('#overlays [role="alertdialog"] h3').innerText();
+    const failureDialog = page.locator('#overlays [role="alertdialog"]');
+    const sampleFailure = await failureDialog.locator('h3').innerText();
+    const feedbackMetadata = await failureDialog.evaluate(dialog => {
+      const heading = document.getElementById(dialog.getAttribute('aria-labelledby'));
+      const message = document.getElementById(dialog.getAttribute('aria-describedby'));
+      return [heading === dialog.querySelector('h3'), message === dialog.querySelector('p')];
+    });
+    assert.deepEqual(feedbackMetadata, [true, true]);
+    assert.equal(await page.getByRole('alertdialog', { name: sampleFailure, exact: true }).count(), 1);
     assert.equal(sampleFailure, await page.evaluate(async () => (await import('/js/i18n.js')).t('err.openTitle')));
     await page.unroute('**/js/sample.js');
     await page.reload();
@@ -78,6 +86,12 @@ async function run() {
       const during = alerts();
       await new Promise(requestAnimationFrame);
       const upper = alertDialog('Another decision', 'Also unrelated', { onConfirm: () => { confirmed = true; } });
+      const ids = [decision, upper].flatMap(dialog => [
+        dialog.getAttribute('aria-labelledby'), dialog.getAttribute('aria-describedby'),
+      ]);
+      const refsDistinct = ids.every(Boolean) && new Set(ids).size === 4 &&
+        [decision, upper].every(dialog => dialog.contains(document.getElementById(dialog.getAttribute('aria-labelledby'))) &&
+          dialog.contains(document.getElementById(dialog.getAttribute('aria-describedby'))));
       await new Promise(requestAnimationFrame);
       await app.openSample();
       const after = alerts();
@@ -117,10 +131,10 @@ async function run() {
       closeMenu();
       for (let i = 0; i < 20; i++) toast('notice ' + i);
       const notices = [...document.querySelectorAll('#overlays .toast')].map(node => node.textContent);
-      return { encrypted, reopened, during, after, menuKept, openerRestored, restored, retained, confirmed, dismissed, notices };
+      return { encrypted, reopened, during, after, menuKept, openerRestored, restored, retained, confirmed, dismissed, notices, refsDistinct };
     });
     assert.deepEqual(feedback, {
-      encrypted: 1, reopened: 0, during: 2, after: 2, menuKept: true, openerRestored: true, restored: true, retained: true, confirmed: false, dismissed: true, notices: ['notice 19'],
+      encrypted: 1, reopened: 0, during: 2, after: 2, menuKept: true, openerRestored: true, restored: true, retained: true, confirmed: false, dismissed: true, notices: ['notice 19'], refsDistinct: true,
     });
     await page.waitForFunction(() => !!window.__app?.store?.get('fileInfo'), null, { timeout: 20000 });
     await page.waitForFunction(() => !!window.__app?.notes?.id, null, { timeout: 20000 });
@@ -178,10 +192,10 @@ async function run() {
       return { valid, invalid };
     });
 
-    assert.deepEqual(result.valid.prefs, { language: 'en', explain: false, textSize: 'xl' });
-    assert.equal(result.valid.activeLanguage, 'en');
+    assert.deepEqual(result.valid.prefs, { language: 'ja', explain: false, textSize: 'xl' });
+    assert.equal(result.valid.activeLanguage, 'ja');
     assert.equal(result.valid.openLabel, result.valid.expectedOpenLabel);
-    assert.notEqual(result.valid.openLabel, result.valid.initialOpenLabel);
+    assert.equal(result.valid.openLabel, result.valid.initialOpenLabel);
     assert.equal(result.valid.explainAria, 'false');
     assert.equal(result.valid.viewerShowNotes, false);
     assert.equal(result.valid.withNotes, false);
@@ -190,8 +204,8 @@ async function run() {
     assert.ok(result.valid.xl.code > result.valid.medium.code, 'XL must increase actual code font size');
     assert.ok(result.valid.xl.line > result.valid.medium.line, 'XL must increase actual disassembly line height');
 
-    assert.deepEqual(result.invalid.prefs, { language: 'en', explain: false, textSize: 'xl' });
-    assert.equal(result.invalid.activeLanguage, 'en');
+    assert.deepEqual(result.invalid.prefs, { language: 'ja', explain: false, textSize: 'xl' });
+    assert.equal(result.invalid.activeLanguage, 'ja');
     assert.equal(result.invalid.openLabel, result.valid.openLabel);
     assert.equal(result.invalid.explainAria, 'false');
     assert.equal(result.invalid.viewerShowNotes, false);
@@ -202,6 +216,7 @@ async function run() {
     // discard new work. Exercise the actual file picker and both dialog actions.
     const deltaJson = await page.evaluate(async () => {
       const app = window.__app;
+      app.setLanguage('en'); // This separate scenario checks English copy; a project import must not select the locale.
       await app.analysisResumeReady;
       const addr = app.symbols.funcs[0];
       app.notes.setComment(addr, 'saved');
@@ -390,6 +405,20 @@ async function run() {
     await notice.waitFor({state:'visible'});
     assert.equal(await notice.innerText(), 'int add(int left, int right)');
     assert.doesNotMatch(await page.locator('pre.ui-pseudocode').first().innerText(), /Saved declaration:|保存した宣言：/);
+
+    // Self-authored inert symbol metadata; opening this sheet must not switch languages.
+    await page.evaluate(async () => {
+      window.__app.setLanguage('en');
+      const {showCxxClasses} = await import('/js/tools-base.js');
+      showCxxClasses({symbols:{names:['_ZTI4Unit'],addrs:[0x1000n]}});
+    });
+    const classSearch = page.getByPlaceholder('Filter by class name');
+    await classSearch.waitFor({state:'visible'});
+    await page.getByText('1 class', {exact:true}).waitFor();
+    await page.getByText(/^No vtable found\s+·\s+RTTI present$/).waitFor();
+    await classSearch.fill('no-matching-class');
+    await classSearch.press('Enter');
+    await page.getByText('0 classes', {exact:true}).waitFor();
 
     console.log(`project settings browser: PASS (${JSON.stringify(result.valid)})`);
   } finally {

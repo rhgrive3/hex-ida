@@ -627,6 +627,23 @@ test('REG-PLUGIN-SAMPLE-BOUNDED: stock example requests one bounded page from th
     assert.match(output[0], /first 256 indexed functions/);
     assert.match(output[1], /7 B name_255_/);
     assert.ok(output.every(line => !line.includes('name_256_')));
+    // A sparse size index used to look like the sample silently stopped early.
+    symbols.funcEnds = new BigUint64Array(n);
+    symbols.funcEnds[255] = addrs[255] + 7n;
+    for (const [language, message] of [
+      ['en', 'Sizes are known for 1 of 256 sampled functions; showing 1 of those.'],
+      ['ja', '対象256件のうちサイズが分かるのは1件です。その中から1件を表示します。'],
+    ]) {
+      setLang(language);
+      runInNewContext(examplePluginSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
+      output.length = 0;
+      await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
+      assert.equal(output.length, 3);
+      assert.equal(output[1], message);
+      assert.match(output[2], /7 B name_255_/);
+    }
+    setLang('en');
+    runInNewContext(examplePluginSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
     output.length = 0;
     symbols.funcEnds = null;
     await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
@@ -724,5 +741,73 @@ test('REG-PLUGIN-ERROR-WRAP: only terminal plugin errors get a wrapping row', as
     const normal = output.querySelectorAll('.cl').find(x => x.textContent === 'Address      Size');
     assert.ok(normal && !normal.classList.contains('plugin-error-message'));
     assert.equal(output.querySelector('.plugin-error-message').textContent, '⚠ ' + detail);
+  } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});
+
+
+test('REG-PLUGIN-OUTPUT-STATUS: count emitted entries, keep terminal rows distinct and expose scrolling', async () => {
+  const env = installDom();
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { showPlugins } = await import('../js/tools-base.js');
+  const runs = [];
+  const app = { plugins:{
+    plugins:[{ id:'local', name:'Sample', description:'Example', origin:'local' }],
+    run: (_id, out, { signal }) => new Promise((resolve, reject) => runs.push({ out, signal, resolve, reject })),
+  } };
+  const run = () => {
+    env.overlays.querySelector('.plugin-row').click();
+    env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === 'Run').click();
+    const sheet = visibleSheet(env.overlays);
+    const output = sheet.querySelector('.plugin-result');
+    const status = sheet.querySelector('.hint');
+    const rows = () => output.querySelectorAll('.cl').map(row => row.textContent);
+    return { sheet, output, status, rows, ...runs.at(-1) };
+  };
+  setLang('en');
+  try {
+    showPlugins(app);
+    const first = run();
+    assert.equal(first.status.textContent, 'Running…');
+    assert.equal(first.status.getAttribute('role'), 'status');
+    assert.equal(first.output.getAttribute('tabindex'), '0');
+    assert.equal(first.output.getAttribute('aria-label'), 'Plugin output');
+    assert.equal(first.output.getAttribute('role'), 'region');
+    const lines = Array.from({ length:31 }, (_, i) => 'ordinary dummy ' + i);
+    for (const line of lines) first.out(line);
+    first.resolve({ ok:true });
+    await Promise.resolve();
+    first.out('late during terminal');
+    await tick();
+    assert.deepEqual(first.rows(), [...lines, '— Done —']);
+    assert.match(first.status.textContent, /Finished\. Output entries: 31\. Scroll the output area/);
+    first.out('late line');
+    assert.deepEqual(first.rows(), [...lines, '— Done —']);
+
+    first.sheet.querySelector('.back').click();
+    const superseded = run();
+    superseded.out('old');
+    superseded.sheet.querySelector('.back').click();
+    const next = run();
+    assert.equal(superseded.signal.aborted, true);
+    superseded.out('stale');
+    superseded.resolve({ error:'stale failure' });
+    next.out('one');
+    next.resolve({ error:'dummy failure' });
+    await tick();
+    assert.deepEqual(superseded.rows(), ['old']);
+    assert.deepEqual(next.rows(), ['one', '⚠ dummy failure']);
+    assert.match(next.status.textContent, /Output entries: 1\./);
+    assert.doesNotMatch(next.status.textContent, /Finished/);
+
+    next.sheet.querySelector('.back').click();
+    setLang('ja');
+    env.overlays.querySelector('.plugin-row').click();
+    env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === '実行する').click();
+    const emptySheet = visibleSheet(env.overlays);
+    runs.at(-1).resolve({ ok:true });
+    await tick();
+    const emptyStatus = emptySheet.querySelector('.hint');
+    assert.match(emptyStatus.textContent, /完了しました。 出力 0 件。/);
+    assert.doesNotMatch(emptyStatus.textContent, /スクロール/);
   } finally { closeAllSheets(); setLang('ja'); env.restore(); }
 });

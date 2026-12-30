@@ -74,6 +74,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const hint = locationTitle ? locationTitle + '\n' + description : description;
     if (root.title !== hint) root.title = hint;
   };
+  const clearLocation = () => { locationTitle = ''; delete root.dataset.location; updateTitle(); };
   updateTitle();
   document.addEventListener('hex:language-changed', updateTitle);
   const canvas = document.createElement('canvas');
@@ -90,7 +91,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
 
   const functionAtPointer = (event) => {
     const box = root.getBoundingClientRect();
-    if (!columns?.length || !shownStarts || !box.width) return null;
+    if (!columns?.length || !shownStarts || starts() !== shownStarts || !box.width) return null;
     const x = Math.min(columns.length - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * columns.length)));
     return columns[x] >= 0 ? shownStarts[columns[x]] : null;
   };
@@ -183,7 +184,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       root.style.setProperty('--map-x', event.offsetX + 'px');
     } else delete root.dataset.location;
   });
-  root.addEventListener('pointerleave', () => { delete root.dataset.location; });
+  root.addEventListener('pointerleave', clearLocation);
   root.addEventListener('click', (event) => {
     const start = functionAtPointer(event);
     if (start != null) open(start);
@@ -195,6 +196,14 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     root,
     draw,
     invalidate,
+    resetFile() {
+      if (shownStarts) canvas.getContext?.('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+      columns = null;
+      shownStarts = null;
+      lit = null;
+      clearLocation();
+      invalidate();
+    },
     setVisible(visible) {
       if (root.hidden === !visible) return;
       root.hidden = !visible;

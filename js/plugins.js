@@ -543,8 +543,8 @@ export function examplePluginSource() {
   async run(hex, print) {
     // The sandbox counts the whole RPC response, not just the printed rows.
     const functions = await hex.functions(256);
-    const list = functions
-      .filter((f) => f.size)
+    const known = functions.filter((f) => f.size);
+    const list = known
       .sort((a, b) => Number(b.size - a.size))
       .slice(0, 30);
     print(${JSON.stringify(t('plugins.exampleSampleScope'))});
@@ -556,6 +556,12 @@ export function examplePluginSource() {
       print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
       for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
       return;
+    }
+    if (known.length < functions.length) {
+      print(${JSON.stringify(t('plugins.examplePartialSizes'))}
+        .replace('{available}', String(known.length))
+        .replace('{sampled}', String(functions.length))
+        .replace('{shown}', String(list.length)));
     }
     for (const f of list) {
       print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');

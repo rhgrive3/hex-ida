@@ -1628,19 +1628,49 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(failed.status, 'done');
   assert.equal(failed.recoveredNamesSummary.named, 2);
   assert.equal((await rerun(async () => ({ ready: true }))).overviewFailed, false);
-  const stopped = Promise.withResolvers();
-  const stop = app._buildV6AutoProviders(1, 0);
-  stop.cachedStagedAnalysis = null;
-  stop.runAutoOverview = async ({ signal }) => {
-    const { staged } = app.v6.getAutoAnalysisState();
-    app.v6.cancelAutoAnalysis({ resetState: false });
-    setImmediate(() => stopped.resolve([signal.aborted, staged, app.v6.getAutoAnalysisState().staged]));
-    signal.throwIfAborted();
+  for (const userStop of [false, true]) {
+    const stopped = Promise.withResolvers();
+    const stop = app._buildV6AutoProviders(1, 0);
+    stop.cachedStagedAnalysis = null;
+    stop.runAutoOverview = async ({ signal }) => {
+      const { staged } = app.v6.getAutoAnalysisState();
+      if (userStop) app.v6.cancelStagedAutoAnalysis();
+      else app.v6.cancelAutoAnalysis({ resetState: false });
+      setImmediate(() => stopped.resolve([signal.aborted, staged, app.v6.getAutoAnalysisState().staged]));
+      signal.throwIfAborted();
+    };
+    app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
+    const [aborted, before, after] = await stopped.promise;
+    assert.equal(aborted, true);
+    assert.deepEqual([before.overviewFailed, after.overviewFailed], [false, false]);
+    assert.deepEqual([before.overviewRunning, after.overviewRunning], [true, false]);
+    if (userStop) assert.equal(after.status, 'aborted');
+  }
+
+  // A late result from a cancelled generation must not clear a newer report's running state.
+  const oldEntered = Promise.withResolvers(), oldFinish = Promise.withResolvers();
+  const oldJob = app._buildV6AutoProviders(1, 0);
+  oldJob.cachedStagedAnalysis = null;
+  oldJob.runAutoOverview = ({ signal }) => {
+    oldEntered.resolve(signal);
+    return oldFinish.promise;
   };
-  app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
-  const [aborted, ...states] = await stopped.promise;
-  assert.equal(aborted, true);
-  assert.deepEqual(states.map(staged => staged.overviewFailed), [false, false]);
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), oldJob);
+  const oldSignal = await oldEntered.promise;
+  const nextEntered = Promise.withResolvers(), nextFinish = Promise.withResolvers();
+  const nextJob = app._buildV6AutoProviders(1, 0);
+  nextJob.cachedStagedAnalysis = null;
+  nextJob.runAutoOverview = () => { nextEntered.resolve(); return nextFinish.promise; };
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), nextJob);
+  await nextEntered.promise;
+  assert.equal(oldSignal.aborted, true);
+  oldFinish.resolve({ ready: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.v6.getAutoAnalysisState().staged.overviewRunning, true);
+  assert.equal(app.v6.getAutoAnalysisState().staged.overviewFailed, false);
+  const finishedNext = waitForIndexes(app.v6);
+  nextFinish.resolve({ ready: true });
+  assert.equal((await finishedNext).overviewRunning, false);
 
   // Sample sessions must keep overview manual (sampleOpen === true).
   app.sampleOpen = true;

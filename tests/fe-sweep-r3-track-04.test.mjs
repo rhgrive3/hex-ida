@@ -348,3 +348,59 @@ it('preserves a stored alias when an invalid edit is submitted and permits Unico
   assert.deepEqual(undo, [{type:'name', addr:0x1000n, before:'元の名', after:'表示_更新'}]);
   notes.dispose();
 });
+
+for (const stale of [false, true]) {
+  for (const action of ['メモを保存', '付けた名前を消す']) {
+    it(`rename auxiliary action ${action} ${stale ? 'rejects stale scope' : 'saves in the active scope'}`, () => {
+      env = installMiniDom();
+      const addr = 0x1000n, undo = [];
+      const old = new NoteStore('first', [], { memoryOnly: true });
+      const next = new NoteStore('second', [], { memoryOnly: true });
+      try {
+        old.setName(addr, 'first'); old.setComment(addr, 'first note');
+        next.setName(addr, 'second'); next.setComment(addr, 'second note');
+        const app = { notes:old, backend:{gen:1}, symbols:{nameAt:()=>null,rename(){}},
+          viewer:{setSymbols(){}}, recordUndo(step){ undo.push(step); } };
+        showRename(app, addr);
+        const sheet = env.overlays.querySelector('.sheet');
+        sheet.querySelector('textarea').value = 'edited note';
+        if (stale) { app.notes = next; app.backend.gen++; }
+        sheet.querySelectorAll('button').find(b=>b.textContent === action).click();
+        assert.equal(next.nameOf(addr), 'second');
+        assert.equal(next.comment(addr), 'second note');
+        assert.equal(old.nameOf(addr), !stale && action === '付けた名前を消す' ? null : 'first');
+        assert.equal(old.comment(addr), !stale && action === 'メモを保存' ? 'edited note' : 'first note');
+        assert.equal(undo.length, stale ? 0 : 1);
+      } finally { old.dispose(); next.dispose(); }
+    });
+  }
+}
+
+for (const change of ['none','slice','epoch','store']) {
+  for (const action of ['保存','削除','Ctrl+Enter']) {
+    it(`standalone comment ${action}: ${change}`, () => {
+      env = installMiniDom();
+      const addr=0x1234n, undo=[];
+      const a=new NoteStore('owner-a',[],{memoryOnly:true}), b=new NoteStore('owner-b',[],{memoryOnly:true});
+      try {
+        a.setComment(addr,'A'); b.setComment(addr,'B');
+        let slice=0;
+        const app={notes:a,backend:{gen:5},store:{get:k=>k==='sliceIndex'?slice:undefined},recordUndo:x=>undo.push(x)};
+        showComment(app,addr);
+        const sheet=env.overlays.querySelector('.sheet'), memo=sheet.querySelector('textarea');
+        memo.value='changed';
+        if(change==='slice')slice++;
+        if(change==='epoch')app.backend.gen++;
+        if(change==='store')app.notes=b;
+        if(action==='Ctrl+Enter') {
+          const keys=memo._listeners.get('keydown')||[];
+          assert.ok(keys.length);
+          for(const fn of keys) fn({key:'Enter',ctrlKey:true,preventDefault(){}});
+        } else sheet.querySelectorAll('button').find(x=>x.textContent===action).click();
+        assert.equal(a.comment(addr),change==='none'?(action==='削除'?null:'changed'):'A');
+        assert.equal(b.comment(addr),'B');
+        assert.equal(undo.length,change==='none'?1:0);
+      } finally { a.dispose(); b.dispose(); }
+    });
+  }
+}
