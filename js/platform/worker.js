@@ -1073,17 +1073,22 @@ function vmRegionAt(at) {
   return null;
 }
 
-function vmToFile(address) {
-  const at = BigInt(address), hit = vmRegionAt(at);
-  const mapping = image?.resolveVirtualMapping?.(at);
-  if (!mapping) return hit; // explicitly registered regions outside the image
+/** @param {bigint} at */
+function vmToFile(at, hit, owner) {
+  const mapping = owner?.resolveVirtualMapping?.(at);
+  // REG-T3-REGISTERED-FAT (tests/macho-large-image-metadata.test.mjs):
+  // a registered 0x4068 must match VA 104 in that slice. Padding or a
+  // mismatched 0x4067 cannot certify a file read at the requested address.
+  if (hit && owner?.metadata?.fat && (mapping?.kind !== 'file'
+    || owner.fileOffset + mapping.offset !== hit.offset)) return null;
+  if (!mapping) return hit; // explicitly registered regions outside a thin image
   // REG-T3-VM-RUN (tests/macho-large-image-metadata.test.mjs): a FAT
   // segment covers 0x1002..0x1006, but __bss owns 0x1004 onward. Both
   // descriptor and fallback reads must stop after two file-backed bytes.
   if (mapping.kind !== 'file') return null;
-  const offset = image.fileOffset + mapping.offset;
-  const boundary = image._nextMappingBoundary(at, mapping.mapping);
-  let available = BigInt(image.fileSize) - BigInt(mapping.offset);
+  const offset = owner.fileOffset + mapping.offset;
+  const boundary = owner._nextMappingBoundary(at, mapping.mapping);
+  let available = BigInt(owner.fileSize) - BigInt(mapping.offset);
   if (mapping.available < available) available = mapping.available;
   if (boundary != null && boundary - at < available) available = boundary - at;
   if (hit?.offset === offset && hit.available < available) available = hit.available;
@@ -1091,7 +1096,20 @@ function vmToFile(address) {
 }
 
 async function readAtAddress(msg, signal) {
-  const hit = vmToFile(msg.addr);
+  const at = BigInt(msg.addr), region = vmRegionAt(at);
+  let owner = image;
+  const slices = image?.metadata?.fat?.slices;
+  if (region && slices?.length) {
+    // REG-T3-REGISTERED-FAT (tests/macho-large-image-metadata.test.mjs):
+    // VA 104 can map to 0x4068 or 0x8068. Use the registered slice's
+    // canonical run even when the other slice was selected at open.
+    const start = BigInt(region.region.fileOffset);
+    const index = slices.findIndex(slice => start >= slice.offset && region.offset < slice.offset + slice.size);
+    if (index < 0) return { found:false };
+    owner = await pointerImageForSlice(index, signal);
+    if (!owner || signal.aborted) return { found:false };
+  }
+  const hit = vmToFile(at, region, owner);
   if (!hit) return { found: false };
   const rawLen = msg.len == null ? 256 : Number(msg.len);
   // REG-MACHO-READ-STATUS (tests/macho-large-image-metadata.test.mjs):

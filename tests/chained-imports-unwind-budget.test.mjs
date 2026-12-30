@@ -551,3 +551,21 @@ test('REG-T3-ZERO-WORD: zero cannot bypass incomplete page ownership', async () 
   assert.equal(resolveMachOPointer(image, 0n, { address:BASE + last }), null);
   assert.equal(count(), before + 1);
 });
+
+for (const reject of [false, true]) test('REG-T3-DEMAND-FIRST: three passes suffice with an unused ' + (reject ? 'unreadable' : 'readable') + ' string table', async () => {
+  const table = 0x10000, file = new Uint8Array(table + 65536), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0, 2, 24, 0x8000, 1, table, 65536].forEach((v,i) => view.setUint32(i*4, v, true));
+  file[0x8004] = 0xe0; // N_STAB, the name is never read
+  for (const prefetch of [false, true]) {
+    const reads = [];
+    const source = { size:BigInt(file.length), read(offset,n) {
+      reads.push(Number(offset));
+      if (reject && offset >= BigInt(table)) throw new Error('unused tail');
+      return file.slice(Number(offset), Number(offset)+n);
+    } };
+    const image = await openBinarySource(source, { ranges:{ pageSize:4096, maxParserPasses:3, prefetch } });
+    assert.equal(image.metadata.machoMetadata.complete, true);
+    assert.equal(image.metadata.sourceReads.parserPasses, 3);
+    assert.equal(reads.filter(off => off >= 0x8000)[0], 0x8004, 'required n_type byte in nlist is fetched first');
+  }
+});

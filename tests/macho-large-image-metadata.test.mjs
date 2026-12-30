@@ -424,3 +424,76 @@ test('REG-T3-PRIMARY-COVERAGE: two partial FAT slices cannot displace recovered 
     assert.equal((await scoped()).pointer.status, 'recorded-site');
   } finally { client.close(); }
 });
+
+test('REG-T3-REGISTERED-FAT: chunk and readAt use the slice owning the registered region', async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const file = universal(machoBytes(Uint8Array.of(92, 92)), machoBytes(Uint8Array.of(91, 91)));
+  const view = new DataView(file.buffer);
+  // Select arm64e at 0x8000, then register the arm64 region at 0x4000.
+  for (const [i, subtype] of [0, 2].entries()) {
+    view.setUint32(12 + i * 20, subtype);
+    view.setUint32(0x4000 * (i+1) + 8, subtype, true);
+  }
+  const client = await workerClient(new URL('../js/platform/worker.js?registered-owner', import.meta.url));
+  try {
+    const opened = await client.request({ t:'open', file:{ size:file.length, read:(off,n) => file.slice(Number(off),Number(off)+n) } });
+    assert.equal(opened.platform.selectedSliceIndex, 1);
+    const region = { ...opened.slices[0].regions[0], vmAddr:104n, size:2n, fileOffset:0x4068n };
+    const register = fileOffset => client.request({ t:'setRegions', regions:[{ ...region, fileOffset }] });
+    const read = () => client.request({ t:'readAt', addr:104n, len:2 });
+    await register(region.fileOffset);
+    const chunk = await client.request({ t:'chunk', regionId:region.id, chunk:0 });
+    assert.deepEqual([...chunk.bytes], [92, 92]);
+    const result = await read();
+    assert.deepEqual(result.bytes, chunk.bytes);
+    assert.equal(result.fileOffset, region.fileOffset);
+    assert.equal(result.complete, true);
+    for (const off of [0x1068n, 0x4067n]) {
+      await register(off);
+      assert.equal((await read()).found, false, 'padding and mismatched VM ownership are unproven');
+    }
+    await register(0x8068n);
+    assert.deepEqual([...(await read()).bytes], [91, 91]);
+  } finally { client.close(); }
+});
+
+test('REG-T3-READ-PAGE: backend read-ahead projects coverage onto each fresh and cached page', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const client = await workerClient(new URL('../js/platform/worker.js?read-ahead-coverage', import.meta.url));
+  const page = 65536, file = machoBytes(new Uint8Array(2 * page - 104 - 2));
+  const backend = new Backend();
+  let calls = 0;
+  try {
+    await client.open(file);
+    backend.call = (t, msg) => { calls++; return client.request({ t, ...msg }); };
+    const read = addr => backend.readAt(addr, page, false, { readAhead:true });
+    const check = (result, size, reason) => {
+      assert.equal(result.bytes.length, size);
+      assert.equal(result.requestedBytes, page);
+      assert.equal(result.complete, size === page);
+      assert.equal(result.truncated, size < page);
+      assert.equal(result.truncationReason, reason);
+    };
+    check(await read(BigInt(page)), page - 2, 'range-end');
+    check(await read(BigInt(page)), page - 2, 'range-end');
+    check(await read(0n), page, null);
+    assert.equal(calls, 1);
+  } finally { backend.dispose(); client.close(); }
+});
+
+test('REG-T3-LEGACY-READ: default Mach-O worker returns exact and clipped file coverage', async () => {
+  const { NodeBackend } = await import('./harness.mjs');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const bytes = machoBytes(Uint8Array.of(1, 2, 3));
+  const backend = new NodeBackend();
+  await backend.open(new Blob([bytes]));
+  for (const len of [4, 2]) {
+    const result = await backend.readAt(105n, len, false);
+    assert.deepEqual([...result.bytes], [2, 3]);
+    assert.equal(result.requestedBytes, len);
+    assert.equal(result.complete, len === 2);
+    assert.equal(result.truncated, len > 2);
+    assert.equal(result.truncationReason, len > 2 ? 'range-end' : null);
+  }
+});

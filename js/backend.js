@@ -2184,23 +2184,23 @@ export class Backend {
             const fileOffset = res.fileOffset;
             const offsetAt = (delta) => typeof fileOffset === 'bigint'
               ? fileOffset + BigInt(delta) : fileOffset != null ? fileOffset + delta : undefined;
-            const sliceEnd = Math.min(offset + len, res.bytes.length);
-            const out = {
-              found: true,
-              region: res.region,
-              fileOffset: offsetAt(offset),
-              bytes: res.bytes.subarray(offset, sliceEnd),
+            // REG-T3-READ-PAGE (tests/macho-large-image-metadata.test.mjs):
+            // a block ending two bytes short has a complete first page
+            // and a 65,534-byte final page, both fresh and from cache.
+            const projectPage = off => {
+              const bytes = res.bytes.subarray(off, off + len);
+              const truncated = bytes.length < len;
+              return {
+                found: true, region: res.region, fileOffset: offsetAt(off), bytes,
+                requestedBytes: len, complete: !truncated, truncated,
+                truncationReason: truncated ? res.truncationReason ?? 'range-end' : null,
+              };
             };
+            const out = projectPage(offset);
             if (this._readAtAhead !== cache || this.uiSuspended) return out;
             for (let off = 0; off < res.bytes.length; off += len) {
               const k = (blockBase + BigInt(off)).toString();
-              const end = Math.min(off + len, res.bytes.length);
-              cache.entries.set(k, {
-                found: true,
-                region: res.region,
-                fileOffset: offsetAt(off),
-                bytes: res.bytes.subarray(off, end),
-              });
+              cache.entries.set(k, projectPage(off));
             }
             while (cache.entries.size > (this.memoryProfile?.readAheadPages ?? 64)) cache.entries.delete(cache.entries.keys().next().value);
             return out;

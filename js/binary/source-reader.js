@@ -322,30 +322,62 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   let totalRequestedBytes = 0;
   let largestRead = 0;
   let cacheBudgetExhausted = false;
-  // A parser can ask for a whole metadata span before materializing its
-  // records. Use the ordinary miss path so every read still counts and
-  // observes cancellation, source read limits and already-cached holes.
+  // REG-T3-DEMAND-FIRST (tests/chained-imports-unwind-budget.test.mjs):
+  // n_type at 0x8004 needs the third pass. The unused 64 KiB string
+  // table at 0x10000 may ride along but must never trigger a reload.
+  const queued = [];
   if (options.prefetch !== false && parserOptions?.prefetch !== false) {
     sparse.prefetchRange = (start, length, reserveReads = 0) => {
       if (cacheBudgetExhausted || evictionCount || length <= 0n || start < 0n
           || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
-      const spans = sparse.missingSpans(start, start + length);
-      if (!spans.length) return true;
-      // REG-T3-LAST-PASS (tests/chained-imports-unwind-budget.test.mjs):
-      // with two passes, an unused 64 KiB N_STAB string table must leave
-      // pass two free to finish parsing instead of forcing a third pass.
-      if (parserPasses >= maxParserPasses) return false;
-      const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
-        ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
+      if (!sparse.missingSpans(start, start + length).length) return true;
+      // REG-T3-LAST-PASS: with only two passes, finish the cached N_STAB
+      // instead of requesting its unused strings on the last pass.
+      if (parserPasses < maxParserPasses) queued.push({ start, end:start + length, reserveReads });
+      return false;
+    };
+  }
+  const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
+    ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
+  async function fetchQueued(hints) {
+    for (const { start, end, reserveReads } of hints) {
+      // Recheck after the required read. Never evict demanded data for a hint.
+      const spans = sparse.missingSpans(start, end);
       let bytes = 0, requests = 0;
       for (const span of spans) {
         const size = Number(span.end - span.start);
         bytes += size;
         requests += Math.ceil(size / readSize);
       }
-      if (bytes > maxCachedBytes - cachedBytes || requests + reserveReads > maxReads - reads) return false;
-      throw new SourceRangeMissingError(start, length, true);
-    };
+      if (bytes > maxCachedBytes - cachedBytes || requests + reserveReads > maxReads - reads) continue;
+      for (const span of spans) {
+        let at = span.start;
+        while (at < span.end) {
+          throwIfSourceAborted(options.signal);
+          const length = Math.min(Number(span.end - at), readSize);
+          let chunk;
+          try {
+            reads++;
+            chunk = await source.readExactly(at, length, { signal:options.signal });
+          } catch (failure) {
+            // REG-T3-PREFETCH (tests/chained-imports-unwind-budget.test.mjs):
+            // _only in page one remains readable if the unused tail fails.
+            throwIfSourceAborted(options.signal);
+            if (failure?.name === 'AbortError' || failure?.code === 'ABORT_ERR'
+              || failure?.code === 'BYTE_SOURCE_CANCELLED') throw failure;
+            queued.length = 0;
+            sparse.prefetchRange = undefined;
+            return;
+          }
+          throwIfSourceAborted(options.signal);
+          sparse.add(at, chunk);
+          cachedBytes = sparse.cachedByteCount();
+          totalRequestedBytes += chunk.byteLength;
+          largestRead = Math.max(largestRead, chunk.byteLength);
+          at += BigInt(chunk.byteLength);
+        }
+      }
+    }
   }
   const initial = options.initial || [];
   for (const item of initial) {
@@ -356,7 +388,8 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
     cachedBytes += added;
   }
 
-  parse: for (;;) {
+  for (;;) {
+    queued.length = 0;
     throwIfSourceAborted(options.signal);
     const passStartSeq = sparse.currentAccessSeq;
     try {
@@ -411,6 +444,20 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
         cacheBudgetExhausted = true;
         continue;
       }
+      // REG-T3-DEMAND-FIRST (tests/chained-imports-unwind-budget.test.mjs):
+      // a miss at LINKEDIT+0x604 and its 16 KiB page must cost one read
+      // to keep eight chain pages within twelve reads. Coalesce only when
+      // the first fetch contains the miss. Otherwise do the demand read first.
+      const covering = queued.find(hint => hint.start <= error.offset && missingEnd <= hint.end
+        && error.offset - hint.start < BigInt(readSize)
+        && sparse.missingSpans(hint.start, hint.end)[0]?.end > error.offset);
+      if (covering && reads + 1 < maxReads) {
+        await fetchQueued([covering]);
+        if (sparse.cachedSpan(error.offset, missingEnd)) {
+          if (queued.length) await fetchQueued(queued);
+          continue;
+        }
+      }
       const spans = sparse.missingSpans(error.offset, missingEnd);
       if (!spans.length) {
         throw new ByteSourceLimitError('binary source range missing with no remaining uncached spans');
@@ -427,7 +474,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           const wantedByParser = missing > BigInt(maxPageSize) ? maxPageSize : safeNumber(missing, 'missing source range length');
           const growthShift = Math.min(5, Math.floor(reads / 4));
           const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
-          const requested = error.prefetch ? wantedByParser : Math.max(pageSize, adaptive, wantedByParser);
+          const requested = Math.max(pageSize, adaptive, wantedByParser);
           const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
           const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
           let budgetRemaining = maxCachedBytes - cachedBytes;
@@ -488,19 +535,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
             exhaustedInFetch = true;
             break;
           }
-          let bytes;
-          try {
-            bytes = await source.readExactly(cursor, length, { signal: options.signal });
-          } catch (failure) {
-            // REG-T3-PREFETCH (tests/chained-imports-unwind-budget.test.mjs):
-            // _only in page one is readable even if the unused string-table tail
-            // is not. Keep the prefix and retry once with speculation disabled.
-            throwIfSourceAborted(options.signal);
-            if (!error.prefetch || failure?.name === 'AbortError' || failure?.code === 'ABORT_ERR'
-              || failure?.code === 'BYTE_SOURCE_CANCELLED') throw failure;
-            sparse.prefetchRange = undefined;
-            continue parse;
-          }
+          const bytes = await source.readExactly(cursor, length, { signal:options.signal });
           throwIfSourceAborted(options.signal);
           const added = sparse.additionalBytes(cursor, bytes.byteLength);
           if (added > budgetRemaining) {
@@ -516,6 +551,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
         }
         if (exhaustedInFetch) break;
       }
+      if (queued.length && !cacheBudgetExhausted && !evictionCount) await fetchQueued(queued);
     }
   }
 }

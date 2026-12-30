@@ -571,7 +571,10 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   // REG-T3-ZERO-CLASS (tests/issue-6085-category-external-class.mjs):
   // cls=0 cannot prove an owner. Keep the methods but flag the category
   // as incomplete, even when all implementations are executable.
-  const missingClass = classAddress == null && !className;
+  // REG-T3-MAPPED-CLASS (tests/issue-6085-category-external-class.mjs):
+  // a decoded 0x4000 absent from the class index is still an unknown
+  // owner. Retain the address and methods in a partial category.
+  const missingClass = !className;
   const failures = extendedObjcContext(get)?.pointerFailures;
   if (missingClass && failures) failures.unresolved++;
   const layoutComplete = !(missingClass || instanceMethodsField.failed || classMethodsField.failed || protocolsField.failed || instancePropertiesField.failed || classPropertiesField.failed);

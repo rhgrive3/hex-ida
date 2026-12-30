@@ -756,6 +756,9 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
       'Mach-O chained fixups binding sites truncated by source cache limit',
       () => { parseChainedBindingSites(r, command, image, chainedImports, segmentOrder, metadataBudget); return true; },
     );
+    // REG-T3-CHAIN-PREFIX (tests/chained-imports-unwind-budget.test.mjs):
+    // after a late miss with a 36 KiB cache, preserve completed pages
+    // and mark only the interrupted and unvisited suffix incomplete.
     if (!ok) interruptChainedBindingSites(image, segmentOrder, command.bindingProgress);
   }
   for (let i = 0; fullMetadata && i < dyldInfos.length; i++) {
@@ -986,9 +989,12 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
   if (segments.length > 64 || image.sections.length > 1024) return;
   let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
   const stage = (off, size, reserveReads = 0) => {
-    if (size <= 0n || size > remaining || !r.bytes.prefetchRange(off, size, reserveReads)) return false;
+    // REG-T3-DEMAND-FIRST (tests/chained-imports-unwind-budget.test.mjs):
+    // a queued 64 KiB table counts against this pass even before it is
+    // cached. Only inspect chained headers once their bytes are available.
+    if (size <= 0n || size > remaining) return false;
     remaining -= size;
-    return true;
+    return r.bytes.prefetchRange(off, size, reserveReads);
   };
   const link = segments.find(s => s.name === '__LINKEDIT');
   const valid = dc && dc.size >= 28 && dc.offset + dc.size <= r.length;
