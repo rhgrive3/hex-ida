@@ -1291,7 +1291,7 @@ async function inspector() {
     const priority = tablet.page.locator('.nt-column[data-column="priority"]');
     await priority.click();
     await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
-    assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
+    assert.equal(await tablet.page.getByLabel('並び順', { exact: true }).evaluate((node) => node.value), 'priority');
   });
   await check('tablet: #10214: the inspector needs a proven instruction in the open function', () => lastFunctionInspector(tablet.page));
   await tablet.close();
