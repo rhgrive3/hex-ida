@@ -125,6 +125,8 @@ for (const [engine, browser] of engines) for (const size of SIZES) for (const th
     await check(`${name}: the field and what it finds are above the keyboard`, async () => {
       await page.locator(FILTER).fill('a');
       await page.waitForFunction(() => document.querySelector('.ui-function-list-body')?.getAttribute('data-query') === 'a');
+      // The rule that slid the former bottom bar away also stopped the places here.
+      assert.equal(await page.locator('.nt-source .ui-bottom-nav').evaluate((node) => getComputedStyle(node).pointerEvents), 'auto');
       const seen = await page.evaluate((limit) => {
         const above = (node) => { const box = node.getBoundingClientRect(); return box.height > 0 && box.top >= 0 && box.bottom <= limit && node.contains(document.elementFromPoint(box.x + 20, box.y + box.height / 2)); };
         return { field: above(document.querySelector('.ui-function-filter')), rows: [...document.querySelectorAll('.ui-function-list-row')].filter(above).length };

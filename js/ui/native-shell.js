@@ -290,7 +290,10 @@ export function installNativeShell(app, ui) {
   }, { signal });
 
   /* ── the source list (js/ui/source-list.js) ─────────────────────────── */
-  const source = installSourceList({ app, ui, shell, chrome, nav, wide, signal, root });
+  const source = installSourceList({
+    app, ui, shell, wide, signal, root,
+    chrome: /** @type {HTMLElement} */ (chrome), nav: /** @type {HTMLElement} */ (nav),
+  });
   const labelWrap = () => {
     wrapButton.title = pick('折り返し', 'Wrap lines');
     wrapButton.setAttribute('aria-label', wrapButton.title);
