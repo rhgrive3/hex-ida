@@ -1181,12 +1181,29 @@ uint32_t collect_arm64_direct_targets(const uint32_t* words, uint32_t word_count
   uint32_t n = 0u;
   const uint64_t bytes = static_cast<uint64_t>(word_count) * 4u;
   for (uint32_t i = 0u; i < word_count; ++i) {
-    const uint32_t op = words[i] >> 26u;
-    if (op != 0x25u && op != 0x05u) continue;
-    int64_t imm = static_cast<int64_t>(words[i] & 0x3FFFFFFu);
-    if (imm & 0x2000000) imm -= 0x4000000;
+    const uint32_t w = words[i];
+    const uint32_t op = w >> 26u;
+    bool is_bl = false;
+    int64_t imm = 0;
+    if (op == 0x25u || op == 0x05u) {
+      is_bl = (op == 0x25u);
+      imm = static_cast<int64_t>(w & 0x3FFFFFFu);
+      if (imm & 0x2000000) imm -= 0x4000000;
+    } else if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {
+      // REG-ARM64-COND-TAIL-TARGETS (test_cond_tail_targets): out-of-function
+      // B.cond and CBZ/CBNZ are conditional tail-calls; include them so callee
+      // lookup and missing-target reporting do not miss external targets.
+      imm = static_cast<int64_t>((w >> 5u) & 0x7FFFFu);
+      if (imm & 0x40000) imm -= 0x80000;
+    } else if ((w & 0x7e000000u) == 0x36000000u) {
+      // Out-of-function TBZ/TBNZ conditional tail-call.
+      imm = static_cast<int64_t>((w >> 5u) & 0x3FFFu);
+      if (imm & 0x2000) imm -= 0x4000;
+    } else {
+      continue;
+    }
     const uint64_t t = base + 4u * static_cast<uint64_t>(i) + static_cast<uint64_t>(imm * 4);
-    if (op == 0x05u && t - base < bytes) continue;
+    if (!is_bl && t >= base && t - base < bytes) continue;
     uint32_t k = 0u;
     while (k < n && out[k] != t) ++k;
     if (k == n && n < cap) out[n++] = t;

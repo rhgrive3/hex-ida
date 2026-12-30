@@ -521,6 +521,41 @@ static void test_map_validation() {
   hex_engine_scratch_reset();
 }
 
+static void test_cond_tail_targets() {
+  constexpr uint64_t kBase = 0x100000000ull;
+  // [0]: b.eq +0x100 (out of func -> kBase + 0x100)
+  // [1]: b.ne +0x08  (in func -> kBase + 0x0c, must be ignored)
+  // [2]: cbz x0, -0x20 (out of func -> kBase + 0x08 - 0x20 = 0xFFFFFFE8)
+  // [3]: tbnz w1, #3, +0x80 (out of func -> kBase + 0x0c + 0x80 = kBase + 0x8c)
+  // [4]: b.eq +0xf0 (duplicate of kBase + 0x100, must be deduplicated)
+  // [5]: ret
+  const uint32_t code[] = {
+      0x54000800u, // b.eq +0x100
+      0x54000041u, // b.ne +0x08 (intra-function)
+      0xb4ffff00u, // cbz x0, -0x20
+      0x37180401u, // tbnz w1, #3, +0x80
+      0x54000780u, // b.eq +0xf0 (same as [0])
+      0xd65f03c0u, // ret
+  };
+  uint64_t out[8]{};
+  const uint32_t n = collect_arm64_direct_targets(code, 6u, kBase, out, 8u);
+  CHECK(n == 3u);
+  CHECK(out[0] == kBase + 0x100ull);
+  CHECK(out[1] == kBase + 0x08ull - 0x20ull);
+  CHECK(out[2] == kBase + 0x0cull + 0x80ull);
+  // Negative control: cap=0 or all intra-function branches yields 0 targets.
+  const uint32_t intra[] = {
+      0x54000041u, // b.ne +8
+      0xb4000020u, // cbz x0, +4
+      0xd65f03c0u, // ret
+  };
+  CHECK(collect_arm64_direct_targets(intra, 3u, kBase, out, 8u) == 0u);
+  CHECK(collect_arm64_direct_targets(code, 6u, kBase, out, 0u) == 0u);
+  // Negative control: invalid B.cond with bit 4 == 1 is not B.cond.
+  const uint32_t not_bcond[] = {0x54000810u, 0xd65f03c0u};
+  CHECK(collect_arm64_direct_targets(not_bcond, 2u, kBase, out, 8u) == 0u);
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -532,6 +567,7 @@ int main() {
   test_overwritten_x0();
   test_accessor_contract();
   test_map_validation();
+  test_cond_tail_targets();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
