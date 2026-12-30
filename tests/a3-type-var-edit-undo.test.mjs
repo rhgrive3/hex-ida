@@ -439,3 +439,21 @@ test('A3-08: clearUndoHistory on binary/slice switch clears both stacks; invalid
   assert.equal(wb.typeTx.canRedo(), false);
   wb.dispose();
 });
+
+test('history picker restores selected unnamed edit, refuses stale selection, and compensates a middle conflict', async () => {
+  const {captureEditHistory, undoThrough} = await import('../js/project/edit-history.js');
+  const app=Object.assign(Object.create(App.prototype),{_undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){}});
+  const state=new Map();
+  app._applyUndoEntry=(entry,dir)=>{ if (entry.blocked && dir==='undo')return false; state.set(entry.addr,dir==='undo'?entry.before:entry.after);return true; };
+  for (let i=1;i<=3;i++) {app.recordUndo({type:'comment',addr:i,before:'',after:'updated'});state.set(i,'updated');}
+  const first=captureEditHistory(app), guard=()=>{};
+  assert.equal(undoThrough(app,first,2,guard),2);
+  assert.deepEqual([...state.values()],['updated','','']);
+  assert.throws(()=>undoThrough(app,first,1,guard),{code:'HEX_HISTORY_CHANGED'});
+  assert.ok(app.redoEdit());assert.ok(app.redoEdit());
+  const conflict=captureEditHistory(app);conflict[1].entry.blocked=true;
+  assert.throws(()=>undoThrough(app,conflict,3,guard),{code:'HEX_UNDO_CONFLICT'});
+  assert.deepEqual([...state.values()],['updated','updated','updated']);
+  assert.equal(app._undoStack.length,3);assert.equal(app._redoStack.length,0);
+  assert.throws(()=>undoThrough(app,conflict,2,()=>{throw new Error('file changed');}),/file changed/);
+});

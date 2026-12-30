@@ -350,6 +350,49 @@ if (!pw) {
         });
       }
 
+      if (name === 'desktop') await check('REG-NAV-KEYS: remap, reload, input ownership and restore', async () => {
+        await go('/settings');
+        const field = page.locator('select[data-nav-key=help]');
+        await field.selectOption('h');
+        assert.ok(await page.locator('select[data-nav-key=settings] option[value=h]').isDisabled());
+        await page.reload();
+        await field.waitFor();
+        assert.equal(await field.inputValue(), 'h');
+        const fire = flags => page.evaluate(init => {
+          const event = new KeyboardEvent('keydown', { key:'h', bubbles:true, cancelable:true, ...init });
+          return document.body.dispatchEvent(event);
+        }, flags);
+        await page.evaluate(() => {
+          window.__navStorageWrite = Storage.prototype.setItem;
+          Storage.prototype.setItem = () => { throw new DOMException('Quota', 'QuotaExceededError'); };
+        });
+        try {
+          await field.selectOption('k');
+          assert.equal(await field.inputValue(), 'h', 'storage failure retains the active binding');
+          await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+          assert.equal(await field.inputValue(), 'h');
+          assert.ok(await page.getByText('キー設定を保存できませんでした。変更前の割り当てを使用します。').isVisible());
+        } finally {
+          await page.evaluate(() => { Storage.prototype.setItem = window.__navStorageWrite; delete window.__navStorageWrite; });
+        }
+        await field.focus();
+        await page.keyboard.press('h');
+        assert.ok(await field.isVisible(), 'typing into a select must not navigate');
+        assert.equal(await fire({ isComposing:true }), true);
+        assert.equal(await fire({ key:'?', shiftKey:true }), true, 'old binding released');
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press('h');
+        const help = page.locator('[data-screen=help]');
+        await help.waitFor();
+        assert.equal(await help.locator('.ui-shortcut').filter({ hasText:'ヘルプ / ショートカット' }).locator('kbd').innerText(), 'H');
+        await go('/settings');
+        await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+        assert.equal(await field.inputValue(), 'default');
+        assert.equal(await page.locator('select[data-nav-key=settings] option[value=h]').isDisabled(), false);
+        assert.equal(await fire({ key:'h' }), true);
+        assert.equal(await fire({ key:'?', shiftKey:true }), false);
+        await help.waitFor();
+      });
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });

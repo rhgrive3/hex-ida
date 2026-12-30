@@ -45,7 +45,7 @@ const list = (value, name) => {
 const UTF8_COUNT_CHUNK_UNITS = 8 * 1024;
 const UTF8_COUNT_CHUNK_BYTES = (UTF8_COUNT_CHUNK_UNITS * 3) + 3;
 
-function encodedByteLength(text) {
+export function encodedByteLength(text) {
   if (text.length > MAX_PROJECT_BYTES) return text.length;
   const encoder = new TextEncoder();
   const scratch = new Uint8Array(UTF8_COUNT_CHUNK_BYTES);

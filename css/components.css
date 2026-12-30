@@ -951,6 +951,13 @@
   gap: var(--ui-space-2);
   min-width: 0;
 }
+.product-ui-ready .ui-bookmark-folders {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2);
+}
+.product-ui-ready .ui-bookmark-folders > :is(button, select) {
+  width: auto; max-width: 100%; min-width: 0; margin: 0;
+  white-space: normal; overflow-wrap: anywhere;
+}
 .product-ui-ready .ui-explorer-filter-chip {
   flex: 0 0 auto;
   min-height: 36px;

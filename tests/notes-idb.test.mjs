@@ -628,3 +628,51 @@ test('#10217: guarded replacement never publishes half an import or clobbers a n
   assert.deepEqual([...(await backend.loadStore(id)).entries.names], [['4', 'incoming'], ['8', 'more']]);
   await backend.close();
 });
+
+test('named generations deduplicate unchanged sections, isolate files, and delete only unreferenced data', async () => {
+  const {packVersion, saveVersion, listVersions, readVersion, deleteVersion} = await import('../js/project/named-versions.js');
+  const {factory, stats} = createMockIndexedDB();
+  const db = await new NotesIdbBackend({indexedDB:factory}).open(), ok = () => {};
+  const text = JSON.stringify({format:'hexproj',binary:{hash:'A',embedded:false},user:{names:[],comments:['abc']},navigation:{bookmarks:[]}});
+  const packed = await packVersion(text);
+  const [first] = await saveVersion(db,'A','first',packed,ok), puts=stats.puts;
+  assert.deepEqual(await listVersions(db,'B',ok),[]);
+  const [second] = await saveVersion(db,'A','second',packed,ok);
+  assert.equal(stats.puts - puts,1,'only manifest was written');
+  const changed = await packVersion(text.replace('abc','new')); const p0=stats.puts;
+  const [third] = await saveVersion(db,'A','changed',changed,ok);
+  assert.equal(stats.puts - p0,2,'manifest and changed comments only');
+  for(const id of [first.id,second.id]) assert.deepEqual(JSON.parse(await readVersion(db,'A',id,ok)),JSON.parse(text));
+  assert.deepEqual(JSON.parse(await readVersion(db,'A',third.id,ok)),JSON.parse(text.replace('abc','new')));
+  await deleteVersion(db,'A',first.id,ok);await deleteVersion(db,'A',third.id,ok);
+  assert.deepEqual((await listVersions(db,'A',ok)).map(x=>x.id),[second.id]);
+  assert.deepEqual(JSON.parse(await readVersion(db,'A',second.id,ok)),JSON.parse(text));
+  await assert.rejects(readVersion(db,'B',second.id,ok),{code:'HEX_VERSION_MISSING'});
+  const before=await listVersions(db,'A',ok);stats.failQuotaOnPut=true;
+  await assert.rejects(saveVersion(db,'A','cannot save',changed,ok));
+  stats.failQuotaOnPut=false;assert.deepEqual(await listVersions(db,'A',ok),before);
+  await assert.rejects(packVersion('あ'.repeat(6*1024*1024)),{code:'HEX_PROJECT_TOO_LARGE'});
+});
+
+test('named versions preserve global display preferences without changing portable export', async () => {
+  const {createHexProject,serializeHexProject,parseHexProject} = await import('../js/project/index.js');
+  const {serializeVersionProject} = await import('../js/project/named-versions.js');
+  const prefs ={language:'ja',theme:'night',textSize:'xl',explain:true,hexJoined:false,noteStyle:'small'};
+  const project=createHexProject({binaryHash:'toy',analysisSettings:prefs,comments:[{address:'12',value:'kept'}]});
+  const named=parseHexProject(serializeVersionProject(project));
+  assert.deepEqual(named.analysis.settings,{});
+  assert.deepEqual(named.user.comments,project.user.comments);
+  assert.deepEqual(parseHexProject(serializeHexProject(project)).analysis.settings,prefs);
+});
+
+test('a damaged but parseable snapshot part cannot silently restore the wrong edits', async () => {
+  const {packVersion,saveVersion,readVersion}=await import('../js/project/named-versions.js');
+  const {factory}=createMockIndexedDB(); const backend=new NotesIdbBackend({indexedDB:factory});
+  const db=await backend.open(),guard=()=>{};
+  const packed=await packVersion(JSON.stringify({format:'hexproj',binary:{hash:'toy',embedded:false},user:{comments:['right']}}));
+  const [row]=await saveVersion(db,'toy','note',packed,guard);
+  const [hash]=[...packed.unique].find(([,payload])=>payload==='["right"]');
+  const key=JSON.stringify(['hex.named-versions.v1','toy','part',hash]);
+  await backend.saveProject(key,'["wrong"]');
+  await assert.rejects(readVersion(db,'toy',row.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+});

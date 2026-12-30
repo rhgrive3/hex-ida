@@ -19,6 +19,7 @@
  * - Enforces 512 KiB UTF-8 payload cap before `hexdb.put()`.
  */
 
+import { folderFields } from '../bookmark-folders.js';
 import { EMPTY_NOTES } from '../../names.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 
@@ -167,6 +168,7 @@ function serializeBookmarks(bookmarkStore) {
       addr: `0x${big.toString(16)}`,
       name: item.name != null && String(item.name).trim() ? String(item.name).trim().slice(0, 120) : null,
       note: item.note != null ? String(item.note).slice(0, 500).trim() : '',
+      ...folderFields(item.folder),
       tag: item.tag != null ? String(item.tag).slice(0, 40).trim() : '',
       createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : 0,
     });
@@ -182,6 +184,7 @@ function hydrateBookmarkItem(raw) {
     addr: big,
     name: raw.name != null && String(raw.name).trim() ? String(raw.name).trim().slice(0, 120) : null,
     note: raw.note != null ? String(raw.note).slice(0, 500).trim() : '',
+    ...folderFields(raw.folder),
     tag: raw.tag != null ? String(raw.tag).slice(0, 40).trim() : '',
     createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now(),
   };
@@ -558,6 +561,16 @@ export class HexDbSessionPersistence {
     if (type === 'clear') {
       this._bookmarksCleared = true;
       this._tombstones.bookmarks.clear();
+      this._dirtyPending = true;
+      this.scheduleSave();
+      return;
+    }
+    if (type === 'folders') {
+      for (const addr of ev.addrs) {
+        const key = toBookmarkDecimalKey(addr);
+        this._localDirtyBookmarks.add(key);
+        this._tombstones.bookmarks.delete(key);
+      }
       this._dirtyPending = true;
       this.scheduleSave();
       return;

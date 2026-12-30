@@ -972,3 +972,10 @@
     :root.product-ui-ready.with-notes .app.ui-code-route.wide .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,1fr); }
   }
 }
+
+/* Named layouts contain responsive panel preferences, not pixel coordinates. */
+.product-ui-ready .ui-layout-profiles > summary { cursor: pointer; }
+.product-ui-ready .ui-layout-profiles .ui-actions { flex-wrap: wrap; }
+.product-ui-ready .ui-layout-profiles :is(input, select) { min-width: 0; max-width: 100%; width: min(100%, 15rem); }
+.product-ui-ready .ui-layout-check { display: inline-flex; gap: .4em; align-items: center; }
+.product-ui-ready .ui-layout-check input { width: auto; }

@@ -42,6 +42,69 @@ function serveSource(request, response) {
   fs.createReadStream(file).pipe(response);
 }
 
+// REG-NAMED-HISTORY: full UI, same-name files with different content, a clean
+// reload, and the saved bookmark folder. No third-party binary or network.
+async function verifyNamedHistory(browser, url) {
+  const ctx=await browser.newContext({viewport:{width:390,height:844},locale:'en-US'});
+  const p=await ctx.newPage();
+  const sheet=()=>p.locator('.sheet:not(.parked)').last();
+  const open=async (different=false) => {
+    await p.waitForFunction(()=>!!window.__app);
+    await p.evaluate(async different=>{
+      const a=window.__app;
+      const {buildSampleBinary}=await import('/js/sample.js');
+      const parts=[buildSampleBinary()];
+      if(different)parts.push(new Uint8Array([99]));
+      await a.openFile(new File(parts,'history-fixture.bin'));
+      await a.analysisResumeReady;
+      await a.workspace.bind();
+      a.setLanguage('en');
+    },different);
+  };
+  const show=async()=>{
+    await p.evaluate(()=>window.__hexUi.router.navigate('/advanced'));
+    await p.getByText('Snapshots & edit history',{exact:true}).first().click();
+  };
+  const close=()=>sheet().getByRole('button',{name:'Done',exact:true}).click();
+  const edit=async value=>p.evaluate(value=>{
+    const a=window.__app, addr=0x100000490n, before=a.notes.comment(addr)||'';
+    a.notes.setComment(addr,value);a.recordUndo({type:'comment',addr,before,after:value});
+  },value);
+  try {
+    await p.goto(url);await open();await edit('first');
+    await p.evaluate(()=>{
+      const a=window.__app;a.setTextSize('s');
+      a.bookmarks.toggle(0x100000490n,{name:'toy',folder:'Saved folder'});
+    });
+    await show();await sheet().getByRole('textbox',{name:'Snapshot name'}).fill('Before edit');
+    await sheet().getByRole('button',{name:'Save current state'}).click();
+    await sheet().getByText('Saved.',{exact:true}).waitFor();await close();
+    await edit('second');await edit('third');await show();
+    await sheet().getByRole('combobox',{name:'Undo destination'}).selectOption('2');
+    await sheet().getByRole('button',{name:'Undo to selected point'}).click();
+    await sheet().getByText('Undid 2 edits.',{exact:true}).waitFor();
+    assert.equal(await p.evaluate(()=>window.__app.notes.comment(0x100000490n)),'first');
+    await close();
+    assert.ok(await p.evaluate(()=>window.__app.redoEdit()));
+    await p.reload();await open(true);await show();
+    await sheet().getByText('No snapshots yet.',{exact:true}).waitFor();await close();
+    await open();await edit('changed again');
+    await p.evaluate(()=>{
+      const a=window.__app;a.setTextSize('xl');a.bookmarks.moveToFolder(0x100000490n,'Edited folder');
+    });
+    await show();await sheet().getByRole('button',{name:'Restore',exact:true}).click();
+    await p.getByRole('alertdialog').getByRole('button',{name:'OK',exact:true}).click();
+    await sheet().getByText('Restored and saved.',{exact:true}).waitFor();
+    assert.deepEqual(await p.evaluate(()=>{
+      const a=window.__app, addr=0x100000490n;
+      return [a.notes.comment(addr),a.bookmarks.get(addr)?.folder,a.prefs.textSize,a.canUndoEdit()];
+    }),['first','Saved folder','xl',false]);
+    await sheet().getByRole('button',{name:'Delete',exact:true}).click();
+    await p.getByRole('alertdialog').getByRole('button',{name:'OK',exact:true}).click();
+    await sheet().getByText('No snapshots yet.',{exact:true}).waitFor();
+  } finally {await ctx.close();}
+}
+
 async function run() {
   const server = http.createServer(serveSource);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -50,6 +113,7 @@ async function run() {
   const context = await browser.newContext({ viewport: { width: 1024, height: 768 }, locale: 'ja-JP' });
   const page = await context.newPage();
   try {
+    await verifyNamedHistory(browser, `http://127.0.0.1:${port}/`);
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!window.__app, null, { timeout: 10000 });
     await page.route('**/js/sample.js', route => route.fulfill({ status: 404, body: '' }));

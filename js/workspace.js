@@ -779,6 +779,18 @@ export class ProductWorkspace{
     this.app.project=this.project;
     return this.project;
   }
+  // A sheet can outlive a binding, including a switch away and back to the
+  // same file. Bind all asynchronous generation actions to its actual epoch.
+  historyBinding() {
+    const identity=this.identity, revision=this.bindingRevision, seq=this.bindSequence;
+    const info=this.app.store.get('fileInfo'), gen=this.app.backend?.gen;
+    const guard=()=>{
+      if(!identity || this.identity!==identity || revision!==this.bindingRevision || seq!==this.bindSequence ||
+         info!==this.app.store.get('fileInfo') || gen!==this.app.backend?.gen || !this.isBoundForReset())throw staleWorkspaceError();
+    };
+    guard();
+    return {owner:identityKey(identity), guard};
+  }
   isBoundForReset(){
     const liveHash=resolvePrimaryHash(this.app?.backend);
     return Boolean(liveHash && this.identity && identityKey(binaryIdentity(this.app,liveHash))===identityKey(this.identity));

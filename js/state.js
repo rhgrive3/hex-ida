@@ -29,6 +29,23 @@ const DEFAULTS = {
 const MAX_NOTIFICATION_PATCHES = 1024;
 const FORBIDDEN_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+// REG-APP-DIAGNOSTICS: the banner and the on-demand list must agree when
+// only the active slice reports damage. See ux-persistence-recovery-interop.
+export function fileIntegrityDiagnostics(info, slice) {
+  const truncated = Boolean(info?.truncated || slice?.info?.truncated || slice?.truncated);
+  const seen = new Set();
+  let reported = false;
+  for (const source of [info?.warnings, slice?.warnings, slice?.info?.diagnostics, slice?.error ? [slice.error] : null]) {
+    if (!Array.isArray(source)) continue;
+    reported = true;
+    for (const item of source) {
+      const text = String(item || '').trim();
+      if (text) seen.add(text);
+    }
+  }
+  return { warnings: [...seen], truncated, reported: reported || truncated };
+}
+
 function defaultState() {
   return { ...DEFAULTS, regions: [] };
 }
@@ -129,5 +146,17 @@ export function loadPrefs() {
 }
 
 export function savePrefs(prefs) {
-  try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* private mode */ }
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); return true; } catch { return false; }
+}
+
+// REG-LAYOUT-PROFILE: another tab may have changed unrelated settings since
+// this App loaded. Do not republish a stale complete prefs object, nor replace
+// malformed/unreadable storage with defaults on a partial update.
+export function persistPrefFields(fields, initial = {}) {
+  try {
+    const raw = localStorage.getItem(PREF_KEY);
+    const current = raw === null ? initial : JSON.parse(raw);
+    if (!current || typeof current !== 'object' || Array.isArray(current)) return false;
+    return savePrefs({...current, ...fields});
+  } catch { return false; }
 }

@@ -956,3 +956,22 @@ test('#2622: detaching while the session backend loads never creates a stale wor
   assert.equal(workers, 0);
   assert.equal(wb.hexdb, null);
 });
+
+test('REG-BOOKMARK-FOLDER: one session mirror write restores forked membership and notes', () => {
+  const source = makeMockApp(), fresh = makeMockApp(), key = 'folders|0|arm64';
+  const a = new HexDbSessionPersistence({ app: source, eventTarget: createEventBus() });
+  const b = new HexDbSessionPersistence({ app: fresh, eventTarget: createEventBus() });
+  a.attachBinary(key); b.attachBinary(key);
+  try {
+    for (const addr of [1n, 2n]) source.bookmarks.toggle(addr, { note: 'review note', tag: 'manual', folder: '旧' });
+    source.bookmarks.renameFolder('旧', '新');
+    const snapshot = decodeSessionSnapshot(encodeSessionSnapshot(a.captureSnapshot()).bytes);
+    assert.equal(b.applySessionSnapshot(snapshot).counts.bookmarks, 2);
+    assert.deepEqual(fresh.bookmarks.list(), source.bookmarks.list());
+    assert.equal(fresh.bookmarks.get(1n).folder, '新');
+    fresh.bookmarks.renameFolder('新', '');
+    b.applySessionSnapshot(snapshot);
+    assert.equal(fresh.bookmarks.get(2n).folder, undefined, 'stale session cannot restore removed membership');
+    assert.equal(fresh.bookmarks.get(1n).note, 'review note');
+  } finally { a.dispose(); b.dispose(); }
+});

@@ -373,3 +373,98 @@ for (const make of [fixture, installedFixture]) {
     assert.deepEqual(symbols.functionDiscovery.reasons, ['one:function-start-cap-reached']);
   });
 }
+
+// REG-LAYOUT-PROFILE: global display presets never carry file-specific state.
+import {LAYOUT_KEY, captureLayout, readLayouts, saveLayout, currentLayout, deleteLayout} from '../js/ui/layout-profiles.js';
+function layoutStore() {
+  const cells = new Map();
+  return {getItem: k => cells.get(k) ?? null, setItem: (k, v) => cells.set(k, v)};
+}
+test('layout profiles retain only display preferences and reject duplicate or unsafe names', () => {
+  const s = layoutStore();
+  const original = {theme:'dark', textSize:'xl', functionList:false, sideAssembly:true, lang:'en', file:'sensitive', route:'/code/123'};
+  const name = saveLayout(s, '  比較  ', original);
+  assert.equal(name, '比較');
+  assert.deepEqual(readLayouts(s), [{name, layout:{theme:'dark', textSize:'xl', functionList:false, sideAssembly:true}}]);
+  assert.doesNotMatch(s.getItem(LAYOUT_KEY), /sensitive|route|lang/);
+  for (const bad of ['  ', 'x'.repeat(41), 'x\u202eA']) assert.throws(() => saveLayout(s, bad, {}), /name/);
+  assert.throws(() => saveLayout(s, name, {}), /duplicate/);
+  for (let i=1; i<12; ++i) saveLayout(s, String(i), {});
+  const raw = s.getItem(LAYOUT_KEY);
+  assert.throws(() => saveLayout(s, '13', {}), /limit/);
+  assert.equal(s.getItem(LAYOUT_KEY), raw);
+});
+test('malformed, oversize, and unknown layout formats never overwrite stored layouts', () => {
+  const s = layoutStore();
+  for (const raw of ['{', '{}', JSON.stringify({version:2, layouts:[]}), 'x'.repeat(8193),
+    JSON.stringify({version:1, layouts:[{name:'x', layout:{...captureLayout({}), route:'/file'}}]})]) {
+    s.setItem(LAYOUT_KEY, raw); assert.throws(() => saveLayout(s, 'ok', {}), /invalid/);
+    assert.equal(s.getItem(LAYOUT_KEY), raw);
+  }
+});
+test('stale rows cannot apply or delete a replacement layout from a different tab', () => {
+  const s = layoutStore(); saveLayout(s, 'wide', {}); const row = readLayouts(s)[0];
+  deleteLayout(s, row); saveLayout(s, 'wide', {theme:'dark'});
+  assert.throws(() => currentLayout(s, row), /stale/);
+  assert.throws(() => deleteLayout(s, row), /stale/);
+  assert.equal(readLayouts(s)[0].layout.theme, 'dark');
+});
+test('app applies all four display choices atomically and preserves unrelated settings on quota failure', t => {
+  const storage = layoutStore();
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable:true, value:storage});
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'localStorage', old); else delete globalThis.localStorage; });
+  const {app} = fixture(); let themes=0, sizes=0;
+  app.applyTheme = () => { ++themes; }; app.applyTextSize = () => { ++sizes; };
+  app.prefs = {lang:'en', theme:'light', textSize:'m'};
+  const desired = captureLayout({theme:'dark', textSize:'l', functionList:false, sideAssembly:false});
+  assert.equal(app.applyLayoutProfile(desired), true); assert.deepEqual(app.prefs, {lang:'en', ...desired});
+  assert.deepEqual(JSON.parse(storage.getItem('hexviewer.prefs.v1')), app.prefs);
+  assert.equal(app.applyLayoutProfile({...desired, textSize:'garbage'}), false);
+  // Tab B changed language/verbosity after tab A opened settings.
+  storage.setItem('hexviewer.prefs.v1', JSON.stringify({...app.prefs, lang:'ja', explain:true}));
+  assert.equal(app.applyLayoutProfile({...desired, theme:'system'}), true);
+  assert.deepEqual(JSON.parse(storage.getItem('hexviewer.prefs.v1')), {...desired, theme:'system', lang:'ja', explain:true});
+  storage.setItem('hexviewer.prefs.v1', '{');
+  assert.equal(app.applyLayoutProfile(desired), false); assert.equal(storage.getItem('hexviewer.prefs.v1'), '{');
+  storage.setItem('hexviewer.prefs.v1', '{}');
+  storage.setItem = () => { throw Error('quota'); };
+  assert.equal(app.applyLayoutProfile({...desired, theme:'system'}), false);
+  assert.deepEqual(app.prefs, {lang:'en', ...desired, theme:'system'}); assert.deepEqual([themes,sizes], [2,1]);
+});
+
+test('ordinary settings controls in an older tab do not erase newer layout or shortcut settings', t => {
+  const {app} = fixture(), s = layoutStore();
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable:true,value:s});
+  t.after(() => desc ? Object.defineProperty(globalThis,'localStorage',desc) : delete globalThis.localStorage);
+  const storageKey = 'hexviewer.prefs.v1';
+  const oldPrefs = {lang:'ja',theme:'light',textSize:'s',functionList:true,sideAssembly:true};
+  const tabB = {theme:'dark',textSize:'xl',lang:'en',hexJoined:true,explain:true,noteStyle:'both',
+    functionList:false,sideAssembly:false,navigationKeys:{help:'h'},custom:'unchanged'};
+  app.applyLabels=app.applyTextSize=app.applyTheme=()=>{};
+  app.viewer={setHexJoined(){},setNotes(){},setSymbols(){}};
+  app.dom.explain={setAttribute(){}};
+  for(const [key,val,act] of [['theme','system',()=>app.setTheme('system')],['textSize','m',()=>app.setTextSize('m')],
+    ['lang','ja',()=>app.setLanguage('ja')],['hexJoined',false,()=>app.setHexJoined(false)],
+    ['explain',false,()=>app.setExplain(false)],['noteStyle','ja',()=>app.setNoteStyle('ja')]]) {
+    app.prefs={...oldPrefs};s.setItem(storageKey,JSON.stringify(tabB));act();
+    assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:val},key);
+  }
+  for (const key of ['functionList','sideAssembly']) {
+    app.prefs={...oldPrefs};s.setItem(storageKey,JSON.stringify(tabB));
+    assert.equal(app.setLayoutPanel(key,true),true);
+    assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:true});
+    s.setItem(storageKey,'{');
+    assert.equal(app.setLayoutPanel(key,false),false);
+    assert.equal(app.prefs[key],true);
+    assert.equal(s.getItem(storageKey),'{');
+  }
+  assert.equal(app.setLayoutPanel('lang',true),false);
+  assert.equal(app.setLayoutPanel('functionList','yes'),false);
+  for(const key of ['sideAssembly','functionList','guideSeen','rowDetailHintSeen']){
+    app.prefs={...oldPrefs,[key]:true};s.setItem(storageKey,JSON.stringify(tabB));
+    assert.equal(app.saveSettings(key),true);
+    assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:true});
+  }
+});

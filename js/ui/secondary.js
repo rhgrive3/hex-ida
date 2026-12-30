@@ -1,3 +1,4 @@
+import { NAV_ACTIONS, NAV_KEYS, navActionKeys, readNavBindings, changeNavBinding, saveNavigationBindings } from './navigation-keys.js';
 import { alertDialog } from '../ui.js';
 import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
@@ -8,6 +9,7 @@ import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '..
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
 import { appVersionText } from './app-version.js';
+import { layoutProfileCard } from './layout-profile-card.js';
 
 function list() { return h('div', 'ui-list'); }
 
@@ -77,10 +79,66 @@ function settingRow(label, id, options, selected, onSelect) {
   return row;
 }
 
+function navigationKeySettings(app) {
+  const section = card(pick('画面移動のショートカット', 'Navigation shortcuts'));
+  const status = h('p', 'ui-help-answer');
+  status.setAttribute('role', 'status');
+  section.body.append(h('p', 'ui-help-answer', pick(
+    'ここでは単独キーを変更できます。入力中は作動しません。Ctrl/Cmd+K の検索はそのまま使えます。',
+    'Change single-key navigation here. These keys do not run while typing. Ctrl/Cmd+K always opens search.',
+  )));
+  const saveFailed = () => pick('キー設定を保存できませんでした。変更前の割り当てを使用します。',
+    'Could not save shortcuts. Your previous bindings are still in use.');
+  const fields = new Map();
+  const refresh = () => {
+    const bindings = readNavBindings(app.prefs?.navigationKeys);
+    for (const [id, field] of fields) {
+      field.value = bindings[id] || 'default';
+      for (const option of field.children) {
+        option.disabled = NAV_KEYS.includes(option.value)
+          && !changeNavBinding(bindings, id, option.value);
+      }
+    }
+  };
+  for (const action of NAV_ACTIONS) {
+    const label = h('label', 'ui-setting-row');
+    const title = pick(action.ja, action.en);
+    const field = document.createElement('select');
+    field.dataset.navKey = action.id;
+    const defaults = action.keys.map(k => k.toUpperCase()).join(' / ') || pick('なし', 'None');
+    for (const [value, text] of [['default', pick('既定', 'Default') + ': ' + defaults],
+      ['off', pick('無効', 'Off')], ...NAV_KEYS.map(k => [k, k.toUpperCase()])]) {
+      const option = h('option', null, text);
+      option.value = value;
+      field.append(option);
+    }
+    fields.set(action.id, field);
+    field.addEventListener('change', () => {
+      const next = changeNavBinding(app.prefs.navigationKeys, action.id, field.value);
+      const saved = next && saveNavigationBindings(app.prefs, next);
+      refresh();
+      status.textContent = saved ? title + ': ' + field.selectedOptions[0].textContent
+        : next ? saveFailed() : pick('このキーは使用できません。', 'That key is unavailable.');
+    });
+    label.append(h('span', 'ui-setting-label', title), field);
+    section.body.append(label);
+  }
+  section.body.append(uiButton(pick('キーを既定に戻す', 'Restore default keys'), {
+    cls: 'ui-secondary-action',
+    onClick: () => {
+      const saved = saveNavigationBindings(app.prefs, null);
+      refresh();
+      status.textContent = saved ? pick('キーを既定に戻しました。', 'Default keys restored.') : saveFailed();
+    },
+  }), status);
+  refresh();
+  return section.root;
+}
+
 function renderSettings(app, router) {
   const s = screen(pick('設定', 'Settings'), { id: 'settings' });
 
-  const render = () => {
+  const render = (selectedLayout = '') => {
     const focusedGroup = document.activeElement?.closest('[data-setting-group]')?.dataset.settingGroup;
     const focusedToggle = document.activeElement?.matches('.ui-choice-row.toggle');
     s.body.replaceChildren();
@@ -102,7 +160,7 @@ function renderSettings(app, router) {
         router.navigate('/settings?lang=' + key, { replace: true });
       }),
     );
-    s.body.append(appearance.root);
+    s.body.append(appearance.root, layoutProfileCard(app, render, selectedLayout));
 
     const code = card(pick('コード', 'Code'));
     const styleHint = plainInstructionStyleHint(app.store.get('architecture') || app.store.get('capability')?.architecture);
@@ -124,7 +182,7 @@ function renderSettings(app, router) {
       ['spaced', 'F6 57 BD', pick('1バイトずつ空ける', 'Space-separated bytes')],
       ['joined', 'F657BD', pick('続けて表示', 'Joined bytes')],
     ], app.store.get('hexJoined') ? 'joined' : 'spaced', (key) => { app.setHexJoined(key === 'joined'); render(); }));
-    s.body.append(code.root);
+    s.body.append(code.root, navigationKeySettings(app));
 
     const about = card(pick('このアプリについて', 'About'));
     const version = listRow({
@@ -154,7 +212,8 @@ function renderSettings(app, router) {
     }));
     about.body.append(aboutActions);
     s.body.append(about.root);
-    if (focusedGroup) s.body.querySelector(`[data-setting-group="${focusedGroup}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
+    if (selectedLayout) s.body.querySelector('.ui-layout-profiles select')?.focus({ preventScroll: true });
+    else if (focusedGroup) s.body.querySelector(`[data-setting-group="${focusedGroup}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
     else if (focusedToggle) s.body.querySelector('.ui-choice-row.toggle')?.focus({ preventScroll: true });
   };
 
@@ -225,8 +284,14 @@ function renderHelp(app, router) {
 
   const shortcuts = card(pick('キーボードショートカット', 'Keyboard Shortcuts'), { className: 'ui-shortcuts-card' });
   const shortcutRows = h('dl', 'ui-shortcuts');
+  const savedKeys = readNavBindings(app.prefs?.navigationKeys);
+  const navigationRows = NAV_ACTIONS.map(a => {
+    const keys = navActionKeys(savedKeys, a).map(k => k.toUpperCase());
+    if (a.id === 'search') keys.unshift('Ctrl/Cmd+K', 'Ctrl/Cmd+G');
+    return [keys.join(' · '), a.ja, a.en];
+  }).filter(([keys]) => keys);
   const shortcutItems = [
-    ['Ctrl/Cmd+K · / · G', '検索 / ジャンプ', 'Search / Jump'],
+    ...navigationRows,
     ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
     ['N', 'リネーム', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
@@ -241,7 +306,6 @@ function renderHelp(app, router) {
     ['Shift+N', '命令を NOP に置換', 'Replace with NOP'],
     ['Ctrl/Cmd+Z', '元に戻す（名前・メモ・パッチ）', 'Undo rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
-    ['?', 'ヘルプ / ショートカット', 'Help / Shortcuts'],
   ];
   for (const [keys, ja, en] of shortcutItems) {
     const row = h('div', 'ui-shortcut');
