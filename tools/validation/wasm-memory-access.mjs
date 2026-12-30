@@ -49,6 +49,7 @@ const logicalAssign = new Set([K.AmpersandAmpersandEqualsToken, K.BarBarEqualsTo
 const MEMORY = 'memory', ORDINARY = 'ordinary', EXTERNAL = 'external', UNKNOWN = 'unknown', UNDEFINED = 'undefined';
 const NULL = 'null', INVALID_BASE = 'non-constructor';
 const RESULT = Symbol('completion value');
+const ABSENT = Symbol('absent property');
 const single = value => new Set([value]);
 function union(...sets) {
   const result = new Set();
@@ -194,11 +195,24 @@ function findGrowth(source, report) {
     // newly reachable arguments, but stop when f() calls itself unchanged.
     const recursive = active.get(node);
     if (recursive) {
-      for (let i = 0; i < node.parameters.length; i++) {
-        const prior = recursive.args[i] ?? single(UNDEFINED);
+      // REG-WASM-REST-REENTRY (tests/validation/issue-10194-audit-gates.test.mjs):
+      // f(0,garden,ex.memory) passes p[1] beyond the two formals of
+      // f(n,...p). Keep all represented positions and widen later growth
+      // into the tail so f(0,garden,...p) reaches a fixed point.
+      const rest = node.parameters.at(-1)?.dotDotDotToken;
+      recursive.width ??= rest ? Math.max(node.parameters.length, recursive.args.length, args.length) : node.parameters.length;
+      for (let i = 0; i < recursive.width; i++) {
+        const prior = recursive.args[i] ?? recursive.args.tail ?? single(UNDEFINED);
         const merged = union(prior, args[i] ?? args.tail ?? single(UNDEFINED));
         if (!same(prior, merged)) {
           recursive.args[i] = merged;
+          recursive.changed = true;
+        }
+      }
+      if (rest) {
+        const tail = union(recursive.args.tail, args.tail, ...args.slice(recursive.width));
+        if (tail.size && !same(tail, recursive.args.tail)) {
+          recursive.args.tail = tail;
           recursive.changed = true;
         }
       }
@@ -222,6 +236,7 @@ function findGrowth(source, report) {
     do {
       summary.changed = false;
       const result = run(entry, () => scoped(() => {
+        scope.derived = closure.derived;
         for (const [i, param] of node.parameters.entries()) {
           const values = param.dotDotDotToken ? aggregate(param, sequenceEntries(args, i), true) :
             defaulted(args[i] ?? args.tail ?? single(UNDEFINED), param.initializer, true);
@@ -303,8 +318,8 @@ function findGrowth(source, report) {
       let index = 0;
       while (fields.has(String(index))) {
         const slot = fields.get(String(index++));
-        if (slot.has(UNDEFINED) && values.size > 1) output.tail = union(output.tail, single(UNKNOWN));
-        append(slot);
+        if (slot.has(ABSENT)) output.tail = union(output.tail, single(UNKNOWN));
+        append(readSlot(slot));
       }
       if (fields.has('*')) output.tail = union(output.tail, fields.get('*'));
     }
@@ -319,6 +334,11 @@ function findGrowth(source, report) {
     const targets = visit(node.expression);
     const args = sequence(node.arguments ?? [], node);
     if (!state) return single(UNKNOWN);
+    if (node.expression.kind === K.SuperKeyword) {
+      for (let owner = scope; owner; owner = owner.parent) {
+        if (owner.derived) return initializeDerived(owner.derived, args, node);
+      }
+    }
     const actions = [];
     for (const target of targets) {
       if (target.node) actions.push(() => invoke(target, args, node));
@@ -356,9 +376,15 @@ function findGrowth(source, report) {
     // {...rest} from flag ? {x:garden} : {} may omit x. Preserve that
     // alternative so the following {x=ex.memory} can run its initializer.
     for (const key of entries.keys()) {
-      if ([...values].some(v => !state?.has(v.slots?.get(key)))) entries.get(key).add(UNDEFINED);
+      if ([...values].some(v => !state?.has(v.slots?.get(key)))) entries.get(key).add(ABSENT);
     }
     return entries;
+  }
+  function readSlot(values) {
+    if (!values.has(ABSENT)) return values;
+    const result = new Set(values);
+    result.delete(ABSENT);
+    return result.add(UNDEFINED);
   }
   function property(values, key) {
     const selected = new Set();
@@ -368,7 +394,7 @@ function findGrowth(source, report) {
       // use the memory name as a hint.
       const slot = value.slots?.get(key) ?? (/^\d+$/.test(key) ? value.slots?.get('*') : undefined);
       if (slot && state?.has(slot)) {
-        for (const v of state.get(slot)) selected.add(v);
+        for (const v of readSlot(state.get(slot))) selected.add(v);
       } else if (value.slots) selected.add(UNDEFINED);
       else selected.add(memoryNames.has(key) ? MEMORY : UNKNOWN);
     }
@@ -379,7 +405,15 @@ function findGrowth(source, report) {
     const entries = new Map();
     for (const item of node.properties) {
       if (item.kind === K.SpreadAssignment) {
-        for (const [key, values] of slots(visit(item.expression))) entries.set(key, values);
+        // REG-WASM-OBJECT-SPREAD (tests/validation/issue-10194-audit-gates.test.mjs):
+        // {x:ex.memory,...(flag?{x:garden}:{})} retains memory on the
+        // missing-key path. An explicitly present x:undefined replaces it.
+        for (const [key, values] of slots(visit(item.expression))) {
+          if (values.has(ABSENT) && entries.has(key)) {
+            values.delete(ABSENT);
+            entries.set(key, union(values, entries.get(key)));
+          } else entries.set(key, values);
+        }
         continue;
       }
       if (item.name?.kind === K.ComputedPropertyName) visit(item.name.expression);
@@ -398,8 +432,9 @@ function findGrowth(source, report) {
     // REG-WASM-HERITAGE / REG-WASM-INVALID (tests/validation/issue-10194-audit-gates.test.mjs):
     // extends base(ex.memory.grow(1)) runs before keys. extends 1 throws
     // before any initializer or following statement, while extends null is valid.
+    let bases;
     for (const clause of node.heritageClauses ?? []) for (const type of clause.types) {
-      const bases = visit(type.expression);
+      bases = visit(type.expression);
       if ([...bases].some(value => value !== NULL)) mayThrow();
       if ([...bases].every(value => value === INVALID_BASE || value === UNDEFINED || value.slots)) {
         state = null;
@@ -411,6 +446,7 @@ function findGrowth(source, report) {
     }
     if (!state) return;
     const definition = allocation(node, () => ({ instance: [], initializing: false }));
+    definition.bases = bases;
     if (node.name) assign(node.name, single(definition), true);
     scoped(() => {
       definition.scope = scope;
@@ -423,13 +459,36 @@ function findGrowth(source, report) {
     const value = visit(member.initializer);
     if (member.name.kind === K.PrivateIdentifier && member.initializer) privateWrite(member.name, value);
   }
+  // REG-WASM-DERIVED (tests/validation/issue-10194-audit-gates.test.mjs):
+  // new Derived() must observe Base.field=(m=ex.memory) before derived
+  // fields. A default constructor forwards arguments, an explicit one
+  // takes this path only when its super(...) expression executes.
+  function initializeDerived(definition, args, site) {
+    const caller = scope;
+    scope = definition.scope;
+    alternatives([...definition.bases].map(base => () => {
+      if (base.instance) return initialize(base, args, site);
+      if (base.node) return invoke(base, args, site);
+      if (base === NULL) {
+        mayThrow();
+        state = null;
+        return;
+      }
+      return unknownCall(args);
+    }));
+    if (state) for (const member of definition.instance) fieldInitializer(member);
+    scope = caller;
+    return single(ORDINARY);
+  }
   function initialize(definition, args, site) {
     if (definition.initializing) return single(UNKNOWN);
     definition.initializing = true;
     const caller = scope;
     scope = definition.scope;
-    for (const member of definition.instance) fieldInitializer(member);
-    if (definition.ctor) invoke(definition.ctor, args, site);
+    if (!definition.bases) {
+      for (const member of definition.instance) fieldInitializer(member);
+    } else if (!definition.ctor) initializeDerived(definition, args, site);
+    if (state && definition.ctor) invoke(definition.ctor, args, site);
     scope = caller;
     definition.initializing = false;
     return single(ORDINARY);
@@ -444,7 +503,10 @@ function findGrowth(source, report) {
       if (isFunctionLike(member)) {
         const method = closureFor(member);
         methods.push(method);
-        if (member.kind === K.Constructor) definition.ctor = method;
+        if (member.kind === K.Constructor) {
+          definition.ctor = method;
+          if (definition.bases) method.derived = definition;
+        }
       } else if (member.kind === K.PropertyDeclaration) {
         if (member.modifiers?.some(mod => mod.kind === K.StaticKeyword)) fieldInitializer(member);
         else definition.instance.push(member);
@@ -590,7 +652,7 @@ function findGrowth(source, report) {
         }
         if (each) {
           const target = node.initializer.declarations?.[0]?.name ?? node.initializer;
-          const selected = node.kind === K.ForOfStatement ? union(...slots(items).values()) : single(ORDINARY);
+          const selected = node.kind === K.ForOfStatement ? readSlot(union(...slots(items).values())) : single(ORDINARY);
           assign(target, selected.size ? selected : single(UNKNOWN), target !== node.initializer);
         }
         visit(node.statement);

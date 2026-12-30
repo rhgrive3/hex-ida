@@ -1630,3 +1630,44 @@ test('REG-PR-PIN moving HEAD after comparison creation cannot change candidate e
   assert.equal(comparison.diff(['--name-only'], ['.']).trim(), 'data.json');
   assert.throws(() => comparison.candidateJson('later.json'));
 });
+
+test('REG-STRENGTH-METHODS inherited methods cannot earn migration credits', t => {
+  const { attempt, marker } = migrationCase(t);
+  for (const fake of ['assert.toString(false)', 't.assert.valueOf()', 'assert.constructor(false)', 'assert.unknown(a)']) {
+    attempt('assert.ok(b);\n' + fake + '; ' + marker, 1);
+  }
+  attempt('assert.ok(b);\nt.assert.strictEqual(a, true); ' + marker, 0);
+  attempt('assert.ok(b);\nassert.deepStrictEqual(a, true); ' + marker, 0);
+});
+
+test('REG-STRENGTH-METHODS same-file eligible counts reject inherited methods', t => {
+  const { source, put, commit, check } = migrationCase(t);
+  for (const [code, status] of [['assert.toString(false);', 1], ['t.assert.toString(false);', 1], ['assert.ok(a);', 0]]) {
+    put(source, code);
+    commit('replace method');
+    const result = check();
+    assert.equal(result.status, status, code + result.stderr);
+    if (status) assert.match(result.stderr, /eligible assertions dropped/);
+  }
+});
+
+test('REG-STRENGTH-SPLICE continued preprocessor conditions preserve physical probe lines', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/continued_native.cpp';
+  const body = 'void f(){ CHECK(a); ' + marker + '\n}\n#endif';
+  attempt('#if 1 \\\n&& 0\n' + body, 1, file);
+  attempt('#if 0 \\\n|| 1\n' + body, 0, file);
+  attempt('#if 0 \\\r\n|| 1\r\n' + body, 0, file);
+});
+
+test('REG-STRENGTH-EXPANSION only active nonempty local macro expansions earn credit', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/local_native.cpp';
+  const body = '\nvoid f(){ CHECK(true); ' + marker + '\n}';
+  for (const replacement of ['((void)0)', '', 'do {} while (0)', '(void)(x)', 'EMPTY(x)']) {
+    attempt('#define EMPTY(x)\n#define CHECK(x) ' + replacement + body, 1, file);
+  }
+  attempt('#define CHECK(x) \\\n  do { if (!(x)) abort(); } while (0)' + body, 0, file);
+  attempt('#define CHECK(x) assert(x)' + body, 0, file);
+  attempt(body, 0, file);
+});

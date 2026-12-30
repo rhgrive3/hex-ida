@@ -252,11 +252,22 @@ function structure(node) {
   return parts;
 }
 
+// REG-STRENGTH-METHODS (tests/validation/wo2-gates.test.mjs):
+// assert.toString(false) and t.assert.valueOf() cannot replace a real
+// check in the same file or earn a migration credit in another file.
+const ASSERT_METHODS = new Set((
+  'ok fail equal notEqual deepEqual notDeepEqual strictEqual notStrictEqual deepStrictEqual ' +
+  'notDeepStrictEqual partialDeepStrictEqual match doesNotMatch throws doesNotThrow rejects doesNotReject ifError'
+).split(' '));
+
 function assertionCall(node) {
   const callee = ungroup(node.expression);
   const name = expr => expr.kind === K.Identifier ? expr.text :
     expr.kind === K.PropertyAccessExpression ? name(ungroup(expr.expression)) + '.' + expr.name.text : '';
-  if (/^(?:t\.)?assert(?:\.[A-Za-z_$][\w$]*)?$/.test(name(callee))) return true;
+  const target = name(callee);
+  if (target === 'assert' || target === 'assert.strict' || target === 't.assert.snapshot' || target === 't.assert.fileSnapshot') return true;
+  const member = /^(?:t\.)?assert\.(\w+)$/.exec(target);
+  if (member && ASSERT_METHODS.has(member[1])) return true;
   // REG-STRENGTH-TERMINAL (tests/validation/wo2-gates.test.mjs): expect(a)
   // just constructs a matcher. Count the complete expect(a).not.toBe(b) call.
   if (callee.kind !== K.PropertyAccessExpression || !MATCHERS.has(callee.name.text)) return false;
@@ -267,35 +278,73 @@ function assertionCall(node) {
   return receiver.kind === K.CallExpression && name(ungroup(receiver.expression)) === 'expect';
 }
 
+// REG-STRENGTH-SPLICE (tests/validation/wo2-gates.test.mjs): #if 1 \
+// followed by && 0 disables the next CHECK. Splice before lexing, then
+// translate comment offsets and assertion spans back to physical Git lines.
+function nativeSource(text) {
+  const starts = [0, 1], ends = [0], splices = [];
+  let physical = 1, removed = 0;
+  const logical = text.replace(/\\\r?\n|\n/g, (match, index) => {
+    if (match === '\n') {
+      ends.push(physical++);
+      starts.push(physical);
+      return match;
+    }
+    splices.push({ offset: index - removed, size: match.length });
+    removed += match.length;
+    physical++;
+    return '';
+  });
+  ends.push(physical);
+  function physicalOffset(offset) {
+    let result = offset;
+    for (const splice of splices) {
+      if (splice.offset > offset) break;
+      result += splice.size;
+    }
+    return result;
+  }
+  return { logical, starts, ends, physicalOffset };
+}
+
+// REG-STRENGTH-EXPANSION (tests/validation/wo2-gates.test.mjs): local
+// CHECK(x) ((void)0), empty replacements and aliases of empty macros are
+// not checks. Inspect their expanded tokens, not just the macro name.
+function noopExpansion(expansion) {
+  const body = expansion.replace(/\s+/g, '').replace(/^do\{(.*)\}while\((?:0|false)\);?$/, '$1');
+  return /^[();]*(?:true|false|0)?[();]*$/.test(body) ||
+    /^\(*(?:\(void\)|static_cast<void>|void)\(*[\w.]*[);]*$/.test(body);
+}
+
 // REG-STRENGTH-ACTIVE (tests/validation/wo2-gates.test.mjs): CHECK(a)
-// inside #if 0 cannot repay a deletion. Preprocess the local conditions and
-// one numbered probe per candidate. Never include headers or compile/run
-// candidate code. A macro supplied by a header uses the gate's probe definition.
+// inside #if 0 cannot repay a deletion. Preprocess local definitions and
+// isolated probes without any includes. Only externally supplied names
+// get a synthetic replacement.
 function activeNativeCalls(code, candidates) {
   if (!candidates.length) return new Set();
-  const names = new Set(candidates.map(c => c.name));
-  const define = name => '#define ' + name + '(n) HEX_ACTIVE_ASSERT(n)';
+  const external = new Set(candidates.map(c => c.name));
   const byLine = new Map();
-  for (const [i, { start, name }] of candidates.entries()) {
-    byLine.set(start, (byLine.get(start) ?? '') + ' ' + name + '(' + i + ')');
+  for (const [i, { logicalStart, name, body }] of candidates.entries()) {
+    const probe = '#ifdef ' + name + '\nHEX_BEGIN_' + i + ' ' + body.replace(/[\r\n]/g, ' ') + ' HEX_END_' + i + '\n#endif\n';
+    byLine.set(logicalStart, (byLine.get(logicalStart) ?? '') + probe);
   }
   const directives = code.split('\n').map((line, i) => {
     const directive = /^\s*#\s*(\w+)\b(.*)$/.exec(line);
     if (!directive) return byLine.get(i + 1) ?? '';
     const [, kind, rest] = directive;
-    if (kind === 'define') {
-      const name = rest.trimStart().match(/^\w+/)?.[0];
-      if (names.has(name)) return define(name);
-    }
-    if (/^(if|ifdef|ifndef|elif|else|endif|define|undef)$/.test(kind)) return line.trimEnd().replace(/\\$/, '');
-    return '';
+    if (kind === 'define') external.delete(rest.trimStart().match(/^\w+/)?.[0]);
+    return /^(if|ifdef|ifndef|elif|else|endif|define|undef)$/.test(kind) ? line : '';
   });
-  const wrappers = [...names].filter(name => !directives.includes(define(name))).map(define);
+  const wrappers = [...external].map(name => '#define ' + name + '(...) HEX_EXTERNAL_ASSERT');
   const input = [...wrappers, ...directives, ''].join('\n');
   const expanded = execFileSync('c++', ['-E', '-P', '-nostdinc', '-x', 'c++', '-'], {
     input, encoding: 'utf8', stdio: 'pipe',
   });
-  return new Set([...expanded.matchAll(/\bHEX_ACTIVE_ASSERT\(\s*(\d+)\s*\)/g)].map(m => Number(m[1])));
+  const active = new Set();
+  for (const [, index, body] of expanded.matchAll(/\bHEX_BEGIN_(\d+)\b([\s\S]*?)\bHEX_END_\1\b/g)) {
+    if (!noopExpansion(body)) active.add(Number(index));
+  }
+  return active;
 }
 
 // REG-STRENGTH-RETAINED (tests/validation/wo2-gates.test.mjs):
@@ -328,8 +377,12 @@ function assertionSpans(api, file, text, onComment) {
   if (file.endsWith('.cpp')) {
     // REG-STRENGTH-TERMINAL: void CHECK(int); is a declaration. Require
     // a standalone macro statement inside a block, with balanced arguments.
-    const code = stripComments(text, { allowRegex: false, maskLiterals: true, onComment });
-    const original = stripComments(text, { allowRegex: false });
+    const { logical, starts, ends, physicalOffset } = nativeSource(text);
+    const code = stripComments(logical, {
+      allowRegex: false, maskLiterals: true,
+      onComment: (comment, offset) => onComment?.(comment, physicalOffset(offset)),
+    });
+    const original = stripComments(logical, { allowRegex: false });
     const blocks = [];
     let cursor = 0;
     for (const match of code.matchAll(CPP_ASSERT_RE)) {
@@ -349,12 +402,15 @@ function assertionSpans(api, file, text, onComment) {
         if (code[end++] === ')') depth--;
       }
       if (depth || !/^\s*;/.test(code.slice(end))) continue;
-      const start = code.slice(0, match.index).split('\n').length;
+      const logicalStart = code.slice(0, match.index).split('\n').length;
       const body = original.slice(match.index, end);
       const name = match[0].split('(')[0].trim();
-      calls.push({ name, start, end: start + body.split('\n').length - 1, key: nativeIdentity(name, body) });
+      calls.push({
+        name, body, logicalStart, start: starts[logicalStart],
+        end: ends[logicalStart + body.split('\n').length - 1], key: nativeIdentity(name, body),
+      });
     }
-    const active = activeNativeCalls(code, calls);
+    const active = activeNativeCalls(original, calls);
     return calls.filter((_, i) => active.has(i));
   }
   const lease = api.createSourceFile(file, text);

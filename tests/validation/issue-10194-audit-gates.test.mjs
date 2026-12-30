@@ -541,3 +541,39 @@ test('REG-WASM-DEAD literal conditions skip unreachable growth and writes', t =>
     [true, 'let m=ex.memory; while(false)m=garden; m.grow(1);'],
   ]);
 });
+
+test('REG-WASM-OBJECT-SPREAD preserves a prior slot only when an alternative omits the key', t => {
+  growthCases(t, [
+    [true, 'const o={x:ex.memory,...(flag?{x:garden}:{})}; o.x.grow(1);'],
+    [true, 'const partial=flag?{}:{x:garden}; const o={x:ex.memory,...partial}; o.x.grow(1);'],
+    [true, 'const partial={...(flag?{x:garden}:{})}; const o={x:ex.memory,...partial}; o.x.grow(1);'],
+    [false, 'const o={x:ex.memory,...(flag?{x:garden}:{x:undefined})}; o.x?.grow();'],
+    [false, 'const o={x:ex.memory,...{x:garden}}; o.x.grow();'],
+    [true, 'const o={x:garden,...(flag?{x:ex.memory}:{})}; o.x.grow(1);'],
+  ]);
+});
+
+test('REG-WASM-DERIVED applies base fields at default construction and explicit super calls', t => {
+  growthCases(t, [
+    [true, 'let m=garden; class Base{field=(m=ex.memory);} class Derived extends Base{} new Derived(); m.grow(1);'],
+    [true, 'let m=garden; class Base{field=(m=ex.memory);} class D extends Base{constructor(){super(); m.grow(1);}} new D();'],
+    [true, 'let m=garden; class Base{field=(m=ex.memory);} class D extends Base{field=m.grow(1);} new D();'],
+    [true, 'let m=garden; class Base{constructor(p){m=p;}} class D extends Base{} new D(ex.memory); m.grow(1);'],
+    [true, 'let m=garden; class Base{constructor(p){m=p;}} class D extends Base{constructor(){super(ex.memory);}} new D(); m.grow(1);'],
+    [true, 'let m=garden; class Base{field=(m=ex.memory);} new Base(); m.grow(1);'],
+    [false, 'let m=garden; class Base{field=(m=ex.memory);} class D extends Base{} m.grow();'],
+    [false, 'let m=garden; class Base{field=(m=ex.memory);} class D extends Base{field=(m=garden);} new D(); m.grow();'],
+    [false, 'let m=garden; class Base{field=(m=ex.memory);} class D extends Base{constructor(){return {};}} new D(); m.grow();'],
+  ]);
+});
+
+test('REG-WASM-REST-REENTRY revisits all represented recursive rest slots and the unknown tail', t => {
+  growthCases(t, [
+    [true, 'function f(n,...p){if(n)f(0,garden,ex.memory);else p[1].grow(1);} f(1,garden,garden);'],
+    [true, 'function f(n,...p){if(n)f(0,garden,ex.memory);else p[1].grow(1);} f(1);'],
+    [true, 'function f(n,...p){if(n)f(0,...items,ex.memory);else p[2].grow(1);} f(1,garden,garden);'],
+    [true, 'function f(n,p){if(n)f(0,ex.memory);else p.grow(1);} f(1,garden);'],
+    [false, 'function f(n,...p){if(n)f(0,ex.memory,garden);else p[1].grow();} f(1,garden,garden);'],
+    [false, 'function f(n,...p){if(n)f(0,garden,...p);else p[1].grow();} f(1,garden,garden);'],
+  ]);
+});
