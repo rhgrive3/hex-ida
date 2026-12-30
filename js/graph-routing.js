@@ -29,7 +29,7 @@ const LANE_CLEARANCE = 10;
 
 /**
  * The edges that decide the rows, without a cycle.
- * REG-FLOW-ENTRY-TOP (tests/graph-entry-rank.test.mjs): sub_100025110 of
+ * REG-FLOW-ENTRY-TOP (tests/issue-9495-graph-self-loop-routing.test.mjs): sub_100025110 of
  * bainary-test-small has a loop whose increment comes before its header, so
  * the header is reached by falling through and that edge is not tagged 'back'.
  * One such cycle left every later block without a row; they were ranked from
