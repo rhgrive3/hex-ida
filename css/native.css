@@ -1061,7 +1061,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 374px) {
   /* REG-UI-SAMPLE-NAME (tests/ui/browser.mjs): at 320px WebKit needs
      room for both the name and menu chevron. Keep all button hit areas. */
-  .nt-title { padding-inline: 2px; }
+  /* #10256, REG-UI-SAMPLE-NAME (tests/ui/design-refresh.browser.mjs):
+     At 320px _apply_damage and the chevron need 135px in Noto Sans CJK.
+     Leave the full 136px for them before adding the usual title inset. */
+  .nt-title { padding-inline: clamp(0px, 50vw - 160px, 2px); }
   /* The wrap shortcut took that room again: `_apply_damage` ended in an
      ellipsis. The title menu has the same switch. */
   .app .ui-product-chrome > button.nt-wrap-toggle:not([hidden]) { display: none; }
