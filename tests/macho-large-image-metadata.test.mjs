@@ -802,3 +802,123 @@ for (const kind of ['symbols','chains']) test('REG-T3-FAT-LAYOUT: alternate read
     assert.ok(rejected > 0,'layout reads cannot impersonate a full metadata parse');
   } finally { client.close(); }
 });
+
+for (const ahead of [false,true]) test('REG-T3-REMAP-ROLLBACK: failed open retains split map for ' + (ahead ? 'read-ahead' : 'direct reads'), async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend(), attempt = Promise.withResolvers();
+  const offsets = new Map();
+  let failOpen = false, missed = false;
+  backend._callTo = async (name, type, payload) => {
+    if (type === 'open') return failOpen ? attempt.promise : { formatId:'macho', slices:[] };
+    if (type === 'setRegions') {
+      if (missed && name === 'legacy') throw new Error('missed registration');
+      offsets.set(backend.transportEpoch + name,payload.regions[0].fileOffset);
+      return { ok:true };
+    }
+    assert.equal(type,'readAt');
+    const fileOffset = offsets.get(backend.transportEpoch + name);
+    return { found:true, fileOffset, bytes:new Uint8Array(payload.len).fill(fileOffset === 0x18000n ? 91 : 92), complete:true };
+  };
+  const read = () => backend.readAt(0n,ahead ? 65536 : 256,false,{ readAhead:ahead });
+  const register = fileOffset => backend.registerRegions([{ vmAddr:0n, size:65536n, fileOffset }]);
+  try {
+    await backend.open(Uint8Array.of(0xcf,0xfa,0xed,0xfe));
+    const epoch = backend.transportEpoch;
+    await register(0x18000n);
+    assert.equal((await read()).bytes[104],91);
+    missed = true;
+    await assert.rejects(register(0x4000n),/missed registration/);
+    await assert.rejects(read(),{ name:'StaleRequestError' });
+    missed = false;
+    failOpen = true;
+    const opening = backend.open(Uint8Array.of(0x7f,0x45,0x4c,0x46));
+    assert.notEqual(backend.transportEpoch,epoch);
+    await register(0x4000n);
+    attempt.reject(new Error('ELF open failed'));
+    await assert.rejects(opening,/ELF open failed/);
+    assert.equal(backend.transportEpoch,epoch);
+    assert.equal(offsets.get(epoch + 'legacy'),0x18000n);
+    assert.equal(offsets.get(epoch + 'platform'),0x4000n);
+    await assert.rejects(read(),{ name:'StaleRequestError' });
+    await register(0x4000n);
+    assert.equal((await read()).bytes[104],92);
+  } finally { attempt.resolve(); backend.dispose(); }
+});
+
+for (const bss of [false,true]) test('REG-T3-ELF-REMAP: setRegions moves ' + (bss ? 'zero-fill' : 'file-backed') + ' VA to offset 0x2000', async () => {
+  // ELF64 PT_LOAD has four initialized bytes followed by four zero-fill bytes.
+  const bytes = new Uint8Array(0x2004), view = new DataView(bytes.buffer);
+  bytes.set([0x7f,0x45,0x4c,0x46,2,1,1]);
+  const u16 = (at,n) => view.setUint16(at,n,true);
+  const u32 = (at,n) => view.setUint32(at,n,true);
+  const u64 = (at,n) => view.setBigUint64(at,BigInt(n),true);
+  u16(16,2); u16(18,62); u32(20,1); u64(24,0x400000); u64(32,64);
+  u16(52,64); u16(54,56); u16(56,1); u16(58,64);
+  u32(64,1); u32(68,5); u64(72,0x1000); u64(80,0x400000);
+  u64(88,0x400000); u64(96,4); u64(104,8); u64(112,0x1000);
+  bytes.fill(91,0x1000,0x1004);
+  bytes.set([92,93,94,95],0x2000);
+  const client = await workerClient(new URL('../js/platform/worker.js?elf-remap-' + bss, import.meta.url));
+  try {
+    const opened = await client.request({ t:'open', file:{ size:bytes.length,
+      read:(off,n) => bytes.slice(Number(off),Number(off)+n) } });
+    assert.equal(opened.formatId,'elf');
+    const addr = bss ? 0x400004n : 0x400000n;
+    const read = () => client.request({ t:'readAt', addr, len:4 });
+    const before = await read();
+    if (bss) assert.equal(before.found,false);
+    else assert.deepEqual([...before.bytes],[91,91,91,91]);
+    const region = { ...opened.slices[0].regions[0], vmAddr:addr, fileOffset:0x2000n, size:4n };
+    await client.request({ t:'setRegions', regions:[region] });
+    const chunk = await client.request({ t:'chunk', regionId:region.id, chunk:0 });
+    assert.deepEqual([...chunk.bytes],[92,93,94,95]);
+    const after = await read();
+    assert.equal(after.found,true);
+    assert.deepEqual([...after.bytes],[92,93,94,95]);
+    assert.equal(after.fileOffset,0x2000n);
+    assert.equal(after.complete,true);
+  } finally { client.close(); }
+});
+
+test('REG-T3-REMAP-ROLLBACK: cached read-ahead cannot escape the failed open', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend(), attempt = Promise.withResolvers();
+  backend.formatId = 'macho';
+  backend._callTo = async (name,type,payload) => {
+    if (type === 'open') return attempt.promise;
+    if (type === 'setRegions') return { ok:true };
+    assert.equal(type,'readAt');
+    return { found:true, bytes:new Uint8Array(payload.len).fill(backend.transportEpoch ? 92 : 91), complete:true };
+  };
+  const read = () => backend.readAt(0n,65536,false,{ readAhead:true });
+  try {
+    await backend.registerRegions([{ fileOffset:0x18000n }]);
+    assert.equal((await read()).bytes[104],91);
+    const opening = backend.open(Uint8Array.of(0x7f,0x45,0x4c,0x46));
+    await backend.registerRegions([{ fileOffset:0x4000n }]);
+    assert.equal((await read()).bytes[104],92);
+    attempt.reject(new Error('ELF open failed'));
+    await assert.rejects(opening,/ELF open failed/);
+    assert.equal((await read()).bytes[104],91);
+  } finally { attempt.resolve(); backend.dispose(); }
+});
+
+test('REG-T3-ELF-REMAP: canonical thin Mach-O descriptor still stops at __bss', async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const bytes = machoBytes(new Uint8Array(88)), view = new DataView(bytes.buffer);
+  view.setUint32(20,152,true); view.setUint32(36,152,true); view.setUint32(96,1,true);
+  bytes.set(Buffer.from('__bss'),104); bytes.set(Buffer.from('__DATA'),120);
+  view.setBigUint64(136,188n,true); view.setBigUint64(144,4n,true); view.setUint32(168,1,true);
+  bytes.set([92,93,94,95,96,97,98,99],184);
+  const client = await workerClient(new URL('../js/platform/worker.js?thin-bss', import.meta.url));
+  try {
+    await client.open(bytes);
+    await client.request({ t:'setRegions', regions:[
+      { id:'data', name:'__DATA', kind:'segment', fileOffset:0n, vmAddr:0n, size:192n },
+    ] });
+    const read = await client.request({ t:'readAt', addr:184n, len:8 });
+    assert.deepEqual([...read.bytes],[92,93,94,95]);
+    assert.equal(read.complete,false);
+    assert.equal((await client.request({ t:'readAt', addr:188n, len:4 })).found,false);
+  } finally { client.close(); }
+});

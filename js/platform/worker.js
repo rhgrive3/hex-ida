@@ -673,10 +673,15 @@ async function resolvePointers(msg, signal) {
   return { resolved, targets, imports, ...(reasons.length && { complete:false, partial:true, reasons }), __transfer: [resolved.buffer, targets.buffer] };
 }
 
+// REG-T3-ELF-REMAP (tests/macho-large-image-metadata.test.mjs):
+// only an explicit registration can turn ELF zero-fill at 0x400004
+// into file bytes at 0x2000. Preserve provenance across open rollback.
+const registeredRegions = new WeakSet();
 function setRegions(list) {
   const staged = new Map(regions);
   for (const region of list || []) if (region?.id) staged.set(region.id, region);
   const built = buildVmRegionIndex(staged);
+  for (const region of list || []) if (region?.id) registeredRegions.add(region);
   regions = staged;
   vmRegionList = built.list;
   vmRegionIndex = built.sorted;
@@ -1085,6 +1090,12 @@ function vmToFile(at, hit, owner) {
   if (hit && owner?.metadata?.fat && (mapping?.kind !== 'file'
     || owner.fileOffset + mapping.offset !== hit.offset)) return null;
   if (!mapping) return hit; // explicitly registered regions outside a thin image
+  // REG-T3-ELF-REMAP (tests/macho-large-image-metadata.test.mjs):
+  // VA 0x400000 moved from 0x1000 to 0x2000 must agree with chunk.
+  // Keep canonical runs clipped and never expose Mach-O __bss bytes.
+  if (hit && !owner.metadata?.fat && registeredRegions.has(hit.region)) {
+    if (mapping.kind === 'file' ? owner.fileOffset + mapping.offset !== hit.offset : owner.format === 'elf') return hit;
+  }
   // REG-T3-VM-RUN (tests/macho-large-image-metadata.test.mjs): a FAT
   // segment covers 0x1002..0x1006, but __bss owns 0x1004 onward. Both
   // descriptor and fallback reads must stop after two file-backed bytes.

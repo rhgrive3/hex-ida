@@ -1014,10 +1014,21 @@ export class Backend {
     // REG-T3-REMAP-OWNER (tests/macho-large-image-metadata.test.mjs):
     // platform can apply 0x4000 while legacy still maps 0x18000. A
     // successful peer or an older acknowledgement cannot certify legacy.
-    if (this._regionMap?.epoch !== this.transportEpoch) {
-      this._regionMap = { epoch:this.transportEpoch, generation:0, pending:0, confirmed:new Map() };
+    // REG-T3-REMAP-ROLLBACK (tests/macho-large-image-metadata.test.mjs):
+    // E2 may register 0x4000 then roll back to E1, where legacy still
+    // serves 0x18000. Keep only the active owner and its rollback target.
+    // An open attempt owns its temporary map because E2 can be reused.
+    const owner = this._opening ?? this.transportEpoch;
+    if (!this._regionStateByEpoch) this._regionStateByEpoch = new Map();
+    const maps = this._regionStateByEpoch;
+    for (const key of maps.keys()) {
+      if (key !== owner && key !== this._opening?.rollbackEpoch) maps.delete(key);
     }
-    const map = this._regionMap;
+    let map = maps.get(owner);
+    if (!map) {
+      map = { generation:0, pending:0, confirmed:new Map() };
+      maps.set(owner, map);
+    }
     const generation = ++map.generation;
     map.pending++;
     this._readAtAhead = null;
@@ -2156,21 +2167,27 @@ export class Backend {
     // A new file owns a new transport epoch. A rollback restores the old one.
     const route = this._engineWorker('readAt');
     const transportEpoch = this.transportEpoch;
-    const map = this._regionMap;
-    if (map?.epoch === transportEpoch && (map.pending || map.confirmed.get(route) !== map.generation)) {
+    // REG-T3-REMAP-ROLLBACK (tests/macho-large-image-metadata.test.mjs):
+    // E1 must still reject stale legacy byte 91 after a failed E2 open.
+    // A confirmed E1 must likewise never reuse E2's cached byte 92.
+    const owner = this._opening ?? transportEpoch;
+    const map = this._regionStateByEpoch?.get(owner);
+    if (map && (map.pending || map.confirmed.get(route) !== map.generation)) {
       return carryCancellation(Promise.reject(new StaleRequestError()), null);
     }
     const regionGen = map?.generation;
     const gen = this.gen;
     const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
-      || map !== this._regionMap || regionGen !== map?.generation || route !== this._engineWorker('readAt');
+      || owner !== (this._opening ?? this.transportEpoch) || map !== this._regionStateByEpoch?.get(owner)
+      || regionGen !== map?.generation || route !== this._engineWorker('readAt');
     const priority = options?.priority === 'background' ? 'background' : 'current';
     if (options?.readAhead === true && !text && len === 65536 && addr != null) {
       let at = null;
       try { at = BigInt(addr); } catch { at = null; }
       if (at != null && at >= 0n) {
-        if (!this._readAtAhead || this._readAtAhead.gen !== gen || this._readAtAhead.route !== route) {
-          this._readAtAhead = { gen, route, entries: new Map(), inflight: new Map() };
+        if (!this._readAtAhead || this._readAtAhead.gen !== gen
+            || this._readAtAhead.owner !== owner || this._readAtAhead.route !== route) {
+          this._readAtAhead = { gen, owner, route, entries: new Map(), inflight: new Map() };
         }
         const cache = this._readAtAhead;
         const pageKey = at.toString();
