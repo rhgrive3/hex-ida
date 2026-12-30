@@ -123,10 +123,7 @@ function rawVectorPrefixPartial(instruction, ownerId, result, context) {
   });
 }
 
-// REG-X86-SGDT-PARTIAL (tests/phase6/browser/wasm-decode.browser.mjs):
-// unproven extended system families (e.g. sgdt) stay partial unless the caller
-// explicitly authorizes closureMatrixTerminal.
-const STRUCTURED_FAIL_CLOSED_REASON = /^(?:x86-(?:fp-)?vector-prefix-metadata-malformed|x86-cmpxchg-structured-implicit-accumulator-missing|x86-extended-system-family-requires-dedicated-semantics|x86-string-(?:prefix-state-unmodelled|f2-repeat-prefix-not-proven-for-this-family|implicit-state-unmodelled|address-size-unmodelled|operand-shape-unmodelled))$/;
+const STRUCTURED_FAIL_CLOSED_REASON = /^(?:x86-(?:fp-)?vector-prefix-metadata-malformed|x86-cmpxchg-structured-implicit-accumulator-missing|x86-string-(?:prefix-state-unmodelled|f2-repeat-prefix-not-proven-for-this-family|implicit-state-unmodelled|address-size-unmodelled|operand-shape-unmodelled))$/;
 
 function terminalize(instruction, ownerId, result, context, provenanceSource) {
   // Structured vector-prefix metadata is semantic authority for VEX/EVEX
