@@ -53,7 +53,7 @@
   .nt-source > .titlebar { height: 52px; }
   :root.nt-side-hidden { --nt-side: 0px; }
   /* background work reports at the foot of the column */
-  .product-ui-ready:has(.auto-hud:not([hidden])) .nt-source { padding-bottom: 34px; }
+  .product-ui-ready:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .nt-source { padding-bottom: 34px; }
 
   /* REG-SOURCE-LIST-MOTION: the column of the grid moves, the parts beside it
      keep one width meanwhile (holdContent in js/ui/source-list.js). */

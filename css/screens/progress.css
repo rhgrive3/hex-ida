@@ -307,7 +307,9 @@ html:not(.is-landing) .loading[hidden] {
   .product-ui-ready .auto-hud:not([hidden]) { height: 44px; }
   .app > .ui-function-list { margin-bottom: 44px; }
   /* The same room when the source list is one flow, or hidden (css/screens/shell.css). */
-  .product-ui-ready:has(.auto-hud:not([hidden])) .nt-source,
+  /* REG-KEYBOARD-HUD (tests/ui/keyboard-blank.browser.mjs): with the keyboard up the line is behind it, and
+     its 44 px must not replace the room .nt-source leaves for the keyboard (2 of 7 found functions were visible). */
+  .product-ui-ready:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .nt-source,
   .product-ui-ready.nt-side-hidden:has(.auto-hud:not([hidden])) .app { padding-bottom: 44px; }
 }
 html.product-ui-ready.nt-side-hidden:not(:has(.selbar:not([hidden]))):has(.auto-hud:not([hidden])) .toast { bottom: calc(76px + var(--ui-safe-bottom)); }

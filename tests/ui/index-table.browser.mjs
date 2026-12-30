@@ -236,6 +236,11 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
     await page.evaluate(() => document.addEventListener('hex:edit-sidebar', () => { window.__asked = true; }, { once: true }));
     await page.locator('.ui-edit-sidebar').click();
     assert.equal(await page.evaluate(() => window.__asked), true);
+    // The row opens the real editor of the sidebar, which closes again by its own button.
+    const editor = page.getByRole('dialog', { name: 'サイドバーを編集' });
+    await editor.waitFor();
+    await editor.getByRole('button', { name: '閉じる', exact: true }).click();
+    await editor.waitFor({ state: 'detached' });
   });
 
   await check(`${name}: a layout is saved, applied and deleted in its own row`, async () => {
