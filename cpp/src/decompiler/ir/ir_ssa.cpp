@@ -402,6 +402,105 @@ static bool read_target_bytes(const uint32_t* words,
 // edge, including a later resolved BR or switch, makes it an ordinary join.
 constexpr uint8_t kOnlyLsTarget = 2u;
 
+// Resolve a single-def ADRP/ADR + optional ADD #imm table base hoisted into the
+// function entry block (block 0). Fails closed if the register is redefined
+// anywhere reachable after the entry def or if a caller-saved register could
+// be clobbered by a call after the def.
+static bool resolve_entry_hoisted_adrp_add(const DecInsn* dec,
+                                           const uint8_t* is_branch_target,
+                                           uint32_t word_count,
+                                           uint32_t ld_idx,
+                                           uint8_t reg,
+                                           uint64_t* out_val) {
+  if (reg >= 31u || ld_idx >= word_count) return false;
+  uint32_t entry_end = 0u;
+  while (entry_end < word_count) {
+    if (entry_end > 0u && is_branch_target[entry_end]) break;
+    const DecInsn& d = dec[entry_end++];
+    if (is_block_terminator(d)) break;
+  }
+  if (entry_end == 0u || ld_idx < entry_end) return false;
+
+  const bool is_callee_saved = (reg >= 19u && reg <= 28u);
+  bool have_base = false;
+  uint64_t val = 0ULL;
+  uint32_t def_idx = UINT32_MAX;
+  for (uint32_t i = 0u; i < entry_end; ++i) {
+    const DecInsn& d = dec[i];
+    if (!is_callee_saved && have_base &&
+        (d.kind == DEC_BL || d.kind == DEC_BLR || is_pac_call(d) || d.kind == DEC_SVC)) {
+      have_base = false;
+      def_idx = UINT32_MAX;
+    }
+    if (!insn_writes_gp_reg(d, reg)) continue;
+    if (d.kind == DEC_ADRP || d.kind == DEC_ADR) {
+      have_base = true;
+      val = d.target_addr;
+      def_idx = i;
+    } else if (have_base && d.kind == DEC_ADD_IMM && d.width == 64u &&
+               (d.flags & DEC_FLAG_USES_SP) == 0u && d.rn == reg) {
+      val += d.imm_u;
+      def_idx = i;
+    } else {
+      have_base = false;
+      def_idx = UINT32_MAX;
+    }
+  }
+  if (!have_base || def_idx == UINT32_MAX) return false;
+
+  uint32_t cur_blk_start = 0u;
+  for (uint32_t k = def_idx + 1u; k < word_count; ++k) {
+    if (is_branch_target[k] || (k > 0u && is_block_terminator(dec[k - 1u]))) {
+      cur_blk_start = k;
+    }
+    const DecInsn& dk = dec[k];
+    if (!is_callee_saved &&
+        (dk.kind == DEC_BL || dk.kind == DEC_BLR || is_pac_call(dk) || dk.kind == DEC_SVC)) {
+      return false;
+    }
+    if (insn_writes_gp_reg(dk, reg)) {
+      // Allow callee-saved restore/overwrite only inside a straight-line epilogue
+      // block ending in DEC_RET that cannot reach ld_idx.
+      uint32_t blk_end = k;
+      bool is_pure_epilogue = false;
+      while (blk_end < word_count) {
+        if (blk_end > k && is_branch_target[blk_end]) break;
+        const DecInsn& de = dec[blk_end];
+        if (de.kind == DEC_RET) {
+          is_pure_epilogue = true;
+          ++blk_end;
+          break;
+        }
+        if (is_block_terminator(de) || de.kind == DEC_BL || de.kind == DEC_BLR ||
+            is_pac_call(de) || de.kind == DEC_SVC) {
+          break;
+        }
+        ++blk_end;
+      }
+      if (!is_pure_epilogue || (ld_idx >= cur_blk_start && ld_idx < blk_end)) {
+        return false;
+      }
+      k = blk_end - 1u;
+    }
+  }
+  *out_val = val;
+  return true;
+}
+
+// Decode a Mach-O DYLD_CHAINED_PTR_64_OFFSET rebase entry into a target VA.
+// Rejects binds (bit 63), non-zero reserved bits [50:44], and non-zero high8 [43:36].
+static bool decode_chained_rebase_ptr(uint64_t raw, uint64_t fn_base, uint64_t* out_pc) {
+  if ((raw >> 63) != 0ULL) return false;
+  if (((raw >> 44) & 0x7FULL) != 0ULL) return false;
+  if (((raw >> 36) & 0xFFULL) != 0ULL) return false;
+  const uint64_t off = raw & 0xFFFFFFFFFULL;
+  if (off == 0ULL) return false;
+  const uint64_t image_base = fn_base & ~0xFFFFFFFFULL;
+  if (off > UINT64_MAX - image_base) return false;
+  *out_pc = image_base + off;
+  return true;
+}
+
 static bool try_recover_pic_jump_table(hex::Arena& arena,
                                        const uint32_t* words,
                                        uint64_t base_addr,
@@ -410,7 +509,8 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
                                        const uint8_t* is_branch_target,
                                        const SsaBuildOptions& opts,
                                        uint32_t br_idx,
-                                       SsaSwitchHint* out_hint) {
+                                       SsaSwitchHint* out_hint,
+                                       uint32_t* out_sel_capture_idx = nullptr) {
   const DecInsn& br = dec[br_idx];
   if (br.kind != DEC_BR || br.rn >= 31u) return false;
 
@@ -487,7 +587,8 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
   if (ld.rm >= 31u || ld.subop > 3u || (1u << ld.subop) != ld.aux) return false;
 
   uint64_t table_addr = 0ULL;
-  if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr)) {
+  if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr) &&
+      !resolve_entry_hoisted_adrp_add(dec, is_branch_target, word_count, ld_idx, ld.rn, &table_addr)) {
     return false;
   }
 
@@ -555,31 +656,60 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
 
   // REG-IR-SWITCH-GUARD (test_arm64_ir_ssa_native): the checked value
   // must reach the load unchanged, even when BR uses the pre-SUB selector.
+  bool idx_clobbered_before_ld = false;
+  uint32_t idx_last_write_before_ld = UINT32_MAX;
   for (uint32_t q = run_start; q < ld_idx; ++q) {
-    if (insn_writes_gp_reg(dec[q], idx_reg)) return false;
+    if (insn_writes_gp_reg(dec[q], idx_reg)) {
+      idx_clobbered_before_ld = true;
+      idx_last_write_before_ld = q;
+    }
   }
-  if (run_start > 0u && !is_branch_target[run_start] && dec[run_start - 1u].kind == DEC_B_COND &&
-      (dec[run_start - 1u].subop == 8u || dec[run_start - 1u].subop == 2u) &&
-      dec[run_start - 1u].target_idx > br_idx) {
-    found_bounds = check_cmp_before(run_start - 1u, idx_reg);
+  if (!idx_clobbered_before_ld) {
+    if (run_start > 0u && !is_branch_target[run_start] && dec[run_start - 1u].kind == DEC_B_COND &&
+        (dec[run_start - 1u].subop == 8u || dec[run_start - 1u].subop == 2u) &&
+        dec[run_start - 1u].target_idx > br_idx) {
+      found_bounds = check_cmp_before(run_start - 1u, idx_reg);
+    }
+    if (!found_bounds && run_start > 0u && is_branch_target[run_start] == kOnlyLsTarget &&
+        is_block_terminator(dec[run_start - 1u]) && !is_cond_branch_kind(dec[run_start - 1u].kind)) {
+      const uint32_t scan_lo = (run_start > 16u) ? (run_start - 16u) : 0u;
+      for (uint32_t k = run_start; k > scan_lo; --k) {
+        const DecInsn& dk = dec[k - 1u];
+        if (dk.kind == DEC_B_COND && dk.subop == 9u && dk.target_idx == run_start) {
+          if (check_cmp_before(k - 1u, idx_reg)) {
+            found_bounds = true;
+            break;
+          }
+        }
+      }
+    }
   }
-  if (!found_bounds && run_start > 0u && is_branch_target[run_start] == kOnlyLsTarget &&
-      is_block_terminator(dec[run_start - 1u]) && !is_cond_branch_kind(dec[run_start - 1u].kind)) {
-    const uint32_t scan_lo = (run_start > 16u) ? (run_start - 16u) : 0u;
-    for (uint32_t k = run_start; k > scan_lo; --k) {
-      const DecInsn& dk = dec[k - 1u];
-      if (dk.kind == DEC_B_COND && dk.subop == 9u && dk.target_idx == run_start) {
-        if (check_cmp_before(k - 1u, idx_reg)) {
+  uint32_t sel_capture_idx = UINT32_MAX;
+  if (!found_bounds && idx_clobbered_before_ld && idx_last_write_before_ld < ld_idx) {
+    // Pattern: AND Wd/Xd, Wn/Xn, #mask (contiguous low-bit mask proving 0..mask)
+    const DecInsn& m = dec[idx_last_write_before_ld];
+    if (m.kind == DEC_LOGIC_IMM && m.subop == 0u && (m.width == 32u || m.width == 64u)) {
+      const uint64_t wmask = (m.width == 32u) ? 0xFFFFFFFFULL : ~0ULL;
+      const uint64_t imm = m.imm_u & wmask;
+      if (imm > 0ULL && imm < 4096ULL && ((imm & (imm + 1ULL)) == 0ULL)) {
+        if (ld.aux2 == 2u || ld.aux2 == 6u || ld.aux2 == 3u || ld.aux2 == 7u) {
           found_bounds = true;
-          break;
+          case_count = static_cast<uint32_t>(imm + 1ULL);
+          sel_reg = idx_reg;
+          sel_width = m.width;
+          min_case_val = 0;
+          if (insn_writes_gp_reg(ld, idx_reg)) {
+            sel_capture_idx = ld_idx;
+          }
         }
       }
     }
   }
   if (!found_bounds || case_count == 0u) return false;
   if (table_addr > UINT64_MAX - (static_cast<uint64_t>(case_count) * ld.aux - 1u)) return false;
-  // A recovered selector must still contain the checked index at BR.
-  for (uint32_t q = ld_idx; q < br_idx; ++q) {
+  // A recovered selector must still contain the checked index at BR (or be
+  // captured immediately before ld_idx overwrites it).
+  for (uint32_t q = (sel_capture_idx == ld_idx) ? (ld_idx + 1u) : ld_idx; q < br_idx; ++q) {
     if (insn_writes_gp_reg(dec[q], sel_reg)) return false;
   }
 
@@ -618,6 +748,11 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
       }
       // X-register arithmetic is modulo 2^64, even for INT64_MIN.
       target_pc = base_pc + (entry << entry_shift);
+    } else if (ld.aux == 8u && (target_pc < base_addr || target_pc >= code_end)) {
+      uint64_t decoded_pc = 0ULL;
+      if (decode_chained_rebase_ptr(uval, base_addr, &decoded_pc)) {
+        target_pc = decoded_pc;
+      }
     }
 
     if (target_pc < base_addr || target_pc >= code_end || ((target_pc - base_addr) & 3ULL) != 0ULL) {
@@ -634,6 +769,7 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
   out_hint->default_idx = -1;
   out_hint->selector_reg = sel_reg;
   out_hint->selector_width = sel_width;
+  if (out_sel_capture_idx) *out_sel_capture_idx = sel_capture_idx;
   return true;
 }
 
@@ -2786,6 +2922,15 @@ HexStatus build_arm64_ssa(
 
   // Stage 1b: Resolve direct intra-function ADR/ADRP+ADD indirect branches to DEC_B,
   // and recover sound AArch64 PIC jump tables into SsaSwitchHint.
+  struct SwitchSelCapture {
+    uint32_t ld_idx = kNoVal;
+    uint32_t br_idx = kNoVal;
+    uint8_t sel_reg = 0xFFu;
+    uint8_t sel_width = 32u;
+    uint32_t captured_val = kNoVal;
+  };
+  SwitchSelCapture* sw_captures = nullptr;
+  uint32_t sw_capture_count = 0u;
   SsaBuildOptions eff_opts = opts;
   {
     uint8_t* is_branch_target = hex::arena_alloc_zeroed<uint8_t>(arena, word_count);
@@ -2816,7 +2961,8 @@ HexStatus build_arm64_ssa(
       const uint32_t max_hints = opts.switch_hint_count + br_count;
       SsaSwitchHint* combined = arena.alloc<SsaSwitchHint>(max_hints);
       uint32_t* br_idxs = arena.alloc<uint32_t>(br_count);
-      if (!combined || !br_idxs) return HEX_ERR_OOM;
+      sw_captures = arena.alloc<SwitchSelCapture>(br_count);
+      if (!combined || !br_idxs || !sw_captures) return HEX_ERR_OOM;
       for (uint32_t i = 0u, n = 0u; i < word_count; ++i) {
         if (out->dec[i].kind == DEC_BR) br_idxs[n++] = i;
       }
@@ -2895,6 +3041,7 @@ HexStatus build_arm64_ssa(
           }
         }
         uint32_t hint_cnt = 0u;
+        sw_capture_count = 0u;
         if (opts.switch_hints && opts.switch_hint_count > 0u) {
           hex::mem_copy(combined, opts.switch_hints, opts.switch_hint_count * sizeof(SsaSwitchHint));
           hint_cnt = opts.switch_hint_count;
@@ -2912,7 +3059,11 @@ HexStatus build_arm64_ssa(
             continue;
           }
           SsaSwitchHint rec{};
-          if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec)) {
+          uint32_t sel_cap_idx = UINT32_MAX;
+          if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec, &sel_cap_idx)) {
+            if (sel_cap_idx != UINT32_MAX && sw_capture_count < br_count) {
+              sw_captures[sw_capture_count++] = SwitchSelCapture{sel_cap_idx, i, rec.selector_reg, rec.selector_width, kNoVal};
+            }
             combined[hint_cnt++] = rec;
             eff_opts.switch_hints = combined;
             eff_opts.switch_hint_count = hint_cnt;
@@ -4566,6 +4717,14 @@ HexStatus build_arm64_ssa(
               const uint32_t res = add_inst(*out, ld);
               if (res == kNoVal) return HEX_ERR_OOM;
 
+              if (sw_capture_count > 0u && !is_vec) {
+                for (uint32_t c = 0u; c < sw_capture_count; ++c) {
+                  if (sw_captures[c].ld_idx == i) {
+                    sw_captures[c].captured_val = read_gp(b, sw_captures[c].sel_reg, sw_captures[c].sel_width, d.pc, false);
+                    if (sw_captures[c].captured_val == kNoVal) return HEX_ERR_OOM;
+                  }
+                }
+              }
               if (wb_base != kNoVal) {
                 if (d.rn == 31u) {
                   out->insts[wb_base].reg_class = REG_CLASS_SP;
@@ -4798,8 +4957,19 @@ HexStatus build_arm64_ssa(
               const SsaSwitchHint* sh = find_switch_hint(eff_opts, i);
               const uint8_t sel_r = (sh && sh->selector_reg < 31u) ? sh->selector_reg : d.rn;
               const uint8_t sel_w = (sh && sh->selector_reg < 31u && sh->selector_width) ? sh->selector_width : 64u;
-              const uint32_t tgt = read_gp(b, sel_r, sel_w, d.pc, false);
-              if (tgt == kNoVal) return HEX_ERR_OOM;
+              uint32_t tgt = kNoVal;
+              if (sh && sh->target_idxs && sh->target_count > 0u && sw_capture_count > 0u) {
+                for (uint32_t c = 0u; c < sw_capture_count; ++c) {
+                  if (sw_captures[c].br_idx == i && sw_captures[c].captured_val != kNoVal) {
+                    tgt = sw_captures[c].captured_val;
+                    break;
+                  }
+                }
+              }
+              if (tgt == kNoVal) {
+                tgt = read_gp(b, sel_r, sel_w, d.pc, false);
+                if (tgt == kNoVal) return HEX_ERR_OOM;
+              }
               if (sh && sh->target_idxs && sh->target_count > 0u) {
                 if (sh->target_count > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
                 if (out->num_phi_args + sh->target_count > out->phi_arg_cap) return HEX_ERR_OOM;

@@ -730,6 +730,178 @@ static void test_run_got_only_fallback() {
   }
 }
 
+static void test_hoisted_chained_jump_table() {
+  // Exact ARM64 encoders for the hoisted chained-fixup switch pattern:
+  //   Block 0: ADRP x26, kTblPage; ADD x26, x26, #kTblOff; CBZ w0, epilogue
+  //   Block 1: AND w8, w0, #3; LDR x8, [x26, w8, uxtw #3]; BR x8
+  //   Cases 0..3: MOV w0, #k; B epilogue
+  //   Epilogue: LDP x26, x25, [sp], #16; RET
+  auto enc_adrp = [](uint8_t rd, uint64_t pc, uint64_t target) -> uint32_t {
+    const int64_t page_diff = static_cast<int64_t>((target & ~0xFFFULL) - (pc & ~0xFFFULL)) >> 12;
+    const uint32_t immlo = static_cast<uint32_t>(page_diff & 3);
+    const uint32_t immhi = static_cast<uint32_t>((page_diff >> 2) & 0x7FFFF);
+    return 0x90000000u | (immlo << 29) | (immhi << 5) | rd;
+  };
+  auto enc_add_imm64 = [](uint8_t rd, uint8_t rn, uint32_t imm12) -> uint32_t {
+    return 0x91000000u | ((imm12 & 0xFFFu) << 10) | (static_cast<uint32_t>(rn) << 5) | rd;
+  };
+  auto enc_and_imm32_mask = [](uint8_t rd, uint8_t rn, uint32_t imms) -> uint32_t {
+    // 32-bit AND (immediate) with N=0, immr=0 -> contiguous mask of (imms+1) low 1-bits.
+    return 0x12000000u | ((imms & 0x3Fu) << 10) | (static_cast<uint32_t>(rn) << 5) | rd;
+  };
+  auto enc_ldr_x_uxtw3 = [](uint8_t rt, uint8_t rn, uint8_t rm) -> uint32_t {
+    // LDR Xt, [Xn, Wm, uxtw #3]: size=11, option=010 (UXTW), S=1
+    return 0xF8605800u | (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(rn) << 5) | rt;
+  };
+  auto enc_br = [](uint8_t rn) -> uint32_t { return 0xD61F0000u | (static_cast<uint32_t>(rn) << 5); };
+  auto enc_cbz32 = [](uint8_t rt, int32_t imm_insns) -> uint32_t {
+    return 0x34000000u | ((static_cast<uint32_t>(imm_insns) & 0x7FFFFu) << 5) | rt;
+  };
+  auto enc_b = [](int32_t imm_insns) -> uint32_t {
+    return 0x14000000u | (static_cast<uint32_t>(imm_insns) & 0x03FFFFFFu);
+  };
+  auto enc_movz32 = [](uint8_t rd, uint16_t imm) -> uint32_t {
+    return 0x52800000u | (static_cast<uint32_t>(imm) << 5) | rd;
+  };
+  auto enc_ldp_post64 = [](uint8_t rt, uint8_t rt2, uint8_t rn) -> uint32_t {
+    // LDP Xt, Xt2, [Xn], #16
+    return 0xA8C10000u | (static_cast<uint32_t>(rt2) << 10) | (static_cast<uint32_t>(rn) << 5) | rt;
+  };
+
+  constexpr uint64_t kImgBase = 0x100000000ULL;
+  constexpr uint64_t kFnBase = 0x10006a000ULL;
+  constexpr uint64_t kTblAddr = 0x102301008ULL;
+
+  const uint32_t code[16] = {
+      /* 0  */ enc_adrp(26u, kFnBase + 0u, kTblAddr),
+      /* 1  */ enc_add_imm64(26u, 26u, 0x008u),
+      /* 2  */ enc_cbz32(0u, 12),          // -> 14 (epilogue)
+      /* 3  */ enc_and_imm32_mask(8u, 0u, 1u), // imms=1 -> mask 0x3 (4 cases)
+      /* 4  */ enc_ldr_x_uxtw3(8u, 26u, 8u),
+      /* 5  */ enc_br(8u),
+      /* 6  */ enc_movz32(0u, 10u),
+      /* 7  */ enc_b(7),                   // -> 14 (epilogue)
+      /* 8  */ enc_movz32(0u, 20u),
+      /* 9  */ enc_b(5),                   // -> 14
+      /* 10 */ enc_movz32(0u, 30u),
+      /* 11 */ enc_b(3),                   // -> 14
+      /* 12 */ enc_movz32(0u, 40u),
+      /* 13 */ enc_b(1),                   // -> 14
+      /* 14 */ enc_ldp_post64(26u, 25u, 31u),
+      /* 15 */ 0xD65F03C0u,                // RET
+  };
+
+  struct TableCtx {
+    uint64_t base;
+    uint64_t entries[4];
+  };
+  auto read_tbl = [](void* user, uint64_t addr, uint32_t size, uint8_t* out) -> bool {
+    const auto* ctx = static_cast<const TableCtx*>(user);
+    if (addr < ctx->base || addr + size > ctx->base + sizeof(ctx->entries)) return false;
+    std::memcpy(out, reinterpret_cast<const uint8_t*>(ctx->entries) + (addr - ctx->base), size);
+    return true;
+  };
+
+  auto make_chained = [&](uint64_t target_va, uint64_t next_stride) -> uint64_t {
+    return (next_stride << 51) | (target_va - kImgBase);
+  };
+
+  auto run_ssa = [&](const uint32_t* words, uint32_t count, const TableCtx& ctx, SsaFunction* out_fn) {
+    static uint8_t arena_buf[512 * 1024];
+    static hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaBuildOptions opts{};
+    opts.read_mem = read_tbl;
+    opts.read_mem_user = const_cast<TableCtx*>(&ctx);
+    const HexStatus err = build_arm64_ssa(arena, words, count, kFnBase, &opts, out_fn);
+    CHECK(err == HEX_OK);
+  };
+
+  auto find_br_term_op = [](const SsaFunction& fn, uint32_t br_idx) -> int {
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (fn.blk_end[b] > fn.blk_start[b] && fn.blk_end[b] - 1u == br_idx) {
+        return static_cast<int>(fn.terms[b].op);
+      }
+    }
+    return -1;
+  };
+
+  // Positive: all 4 Mach-O chained-fixup rebase entries inside [kFnBase, kFnBase+64).
+  {
+    TableCtx ctx{
+        kTblAddr,
+        {
+            make_chained(kFnBase + 6u * 4u, 2u),
+            make_chained(kFnBase + 8u * 4u, 2u),
+            make_chained(kFnBase + 10u * 4u, 2u),
+            make_chained(kFnBase + 12u * 4u, 0u),
+        },
+    };
+    SsaFunction fn{};
+    run_ssa(code, 16u, ctx, &fn);
+    CHECK(find_br_term_op(fn, 5u) == static_cast<int>(TERM_SWITCH));
+    bool found_sw = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].op == OP_SWITCH) {
+        found_sw = true;
+        CHECK(fn.insts[i].phi_cnt == 4u);
+      }
+    }
+    CHECK(found_sw);
+  }
+
+  // Negative 1: one entry points outside [kFnBase, kFnEnd) -> fail closed.
+  {
+    TableCtx ctx{
+        kTblAddr,
+        {
+            make_chained(kFnBase + 6u * 4u, 2u),
+            make_chained(kFnBase + 8u * 4u, 2u),
+            make_chained(kFnBase + 16u * 4u, 2u),  // out of bounds!
+            make_chained(kFnBase + 12u * 4u, 0u),
+        },
+    };
+    SsaFunction fn{};
+    run_ssa(code, 16u, ctx, &fn);
+    CHECK(find_br_term_op(fn, 5u) == static_cast<int>(TERM_TAILCALL));
+  }
+
+  // Negative 2: bind bit (bit 63 = 1) in chained-fixup entry -> fail closed.
+  {
+    TableCtx ctx{
+        kTblAddr,
+        {
+            make_chained(kFnBase + 6u * 4u, 2u),
+            make_chained(kFnBase + 8u * 4u, 2u),
+            (1ULL << 63) | make_chained(kFnBase + 10u * 4u, 2u),
+            make_chained(kFnBase + 12u * 4u, 0u),
+        },
+    };
+    SsaFunction fn{};
+    run_ssa(code, 16u, ctx, &fn);
+    CHECK(find_br_term_op(fn, 5u) == static_cast<int>(TERM_TAILCALL));
+  }
+
+  // Negative 3: hoisted base x26 clobbered in a reachable non-epilogue block -> fail closed.
+  {
+    uint32_t bad_code[16];
+    std::memcpy(bad_code, code, sizeof(code));
+    bad_code[3] = enc_movz32(26u, 0x1234u);  // clobber x26 before LDR!
+    TableCtx ctx{
+        kTblAddr,
+        {
+            make_chained(kFnBase + 6u * 4u, 2u),
+            make_chained(kFnBase + 8u * 4u, 2u),
+            make_chained(kFnBase + 10u * 4u, 2u),
+            make_chained(kFnBase + 12u * 4u, 0u),
+        },
+    };
+    SsaFunction fn{};
+    run_ssa(bad_code, 16u, ctx, &fn);
+    CHECK(find_br_term_op(fn, 5u) == static_cast<int>(TERM_TAILCALL));
+  }
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -740,6 +912,7 @@ int main() {
   test_indirect_tailcall_excludes_target_reg_from_args();
   test_got_chkstk_darwin_blr();
   test_run_got_only_fallback();
+  test_hoisted_chained_jump_table();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }
