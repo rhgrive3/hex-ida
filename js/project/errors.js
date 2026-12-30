@@ -73,6 +73,10 @@ const MESSAGES = {
     ja: 'プロジェクトファイルの形式が不正なため読み込めませんでした。正しい .hexproj ファイルか確認してください。',
     en: 'The project file format is invalid and could not be loaded.',
   },
+  HEX_PROJECT_INVALID_SECTION: {
+    ja: 'プロジェクトファイルの一部の項目の形式が不正です。正しい .hexproj ファイルを書き出し直してください。',
+    en: 'A section of the project file is malformed. Export a valid .hexproj file and try again.',
+  },
   'resource-limit': {
     ja: 'プロジェクトファイルのデータ量が安全上限を超えているため読み込めませんでした。不要なデータを削除して再試行してください。',
     en: 'The project file exceeds safety resource limits and could not be loaded.',
@@ -156,6 +160,10 @@ const MESSAGES = {
   HEX_WORKSPACE_STALE: {
     ja: '別のファイルまたはスライスへ切り替わったため、処理を取り消しました。もう一度お試しください。',
     en: 'The operation was cancelled because the active file or slice changed. Please try again.',
+  },
+  'open-file-first': {
+    ja: 'ファイルが開かれていません。先にバイナリを開いてください。',
+    en: 'No file is open. Open a binary file first.',
   },
   'project-unbound': {
     ja: 'ファイルが開かれていないため、プロジェクト操作を実行できません。先にバイナリを開いてください。',
