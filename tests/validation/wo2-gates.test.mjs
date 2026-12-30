@@ -83,12 +83,11 @@ test('G-STRENGTH: rejects assertion drops without MIGRATED-FROM and allows migra
   assert.equal(failRes.regressions.length, 1);
 
   const destination = [10, 20, 30, 40].map(n => `assert.ok(value${n}); // MIGRATED-FROM: tests/foo.test.mjs:${n}`);
-  const diff = [
-    'diff --git a/tests/bar.test.mjs b/tests/bar.test.mjs',
-    '--- /dev/null', '+++ b/tests/bar.test.mjs', '@@ -0,0 +1,4 @@',
-    ...destination.map(line => '+' + line),
-  ].join('\n');
-  const credits = collectMigratedCreditsFromDiff(diff, () => ({ before: '', after: destination.join('\n') }));
+  const diff = 'D\0tests/foo.test.mjs\0A\0tests/bar.test.mjs\0';
+  const source = Array.from({ length: 40 }, (_, i) => (i + 1) % 10 ? '' : 'assert.ok(value' + (i + 1) + ');');
+  const credits = collectMigratedCreditsFromDiff(diff, file => file === 'tests/foo.test.mjs'
+    ? { before: source.join('\n'), after: '', patch: '@@ -1,40 +0,0 @@' }
+    : { before: '', after: destination.join('\n'), patch: '@@ -0,0 +1,4 @@' });
   assert.equal(credits.get('tests/foo.test.mjs'), 4);
   const passRes = checkAssertStrength({ baseline, current: dropped, migratedCredits: credits });
   assert.equal(passRes.ok, true);
@@ -1170,6 +1169,9 @@ function gateRepo(t) {
     return res.stdout.trim();
   };
   git('init', '-q');
+  // The copied strength CLI parses migration calls with the installed compiler.
+  fs.appendFileSync(path.join(cwd, '.git/info/exclude'), '\n/node_modules\n');
+  fs.symlinkSync(path.resolve('node_modules'), path.join(cwd, 'node_modules'), 'junction');
   const put = (file, value) => {
     fs.mkdirSync(path.join(cwd, path.dirname(file)), { recursive: true });
     fs.writeFileSync(path.join(cwd, file), typeof value === 'string' ? value : JSON.stringify(value));
@@ -1365,5 +1367,78 @@ test('REG-PR-CRISS-CROSS rejects competing merge bases but accepts a unique ance
     assert.match(conflict.stderr, /exactly one merge base/);
     const valid = gate(name, '--base', a);
     assert.equal(valid.status, 0, valid.stderr);
+  }
+});
+
+test('REG-STRENGTH-SOURCE only removed source calls can be spent, once per span', t => {
+  const { source, destination, put, commit, gate } = strengthRepo(t, 3);
+  put(source, 'assert.ok(a0);\nassert.ok(a1);\nassert.ok(a2);\n// comment');
+  put('tools/validation/assert-strength-baseline.json', { files: {
+    [source]: { assertions: 3, weakenings: 0 }, [destination]: { assertions: 1, weakenings: 0 },
+  } });
+  const base = commit('three source calls');
+  put(source, 'assert.ok(a2);');
+  const attempt = line => {
+    put(destination, 'assert.ok(b);\nassert.ok(a0); // MIGRATED-FROM: ' + source + ':1\n' +
+      'assert.ok(a1); // MIGRATED-FROM: ' + source + ':' + line);
+    commit('marker ' + line);
+    return gate('assert-strength', '--base', base);
+  };
+  for (const line of [999, 4, 3, 1]) {
+    const invalid = attempt(line);
+    assert.equal(invalid.status, 1, 'accepted line ' + line);
+    assert.match(invalid.stderr, /MIGRATED-FROM credits: 1/);
+  }
+  const valid = attempt(2);
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test('REG-STRENGTH-CALL declarations and retained assertions cannot earn migration credits', t => {
+  const { source, destination, put, commit, gate, base } = strengthRepo(t);
+  const marker = ' // MIGRATED-FROM: ' + source + ':1';
+  const attempt = code => {
+    put(destination, code);
+    commit('candidate destination');
+    return gate('assert-strength', '--base', base);
+  };
+  for (const code of [
+    'assert.ok(b);\nfunction assert() {}' + marker,
+    'assert.ok(b);' + marker + '\nassert.ok(c);',
+    'assert.ok(c);\nassert.ok ( b );' + marker,
+    'assert.ok(b);\nclass Fake { assert() {} }' + marker,
+  ]) {
+    const invalid = attempt(code);
+    assert.equal(invalid.status, 1, code);
+    assert.match(invalid.stderr, /MIGRATED-FROM credits: 0/);
+  }
+  const valid = attempt('assert.ok(b);\nassert.ok(a0);' + marker);
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test('REG-STRENGTH-PATH handles quoted Git paths and multiline assertion calls', t => {
+  const { source, destination, put, commit, gate, base, git } = strengthRepo(t);
+  git('config', 'core.quotePath', 'true');
+  const marker = '// MIGRATED-FROM: ' + source + ':1';
+  const japanese = 'tests/日本語.test.mjs';
+  for (const [file, code] of [[japanese, 'assert.ok(a0);'], [destination, 'assert.ok\n(a0);'], [japanese, 'assert.ok\n(a0);']]) {
+    put(japanese, '');
+    put(destination, 'assert.ok(b);');
+    put(file, (file === destination ? 'assert.ok(b);\n' : '') + marker + '\n' + code);
+    commit('real moved call');
+    const result = gate('assert-strength', '--base', base);
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test('REG-STRENGTH-SOURCE deleted calls cannot be claimed twice across destination files', t => {
+  const { cwd, source, destination, put, commit, gate, base } = strengthRepo(t, 2);
+  fs.unlinkSync(path.join(cwd, source));
+  put(destination, 'assert.ok(b);\nassert.ok(a0); // MIGRATED-FROM: ' + source + ':1');
+  for (const line of [1, 2]) {
+    put('tests/second.test.mjs', 'assert.ok(a1); // MIGRATED-FROM: ' + source + ':' + line);
+    commit('second destination ' + line);
+    const result = gate('assert-strength', '--base', base);
+    assert.equal(result.status, line === 1 ? 1 : 0, result.stderr);
+    if (line === 1) assert.match(result.stderr, /deleted with 2 assertions .*credits: 1/);
   }
 });

@@ -9,6 +9,8 @@
  * markers on or directly above added assertions in another test file.
  * Increases in skip/weakening patterns always fail.
  */
+import { API } from 'typescript/sync';
+import { SyntaxKind as K } from 'typescript/ast';
 import { prComparison } from './pr-merge-base.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,7 +22,7 @@ const BASELINE_REL = 'tools/validation/assert-strength-baseline.json';
 const JS_ASSERT_RE = /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|t\.assert(?:\.[A-Za-z_$][\w$]*)?)\s*\(/g;
 const CPP_ASSERT_RE = /\b(?:CHECK|REQUIRE|EXPECT_[A-Z0-9_]+|ASSERT_[A-Z0-9_]+)\s*\(/g;
 const WEAKEN_RE = /(?:\b(?:test|it|describe|t)\.(?:skip|todo)\s*\(|[{,]\s*(?:skip|todo)\s*:\s*(?:true\b|['"`][^'"`]+['"`])|\bif\s*\(\s*false\s*\)|\|\|\s*true\b)/g;
-const MIGRATED_FROM_RE = /\bMIGRATED-FROM:\s*([^\s:]+):[1-9]\d*\b/g;
+const MIGRATED_FROM_RE = /\bMIGRATED-FROM:\s*([^\s:]+):([1-9]\d*)\b/g;
 
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -183,73 +185,147 @@ export function collectStrengthMap(repoRoot = DEFAULT_ROOT) {
   return sorted;
 }
 
-// REG-STRENGTH-DEST (tests/validation/wo2-gates.test.mjs): the diff
-// supplies added line numbers, not executable code. A lone marker in
-// tests/a.test.mjs, a fixture string, or a README cannot repay a lost check.
-function migrationDestinations(diffText) {
-  const files = [];
-  let entry, nextLine, created;
-  for (const line of diffText.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      entry = null;
-      nextLine = 0;
-      created = false;
-    } else if (!entry && line === '--- /dev/null') {
-      created = true;
-    } else if (!entry && line.startsWith('+++ b/')) {
-      entry = { file: line.slice(6).split('\t')[0], created, added: new Set(), marked: false };
-      files.push(entry);
-    } else if (entry && line.startsWith('@@ ')) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      nextLine = Number(hunk?.[1] ?? 0);
-    } else if (entry && nextLine && line.startsWith('+')) {
-      entry.added.add(nextLine++);
-      if (line.includes('MIGRATED-FROM:')) entry.marked = true;
-    } else if (nextLine && line.startsWith(' ')) {
-      nextLine++;
+// REG-STRENGTH-CALL / REG-STRENGTH-PATH (tests/validation/wo2-gates.test.mjs):
+// function assert() {} earns no credit. assert.ok\n(a) is one call with a
+// two-line span. Keep the established baseline metric separate from migration evidence.
+function assertionSpans(api, file, text) {
+  const calls = [];
+  if (!text) return calls;
+  if (file.endsWith('.cpp')) {
+    // Native tests use assertion macros. Balance their arguments on masked
+    // code so comments, strings and nested calls cannot terminate a span.
+    const code = stripComments(text, { allowRegex: false, maskLiterals: true });
+    for (const match of code.matchAll(CPP_ASSERT_RE)) {
+      if (/^\s*#/.test(code.slice(code.lastIndexOf('\n', match.index) + 1, match.index))) continue;
+      let end = match.index + match[0].length, depth = 1;
+      while (depth && end < code.length) {
+        if (code[end] === '(') depth++;
+        if (code[end++] === ')') depth--;
+      }
+      if (depth || /^\s*\{/.test(code.slice(end))) continue;
+      const start = code.slice(0, match.index).split('\n').length;
+      const body = code.slice(match.index, end);
+      calls.push({ start, end: start + body.split('\n').length - 1, key: body.replace(/\s/g, '') });
     }
+    return calls;
   }
-  return files.filter(entry => entry.marked);
+  const lease = api.createSourceFile(file, text);
+  try {
+    const source = lease.sourceFile;
+    const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1;
+    function visit(node) {
+      if (node.kind === K.CallExpression) {
+        const name = node.expression.getText().replace(/\s/g, '');
+        if (/^(?:(?:t\.)?assert(?:\.[A-Za-z_$][\w$]*)?|expect)$/.test(name)) {
+          calls.push({
+            start: line(node.getStart()), end: line(node.end - 1),
+            key: stripComments(node.getText()).replace(/\s/g, ''),
+          });
+        }
+      }
+      node.forEachChild(visit);
+    }
+    visit(source);
+  } finally {
+    lease.dispose();
+  }
+  return calls;
 }
 
+function changedLines(patch) {
+  const removed = new Set(), added = new Set();
+  for (const h of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    for (let i = 0; i < Number(h[2] ?? 1); i++) removed.add(Number(h[1]) + i);
+    for (let i = 0; i < Number(h[4] ?? 1); i++) added.add(Number(h[3]) + i);
+  }
+  return { removed, added };
+}
+
+// REG-STRENGTH-CALL (tests/validation/wo2-gates.test.mjs): annotating
+// assert.ok(b) while adding unrelated assert.ok(c) must not spend b.
+// Cancel surviving calls, including moved/reformatted ones, as a multiset.
+function unmatched(calls, other, changed) {
+  const counts = new Map();
+  for (const { key } of other) counts.set(key, (counts.get(key) ?? 0) + 1);
+  const candidates = [];
+  for (const call of calls) {
+    if (changed.has(call.start)) candidates.push(call);
+    else counts.set(call.key, (counts.get(call.key) ?? 0) - 1);
+  }
+  return candidates.filter(({ key }) => {
+    if (!(counts.get(key) > 0)) return true;
+    counts.set(key, counts.get(key) - 1);
+    return false;
+  });
+}
+
+// REG-STRENGTH-PATH (tests/validation/wo2-gates.test.mjs): Git quotes
+// tests/日本語.test.mjs in patch headers. Only --name-status -z supplies
+// raw names. --no-renames represents a move as deletion plus addition.
 export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
-  const credits = new Map();
-  for (const { file, created, added } of migrationDestinations(diffText)) {
-    const texts = readScannedTest(file, created);
-    if (!texts) continue;
-    const cpp = file.endsWith('.cpp');
-    const pattern = cpp ? CPP_ASSERT_RE : JS_ASSERT_RE;
-    const options = { allowRegex: !cpp, maskLiterals: true };
-    const markers = [];
-    const code = stripComments(texts.after, {
-      ...options,
-      onComment(comment, offset) {
-        if (comment.includes('\n') || !comment.includes('MIGRATED-FROM:')) return;
-        const line = texts.after.slice(0, offset).split('\n').length;
-        if (!added.has(line)) return;
-        for (const match of comment.matchAll(MIGRATED_FROM_RE)) {
-          const source = match[1].replace(/^\.\//, '');
-          if (source !== file) markers.push({ source, line });
-        }
-      },
-    });
-    // REG-STRENGTH-UNIQUE (tests/validation/wo2-gates.test.mjs): a marker
-    // above and another beside one assertion earn at most one credit. Also
-    // cap by net additions so annotating an existing check earns nothing.
-    const lines = code.split('\n');
-    const available = new Map();
-    for (const line of added) available.set(line, lines[line - 1]?.match(pattern)?.length ?? 0);
-    const prior = stripComments(texts.before, options).match(pattern)?.length ?? 0;
-    let remaining = (code.match(pattern)?.length ?? 0) - prior;
-    for (const { source, line } of markers) {
-      if (remaining <= 0) break;
-      const target = lines[line - 1]?.trim() ? line : line + 1;
-      const count = available.get(target);
-      if (!count) continue;
-      available.set(target, count - 1);
-      credits.set(source, (credits.get(source) ?? 0) + 1);
-      remaining--;
+  const fields = diffText.split('\0');
+  const changes = new Map();
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const file = fields[i + 1];
+    if (/^tests\/.+\.m?js$|^cpp\/tests\/.+_native\.cpp$/s.test(file)) changes.set(file, fields[i]);
+  }
+  const credits = new Map(), cache = new Map();
+  let api;
+  function evidence(file) {
+    if (cache.has(file)) return cache.get(file);
+    const status = changes.get(file);
+    if (!status) return;
+    const { before, after, patch } = readScannedTest(file, status);
+    const { removed, added } = changedLines(patch);
+    api ??= new API();
+    const oldCalls = assertionSpans(api, file, before);
+    const newCalls = assertionSpans(api, file, after);
+    const data = {
+      added, after, remaining: newCalls.length - oldCalls.length,
+      lost: unmatched(oldCalls, newCalls, removed),
+      gained: unmatched(newCalls, oldCalls, added),
+    };
+    cache.set(file, data);
+    return data;
+  }
+  try {
+    for (const [file, status] of changes) {
+      if (status === 'D') continue;
+      const after = readScannedTest(file, status).after;
+      if (!after?.includes('MIGRATED-FROM:')) continue;
+      const dest = evidence(file);
+      const markers = [];
+      const code = stripComments(after, {
+        allowRegex: !file.endsWith('.cpp'), maskLiterals: true,
+        onComment(comment, offset) {
+          if (comment.includes('\n') || !comment.includes('MIGRATED-FROM:')) return;
+          const line = after.slice(0, offset).split('\n').length;
+          if (!dest.added.has(line)) return;
+          for (const match of comment.matchAll(MIGRATED_FROM_RE)) {
+            markers.push({ source: match[1].replace(/^\.\//, ''), from: Number(match[2]), line });
+          }
+        },
+      }).split('\n');
+      for (const { source, from, line } of markers) {
+        // REG-STRENGTH-DEST / REG-STRENGTH-SOURCE / REG-STRENGTH-UNIQUE
+        // (tests/validation/wo2-gates.test.mjs): a marker naming :999,
+        // a retained call or a second claim on :1 cannot repay a drop.
+        // Consume both spans together, only after both have been verified.
+        if (source === file || dest.remaining <= 0) continue;
+        const lost = evidence(source)?.lost;
+        const old = lost?.findIndex(call => call.start === from);
+        if (old == null || old < 0) continue;
+        const next = dest.gained.findIndex(call => code[line - 1].trim()
+          ? call.start <= line && line <= call.end : call.start === line + 1);
+        if (next < 0) continue;
+        lost.splice(old, 1);
+        dest.gained.splice(next, 1);
+        dest.remaining--;
+        credits.set(source, (credits.get(source) ?? 0) + 1);
+      }
     }
+  } finally {
+    api?.close();
   }
   return credits;
 }
@@ -366,14 +442,14 @@ if (isMain) {
 
   const current = collectStrengthMap(DEFAULT_ROOT);
   if (comparison) {
-    const diff = comparison.diff(['-U0', '--no-renames', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'], ['tests/', 'cpp/tests/']);
-    credits = collectMigratedCreditsFromDiff(diff, (file, created) => {
-      if (!Object.hasOwn(current, file)) return null;
-      return {
-        before: created ? '' : comparison.originalText(file),
-        after: fs.readFileSync(path.join(DEFAULT_ROOT, file), 'utf8'),
-      };
-    });
+    const diff = comparison.diff(['--name-status', '-z', '--no-renames'], ['tests/', 'cpp/tests/']);
+    credits = collectMigratedCreditsFromDiff(diff, (file, status) => ({
+      get before() { return status === 'A' ? '' : comparison.originalText(file); },
+      get after() { return Object.hasOwn(current, file) ? fs.readFileSync(path.join(DEFAULT_ROOT, file), 'utf8') : ''; },
+      get patch() {
+        return comparison.diff(['-U0', '--inter-hunk-context=0', '--no-renames', '--no-color'], [':(literal)' + file]);
+      },
+    }));
   }
   const check = baseline => checkAssertStrength({ baseline, current, migratedCredits: credits });
   const results = [check(null)];

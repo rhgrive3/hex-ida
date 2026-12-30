@@ -314,3 +314,83 @@ test('REG-WASM-FIELD private fields use initializer and write evidence within th
   ].join('\n'));
   assert.deepEqual(scanWasmMemoryGrow(dir).violations.map(v => v.line), [2, 3, 5, 6, 7]);
 });
+
+function growthCases(t, cases) {
+  const dir = temp(t);
+  fs.mkdirSync(path.join(dir, 'js'));
+  const lines = cases.map(([, code], i) => 'function probe' + i + '(){' + code + '}');
+  fs.writeFileSync(path.join(dir, 'js/probes.js'), lines.join('\n'));
+  assert.deepEqual(scanWasmMemoryGrow(dir).violations.map(v => v.line),
+    cases.flatMap(([expected], i) => expected ? [i + 1] : []));
+}
+
+test('REG-WASM-EXCEPT joins possible throws, catch exits and finally overwrites', t => {
+  growthCases(t, [
+    [true, 'let m=ex.memory; try { mightThrow(); m=garden; } catch { m.grow(1); }'],
+    [true, 'let m=garden; try { m=ex.memory; mightThrow(); m=garden; } catch { m.grow(1); }'],
+    [true, 'let m=ex.memory; try { mightThrow(); } catch { m=garden; } m.grow(1);'],
+    [true, 'let m=ex.memory; try { mightThrow(); m=garden; } finally { m.grow(1); }'],
+    [true, 'let m=garden; try { m=ex.memory; return; } finally { m.grow(1); }'],
+    [false, 'let m=ex.memory; try { mightThrow(); } finally { m=garden; } m.grow();'],
+    [false, 'let m=ex.memory; try { m=garden; throw 0; } catch { m.grow(); }'],
+  ]);
+});
+
+test('REG-WASM-LOOP visits updates after the body and iterates reachable back edges', t => {
+  growthCases(t, [
+    [true, 'let m=ex.memory; for(let i=0;i<1;m=garden,i++){m.grow(1);}'],
+    [true, 'let m=garden; for(let i=0;i<2;i++){m.grow(1);m=ex.memory;}'],
+    [true, 'let m=garden, n=garden; while(flag){m.grow(1);m=n;n=ex.memory;continue;}'],
+    [true, 'let m=garden; do { m.grow(1); m=ex.memory; } while(flag);'],
+    [true, 'let m=garden; for(const x in obj){ m.grow(1); m=ex.memory; }'],
+    [true, 'let m=garden; for(const x of list){ m.grow(1); m=ex.memory; }'],
+    [true, 'let m=garden; for(;;){ m=ex.memory; break; } m.grow(1);'],
+    [false, 'let m=ex.memory; do { m=garden; } while(flag); m.grow();'],
+    [false, 'let m=garden; for(;;m=ex.memory){ m.grow(); break; }'],
+  ]);
+});
+
+test('REG-WASM-CAPTURE evaluates captured reads and local writes in the caller state', t => {
+  growthCases(t, [
+    [true, 'function inc(){m.grow(1);} const m=ex.memory; inc();'],
+    [true, 'let m=garden; function set(){m=ex.memory;} set(); m.grow(1);'],
+    [true, 'let m=garden; const set=()=>{m=ex.memory;}; set(); m.grow(1);'],
+    [true, 'let m=garden; function set(){m=ex.memory;} unknown(set); m.grow(1);'],
+    [true, 'let m=garden; function set(){m=ex.memory;} register(set); m=garden; trigger(); m.grow(1);'],
+    [true, 'let m=garden; const inc=()=>m.grow(1); m=ex.memory; register(inc);'],
+    [true, 'let m=garden; function inc(){m.grow(1);} register(inc); m=ex.memory;'],
+    [true, 'function inc(p){ p.grow(1); } inc(ex.memory);'],
+    [false, 'let m=ex.memory; function reset(){m=garden;} reset(); m.grow();'],
+    [false, 'let m=garden; function unused(){m=ex.memory;} m.grow();'],
+    [false, 'let m=ex.memory; function inc(){m.grow();} m=garden; inc();'],
+  ]);
+});
+
+test('REG-WASM-PATTERN carries element, default, computed key and private write provenance', t => {
+  growthCases(t, [
+    [true, 'const [m]=[ex.memory]; m.grow(1);'],
+    [true, 'let m=garden; ({m=ex.memory}={}); m.grow(1);'],
+    [true, "const {['grow']: inc}=ex.memory;"],
+    [true, "const {['memory']: m}=ex; m.grow(1);"],
+    [true, 'let m; [m=ex.memory]=[]; m.grow(1);'],
+    [true, 'const {m=ex.memory}={}; m.grow(1);'],
+    [true, 'class Heap{#heap; inc(){this.#heap.grow(1);} constructor(){const pages=ex.memory; this.#heap=pages;}}'],
+    [true, 'const slots=[ex.memory]; const [m]=slots; m.grow(1);'],
+    [false, 'const [m]=[garden,ex.memory]; m.grow();'],
+    [false, "const {['grow']: inc}=garden;"],
+    [false, 'const {m=ex.memory}={m:garden}; m.grow();'],
+  ]);
+});
+
+test('REG-WASM-SWITCH joins only reachable exits and preserves known ordinary fields', t => {
+  growthCases(t, [
+    [false, 'let m=ex.memory; switch(flag){case 1:m=garden;break;default:m=garden;} m.grow();'],
+    [false, 'const garden={grow(){}}; class Yard{#memory=garden;tend(){this.#memory.grow();}}'],
+    [false, 'const garden={grow(){}}; class Yard{#memory; tend(){this.#memory.grow();} constructor(){this.#memory=garden;}}'],
+    [false, 'let m=ex.memory; switch(flag){case 1:break;default:return;} m=garden; m.grow();'],
+    [true, 'let m=ex.memory; switch(flag){case 1:m=garden;break;} m.grow(1);'],
+    [true, 'let m=garden; switch(flag){case 1:m=ex.memory; break; default:m=garden;} m.grow(1);'],
+    [true, 'let m=garden; switch(flag){case 1:m=ex.memory; default:m.grow(1);}'],
+    [true, 'const plant={grow(){}}; class Yard{#memory=plant; set(){this.#memory=ex.memory;} inc(){this.#memory.grow(1);}}'],
+  ]);
+});
