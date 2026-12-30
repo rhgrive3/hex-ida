@@ -368,6 +368,10 @@ function rowStatusText(app, row, total) {
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
 }
 
+/** A table of jumps to imports. `stubs` is the Mach-O section type (js/macho.js); the names cover other readers. */
+const STUB_SECTION = /^(?:__stubs|__objc_stubs|__auth_stubs|__stub_helper|__(?:pic)?symbol_?stub\w*|\.iplt|\.plt(?:\..*)?)$/;
+const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => STUB_SECTION.test(String(n ?? '')));
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -1709,8 +1713,16 @@ export class App {
 
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
-    const regions=this.programRegions();
-    if(!regions.length)return this.store.get('currentRegion') || null;
+    const all=this.programRegions();
+    if(!all.length)return this.store.get('currentRegion') || null;
+    // REG-CODE-REGION-STUBS (tests/ui/code-region-and-jump-latency.test.mjs):
+    // bainary-test-small has more import stubs than functions, so __objc_stubs
+    // won the count below and the file map, call index and AI context were
+    // built for a table of jumps instead of __text.
+    const hasFunctions=(r)=>!this.symbols?.funcs?.length || (typeof this.symbols.functionCountIn==='function' ? this.symbols.functionCountIn(r)
+      : typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0)>0;
+    const code=all.filter(r=>!isStubRegion(r));
+    const regions=code.some(hasFunctions) ? code : all;
     const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
     if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
       let best=null, bestCount=-1;
@@ -5521,9 +5533,12 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n && !isStubRegion(r));
     if (text) return text;
-    const execs = regions.filter((r) => r.exec && r.size > 0n);
+    // REG-CODE-REGION-STUBS: open the file at code, not at a larger stub table.
+    const every = regions.filter((r) => r.exec && r.size > 0n);
+    const code = every.filter((r) => !isStubRegion(r));
+    const execs = code.length ? code : every;
     if (execs.length) {
       let largest = execs[0];
       for (let i = 1; i < execs.length; i++) if (BigInt(execs[i].size) > BigInt(largest.size)) largest = execs[i];
