@@ -123,6 +123,8 @@ struct SsaCallSite {
   bool has_arg_proto() const { return has_proto && !gp_return_only; }
   bool library_proto;                  // from the library table, not a user override
   bool partial;                        // no proto, or some arg/ret value could not be bound
+  bool printf_inputs_unproven;         // ELF printf: evidence does not determine all source arguments.
+  uint16_t printf_string_args;         // Positions proven to be %s by an immutable format at this call.
   hex::decomp::ir::IrCallSiteMaterialization abi;   // valid when has_proto
   uint32_t arg_count;
   uint32_t arg_value_ids[hex::abi::kMaxClassifierArgs];   // SSA value feeding each arg (kNoVal if unbound)

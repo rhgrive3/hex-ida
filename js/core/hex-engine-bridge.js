@@ -9365,12 +9365,64 @@ function installObjcSlots(ex, refs, nullaryOnly = false) {
   return status === HEX_OK || status === HEX_ERR_INVALID_ARG;
 }
 
-function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller) {
+/** @param {{ readonly length: number }} words */
+function snapshotElfProofWords(words) {
+  try {
+    const count = words.length;
+    if (!Number.isInteger(count) || count < 1 || count > 4096) return null;
+    if (ArrayBuffer.isView(words) && words instanceof Uint32Array &&
+        Object.getPrototypeOf(words) === Uint32Array.prototype) {
+      const snapshot = new Uint32Array(words);
+      return snapshot.length === count ? snapshot : null;
+    }
+    if (!Array.isArray(words) && !ArrayBuffer.isView(words)) return null;
+    const snapshot = new Uint32Array(count);
+    for (let index = 0; index < count; index++) {
+      // Reject inherited entries, holes and getters rather than deriving
+      // source evidence from observable coercion or repeated reads.
+      const word = Object.getOwnPropertyDescriptor(words, index)?.value;
+      if (!Number.isInteger(word) || word < 0 || word > 0xffffffff) return null;
+      snapshot[index] = word;
+    }
+    return words.length === count ? snapshot : null;
+  } catch {
+    recordFallback('decompile:elf-proof-words-unavailable');
+    return null;
+  }
+}
+
+function elfPrintfCallImageMatches(words, baseAddr, fileBytes) {
+  if (!(fileBytes instanceof Uint8Array) || fileBytes.length > MAX_DISPLAY_ELF_BYTES ||
+      words.length === 0 || words.length > 4096 || baseAddr < 0n || (baseAddr & 3n) !== 0n) return false;
+  const segs = parseElf64LoadSegments(fileBytes);
+  if (!segs?.length) return false;
+  const end = baseAddr + BigInt(words.length * 4);
+  const matched = segs.filter(seg => seg.vaddr < end && baseAddr < seg.vaddr + seg.memsz);
+  const [seg] = matched;
+  if (matched.length !== 1 || (seg.flags & 7) !== 5 || baseAddr < seg.vaddr ||
+      end > seg.vaddr + seg.filesz || seg.filesz > seg.memsz ||
+      seg.offset + seg.filesz > BigInt(fileBytes.length)) return false;
+  const start = Number(seg.offset + baseAddr - seg.vaddr);
+  const view = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  for (let index = 0; index < words.length; index++) {
+    const word = words[index];
+    // Do not skip sparse positions or let >>> 0 canonicalize a malformed word.
+    if (!Number.isInteger(word) || word < 0 || word > 0xffffffff ||
+        view.getUint32(start + index * 4, true) !== word) return false;
+  }
+  return true;
+}
+
+function verifiedLinkedDwarfCalls(words, baseAddr, fileBytes, evidence, caller, allowGp, allowFp) {
   if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
-  const segs = parseElf64LoadSegments(fileBytes, true);
+  const segs = parseElf64LoadSegments(fileBytes);
   if (!segs?.length) return null;
   const header = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
-  if (header.getUint16(16, true) !== 2 || header.getUint16(18, true) !== 183) return null; // ET_EXEC, EM_AARCH64
+  const format = header.getUint16(16, true);
+  if ((format !== 2 && format !== 3) || header.getUint16(18, true) !== 183) return null;
+  // Existing GP proofs require a static executable. A local direct BL to a
+  // file-backed FP definition in a PIE has the same PC-relative semantics.
+  const staticGp = allowGp && format === 2 && parseElf64LoadSegments(fileBytes, true)?.length;
   const elf = parseElf64SectionsAndSyms(fileBytes);
   if (!elf) return null;
 
@@ -9400,7 +9452,11 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   for (const { i, target } of directArm64Targets(words, baseAddr)) {
     if (byTarget.has(target) || !Object.hasOwn(evidence, target.toString())) continue;
     const p = evidence[target.toString()];
-    if (p?.abi === 'int-const-char-pointer') {
+    const scalarFp = p?.abi === 'scalar-float' || p?.abi === 'scalar-double';
+    if (scalarFp) {
+      if (!allowFp || (words[i] >>> 26) !== 0b100101 || tails.has(target)) continue;
+    } else if (!staticGp) continue;
+    else if (p?.abi === 'int-const-char-pointer') {
       if (p.argCount !== 1 || (tails.has(target) && !signedCaller)) continue;
     } else if (p?.abi != null || (words[i] >>> 26) !== 0b100101 || tails.has(target)) continue;
     if (!p || !Number.isInteger(p.argCount) || p.argCount < 1 || p.argCount > 8 ||
@@ -9453,10 +9509,19 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
     return noteFallback('decompile', 'empty_words');
   }
 
+  // REG-MCP-ELF-PRINTF-TAIL: source identity and the actual instructions
+  // passed to WASM must name the same canonical snapshot, even when an input
+  // callback changes the caller's array while resolving a symbol.
+  const elfProofWords = !globalDataDisplay && allowLinkedStorageDisplay === true &&
+    fileBytes instanceof Uint8Array && fileBytes.length >= 64 && fileBytes.length <= MAX_DISPLAY_ELF_BYTES &&
+    fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46
+    ? snapshotElfProofWords(words) : null;
+  if (elfProofWords) words = elfProofWords;
+
   // #10016 review 4927999941: readBytes may grow WASM memory while
   // fetching the first BL target. Keep the caller for both scans, even
   // when its source view was allocated in the same scratch arena.
-  if (ArrayBuffer.isView(words) && words.buffer === ex.memory.buffer) {
+  if (!elfProofWords && ArrayBuffer.isView(words) && words.buffer === ex.memory.buffer) {
     words = Uint32Array.from(words);
   }
   const count = words.length >>> 0;
@@ -9482,9 +9547,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       || rawProtoCc === 'swiftasynccc'
       || rawProtoCc === 'swift-arm64'
       || rawProtoCc === 'darwin-swift-arm64';
-    const provenDwarfCalls = allowLinkedStorageDisplay === true && dwarfLinkedGpCalls &&
+    const provenDwarfCalls = (allowLinkedStorageDisplay || globalDataDisplay) && dwarfLinkedGpCalls &&
       !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
-      ? verifiedLinkedDwarfGpCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls, functionPrototype) : null;
+      ? verifiedLinkedDwarfCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls, functionPrototype,
+        allowLinkedStorageDisplay, globalDataDisplay) : null;
     // Section classification and readBytes may reset engine scratch. Copy
     // bounded callee prefixes before allocating any caller data (#10016).
     const leafBodies = new Map();
@@ -9660,6 +9726,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       if (!name) return noteFallback('decompile', 'oom');
 
       if (renamed) installRodata();
+      let verifiedPrintfImport = false;
       if (directCalls.size) {
         let bodyPtr = 0;
         let verifiedImports = null;
@@ -9682,7 +9749,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               // the import. A user or stale symbol name alone cannot do that.
               if (!/^(?:lgammaf_r|[jy][01]f|malloc|calloc|aligned_alloc|realloc|free|strlen|puts|printf|strcmp|strncmp|memcmp|memcpy|memmove|memset|strcpy|strncpy)$/.test(baseSym)) return false;
               verifiedImports ??= verifiedElfPltImports(fileBytes);
-              return verifiedImports.get(target) === baseSym;
+              const verified = verifiedImports.get(target) === baseSym;
+              if (verified && baseSym === 'printf') verifiedPrintfImport = true;
+              return verified;
             });
             if (!infer) continue;
             // REG-OBJC-MULTI-CLASS: WASM proved one site per admitted target.
@@ -9712,6 +9781,18 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
           // cannot prove W0. Supply PK_PTR and RET_INT from the verified
           // static definition before trying either inference path.
           const declared = !userNamed && provenDwarfCalls?.get(target);
+          if ((declared?.abi === 'scalar-float' || declared?.abi === 'scalar-double') && declared.name === baseSym) {
+            const kinds = allocEngineScratch(ex, declared.argCount);
+            if (kinds) {
+              const isDouble = declared.abi === 'scalar-double';
+              new Uint8Array(ex.memory.buffer, kinds, declared.argCount).fill(isDouble ? 5 : 6); // PK_DOUBLE/FLOAT
+              if (ex.hex_engine_user_ctx_add_call_proto(target, declared.argCount, isDouble ? 6 : 7, 0,
+                  kinds, declared.argCount) === HEX_OK) {
+                userCtxState.dirty = true;
+                continue;
+              }
+            }
+          }
           if (declared?.abi === 'int-const-char-pointer' && declared.name === baseSym &&
               (!declared.signedTail || (!userCtxState.active && functionPrototype?.name === rawName))) {
             const kind = allocEngineScratch(ex, 1);
@@ -9831,7 +9912,14 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
       // mapping, object and relocation evidence. Older engines keep addresses.
       let imagePtr = 0;
-      if (displayGlobals && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'
+      // REG-MCP-ELF-PRINTF-TAIL: linked-storage display otherwise has no
+      // file bytes for the native immutable-format proof. Borrow the same
+      // small image only for a verified import and the exact file-backed
+      // caller; do not turn on global folding or change Raw/Recompile.
+      const linkedPrintfEvidence = !displayGlobals && elfProofWords &&
+        verifiedPrintfImport && !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall &&
+        elfPrintfCallImageMatches(elfProofWords, BigInt(baseAddr), fileBytes);
+      if ((displayGlobals || linkedPrintfEvidence) && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'
           && fileBytes instanceof Uint8Array && fileBytes.length <= MAX_DISPLAY_ELF_BYTES
           && fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46) {
         imagePtr = allocEngineScratch(ex, fileBytes.length);
