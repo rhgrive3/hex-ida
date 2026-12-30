@@ -1184,7 +1184,7 @@ function resolveResidentBytes(image) {
   return null;
 }
 
-export function analysisFromBinaryImage(image, { dwarfSections = null, companions = [] } = {}) {
+export function analysisFromBinaryImage(image, { dwarfSections = null, companions = [], goFunctions = null } = {}) {
   if (!image) return emptyAnalysis();
   const entries = new Map();
   const add = (address, name, kind, exported, prov, priority, record) => {
@@ -1232,6 +1232,13 @@ export function analysisFromBinaryImage(image, { dwarfSections = null, companion
           exactFunctionStart:true, functionStartEvidence:'function symbol of the debug file with the same build identity' }));
       }
     }
+  }
+
+  const languageSeeds = [];
+  for (const { address, name } of goFunctions?.functions || []) {
+    add(address, name, 0, false, provenance('go-pclntab', 0.97), 4, null);
+    languageSeeds.push(functionSeed(address, { name, source:'symbol', confidence:0.97, exactFunctionStart:true,
+      functionStartEvidence:'entry of the Go runtime function table' }));
   }
 
   if (hasObjcMetadataSections(image)) {
@@ -1365,7 +1372,7 @@ export function analysisFromBinaryImage(image, { dwarfSections = null, companion
   const seedByAddress = new Map();
   const exactEndByAddress = new Map();
   const conflictingExactEnds = new Set();
-  const seedSnapshots = [...(image.functions || []), ...companionSeeds].map(snapshotFunctionSeed);
+  const seedSnapshots = [...(image.functions || []), ...companionSeeds, ...languageSeeds].map(snapshotFunctionSeed);
 
   // Duplicate seeds for one address must merge by evidence quality, not by
   // input order: last-write-wins let a trailing heuristic seed demote exact

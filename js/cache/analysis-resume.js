@@ -65,6 +65,7 @@ function captureSymbols(app) {
     dwarfTypes:sym.dwarfTypes instanceof Map ? Object.fromEntries(sym.dwarfTypes) : {},
     functionDwarfTypes:sym.functionDwarfTypes instanceof Map ? Object.fromEntries(sym.functionDwarfTypes) : {},
     dwarfGlobals:sym.dwarfGlobals instanceof Map ? Object.fromEntries(sym.dwarfGlobals) : {},
+    dwarfEnums:sym.dwarfEnums instanceof Map ? Object.fromEntries(sym.dwarfEnums) : {},
     regions:app?.store?.get?.('regions') || [],
     capped:!!sym.capped,
     symbolTruth:sym.symbolTruth || null,

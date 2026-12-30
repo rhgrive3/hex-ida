@@ -19735,6 +19735,11 @@
       "path": "tests/loader-macho-export-trie.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-go-functions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

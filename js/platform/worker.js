@@ -18,6 +18,7 @@ import { relocatedPointerSlots, undefinedPointerSymbols } from '../binary/elf-re
 import { relocatedPointerAt } from '../binary/relocated-slots.js';
 import { boundedOffset, checkedChunkIndex, chunkLength, exactExternalInteger, regionSize, utf8Len, isExactFunctionSeed } from './worker-validation.js';
 import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
+import { readGoFunctions } from './go-functions.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { machOPointerImport, resolveMachOPointer, scopedPointerProjection } from '../binary/macho-dyld.js';
@@ -828,6 +829,18 @@ async function prefetchDwarfSections(selected, signal) {
   return rows;
 }
 
+async function prefetchGoFunctions(selected, signal) {
+  if (!source) return null;
+  const baseOffset = BigInt(selected?.fileOffset ?? 0);
+  try {
+    return await readGoFunctions(selected, (offset, size) => readFileRange(baseOffset + offset, size, signal));
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    console.warn('[hex-worker] Go function table skipped:', err?.message || err);
+    return null;
+  }
+}
+
 // Debug files accepted for an open image; they go away with it.
 const debugCompanions = new WeakMap();
 
@@ -859,7 +872,8 @@ async function analyzeImage(msg, signal) {
   if (signal.aborted) throw new Error('Analysis cancelled');
   const dwarfSections = await prefetchDwarfSections(selected, signal);
   if (signal.aborted) throw new Error('Analysis cancelled');
-  return analysisFromBinaryImage(selected, { dwarfSections, companions:debugCompanions.get(selected) || [] });
+  const goFunctions = await prefetchGoFunctions(selected, signal);
+  return analysisFromBinaryImage(selected, { dwarfSections, goFunctions, companions:debugCompanions.get(selected) || [] });
 }
 
 function genericFunctionSeeds(autoWasm=false) {
