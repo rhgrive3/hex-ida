@@ -991,13 +991,13 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
 function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, functionStarts }, fullMetadata, budget, symtabs) {
   if (segments.length > 64 || image.sections.length > 1024) return;
   let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
-  const stage = (off, size, reserveReads = 0, batchReads = Infinity) => {
+  const stage = (off, size, reserveReads = 0, batchReads = Infinity, optional = null) => {
     // REG-T3-DEMAND-FIRST (tests/chained-imports-unwind-budget.test.mjs):
     // a queued 64 KiB table counts against this pass even before it is
     // cached. Only inspect chained headers once their bytes are available.
     if (size <= 0n || size > remaining) return false;
     remaining -= size;
-    return r.bytes.prefetchRange(off, size, reserveReads, batchReads);
+    return r.bytes.prefetchRange(off, size, reserveReads, batchReads, optional);
   };
   const link = segments.find(s => s.name === '__LINKEDIT');
   const valid = dc && dc.size >= 28 && dc.offset + dc.size <= r.length;
@@ -1042,13 +1042,13 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
   const unwind = fullMetadata && image.sections.find(s => s.name === '__unwind_info');
   if (unwind) stage(unwind.fileOffset, unwind.fileSize);
   const init = fullMetadata && image.sections.find(s => (s.flags & 0xff) === S_INIT_FUNC_OFFSETS);
-  // REG-MACHO-DENSE-CHAINS / REG-T3-INIT-ORDER (tests/chained-imports-unwind-budget.test.mjs):
-  // bring the 4-byte slot at 0x4100 into the sparse cache before the
-  // 64-page walk. Decode and charge it only after binds and terminators.
-  if (init && init.fileSize >= 4n && init.fileSize <= remaining
-      && !stage(init.fileOffset, init.fileSize)) {
-    r.bytes.subarray(init.fileOffset, init.fileOffset + 4n);
-  }
+  // REG-T3-OPTIONAL-INIT (tests/chained-imports-unwind-budget.test.mjs):
+  // at 2,066 records the binds can leave no record for the slot at
+  // 0x4100. Offer its first word after the chain batch, never require it
+  // until parseInitFuncOffsets has charged the corresponding record.
+  const optional = init && init.fileSize >= 4n && init.fileSize <= remaining
+    ? { start:init.fileOffset, end:init.fileOffset + 4n } : null;
+  if (init) stage(init.fileOffset, init.fileSize);
   // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs):
   // coalesce contiguous __DATA_CONST and __DATA pages so the last bind
   // after 64 dense pages needs no second walk. Never bridge a file gap.
@@ -1069,7 +1069,7 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
       run = { offset:seg.fileOffset, size:bytes };
     }
   }
-  if (run) stage(run.offset, run.size);
+  if (run) stage(run.offset, run.size, 0, Infinity, optional);
 }
 
 function validateMappedRange(label, address, size, fileOffset, fileSize, image) {

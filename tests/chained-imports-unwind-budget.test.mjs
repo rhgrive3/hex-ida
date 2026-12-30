@@ -655,3 +655,49 @@ for (const records of [2066,2067]) test('REG-T3-INIT-ORDER: binds and terminator
     assert.equal(image.metadata.machoMetadata.complete, false);
   }
 });
+
+for (const mode of ['rejected','read limit','cache limit']) test('REG-T3-OPTIONAL-INIT: preserve two binds when the unused slot at 0x4100 meets a ' + mode, async () => {
+  const { file, last } = denseChains(1,true);
+  const view = new DataView(file.buffer);
+  const section = 32 + 152 * 2 + 72, slot = Number(last) + 16;
+  view.setBigUint64(section + 32, BASE + BigInt(slot), true);
+  view.setBigUint64(section + 40, 8n, true);
+  view.setUint32(section + 48, slot, true);
+  view.setUint32(section + 64, 0x9, true); // S_MOD_INIT_FUNC_POINTERS
+  view.setBigUint64(slot, BASE + 0x804n, true);
+  view.setUint32(0x804, 0xd65f03c0, true);
+  const pageSize = 0x4000;
+  let probes = 0;
+  const source = { size:BigInt(file.length), read(off,n) {
+    const start = Number(off);
+    if (start <= 0x4100 && start+n > 0x4100) {
+      probes++;
+      if (mode === 'rejected') throw new Error('unused initializer page');
+    }
+    return file.slice(start,start+n);
+  } };
+  const ranges = { pageSize };
+  if (mode === 'read limit') ranges.maxReads = 4;
+  if (mode === 'cache limit') ranges.maxCachedBytes = 4*pageSize + 16;
+  const image = await openBinarySource(source, { metadataLimits:{ records:2066 }, ranges });
+  assert.equal(image.metadata.chainedFixups.bindingSites, 2);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.deepEqual(image.imports.map(i => i.sites.length), [1,1,0]);
+  assert.equal(image.metadata.initializers?.length ?? 0, 0);
+  assert.equal(image.metadata.machoMetadata.complete, false);
+  assert.equal(probes, mode === 'rejected' ? 1 : 0);
+});
+
+test('REG-T3-OPTIONAL-INIT: retry a required initializer on demand after a transient early failure', async () => {
+  const { file } = denseChains(1,true);
+  let attempts = 0;
+  const source = { size:BigInt(file.length), read(off,n) {
+    const start = Number(off);
+    if (start <= 0x4100 && start+n > 0x4100 && ++attempts === 1) throw new Error('transient initializer failure');
+    return file.slice(start,start+n);
+  } };
+  const image = await openBinarySource(source, { ranges:{ pageSize:0x4000 } });
+  assert.equal(attempts, 2);
+  assert.equal(image.metadata.initializers[0].address, BASE + 0x800n);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+});

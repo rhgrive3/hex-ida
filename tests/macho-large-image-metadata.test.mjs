@@ -573,8 +573,9 @@ test('REG-T3-EMPTY-PAGE: a found legacy region starting at EOF projects an uncac
   } finally { backend.dispose(); }
 });
 
-for (const legacy of [false,true]) for (const peerFails of [false,true]) {
-  test('REG-T3-REGION-EPOCH: ' + (legacy ? 'legacy' : 'platform') + ' stale page during ' + (peerFails ? 'peer failure' : 'slice change'), async () => {
+for (const ahead of [true,false]) for (const legacy of [false,true]) for (const peerFails of [false,true]) {
+  const id = ahead ? 'REG-T3-REGION-EPOCH' : 'REG-T3-DIRECT-REGION';
+  test(id + ': ' + (legacy ? 'legacy' : 'platform') + ' stale page during ' + (peerFails ? 'peer failure' : 'slice change'), async () => {
     const { Backend } = await import('../js/backend.js');
     const { machoBytes } = await import('./helpers/performance-worker.mjs');
     const file = universal(...[92,91].map(value => machoBytes(new Uint8Array(65536).fill(value))));
@@ -588,7 +589,7 @@ for (const legacy of [false,true]) for (const peerFails of [false,true]) {
         const { NodeBackend } = await import('./harness.mjs');
         const worker = new NodeBackend();
         registered = (await worker.open(new Blob([file]))).slices[0].regions[0];
-        direct = () => worker.readAt(0n,65536,false);
+        direct = () => worker.readAt(0n,ahead ? 65536 : 256,false);
         register = async regions => {
           const post = globalThis.postMessage, replies = [];
           try {
@@ -598,9 +599,9 @@ for (const legacy of [false,true]) for (const peerFails of [false,true]) {
           } finally { globalThis.postMessage = post; }
         };
       } else {
-        client = await workerClient(new URL('../js/platform/worker.js?region-epoch-' + peerFails, import.meta.url));
+        client = await workerClient(new URL('../js/platform/worker.js?region-epoch-' + ahead + '-' + peerFails, import.meta.url));
         registered = (await client.request({ t:'open', file:{ size:file.length, read:(off,n) => file.slice(Number(off),Number(off)+n) } })).slices[0].regions[0];
-        direct = () => client.request({ t:'readAt', addr:0n, len:65536 });
+        direct = () => client.request({ t:'readAt', addr:0n, len:ahead ? 65536 : 256 });
         register = regions => client.request({ t:'setRegions', regions });
       }
       await register([region(0x18000n)]);
@@ -619,7 +620,7 @@ for (const legacy of [false,true]) for (const peerFails of [false,true]) {
         if (peerFails) { entered.resolve(); await gate.promise; }
         await register(regions);
       };
-      const read = () => backend.readAt(0n,65536,false,{ readAhead:true });
+      const read = () => ahead ? backend.readAt(0n,65536,false,{ readAhead:true }) : backend.readAt(0n,256,false);
       if (peerFails) {
         let settled = false;
         const registration = assert.rejects(backend.registerRegions([region(0x4000n)]), /peer failed/).then(() => { settled = true; });
@@ -667,4 +668,31 @@ test('REG-T3-REGION-EPOCH: reject cached hits and short-block fallbacks across m
     await change;
     assert.deepEqual(results.map(r => r.reason?.name), ['StaleRequestError','StaleRequestError']);
   } finally { held.resolve(block); backend.dispose(); }
+});
+
+test('REG-T3-DIRECT-REGION: direct text reads preserve request ID, cancellation and map ownership', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  try {
+    const requests = [];
+    backend.call = (_, message) => {
+      assert.equal(message.text, true);
+      const request = Promise.withResolvers();
+      requests.push(request);
+      request.promise.requestId = requests.length;
+      request.promise.cancel = () => { request.reject(new Error('cancelled')); return true; };
+      return request.promise;
+    };
+    backend._callTo = async () => ({ ok:true });
+    const read = () => backend.readAt(0n,256,true,{ readAhead:true });
+    const cancelled = read();
+    assert.equal(cancelled.requestId, 1);
+    assert.equal(cancelled.cancel(), true);
+    await assert.rejects(cancelled, /cancelled/);
+    const stale = read();
+    assert.equal(stale.requestId, 2);
+    await backend.registerRegions([]);
+    requests[1].resolve({ found:true, complete:true, text:'old slice' });
+    await assert.rejects(stale, { name:'StaleRequestError' });
+  } finally { backend.dispose(); }
 });

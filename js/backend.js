@@ -2137,29 +2137,25 @@ export class Backend {
   }
   xrefs(params, onProgress) { return this.call('xrefs', params, null, onProgress); }
   readAt(addr, len, text, options = {}) {
+    // REG-T3-DIRECT-REGION / REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
+    // direct 256-byte reads and 64 KiB pages at VA 0 must both reject
+    // byte 91 when a registration remaps 0x18000 to 0x4000 (byte 92).
+    // A peer may still be applying the change after the other fails.
+    if (this._regionMapPending) return carryCancellation(Promise.reject(new StaleRequestError()), null);
+    const regionGen = this._regionMapGen ?? 0;
+    const gen = this.gen;
+    const transportEpoch = this.transportEpoch;
+    const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
+      || regionGen !== (this._regionMapGen ?? 0);
     const priority = options?.priority === 'background' ? 'background' : 'current';
     if (options?.readAhead === true && !text && len === 65536 && addr != null) {
       let at = null;
       try { at = BigInt(addr); } catch { at = null; }
       if (at != null && at >= 0n) {
-        // REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
-        // a delayed page from 0x18000 must reject even for its original
-        // caller after VA 0 moves to 0x4000. Recheck at final delivery,
-        // including cache hits and direct reads for a short block.
-        if (this._regionMapPending) {
-          const pending = /** @type {any} */ (Promise.reject(new StaleRequestError()));
-          pending.cancel = () => {};
-          return pending;
-        }
-        const regionGen = this._regionMapGen ?? 0;
-        const gen = this.gen;
         if (!this._readAtAhead || this._readAtAhead.gen !== gen) {
           this._readAtAhead = { gen, entries: new Map(), inflight: new Map() };
         }
         const cache = this._readAtAhead;
-        const transportEpoch = this.transportEpoch;
-        const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
-          || regionGen !== (this._regionMapGen ?? 0);
         const pageKey = at.toString();
         const cached = cache.entries.get(pageKey);
         if (cached) {
@@ -2259,7 +2255,13 @@ export class Backend {
         return callerPromise;
       }
     }
-    return this.call('readAt', { addr, len, text, priority });
+    // REG-T3-DIRECT-REGION: even a delayed text reply from 0x18000
+    // must reject after the remap. Keep the worker's request ID and cancel.
+    const request = this.call('readAt', { addr, len, text, priority });
+    return carryCancellation(request.then(result => {
+      if (isStale()) throw new StaleRequestError();
+      return result;
+    }), request);
   }
   dataReferencesTo(target, sliceIndex, limit, signal) {
     if (this.formatId !== 'macho' || !this.platformInfo?.normalizedDyldTruth ||

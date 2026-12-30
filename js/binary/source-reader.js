@@ -38,7 +38,7 @@ export class SparseByteBuffer {
     return out;
   }
 
-  /** @type {((start: bigint, length: bigint, reserveReads?: number, batchReads?: number) => boolean) | undefined} */
+  /** @type {((start: bigint, length: bigint, reserveReads?: number, batchReads?: number, optional?: {start: bigint, end: bigint} | null) => boolean) | undefined} */
   prefetchRange;
 
   constructor(size, options = {}) {
@@ -332,19 +332,30 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   // table at 0x10000 must never trigger a reload.
   const queued = [];
   if (options.prefetch !== false && parserOptions?.prefetch !== false) {
-    sparse.prefetchRange = (start, length, reserveReads = 0, batchReads = 0) => {
+    sparse.prefetchRange = (start, length, reserveReads = 0, batchReads = 0, optional = null) => {
       if (cacheBudgetExhausted || evictionCount || length <= 0n || start < 0n
           || start + length > sparse.size || length > BigInt(maxCachedBytes)) return false;
       if (!sparse.missingSpans(start, start + length).length) return true;
       // REG-T3-LAST-PASS: with only two passes, finish the cached N_STAB
       // instead of requesting its unused strings on the last pass.
-      if (parserPasses < maxParserPasses) queued.push({ start, end:start + length, reserveReads, batchReads });
+      if (parserPasses < maxParserPasses) queued.push({ start, end:start + length, reserveReads, batchReads, optional });
       return false;
     };
   }
-  const readSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
+  const maxReadSize = Number.isSafeInteger(source.maxReadLength) && source.maxReadLength > 0
     ? Math.min(maxPageSize, source.maxReadLength) : maxPageSize;
-  async function fetchCovering({ start, end, reserveReads, batchReads }, offset, missingEnd) {
+  function demandReadSize(wanted) {
+    const growthShift = Math.min(5, Math.floor(reads / 4));
+    const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
+    return Math.min(maxReadSize, Math.max(adaptive, wanted));
+  }
+  async function fetchCovering({ start, end, reserveReads, batchReads, optional }, offset, missingEnd) {
+    // REG-T3-ALIGNED-HINT (tests/issue-5554-source-reader-missing-spans.mjs):
+    // a rejected (20,8) consumes the read needed at 56. An aligned hint
+    // with no allowance uses the ordinary (20,4) demand path directly.
+    if (!batchReads && !extraReads && start === offset) return;
+    const demandSize = demandReadSize(Number(missingEnd - offset));
+    const readSize = batchReads || extraReads ? maxReadSize : demandSize;
     // REG-T3-HINT-ALLOWANCE (tests/issue-5554-source-reader-missing-spans.mjs):
     // [20,26) needs two 4-byte reads. Stop the [18,34) hint at 26 so a
     // subsequent miss at 48 still fits four reads. Dense tables declare
@@ -356,7 +367,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
     // REG-T3-READ-RESERVE (tests/issue-5554-source-reader-missing-spans.mjs):
     // a retry at 22 would steal the third read needed at 48. Keep a
     // retry slot separate from the next required read for shifted hints.
-    const retryReserve = start < offset ? 1 : 0;
+    const retryReserve = start < offset || readSize > demandSize ? 1 : 0;
     if (reads + demandReads + retryReserve >= maxReads) return;
     const allowance = Math.min(maxReads, batchReads || demandReads + extraReads);
     const limit = start + BigInt(allowance) * BigInt(readSize);
@@ -370,9 +381,25 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       bytes += size;
       requests += Math.ceil(size / readSize);
     }
+    // REG-T3-OPTIONAL-INIT (tests/chained-imports-unwind-budget.test.mjs):
+    // four reads cover header, LINKEDIT and two chain pages. A declared
+    // batch already reserves following reads. Counting the shift twice
+    // would split LINKEDIT at 0x10604 and 0x10600 and lose both binds.
+    const reserve = batchReads ? Math.max(reserveReads, retryReserve) : reserveReads + retryReserve;
     if (bytes > maxCachedBytes - cachedBytes || requests > allowance
-        || requests + reserveReads + retryReserve > maxReads - reads) return;
+        || requests + reserve > maxReads - reads) return;
     if (!batchReads) extraReads -= Math.max(0, requests - demandReads);
+    // REG-T3-OPTIONAL-INIT (tests/chained-imports-unwind-budget.test.mjs):
+    // a 4-byte slot at 0x4100 may avoid replaying 64 chain pages. Only
+    // append it with spare space and a spare read. A non-abort rejection
+    // then leaves the completed chain batch intact for the next pass.
+    if (optional && requests + reserve < maxReads - reads
+        && optional.start >= 0n && optional.end <= source.size
+        && (optional.end <= start || optional.start >= end)) {
+      const length = Number(optional.end - optional.start);
+      if (length > 0 && length <= readSize && bytes + length <= maxCachedBytes - cachedBytes
+          && sparse.additionalBytes(optional.start, length) === length) spans.push(optional);
+    }
     for (const span of spans) {
       let at = span.start;
       while (at < span.end) {
@@ -474,7 +501,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       // 1,024 N_STAB records require four nlist reads. Defer the 16-page
       // string table at 0x10000 so all five reads fit a 20-read budget.
       const covering = queued.find(hint => hint.start <= error.offset && missingEnd <= hint.end
-        && error.offset - hint.start < BigInt(readSize)
+        && error.offset - hint.start < BigInt(maxReadSize)
         && sparse.missingSpans(hint.start, hint.end)[0]?.end > error.offset);
       if (covering) {
         // REG-T3-HINT-PREFIX (tests/issue-5554-source-reader-missing-spans.mjs):
@@ -497,11 +524,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           throwIfSourceAborted(options.signal);
           const missing = span.end > cursor ? span.end - cursor : 0n;
           const wantedByParser = missing > BigInt(maxPageSize) ? maxPageSize : safeNumber(missing, 'missing source range length');
-          const growthShift = Math.min(5, Math.floor(reads / 4));
-          const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
-          const requested = Math.max(pageSize, adaptive, wantedByParser);
-          const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
-          const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
+          const desiredRead = demandReadSize(wantedByParser);
           let budgetRemaining = maxCachedBytes - cachedBytes;
           if (budgetRemaining < Math.min(desiredRead, Math.max(1, wantedByParser)) && evictionCount < MAX_EVICTION_EVENTS) {
             const needToFree = Math.min(desiredRead, maxCachedBytes) - budgetRemaining;

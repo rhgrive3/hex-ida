@@ -244,3 +244,22 @@ test('REG-T3-READ-RESERVE: three reads must cover [20,26) and [48,52) even if a 
   assert.deepEqual(image.next, bytes.slice(48,52));
   assert.deepEqual(reads, [20n,24n,48n]);
 });
+
+test('REG-T3-ALIGNED-HINT: an aligned 8-byte hint cannot displace the required read at 56', async () => {
+  const bytes = Uint8Array.from({ length:64 }, (_,i) => i);
+  for (const prefetch of [false,true]) {
+    const reads = [];
+    const source = { size:64n, maxReadLength:8, async readExactly(offset,n) {
+      reads.push([Number(offset),n]);
+      if (offset === 20n && n === 8) throw new Error('unsupported wide read');
+      return bytes.slice(Number(offset),Number(offset)+n);
+    } };
+    const image = await parseSourceRanges(source, sparse => {
+      sparse.prefetchRange?.(20n,8n);
+      const data = [20n,48n,56n].map(off => sparse.subarray(off,off+4n));
+      return { data, metadata:{}, attachSource() {} };
+    }, {}, { pageSize:4, maxPageSize:8, maxReads:3, maxParserPasses:4, prefetch });
+    assert.deepEqual(image.data, [20,48,56].map(off => bytes.slice(off,off+4)));
+    assert.deepEqual(reads, [[20,4],[48,4],[56,4]]);
+  }
+});
