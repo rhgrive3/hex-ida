@@ -314,7 +314,8 @@
 .sheet .ui-folder-sheet > .btn-primary { align-self: flex-end; margin: 4px 0 0; }
 
 /* ── settings and 高度な機能: one centred column of inset groups ───────── */
-.app .ui-screen:is([data-screen="settings"], [data-screen="advanced"]) { background: var(--nt-pane); }
+.app .ui-screen:is([data-screen="settings"], [data-screen="advanced"]),
+.app .ui-route-host:has(> .ui-screen:is([data-screen="settings"], [data-screen="advanced"])) { background: var(--nt-pane); } /* the host too: a short page must not end in another colour */
 .app .ui-screen:is([data-screen="settings"], [data-screen="advanced"]) > .ui-screen-body { box-sizing: border-box; width: 100%; max-width: 680px; margin-inline: auto; padding: 4px 20px 16px; }
 
 
