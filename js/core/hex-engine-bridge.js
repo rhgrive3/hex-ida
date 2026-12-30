@@ -9909,7 +9909,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
   // #10273 (large-function.test): mirror the unconditional input bound in
   // hex_engine_decompile_arm64_core before preparing symbols, binary reads
   // and WASM allocations that the rejected request can never consume.
-  if (count > ARM64_DECOMPILE_MAX_WORDS) {
+  // Only preflight the interactive display. REG-AUTO-OBJC-C
+  // (issue-bainary-L6-decompiler) requires a native rejection with
+  // the original method name for non-display automatic requests.
+  if (globalDataDisplay && count > ARM64_DECOMPILE_MAX_WORDS) {
     arm64DecompileRejected = true;
     arm64DecompileStatus = HEX_ERR_RESOURCE_LIMIT;
     return noteFallback('decompile', 'word_limit');

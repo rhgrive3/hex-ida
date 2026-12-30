@@ -1318,7 +1318,9 @@ export class App {
   _hasPendingFallbackError() { return Boolean(this._pendingFallbackError()); }
 
   _clearSaveError({ force = false } = {}) {
-    const pending = !force && this._pendingFallbackError();
+    // #10273 (browser-rtti-wiring): lightweight hosts also use this
+    // badge reset without the optional delta-session binding.
+    const pending = !force && this._pendingFallbackError?.();
     if (pending) {
       // Another mirror can report success, even after an unrelated error
       // replaced the status text. Restore the current file's unresolved
@@ -5803,7 +5805,6 @@ export class App {
     void this.persistAnalysisSession();
     this.workspace?.autosave({ immediate: true });
     this.workspace?.invalidate();
-    this._clearSaveError({ force: true });
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
@@ -5832,6 +5833,9 @@ export class App {
     const file=this.store.get('file');
     const epoch=this.backend.gen;
     this.applySlice(index,info);
+    // #10273 (audit-9993-app-state): the warning is keyed by slice.
+    // Check the newly selected binding, not the one being left behind.
+    this._clearSaveError();
     const projectReady = this.attachNotes(file,info,index,epoch)
       .then((notes)=>{
         if(!notes || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;

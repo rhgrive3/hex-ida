@@ -525,3 +525,26 @@ test('another storage success cannot clear an unconfirmed fallback draft warning
   app._clearSaveError();
   assert.equal(state.saveError,null);
 });
+
+test('#10273: selecting a slice restores only its own outstanding save warning', async () => {
+  const {app,state} = fixture();
+  state.fileInfo = {slices:[{},{}]};
+  state.sliceIndex = 0;
+  app.backend.advanceEpoch = function () { this.gen++; };
+  const warning = {code:'DELTA_FALLBACK_UNVERIFIED'};
+  Object.assign(app, {
+    flushDeltaSave(){}, forgetSemantics(){}, _resetDeltaReadiness(){},
+    clearUndoHistory(){}, _createPatchSet(){}, _emitUiResumeChanged(){},
+    applySlice(index){ state.sliceIndex=index; }, attachNotes:async()=>null,
+    _startV6AutoAnalysis(){}, _currentDeltaKey:()=>state.sliceIndex,
+    _lastSaveErrorToastAt:Date.now(),
+    deltaSession:{hasPendingFallbackErrors:true, getPendingFallbackError:key=>key===1 ? warning : null},
+  });
+  await app.selectSlice(1);
+  await app.analysisResumeReady;
+  assert.equal(app._lastSaveError,warning);
+  assert.ok(state.saveError);
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  assert.equal(state.saveError,null);
+});
