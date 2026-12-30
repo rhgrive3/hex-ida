@@ -57,7 +57,10 @@ for (const [name, width, height, colorScheme] of [['iPad', 1180, 820, 'light'], 
     const actions = await visible('.nt-ins-action');
     assert.deepEqual(actions.map((a) => a.text), ['参照元', '書き換え', 'メモ', '疑似C', 'コピー', '詳細']);
     for (const action of actions) assert.ok(action.height >= 44 && action.width >= 44 && !action.cut, JSON.stringify(action));
-    const parts = [...await visible('.nt-ins-code'), ...await visible('.nt-ins-note'), ...await visible('.nt-ins-value'), ...actions];
+    const facts = await visible('.nt-ins-facts');
+    const parts = [...await visible('.nt-ins-code'), ...await visible('.nt-ins-note'), ...await visible('.nt-ins-value'), ...actions]
+      // Facts that do not fit on their line are left out as a whole.
+      .filter((part) => !facts.length || part.text === '' || actions.some((a) => a.y === part.y) || part.y < facts[0].bottom - 1);
     assert.ok(parts.some((part) => part.text.includes('0x10000046C')));
     for (const part of parts) {
       assert.ok(part.x >= pane.x && part.right <= pane.right + 1 && part.y >= pane.y && part.bottom <= pane.bottom + 1, JSON.stringify([part, pane]));

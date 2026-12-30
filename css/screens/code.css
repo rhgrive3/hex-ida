@@ -168,8 +168,8 @@
 }
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) { .app { --nt-dock: 172px; } }
 @media (min-width: 1000px) and (pointer: fine) {
-  .app { --nt-dock: 108px; }
-  .nt-ins-body { grid-template-rows: 40px minmax(0, 1fr) 30px; }
+  .app { --nt-dock: 104px; }
+  .nt-ins-body { grid-template-rows: 36px minmax(0, 1fr) 26px; }
   .nt-inspector .nt-ins-facts, .nt-ins-fact, .nt-ins-value { height: 26px; }
   .nt-ins-action { height: 28px; min-width: 0; border-block-width: 0; border-radius: 6px; }
   .nt-ins-action:hover { background-color: var(--nt-fill-2); }

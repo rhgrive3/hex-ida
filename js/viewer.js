@@ -1748,10 +1748,10 @@ export class CodeViewer {
     const chosen = this.selectedRow < 0 ? -1
       : Number(toRowBig(this.selectedRow) - toRowBig(this.pageRow) - BigInt(this.baseRow));
     const drawn = this._drawnBranches;
-    if (drawn && drawn.from === from && drawn.to === to && drawn.rowH === this.rowH && drawn.chosen === chosen
+    if (drawn && drawn.from === from && drawn.to === to && drawn.rowH === this.rowH && drawn.rows === this.windowRows && drawn.chosen === chosen
       && drawn.blocks.length === blocks.length
       && blocks.every((block, i) => block.at === drawn.blocks[i].at && block.layout === drawn.blocks[i].layout)) return;
-    this._drawnBranches = { from, to, rowH: this.rowH, chosen, blocks };
+    this._drawnBranches = { from, to, rowH: this.rowH, rows: this.windowRows, chosen, blocks };
 
     const doc = this.rowsEl.ownerDocument;
     const svg = tag => doc.createElementNS('http://www.w3.org/2000/svg', tag);

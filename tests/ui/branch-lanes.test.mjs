@@ -124,6 +124,16 @@ test('ordinary scroll frames leave the drawing alone', () => {
   assert.equal(writes, 0);
 });
 
+test('a shorter listing of the same code does not keep a drawing that reaches past its end', () => {
+  // PR #10210 (workbench-boundaries): the overhang became scroll range.
+  const { viewer } = mount();
+  settle(viewer);
+  viewer.setRegion({ ...viewer.region, size: 19n * 4n });
+  settle(viewer);
+  const layer = viewer.branches;
+  assert.ok(parseFloat(layer.style.top) + parseFloat(layer.style.height) <= 19 * viewer.rowH, layer.style.height);
+});
+
 test('lanes never overlap, and far or leaving jumps are stubs', async () => {
   const { layoutBranches, BRANCH_REACH, UP_LANE, DOWN_LANE } = await import('../../js/viewer/architecture-presentation.js');
   // 1024 deterministic jumps, most of them more crowded than any real function.
