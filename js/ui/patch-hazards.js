@@ -76,10 +76,30 @@ function linkEffect(w) {
   return saved ? (saved.load ? -1 : 1) : 0;
 }
 
-/** x`reg` gets a value that this check does not follow: `mov x30, xN`, or a load through another register. */
-const setsRegister = (w, reg) => ((w & 0xffe0ffff) >>> 0 === (0xaa0003e0 | reg) >>> 0 && ((w >>> 16) & 31) !== reg)
-  || (((w >>> 5) & 31) !== 31 && (w & 31) === reg && ((w & 0xffc00000) >>> 0 === 0xf9400000 || (w & 0xffe00000) >>> 0 === 0xf8400000))
-  || (((w >>> 5) & 31) !== 31 && (w & 0xfe400000) >>> 0 === 0xa8400000 && ((w & 31) === reg || ((w >>> 10) & 31) === reg));
+/** The integer registers an instruction overwrites, one bit each. sp and xzr have none. */
+function overwrites(w) {
+  const bit = (n) => (n === 31 ? 0 : 1 << n), rd = bit(w & 31), base = bit((w >>> 5) & 31), group = (w >>> 25) & 15;
+  // ccmp / ccmn hold flags in the place of rd
+  if ((group & 14) === 8 || (group & 7) === 5) return (w & 0x1fe00000) === 0x1a400000 ? 0 : rd;
+  if ((group & 5) === 4) {
+    const simd = (w >>> 26) & 1;
+    if ((w & 0x3b000000) === 0x18000000) return simd ? 0 : rd; // ldr Rd, label
+    if ((w & 0x3a000000) === 0x28000000) return (!simd && (w >>> 22) & 1 ? rd | bit((w >>> 10) & 31) : 0) | ((w >>> 23) & 1 ? base : 0);
+    if ((w & 0x3b000000) === 0x39000000 || (w & 0x3b200000) === 0x38000000 || (w & 0x3b200c00) === 0x38200800) {
+      return (!simd && (w >>> 22) & 3 ? rd : 0) | ((w & 0x3b200400) === 0x38000400 ? base : 0);
+    }
+    if ((w & 0x3f000000) === 0x08000000) return (w >>> 22) & 1 ? rd | bit((w >>> 10) & 31) : bit((w >>> 16) & 31); // ldxr, stxr, cas
+    if ((w & 0x3b200c00) === 0x38200000) return rd; // ldadd, swp …
+    return (w & 0xbf800000) >>> 0 === 0x0c800000 ? base : 0; // SIMD structures
+  }
+  const opcode = (w >>> 16) & 7;
+  if ((w & 0x7f200000) === 0x1e200000) return ((w >>> 10) & 63) === 0 && opcode !== 2 && opcode !== 3 && opcode !== 7 ? rd : 0;
+  if ((w & 0x7f200000) === 0x1e000000) return opcode < 2 ? rd : 0;
+  if ((w & 0xbfe0ec00) >>> 0 === 0x0e002c00) return rd; // smov, umov
+  return (w & 0xfff00000) >>> 0 === 0xd5300000 ? rd : 0; // mrs
+}
+/** `mov Xd, Xm` */
+const isMove = (w) => (w & 0xffe0ffe0) >>> 0 === 0xaa0003e0;
 /** `mov x29, sp` or `add x29, sp, #n` */
 const setsFrame = (w) => (w & 0xff8003ff) >>> 0 === 0x910003fd;
 
@@ -141,6 +161,9 @@ const MAX_STATES = 16;
  * two paths, and a reload from the place of x29 were all staged without a
  * question. The function then returns to a wrong address. Comparing the edited
  * lines alone missed each of the last three, so every path is followed.
+ * `mov x30, x0` in place of the reload (comment 5095492126) is no reload
+ * either: x0 has to hold the address, as x1 does around the outlined Swift
+ * calls of YWP (function at file offset 0x188bb18).
  * @param {Uint32Array} words @param {number} reg
  * @param {number[] | null} [entries] where the unedited function continues
  *   after a jump table or an exception. An edit adds no such place: battlecats
@@ -150,12 +173,15 @@ function wrongReturns(words, reg, entries = null) {
   const exits = new Set();
   const seen = /** @type {any[]} */ (new Array(words.length));
   const states = new Map();
-  // `own`: the register holds the caller's address. `kept`: where the stack holds it, in
-  // bytes below sp at the start; null stands for a place that is not known.
-  const state = (depth, frame, own, kept) => {
-    const key = `${depth}|${frame}|${own}|${kept}`;
+  let carriers = 0;
+  // `held`: the registers that hold the caller's value, one bit each. `kept`:
+  // where the stack holds it, in bytes below sp at the start; null stands for
+  // a place that is not known.
+  const state = (depth, frame, held, kept) => {
+    carriers |= held;
+    const key = `${depth}|${frame}|${held}|${kept}`;
     let found = states.get(key);
-    if (!found) states.set(key, found = { depth, frame, own, kept });
+    if (!found) states.set(key, found = { depth, frame, held, kept });
     return found;
   };
   /** @returns {boolean} whether the state is new for this instruction */
@@ -168,7 +194,7 @@ function wrongReturns(words, reg, entries = null) {
     else known.push(now);
     return true;
   };
-  const work = [{ i: 0, now: state(0, null, true, []) }];
+  const work = [{ i: 0, now: state(0, null, 1 << reg, []) }];
   const tables = new Set(), calls = new Set();
   const run = () => {
     while (work.length) {
@@ -178,31 +204,35 @@ function wrongReturns(words, reg, entries = null) {
         const jump = branchOffset(w);
         const to = jump == null ? -1 : i + jump / 4;
         const leaves = jump != null && (to < 0 || to >= words.length);
-        const access = stackAccess(w), move = stackEffect(w), call = isCall(w);
-        if (access || move || call || setsFrame(w) || setsRegister(w, reg)) {
-          let { depth, frame, own, kept } = now;
-          const link = access && savedSlot(w, reg);
+        const access = stackAccess(w), move = stackEffect(w), call = isCall(w), lost = overwrites(w);
+        if (access || move || call || setsFrame(w) || isMove(w) || lost & now.held) {
+          let { depth, frame, held, kept } = now;
+          const before = held;
+          // A call replaces x30 only. Others may survive it by agreement with an outlined function.
+          held &= ~(lost | (call ? 1 << 30 : 0));
+          if (isMove(w) && (before >>> ((w >>> 16) & 31)) & 1) held |= lost;
           if (access && !access.load && depth != null) {
             // Whatever else is written over the saved value replaces it.
             const top = depth - access.slot;
             if (kept.some((at) => at != null && at > top - access.size && at - 8 < top)) kept = kept.filter((at) => at == null || at <= top - access.size || at - 8 >= top);
           }
-          if (link) {
-            const place = depth == null ? null : depth - link.slot;
-            if (link.load) own = place == null || kept.includes(null) ? kept.length > 0 : kept.includes(place);
-            else if (own && !kept.includes(place)) kept = [...kept, place].sort();
-          } else if (reg === 30 ? call : setsFrame(w)) own = false;
-          else if (setsRegister(w, reg)) own = true;
+          access?.regs.forEach((number, index) => {
+            if (number === 31) return;
+            const place = depth == null ? null : depth - access.slot - index * 8;
+            if (access.load) {
+              if (place == null || kept.includes(null) ? kept.length : kept.includes(place)) held |= 1 << number;
+            } else if ((before >>> number) & 1 && !kept.includes(place)) kept = [...kept, place].sort();
+          });
           if (setsFrame(w)) frame = depth == null ? null : depth - ((w >>> 10) & 0xfff);
           if (move?.unknown) depth = null;
           else if (move?.base != null) depth = move.base === 29 && frame != null ? frame - (move.delta ?? 0) : null;
           else if (move && depth != null) depth -= move.delta ?? 0;
-          now = state(depth, frame, own, kept);
+          now = state(depth, frame, held, kept);
           if (call) calls.add(now);
         }
         // `br` with the whole stack given back is a tail call, otherwise a jump table.
         const indirect = registerBranch(w) === 0;
-        if (!now.own && (leaves || isReturn(w) || (indirect && now.depth === 0))) exits.add(i);
+        if (!((now.held >>> reg) & 1) && (leaves || isReturn(w) || (indirect && now.depth === 0))) exits.add(i);
         if (indirect && now.depth !== 0) tables.add(now);
         if (jump != null && !leaves) work.push({ i: to, now });
         if (isExit(w)) break;
@@ -222,27 +252,30 @@ function wrongReturns(words, reg, entries = null) {
   };
   if (entries) entries.forEach(enter);
   else if (start.length) for (let i = 0; i < words.length; i++) enter(i);
-  return { exits, entries: found, reached: (i) => seen[i] !== undefined };
+  return { exits, entries: found, carriers, reached: (i) => seen[i] !== undefined };
 }
 
-/** Whether one of these can change what x29 and x30 hold at an exit. */
-const steersReturn = (words) => words.some((w) => isExit(w) || branchOffset(w) != null || isCall(w) || stackEffect(w) || setsFrame(w)
-  || setsRegister(w, 29) || setsRegister(w, 30) || (stackAccess(w) && (!stackAccess(w)?.load || savedSlot(w, 29) || savedSlot(w, 30))));
+/** Whether one of these can change what an exit finds in the registers of the mask `held`. */
+const steersReturn = (words, held) => words.some((w) => isExit(w) || branchOffset(w) != null || isCall(w) || stackEffect(w) || setsFrame(w)
+  || stackAccess(w) || overwrites(w) & held);
 
 /** @type {WeakMap<Uint32Array, Map<number, ReturnType<typeof wrongReturns>>>} every keystroke asks about the same function */
 const unedited = new WeakMap();
 
-/** Whether the edit makes a path leave the function with a wrong x`reg`, or null when no path leads to it. */
-function losesRegister(words, at, next, reg) {
+/** Whether the edit makes a path leave the function with a wrong x`reg`, or null when the paths cannot tell. */
+function losesRegister(words, at, before, next, reg) {
   const known = unedited.get(words) ?? new Map();
   unedited.set(words, known);
   const old = known.get(reg) ?? wrongReturns(words, reg);
   known.set(reg, old);
+  if (!steersReturn(next, old.carriers) && !steersReturn(before, old.carriers)) return false;
   if (!old.reached(at)) return null;
   const edited = Uint32Array.from(words);
   edited.set(next.subarray(0, words.length - at), at);
   for (const exit of wrongReturns(edited, reg, old.entries).exits) if (!old.exits.has(exit)) return true;
-  return false;
+  // An exit that looked wrong before says nothing: the listed start may be in
+  // the middle of a function (YWP, file offset 0x1abbb94), after the save.
+  return old.exits.size ? null : false;
 }
 
 /** @param {Uint8Array | null | undefined} bytes */
@@ -351,11 +384,26 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
     && (lastOld & 31) === (Number(after) & 31) && (lastNew & 31) === (Number(after) & 31)) {
     // `mov w1, #5` over the first half of a mov + movk pair still loads the
     // upper half, so the register does not hold what was typed.
-    const typed = /^mov\s+[wx]\d+\s*,(.+)$/i.exec(String(statements?.[statements.length - 1] ?? '').trim());
-    const value = typed && /** @type {any} */ (parseOperands(typed[1])[0])?.value;
-    const part = (Number(after) >>> 5) & 0xffff;
-    const repeats = typeof value === 'bigint' && Number(BigInt.asUintN(16, value >> BigInt(((Number(after) >>> 21) & 3) * 16))) === part;
-    const upper = '#0x' + ((Number(after) >>> 5) & 0xffff).toString(16) + ', lsl #' + ((Number(after) >>> 21) & 3) * 16;
+    const typed = /^mov\s+([wx])\d+\s*,(.+)$/i.exec(String(statements?.[statements.length - 1] ?? '').trim());
+    const value = typed && /** @type {any} */ (parseOperands(typed[2])[0])?.value;
+    // PR #10261 comment 5095492131: with `mov x1, #0xf0000` before movk #0xf, lsl
+    // #16 the value stays, but the movk #1, lsl #32 after it makes 0x1000f0000.
+    const width = typed?.[1].toLowerCase() === 'w' ? 32 : 64;
+    let changing = Number(after);
+    let repeats = false;
+    if (typeof value === 'bigint') {
+      const wanted = BigInt.asUintN(width, value);
+      let holds = wanted;
+      repeats = true;
+      for (let i = at + next.length; repeats && i < (words?.length ?? 0); i++) {
+        const w = /** @type {Uint32Array} */ (words)[i], shift = BigInt(((w >>> 21) & 3) * 16);
+        if (((w >>> 23) & 0xff) !== 0xe5 || (w & 31) !== (Number(after) & 31)) break;
+        holds = (holds & ~(0xffffn << shift)) | (BigInt((w >>> 5) & 0xffff) << shift);
+        if (w >>> 31 === 0) holds = BigInt.asUintN(32, holds); // a W register clears the upper half
+        if (BigInt.asUintN(width, holds) !== wanted) { repeats = false; changing = w; }
+      }
+    }
+    const upper = '#0x' + ((changing >>> 5) & 0xffff).toString(16) + ', lsl #' + ((changing >>> 21) & 3) * 16;
     if (!repeats) out.push({ level: typed ? 'danger' : 'warn', code: 'half-constant', text: pick(
       `次の movk（${upper}）が値の一部を上書きするので、入力した値にはなりません。movk も合わせて書き換えてください。`,
       `The next instruction, movk (${upper}), replaces part of the value, so the register does not hold what you typed. Change the movk too.`) });
@@ -379,11 +427,11 @@ export function patchHazards({ addr, bytes, original = null, context = null, sta
       'The return address (x30) is not saved here. A call overwrites it, so the function cannot return.');
   }
 
-  if (!out.some((hazard) => ['stack', 'leaves-frame', 'return-address'].includes(hazard.code)) && (steersReturn(next) || steersReturn(before))) {
+  if (!out.some((hazard) => ['stack', 'leaves-frame', 'return-address'].includes(hazard.code))) {
     const loses = (reg) => {
-      const lost = words ? losesRegister(words, at, next, reg) : null;
+      const lost = words ? losesRegister(words, at, before, next, reg) : null;
       if (lost != null) return lost;
-      // Without the function, a save or reload has to stay the same.
+      // Otherwise a save or reload has to stay the same.
       const slots = (list) => [...list].map((w) => savedSlot(w, reg)).filter(Boolean).map((saved) => `${saved?.load}${saved?.slot}`);
       const kept = slots(done);
       return slots(exit >= 0 ? before.subarray(0, exit + 1) : before).some((slot) => !kept.includes(slot));

@@ -177,6 +177,12 @@ test('code behind an exception, x29, and a store over the saved place', () => {
   // Objective-C code marks calls with `mov x29, x29`, which restores nothing.
   assert.deepEqual(dangers(QUIET.with(4, 'nop').with(5, 'mov x29, x29'), 6, 'nop'), ['frame-pointer']);
   assert.deepEqual(dangers(QUIET.with(3, 'mov x29, x29').with(4, 'nop'), 6, 'nop'), ['frame-pointer']);
+  // YWP, file offset 0x1abbb94: the listed start is inside a function, so the save is not here.
+  const PART = ['bl 0x10000b8bc', 'ldr x0, [sp, #8]', 'ldp x29, x30, [sp, #0x60]', 'add sp, sp, #0x70', 'ret'];
+  assert.deepEqual(dangers(PART, 2, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(PART, 2, 'ldp x29, x30, [sp, #0x50]'), ['return-address']);
+  assert.deepEqual(dangers(PART, 1, 'mov x0, #1'), []);
+  assert.deepEqual(dangers(PART, 0, 'nop'), []);
   const LOCAL = ['sub sp, sp, #0x30', 'stp x29, x30, [sp, #0x20]', 'str w0, [sp, #0x1c]', 'bl 0x10000b8bc', 'ldp x29, x30, [sp, #0x20]', 'add sp, sp, #0x30', 'ret'];
   assert.deepEqual(dangers(LOCAL, 2, 'str w0, [sp, #0x28]'), ['return-address']);
   assert.deepEqual(dangers(LOCAL, 2, 'str w0, [sp, #0x2c]'), ['return-address']);
@@ -192,6 +198,33 @@ test('a movk that repeats the typed value changes nothing', () => {
   assert.equal(instructionWords(code(['mov w1, #0xf0000'])).length, 1);
   assert.deepEqual(check(PAIR, 0, 'mov w1, #0xf0000'), []);
   assert.deepEqual(dangers(PAIR, 0, 'mov w1, #0xe0000'), ['half-constant']);
+  // PR #10261, comment 5095492131: the movk after the repeating one counts too.
+  const THREE = ['mov x1, #0x1234', 'movk x1, #0xf, lsl #16', 'movk x1, #1, lsl #32', 'ret'];
+  assert.deepEqual(dangers(THREE, 0, 'mov x1, #0xf0000'), ['half-constant'], 'the value becomes 0x1000f0000');
+  assert.match(check(THREE, 0, 'mov x1, #0xf0000')[0].text, /#0x1, lsl #32/, 'names the movk that changes it');
+  assert.deepEqual(check(THREE, 0, 'mov w1, #0xf0000'), [], 'w1 holds what was typed');
+  assert.deepEqual(check(THREE.with(2, 'movk x2, #1, lsl #32'), 0, 'mov x1, #0xf0000'), []);
+  // Review of 41c0edc75: a movk of the W register clears the upper half.
+  assert.deepEqual(dangers(['mov x1, #0x1234', 'movk w1, #0, lsl #16', 'ret'], 0, 'mov x1, #0x100000000'), ['half-constant']);
+});
+
+// PR #10261, comment 5095492126: any value moved into x30 counted as a reload.
+test('a value moved into x30 has to be the return address', () => {
+  const SINGLE = ['sub sp, sp, #0x10', 'str x30, [sp, #8]', 'bl 0x10000b8bc', 'ldr x30, [sp, #8]', 'add sp, sp, #0x10', 'ret'];
+  assert.deepEqual(dangers(SINGLE, 3, 'mov x30, x0'), ['return-address']);
+  assert.deepEqual(dangers(SINGLE, 3, 'ldr x30, [x0]'), ['return-address']);
+  assert.deepEqual(dangers(SINGLE, 3, 'mov x30, #0'), ['return-address']);
+  assert.deepEqual(dangers(SINGLE, 3, 'ldr w30, [sp, #8]'), ['return-address']);
+  // YWP, function at file offset 0x188bb18: Swift keeps x30 in x1 around an outlined call.
+  const OUTLINED = ['sub sp, sp, #0x20', 'stp x29, x30, [sp, #0x10]', 'bl 0x10000b8bc', 'ldp x29, x30, [sp, #0x10]', 'mov x1, x30', 'bl 0x10000b8bc',
+    'mov x30, x1', 'add sp, sp, #0x20', 'b 0x10000b8bc'];
+  assert.deepEqual(dangers(OUTLINED, 3, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(OUTLINED, 4, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(OUTLINED, 6, 'nop'), ['return-address']);
+  assert.deepEqual(dangers(OUTLINED, 6, 'mov x30, x2'), ['return-address']);
+  assert.deepEqual(dangers(OUTLINED, 5, 'mov x1, #5'), ['return-address'], 'the copy is overwritten');
+  assert.deepEqual(dangers(OUTLINED, 5, 'mov x2, x1'), []);
+  assert.deepEqual(dangers(OUTLINED, 2, 'nop'), []);
 });
 
 test('without a known function only the edit itself is judged', () => {
