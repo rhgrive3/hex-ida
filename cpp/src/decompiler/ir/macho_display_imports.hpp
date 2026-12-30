@@ -61,6 +61,9 @@ class MachoDisplayImports {
   // sequences whose GOT slot inside __DATA_CONST.__got is a strong (non-weak)
   // chained bind to ___chkstk_darwin exported directly by /usr/lib/libSystem.B.dylib.
   // Fails closed on weak binds, addends, non-System dylibs, or non-__got slots.
+  uint64_t tlv_vars_va() const { return tlv_vars_va_; }
+  uint64_t tlv_vars_size() const { return tlv_vars_size_; }
+
   uint32_t collect_got_chkstk_blr(Caller caller, uint64_t* out_pcs, uint32_t max_out) const {
     if (!caller.words || caller.count < 3u || !out_pcs || !max_out) return 0u;
     if (!part_[Pointers] || !part_[Fixups] || !got_ || got_end_ <= got_ || got_ < data_) return 0u;
@@ -131,7 +134,7 @@ class MachoDisplayImports {
                         const uint8_t* bytes, uint32_t length, Caller caller) {
     *this = {};
     if (!head || size < 32 || !request || !caller.words || caller.count < 3u ||
-        !parse(head, size) || !has_got_blr_candidate(caller)) return 0;
+        !parse(head, size) || (!has_got_blr_candidate(caller) && !tlv_vars_size_)) return 0;
     uint32_t total = 0;
     for (uint32_t i = 0; i < Parts; ++i) {
       const Range r = ranges_[i];
@@ -396,6 +399,8 @@ class MachoDisplayImports {
   uint64_t class_va_ = 0, class_segment_ = 0;
   uint64_t super_va_ = 0, super_segment_ = 0;
   uint64_t cfstring_va_ = 0;
+  uint64_t tlv_vars_va_ = 0;
+  uint64_t tlv_vars_size_ = 0;
   Range sends_{}, refs_{}, methods_{}, literals_{}, constants_{};
   uint64_t send_va_ = 0, ref_va_ = 0, method_va_ = 0, ref_segment_ = 0;
   uint32_t ref_index_ = 0;
@@ -548,6 +553,15 @@ class MachoDisplayImports {
             if (!ivars_.size && n && !((addr | n) & 3) && fits(addr - va, n, bytes) &&
                 file + (addr - va) == u32(s + 48) && !u32(s + 56) && !u32(s + 60) && !u32(s + 64)) {
               ivars_ = {u32(s + 48), uint32_t(n)};
+            }
+            continue;
+          }
+          if (seg == "__DATA" && name == "__thread_vars") {
+            if (!tlv_vars_size_ && n && (n % 24u) == 0u && !(addr & 7u) &&
+                fits(addr - va, n, bytes) && file + (addr - va) == u32(s + 48) &&
+                !u32(s + 56) && !u32(s + 60) && (u32(s + 64) & 0xffu) == 0x13u) {
+              tlv_vars_va_ = addr;
+              tlv_vars_size_ = n;
             }
             continue;
           }

@@ -5274,6 +5274,53 @@ HexStatus build_arm64_ssa(
                 if (cid == kNoVal) return HEX_ERR_OOM;
                 break;
               }
+              // Verified Darwin Mach-O S_THREAD_LOCAL_VARIABLES (__DATA,__thread_vars)
+              // TLV bootstrap call: X0 is a 24-byte-aligned descriptor address in
+              // __DATA,__thread_vars. Darwin _tlv_get_addr takes X0=&desc, returns
+              // void* in X0, and preserves all other volatile/argument registers.
+              if (d.subop == BLR_REG && hex::decompiler::get_user_decompile_context().tlv_vars_size != 0ULL) {
+                const uint32_t x0_raw = cur_val[reg_slot_gp(0u)];
+                const uint32_t x0_def = follow_ssa_copies_local(out->insts, out->num_insts, x0_raw);
+                uint64_t tlv_va = 0ULL;
+                bool has_tlv_va = false;
+                if (x0_def != kNoVal && x0_def < out->num_insts) {
+                  const IrInst& xi = out->insts[x0_def];
+                  if (xi.op == OP_CONST || xi.op == OP_ADDR_GLOBAL) {
+                    tlv_va = xi.imm;
+                    has_tlv_va = true;
+                  } else if (xi.op == OP_ADD) {
+                    const uint32_t lhs = follow_ssa_copies_local(out->insts, out->num_insts, xi.src0);
+                    const uint32_t rhs = follow_ssa_copies_local(out->insts, out->num_insts, xi.src1);
+                    if (lhs != kNoVal && lhs < out->num_insts &&
+                        (out->insts[lhs].op == OP_CONST || out->insts[lhs].op == OP_ADDR_GLOBAL) &&
+                        rhs != kNoVal && rhs < out->num_insts && out->insts[rhs].op == OP_CONST) {
+                      tlv_va = out->insts[lhs].imm + out->insts[rhs].imm;
+                      has_tlv_va = true;
+                    }
+                  }
+                }
+                if (has_tlv_va &&
+                    hex::decompiler::get_user_decompile_context().is_tlv_descriptor_va(tlv_va)) {
+                  IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
+                  call.subop = BLR_TLV_BOOTSTRAP;
+                  call.reg_class = REG_CLASS_GP;
+                  call.src0 = x0_raw;
+                  call.src1 = kNoVal;
+                  call.src2 = kNoVal;
+                  call.mem_token = cur_val[kSlotMemToken];
+                  if (out->call_args && out->num_call_args < out->call_arg_cap) {
+                    call.call_arg_off = out->num_call_args;
+                    call.call_arg_cnt = 1u;
+                    out->call_args[out->num_call_args++] = x0_raw;
+                  }
+                  const uint32_t cid = add_inst(*out, call);
+                  if (cid == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+                  if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+                  any_x0_written = true;
+                  break;
+                }
+              }
               // Swift 5+ Value Witness Table indirect call:
               //   LDUR xR, [xMeta, #-8]; LDR x8, [xR, #off]; BLR x8
               // Soundness guard: trailing self argument (x1/x2/x3 per argc-1) MUST

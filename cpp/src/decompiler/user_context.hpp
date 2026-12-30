@@ -200,6 +200,9 @@ struct UserDecompileContext {
   // Scoped per-emission list of verified __DATA_CONST.__got ___chkstk_darwin BLR PCs.
   const uint64_t* chkstk_blr_pcs;
   uint32_t chkstk_blr_count;
+  // Scoped per-emission verified Mach-O S_THREAD_LOCAL_VARIABLES (__DATA,__thread_vars) range.
+  uint64_t tlv_vars_va;
+  uint64_t tlv_vars_size;
   // Scoped per-emission table of verified direct _objc_msgSend / _objc_msgSendSuper2
   // callsite prototypes keyed by exact BL/B instruction PC.
   struct ObjcCallSiteProto {
@@ -228,6 +231,10 @@ struct UserDecompileContext {
       if (chkstk_blr_pcs[i] == pc) return true;
     }
     return false;
+  }
+  bool is_tlv_descriptor_va(uint64_t va) const {
+    return tlv_vars_size != 0ULL && va >= tlv_vars_va &&
+           va - tlv_vars_va < tlv_vars_size && ((va - tlv_vars_va) % 24ULL) == 0ULL;
   }
 
   // Function-level overrides.

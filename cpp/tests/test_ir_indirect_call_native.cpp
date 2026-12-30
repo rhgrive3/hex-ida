@@ -1206,6 +1206,54 @@ static void test_outlined_epilogues_and_trampolines() {
   }
 }
 
+static void test_tlv_bootstrap_blr() {
+  // ADRP x0, 0x102000000; ADD x0, x0, #off; LDR x8, [x0]; BLR x8; RET
+  constexpr uint64_t kPc = 0x100000000ULL;
+  constexpr uint64_t kTlvBase = 0x102000000ULL;
+  static uint8_t arena_buf[512 * 1024];
+  auto enc_adrp = [](uint8_t rd, uint64_t pc, uint64_t page) -> uint32_t {
+    const int64_t delta = static_cast<int64_t>((page & ~0xFFFULL) - (pc & ~0xFFFULL)) >> 12;
+    const uint32_t immlo = static_cast<uint32_t>(delta & 3);
+    const uint32_t immhi = static_cast<uint32_t>((delta >> 2) & 0x7FFFF);
+    return 0x90000000u | (immlo << 29) | (immhi << 5) | rd;
+  };
+  auto count_tlv = [&](uint32_t desc_off, bool enable_tlv) -> uint32_t {
+    const uint32_t code[] = {
+        enc_adrp(0u, kPc, kTlvBase),
+        0x91000000u | ((desc_off & 0xFFFu) << 10) | (0u << 5) | 0u,
+        0xF9400008u,
+        0xD63F0100u,
+        0xD65F03C0u,
+    };
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    if (enable_tlv) {
+      uctx.tlv_vars_va = kTlvBase;
+      uctx.tlv_vars_size = 0x60ULL;
+    }
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    const HexStatus rc = build_arm64_ssa(arena, code, 5u, kPc, &opts, &fn);
+    uctx.reset();
+    CHECK(rc == HEX_OK);
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_ICALL &&
+          fn.insts[i].subop == BLR_TLV_BOOTSTRAP) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  CHECK(count_tlv(24u, true) == 1u);
+  CHECK(count_tlv(8u, true) == 0u);
+  CHECK(count_tlv(24u, false) == 0u);
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -1219,6 +1267,7 @@ int main() {
   test_hoisted_chained_jump_table();
   test_swift_vwt_blr();
   test_outlined_epilogues_and_trampolines();
+  test_tlv_bootstrap_blr();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }

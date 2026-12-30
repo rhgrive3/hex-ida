@@ -1119,6 +1119,12 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       ctx.chkstk_blr_pcs = chkstk_pcs;
       ctx.chkstk_blr_count = chkstk_count;
     }
+    const uint64_t prev_tlv_va = ctx.tlv_vars_va;
+    const uint64_t prev_tlv_size = ctx.tlv_vars_size;
+    if (imports.tlv_vars_size()) {
+      ctx.tlv_vars_va = imports.tlv_vars_va();
+      ctx.tlv_vars_size = imports.tlv_vars_size();
+    }
     constexpr uint32_t kMaxExtraKnown = 4096u;
     constexpr uint32_t kMaxCalleeTargets = 8192u;
     hex::ArenaScope extra_known_scope(g_scratch_arena);
@@ -1226,6 +1232,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     ctx.extra_known_callee_count = prev_extra_known_count;
     ctx.chkstk_blr_pcs = prev_chkstk_pcs;
     ctx.chkstk_blr_count = prev_chkstk_count;
+    ctx.tlv_vars_va = prev_tlv_va;
+    ctx.tlv_vars_size = prev_tlv_size;
     for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
     ctx.name_count = names;
     ctx.call_proto_count = protos;

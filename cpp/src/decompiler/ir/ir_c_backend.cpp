@@ -3308,6 +3308,12 @@ struct LoweringCtx {
       return builder->make_call(hex::StringView("___chkstk_darwin"), &arg, 1u,
                                 CType::void_t(), ins.pc, ins.block);
     }
+    if (ins.op == OP_ICALL && ins.subop == BLR_TLV_BOOTSTRAP &&
+        ins.src0 != kNoVal && ins.src0 < inst_count) {
+      CExpr* arg = build_val_expr(ins.src0, depth + 1u);
+      return builder->make_call(hex::StringView("__tlv_get_addr"), &arg, 1u,
+                                CType::ptr_to(CType::void_t()), ins.pc, ins.block);
+    }
     // Swift 5+ Value Witness Table indirect call (verified self == xMeta):
     // lower to a clean typed vwt_<name>(...) call with no unresolved stack args.
     if (ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
