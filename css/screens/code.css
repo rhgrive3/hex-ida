@@ -229,3 +229,14 @@
 .sheet .det-more[open] > summary::after { transform: rotate(45deg) translate(-2px, -2px); }
 .sheet .det-more > :not(summary) { margin-block: 0 14px; }
 .sheet .detail .det-more + .det-more { margin-top: -24px; }
+
+/* REG-RESTORE-NOTICE-ACTIONS (#10223, tests/ui/workbench-boundaries.browser.mjs):
+   where the buttons of a line have a row of their own (upright, or beside the
+   docked assistant), the restore notice stands above that row, not beside it. */
+@media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
+  html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: 12px; bottom: 98px; width: auto; max-width: none; }
+  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast.toast { left: calc(var(--nt-side) + (100% - var(--nt-side)) * 2 / 3); max-width: 380px; }
+}
+@media (min-width: 1000px) {
+  html.ai-docked.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: calc(var(--ai-panel-width) + 12px); bottom: 98px; width: auto; }
+}

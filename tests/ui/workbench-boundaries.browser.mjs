@@ -88,7 +88,10 @@ async function listing(page) {
       const rows = [...el.querySelectorAll('#rows > .row')].map(row => row.getBoundingClientRect())
         .filter(r => r.height && r.top < bounds.bottom && r.bottom > bounds.top);
       const last = rows.filter(r => r.bottom <= bounds.bottom).at(-1);
-      const x = bounds.left + bounds.width / 2;
+      // REG-LISTING-DENSITY: the middle of the row is an operand now. In row 29 that is the
+      // link loc_1000004C4, which rightly jumps away; the mnemonic only selects its line.
+      const mnemonic = el.querySelector('#rows > .row .c-mn').getBoundingClientRect();
+      const x = mnemonic.left + 8;
       const rowAt = y => document.elementFromPoint(x, y)?.closest('#rows > .row');
       const row = rowAt(last.bottom - 1);
       const peek = Array.from({ length: Math.floor(bounds.bottom - last.bottom) },
@@ -743,24 +746,34 @@ try {
     assert.equal(actualNearEnd, expectedNearEnd);
     await changeWidth(1366, 22);
 
-    // #10239: 30px touch rows fit fewer lines than 22px desktop rows.
-    // The wide view's last top row still fits on narrowing. In the reverse
-    // direction the last touch row must clamp at the desktop scroll limit.
+    // #10239: 30px touch rows fit fewer lines than 22px desktop rows. In both
+    // directions the row on top stays, up to the scroll limit of the new height.
     const scrollToEnd = () => page.evaluate(() => {
       const v = window.__app.viewer;
       v.goToRow(v.totalRows - 1, 'top');
     });
     await scrollToEnd();
-    const wideEnd = await position();
+    const wideEnd = await page.evaluate(() => { const v = window.__app.viewer; return [Number(v.topRow()), v.vp.scrollTop % v.rowH]; });
+    const wideSelection = (await position())[2];
     await changeWidth(678, narrowHeight);
-    assert.deepEqual(await position(), wideEnd);
+    // REG-LISTING-DENSITY: at 30px a line (44px before) the narrow page is 2px
+    // too short to keep that row on top. As above, only the physical limit of
+    // the new height may move it.
+    const [actualEnd, expectedEnd] = await page.evaluate(([row, inset]) => {
+      const v = window.__app.viewer;
+      return [v.vp.scrollTop, Math.min(row * v.rowH + inset, v.vp.scrollHeight - v.vp.clientHeight)];
+    }, wideEnd);
+    assert.equal(actualEnd, expectedEnd);
+    assert.equal((await position())[2], wideSelection);
     await scrollToEnd();
+    const narrowEnd = await page.evaluate(() => { const v = window.__app.viewer; return [Number(v.topRow()), v.vp.scrollTop % v.rowH]; });
     const selectedAtEnd = (await position())[2];
     await changeWidth(1366, 22);
-    assert.equal(await page.evaluate(() => {
-      const { vp } = window.__app.viewer;
-      return Math.abs(vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 1;
-    }), true);
+    const [actualWide, expectedWide] = await page.evaluate(([row, inset]) => {
+      const v = window.__app.viewer;
+      return [v.vp.scrollTop, Math.min(row * v.rowH + Math.min(inset, v.rowH - 1), v.vp.scrollHeight - v.vp.clientHeight)];
+    }, narrowEnd);
+    assert.ok(Math.abs(actualWide - expectedWide) <= 1, JSON.stringify([actualWide, expectedWide]));
     assert.equal((await position())[2],selectedAtEnd);
   });
   await samplePage(browser, server, 'ja-JP', 820, 1180, async page => {
