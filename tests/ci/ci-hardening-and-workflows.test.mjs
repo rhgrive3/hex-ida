@@ -152,10 +152,14 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
     'build userscript prerequisites locally after restoring WASM and require both before the pr-fast registry runs');
 
   const reg = read('.github/workflows/test-registry.yml');
-  assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
-  assert.match(reg, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
-  const fullJob = reg.split(/^  pr-full:$/m)[1]?.split(/^  \S/m)[0];
-  assert.ok(fullJob, 'the pr-full registry job must exist');
+  const fullJob = read('.github/actions/registry-full/action.yml');
+  assert.match(fullJob, /run-registry\.mjs --lane pr-full --shard 1\/1/);
+  assert.match(prFast, /cancel-in-progress: .*github\.event\.action/);
+  for (const workflow of [prFast, reg]) {
+    const job = workflow.split(/^  pr-full:$/m)[1]?.split(/^  \S/m)[0];
+    assert.ok(job, 'the pr-full registry job must exist');
+    assert.match(job, /name: registry pr-full\n[\s\S]*?fetch-depth: 0[\s\S]*?Assert exact target SHA[\s\S]*?uses: \.\/\.github\/actions\/registry-full/);
+  }
   assert.match(fullJob, /command -v wasm-opt[\s\S]*?install .*binaryen/);
   assert.match(fullJob, /HEX_CI_WASM_INVENTORY:[\s\S]*?node scripts\/build-wasm\.mjs[\s\S]*?run-registry\.mjs --lane pr-full/,
     'REG-PR-FULL-WASM: source changes must run against rebuilt WASM before the generated train lands');
@@ -880,4 +884,68 @@ test('#10207: legacy main diagnostics retain registry coverage without a rerun w
   assert.equal(entry?.lane, 'pr-fast');
   assert.equal(entry?.runner, 'node-test');
   assert.equal(fs.existsSync(new URL('../../.github/workflows/red-main-freeze-release.yml', import.meta.url)), false);
+});
+
+// REG-CI-REUSE: #10273 built pr-full for 121s while the same PR already built
+// WASM in run 52813409083. Never let a missing projection select stale files.
+test('PR registry shares only current-run WASM, retaining standalone builds', () => {
+  const read = file => fs.readFileSync(new URL('../../.github/' + file, import.meta.url), 'utf8');
+  const gate = read('workflows/pr-fast-gate.yml');
+  const full = read('actions/registry-full/action.yml');
+  const reg = read('workflows/test-registry.yml');
+  assert.doesNotMatch(reg, /^  pull_request:/m);
+  // #10274: a manual target can predate the action. Only one copy may run.
+  assert.match(reg, /ref: \$\{\{ github.sha \}\}\n          path: \.registry-workflow\n          sparse-checkout: \.github\/actions\/registry-full/);
+  assert.match(reg, /uses: \.\/\.registry-workflow\/\.github\/actions\/registry-full\n        if: inputs.sha && inputs.sha != github.sha/);
+  assert.match(reg, /uses: \.\/\.github\/actions\/registry-full\n        if: "!inputs.sha \|\| inputs.sha == github.sha"/);
+  assert.match(reg, /github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch'/);
+  assert.match(gate, /^  pr-full:\n    needs: registry-wasm[\s\S]*?rebuilt: \$\{\{ needs.registry-wasm.outputs.rebuilt \}\}/m);
+  assert.match(gate, /sha256sum wasm\/hex_engine.wasm js\/core\/hex-engine-wasm.js/);
+  assert.match(full, /if: inputs.rebuilt == 'true'[\s\S]*?name: registry-current-source-wasm[\s\S]*?sha256sum --check[\s\S]*?run-registry\.mjs --lane pr-full/);
+  assert.doesNotMatch(full, /run-id:|continue-on-error:|github-token:/);
+  assert.match(full, /if: inputs.rebuilt != 'true'[\s\S]*?node scripts\/build-wasm.mjs/);
+  assert.match(full, /rebuilt:\n[\s\S]*?default: 'false'/);
+  assert.match(gate, /ready_for_review.*'ready'.*'metadata'.*'code'/);
+  for (const job of ['registry-wasm','registry-pr-fast','pr-full']) {
+    const block = gate.split('\n  '+job+':\n')[1].split(/^  \S/m)[0];
+    assert.match(block, /!contains\(fromJSON\('\["labeled","unlabeled","edited","ready_for_review"\]'/);
+  }
+  for (const name of ['toolchain-image','decompiler-quality']) {
+    const workflow = read('workflows/'+name+'.yml');
+    assert.match(workflow, /types: \[opened, synchronize, reopened\]/);
+    assert.doesNotMatch(workflow, /pull_request\.draft/);
+  }
+  assert.match(read('workflows/codeql-javascript.yml'), /CODEQL_ACTION_OVERLAY_ANALYSIS: 'false'/);
+  assert.match(gate, /if: steps\.browsers\.outputs\.needed == 'true'[\s\S]*?actions\/cache\/restore@[\da-f]{40}[\s\S]*?playwright install --with-deps chromium webkit/);
+});
+
+test('REG-CI-REUSE rejects missing or changed WASM before installing either file', () => {
+  const action = fs.readFileSync(new URL('../../.github/actions/registry-full/action.yml', import.meta.url), 'utf8');
+  const script = action.split('    - name: Verify and install WASM and wrapper only')[1]
+    .split('      run: |\n')[1].split('\n    - name:')[0];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-projection-'));
+  const source = path.join(tmp, 'registry-projection');
+  const workspace = path.join(tmp, 'checkout');
+  try {
+    const files = ['wasm/hex_engine.wasm', 'js/core/hex-engine-wasm.js'];
+    for (const file of files) {
+      for (const dir of [source, workspace]) fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(source, file), file);
+    }
+    const hashes = Buffer.from(files.map(file => hash(file) + '  ' + file + '\n').join('')).toString('base64');
+    const run = (value = hashes) => spawnSync('bash', ['-c', script], {
+      env: { ...process.env, RUNNER_TEMP: tmp, GITHUB_WORKSPACE: workspace, PROJECTION_HASHES: value },
+    }).status;
+    assert.notEqual(run(''), 0);
+    fs.writeFileSync(path.join(source, files[1]), 'stale');
+    assert.notEqual(run(), 0);
+    fs.unlinkSync(path.join(source, files[1]));
+    assert.notEqual(run(), 0);
+    assert.equal(fs.existsSync(path.join(workspace, files[0])), false);
+    fs.writeFileSync(path.join(source, files[1]), files[1]);
+    assert.equal(run(), 0);
+    for (const file of files) assert.equal(fs.readFileSync(path.join(workspace, file), 'utf8'), file);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
