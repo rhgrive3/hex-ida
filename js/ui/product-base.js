@@ -1420,7 +1420,10 @@ function installViewportBridge() {
   let lastHeight = null;
   let lastKeyboard = null;
   let lastOpen = null;
+  let disposed = false;
+  let bootSyncFrame = 0;
   const sync = () => {
+    if (disposed || typeof window === 'undefined') return;
     const height = viewport ? viewport.height : window.innerHeight;
     const offset = viewport ? viewport.offsetTop : 0;
     const keyboard = Math.max(0, window.innerHeight - height - offset);
@@ -1438,8 +1441,17 @@ function installViewportBridge() {
       root.classList.toggle('ui-keyboard-open', open);
     }
   };
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(sync);
-  else sync();
+  // REG-FE-SWEEP-R2-T3-03 (tests/fe-sweep-r2-track-03.test.mjs): retain and
+  // cancel the deferred initial sync handle on cleanup so torn-down test envs
+  // never observe post-test async window access.
+  if (typeof requestAnimationFrame === 'function') {
+    bootSyncFrame = requestAnimationFrame(() => {
+      bootSyncFrame = 0;
+      sync();
+    });
+  } else {
+    sync();
+  }
   window.addEventListener('resize', sync, { passive: true });
   window.addEventListener('orientationchange', sync, { passive: true });
   viewport?.addEventListener('resize', sync, { passive: true });
@@ -1469,6 +1481,11 @@ function installViewportBridge() {
   };
   document.addEventListener('focusin', focus);
   return () => {
+    disposed = true;
+    if (bootSyncFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(bootSyncFrame);
+      bootSyncFrame = 0;
+    }
     if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
     window.removeEventListener('resize', sync);
     window.removeEventListener('orientationchange', sync);
