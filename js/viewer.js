@@ -198,7 +198,7 @@ export class CodeViewer {
     const scrollOpts = this._listenerController ? { passive:true, signal:this._listenerController.signal } : { passive:true };
     this.vp.addEventListener('scroll', this._onScroll, scrollOpts);
     this._bindPointer();
-    this.measure();
+    if (!opts.deferMeasure) this.measure();
     if (typeof ResizeObserver === 'function' && this.vp.nodeType === 1) {
       this.sizeObserver = new ResizeObserver(() => {
         if (this.disposed) return;
@@ -577,13 +577,13 @@ export class CodeViewer {
     this.invalidate();
   }
 
-  setNotes(on, style) {
+  setNotes(on, style, { measure = true } = {}) {
     const changed = this.showNotes !== !!on;
     this.showNotes = !!on;
     if (style) this.noteStyle = style;
     for (const el of this.pool) el._note = null;
     this._noteEpoch = (this._noteEpoch || 0) + 1;
-    if (changed) this.measure(); else this.invalidate();
+    if (changed && measure) this.measure(); else this.invalidate();
   }
 
   setBlockOverlay(regionId, map, model = null) {

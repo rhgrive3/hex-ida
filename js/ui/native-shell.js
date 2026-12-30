@@ -58,13 +58,24 @@ export function installNativeShell(app, ui) {
   // origin during keyboard animation. Leave pinch zoom under user control.
   const viewport = window.visualViewport;
   if (viewport) {
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): skip
+    // writing --ui-visual-top when unchanged from the CSS 0px default to avoid
+    // unnecessary root style invalidation during boot.
+    let lastTop = 0;
     const syncOrigin = () => {
       const top = viewport.scale === 1 ? Math.max(0, viewport.offsetTop) : 0;
+      if (top === lastTop) return;
+      lastTop = top;
       root.style.setProperty('--ui-visual-top', top + 'px');
     };
-    syncOrigin();
+    const bootOriginFrame = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => { if (!signal.aborted) syncOrigin(); })
+      : (syncOrigin(), 0);
     for (const type of ['scroll', 'resize']) viewport.addEventListener(type, syncOrigin, { passive: true, signal });
-    signal.addEventListener('abort', () => root.style.removeProperty('--ui-visual-top'), { once: true });
+    signal.addEventListener('abort', () => {
+      if (bootOriginFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(bootOriginFrame);
+      root.style.removeProperty('--ui-visual-top');
+    }, { once: true });
   }
 
   /** @type {(selector: string) => HTMLElement | null} */
