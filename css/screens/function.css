@@ -1,1 +1,168 @@
 /* the function workspace: pseudo-C beside assembly, flow, calls */
+
+/* ── the views of a function ─────────────────────────────────────────────
+   One quiet row on every screen: words, and a plate behind the open one. */
+.app .ui-workspace-head > .ui-tab-rail { background: transparent; border-radius: 0; }
+.app .ui-workspace-head .ui-tab { border: 0 solid transparent; border-radius: 7px; background: transparent; background-clip: padding-box; box-shadow: none; color: var(--nt-label-2); font-weight: 400; }
+.app .ui-workspace-head .ui-tab.active { background-color: var(--nt-fill-2); color: var(--nt-label); font-weight: 500; box-shadow: none; }
+@media (hover: hover) { .app .ui-workspace-head .ui-tab:not(.active):hover { color: var(--nt-label); } }
+@media (any-pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-workspace-head .ui-tab { height: 44px; border-block-width: 7px; border-radius: 7px / 14px; }
+  .app .ui-workspace-head > .ui-tab-rail { height: 48px; }
+}
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-screen[data-screen="function"] > .ui-workspace-head.ui-workspace-head { padding: 0 4px; gap: 0; border-bottom: 1px solid var(--nt-hair); }
+  .app .ui-workspace-head .ui-tab { padding-inline: 10px; }
+  /* The words of the guide took the room of three views. */
+  .app .ui-workspace-head .ui-sample-guide { width: 44px; padding: 0; justify-content: center; background: transparent; }
+  .app .ui-workspace-head .ui-sample-guide > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .app .ui-workspace-head .ui-sample-guide > .ui-icon { display: block; width: 20px; height: 20px; }
+}
+
+/* ── pseudo-C beside assembly ─────────────────────────────────────────────
+   js/ui/code-split.js puts the parts into .ui-code-split. The window gives
+   its height down through real boxes; each pane scrolls by itself, and the
+   line that answers a press keeps its place below both.
+   REG-CODE-FOOT (tests/ui/function-press-sync.browser.mjs): the panes were
+   `100dvh - 100px` high, whatever stood above and below them, so the last
+   line of the page went under the function map. */
+.ui-code-split {
+  --code-bar: 40px;
+  --code-foot: 34px;
+  --code-pad: 10px;
+  --asm-w: clamp(240px, var(--asm-width, 34cqw), 100cqw - 380px);
+}
+@media (any-pointer: coarse) { .ui-code-split { --code-bar: 44px; --code-foot: 44px; } }
+
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  /* Row 7 of the window is the function map: the panes end above it. */
+  .app > .ui-route-host:has(.ui-code-split) { grid-row: 4 / 7; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .app .ui-route-host > .ui-screen[data-screen="function"]:has(.ui-code-split) { flex: 1 1 0; display: flex; flex-direction: column; width: 100%; min-height: 0; }
+  .app .ui-screen > .ui-screen-body:has(> .ui-code-split) { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; padding: 0; gap: 0; container: hex-code / inline-size; }
+  .app .ui-workspace-content.ui-code-split {
+    flex: 1 1 0; display: grid; min-height: 0; margin: 0; padding: 0; gap: 0; align-items: stretch;
+    grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) 0px 0px;
+    overflow: hidden; background: var(--syntax-pane);
+  }
+  .ui-code-split > :is(.ui-decompiler-provenance, .ui-code-frame) { grid-area: 2 / 1; display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 0; }
+  .ui-code-split > .goal-candidate-summary { grid-area: 1 / 1 / 2 / -1; min-width: 0; }
+  .ui-code-split > :is(.ui-code-status, .ui-code-frame-status) { grid-area: 3 / 1 / 4 / -1; }
+  .ui-code-split > .ui-decompiler-provenance > * { flex: none; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-pseudocode.ui-pseudocode { flex: 1 1 0; min-height: 0; max-height: none; margin: 0; padding: var(--code-pad) 12px 24px; overflow: auto; overscroll-behavior: contain; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-code-toolbar { position: static; z-index: auto; height: var(--code-bar); min-height: 0; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-code-toolbar :is(.ui-secondary-action, .ui-prelude-fold-bar, summary) { font-size: 13px; }
+}
+.ui-code-split > :is(.ui-asm-pane, .ui-asm-strip, .ui-pane-divider, .ui-code-frame-asm) { display: none; }
+
+@container hex-code (min-width: 780px) {
+  .app .ui-workspace-content.ui-code-split { transition: grid-template-columns 220ms cubic-bezier(.2, .8, .2, 1); }
+  .app .ui-workspace-content.ui-code-split[data-asm="open"] { grid-template-columns: minmax(0, 1fr) 1px var(--asm-w); }
+  .app .ui-workspace-content.ui-code-split.is-resizing { transition: none; cursor: col-resize; user-select: none; -webkit-user-select: none; }
+
+  .app .ui-code-split > :is(.ui-asm-pane, .ui-code-frame-asm) {
+    grid-area: 2 / 3; position: static; display: flex; flex-direction: column;
+    width: var(--asm-w); height: auto; min-height: 0; border: 0; background: var(--syntax-pane); color: var(--syntax-fg); overflow: hidden;
+    transition: opacity 160ms ease;
+  }
+  .ui-code-split[data-asm="closed"] > .ui-asm-pane { opacity: 0; }
+
+  /* The line is one pixel, the place to take hold of it is not. */
+  .ui-code-split > .ui-pane-divider { grid-area: 2 / 2; position: relative; z-index: 2; display: block; background: var(--nt-line); cursor: col-resize; touch-action: none; outline: 0; }
+  .ui-pane-divider::before { content: ""; position: absolute; inset: 0 -7px; }
+  .ui-pane-divider::after { content: ""; position: absolute; top: 50%; left: -2px; width: 5px; height: 36px; margin-top: -18px; border-radius: 3px; background: var(--nt-rest); opacity: 0; transition: opacity 160ms ease; }
+  .ui-pane-divider:is(:hover, :focus-visible)::after, .is-resizing > .ui-pane-divider::after { opacity: 1; }
+  .ui-pane-divider:focus-visible::after, .is-resizing > .ui-pane-divider::after { background: var(--nt-tint); }
+
+  /* Closed, the button that brings the pane back stands where its close button stood. */
+  .app .ui-code-split > .ui-asm-strip {
+    grid-area: 2 / 1; place-self: start end; z-index: 1; display: grid; place-items: center;
+    width: 44px; min-width: 0; height: calc(var(--code-bar) - 1px); min-height: 0; margin: 0; padding: 0;
+    border: 0; border-radius: 0; background: var(--syntax-pane); color: var(--nt-label-2); writing-mode: horizontal-tb;
+  }
+  .app .ui-code-split > .ui-asm-strip:hover { background: var(--syntax-pane); color: var(--nt-tint); }
+  .ui-code-split:has(> .ui-asm-strip) > .ui-decompiler-provenance > .ui-code-toolbar { padding-right: 44px; }
+}
+@media (any-pointer: coarse) { .ui-pane-divider::before { inset: 0 -11px; } .ui-pane-divider::after { opacity: 1; } }
+
+/* the assembly: one line for one line of the code beside it */
+.app .ui-asm-pane > .ui-asm-head { flex: none; gap: 0; height: var(--code-bar); min-height: 0; padding: 0 0 0 12px; border: 0; border-bottom: 1px solid var(--nt-hair); background: transparent; font-size: 13px; }
+.ui-asm-head > strong { flex: 1 1 auto; font-weight: 500; color: var(--nt-label-2); }
+.app .ui-asm-head > .ui-icon-action { flex: none; display: grid; place-items: center; width: 36px; min-width: 0; height: calc(var(--code-bar) - 1px); min-height: 0; padding: 0; border: 0; background: transparent; color: var(--nt-label-2); }
+.app .ui-asm-head > .ui-icon-action:last-child { width: 44px; }
+.app .ui-asm-head > .ui-icon-action:hover, .app .ui-asm-head > .ui-icon-action[aria-pressed="true"] { background: transparent; color: var(--nt-tint); }
+.ui-asm-head .ui-icon { width: 18px; height: 18px; }
+.app .ui-asm-body > .ui-virtual-list { padding-bottom: 24px; overscroll-behavior: contain; }
+.app .ui-asm-pane .ui-asm-row {
+  display: grid; grid-template-columns: var(--asm-addr, 9ch) minmax(4.5ch, max-content) minmax(0, 1fr); column-gap: 1.5ch; align-items: center;
+  padding: 0 12px 0 10px; border-left: 2px solid transparent; font-size: max(12px, var(--code-size)); box-shadow: none;
+}
+.app .ui-asm-row .asm-mn { min-width: 5ch; color: var(--syntax-op); }
+.app .ui-asm-row .asm-addr { color: var(--syntax-muted); }
+.app .ui-asm-row .asm-ops { overflow: hidden; text-overflow: ellipsis; }
+.app .ui-asm-row .asm-cmt { color: var(--syntax-muted); }
+.app .ui-asm-row .asm-target { display: inline; min-width: 0 !important; min-height: 0 !important; vertical-align: baseline; }
+.app .ui-asm-pane .ui-asm-row:hover { background: var(--nt-fill); }
+
+/* The same mark on both sides, for the line pressed and the line that answers. */
+.app :is(.ui-pseudocode-line, .ui-asm-row).selected.selected,
+.app .ui-pseudocode-line.selected[role="button"]:hover { background: color-mix(in srgb, var(--nt-tint) 16%, transparent); border-left-color: var(--nt-tint); }
+.app .ui-asm-row.selected:not(.patched) { box-shadow: none; }
+@media (hover: hover) { .app .ui-pseudocode-line:not(.selected):hover { background: var(--nt-fill); } }
+.ui-pseudocode-line { cursor: default; }
+
+/* The folded declarations read as a line of the code, not as a box in it. */
+.app .ui-pseudocode .ui-decl-fold {
+  display: block; width: 100%; min-height: 28px; padding: 0 0 0 calc(3.4em + 2px); border: 0; border-radius: 0; background: transparent;
+  color: var(--nt-label-2); font: 400 13px/1.4 var(--ui-sans); text-align: left;
+}
+.app .ui-pseudocode .ui-decl-fold:hover { background: var(--nt-fill); }
+
+/* ── the line that answers a press ──────────────────────────────────────── */
+.ui-code-status, .ui-code-frame-status { box-sizing: border-box; height: var(--code-foot); border-top: 1px solid var(--nt-hair); background: var(--syntax-pane); }
+.ui-code-status { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 8px 0 20px; }
+.app .ui-code-status > [role="status"] { flex: 1 1 0; min-width: 0; margin: 0; padding: 0; overflow: hidden; color: var(--nt-label-2); font-size: 13px; line-height: 1.3; white-space: nowrap; text-overflow: ellipsis; }
+.app .ui-code-status > .ui-toolbar-addr:not([hidden]) { flex: none; display: inline-flex; }
+.app .ui-code-status .ui-toolbar-addr-chip {
+  gap: 5px; min-height: 28px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; box-shadow: none; animation: none;
+  color: var(--nt-tint); font: 400 13px var(--ui-mono); letter-spacing: 0;
+}
+.app .ui-code-status .ui-toolbar-addr-chip > :not(.ui-toolbar-addr-dot) { display: inline; }
+.app .ui-code-status .ui-toolbar-addr-dot { display: none; }
+.app .ui-code-status .ui-toolbar-addr-arrow { font: 400 15px/1 var(--ui-sans); opacity: 1; }
+.app .ui-code-status .ui-toolbar-addr-more { padding: 0; background: transparent; color: var(--nt-label-2); font: 400 12px var(--ui-sans); }
+.app .ui-code-status .ui-tok-nav:not([hidden]) { flex: none; display: inline-flex; gap: 0; padding: 0; border: 0; background: transparent; }
+.app .ui-code-status .ui-tok-nav > .ui-hint { margin: 0; padding: 0 4px; font-size: 12px; }
+.app .ui-code-status .ui-tok-nav button { min-width: 28px; padding: 0 6px; border: 0; background: transparent; color: var(--nt-label); font-size: 13px; box-shadow: none; }
+.ui-note-popover > .ui-provenance-details:not(:empty) { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 8px; padding: 0; border: 0; background: transparent; }
+.app .ui-note-popover .ui-provenance-details > button { padding: 0; border: 0; background: transparent; color: var(--nt-tint); font: 400 13px var(--ui-mono); }
+.ui-note-popover > .ui-provenance-history:not(:empty) { max-height: 40dvh; margin-top: 8px; overflow: auto; }
+
+/* ── opening a function ─────────────────────────────────────────────────── */
+.ui-code-frame-bar { flex: none; box-sizing: border-box; height: var(--code-bar); border-bottom: 1px solid var(--nt-hair); }
+.app .ui-code-frame > .ui-loading-state { justify-content: flex-start; align-items: center; min-height: 0; margin: 0; padding: 12px 20px; border: 0; background: transparent; text-align: left; }
+/* Most functions are there in less time than it takes to read the words. */
+.app .ui-workspace-content > .ui-loading-state, .app .ui-code-frame > .ui-loading-state, .ui-asm-body > .ui-hint { animation: ui-late-in 160ms ease 280ms both; }
+@keyframes ui-late-in { from { opacity: 0; } }
+.ui-code-split > .ui-decompiler-provenance, .ui-code-split > .ui-asm-pane { transition: opacity 160ms ease; }
+.ui-code-split[aria-busy="true"] > :is(.ui-decompiler-provenance, .ui-asm-pane) { opacity: .5; transition-delay: 150ms; }
+.app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note { display: none; }
+
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  /* The row above the actions says it here (js/ui/native-shell.js); the
+     occurrence buttons float over the end of the code. */
+  .ui-code-status { position: sticky; bottom: 8px; height: 0; padding: 0; border: 0; z-index: 2; }
+  .app .ui-code-status > :not(.ui-tok-nav) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); pointer-events: none; }
+  .app .ui-code-status .ui-tok-nav:not([hidden]) { position: absolute; right: 8px; bottom: 0; padding: 0 4px; border: 1px solid var(--nt-hair); border-radius: 10px; background: var(--nt-bar); }
+  .ui-code-frame-bar, .ui-code-frame-status { display: none; }
+  .app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note { display: block; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-pseudocode { padding-bottom: 56px; }
+  .app[data-at="function"]:not(:has(#empty:not([hidden]))) > .nt-inspector.is-function { grid-template: auto auto / minmax(0, 1fr) auto; }
+  .is-function > .nt-ins-code { display: none; }
+  .app .nt-inspector.is-function > .nt-ins-note:not(:empty) { grid-area: 1 / 1; box-sizing: border-box; display: flex; align-items: center; height: 44px; max-height: none; padding: 0 8px 0 16px; overflow: hidden; color: var(--nt-label-2); font-size: 13px; line-height: 1.35; }
+  .is-function > .nt-ins-facts { grid-area: 1 / 2; align-self: center; }
+  .is-function > .nt-ins-actions { grid-area: 2 / 1 / 3 / -1; }
+  .nt-inspector.is-function::after { grid-area: 2 / 1 / 3 / -1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app .ui-workspace-content.ui-code-split, .app .ui-code-split > *, .ui-pane-divider::after { transition: none; animation: none; }
+}

@@ -10,6 +10,7 @@ import { h, uiButton, VirtualList } from './primitives.js';
 import { rowHeightFor } from './dense-rows.js';
 import { resultAddress as toBig, unknownResult } from './unknown-result-display.js';
 import { mnemonicClass } from '../format.js';
+import { glideTo } from './view-sync.js';
 
 const TOKEN_RE = /(#?-?0x[0-9a-f]+|#-?\d+(?:\.\d+)?)|\b(?:([xwvqdshb]\d{1,2}|sp|wsp|xzr|wzr|fp|lr|pc))\b/gi;
 
@@ -28,6 +29,11 @@ function operandsNode(text) {
   return node;
 }
 
+/** Tall rows for a finger, chosen for the session; each function has its own pane. */
+let roomy = false;
+/** Beyond this the browser caps the scroll height, and VirtualList maps rows itself. */
+const PLAIN_SCROLL_HEIGHT = 900_000;
+
 /**
  * @param {{
  *   text: (ja: string, en: string) => string,
@@ -35,33 +41,34 @@ function operandsNode(text) {
  *   nameAt: (address: bigint) => (string | null),
  *   isPatched?: (address: bigint) => boolean,
  *   commentAt?: (address: bigint) => string,
- *   onSelect: (address: bigint) => void,
+ *   seed?: { instructions: any[], scrollTop: number } | null,
+ *   onSelect: (address: bigint, at: number | null) => void,
  *   onOpenTarget: (address: bigint) => void,
  *   onOpenCode: (address: bigint | null) => void,
  *   onClose: () => void,
  * }} options
  */
-export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, onSelect, onOpenTarget, onOpenCode, onClose }) {
+export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, seed = null, onSelect, onOpenTarget, onOpenCode, onClose }) {
   const root = h('aside', 'ui-asm-pane');
   root.setAttribute('aria-label', text('アセンブリ', 'Assembly'));
   const head = h('div', 'ui-asm-head');
   const openLabel = text('アセンブリ画面で開く', 'Open in the assembly view');
   const closeLabel = text('アセンブリを隠す', 'Hide assembly');
-  const openBtn = uiButton('↗', { cls: 'ui-icon-action', ariaLabel: openLabel, onClick: () => onOpenCode(primary) });
+  const openBtn = uiButton('', { cls: 'ui-icon-action', icon: 'open-in', iconOnly: true, ariaLabel: openLabel, onClick: () => onOpenCode(primary) });
   openBtn.title = openLabel;
-  const closeBtn = uiButton('×', { cls: 'ui-icon-action', ariaLabel: closeLabel, onClick: onClose });
+  // The same mark, in the same place, brings the pane back (.ui-asm-strip).
+  const closeBtn = uiButton('', { cls: 'ui-icon-action', icon: 'side-pane', iconOnly: true, ariaLabel: closeLabel, onClick: onClose });
   closeBtn.title = closeLabel;
-  // Short tablet viewports start at the adjacent code pane's line height.
-  // Readers can still choose full-size touch targets.
+  // REG-ASM-BASELINE (tests/ui/function-press-sync.browser.mjs): a row is as
+  // high as a line of the pseudo-C beside it, also on touch screens, where
+  // 44px rows stood beside 24px lines. Tall rows stay one press away.
   const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-  let compact = touch && matchMedia('(max-height: 900px)').matches;
-  const spacing = uiButton(text('行間', 'Spacing'), { cls: 'ui-icon-action', onClick: () => {
-    compact = !compact;
-    spacing.setAttribute('aria-pressed', String(compact));
+  const spacing = uiButton('', { cls: 'ui-icon-action', icon: 'row-space', iconOnly: true, ariaLabel: text('行間を広げる', 'Taller rows'), pressed: roomy, onClick: () => {
+    roomy = !roomy;
+    spacing.setAttribute('aria-pressed', String(roomy));
     if (list) mountList();
   } });
-  spacing.setAttribute('aria-label', text('行間を詰める', 'Compact rows'));
-  spacing.setAttribute('aria-pressed', String(compact));
+  spacing.title = text('行間を広げる', 'Taller rows');
   head.append(h('strong', null, text('アセンブリ', 'Assembly')));
   if (touch) head.append(spacing);
   head.append(openBtn, closeBtn);
@@ -70,6 +77,8 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
   root.append(head, body);
 
   let list = null;
+  let rowHeight = 24;
+  let inset = 0;
   let instructions = [];
   /** @type {Map<string, number>} */
   let indexByAddress = new Map();
@@ -124,20 +133,20 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
       link.title = `${name ? name + '\n' : ''}0x${hex(target)}`;
       link.addEventListener('click', (event) => {
         event.stopPropagation();
-        if (local) { mark([target], { reveal: true }); onSelect(target); } else onOpenTarget(target);
+        if (local) { mark([target], { reveal: true }); onSelect(target, null); } else onOpenTarget(target);
       });
       node.append(link);
       row.append(node);
     }
     const comment = commentAt?.(address);
-    if (comment) row.append(h('span', 'asm-cmt', '; ' + comment));
+    if (comment) row.lastElementChild.append(h('span', 'asm-cmt', '  ; ' + comment));
     row.title = `0x${hex(address)}  ${mnemonic} ${operands}`.trim();
     if (isPatched?.(address)) {
       row.classList.add('patched');
       row.title = text('書き換え済み', 'Patched') + ' · ' + row.title;
       row.setAttribute('aria-label', row.title);
     }
-    const select = () => { mark([address]); onSelect(address); };
+    const select = () => { mark([address]); onSelect(address, row.getBoundingClientRect().top); };
     row.addEventListener('click', select);
     row.addEventListener('dblclick', () => onOpenCode(address));
     row.addEventListener('keydown', (event) => {
@@ -156,12 +165,33 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
 
   function focusIndex(index) {
     if (!list || index < 0 || index >= instructions.length) return;
-    list.scrollToIndex(index, { align: 'nearest' });
+    // One row, at once: a held arrow key must not chase a moving list.
+    if (instructions.length * rowHeight > PLAIN_SCROLL_HEIGHT) list.scrollToIndex(index, { align: 'nearest' });
+    else {
+      const view = list.root;
+      const top = inset + index * rowHeight;
+      if (top < view.scrollTop) view.scrollTop = index ? top : 0;
+      else if (top + rowHeight > view.scrollTop + view.clientHeight) view.scrollTop = top + rowHeight - view.clientHeight;
+      list.render();
+    }
     list.window.querySelector(`[data-virtual-index="${index}"] .ui-asm-row`)?.focus({ preventScroll: true });
   }
 
+  /** Bring a row into view, level with the line at `at`, unless it is on screen already. */
+  function reveal(index, at) {
+    const view = list.root;
+    const height = view.clientHeight;
+    if (!height) return;
+    const box = view.getBoundingClientRect();
+    const offset = at == null ? (height - rowHeight) / 2 : Math.max(0, Math.min(at - box.top, height - rowHeight));
+    if (instructions.length * rowHeight > PLAIN_SCROLL_HEIGHT) { list.scrollToIndex(index); return; }
+    const top = inset + index * rowHeight;
+    if (top >= view.scrollTop && top + rowHeight <= view.scrollTop + height) return;
+    glideTo(view, top - offset);
+  }
+
   /** Mark the instructions of the selected line; `reveal` brings the first one into view. */
-  function mark(addresses, { reveal = false } = {}) {
+  function mark(addresses, { reveal: wanted = false, at = null } = {}) {
     // G-03: hexadecimal and BigInt inputs refer to the same rendered address;
     // skip unparseable entries rather than throwing. See tests/ui/accessibility.mjs.
     const parsed = addresses.map(toBig).filter(address => address != null);
@@ -170,7 +200,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
     if (!list) return;
     for (const row of list.window.querySelectorAll('.ui-asm-row')) paint(row);
     const index = primary == null ? undefined : indexByAddress.get(primary.toString());
-    if (reveal && index !== undefined) list.scrollToIndex(index);
+    if (wanted && index !== undefined) reveal(index, at);
   }
 
   const start = async () => {
@@ -178,15 +208,22 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
     let loaded = null;
     try { loaded = await load(); } catch { loaded = null; }
     if (destroyed) return;
-    instructions = (loaded || []).filter((instruction) => toBig(instruction?.address) != null);
+    const next = (loaded || []).filter((instruction) => toBig(instruction?.address) != null);
+    if (!next.length && seed) return;
+    instructions = next;
     if (!instructions.length) {
       const message = h('p', 'ui-hint', unknownResult(text) + ' · ' + text('命令を表示できません', 'Could not show instructions'));
       message.dataset.certainty = 'unknown';
       body.replaceChildren(message);
       return;
     }
-    indexByAddress = new Map(instructions.map((instruction, index) => [BigInt(instruction.address).toString(), index]));
+    buildIndex();
     mountList();
+  };
+  const buildIndex = () => {
+    indexByAddress = new Map(instructions.map((instruction, at) => [BigInt(instruction.address).toString(), at]));
+    const widest = Math.max(...[instructions[0], instructions[instructions.length - 1]].map(i => hex(BigInt(i.address)).length));
+    root.style.setProperty('--asm-addr', `${widest}ch`);
   };
 
   function mountList() {
@@ -196,18 +233,13 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
     const top = list?.root.getBoundingClientRect().top;
     const anchor = list && [...list.window.children].find(row => row.getBoundingClientRect().bottom > top);
     const first = anchor ? Number(anchor.dataset.virtualIndex) : null;
+    const before = { rowHeight, scrollTop: list?.root.scrollTop ?? 0 };
     list?.dispose();
     const code = root.parentElement?.querySelector('.ui-pseudocode');
+    const style = code ? getComputedStyle(code) : null;
     const line = code?.querySelector('.ui-pseudocode-line');
-    const rowHeight = compact && line ? Math.max(24, parseFloat(getComputedStyle(line).lineHeight) || 24) : rowHeightFor(-2);
-    if (compact && code) {
-      const inset = code.getBoundingClientRect().top - root.getBoundingClientRect().top;
-      if (inset >= 44 && inset <= 120) head.style.minHeight = inset + 'px';
-      body.style.paddingTop = getComputedStyle(code).paddingTop;
-    } else {
-      head.style.removeProperty('min-height');
-      body.style.removeProperty('padding-top');
-    }
+    rowHeight = roomy ? 44 : Math.max(24, parseFloat(line ? getComputedStyle(line).lineHeight : '') || rowHeightFor(-2));
+    inset = parseFloat(style?.paddingTop ?? '') || 0;
     list = new VirtualList({ items: instructions, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('命令', 'Instructions') });
     list.root.addEventListener('keydown', (event) => {
       if (event.target !== list.root || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return;
@@ -216,9 +248,14 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
       // previously focused row. Start from its current virtual window.
       focusIndex(list.first);
     });
+    list.root.style.paddingTop = `${inset}px`;
+    list.window.style.marginTop = `${inset}px`;
     body.replaceChildren(list.root);
-    mark([...marked], { reveal: first == null });
-    if (first != null) list.placeRow(first);
+    mark([...marked], { reveal: first == null && !seed });
+    if (first != null && before.rowHeight === rowHeight) {
+      list.root.scrollTop = before.scrollTop;
+      list.render();
+    } else if (first != null) list.placeRow(first, first ? -inset : 0);
   }
 
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
@@ -229,10 +266,21 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, o
     void start();
   }) : null;
   observer?.observe(root);
+  /** A redrawn screen (a rename, new analysis) shows the rows it had until the new ones are here. */
+  const showSeed = () => {
+    if (!seed?.instructions?.length || list || root.offsetWidth <= 0) return;
+    instructions = seed.instructions;
+    buildIndex();
+    mountList();
+    list.root.scrollTop = seed.scrollTop;
+    list.render();
+  };
 
   return {
     root,
     mark,
+    showSeed,
+    seed: () => (list ? { instructions, scrollTop: list.root.scrollTop } : null),
     destroy() { destroyed = true; observer?.disconnect(); list?.dispose(); list = null; },
   };
 }

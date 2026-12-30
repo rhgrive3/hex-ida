@@ -220,8 +220,12 @@ export function installNativeShell(app, ui) {
       }
       button.hidden = name === 'patch' || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
     }
-    insName.textContent = line ? line.textContent.replace(/^\s*\d+(?=\s)/, '').trim() : '';
-    insNote.textContent = line ? '' : reading || '';
+    // REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): the pressed
+    // line is marked in the code above. Repeating it here made the row grow
+    // over that very line; the answer to the press stands here instead.
+    const answer = tab === 'pseudocode' ? one('.ui-code-status > [role="status"]')?.textContent || '' : '';
+    insName.textContent = '';
+    insNote.textContent = line ? answer : reading || answer;
     const links = line ? all('.ui-provenance-details > button') : [];
     facts.replaceChildren();
     if (!links.length) return;
@@ -369,7 +373,7 @@ export function installNativeShell(app, ui) {
   // Written only when something changed: the observer below watches the screen, not this pane.
   let shownFunction = '';
   const showFunctionSoon = () => {
-    const key = [location.hash, activeTab(), one('.ui-pseudocode-line.selected')?.textContent, one('.ui-provenance-details')?.textContent, one('.ui-reading-hint')?.hidden].join('|');
+    const key = [location.hash, activeTab(), one('.ui-pseudocode-line.selected')?.textContent, one('.ui-provenance-details')?.textContent, one('.ui-code-status > [role="status"]')?.textContent, one('.ui-reading-hint')?.hidden].join('|');
     if (key === shownFunction && inspector.classList.contains('is-function')) return;
     shownFunction = key;
     showFunction();
