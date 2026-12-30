@@ -2798,6 +2798,14 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
           if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
           continue;
         }
+        // REG-PAC-PROVENANCE (scan-parallel-equivalence.test.mjs):
+        // ADRP X17; PACIA1716; LDR [X17,#8] cannot reference 0x5008.
+        if (kind === Words.KIND.SYS) {
+          const pacWords = /** @type {HexWordsGlobal & { pauthDestination(word: number): number }} */ (Words);
+          const dest = pacWords.pauthDestination(w);
+          if (dest < 31) provenance.kill(dest);
+          continue;
+        }
         if (Words.writesFpDestination(w, kind)) continue;
         if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
       }

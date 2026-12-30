@@ -777,6 +777,13 @@ function batchedScanAccess(scanAccess, opts) {
       const toScan = missingOffsets(state, opts, requested);
       if (!toScan.length) break;
 
+      // REG-PIN-SCAN-RETRY (pinpoint-precision-tempo.test.mjs): a
+      // deferred 10 ms scan can still be settling at the next request.
+      // Detach it so a fresh request with the same shapes starts scan #2.
+      if (state.inFlight?.expired()) {
+        state.inFlight.controller.abort(TOTAL_REASON);
+        state.promise = state.inFlight = null;
+      }
       if (state.promise && state.inFlight) {
         if (opts?.deferAccessScan === true && !state.groups) {
           state.promise.catch(() => {});
@@ -795,6 +802,7 @@ function batchedScanAccess(scanAccess, opts) {
         waiters: new Set(),
         parentAborted: false,
         deferred: false,
+        expired: () => controller.signal.reason === TOTAL_REASON || opts.remainingTotalMs() <= 0,
       };
       // REG-PIN-BACKEND (pinpoint-precision-tempo.test.mjs): the field
       // can return while its deferred scan is pending. Keep the original
@@ -805,24 +813,30 @@ function batchedScanAccess(scanAccess, opts) {
         // REG-PIN-TOTAL (pinpoint-precision-tempo.test.mjs): a deferred
         // 1000 ms scan survives stage cleanup. Bound its own timer to the
         // remaining 50 ms even if no later goal waits for the result.
-        const left = opts.deferAccessScan ? opts.remainingTotalMs() : Infinity;
+        const left = opts.remainingTotalMs();
         scan = left <= ms
           ? startAccessScan(scanAccess, toScan, controller, Math.max(1, Math.ceil(left)), TOTAL_REASON)
           : startAccessScan(scanAccess, toScan, controller, ms);
       } catch (error) {
         unlink();
-        state.failed = true;
+        if (!entry.expired()) state.failed = true;
         throw error;
       }
       const inFlight = scan.promise
         .then((groups) => {
-          if (scan.timedOut || entry.parentAborted || controller.signal.aborted) return state.groups || emptyGroups();
+          // REG-PIN-SCAN-RETRY: 0x1300 returned at 20 ms for a 10 ms
+          // request cannot seed the next request's 0x2400 cache entry.
+          if (entry.expired() || scan.timedOut || entry.parentAborted || controller.signal.aborted) {
+            return state.groups || emptyGroups();
+          }
           mergeScannedGroups(state, toScan, groups);
           return state.groups;
         })
         .catch((error) => {
           if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-          if (scan.timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted())) {
+          // REG-PIN-SCAN-RETRY: a deferred 10 ms total timeout cancels
+          // this request only. An ordinary worker timeout still ends reuse.
+          if (!entry.expired() && (scan.timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted()))) {
             state.failed = true;
           }
           return state.groups || emptyGroups();
@@ -1052,6 +1066,19 @@ async function runStage(opts, kind, run, deadline = deadlineFor(opts)) {
     unlinkVerification();
     unlink();
   }
+}
+
+// REG-PIN-DEEP-DEADLINE (pinpoint-check-allowance.test.mjs): startup
+// and analysis share one signal. Startup finishing at 6000 ms must not
+// launch analysis under a 5000 ms burst, even before the timer fires.
+export function analyzePinpointDeep(opts, addr, end) {
+  return runStage(opts, 'deep', async ({ analyze, signal, isCancelled }) => {
+    const startup = pinpointWorkerStartup.get(analyze);
+    if (startup) await startup(addr, end, { signal });
+    if (isCancelled()) return { model: null };
+    const model = await analyze(addr, end, { signal });
+    return { model: isCancelled() ? null : model };
+  });
 }
 
 export async function pinpointField(opts = {}) {

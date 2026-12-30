@@ -652,3 +652,137 @@ test('REG-PIN-BACKEND: deferred scans remain cancellable after field return', as
   finish(new Map());
   assert.equal(worker.reason, 'cancel-after-field');
 });
+
+for (const mode of ['accessor', 'deep']) {
+  test('REG-PIN-ISOLATION: expired ' + mode + ' edits cannot mutate existing evidence or confirm a field', async t => {
+    let now = 0, calls = 0;
+    t.mock.method(performance, 'now', () => now);
+    const mutate = c => {
+      ++calls;
+      now += 20;
+      if (mode === 'deep') c.evidence[0].code = 'getter-verified';
+      else c.evidence.push(evidence('getter-verified', 1, { addr: 0x1300n }));
+      c.verified = true;
+      c.evidence[0].detail = { late: true };
+      c.sites.push({ addr: 0x1300n });
+    };
+    const result = await pinpointField({
+      goal: goalFromPreset('score'), fields: reviewScoreFields(), totalBudgetMs: 10,
+      skipAccessorBatch: mode === 'deep',
+      verifyAccessorsBatch: async candidates => { mutate(candidates[0]); return null; },
+      verifyDeepCandidate: async c => mutate(c),
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.partialReason, 'total-budget-exceeded');
+    assert.equal(result.checked, 0);
+    assert.equal(result.top.verified, false);
+    assert.notEqual(result.verdict, 'confirmed');
+    assert.deepEqual(result.top.sites, []);
+    assert.ok(!result.top.evidence.some(e => e.detail?.late || e.code === 'getter-verified'));
+  });
+}
+
+test('REG-PIN-ISOLATION: timely hook results retain static, adapter and explicit LR authority', async () => {
+  const { adapterEvidence, automaticEvidenceInputs } = await import('../js/evidence.js');
+  let original;
+  const result = await pinpointField({
+    goal: goalFromPreset('score'), fields: reviewScoreFields(),
+    verifyAccessorsBatch: async candidates => {
+      const c = candidates[0];
+      c.evidence.push(adapterEvidence('semantic-ir-observation', 0.5, { sourceKey: 'original' }, 7));
+      c.evidence.push(evidence('getter-verified', 0.5, { addr: 0x1400n }, 8));
+      original = automaticEvidenceInputs(c.evidence, {}).rows;
+      return { byCandidate: [{ candidate: c, getter: { verified: true, getter: true } }] };
+    },
+  });
+  assert.equal(result.top.verified, true);
+  assert.equal(result.top.verifications[0].what, 'getter');
+  const rows = automaticEvidenceInputs(result.top.evidence, {}).rows;
+  assert.deepEqual(rows.slice(0, -1), original);
+  assert.equal(rows.at(-3).staticFactory, false);
+  assert.equal(rows.at(-2).explicitLr, true);
+  assert.equal(rows.at(-1).explicitLr, false);
+});
+
+for (const deferred of [true, false]) {
+  test('REG-PIN-SCAN-RETRY: ' + (deferred ? 'deferred timeout' : 'late success') + ' permits a new scan on the same shapes', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    t.mock.method(performance, 'now', () => Date.now());
+    let calls = 0, first;
+    const opts = {
+      goal: goalFromPreset('score'), fields: reviewScoreFields(), shapes: new Map(),
+      skipAccessorBatch: true, accessScanTimeoutMs: 1000,
+      scanAccess: async (requested, { signal }) => {
+        const addr = ++calls === 1 ? 0x1300n : 0x2400n;
+        if (calls === 1) {
+          first = signal;
+          if (deferred) return new Promise(() => {});
+          t.mock.timers.setTime(20);
+        }
+        return new Map(requested.map(({ offset }) => [String(offset), [{ addr, kind: 'store', size: 4 }]]));
+      },
+    };
+    const expired = await pinpointField({ ...opts, totalBudgetMs: 10, deferAccessScan: deferred });
+    if (deferred) {
+      t.mock.timers.tick(10);
+      assert.equal(first.reason, 'total-budget-exceeded');
+    } else assert.equal(expired.partialReason, 'total-budget-exceeded');
+    const fresh = await pinpointField({ ...opts, totalBudgetMs: 5000 });
+    assert.equal(calls, 2);
+    assert.deepEqual(fresh.changeSites.map(site => site.first), [0x2400n]);
+    const cached = await pinpointField(opts);
+    assert.equal(calls, 2);
+    assert.deepEqual(cached.changeSites.map(site => site.first), [0x2400n]);
+  });
+}
+
+test('REG-PIN-SHAPE-CANCEL: an analyzer cancelling while returning a valid +0x20 update yields no proof', async () => {
+  const { pinpointLocation: locate } = await import('../js/pinpoint/location-function.js');
+  const base = 0x100000000n;
+  const shapes = foldShapes({
+    count: 1, capped: false, disp: Int32Array.of(0x20), size: Uint8Array.of(4),
+    flags: Uint8Array.of(SHAPE.DECREASE | SHAPE.CROSS), amtKind: Uint8Array.of(AMOUNT.FIELD),
+    amtDisp: Int32Array.of(0x30), addr: BigUint64Array.of(base + 16n),
+    span: Int32Array.of(0x100), amtSize: Uint8Array.of(4), amtSpan: Int32Array.of(0x100),
+  });
+  const model = makeModel(['mov x19, x0', 'ldr w9, [x20, #0x30]', 'ldr w8, [x19, #0x20]',
+    'sub w8, w8, w9', 'str w8, [x19, #0x20]', 'ret'], base);
+  for (const stop of [false, true]) {
+    let cancelled = false;
+    const result = await locate({
+      goal: goalFromPreset('hp'), shapes, ranked: [], isCancelled: () => cancelled,
+      program: { functionRange: () => ({ start: base, end: base + 24n }), functionStartOf: () => base },
+      analyze: async () => { cancelled = stop; return model; },
+    });
+    const field = result.candidates.find(c => c.offset === 0x20n);
+    assert.equal(field.verifyTried, 1);
+    assert.equal(field.proof.length, stop ? 0 : 1);
+  }
+});
+
+for (const mode of ['accessor', 'deep']) {
+  test('REG-PIN-ISOLATION: ' + mode + ' cannot change published evidence through a retained draft', async t => {
+    let now = 0, retained;
+    t.mock.method(performance, 'now', () => now);
+    const getter = { verified: true, getter: true };
+    const result = await pinpointField({
+      goal: goalFromPreset('score'), fields: reviewScoreFields(), totalBudgetMs: 10,
+      skipAccessorBatch: mode === 'deep',
+      verifyAccessorsBatch: async candidates => {
+        retained = candidates[0];
+        return { byCandidate: [{ candidate: retained, getter }] };
+      },
+      verifyDeepCandidate: mode === 'deep' ? async candidate => {
+        retained = candidate;
+        candidate.verified = true;
+        candidate.evidence.push(evidence('getter-verified', 1, { addr: 0x1300n }));
+      } : undefined,
+    });
+    assert.equal(result.top.verified, true);
+    now = 20;
+    retained.evidence[0].code = 'late-edit';
+    getter.verified = false;
+    assert.notEqual(result.top.evidence[0].code, 'late-edit');
+    if (mode === 'accessor') assert.equal(result.top.verifications[0].result.verified, true);
+  });
+}

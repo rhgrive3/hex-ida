@@ -3261,3 +3261,38 @@ test('#10217: interactive metadata-aware scans preserve a parked WASM cursor and
     assert.deepEqual(from, [0x4004n]);
   } finally { parked.dispose(); }
 });
+
+test('REG-PAC-PROVENANCE: classic serial and chunk scans drop PAC-clobbered page bases', async () => {
+  const base = 0x1000n, page = 0x5000n;
+  const { HexScanCore: core } = createVmScanWorker();
+  for (const [reg, op, keep] of [[17, 0xd503211f, false], [30, 0xd50320ff, false],
+    [1, 0xdac10041, false], [17, 0xdac10041, true], [17, NOP, true]]) {
+    const bytes = wordsToBytes([encAdrp(reg, base, page), op, encLdrUoff64(0, reg, 8), RET]);
+    const file = makeFileFromBytes('pac-page.bin', bytes);
+    const region = { id: 'code', vmAddr: base, fileOffset: 0n, size: BigInt(bytes.length), exec: true, section: '__text' };
+    const worker = createClassicLegacyWorker({ standalone: true });
+    await setupWorkerWithRegions(worker, { file, regions: [region] });
+    const serial = await worker.call('scanProgram', { regionId: region.id });
+    const chunk = await core.scanProgramChunk({ file, region, chunkStart: 0, chunkEnd: bytes.length });
+    for (const result of [serial, chunk]) assert.deepEqual(Array.from(result.refTo), keep ? [0x5008n] : [], op.toString(16));
+  }
+});
+
+test('REG-PAC-PROVENANCE: PACIA1716 in a backward loop kills X17 at entry', async () => {
+  const base = 0x1000n, page = 0x5000n;
+  const { HexScanCore: core } = createVmScanWorker();
+  const bytes = wordsToBytes([encAdrp(17, base, page), encLdrUoff64(0, 17, 8), 0xd503211f,
+    encLdrUoff64(0, 17, 16), encBcond(base + 16n, base + 4n), RET]);
+  const file = makeFileFromBytes('pac-loop.bin', bytes);
+  const region = { id: 'code', vmAddr: base, fileOffset: 0n, size: BigInt(bytes.length), exec: true, section: '__text' };
+  const ctx = { file, region, chunkStart: 0, chunkEnd: bytes.length, functionStarts: [base] };
+  const pass = await core.scanStage1Chunk(ctx);
+  assert.deepEqual(Array.from(pass.loopKillAddrs), [base + 4n]);
+  assert.deepEqual(Array.from(pass.loopKillMasks), [1 | (1 << 17)]);
+  const scan = await core.scanProgramChunk({ ...ctx, loopKillAddrs: pass.loopKillAddrs, loopKillMasks: pass.loopKillMasks });
+  // #6225 permits the adjacent bare page on the first visit. The
+  // second load after PACIA1716 must have no reference even on that visit.
+  assert.deepEqual(Array.from(scan.refFrom), [base + 4n]);
+  assert.deepEqual(Array.from(scan.refTo), [page + 8n]);
+  assert.deepEqual(Array.from(scan.refTo.slice(1)), []);
+});

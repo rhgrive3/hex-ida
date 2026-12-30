@@ -1254,6 +1254,9 @@ async function verifyShapes(list, o, progress, cancelled) {
       let model = null;
       try { model = await o.analyze(start, range.end != null ? range.end : null); }
       catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
+      // REG-PIN-SHAPE-CANCEL (pinpoint-precision-tempo.test.mjs):
+      // cancellation while returning a valid +0x20 decrement leaves zero
+      // proofs. A completed analysis of the same instructions yields one.
       if (cancelled()) return;
       if (!model) continue;
       const native = o.autoWasm ? autoChangeAt(model, start, e.offset, o.textAt) : null;

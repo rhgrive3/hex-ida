@@ -116,18 +116,20 @@
            masked(w, 0xfffffbe0) === 0xd65f0be0;
   }
 
+  // REG-PAC-PROVENANCE (scan-parallel-equivalence.test.mjs): PACIA1716
+  // replaces X17 despite an encoded Rd of 31. Match the native destination
+  // decoder including implicit LR, writes to XZR and 32 for no PAC write.
+  function pauthDestination(w) {
+    if (masked(w, 0xffffff3f) === 0xd503211f) return 17;
+    if (masked(w, 0xffffff1f) === 0xd503231f || w === 0xd50320ff) return 30;
+    if (masked(w, 0xffffe000) === 0xdac10000 || masked(w, 0xffffe3e0) === 0xdac123e0 ||
+        masked(w, 0xfffffbe0) === 0xdac143e0 || masked(w, 0xfffffbff) === 0xdac1a3fe ||
+        masked(w, 0xffe0fc00) === 0x9ac03000) return w & 31;
+    return 32;
+  }
+
   function isPacWord(w) {
-    // 1-source PAC/AUT/XPAC/PACIASPPC/PACIBSPPC
-    if (masked(w, 0xffffe000) === 0xdac10000) return true;
-    if (masked(w, 0xffffe3e0) === 0xdac123e0) return true;
-    if (masked(w, 0xfffffbe0) === 0xdac143e0) return true;
-    if (masked(w, 0xfffffbff) === 0xdac1a3fe) return true;
-    // 2-source PACGA
-    if (masked(w, 0xffe0fc00) === 0x9ac03000) return true;
-    // HINT-space PAC/AUT/XPACLRI/PACM
-    if (masked(w, 0xffffff1f) === 0xd503231f) return true;
-    if (masked(w, 0xffffff3f) === 0xd503211f) return true;
-    if (w === 0xd50320ff || w === 0xd50324ff) return true;
+    if (pauthDestination(w) < 32 || w === 0xd50324ff) return true;
     // Authenticated branches & returns
     if (masked(w, 0xfffffbff) === 0xd65f0bff) return true;
     if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
@@ -1148,7 +1150,7 @@ acquire, release,
     memoryAccess, compareImmediate, isPrefetchImmediate, isPrefetchUnscaled, isPrefetchRegister, isPrefetchLiteral,
     isCallImm, isBranchImm, isCondBranch, isIndirectCall, isRet, isBr,
     isCompare, isMultiply, isDivide, isShiftOp, isFpMulDiv, isFpAddSub, isFpCondSelect, isSimd, isMoveWide,
-    isNop, writesFpDestination,
+    isNop, writesFpDestination, pauthDestination,
     isStpToSp, isSubSp, looksLikePrologue, looksLikeEnd,
     classifyWord, decodeWord, classifyWordsBatch, decodeWordsBatch,
     setWasmBridge, initWasmBridge, isExplicitWasmMode,

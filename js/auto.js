@@ -12,7 +12,7 @@ import { prepareRankContextSteps, rankAutoCandidatesSteps } from './rank.js';
 import { nextTurn, paceSteps } from './core/steps.js';
 import { vendorsOf } from './vendors.js';
 import { stripHeavyIrRefs } from './dataflow.js';
-import { createPinpointDeadline, pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
+import { analyzePinpointDeep, createPinpointDeadline, pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { preferSavedValue } from './analysis/saved-value-answer.js';
 import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
@@ -622,20 +622,36 @@ export async function autoAnalyze(opts) {
   if (report.notable.sampled) report.notes.push('notable-functions-sampled');
 
   {
-    // REG-PIN-BURST: no deep fallback may relaunch the expired analysis.
-    const targets = pinpointDeadline?.expired ? [] : control.targets(report, rankedByGoal);
+    // REG-PIN-DEEP-DEADLINE (pinpoint-check-allowance.test.mjs): the
+    // first 6000 ms call in a 5000 ms burst must truncate the report,
+    // publish no late model and never dispatch the second target.
+    const stopDeep = () => {
+      if (pinpointDeadline?.expired) {
+        report.truncated = true;
+        if (!report.notes.includes('total-budget-exceeded')) report.notes.push('total-budget-exceeded');
+        return true;
+      }
+      if (!cancelled()) return false;
+      report.notes.push('deep-cancelled');
+      return true;
+    };
+    const targets = stopDeep() ? [] : control.targets(report, rankedByGoal);
     for (let i = 0; i < targets.length; i++) {
-      if (cancelled()) { report.notes.push('deep-cancelled'); break; }
+      if (stopDeep()) break;
       progress({ phase: 'deep', done: i, all: targets.length });
       const t = targets[i];
       const range = program ? program.functionRange(t.addr) : null;
       let model = null;
       try {
-        if (startup) await pinpointWorkerStartup.get(memo)(t.addr, range?.end ?? null);
-        model = await (memo || o.analyze)(t.addr, range ? range.end : null);
+        const result = await analyzePinpointDeep({
+          analyze: memo || o.analyze, signal: o.signal, isCancelled: cancelled, pinpointDeadline,
+        }, t.addr, range?.end ?? null);
+        model = result.model;
       } catch (error) {
+        if (stopDeep()) break;
         diagnose('deep-analyze', error, { address: t.addr.toString() });
       }
+      if (stopDeep()) break;
       if (!model) continue;
       const updates = autoDeepUpdates(model._autoVisible);
       const compares = model._autoScoped;
@@ -651,6 +667,7 @@ export async function autoAnalyze(opts) {
         comparisons: compares.length, conditionals: f.conditionals || 0,
         calls: f.calls || 0, stores: f.stores || 0, verified: true,
       });
+      if (stopDeep()) break;
       report.deep.push({
         addr: t.addr, owner, name: symbols ? symbols.nameAt(t.addr) : null,
         why: t.why, goal: t.goal ? t.goal.id : null, goalLabel: t.goal ? t.goal.text : null,

@@ -27,6 +27,8 @@ import {
   VERDICT,
   UNVERIFIED_CEIL,
   evidence,
+  adapterEvidence,
+  automaticEvidenceInputs,
   manualEvidence,
   verdictRank,
   loadEvidenceTableV2,
@@ -668,6 +670,21 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   return verifyRankedFields(candidates, opts, false);
 }
 
+// REG-PIN-ISOLATION (pinpoint-precision-tempo.test.mjs): changing
+// evidence[0].code or adding getter evidence at 20 ms must leave a
+// 10 ms result untouched. Recreate factory records because cloning alone
+// loses their WeakMap provenance, including explicit vs table likelihoods.
+function verificationDraft(candidate) {
+  const { rows } = automaticEvidenceInputs(candidate.evidence, {});
+  const { sites = [], verifications = [], fusion, accessors } = candidate;
+  const copy = structuredClone({ sites, verifications, fusion, accessors, rows });
+  const items = copy.rows.map(row => row.staticFactory
+    ? evidence(row.code, row.strength, row.detail, row.explicitLr ? row.lr : undefined)
+    : adapterEvidence(row.code, row.strength, row.detail, row.lr));
+  return { ...candidate, sites: copy.sites, verifications: copy.verifications,
+    fusion: copy.fusion, accessors: copy.accessors, evidence: items };
+}
+
 // Only the private handoff from rankFields has already been scored, sorted
 // and capped. Direct callers may supply arbitrary order and missing scores.
 async function verifyRankedFields(candidates, opts, ordered) {
@@ -730,11 +747,27 @@ async function verifyRankedFields(candidates, opts, ordered) {
           },
         }
         : baseCtx;
-      const verified = await batchFn(ranked, batchCtx);
+      // REG-PIN-ISOLATION: a late accessor must not confirm the live
+      // field. Keep the draft-to-candidate mapping even if the hook sorts.
+      const drafts = batchFn === verifyFieldAccessesBatch ? null
+        : new Map(ranked.map(c => [verificationDraft(c), c]));
+      const verified = isCancelled() ? null : await batchFn(drafts ? [...drafts.keys()] : ranked, batchCtx);
       // REG-PIN-PUBLISH (pinpoint-precision-tempo.test.mjs): a getter
       // returned at 20 ms for a 10 ms budget cannot confirm or count.
       if (isCancelled()) aborted = true;
-      else batchResult = verified;
+      else if (!drafts) batchResult = verified;
+      else {
+        // REG-PIN-ISOLATION: a hook retaining its draft or getter must
+        // not change published proofs at 20 ms after a timely return.
+        const updates = Array.from(drafts, ([draft, candidate]) => [candidate, verificationDraft(draft)]);
+        const slots = verified?.byCandidate?.map(({ candidate, ...slot }) =>
+          ({ ...structuredClone(slot), candidate: drafts.get(candidate) ?? candidate }));
+        if (isCancelled()) aborted = true;
+        else {
+          for (const [candidate, update] of updates) Object.assign(candidate, update);
+          batchResult = slots ? { ...verified, byCandidate: slots } : verified;
+        }
+      }
       if (batchResult && !batchResult.failClosed && Array.isArray(batchResult.byCandidate)) {
         const dirty = [];
         const slots = batchResult.byCandidate;
@@ -766,11 +799,9 @@ async function verifyRankedFields(candidates, opts, ordered) {
   }
 
   // ── フェーズ B: 停止規則つき deep 検証ループ（覆り得る候補・D12 ライバルのみ継続） ──
-  const deepFn = typeof o.verifyDeepCandidate === 'function'
-    ? o.verifyDeepCandidate
-    : (typeof o.verifyCandidate === 'function'
-      ? o.verifyCandidate
-      : makeDefaultDeepVerifier(o, o.fields));
+  const customDeep = typeof o.verifyDeepCandidate === 'function' ? o.verifyDeepCandidate
+    : typeof o.verifyCandidate === 'function' ? o.verifyCandidate : null;
+  const deepFn = customDeep ?? makeDefaultDeepVerifier(o, o.fields);
   const plan = o.autoWasm ? o.autoEvidence.contenders : selectDeepContenders;
   const deepChecked = new Set();
   let deepChecks = 0;
@@ -796,13 +827,18 @@ async function verifyRankedFields(candidates, opts, ordered) {
 
       const beforeLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
       try {
-        // REG-PIN-PUBLISH: isolate deep evidence, sites and verification
-        // records until the 20 ms hook passes the 10 ms deadline check.
-        const draft = { ...next, evidence: [...(next.evidence || [])],
-          sites: [...(next.sites || [])], verifications: [...(next.verifications || [])] };
+        // REG-PIN-PUBLISH / REG-PIN-ISOLATION: changing the first code
+        // at 20 ms, even through a retained draft, must not invalidate
+        // a 10 ms result. The built-in only appends and retains nothing.
+        const draft = customDeep ? verificationDraft(next)
+          : { ...next, evidence: [...(next.evidence || [])],
+            sites: [...(next.sites || [])], verifications: [...(next.verifications || [])] };
+        if (isCancelled()) { aborted = true; break; }
         await deepFn(draft, { deep: true, goal: o.goal, rank: ranked.indexOf(next), signal: o.signal });
         if (isCancelled()) { aborted = true; break; }
-        Object.assign(next, draft);
+        const update = customDeep ? verificationDraft(draft) : draft;
+        if (isCancelled()) { aborted = true; break; }
+        Object.assign(next, update);
       } catch (err) {
         if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
         if (isCancellationError(err)) {

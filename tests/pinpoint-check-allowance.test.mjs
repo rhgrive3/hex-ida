@@ -157,19 +157,8 @@ test('REG-PIN-BURST: even without shapes a 5 ms deadline stops the automatic goa
   const { GOALS } = await import('../js/goals.js');
   let now = 0, calls = 0;
   t.mock.method(performance, 'now', () => now);
-  const funcs = Array.from({ length: 6 }, (_, i) => 0x1000n + BigInt(i * 16));
   const report = await autoAnalyze({
-    totalBudgetMs: 5,
-    strings: GOALS.map(({ ja, en }, i) => ({ addr: 0x8000n + BigInt(i * 256), text: ja + ' ' + en })),
-    symbols: { funcs, functionCount: funcs.length, nameAt: () => null, functionAt: a => ({ start: a, end: a + 4n }) },
-    program: {
-      functionRange: addr => ({ start: addr, end: addr + 4n }),
-      statsOf: () => ({ total: 1, numeric: 0, store: 0, load: 0, cmp: 0 }),
-      functionsReferencing: () => Object.assign(funcs.map(addr => ({ addr, site: addr })), { complete: true }),
-      callersOf: () => [], calleesOf: () => [], refsFrom: () => [], callCountOf: () => 0,
-      callCount: 0, refCount: 0, statsComplete: true, callsCapped: false, refsCapped: false,
-    },
-    region: { vmAddr: 0x1000n, size: 0x2000n },
+    ...await automaticInputs(), totalBudgetMs: 5,
     analyze: async () => { ++calls; now += 10; return null; },
   });
   assert.equal(calls, 1);
@@ -192,3 +181,54 @@ test('REG-PIN-PUBLISH: function and location stages never count a cancelled anal
     assert.ok(!result.top?.verifications?.length);
   }
 });
+
+async function automaticInputs() {
+  const { GOALS } = await import('../js/goals.js');
+  const funcs = Array.from({ length: 6 }, (_, i) => 0x1000n + BigInt(i * 16));
+  return {
+    strings: GOALS.map(({ ja, en }, i) => ({ addr: 0x8000n + BigInt(i * 256), text: ja + ' ' + en })),
+    symbols: { funcs, functionCount: funcs.length, nameAt: () => null, functionAt: a => ({ start: a, end: a + 4n }) },
+    program: {
+      functionRange: addr => ({ start: addr, end: addr + 4n }),
+      statsOf: () => ({ total: 1, numeric: 0, store: 0, load: 0, cmp: 0 }),
+      functionsReferencing: () => Object.assign(funcs.map(addr => ({ addr, site: addr })), { complete: true }),
+      callersOf: () => [], calleesOf: () => [], refsFrom: () => [], callCountOf: () => 0,
+      callCount: 0, refCount: 0, statsComplete: true, callsCapped: false, refsCapped: false,
+    },
+    region: { vmAddr: 0x1000n, size: 0x2000n },
+  };
+}
+
+for (const late of ['startup', 'analysis']) {
+  test('REG-PIN-DEEP-DEADLINE: a 6000 ms deep ' + late + ' cannot outlive the 5000 ms goal burst', async t => {
+    const { autoAnalyze } = await import('../js/auto.js');
+    let now = 0, deep = false, starts = 0, calls = 0, startupSignal, analysisSignal;
+    t.mock.method(performance, 'now', () => now);
+    const analyze = async (_addr, _end, opts) => {
+      if (deep) {
+        ++calls;
+        analysisSignal = opts?.signal;
+        now += 6000;
+      }
+      return null;
+    };
+    pinpointWorkerStartup.set(analyze, async (_addr, _end, opts) => {
+      if (deep) {
+        ++starts;
+        startupSignal = opts?.signal;
+        if (late === 'startup') now += 6000;
+      }
+    });
+    const report = await autoAnalyze({
+      ...await automaticInputs(), analyze, totalBudgetMs: 5000, deepLimit: 2, pinpointBudget: 1,
+      onProgress: ({ phase }) => { if (phase === 'deep') deep = true; },
+    });
+    assert.equal(starts, 1);
+    assert.equal(calls, late === 'startup' ? 0 : 1);
+    assert.equal(startupSignal.reason, 'total-budget-exceeded');
+    if (calls) assert.equal(analysisSignal, startupSignal);
+    assert.equal(report.truncated, true);
+    assert.ok(report.notes.includes('total-budget-exceeded'));
+    assert.deepEqual(report.deep, []);
+  });
+}
