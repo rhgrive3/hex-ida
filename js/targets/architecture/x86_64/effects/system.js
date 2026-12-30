@@ -168,7 +168,9 @@ function pauseEncodingMatches(instruction) {
 
 function modrmEncodingMatches(instruction, opcode, regField, { memoryOnly = false } = {}) {
   const state = rawEncodingState(instruction);
-  const family = regField === 2 ? (opcode[1] === 0x01 ? 'lgdt' : 'lldt') : (opcode[1] === 0x01 ? 'lidt' : 'ltr');
+  const family = regField === 0 ? 'sgdt'
+    : regField === 2 ? (opcode[1] === 0x01 ? 'lgdt' : 'lldt')
+      : (opcode[1] === 0x01 ? 'lidt' : 'ltr');
   if (state.lock || state.body.length < opcode.length + 1) return false;
   if (!sameBytes(state.body.slice(0, opcode.length), opcode)) return false;
   const modrm = state.body[opcode.length];
@@ -184,6 +186,7 @@ function liveEncodingMatches(instruction, family) {
   if (!raw || raw.length === 0 || Number(instruction?.length) !== raw.length) return false;
   if (FIXED_OPCODE[family]) return fixedEncodingMatches(instruction, family);
   if (family === 'pause') return pauseEncodingMatches(instruction);
+  if (family === 'sgdt') return modrmEncodingMatches(instruction, [0x0f,0x01], 0, { memoryOnly:true });
   if (family === 'lgdt') return modrmEncodingMatches(instruction, [0x0f,0x01], 2, { memoryOnly:true });
   if (family === 'lidt') return modrmEncodingMatches(instruction, [0x0f,0x01], 3, { memoryOnly:true });
   if (family === 'lldt') return modrmEncodingMatches(instruction, [0x0f,0x00], 2);
@@ -510,6 +513,38 @@ function liftDescriptorTable(ctx, family) {
     family:'system',
     possibleFaults:[privilegeFault(family, { rule:'CPL>0' }), ...x86MemoryFaults('read',80)],
     metadata:{ operation:family, privileged:true, environmentExact:true, operandWidthBits:80 },
+  });
+}
+
+// REG-X86-SGDT-DEDICATED (tests/phase6/browser/wasm-decode.browser.mjs,
+// tests/machine-effects/x86-long64-closure-matrix.test.mjs): model SGDT
+// directly (matching LGDT) so valid 0F 01 /0 memory operands emit an explicit
+// 80-bit pseudo-descriptor write without relying on closureMatrixTerminal,
+// while malformed/non-memory encodings remain fail-closed partial.
+function liftSgdt(ctx) {
+  const [operand] = ctx.operands;
+  if (ctx.operands.length !== 1 || !liveEncodingMatches(ctx.instruction, 'sgdt') || operand?.type !== 'memory' || operand.widthBits !== 80) {
+    return malformedPartial(ctx, 'sgdt');
+  }
+  const memoryWrite = memorySummaryForOperand(ctx, operand, 80, { kind:'x86-pseudo-descriptor-store', bytes:10 });
+  if (!memoryWrite) return ctx.partial('x86-sgdt-address-state-unmodelled', ['registers','memory','other']);
+  systemIntrinsic(ctx, 'x86.system.sgdt', [], [], {
+    registersRead:[EXECUTION_ENV,'sys:x86.GDTR',DESCRIPTOR_STATE,...operandAddressRegisters(operand)],
+    registersWritten:[],
+    memoryRead:{ scope:'none' },
+    memoryWrite,
+    determinism:'input-dependent',
+    metadata:{
+      ...virtualizationMetadata('sgdt'),
+      transition:'10-byte pseudo-descriptor operand <- sys:x86.GDTR',
+      privileged:false,
+      noHostConstant:true,
+    },
+  });
+  return ctx.finish({
+    family:'system',
+    possibleFaults:[privilegeFault('sgdt', { rule:'CR4.UMIP=1 && CPL>0' }), ...x86MemoryFaults('write',80)],
+    metadata:{ operation:'sgdt', privileged:false, environmentExact:true, operandWidthBits:80 },
   });
 }
 
@@ -1503,6 +1538,7 @@ export function liftX86SystemEffects(instruction, context = {}) {
   if (family === 'hlt') return liftHlt(ctx);
   if (family === 'invd' || family === 'wbinvd') return liftCacheControl(ctx, family);
   if (family === 'swapgs') return liftSwapgs(ctx);
+  if (family === 'sgdt') return liftSgdt(ctx);
   if (family === 'lgdt' || family === 'lidt') return liftDescriptorTable(ctx, family);
   if (family === 'lldt' || family === 'ltr') return liftTaskOrLdt(ctx, family);
 
