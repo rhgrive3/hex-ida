@@ -9,6 +9,36 @@ import { recordFallback, recordWasmCall } from './wasm-telemetry.js';
 // Matches hex_worker_strings in binary/string_scanner.cpp. Only copied spans,
 // a short UTF-8 carry and up to 1600 display bytes survive a worker yield.
 const domain = 'worker_strings';
+
+// REG-STATE-SCAN-WORKERS (tests/state-scan-workers.test.mjs): the block that
+// state-key-wasm.js fills, run in shared memory here or copied into a worker.
+// Only these exports take one: everything they need is inside the block.
+/** @type {Record<string, string>} */
+const BLOCKS = { hex_state_key_scan:'state_key_scan', hex_member_scan:'member_scan' };
+/** @param {any} run @param {ArrayBuffer} buffer @param {number} ptr @param {any} spec */
+export function callEngineBlock(run, buffer, ptr, { bytes, op, functions, outAt, record, capacity, countAt = 0, counts = 0 }) {
+  const count = run(ptr, bytes, op), head = new Uint32Array(buffer, ptr, 16);
+  // The engine names its rows again and says how many functions it finished.
+  if (count < 0 || count > capacity || head[8] !== count || !head[10] || head[10] > functions) return null;
+  const from = ptr + outAt;
+  return { count, head:buffer.slice(ptr, ptr + 64), rows:buffer.slice(from, from + count * record),
+    counts:counts ? buffer.slice(ptr + countAt, ptr + countAt + counts * 4) : null };
+}
+/** @param {any} ex @param {any} task */
+export function runEngineBlock(ex, task) {
+  const { name, block, ...spec } = task;
+  const run = Object.hasOwn(BLOCKS, name) ? ex?.[name] : null;
+  if (typeof run !== 'function' || block.byteLength !== spec.outAt || spec.outAt > spec.bytes) autoWasmRequired(BLOCKS[name] ?? 'engine_block', name);
+  const result = withScannerScratch(ex, BLOCKS[name], () => {
+    const ptr = ex.hex_engine_scratch_alloc(spec.bytes) >>> 0, { buffer } = ex.memory;
+    if (!ptr || ptr + spec.bytes > buffer.byteLength) return null;
+    new Uint8Array(buffer, ptr, spec.outAt).set(new Uint8Array(block));
+    return callEngineBlock(run, buffer, ptr, spec);
+  });
+  if (!result) autoWasmRequired(BLOCKS[name], name);
+  recordWasmCall(BLOCKS[name]);
+  return result;
+}
 const encodings = ['utf16le', 'utf16be'];
 const decoders = [new TextDecoder('utf-16le', { fatal:true }), new TextDecoder('utf-16be', { fatal:true })];
 const utf8 = new TextDecoder('utf-8', { fatal:true });

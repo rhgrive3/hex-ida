@@ -157,6 +157,8 @@ export function persistPrefFields(fields, initial = {}) {
     const raw = localStorage.getItem(PREF_KEY);
     const current = raw === null ? initial : JSON.parse(raw);
     if (!current || typeof current !== 'object' || Array.isArray(current)) return false;
-    return savePrefs({...current, ...fields});
+    // A nested edit must be validated against the same record it updates.
+    const patch = typeof fields === 'function' ? fields(current) : fields;
+    return patch != null && savePrefs({...current, ...patch});
   } catch { return false; }
 }

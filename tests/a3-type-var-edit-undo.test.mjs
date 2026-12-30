@@ -444,6 +444,7 @@ test('history picker restores selected unnamed edit, refuses stale selection, an
   const {captureEditHistory, undoThrough} = await import('../js/project/edit-history.js');
   const app=Object.assign(Object.create(App.prototype),{_undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){}});
   const state=new Map();
+  app.notes={comment:addr=>state.get(Number(addr))};
   app._applyUndoEntry=(entry,dir)=>{ if (entry.blocked && dir==='undo')return false; state.set(entry.addr,dir==='undo'?entry.before:entry.after);return true; };
   for (let i=1;i<=3;i++) {app.recordUndo({type:'comment',addr:i,before:'',after:'updated'});state.set(i,'updated');}
   const first=captureEditHistory(app), guard=()=>{};
@@ -456,4 +457,82 @@ test('history picker restores selected unnamed edit, refuses stale selection, an
   assert.deepEqual([...state.values()],['updated','updated','updated']);
   assert.equal(app._undoStack.length,3);assert.equal(app._redoStack.length,0);
   assert.throws(()=>undoThrough(app,conflict,2,()=>{throw new Error('file changed');}),/file changed/);
+});
+
+test('bulk history preflights the whole annotation chain and refuses stale or unsupported ranges without mutation', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  let value='current', calls=0;
+  const app=Object.assign(Object.create(App.prototype),{
+    _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+    notes:{comment:()=>value},
+    _applyUndoEntry(entry,dir){ calls++; value=dir==='undo'?entry.before:entry.after;return true; },
+  });
+  const add=(before,after)=>app.recordUndo({type:'comment',addr:1n,before,after});
+  app._undoStack.push({type:'unsupported-metadata',_seq:0});
+  add('','middle');add('middle','current');
+  const captured=captureEditHistory(app), guard=()=>{};
+  assert.throws(()=>undoThrough(app,captured,3,guard),{code:'HEX_HISTORY_SINGLE_STEP'});
+  assert.equal(calls,0);assert.equal(app._undoStack.length,3);
+  value='changed separately';
+  assert.throws(()=>undoThrough(app,captured,2,guard),{code:'HEX_UNDO_CONFLICT'});
+  assert.equal(calls,0);assert.equal(value,'changed separately');
+  value='current';
+  assert.equal(undoThrough(app,captured,2,guard),2);assert.equal(value,'');assert.equal(calls,2);
+  assert.equal(app._undoStack.length,1);
+});
+
+test('bulk history does not compensate a stale document into a replacement workspace', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  let value='new', writes=0;
+  const replacementNotes={comment:()=> 'other document'},replacementUndo=[],replacementRedo=[];
+  const app=Object.assign(Object.create(App.prototype),{
+    _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+    notes:{comment:()=>value},
+    _applyUndoEntry(entry,dir){writes++;value=entry.before;return true},
+  });
+  app.recordUndo({type:'comment',addr:4n,before:'old',after:'new'});
+  app._notifyUndoStateChanged=()=>{app.notes=replacementNotes;app._undoStack=replacementUndo;app._redoStack=replacementRedo;};
+  assert.throws(()=>undoThrough(app,captureEditHistory(app),1,()=>{}),{code:'HEX_HISTORY_CHANGED'});
+  assert.equal(writes,1);assert.deepEqual(replacementUndo,[]);assert.deepEqual(replacementRedo,[]);
+  assert.equal(app.notes.comment(),'other document');
+});
+
+test('bulk history never overwrites a replacement row inserted by a synchronous observer', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  const values=new Map([[1n,'one'],[2n,'two']]);
+  const app=Object.assign(Object.create(App.prototype),{
+    _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+    notes:{comment:addr=>values.get(addr)},
+    _applyUndoEntry(entry,dir){values.set(entry.addr,dir==='undo'?entry.before:entry.after);return true;},
+  });
+  for(const [addr,after] of values) app.recordUndo({type:'comment',addr,before:'',after});
+  const late={type:'comment',addr:3n,before:'',after:'late'};
+  app._notifyUndoStateChanged=()=>{app._undoStack.push(late);values.set(3n,'late');};
+  assert.throws(()=>undoThrough(app,captureEditHistory(app),2,()=>{}),{code:'HEX_HISTORY_PARTIAL'});
+  assert.equal(app._undoStack.at(-1),late);assert.equal(values.get(3n),'late');
+});
+
+test('bulk annotation undo handles exceptions before and after stack commit without overwriting a competing value', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  for(const outcome of ['write then throw','notify then throw','competing value']){
+    let value='B', error=new Error('interrupted');
+    const app=Object.assign(Object.create(App.prototype),{
+      _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+      notes:{comment:()=>value},
+      _applyUndoEntry(entry,dir){
+        if(dir==='redo'){value=entry.after;return true;}
+        value=outcome==='competing value'?'independent':entry.before;
+        if(outcome==='write then throw')throw error;
+        return true;
+      },
+    });
+    app.recordUndo({type:'comment',addr:1n,before:'A',after:'B'});
+    if(outcome==='notify then throw') app._notifyUndoStateChanged=()=>{throw error};
+    const run=()=>undoThrough(app,captureEditHistory(app),1,()=>{});
+    if(outcome==='competing value'){
+      assert.throws(run,{code:'HEX_HISTORY_PARTIAL'});assert.equal(value,'independent');
+    }else{
+      assert.throws(run,e=>e===error);assert.equal(value,'B');assert.equal(app._undoStack.length,1);assert.equal(app._redoStack.length,0);
+    }
+  }
 });

@@ -927,7 +927,7 @@ export class ProductWorkspace{
     return result;
   }
   exportProject(){const project=this.snapshot();if(!project)throw new Error('project-unbound');return exportHexProject(project,cleanName(this.identity?.metadata?.name)+'.hexproj');}
-  async importProject(input){
+  async importProject(input, {beforeApply = null} = {}){
     const liveHash=resolvePrimaryHash(this.app?.backend);
     const liveKey=liveHash?identityKey(binaryIdentity(this.app,liveHash)):'';
     if(!this.identity||!liveHash||identityKey(this.identity)!==liveKey)await this.bind();
@@ -947,6 +947,9 @@ export class ProductWorkspace{
     const project=await importHexProject(input);assertCurrent();
     const match=sameProjectIdentity(project,this.identity);
     if(!match.ok){const error=new Error(match.reason);error.code='HEX_PROJECT_BINARY_MISMATCH';error.detail=match;throw error;}
+    // Named restore may become stale or encounter an unsupported edit while
+    // reading the file. Recheck immediately before the first visible mutation.
+    beforeApply?.();
     // Portable files restore analysis and presentation settings, not the reader's UI language.
     applyWorkspaceProject(this.app,project,{restoreLanguage:false});this.project=project;this.app.project=project;this.autosave({immediate:true});return project;
   }

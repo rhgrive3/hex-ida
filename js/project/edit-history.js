@@ -22,51 +22,93 @@ export function captureEditHistory(app) {
   return steps;
 }
 
-// A picker may outlive a file switch/new edit. Never reinterpret an old count
-// against a new stack, and stop immediately if the underlying edit conflicts.
+// Bulk navigation is conservative: ordinary annotation edits have a readable
+// current value; other kinds may have independent state outside this history.
+const conflict = () => Object.assign(new Error('edit-conflict'), {code:'HEX_UNDO_CONFLICT'});
+const stale = () => Object.assign(new Error('edit-history-changed'), {code:'HEX_HISTORY_CHANGED'});
+const unsupported = () => Object.assign(new Error('single-step-required'), {code:'HEX_HISTORY_SINGLE_STEP'});
+function annotationStep({entry, isType}, notes) {
+  if (isType || !entry || !['name','comment','var'].includes(entry.type)) throw unsupported();
+  const field = entry.type === 'name' ? 'nameOf' : entry.type === 'var' ? 'varName' : 'comment';
+  if (typeof notes?.[field] !== 'function' || typeof entry.before !== 'string' || typeof entry.after !== 'string' ||
+      (entry.type === 'var' && (typeof entry.varKey !== 'string' || !entry.varKey))) throw unsupported();
+  let addr;
+  try { addr = BigInt(entry.addr); } catch { throw unsupported(); }
+  const key = JSON.stringify([entry.type, String(addr), entry.type === 'var' ? entry.varKey : null]);
+  const read = () => (entry.type === 'var' ? notes[field](addr,entry.varKey) : notes[field](addr)) ?? '';
+  return {entry, key, read, before:entry.before, after:entry.after};
+}
+
+// #10268 (a3-type-var-edit-undo.test.mjs): a later import can leave old
+// history rows on screen. Preflight the entire selected range before letting
+// it change anything. Repeated edits to one label must form an unbroken chain, not just
+// match the last value in the live document.
 export function undoThrough(app, captured, count, guard) {
   guard();
   const current = captureEditHistory(app);
   if (!Number.isInteger(count) || count < 1 || count > captured.length ||
-      current.length !== captured.length || current.some((s,i) => s.entry !== captured[i].entry || s.seq !== captured[i].seq))
-    throw Object.assign(new Error('edit-history-changed'), {code:'HEX_HISTORY_CHANGED'});
-  const oldUndo = app._undoStack.slice(), oldRedo = app._redoStack.slice();
-  const selected = captured.slice(0,count);
-  // Only retain references to immutable patch records, and only for a jump
-  // containing patch edits. A multi-toggle may reject after the first toggle.
-  const patches = selected.some(({entry}) => entry.type === 'patch' || entry.type === 'patch-toggle') &&
-    app.patches?.items instanceof Map && app.patches?.disabled instanceof Map ?
-    [new Map(app.patches.items),new Map(app.patches.disabled)] : null;
-  let done = 0;
+      current.length !== captured.length || current.some((s,i) => s.entry !== captured[i].entry || s.seq !== captured[i].seq ||
+        s.isType !== captured[i].isType)) throw stale();
+  const notes = app.notes, undo = app._undoStack, redo = app._redoStack;
+  const selected = current.slice(0,count).map(s => annotationStep(s,notes));
+  const expected = new Map();
+  for (const step of selected) {
+    if ((expected.has(step.key) ? expected.get(step.key) : step.read()) !== step.after) throw conflict();
+    expected.set(step.key,step.before);
+  }
+  const checkOwner = () => {
+    guard();
+    if (app.notes !== notes || app._undoStack !== undo || app._redoStack !== redo) throw stale();
+  };
+  const oldUndo = undo.slice(), oldRedo = redo.slice();
+  let done = 0, committed = 0, active;
+  const partial = cause => Object.assign(new Error('edit rollback incomplete'),{code:'HEX_HISTORY_PARTIAL',cause});
+  const stacksMatch = n => {
+    const suffix=oldRedo.concat(selected.slice(0,n).map(s=>s.entry));
+    const start=Math.max(0,suffix.length-app._undoLimit);
+    return undo.length === oldUndo.length-n && undo.every((e,i)=>e===oldUndo[i]) &&
+      redo.length === suffix.length-start && redo.every((e,i)=>e===suffix[start+i]);
+  };
   try {
     for (const step of selected) {
-      guard();
-      const stack = step.isType ? app.v6?.typeTx?.undoStack : app._undoStack;
-      if (stack?.at(-1) !== step.entry || app._shouldUseTypeUndo() !== step.isType || !app.undoEdit())
-        throw Object.assign(new Error('edit-conflict'), {code:'HEX_UNDO_CONFLICT'});
-      done++;
+      checkOwner();
+      if (undo.at(-1) !== step.entry || app._shouldUseTypeUndo() || step.read() !== step.after) throw conflict();
+      active=step;
+      if (!app.undoEdit()) throw conflict();
+      committed++;
+      checkOwner();
+      if (step.read() !== step.before) throw conflict();
+      done++; active=undefined;
     }
+    if (!stacksMatch(committed)) throw partial(undefined);
     return done;
   } catch (cause) {
-    // Do not replay anything into a different document.
-    guard();
+    // A file switch, including a synchronous listener, must never replay the
+    // old file's edit or history into the new file.
+    checkOwner();
+    // A synchronous listener may edit the same document while it is being
+    // notified. Do not replace the new history with our captured old stacks.
+    if (!stacksMatch(committed)) {
+      // A one-step observer can throw after the stacks were already advanced.
+      if (active && stacksMatch(done+1)) committed=done+1;
+      else throw partial(cause);
+    }
+    if (active) {
+      const value=active.read();
+      if (value === active.before) done++;
+      else if (value !== active.after) throw partial(cause); // preserve a third-party value
+    }
     while (done) {
       const step = selected[--done];
-      if (step.isType) {
-        if (app.v6.typeTx.redoStack.at(-1) !== step.entry || !app.v6.redoTypeEdit()?.ok)
-          throw Object.assign(new Error('edit rollback incomplete'),{code:'HEX_HISTORY_PARTIAL',cause});
-      } else if (!(patches && (step.entry.type === 'patch' || step.entry.type === 'patch-toggle'))) {
-        if (!app._applyUndoEntry(step.entry,'redo')) throw Object.assign(new Error('edit rollback incomplete'),{code:'HEX_HISTORY_PARTIAL',cause});
-      }
+      if (step.read() !== step.before || !app._applyUndoEntry(step.entry,'redo'))
+        throw partial(cause);
+      checkOwner();
+      if (step.read() !== step.after)
+        throw partial(cause);
     }
-    if (patches) {
-      for (const [dest,prior] of [[app.patches.items,patches[0]],[app.patches.disabled,patches[1]]]) {
-        dest.clear();for (const [k,v] of prior) dest.set(k,v);
-      }
-      app.patches.version++;app.store?.set?.({patches:app.patches.size});app.viewer?.invalidate?.();
-    }
-    app._undoStack.splice(0,app._undoStack.length,...oldUndo);
-    app._redoStack.splice(0,app._redoStack.length,...oldRedo);
+    if (!stacksMatch(committed)) throw partial(cause);
+    undo.splice(0,undo.length,...oldUndo);
+    redo.splice(0,redo.length,...oldRedo);
     app._notifyUndoStateChanged?.();
     throw cause;
   }

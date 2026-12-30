@@ -7028,12 +7028,20 @@ export function openProductSection(app, router, region) {
   return router.navigate('/code/' + address.toString());
 }
 
-function projectHistoryFromProduct(app) {
+function projectHistoryFromProduct(app, router) {
   if (guardFileLoading(app)) return;
-  const info=app.store.get('fileInfo'), epoch=app.backend?.gen;
-  return import('./project-history.js').then(({openProjectHistory}) => {
-    if(info===app.store.get('fileInfo') && epoch===app.backend?.gen)openProjectHistory(app,text);
-  }).catch(error => toast(formatProjectError(error,i18nLang())));
+  const route = router.current, info = app.store.get('fileInfo'), epoch = app.backend?.gen;
+  return import('./project-history.js').then(({ openProjectHistory }) => {
+    // A deliberate navigation cancels the old request; don't interrupt the new screen.
+    if (router.current !== route) return;
+    if (app.store.get('fileInfo') !== info || app.backend?.gen !== epoch) {
+      toast(text('対象のファイルが変わったため、履歴を開きませんでした。', 'The file changed; its history was not opened.'));
+      return;
+    }
+    openProjectHistory(app, text);
+  }).catch(error => {
+    if (router.current === route) toast(formatProjectError(error, i18nLang()));
+  });
 }
 
 function renderAdvanced(app, router) {
@@ -7054,7 +7062,7 @@ function renderAdvanced(app, router) {
       { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
     [text('プロジェクト（.hexproj）', 'Project (.hexproj)'), [
-      { icon: 'history', title: text('保存世代と編集履歴', 'Snapshots & edit history'), onClick: file(() => projectHistoryFromProduct(app)) },
+      { icon: 'history', title: text('保存世代と編集履歴', 'Snapshots & edit history'), onClick: file(() => projectHistoryFromProduct(app, router)) },
       { icon: 'export', title: text('プロジェクトを書き出す', 'Export project'), onClick: file(() => exportProjectFromProduct(app)) },
       { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
@@ -9415,7 +9423,7 @@ export function installProductUI(app, { beforeStart } = {}) {
         ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
         { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
         { header: text('保存と共有', 'Save and share'), section: true },
-        { icon: menuIcon('history'), label: text('保存世代と編集履歴', 'Snapshots & edit history'), action: () => requireFile(app, () => projectHistoryFromProduct(app)) },
+        { icon: menuIcon('history'), label: text('保存世代と編集履歴', 'Snapshots & edit history'), action: () => requireFile(app, () => projectHistoryFromProduct(app, router)) },
         { icon: menuIcon('export'), label: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
         { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
         { icon: menuIcon('report'), label: text('レポートを書き出す（HTML）', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },

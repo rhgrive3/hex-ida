@@ -1,4 +1,4 @@
-import { NAV_ACTIONS, NAV_KEYS, navActionKeys, readNavBindings, changeNavBinding, saveNavigationBindings } from './navigation-keys.js';
+import { NAV_ACTIONS, NAV_KEYS, navActionKeys, readNavBindings, changeNavBinding, saveNavigationBinding } from './navigation-keys.js';
 import { alertDialog } from '../ui.js';
 import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
@@ -79,13 +79,24 @@ function settingRow(label, id, options, selected, onSelect) {
   return row;
 }
 
+// A queued storage write can finish after Settings has rebuilt its controls.
+// Notify only the mounted shortcut cards; no global listener or full rerender.
+function notifyNavigationKeySettings(app, actionId, outcome) {
+  for (const root of document.querySelectorAll('.ui-navigation-key-settings')) {
+    root.dispatchEvent(new CustomEvent('hex:nav-key-save', {
+      detail: { app, actionId, outcome },
+    }));
+  }
+}
+
 function navigationKeySettings(app) {
-  const section = card(pick('画面移動のショートカット', 'Navigation shortcuts'));
+  const section = card(pick('画面移動のショートカット', 'Navigation shortcuts'),
+    { className: 'ui-navigation-key-settings' });
   const status = h('p', 'ui-help-answer');
   status.setAttribute('role', 'status');
   section.body.append(h('p', 'ui-help-answer', pick(
-    'ここでは単独キーを変更できます。入力中は作動しません。Ctrl/Cmd+K の検索はそのまま使えます。',
-    'Change single-key navigation here. These keys do not run while typing. Ctrl/Cmd+K always opens search.',
+    '単独キーは入力中や、ボタン・リンクなどの操作項目にフォーカスしている間は作動しません。Ctrl/Cmd+K の検索はそのまま使えます。',
+    'Single-key shortcuts do not run while typing or when a control such as a button or link has focus. Ctrl/Cmd+K still opens search.',
   )));
   const saveFailed = () => pick('キー設定を保存できませんでした。変更前の割り当てを使用します。',
     'Could not save shortcuts. Your previous bindings are still in use.');
@@ -113,24 +124,34 @@ function navigationKeySettings(app) {
       field.append(option);
     }
     fields.set(action.id, field);
-    field.addEventListener('change', () => {
-      const next = changeNavBinding(app.prefs.navigationKeys, action.id, field.value);
-      const saved = next && saveNavigationBindings(app.prefs, next);
-      refresh();
-      status.textContent = saved ? title + ': ' + field.selectedOptions[0].textContent
-        : next ? saveFailed() : pick('このキーは使用できません。', 'That key is unavailable.');
+    field.addEventListener('change', async () => {
+      const outcome = await saveNavigationBinding(app.prefs, action.id, field.value);
+      notifyNavigationKeySettings(app, action.id, outcome);
     });
     label.append(h('span', 'ui-setting-label', title), field);
     section.body.append(label);
   }
   section.body.append(uiButton(pick('キーを既定に戻す', 'Restore default keys'), {
     cls: 'ui-secondary-action',
-    onClick: () => {
-      const saved = saveNavigationBindings(app.prefs, null);
-      refresh();
-      status.textContent = saved ? pick('キーを既定に戻しました。', 'Default keys restored.') : saveFailed();
+    onClick: async () => {
+      const outcome = await saveNavigationBinding(app.prefs, null);
+      notifyNavigationKeySettings(app, null, outcome);
     },
   }), status);
+  section.root.addEventListener('hex:nav-key-save', ({ detail }) => {
+    if (detail.app !== app) return;
+    refresh();
+    if (detail.outcome === 'failed') status.textContent = saveFailed();
+    else if (detail.outcome === 'unavailable') {
+      status.textContent = pick('このキーは使用できません。', 'That key is unavailable.');
+    } else if (detail.actionId === null) {
+      status.textContent = pick('キーを既定に戻しました。', 'Default keys restored.');
+    } else {
+      const action = NAV_ACTIONS.find(a => a.id === detail.actionId);
+      const field = fields.get(detail.actionId);
+      if (action && field) status.textContent = pick(action.ja, action.en) + ': ' + field.selectedOptions[0].textContent;
+    }
+  });
   refresh();
   return section.root;
 }

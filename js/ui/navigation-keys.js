@@ -56,12 +56,26 @@ export function navigationKey(event, raw) {
 }
 
 
-// REG-NAV-KEYS: storage denial must not replace the active mapping, including
-// when resetting it. Preserve all unrelated preferences such as layout.
-export function saveNavigationBindings(prefs, bindings) {
-  // undefined omits the key during JSON serialization, including for reset.
-  if (!persistPrefFields({ navigationKeys: bindings ?? undefined }, prefs)) return false;
-  if (bindings == null) delete prefs.navigationKeys;
-  else prefs.navigationKeys = bindings;
-  return true;
+// Older tabs may have a stale binding map. Read, validate and merge just the
+// requested action; serialize concurrent shortcut edits on Web Locks browsers.
+export async function saveNavigationBinding(prefs, id, value = 'default') {
+  const commit = () => {
+    let live, unavailable = false;
+    const saved = persistPrefFields(current => {
+      live = readNavBindings(current.navigationKeys);
+      if (id === null) return { navigationKeys: undefined }; // explicit reset
+      const next = changeNavBinding(live, id, value);
+      if (!next) { unavailable = true; return null; }
+      live = next;
+      return { navigationKeys: next };
+    }, prefs);
+    if (!saved && !unavailable) return 'failed'; // keep prior active mapping on error
+    if (id === null) delete prefs.navigationKeys;
+    else prefs.navigationKeys = live; // also refresh stale UI on a conflict
+    return unavailable ? 'unavailable' : 'saved';
+  };
+  try {
+    const locks = globalThis.navigator?.locks;
+    return locks ? await locks.request('hexviewer.navigation-keys.v1', commit) : commit();
+  } catch { return 'failed'; }
 }

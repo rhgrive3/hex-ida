@@ -117,7 +117,7 @@ test('REG-NAV-KEYS: keep defaults; accept only unique, unmodified navigation let
 
 
 test('REG-NAV-KEYS: rejected storage leaves shortcuts and unrelated preferences unchanged', async () => {
-  const { saveNavigationBindings } = await import('../../js/ui/navigation-keys.js');
+  const { saveNavigationBinding: save } = await import('../../js/ui/navigation-keys.js');
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   try {
     let durable;
@@ -127,21 +127,51 @@ test('REG-NAV-KEYS: rejected storage leaves shortcuts and unrelated preferences 
       setItem(_key, text) { if (reject) throw Error('quota'); durable = JSON.parse(text); },
     }});
     const prefs = { theme:'light' };
-    assert.equal(saveNavigationBindings(prefs, {help:'h'}), true);
+    assert.equal(await save(prefs, 'help', 'h'), 'saved');
     const expected = { theme:'light', navigationKeys:{help:'h'} };
     assert.deepEqual(durable, expected);
     reject = true;
-    assert.equal(saveNavigationBindings(prefs, {help:'k'}), false);
-    assert.equal(saveNavigationBindings(prefs, null), false);
+    assert.equal(await save(prefs, 'help', 'k'), 'failed');
+    assert.equal(await save(prefs, null), 'failed');
     assert.deepEqual(prefs, expected);
     assert.deepEqual(durable, expected);
     reject = false;
     durable.theme = 'dark'; // A different tab edited the theme after this App loaded.
-    assert.equal(saveNavigationBindings(prefs, null), true);
+    assert.equal(await save(prefs, null), 'saved');
     assert.deepEqual(durable, {theme:'dark'});
     assert.deepEqual(prefs, {theme:'light'});
   } finally {
     if (original) Object.defineProperty(globalThis, 'localStorage', original);
     else delete globalThis.localStorage;
   }
+});
+
+
+test('REG-NAV-KEYS: stale tabs merge different actions and recheck live collisions', async t => {
+  const { saveNavigationBinding: save } = await import('../../js/ui/navigation-keys.js');
+  let stored = JSON.stringify({theme:'dark'}), writes = 0;
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+  });
+  Object.defineProperty(globalThis, 'localStorage', { configurable:true, value:{
+    getItem() { return stored; },
+    setItem(_key, text) { stored = text; writes++; },
+  }});
+  const a = {}, b = {}, c = {};
+  assert.equal(await save(a, 'help', 'h'), 'saved');
+  assert.equal(await save(b, 'settings', 'j'), 'saved');
+  assert.deepEqual(JSON.parse(stored), {theme:'dark', navigationKeys:{help:'h',settings:'j'}});
+  assert.equal(await save(c, 'results', 'h'), 'unavailable');
+  assert.deepEqual(c.navigationKeys, {help:'h',settings:'j'});
+  assert.equal(writes, 2);
+  assert.equal(await save(a, 'help', 'default'), 'saved');
+  assert.deepEqual(JSON.parse(stored).navigationKeys, {settings:'j'});
+  assert.equal(await save(c, null), 'saved');
+  assert.deepEqual(JSON.parse(stored), {theme:'dark'});
+  stored = '{invalid';
+  assert.equal(await save(a, 'results', 'h'), 'failed');
+  assert.equal(stored, '{invalid');
+  assert.deepEqual(a.navigationKeys, {settings:'j'});
 });

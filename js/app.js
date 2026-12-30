@@ -5698,10 +5698,10 @@ export class App {
     return this.workspace.exportProject();
   }
 
-  async importProjectFile(file){
+  async importProjectFile(file, options = {}){
     if(!this.store.get('fileInfo'))throw new Error('open-file-first');
     if(!this.workspace.identity)await this.workspace.bind();
-    const project = await this.workspace.importProject(file);
+    const project = await this.workspace.importProject(file, options);
     // REG-IMPORT-HISTORY (tests/ui/project-settings-import.browser.mjs):
     // failed imports keep the current undo and redo stacks intact.
     this.clearUndoHistory();
