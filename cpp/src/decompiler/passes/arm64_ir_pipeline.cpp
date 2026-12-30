@@ -975,7 +975,12 @@ bool resolve_known_library_call_proto(
         fixed("___cxa_end_catch", RET_VOID),
         fixed("__ZSt9terminatev", RET_VOID),
         fixed("__ZNSt11logic_errorC2EPKc", RET_VOID, PK_PTR, PK_PTR),
+        fixed("_memset_pattern16", RET_VOID, PK_PTR, PK_PTR, PK_SIZE),
+        fixed("__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev", RET_VOID, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev", RET_VOID, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__119__shared_weak_countD2Ev", RET_VOID, PK_PTR),
         fixed("_objc_moveWeak", RET_VOID, PK_PTR, PK_PTR),
+        fixed("_objc_terminate", RET_VOID),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
         // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
         // is two GP words. Mutating methods take an additional inout
