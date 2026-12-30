@@ -241,3 +241,39 @@ test('file warning groups preserve unknown names, raw values and known reasons',
     }
   } finally { setLang(prior); }
 });
+
+test('grouped warning fallback keeps localized detail and adds originals only when needed', async () => {
+  const { App } = await import('../js/app.js');
+  const { t } = await import('../js/i18n.js');
+  const prior = lang();
+  const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const render = (warnings, truncated = false) => {
+    const banner = { ownerDocument: null, textContent: '', hidden: true };
+    App.prototype._renderIntegrityBanner.call({ dom: { integrityBanner: banner } }, { warnings, truncated });
+    assert.equal(banner.hidden, false);
+    return banner.textContent;
+  };
+  try {
+    delete globalThis.document;
+    const message = 'Ignored Mach-O initializer offset at 0x10 (raw 0x20): fixture warning';
+    const messages = [message, 'Ignored Mach-O initializer offset at 0x11 (raw 0x21): fixture warning'];
+    for (const locale of ['ja', 'en']) {
+      setLang(locale);
+      const label = locale === 'ja' ? 'すべての警告の原文' : 'All original warnings';
+      const grouped = groupedWarningTexts(messages).join(' / ');
+      const localized = [t('err.truncatedBannerDetail'), grouped].join(' / ');
+      assert.equal(render(messages, true), t('err.truncatedBannerTitle') + ' — ' + localized + ' / ' + label + ': ' + messages.join(' / '));
+      const single = groupedWarningTexts([message])[0];
+      const singleSuffix = locale === 'ja' ? ' / ' + label + ': ' + message : '';
+      assert.equal(render([message]), t('err.warningBannerTitle') + ' — ' + single + singleSuffix);
+      const distinct = ['Fixture warning A', 'Fixture warning B'];
+      assert.equal(render(distinct), t('err.warningBannerTitle') + ' — ' + distinct.join(' / '));
+      const translated = ['Mach-O symbol table is truncated'];
+      assert.equal(render(translated), t('err.warningBannerTitle') + ' — ' + plainWarningText(translated[0]));
+    }
+  } finally {
+    if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor);
+    else delete globalThis.document;
+    setLang(prior);
+  }
+});

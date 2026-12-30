@@ -1209,7 +1209,13 @@ export class App {
     }
     banner.textContent = '';
     const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-    const detail = [truncated && t('err.truncatedBannerDetail'), ...groupedWarningTexts(warnings)].filter(Boolean);
+    const truncatedDetail = truncated && t('err.truncatedBannerDetail');
+    const grouped = groupedWarningTexts(warnings);
+    const detail = [truncatedDetail, ...grouped].filter(Boolean);
+    // The grouped view, and the new initializer translation, must not lose
+    // warning text that the previous disclosure contained.
+    const showOriginals = grouped.length < warnings.length || warnings.some(warning =>
+      warning.startsWith('Ignored Mach-O initializer offset at ') && plainWarningText(warning) !== warning);
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
       // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
@@ -1240,6 +1246,16 @@ export class App {
         item.textContent = line;
         return item;
       }));
+      if (showOriginals) {
+        const originals = doc.createElement('details');
+        originals.className = 'integrity-banner-originals';
+        const originalSummary = doc.createElement('summary');
+        originalSummary.textContent = pick('すべての警告の原文を表示', 'Show all original warnings');
+        const originalText = doc.createElement('pre');
+        originalText.textContent = warnings.join('\n');
+        originals.append(originalSummary, originalText);
+        explanation.append(originals);
+      }
       disclosure.append(summary, explanation);
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
@@ -1284,7 +1300,10 @@ export class App {
         }, 9000);
       }
     } else {
-      banner.textContent = `${bannerTitle} — ${detail.join(' / ')}`;
+      const fallback = showOriginals
+        ? [...detail, `${pick('すべての警告の原文', 'All original warnings')}: ${warnings.join(' / ')}`]
+        : detail;
+      banner.textContent = `${bannerTitle} — ${fallback.join(' / ')}`;
     }
     banner.hidden = false;
   }
