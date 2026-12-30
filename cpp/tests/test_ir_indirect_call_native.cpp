@@ -397,6 +397,81 @@ static void test_void_ptr_icall_emits_func_ptr_cast() {
   CHECK(std::strstr(res.text, "x8(") == nullptr);
 }
 
+static void test_indirect_tailcall_excludes_target_reg_from_args() {
+  static uint8_t out_buf[512 * 1024];
+  static uint8_t scratch_buf[2 * 1024 * 1024];
+
+  auto run = [&](const uint32_t* words, uint32_t count, const char* name, IrV2Result& res) {
+    hex::Arena out_arena;
+    hex::Arena scratch_arena;
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    run_decompile(words, count, 0x100400ULL, name, &res, out_arena, scratch_arena);
+  };
+
+  // Case A (corpus idx 671 pattern): BR x1 must pass only (v*), not (v*, target).
+  {
+    const uint32_t words[] = {
+        0xf9400800u,  // ldr x0, [x0, #0x10]
+        0xf9400008u,  // ldr x8, [x0]
+        0xf943a901u,  // ldr x1, [x8, #0x750]
+        0xd61f0020u,  // br x1
+    };
+    IrV2Result res{};
+    run(words, 4u, "br_x1_tail", res);
+    CHECK(std::strstr(res.text, "((uint64_t (*)(void**))") != nullptr);
+    CHECK(std::strstr(res.text, "((uint64_t (*)(void**, void*))") == nullptr);
+    CHECK(res.guessed_call_count == 1u);  // prototype still unknown -> stays flagged
+  }
+
+  // Case B (corpus idx 643 pattern): BR x3 must pass 3 args (x0, x1, x2), not 4.
+  {
+    const uint32_t words[] = {
+        0xf9400028u,  // ldr x8, [x1]
+        0xf941d500u,  // ldr x0, [x8, #0x3a8]
+        0xf9400008u,  // ldr x8, [x0]
+        0xf9420d03u,  // ldr x3, [x8, #0x418]
+        0xaa0203e1u,  // mov x1, x2
+        0xd61f0060u,  // br x3
+    };
+    IrV2Result res{};
+    run(words, 6u, "br_x3_tail", res);
+    CHECK(std::strstr(res.text, "((uint64_t (*)(void**, uint64_t, uint64_t))") != nullptr);
+    CHECK(std::strstr(res.text, "((uint64_t (*)(void**, uint64_t, uint64_t, void*))") == nullptr);
+    CHECK(res.guessed_call_count == 1u);
+  }
+
+  // Case C (edge case): BR x0 with zero GP args must pass ().
+  {
+    const uint32_t words[] = {
+        0xf9400000u,  // ldr x0, [x0]
+        0xd61f0000u,  // br x0
+    };
+    IrV2Result res{};
+    run(words, 2u, "br_x0_tail", res);
+    CHECK(std::strstr(res.text, "((uint64_t (*)())") != nullptr ||
+          std::strstr(res.text, "((uint64_t (*)(void))") != nullptr);
+    CHECK(std::strstr(res.text, "((uint64_t (*)(void*))") == nullptr);
+    CHECK(res.guessed_call_count == 1u);
+  }
+
+  // Case D (counterexample): mov x0, x1; br x1 explicitly passes the pointer in x0;
+  // x0 must be preserved as argument 0, while x1 (the branch register) is excluded.
+  {
+    const uint32_t words[] = {
+        0xaa0103e0u,  // mov x0, x1
+        0xd61f0020u,  // br x1
+    };
+    IrV2Result res{};
+    run(words, 2u, "br_x1_self_arg", res);
+    CHECK(std::strstr(res.text, "((uint64_t (*)(uint64_t))") != nullptr ||
+          std::strstr(res.text, "((uint64_t (*)(void*))") != nullptr);
+    CHECK(std::strstr(res.text, "(*)(uint64_t, uint64_t)") == nullptr);
+    CHECK(std::strstr(res.text, "(*)(void*, void*)") == nullptr);
+    CHECK(res.guessed_call_count == 1u);
+  }
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -404,6 +479,7 @@ int main() {
   test_unprototyped_float32_direct_call();
   test_unprototyped_wide128_and_fail_closed();
   test_void_ptr_icall_emits_func_ptr_cast();
+  test_indirect_tailcall_excludes_target_reg_from_args();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }

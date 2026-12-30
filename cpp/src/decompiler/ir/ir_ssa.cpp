@@ -11437,6 +11437,24 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       } else if (fn.call_arg_roots != nullptr) {
         if (fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target) != 0ULL) continue;
       }
+      // Guard (REG-ARM64-BR-TARGET-ARG): For an indirect tail call (`BR xN`,
+      // OP_TAILCALL subop==1) with N in 0..7, xN holds the branch target
+      // pointer itself rather than a callee argument. Exclude it from the
+      // unprototyped GP argument scan so generated pseudo-C does not pass the
+      // target function pointer as an extra trailing argument (e.g.
+      // `ldr x1, [x8, #0x750]; br x1` -> `fn(a1)` instead of `fn(a1, fn)`).
+      // Uncertainty flags stay unchanged because the callee prototype is still
+      // unknown. See test_ir_indirect_call_native:
+      // test_indirect_tailcall_excludes_target_reg_from_args.
+      uint32_t target_gp_reg = kNoVal;
+      if (call_ins.op == OP_TAILCALL && call_ins.subop == 1u &&
+          fn.dec && call_ins.pc >= fn.base_addr) {
+        const uint64_t off = call_ins.pc - fn.base_addr;
+        if ((off & 3u) == 0u && (off / 4u) < fn.word_count &&
+            fn.dec[off / 4u].kind == DEC_BR && fn.dec[off / 4u].rn < 8u) {
+          target_gp_reg = fn.dec[off / 4u].rn;
+        }
+      }
       uint32_t uargs[16];
       uint32_t ucnt = 0u;
       uint32_t gp_count = 0u, fp_count = 0u;
@@ -11482,6 +11500,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
       const auto end = forwarded_gp_end(fn, sn, info, gp_count, fp_count, ms_arg);
       if (end > gp_count) gp_count = end;
+      // Drop the indirect tail-call target register after gp_count has captured
+      // any forwarded OP_PARAM registers strictly below it (e.g. idx 712/1925).
+      if (!self_call && gp_count > 0u && gp_count - 1u == target_gp_reg) {
+        --gp_count;
+      }
       // REG-CALLEE-UNREAD-FP (test_forwarded_gp_inputs, fixture 3124):
       // LDR D0,[X1]; STR D0,[X0] consumes two pointers, not the FP
       // temporaries left by the caller. resolve_call_arg_roots_v2 sets
@@ -11513,6 +11536,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         // ObjC projection still requires X2 at its original position.
         if (info.compact_selector && r == 1u) continue;
         if (info.selector_stub && r == 1u) uargs[ucnt++] = kNoVal;
+        else if (r == target_gp_reg) uargs[ucnt++] = kNoVal;
         else append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }
       // When FP arguments follow, trim trailing GP kNoVal holes so a trailing
@@ -11536,6 +11560,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
         if (st != HEX_OK) return st;
       } else {
+        if (call_ins.op == OP_TAILCALL && call_ins.subop == 1u && target_gp_reg == 0u &&
+            fn.insts[sn.call_inst].src1 == call_ins.src0) {
+          fn.insts[sn.call_inst].src1 = kNoVal;
+        }
         // Zero-arg unprototyped call: clear any legacy inline operand that
         // references a provably-FP-returning call's clobbered x0 so downstream
         // use_counts do not treat that clobbered x0 as live.
