@@ -3,7 +3,7 @@
 import { asByteSource, ByteSourceRangeError } from '../binary/source.js';
 import { detectBinary } from '../binary/detect.js';
 import { openBinarySource } from '../binary/source-loaders.js';
-import { parseMachOSource } from '../binary/macho-source-cache.js';
+import { parseMachOSource, waitForMachOProducer } from '../binary/macho-source-cache.js';
 import { RangeReader, DEFAULT_PAGE_SIZE, MAX_CONTIGUOUS_PAGE_SIZE, DEFAULT_MAX_CACHED_BYTES } from '../bytesource/range-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { describeBinaryImage } from './describe.js';
@@ -15,7 +15,7 @@ import { boundedOffset, checkedChunkIndex, chunkLength, exactExternalInteger, re
 import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
-import { machOPointerImport, resolveMachOPointer } from '../binary/macho-dyld.js';
+import { machOPointerImport, resolveMachOPointer, scopedPointerProjection } from '../binary/macho-dyld.js';
 import { machOParseIncomplete, machOPointersCut } from '../binary/macho-budget.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
@@ -472,7 +472,17 @@ async function openFile(msg, signal) {
     candidateDescriptor = describeBinaryImage(candidateImage, { name: candidateFile.name || 'binary', engine, managedFrontend: candidateImage.managedFrontend ?? null });
     candidateDescriptor.platform.vendorCandidates = fingerprintVendors({ libraries: candidateImage.libraries, imports: candidateImage.imports, symbols: candidateImage.symbols });
     const candidateRegions = new Map();
-    for (const region of candidateDescriptor.slices.flatMap((s) => s.regions)) if (region?.id) candidateRegions.set(region.id, region);
+    // REG-T3-FAT-READ (tests/macho-large-image-metadata.test.mjs): descriptor
+    // offset 105 in a slice at 0x4000 means container byte 0x4069. Legacy
+    // setRegions entries already use container offsets.
+    for (const slice of candidateDescriptor.slices) {
+      for (const region of slice.regions) {
+        if (!region?.id) continue;
+        const remaining = slice.size - region.fileOffset;
+        candidateRegions.set(region.id, { ...region, fileOffset:slice.offset + region.fileOffset,
+          size:remaining < region.size ? (remaining > 0n ? remaining : 0n) : region.size });
+      }
+    }
     candidateRegions.set(candidateDescriptor.raw.id, candidateDescriptor.raw);
 
     progress(msg, 'symbols', 3, 7, { count: candidateImage.symbols.length });
@@ -504,6 +514,20 @@ async function openFile(msg, signal) {
   }
 }
 
+// REG-T3-SCOPED-SLICE (tests/macho-large-image-metadata.test.mjs): retain
+// at most two alternate projections per open, separate from retryable parses.
+// A transactional rollback restores its original pointerImages map.
+const scopedImages = new WeakMap();
+function rememberScopedImage(owners, index, selected) {
+  let projections = scopedImages.get(owners);
+  if (!projections) scopedImages.set(owners, projections = new Map());
+  const next = scopedPointerProjection(selected), prior = projections.get(index);
+  if (prior && (prior.complete !== next.complete ? prior.complete : prior.count > next.count)) return;
+  projections.delete(index);
+  projections.set(index, next);
+  if (projections.size > 2) projections.delete(projections.keys().next().value);
+}
+
 async function pointerImageForSlice(sliceIndex, signal) {
   if (!image || image.format !== 'macho' || !image.metadata?.fat?.slices?.length || sliceIndex == null) return image;
   const index = Number(sliceIndex);
@@ -519,7 +543,11 @@ async function pointerImageForSlice(sliceIndex, signal) {
   // REG-MACHO-RETRY (tests/issue-2516-macho-slice-parse-reuse.mjs):
   // do not pin an interrupted secondary slice or publish it into a new file.
   if (owners !== pointerImages) throw new Error('Pointer image changed');
-  if (!machOParseIncomplete(selected)) owners.set(index, selected);
+  if (machOParseIncomplete(selected)) rememberScopedImage(owners, index, selected);
+  else {
+    owners.set(index, selected);
+    scopedImages.get(owners)?.delete(index);
+  }
   return selected;
 }
 
@@ -528,42 +556,43 @@ async function pointerImageForSlice(sliceIndex, signal) {
 const pointerOnlyImages = new WeakMap();
 async function completePointerImage(base, sliceIndex, signal) {
   if (!machOPointersCut(base)) return { selected:base };
-  for (;;) {
-    if (signal.aborted) throw new Error('Pointer resolution cancelled');
-    let ready = pointerOnlyImages.get(base);
-    if (!ready) {
-      const index = base === image && sliceIndex == null ? selectedFatSliceIndex(base) : Number(sliceIndex ?? 0);
-      ready = parseMachOSource(source, {
-        ...(base.metadata?.fat?.slices?.length ? { sliceIndex:index } : {}),
-        signal,
-        pointersOnly:true,
-        ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
-      }).then(selected => {
-        // REG-MACHO-RETRY (tests/macho-large-image-metadata.test.mjs):
-        // a failed read or second cutoff must not become a permanent hit.
-        if (selected.metadata?.chainedFixups?.bindingSitesComplete !== true) {
-          pointerOnlyImages.delete(base);
-          recordFallback('platform-worker:pointer_chains_incomplete');
-          return { selected, failure:'pointer-chains-incomplete' };
-        }
-        return { selected };
-      }, error => {
-        pointerOnlyImages.delete(base);
-        if (signal.aborted) throw error;
-        recordFallback('platform-worker:pointer_chains_error', error);
-        return { selected:base, failure:'pointer-chains-error' };
-      });
-      pointerOnlyImages.set(base, ready);
-    }
-    try {
-      const complete = await ready;
-      if (signal.aborted) throw new Error('Pointer resolution cancelled');
-      return complete;
-    } catch (error) {
-      // Only the request that started the read stops with its own signal.
-      if (signal.aborted || pointerOnlyImages.get(base) === ready) throw error;
-    }
+  if (signal.aborted) throw new Error('Pointer resolution cancelled');
+  let entry = pointerOnlyImages.get(base);
+  if (!entry) {
+    // REG-T3-POINTER-WAITERS (tests/macho-large-image-metadata.test.mjs):
+    // cancelling caller one while caller two waits must not restart the read.
+    const owners = pointerImages;
+    const index = base === image ? Math.max(0, selectedFatSliceIndex(base)) : Number(sliceIndex);
+    const controller = new AbortController();
+    entry = { controller, waiters:0, settled:false, retire() {
+      if (pointerOnlyImages.get(base) === entry) pointerOnlyImages.delete(base);
+    } };
+    entry.promise = parseMachOSource(source, {
+      ...(base.metadata?.fat?.slices?.length ? { sliceIndex:index } : {}),
+      signal:controller.signal,
+      pointersOnly:true,
+      ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
+    }).then(selected => {
+      entry.settled = true;
+      if (!controller.signal.aborted && owners === pointerImages) rememberScopedImage(owners, index, selected);
+      // REG-MACHO-RETRY (tests/macho-large-image-metadata.test.mjs):
+      // a failed read or second cutoff must not become a permanent hit.
+      if (selected.metadata?.chainedFixups?.bindingSitesComplete !== true) {
+        entry.retire();
+        recordFallback('platform-worker:pointer_chains_incomplete');
+        return { selected, failure:'pointer-chains-incomplete' };
+      }
+      return { selected };
+    }, error => {
+      entry.settled = true;
+      entry.retire();
+      if (controller.signal.aborted) throw error;
+      recordFallback('platform-worker:pointer_chains_error', error);
+      return { selected:base, failure:'pointer-chains-error' };
+    });
+    pointerOnlyImages.set(base, entry);
   }
+  return waitForMachOProducer(entry, signal);
 }
 
 async function scopedApplePointer(msg, signal) {
@@ -572,7 +601,8 @@ async function scopedApplePointer(msg, signal) {
   const ownerImage = image, ownerSource = source, ownerFile = file, epoch = currentEpoch;
   const fatIndex = selectedFatSliceIndex(ownerImage);
   // Never hide a full metadata reparse in an eight-byte query.
-  const selected = fatIndex < 0 ? (index === 0 ? ownerImage : null) : pointerImages.get(index) ?? null;
+  const selected = scopedImages.get(pointerImages)?.get(index)?.owner
+    ?? (fatIndex < 0 ? (index === 0 ? ownerImage : null) : pointerImages.get(index) ?? null);
   const { projectScopedWorkerPointer } = await import('../analysis/apple/scoped-worker-pointer.js');
   return projectScopedWorkerPointer(msg.request, { image: selected, source: ownerSource,
     signal, limits: msg.scopedWorkLimits,
@@ -615,7 +645,7 @@ async function resolvePointers(msg, signal) {
     const target = resolveMachOPointer(selected, raws[i], { address: addresses[i] });
     if (target == null) {
       // A word bound to an import never has a target of its own.
-      const name = machOPointerImport(selected, raws[i], { address: addresses[i] });
+      const name = machOPointerImport(selected, raws[i], { address: addresses[i], afterNumeric:true });
       if (name) imports.push([i, name]);
       continue;
     }
@@ -1009,6 +1039,7 @@ function concat(a, b) { const out = new Uint8Array(a.length + b.length); out.set
 
 function vmToFile(address) {
   const at = BigInt(address);
+  const hit = entry => ({ region:entry.region, offset:entry.fileOffset + (at - entry.start), available:entry.end - at });
   if (vmRegionIndexDisjoint) {
     let lo = 0, hi = vmRegionIndex.length - 1;
     while (lo <= hi) {
@@ -1016,18 +1047,21 @@ function vmToFile(address) {
       const entry = vmRegionIndex[mid];
       if (at < entry.start) hi = mid - 1;
       else if (at >= entry.end) lo = mid + 1;
-      else if (!isNonAllocableRegion(entry.region)) return { region: entry.region, offset: entry.fileOffset + (at - entry.start) };
+      else if (!isNonAllocableRegion(entry.region)) return hit(entry);
       else break;
     }
   } else {
     for (let i = 0; i < vmRegionList.length; i++) {
       const entry = vmRegionList[i];
       if (isNonAllocableRegion(entry.region)) continue;
-      if (at >= entry.start && at < entry.end) return { region: entry.region, offset: entry.fileOffset + (at - entry.start) };
+      if (at >= entry.start && at < entry.end) return hit(entry);
     }
   }
-  const offset = image?.addressToOffset(at);
-  return offset == null ? null : { region: null, offset };
+  const mapping = image?.resolveVirtualMapping(at);
+  if (mapping?.kind !== 'file') return null;
+  const remaining = image.fileSize - mapping.offset;
+  return { region:null, offset:image.fileOffset + mapping.offset,
+    available:remaining < mapping.available ? remaining : mapping.available };
 }
 
 async function readAtAddress(msg, signal) {
@@ -1038,12 +1072,8 @@ async function readAtAddress(msg, signal) {
   // a 4-byte request at EOF-2 returns two usable bytes with explicit coverage.
   const requestedBytes = Math.max(0, Number.isFinite(rawLen) ? Math.floor(rawLen) : 256);
   const requested = Math.min(requestedBytes, 1 << 20);
-  const fileSize = BigInt(image?.fileSize ?? source?.size ?? 0n);
-  let available = fileSize - hit.offset;
-  if (hit.region) {
-    const regionAvailable = BigInt(hit.region.fileOffset) + BigInt(hit.region.size) - hit.offset;
-    if (regionAvailable < available) available = regionAvailable;
-  }
+  const remaining = source.size - hit.offset;
+  const available = hit.available < remaining ? hit.available : remaining;
   if (hit.offset < 0n || available <= 0n) return { found: false };
   const length = Number(available < BigInt(requested) ? available : BigInt(requested));
   const rawBytes = await readFileRange(hit.offset, length, signal);

@@ -214,19 +214,40 @@ test('REG-INDIRECT-NAMELESS: thousands of stripped names keep the shared budget 
 test('REG-MACHO-RETRY: a transient chain read failure cannot pin the cut image', async () => {
   const { bytes, base, data, words } = largeImage();
   const client = await workerClient(new URL('../js/platform/worker.js?chain-retry', import.meta.url));
-  let attempts = 0;
+  let attempts = 0, available = false;
   try {
     await client.request({ t:'open', file:{ size:bytes.length, read(offset, length) {
-      if (Number(offset) <= data && Number(offset) + length > data && ++attempts === 1) throw new Error('temporary read failure');
+      if (Number(offset) <= data && Number(offset) + length > data) {
+        attempts++;
+        if (!available) throw new Error('temporary read failure');
+      }
       return bytes.subarray(Number(offset), Number(offset) + length);
     } } });
     const address = base + BigInt(data);
-    const failed = await client.request({ t:'resolvePointers', addresses:BigUint64Array.of(address), raws:BigUint64Array.of(words[0]) });
+    const { createPointerWindowResolver } = await import('../js/apple/pointer-window.js');
+    let failed;
+    const resolver = createPointerWindowResolver({
+      read:async () => bytes.subarray(data, data+16),
+      async resolveMany(request) {
+        const reply = await client.request({ t:'resolvePointers', ...request });
+        failed ??= reply;
+        available = true;
+        return reply;
+      },
+      resolveOne:(raw, { address }) => client.request({ t:'resolvePointer', raw, address }),
+    });
+    assert.equal(await resolver.resolve(words[0], { address }), base + 0x1000n);
     assert.equal(failed.resolved[0], 0);
     assert.equal(await client.request({ t:'resolvePointer', raw:words[0], address }), base + 0x1000n);
-    assert.equal(attempts, 2);
+    assert.equal(attempts, 3, 'speculation, demand and one successful retry');
     assert.equal(failed.complete, false);
     assert.ok(failed.reasons.includes('pointer-chains-error'));
+    const { fixture } = await import('./scpa/helpers.mjs');
+    const request = { ...fixture(), snapshotId:'snap', binaryId:'binary-scpa-test', sliceId:'slice-arm64', storageAddress:String(address) };
+    const scoped = await client.request({ t:'scopedApplePointer', sliceIndex:0, request });
+    assert.equal(scoped.pointer?.status, 'recorded-site', 'scoped reads see improved chain coverage after retry');
+    assert.equal(scoped.pointer.decoded.target, base + 0x1000n);
+    assert.equal(attempts, 3);
     const page = await client.request({ t:'metadata', kind:'functions', limit:1 });
     assert.equal(page.complete, false);
     assert.ok(page.reasons.some(reason => reason.startsWith('budget:')));
@@ -245,5 +266,100 @@ test('REG-MACHO-READ-STATUS: a clipped read retains bytes and reports the missin
     assert.equal(result.requestedBytes, 4);
     const exact = await client.request({ t:'readAt', addr:105n, len:2 });
     assert.equal(exact.complete, true);
+  } finally { client.close(); }
+});
+
+function universal(...slices) {
+  let next = 0x4000;
+  const offsets = slices.map(bytes => {
+    const at = next;
+    next += Math.ceil(bytes.length / 0x4000) * 0x4000;
+    return at;
+  });
+  const file = new Uint8Array(next), view = new DataView(file.buffer);
+  view.setUint32(0, 0xcafebabe);
+  view.setUint32(4, slices.length);
+  slices.forEach((bytes, i) => {
+    const subtype = slices.length > 1 && !i ? 2 : 0;
+    [0x0100000c, subtype, offsets[i], bytes.length, 14].forEach((v, j) => view.setUint32(8 + 20 * i + j * 4, v));
+    file.set(bytes, offsets[i]);
+    view.setUint32(offsets[i] + 8, subtype, true);
+  });
+  return file;
+}
+
+for (const fallback of [false, true]) test('REG-T3-FAT-READ: readAt uses container coordinates for ' + (fallback ? 'mapping fallback' : 'descriptor'), async () => {
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const thin = machoBytes(Uint8Array.of(10, 20, 30, 40));
+  const v = new DataView(thin.buffer);
+  v.setBigUint64(80, 107n, true); // last byte belongs to the file, outside the mapping
+  const bytes = universal(thin);
+  const client = await workerClient(new URL('../js/platform/worker.js?fat-read-' + fallback, import.meta.url));
+  try {
+    const opened = await client.request({ t:'open', file:{ size:bytes.length, read:(off,n) => bytes.slice(Number(off), Number(off)+n) } });
+    const region = opened.slices[0].regions[0];
+    if (fallback) await client.request({ t:'setRegions', regions:[{ ...region, size:0n }] });
+    const result = await client.request({ t:'readAt', addr:105n, len:2 });
+    assert.deepEqual([...result.bytes], [20, 30]);
+    assert.equal(result.fileOffset, 0x4000n + 105n);
+    assert.equal(result.region, fallback ? null : '__DATA');
+    assert.equal(result.complete, true);
+    const clipped = await client.request({ t:'readAt', addr:105n, len:4 });
+    assert.deepEqual([...clipped.bytes], [20, 30]);
+    assert.equal(clipped.complete, false);
+  } finally { client.close(); }
+});
+
+test('REG-T3-POINTER-WAITERS: cancellation detaches one caller while the other finishes the same chain read', async () => {
+  const { bytes, base, data, words } = largeImage();
+  const client = await workerClient(new URL('../js/platform/worker.js?pointer-waiters', import.meta.url));
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+  let reads = 0;
+  try {
+    await client.request({ t:'open', file:{ size:bytes.length, async read(off, n) {
+      if (Number(off) <= data && Number(off)+n > data) {
+        reads++;
+        entered.resolve();
+        await gate.promise;
+      }
+      return bytes.subarray(Number(off), Number(off)+n);
+    } } });
+    const query = { t:'resolvePointer', raw:words[0], address:base + BigInt(data) };
+    const first = assert.rejects(client.request({ ...query, id:2 }), /cancel|abort/i);
+    const second = client.request({ ...query, id:3 });
+    await entered.promise;
+    await self.onmessage({ data:{ t:'cancel', epoch:1, requestId:2 } });
+    gate.resolve();
+    await first;
+    assert.equal(await second, base + 0x1000n);
+    assert.equal(reads, 1);
+  } finally { gate.resolve(); client.close(); }
+});
+
+test('REG-T3-SCOPED-SLICE: a partial secondary slice keeps its recorded sites without an implicit reparse', async () => {
+  const { fixture } = await import('./scpa/helpers.mjs');
+  const { machoBytes } = await import('./helpers/performance-worker.mjs');
+  const { buildObjcImage, BASE } = await import('./helpers/objc-macho-image.mjs');
+  const { bytes:other } = buildObjcImage({ unwindPages:1 });
+  const view = new DataView(other.buffer);
+  const section = Buffer.from(other).indexOf('__unwind_info');
+  view.setUint32(view.getUint32(section + 48, true), 99, true); // invalid unwind version, intact chain
+  const file = universal(machoBytes(Uint8Array.of(1)), other);
+  const client = await workerClient(new URL('../js/platform/worker.js?scoped-slice', import.meta.url));
+  let reads = 0;
+  try {
+    await client.request({ t:'open', file:{ size:file.length, read(off,n) { reads++; return file.slice(Number(off),Number(off)+n); } } });
+    const { metadata } = await client.request({ t:'metadata', kind:'summary', sliceIndex:1 });
+    assert.equal(metadata.machoMetadata.complete, false);
+    assert.equal(metadata.chainedFixups.bindingSitesComplete, true);
+    const request = { ...fixture(), snapshotId:'snap', binaryId:'binary-scpa-test', sliceId:'slice-arm64', storageAddress:String(BASE + 0x4100n) };
+    const before = reads;
+    const result = await client.request({ t:'scopedApplePointer', sliceIndex:1, request });
+    assert.equal(result.pointer?.status, 'recorded-site', result.reason);
+    assert.equal(result.pointer.decoded.bind, true);
+    assert.equal(result.workerCost.used.bytesRead, 8);
+    assert.equal(reads, before);
+    await client.request({ t:'open', epoch:2, file:{ size:file.length, read:(off,n) => file.slice(Number(off),Number(off)+n) } });
+    assert.equal((await client.request({ t:'scopedApplePointer', epoch:2, sliceIndex:1, request })).reason, 'current-macho-slice-owner-unavailable');
   } finally { client.close(); }
 });

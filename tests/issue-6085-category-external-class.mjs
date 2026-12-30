@@ -351,3 +351,12 @@ test('issue #6085 accepts explicit class-reference fallback and rejects incomple
 });
 
 console.log('Issue #6085 category external-class regressions PASS!');
+
+test('REG-T3-OBJC-FIELD: a symbolic class bind discharges a numeric miss only when resolved', async () => {
+  const unknown = await parseFixture();
+  assert.equal(unknown.categories[0].completeness.complete, false);
+  assert.equal(unknown.completeness.complete, false);
+  const bound = await parseFixture({ parserOptions:{ bindingAt:() => ({ name:'_OBJC_CLASS_$_NSString', complete:true }) } });
+  assert.equal(bound.completeness.complete, true);
+  assert.equal(bound.completeness.pointerFailures, undefined);
+});

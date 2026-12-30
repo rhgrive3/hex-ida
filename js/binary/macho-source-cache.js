@@ -230,7 +230,7 @@ function sourceCache(source) {
   return cache;
 }
 
-function waitForEntry(entry, signal, onProgress = null) {
+export function waitForMachOProducer(entry, signal, onProgress = null, project = value => value) {
   if (signal?.aborted) return Promise.reject(abortError(signal));
   // Track each waiter separately. A shared callback function may be used by
   // multiple consumers; removing one waiter must not detach the other.
@@ -268,7 +268,8 @@ function waitForEntry(entry, signal, onProgress = null) {
        idempotent. */
     if (signal?.aborted) { onAbort(); return; }
     entry.promise.then((value) => {
-      try { finish(resolve, cloneCachedArtifact(value)); }
+      if (done) return;
+      try { finish(resolve, project(value)); }
       catch (error) { finish(reject, error); }
     }, (error) => finish(reject, error));
   });
@@ -350,7 +351,7 @@ export function parseMachOSource(input, options = {}, prefix = null, rangeOption
     }
     cache.set(key, entry);
   }
-  return waitForEntry(entry, signal, options.strings?.onProgress ?? null);
+  return waitForMachOProducer(entry, signal, options.strings?.onProgress ?? null, cloneCachedArtifact);
 }
 
 export function clearMachOSourceCache(source) {

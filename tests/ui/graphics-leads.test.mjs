@@ -170,3 +170,10 @@ test('REG-GRAPHICS-PARTIAL: keep partial fetches without a nested completeness o
   app.ensureProgram = async () => ({ ...program(), complete:false });
   assert.deepEqual((await runGraphics(app)).gaps, ['strings', 'program']);
 });
+
+test('REG-T3-GRAPHICS-GAP: an unrelated lane cannot explain a partial fetch', async () => {
+  const groups = await classifyGraphics({ strings:[] });
+  const report = { ...groups, completeness:{ complete:false, lanes:[{ lane:'metadata' }] } };
+  assert.deepEqual(graphicsFromReport(report).gaps, []);
+  assert.deepEqual(graphicsFromReport({ ...report, partial:true, reasons:['short-source'] }).gaps, ['unknown']);
+});

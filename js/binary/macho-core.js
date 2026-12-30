@@ -750,12 +750,13 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
     }
   }
   if (linkeditData.chainedFixups) {
+    const command = { ...linkeditData.chainedFixups, bindingProgress:{} };
     const ok = runOptionalCacheBounded(
       'chained-fixups:bindings:source-cache-budget',
       'Mach-O chained fixups binding sites truncated by source cache limit',
-      () => { parseChainedBindingSites(r, linkeditData.chainedFixups, image, chainedImports, segmentOrder, metadataBudget); return true; },
+      () => { parseChainedBindingSites(r, command, image, chainedImports, segmentOrder, metadataBudget); return true; },
     );
-    if (!ok) interruptChainedBindingSites(image, segmentOrder);
+    if (!ok) interruptChainedBindingSites(image, segmentOrder, command.bindingProgress);
   }
   for (let i = 0; fullMetadata && i < dyldInfos.length; i++) {
     const info = dyldInfos[i];

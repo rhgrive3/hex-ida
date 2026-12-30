@@ -413,3 +413,90 @@ test('REG-MACHO-STRING-CUT: a one-row string scan keeps the cap on its rows', as
   assert.equal(image.strings.complete, false);
   assert.equal(image.strings.truncationReason, 'result-limit');
 });
+
+test('REG-T3-PREFETCH: a failed speculative tail read preserves earlier spans and retries only demanded bytes', async () => {
+  const table = 0x4000;
+  const file = new Uint8Array(table + 65536), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0, 2, 24, 0x100, 1, table, 65536].forEach((v,i) => view.setUint32(i*4, v, true));
+  view.setUint32(0x100, 1, true);
+  file[0x104] = 1;
+  file.set(Buffer.from('_only'), table+1);
+  const ranges = { pageSize:4096 };
+  const reads = [];
+  const source = (failAt, error) => ({ size:BigInt(file.length), read(offset,n) {
+    const at = Number(offset);
+    reads.push(at);
+    if (at >= failAt) throw error;
+    return file.slice(at, at+n);
+  } });
+  const image = await openBinarySource(source(table+4096, new Error('unused tail')), { ranges });
+  assert.equal(image.imports[0].name, '_only');
+  assert.equal(image.metadata.machoMetadata.complete, true);
+  assert.equal(reads.filter(at => at === table).length, 1);
+  assert.equal(reads.filter(at => at > table).length, 1);
+  await assert.rejects(openBinarySource(source(table, new Error('required bytes')), { ranges }), /required bytes/);
+  await assert.rejects(openBinarySource(source(table+4096, new DOMException('stop', 'AbortError')), { ranges }), { name:'AbortError' });
+});
+
+test('REG-T3-CHAIN-PREFIX: preserve completed pages and no-chain segments before a source cutoff', async () => {
+  const { resolveMachOPointer, describeMachOPointerSite } = await import('../js/binary/macho-dyld.js');
+  for (const maxCachedBytes of [0x9000, 0xc010]) {
+    const { file, first, last } = denseChains(2);
+    new DataView(file.buffer).setBigUint64(Number(first), 0x800n, true);
+    const image = await openBinarySource(file, { ranges:{ pageSize:0x4000, maxCachedBytes, prefetch:false } });
+    const raw = BASE + 8n;
+    assert.equal(image.metadata.chainedFixups.bindingSitesComplete, false);
+    assert.equal(resolveMachOPointer(image, raw, { address:BASE + first + 8n }), raw, 'ordinary word in completed page');
+    assert.equal(describeMachOPointerSite(image, raw, BASE + first).coverage.complete, true);
+    assert.equal(resolveMachOPointer(image, raw, { address:BASE + 0x100n }), raw, 'no fixups in __TEXT');
+    assert.equal(image.metadata.chainedFixups.bindingSitesPartialReason, 'source-cache-budget');
+    assert.equal(describeMachOPointerSite(image, raw, BASE + first + 0x4000n).coverage.complete, maxCachedBytes === 0xc010);
+    assert.equal(resolveMachOPointer(image, raw, { address:BASE + last }), null, 'unrecovered page');
+    assert.equal(resolveMachOPointer(image, raw, { address:BASE + last + 0x4000n }), raw, 'no fixups in __LINKEDIT');
+  }
+});
+
+test('REG-T3-POINTER-ENTRY: import-only and scoped projections report the same stale raw word once', async () => {
+  const { machOPointerImport, describeMachOPointerSite } = await import('../js/binary/macho-dyld.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const { file, last } = denseChains(1);
+  const image = parseMachO(file), address = BASE + last, word = (1n << 63n) | 1n;
+  const count = () => getFallbackCount('macho-pointer:stale-raw-word');
+  const before = count();
+  assert.equal(machOPointerImport(image, word, { address }), '_OBJC_CLASS_$_Late');
+  assert.equal(count(), before);
+  assert.equal(machOPointerImport(image, word + 1n, { address }), null);
+  assert.equal(count(), before + 1);
+  assert.equal(describeMachOPointerSite(image, word + 1n, address).status, 'stale-raw-word');
+  assert.equal(count(), before + 2);
+  const { workerClient } = await import('./helpers/performance-worker.mjs');
+  const client = await workerClient(new URL('../js/platform/worker.js?batch-telemetry', import.meta.url));
+  try {
+    await client.open(file);
+    const batch = await client.request({ t:'resolvePointers', addresses:BigUint64Array.of(address, address),
+      raws:BigUint64Array.of(word, word + 1n) });
+    assert.deepEqual(batch.imports, [[0, '_OBJC_CLASS_$_Late']]);
+    assert.equal(count(), before + 3, 'one stale row, one counter increment');
+  } finally { client.close(); }
+});
+
+test('REG-T3-POINTER-ENTRY: ambiguous sites and interrupted pages reach both diagnostic consumers', async () => {
+  const { machOPointerImport, describeMachOPointerSite } = await import('../js/binary/macho-dyld.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const { file, last } = denseChains(1);
+  const v = new DataView(file.buffer), starts = Number(last) + 0x4000 + 32;
+  const record = starts + v.getUint32(starts + 12, true);
+  v.setUint32(record, 28, true);
+  v.setUint16(record + 22, 0x8001, true);
+  v.setUint16(record + 24, 0, true);
+  v.setUint16(record + 26, 0x8000, true); // both starts point at the same bind
+  const image = parseMachO(file);
+  for (const [status, address] of [['ambiguous-recorded-site', BASE + last], ['incomplete-owned-page', BASE + last + 8n]]) {
+    const count = () => getFallbackCount('macho-pointer:' + status);
+    const before = count(), raw = v.getBigUint64(Number(address - BASE), true);
+    assert.equal(machOPointerImport(image, raw, { address }), null);
+    assert.equal(count(), before + 1);
+    assert.equal(describeMachOPointerSite(image, raw, address).status, status);
+    assert.equal(count(), before + 2);
+  }
+});

@@ -352,7 +352,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
     cachedBytes += added;
   }
 
-  for (;;) {
+  parse: for (;;) {
     throwIfSourceAborted(options.signal);
     const passStartSeq = sparse.currentAccessSeq;
     try {
@@ -484,7 +484,19 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
             exhaustedInFetch = true;
             break;
           }
-          const bytes = await source.readExactly(cursor, length, { signal: options.signal });
+          let bytes;
+          try {
+            bytes = await source.readExactly(cursor, length, { signal: options.signal });
+          } catch (failure) {
+            // REG-T3-PREFETCH (tests/chained-imports-unwind-budget.test.mjs):
+            // _only in page one is readable even if the unused string-table tail
+            // is not. Keep the prefix and retry once with speculation disabled.
+            throwIfSourceAborted(options.signal);
+            if (!error.prefetch || failure?.name === 'AbortError' || failure?.code === 'ABORT_ERR'
+              || failure?.code === 'BYTE_SOURCE_CANCELLED') throw failure;
+            sparse.prefetchRange = undefined;
+            continue parse;
+          }
           throwIfSourceAborted(options.signal);
           const added = sparse.additionalBytes(cursor, bytes.byteLength);
           if (added > budgetRemaining) {

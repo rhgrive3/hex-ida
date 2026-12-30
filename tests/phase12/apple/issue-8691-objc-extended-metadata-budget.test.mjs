@@ -177,3 +177,14 @@ test('REG-OBJC-POINTER-FAILURE: decoder throws at the protocol slot are counted 
   const ok = await parseObjcExtendedMetadata(read, sections, { ...LP64, resolvePointer:word => word });
   assert.equal(ok.completeness.pointerFailures, undefined);
 });
+
+test('REG-T3-OBJC-FIELD: a nonzero method type that failed to decode leaves the protocol partial', async () => {
+  const { read, sections, TYPE } = makeImage(1);
+  const parsed = await parseObjcExtendedMetadata(read, sections, { ...LP64, resolvePointer:word => word === BigInt(TYPE) ? null : word });
+  const list = parsed.protocols[0].completeness.methods.instanceMethods;
+  assert.equal(list.complete, false);
+  assert.equal(list.invalidEntries, 1);
+  assert.ok(list.reasons.includes('method-types-unresolved'));
+  assert.equal(parsed.completeness.complete, false);
+  assert.equal(parsed.protocols[0].methods[0].sel, 'sharedSelectorName');
+});
