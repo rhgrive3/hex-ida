@@ -105,6 +105,23 @@ test('REG-REPORT-PAGES: page limits, cancellation and sparse final pages retain 
   }
 });
 
+// #10269 + #10270: sparse continuation metadata must not hide the warning
+// that these rows were collected before the most recent edit.
+test('REG-REPORT-PAGES: every page requests pre-edit results and keeps their notice', async () => {
+  for (const next of [null, 1]) {
+    const result = await loadCanonicalClaims({ async claims(_snapshot, filter, { offset }) {
+      assert.equal(filter.beforeEdit, true);
+      return { value:[{ offset }], completeness:'partial',
+        status:offset ? {} : { beforeEdit:true, hasReport:false },
+        page:{ offset, total:2, next:offset ? next : 1 } };
+    } }, {});
+    assert.equal(result.completeness, 'partial');
+    assert.equal(result.beforeEdit, true);
+    assert.equal(result.hasReport, false);
+    assert.deepEqual(result.value, next === null ? [{ offset:0 }, { offset:1 }] : [{ offset:0 }]);
+  }
+});
+
 test('REG-REPORT-PAGES: corrupt claim data cannot establish zero findings or a complete list', async () => {
   for (const value of [null, [], [{}]]) {
     const result = await loadCanonicalClaims({ async claims() {
