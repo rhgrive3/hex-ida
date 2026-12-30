@@ -951,7 +951,10 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     if (calls > 0) facts.push(text(`${calls.toLocaleString()} か所から呼ばれる`, calls === 1 ? 'called from 1 place' : `called from ${calls.toLocaleString()} places`));
     const own = app.symbols?.functionAt?.(addr);
     if (own?.end != null && facts.length < 2) facts.push(sizeText(Number(own.end - own.start)));
-    return facts.length ? facts.join(text('、', ', ')) : label || addressText(addr);
+    // With one fact or none two rows could still read alike; the place never does.
+    if (!facts.length && label) facts.push(label);
+    if (facts.length < 2) facts.push(addressText(addr));
+    return facts.join(text('、', ', '));
   };
   const starterFunctionsCard = () => {
     const staged = app.getAutoAnalysisState?.()?.staged;
