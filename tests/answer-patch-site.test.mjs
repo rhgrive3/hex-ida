@@ -11,7 +11,7 @@ import test from 'node:test';
 import { App } from '../js/app.js';
 import { lang, plainWarningText, setLang } from '../js/i18n.js';
 import { assemble, PatchSet } from '../js/patch.js';
-import { answerInstruction, findingCodeSite } from '../js/ui/finding-site.js';
+import { answerInstruction, candidateInstruction, findingCodeSite } from '../js/ui/finding-site.js';
 import { patchStart } from '../js/ui/value-producer.js';
 
 const HP = 0x1002215b4n, WRITE = 0x1002215b8n, MONEY = 0x10000bac8n;
@@ -37,6 +37,18 @@ test('a site in another function, or none, falls back to the start', () => {
     assert.deepEqual(answerInstruction({ kind: 'function', evidence }, HP, { ownerStart }), { address: HP, argument: 1, recorded: false });
   }
   assert.equal(answerInstruction({}, null), null);
+});
+
+test('REG-CANDIDATE-SITE: a listed candidate opens at the instruction its reason names', () => {
+  const at = (reasons) => candidateInstruction({ addr:HP, reasons }, { ownerStart });
+  assert.equal(at([{ code:'state-key', detail:{ site:WRITE, writes:true } }]), WRITE);
+  assert.equal(at([{ code:'value-form', detail:{ site:WRITE, answers:true } }]), WRITE);
+  // A read, another function's site, a bare reason and no reason at all stay at the start.
+  assert.equal(at([{ code:'state-key', detail:{ site:WRITE, writes:false } }]), null);
+  assert.equal(at([{ code:'value-form', detail:{ site:MONEY } }]), null);
+  assert.equal(at(['name-match']), null);
+  assert.equal(at(undefined), null);
+  assert.equal(candidateInstruction(null), null);
 });
 
 test('a call that stores the value leads on to the calculation before it', async () => {

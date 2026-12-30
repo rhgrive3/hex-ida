@@ -103,7 +103,7 @@ const MAX_CANONICAL_PAGES = 100;
 
 export async function loadCanonicalClaims(queries, snapshot, detailId = null, options = {}) {
   if (detailId != null) {
-    return queries.claims(snapshot, { claimId:detailId }, { offset:0, limit:1 }, options);
+    return queries.claims(snapshot, { claimId:detailId, beforeEdit:true }, { offset:0, limit:1 }, options);
   }
   const value = [];
   let offset = 0;
@@ -114,7 +114,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
       return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial' };
     }
     pages += 1;
-    const result = await queries.claims(snapshot, {}, { offset, limit:CLAIM_PAGE_SIZE }, options);
+    const result = await queries.claims(snapshot, { beforeEdit:true }, { offset, limit:CLAIM_PAGE_SIZE }, options);
     const rows = Array.isArray(result?.value) ? result.value : [];
     value.push(...rows);
     if (result?.completeness !== 'complete') completeness = 'partial';
@@ -126,7 +126,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
     const next = page.next;
     if (next === null) {
       const { notes, coverageGaps, coverage } = result.status ?? {};
-      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0,
+      return { value, completeness, hasReport:result.status?.hasReport === true, ...(result.status?.beforeEdit === true ? { beforeEdit:true } : null), unexamined:result.status?.unexamined ?? 0,
         ...(notes?.length ? { notes } : null), ...(coverageGaps ? { coverageGaps } : null), ...(coverage ? { coverage } : null) };
     }
     const expectedNext = offset + rows.length;
@@ -921,8 +921,14 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const partialNote = [unexamined > 0
         ? text(`未調査の項目が${unexamined}件あります。`, `${unexamined} goals were not examined.`)
         : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage ?? result.status?.coverage)].join(' ');
+      // REG-RESULTS-AFTER-EDIT (tests/results-after-edit.test.mjs): one patch
+      // used to replace thirteen findings by "No full-file results yet". Keep
+      // them, say what they are, and leave a new analysis to the reader.
+      const beforeEdit = (result.beforeEdit ?? result.status?.beforeEdit) === true;
       const partialNotice = () => {
-        const notice = h('p', 'ui-partial-note', partialNote + text('総件数は不明です。', ' Total: Unknown.'));
+        const notice = h('p', 'ui-partial-note', beforeEdit
+          ? text('編集する前の解析結果です。編集した内容は反映されていません。', 'Results from before your edits. The edits are not reflected.')
+          : partialNote + text('総件数は不明です。', ' Total: Unknown.'));
         notice.dataset.certainty = 'unknown';
         notice.append(uiButton(text('再解析', 'Run again'), {
           cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),

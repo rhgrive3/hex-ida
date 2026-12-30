@@ -4600,10 +4600,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const applyGoalLineHighlight = (lineEl, lineIndex) => {
     lineEl.classList.add('hex-goal-highlight');
     lineEl.setAttribute('data-line-index', String(lineIndex));
-    if (lineEl.style) {
-      lineEl.style.borderLeftColor = 'var(--accent, #f59e0b)';
-      lineEl.style.background = 'rgba(245, 158, 11, 0.14)';
-    }
+    // The colours are in components.css: an inline background also covered the
+    // background of the selected line and left white text on pale orange.
   };
 
   const buildGoalBanner = (summary, highlightLines, jumpToFirst, preludeLength = 0) => {

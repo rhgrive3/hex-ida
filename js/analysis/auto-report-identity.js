@@ -1,4 +1,5 @@
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
+import { overviewInputKey } from '../cache/analysis-resume.js';
 
 const INSTALL_VERSION = 'auto-report-identity/v3';
 const STATE = new WeakMap();
@@ -114,16 +115,48 @@ function bindRestored(app, restored, snapshotId) {
   if (!snapshotId || live.binaryId !== restored.binaryId || live.sliceIndex !== restored.sliceIndex
     || live.analysisEpoch !== restored.analysisEpoch || restored.keyOf(app) !== restored.inputKey) return null;
   const identity = Object.freeze({ ...live, snapshotId });
-  const report = { ...restored.value.report, snapshotId, sourceIdentity:identity };
-  return { value:{ ...restored.value, report, snapshotId, sourceIdentity:identity, gen:app.symbols?.gen, fromStorage:true }, identity, restored };
+  const { report:made, snapshotId:madeFor } = restored.value;
+  const report = { ...made, snapshotId, originSnapshotId:made.originSnapshotId ?? madeFor ?? null };
+  Object.defineProperty(report, 'sourceIdentity', { value:identity, enumerable:true, configurable:true });
+  return { value:{ ...restored.value, report, snapshotId, sourceIdentity:identity, gen:app.symbols?.gen }, identity, restored };
+}
+
+/*
+ * REG-RESULTS-AFTER-EDIT (tests/results-after-edit.test.mjs): a report made in
+ * this page is proved by the content of its inputs as well. A comment, a
+ * bookmark or an undone patch moves the snapshot but not that content, and used
+ * to empty Results until the page was reloaded.
+ */
+function contentProof(app, bound, currentSnapshotId) {
+  const { value, identity } = bound;
+  // Computed from an older snapshot, it says nothing about the present content.
+  if (!currentSnapshotId || identity?.snapshotId !== currentSnapshotId) return bound;
+  if (bound.restored || value?.restored || !identity?.binaryId || !Array.isArray(value?.report?.goals)) return bound;
+  let inputKey = null;
+  try { inputKey = overviewInputKey(app); } catch { /* no content proof: the snapshot alone decides */ }
+  if (!inputKey) return bound;
+  return { ...bound, restored:{
+    binaryId:identity.binaryId, sliceIndex:identity.sliceIndex, analysisEpoch:identity.analysisEpoch,
+    inputKey, keyOf:overviewInputKey, value,
+  } };
 }
 
 function currentBinding(app, state) {
+  if (!state.bound && state.stale?.restored && state.currentSnapshotId !== state.triedSnapshotId) {
+    // One attempt per snapshot: undoing the edit gives the old content back.
+    state.triedSnapshotId = state.currentSnapshotId;
+    state.bound = bindRestored(app, state.stale.restored, state.currentSnapshotId);
+    if (state.bound) state.stale = null;
+  }
   if (!state.bound || sameIdentity(state.bound.identity, liveIdentity(app, state.currentSnapshotId))) return state.bound;
   const { restored, value } = state.bound;
   // The structural part may have been attached to the previous object.
-  const next = restored ? bindRestored(app, { ...restored, value }, state.currentSnapshotId) : null;
-  if (!next) state.stale = state.bound;
+  const latest = restored ? { ...restored, value } : null;
+  const next = latest ? bindRestored(app, latest, state.currentSnapshotId) : null;
+  if (!next) {
+    state.stale = latest ? { ...state.bound, restored:latest } : state.bound;
+    state.triedSnapshotId = state.currentSnapshotId;
+  }
   state.bound = next;
   return next;
 }
@@ -189,7 +222,7 @@ function subscribeToSnapshotOwner(app, state) {
 export function installAutoReportIdentityBoundary(app) {
   if (!app || app.__autoReportIdentityVersion === INSTALL_VERSION) return app;
   const initial = app.autoReport ?? null;
-  const state = { bound:null, stale:null, currentSnapshotId:null };
+  const state = { bound:null, stale:null, currentSnapshotId:null, triedSnapshotId:undefined };
   STATE.set(app, state);
 
   subscribeToSnapshotOwner(app, state);
@@ -204,7 +237,7 @@ export function installAutoReportIdentityBoundary(app) {
       const bound = value == null ? null : bindValue(app, value, state.currentSnapshotId);
       // A value that failed producer-identity validation was never current, so
       // it must not be retained — not as bound and not as historical evidence.
-      state.bound = bound && bound.identity ? bound : null;
+      state.bound = bound && bound.identity ? contentProof(app, bound, state.currentSnapshotId) : null;
       if (value != null) state.stale = null;
     },
   });
@@ -216,6 +249,18 @@ export function installAutoReportIdentityBoundary(app) {
   });
   Object.defineProperty(app, '__autoReportIdentityVersion', { value:INSTALL_VERSION, configurable:true });
   return app;
+}
+
+/**
+ * The last report of the open file and slice, made before the present edits.
+ * It is evidence from before the edit, never current Results authority.
+ */
+export function reportBeforeEdit(app) {
+  const stale = app?.autoReport ? null : STATE.get(app)?.stale;
+  const live = stale ? liveIdentity(app, null) : null;
+  if (!live || stale.identity.binaryId !== live.binaryId || stale.identity.sliceIndex !== live.sliceIndex
+    || stale.identity.analysisEpoch !== live.analysisEpoch) return null;
+  return stale.value?.report ?? null;
 }
 
 /**
@@ -234,7 +279,7 @@ export async function adoptRestoredReport(app, { report, inputKey, regionId = nu
   state.currentSnapshotId = snapshotId;
   const bound = bindRestored(app, {
     binaryId:before.binaryId, sliceIndex:before.sliceIndex, analysisEpoch:before.analysisEpoch,
-    inputKey, keyOf, value:{ report:{ ...report, originSnapshotId }, key:regionId },
+    inputKey, keyOf, value:{ report:{ ...report, originSnapshotId }, key:regionId, fromStorage:true },
   }, snapshotId);
   if (!bound) return false;
   state.bound = bound;

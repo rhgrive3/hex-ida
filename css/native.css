@@ -1293,6 +1293,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-decompiler-provenance > .ui-pseudocode { flex: 1; height: auto; max-height: none; padding-top: 10px !important; }
   .app[data-at="function"] :is(.ui-screen, .ui-screen-body, .ui-workspace-content) { min-height: 100%; } .app[data-at="function"] .ui-screen > .ui-screen-body.ui-screen-body { padding: 0; }
   .app .ui-pseudocode-line.selected { background: var(--nt-select); color: var(--nt-select-text); } .app .ui-pseudocode-line.selected * { color: inherit; background: transparent; }
+  /* REG-GOAL-LINE-SELECTED: after a tap the finger still counts as :hover, and theme.css tints that line for dark text. */
+  .product-ui-ready .app .ui-pseudocode-line.selected[role="button"]:hover { background: var(--nt-select); }
 
   /* function screens */
   .app .ui-screen[data-screen="function"] .ui-workspace-content > :is(.ui-card-grid, .ui-stack, .ui-evidence-stack) { padding: 12px 0 24px; gap: 18px; }

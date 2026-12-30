@@ -122,3 +122,19 @@ export function answerInstruction(top, start, { ownerStart = () => null } = {}) 
   const argument = Number.isInteger(masked?.parameter) && masked.parameter >= 0 && masked.parameter < 8 ? masked.parameter : 1;
   return { address: recorded ?? start, argument, recorded: recorded != null };
 }
+
+/**
+ * The instruction named by the reasons of a listed candidate, or null.
+ * REG-CANDIDATE-SITE (tests/answer-patch-site.test.mjs): the first row of the
+ * coin answer opened sub_1001A5384 at line 1; the write is at line 255.
+ * @param {any} candidate
+ * @param {{ ownerStart?: (address: bigint) => (bigint | null) }} [options]
+ * @returns {bigint | null}
+ */
+export function candidateInstruction(candidate, { ownerStart = () => null } = {}) {
+  const start = toAddress(candidate?.addr);
+  if (start == null) return null;
+  const evidence = listOf(candidate.reasons).map((reason) => ({ code: `fn-${reason?.code}`, detail: reason?.detail }));
+  return functionSites({ evidence }, start).map((site) => site.address)
+    .find((address) => address !== start && ownerStart(address) === start) ?? null;
+}

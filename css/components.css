@@ -1027,9 +1027,11 @@
 .product-ui-ready .ui-pseudocode-line.hex-goal-highlight {
   display: block;
   padding-left: 3.4em;
-  border-left: 3px solid var(--ui-accent, #f59e0b);
-  background: rgb(245 158 11 / 0.14);
+  border-left: 3px solid var(--accent, #f59e0b);
 }
+/* REG-GOAL-LINE-SELECTED (tests/ui/goal-line-selected.test.mjs): a selected line has white
+   text on a phone and brings its own background; the bar at the left still marks it. */
+.product-ui-ready .ui-pseudocode-line.hex-goal-highlight:not(.selected) { background: rgb(245 158 11 / 0.14); }
 .product-ui-ready .ui-quickstart-host {
   flex: 0 1 auto;
   min-height: 0;
