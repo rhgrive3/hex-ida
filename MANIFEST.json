@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-29T19:50:26.000Z",
-  "baseCommit": "20ae9c095de8",
+  "generatedAt": "2026-12-30T03:18:57.000Z",
+  "baseCommit": "afd25194969c",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "3d0ec8352442e4b18697eacf0274181764d671be6caa2d43239ad69fbcffd38c",
+    "sourceFingerprint": "ddf2efe4b59663c1341d54ee87748c3397348f3359781fa015a4188090eb812b",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "7c36f8f79506417e90cd420a2d38237b3498b9d3",
-      "js/core/hex-engine-wasm.js": "a31dcbaaeb47441cdaa0e4b047290ba0f06ffddc",
-      "userscript/hex.user.template.js": "bc08df06635f37dcb7ff7b4d6b8a83e5b94c938d",
-      "userscript/release-version.json": "e00932428e1c6d0ea0734a80611a7705214ada3e"
+      "js/core/hex-engine-wasm.js": "678f30dc74e1aadcef40ff69b5ccfb2cdd836a18",
+      "userscript/hex.user.template.js": "9f2db21566a18488f48d15a83fa98691f9094499",
+      "userscript/release-version.json": "f547ad815e67ea2d05414e16a2363a78526de949"
     }
   },
   "summary": {
     "totalFiles": 1373,
-    "totalLines": 643743,
-    "totalFunctions": 16832,
+    "totalLines": 643823,
+    "totalFunctions": 16834,
     "totalClasses": 327,
     "totalConstants": 8194,
     "totalExports": 8185,
@@ -36,7 +36,7 @@
       },
       "root": {
         "files": 117,
-        "lines": 105336,
+        "lines": 105366,
         "functions": 2360,
         "classes": 25
       },
@@ -102,7 +102,7 @@
       },
       "core": {
         "files": 69,
-        "lines": 27051,
+        "lines": 27054,
         "functions": 654,
         "classes": 26
       },
@@ -174,7 +174,7 @@
       },
       "platform": {
         "files": 27,
-        "lines": 9028,
+        "lines": 9033,
         "functions": 310,
         "classes": 7
       },
@@ -234,8 +234,8 @@
       },
       "targets": {
         "files": 111,
-        "lines": 40374,
-        "functions": 1450,
+        "lines": 40416,
+        "functions": 1452,
         "classes": 5
       },
       "trace": {
@@ -25929,7 +25929,7 @@
       "path": "js/core/hex-engine-wasm.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 330,
+      "lines": 333,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -42942,7 +42942,7 @@
       "path": "js/platform/describe.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 227,
+      "lines": 232,
       "dependencies": [
         "js/architecture/index.js",
         "js/binary/audit.js",
@@ -46997,7 +46997,7 @@
       "path": "js/script.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1112,
+      "lines": 1142,
       "dependencies": [
         "js/analysis/investigation-service.js",
         "js/architecture/index.js",
@@ -54393,7 +54393,7 @@
       "path": "js/targets/architecture/arm64/effects/integer.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 316,
+      "lines": 322,
       "dependencies": [
         "js/targets/architecture/arm64/effects/common.js",
         "js/targets/architecture/arm64/effects/immediate-encoding.js",
@@ -54407,6 +54407,7 @@
         "isGpOrSp",
         "validImm12",
         "buildLogicalImmediateMasks",
+        "logicalImmediateMasksFor",
         "logicalImmediateEncodable",
         "movImmediateEncodable",
         "validExtendedSource",
@@ -54433,7 +54434,7 @@
         "CONDITIONAL_SELECT_MNEMONICS",
         "MOVE_WIDE_MNEMONICS",
         "BITFIELD_MNEMONICS",
-        "LOGICAL_IMMEDIATE_MASKS"
+        "logicalImmediateMasksCache"
       ],
       "exports": [
         "ARM64_INTEGER_EFFECT_MNEMONICS",
@@ -57117,7 +57118,7 @@
       "path": "js/targets/architecture/x86_64/effects/system.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1520,
+      "lines": 1556,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/common.js"
@@ -57145,6 +57146,7 @@
         "memorySummaryForOperand",
         "operandAddressRegisters",
         "liftDescriptorTable",
+        "liftSgdt",
         "liftTaskOrLdt",
         "liftCliSti",
         "liftHlt",
