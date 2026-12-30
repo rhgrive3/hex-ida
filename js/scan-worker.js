@@ -166,6 +166,11 @@ async function handleTask(msg) {
       isCancelled: checkCancelled,
       onProgress,
     });
+  } else if (t === 'engineBlock') {
+    // REG-STATE-SCAN-WORKERS: a failure returns the block to the main thread's engine.
+    if (typeof bridge?.wasmEngineBlock !== 'function') throw Object.assign(new Error('AUTO_WASM_REQUIRED: engine_block'), { code:'AUTO_WASM_REQUIRED' });
+    result = bridge.wasmEngineBlock(msg.task);
+    result.__transfer = [result.head, result.rows, result.counts].filter(Boolean);
   } else {
     throw new Error(`Unknown scan-worker request: ${String(t)}`);
   }

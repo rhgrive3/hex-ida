@@ -752,7 +752,10 @@ export class InvestigationService {
       const { collectFieldLabels } = await import('./member-label-wasm.js');
       const collect = kind === 'keys' ? collectStateKeys : kind === 'labels' ? collectFieldLabels : collectCountdowns;
       const codeTail = await this.#codeTail(input, signal);
-      return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic });
+      const { backend } = this.app;
+      const remote = typeof backend?.runEngineBlock === 'function'
+        ? { run:task => backend.runEngineBlock(task), blocks:backend.engineBlockLimit() } : null;
+      return collect({ codeBytes:input.codeBytes, codeTail, textVa:input.textVa, regions, symbols, strings, signal, automatic, remote });
     }, options);
     this.shared.delete(key);
     if (value) this.stateEvidence[kind] = { facts, value, automatic };
@@ -1468,12 +1471,18 @@ export class InvestigationService {
     if (context.program && goal.persistenceDirection !== 'input' && await this.#hasSharedState()) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score', automatic);
+        const quantities = quantitiesOf(goal);
+        const amounts = quantities.length > 0 || asksForAmount(goal);
+        // Both scans mostly wait for workers, so let them share those. The code
+        // behind the 32 MiB window (REG-STATE-KEY-TAIL) is read once for both.
+        if (amounts && input.codeBytes && /^arm64(?:e)?$/i.test(input.architecture ?? '')) await this.#codeTail(input, options.signal);
+        const labels = amounts ? this.#stateEvidence(context, options, 'labels', input, automatic) : null;
+        labels?.catch(() => {});
         stateKeys = await this.#stateEvidence(context, options, 'keys', input, automatic);
         stateSources.push(stateKeys);
-        const quantities = quantitiesOf(goal);
-        if (quantities.length || asksForAmount(goal)) {
+        if (labels) {
           progress(options, { phase:'shapes', done:1, all:2 });
-          const index = await this.#stateEvidence(context, options, 'labels', input, automatic);
+          const index = await labels;
           const cut = { any:false };
           if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
           valueForms = await index?.leads(quantities, options.signal, cut, fieldLabels) ?? null;

@@ -9,7 +9,7 @@
  * - Records `recordFallback(domain + ':' + reason)` on every fallback path (no
  *   silent fallbacks).
  */
-import { scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
+import { runEngineBlock, scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
 import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
@@ -11243,6 +11243,10 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
 export function searchWorkerNumbers(options) {
   return scanWorkerNumbers(() => getEngineMode() === 'js' || !isWasmBulkMemorySupported()
     ? null : getHexEngineExportsSafe(), options);
+}
+
+export function wasmEngineBlock(task) {
+  return runEngineBlock(getEngineMode() === 'js' ? null : getHexEngineExportsSafe(), task);
 }
 
 export function wasmScanWorkerStrings(options) {
