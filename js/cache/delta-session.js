@@ -848,6 +848,21 @@ export class BookmarkStore {
     return true;
   }
 
+  /** Moves several bookmarks at once. Returns how many are in the folder now. */
+  moveAllToFolder(addrs, raw) {
+    const folder = folderName(raw);
+    if (folder === null) return 0;
+    const members = addrs.map(addr => this.items.get(toAddressDecimalString(addr))).filter(Boolean);
+    const moved = members.filter(item => (item.folder || '') !== folder);
+    for (const item of moved) {
+      if (folder) item.folder = folder;
+      else delete item.folder;
+    }
+    // One autosave and one redraw, as for renameFolder.
+    if (moved.length) this._notify({ type: 'folders', addrs: moved.map(item => item.addr) });
+    return members.length;
+  }
+
   renameFolder(from, to) {
     const source = folderName(from), dest = folderName(to);
     if (!source || dest === null || source === dest) return 0;

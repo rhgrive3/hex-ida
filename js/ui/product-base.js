@@ -13,10 +13,14 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress, noteButton } from './primitives.js';
+  tabs, loadingLabel, noteButton, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
+import { indexColumns, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
+import { readIndexView, applyIndexDensity, scopeColumns, INDEX_VIEW_EVENT } from './index-view.js';
+import { filterSegments, indexViewButton, indexFoot, indexPager } from './index-controls.js';
+import { rowGroup, actionRow } from './setting-rows.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
@@ -82,7 +86,6 @@ import { createAssemblyPane } from './assembly-pane.js';
 import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
-import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
 import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
@@ -2063,7 +2066,8 @@ export function explorerSectionRow(app, router, item) {
 }
 
 export function sectionIndexRow(item, onSelect) {
-  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: onSelect });
+  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: (item.size ?? 0).toLocaleString() + ' bytes', onClick: onSelect });
+  indexRow(row, { name: row.querySelector('.ui-list-row-title'), address: row.querySelector('.ui-list-row-subtitle'), size: row.querySelector('.ui-list-row-meta') });
   if (item.region.zerofill && item.region.declaredSize != null) {
     const meta = row.querySelector('.ui-list-row-meta');
     const file = text('ファイル', 'File') + ': ' + item.size + ' B';
@@ -2822,6 +2826,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     id: 'explorer',
   });
   s.root.dataset.scope = scope;
+  let view = readIndexView();
+  applyIndexDensity(view);
   if (!app.store?.get?.('fileInfo')) {
     s.body.append(noFileState(app));
     return { root: s.root };
@@ -2844,45 +2850,30 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const resumedFilter = app.uiResume?.explorerFilter;
   const initialFilter = restored?.filterMode
     ?? (restored?.savedOnly ? 'saved' : null)
+    ?? (view.openFilter !== 'last' ? view.openFilter : null)
     ?? (VALID_EXPLORER_FILTERS.has(resumedFilter) ? resumedFilter : 'all');
   let filterMode = scope === 'functions' && VALID_EXPLORER_FILTERS.has(initialFilter) ? initialFilter : 'all';
   const resumedSort = app.uiResume?.explorerSort;
-  const initialSort = restored?.sortMode ?? (VALID_EXPLORER_SORTS.has(resumedSort) ? resumedSort : 'address');
+  const initialSort = restored?.sortMode ?? (view.openSort !== 'last' ? view.openSort : null) ?? (VALID_EXPLORER_SORTS.has(resumedSort) ? resumedSort : 'address');
   let sortMode = VALID_EXPLORER_SORTS.has(initialSort) ? initialSort : 'address';
-  let allChip = null;
-  let savedChip = null;
-  let editedChip = null;
-  let libraryChip = null;
   let hideLibrary = app.uiResume?.explorerHideLibrary !== false;
   let sortSelect = null;
   const searchRow = h('div', 'ui-explorer-search-row');
   searchRow.append(search);
+  const columns = bindIndexColumns(s.root, scope, () => view);
+  let segments = null;
+  let filterToggle = null;
   const syncFilterChips = () => {
-    if (allChip) {
-      allChip.textContent = text('すべて', 'All');
-      allChip.setAttribute('aria-pressed', String(filterMode === 'all'));
-    }
-    if (savedChip) {
-      const count = bookmarkListOf(app).length;
-      savedChip.textContent = count ? text(`保存済み（${count}）`, `Saved (${count})`) : text('保存済み', 'Saved');
-      savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
-    }
-    if (editedChip) {
-      const count = collectEditedFunctions(app).size;
-      editedChip.textContent = count ? text(`編集済み（${count}）`, `Edited (${count})`) : text('編集済み', 'Edited');
-      editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
-    }
-    if (libraryChip) {
-      const libraryFilterApplicable = filterMode === 'all';
-      libraryChip.textContent = text('ライブラリを隠す', 'Hide libraries');
-      libraryChip.setAttribute('aria-pressed', String(hideLibrary));
-      libraryChip.hidden = !libraryFilterApplicable;
-      libraryChip.disabled = !libraryFilterApplicable;
-    }
+    if (!segments) return;
+    segments.set('all', text('すべて', 'All'), 0, filterMode === 'all');
+    segments.set('saved', text('保存済み', 'Saved'), bookmarkListOf(app).length, filterMode === 'saved');
+    segments.set('edited', text('編集済み', 'Edited'), collectEditedFunctions(app).size, filterMode === 'edited');
+    // On a phone the filter is folded away: its button says that one is on.
+    filterToggle?.classList.toggle('is-on', filterMode !== 'all');
   };
   let folders = null;
   const setHideLibrary = (next) => {
-    if (filterMode !== 'all') return;
+    if (hideLibrary === Boolean(next)) return;
     hideLibrary = Boolean(next);
     queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
@@ -2900,6 +2891,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     syncFilterChips();
     void update();
   };
+  const setSort = (next) => {
+    if (!VALID_EXPLORER_SORTS.has(next)) return;
+    sortMode = next;
+    if (sortSelect) sortSelect.value = next;
+    queryOffset = 0; pageLimit = pageSize;
+    pendingVirtualState = null;
+    app.setUiResume?.({ explorerSort: sortMode });
+    void update();
+  };
+  if (scope !== 'functions') searchRow.append(indexViewButton(app, scope));
   controls.append(tabRail(scopes), searchRow);
   let classTreeBar = null;
   let syncClassTreeAction = null;
@@ -2921,7 +2922,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   if (scope === 'functions') {
     const filterBar = h('div', 'ui-explorer-filter-bar');
     filterBar.id = 'ui-function-filters';
-    const toggle = uiButton(text('絞り込み', 'Filters'), {
+    const toggle = filterToggle = uiButton(text('絞り込み', 'Filters'), {
       cls: 'ui-secondary-action ui-filter-toggle',
       onClick: () => toggle.setAttribute('aria-expanded', String(controls.classList.toggle('is-expanded'))),
     });
@@ -2929,26 +2930,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
     toggle.setAttribute('aria-expanded', String(!!restored?.expanded));
     controls.classList.toggle('is-expanded', !!restored?.expanded);
     searchRow.append(toggle);
-    allChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip',
-      pressed: filterMode === 'all',
-      onClick: () => setFilterMode('all'),
-    });
-    savedChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip ui-saved-filter-chip',
-      pressed: filterMode === 'saved',
-      onClick: () => setFilterMode(filterMode === 'saved' ? 'all' : 'saved'),
-    });
-    editedChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip ui-edited-filter-chip',
-      pressed: filterMode === 'edited',
-      onClick: () => setFilterMode(filterMode === 'edited' ? 'all' : 'edited'),
-    });
-    libraryChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip ui-library-filter-chip',
-      pressed: hideLibrary,
-      onClick: () => setHideLibrary(!hideLibrary),
-    });
+    // REG-UI-EXPLORER-FILTERS (tests/ui/design-refresh.browser.mjs): five
+    // buttons looked alike, but only three of them exclude each other. Those
+    // three are one control; the library switch stands beside its count.
+    segments = filterSegments(text('表示する関数', 'Functions to list'), [
+      { id: 'all', cls: '', onSelect: () => setFilterMode('all') },
+      { id: 'saved', cls: 'ui-saved-filter-chip', onSelect: () => setFilterMode('saved') },
+      { id: 'edited', cls: 'ui-edited-filter-chip', onSelect: () => setFilterMode('edited') },
+    ]);
     sortSelect = h('select', 'ui-explorer-sort');
     sortSelect.setAttribute('aria-label', text('並び順', 'Sort functions'));
     for (const [val, lbl] of [
@@ -2963,17 +2952,11 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (val === sortMode) opt.selected = true;
       sortSelect.append(opt);
     }
-    sortSelect.addEventListener('change', () => {
-      const next = sortSelect.value;
-      if (!VALID_EXPLORER_SORTS.has(next)) return;
-      sortMode = next;
-      queryOffset = 0; pageLimit = pageSize;
-      pendingVirtualState = null;
-      app.setUiResume?.({ explorerSort: sortMode });
-      void update();
-    });
+    sortSelect.addEventListener('change', () => setSort(sortSelect.value));
     syncFilterChips();
-    filterBar.append(allChip, savedChip, editedChip, libraryChip, sortSelect);
+    filterBar.append(segments.root, sortSelect, indexViewButton(app, scope, {
+      library: () => hideLibrary, setLibrary: setHideLibrary, sort: () => sortMode, setSort,
+    }));
     controls.append(filterBar);
     folders = createBookmarkFoldersBar(app, () => { queryOffset = 0; pageLimit = pageSize; pendingVirtualState = null; void update(); });
     folders.root.hidden = filterMode !== 'saved';
@@ -2995,12 +2978,19 @@ function renderExplorer(app, router, route, routeContext = {}) {
 
   const showRows = (items, renderRow, emptyText, emptyAction = null) => {
     // The reader may keep scrolling the old page while Load more is pending.
-    if (pendingVirtualState && virtual) pendingVirtualState = virtual.getState();
+    if (pendingVirtualState && virtual) {
+      pendingVirtualState = virtual.getState();
+      // Another row height (「表示」): stay at the same row.
+      pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * indexRowHeight() / virtual.rowHeight);
+    }
     virtual?.dispose(); virtual = null;
     content.replaceChildren();
     const page = items?.queryPage;
+    let foot = null;
+    let more = null;
     if (page) {
-      const status = h('p', 'ui-hint');
+      foot = indexFoot();
+      const status = h('p', 'ui-hint ui-index-range');
       status.setAttribute('role', 'status');
       const start = items.length ? page.offset + 1 : 0;
       const end = page.offset + items.length;
@@ -3018,43 +3008,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
       content.append(status);
       if (continuation || page.offset > 0) {
-        const pager = h('form', 'ui-explorer-pagination');
-        pager.setAttribute('aria-label', text('索引のページ移動', 'Explorer pagination'));
-        const go = (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); };
-        const previous = uiButton(text('前のページ', 'Previous page'), { cls:'ui-secondary-action', onClick:() => go(Math.max(0, page.offset - pageSize)) });
-        previous.disabled = page.offset === 0;
-        const next = uiButton(text('次のページ', 'Next page'), { cls:'ui-secondary-action', onClick:() => go(Math.min(page.next, page.offset + pageSize)) });
-        next.disabled = !continuation;
-        const number = h('input', 'ui-explorer-page');
-        number.type = 'number'; number.min = '1'; number.step = '1';
-        number.setAttribute('aria-label', text('ページ番号', 'Page number'));
-        number.value = String(Math.floor(page.offset / pageSize) + 1);
-        if (total != null) number.max = String(Math.max(1, Math.ceil(total / pageSize)));
-        const jump = uiButton(text('移動', 'Go'), { cls:'ui-secondary-action' });
-        jump.type = 'submit';
-        pager.append(previous, next, number, jump);
-        pager.addEventListener('submit', (event) => {
-          event.preventDefault();
-          if (!number.reportValidity()) return;
-          const offset = (Number(number.value) - 1) * pageSize;
-          if (Number.isSafeInteger(offset) && offset >= 0) go(offset);
+        foot.root.append(indexPager({ page, size: pageSize, go: (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); } }));
+      }
+      if (scope === 'functions' && continuation) {
+        more = uiButton(text('続きを読み込む', 'Load more'), {
+          cls:'ui-secondary-action ui-explorer-more',
+          onClick:() => {
+            pendingVirtualState = virtual?.getState();
+            pageLimit = items.length + pageSize;
+            more.disabled = true;
+            void update();
+          },
         });
-        if (scope === 'functions') {
-          pager.classList.add('ui-function-pages');
-          if (continuation) {
-            const more = uiButton(text('続きを読み込む', 'Load more'), {
-              cls:'ui-secondary-action ui-explorer-more',
-              onClick:() => {
-                pendingVirtualState = virtual?.getState();
-                pageLimit = items.length + pageSize;
-                more.disabled = true;
-                void update();
-              },
-            });
-            status.append(more);
-          }
-        }
-        content.append(pager);
       }
     }
     const partialReason = items?.truncationReason || items?.status?.reason || null;
@@ -3123,49 +3088,27 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
       note.setAttribute('role', 'status');
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
-      content.append(note);
+      (foot ? foot.words : content).append(note);
     }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
-    if (scope === 'functions') {
-      // Column titles sort the table, like any list with columns.
-      const columns = h('div', 'nt-columns');
-      for (const [key, label] of [['name', text('名前', 'Name')], ['address', text('アドレス', 'Address')], ['size', text('大きさ', 'Size')]]) {
-        const selected = sortMode === key || (key === 'size' && sortMode === 'size-asc');
-        const next = key === 'size' && sortMode === 'size' ? 'size-asc' : key;
-        const column = uiButton(label, { cls: 'nt-column', pressed: selected, onClick: () => { sortSelect.value = next; sortSelect.dispatchEvent(new Event('change')); } });
-        if (key === 'size' && selected) {
-          column.dataset.direction = sortMode === 'size' ? 'descending' : 'ascending';
-          column.setAttribute('aria-description', sortMode === 'size'
-            ? text('降順。押すと昇順', 'Descending. Press for ascending') : text('昇順。押すと降順', 'Ascending. Press for descending'));
-        }
-        column.dataset.column = key;
-        columns.append(column);
-      }
-      // Where the menu of orders has no room, its fourth order stands here.
-      const priority = uiButton(text('優先度', 'Rank'), { cls: 'nt-column', pressed: sortMode === 'priority', ariaLabel: text('優先度順', 'Sort by priority'), onClick: () => { sortSelect.value = 'priority'; sortSelect.dispatchEvent(new Event('change')); } });
-      priority.dataset.column = 'priority';
-      columns.append(priority);
-      content.append(columns);
-    } else {
-      const columns = indexColumns(scope);
-      if (columns) content.append(columns);
-    }
-    content.append(virtual.root);
-    const more = content.querySelector('.ui-explorer-more');
+    // Column titles sort the table of functions; the others have one order.
+    content.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}), virtual.root);
     if (more) {
-      content.append(more);
       // Continue scrolling without replacing the first page. Keep page jumps for
       // distant addresses and stop automatically growing very large queries.
       const list = virtual.root;
       if (queryOffset === 0 && items.length < 2000) {
         more.classList.add('is-auto'); // the list goes on by itself
+        content.append(more);
         list.addEventListener('scroll', () => {
           if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
               list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
         }, { passive: true });
-      }
+      } else foot.root.insertBefore(more, foot.words.nextSibling);
     }
+    if (foot) content.append(foot.root);
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
+    return foot?.words ?? null;
   };
 
   const showSearching = () => {
@@ -3227,14 +3170,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
         badge.setAttribute('aria-label', text('編集済み', 'Edited'));
         return badge;
       };
-      const buildFnSubtitle = (addrBig, bm = null) => {
+      /** What the reader wrote about it: the bookmark note, else the comment. */
+      const memoOf = (addrBig, bm = null) => {
         const keyStr = addrBig.toString();
-        const bmEntry = bm || bookmarkMap.get(keyStr);
-        const bmNote = previewClip(bmEntry?.note);
-        const editEntry = editedMap.get(keyStr);
-        const cmt = previewClip(editEntry?.comment || app.notes?.comment?.(addrBig));
-        const preview = bmNote || cmt;
-        return [addressText(addrBig), preview].filter(Boolean).join(' · ');
+        return previewClip((bm || bookmarkMap.get(keyStr))?.note)
+          || previewClip(editedMap.get(keyStr)?.comment || app.notes?.comment?.(addrBig));
+      };
+      const program = app.program;
+      const callsOf = (addrBig) => {
+        if (typeof program?.callCountOf !== 'function') return '—';
+        try { return program.callCountOf(addrBig).toLocaleString() + (program.callsCapped ? '+' : ''); } catch { return '—'; }
       };
       const lookupSize = explorerIndex.functionSizeLookup(app);
       const fnSizeOf = (addrBig) => {
@@ -3249,7 +3194,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
       };
 
       const makeFnRowAction = (rowAddr, rowName, onToggled) => {
-        const isSaved = !!app.bookmarks?.has?.(rowAddr);
         const star = makeStarButton(app, rowAddr, rowName, {
           cls: 'ui-icon-action ui-star-btn ui-row-star',
           stopPropagation: true,
@@ -3271,18 +3215,70 @@ function renderExplorer(app, router, route, routeContext = {}) {
           open.title = label;
           wrap.append(open);
         }
-        if (!isSaved) { wrap.append(star); return wrap; }
-        const noteBtn = uiButton(text('メモ', 'Edit note'), {
-          cls: 'ui-secondary-action ui-row-note-btn',
-          ariaLabel: text('ブックマークメモを編集', 'Edit bookmark note'),
-          onClick: (event) => {
-            event.stopPropagation();
-            editBookmarkNote(app, rowAddr, rowName);
-          },
-        });
-        noteBtn.title = text('ブックマークメモを編集', 'Edit bookmark note');
-        wrap.append(noteBtn, star);
+        wrap.append(star);
         return wrap;
+      };
+
+      /**
+       * One function: the same cells whether it is listed as a function, a
+       * bookmark or an edit.
+       * @param {any} item @param {{ title?: string, onToggled?: () => void, bookmark?: any, remark?: string }} options
+       */
+      const functionRow = (item, { title = prettyName(item.name) || item.name, onToggled = syncFilterChips, bookmark = null, remark = '' } = {}) => {
+        const itemAddr = safeBigInt(item.addr);
+        if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
+        const meta = sizeLabel(item);
+        const row = listRow({
+          title,
+          subtitle: addressText(itemAddr),
+          meta,
+          badge: makeEditedBadge(itemAddr.toString()),
+          action: makeFnRowAction(itemAddr, item.name, onToggled),
+          onClick: () => openAddressTarget(app, router, itemAddr),
+        });
+        row.classList.add('ui-index-function');
+        const inferred = view.inferred ? inferredForRow(app, item) : null;
+        const memo = memoOf(itemAddr, bookmark);
+        const tags = Array.isArray(bookmark?.tags) ? bookmark.tags.join(', ') : String(bookmark?.tag || '');
+        const remarks = [view.memo && memo, tags, remark].filter(Boolean);
+        const name = row.querySelector('.ui-list-row-title');
+        if (inferred || remarks.length || bookmark) name?.replaceChildren(h('span', 'ui-fn-symbol', title));
+        if (inferred) {
+          row.classList.add('has-inferred');
+          name?.append(h('span', 'ui-inferred-name', inferredText(inferred)));
+        }
+        if (bookmark) {
+          // In the list of bookmarks the note is also where it is written.
+          const note = uiButton(remarks.join(' · ') || text('メモ…', 'Note…'), {
+            cls: remarks.length ? 'ui-row-note-btn ui-row-memo' : 'ui-row-note-btn is-empty',
+            ariaLabel: [text('ブックマークメモを編集', 'Edit bookmark note'), memo].filter(Boolean).join(': '),
+            onClick: (event) => { event.stopPropagation(); editBookmarkNote(app, itemAddr, item.name); },
+          });
+          note.title = text('ブックマークメモを編集', 'Edit bookmark note');
+          name?.append(note);
+        } else if (remarks.length) name?.append(h('span', 'ui-row-memo', remarks.join(' · ')));
+        row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta, ...remarks].filter(Boolean).join(' · ');
+        if (isUnnamed(item.name)) row.classList.add('is-unnamed');
+        // REG-EXPLORER-SIZE: the desktop size column and bar must use the
+        // same bounded gap as the sort, including when a region ends first.
+        const span = item.size ?? item.estimatedSize;
+        const main = row.querySelector('.ui-list-row-main');
+        let size = null;
+        if (span != null && Number.isFinite(Number(span)) && span > 0) {
+          const estimated = item.size == null;
+          const bar = h('span', estimated ? 'ui-fn-size is-gap' : 'ui-fn-size');
+          bar.title = (estimated ? text('推定サイズ ', 'Estimated size: ') : '') + span + ' B';
+          bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
+          size = h('span', 'nt-size mono', (estimated ? '~' : '') + span.toLocaleString() + ' B');
+          main?.append(bar, size);
+        } else if (sortMode === 'size' || sortMode === 'size-asc') {
+          size = h('span', 'nt-size', text('サイズ未確定', 'Size unknown'));
+          main?.append(size);
+        }
+        const calls = h('span', 'nt-calls', callsOf(itemAddr));
+        main?.append(calls);
+        return indexRow(row, { name, address: row.querySelector('.ui-list-row-subtitle'), size, calls,
+          pseudocode: row.querySelector('.ui-row-pseudocode'), star: row.querySelector('.ui-row-star') });
       };
 
       if (filterMode === 'saved') {
@@ -3308,21 +3304,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return { ...bm, addr: bAddr, name: liveName, ...fnSizeOf(bAddr) };
         });
         sortFunctionItems(saved, sortMode, app, editedMap);
-        showRows(saved, (bm) => {
-          const bAddr = safeBigInt(bm.addr);
-          if (bAddr == null) return listRow({ title: String(bm?.name || '—'), subtitle: '' });
-          const bName = bm.name || bookmarkLabel(app, bAddr);
-          const action = makeFnRowAction(bAddr, bName, () => { syncFilterChips(); if (filterMode === 'saved') void update(); });
-          const tags = Array.isArray(bm?.tags) ? bm.tags.join(', ') : String(bm?.tag || '');
-          return listRow({
-            title: bName,
-            subtitle: buildFnSubtitle(bAddr, bm),
-            meta: tags || sizeLabel(bm),
-            badge: makeEditedBadge(bAddr.toString()),
-            action,
-            onClick: () => openAddressTarget(app, router, bAddr),
-          });
-        }, text('ブックマークした関数はありません。', 'No bookmarked functions.'));
+        showRows(saved, (bm) => functionRow(bm, {
+          title: bm.name || bookmarkLabel(app, safeBigInt(bm.addr)),
+          bookmark: bm,
+          onToggled: () => { syncFilterChips(); if (filterMode === 'saved') void update(); },
+        }), folders.filtered() ? text('このフォルダに一致する関数はありません。', 'No function in this folder matches.')
+          : text('一覧の ☆ を押すとここに入ります。', 'Press ☆ in a list to keep a function here.'));
         return;
       }
 
@@ -3340,20 +3327,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
           editedRows.push({ addr: eAddr, name: eName, ...fnSizeOf(eAddr) });
         }
         sortFunctionItems(editedRows, sortMode, app, editedMap);
-        showRows(editedRows, (item) => {
-          const itemAddr = safeBigInt(item.addr);
-          if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
-          const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
-          // Show C++/Swift/Rust names demangled, as a disassembler list does.
-          return listRow({
-            title: prettyName(item.name) || item.name,
-            subtitle: buildFnSubtitle(itemAddr),
-            meta: sizeLabel(item),
-            badge: makeEditedBadge(itemAddr.toString()),
-            action,
-            onClick: () => openAddressTarget(app, router, itemAddr),
-          });
-        }, text('編集済みの関数はありません。名前の変更・メモ・型設定・パッチを行うとここに表示されます。', 'No edited functions yet. Rename, comment, type, or patch a function to see it here.'));
+        showRows(editedRows, (item) => functionRow(item),
+          text('名前・メモ・型・パッチを変えた関数がここに入ります。', 'Functions you rename, comment, type or patch are listed here.'));
         return;
       }
 
@@ -3389,65 +3364,22 @@ function renderExplorer(app, router, route, routeContext = {}) {
           }
           return;
         }
-        showRows(items, (item) => {
-          const itemAddr = safeBigInt(item.addr);
-          if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
-          const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
-          // Show C++/Swift/Rust names demangled, as a disassembler list does.
-          const title = prettyName(item.name) || item.name;
-          const meta = sizeLabel(item);
-          const row = listRow({
-            title,
-            subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta,
-            badge: makeEditedBadge(itemAddr.toString()),
-            action,
-            onClick: () => openAddressTarget(app, router, itemAddr),
-          });
-          row.classList.add('ui-index-function');
-          const inferred = inferredForRow(app, item);
-          if (inferred) {
-            row.classList.add('has-inferred');
-            row.querySelector('.ui-list-row-title')?.replaceChildren(h('span', 'ui-fn-symbol', title), h('span', 'ui-inferred-name', inferredText(inferred)));
-          }
-          row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta].filter(Boolean).join(' · ');
-          if (isUnnamed(item.name)) row.classList.add('is-unnamed');
-          // REG-EXPLORER-SIZE: the desktop size column and bar must use the
-          // same bounded gap as the sort, including when a region ends first.
-          const span = item.size ?? item.estimatedSize;
-          if (span != null && Number.isFinite(Number(span)) && span > 0) {
-            const estimated = item.size == null;
-            const bar = h('span', estimated ? 'ui-fn-size is-gap' : 'ui-fn-size');
-            bar.title = (estimated ? text('推定サイズ ', 'Estimated size: ') : '') + span + ' B';
-            bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
-            const label = (estimated ? '~' : '') + span.toLocaleString() + ' B';
-            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', label));
-          } else if (sortMode === 'size' || sortMode === 'size-asc') {
-            row.querySelector('.ui-list-row-main')?.append(h('span', 'nt-size', text('サイズ未確定', 'Size unknown')));
-          }
-          return row;
-        }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
+        const words = showRows(items, (item) => functionRow(item, { remark: item?.addr == null ? '' : libraryLabel(BigInt(item.addr)) }),
+          hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
             : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null));
-        if (library?.ownerMetadataIncomplete) {
-          content.prepend(h('p', 'ui-partial-note', text(
-            '所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。',
-            'Library counts are provisional because class ownership is not yet available.',
-          )));
-        }
-        if (!q && library?.total) {
-          content.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
-        }
-        if (q && hiddenCount && items?.length) {
-          const note = h('p', 'ui-hint ui-library-hidden-note');
-          note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
-          const label = content.querySelector('[role="status"]')?.dataset.countState;
-          if (label) note.append(`(${label}) `);
-          note.append(uiButton(text('表示', 'Show'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) }));
-          const status = content.querySelector('[role="status"]');
-          if (status) status.after(note); else content.prepend(note);
+        if (words && library?.total) {
+          if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
+          else if (hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
+          // The split into own and library code needs the owner of each class.
+          if (library.ownerMetadataIncomplete) words.append(noteButton(
+            text('所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。', 'Library counts are provisional because class ownership is not yet available.'),
+            { label: text('内訳は暫定です', 'Provisional counts'), warning: true }));
+          if (library.folded?.size && (!q || hiddenCount || !hideLibrary)) words.append(uiButton(
+            hideLibrary ? text('ライブラリも表示', 'Show libraries') : text('ライブラリを隠す', 'Hide libraries'),
+            { cls: 'ui-link-action ui-library-filter-chip', onClick: () => setHideLibrary(!hideLibrary) }));
         }
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('検索できませんでした', 'Search failed'), String(err?.message || err))); }
@@ -3464,15 +3396,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       let big;
       try { big = BigInt(rawAddr); } catch { return null; }
       const wrap = h('span', 'ui-row-actions');
-      const xrefBtn = uiButton(refLabel || text('参照元', 'Xrefs'), {
-        cls: 'ui-secondary-action ui-row-xrefs',
-        ariaLabel: [text('参照元を見る', 'Show cross-references'), refLabel].filter(Boolean).join(' '),
-        onClick: (event) => {
-          event.stopPropagation();
-          requireFile(app, () => showXrefs(app, big));
-        },
-      });
-      xrefBtn.title = text('参照元を見る', 'Show cross-references');
+      const xrefBtn = refsButton(refLabel, () => requireFile(app, () => showXrefs(app, big)));
       const star = makeStarButton(app, big, label || bookmarkLabel(app, big), {
         cls: 'ui-icon-action ui-star-btn ui-row-star',
         stopPropagation: true,
@@ -3494,18 +3418,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
       };
       showRows(items, (item) => {
         if (item.kind === 'dylib') {
-          return namedPath(listRow({
+          return namedPath(addressRow(listRow({
             title:item.name,
             subtitle:text(`${item.count} シンボル ›`, `${item.count} symbols ›`),
             onClick:() => router.navigate('/explorer/external?library=' + encodeURIComponent(item.name)),
-          }), item.name);
+          })), item.name);
         }
-        const row = listRow({
+        const row = addressRow(listRow({
           title:item.name,
           subtitle:item.addr != null ? addressText(item.addr) : text('アドレス不明', 'No address'),
           action:item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
           onClick:item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label:item.name }); } : null,
-        });
+        }));
         row.title = item.name + ' · ' + item.meta;
         return row;
       }, library && !q
@@ -3523,10 +3447,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       }
       // REG-IMPORT-LIMIT-LABEL: descriptor rows are not capped here; the
       // supplementary symbol-index pass is bounded and may have missed rows.
-      if (external.indexMayBeLimited) content.prepend(h('p', 'ui-sub ui-import-limit', text(
-        '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
-        'The supplemental import index reached a limit. Some imports may be missing.',
-      )));
+      if (external.indexMayBeLimited) {
+        const limit = h('p', 'ui-import-limit', text('一部のみ表示', 'Partial list'));
+        limit.append(noteButton(text(
+          '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
+          'The supplemental import index reached a limit. Some imports may be missing.',
+        ), { warning: true }));
+        content.append(limit);
+      }
       return;
     }
     if (scope === 'strings') {
@@ -3558,15 +3486,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const fileOff = unmapped ? unmappedStringFileOffset(item) : null;
           const sectionName = item.region?.section || item.region?.name || '';
           const subtitle = unmapped
-            ? [sectionName, fileOff != null ? text(`ファイル内 +0x${fileOff.toString(16).toUpperCase()}`, `file +0x${fileOff.toString(16).toUpperCase()}`) : text('未マップ', 'not mapped')].filter(Boolean).join(' · ')
+            ? [fileOff != null ? text(`ファイル内 +0x${fileOff.toString(16).toUpperCase()}`, `file +0x${fileOff.toString(16).toUpperCase()}`) : text('未マップ', 'not mapped')].filter(Boolean).join(' · ')
             : addressText(item.addr);
           const shown = visibleStringText(item.text);
-          return listRow({
+          return addressRow(listRow({
             title: shown.text,
+            meta: sectionName,
             subtitle: shown.suspicious ? [subtitle, text('文字化けの可能性', 'May not be text')].filter(Boolean).join(' · ') : subtitle,
             action: unmapped ? null : makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
             onClick: unmapped ? null : () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
-          });
+          }));
         }, emptyMsg);
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
@@ -3586,11 +3515,15 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
       if (reading || classesIncomplete(app)) items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
-      showRows(items, (item) => listRow({
-        title: item.name,
-        subtitle: item.meta,
-        onClick: () => requireFile(app, () => showClass(app, item.name, item.kind)),
-      }), text('クラス情報がありません。', 'No class information is available.'));
+      showRows(items, (item) => {
+        const row = listRow({
+          title: item.name,
+          subtitle: item.meta,
+          onClick: () => requireFile(app, () => showClass(app, item.name, item.kind)),
+        });
+        row.title = [item.name, item.meta].filter(Boolean).join(' · ');
+        return indexRow(row, { name: row.querySelector('.ui-list-row-title'), kind: row.querySelector('.ui-list-row-subtitle') });
+      }, text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
@@ -3600,10 +3533,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
         // The tree is built by the whole-app analysis. Say so, and offer it.
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
-          h('span', 'ui-hint', text(
-            'クラスツリー（名前空間・クラスごとの関数一覧）は、バイナリ全体の解析完了後に生成されます。',
-            'The class tree (functions grouped by namespace and class) is built by the whole-app analysis.',
-          )),
+          h('span', null, text('クラスツリーは全体の解析後に使えます', 'The class tree needs the whole-app analysis')),
+          noteButton(text('名前空間・クラスごとに関数をまとめた一覧です。', 'It groups the functions by namespace and class.')),
           uiButton(text('全体を解析する', 'Analyse the app'), { cls: 'ui-secondary-action', onClick: () => app.openOverview() }),
         );
         content.prepend(entry);
@@ -3613,14 +3544,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'data') {
       const items = dataItems(app, q);
       showRows(items, (item) => {
-        const ref = item.refCount ? text('参照 ', 'Refs ') + item.refCount : '';
-        const row = listRow({
+        const ref = item.refCount ? Number(item.refCount).toLocaleString() : '';
+        const row = addressRow(listRow({
           title: item.name, mono: true,
           subtitle: item.addr != null ? addressText(item.addr) : '',
           meta: item.kind === 'global' ? '' : item.meta,
           action: item.addr != null ? makeAddrRowAction(item.addr, item.name || bookmarkLabel(app, item.addr), ref) : null,
           onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : () => requireFile(app, () => showGlobals(app)),
-        });
+        }));
         if (item.kind === 'global') {
           row.classList.add('ui-data-global');
           const refs = row.querySelector('.ui-row-xrefs');
@@ -3629,12 +3560,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             refs.setAttribute('aria-label', text('参照元を見る', 'Show cross-references') + ' · ' + item.meta);
           }
           const region = h('span', 'ui-data-region', item.region || '—');
-          if (refs) {
-            const caption = h('span', 'ui-xrefs-text', refs.textContent);
-            const short = item.refCount ? h('span', 'ui-xrefs-count', item.refCount) : uiIcon('callers', { size: 18 });
-            if (short) refs.replaceChildren(caption, short);
-          }
           region.title = item.region || '';
+          region.dataset.cell = 'section';
           row.querySelector('.ui-list-row-main').append(region);
         }
         return row;
@@ -3694,6 +3621,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     void update();
   };
   document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
+  // The rows are drawn again on the same place: 100 rows down stays 100 rows down.
+  const onViewChanged = (event) => {
+    if (disposed) return;
+    view = /** @type {any} */ (event).detail || readIndexView();
+    columns.apply();
+    if (!virtual) return;
+    pendingVirtualState = virtual.getState();
+    void update();
+  };
+  document.addEventListener(INDEX_VIEW_EVENT, onViewChanged);
   const unsubIndex = scope === 'functions' || scope === 'classes' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external' || scope === 'strings';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
@@ -3707,7 +3644,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       void update();
       return;
     }
-    if ((scope === 'data' || scope === 'external') && 'programReady' in patch) {
+    if ((scope === 'data' || scope === 'external' || (scope === 'functions' && !scopeColumns(view, scope).hidden.includes('calls'))) && 'programReady' in patch) {
       void update();
       return;
     }
@@ -3731,6 +3668,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
       document.removeEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
       document.removeEventListener('hex:auto-analysis-stage', onAutoAnalysisStage);
       document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
+      document.removeEventListener(INDEX_VIEW_EVENT, onViewChanged);
+      columns.dispose();
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       unsubIndex?.();
@@ -7095,31 +7034,31 @@ function renderAdvanced(app, router) {
     return { root: s.root };
   }
   const file = (action) => () => requireFile(app, action);
+  const cocos = cocosEntry(app);
+  // Names come from the one command list; the project itself (snapshots, .hexproj, reports) is in the ⋯ menu.
   const groups = [
-    [text('ファイル', 'File'), [
-      { icon: 'info', title: commandLabel('file-info'), onClick: file(() => showFileInfo(app)) },
-      { icon: 'sections', title: commandLabel('sections'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
-      { icon: 'structure', title: commandLabel('structure'), onClick: file(() => showStructure(app)) },
-      { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
-      ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
-      { icon: 'tools', title: commandLabel('tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
-      { icon: 'diff', title: commandLabel('diff'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
+    [text('ファイルを見る', 'Look into the file'), [
+      ['info', commandLabel('file-info'), text('形式、CPU、署名、識別子', 'Format, CPU, signature, identifiers'), () => showFileInfo(app)],
+      ['sections', commandLabel('sections'), text('範囲と権限', 'Ranges and permissions'), () => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })],
+      ['structure', commandLabel('structure'), text('ヘッダーとバイト列', 'Headers and bytes'), () => showStructure(app)],
+      ['diff', commandLabel('diff'), text('変わった関数を並べる', 'List the functions that changed'), () => window.__hexUi?.router?.navigate('/diff')],
     ]],
-    // The project itself (snapshots, .hexproj, reports) is in the ⋯ menu of the window.
+    [text('ツール', 'Tools'), [
+      ['tools', commandLabel('tools'), text('パッチ、スクリプト、プラグイン', 'Patching, scripting, plugins'), () => showTools(app)],
+      ['goal-item', graphicsLeadsTitle(), text('深度、ボーン、表示判定、カメラ、照準', 'Depth, bones, visibility, camera, aim'), () => showGraphicsLeads(app)],
+      cocos && ['sample', cocos.title, cocos.subtitle, cocos.open],
+    ]],
     [text('変更点（.json）', 'Changes (.json)'), [
-      { icon: 'export', title: commandLabel('changes-export'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: commandLabel('changes-import'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
+      ['export', commandLabel('changes-export'), text('このファイルへの変更だけ', 'Only the changes to this file'), () => exportDeltaFromProduct(app)],
+      ['import', commandLabel('changes-import'), text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), () => importDeltaFromProduct(app)],
     ]],
   ];
   for (const [title, rows] of groups) {
-    const list = h('div', 'ui-list');
-    for (const row of rows) list.append(listRow(row));
-    s.body.append(sectionTitle(title), list);
+    s.body.append(rowGroup(title, rows.filter(Boolean).map(([glyph, label, hint, open]) => actionRow(label, file(open), { glyph, hint, opens: true }))));
   }
-  const reset = uiButton(commandLabel('changes-reset'), {
-    cls: 'ui-secondary-action ui-reset-file', icon: 'reset', onClick: file(() => resetDeltaFromProduct(app)),
-  });
-  s.body.append(reset);
+  s.body.append(rowGroup('', [
+    actionRow(commandLabel('changes-reset'), file(() => resetDeltaFromProduct(app)), { glyph: 'trash', destructive: true, cls: 'ui-reset-file' }),
+  ]));
   return { root: s.root };
 }
 

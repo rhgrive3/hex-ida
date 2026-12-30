@@ -195,39 +195,6 @@
 .product-ui-ready .menu .is-section .menu-header-title { color: var(--ui-text-muted); font-family: inherit; font-size: 12px; font-weight: 700; }
 @media (hover: hover) { .product-ui-ready .menu button:hover:not(:disabled) { background: var(--ui-surface-2); } }
 
-/* ── settings ──────────────────────────────────────────────────────────── */
-.product-ui-ready .ui-setting-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--ui-space-2) var(--ui-space-4);
-  padding-block: var(--ui-space-3);
-}
-.product-ui-ready .ui-setting-row + .ui-setting-row,
-.product-ui-ready .ui-choice-row + .ui-setting-row { border-top: 1px solid var(--ui-border); }
-.product-ui-ready .ui-setting-row:first-child { padding-top: 0; }
-.product-ui-ready .ui-setting-row:last-child { padding-bottom: 0; }
-.product-ui-ready .ui-setting-label { font-weight: 600; }
-/* On/off reads as a switch, at the end of its row. */
-.product-ui-ready .ui-choice-row.toggle { padding-block: 0 var(--ui-space-3); }
-.product-ui-ready .ui-choice-row.toggle:hover { background: transparent; }
-.product-ui-ready .ui-choice-row.toggle .ui-choice-mark {
-  margin-left: auto;
-  order: 2;
-  width: 48px;
-  height: 28px;
-  padding: 3px;
-  border: 0;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ui-text-muted) 70%, var(--ui-surface));
-  place-items: center start;
-  transition: background-color 160ms ease;
-}
-.product-ui-ready .ui-choice-row.toggle .ui-choice-mark::before { content: ""; width: 22px; height: 22px; border-radius: 50%; background: var(--ui-surface); grid-area: 1 / 1; }
-.product-ui-ready .ui-choice-row.toggle[aria-pressed="true"] .ui-choice-mark { place-items: center end; background: var(--ui-accent); }
-.product-ui-ready .ui-choice-row.toggle[aria-pressed="true"] .ui-choice-mark::after { grid-area: 1 / 1; width: 22px; color: var(--ui-accent-strong); text-align: center; }
-
 /* ── help and learning ─────────────────────────────────────────────────── */
 .product-ui-ready .ui-faq-item { background: var(--ui-surface); }
 .product-ui-ready .ui-faq-item > summary { display: flex; align-items: center; gap: var(--ui-space-3); min-height: 48px; padding: 10px 14px; font-weight: 600; cursor: pointer; }
@@ -943,10 +910,3 @@
     :root.product-ui-ready.with-notes .app.ui-code-route.wide .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,1fr); }
   }
 }
-
-/* Named layouts contain responsive panel preferences, not pixel coordinates. */
-.product-ui-ready .ui-layout-profiles > summary { cursor: pointer; }
-.product-ui-ready .ui-layout-profiles .ui-actions { flex-wrap: wrap; }
-.product-ui-ready .ui-layout-profiles :is(input, select) { min-width: 0; max-width: 100%; width: min(100%, 15rem); }
-.product-ui-ready .ui-layout-check { display: inline-flex; gap: .4em; align-items: center; }
-.product-ui-ready .ui-layout-check input { width: auto; }

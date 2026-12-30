@@ -95,11 +95,17 @@ test('Meta FB-prefixed ad classes are not labelled Google Mobile Ads', () => {
 
 test('renderExplorer hides and disables libraryChip when filterMode is saved or edited', () => {
   const productBase = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
-  assert.match(
-    productBase,
-    /const libraryFilterApplicable = filterMode === 'all';[\s\S]*?libraryChip\.hidden = !libraryFilterApplicable;[\s\S]*?libraryChip\.disabled = !libraryFilterApplicable;/
-  );
-  assert.match(productBase, /const setHideLibrary = \(next\) => \{\s*\n\s*if \(filterMode !== 'all'\) return;/);
+  // REG-INDEX-FOOT (tests/ui/index-table.browser.mjs): the toggle is no longer a
+  // chip that is hidden and disabled beside the filters. It is made with the
+  // foot of the list of all functions, and the two other lists return before
+  // that line, so it cannot stand in them.
+  const saved = productBase.indexOf("if (filterMode === 'saved') {");
+  const edited = productBase.indexOf("if (filterMode === 'edited') {", saved);
+  const chip = productBase.indexOf('ui-library-filter-chip');
+  assert.ok(saved > 0 && edited > saved && chip > edited);
+  assert.match(productBase.slice(saved, edited), /return;\s*\}\s*$/);
+  assert.match(productBase.slice(edited, chip), /\n        return;\n      \}/);
+  assert.equal(productBase.split('ui-library-filter-chip').length, 2, 'made in one place only');
 });
 
 test('same-file symbol checkpoint reopen reconstructs real IMP owner data before folding', async () => {

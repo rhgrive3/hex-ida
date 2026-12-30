@@ -314,7 +314,8 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
     await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
     check(`${prefix}: query, page and virtual scroll survive browser back`, before === await page.locator('.ui-virtual-list').innerText() && Math.abs(scroll - await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop)) <= 1);
     await page.getByRole('spinbutton', {name:'ページ番号', exact:true}).fill('4');
-    await page.locator('.ui-explorer-pagination').getByRole('button', {name:'移動', exact:true}).click();
+    // REG-INDEX-FOOT: 「移動」 is gone, the number field itself goes to its page.
+    await page.getByRole('spinbutton', {name:'ページ番号', exact:true}).press('Enter');
     await page.waitForFunction(() => document.querySelector('.ui-virtual-row .ui-list-row-title')?.textContent === 'needle-600');
     check(`${prefix}: the final result is reachable by page number`, await page.getByRole('button', {name:'次のページ', exact:true}).isDisabled());
     const overflow = await noOverflow(page);

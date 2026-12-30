@@ -1238,17 +1238,26 @@ if (!pw) {
         await go('/explorer/functions');
         const bar = page.locator('.ui-explorer-filter-bar');
         const toggle = page.locator('.ui-filter-toggle');
-        if (await toggle.isVisible()) {
+        const folded = await toggle.isVisible();
+        if (folded) {
           assert.equal(await bar.isVisible(), false);
           await toggle.click();
           assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
         }
-        await bar.locator('select').waitFor();
-        assert.ok(await bar.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        // REG-INDEX-FOOT / REG-INDEX-COLUMNS (tests/ui/index-table.browser.mjs):
+        // on a wide window the bar is laid out by the row of controls itself and
+        // the column titles sort, so the list of orders is only there on a phone.
+        // The library switch stands with the counts under the list, and only
+        // when there is a library function to hide. The sample has none.
+        const controls = page.locator('.ui-explorer-controls');
+        assert.ok(await controls.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        assert.equal(await bar.locator('select').isVisible(), folded);
+        assert.equal(await page.locator('.nt-column[data-column="size"]').isVisible(), !folded || width >= 744);
         await bar.locator('.ui-saved-filter-chip').click();
-        assert.equal(await bar.locator('.ui-library-filter-chip').isVisible(), false);
+        assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
         await bar.locator('.ui-explorer-filter-chip').first().click();
-        assert.ok(await bar.locator('.ui-library-filter-chip').isVisible());
+        await page.locator('.ui-index-foot .ui-function-breakdown').waitFor();
+        assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
       });
 
       await check(`${name}: REG-UI-VERDICT: the function preserves the investigation verdict`, async () => {

@@ -1,15 +1,17 @@
 import { NAV_ACTIONS, NAV_KEYS, navActionKeys, readNavBindings, changeNavBinding, saveNavigationBinding } from './navigation-keys.js';
 import { alertDialog } from '../ui.js';
 import {
-  h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
+  h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch, noteButton,
 } from './primitives.js';
+import { icon } from './icons.js';
+import { rowGroup, controlRow, actionRow, rowWords } from './setting-rows.js';
 import { pick, lang } from '../i18n.js';
 import { plainInstructionStyleHint } from '../viewer/architecture-presentation.js';
 import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
 import { appVersionText } from './app-version.js';
-import { layoutProfileCard } from './layout-profile-card.js';
+import { layoutProfileGroups } from './layout-profile-card.js';
 
 function list() { return h('div', 'ui-list'); }
 
@@ -41,32 +43,8 @@ function radioGroup(label, id, cls = 'ui-list') {
   return root;
 }
 
-/*
- * An option, not a link: a radio (or checkbox for `toggle`) mark and no
- * chevron. The old rows used a ✓ plus "›", which read as "opens a screen".
- */
-function choiceRow({ title, subtitle, selected, onClick, toggle = false, nested = false }) {
-  const row = h('button', 'ui-list-row ui-choice-row' + (toggle ? ' toggle' : '') + (nested ? ' sub' : ''));
-  row.type = 'button';
-  if (toggle) row.setAttribute('aria-pressed', String(!!selected));
-  else {
-    row.setAttribute('role', 'radio');
-    row.setAttribute('aria-checked', String(!!selected));
-    row.tabIndex = selected ? 0 : -1;
-  }
-  if (onClick) row.addEventListener('click', onClick);
-  const mark = h('span', 'ui-choice-mark');
-  mark.setAttribute('aria-hidden', 'true');
-  const main = h('span', 'ui-list-row-main');
-  main.append(h('strong', 'ui-list-row-title', title));
-  if (subtitle) main.append(h('span', 'ui-list-row-subtitle', subtitle));
-  row.append(mark, main);
-  return row;
-}
-
 /* One setting on one line: its name, and its choices as a segmented radio group. */
 function settingRow(label, id, options, selected, onSelect) {
-  const row = h('div', 'ui-setting-row');
   const group = radioGroup(label, id, 'ui-segment');
   for (const [key, title, ariaLabel] of options) {
     const option = uiButton(title, { cls: 'ui-segment-option', ariaLabel, onClick: () => onSelect(key) });
@@ -75,8 +53,7 @@ function settingRow(label, id, options, selected, onSelect) {
     option.tabIndex = key === selected ? 0 : -1;
     group.append(option);
   }
-  row.append(h('span', 'ui-setting-label', label), group);
-  return row;
+  return controlRow(label, group);
 }
 
 // A queued storage write can finish after Settings has rebuilt its controls.
@@ -89,56 +66,64 @@ function notifyNavigationKeySettings(app, actionId, outcome) {
   }
 }
 
+/** What is on the key cap of a choice: its keys, or that there is none. */
+function keyCaps(action, value) {
+  if (value === 'off') return [];
+  return (value === 'default' ? action.keys : [value]).map(key => key.toUpperCase());
+}
+
 function navigationKeySettings(app) {
-  const section = card(pick('画面移動のショートカット', 'Navigation shortcuts'),
-    { className: 'ui-navigation-key-settings' });
-  const status = h('p', 'ui-help-answer');
-  status.setAttribute('role', 'status');
-  section.body.append(h('p', 'ui-help-answer', pick(
-    '単独キーは入力中や、ボタン・リンクなどの操作項目にフォーカスしている間は作動しません。Ctrl/Cmd+K の検索はそのまま使えます。',
-    'Single-key shortcuts do not run while typing or when a control such as a button or link has focus. Ctrl/Cmd+K still opens search.',
-  )));
   const saveFailed = () => pick('キー設定を保存できませんでした。変更前の割り当てを使用します。',
     'Could not save shortcuts. Your previous bindings are still in use.');
+  const status = h('p', 'ui-rows-note');
+  status.setAttribute('role', 'status');
   const fields = new Map();
   const refresh = () => {
     const bindings = readNavBindings(app.prefs?.navigationKeys);
-    for (const [id, field] of fields) {
+    for (const [id, { field, caps, action }] of fields) {
       field.value = bindings[id] || 'default';
+      const keys = keyCaps(action, field.value);
+      caps.replaceChildren(...(keys.length ? keys.map(key => h('kbd', null, key)) : [h('span', 'ui-row-value', pick('なし', 'None'))]));
       for (const option of field.children) {
         option.disabled = NAV_KEYS.includes(option.value)
           && !changeNavBinding(bindings, id, option.value);
       }
     }
   };
-  for (const action of NAV_ACTIONS) {
-    const label = h('label', 'ui-setting-row');
-    const title = pick(action.ja, action.en);
+  const rows = NAV_ACTIONS.map(action => {
     const field = document.createElement('select');
     field.dataset.navKey = action.id;
-    const defaults = action.keys.map(k => k.toUpperCase()).join(' / ') || pick('なし', 'None');
-    for (const [value, text] of [['default', pick('既定', 'Default') + ': ' + defaults],
+    field.setAttribute('aria-label', pick(action.ja, action.en));
+    const defaults = keyCaps(action, 'default').join(' / ') || pick('なし', 'None');
+    for (const [value, text] of [['default', pick(`${defaults}（既定）`, `${defaults} (default)`)],
       ['off', pick('無効', 'Off')], ...NAV_KEYS.map(k => [k, k.toUpperCase()])]) {
       const option = h('option', null, text);
       option.value = value;
       field.append(option);
     }
-    fields.set(action.id, field);
+    // The keys are drawn as keys; the menu that changes them lies over them.
+    const caps = h('span', 'ui-key-caps');
+    caps.setAttribute('aria-hidden', 'true');
+    const control = h('span', 'ui-key-control');
+    control.append(caps, icon('forward', { size: 16, cls: 'ui-icon ui-row-chevron' }) || '', field);
+    fields.set(action.id, { field, caps, action });
     field.addEventListener('change', async () => {
       const outcome = await saveNavigationBinding(app.prefs, action.id, field.value);
       notifyNavigationKeySettings(app, action.id, outcome);
     });
-    label.append(h('span', 'ui-setting-label', title), field);
-    section.body.append(label);
-  }
-  section.body.append(uiButton(pick('キーを既定に戻す', 'Restore default keys'), {
-    cls: 'ui-secondary-action',
-    onClick: async () => {
+    return controlRow(pick(action.ja, action.en), control, { cls: 'ui-key-row' });
+  });
+  const section = rowGroup(pick('ショートカット', 'Shortcuts'), [...rows,
+    actionRow(pick('キーを既定に戻す', 'Restore default keys'), async () => {
       const outcome = await saveNavigationBinding(app.prefs, null);
       notifyNavigationKeySettings(app, null, outcome);
-    },
-  }), status);
-  section.root.addEventListener('hex:nav-key-save', ({ detail }) => {
+    }, { cls: 'is-link' })], { cls: 'ui-navigation-key-settings' });
+  section.querySelector('.ui-rows-title')?.append(noteButton(pick(
+    'キーだけのショートカットは、文字の入力中や、ボタンなどを選んでいる間は動きません。Ctrl/Cmd+K の検索はいつでも使えます。',
+    'Single-key shortcuts do not run while you type or while a control such as a button has focus. Ctrl/Cmd+K always opens search.',
+  )));
+  section.append(status);
+  section.addEventListener('hex:nav-key-save', ({ detail }) => {
     if (detail.app !== app) return;
     refresh();
     if (detail.outcome === 'failed') status.textContent = saveFailed();
@@ -147,13 +132,33 @@ function navigationKeySettings(app) {
     } else if (detail.actionId === null) {
       status.textContent = pick('キーを既定に戻しました。', 'Default keys restored.');
     } else {
-      const action = NAV_ACTIONS.find(a => a.id === detail.actionId);
-      const field = fields.get(detail.actionId);
-      if (action && field) status.textContent = pick(action.ja, action.en) + ': ' + field.selectedOptions[0].textContent;
+      const entry = fields.get(detail.actionId);
+      if (entry) status.textContent = pick(entry.action.ja, entry.action.en) + ': ' + entry.field.selectedOptions[0].textContent;
     }
   });
   refresh();
-  return section.root;
+  return section;
+}
+
+/** Three lines of code in the chosen theme, size, spacing and explanations. */
+function codePreview(app, plainOnly) {
+  const root = h('div', 'ui-code-preview');
+  root.setAttribute('role', 'img');
+  root.setAttribute('aria-label', pick('コードの見え方', 'How code looks'));
+  const style = plainOnly ? 'ja' : app.prefs.noteStyle || 'ja';
+  const joined = !!app.store.get('hexJoined');
+  for (const [address, bytes, mnemonic, operands, plain, pseudo] of [
+    ['0x100000490', 'FF 83 00 D1', 'sub', 'sp, sp, #32', pick('32 バイトの作業場所を取る', 'Reserve 32 bytes of stack'), 'sp -= 32'],
+    ['0x100000494', '08 00 40 B9', 'ldr', 'w8, [x0]', pick('x0 が指す値を読む', 'Read the value x0 points to'), 'w8 = *x0'],
+    ['0x100000498', '08 01 01 4B', 'sub', 'w8, w8, w1', pick('w8 から w1 を引く', 'Subtract w1 from w8'), 'w8 -= w1'],
+  ]) {
+    const line = h('div', 'ui-code-preview-line');
+    line.append(h('span', 'ui-preview-addr', address), h('span', 'ui-preview-bytes', joined ? bytes.replaceAll(' ', '') : bytes),
+      h('span', 'ui-preview-mn', mnemonic), h('span', 'ui-preview-ops', operands));
+    if (app.prefs.explain) line.append(h('span', 'ui-preview-note', style === 'ja' ? plain : style === 'pseudo' ? pseudo : `${pseudo}  ${plain}`));
+    root.append(line);
+  }
+  return root;
 }
 
 function renderSettings(app, router) {
@@ -163,9 +168,9 @@ function renderSettings(app, router) {
     const focusedGroup = document.activeElement?.closest('[data-setting-group]')?.dataset.settingGroup;
     const focusedToggle = document.activeElement?.matches('.ui-choice-row.toggle');
     s.body.replaceChildren();
+    const styleHint = plainInstructionStyleHint(app.store.get('architecture') || app.store.get('capability')?.architecture);
 
-    const appearance = card(pick('表示', 'Appearance'));
-    appearance.body.append(
+    s.body.append(rowGroup(pick('表示', 'Appearance'), [
       settingRow(pick('テーマ', 'Theme'), 'theme', [
         ['system', pick('自動', 'Auto'), pick('端末に合わせる', 'Follow system')],
         ['light', pick('ライト', 'Light')],
@@ -180,60 +185,67 @@ function renderSettings(app, router) {
         app.setLanguage(key);
         router.navigate('/settings?lang=' + key, { replace: true });
       }),
-    );
-    s.body.append(appearance.root, layoutProfileCard(app, render, selectedLayout));
+    ]));
 
-    const code = card(pick('コード', 'Code'));
-    const styleHint = plainInstructionStyleHint(app.store.get('architecture') || app.store.get('capability')?.architecture);
-    code.body.append(choiceRow({
-      title: pick('命令の解説を表示', 'Explain each instruction'),
-      subtitle: app.prefs.explain ? styleHint : null,
-      selected: !!app.prefs.explain,
-      toggle: true,
-      onClick: () => { app.setExplain(!app.prefs.explain); render(); },
-    }));
-    if (app.prefs.explain && !styleHint) {
-      code.body.append(settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
+    const explain = h('button', 'ui-row ui-switch-row ui-choice-row toggle');
+    explain.type = 'button';
+    explain.setAttribute('aria-pressed', String(!!app.prefs.explain));
+    explain.append(rowWords(pick('命令の解説を表示', 'Explain each instruction'), app.prefs.explain ? styleHint : ''), h('span', 'ui-switch'));
+    explain.addEventListener('click', () => { app.setExplain(!app.prefs.explain); render(); });
+    s.body.append(rowGroup(pick('コード', 'Code'), [
+      codePreview(app, !!styleHint),
+      explain,
+      app.prefs.explain && !styleHint && settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
         ['ja', pick('文章', 'Plain')],
         ['pseudo', pick('疑似C', 'Pseudocode')],
         ['both', pick('両方', 'Both')],
-      ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }));
-    }
-    code.body.append(settingRow(pick('16進の区切り', 'Hex spacing'), 'hex-spacing', [
-      ['spaced', 'F6 57 BD', pick('1バイトずつ空ける', 'Space-separated bytes')],
-      ['joined', 'F657BD', pick('続けて表示', 'Joined bytes')],
-    ], app.store.get('hexJoined') ? 'joined' : 'spaced', (key) => { app.setHexJoined(key === 'joined'); render(); }));
-    s.body.append(code.root, navigationKeySettings(app));
+      ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }),
+      settingRow(pick('16進の区切り', 'Hex spacing'), 'hex-spacing', [
+        ['spaced', 'F6 57 BD', pick('1バイトずつ空ける', 'Space-separated bytes')],
+        ['joined', 'F657BD', pick('続けて表示', 'Joined bytes')],
+      ], app.store.get('hexJoined') ? 'joined' : 'spaced', (key) => { app.setHexJoined(key === 'joined'); render(); }),
+    ]));
 
-    const about = card(pick('このアプリについて', 'About'));
-    const version = listRow({
-      title: 'Hex',
-      subtitle: pick('端末内で解析します（AIへの質問を除く）', 'Analysis stays on this device except for AI questions'),
-      meta: 'Capstone ' + (app.capstoneVersion || '5'),
-      onClick: () => alertDialog(pick('アプリ情報', 'App information'), [
-        'Hex',
-        'Capstone ' + (app.capstoneVersion || '5'),
-        pick('バイナリの解析はこの端末内で行います。AIへの質問は外部サービスを使用します。',
-          'Binary analysis runs on this device. AI questions use an external service.'),
-      ].join('\n')),
-    });
-    version.classList.add('ui-about-version');
-    about.body.append(version, h('p', 'ui-about-build', appVersionText(pick)));
-    const aboutActions = h('div', 'ui-actions');
-    aboutActions.append(uiButton(pick('初回ガイドをもう一度表示', 'Show onboarding again'), {
-      cls: 'ui-secondary-action',
-      onClick: async () => {
+    // The press that closes the panel must not open it again.
+    let viewWasOpen = false;
+    const view = actionRow(pick('一覧の表示', 'List view'), async () => {
+      if (viewWasOpen) { viewWasOpen = false; return; }
+      try {
+        const { toggleIndexView } = await import('./index-view-options.js');
+        if (view.isConnected) toggleIndexView(app, view, { chooseScope: true });
+      } catch { toast(pick('表示の設定を開けませんでした。', 'Could not open the view options.')); }
+    }, { hint: pick('行の高さ、列、並び順', 'Row height, columns and order'), opens: true, cls: 'ui-open-index-view' });
+    view.addEventListener('pointerdown', () => { viewWasOpen = view.getAttribute('aria-expanded') === 'true'; });
+    view.setAttribute('aria-haspopup', 'dialog');
+    view.setAttribute('aria-expanded', 'false');
+    s.body.append(rowGroup(pick('索引', 'Explorer'), [view]),
+      ...layoutProfileGroups(app, render, selectedLayout), navigationKeySettings(app));
+
+    const version = actionRow('Hex', () => alertDialog(pick('アプリ情報', 'App information'), [
+      'Hex',
+      'Capstone ' + (app.capstoneVersion || '5'),
+      pick('バイナリの解析はこの端末内で行います。AIへの質問は外部サービスを使用します。',
+        'Binary analysis runs on this device. AI questions use an external service.'),
+    ].join('\n')), { opens: true, cls: 'ui-about-version' });
+    version.insertBefore(h('span', 'ui-row-value ui-list-row-meta', 'Capstone ' + (app.capstoneVersion || '5')), version.lastChild);
+    // Not inside the button: the build is there to be selected and compared.
+    const build = h('div', 'ui-row');
+    build.append(h('span', 'ui-about-build', appVersionText(pick)));
+    s.body.append(rowGroup(pick('このアプリについて', 'About'), [
+      version,
+      build,
+      actionRow(pick('ヘルプ', 'Help'), () => router.navigate('/help'), { opens: true }),
+      actionRow(pick('初回ガイドをもう一度表示', 'Show onboarding again'), async () => {
         try {
           const { showWelcome } = await import('../panels.js');
           if (s.root.isConnected) showWelcome(app, true);
         } catch {
           toast(pick('ガイドを開けませんでした。', 'Could not open the guide.'));
         }
-      },
-    }));
-    about.body.append(aboutActions);
-    s.body.append(about.root);
-    if (selectedLayout) s.body.querySelector('.ui-layout-profiles select')?.focus({ preventScroll: true });
+      }, { cls: 'is-link' }),
+    ], { note: pick('解析は端末内で行います。AIへの質問だけが外部サービスを使います。', 'Analysis stays on this device. Only AI questions use an external service.') }));
+
+    if (selectedLayout) s.body.querySelector('.ui-layout-row.is-chosen button')?.focus({ preventScroll: true });
     else if (focusedGroup) s.body.querySelector(`[data-setting-group="${focusedGroup}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
     else if (focusedToggle) s.body.querySelector('.ui-choice-row.toggle')?.focus({ preventScroll: true });
   };

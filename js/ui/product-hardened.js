@@ -17,13 +17,15 @@ import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
 
 import { indexRowHeight } from './dense-rows.js';
+import { indexViewButton } from './index-controls.js';
+import { readIndexView, applyIndexDensity, INDEX_VIEW_EVENT } from './index-view.js';
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
 import { functionBreakdown, getCanonicalCounts, onFunctionIndexChange, resultCountText } from './canonical-counts.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
-import { indexColumns } from './index-columns.js';
+import { indexColumns, bindIndexColumns, addressRow, refsButton } from './index-columns.js';
 import { inferredNameAt, workspaceInferredName, inferredGrounds, inferredText, isUnnamed } from './inferred-name.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
@@ -1300,13 +1302,19 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   search.setAttribute('aria-label', text('文字列を検索', 'Search strings'));
   search.value = meta?.restoredState?.query ?? route.query.get('q') ?? '';
   let pendingVirtualState = meta?.restoredState?.virtual ?? null;
-  controls.append(tabRail(scopes), search);
+  const searchRow = h('div', 'ui-explorer-search-row');
+  searchRow.append(search, indexViewButton(app, 'strings'));
+  controls.append(tabRail(scopes), searchRow);
   s.body.append(controls);
+  let view = readIndexView();
+  applyIndexDensity(view);
+  const columns = bindIndexColumns(s.root, 'strings', () => view);
   const host = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(host);
   let disposed = false;
   let queryController = null;
   let virtual = null;
+  let renderedRow = null;
 
   // REG-STRINGS-DRAIN (tests/fe-sweep-r1-track-03.test.mjs): at 390 px
   // native.css hides direct status children as redundant table counts.
@@ -1448,21 +1456,18 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         // (.shstrtab, .strtab) have no memory address; show the file offset
         // and offer no address actions instead of "0x00000001".
         if (isUnmappedFileRegion(item.region)) {
-          return listRow(formatUnmappedStringRowModel(item));
+          const model = formatUnmappedStringRowModel(item);
+          const row = addressRow(listRow(model));
+          const off = unmappedStringFileOffset(item);
+          const place = row.querySelector('.ui-list-row-subtitle');
+          if (place) { place.title = model.subtitle; place.textContent = off != null ? text('ファイル +0x', 'file +0x') + off.toString(16).toUpperCase() : '—'; }
+          return row;
         }
         const bigAddr = safeNonNegativeBigInt(item.addr);
         let rowAction = null;
         if (bigAddr != null) {
           const wrap = h('span', 'ui-row-actions');
-          const xrefBtn = uiButton(text('参照元', 'Xrefs'), /** @type {any} */ ({
-            cls: 'ui-secondary-action ui-row-xrefs',
-            ariaLabel: text('参照元を見る', 'Show cross-references'),
-            onClick: (event) => {
-              event.stopPropagation();
-              import('../panels.js').then((panels) => panels.showXrefs?.(app, bigAddr));
-            },
-          }));
-          xrefBtn.title = text('参照元を見る', 'Show cross-references');
+          const xrefBtn = refsButton('', () => { void import('../panels.js').then((panels) => panels.showXrefs?.(app, bigAddr)); });
           const star = makeStarButton(app, bigAddr, bookmarkLabel(app, bigAddr), {
             cls: 'ui-icon-action ui-star-btn ui-row-star',
             stopPropagation: true,
@@ -1471,14 +1476,15 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           rowAction = wrap;
         }
         const shown = visibleStringText(item.text);
-        return listRow({
+        return addressRow(listRow({
           title:shown.text,
           subtitle:shown.suspicious ? `${addressText(item.addr)} · ${text('文字化けの可能性', 'May not be text')}` : addressText(item.addr),
           meta:item.region?.section || item.region?.name || '',
           action:rowAction,
           onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,
-        });
+        }));
       };
+      renderedRow = renderRow;
       virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete' && !result.displayLimited) {
@@ -1523,6 +1529,20 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     }
   };
 
+  // Another row height needs a new list, but not a new search.
+  const onViewChanged = (event) => {
+    if (disposed) return;
+    view = /** @type {any} */ (event).detail || readIndexView();
+    columns.apply();
+    const old = virtual;
+    if (!old || !renderedRow || old.rowHeight === indexRowHeight()) return;
+    const state = old.getState();
+    virtual = new VirtualList({ items:old.items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow:renderedRow });
+    old.root.replaceWith(virtual.root);
+    old.dispose();
+    virtual.restoreState({ ...state, scrollTop:Math.round(state.scrollTop * virtual.rowHeight / old.rowHeight) });
+  };
+  document.addEventListener(INDEX_VIEW_EVENT, onViewChanged);
   const indexSearch = bindIndexSearch(search, () => {
     pendingVirtualState = null;
     void run();
@@ -1540,7 +1560,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (virtual) virtual.restoreState(state?.virtual);
       else pendingVirtualState = state?.virtual ?? null;
     },
-    dispose:() => { disposed = true; indexSearch.cancel(); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
+    dispose:() => { disposed = true; document.removeEventListener(INDEX_VIEW_EVENT, onViewChanged); columns.dispose(); indexSearch.cancel(); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
   };
 }
 

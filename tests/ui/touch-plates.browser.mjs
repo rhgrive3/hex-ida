@@ -73,10 +73,12 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
       }
       assert.ok(track.top >= bar.y + 4 && track.bottom <= bar.y + bar.height - 4, JSON.stringify([bar, track]));
     });
+    // The filters are one segmented control now (REG-INDEX-FOOT), so its track, its
+    // segments and the two controls beside it are measured.
     await check(`${name}: the index filters keep clear of the lines above and below`, async () => {
       await go('/explorer/functions', '.ui-explorer-filter-chip');
       const row = await page.locator('.ui-explorer-controls').boundingBox();
-      for (const plate of await plates(page, '.ui-explorer-filter-bar > :is(button, select)')) {
+      for (const plate of await plates(page, '.ui-explorer-controls :is(.ui-index-filter, .ui-index-filter > button, .ui-search-field, .ui-index-view-button)')) {
         assert.ok(plate.top >= row.y + 3 && plate.bottom <= row.y + row.height - 3, JSON.stringify([row, plate]));
       }
     });
