@@ -830,6 +830,34 @@ static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uin
   return n;
 }
 
+// Collect a single direct __stubs target from mapped __text callees so
+// MachoImports loads Fixups/Stubs/Got even when the caller itself only
+// calls __text functions (text-only callers).
+static uint32_t macho_first_callee_stub_row(const uint8_t* header, uint32_t file_size,
+                                            MachoImports::Row* out_row) {
+  const auto& code = g_default_decomp_session.callee_code;
+  const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
+  if (!code.count || !out_row || !live_display_input(header, head)) return 0;
+  MachoImports checker;
+  for (uint32_t ri = 0u; ri < code.count; ++ri) {
+    const auto& reg = code.regions[ri];
+    if (!reg.words || !reg.count || (reg.va & 3) ||
+        (reinterpret_cast<uintptr_t>(reg.words) & 3) ||
+        !live_display_input(reg.words, 4 * reg.count)) continue;
+    uint64_t targets[64]{};
+    const uint32_t tn = hex::decompiler::ir::collect_arm64_direct_targets(
+        reg.words, reg.count, reg.va, targets, 64u);
+    if (!tn) continue;
+    MachoImports::Row tmp[kMachoTargets]{};
+    const uint32_t sn = checker.direct_stubs(header, file_size, targets, tn, tmp);
+    if (sn) {
+      *out_row = tmp[0];
+      return 1u;
+    }
+  }
+  return 0u;
+}
+
 HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
 uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
     const uint8_t* header, uint32_t file_size, void* ranges) {
@@ -837,8 +865,13 @@ uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, 
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
   if (!live_display_input(ranges, sizeof(plan))) return 0;
-  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
-  const auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  if (!size) {
+    MachoImports::Row callee_row{};
+    if (macho_first_callee_stub_row(header, file_size, &callee_row))
+      size = MachoImports().run(header, file_size, &callee_row, 1u, plan, nullptr, 0);
+  }
   if (size) hex::mem_copy(ranges, plan, sizeof(plan));
   return size;
 }
@@ -870,8 +903,14 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
   bool fixed_only = false;
-  const auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
-  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) return emit();
+  auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
+  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) {
+    MachoImports::Row callee_row{};
+    if (!macho_first_callee_stub_row(header, file_size, &callee_row) ||
+        !imports.run(header, file_size, &callee_row, 1u, plan, payload, payload_size, nullptr, {words, count, base}))
+      return emit();
+    n = 0;
+  }
 
   // REG-MACHO-DELETE-BIND: neither a user alias nor a stale symbol callback
   // may inherit an import's type. Never replace a declared prototype.
