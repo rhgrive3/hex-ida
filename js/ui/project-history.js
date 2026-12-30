@@ -134,7 +134,8 @@ export function openProjectHistory(app, t) {
       option.value=String(i+1);picker.append(option);
     });
     const apply=button(t('選択した時点に戻す','Undo to selected point'),'chip',()=>run(async guard=>{
-      const count=Number(picker.value), done=undoThrough(app,entries,count,guard);
+      const count=Number(picker.value), done=await undoThrough(app,entries,count,guard);
+      guard();
       drawEdits(); status.textContent=done===count?t(`${done}件を元に戻しました。`,`Undid ${done} edits.`):t(`競合で停止：${done}/${count}件を元に戻しました。`,`Conflict: undid ${done} of ${count} edits.`);
     }));
     edits.append(picker,apply);

@@ -217,7 +217,9 @@ export function showSections(app, { openRegion = (region) => app.selectRegion(re
         sub: s.error ? s.error : sizeText(s.size) + " at " + addrHex(s.offset),
         right: i === app.store.get("sliceIndex") ? "✓" : "",
         disabled: !!s.error,
-        onTap: () => { sheet.close(); app.selectSlice(i); },
+        // REG-SLICE-PICKER (tests/fe-sweep-r4-track-04.test.mjs): tapping
+        // checked arm64 must not ask selectSlice to reset notes and indexes.
+        onTap: () => { sheet.close(); if (i !== app.store.get("sliceIndex")) app.selectSlice(i); },
       }));
     });
   }

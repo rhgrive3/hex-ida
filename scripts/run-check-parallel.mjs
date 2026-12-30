@@ -275,7 +275,10 @@ export function parseCheckSteps(checkScript) {
     }
     if (!inSingle && !inDouble && !inBacktick && commandSubstitutions.length === 0 && groupDepth === 0 && ch === '&' && str[i + 1] === '&') {
       const step = current.trim();
-      if (step) steps.push(step);
+      // REG-CHECK-EMPTY-STEP (tests/validation/issue-10194-audit-gates.test.mjs):
+      // "a && && b" and "a &&" are shell errors. Reject before launching a.
+      if (!step) throw new Error('run-check-parallel: malformed shell syntax in check script (empty command before &&)');
+      steps.push(step);
       current = '';
       i++; // skip next '&'
       continue;
@@ -292,6 +295,7 @@ export function parseCheckSteps(checkScript) {
     throw new Error('run-check-parallel: malformed shell syntax in check script (unclosed parenthesized group)');
   }
   const last = current.trim();
+  if (!last && steps.length) throw new Error('run-check-parallel: malformed shell syntax in check script (empty command after &&)');
   if (last) steps.push(last);
   return steps;
 }

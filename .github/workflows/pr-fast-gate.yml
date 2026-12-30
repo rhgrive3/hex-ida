@@ -97,7 +97,9 @@ jobs:
           fi
           node tools/validation/silent-catch-owners.mjs
           node tools/validation/golden-rebaseline-gate.mjs --base "$PR_BASE_SHA"
-          if [ -f docs/generated/facts.json ] && { [ "$EVENT_NAME" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
+          # REG-FACTS-PR (tests/validation/wo1-quality-gates.test.mjs): a source
+          # PR removing facts.json must fail the live docs check as well.
+          node tools/docs/gen-facts.mjs --check
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
 
   # Source PRs may not commit generated outputs. Build once at the exact head
@@ -129,7 +131,7 @@ jobs:
           source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs tools/ci/compiler-cache.mjs tools/ci/wasm-inventory.mjs tools/ci/toolchains/ .github/workflows/toolchain-image.yml ':(exclude)wasm/hex_engine.wasm')"
           # Use the canonical train-only classifier (including MANIFEST and other
           # generated outputs, but excluding live-synced facts).
-          generated_changes="$(git diff --name-only -z "$BASE_SHA"...HEAD | node --input-type=module -e 'import {isGeneratedArtifactPath} from "./tools/validation/generated-output-policy.mjs"; import {readFileSync} from "node:fs"; process.stdout.write(readFileSync(0,"utf8").split("\0").some(isGeneratedArtifactPath) ? "yes" : "");')"
+          generated_changes="$(git diff --name-only -z "$BASE_SHA"...HEAD | node --input-type=module -e 'import {isGeneratedGitArtifactPath} from "./tools/validation/generated-output-policy.mjs"; import {readFileSync} from "node:fs"; process.stdout.write(readFileSync(0,"utf8").split("\0").some(isGeneratedGitArtifactPath) ? "yes" : "");')"
           # A source-only merge into main can leave its committed projection stale.
           # Compare the actual head tree to the last commit that changed the WASM,
           # not just to the PR merge base. Generated-train PRs still test their

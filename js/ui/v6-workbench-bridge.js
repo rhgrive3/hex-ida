@@ -699,6 +699,8 @@ export class V6Workbench {
       },
     });
 
+    // REG-IDB-HISTORY (tests/a3-type-var-edit-undo.test.mjs): a pending
+    // variable Undo is truthy even when putDelta ultimately rejects.
     this.typeEditController = createTypeEditPopoverController({
       history: {
         canUndo: () => (typeof this.app?.canUndoEdit === 'function'
@@ -711,13 +713,13 @@ export class V6Workbench {
         redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
         undo: () => {
           if (typeof this.app?.undoEdit === 'function' && !this.app._applyingTypeTx) {
-            return { ok: Boolean(this.app.undoEdit()) };
+            return this.app.undoEdit();
           }
           return this._replayPopoverEdit('undo');
         },
         redo: () => {
           if (typeof this.app?.redoEdit === 'function' && !this.app._applyingTypeTx) {
-            return { ok: Boolean(this.app.redoEdit()) };
+            return this.app.redoEdit();
           }
           return this._replayPopoverEdit('redo');
         },

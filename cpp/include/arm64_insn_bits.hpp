@@ -195,6 +195,18 @@ constexpr bool is_ret(uint32_t w) {
          (w & 0xfffffbffU) == 0xd69f0bffU;    // eretaa / eretab
 }
 
+// REG-PAC-REGS (test_auto_scan_edges_native.cpp): PACIA X0,X1 reads
+// both GPRs and replaces X0. PACIA1716 implicitly replaces X17. Return
+// 32 for non-data operations, keeping 31 (discard) distinct.
+inline uint32_t pauth_destination(uint32_t w) {
+  if ((w & 0xffffff3fu) == 0xd503211fu) return 17;
+  if ((w & 0xffffff1fu) == 0xd503231fu || w == 0xd50320ffu) return 30;
+  if ((w & 0xffffe000u) == 0xdac10000u || (w & 0xffffe3e0u) == 0xdac123e0u ||
+      (w & 0xfffffbe0u) == 0xdac143e0u || (w & 0xfffffbffu) == 0xdac1a3feu ||
+      (w & 0xffe0fc00u) == 0x9ac03000u) return w & 31;
+  return 32;
+}
+
 inline bool is_pauth_br(uint32_t w) {
   return (w & 0xFFFFF81Fu) == 0xD61F081Fu ||  // BRAAZ / BRABZ (Z=0, Rm=31)
          (w & 0xFFFFF800u) == 0xD71F0800u;    // BRAA / BRAB (Z=1)
@@ -572,7 +584,7 @@ inline bool is_sub_sp_imm(uint32_t w, uint32_t& bytes) {
 
 inline InsnClass classify_insn(uint32_t w) {
   // 1. Hardware crypto & system calls
-  if (is_hw_crypto(w)) return InsnClass::CRYPTO_SYS;
+  if (is_hw_crypto(w) || pauth_destination(w) < 32 || w == 0xd50324ffu) return InsnClass::CRYPTO_SYS;
   if ((w & 0xFFE0001Fu) == 0xD4000001u) return InsnClass::CRYPTO_SYS; // SVC
 
   // 2. Calls & Branches
@@ -736,8 +748,27 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     }
   };
 
+  const uint32_t pac = pauth_destination(w);
+  if (pac < 32) {
+    add_gp_w(pac, true);
+    if ((w & 0xffe0fc00u) == 0x9ac03000u) { // PACGA uses Xn and Xm, not old Xd
+      add_gp_r((w >> 5) & 31);
+      add_gp_r((w >> 16) & 31);
+    } else {
+      add_gp_r(pac);
+      if ((w & 0xffffff3fu) == 0xd503211fu) add_gp_r(16);
+      if ((w & 0xffffe000u) == 0xdac10000u) add_gp_r((w >> 5) & 31);
+    }
+    return u;
+  }
   if (is_ret(w)) {
     u.is_ret = true;
+    // REG-PAC-LINK (test_auto_scan_edges_native.cpp): RETAASPPCR X16
+    // reads LR and X16. RETAA and immediate forms read only LR.
+    if ((w & 0xfffffbe0u) == 0xd65f0be0u) {
+      add_gp_r(30);
+      add_gp_r(w & 31u);
+    } else if (is_ret_sppc_imm(w)) add_gp_r(30);
     return u;
   }
   if ((w & 0xFC000000u) == 0x94000000u) { // BL
@@ -747,6 +778,8 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || is_pauth_blr(w)) { // BLR / BLRAA*
     u.is_call = true;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
+    // REG-PAC-LINK: BLRAA X9,X10 writes LR even with a zero modifier.
+    if (is_pauth_blr(w)) add_gp_w(30, true);
     if (is_pauth_blr(w) && (w & 0x01000000u) != 0u) {
       add_gp_r(static_cast<uint8_t>(w & 31u));
     }

@@ -38,7 +38,18 @@ function annotationStep({entry, isType}, notes) {
 // it change anything. Repeated edits to one label must form an unbroken chain, not just
 // match the last value in the live document.
 export function undoThrough(app, captured, count, guard) {
+  // REG-BULK-HISTORY (tests/a3-type-var-edit-undo.test.mjs): preserve
+  // synchronous returns and exceptions for in-memory history. Resume the
+  // same rollback logic after each durable variable write settles.
+  const range = applyRange(app, captured, count, guard);
+  const resume = step => step.done ? step.value : step.value.then(
+    ok => resume(range.next(ok)), error => resume(range.throw(error)));
+  return resume(range.next());
+}
+
+function* applyRange(app, captured, count, guard) {
   guard();
+  if (app._historyPending) throw stale();
   const current = captureEditHistory(app);
   if (!Number.isInteger(count) || count < 1 || count > captured.length ||
       current.length !== captured.length || current.some((s,i) => s.entry !== captured[i].entry || s.seq !== captured[i].seq ||
@@ -68,10 +79,11 @@ export function undoThrough(app, captured, count, guard) {
       checkOwner();
       if (undo.at(-1) !== step.entry || app._shouldUseTypeUndo() || step.read() !== step.after) throw conflict();
       active=step;
-      if (!app.undoEdit()) throw conflict();
+      const applied = app.undoEdit();
+      if (!(applied instanceof Promise ? yield applied : applied)) throw conflict();
       committed++;
       checkOwner();
-      if (step.read() !== step.before) throw conflict();
+      if (!stacksMatch(committed) || step.read() !== step.before) throw conflict();
       done++; active=undefined;
     }
     if (!stacksMatch(committed)) throw partial(undefined);
@@ -94,8 +106,10 @@ export function undoThrough(app, captured, count, guard) {
     }
     while (done) {
       const step = selected[--done];
-      if (step.read() !== step.before || !app._applyUndoEntry(step.entry,'redo'))
-        throw partial(cause);
+      if (step.read() !== step.before || !stacksMatch(committed)) throw partial(cause);
+      const restored = step.entry.type === 'var' && app._restoreUndoEntry
+        ? app._restoreUndoEntry(step.entry) : app._applyUndoEntry(step.entry,'redo');
+      if (!(restored instanceof Promise ? yield restored : restored)) throw partial(cause);
       checkOwner();
       if (step.read() !== step.after)
         throw partial(cause);

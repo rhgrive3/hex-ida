@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import * as bridge from '../js/core/scan-worker-bridge.js';
+import { runEngineBlock } from '../js/core/worker-scans-wasm.js';
+import { retireEngine } from '../js/core/wasm-scratch.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import { ScanWorkerPool } from '../js/scan-pool.js';
 import { Backend } from '../js/backend.js';
 import { collectCountdowns, collectStateKeys } from '../js/analysis/state-key-wasm.js';
@@ -151,4 +154,49 @@ test('REG-STATE-SCAN-WORKERS: the backend offers its scan workers, and none when
   assert.equal(plain(await collectCountdowns({ ...input, automatic:true, remote })), plain(local.timers));
   backend.dispose();
   assert.equal(backend.engineBlockLimit(), 0);
+});
+
+test('REG-STATE-SCAN-WORKERS: retirement during setup never re-enters the worker engine', () => {
+  const owner = getHexEngineExports(), mode = globalThis.HEX_ENGINE;
+  for (const name of ['hex_state_key_scan', 'hex_member_scan']) {
+    const calls = [], ex = {
+      memory:{ buffer:new ArrayBuffer(256) },
+      hex_engine_scratch_reset() { calls.push('reset'); },
+      hex_engine_scratch_alloc() { calls.push('alloc'); retireEngine(ex); return 64; },
+      [name]() { calls.push('scan'); return 0; },
+    };
+    const task = { name, op:0, functions:1, outAt:64, bytes:128, record:16, capacity:1, block:new ArrayBuffer(64) };
+    assert.throws(() => runEngineBlock(ex, task), /scratch_reset_failed/);
+    assert.throws(() => runEngineBlock(ex, task), { code:'AUTO_WASM_REQUIRED' });
+    assert.deepEqual(calls, ['reset', 'alloc']);
+    assert.equal(getHexEngineExports(), owner);
+    assert.equal(globalThis.HEX_ENGINE, mode);
+  }
+});
+
+test('REG-STATE-SCAN-WORKERS: file changes, disposal and abort stop queued and awaited blocks without local replay', async () => {
+  for (const reason of ['stale', 'dispose', 'abort']) {
+    const ports = [], controller = new AbortController();
+    const backend = new Backend({ scanWorkerFactory:() => {
+      const port = scanWorker(bridge, () => 25);
+      ports.push(port);
+      return port;
+    } });
+    backend.file = new Blob([new Uint8Array(8)]);
+    const remote = { blocks:backend.engineBlockLimit(), run:task => backend.runEngineBlock(task) };
+    const before = getWasmCallCount('state_key_scan');
+    const pending = collectStateKeys({ ...input, automatic:true, remote, signal:controller.signal });
+    const pool = backend._scanPool;
+    assert.ok(ports.length > 0 && pool.queuedCount > 0);
+    if (reason === 'stale') backend.advanceEpoch();
+    if (reason === 'abort') controller.abort();
+    backend.dispose();
+    await assert.rejects(pending, reason === 'dispose' ? { code:'BACKEND_DISPOSED' }
+      : { name:reason === 'stale' ? 'StaleRequestError' : 'AbortError' });
+    assert.equal(getWasmCallCount('state_key_scan'), before);
+    assert.equal(pool.queuedCount, 0);
+    assert.ok(ports.every(port => port.dead && !port.onmessage && !port.onerror && !port.onmessageerror));
+    assert.equal(backend.runEngineBlock({}), null);
+    assert.equal(backend._scanPool, null);
+  }
 });

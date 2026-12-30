@@ -42,8 +42,21 @@ export function isHwCrypto(w) {
 export function isRet(w) {
   w = w >>> 0;
   return (((w & 0xFFFFFC1F) >>> 0) === 0xD65F0000) ||
-    w === 0xD65F0BFF ||
-    w === 0xD65F0FFF;
+    // REG-PAC-SCAN (tiny-func-classifier.test.mjs): RETAASPPC #-1024
+    // and RETAASPPC X16 terminate a function like RETAA.
+    ((w & 0xFFC0001F) >>> 0) === 0x5500001F ||
+    ((w & 0xFFFFFBE0) >>> 0) === 0xD65F0BE0;
+}
+
+// REG-PAC-REGS (tiny-func-classifier.test.mjs): PACIA1716 implicitly
+// replaces X17. Mirror pauth_destination in arm64_insn_bits.hpp.
+function pauthDestination(w) {
+  if (((w & 0xffffff3f) >>> 0) === 0xd503211f) return 17;
+  if (((w & 0xffffff1f) >>> 0) === 0xd503231f || w === 0xd50320ff) return 30;
+  if (((w & 0xffffe000) >>> 0) === 0xdac10000 || ((w & 0xffffe3e0) >>> 0) === 0xdac123e0 ||
+      ((w & 0xfffffbe0) >>> 0) === 0xdac143e0 || ((w & 0xfffffbff) >>> 0) === 0xdac1a3fe ||
+      ((w & 0xffe0fc00) >>> 0) === 0x9ac03000) return w & 31;
+  return 32;
 }
 
 export function isPauthBr(w) {
@@ -397,7 +410,7 @@ function isLseRmw(w) {
 
 export function classifyInsn(w) {
   w = w >>> 0;
-  if (isHwCrypto(w)) return INSN_CLASS.CRYPTO_SYS;
+  if (isHwCrypto(w) || pauthDestination(w) < 32 || w === 0xd50324ff) return INSN_CLASS.CRYPTO_SYS;
   if (((w & 0xFFE0001F) >>> 0) === 0xD4000001) return INSN_CLASS.CRYPTO_SYS;
   if (((w & 0xFC000000) >>> 0) === 0x94000000) return INSN_CLASS.CALL_DIR;
   if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || isPauthBlr(w)) {
@@ -539,11 +552,35 @@ export function decodeRegUsage(w) {
     }
   };
 
-  if (isRet(w)) { u.isRet = true; return u; }
+  const pac = pauthDestination(w);
+  if (pac < 32) {
+    addGpW(pac, true);
+    if (((w & 0xffe0fc00) >>> 0) === 0x9ac03000) {
+      addGpR((w >>> 5) & 31);
+      addGpR((w >>> 16) & 31);
+    } else {
+      addGpR(pac);
+      if (((w & 0xffffff3f) >>> 0) === 0xd503211f) addGpR(16);
+      if (((w & 0xffffe000) >>> 0) === 0xdac10000) addGpR((w >>> 5) & 31);
+    }
+    return u;
+  }
+  if (isRet(w)) {
+    u.isRet = true;
+    // REG-PAC-LINK (tiny-func-classifier.test.mjs): RETAASPPCR X16
+    // reads X16 and LR. The immediate return reads only LR.
+    if (((w & 0xfffffbe0) >>> 0) === 0xd65f0be0) {
+      addGpR(30);
+      addGpR(w & 31);
+    } else if (((w & 0xffc0001f) >>> 0) === 0x5500001f) addGpR(30);
+    return u;
+  }
   if (((w & 0xFC000000) >>> 0) === 0x94000000) { u.isCall = true; return u; }
   if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || isPauthBlr(w)) {
     u.isCall = true;
     addGpR((w >>> 5) & 31);
+    // REG-PAC-LINK: BLRAA X9,X10 and BLRAAZ X9 both replace LR.
+    if (isPauthBlr(w)) addGpW(30, true);
     if (isPauthBlr(w) && (w & 0x01000000) !== 0) {
       addGpR(w & 31);
     }

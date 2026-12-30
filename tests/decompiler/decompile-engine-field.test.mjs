@@ -952,6 +952,29 @@ async function verifiedDispatch(selector, types, target, legacy = false, {
   return result.value;
 }
 
+test('REG-OBJC-STUB-MARKER: address-like selectors retain dispatch and the forwarded X2 argument', async () => {
+  for (const prefix of ['_objc_msgSend$', 'imp___stubs___objc_msgSend$']) {
+    const result = await verifiedDispatch('at:', '@24@0:8Q16', prefix + 'object_at_ab_x:', false, {autoWasm:true});
+    assert.match(result.pseudocode, /return \[v2 object_at_ab_x:a3\];/);
+    assert.doesNotMatch(result.pseudocode, /alias_at_/);
+  }
+  const {nativeOriginalName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const prefix of ['objc_msgSend$', '_objc_msgSendSuper2$', 'imp.objc_msgSendSuper$', 'j_imp__objc_msgSend$']) {
+    const name = prefix + 'object_at_ab_x:';
+    assert.equal(nativeOriginalName(name,0x100000100n),name);
+  }
+});
+
+test('REG-OBJC-ALIAS-STUB: user names cannot manufacture dispatch stubs during native packing', async () => {
+  const {sanitizePrimaryName,nativeOverlayOptions} = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const name of ['_objc_msgSend$run','imp___stubs___objc_msgSendSuper2$task<A,B>','j_objc_msgSend$copy']) {
+    const id = sanitizePrimaryName(name,0x20000n);
+    assert.match(id,/^alias_at_20000_/);
+    const notes = {names:new Map([[0x20000n,name]])};
+    assert.equal(nativeOverlayOptions({autoWasm:true,notes},0x10000n).notes.names.get(0x20000n),id);
+  }
+});
+
 test('#10212 a verified void IMP evaluates tail calls without returning X0', async () => {
   for (const [name, types, target] of [['clear','v16@0:8','removeAllObjects'], ['setValue:','v24@0:8@16','setValue:']]) {
     const result = await verifiedDispatch(name, types, '_objc_msgSend$' + target);
@@ -1783,4 +1806,327 @@ test('REG-OBJC-MULTI-CLASS: link SEL/object and SEL/block declarations independe
   app.backend.file = new Blob([bytes]);
   app.backend.gen++;
   assert.ok((await run()).lossReasons.includes('unknown-call-arguments'));
+});
+
+test('REG-OVERLAY-NOTES: automatic and manual display agree on a reserved parameter alias', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const notes = new NoteStore('overlay-keywords', [], { memoryOnly:true });
+  for (const autoWasm of [false, true]) {
+    for (const [alias, expected] of [['delete', 'a1'], ['delete_count', 'delete_count']]) {
+      notes.vars.set('65536:a1', alias);
+      const result = decompile(model, { ...opts, notes, autoWasm });
+      assert.equal(result.engine, 'wasm');
+      assert.ok(result.pseudocode.includes('uint64_t ' + expected + ')'), result.pseudocode);
+      assert.ok(result.pseudocode.includes('return ' + expected + ' + 1;'), result.pseudocode);
+      assert.equal(notes.varName(65536n, 'a1'), alias);
+    }
+  }
+});
+
+test('REG-NATIVE-NOTE-LIMIT: a normalized UTF-8 note cannot abort automatic ARM64 decompilation', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const notes = new NoteStore('native-boundary', [], { memoryOnly:true });
+  for (const raw of ['x'.repeat(191), 'x'.repeat(190) + '\\', '漢'.repeat(63) + 'x\\',
+    '漢'.repeat(64), 'x'.repeat(188) + '??/', 'x'.repeat(190) + '\\\r\nmore']) {
+    notes.setComment(opts.addr, raw, { save:false });
+    const result = decompile(model, { ...opts, notes, autoWasm:true });
+    assert.equal(result.engine, 'wasm');
+    assert.match(result.pseudocode, /return a1 \+ 1;/);
+    const packed = nativeOverlayOptions({ autoWasm:true, notes }, opts.addr).notes.comments.get(opts.addr);
+    assert.ok(Buffer.byteLength(packed) <= 191);
+    assert.doesNotMatch(packed, /(?:\\|\?\?\/)\s*$|\uFFFD/);
+    assert.ok(packed.startsWith(raw.slice(0, 60)));
+    if (raw === 'x'.repeat(191)) assert.equal(packed, raw);
+    assert.equal(notes.comment(opts.addr), raw);
+  }
+});
+
+test('REG-PRIMARY-ALIAS: a saved display alias cannot reach the native primary name', async () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  for (const alias of ['return', 'Box<>bad', 'Game::~return', '-[Game setScore::]', 'score']) {
+    const notes = new NoteStore('primary-name', [], { memoryOnly:true });
+    notes.setName(opts.addr, alias, { save:false });
+    const adapter = createAppAnalysisQueryAdapter({
+      notes, symbols:{ nameAt:() => notes.nameOf(opts.addr), originalExact:() => ({name:opts.name}) },
+      async analyzeFunction() { return { model, startAddress:opts.addr, completeness:{complete:true} }; },
+    });
+    for (const autoWasm of [true, false]) {
+      const result = (await adapter.decompile(null, opts.addr, { autoWasm })).value;
+      assert.match(result.pseudocode, alias === 'score' ? / score\(/ : / sub_10000\(/, result.pseudocode);
+      assert.equal(notes.nameOf(opts.addr), alias);
+    }
+  }
+});
+
+test('REG-VAR-ALIAS: storage, import, editor and native packing share the 63-byte variable rule', async () => {
+  const { isPseudocodeVarName } = await import('../../js/ui/decompiler-provenance.js');
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  const notes = new NoteStore('var-validation', [], { memoryOnly:true });
+  const key = '65536:a1', ok = 'v'.repeat(63);
+  for (const bad of ['delete', 'v'.repeat(64), '3bad', 'a b']) {
+    notes.vars.set(key, 'previous');
+    assert.equal(notes.setVarName(65536n, 'a1', bad, { save:false }), false);
+    assert.equal(notes.vars.get(key), 'previous');
+    assert.equal(isPseudocodeVarName(bad), false);
+    notes.fromJSON(JSON.stringify({vars:{[key]:bad}}));
+    assert.equal(notes.vars.get(key), 'previous');
+    notes.replaceAll({vars:{[key]:bad}}, {save:false});
+    assert.equal(notes.vars.has(key), false);
+    notes.vars.set(key, bad);
+    assert.equal(nativeOverlayOptions({autoWasm:true, notes}, 65536n).notes.vars.size, 0);
+    assert.equal(notes.setVarName(65536n, 'a1', ok, { save:false }), true);
+    assert.equal(notes.vars.get(key), ok);
+    assert.equal(nativeOverlayOptions({autoWasm:true, notes}, 65536n).notes.vars.get(key), ok);
+    notes.vars.set(key, bad);
+    assert.equal(notes.setVarName(65536n, 'a1', '', { save:false }), true);
+    assert.equal(notes.vars.has(key), false);
+  }
+});
+
+test('REG-ALIAS-CAP: primary names have 127 bytes and calls have 511, preserving the display label', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const notes = new NoteStore('alias-cap', [], { memoryOnly:true });
+  for (const size of [128, 127, 256]) {
+    const name = 'x'.repeat(size);
+    notes.setName(opts.addr, name);
+    const result = decompile(model, { ...opts, notes, autoWasm:true });
+    assert.equal(result.engine, 'wasm');
+    assert.match(result.pseudocode, /return a1 \+ 1;/);
+    assert.equal(notes.nameOf(opts.addr), name);
+    const displayed = decompile(model, { ...opts, notes, name, autoWasm:true, globalDataDisplay:true });
+    assert.ok(displayed.pseudocode.includes(name + '('), displayed.pseudocode);
+    const names = new Map([[opts.addr,name],[0x11000n,'y'.repeat(511)],[0x12000n,'z'.repeat(512)]]);
+    const packed = nativeOverlayOptions({autoWasm:true, notes:{ names }}, opts.addr).notes.names;
+    assert.equal(packed.has(opts.addr), size === 127);
+    assert.equal(packed.get(0x11000n), 'y'.repeat(511));
+    assert.equal(packed.has(0x12000n), false);
+  }
+});
+
+test('REG-INTEGER-TEMPLATE: query modes preserve Buffer<16>::size and reject broken arguments', async () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  for (const alias of ['Buffer<16>::size','Buffer<16bad>::size','Buffer<16>bad','Buffer<16','Buffer<>::size']) {
+    const notes = new NoteStore('integer-template', [], {memoryOnly:true});
+    notes.setName(opts.addr, alias);
+    const adapter = createAppAnalysisQueryAdapter({
+      notes, symbols:{nameAt:() => notes.nameOf(opts.addr), originalExact:() => ({name:opts.name})},
+      async analyzeFunction() { return {model, startAddress:opts.addr, completeness:{complete:true}}; },
+    });
+    for (const autoWasm of [true,false]) {
+      const result = (await adapter.decompile(null, opts.addr, {autoWasm})).value;
+      assert.match(result.pseudocode, alias === 'Buffer<16>::size' ? / Buffer_16___size\(/ : / sub_10000\(/, result.pseudocode);
+    }
+  }
+});
+
+function queryAliasFixture() {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ], {name:'original_name'});
+  const notes = new NoteStore('primary-alias', [], {memoryOnly:true});
+  const adapter = createAppAnalysisQueryAdapter({
+    notes, symbols:{nameAt:() => notes.nameOf(opts.addr), originalExact:() => ({name:opts.name})},
+    async analyzeFunction() { return {model, startAddress:opts.addr, completeness:{complete:true}}; },
+  });
+  return {model,opts,notes,adapter};
+}
+
+test('REG-QUERY-CAP: two 128-byte aliases never emit their shared prefix as the declaration', async () => {
+  const {opts,notes,adapter} = queryAliasFixture();
+  for (const suffix of ['a','b']) {
+    notes.setName(opts.addr, 'x'.repeat(127) + suffix);
+    const result = (await adapter.decompile(null,opts.addr,{})).value;
+    assert.match(result.pseudocode, / original_name\(/, result.pseudocode);
+  }
+});
+
+test('REG-QUERY-CAP: direct display can label the verified declaration without originalNameAt', () => {
+  const {model,opts,notes} = queryAliasFixture();
+  const alias = 'x'.repeat(128);
+  notes.setName(opts.addr, alias);
+  const result = decompile(model,{...opts, notes, autoWasm:true, globalDataDisplay:true});
+  assert.ok(result.pseudocode.includes(alias + '('), result.pseudocode);
+});
+
+test('REG-TEMPLATE-LIST: nested types and literal arguments consume the entire saved name', async () => {
+  const {sanitizeSymbolName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const {opts,notes,adapter} = queryAliasFixture();
+  for (const arg of ['0x10','16u','true','false','-16','int,16','ns::Box<int,16>,false']) {
+    const alias = 'Buffer<' + arg + '>::size';
+    assert.equal(sanitizeSymbolName(alias), alias);
+    notes.setName(opts.addr, alias);
+    for (const autoWasm of [true,false]) {
+      const result = (await adapter.decompile(null,opts.addr,{autoWasm})).value;
+      assert.match(result.pseudocode, / Buffer_\w+size\(/, result.pseudocode);
+    }
+  }
+  for (const arg of ['0x','16uu','-','int,',',int','int,,16','16bad','Box<int,>','true!','int>oops']) {
+    assert.equal(sanitizeSymbolName('Buffer<' + arg + '>::size'), null, arg);
+  }
+});
+
+test('REG-TEMPLATE-IDENTITY: converted names include the address and preserve the display label', async () => {
+  const {notes,opts,adapter} = queryAliasFixture();
+  const {sanitizePrimaryName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const name of ['Buffer<A,B>::size','Buffer<int, 16>::size','Buffer< ns::Box<int,\t16> , true >::size']) {
+    notes.setName(opts.addr,name);
+    notes.setName(0x20000n,'Buffer_A_B___size');
+    const code = (await adapter.decompile(null,opts.addr,{})).value.pseudocode;
+    assert.match(code,/ Buffer_\w*10000\w*size\(/,code);
+    assert.doesNotMatch(code,/ Buffer_A_B___size\(/);
+    const display = (await adapter.decompile(null,opts.addr,{globalDataDisplay:true})).value.pseudocode;
+    assert.ok(display.includes(notes.nameOf(opts.addr)),display);
+    assert.notEqual(sanitizePrimaryName(name,0x10000n),sanitizePrimaryName(name,0x20000n));
+  }
+  assert.equal(sanitizePrimaryName('x'.repeat(119)+'<A,B>',opts.addr),null);
+  for (const arg of ['A, ',' ,B','int, 16 junk','A , , B','A,\nB']) {
+    assert.equal(sanitizePrimaryName('Buffer<'+arg+'>::size',opts.addr),null);
+  }
+});
+
+test('REG-TEMPLATE-CALL: converted definitions and direct calls agree without shadowing literal aliases', async () => {
+  const {nativeOverlayOptions} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const notes = new NoteStore('template-calls',[],{memoryOnly:true});
+  const names = [[0x10000n,'Buffer<A,B>::size'],[0x20000n,'Buffer_at_10000_A_B___size']];
+  for (const [addr,name] of names) notes.setName(addr,name);
+  const identifiers = [];
+  for (const [addr,name] of names) {
+    const {model,opts} = makeArm64Fixture([{mn:'add',ops:'w0, w0, #1',word:0x11000400},{mn:'ret',word:0xd65f03c0}],
+      {baseAddr:addr,name:'sub_' + addr.toString(16)});
+    const adapter = createAppAnalysisQueryAdapter({notes,symbols:{nameAt:a=>notes.nameOf(a),originalExact:()=>({name:opts.name})},
+      async analyzeFunction() { return {model,startAddress:addr,completeness:{complete:true}}; }});
+    const code = (await adapter.decompile(null,addr,{})).value.pseudocode;
+    const id = code.match(/\b(Buffer_\w+|alias_\w+)\(/)?.[1];
+    assert.ok(id,code);
+    identifiers.push(id);
+    assert.ok((await adapter.decompile(null,addr,{globalDataDisplay:true})).value.pseudocode.includes(name));
+  }
+  assert.notEqual(identifiers[0],identifiers[1]);
+  for (let i=0;i<names.length;i++) {
+    const target = names[i][0], baseAddr = target - 0x1000n;
+    const {model,opts} = makeArm64Fixture([{mn:'bl',ops:'#0x'+target.toString(16),word:0x94000400},{mn:'ret',word:0xd65f03c0}],{baseAddr});
+    for (const autoWasm of [true,false]) {
+      const code = decompile(model,{...opts,autoWasm,notes}).pseudocode;
+      assert.ok(code.includes(identifiers[i]+'('),code);
+    }
+    assert.equal(nativeOverlayOptions({autoWasm:true,notes},baseAddr).notes.names.get(target),identifiers[i]);
+  }
+});
+
+function markerQuery(notes, originals = new Map()) {
+  return async (target, {call = false, globalDataDisplay = false, unit = false} = {}) => {
+    const baseAddr = call ? target - 0x1000n : target;
+    const first = call ? {mn:'bl', ops:'#0x' + target.toString(16), word:0x94000400}
+      : {mn:'add', ops:'w0, w0, #1', word:0x11000400};
+    const {model} = makeArm64Fixture([first, {mn:'ret',word:0xd65f03c0}],
+      {baseAddr, name:'sub_' + baseAddr.toString(16)});
+    const adapter = createAppAnalysisQueryAdapter({
+      notes,
+      symbols:{
+        nameAt:a => notes.nameOf(a) ?? originals.get(a) ?? 'sub_' + a.toString(16),
+        originalExact:a => ({name:originals.get(a)}),
+      },
+      async analyzeFunction() { return {model,startAddress:baseAddr,completeness:{complete:true}}; },
+    });
+    if (unit) {
+      const result = await adapter.translationUnit(null,[baseAddr],{autoWasm:true});
+      return result.value.functions[0].originalPseudocode;
+    }
+    const result = (await adapter.decompile(null,baseAddr,{autoWasm:true,globalDataDisplay})).value;
+    assert.equal(typeof result.pseudocode,'string');
+    return result.pseudocode;
+  };
+}
+
+test('REG-ORIGINAL-MARKER: a literal original symbol cannot shadow a saved template in definitions or calls', async () => {
+  const notes = new NoteStore('original-marker',[],{memoryOnly:true});
+  notes.setName(0x10000n,'Buffer<A,B>::size');
+  const literal = 'Buffer_at_10000_A_B___size';
+  const query = markerQuery(notes,new Map([[0x20000n,literal]]));
+  for (const [addr,id] of [[0x10000n,literal],[0x20000n,'alias_at_20000_' + literal]]) {
+    for (const call of [false,true]) {
+      const code = await query(addr,{call});
+      assert.match(code,new RegExp('\\b' + id + '\\('),code);
+    }
+  }
+});
+
+test('REG-VERSIONED-MARKER: versioned originals cannot shadow a saved template in WASM calls', async () => {
+  const notes = new NoteStore('versioned-marker',[],{memoryOnly:true});
+  notes.setName(0x10000n,'Buffer<A,B>::size');
+  const literal = 'Buffer_at_10000_A_B___size';
+  const prefix = 'alias_at_20000_';
+  for (const [suffix,expected] of [
+    ['@GLIBC_2.17',prefix + literal + '_GLIBC_2_17'],
+    ['@@GLIBC_2.17',prefix + literal + '__GLIBC_2_17'],
+    ['@' + 'x'.repeat(130),prefix],
+    ['@bad\nversion',prefix],
+    ['\t',prefix],
+  ]) {
+    const query = markerQuery(notes,new Map([[0x20000n,literal + suffix]]));
+    for (const call of [false,true]) {
+      assert.match(await query(0x10000n,{call}),/\bBuffer_at_10000_A_B___size\(/);
+      const code = await query(0x20000n,{call});
+      assert.match(code,new RegExp('\\b' + expected + '\\('),code);
+      assert.doesNotMatch(code,/\bBuffer_at_10000_A_B___size\(/);
+    }
+  }
+  const {nativeOriginalName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  assert.equal(nativeOriginalName('printf@GLIBC_2.17',0x20000n),'printf@GLIBC_2.17');
+});
+
+test('REG-REJECTED-CALL-ALIAS: rejected display names never become direct calls in either query', async () => {
+  const notes = new NoteStore('rejected-call-alias',[],{memoryOnly:true});
+  const query = markerQuery(notes,new Map([[0x20000n,'Buffer_at_10000_A_B___size@GLIBC_2.17']]));
+  for (const label of ['bogus@GLIBC_2.17','return','x'.repeat(128)]) {
+    notes.setName(0x20000n,label);
+    for (const unit of [false,true]) {
+      for (const call of [false,true]) {
+        const code = await query(0x20000n,{unit,call});
+        assert.match(code,/\bsub_20000\(/,code);
+        assert.doesNotMatch(code,/\b(?:bogus|return|x+)\(/);
+      }
+    }
+    assert.equal(notes.nameOf(0x20000n),label);
+  }
+});
+
+test('REG-UNIT-MARKER: translation unit producers agree with WASM definitions and direct calls', async () => {
+  const notes = new NoteStore('unit-marker',[],{memoryOnly:true});
+  notes.setName(0x10000n,'Buffer<A,B>::size');
+  const query = markerQuery(notes,new Map([[0x20000n,'Buffer_at_10000_A_B___size@GLIBC_2.17']]));
+  for (const call of [false,true]) {
+    assert.match(await query(0x20000n,{call,unit:true}),/\balias_at_20000_Buffer_at_10000_A_B___size_GLIBC_2_17\(/);
+    assert.match(await query(0x10000n,{call,unit:true}),/\bBuffer_at_10000_A_B___size\(/);
+  }
+});
+
+test('REG-COMPACT-MARKER: preserve literal aliases at the escape boundary and show the full label', async () => {
+  const notes = new NoteStore('compact-marker',[],{memoryOnly:true});
+  const query = markerQuery(notes);
+  const prefix = 'parse_at_dead_', marker = 'alias_at_20000_';
+  for (const length of [127 - marker.length,128 - marker.length,124]) {
+    const alias = prefix + 'x'.repeat(length - prefix.length);
+    notes.setName(0x20000n,alias);
+    const id = marker.length + length <= 127 ? marker + alias : marker;
+    for (const call of [false,true]) {
+      const code = await query(0x20000n,{call});
+      assert.match(code,new RegExp('\\b' + id + '\\('),code);
+    }
+    const display = await query(0x20000n,{globalDataDisplay:true});
+    assert.ok(display.includes(alias + '('),display);
+  }
 });

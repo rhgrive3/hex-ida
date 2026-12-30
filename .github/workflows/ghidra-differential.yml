@@ -45,6 +45,8 @@ on:
       - 'js/blocks-base.js'
       - 'js/cfg.js'
       - 'js/comprehend.js'
+      # #458: the WASM pseudocode overlay resolves call aliases via queryAddress.
+      - 'js/core/address.js'
       - 'js/core/artifacts/contracts.js'
       - 'js/core/artifacts/dependencies.js'
       - 'js/core/bridge-hexsig.js'

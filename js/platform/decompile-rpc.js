@@ -20,6 +20,7 @@ import { getHexEngineWasmModule } from '../core/hex-engine-wasm.js';
 import { autoWasmRequired, recordFallback } from '../core/wasm-telemetry.js';
 import { SymbolIndex } from '../symbols.js';
 import { NoteStore } from '../names.js';
+import { resolveCodeSymbolName } from '../decompiler/wasm-user-overlay.js';
 import { DECOMPILE_INTERNAL_FIELDS } from '../analysis/query/decompile-dto-fields.js';
 
 export function extractDecompileLimitationMeta(result, extraReasons = []) {
@@ -224,7 +225,8 @@ function fallbackStateMissing() {
 }
 const INTERNAL_RESULT_FIELDS = new Set(DECOMPILE_INTERNAL_FIELDS);
 const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons', 'wholeFunction']);
-const NOTE_FIELDS = ['id', 'names', 'comments', 'vars', 'types', 'structs', 'dirty', '_revCounter'];
+const NOTE_MAP_FIELDS = ['names', 'comments', 'vars', 'types'];
+const NOTE_FIELDS = ['id', ...NOTE_MAP_FIELDS, 'structs', 'dirty', '_revCounter'];
 const NOTE_LOOKUPS = ['nameOf', 'comment', 'varName', 'typeOf', 'nameEntries'];
 
 const fallbackHost = {
@@ -287,14 +289,31 @@ function hasPrototypeMethods(obj, proto, names) {
   return true;
 }
 
+// REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+// A rejected alias can fall back to custom_original or custom_recovered.
+// Structured clone copies map entries, not an overridden get or originalExact.
+function isPlainMap(value) {
+  return value instanceof Map && Object.getPrototypeOf(value) === Map.prototype && Reflect.ownKeys(value).length === 0;
+}
+
 function isPlainSymbolIndex(symbols) {
   return symbols instanceof SymbolIndex
-    && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', '_floor']);
+    && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', 'originalExact', '_floor'])
+    && isPlainMap(symbols.renames) && isPlainMap(symbols.recoveredNames);
 }
 
 function isPlainNoteStore(notes) {
-  return notes instanceof NoteStore
-    && hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS);
+  // REG-WORKER-IMP-NOTES (tests/platform/decompile-offthread-fallback.test.mjs):
+  // A renamed -[Bag last] inherits notes but filters names for rendering.
+  // One snapshot cannot also supply its original names for recursive calls.
+  if (Object.getPrototypeOf(notes) !== NoteStore.prototype ||
+      !hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS)) return false;
+  // REG-WORKER-NOTE-MAPS (tests/platform/decompile-offthread-fallback.test.mjs):
+  // Keep custom_return_t on the caller. Cloning entries loses types.get,
+  // even when typeOf itself is the unmodified NoteStore method.
+  const structs = Object.getOwnPropertyDescriptor(notes, 'structs')?.value;
+  return Array.isArray(structs) && Object.getPrototypeOf(structs) === Array.prototype
+    && NOTE_MAP_FIELDS.every(key => isPlainMap(Object.getOwnPropertyDescriptor(notes, key)?.value));
 }
 
 // Option keys whose values are plain data: a structured clone of them is,
@@ -313,6 +332,9 @@ function isPlainNoteStore(notes) {
 // tests/platform/decompile-offthread-fallback.test.mjs ("identity-bearing
 // options stay on the main thread").
 const FALLBACK_WORKER_PLAIN_KEYS = new Set([
+  // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+  // The query's true flag must still allow the x19 fallback to run off-thread.
+  'primaryNameLimitForCalls',
   'name', 'addr', 'architectureId', 'objcSyntax', 'allowGeneralObjcWasm', 'returnsValue',
   'symbols', 'sections', 'regions', 'relocations', 'addressRefs',
   'functionPrototype', 'dwarfTypes', 'functionDwarfTypes', 'dwarfGlobals',
@@ -340,8 +362,9 @@ function isPlainDataValue(value) {
 /**
  * Which calls may run in the worker: every option key must be known plain
  * data (above), `symbolFor`, `notes` or `fileBytes`. `offThreadFallback.symbols`
- * is the symbol table behind the caller's `symbolFor` closure, which must be
- * exactly `(a) => symbols?.nameAt?.(a) ?? null`. With `engine` the worker runs
+ * is the symbol table behind the caller's `symbolFor` closure. Queries with
+ * primaryNameLimitForCalls use resolveCodeSymbolName on the nameAt result.
+ * Other callers use the nameAt result directly. With `engine` the worker runs
  * the WASM engine. It then omits C++ member names: their evidence is tied to
  * objects of this thread, and the C without them is complete.
  */
@@ -674,6 +697,7 @@ export function reduceDecompileResultForTransfer(out) {
 export function runDecompileFallbackInWorker(args, host) {
   const opts = {};
   const keyOrder = Array.isArray(args?.keyOrder) ? args.keyOrder : Object.keys(args?.opts || {});
+  const notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
   let symbolFor;
   if (args?.symbols) {
     if (args.symbols.data) {
@@ -683,7 +707,13 @@ export function runDecompileFallbackInWorker(args, host) {
       throw fallbackStateMissing();
     }
     const index = workerSymbols.index;
-    symbolFor = (a) => index.nameAt(a) ?? null;
+    // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+    // Resolve bogus@GLIBC_2.17 to sub_20000 in both threads. Only queries
+    // opt into this policy, and each call supplies its own notes snapshot.
+    const context = { notes, symbols:index };
+    symbolFor = args.opts?.primaryNameLimitForCalls === true
+      ? (a) => resolveCodeSymbolName(index.nameAt(a), a, context)
+      : (a) => index.nameAt(a) ?? null;
   } else {
     symbolFor = () => null;
   }
@@ -691,7 +721,7 @@ export function runDecompileFallbackInWorker(args, host) {
     if (key === 'symbolFor') {
       opts.symbolFor = symbolFor;
     } else if (key === 'notes') {
-      opts.notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
+      opts.notes = notes;
     } else if (key === 'fileBytes') {
       const bytes = host.getStoredBinary(String(args.fileBytesId));
       if (!bytes) throw fallbackStateMissing();

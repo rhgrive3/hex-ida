@@ -27,13 +27,18 @@ export function callEngineBlock(run, buffer, ptr, { bytes, op, functions, outAt,
 /** @param {any} ex @param {any} task */
 export function runEngineBlock(ex, task) {
   const { name, block, ...spec } = task;
-  const run = Object.hasOwn(BLOCKS, name) ? ex?.[name] : null;
+  const run = Object.hasOwn(BLOCKS, name) && !isRetiredEngine(ex) ? ex?.[name] : null;
   if (typeof run !== 'function' || block.byteLength !== spec.outAt || spec.outAt > spec.bytes) autoWasmRequired(BLOCKS[name] ?? 'engine_block', name);
   const result = withScannerScratch(ex, BLOCKS[name], () => {
-    const ptr = ex.hex_engine_scratch_alloc(spec.bytes) >>> 0, { buffer } = ex.memory;
+    // REG-STATE-SCAN-WORKERS (tests/state-scan-workers.test.mjs): scratch
+    // setup can retire the captured exports before the block starts.
+    if (isRetiredEngine(ex)) return null;
+    const ptr = ex.hex_engine_scratch_alloc(spec.bytes) >>> 0;
+    if (isRetiredEngine(ex)) return null;
+    const { buffer } = ex.memory;
     if (!ptr || ptr + spec.bytes > buffer.byteLength) return null;
     new Uint8Array(buffer, ptr, spec.outAt).set(new Uint8Array(block));
-    return callEngineBlock(run, buffer, ptr, spec);
+    return isRetiredEngine(ex) ? null : callEngineBlock(run, buffer, ptr, spec);
   });
   if (!result) autoWasmRequired(BLOCKS[name], name);
   recordWasmCall(BLOCKS[name]);
@@ -71,7 +76,9 @@ function scanBlock(ex, input, flags, min, budget, previous, filter, base) {
   // Only the address-ordered narrow scan can overfetch unconditionally.
   const limit = Math.min(500001, budget + (filter?.reserve ?? 0));
   const n = input.length;
-  if (n > 1050624 || input.buffer === ex.memory.buffer) return null;
+  // REG-WASM-STRING-INPUT (tests/wasm-trap-recovery.test.mjs):
+  // reserve returning 0 after a nested trap must cause zero WASM reads.
+  if (n > 1050624 || isRetiredEngine(ex) || input.buffer === ex.memory.buffer) return null;
   const offset = (64 + 2*n + 7) & ~7;
   // Each UTF-16 candidate consumes at least min code units plus a
   // separator, except for a full 400-character run. Four parity/endian passes.
@@ -111,6 +118,9 @@ function scanBlock(ex, input, flags, min, budget, previous, filter, base) {
           if (spans[i+1] <= left) continue;
           const offset = spans[i] === 0 && previous ? previous.offset : base + BigInt(spans[i]);
           if (filter.exclude(offset, Number(base + BigInt(spans[i+1]) - offset), false)) --eligible;
+          // REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs):
+          // a filter can trap in another analysis before the UTF-16 pass.
+          if (isRetiredEngine(ex)) return null;
         }
       }
     }
@@ -164,17 +174,28 @@ export async function scanWorkerStrings(getEngine, {
     const block = remainder ?? await read(pos, Number(total-pos > BigInt(blockSize) ? BigInt(blockSize) : total-pos));
     remainder = null;
     if (cancelled()) return stopped();
-    if (!block.length) break;
-    const input = carry.length ? new Uint8Array(carry.length + block.length) : block;
-    if (carry.length) { input.set(carry); input.set(block, carry.length); }
+    // REG-WASM-STRING-INPUT (tests/wasm-trap-recovery.test.mjs):
+    // buffer/offset and filter getters may trap. Snapshot them before
+    // the live check so scratch and both native scans see plain values.
+    const { length, buffer, byteOffset } = block;
+    if (!length) break;
+    const view = new Uint8Array(buffer, byteOffset, length);
+    const input = carry.length ? new Uint8Array(carry.length + length) : view;
+    if (carry.length) { input.set(carry); input.set(view, carry.length); }
     const base = pos - BigInt(carry.length);
-    pos += BigInt(block.length);
+    pos += BigInt(length);
     const ex = getEngine();
-    if (!ex?.hex_worker_strings || isRetiredEngine(ex)) return null;
     // At min >= 4 even escaped two-byte matches need a separator.
     // The native 500001 limit therefore covers a complete 1 MiB block.
     const last = pos >= total && !(paging && partialInput);
-    const active = filter && base < filter.end && pos > filter.start ? filter : null;
+    let active = null;
+    if (filter) {
+      const { start, end } = filter;
+      if (base < end && pos > start) {
+        active = { start, end, reserve: Number(filter.reserve ?? 0), exclude: filter.exclude.bind(filter) };
+      }
+    }
+    if (isRetiredEngine(ex) || !ex?.hex_worker_strings) return null;
     const result = scanBlock(ex, input, flags | (last ? 2 : 0), min,
       paging ? 500001 : threshold - rows.length, pending, active, base);
     if (!result) { recordFallback(domain + ':rejected'); return null; }
@@ -368,7 +389,9 @@ export async function scanWorkerNumbers(getEngine, {
     const starts = pos + BigInt(length) === total ? length : length - 15;
     const alignment = Number((base + pos) & 3n);
     const ex = getEngine();
-    const native = typeof ex?.hex_number_search === 'function';
+    // REG-WASM-RETIRED (tests/wasm-trap-recovery.test.mjs): a provider
+    // can return a stale handle after read(). Check before export lookup.
+    const native = !isRetiredEngine(ex) && typeof ex?.hex_number_search === 'function';
     if (!native) {
       if (autoWasm) autoWasmRequired('byte_search', 'hex_number_search');
       recordFallback('byte_search:manual_number');

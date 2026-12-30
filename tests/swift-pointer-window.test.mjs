@@ -97,10 +97,40 @@ test('a worker that sends no names is asked for the single word', async () => {
 test('a block message that fails leaves every word to its own request', async () => {
   const f = fixture(), { resolve, importName } = createPointerWindowResolver({ ...f.io,
     async resolveMany() { f.calls.many++; throw new Error('worker request failed'); } });
-  for (const i of [1, 3]) {
+  await Promise.all([1, 3].map(async i => {
     const address = f.start + BigInt(i * 8), raw = f.view.getBigUint64(i * 8, true);
-    assert.equal(await resolve(raw, { address }), f.answer(raw, address));
-    assert.equal(await importName(raw, { address }), f.nameOf(raw, address));
-  }
+    const [target, name] = await Promise.all([resolve(raw, { address }), importName(raw, { address })]);
+    assert.equal(target, f.answer(raw, address));
+    assert.equal(name, f.nameOf(raw, address));
+  }));
   assert.deepEqual([f.calls.many, f.calls.one, f.calls.named], [1, 2, 2]);
+});
+
+test('REG-T3-WINDOW: unresolved rows in a shared partial batch use single-word resolution and retry', async () => {
+  const f = fixture({ words:4 });
+  let batches = 0;
+  const resolver = createPointerWindowResolver({ ...f.io, async resolveMany(request) {
+    if (++batches > 1) return f.io.resolveMany(request);
+    return { resolved:new Uint8Array(4), targets:new BigUint64Array(4), imports:[], complete:false, reasons:['pointer-chains-error'] };
+  } });
+  const address = f.start + 8n, raw = f.view.getBigUint64(8, true);
+  const lookup = () => resolver.resolve(raw, { address });
+  const name = () => resolver.importName(f.view.getBigUint64(24, true), { address:f.start + 24n });
+  const expected = [f.answer(raw, address), 'import_10028'];
+  assert.deepEqual(await Promise.all([lookup(), name()]), expected);
+  assert.deepEqual([batches, f.calls.one, f.calls.named], [1, 1, 1]);
+  assert.deepEqual(await Promise.all([lookup(), name()]), expected);
+  assert.deepEqual([batches, f.calls.one, f.calls.named], [2, 1, 1]);
+});
+
+test('REG-T3-WINDOW: a rejected window is evicted before another lookup', async () => {
+  const f = fixture({ words:4 });
+  let attempts = 0;
+  const resolver = createPointerWindowResolver({ ...f.io, async resolveMany(request) {
+    if (++attempts === 1) throw new Error('transient');
+    return f.io.resolveMany(request);
+  } });
+  const address = f.start + 8n, raw = f.view.getBigUint64(8, true);
+  for (let i=0; i<3; i++) assert.equal(await resolver.resolve(raw, { address }), f.answer(raw, address));
+  assert.deepEqual([attempts, f.calls.one], [2, 1]);
 });

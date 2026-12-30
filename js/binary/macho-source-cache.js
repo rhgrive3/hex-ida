@@ -1,5 +1,5 @@
 import { parseMachOSource as parseMachOSourceRaw } from './source-loaders.js';
-import { resolveMachOMetadataLimits, createMachOMetadataBudget, ensureMachOMetadataBudget } from './macho-budget.js';
+import { machOParseIncomplete, resolveMachOMetadataLimits, createMachOMetadataBudget, ensureMachOMetadataBudget } from './macho-budget.js';
 import { reissueMachOImageAuthority } from './macho-core.js';
 import { cloneChainedPointerMetadata } from './macho-dyld.js';
 import { fnv1a64 } from './fingerprint.js';
@@ -204,7 +204,7 @@ function cacheKey(options = {}, source = null) {
     strings,
     dyldCache: dyldCacheKey(options.dyldCache),
     sourceContent: sourceContentIdentity(source),
-    metadataLimits: resolveMachOMetadataLimits(options.metadataLimits || {}),
+    metadataLimits: resolveMachOMetadataLimits(options.metadataLimits || {}, options.pointersOnly),
     pointersOnly: options.pointersOnly === true,
     source: {
       maxReadLength: normalizeScalar(sourceOpts.maxReadLength),
@@ -216,6 +216,10 @@ function cacheKey(options = {}, source = null) {
       maxPageSize: normalizeScalar(ranges.maxPageSize),
       maxCachedBytes: normalizeScalar(ranges.maxCachedBytes),
       maxReads: normalizeScalar(ranges.maxReads),
+      // REG-T3-READ-RESERVE (tests/issue-2516-macho-slice-parse-reuse.mjs):
+      // a slice parsed with zero extra reads cannot satisfy an allowance
+      // of one or hide the validation failure for a negative limit.
+      maxSpeculativeReads: normalizeScalar(ranges.maxSpeculativeReads ?? 0),
       maxTotalBytes: normalizeScalar(ranges.maxTotalBytes),
     },
   });
@@ -230,7 +234,7 @@ function sourceCache(source) {
   return cache;
 }
 
-function waitForEntry(entry, signal, onProgress = null) {
+export function waitForMachOProducer(entry, signal, onProgress = null, project = value => value) {
   if (signal?.aborted) return Promise.reject(abortError(signal));
   // Track each waiter separately. A shared callback function may be used by
   // multiple consumers; removing one waiter must not detach the other.
@@ -268,7 +272,8 @@ function waitForEntry(entry, signal, onProgress = null) {
        idempotent. */
     if (signal?.aborted) { onAbort(); return; }
     entry.promise.then((value) => {
-      try { finish(resolve, cloneCachedArtifact(value)); }
+      if (done) return;
+      try { finish(resolve, project(value)); }
       catch (error) { finish(reject, error); }
     }, (error) => finish(reject, error));
   });
@@ -329,7 +334,10 @@ export function parseMachOSource(input, options = {}, prefix = null, rangeOption
     entry.promise = parseMachOSourceRaw(input, producerOptions, null, producerRanges)
       .then((image) => {
         entry.settled = true;
-        if (controller.signal.aborted || image?.metadata?.sourceStrings?.cancelled === true) entry.retire();
+        // REG-MACHO-RETRY (tests/issue-2516-macho-slice-parse-reuse.mjs):
+        // share a records:0 producer with its live waiters only. A later
+        // request must be able to retry incomplete work on the same source.
+        if (controller.signal.aborted || machOParseIncomplete(image)) entry.retire();
         return image;
       })
       .catch((error) => {
@@ -347,7 +355,7 @@ export function parseMachOSource(input, options = {}, prefix = null, rangeOption
     }
     cache.set(key, entry);
   }
-  return waitForEntry(entry, signal, options.strings?.onProgress ?? null);
+  return waitForMachOProducer(entry, signal, options.strings?.onProgress ?? null, cloneCachedArtifact);
 }
 
 export function clearMachOSourceCache(source) {

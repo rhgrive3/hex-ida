@@ -223,7 +223,7 @@ function createMockIndexedDB({ supportIndex = true, initialVersion = 0, prefillS
 // 1. js/backend.js — Worker crash identity guard, handler detach, respawn
 // ---------------------------------------------------------------------------
 
-test('backend: crashed worker detaches handlers, terminates, clears ref, and ignores stale worker errors', () => {
+test('backend: crashed worker detaches handlers, terminates, clears ref, and ignores stale worker errors', (t) => {
   const backend = new Backend();
   const fatals = [];
   backend.onFatal = (msg) => fatals.push(msg);
@@ -237,13 +237,21 @@ test('backend: crashed worker detaches handlers, terminates, clears ref, and ign
     terminate() { this.terminated += 1; },
   });
 
+  // REG-PORT-OWNER: only workers created by Backend are terminated.
+  const previous = globalThis.Worker;
+  t.after(() => {
+    backend.dispose();
+    if (previous === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previous;
+  });
+  globalThis.Worker = class { constructor() { return makeFakeWorker(); } };
   const w1 = makeFakeWorker();
-  const w2 = makeFakeWorker();
   backend.legacyWorker = w1;
   const staleHandler = w1.onerror;
 
   // Replace with newer worker before stale worker fires error
-  backend.legacyWorker = w2;
+  backend.legacyWorker = null;
+  const w2 = backend._worker('legacy');
   staleHandler({ message: 'stale crash' });
   assert.equal(w1.terminated, 0, 'stale worker error must not terminate anything');
   assert.equal(backend.legacyWorker, w2, 'stale worker error must not clear active worker');
@@ -259,8 +267,7 @@ test('backend: crashed worker detaches handlers, terminates, clears ref, and ign
   assert.equal(fatals.length, 1);
 
   // Platform worker crash behaves identically
-  const pw = makeFakeWorker();
-  backend.platformWorker = pw;
+  const pw = backend._worker('platform');
   pw.onmessageerror({ message: 'platform messageerror' });
   assert.equal(pw.terminated, 1);
   assert.equal(pw.onmessage, null);

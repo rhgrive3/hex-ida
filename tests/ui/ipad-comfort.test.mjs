@@ -978,3 +978,131 @@ test('REG-IPAD-SHEETS: focus returns inside the parent even if its parked field 
     }
   } finally { closeAllSheets(); dom.restore(); }
 });
+
+test('REG-RENAME-LEX: a multi-line note cannot be renamed or block a real rename', () => {
+  const names = new Map([['v1','score']]);
+  const input = ['int v1; /* start', 'v1 and score', '*/ v1 += p->v1 + data.v1;', 'puts("// v1"); // v1'];
+  const expected = ['int score; /* start', 'v1 and score', '*/ score += p->v1 + data.v1;', 'puts("// v1"); // v1'];
+  assert.equal(applyUserVarNames(input.join('\n'), names), expected.join('\n'));
+  const rows = input.map((text, row) => ({ text, row }));
+  const renamed = applyUserVarNames(rows, names);
+  assert.deepEqual(renamed, expected.map((text, row) => ({ text, row })));
+  assert.equal(renamed[1], rows[1]);
+  assert.deepEqual(applyUserVarNames(['/*', 'v1', '*/ return v1;'], names), ['/*', 'v1', '*/ return score;']);
+});
+
+test('REG-RENAME-LEX: multiline code still contains identifiers after // and disallows keyword aliases', async () => {
+  const { codeTextHasIdentifier, isPseudocodeVarName } = await import('../../js/ui/decompiler-provenance.js');
+  assert.equal(codeTextHasIdentifier('// comment\nreturn v1;', 'v1'), true);
+  assert.equal(codeTextHasIdentifier('/*\nv1\n*/', 'v1'), false);
+  for (const keyword of ['_Atomic', 'static_assert', 'delete']) {
+    assert.equal(isPseudocodeVarName(keyword), false);
+    assert.equal(isPseudocodeVarName(keyword + '_count'), true);
+  }
+});
+
+test('REG-RENAME-LEX: the mounted view ignores candidate names inside block comments', async () => {
+  const { codeElementHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  const dom = installFakeDom();
+  try {
+    const lines = ['int f(int v1)', '{', '/* note', 'score', '*/ return v1;', '}'].map((text, i) =>
+      ({ text, kind:i === 0 ? 'sig' : 'stmt', indent:0 }));
+    const view = createDecompilerProvenanceView({ value:{ lines, pseudocode:lines.map(line => line.text).join('\n') } });
+    try {
+      assert.equal(codeElementHasIdentifier(view.code, 'v1'), true);
+      assert.equal(codeElementHasIdentifier(view.code, 'score'), false);
+    } finally { view.destroy(); }
+  } finally { dom.restore(); }
+});
+
+test('REG-LEX-BINDINGS: only local uses change across scopes, selectors, Unicode and spliced comments', async () => {
+  const { codeTextHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  const untouched = ['v1::item; v1 ::item; obj::v1;', '[p v1:arg]; [p v1];', 'v1é; βv1; v1\u0301;', '// note\\', 'v1; // still a note'];
+  const input = [...untouched, '[p v1:v1]; [p set:v1 v1:v1]; return v1;'];
+  const expected = [...untouched, '[p v1:score]; [p set:score v1:score]; return score;'];
+  assert.deepEqual(applyUserVarNames(input, new Map([['v1','score']])), expected);
+  assert.equal(codeTextHasIdentifier(untouched.join('\n'), 'v1'), false);
+  assert.equal(codeTextHasIdentifier(input.join('\n'), 'v1'), true);
+});
+
+test('REG-LOGICAL-RENAME: qualifiers, multiline selectors and spliced literals keep original source spans', async () => {
+  const { codeTextHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  const unchanged = ['v1 /* c */ ::item;', 'v1 /*', 'comment */ ::item;', '[p', 'v1:arg];', 'puts("x\\', 'v1");'];
+  assert.equal(codeTextHasIdentifier(unchanged.join('\n'), 'v1'), false);
+  const input = [...unchanged, '[p', 'v1:v1];', 'return v1;'];
+  const expected = [...unchanged, '[p', 'v1:score];', 'return score;'];
+  assert.equal(codeTextHasIdentifier(input.join('\n'), 'v1'), true);
+  const names = new Map([['v1','score']]);
+  assert.equal(applyUserVarNames(input.join('\n'), names), expected.join('\n'));
+  const records = input.map((text, row) => ({text,row}));
+  const out = applyUserVarNames(records, names);
+  assert.deepEqual(out, expected.map((text,row) => ({text,row})));
+  assert.equal(out[0], records[0]);
+});
+
+test('REG-QUOTED-SELECTOR: quoted arguments keep selectors out of rename and clash detection', async () => {
+  const { codeTextHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  for (const arg of ['"literal"', "'x'", '"score"', '""']) {
+    for (const selector of ['v1','score']) {
+      const send = '[p ' + selector + ':' + arg + '];';
+      assert.equal(codeTextHasIdentifier(send, selector), false, send);
+      assert.equal(applyUserVarNames(send + ' v1;', new Map([['v1','score']])), send + ' score;');
+    }
+  }
+});
+
+test('REG-SPLIT-IDENT: v and 1 joined by a splice and a later v1 stay unchanged together', () => {
+  const rows = ['v\\','1;', 'return v1;'];
+  assert.deepEqual(applyUserVarNames(rows, new Map([['v1','score']])), rows);
+  const src = fs.readFileSync(new URL('../../js/ui/decompiler-provenance.js', import.meta.url), 'utf8');
+  const at = src.indexOf('split.has(from)');
+  assert.match(src.slice(at - 300, at), /REG-SPLIT-IDENT[^]*ipad-comfort\.test\.mjs[^]*v1/);
+});
+
+for (const direction of ['undo','redo','rejected redo']) test('REG-SAME-VAR: Save during '+direction+' records the committed name', async () => {
+  const {App} = await import('../../js/app.js');
+  const {NoteStore} = await import('../../js/names.js');
+  const {showVarRename} = await import('../../js/ui/product-base.js');
+  const dom = installFakeDom();
+  let sheet;
+  try {
+    const write = Promise.withResolvers();
+    let blocked = false,stored;
+    const notes = new NoteStore('same-variable',[],{enableSync:false,idb:{
+      async putDelta(_id,_kind,_key,value) {
+        if (blocked) await write.promise;
+        stored = value;
+        return {revision:1};
+      },
+    }});
+    const app = Object.assign(Object.create(App.prototype),{notes,_undoStack:[],_redoStack:[],_undoLimit:20,updateChrome() {}});
+    notes.setVarName(4096n,'a1','fixed');
+    await notes.flush();
+    app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'initial',after:'fixed'});
+    if (direction !== 'undo') assert.equal(await app.undoEdit(),true);
+    const before = stored;
+    blocked = true;
+    const result = direction === 'undo' ? app.undoEdit() : app.redoEdit();
+    await Promise.resolve();
+    sheet = showVarRename(app,4096n,'a1');
+    sheet.body.querySelector('input').value = 'latest';
+    sheet.body.querySelector('.strong').click();
+    const during = notes.varName(4096n,'a1');
+    blocked = false;
+    if (direction === 'rejected redo') write.reject(new Error('failed'));
+    else write.resolve();
+    assert.equal(await result,direction !== 'rejected redo');
+    await new Promise(resolve=>setImmediate(resolve));
+    await notes.flush();
+    assert.equal(during,before);
+    assert.equal(stored,'latest');
+    assert.equal(notes.varName(4096n,'a1'),'latest');
+    assert.equal(app.canRedoEdit(),false);
+    const committed = direction === 'redo' ? 'fixed' : 'initial';
+    assert.equal(app._undoStack.at(-1).before,committed);
+    assert.equal(app._undoStack.at(-1).after,'latest');
+    assert.equal(await app.undoEdit(),true);
+    assert.equal(stored,committed);
+    assert.equal(notes.varName(4096n,'a1'),committed);
+  } finally { sheet?.destroyChain(); dom.restore(); }
+});

@@ -6,7 +6,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { resolveCodeSymbolName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -2490,6 +2490,8 @@ export function createAppAnalysisQueryAdapter(app) {
     return {address,returnsValue,projectionIr,cxxEvidence};
   };
 
+  const codeSymbolName = (selectedName, target) => resolveCodeSymbolName(selectedName, target, app);
+
   const adapter = {
     async currentIdentity(options = {}) {
       if (options.signal?.aborted) {
@@ -3178,6 +3180,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence
         ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
       if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
+      const codeName = renamedIMP && objcMethod ? analysisName : codeSymbolName(selectedName, address);
       let analysisNotes = app?.notes;
       if (renamedIMP && objcMethod) {
         const remaining = new Map(names);
@@ -3198,9 +3201,15 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
-        name:renamedIMP && objcMethod ? analysisName : selectedName,
+        name:codeName,
         addr:address,
-        symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
+        // REG-MACHO-IMPORT-MARKER (tests/reg-macho-object-branch26.test.mjs):
+        // _score_at_ab_x is a symbolic import. Escaping its temporary token
+        // leaks a synthetic address and invalidates the relocation projection.
+        // REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // A rejected bogus@GLIBC_2.17 must resolve to sub_20000, never bogus().
+        symbolFor:(a)=>localProjection?.imports.get(a) ?? codeSymbolName(app?.symbols?.nameAt?.(a) ?? null, a),
+        primaryNameLimitForCalls:true,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(analysisNotes ? { notes:analysisNotes } : {}),
@@ -3217,7 +3226,7 @@ export function createAppAnalysisQueryAdapter(app) {
         signal:options.signal ?? null,
         // A slow JS-fallback decompile runs in a worker so the page stays
         // responsive; `symbols` is the table behind `symbolFor` above. The
-        // worker rebuilds symbolFor from that table alone, so a local
+        // worker rebuilds symbolFor from that table and notes, so a local
         // projection's import names (looked up first above) keep the call on
         // the main thread (REG-DECOMPILE-OFFTHREAD-LOCAL-IMPORTS).
         offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },
@@ -3270,7 +3279,7 @@ export function createAppAnalysisQueryAdapter(app) {
         if (addr == null) return null;
         try {
           const parsed = BigInt(addr);
-          return app?.symbols?.nameAt?.(parsed) ?? app?.symbols?.label?.(parsed) ?? null;
+          return codeSymbolName(app?.symbols?.nameAt?.(parsed) ?? app?.symbols?.label?.(parsed) ?? null, parsed);
         } catch {
           return null;
         }

@@ -287,8 +287,21 @@ HexStatus hex_bitfield_struct_scan(
       for (uint32_t r = 0u; r <= 18u; ++r) {
         regs[r] = empty_reg_track();
       }
+      // REG-PAC-LINK (test_auto_scan_edges_native.cpp): LDR X30,[X0,#8],
+      // BLRAA X9,X10, UBFX X3,X30 reads the link, so its offset is unknown.
+      regs[30] = empty_reg_track();
       continue;
     }
+
+    // REG-PAC-REGS (test_auto_scan_edges_native.cpp): LDR X1,[X0,#8];
+    // LDRAA X1,[X1,#8]; UBFX must not attribute bits to the first load.
+    if (hex::arm64::is_ldraa_ldrab_insn(w)) {
+      if ((w & 31) < 31) regs[w & 31] = empty_reg_track();
+      if ((w & 0x800u) && ((w >> 5) & 31) < 31) regs[(w >> 5) & 31] = empty_reg_track();
+      continue;
+    }
+    const uint32_t pac = hex::arm64::pauth_destination(w);
+    if (pac < 31) { regs[pac] = empty_reg_track(); continue; }
 
     // 1. Immediate-offset single load/store (LDR/STR/LDUR/STUR/LDRSB/LDRSH/LDRSW)
     const hex::arm64::MemOp mop = hex::arm64::decode_imm_mem(w);

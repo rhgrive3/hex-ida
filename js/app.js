@@ -37,7 +37,7 @@ import { autoIndices, scanOrderOps, symbolWindowEnds } from './analysis/auto-str
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
-import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
+import { artifactSourceGeneration, sourceObjectId, ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, typeBeforeEdit, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
@@ -56,7 +56,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, bindCheckpointSource, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -120,19 +120,86 @@ function isRawFile(info) {
   return info?.format === 'Raw binary' && info.raw?.id === 'raw' && !info.slices?.length && !info.truncated;
 }
 
+// REG-RESUME-PARTIAL / REG-LIVE-ARTIFACT: the metadata on the array
+// has the same meaning after a reload and during a same-slice retry.
+/** @param {Array<unknown> & {__hexAutoWasm?:boolean, complete?:boolean, truncated?:boolean}} index */
+function completedStringIndex(index) {
+  return Array.isArray(index) && index.__hexAutoWasm !== false &&
+    index.complete !== false && index.truncated !== true;
+}
+
+// REG-GOAL-INPUTS (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// rebuilding one string and zero calls after a patch cannot validate the
+// old ranking. Keep weak identity tokens until ranking runs on the new pair.
+const goalInputs = new WeakMap();
+function rememberGoalInputs(app) {
+  goalInputs.set(app, {
+    source:artifactSourceGeneration(app),
+    strings:sourceObjectId(app.stringIndex),
+    graph:sourceObjectId(app.program),
+  });
+}
+
 // REG-10218: a completed delta would skip the graph provider altogether.
 // A summary can outlive its index. Require proof from the graph stage itself
 // and never let a verified summary hide a loaded manual index.
-function stagedCacheForProgram(cache, program) {
+function stagedCacheForProgram(cache, program, app = null) {
   if (!cache) return cache;
   const graph = cache.stages?.callgraph;
-  if (graph?.completed === true && graph.autoWasm === true &&
-      (!program || program.__hexAutoWasm === true)) return cache;
-  return {
-    ...cache,
-    stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
-    goalCandidatesSummary: [],
-  };
+  const strings = app?.stringIndex;
+  // REG-LIVE-ARTIFACT (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // a live 4-call partial graph disproves a 99-call summary. A partial
+  // string replacement also invalidates goals, independently of the graph.
+  const matchesLiveGraph = !app || !program || (currentIndex(app, program, true) &&
+    (program.callCount == null || program.callCount === graph?.callCount) &&
+    (program.refCount == null || program.refCount === graph?.refCount));
+  const keepGraph = graph?.completed === true && graph.autoWasm === true && matchesLiveGraph &&
+    (!program || (program.__hexAutoWasm === true && !partialCallGraph(program)));
+  const keepStrings = strings == null || (completedStringIndex(strings) &&
+    currentIndex(app, strings) && strings.length === cache.stages?.strings?.count);
+  let keepGoals = true;
+  if (app && cache.stages?.goals?.completed) {
+    const ranked = goalInputs.get(app);
+    if (!ranked) rememberGoalInputs(app);
+    else keepGoals = ranked.source === artifactSourceGeneration(app) &&
+      ranked.strings === sourceObjectId(strings) && ranked.graph === sourceObjectId(program);
+  }
+  if (keepGraph && keepStrings && keepGoals) return cache;
+  const stages = { ...cache.stages, goals:{ completed:false } };
+  if (!keepGraph) stages.callgraph = { completed:false };
+  if (!keepStrings) stages.strings = { completed:false };
+  return { ...cache, stages, goalCandidatesSummary:[] };
+}
+
+// REG-LIVE-ARTIFACT: a different decoder or symbol generation can replace
+// an index on the same slice. Check producer stamps when present, preserving
+// compatibility with unstamped restored checkpoints.
+function currentIndex(app, index, graph = false) {
+  // REG-STAGE-SOURCE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // patches.version 0 → 1 invalidates both shortcuts and their dependent
+  // goals. Only the first source can accept unstamped legacy checkpoints.
+  if ((index.__hexSourceGeneration ?? 1) !== artifactSourceGeneration(app)) return false;
+  if (graph && ((index.gen != null && index.gen !== app.symbols?.gen) ||
+      hasStaleDiscoveryReason(index, app.symbols))) return false;
+  if (index.__hexEpoch == null && index.__hexArtifact == null) return true;
+  const identity = (app.backend?.binaryId ?? '') + '|slice:' + (app.store?.get?.('sliceIndex') ?? -1);
+  const arch = graph ? '|arch:' + (app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown') : '';
+  return index.__hexEpoch === app.backend?.gen && index.__hexArtifact === identity + arch;
+}
+
+function retryableGraphRead(program) {
+  const coverage = program.completeness;
+  // REG-STAGE-PARTIAL-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // "text:short-source" still needs a fresh read even with some usable edges.
+  return coverage?.backendIncomplete === true || noProgramRegionsRead(program) || (Array.isArray(coverage?.reasons) &&
+    coverage.reasons.some(reason => /(?:^|:)program-scan-(?:failed|cancelled)$/.test(reason)));
+}
+
+function partialCallGraph(program) {
+  const graph = program.graphCompleteness;
+  return retryableGraphRead(program) || program.completeness?.complete === false || program.statsComplete === false
+    || graph?.callsComplete === false || graph?.refsComplete === false
+    || Boolean(program.callsCapped || program.refsCapped);
 }
 
 // REG-RELOAD-STAGES (tests/reload-resume.test.mjs): the edit record outlives an
@@ -146,8 +213,10 @@ function provenStagedCache(cache, app) {
     && cache.analysisIdentity === app.analysisResume?.analysisIdentity;
   const kept = {
     names:restored && !!app.symbols?.functionCount,
-    strings:restored && Array.isArray(app.stringIndex),
-    callgraph:restored && !!app.program,
+    // REG-RESUME-PARTIAL (tests/reload-resume.test.mjs): a partial string
+    // or capped graph checkpoint cannot back an older "done" stage or its goals.
+    strings:restored && completedStringIndex(app.stringIndex),
+    callgraph:restored && !!app.program && !partialCallGraph(app.program),
   };
   if (kept.names && kept.strings && kept.callgraph) return cache;
   const stages = { ...cache.stages, goals:{ completed:false } };
@@ -347,6 +416,67 @@ export async function ensureRecognitionState(app, options = {}) {
 }
 
 
+// REG-IDB-HISTORY (tests/a3-type-var-edit-undo.test.mjs): when writing
+// "delete" rejects, leave "fixed" on Undo and never publish Redo. Other
+// edits and synchronous note stores keep their boolean return contract.
+function replayHistory(app, direction, restoreEntry = null) {
+  const undo = direction === 'undo';
+  const from = undo ? app._undoStack : app._redoStack;
+  const to = undo ? app._redoStack : app._undoStack;
+  if (!restoreEntry && !from.length) return false;
+  const entry = restoreEntry ?? from[from.length - 1];
+  const replay = {entry, notes:app.notes, branched:false, cancelled:false, queued:[], done:null};
+  const finish = ok => {
+    // REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs): a new
+    // comment above a pending variable Undo stays on Undo. Move only the
+    // committed variable entry, and never repopulate a cleared session.
+    if (restoreEntry) return ok && !replay.cancelled;
+    const index = from.lastIndexOf(entry);
+    // REG-REDO-BRANCH (tests/a3-type-var-edit-undo.test.mjs): after a
+    // comment clears Redo, only a successful pending write belongs on Undo.
+    if (replay.cancelled || (undo ? app._undoStack : app._redoStack) !== from) return false;
+    if (index < 0 && (undo || !replay.branched)) return false;
+    // REG-BULK-HISTORY (tests/a3-type-var-edit-undo.test.mjs): the
+    // history picker needs an unsuccessful Undo to leave its row in place.
+    if (!ok && (undo || entry.type === 'var')) return false;
+    if (index >= 0) from.splice(index, 1);
+    if (!ok) return false;
+    if (!undo) {
+      entry._seq = app.nextEditSeq();
+      entry._ts = Date.now(); // clock-ok: undo/redo timestamp fallback for UI ordering; not an analysis result
+      entry._typeTxRevisionAtRecord = app.v6?.typeTx?.revision ?? null;
+    }
+    to.push(entry);
+    if (to.length > app._undoLimit) to.splice(0, to.length - app._undoLimit);
+    app._notifyUndoStateChanged();
+    return true;
+  };
+  app._applyingUndo = true;
+  try {
+    const result = app._applyUndoEntry(entry, direction);
+    if (!(result instanceof Promise)) return finish(result);
+    app._historyPending = replay;
+    replay.done = result.then(finish).finally(() => {
+      if (app._historyPending === replay) app._historyPending = null;
+    }).then(ok => {
+      // REG-SAME-VAR (tests/a3-type-var-edit-undo.test.mjs): direct
+      // edits queued behind Undo of fixed → delete start at delete only
+      // if the write committed. Record them in submission order.
+      if (!replay.cancelled && replay.notes === app.notes && replay.queued.length) {
+        let before = ok ? (undo ? entry.before : entry.after) : replay.queued[0].before;
+        for (const edit of replay.queued) {
+          if (edit.after !== before) app.recordUndo({...edit, before});
+          before = edit.after;
+        }
+      }
+      return ok;
+    });
+    return replay.done;
+  } finally {
+    app._applyingUndo = false;
+  }
+}
+
 // One display line contains several independently addressable words in hex.
 // Preserve BigInt identities all the way through the localized counters.
 function displayLineCount(app, total) {
@@ -463,6 +593,7 @@ export class App {
     this._redoStack = [];
     this._undoLimit = 20;
     this._applyingUndo = false;
+    this._historyPending = null;
     this._editHistorySeq = 0;
     this.bookmarks = new BookmarkStore({
       onChange: () => {
@@ -597,7 +728,8 @@ export class App {
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
-      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
+      onVariableBoundaryNotice: ({ direction, address, cause, status }) => toast(cause ? pick(`${direction === 'forward' ? '次' : '前'}の命令を読み込めませんでした（0x${address.toString(16)}、${status}）。`, `Could not read the ${direction === 'forward' ? 'next' : 'previous'} instruction at 0x${address.toString(16)} (${status})`)
+        : pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.slotCommentsFor = (start, end) => this._listingSlotComments(start, end);
@@ -1947,7 +2079,7 @@ export class App {
     const primary=this.codeRegion()||regions[0];
     if (this.programKey === key) {
       if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
-          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && this.program.gen === this.symbols.gen && !retryableGraphRead(this.program)
           && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
       const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
       if (scan) {
@@ -3058,9 +3190,12 @@ export class App {
     };
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
     const cachedStagedAnalysis = stagedCacheForProgram(
-      this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
-        ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.() ?? null,
-      this.program,
+      // REG-INDEX-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // after restoring names and finishing strings, retry only the failed
+      // graph. detach() clears the live stages on file and slice changes.
+      this.v6Workbench?.exportStagedAutoAnalysisCache?.()
+        ?? this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis ?? null,
+      this.program, this,
     );
     const recentBytesCache = new Map();
     const cacheFunctionBytes = (vaBig, bytes) => {
@@ -3423,7 +3558,11 @@ export class App {
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
         const reportStringsProgress = scanProgress(signal, onProgress);
         let strings = (this.stringIndex?.__hexAutoWasm === false
-          || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
+          || (this.stringIndex && !currentIndex(this, this.stringIndex))
+          // REG-STAGE-PARTIAL-RETRY: the cursor can end after just 32 bytes.
+          // Ask the producer to retry that gap, but retain local budget stops.
+          || (this.stringIndex?.complete === false && (this.stringIndex.canContinue !== false
+            || this.stringIndex.backendIncomplete === true)))
           ? null
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
@@ -3478,10 +3617,10 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
-        // The installed browser producer returns a retryable placeholder
-        // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
-          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
+        // REG-LIVE-ARTIFACT: one of two regions failed. Keep the partial
+        // observations visible but let the shared producer retry the read.
+        let program = this.program?.__hexAutoWasm === true && !retryableGraphRead(this.program)
+          && currentIndex(this, this.program, true) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
@@ -3505,10 +3644,7 @@ export class App {
         this.viewer?.invalidate?.();
         try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
-        const graph = program.graphCompleteness;
-        const partial = program.completeness?.complete === false || program.statsComplete === false
-          || graph?.callsComplete === false || graph?.refsComplete === false
-          || Boolean(program.callsCapped || program.refsCapped);
+        const partial = partialCallGraph(program);
         return { functionCount, callCount, refCount, partial, autoWasm:program.__hexAutoWasm === true };
       },
       rankGoalCandidates: async ({ signal } = {}) => {
@@ -3524,6 +3660,7 @@ export class App {
           goal: item?.category || item?.goal || null,
         })).filter((c) => Boolean(c.vaHex));
         if (!isCurrent() || signal?.aborted) return null;
+        rememberGoalInputs(this);
         this.stagedGoalCandidates = candidates;
         try { this.store?.set?.({ goalCandidates: candidates }); } catch { recordFallback('app:catch_L2791'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2792'); /* non-fatal */ }
@@ -3785,9 +3922,23 @@ export class App {
     }
   }
 
+  // REG-SAME-VAR (tests/ui/ipad-comfort.test.mjs): Save on 4096:a1
+  // must wait for Undo of fixed → initial, without blocking 4096:a2.
+  pendingVarReplay(addr, varKey) {
+    const replay = this._historyPending;
+    return replay?.notes === this.notes && replay?.entry?.type === 'var' &&
+      replay.entry.varKey === varKey && BigInt(replay.entry.addr) === BigInt(addr) ? replay.done : null;
+  }
+
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
     if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'patch-toggle' && entry.type !== 'var') return false;
+    // REG-SAME-VAR: the note store defers 4096:a1 until its pending
+    // replay settles. Keep its history entry in the same order.
+    if (entry.type === 'var' && this.pendingVarReplay(entry.addr, entry.varKey)) {
+      this._historyPending.queued.push(entry);
+      return true;
+    }
     const stamped = entry._seq != null ? entry : { ...entry, _seq: this.nextEditSeq() };
     stamped._ts = Date.now();
     stamped._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
@@ -3795,6 +3946,10 @@ export class App {
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
+    // REG-REDO-BRANCH / REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs):
+    // a new comment clears Redo even if a pending variable write rejects.
+    // The receipt retains its own entry independently of the stack.
+    if (this._historyPending) this._historyPending.branched = true;
     this._redoStack.length = 0;
     if (this.v6?.typeTx?.redoStack) {
       this.v6.typeTx.redoStack.length = 0;
@@ -3828,14 +3983,22 @@ export class App {
       try { funcAddr = BigInt(entry.addr); } catch { return false; }
       if (!entry.varKey) return false;
       const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
-      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setVarName(funcAddr, entry.varKey, value);
-      /** @type {any} */ (this)._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
-      this.updateChrome?.();
-      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-        document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
-      }
-      toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
-      return true;
+      // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): never
+      // announce Undo of "fixed" when restoring "delete" failed to save.
+      const notes = this.notes;
+      if (!notes || notes === EMPTY_NOTES) return false;
+      const saved = notes.setVarName(funcAddr, entry.varKey, value, { fromHistory:true });
+      const publish = ok => {
+        if (ok === false || notes !== this.notes) return false;
+        /** @type {any} */ (this)._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
+        this.updateChrome?.();
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
+        }
+        toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
+        return true;
+      };
+      return saved instanceof Promise ? saved.then(publish) : publish(saved);
     }
     if (entry.type === 'comment') {
       let addr;
@@ -3947,6 +4110,8 @@ export class App {
   }
 
   clearUndoHistory() {
+    if (this._historyPending) this._historyPending.cancelled = true;
+    this._historyPending = null;
     this._undoStack.length = 0;
     this._redoStack.length = 0;
     this.v6?.typeTx?.clear?.();
@@ -3954,7 +4119,15 @@ export class App {
     this._notifyUndoStateChanged();
   }
 
+  // Compensate a failed range without moving or restamping its entries.
+  // Reuse the pending-write guard for variable edits during compensation.
+  _restoreUndoEntry(entry) {
+    if (this._historyPending) return false;
+    return replayHistory(this, 'redo', entry);
+  }
+
   undoEdit() {
+    if (this._historyPending) return false;
     if (!this._applyingTypeTx && this._shouldUseTypeUndo()) {
       this._applyingTypeTx = true;
       try {
@@ -3963,26 +4136,11 @@ export class App {
         this._applyingTypeTx = false;
       }
     }
-    if (!this._undoStack.length) return false;
-    const entry = this._undoStack.at(-1);
-    this._applyingUndo = true;
-    try {
-      const ok = this._applyUndoEntry(entry, 'undo');
-      if (ok) {
-        this._undoStack.pop();
-        this._redoStack.push(entry);
-        if (this._redoStack.length > this._undoLimit) {
-          this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
-        }
-        this._notifyUndoStateChanged();
-      }
-      return ok;
-    } finally {
-      this._applyingUndo = false;
-    }
+    return replayHistory(this, 'undo');
   }
 
   redoEdit() {
+    if (this._historyPending) return false;
     if (!this._applyingTypeTx && this._shouldUseTypeRedo()) {
       this._applyingTypeTx = true;
       try {
@@ -3991,25 +4149,7 @@ export class App {
         this._applyingTypeTx = false;
       }
     }
-    if (!this._redoStack.length) return false;
-    const entry = this._redoStack.pop();
-    this._applyingUndo = true;
-    try {
-      const ok = this._applyUndoEntry(entry, 'redo');
-      if (ok) {
-        entry._seq = this.nextEditSeq();
-        entry._ts = Date.now(); // clock-ok: undo/redo timestamp fallback for UI ordering; not an analysis result
-        entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
-        this._undoStack.push(entry);
-        if (this._undoStack.length > this._undoLimit) {
-          this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
-        }
-        this._notifyUndoStateChanged();
-      }
-      return ok;
-    } finally {
-      this._applyingUndo = false;
-    }
+    return replayHistory(this, 'redo');
   }
 
   /* ── 軽量デルタセッション永続化 ───────────────────────────── */
@@ -4169,7 +4309,7 @@ export class App {
       || this.router?.currentPath
       || (typeof window !== 'undefined' && window.location?.hash ? window.location.hash.replace(/^#/, '') : null)
       || null;
-    const staged = this.v6?.exportStagedAutoAnalysisCache?.() ?? null;
+    const staged = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.() ?? null, this.program, this);
     const resume = {
       lastAddress: currentAddress,
       lastFunction: currentFn,
@@ -4240,7 +4380,9 @@ export class App {
         this.bookmarks.restore(Array.isArray(delta.bookmarks) ? delta.bookmarks : []);
       }
 
-      if (this.patches?.clear) {
+      // REG-PATCH-RESTORE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // skip empty → empty restores, avoiding an unnecessary clear event.
+      if (this.patches?.clear && (this.patches.totalSize !== 0 || delta.patches?.length)) {
         this.patches.clear();
         for (const entry of delta.patches || []) {
           if (entry?.offset == null) continue;
@@ -4272,7 +4414,15 @@ export class App {
         const nextEntries = (notes && notes !== EMPTY_NOTES)
           ? notes.nameEntries()
           : Object.entries(delta.names || {}).map(([k, v]) => ({ addr: k, name: v }));
-        this._applySymbolRenames(nextEntries, { replace: true });
+        // REG-RESTORE-ALIASES (tests/ux-review-51-staged-auto-analysis.test.mjs):
+        // replacing {} with {} or 4096 → original with the same alias
+        // increments symbols.gen and invalidates a restored ProgramIndex.
+        const current = this.symbols.renames;
+        const aliases = new Map(nextEntries.map(({addr,name}) => [String(addr), name]));
+        if (!(current instanceof Map) || current.size !== aliases.size ||
+            [...aliases].some(([addr,name]) => current.get(addr) !== name)) {
+          this._applySymbolRenames(nextEntries, { replace: true });
+        }
         this.viewer?.setSymbols?.(this.symbols);
         this.syncSymbolsStore();
       }
@@ -4280,7 +4430,15 @@ export class App {
       if (resume.lastGoal?.text) {
         this.lastGoal = { text: resume.lastGoal.text };
       }
-      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program);
+      // REG-PATCH-RESTORE: only bind restored goals after the delta's
+      // bytes are known. A changed byte invalidates both old indexes.
+      const restoring = mergeExisting && this._analysisRestore?.restored === true;
+      if (restoring) {
+        bindCheckpointSource(this, this.stringIndex);
+        bindCheckpointSource(this, this.program);
+        goalInputs.delete(this);
+      }
+      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program, restoring ? this : null);
       // A manual index invalidates prior completions even for imports without
       // a summary. An incomplete import alone cannot invalidate a live WASM graph.
       const invalidateGraph = Boolean(this.program && this.program.__hexAutoWasm !== true);
@@ -4288,7 +4446,7 @@ export class App {
         // An explicit import can arrive after analysis. Keep verified live
         // results together instead of replacing only the candidate list.
         if (!mergeExisting && !invalidateGraph && !staged.stages?.goals?.completed) {
-          const live = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.(), this.program);
+          const live = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.(), this.program, this);
           if (live?.stages?.goals?.completed) {
             staged = {
               ...staged,
@@ -4508,9 +4666,13 @@ export class App {
       const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
       const stagedAutoAnalysis = stagedCacheForProgram(
         opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
-      const record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
+      let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
+      if (opened && this._analysisRestore.restored) {
+        const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
+        if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
+      }
       const restoreInfo = {
         deltaKey,
         savedCount: record.savedCount,

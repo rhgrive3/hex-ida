@@ -6,6 +6,7 @@
  * stubs across ARM64, x86-64/x86, and generic size-based fallback.
  */
 
+import { isRet as isArm64Ret } from './arm64-insn-bits.js';
 import { toU8, readU32LE } from './common/scanner-input.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 
@@ -96,16 +97,6 @@ function makeResult(kind, size) {
 // ---------------------------------------------------------------------------
 // ARM64 bit-level helpers (all 32-bit bitwise ops normalized via `>>> 0`)
 // ---------------------------------------------------------------------------
-
-function isArm64Ret(w) {
-  w = w >>> 0;
-  return (
-    w === 0xd65f03c0
-    || ((w & 0xfffffc1f) >>> 0) === 0xd65f0000
-    || w === 0xd65f0bff
-    || w === 0xd65f0fff
-  );
-}
 
 function isArm64TailJump(w) {
   w = w >>> 0;
