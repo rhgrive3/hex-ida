@@ -319,3 +319,38 @@ test('#10241 ASCII filters preserve escaped pipes, classes and mixed language gr
     assert.equal(hasMandatoryNonAscii(source), false, source);
   }
 });
+
+test('REG-PIN-TOTAL: an aborted accessor batch never starts another backend read', async () => {
+  const controller = new AbortController();
+  const reads = [];
+  const candidates = [0x1000n, 0x2000n].map(addr => ({ addr, offset: 8, size: 4 }));
+  await assert.rejects(verifyFieldAccessesBatch(candidates, {
+    signal: controller.signal,
+    readBytes: async addr => {
+      reads.push(addr);
+      controller.abort('total-budget-exceeded');
+      return arm64Bytes([0xb9400800, 0xd65f03c0]);
+    },
+  }), { name: 'AbortError' });
+  assert.deepEqual(reads, [0x1000n]);
+});
+
+test('REG-PIN-BACKEND: abort during a null read prevents fallback analysis, even for tail thunks', async () => {
+  for (const result of [null, arm64Bytes([0x14000004])]) {
+    const controller = new AbortController();
+    let reads = 0, analyses = 0, received;
+    await assert.rejects(verifyFieldAccessesBatch([{ addr: 0x1000n, offset: 8, size: 4 }], {
+      signal: controller.signal,
+      readBytes: async (_addr, _len, opts) => {
+        ++reads;
+        received = opts?.signal;
+        controller.abort('cancel');
+        return result;
+      },
+      analyze: async () => { ++analyses; return null; },
+    }), { name: 'AbortError' });
+    assert.equal(reads, 1);
+    assert.equal(analyses, 0);
+    assert.equal(received, controller.signal);
+  }
+});

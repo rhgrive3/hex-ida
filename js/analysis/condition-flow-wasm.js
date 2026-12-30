@@ -72,7 +72,12 @@ function scan(rows, length, code, keys, span, base, slots) {
   return requireAutoBatch('auto_tiny.flow', 'hex_auto_tiny', packet.length, (run, buffer, ptr) => {
     new Uint8Array(buffer, ptr, packet.length).set(packet);
     if (run(ptr, packet.length, n, keys.length/3, span, base, pass)) return null;
-    return new Uint32Array(buffer, ptr + index*4, 4*n).slice();
+    const status = new Uint32Array(buffer, ptr, 1)[0];
+    return {
+      revised: Boolean(status & 0x40000000),
+      output: new Uint32Array(buffer, ptr + index*4, 4*n).slice(),
+      probeLimit: Boolean(status >>> 31),
+    };
   });
 }
 
@@ -81,6 +86,22 @@ function scan(rows, length, code, keys, span, base, slots) {
 // native return summaries before resolving any caller. No live scratch at yields.
 export function* conditionFlowSteps(functions, code, base, arch, sections = null, rtti = null) {
   const result = new Map();
+  // REG-FLOW-LIMIT (tests/wasm-rtti-xref-pipeline.test.mjs): even a
+  // scan with no winning caller must distinguish omitted evidence from a miss.
+  const reasons = new Set(), warnings = new Map();
+  const incomplete = (reason, start = null) => {
+    // REG-FLOW-WARNING (wasm-rtti-xref-pipeline.test.mjs): a failed
+    // 65th probe may leave no scored group. Keep its caller separately.
+    if (start != null) {
+      warnings.set(start, reason);
+      Object.assign(result, { warnings });
+    }
+    if (!reasons.has(reason)) {
+      reasons.add(reason);
+      Object.assign(result, { partial: true, undecided: reason, reasons: [...reasons] });
+    }
+    return result;
+  };
   if (!['arm64', 'arm64e', 'aarch64'].includes(String(arch).trim().toLowerCase()) ||
       !(code instanceof Uint8Array) || code.length > 0xffffffff || typeof base !== 'bigint' || (base & 3n)) return result;
   const keys = [], candidates = [];
@@ -105,30 +126,52 @@ export function* conditionFlowSteps(functions, code, base, arch, sections = null
         const { start, end } = row;
         // Ambiguous extents would give two different summaries for a BL.
         if (typeof start !== 'bigint' || typeof end !== 'bigint' ||
-            (previous != null && start < previous) || end <= start) return result;
+            (previous != null && start < previous) || end <= start) return incomplete('invalid-function-ranges');
         previous = end;
         if (start < base || end > hi || ((start | end) & 3n)) continue;
         const size = Number(end - start);
-        if (size > MAX_BODY) continue;
+        // REG-FLOW-WARNING: a valid 28-byte check padded to 4100 bytes
+        // exceeds native scratch. Report the omission without scoring it.
+        if (size > MAX_BODY) { incomplete('body-size-limit', start); continue; }
         rows.push({ start, offset: Number(start - base), size });
         length += size;
       }
       if (rows.length) {
-        const output = scan(rows, length, code, pass ? keys : [], span, base, slots);
+        const { output, probeLimit, revised } = scan(rows, length, code, pass ? keys : [], span, base, slots);
+        // REG-FLOW-PROTOCOL (wasm-rtti-xref-pipeline.test.mjs): a pre-train
+        // pass 7 returns success but header 0. Its tied detail can be empty.
+        if (!pass && !revised) incomplete('legacy-condition-flow');
+        if (probeLimit) incomplete('vtable-probe-limit');
         for (let j = 0; j < rows.length; j++) {
           const flags = output[4*j + 2], detail = output[4*j + 3];
           if (!pass) {
-            if (flags & 5) keys.push(rows[j].offset, flags, detail);
-            if (flags & 32) needsSlots = true;
-            if (flags & 2) candidates.push(rows[j]);
-            if (keys.length > MAX_KEYS * 3 || candidates.length > MAX_KEYS) return result;
-          } else if (flags) {
-            const depth = (detail >>> 2) & 7, indirect = detail >>> 12;
+            if (flags & 64) incomplete('guarded-site-limit', rows[j].start);
+            // Predicate summaries must cover all batches before a polarity
+            // can be inferred. Never resolve against a truncated key set.
+            if (flags & 5) {
+              if (keys.length >= MAX_KEYS * 3) return incomplete('predicate-key-limit');
+              keys.push(rows[j].offset, flags, detail);
+            }
+            if (flags & 32) {
+              needsSlots = true;
+              rows[j].virtual = true;
+            }
+            if (flags & 2) {
+              if (candidates.length >= MAX_KEYS) incomplete('candidate-limit', rows[j].start);
+              else candidates.push(rows[j]);
+            }
+          } else {
+            // REG-FLOW-PROBE: bit 31 is a failed lookup, never 524288
+            // extra calls. Preserve the warning even if no group survived.
+            const undecided = detail >>> 31 ? 'vtable-probe-limit' : slotLimit && rows[j].virtual ? 'vtable-row-limit' : null;
+            if (undecided) incomplete(undecided, rows[j].start);
+            if (!flags) continue;
+            const depth = (detail >>> 2) & 7, indirect = (detail >>> 12) & 2047;
             result.set(rows[j].start, {
               kind: 'condition-check', predicates: flags >>> 16, sites: flags & 65535,
-              ...((detail & 3) ? { callWhen: (detail & 3) === 1 ? 'equal' : 'unequal' } : {}),
+              ...(!undecided && (detail & 3) ? { callWhen: (detail & 3) === 1 ? 'equal' : 'unequal' } : {}),
               ...(depth > 1 ? { depth } : {}),
-              ...(!indirect ? {} : slotLimit ? { indirect, virtualSites: null, undecided: 'vtable-row-limit' }
+              ...(!indirect ? {} : undecided ? { indirect, virtualSites: null, partial: true, undecided }
                 : { indirect, virtualSites: (detail >>> 5) & 127 }),
             });
           }

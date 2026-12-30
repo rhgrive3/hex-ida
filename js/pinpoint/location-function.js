@@ -272,6 +272,9 @@ export async function pinpointLocation(opts) {
     const range = program ? program.functionRange(cand.addr) : null;
     let model = null;
     try { model = await o.analyze(cand.addr, range ? range.end : null); } catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
+    // REG-PIN-PUBLISH (pinpoint-check-allowance.test.mjs): a location
+    // analyzer can cancel and still return instructions. Do not count them.
+    if (cancelled()) break;
     if (!model) continue;
     checked++;
 
@@ -1020,13 +1023,22 @@ export async function pinpointFunction(opts) {
         progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
         charge(o);
         const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+        // REG-PIN-PUBLISH (pinpoint-check-allowance.test.mjs): a
+        // verification that crosses the deadline before resuming must
+        // publish neither its proof records nor a checked function.
+        const draft = { ...c, evidence: c.evidence.slice(), verifications: c.verifications.slice() };
+        try {
+          await verifyFunctionCandidate(draft, goal, o);
+          if (cancelled()) { aborted = true; break; }
+          Object.assign(c, draft);
+        } catch (err) {
           if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
           if (isCancellationError(err)) {
             aborted = true;
             diagnostics.push({ phase, key: c.key, cancelled: true, message: String(err?.message || err) });
             break;
           }
+          if (cancelled()) { aborted = true; break; }
           diagnostics.push({ phase, key: c.key, message: String(err?.message || err) });
         }
         if (c.evidence.length !== beforeLen) dirty.push(c);
@@ -1244,6 +1256,10 @@ async function verifyShapes(list, o, progress, cancelled) {
       let model = null;
       try { model = await o.analyze(start, range.end != null ? range.end : null); }
       catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
+      // REG-PIN-SHAPE-CANCEL (pinpoint-precision-tempo.test.mjs):
+      // cancellation while returning a valid +0x20 decrement leaves zero
+      // proofs. A completed analysis of the same instructions yields one.
+      if (cancelled()) return;
       if (!model) continue;
       const native = o.autoWasm ? autoChangeAt(model, start, e.offset, o.textAt) : null;
       const purpose = native ? native.purpose : describePurpose({
@@ -2001,7 +2017,7 @@ async function verifyFunctionCandidate(c, goal, o) {
   const program = o.program;
   const range = program ? program.functionRange(c.addr) : null;
   const model = await o.analyze(c.addr, range ? range.end : null);
-  if (!model) return;
+  if (!model || o.isCancelled?.()) return;
   c.instructions = (model.instructions || []).length;
 
   const field = o.field || null;
