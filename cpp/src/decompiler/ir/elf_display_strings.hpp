@@ -59,7 +59,8 @@ class ElfDisplayStrings {
 
   // The raw AST requires an independent literal start. A referenced
   // address in a line note may also name a linker-merged suffix.
-  hex::StringView at(uint64_t addr, bool for_notes = false, hex::StringView use = {}) {
+  hex::StringView at(uint64_t addr, bool for_notes = false, hex::StringView use = {},
+                     bool printf_operand = false) {
     if (!valid_ || !addr || ++checks_ > (for_notes ? max_notes : 64u)) return {};
     for (uint64_t i = 1; i < sc_; ++i) {
       const uint64_t s = sh_ + 64u * i;
@@ -83,7 +84,7 @@ class ElfDisplayStrings {
       for (uint64_t j = 0; j < limit; ++j) {
         const uint8_t c = bytes[j];
         if (!c) {
-          if (!word || (!for_notes && j < 4u)) return {};
+          if (!word || (!for_notes && j < (printf_operand ? 2u : 4u))) return {};
           if (j == 1u && (!single_char_argument(use) || !single_char_storage(s, bytes, limit))) return {};
           if (!immutable(s, addr, addr + j + 1u, start)) return {};
           // AST operands are resolved independently. Note candidates
