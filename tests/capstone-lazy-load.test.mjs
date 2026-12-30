@@ -208,3 +208,33 @@ test('REG-CAPSTONE-REGION-RETRY: switching regions in hex view after a failed pr
   assert.equal(app.probes, 2);
   assert.equal(requested, true, 'the viewer must receive a disassemblable region before setMode');
 }));
+
+test('REG-OPEN-PARTICIPANT: late request cancellation restores committed bytes and epoch', async () => {
+  const worker = bootWorker();
+  await openFile(worker);
+  const staged = await worker.request('open', { file:new Blob(['abandoned']), epoch:2, transactional:true });
+  assert.equal(staged.t, 'ok');
+  await worker.request('cancel', { epoch:2, requestId:staged.id + 10 });
+  assert.equal((await worker.request('chunk', { epoch:2, regionId:'raw', chunk:0 })).t, 'ok');
+  await worker.request('cancel', { epoch:2, requestId:staged.id });
+  await worker.request('cancel', { epoch:2, openOutcome:'commit' });
+  const restored = await worker.request('chunk', { regionId:'raw', chunk:0 });
+  assert.equal(restored.t, 'ok');
+  assert.equal(new TextDecoder().decode(restored.result.bytes), 'plain bytes, not an executable');
+});
+
+test('REG-DECODE-DIAGNOSTIC: failed legacy decoder startup preserves the cause and releases its handle', async () => {
+  const freed = [];
+  const worker = bootWorker({ globals:{ MCapstone:async () => ({
+    _malloc:() => 8, _free:p => freed.push(p), getValue:() => 1,
+    ccall(name) {
+      if (name === 'cs_option') throw new Error('invalid decoder option');
+      return 0;
+    },
+  }) } });
+  await openFile(worker);
+  const result = await worker.request('probe');
+  assert.equal(result.t, 'err');
+  assert.match(result.error, /invalid decoder option/);
+  assert.deepEqual(freed, [8]);
+});

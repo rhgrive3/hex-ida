@@ -351,3 +351,211 @@ test('an error terminating the decoder does not block cancellation of its jobs o
   assert.equal(b._disasmWorker, null);
   assert.equal(getEventListeners(signal, 'abort').length, 0);
 });
+
+const fatHeader = () => new Blob([Uint8Array.of(0xca, 0xfe, 0xba, 0xbe)]);
+const outcomes = (port, epoch) => port.sent.filter(m => m.epoch === epoch && m.openOutcome).map(m => m.openOutcome);
+
+for (const staged of [true, false]) {
+  test(`REG-OPEN-PARTICIPANT: CAFEBABE with ${staged ? 'completed' : 'pending'} legacy parse commits only platform`, async t => {
+    const { b, legacy, platform } = fixture(t);
+    const open = b.open(fatHeader());
+    await tick();
+    const parse = legacy.sent.find(m => m.t === 'open');
+    assert.equal(parse.transactional, true);
+    if (staged) legacy.reply(parse, { slices: [] });
+    platform.reply(platform.sent.find(m => m.t === 'open'), { formatId:'class', capability:{ architecture:'jvm' } });
+    await open;
+    assert.deepEqual(outcomes(legacy, parse.epoch), ['rollback']);
+    assert.deepEqual(outcomes(platform, parse.epoch), ['commit']);
+    assert.equal(b.pending.size, 0);
+  });
+}
+
+for (const stage of ['open', 'setRegions', 'success']) {
+  test(`REG-BRIDGE-INIT: ARM64 bridge ${stage} reports its outcome independently`, async t => {
+    const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+    const key = 'backend:arm64-bridge-init';
+    const before = getFallbackCount(key);
+    const { b, legacy, platform } = fixture(t);
+    const opening = b.open({ size:8 });
+    platform.reply(platform.sent.find(m => m.t === 'open'), {
+      formatId:'elf', capability:{ architecture:'arm64' }, warnings:['existing'],
+    });
+    await tick();
+    const parse = legacy.sent.find(m => m.t === 'open');
+    if (stage === 'open') legacy.fail(parse, 'bad bridge header');
+    else {
+      legacy.reply(parse, {});
+      await tick();
+      const regions = legacy.sent.find(m => m.t === 'setRegions');
+      if (stage === 'success') legacy.reply(regions, { ok:true });
+      else legacy.fail(regions, 'truncated region list');
+    }
+    const result = await opening;
+    assert.equal(result.formatId, 'elf');
+    assert.equal(b.arm64Bridge, stage === 'success');
+    assert.equal(getFallbackCount(key) - before, stage === 'success' ? 0 : 1);
+    assert.deepEqual(outcomes(platform, parse.epoch), ['commit']);
+    assert.deepEqual(outcomes(legacy, parse.epoch), [stage === 'success' ? 'commit' : 'rollback']);
+    assert.equal(result.warnings[0], 'existing');
+    if (stage !== 'success') assert.match(result.warnings[1], /ARM64.*(bad bridge header|truncated region list)/);
+    assert.ok(!result.truncated, 'bridge diagnostics must not classify the platform file as truncated');
+  });
+}
+
+test('REG-OPEN-PARTICIPANT: superseding a staged open then failing restores both workers', async t => {
+  const { b, legacy, platform } = fixture(t);
+  const first = observe(b.open(fatHeader()));
+  await tick();
+  const parse = legacy.sent.find(m => m.t === 'open');
+  legacy.reply(parse, {});
+  const second = b.open(Uint8Array.of(0x7f, 0x45, 0x4c, 0x46));
+  platform.fail(platform.sent.filter(m => m.t === 'open').at(-1), 'invalid ELF');
+  await assert.rejects(second, /invalid ELF/);
+  assert.equal((await first).error.stale, true);
+  for (const port of [legacy, platform]) {
+    assert.deepEqual(outcomes(port, parse.epoch), ['rollback']);
+    assert.deepEqual(outcomes(port, parse.epoch + 1), ['rollback']);
+  }
+});
+
+test('REG-WORKER-DETACH: disposal rolls back staged files and detaches borrowed ports', async t => {
+  const { b, legacy, platform } = fixture(t);
+  const opening = observe(b.open(fatHeader()));
+  await tick();
+  const parse = legacy.sent.find(m => m.t === 'open');
+  legacy.reply(parse, {});
+  b.dispose();
+  b.dispose();
+  assert.ok((await opening).error);
+  for (const port of [legacy, platform]) {
+    assert.equal(port.stops, 0);
+    assert.deepEqual(outcomes(port, parse.epoch), ['rollback']);
+    assert.deepEqual([port.onmessage, port.onerror, port.onmessageerror], [null, null, null]);
+  }
+  assert.throws(() => { b.legacyWorker = legacy; }, { code:'BACKEND_DISPOSED' });
+});
+
+test('REG-WORKER-DETACH: owned ports and probe are detached before termination even if termination throws', async t => {
+  const workers = [];
+  installWorker(t, class extends WorkerPort {
+    constructor() { super(); workers.push(this); }
+    terminate() { super.terminate(); throw new Error('closed'); }
+  });
+  const b = new Backend();
+  const jobs = ['legacy','platform'].map(name => observe(b._callTo(name, 'probe')));
+  const probe = b.probeArchitectures();
+  b.dispose();
+  b.dispose();
+  assert.equal((await probe).ok, false);
+  for (const result of await Promise.all(jobs)) assert.equal(result.error.code, 'BACKEND_DISPOSED');
+  assert.equal(workers.length, 3);
+  for (const port of workers) {
+    assert.equal(port.stops, 1);
+    assert.deepEqual([port.onmessage, port.onerror, port.onmessageerror], [null, null, null]);
+  }
+});
+
+test('REG-DECODE-DIAGNOSTIC: probe crash and raw viewer startup retain the actual engine failure', async t => {
+  const { b } = fixture(t);
+  installWorker(t, class extends WorkerPort {
+    postMessage() { this.onerror({ error:new Error('missing capstone.wasm') }); }
+  });
+  b.legacyInfo = { format:'Raw binary', raw:{ capability:{ architecture:'x86_64' } } };
+  await assert.rejects(b.disassembleAt(0n, { architecture:'x86_64' }), /missing capstone.wasm/);
+  await assert.rejects(b.probe(), /missing capstone.wasm/);
+});
+
+test('REG-DECODE-DIAGNOSTIC: unsupported CPU, missing mapping and read failure are distinct', async t => {
+  const { b } = fixture(t);
+  b.formatId = 'elf';
+  b.probeArchitectures = async () => ({ ok:true, support:{ arm64:true } });
+  const unsupported = await b.disassembleAt(0n, { architecture:'arm' });
+  assert.equal(unsupported.supported, false);
+  assert.match(unsupported.error, /arm/);
+  b._callTo = async () => ({ found:false });
+  const unmapped = await b.disassembleAt(0x1234n);
+  assert.equal(unmapped.found, false);
+  assert.match(unmapped.error, /1234/);
+  b._callTo = async () => ({ found:false, error:'source offline' });
+  await assert.rejects(b.disassembleAt(0n), /source offline/);
+  b._callTo = async () => ({ found:true, bytes:new Uint8Array() });
+  await assert.rejects(b.disassembleAt(0n), /empty|no bytes/i);
+});
+
+test('REG-DECODE-DIAGNOSTIC: malformed success cannot resolve as a decoded result', async t => {
+  const { b } = fixture(t);
+  installWorker(t, WorkerPort);
+  const decode = b._disassembleBytes(Uint8Array.of(0x90), 0n, 'x86_64');
+  b._disasmWorker.emit({ id:b._disasmWorker.sent[0].id, ok:true });
+  await assert.rejects(decode, /instructions/i);
+  assert.equal(b._disasmPending.size, 0);
+});
+
+test('REG-WORKER-DETACH: revalidation releases idle workers and rejects all jobs on crash', async t => {
+  const { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } =
+    await import('../js/targets/architecture/x86_64/semantic-function.js');
+  const workers = [];
+  installWorker(t, class extends WorkerPort {
+    constructor() { super(); workers.push(this); }
+  });
+  const scope = globalThis.WorkerGlobalScope;
+  globalThis.WorkerGlobalScope = Object;
+  t.after(() => { if (scope === undefined) delete globalThis.WorkerGlobalScope; else globalThis.WorkerGlobalScope = scope; });
+  const signal = new AbortController().signal;
+  const jobs = [1,2].map(() => observe(analyzeDecodedSemanticFunction({}, { signal })));
+  assert.equal(releaseDecoderRevalidationWorker(), false);
+  workers[0].onerror({ message:'decoder failed' });
+  for (const result of await Promise.all(jobs)) assert.match(result.error.message, /decoder failed/);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+  const retry = analyzeDecodedSemanticFunction({});
+  workers[1].emit({ id:workers[1].sent[0].id, ok:true, result:42 });
+  assert.equal(await retry, 42);
+  assert.equal(releaseDecoderRevalidationWorker(), true);
+  assert.equal(releaseDecoderRevalidationWorker(), false);
+  for (const port of workers) {
+    assert.equal(port.stops, 1);
+    assert.deepEqual([port.onmessage, port.onerror, port.onmessageerror], [null, null, null]);
+  }
+});
+
+test('REG-WORKER-DETACH: dispose settles a header read that never returns', async t => {
+  const { b } = fixture(t);
+  const pending = observe(b.open({ size:4, slice:() => ({ arrayBuffer:() => new Promise(() => {}) }) }));
+  b.dispose();
+  const result = await Promise.race([pending, tick()]);
+  assert.equal(result?.error?.code, 'BACKEND_DISPOSED');
+});
+
+test('REG-DECODE-DIAGNOSTIC: platform x86 startup checks the decoder before advertising readiness', async t => {
+  const { b, platform } = fixture(t);
+  b.formatId = 'elf';
+  b.platformInfo = { capability:{ architecture:'x86_64' } };
+  b.probeArchitectures = async () => ({ ok:false, error:'engine failed to initialize' });
+  const probe = b.probe();
+  if (platform.sent.length) platform.reply(platform.sent[0], { ok:true });
+  await assert.rejects(probe, /engine failed to initialize/);
+});
+
+test('REG-OPEN-PARTICIPANT: unknown platform format cannot read the restored legacy file', async t => {
+  const { b, platform, legacy } = fixture(t);
+  const opening = b.open(fatHeader());
+  await tick();
+  legacy.reply(legacy.sent.find(m => m.t === 'open'), {});
+  platform.reply(platform.sent.find(m => m.t === 'open'), { formatId:'unknown' });
+  await opening;
+  assert.equal(b._engineWorker('readAt'), 'platform');
+});
+
+test('REG-BRIDGE-INIT: a descriptor-only platform probe cannot hide a failed ARM64 bridge', async t => {
+  const { b, platform, legacy } = fixture(t);
+  const opening = b.open({ size:8 });
+  platform.reply(platform.sent.find(m => m.t === 'open'), { formatId:'elf', capability:{ architecture:'arm64' } });
+  await tick();
+  legacy.fail(legacy.sent.find(m => m.t === 'open'), 'legacy decoder unavailable');
+  await opening;
+  const probe = b.probe();
+  const descriptor = platform.sent.find(m => m.t === 'probe');
+  if (descriptor) platform.reply(descriptor, { ok:true });
+  await assert.rejects(probe, /legacy decoder unavailable/);
+});

@@ -205,3 +205,25 @@ test('REG-X86-NOTES: decoded variable rows use localized notes and respect user 
     setLang(previous);
   }
 });
+
+test('REG-DECODE-DIAGNOSTIC: render decoder and byte-read errors at the failing address', async () => {
+  installDom();
+  const backend = makeViewerBackend();
+  backend.disassembleAt = async () => ({ supported:false, error:'decoder unavailable' });
+  backend.readAt = async () => { throw new Error('read failed'); };
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:64n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    const row = viewer.rowData(0);
+    assert.equal(row.address, 0x1000n);
+    assert.equal(row.status, 'decode-error');
+    assert.match(row.operands, /decoder unavailable.*read failed/);
+    let painted;
+    viewer._paintBase = (...args) => { painted = args; };
+    viewer._paintVariableRow({}, 0, 0);
+    assert.equal(painted[6], row.operands);
+    viewer._paintFixedRow({}, 0, { error:'missing capstone.js' }, null, 0);
+    assert.equal(painted[6], 'missing capstone.js');
+  } finally { viewer.dispose(); }
+});

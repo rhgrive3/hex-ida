@@ -105,13 +105,18 @@ self.onmessage = async (e) => {
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
     if (msg.requestId == null && msg.epoch === currentEpoch) setBackendIndexPaused(false);
     else globalThis.HexScanCore?.wakeIndex?.();
-    if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
+    // REG-OPEN-PARTICIPANT (tests/capstone-lazy-load.test.mjs): cancel
+    // can cross the open reply. Restore the prior epoch only for the
+    // staged request itself, never for a different RPC in the same epoch.
+    const cancelStaged = msg.requestId != null && msg.requestId === stagedOpen?.id && msg.epoch === stagedOpen.epoch;
+    const outcome = cancelStaged ? 'rollback' : msg.openOutcome;
+    if (outcome === 'rollback' || outcome === 'commit') {
       if (stagedOpen && msg.epoch === stagedOpen.epoch) {
-        if (msg.openOutcome === 'commit') committedEpoch = msg.epoch;
+        if (outcome === 'commit') committedEpoch = msg.epoch;
         else restoreOpen(stagedOpen.previous);
         stagedOpen = null;
       }
-      if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+      if (outcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
     }
     for (const entry of scheduledRequests) {
       if ((msg.requestId == null || msg.requestId === entry.id) &&
@@ -384,7 +389,7 @@ function initCapstone() {
       });
     } catch (err) {
       csError = 'Could not start the disassembler engine (capstone.js or capstone.wasm failed to load). ' +
-                'Make sure capstone.js and capstone.wasm are both deployed next to index.html.';
+                'Make sure capstone.js and capstone.wasm are both deployed next to index.html. ' + errText(err);
       throw new Error(csError);
     }
     const hp = M._malloc(4);
@@ -392,25 +397,29 @@ function initCapstone() {
       csError = 'Capstone handle allocation failed.';
       throw new Error(csError);
     }
-    const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'],
-                       [M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN, hp]);
-    if (rc !== 0) {
+    // REG-DECODE-DIAGNOSTIC (tests/capstone-lazy-load.test.mjs): a
+    // throwing cs_option must close the handle before the next retry.
+    let opened = false;
+    try {
+      const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'],
+                         [M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN, hp]);
+      if (rc !== 0) throw new Error('Capstone could not open an ARM64 handle (error ' + rc + ').');
+      opened = true;
+      const handle = M.getValue(hp, 'i32');
+      // SKIPDATA keeps a 1:1 row↔address mapping for undecodable words.
+      const option = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
+      if (option !== 0) throw new Error('Capstone cannot enable skipdata (error ' + option + ').');
+      const out = M._malloc(4);
+      if (!out) throw new Error('Capstone output pointer allocation failed.');
+      cs = { M, handle, hp, buf: 0, bufSize: 0, out };
+    } catch (error) {
+      if (opened) {
+        try { M.ccall('cs_close', 'number', ['pointer'], [hp]); }
+        catch (failure) { console.warn('[legacy] Capstone close failed', failure); }
+      }
       M._free(hp);
-      csError = 'Capstone could not open an ARM64 handle (error ' + rc + ').';
-      throw new Error(csError);
+      throw error;
     }
-    const handle = M.getValue(hp, 'i32');
-    // SKIPDATA keeps a 1:1 row↔address mapping: undecodable words come back as
-    // ".byte" entries of 4 bytes instead of ending the run.
-    M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
-    const out = M._malloc(4);
-    if (!out) {
-      try { M.ccall('cs_close', 'number', ['pointer'], [hp]); } catch { /* preserve allocation failure */ }
-      M._free(hp);
-      csError = 'Capstone output pointer allocation failed.';
-      throw new Error(csError);
-    }
-    cs = { M, handle, hp, buf: 0, bufSize: 0, out };
     return cs;
   })();
   csPromise.catch(() => { csPromise = null; csError = null; });
@@ -454,29 +463,31 @@ function disasm(u8, addr) {
         'cs_disasm', 'number',
         ['number', 'number', 'number', 'number', 'number', 'number'],
         [handle, cs.buf + done, whole - done, addr + BigInt(done), 0, cs.out]);
-      if (!count) break;
+      if (!count) throw new Error('Capstone could not decode arm64 at 0x' + (addr + BigInt(done)).toString(16));
       const base = M.getValue(cs.out, 'i32');
       let consumed = 0;
-      for (let i = 0; i < count; i++) {
-        const p = base + i * CS_INSN_STRUCT;
-        const size = M.getValue(p + OFF_SIZE, 'i16');
-        const row = (done + consumed) / INSN_SIZE;
-        if (Number.isInteger(row) && row < rows) {
-          mn[row] = M.UTF8ToString(p + OFF_MNEMONIC);
-          ops[row] = M.UTF8ToString(p + OFF_OP_STR);
+      try {
+        for (let i = 0; i < count; i++) {
+          const p = base + i * CS_INSN_STRUCT;
+          const size = M.getValue(p + OFF_SIZE, 'i16');
+          const row = (done + consumed) / INSN_SIZE;
+          if (Number.isInteger(row) && row < rows) {
+            mn[row] = M.UTF8ToString(p + OFF_MNEMONIC);
+            ops[row] = M.UTF8ToString(p + OFF_OP_STR);
+          }
+          consumed += size;
         }
-        consumed += size;
+      } finally {
+        M.ccall('cs_free', 'void', ['number', 'number'], [base, count]);
       }
-      M.ccall('cs_free', 'void', ['number', 'number'], [base, count]);
-      if (consumed <= 0) break;
+      if (consumed <= 0) throw new Error('Capstone returned invalid ARM64 instruction sizes');
       done += consumed;
       // Realign: ARM64 instructions are always 4-byte aligned.
       if (done % INSN_SIZE) done += INSN_SIZE - (done % INSN_SIZE);
     }
   }
 
-  // Anything Capstone would not cover (tail bytes, engine hiccup) is shown as
-  // raw data rather than silently dropped.
+  // Tail bytes cannot form a full ARM64 instruction. Keep them visible.
   for (let r = 0; r < rows; r++) {
     if (mn[r] === '') {
       const o = r * INSN_SIZE;
@@ -663,7 +674,7 @@ async function openFile(f, request = null) {
     if (request?.id != null && cancelledRequests.has(requestKey(request.epoch, request.id))) {
       throw new Error('Analysis request cancelled.');
     }
-    if (request?.transactional) stagedOpen = { epoch: request.epoch, previous };
+    if (request?.transactional) stagedOpen = { id: request.id, epoch: request.epoch, previous };
     return out;
   } catch (error) {
     restoreOpen(previous);

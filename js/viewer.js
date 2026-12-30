@@ -186,7 +186,14 @@ export class CodeViewer {
         maxInstructions: this.memoryProfile.variablePages * VARIABLE_DECODE_PAGE_BYTES,
         maxPrefetchPages: 0,
       } : {}),
-      disassembleAt:(address, options) => this.backend.disassembleAt(address, options),
+      // REG-DECODE-DIAGNOSTIC (tests/phase5/viewer/viewer-variable.test.mjs):
+      // preserve the reason for an unsupported CPU or unmapped read before
+      // the page index converts an empty result into a generic marker.
+      disassembleAt:async (address, options) => {
+        const result = await this.backend.disassembleAt(address, options);
+        if (result?.error) throw new Error(result.error.message || String(result.error));
+        return result;
+      },
       onPublish:() => this._variablePublished(),
     });
 
@@ -1014,13 +1021,18 @@ export class CodeViewer {
 
   _loadVariableErrorByte(marker, generation) {
     if (!marker || typeof this.backend?.readAt !== 'function') return;
-    Promise.resolve(this.backend.readAt(marker.address, 1, false)).then((result) => {
+    Promise.resolve().then(() => this.backend.readAt(marker.address, 1, false)).then((result) => {
       if (generation !== this.variableNavigation || this.variableError !== marker) return;
+      if (result?.error) throw new Error(result.error.message || String(result.error));
       const raw = result?.bytes ?? result;
       const bytes = raw instanceof Uint8Array ? raw : Array.isArray(raw) ? Uint8Array.from(raw) : null;
       if (bytes?.length) marker.bytes = bytes.slice(0, 1);
       this.invalidate();
-    }).catch(() => {});
+    }).catch(error => {
+      if (isAbort(error) || error?.stale || this.disposed || generation !== this.variableNavigation || this.variableError !== marker) return;
+      marker.error = [marker.error, error?.message || String(error)].filter(Boolean).join(' · ');
+      this.invalidate();
+    });
   }
 
   _variablePublished() {
@@ -1072,7 +1084,17 @@ export class CodeViewer {
     const last = this.variableRows.at(-1);
     const page = this.variableIndex._pageContaining(last.address);
     if (!page || page.status !== 'ok') return;
-    this.variableIndex.ensurePage(page.nextAddress, { priority:'current', protect:false }).catch(() => {});
+    const generation = this.variableNavigation;
+    this.variableIndex.ensurePage(page.nextAddress, { priority:'current', protect:false }).catch(error => {
+      if (generation === this.variableNavigation) this._reportBoundaryError(page.nextAddress, error);
+    });
+  }
+
+  _reportBoundaryError(address, error) {
+    if (this.disposed || !this.isVariableAsm() || isAbort(error) || error?.stale) return;
+    const status = error?.message || String(error);
+    if (this.onVariableBoundaryNotice) this.onVariableBoundaryNotice({ address, status });
+    else console.warn('[viewer] disassembly failed', status);
   }
 
   selectAddressWhenReady(addr, { select = true, mark = false, onApplied = null } = {}) {
@@ -1137,7 +1159,9 @@ export class CodeViewer {
           } else {
             this._goToKnownVariableAddress(result.address, 'top');
           }
-        }).catch(() => {});
+        }).catch(error => {
+          if (navGen === this.variableNavigation && !controller.signal.aborted) this._reportBoundaryError(first.address, error);
+        });
         return;
       }
     }
@@ -1253,7 +1277,7 @@ export class CodeViewer {
       const entry = this.variableRows[row];
       if (!entry) {
         if (!this.variableError) return null;
-        return { row, address:this.variableError.address, bytes:this.variableError.bytes ? bytesHex(this.variableError.bytes, 0, this.variableError.bytes.length, true) : null, mnemonic:'???', operands:'', length:this.variableError.bytes?.length ?? 0, status:this.variableError.status };
+        return { row, address:this.variableError.address, bytes:this.variableError.bytes ? bytesHex(this.variableError.bytes, 0, this.variableError.bytes.length, true) : null, mnemonic:'???', operands:this.variableError.error || '', length:this.variableError.bytes?.length ?? 0, status:this.variableError.status };
       }
       return { row, address:entry.address, bytes:bytesHex(entry.bytes, 0, entry.length, true), mnemonic:entry.mnemonic, operands:entry.opStr, length:entry.length, decoded:entry.decoded };
     }
@@ -1264,6 +1288,7 @@ export class CodeViewer {
     if (entry?.bytes) { const off=idx*width, n=Math.min(width,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
     const asm=this.backend.peek(this.region.id,chunk,true);
     if (asm?.mn) { out.mnemonic=asm.mn[idx]||''; out.operands=asm.ops[idx]||''; }
+    else if (entry?.error && this.mode === 'asm') { out.mnemonic='???'; out.operands=entry.error; }
     const patch = out.address != null && this.patchFor ? this.patchFor(out.address) : null;
     if (patch) {
       out.original = { bytes: out.bytes, mnemonic: out.mnemonic, operands: out.operands };
@@ -1579,14 +1604,14 @@ export class CodeViewer {
 
   _paintVariableRow(el,row,top) {
     const entry=this.variableRows[row]||null, marker=!entry?this.variableError:null;
-    this._paintBase(el,row,top,entry?.address??marker?.address??null,entry?.bytes??marker?.bytes??null,entry?.mnemonic??(marker?'???':''),entry?.opStr??'',null);
+    this._paintBase(el,row,top,entry?.address??marker?.address??null,entry?.bytes??marker?.bytes??null,entry?.mnemonic??(marker?'???':''),entry?.opStr??marker?.error??'',null);
   }
 
   _paintFixedRow(el,row,entry,asmEntry,top) {
     const width = this._fixedWidth();
     const { idx } = this._rowChunk(row),off=idx*width,avail=entry?.bytes?Math.min(width,entry.bytes.length-off):0;
     const bytes=avail>0?entry.bytes.subarray(off,off+avail):null;
-    let mn='',ops='';if(this.mode==='asm'){if(asmEntry?.mn){mn=asmEntry.mn[idx]||'';ops=asmEntry.ops[idx]||'';}else if(entry?.error)mn='???';else mn='…';}
+    let mn='',ops='';if(this.mode==='asm'){if(asmEntry?.mn){mn=asmEntry.mn[idx]||'';ops=asmEntry.ops[idx]||'';}else if(entry?.error){mn='???';ops=entry.error;}else mn='…';}
     this._paintBase(el,row,top,this.rowAddress(row),bytes,mn,ops,{idx,asmEntry});
   }
 

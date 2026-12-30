@@ -68,12 +68,15 @@ async function handleFor(architecture, decodeProfile = null) {
   else throw new Error(`Unsupported architecture: ${architecture}`);
   const hp = M._malloc(4);
   if (!hp) throw new Error('Capstone handle allocation failed');
-  const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'], [arch, mode, hp]);
-  if (rc !== 0) { M._free(hp); throw new Error(`Capstone cannot open ${architecture} (error ${rc})`); }
-  const handle = M.getValue(hp, 'i32');
+  let opened = false;
   let out = 0;
   try {
-    M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
+    const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'], [arch, mode, hp]);
+    if (rc !== 0) throw new Error(`Capstone cannot open ${architecture} (error ${rc})`);
+    opened = true;
+    const handle = M.getValue(hp, 'i32');
+    const skip = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
+    if (skip !== 0) throw new Error(`Capstone cannot enable skipdata (error ${skip})`);
     if (architecture === 'x86_64') {
       globalThis.HexX86CapstoneStructured.verifyVersion(M);
       const detailRc = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_DETAIL, M.OPT_ON]);
@@ -90,7 +93,10 @@ async function handleFor(architecture, decodeProfile = null) {
     return state;
   } catch (error) {
     if (out) M._free(out);
-    try { M.ccall('cs_close', 'number', ['pointer'], [hp]); } catch { /* preserve initialization failure */ }
+    if (opened) {
+      try { M.ccall('cs_close', 'number', ['pointer'], [hp]); }
+      catch (failure) { console.warn('[capstone-disasm-worker] close failed', failure); }
+    }
     M._free(hp);
     throw error;
   }
@@ -172,6 +178,10 @@ async function decodeMessage(msg) {
       const baseAddress = BigInt(msg.address);
       const count = M.ccall('cs_disasm', 'number', ['number','number','number','number','number','number'],
         [handle, buf, bytes.length, baseAddress, 0, out]);
+      // REG-DECODE-DIAGNOSTIC (tests/phase6/browser/decode-worker.test.mjs):
+      // one ARM64 byte at 0x1234 cannot yield a successful empty page.
+      // An explicitly empty input remains a valid no-op.
+      if (!count && bytes.length) throw new Error(`Capstone could not decode ${msg.architecture} at 0x${baseAddress.toString(16)}`);
       const base = count ? M.getValue(out, 'i32') : 0;
       const instructions = [];
       let consumed = 0;
@@ -179,7 +189,7 @@ async function decodeMessage(msg) {
         for (let i = 0; i < count; i++) {
           const p = base + i * CS_INSN_STRUCT;
           const size = M.getValue(p + OFF_SIZE, 'i16');
-          if (!(size > 0)) break;
+          if (!(size > 0) || consumed + size > bytes.length) throw new Error('Capstone returned an invalid instruction size');
           const instructionAddress = baseAddress + BigInt(consumed);
           if (msg.architecture === 'x86_64') {
             instructions.push(globalThis.HexX86CapstoneStructured.parseInstruction(M, handle, p, {

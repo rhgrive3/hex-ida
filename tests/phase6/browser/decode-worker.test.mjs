@@ -194,3 +194,12 @@ test('#8353 production ARM64 worker rescues FEAT_PAuth_LR encodings from Capston
     assert.ok(instructions.every((instruction) => instruction.mnemonic !== '.byte'));
   } finally { cleanup(); }
 });
+
+test('REG-DECODE-DIAGNOSTIC: a non-empty ARM64 decode with no instruction reports the address', async () => {
+  const { scope, cleanup } = runClassicWorker();
+  try {
+    const reply = await decodeThroughWorker(scope, { id:5, architecture:'arm64', address:0x1234n, bytes:Uint8Array.of(1) });
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /arm64.*0x1234/);
+  } finally { cleanup(); }
+});

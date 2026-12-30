@@ -457,11 +457,15 @@ export class Backend {
   }
 
   _setWorker(name, worker) {
+    if (worker && this.disposed) throw disposedBackendError();
     const previous = name === 'legacy' ? this._legacyWorker : this._platformWorker;
     if (worker === previous) return;
     // A caller-supplied port can be reused after replacement. Retire our own
     // workers, but detach borrowed ones without terminating them.
-    if (previous) this._disposeWorker(name, this._createdWorkers.has(previous));
+    if (previous) {
+      if (this._opening) this._cancelWorker(previous, this.transportEpoch, 'rollback');
+      this._disposeWorker(name, this._createdWorkers.has(previous));
+    }
     if (name === 'legacy') this._legacyWorker = worker;
     else this._platformWorker = worker;
     if (worker) {
@@ -630,7 +634,9 @@ export class Backend {
   }
 
   _engineWorker(t) {
-    if (this.formatId === 'unknown' || this.formatId === 'macho') return 'legacy';
+    // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): an
+    // unknown platform descriptor still owns reads after legacy rollback.
+    if ((this.formatId === 'unknown' && !this.platformInfo) || this.formatId === 'macho') return 'legacy';
     if (this.arm64Bridge && !['analyze', 'metadata', 'memoryStats', 'cleanupMemory'].includes(t)) return 'legacy';
     return 'platform';
   }
@@ -662,21 +668,32 @@ export class Backend {
     this._scanPool?.setIndexPriority?.(paused);
   }
 
-  _cancelTransport(epoch, openOutcome = null) {
-    this._indexPaused = false;
-    for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (!worker) continue;
-      try { worker.postMessage({ t: 'cancel', epoch, ...(openOutcome ? { openOutcome } : {}) }); }
-      catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
-    }
+  _cancelWorker(worker, epoch, openOutcome) {
+    if (!worker) return;
+    try { worker.postMessage({ t: 'cancel', epoch, ...(openOutcome ? { openOutcome } : {}) }); }
+    catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
   }
 
-  advanceEpoch(commitOpen = false) {
+  _cancelTransport(epoch, openOutcome = null) {
+    this._indexPaused = false;
+    this._cancelWorker(this._legacyWorker, epoch, openOutcome);
+    this._cancelWorker(this._platformWorker, epoch, openOutcome);
+  }
+
+  advanceEpoch(commitOpen = false, { legacy = true, platform = true } = {}) {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
-    this._cancelTransport(this.transportEpoch, commitOpen ? 'commit' : null);
+    // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): CAFEBABE
+    // can finish legacy parsing before platform identifies a Java class.
+    // A request cancel cannot settle a completed open. Commit only the
+    // workers that will serve the file, including after setRegions fails.
+    if (commitOpen) {
+      this._indexPaused = false;
+      this._cancelWorker(this._legacyWorker, this.transportEpoch, legacy ? 'commit' : 'rollback');
+      this._cancelWorker(this._platformWorker, this.transportEpoch, platform ? 'commit' : 'rollback');
+    } else this._cancelTransport(this.transportEpoch);
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     this._scanPool?.cancelEpoch(previousScanEpoch);
@@ -707,8 +724,9 @@ export class Backend {
     // A queued or half-open file is never a rollback target. A unique attempt
     // also distinguishes delayed header reads after an epoch number is reused.
     const superseded = this._opening;
+    superseded?.header?.abort(new StaleRequestError());
     superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
-    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity: null };
+    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity: null, header:null };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
     this._resetPlatformPurge();
@@ -746,7 +764,10 @@ export class Backend {
     let sniffedFormatId = null;
     if (typeof file?.slice === 'function' && Number(file?.size ?? 0) >= 4) {
       try {
-        const header = await file.slice(0, 4).arrayBuffer();
+        // REG-WORKER-DETACH (tests/audit-9993-backend.test.mjs): until
+        // slice(0, 4) resolves there is no worker RPC to cancel on disposal.
+        opening.header = new AbortController();
+        const header = await awaitCancellableProducer(file.slice(0, 4).arrayBuffer(), opening.header.signal);
         assertCurrent();
         if (header.byteLength >= 4) {
           const magic = new DataView(header).getUint32(0, false);
@@ -769,7 +790,10 @@ export class Backend {
           }
         }
       } catch (error) {
-        if (error?.stale) throw error;
+        if (error?.stale || this.disposed) throw error;
+        recordFallback('backend:header-sniff', error);
+      } finally {
+        opening.header = null;
       }
     } else if (file instanceof Uint8Array && file.byteLength >= 4) {
       if (file[0] === 0x7f && file[1] === 0x45 && file[2] === 0x4c && file[3] === 0x46) {
@@ -862,13 +886,20 @@ export class Backend {
         nextFormat = platformInfo.formatId || platformInfo.capability?.format || detection?.formatId || 'unknown';
         const capability = platformInfo.capability || platformInfo.slices?.[0]?.capability;
         nextBridge = capability?.architecture === 'arm64';
+        let bridgeWarning;
         if (nextBridge) {
           try {
             await awaitLegacyOpen();
             const allRegions=[...(platformInfo.slices||[]).flatMap((slice)=>slice.regions||[]),platformInfo.raw].filter(Boolean);
-            await step(this._callTo('legacy','setRegions',{regions:allRegions}));
+            const registered = await step(this._callTo('legacy','setRegions',{regions:allRegions}));
+            if (registered?.ok === false) throw new Error(registered.error || 'Legacy region registration failed');
           } catch (error) {
             if (error?.stale || error?.name === 'AbortError') throw error;
+            // REG-BRIDGE-INIT (tests/audit-9993-backend.test.mjs): a
+            // rejected ARM64 region list leaves the platform file usable.
+            // Keep the diagnostic separate from file truncation inference.
+            recordFallback('backend:arm64-bridge-init', error);
+            bridgeWarning = 'ARM64 bridge unavailable: ' + (error?.message || String(error));
             nextBridge=false;
           }
         } else {
@@ -879,6 +910,10 @@ export class Backend {
           [platformError?.message],
           Boolean(platformInfo?.truncated === true || detection?.truncated === true),
         );
+        if (bridgeWarning) {
+          platformInfo.arm64BridgeError = bridgeWarning;
+          platformInfo.warnings.push(bridgeWarning);
+        }
         result=platformInfo;
       } else {
         if (detection?.formatId === 'elf' || sniffedFormatId === 'elf' || platformError?.formatId === 'elf') {
@@ -916,7 +951,7 @@ export class Backend {
       }
     }
     assertCurrent();
-    this.advanceEpoch(true);
+    this.advanceEpoch(true, { legacy:!!nextLegacy || nextBridge, platform:!!initialPlatformInfo });
     this._opening = null;
     this.file=file;
     this.formatId=nextFormat;
@@ -958,11 +993,25 @@ export class Backend {
   }
 
   probe() {
-    if (this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary') {
-      if (this.legacyInfo.raw?.capability?.architecture !== 'arm64') return this.probeArchitectures();
+    // REG-BRIDGE-INIT (tests/audit-9993-backend.test.mjs): after failed
+    // setRegions the platform chunk reader supplies bytes only. Surface
+    // the failure to the viewer instead of reporting a working ARM64 engine.
+    if (this.platformInfo?.arm64BridgeError) return Promise.reject(new Error(this.platformInfo.arm64BridgeError));
+    const raw = this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary';
+    const architecture = raw ? this.legacyInfo.raw?.capability?.architecture : this.platformInfo?.capability?.architecture;
+    if (this.formatId === 'macho' || this.arm64Bridge || (raw && architecture === 'arm64')) {
       return this._callTo('legacy', 'probe', {});
     }
-    if (this.formatId === 'macho' || this.arm64Bridge) return this._callTo('legacy', 'probe', {});
+    // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
+    // platform's probe only checks the file descriptor. Raw and ELF x86
+    // need an actual decoder probe rejection for App's hex/retry path.
+    if (raw || architecture === 'x86_64' || architecture === 'riscv64') {
+      return this.probeArchitectures().then(result => {
+        if (!result?.ok) throw new Error(result?.error || 'Disassembler initialization failed');
+        if (architecture && !result.support?.[architecture]) throw new Error('Unsupported architecture: ' + architecture);
+        return result;
+      });
+    }
     return this._callTo('platform', 'probe', {});
   }
 
@@ -989,18 +1038,19 @@ export class Backend {
         if (finished) return;
         finished = true;
         if (this._archProbeWorker === worker) this._archProbeWorker = null;
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
         try { worker.terminate(); } catch { recordFallback('backend:catch_L822'); /* best effort */ }
         resolve(value);
       };
       this._archProbeFinish = finish;
       worker.onmessage = (event) => finish(event.data);
-      const fail = (event) => finish({ ok: false, error: event?.message || 'architecture probe worker failed', support: { arm64: false, x86_64: false } });
+      const fail = (event) => finish({ ok: false, error: event?.message || event?.error?.message || 'architecture probe worker failed', support: { arm64: false, x86_64: false } });
       worker.onerror = fail;
       worker.onmessageerror = fail;
       try { worker.postMessage({ t: 'probe' }); }
       catch (error) { finish({ ok:false, error:error.message, support:{ arm64:false, x86_64:false } }); }
     }).then((value) => {
-      if (value?.ok === true) this._archProbeResult = freezeArchitectureProbeResult(value);
+      if (!this.disposed && value?.ok === true) this._archProbeResult = freezeArchitectureProbeResult(value);
       return value;
     }).finally(() => { this._archProbe = null; this._archProbeFinish = null; });
     return this._archProbe;
@@ -2282,10 +2332,18 @@ export class Backend {
   async disassembleAt(addr, options = {}) {
     const uiEpoch = this.gen;
     const architecture = options.architecture || this.platformInfo?.capability?.architecture || 'arm64';
-    const support = await this.probeArchitectures();
+    if (this.disposed) throw disposedBackendError();
+    if (options.signal?.aborted) throw cancelledRequestError('disassembly cancelled');
+    const support = await awaitCancellableProducer(this.probeArchitectures(), options.signal);
+    if (this.disposed) throw disposedBackendError();
     if (uiEpoch !== this.gen) throw new StaleRequestError();
-    if (!support?.support?.[architecture]) return { supported: false, architecture, instructions: [] };
-    if (this.formatId === 'macho') return { supported: false, architecture, instructions: [], compatibility: 'legacy-viewer' };
+    // REG-DECODE-DIAGNOSTIC (tests/audit-9993-backend.test.mjs):
+    // a missing capstone.wasm is retryable. Preserve the supported/found
+    // contract for an unavailable CPU or unmapped address (#4075).
+    if (!support?.support || support.ok === false) throw new Error(support?.error || 'Disassembler initialization failed');
+    const unsupported = error => ({ supported:false, architecture, instructions:[], error });
+    if (!support.support[architecture]) return unsupported('Unsupported architecture: ' + architecture);
+    if (this.formatId === 'macho') return { ...unsupported('Mach-O requires the legacy viewer'), compatibility:'legacy-viewer' };
     const requestedLength = Number(Math.min(1024 * 1024, options.length || 4096));
     // REG-DEVICE-RAW (workbench-columns.browser): a raw file has no
     // platform mapping. Only the chosen viewer decoder can read file offsets.
@@ -2295,7 +2353,7 @@ export class Backend {
       if (!options.architecture || raw?.capability?.architecture !== options.architecture ||
           !raw.capability.viewerCanDisassemble || typeof addr !== 'bigint' || addr < 0n || addr >= raw.size ||
           !Number.isSafeInteger(requestedLength) || requestedLength <= 0) {
-        return { supported: false, architecture, instructions: [] };
+        return unsupported('Invalid raw disassembly request for ' + architecture + ' at ' + addr);
       }
       const start = Number(addr);
       const buffer = await awaitCancellableProducer(this.file.slice(start, start + requestedLength).arrayBuffer(), options.signal ?? null);
@@ -2304,8 +2362,10 @@ export class Backend {
       read = await awaitCancellableProducer(this._callTo('platform', 'readAt', { addr, len: requestedLength, text: false }), options.signal ?? null);
     }
     if (uiEpoch !== this.gen) throw new StaleRequestError();
-    if (!read?.found) return { supported: true, architecture, instructions: [], found: false };
+    if (read?.error) throw new Error(read.error.message || String(read.error));
+    if (!read?.found) return { supported:true, architecture, instructions:[], found:false, error:'No mapping at 0x' + addr.toString(16) };
     const readLength = Number(read.bytes?.length ?? 0);
+    if (!readLength) throw new Error('Disassembly read returned no bytes at 0x' + addr.toString(16));
     const readComplete = readLength >= requestedLength;
     const formatMetadata = this.platformInfo?.productDescriptor?.formatMetadata || {};
     const riscvIsa = architecture === 'riscv64'
@@ -2337,7 +2397,9 @@ export class Backend {
         this._disasmPending.delete(event.data.id);
         pending.cleanup?.();
         if (pending.uiEpoch !== this.gen) { pending.reject(new StaleRequestError()); return; }
-        if (event.data.ok) pending.resolve(event.data); else pending.reject(new Error(event.data.error || 'disassembly failed'));
+        if (!event.data.ok) pending.reject(new Error(event.data.error?.message || event.data.error || 'disassembly failed'));
+        else if (!Array.isArray(event.data.instructions)) pending.reject(new Error('Disassembler returned invalid instructions'));
+        else pending.resolve(event.data);
       };
       const fail = (event) => {
         if (this._disasmWorker !== worker) return;
@@ -2473,8 +2535,13 @@ export class Backend {
     this.disposed = true;
     this._resetPlatformPurge();
     const failure = new Error('Backend has been disposed.'); failure.code = 'BACKEND_DISPOSED';
+    // REG-WORKER-DETACH (tests/audit-9993-backend.test.mjs): dispose
+    // during a staged open must restore a reusable port before detaching.
+    this._cancelTransport(this.transportEpoch, this._opening ? 'rollback' : null);
     this.analysisEpoch++; this.transportEpoch++; this._scanEpoch++;
+    this._opening?.header?.abort(failure);
     this._opening?.identity?.controller.abort(cancelledRequestError('Backend disposed.'));
+    this._opening = null;
     this._binaryIdFlight?.controller.abort(cancelledRequestError('Backend disposed.'));
     this.binaryId = null; this._binaryIdPromise = null; this._binaryIdFlight = null;
     this.resetCache();
@@ -2494,12 +2561,9 @@ export class Backend {
       try { this._scanPool.dispose(); } catch { recordFallback('backend:catch_L2127'); /* best effort */ }
       this._scanPool = null;
     }
-    for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) { try { worker.terminate(); } catch { recordFallback('backend:catch_L2131'); /* best effort */ } }
-    }
-    this._legacyWorker = null;
-    this._platformWorker = null;
-    this._artifactOrchestrator?.close?.().catch?.(() => {});
+    this._disposeWorker('legacy', this._createdWorkers.has(this._legacyWorker));
+    this._disposeWorker('platform', this._createdWorkers.has(this._platformWorker));
+    this._artifactOrchestrator?.close?.().catch?.(err => recordFallback('backend:artifact-close', err));
     if (typeof document !== 'undefined' && this._memoryPressureHandler) {
       document.removeEventListener('visibilitychange', this._memoryPressureHandler);
       if (this.memoryProfile && typeof window !== 'undefined') {

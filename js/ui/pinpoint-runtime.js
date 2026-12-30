@@ -207,6 +207,7 @@ export function createPinpointWorkerClient({
 } = {}) {
   let worker = null;
   let workerReady = false;
+  let detachWorker = null;
   let startupTimer = null;
   let nextId = 1;
   let idleTimer = null;
@@ -228,10 +229,7 @@ export function createPinpointWorkerClient({
     idleTimer = setTimeout(() => { // clock-ok: reclaims an idle worker; no analysis result depends on it
       idleTimer = null;
       if (!activeEntry && queue.length === 0 && worker) {
-        const w = worker;
-        worker = null;
-        workerReady = false;
-        try { w.terminate(); } catch { recordFallback('pinpoint-runtime:catch_L188'); }
+        terminateWorker(null);
       }
     }, idleTimeoutMs);
     if (typeof idleTimer?.unref === 'function') idleTimer.unref();
@@ -263,6 +261,10 @@ export function createPinpointWorkerClient({
     const current = activeEntry;
     activeEntry = null;
     if (activeWorker) {
+      // REG-WORKER-DETACH (tests/pinpoint-ui-runtime.mjs): idle expiry
+      // and disposal must remove the same listeners installed at startup.
+      try { detachWorker?.(); } catch (error) { recordFallback('pinpoint-runtime:detach', error); }
+      detachWorker = null;
       try { activeWorker.terminate(); } catch { recordFallback('pinpoint-runtime:catch_L203'); }
     }
     if (current) {
@@ -327,10 +329,16 @@ export function createPinpointWorkerClient({
       terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')), { rejectQueued });
     };
     if (typeof created.addEventListener === 'function') {
+      detachWorker = () => {
+        created.removeEventListener?.('message', handleMessage);
+        created.removeEventListener?.('error', handleError);
+        created.removeEventListener?.('messageerror', handleMessageError);
+      };
       created.addEventListener('message', handleMessage);
       created.addEventListener('error', handleError);
       created.addEventListener('messageerror', handleMessageError);
     } else {
+      detachWorker = () => { created.onmessage = created.onerror = created.onmessageerror = null; };
       created.onmessage = handleMessage;
       created.onerror = handleError;
       created.onmessageerror = handleMessageError;
@@ -454,6 +462,7 @@ export function createPinpointWorkerClient({
       });
     },
     dispose(reason = 'pinpoint-worker-disposed') {
+      if (disposed) return;
       disposed = true;
       const error = new Error(String(reason));
       error.name = 'AbortError';
