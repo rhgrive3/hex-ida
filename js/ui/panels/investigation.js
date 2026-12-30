@@ -869,7 +869,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   }
   if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
-    return;
+    return ranks;
   }
   const field = el('div', 'field');
   const input = el('input');
@@ -891,6 +891,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   });
   field.append(input);
   host.append(field, results);
+  return ranks;
 }
 
 // #9993: a continuation belongs to this sheet and binary, even after an await.
