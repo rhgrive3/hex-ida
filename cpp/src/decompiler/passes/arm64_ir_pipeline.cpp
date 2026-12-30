@@ -644,10 +644,13 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
             const char* sym_name = ctx.lookup_name(pe.addr);
             const bool is_nr = sym_name && hex::decompiler::ir::is_known_noreturn_symbol(sym_name, 0u);
             uint64_t wmask = 0u;
-            if (!is_nr && pe.ret_kind != hex_known_sigs::RET_VOID &&
-                pe.ret_kind != hex_known_sigs::RET_DOUBLE &&
-                pe.ret_kind != hex_known_sigs::RET_FLOAT) {
-              wmask = 1ULL;
+            if (!is_nr && pe.ret_kind != hex_known_sigs::RET_VOID) {
+              if (pe.ret_kind == hex_known_sigs::RET_DOUBLE ||
+                  pe.ret_kind == hex_known_sigs::RET_FLOAT) {
+                wmask = 1ULL << 32u;
+              } else {
+                wmask = 1ULL;
+              }
             }
             known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{pe.addr, rmask, wmask, is_nr};
           }
@@ -711,64 +714,91 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // contracts cleared so pure-GP contracts remain intact if a vector/FP
     // contract triggers HEX_ERR_UNSUPPORTED.
     if (v2_st == HEX_ERR_UNSUPPORTED && reads && reads_count > 0u) {
-      bool any_vec_pgc = false;
-      for (uint32_t ri = 0u; ri < reads_count; ++ri) {
-        if (reads[ri].proven_gp_contract &&
-            (reads[ri].proven_vec_argc > 0u || reads[ri].proven_vec_ret > 0u)) {
-          any_vec_pgc = true;
-          break;
-        }
-      }
-      if (any_vec_pgc) {
+      auto clear_pgc = [](hex::decompiler::ir::Arm64CalleeReads& r) {
+        r.proven_gp_contract = false;
+        r.proven_gp_argc = 0u;
+        r.proven_gp_returns_x0 = false;
+        r.proven_vec_argc = 0u;
+        r.proven_vec_ret = 0u;
+        for (auto& b : r.proven_vec_arg_bits) b = 0u;
+      };
+      auto retry_with = [&](const hex::decompiler::ir::Arm64CalleeReads* table) {
+        v2_in.callee_reads = table;
+        v2_in.callee_reads_count = reads_count;
+        v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+            *output, *scratch_arena, v2_in, &v2_res);
+        return v2_st != HEX_ERR_UNSUPPORTED;
+      };
+      auto reset_attempt = [&]() {
         output->restore(attempt_mark);
         scratch_arena->restore(reads_mark);
         if (session_budget) *session_budget = budget_before;
         v2_res = {};
+      };
+
+      constexpr uint32_t kMaxPerTargetRetries = 16u;
+      uint32_t vec_pgc_count = 0u;
+      uint32_t pgc_count = 0u;
+      for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+        if (!reads[ri].proven_gp_contract) continue;
+        ++pgc_count;
+        if (reads[ri].proven_vec_argc > 0u || reads[ri].proven_vec_ret > 0u) ++vec_pgc_count;
+      }
+
+      // First try dropping one FP/vector contract at a time (if bounded) so
+      // unrelated sibling FP/vector and GP contracts remain intact.
+      if (v2_st == HEX_ERR_UNSUPPORTED && vec_pgc_count > 1u && vec_pgc_count <= kMaxPerTargetRetries) {
+        for (uint32_t drop_i = 0u; drop_i < reads_count && v2_st == HEX_ERR_UNSUPPORTED; ++drop_i) {
+          if (!reads[drop_i].proven_gp_contract ||
+              (reads[drop_i].proven_vec_argc == 0u && reads[drop_i].proven_vec_ret == 0u)) {
+            continue;
+          }
+          reset_attempt();
+          auto* one_drop = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
+          if (!one_drop) break;
+          for (uint32_t ri = 0u; ri < reads_count; ++ri) one_drop[ri] = reads[ri];
+          clear_pgc(one_drop[drop_i]);
+          retry_with(one_drop);
+        }
+      }
+      // Next try dropping all FP/vector contracts at once so pure-GP contracts
+      // remain intact if a vector/FP contract triggers HEX_ERR_UNSUPPORTED.
+      if (v2_st == HEX_ERR_UNSUPPORTED && vec_pgc_count > 0u) {
+        reset_attempt();
         auto* gp_only_reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
         if (gp_only_reads) {
           for (uint32_t ri = 0u; ri < reads_count; ++ri) {
             gp_only_reads[ri] = reads[ri];
             if (gp_only_reads[ri].proven_vec_argc > 0u || gp_only_reads[ri].proven_vec_ret > 0u) {
-              gp_only_reads[ri].proven_gp_contract = false;
-              gp_only_reads[ri].proven_gp_argc = 0u;
-              gp_only_reads[ri].proven_gp_returns_x0 = false;
-              gp_only_reads[ri].proven_vec_argc = 0u;
-              gp_only_reads[ri].proven_vec_ret = 0u;
-              for (auto& b : gp_only_reads[ri].proven_vec_arg_bits) b = 0u;
+              clear_pgc(gp_only_reads[ri]);
             }
           }
-          v2_in.callee_reads = gp_only_reads;
-          v2_in.callee_reads_count = reads_count;
-          v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-              *output, *scratch_arena, v2_in, &v2_res);
+          retry_with(gp_only_reads);
         }
       }
-    }
-    if (v2_st == HEX_ERR_UNSUPPORTED && reads && reads_count > 0u) {
-      bool any_pgc = false;
-      for (uint32_t ri = 0u; ri < reads_count; ++ri) {
-        if (reads[ri].proven_gp_contract) { any_pgc = true; break; }
+      // Next try dropping one proven_gp_contract target at a time so unrelated
+      // sibling targets keep their proven contracts.
+      if (v2_st == HEX_ERR_UNSUPPORTED && pgc_count > 1u && pgc_count <= kMaxPerTargetRetries) {
+        for (uint32_t drop_i = 0u; drop_i < reads_count && v2_st == HEX_ERR_UNSUPPORTED; ++drop_i) {
+          if (!reads[drop_i].proven_gp_contract) continue;
+          reset_attempt();
+          auto* one_drop = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
+          if (!one_drop) break;
+          for (uint32_t ri = 0u; ri < reads_count; ++ri) one_drop[ri] = reads[ri];
+          clear_pgc(one_drop[drop_i]);
+          retry_with(one_drop);
+        }
       }
-      if (any_pgc) {
-        output->restore(attempt_mark);
-        scratch_arena->restore(reads_mark);
-        if (session_budget) *session_budget = budget_before;
-        v2_res = {};
+      // Finally fall back to clearing all proven_gp_contract proofs.
+      if (v2_st == HEX_ERR_UNSUPPORTED && pgc_count > 0u) {
+        reset_attempt();
         auto* safe_reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
         if (safe_reads) {
           for (uint32_t ri = 0u; ri < reads_count; ++ri) {
             safe_reads[ri] = reads[ri];
-            safe_reads[ri].proven_gp_contract = false;
-            safe_reads[ri].proven_gp_argc = 0u;
-            safe_reads[ri].proven_gp_returns_x0 = false;
-            safe_reads[ri].proven_vec_argc = 0u;
-            safe_reads[ri].proven_vec_ret = 0u;
-            for (auto& b : safe_reads[ri].proven_vec_arg_bits) b = 0u;
+            clear_pgc(safe_reads[ri]);
           }
-          v2_in.callee_reads = safe_reads;
-          v2_in.callee_reads_count = reads_count;
-          v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-              *output, *scratch_arena, v2_in, &v2_res);
+          retry_with(safe_reads);
         }
       }
     }

@@ -12,8 +12,8 @@ constexpr uint64_t kCalleeSaved = 0x3FF80000ULL | 0x0000FF0000000000ULL;
 // Entry registers a C prototype can supply, and the return address.
 constexpr uint64_t kPassed = 0x1FFULL | (1ULL << 30u) | (0xFFULL << 32u);
 
-constexpr uint32_t kMaxNodes = 1024u;
-constexpr uint32_t kMaxEdges = 8192u;
+constexpr uint32_t kMaxNodes = 2048u;
+constexpr uint32_t kMaxEdges = 16384u;
 constexpr uint32_t kMaxLeaders = 2048u;
 constexpr uint32_t kMaxInsnsPerNode = 16384u;
 constexpr uint32_t kMaxTotalSteps = 2000000u;
@@ -37,8 +37,8 @@ struct Node {
   bool abi_stack;    // unknown AAPCS64 code gets our entry stack; grows
   bool queued;
   uint8_t entry_gp_inputs = 0u;
-  uint8_t x0_ret = 0u;  // 0=none, 1=never defines X0, 2=always defines fresh X0, 3=mixed
-  uint8_t v0_ret = 0u;  // 0=none, 1=never defines V0, 2=always defines fresh V0, 3=mixed
+  uint8_t x0_ret = 0u;  // bitmask: 0=none, 1=passthrough, 2=defined, 4=unknown/poisoned
+  uint8_t v0_ret = 0u;  // bitmask: 0=none, 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_ret_bits = 0u;  // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   uint16_t vec_arg_widths = 0u;  // 8 x 2-bit: 0=none, 1=32-bit, 2=64-bit, 3=128-bit
   bool uses_incoming_flags = false;
@@ -54,8 +54,8 @@ struct State {
   uint64_t clobbers;
   int32_t sp;
   int32_t off[31];
-  uint8_t x0_state = 1u;  // 1=not freshly defined, 2=freshly defined, 3=mixed
-  uint8_t v0_state = 1u;  // 1=not freshly defined, 2=freshly defined, 3=mixed
+  uint8_t x0_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
+  uint8_t v0_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_bits = 0u;   // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   bool flags_defined = false;
 };
@@ -378,10 +378,14 @@ struct BodyWalk {
   // of the call. They are ours only when we have no frame of our own.
   void unknown_callee(State& s) {
     if (s.sp == kUnknownStack || s.sp >= 0) abi_stack = true;
-    s.x0_state = 3u;
-    s.v0_state = 3u;
+    s.x0_state = 4u;
+    s.v0_state = 4u;
     s.v0_bits |= 4u;
-    vec_arg_widths = 0xFFFFu;
+    uint16_t poison_widths = 0u;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+      if ((s.written & vec(k)) == 0u) poison_widths |= static_cast<uint16_t>(3u << (k * 2u));
+    }
+    vec_arg_widths = merge_vec_widths(vec_arg_widths, poison_widths);
   }
 
   // `s.sp` is the callee's entry SP. Its extent reaches our incoming stack if
@@ -439,7 +443,7 @@ struct BodyWalk {
     }
     s.written |= k.written;
     s.x0_state = (k.written & 1ULL) ? 2u : 1u;
-    s.v0_state = (k.written & vec(0u)) ? 3u : 1u;
+    s.v0_state = (k.written & vec(0u)) ? 4u : 1u;
     s.v0_bits = (k.written & vec(0u)) ? 4u : 0u;
     s.flags_defined = false;
     for (uint32_t r = 0u; r < 31u; ++r) {
@@ -1021,13 +1025,13 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       step(bw, s, w, d);
       if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
       if ((eff.writes & 1ULL) != 0u) s.x0_state = 2u;
-      else if ((eff.may_write & 1ULL) != 0u) s.x0_state = 3u;
+      else if ((eff.may_write & 1ULL) != 0u) s.x0_state = 4u;
       if ((eff.writes & vec(0u)) != 0u) {
         const uint8_t wc = vec_write_width_code(w, d);
         s.v0_state = 2u;
         s.v0_bits = static_cast<uint8_t>(1u << (wc - 1u));
       } else if ((eff.may_write & vec(0u)) != 0u) {
-        s.v0_state = 3u;
+        s.v0_state = 4u;
         s.v0_bits |= 4u;
       }
       if (is_cond_branch(d.kind)) {
@@ -1341,8 +1345,10 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     if (node_for(c, targets[i]) == UINT32_MAX) break;
 
   // reads/stack_hi/x0_ret only grow and written only shrinks, so this terminates.
-  // Until it does, the values are optimistic: stopping early must discard them all.
+  // If kMaxTotalSteps stops the worklist early, taint any queued/aborted node
+  // and its transitive callers so already-converged sibling targets are kept.
   bool converged = true;
+  uint32_t aborted_node = UINT32_MAX;
   while (c.head != c.tail) {
     const uint32_t n = c.queue[c.head];
     c.head = (c.head + 1u) % (kMaxNodes + 1u);
@@ -1360,13 +1366,14 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       // Unmapped, undecodable or too large: ordinary unknown code.
       next.stack_hi = 0;
       next.abi_stack = true;
-      next.x0_ret = 3u;
-      next.v0_ret = 3u;
+      next.x0_ret = 4u;
+      next.v0_ret = 4u;
       next.v0_ret_bits = 4u;
       next.vec_arg_widths = 0xFFFFu;
     }
     if (c.steps > kMaxTotalSteps) {
       converged = false;
+      aborted_node = n;
       break;
     }
     Node& cur = c.nodes[n];
@@ -1403,10 +1410,28 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
   }
   if (missing_count) *missing_count = c.missing_count;
-  if (!converged) return HEX_OK;
+  bool* tainted = nullptr;
+  if (!converged) {
+    tainted = hex::arena_alloc_zeroed<bool>(scratch, c.node_count);
+    if (!tainted) return HEX_OK;
+    for (uint32_t i = 0u; i < c.node_count; ++i)
+      if (c.nodes[i].queued) tainted[i] = true;
+    if (aborted_node < c.node_count) tainted[aborted_node] = true;
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (uint32_t k = 0u; k < c.edge_count; ++k) {
+        const Edge& e = c.edges[k];
+        if (e.callee < c.node_count && e.caller < c.node_count &&
+            tainted[e.callee] && !tainted[e.caller]) {
+          tainted[e.caller] = true;
+          changed = true;
+        }
+      }
+    }
+  }
   for (uint32_t i = 0u; i < target_count; ++i) {
     const uint32_t n = node_for(c, targets[i]);
-    if (n == UINT32_MAX || c.nodes[n].queued) continue;
+    if (n == UINT32_MAX || c.nodes[n].queued || (tainted && tainted[n])) continue;
     // This fact concerns only the prefix before any unexamined code.
     // Keep the complete ABI proof below independent and fail closed.
     out[i].replaces_x0 = replaces_x0_before_call(c, targets[i], out[i].overwrites_void_x0);
@@ -1422,14 +1447,21 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
                            is_word_accessor(c, targets[i]);
     // General display-only GP + FP/vector prefix contract (REG-ARM64-GP-CONTRACT).
     // Fail closed if any stack/X8/flag read, non-contiguous GP or V mask,
-    // missing conforming RET, or inconsistent X0/V0 definition across RETs exists.
+    // missing conforming RET, or poisoned/inconsistent X0/V0 definition exists.
+    // Pure passthrough|defined (3u) without unknown-callee poisoning (4u) and
+    // without stack access is soundly a value-returning function.
     const uint32_t gp_mask = static_cast<uint32_t>(f.reads & 0xFFu);
     const uint32_t vec_mask = static_cast<uint32_t>((f.reads >> 32u) & 0xFFu);
     const bool contiguous_gp = ((gp_mask + 1u) & gp_mask) == 0u;
     const bool contiguous_vec = ((vec_mask + 1u) & vec_mask) == 0u;
-    const bool x0_ok = (f.x0_ret == 1u || f.x0_ret == 2u);
-    const bool v0_scalar_ret = (f.v0_ret == 2u && (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u));
-    const bool v0_ok = (vec_mask == 0u) || (f.v0_ret == 1u || v0_scalar_ret);
+    const bool x0_poisoned = (f.x0_ret & 4u) != 0u;
+    const bool x0_ok = !x0_poisoned &&
+                       (f.x0_ret == 1u || f.x0_ret == 2u || (!out[i].stack && f.x0_ret == 3u));
+    const bool v0_poisoned = (f.v0_ret & 4u) != 0u;
+    const bool v0_scalar_ret = !v0_poisoned &&
+                               (f.v0_ret == 2u || (!out[i].stack && f.v0_ret == 3u && vec_mask != 0u)) &&
+                               (f.v0_ret_bits == 1u || f.v0_ret_bits == 2u);
+    const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (f.v0_ret == 1u || v0_scalar_ret));
     const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) ||
                          (f.sp_exit == kNoExit && f.x0_ret == 0u);
     if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
@@ -1440,7 +1472,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
       out[i].proven_gp_contract = true;
       out[i].proven_gp_argc = argc;
-      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u);
+      out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
       out[i].proven_vec_argc = vec_argc;
       if (v0_scalar_ret && (vec_mask != 0u || f.x0_ret != 2u)) {
         out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;

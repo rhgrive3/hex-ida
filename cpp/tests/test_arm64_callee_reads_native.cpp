@@ -176,15 +176,40 @@ static void test_missing_and_limits() {
   CHECK(nothing_proven(prove({0xD65F03C0u}, 9u, &missing)) && missing == 1u);
   CHECK(nothing_proven(prove({0x00FFFFFFu, 0xD65F03C0u})));                    // undecodable
   // A call graph larger than the node limit must not leave optimistic results.
-  std::vector<uint32_t> chain;
-  for (uint32_t i = 0u; i < 1100u; ++i) {
-    chain.push_back(0xA9BF7BFDu);
-    chain.push_back(bl(4u * i + 1u, 4u * (i + 1u)));
-    chain.push_back(0xA8C17BFDu);
-    chain.push_back(0xD65F03C0u);
+  {
+    std::vector<uint32_t> chain;
+    for (uint32_t i = 0u; i < 2150u; ++i) {
+      chain.push_back(0xA9BF7BFDu);
+      chain.push_back(bl(4u * i + 1u, 4u * (i + 1u)));
+      chain.push_back(0xA8C17BFDu);
+      chain.push_back(0xD65F03C0u);
+    }
+    chain.insert(chain.end(), {0xAA0703E0u, 0xD65F03C0u});  // the last one reads X7
+    CHECK(!prove(chain).never_reads_gp(7u));
   }
-  chain.insert(chain.end(), {0xAA0703E0u, 0xD65F03C0u});  // the last one reads X7
-  CHECK(!prove(chain).never_reads_gp(7u));
+  // An unrelated sibling target keeps its proven contract when another target overflows kMaxNodes.
+  {
+    constexpr uint32_t kChainLen = 2150u;
+    std::vector<uint32_t> code;
+    for (uint32_t i = 0u; i < kChainLen; ++i) {
+      code.push_back(0xA9BF7BFDu);
+      code.push_back(bl(4u * i + 1u, 4u * (i + 1u)));
+      code.push_back(0xA8C17BFDu);
+      code.push_back(0xD65F03C0u);
+    }
+    const uint32_t sib_idx = static_cast<uint32_t>(code.size());
+    code.push_back(0xD2800540u);  // mov x0, #42
+    code.push_back(0xD65F03C0u);  // ret
+    const uint64_t targets[] = {kVa + 4ULL * sib_idx, kVa};
+    const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+    hex::Arena arena;
+    arena.init_fixed(mem.get(), 16u << 20);
+    const Arm64CodeRegion reg{kVa, code.data(), static_cast<uint32_t>(code.size())};
+    Arm64CalleeReads out[2]{};
+    CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, targets, 2u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract && out[0].proven_gp_argc == 0u && out[0].proven_gp_returns_x0);
+    CHECK(!out[1].proven_gp_contract);
+  }
 }
 
 // The product path: engine exports, demand-driven mapping, Recompile C.
@@ -491,17 +516,26 @@ static void test_accessor_contract() {
     CHECK(!prove(other).word_accessor);
     // Forms reading X1, writing X1/D0, storing to [X0], or looping on one branch
     // can still satisfy the weaker proven_gp_contract (REG-ARM64-GP-CONTRACT).
-    // SP, X9, unmapped BL, incoming flags (b.eq), and BR must remain unresolved.
+    // SP, X9, incoming flags (b.eq), and BR must remain unresolved.
+    // Note: 0x94000001u is `bl +4` targeting the mapped `ret` at other[6], which
+    // yields unpoisoned x0_ret == 3 (`passthrough | defined`) under proven_gp_contract.
     const bool rejected_by_both =
-        w == 0xf94003e0u || w == 0xf9400120u || w == 0x94000001u || w == 0x54000020u || w == 0xd61f0100u;
+        w == 0xf94003e0u || w == 0xf9400120u || w == 0x54000020u || w == 0xd61f0100u;
     if (rejected_by_both) run(other, false);
+  }
+  {
+    auto unmapped_bl = tagged;
+    unmapped_bl[5] = 0x94000010u;  // genuinely unmapped BL target outside body
+    CHECK(!prove(unmapped_bl).word_accessor);
+    run(unmapped_bl, false);
   }
   auto truncated = tagged;
   truncated.pop_back();
   run(truncated, false);
   auto unchanged = nullable;
-  unchanged[3] = ret; // one path never writes X0
-  run(unchanged, false);
+  unchanged[3] = ret; // one path passes through X0 (0), one loads [X0]: unpoisoned x0_ret == 3
+  CHECK(!prove(unchanged).word_accessor);
+  run(unchanged, true);
   // Local flags, matching code snapshots, and a definition at each
   // join are required even when the incoming GP mask is unchanged.
   auto incoming_flags = bounds;
@@ -706,10 +740,10 @@ static void test_proven_gp_contract() {
     const auto r = prove({0xf94003e0u, ret});
     CHECK(!r.proven_gp_contract);
   }
-  // Negative: inconsistent X0 definition across RETs (`cbz x0, +8; mov x0, #1; ret`)
+  // Positive: pure passthrough|defined X0 (`cbz x0, +8; mov x0, #1; ret`) is soundly uint64_t f(uint64_t).
   {
     const auto r = prove({0xb4000040u, 0xd2800020u, ret});
-    CHECK(!r.proven_gp_contract);
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && r.proven_gp_returns_x0);
   }
   // Negative: reads incoming NZCV flags (`b.eq +8; mov x0, #1; ret`)
   {
@@ -1076,10 +1110,35 @@ static void test_x0_ret_lattice_propagation() {
     const auto r = prove({save, 0xd63f0120u, restore, ret});
     CHECK(!r.proven_gp_contract && r.stack);
   }
-  // Negative 4: mixed x0_ret (one path writes X0, one leaves X0 unchanged) still rejected.
+  // Positive 4: pure passthrough|defined X0 (`cbz x0, +8; mov x0, #1; ret`) has x0_ret == 3 (unpoisoned)
+  // and !stack, so it is soundly uint64_t f(uint64_t).
   {
     const auto r = prove({0xb4000040u, 0xd2800020u, ret});
-    CHECK(!r.proven_gp_contract);
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && r.proven_gp_returns_x0);
+  }
+  // Negative 4: mixed x0_ret WITH unknown callee poisoning (`x0_ret & 4`) stays rejected.
+  {
+    const auto r = prove({0xb4000060u, save, 0xd63f0120u, restore, ret});
+    CHECK(!r.proven_gp_contract && r.stack);
+  }
+  // Positive 5: known callee returning FP sets bit 32 in written so caller's v0_state is poisoned (4),
+  // not falsely treated as void/passthrough when V0 is read.
+  {
+    constexpr uint64_t kFpImp = kVa + 0x1000ull;
+    const std::vector<uint32_t> code = {
+        save,
+        0x94000000u | (static_cast<uint32_t>((kFpImp - (kVa + 4u)) >> 2u) & 0x3ffffffu),
+        restore, ret,
+    };
+    const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+    hex::Arena arena;
+    arena.init_fixed(mem.get(), 16u << 20);
+    const Arm64CodeRegion reg{kVa, code.data(), static_cast<uint32_t>(code.size())};
+    const Arm64KnownCallee known[] = {{kFpImp, 1ULL << 32u, 1ULL << 32u}};  // double imp(double)
+    Arm64CalleeReads out{};
+    CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, &kVa, 1u, &out, nullptr, 0u, nullptr, known, 1u) == HEX_OK);
+    // V0 is returned with unknown width (only bit 32 set in written), so proven_gp_contract fails closed.
+    CHECK(!out.proven_gp_contract && !out.stack);
   }
 }
 
@@ -1137,6 +1196,12 @@ static void test_proven_vec_contract() {
     CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && !r.proven_gp_returns_x0);
     CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 64u && r.proven_vec_ret == 64u);
   }
+  // Positive 9: pure passthrough|defined V0 (`cbz x0, +8; fadd d0, d0, d0; ret`) is soundly double f(uint64_t, double).
+  {
+    const auto r = prove({0xb4000040u, 0x1e602800u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && !r.proven_gp_returns_x0);
+    CHECK(r.proven_vec_argc == 1u && r.proven_vec_arg_bits[0] == 64u && r.proven_vec_ret == 64u);
+  }
   // Negative 1: non-contiguous vector mask (V1 without V0: `fadd d0, d1, d1; ret`)
   {
     const auto r = prove({0x1e612820u, ret});
@@ -1157,18 +1222,13 @@ static void test_proven_vec_contract() {
     const auto r = prove({save, 0xd63f0120u, 0x1e602800u, restore, ret});
     CHECK(!r.proven_gp_contract);
   }
-  // Negative 5: mixed V0 definition across RETs (`cbz x0, +8; fadd d0, d0, d0; ret`)
-  {
-    const auto r = prove({0xb4000040u, 0x1e602800u, ret});
-    CHECK(!r.proven_gp_contract);
-  }
-  // Negative 6: mixed V0 return width (`cbz x0, +12; fmov s0, #1.0; ret; fmov d0, #1.0; ret`)
+  // Negative 5: mixed V0 return width (`cbz x0, +12; fmov s0, #1.0; ret; fmov d0, #1.0; ret`)
   // When vec_mask == 0, pure-GP contract is preserved for V0 scratch, but proven_vec_ret stays 0.
   {
     const auto r = prove({0xb4000060u, 0x1e2e1000u, ret, 0x1e6e1000u, ret});
     CHECK(r.proven_vec_ret == 0u);
   }
-  // Negative 7: mixed V0 return width with vec_mask != 0 (`cbz x0, +12; fadd s0, s0, s0; ret; fadd d0, d0, d0; ret`)
+  // Negative 6: mixed V0 return width with vec_mask != 0 (`cbz x0, +12; fadd s0, s0, s0; ret; fadd d0, d0, d0; ret`)
   {
     const auto r = prove({0xb4000060u, 0x1e202800u, ret, 0x1e602800u, ret});
     CHECK(!r.proven_gp_contract);
