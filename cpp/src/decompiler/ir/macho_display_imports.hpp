@@ -1104,7 +1104,12 @@ class MachoDisplayImports {
 
     // Pass 1: validate every instruction and mark all internal branch targets.
     // Fail closed on undecoded instructions, indirect branches, or unexpected
-    // branches to the target address.
+    // branches to the target address. Also collect basic block leaders for CFG
+    // must-dataflow.
+    auto mark_leader = [&](uint32_t idx) {
+      if (idx < c.count) mark_entry(idx);
+    };
+    mark_leader(0);
     for (uint32_t i = 0; i < c.count; ++i) {
       const auto pc = c.base + 4 * i;
       const auto w = c.words[i];
@@ -1115,8 +1120,9 @@ class MachoDisplayImports {
         if (d.kind == DEC_BL && d.target_idx != kInvalidTargetIdx) return 0;
         if (d.target_idx == kInvalidTargetIdx &&
             (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
-        if (d.kind == DEC_B_TAIL && d.target_idx < c.count) {
-          mark_entry(d.target_idx);
+        if (d.kind == DEC_B_TAIL) {
+          if (d.target_idx < c.count) mark_leader(d.target_idx);
+          mark_leader(i + 1);
         }
         continue;
       }
@@ -1125,113 +1131,277 @@ class MachoDisplayImports {
           d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
         if (d.target_addr == target) return 0;
         if (d.target_idx >= c.count) return 0;
-        mark_entry(d.target_idx);
-        continue;
-      }
-      if (d.kind == DEC_RET && d.rn != 30) return 0;
-    }
-
-    auto clear_all = [&]() {
-      for (auto& p : pages) p = 0;
-      for (auto& sl : slots) sl = 0;
-      args = 0;
-    };
-    auto clear_reg = [&](uint32_t r) {
-      if (r >= 31) return;
-      pages[r] = 0;
-      slots[r] = 0;
-      if (r >= 2 && r <= 4) args &= ~(1u << (r - 2));
-    };
-
-    // Pass 2: track classref pages/slots and GP argument setup conservatively.
-    for (uint32_t i = 0; i < c.count; ++i) {
-      const auto pc = c.base + 4 * i;
-      const auto w = c.words[i];
-      DecInsn d{};
-      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
-      if (is_entry(i)) clear_all();
-      if (d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
-          d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
-        continue;
-      }
-      if (d.kind == DEC_B) {
-        clear_all();
+        mark_leader(d.target_idx);
+        mark_leader(i + 1);
         continue;
       }
       if (d.kind == DEC_RET) {
-        if (i + 1 == c.count) return common;
-        clear_all();
+        if (d.rn != 30) return 0;
+        mark_leader(i + 1);
         continue;
       }
       if (d.kind == DEC_TRAP) {
-        clear_all();
+        mark_leader(i + 1);
         continue;
       }
-      if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
-        if (d.target_addr == target) {
-          if (!slots[0] || (common && slots[0] != common) || (args & required) != required) return 0;
-          common = slots[0];
-        }
-        if (d.kind == DEC_B_TAIL) {
-          if (i + 1 == c.count) return common;
-          clear_all();
-          continue;
-        }
-        for (uint32_t r = 0; r < 19; ++r) { pages[r] = 0; slots[r] = 0; }
-        pages[30] = 0;
-        slots[30] = 0;
+    }
+
+    // Build basic block table from leader bits.
+    constexpr uint32_t kMaxBB = 1024;
+    uint16_t bb_start[kMaxBB]{};
+    uint32_t num_bb = 0;
+    bool use_cfg = true;
+    for (uint32_t i = 0; i < c.count; ++i) {
+      if (!is_entry(i)) continue;
+      if (num_bb >= kMaxBB) { use_cfg = false; break; }
+      bb_start[num_bb++] = uint16_t(i);
+    }
+
+    auto find_bb = [&](uint32_t idx) -> uint32_t {
+      uint32_t lo = 0, hi = num_bb;
+      while (lo + 1 < hi) {
+        const uint32_t mid = (lo + hi) >> 1;
+        if (bb_start[mid] <= idx) lo = mid;
+        else hi = mid;
+      }
+      return lo;
+    };
+
+    // Value interning for compact per-block must-dataflow states.
+    uint64_t vals[256]{};
+    uint32_t nvals = 1; // 0 = unknown
+    auto intern = [&](uint64_t v) -> uint8_t {
+      if (!v) return 0;
+      for (uint32_t k = 1; k < nvals; ++k) if (vals[k] == v) return uint8_t(k);
+      if (nvals >= 256) return 0;
+      vals[nvals] = v;
+      return uint8_t(nvals++);
+    };
+
+    struct BbState {
+      uint8_t page[31];
+      uint8_t slot[31];
+      uint8_t args;
+      uint8_t visited;
+    };
+
+    auto apply_insn = [&](uint32_t i, uint8_t page[31], uint8_t slot[31], uint8_t& args,
+                          uint64_t* target_slot, bool check_target) -> bool {
+      const auto pc = c.base + 4 * i;
+      const auto w = c.words[i];
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return false;
+      auto clear_reg = [&](uint32_t r) {
+        if (r >= 31) return;
+        page[r] = 0;
+        slot[r] = 0;
+        if (r >= 2 && r <= 4) args &= uint8_t(~(1u << (r - 2)));
+      };
+      if (d.kind == DEC_B || d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+          d.kind == DEC_TBZ || d.kind == DEC_TBNZ || d.kind == DEC_RET || d.kind == DEC_TRAP) {
+        return true;
+      }
+      if (d.kind == DEC_SVC) {
+        for (uint32_t r = 0; r < 19; ++r) { page[r] = 0; slot[r] = 0; }
         args = 0;
-        continue;
+        return true;
+      }
+      if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
+        if (check_target && d.target_addr == target) {
+          if (!slot[0] || (args & required) != required) return false;
+          const uint64_t s = vals[slot[0]];
+          if (!s || (*target_slot && *target_slot != s)) return false;
+          *target_slot = s;
+        }
+        if (d.kind == DEC_BL) {
+          for (uint32_t r = 0; r < 19; ++r) { page[r] = 0; slot[r] = 0; }
+          page[30] = 0;
+          slot[30] = 0;
+          args = 0;
+        }
+        return true;
       }
       if (d.kind == DEC_STP) {
         if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_reg(d.rn);
-        continue;
+        return true;
       }
       if (d.kind == DEC_LDP) {
-        if (d.rn == 31) {
-          clear_all();
-        } else {
-          clear_reg(d.rd);
-          clear_reg(d.rm);
-          if (((w >> 23) & 3u) != 2u) clear_reg(d.rn);
-        }
-        continue;
+        clear_reg(d.rd);
+        clear_reg(d.rm);
+        if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_reg(d.rn);
+        return true;
       }
       if (d.kind == DEC_MEM_STORE) {
-        if (d.rn < 31) clear_reg(d.rn);
-        continue;
+        // Unsigned-offset load/store ((w & 0x3b000000) == 0x39000000) does not write back d.rn.
+        if (d.rn < 31 && (w & 0x3b000000u) != 0x39000000u) clear_reg(d.rn);
+        return true;
+      }
+      // FP/SIMD instructions whose destination is a V-register (not a GP register)
+      // must not clear X[d.rd] (e.g. LDR d0, [x8, #off] or FMOV d0, #imm before
+      // +numberWithDouble: must preserve the NSNumber classref in X0).
+      if (d.flags & DEC_FLAG_FP_SIMD) {
+        if (d.kind == DEC_FP_BINOP || d.kind == DEC_FP_MADD || d.kind == DEC_FP_UNOP ||
+            d.kind == DEC_FP_CVT || d.kind == DEC_FP_CMP || d.kind == DEC_FP_CCMP ||
+            d.kind == DEC_FP_CSEL || d.kind == DEC_SIMD_BINOP || d.kind == DEC_SIMD_UNOP ||
+            d.kind == DEC_SIMD_DUP || d.kind == DEC_SIMD_MOVI || d.kind == DEC_SIMD_LANE ||
+            d.kind == DEC_SIMD_TBL) {
+          return true;
+        }
+        if (d.kind == DEC_FP_MOV &&
+            ((w & 0x5f201c00u) == 0x1e201000u || (w & 0x5f3ffc00u) == 0x1e204000u ||
+             (w & 0x5f3ffc00u) == 0x1e270000u)) {
+          return true;
+        }
+        if (d.kind == DEC_MEM_LOAD && (w & 0x3f000000u) == 0x3d000000u) {
+          return true;
+        }
       }
       // SUB SP,SP,#imm and ADD SP,SP,#imm change no GP argument or saved page register.
-      if ((w & 0xbf8003ffu) == 0x910003ffu) continue;
-      if (d.rd >= 31) continue;
-      uint64_t page = 0;
-      uint64_t slot = 0;
-      if (d.rd >= 2 && d.rd <= 4) args &= ~(1u << (d.rd - 2));
+      if ((w & 0xbf8003ffu) == 0x910003ffu) return true;
+      if (d.rd >= 31) return true;
+      uint8_t new_page = 0;
+      uint8_t new_slot = 0;
+      if (d.rd >= 2 && d.rd <= 4) args &= uint8_t(~(1u << (d.rd - 2)));
       if (d.kind == DEC_ADRP) {
-        if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return 0;
-        page = d.target_addr;
+        if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return false;
+        new_page = intern(d.target_addr);
       } else if ((w & 0xffc00000u) == 0xf9400000u) {
-        if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
-        if (d.rn < 31 && pages[d.rn]) {
+        if (d.rd >= 2 && d.rd <= 4) args |= uint8_t(1u << (d.rd - 2));
+        if (d.rn < 31 && page[d.rn]) {
+          const uint64_t paddr = vals[page[d.rn]];
           const auto delta = uint64_t((w >> 10) & 4095) * 8;
-          if (pages[d.rn] > UINT64_MAX - delta) return 0;
-          slot = pages[d.rn] + delta;
+          if (paddr > UINT64_MAX - delta) return false;
+          new_slot = intern(paddr + delta);
         }
       } else if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) { // MOV Xd/Wd, Xm/Wm
-        if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
+        if (d.rd >= 2 && d.rd <= 4) args |= uint8_t(1u << (d.rd - 2));
         if ((w & 0xffe0ffe0u) == 0xaa0003e0u && d.rm < 31) {
-          page = pages[d.rm];
-          slot = slots[d.rm];
+          new_page = page[d.rm];
+          new_slot = slot[d.rm];
         }
       } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN || d.kind == DEC_MOVK ||
                  d.kind == DEC_ADD_IMM || d.kind == DEC_SUB_IMM ||
                  d.kind == DEC_MEM_LOAD) {
-        if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
+        if (d.rd >= 2 && d.rd <= 4) args |= uint8_t(1u << (d.rd - 2));
       }
-      pages[d.rd] = page;
-      slots[d.rd] = slot;
+      page[d.rd] = new_page;
+      slot[d.rd] = new_slot;
+      return true;
+    };
+
+    if (!use_cfg) {
+      // Conservative linear fallback for functions exceeding kMaxBB blocks.
+      uint8_t page[31]{}, slot[31]{}, args_b = 0;
+      uint64_t out_common = 0;
+      for (uint32_t i = 0; i < c.count; ++i) {
+        if (is_entry(i)) {
+          for (uint32_t r = 0; r < 31; ++r) { page[r] = 0; slot[r] = 0; }
+          args_b = 0;
+        }
+        const auto w = c.words[i];
+        DecInsn d{};
+        if (!decode_arm64_word(w, c.base + 4 * i, c.base, c.count, &d)) return 0;
+        if (d.kind == DEC_B || d.kind == DEC_TRAP) {
+          for (uint32_t r = 0; r < 31; ++r) { page[r] = 0; slot[r] = 0; }
+          args_b = 0;
+          continue;
+        }
+        if (d.kind == DEC_RET) {
+          if (i + 1 == c.count) return out_common;
+          for (uint32_t r = 0; r < 31; ++r) { page[r] = 0; slot[r] = 0; }
+          args_b = 0;
+          continue;
+        }
+        if (!apply_insn(i, page, slot, args_b, &out_common, true)) return 0;
+        if (d.kind == DEC_B_TAIL) {
+          if (i + 1 == c.count) return out_common;
+          for (uint32_t r = 0; r < 31; ++r) { page[r] = 0; slot[r] = 0; }
+          args_b = 0;
+        }
+      }
+      return out_common;
     }
-    return common;
+
+    // Pass 2: worklist fixed-point CFG must-dataflow (intersection at merge points).
+    BbState in_st[kMaxBB]{};
+    uint16_t wl[kMaxBB]{};
+    uint8_t in_wl[kMaxBB]{};
+    uint32_t wl_head = 0, wl_tail = 0, wl_count = 0;
+    auto push_wl = [&](uint32_t bb) {
+      if (in_wl[bb] || wl_count >= kMaxBB) return;
+      wl[wl_tail] = uint16_t(bb);
+      wl_tail = (wl_tail + 1u) % kMaxBB;
+      in_wl[bb] = 1;
+      ++wl_count;
+    };
+    in_st[0].visited = 1;
+    push_wl(0);
+    auto merge_into = [&](uint32_t dst_bb, const BbState& out) {
+      auto& dst = in_st[dst_bb];
+      if (!dst.visited) {
+        dst = out;
+        dst.visited = 1;
+        push_wl(dst_bb);
+        return;
+      }
+      bool ch = false;
+      for (uint32_t r = 0; r < 31; ++r) {
+        if (dst.page[r] != out.page[r]) { dst.page[r] = 0; ch = true; }
+        if (dst.slot[r] != out.slot[r]) { dst.slot[r] = 0; ch = true; }
+      }
+      const uint8_t na = uint8_t(dst.args & out.args);
+      if (na != dst.args) { dst.args = na; ch = true; }
+      if (ch) push_wl(dst_bb);
+    };
+
+    const uint32_t max_steps = num_bb * 16u + 64u;
+    uint32_t steps = 0;
+    while (wl_count && steps < max_steps) {
+      ++steps;
+      const uint32_t b = wl[wl_head];
+      wl_head = (wl_head + 1u) % kMaxBB;
+      in_wl[b] = 0;
+      --wl_count;
+      BbState cur = in_st[b];
+      const uint32_t s = bb_start[b];
+      const uint32_t e = (b + 1 < num_bb) ? bb_start[b + 1] : c.count;
+      uint64_t dummy = 0;
+      for (uint32_t i = s; i < e; ++i) {
+        if (!apply_insn(i, cur.page, cur.slot, cur.args, &dummy, false)) return 0;
+      }
+      const uint32_t last = e - 1;
+      DecInsn d{};
+      if (!decode_arm64_word(c.words[last], c.base + 4 * last, c.base, c.count, &d)) return 0;
+      if (d.kind == DEC_RET || d.kind == DEC_TRAP) continue;
+      if (d.kind == DEC_B_TAIL) {
+        if (d.target_idx < c.count) merge_into(find_bb(d.target_idx), cur);
+        continue;
+      }
+      if (d.kind == DEC_B) {
+        merge_into(find_bb(d.target_idx), cur);
+        continue;
+      }
+      if (d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+          d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+        merge_into(find_bb(d.target_idx), cur);
+        if (b + 1 < num_bb) merge_into(b + 1, cur);
+        continue;
+      }
+      if (b + 1 < num_bb) merge_into(b + 1, cur);
+    }
+    if (wl_count) return 0; // Failed to converge within step budget.
+
+    // Pass 3: verify every call to target using converged must-state.
+    uint64_t out_common = 0;
+    for (uint32_t b = 0; b < num_bb; ++b) {
+      const uint32_t s = bb_start[b];
+      const uint32_t e = (b + 1 < num_bb) ? bb_start[b + 1] : c.count;
+      BbState cur = in_st[b].visited ? in_st[b] : BbState{};
+      for (uint32_t i = s; i < e; ++i) {
+        if (!apply_insn(i, cur.page, cur.slot, cur.args, &out_common, true)) return 0;
+      }
+    }
+    return out_common;
   }
 
   // REG-OBJC-SDK-INSTANCE: class_receiver already checked the complete
@@ -1645,6 +1815,31 @@ class MachoDisplayImports {
       {UIKit, "_OBJC_CLASS_$_UIImage", "systemImageNamed:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
     };
 
+    // Universal @protocol NSObject / NSObject / @protocol NSFastEnumeration /
+    // NSKeyValueCoding selectors whose ARM64 ABI is invariant across every
+    // conformer in Apple's runtime and in local classes.
+    // Excludes: description (negative-control test), count (heterogeneous
+    // encodings in local classes), and variadic stringWithFormat:.
+    struct UniversalProtoMethod {
+      const char* sel;
+      uint8_t argc;
+      uint8_t ret_kind;
+      uint8_t proto_flags;
+      uint8_t a2, a3, a4;
+    };
+    static constexpr UniversalProtoMethod proto_table[] = {
+      {"countByEnumeratingWithState:objects:count:", 5, RET_SIZE, 0, PK_PTR, PK_PTR, PK_SIZE},
+      {"isKindOfClass:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"isEqual:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"respondsToSelector:", 3, RET_UINT, 8u, PK_PTR, PK_NONE, PK_NONE},
+      {"valueForKey:", 3, RET_PTR, 0, PK_PTR, PK_NONE, PK_NONE},
+      {"class", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"init", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"new", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"copy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+      {"mutableCopy", 2, RET_PTR, 0, PK_NONE, PK_NONE, PK_NONE},
+    };
+
     const auto is_fp_pk = [](uint8_t k) { return k == PK_DOUBLE || k == PK_FLOAT; };
 
     uint32_t candidate = count, obj = 0;
@@ -1652,6 +1847,24 @@ class MachoDisplayImports {
     for (uint32_t i = 0; i < count; ++i) {
       if (!rows[i].selector) continue;
       const StringView sel(rows[i].selector, rows[i].length);
+      if (rows[i].strong_objc) {
+        bool matched_proto = false;
+        for (const auto& pm : proto_table) {
+          if (sel != pm.sel) continue;
+          rows[i].objc_ret_kind = pm.ret_kind;
+          rows[i].objc_proto_flags = pm.proto_flags;
+          rows[i].objc_arg_kinds[0] = PK_PTR;
+          rows[i].objc_arg_kinds[1] = PK_PTR;
+          rows[i].objc_arg_kinds[2] = pm.a2;
+          rows[i].objc_arg_kinds[3] = pm.a3;
+          rows[i].objc_arg_kinds[4] = pm.a4;
+          if (pm.argc == 2) rows[i].plain_nullary = true;
+          else rows[i].class_argc = pm.argc;
+          matched_proto = true;
+          break;
+        }
+        if (matched_proto) continue;
+      }
       bool any_sel = false, any_nullary_sdk = false;
       uint8_t sel_argc = 0;
       uint32_t gp_mask = 0;

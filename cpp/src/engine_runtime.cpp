@@ -1227,6 +1227,22 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     }
     if (skip_fp && keep) status = refined();
   }
+  if (status != HEX_OK) {
+    // REG-MACHO-OBJC-RETRY: if a non-nullary ObjC protocol prototype (e.g.
+    // countByEnumeratingWithState:objects:count: in 0x1016a573c) triggers a
+    // backend CLOBBER_FULL rejection on X1, drop only that prototype and retry
+    // so unrelated import-stub and selector resolutions are preserved.
+    bool dropped = false;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!rows[i].selector || !rows[i].objc_ret_kind || rows[i].class_argc < 3 ||
+          rows[i].instance_argc) continue;
+      rows[i].class_argc = 0;
+      rows[i].objc_ret_kind = 0;
+      rows[i].objc_proto_flags = 0;
+      dropped = true;
+    }
+    if (dropped) status = refined();
+  }
   return status == HEX_OK ? status : emit();
 }
 
