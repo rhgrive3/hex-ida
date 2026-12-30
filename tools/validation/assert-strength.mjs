@@ -304,6 +304,7 @@ function nativeSource(text, onComment) {
   // // MIGRATED-FROM inside R"tag(...)tag" are data, even after a quote.
   // Keep all views aligned so a comment before CHECK cannot shift its span.
   const tokens = /\b(?:u8|[uUL])?R"([^\s()\\]{0,16})\(|\/\/|\/\*|["']|\b\d[\w']*/g;
+  const rawBreaks = [];
   let code = '', original = '', directives = '', cursor = 0;
   for (let match; (match = tokens.exec(logical));) {
     const [token, delimiter] = match;
@@ -352,11 +353,16 @@ function nativeSource(text, onComment) {
     // Keep character constants in real #if expressions, but never send
     // part of a multiline raw token to the isolated preprocessor.
     const multilineRaw = delimiter !== undefined && value.includes('\n');
+    if (multilineRaw) {
+      const first = logical.slice(0, start).split('\n').length - 1;
+      const breaks = value.split('\n').length - 1;
+      for (let i = 0; i < breaks; i++) rawBreaks.push(first + i);
+    }
     directives += prefix + (multilineRaw ? '""' + mask.slice(2) : comment ? mask : value);
     cursor = tokens.lastIndex = end;
   }
   const tail = logical.slice(cursor);
-  return { code: code + tail, original: original + tail, directives: directives + tail, physicalLine };
+  return { code: code + tail, original: original + tail, directives: directives + tail, rawBreaks, physicalLine };
 }
 
 // REG-STRENGTH-EXPANSION / REG-STRENGTH-DISCARD (tests/validation/wo2-gates.test.mjs):
@@ -384,8 +390,14 @@ function noopExpansion(expansion) {
         }
       }
       if (/^(?:throw|if|switch|for|while|return|goto|break|continue|new|delete|\+\+|--|=)$/.test(token)) return true;
-      if (token === '(' && i > start && /^[a-zA-Z_$]/.test(tokens[i - 1]) &&
-          !/^(?:void|sizeof|alignof|decltype|noexcept)$/.test(tokens[i - 1])) return true;
+      // REG-STRENGTH-UNEVALUATED (tests/validation/wo2-gates.test.mjs):
+      // sizeof(x || (abort(), false)) never calls abort. Skip only the
+      // balanced operand so a following verify(x) still earns credit.
+      if (/^(?:sizeof|alignof|decltype|noexcept)$/.test(token) && tokens[i + 1] === '(' && pairs.has(i + 1)) {
+        i = pairs.get(i + 1);
+        continue;
+      }
+      if (token === '(' && i > start && /^[a-zA-Z_$]/.test(tokens[i - 1]) && tokens[i - 1] !== 'void') return true;
       // Parentheses, blocks and cast operands group expressions. Commas
       // and semicolons just separate them, so any one effect is sufficient.
       const close = pairs.get(i);
@@ -403,7 +415,7 @@ function noopExpansion(expansion) {
 // inside #if 0 cannot repay a deletion. Preprocess local definitions and
 // isolated probes without any includes. Only externally supplied names
 // get a synthetic replacement.
-function activeNativeCalls(code, directiveText, candidates) {
+function activeNativeCalls({ code, directives: directiveText, rawBreaks }, candidates) {
   if (!candidates.length) return new Set();
   const external = new Set(candidates.map(c => c.name));
   const byLine = new Map();
@@ -414,6 +426,15 @@ function activeNativeCalls(code, directiveText, candidates) {
   // REG-STRENGTH-SPLICE: a CRLF after the continued predicate must
   // terminate the directive without leaving a CR that masks its #if.
   const lines = directiveText.split(/\r?\n/);
+  // REG-STRENGTH-RAW-DEFINE (tests/validation/wo2-gates.test.mjs): in
+  // #define CHECK(x) ((void)R"(a\nb)", verify(x)) the raw token cannot
+  // end the directive. Fold from the right to retain all suffixes, leaving
+  // blank lines so later probes stay at their original line numbers.
+  for (let j = rawBreaks.length - 1; j >= 0; j--) {
+    const i = rawBreaks[j];
+    lines[i] += lines[i + 1];
+    lines[i + 1] = '';
+  }
   const directives = code.split(/\r?\n/).map((line, i) => {
     const directive = /^\s*#\s*(\w+)\b(.*)$/.exec(line);
     if (!directive) return byLine.get(i + 1) ?? '';
@@ -463,7 +484,8 @@ function assertionSpans(api, file, text, onComment) {
   if (file.endsWith('.cpp')) {
     // REG-STRENGTH-TERMINAL: void CHECK(int); is a declaration. Require
     // a standalone macro statement inside a block, with balanced arguments.
-    const { code: masked, original, directives, physicalLine } = nativeSource(text, onComment);
+    const native = nativeSource(text, onComment);
+    const { code: masked, original, directives, physicalLine } = native;
     // REG-STRENGTH-RAW (tests/validation/wo2-gates.test.mjs): preserve the
     // historical statement scan for single-line expressions. A candidate
     // such as CHECK(b) inside R"tag(" ; CHECK(b); ")tag" must also be
@@ -497,7 +519,7 @@ function assertionSpans(api, file, text, onComment) {
         end: physicalLine(end - 1), key: nativeIdentity(name, body),
       });
     }
-    const active = activeNativeCalls(masked, directives, calls);
+    const active = activeNativeCalls(native, calls);
     return calls.filter((_, i) => active.has(i));
   }
   const lease = api.createSourceFile(file, text);

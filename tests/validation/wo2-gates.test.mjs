@@ -1733,6 +1733,43 @@ test('REG-STRENGTH-RAW-SPLICE raw delimiters cannot be assembled across physical
   }
 });
 
+test('REG-STRENGTH-RAW-DEFINE losing a check after a multiline raw token is a regression', t => {
+  const body = '\nvoid verify(bool);\nvoid f(){ CHECK(true); }';
+  const { source, put, commit, check } = migrationCase(t,
+    '#define CHECK(x) ((void)R"tag(a\\\nb)tag", verify(x))' + body, 'assert.ok(b);', 'cpp/tests/raw_define_native.cpp');
+  put(source, '#define CHECK(x) (void)(x)' + body);
+  commit('drop verification after raw string');
+  const result = check();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /eligible assertions dropped 1 -> 0/);
+});
+
+test('REG-STRENGTH-RAW-DEFINE keep every replacement suffix and subsequent physical markers', () => {
+  checkMacroCredits([
+    ['((void)u8R"tag(a\\\r\nb)tag", (void)R"(\n#if 0\n)", verify(x))', true],
+    ['((void)R"(\nverify(x)\n)", (void)(x))', false],
+    ['((void)R"(a\nb)", verify(x))', true],
+  ]);
+});
+
+test('REG-STRENGTH-UNEVALUATED sizeof and type queries never run the apparent failure path', () => {
+  checkMacroCredits([
+    ['(void)sizeof((x) || (abort(), false))', false],
+    ['(void)decltype((x) || (abort(), false)){}', false],
+    ['(void)alignof(decltype((x) || (abort(), false)))', false],
+    ['(void)((x) || (abort(), false))', true],
+    ['((void)sizeof(++a), verify(x))', true],
+  ]);
+});
+
+test('REG-STRENGTH-UNEVALUATED noexcept suppresses only its own operand', () => {
+  checkMacroCredits([
+    ['static_cast<void>(noexcept((x) || (abort(), false)))', false],
+    ['static_cast<void>((x) || (abort(), false))', true],
+    ['static_cast<void>((noexcept(verify(x)), verify(x)))', true],
+  ]);
+});
+
 test('REG-STRENGTH-DISCARD recognizes whole expansions across wrappers and nested operands', () => {
   checkMacroCredits([
     ['(void)x', false], ['((void)(((x) && (a != b))))', false],
