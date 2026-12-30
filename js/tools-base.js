@@ -1717,7 +1717,8 @@ export function showRename(app, addr, { suggested = '' } = {}) {
   // Start from the name the reader sees (selected), so a small edit is one
   // keystroke away and typing still replaces it.
   const shownName = initialName || (cur ? readableName(cur) : '');
-  const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), initialName ? shownName : suggested || shownName);
+  const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), shownName);
+  if (suggested && !initialName) nameIn.value = suggested;
   sheet.body.append(field(nameIn, pick('決定', 'Save'), apply));
   sheet.body.append(el('div', 'hint', pick(
     '日本語の名前も使えます。空白や記号を含む名前は表示用ラベルです。疑似Cの関数名にも使う場合は、文字または _ で始め、空白や句読点を避けてください。',

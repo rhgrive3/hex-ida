@@ -631,7 +631,7 @@ openEnd ? [text('末尾は未確定', 'End not certain'), text('関数の終わ�
   let classified = null;
   let standing = false;
   const loadOverview = async () => {
-    if (!live()) return;
+    if (overviewDisposed || signal?.aborted) return;
     overviewController?.abort('overview-refreshed');
     const localController = new AbortController();
     overviewController = localController;
@@ -667,7 +667,7 @@ openEnd ? [text('末尾は未確定', 'End not certain'), text('関数の終わ�
       show();
       drawRelations();
     } catch (error) {
-      if (current()) {
+      if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) { standing = false; content.replaceChildren(renderBinaryUnboundCard(app)); }
         else if (standing && !classified) {
           // The rest of the page stands on its own.
