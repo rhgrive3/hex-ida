@@ -2467,6 +2467,23 @@ export function createAppAnalysisQueryAdapter(app) {
     return {address,returnsValue,projectionIr,cxxEvidence};
   };
 
+  // REG-UNIT-MARKER / REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
+  // Buffer<A,B>::size and Buffer_at_10000_A_B___size@GLIBC_2.17 must
+  // remain distinct in both the single-function and translation-unit queries.
+  const codeSymbolName = (selectedName, address) => {
+    if (!selectedName) return selectedName;
+    const names = app?.notes?.names;
+    const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? app?.notes?.nameOf?.(address);
+    if (selectedName !== alias) return nativeOriginalName(selectedName, address);
+    // REG-PRIMARY-ALIAS / REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
+    // Reject "return" and 128-byte aliases before the bridge rewrites or
+    // truncates them. Free-form labels remain available to publish().
+    return sanitizePrimaryName(alias, address)
+      ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address), address)
+      ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name, address)
+      ?? ('sub_' + address.toString(16));
+  };
+
   const adapter = {
     async currentIdentity(options = {}) {
       if (options.signal?.aborted) {
@@ -3150,27 +3167,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence
         ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
       if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
-      // REG-PRIMARY-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
-      // nameAt also returns the saved label "return". Passing it separately
-      // as the primary name produces return_1 despite filtered overlay notes.
-      // Keep free-form labels for publish(), and preserve original symbols.
-      let codeName = renamedIMP && objcMethod ? analysisName : selectedName;
-      if (selectedName && !(renamedIMP && objcMethod)) {
-        const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? app?.notes?.nameOf?.(address);
-        if (selectedName === alias) {
-          // REG-QUERY-CAP (tests/decompiler/decompile-engine-field.test.mjs):
-          // reject 128-byte labels here too, before the bridge truncates them.
-          codeName = sanitizePrimaryName(alias, address)
-            ?? sanitizePrimaryName(app?.symbols?.recoveredNames?.get(address), address)
-            ?? sanitizePrimaryName(app?.symbols?.originalExact?.(address)?.name, address)
-            ?? ('sub_' + address.toString(16));
-        } else {
-          // REG-ORIGINAL-MARKER (tests/decompiler/decompile-engine-field.test.mjs):
-          // Buffer_at_10000_A_B___size at 20000 must use the same escape
-          // here and in symbolFor, keeping Buffer<A,B>::size at 10000 distinct.
-          codeName = nativeOriginalName(selectedName, address);
-        }
-      }
+      const codeName = renamedIMP && objcMethod ? analysisName : codeSymbolName(selectedName, address);
       let analysisNotes = app?.notes;
       if (renamedIMP && objcMethod) {
         const remaining = new Map(names);
@@ -3193,7 +3190,10 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:codeName,
         addr:address,
-        symbolFor:(a)=>nativeOriginalName(localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a) ?? null, a),
+        // REG-MACHO-IMPORT-MARKER (tests/reg-macho-object-branch26.test.mjs):
+        // _score_at_ab_x is a symbolic import. Escaping its temporary token
+        // leaks a synthetic address and invalidates the relocation projection.
+        symbolFor:(a)=>localProjection?.imports.get(a) ?? nativeOriginalName(app?.symbols?.nameAt?.(a) ?? null, a),
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(analysisNotes ? { notes:analysisNotes } : {}),
@@ -3253,7 +3253,7 @@ export function createAppAnalysisQueryAdapter(app) {
         if (addr == null) return null;
         try {
           const parsed = BigInt(addr);
-          return app?.symbols?.nameAt?.(parsed) ?? app?.symbols?.label?.(parsed) ?? null;
+          return codeSymbolName(app?.symbols?.nameAt?.(parsed) ?? app?.symbols?.label?.(parsed) ?? null, parsed);
         } catch {
           return null;
         }

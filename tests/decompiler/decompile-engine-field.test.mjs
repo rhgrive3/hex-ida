@@ -2004,7 +2004,7 @@ test('REG-TEMPLATE-CALL: converted definitions and direct calls agree without sh
 });
 
 function markerQuery(notes, originals = new Map()) {
-  return async (target, {call = false, globalDataDisplay = false} = {}) => {
+  return async (target, {call = false, globalDataDisplay = false, unit = false} = {}) => {
     const baseAddr = call ? target - 0x1000n : target;
     const first = call ? {mn:'bl', ops:'#0x' + target.toString(16), word:0x94000400}
       : {mn:'add', ops:'w0, w0, #1', word:0x11000400};
@@ -2018,6 +2018,10 @@ function markerQuery(notes, originals = new Map()) {
       },
       async analyzeFunction() { return {model,startAddress:baseAddr,completeness:{complete:true}}; },
     });
+    if (unit) {
+      const result = await adapter.translationUnit(null,[baseAddr],{autoWasm:true});
+      return result.value.functions[0].originalPseudocode;
+    }
     const result = (await adapter.decompile(null,baseAddr,{autoWasm:true,globalDataDisplay})).value;
     assert.equal(typeof result.pseudocode,'string');
     return result.pseudocode;
@@ -2034,6 +2038,40 @@ test('REG-ORIGINAL-MARKER: a literal original symbol cannot shadow a saved templ
       const code = await query(addr,{call});
       assert.match(code,new RegExp('\\b' + id + '\\('),code);
     }
+  }
+});
+
+test('REG-VERSIONED-MARKER: versioned originals cannot shadow a saved template in WASM calls', async () => {
+  const notes = new NoteStore('versioned-marker',[],{memoryOnly:true});
+  notes.setName(0x10000n,'Buffer<A,B>::size');
+  const literal = 'Buffer_at_10000_A_B___size';
+  const prefix = 'alias_at_20000_';
+  for (const [suffix,expected] of [
+    ['@GLIBC_2.17',prefix + literal + '_GLIBC_2_17'],
+    ['@@GLIBC_2.17',prefix + literal + '__GLIBC_2_17'],
+    ['@' + 'x'.repeat(130),prefix],
+    ['@bad\nversion',prefix],
+    ['\t',prefix],
+  ]) {
+    const query = markerQuery(notes,new Map([[0x20000n,literal + suffix]]));
+    for (const call of [false,true]) {
+      assert.match(await query(0x10000n,{call}),/\bBuffer_at_10000_A_B___size\(/);
+      const code = await query(0x20000n,{call});
+      assert.match(code,new RegExp('\\b' + expected + '\\('),code);
+      assert.doesNotMatch(code,/\bBuffer_at_10000_A_B___size\(/);
+    }
+  }
+  const {nativeOriginalName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  assert.equal(nativeOriginalName('printf@GLIBC_2.17',0x20000n),'printf@GLIBC_2.17');
+});
+
+test('REG-UNIT-MARKER: translation unit producers agree with WASM definitions and direct calls', async () => {
+  const notes = new NoteStore('unit-marker',[],{memoryOnly:true});
+  notes.setName(0x10000n,'Buffer<A,B>::size');
+  const query = markerQuery(notes,new Map([[0x20000n,'Buffer_at_10000_A_B___size@GLIBC_2.17']]));
+  for (const call of [false,true]) {
+    assert.match(await query(0x20000n,{call,unit:true}),/\balias_at_20000_Buffer_at_10000_A_B___size_GLIBC_2_17\(/);
+    assert.match(await query(0x10000n,{call,unit:true}),/\bBuffer_at_10000_A_B___size\(/);
   }
 });
 
