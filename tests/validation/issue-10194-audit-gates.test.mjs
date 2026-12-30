@@ -534,7 +534,7 @@ test('REG-WASM-DEAD literal conditions skip unreachable growth and writes', t =>
     [false, 'while(false) ex.memory.grow(1);'],
     [false, 'true || ex.memory.grow(1);'],
     [false, 'for(;0;) ex.memory.grow(1);'],
-    [false, 'if(false) ex.memory.grow(1);'],
+    ...[false, true].map(condition => [condition, `if(${condition}) ex.memory.grow(1);`]),
     [false, 'true ? garden.grow() : ex.memory.grow(1);'],
     [true, 'do { ex.memory.grow(1); } while(false);'],
     [true, 'false || ex.memory.grow(1);'],
