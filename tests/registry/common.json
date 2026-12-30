@@ -7384,6 +7384,21 @@
       "lane": "pr-full"
     },
     {
+      "path": "tests/patch-encoding-guards.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/patch-hazards.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/answer-patch-site.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/patch-studio-assembler.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
