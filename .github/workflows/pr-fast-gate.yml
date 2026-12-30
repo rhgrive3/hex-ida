@@ -57,6 +57,8 @@ jobs:
         run: npm run codefuse:functionality:test
       - name: Core identity and evidence contracts
         run: npm run core:test
+      - name: Check offline release receipts
+        run: python3 tools/validation/test_release_receipt.py
       - name: CI development-mode contract
         run: node tests/ci-development-mode.mjs
       - name: MachineEffects prerequisite contract

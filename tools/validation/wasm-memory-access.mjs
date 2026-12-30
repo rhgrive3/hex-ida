@@ -365,9 +365,15 @@ function findGrowth(source, report) {
     }
     return single(shape);
   }
-  function slots(values) {
+  function slots(values, objectSpread = false) {
     const entries = new Map();
     for (const value of values) {
+      // #10273: {...instance.exports} may copy memory. Materialize only
+      // the recognized names as optional slots, so rest exclusions and
+      // explicit overwrites still win (issue-10194-audit-gates.test.mjs).
+      if (objectSpread && (value === UNKNOWN || value === EXTERNAL)) {
+        for (const key of memoryNames) entries.set(key, union(entries.get(key), single(MEMORY)));
+      }
       for (const [key, slot] of value.slots ?? []) {
         if (state?.has(slot)) entries.set(key, union(entries.get(key), state.get(slot)));
       }
@@ -408,7 +414,7 @@ function findGrowth(source, report) {
         // REG-WASM-OBJECT-SPREAD (tests/validation/issue-10194-audit-gates.test.mjs):
         // {x:ex.memory,...(flag?{x:garden}:{})} retains memory on the
         // missing-key path. An explicitly present x:undefined replaces it.
-        for (const [key, values] of slots(visit(item.expression))) {
+        for (const [key, values] of slots(visit(item.expression), true)) {
           if (values.has(ABSENT) && entries.has(key)) {
             values.delete(ABSENT);
             entries.set(key, union(values, entries.get(key)));
@@ -564,7 +570,7 @@ function findGrowth(source, report) {
       if (item.kind === K.OmittedExpression) continue;
       if (item.dotDotDotToken || item.kind === K.SpreadElement || item.kind === K.SpreadAssignment) {
         const rest = new Map();
-        for (const [key, selected] of slots(values)) {
+        for (const [key, selected] of slots(values, !array)) {
           if (array && key === '*') rest.set('*', selected);
           if (array && Number(key) >= i) rest.set(Number(key) - i, selected);
           if (!array && !taken.has(key)) rest.set(key, selected);
@@ -738,7 +744,10 @@ function findGrowth(source, report) {
           for (const shape of receiver) {
             if (!shape.slots) continue;
             if (!shape.slots.has(key.text)) shape.slots.set(key.text, Symbol(key.text));
-            state?.set(shape.slots.get(key.text), values);
+            // #10273: (flag ? a : b).memory = garden leaves one slot intact.
+            // A unique receiver still gets a definite overwrite.
+            const slot = shape.slots.get(key.text);
+            state?.set(slot, receiver.size === 1 ? values : union(state.get(slot) ?? single(ABSENT), values));
           }
         } else assign(target, values);
         return values;

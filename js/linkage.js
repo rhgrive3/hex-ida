@@ -290,16 +290,16 @@ export function findGlobals(symbols, program, regions, opts) {
   /* 2. よく参照されている名前なしの置き場 */
   // REG-ELF-DATA-GLOBALS (PR #10074 U27): namedOnly skips scanning program.refCount
   // (up to 2M refs) when callers only need named data symbols for search.
-  if (!namedOnly && relationSupported && out.length < limit) {
+  const referenceLimit = Math.max(limit, finiteOr(o.referenceLimit, limit));
+  if (!namedOnly && relationSupported && out.length < referenceLimit) {
     const hotRegions = dataRegions.filter((r) => !ELF_PE_READONLY_DATA_SECTION_RE.test(String(r.section || '')));
     // #10273 (reg-elf-data-globals): the Explorer can virtualize the longer
     // list of already counted references without doing per-name lookups for
     // thousands of symbols. Other callers keep their original row budget.
-    const referenceLimit = Math.max(limit, finiteOr(o.referenceLimit, limit));
-    const hot = hotDataAddresses(program, hotRegions.concat(slotRegions), referenceLimit - out.length, minRefs);
+    // #10273: exclude named hits before truncating so duplicate hits cannot
+    // hide the limit from Explorer (reg-elf-data-globals.test.mjs).
+    const hot = hotDataAddresses(program, hotRegions.concat(slotRegions), referenceLimit - out.length, minRefs, seen);
     for (const h of hot) {
-      if (seen.has(h.addr.toString())) continue;
-      seen.add(h.addr.toString());
       out.push({
         addr: h.addr, name: null,
         readable: 'off_' + h.addr.toString(16).toUpperCase(),
@@ -322,7 +322,7 @@ export function findGlobals(symbols, program, regions, opts) {
 }
 
 /** データ参照の多いアドレスを正確に数え上げる。 */
-function hotDataAddresses(program, dataRegions, limit, minRefs) {
+function hotDataAddresses(program, dataRegions, limit, minRefs, named) {
   const counts = new Map();
   // Regions are few; sorting lets us reject most non-data refs without allocating
   // per-reference objects. Unlike the old fixed-phase sampler, every xref counts.
@@ -345,12 +345,15 @@ function hotDataAddresses(program, dataRegions, limit, minRefs) {
     return null;
   };
   const n = program.refCount || 0;
+  // #10273: refTo may materialize a view. Read it once for the whole scan.
+  const targets = n > 0 ? program.refTo : null;
   for (let i = 0; i < n; i++) {
-    const target = program.refTo[i];
+    const target = targets[i];
     if (target == null) continue;
     const r = inData(target);
     if (!r) continue;
     const key = target.toString();
+    if (named.has(key)) continue;
     const hit = counts.get(key);
     if (hit) hit.refs++;
     else counts.set(key, { addr: target, refs: 1, region: r.name, complete: true });

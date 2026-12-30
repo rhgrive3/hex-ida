@@ -249,6 +249,7 @@ test('REG-ELF-DATA-GLOBALS (U19/U27): >400 named globals search finds tail symbo
   const initial = dataItems(app, '').filter(item => item.kind === 'global');
   assert.equal(initial.filter(item => item.name === 'g_var_1199').length, 1);
   assert.equal(new Set(initial.map(item => item.addr)).size, initial.length);
+  assert.equal(refToReads, 1, 'materialize the target view once per scan');
   refSitesCalls = 0;
   refToReads = 0;
 
@@ -326,4 +327,26 @@ test('#10273: unlabelled reference rows continue past the name preview without c
   const rows = dataItems(app, '').filter(r => r.kind === 'global');
   assert.equal(rows.length, 600);
   assert.equal(rows.at(-1).addr, 0x3000n + 599n * 8n);
+});
+
+test('#10273: a full named preview still leaves space for distinct references', () => {
+  const base = 0x3000n;
+  const regions = [region('.data', base, 0x20000n)];
+  const makeApp = (names, targets) => {
+    const refTo = Array.from({ length: targets * 2 }, (_, i) => base + BigInt(i >> 1) * 8n);
+    return {
+      program: { refTo, refCount: refTo.length, refSitesTo: () => [] },
+      symbols: { symbolList: () => Array.from({ length: names }, (_, i) => ({ addr: base + BigInt(i) * 8n, name: 'v' + i })) },
+      store: { get: k => k === 'regions' ? regions : null },
+    };
+  };
+  const preview = makeApp(400, 401);
+  const rows = dataItems(preview, '');
+  assert.equal(rows.filter(r => r.kind === 'global').length, 401);
+  assert.ok(rows.some(row => row.addr === base + 3200n && row.named === false));
+  assert.equal(findGlobals(preview.symbols, preview.program, regions, { limit: 400 }).length, 400);
+  const limited = dataItems(makeApp(1, 10001), '');
+  assert.equal(limited.filter(r => r.kind === 'global').length, 10000);
+  assert.equal(limited.atLeast, true);
+  assert.equal(dataItems(makeApp(1, 9999), '').atLeast, undefined);
 });

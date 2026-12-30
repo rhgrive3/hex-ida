@@ -577,3 +577,14 @@ test('REG-WASM-REST-REENTRY revisits all represented recursive rest slots and th
     [false, 'function f(n,...p){if(n)f(0,garden,...p);else p[1].grow();} f(1,garden,garden);'],
   ]);
 });
+
+test('#10273: ambiguous writes and opaque spreads retain possible memory slots', t => {
+  growthCases(t, [
+    [true, 'const a={memory:ex.memory}, b={memory:garden}; const target=flag?a:b; target.memory=garden; a.memory.grow(1);'],
+    [false, 'const a={memory:ex.memory}; const target=flag?a:a; target.memory=garden; a.memory.grow(1);'],
+    [true, 'const copy={...instance.exports}; copy.memory.grow(1);'],
+    [true, 'const {other,...rest}=ex; rest.wasmMemory.grow(1);'],
+    [false, 'const copy={...instance.exports,memory:garden}; copy.memory.grow();'],
+    [false, 'const {memory:m,...rest}=ex; rest.memory?.grow();'],
+  ]);
+});
