@@ -328,7 +328,9 @@ function activeNativeCalls(code, candidates) {
     const probe = '#ifdef ' + name + '\nHEX_BEGIN_' + i + ' ' + body.replace(/[\r\n]/g, ' ') + ' HEX_END_' + i + '\n#endif\n';
     byLine.set(logicalStart, (byLine.get(logicalStart) ?? '') + probe);
   }
-  const directives = code.split('\n').map((line, i) => {
+  // REG-STRENGTH-SPLICE: a CRLF after the continued predicate must
+  // terminate the directive without leaving a CR that masks its #if.
+  const directives = code.split(/\r?\n/).map((line, i) => {
     const directive = /^\s*#\s*(\w+)\b(.*)$/.exec(line);
     if (!directive) return byLine.get(i + 1) ?? '';
     const [, kind, rest] = directive;
