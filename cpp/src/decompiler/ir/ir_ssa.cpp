@@ -709,7 +709,10 @@ static inline bool dec_is_clobbering_call(const DecInsn& d) {
 }
 
 static inline uint32_t add_inst(SsaFunction& fn, const IrInst& ins) {
-  if (fn.num_insts >= fn.inst_cap) return kNoVal;
+  if (fn.num_insts >= fn.inst_cap) {
+    fn.inst_overflow = true;
+    return kNoVal;
+  }
   const uint32_t id = fn.num_insts++;
   fn.insts[id] = ins;
   return id;
@@ -2717,12 +2720,13 @@ uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count) {
   return kNoVal;
 }
 
-HexStatus build_arm64_ssa(
+static HexStatus build_arm64_ssa_sized(
     hex::Arena& arena,
     const uint32_t* words,
     uint32_t word_count,
     uint64_t base_addr,
     const SsaBuildOptions* opts_in,
+    uint32_t insts_per_word,
     SsaFunction* out) {
   if (!words || !out || word_count == 0u) return HEX_ERR_INVALID_ARG;
   if (word_count > kMaxSsaWords) return HEX_ERR_RESOURCE_LIMIT;
@@ -3267,7 +3271,6 @@ HexStatus build_arm64_ssa(
   if (phi_cap_join > phi_cap_raw) phi_cap_raw = phi_cap_join;
   if (phi_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
 
-  out->insts = arena.alloc<IrInst>(out->inst_cap);
   out->terms = hex::arena_alloc_zeroed<BlockTerm>(arena, nb);
   const SsaSwitchTarget** sw_targets_arr = hex::arena_alloc_zeroed<const SsaSwitchTarget*>(arena, nb);
   uint32_t* sw_counts_arr = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
@@ -3312,7 +3315,6 @@ HexStatus build_arm64_ssa(
     if (needed > phi_cap_raw) phi_cap_raw = needed;
   }
   out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
-  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   if (out->terms) {
     for (uint32_t b = 0u; b < nb; ++b) {
       out->terms[b].val = kNoVal;
@@ -3322,7 +3324,7 @@ HexStatus build_arm64_ssa(
   }
   out->dom_child_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
   out->dom_child_dst = arena.alloc<uint32_t>(nb + 1u);
-  if (!out->insts || !out->phi_args || !out->terms || !out->dom_child_off || !out->dom_child_dst) {
+  if (!out->terms || !out->dom_child_off || !out->dom_child_dst) {
     return HEX_ERR_OOM;
   }
 
@@ -3384,6 +3386,19 @@ HexStatus build_arm64_ssa(
       }
     }
   }
+
+  // The capacities above are upper bounds that only the lift needs. Keep both
+  // arrays last so that the unused part can be returned to the arena.
+  // REG-LARGE-FUNCTION-MEMORY (test_ir_large_function_native): a 100 KB
+  // function reserved 37 MB for 538,000 instructions, held 180,000, and kept
+  // the reservation until printing. It no longer fitted the WASM memory.
+  out->insts = arena.alloc<IrInst>(out->inst_cap);
+  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
+  if (!out->insts || !out->phi_args) return HEX_ERR_OOM;
+  const auto end_of_insts = [&]() -> size_t {
+    return static_cast<size_t>(reinterpret_cast<uint8_t*>(out->insts) - arena.base()) +
+           sizeof(IrInst) * static_cast<size_t>(out->inst_cap);
+  };
 
   // Place PHIs & lift instructions using temporary scratch scope that frees DF/def_blocks/undo after lifting
   {
@@ -3559,6 +3574,21 @@ HexStatus build_arm64_ssa(
       }
     }
     const uint32_t total_phis = out->num_insts - phi_start_inst;
+    // The PHI count is exact now, and only blk_phi_off outlives the placement.
+    const uint64_t lift_need = static_cast<uint64_t>(total_phis) + static_cast<uint64_t>(active_words) * insts_per_word +
+                               256u + static_cast<uint64_t>(call_sites) * kMaxCallClobberSlots;
+    if (out->inst_cap > 65536u && lift_need < out->inst_cap) {
+      out->inst_cap = static_cast<uint32_t>(lift_need);
+      arena.restore(end_of_insts());
+      PhiArg* args = arena.alloc<PhiArg>(out->phi_arg_cap);
+      if (!args) return HEX_ERR_OOM;
+      __builtin_memmove(args, out->phi_args, sizeof(PhiArg) * static_cast<size_t>(out->num_phi_args));
+      out->phi_args = args;
+      uint32_t* offs = arena.alloc<uint32_t>(nb + 1u);
+      if (!offs) return HEX_ERR_OOM;
+      __builtin_memmove(offs, blk_phi_off, sizeof(uint32_t) * (static_cast<size_t>(nb) + 1u));
+      blk_phi_off = offs;
+    }
     for (uint32_t b = 0u; b < nb; ++b) blk_phi_off[b + 1u] += blk_phi_off[b];
     uint32_t* blk_phi_ids = arena.alloc<uint32_t>(total_phis + 1u);
     uint32_t* blk_phi_cur = arena.alloc<uint32_t>(nb);
@@ -10183,6 +10213,22 @@ HexStatus build_arm64_ssa(
     }  // Infer a return only when the enclosing function is not explicitly void.
   }
 
+  if (out->inst_overflow) return HEX_ERR_OOM;
+
+  // REG-LARGE-FUNCTION-MEMORY: later passes append few instructions. Leave
+  // them ample room and return the rest together with the lift temporaries.
+  // Passes stop rewriting when the array is full, so functions that always
+  // fitted keep the capacity, and with it the text, that they had.
+  const uint64_t keep_insts = static_cast<uint64_t>(out->num_insts) + out->num_insts / 4u + 4096u;
+  if (out->inst_cap > 65536u && keep_insts < out->inst_cap) out->inst_cap = static_cast<uint32_t>(keep_insts);
+  arena.restore(end_of_insts());
+  const uint32_t keep_args = out->num_phi_args > 0u ? out->num_phi_args : 1u;
+  PhiArg* kept_args = arena.alloc<PhiArg>(keep_args);
+  if (!kept_args) return HEX_ERR_OOM;
+  __builtin_memmove(kept_args, out->phi_args, sizeof(PhiArg) * static_cast<size_t>(out->num_phi_args));
+  out->phi_args = kept_args;
+  out->phi_arg_cap = keep_args;
+
   // Build per-block instruction index arrays (PHIs first, then program order)
   out->blk_ir_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
   out->blk_ir_cnt = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
@@ -11639,6 +11685,24 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   }
 
   return HEX_OK;
+}
+
+HexStatus build_arm64_ssa(
+    hex::Arena& arena,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const SsaBuildOptions* opts_in,
+    SsaFunction* out) {
+  // 10 definitions per word always suffice. Compiled code needs about 2, so
+  // try a large function with 4 first; an overflow rebuilds from the start.
+  if (word_count > 8192u && out) {
+    const size_t start = arena.used();
+    const HexStatus st = build_arm64_ssa_sized(arena, words, word_count, base_addr, opts_in, 4u, out);
+    if (st != HEX_ERR_OOM || !out->inst_overflow) return st;
+    arena.restore(start);
+  }
+  return build_arm64_ssa_sized(arena, words, word_count, base_addr, opts_in, 10u, out);
 }
 
 HexStatus set_ssa_call_args(

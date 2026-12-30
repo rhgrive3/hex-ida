@@ -492,6 +492,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_evidence_strings_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_field_access_verifier_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -733,6 +741,14 @@
     },
     {
       "path": "cpp/tests/test_ir_ssa_types_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_ir_large_function_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [

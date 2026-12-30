@@ -17,6 +17,7 @@ import { assemble, parseHexBytes, isHexBytes, hexOf, decodeArm64PatchWord, patch
 import { invertedConditionName } from '../patch-arm64-asm.js';
 import { parseOperands, brief } from '../arm64.js';
 import { pick, lang } from '../i18n.js';
+import { patchHazards } from './patch-hazards.js';
 
 const PAC_MNEMONICS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'retaa', 'retab', 'braa', 'brab', 'blraa', 'blrab', 'braaz', 'brabz', 'blraaz', 'blrabz', 'eretaa', 'eretab', 'pacia', 'pacib', 'autia', 'autib', 'xpaclri']);
 
@@ -147,7 +148,7 @@ export function buildPatchInput(mode, text, addr, opts = {}) {
   }
   const built = assemble(raw, addr, resolveSymbol ? { resolveSymbol } : {});
   if (built.error) return { ok: false, error: pick(built.error, built.errorEn || built.error), line: built.line ?? null };
-  return { ok: true, bytes: built.bytes, lines: built.lines, sources: built.sources, kind: 'asm' };
+  return { ok: true, bytes: built.bytes, lines: built.lines, sources: built.sources, statements: patchSourceStatements(raw), kind: 'asm' };
 }
 
 /** Text to prefill the editor with for an instruction or an existing patch. @param {any} insn @param {any} activePatch */
@@ -168,7 +169,7 @@ export function editorSeedText(insn, activePatch) {
  * originals: [{ address, mnemonic, operands }] for addr, addr+4, … (may be shorter).
  */
 export function planPatchPreview(opts = {}) {
-  const { addr = 0n, bytes = null, lines = [], originals = [], availableBytes = Infinity, functionEnd = null, arch = 'arm64' } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
+  const { addr = 0n, bytes = null, lines = [], originals = [], availableBytes = Infinity, functionEnd = null, arch = 'arm64', context = null, statements = null } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
   const safeBytes = bytes instanceof Uint8Array ? bytes : (Array.isArray(bytes) || ArrayBuffer.isView(bytes) ? Uint8Array.from(/** @type {any} */ (bytes)) : new Uint8Array(0));
   const safeOriginals = Array.isArray(originals) ? originals : [];
   const rows = [];
@@ -213,6 +214,13 @@ export function planPatchPreview(opts = {}) {
     warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終端を ${safeBytes.length - availableBytes} バイト超えます。隣接する関数が破損します。`, `Runs ${safeBytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
   } else if (functionEnd != null && base + BigInt(safeBytes.length) === BigInt(functionEnd) && n > 1) {
     warnings.push({ level: 'info', text: pick('関数の最後の命令まで書き換えます。', 'Patches up to the last instruction of the function.') });
+  }
+  if (isArm64 && safeBytes.length) {
+    const known = safeOriginals.slice(0, n).filter((o) => o?.bytes?.length === 4);
+    const original = known.length === n ? Uint8Array.from(known.flatMap((o) => [...o.bytes])) : null;
+    const lost = rows.map((row) => row.before);
+    // "past-end" is already reported above, with the number of bytes.
+    warnings.push(...patchHazards({ addr: base, bytes: safeBytes, original, context, statements, lost }).filter((hazard) => hazard.code !== 'past-end'));
   }
   const removedPac = safeOriginals.slice(0, n).filter((o) => o && PAC_MNEMONICS.has(String(o.mnemonic || '').toLowerCase())).map((o) => o.mnemonic);
   if (removedPac.length) {

@@ -217,7 +217,7 @@ export class StateKeyScan {
     const encoder = new TextEncoder(), literals = new Map(), rows = [];
     for (const s of this.strings || []) {
       const addr = big(s?.addr);
-      if (addr != null && typeof s.text === 'string' && s.text.length >= 2 && s.text.length <= MAX_KEY) literals.set(addr, s.text);
+      if (addr != null && !s.oneOf && typeof s.text === 'string' && s.text.length >= 2 && s.text.length <= MAX_KEY) literals.set(addr, s.text);
     }
     const done = await this.pass(1, [], (view, at, first) => {
       const length = view.getUint32(at + 28, true), raw = new Uint8Array(view.buffer, at + 40, 24);

@@ -42,7 +42,7 @@ inline hex::abi::Arm64AbiVariant abi_variant_of(const AbiProfile* abi) {
 }
 
 struct WorkBudget {
-  uint32_t max_words = 8192u;
+  uint32_t max_words = 32768u;  // HEX_ENGINE_MAX_DECOMP_WORDS
   uint32_t max_nodes = 0u;   // 0 = use default pipeline limit
   uint32_t max_steps = 0u;   // 0 = unbounded / default
   uint32_t steps_used = 0u;

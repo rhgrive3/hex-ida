@@ -343,7 +343,6 @@ export function detectRuntimeProfile(options = {}) {
   const hardwareConcurrency = options.hardwareConcurrency !== undefined
     ? options.hardwareConcurrency
     : nav?.hardwareConcurrency;
-  const innerWidth = options.innerWidth !== undefined ? options.innerWidth : env?.innerWidth;
 
   // 2. Safari / iPadOS / iOS WebKit forced protection
   if (/iPhone|iPad|iPod/i.test(ua)) {
@@ -381,6 +380,7 @@ export function detectRuntimeProfile(options = {}) {
   if (/Android|Mobile|Tablet/i.test(ua)) {
     return { ...MOBILE_RUNTIME_PROFILE, reason: 'mobile-ua' };
   }
+  const innerWidth = options.innerWidth !== undefined ? options.innerWidth : env?.innerWidth;
   if (typeof innerWidth === 'number' && innerWidth > 0 && innerWidth < 768) {
     return { ...MOBILE_RUNTIME_PROFILE, reason: 'narrow-viewport' };
   }

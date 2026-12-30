@@ -1,7 +1,26 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { ProductWorkspace, sameProjectIdentity, snapshotWorkspace, applyWorkspaceProject } from '../js/workspace.js';
-import { serializeHexProject, parseHexProject } from '../js/project/index.js';
+import { serializeHexProject, parseHexProject, normalizeHexProjectV1, HEX_PROJECT_VERSION } from '../js/project/index.js';
+import { formatProjectError } from '../js/project/errors.js';
+
+// Known format errors need specific recovery instructions in both languages.
+for (const section of ['user', 'findings', 'analysis']) {
+  assert.throws(() => normalizeHexProjectV1({
+    format: 'hexproj', version: HEX_PROJECT_VERSION, binary: {}, [section]: [],
+  }), error => {
+    assert.equal(error.code, 'HEX_PROJECT_INVALID_SECTION');
+    assert.match(formatProjectError(error, 'ja'), /項目の形式が不正/);
+    assert.match(formatProjectError(error, 'en'), /section of the project file is malformed/);
+    return true;
+  });
+}
+assert.match(formatProjectError(new Error('open-file-first'), 'ja'), /先にバイナリを開いて/);
+assert.match(formatProjectError(new Error('open-file-first'), 'en'), /Open a binary file first/);
+assert.match(formatProjectError({ code: 'unknown-error' }, 'ja'), /保存容量/);
+assert.match(formatProjectError({ code: 'unknown-error' }, 'en'), /storage availability/);
+assert.match(formatProjectError({ code: 'QUOTA_EXCEEDED' }, 'ja'), /保存容量が上限/);
+assert.match(formatProjectError({ code: 'QUOTA_EXCEEDED' }, 'en'), /quota is full/);
 
 class Storage { constructor(){this.m=new Map();} getItem(k){return this.m.get(k)||null;} setItem(k,v){this.m.set(k,String(v));} }
 class Notes {
@@ -39,6 +58,24 @@ const storage=new Storage();const ws=new ProductWorkspace(app,{storage,backendFa
 const appReload=fakeApp();const wsReload=new ProductWorkspace(appReload,{storage,backendFactory:()=>({})});appReload.workspace=wsReload;await wsReload.bind();assert.equal(appReload.notes.names.get('4096'),'renamed','autosave must restore only the same binary/slice');
 
 let mismatch=false;try{await wsReload.importProject(new Blob([serializeHexProject({...round,binary:{...round.binary,hash:'other'}})]));}catch(e){mismatch=e.code==='HEX_PROJECT_BINARY_MISMATCH';}assert.equal(mismatch,true,'portable import must reject another binary');
+
+
+for(const [reader,projectLang] of [['ja','en'],['en','ja']]){
+  const readerApp=fakeApp(); readerApp.prefs.lang=reader;
+  const readerWs=new ProductWorkspace(readerApp,{storage:new Storage()}); await readerWs.bind();
+  const imported=readerWs.snapshot();
+  imported.analysis.settings={language:projectLang,explain:false,textSize:'xl'};
+  const languageChanges=[];
+  readerApp.setLanguage=(value)=>{languageChanges.push(value);readerApp.prefs.lang=value;};
+  await readerWs.importProject(new Blob([serializeHexProject(imported)]));
+  assert.equal(readerApp.prefs.lang,reader);
+  assert.deepEqual(languageChanges,[],'import must not briefly switch the live interface');
+  assert.equal(readerApp.prefs.explain,false);
+  assert.equal(readerApp.prefs.textSize,'xl');
+  assert.equal(JSON.parse(await (await readerWs.exportProject()).text()).analysis.settings.language,reader);
+  applyWorkspaceProject(readerApp,imported);
+  assert.equal(readerApp.prefs.lang,projectLang,'local session restore keeps its existing language contract');
+}
 
 const baselineBackend={
   async open(){return {name:'old.bin',slices:[{offset:0n,size:4096n,info:{uuid:'OLD',architecture:'arm64'},capability:{architecture:'arm64'},regions:[region]}]};},

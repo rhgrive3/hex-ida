@@ -202,3 +202,78 @@ test('file warnings that differ only in an address are counted on one line', () 
     assert.match(groupedWarningTexts([skipped(0x10, 'unmapped'), skipped(0x20, 'unmapped')])[0], /Ignored Mach-O.*1 more like this/);
   } finally { setLang(prior); }
 });
+
+test('file warning groups preserve unknown names, raw values and known reasons', () => {
+  const prior = lang();
+  try {
+    for (const locale of ['ja','en']) {
+      setLang(locale);
+      // Section names are diagnostic data, not addresses to normalize.
+      const unknown = [
+        'section data at 0x1 has invalid alignment exponent 64',
+        'section data at 0x2 has invalid alignment exponent 64',
+        'Warning: raw 0x10 bytes requested',
+        'Warning: raw 0x20 bytes requested',
+      ];
+      assert.deepEqual(groupedWarningTexts(unknown), unknown);
+      const twoReasons = [
+        'Ignored Mach-O initializer offset at 0x10 (raw 0x20): invalid value at 0x3',
+        'Ignored Mach-O initializer offset at 0x11 (raw 0x21): invalid value at 0x4',
+      ];
+      assert.equal(groupedWarningTexts(twoReasons).length,2);
+      // Known repeated address fields still group, without grouping distinct kinds.
+      const known = [
+        ...['initializer offset','constructor pointer','terminator pointer','TLV initializer pointer']
+          .map(kind => a => `Ignored Mach-O ${kind} at 0x${a} (raw 0x${a}): unmapped`),
+        a => `Ignored Mach-O interpose tuple at 0x${a}: unmapped`,
+        ...['CIE','FDE'].map(kind => a => `.eh_frame: ${kind} at 0x${a} rejected: unavailable`),
+      ];
+      const lines=groupedWarningTexts(known.flatMap(make=>[make('10'),make('20')]));
+      assert.equal(lines.length,known.length);
+      const count=locale==='ja'?/ほかに 1 件/:/1 more like this/;
+      for(const line of lines) assert.match(line,count);
+      assert.match(groupedWarningTexts([unknown[0],unknown[0]])[0],count);
+      assert.equal(groupedWarningTexts([
+        ...unknown,
+        ...twoReasons,
+        ...known.flatMap(make=>[make('10'),make('20')]),
+      ]).length,unknown.length+twoReasons.length+known.length);
+    }
+  } finally { setLang(prior); }
+});
+
+test('grouped warning fallback keeps localized detail and adds originals only when needed', async () => {
+  const { App } = await import('../js/app.js');
+  const { t } = await import('../js/i18n.js');
+  const prior = lang();
+  const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const render = (warnings, truncated = false) => {
+    const banner = { ownerDocument: null, textContent: '', hidden: true };
+    App.prototype._renderIntegrityBanner.call({ dom: { integrityBanner: banner } }, { warnings, truncated });
+    assert.equal(banner.hidden, false);
+    return banner.textContent;
+  };
+  try {
+    delete globalThis.document;
+    const message = 'Ignored Mach-O initializer offset at 0x10 (raw 0x20): fixture warning';
+    const messages = [message, 'Ignored Mach-O initializer offset at 0x11 (raw 0x21): fixture warning'];
+    for (const locale of ['ja', 'en']) {
+      setLang(locale);
+      const label = locale === 'ja' ? 'すべての警告の原文' : 'All original warnings';
+      const grouped = groupedWarningTexts(messages).join(' / ');
+      const localized = [t('err.truncatedBannerDetail'), grouped].join(' / ');
+      assert.equal(render(messages, true), t('err.truncatedBannerTitle') + ' — ' + localized + ' / ' + label + ': ' + messages.join(' / '));
+      const single = groupedWarningTexts([message])[0];
+      const singleSuffix = locale === 'ja' ? ' / ' + label + ': ' + message : '';
+      assert.equal(render([message]), t('err.warningBannerTitle') + ' — ' + single + singleSuffix);
+      const distinct = ['Fixture warning A', 'Fixture warning B'];
+      assert.equal(render(distinct), t('err.warningBannerTitle') + ' — ' + distinct.join(' / '));
+      const translated = ['Mach-O symbol table is truncated'];
+      assert.equal(render(translated), t('err.warningBannerTitle') + ' — ' + plainWarningText(translated[0]));
+    }
+  } finally {
+    if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor);
+    else delete globalThis.document;
+    setLang(prior);
+  }
+});

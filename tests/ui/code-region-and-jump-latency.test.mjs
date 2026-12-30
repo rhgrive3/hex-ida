@@ -98,4 +98,13 @@ test('opening a file without __text starts at code, not at a larger stub table',
     assert.equal(first([table]), table.section, 'nothing else to open');
   }
   assert.equal(first([region('game_code', 0x1000n), region('custom', 0x2000n)]), 'custom', 'control: other code still wins by size');
+  const ordinary = region('ordinary', 0x1000n);
+  for (const flaggedText of [
+    region('__text', 0x2000n, { stubs:true }),
+    region('custom', 0x2000n, { name:'.text', stubs:true }),
+  ]) {
+    assert.equal(first([flaggedText, ordinary]), 'ordinary', 'explicit table metadata overrides the text label');
+    assert.equal(first([flaggedText]), flaggedText.section, 'fallback retains the only available region');
+  }
+  assert.equal(first([ordinary, region('__text', 0x800n)]), '__text', 'ordinary text still has priority');
 });

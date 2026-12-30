@@ -905,7 +905,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           score: m.score,
           diagFactor,
           effectiveScore: m.score * diagFactor,
-          byteLength: s.byteLength,
+          byteLength: s.oneOf ? 1 : s.byteLength, // see evidence-strings.js
           term: m.term,
           region: s.region,
         });
@@ -935,7 +935,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           score: m.score,
           diagFactor,
           effectiveScore: m.score * diagFactor,
-          byteLength: s.byteLength,
+          byteLength: s.oneOf ? 1 : s.byteLength, // see evidence-strings.js
           term: m.term,
           region: s.region,
         });
