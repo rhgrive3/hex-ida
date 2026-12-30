@@ -225,7 +225,8 @@ function fallbackStateMissing() {
 }
 const INTERNAL_RESULT_FIELDS = new Set(DECOMPILE_INTERNAL_FIELDS);
 const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons', 'wholeFunction']);
-const NOTE_FIELDS = ['id', 'names', 'comments', 'vars', 'types', 'structs', 'dirty', '_revCounter'];
+const NOTE_MAP_FIELDS = ['names', 'comments', 'vars', 'types'];
+const NOTE_FIELDS = ['id', ...NOTE_MAP_FIELDS, 'structs', 'dirty', '_revCounter'];
 const NOTE_LOOKUPS = ['nameOf', 'comment', 'varName', 'typeOf', 'nameEntries'];
 
 const fallbackHost = {
@@ -291,20 +292,28 @@ function hasPrototypeMethods(obj, proto, names) {
 // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
 // A rejected alias can fall back to custom_original or custom_recovered.
 // Structured clone copies map entries, not an overridden get or originalExact.
-function isPlainNameMap(names) {
-  return names instanceof Map && hasPrototypeMethods(names, Map.prototype, ['get']);
+function isPlainMap(value) {
+  return value instanceof Map && Object.getPrototypeOf(value) === Map.prototype && Reflect.ownKeys(value).length === 0;
 }
 
 function isPlainSymbolIndex(symbols) {
   return symbols instanceof SymbolIndex
     && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', 'originalExact', '_floor'])
-    && isPlainNameMap(symbols.renames) && isPlainNameMap(symbols.recoveredNames);
+    && isPlainMap(symbols.renames) && isPlainMap(symbols.recoveredNames);
 }
 
 function isPlainNoteStore(notes) {
-  return notes instanceof NoteStore
-    && Object.hasOwn(notes, 'names') && isPlainNameMap(notes.names)
-    && hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS);
+  // REG-WORKER-IMP-NOTES (tests/platform/decompile-offthread-fallback.test.mjs):
+  // A renamed -[Bag last] inherits notes but filters names for rendering.
+  // One snapshot cannot also supply its original names for recursive calls.
+  if (Object.getPrototypeOf(notes) !== NoteStore.prototype ||
+      !hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS)) return false;
+  // REG-WORKER-NOTE-MAPS (tests/platform/decompile-offthread-fallback.test.mjs):
+  // Keep custom_return_t on the caller. Cloning entries loses types.get,
+  // even when typeOf itself is the unmodified NoteStore method.
+  const structs = Object.getOwnPropertyDescriptor(notes, 'structs')?.value;
+  return Array.isArray(structs) && Object.getPrototypeOf(structs) === Array.prototype
+    && NOTE_MAP_FIELDS.every(key => isPlainMap(Object.getOwnPropertyDescriptor(notes, key)?.value));
 }
 
 // Option keys whose values are plain data: a structured clone of them is,

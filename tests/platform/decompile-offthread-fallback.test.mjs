@@ -193,6 +193,70 @@ test('REG-QUERY-WORKER-NAMES: the adapter fallback resolves calls identically in
   }
 });
 
+function observeFallbackRequests(t) {
+  const client = createEngineClient({ maxWorkers: 1 });
+  const call = client.call;
+  const requests = [];
+  client.call = (method, args, options) => {
+    if (method === 'decompile.fallback') requests.push(method);
+    return call(method, args, options);
+  };
+  setDecompileFallbackClientForTest(client);
+  t.after(async () => {
+    setDecompileFallbackClientForTest(null);
+    await client.dispose();
+  });
+  return requests;
+}
+
+test('REG-WORKER-NOTE-MAPS: custom NoteStore lookups stay on the caller and retain the return type', async t => {
+  const requests = observeFallbackRequests(t);
+  const symbols = symbolTable();
+  for (const field of ['types', 'vars', 'comments']) {
+    const notes = userNotes();
+    notes[field].get = key => key === String(BASE) + ':ret' ? 'custom_return_t' : null;
+    const result = await createAppAnalysisQueryAdapter({
+      symbols, notes,
+      async analyzeFunction() {
+        return { model:arm64Model(fallbackEntries), startAddress:BASE, completeness:{ complete:true } };
+      },
+    }).decompile(null, BASE);
+    if (field === 'types') assert.match(result.value.pseudocode, /custom_return_t my_function\(void\)/);
+    assert.equal(requests.length, 0, field);
+  }
+});
+
+test('REG-WORKER-IMP-NOTES: a renamed IMP keeps its filtered renderer notes and original call context on the caller', async t => {
+  const requests = observeFallbackRequests(t);
+  const name = '-[Bag last]';
+  const alias = 'bogus@GLIBC_2.17';
+  const symbols = new SymbolIndex({ addrs:BigUint64Array.of(BASE, 0x20000n), names:[name, 'helper'] });
+  symbols.rename(BASE, alias);
+  const notes = new NoteStore(null, [], { memoryOnly:true });
+  notes.setName(BASE, alias, { save:false });
+  notes.setComment(BASE + 4n, 'saved comment', { save:false });
+  notes.setVarName(BASE, 'a1', 'receiver_note', { save:false });
+  const entries = [
+    { mn:'ptrue', ops:'p0.b', word:0x2518e3e0 },
+    fallbackEntries[0],
+    { mn:'bl', ops:'#0x10000', word:0x97fffffe },
+    fallbackEntries[2],
+  ];
+  const result = await createAppAnalysisQueryAdapter({
+    symbols, notes,
+    store:{ get:k => k === 'architecture' ? 'arm64' : null },
+    objcRuntime:{ methodsByIMP:new Map([[String(BASE), [{ imp:BASE, selector:'last', types:'@16@0:8',
+      raw:{ name, implementationProven:true } }]]]) },
+    backend:{ gen:1, formatId:'macho', platformInfo:{ capability:{ architecture:'arm64' } } },
+    async analyzeFunction() {
+      return { model:arm64Model(entries), startAddress:BASE, completeness:{ complete:true } };
+    },
+  }).decompile(null, BASE, { globalDataDisplay:true });
+  assert.match(result.value.pseudocode, /Bag_last\(x19\)/);
+  assert.match(result.value.pseudocode, /display name: bogus@GLIBC_2\.17/);
+  assert.equal(requests.length, 0, 'do not dispatch an incomplete snapshot and retry on the caller');
+});
+
 function fakeClient(handler) {
   const calls = [];
   return {
