@@ -1714,15 +1714,63 @@ test('REG-STRENGTH-DISCARD void casts and pure comparisons cannot replace assert
   attempt('#define CHECK(x) do { if (!(x)) fail(); } while (0)' + body, 0, file);
 });
 
+test('REG-STRENGTH-RAW-SPLICE raw delimiters cannot be assembled across physical lines', () => {
+  const source = 'cpp/tests/raw_native.cpp', destination = 'tests/moved.test.mjs';
+  const diff = ['D', source, 'A', destination, ''].join('\0');
+  for (const newline of ['\n', '\r\n']) {
+    for (const prefix of ['', 'u8', 'u', 'U', 'L']) {
+      const before = [
+        'void g() { CHECK(true); }',
+        'const auto* s = ' + prefix + 'R"tag(', ')ta\\', 'g"', '#if 0', ')tag";',
+        'void f() { \\', 'CHECK(true);', '}',
+      ].join(newline);
+      const credits = line => collectMigratedCreditsFromDiff(diff, file => file === source
+        ? { before, after: '', patch: '@@ -1,9 +0,0 @@' }
+        : { before: '', after: 'assert.ok(true); // MIGRATED-FROM: ' + source + ':' + line, patch: '@@ -0,0 +1 @@' });
+      assert.equal(credits(8).get(source), 1, before);
+      assert.equal(credits(7).has(source), false, before);
+    }
+  }
+});
+
 test('REG-STRENGTH-DISCARD recognizes whole expansions across wrappers and nested operands', () => {
-  const cases = [
+  checkMacroCredits([
     ['(void)x', false], ['((void)(((x) && (a != b))))', false],
     ['do { static_cast<void>((x) || a < b); } while (0)', false],
     ['do { (void)(x); } while (0)', false], ['(x)', false],
     ['((a + b) * 2 >= b)', false], ['a', false], ['123', false],
     ['assert(x)', true], ['do { if (!(x)) fail(); } while (0)', true],
     ['((x) ? (void)0 : abort())', true], ['(void)0, verify(x)', true],
-  ];
+  ]);
+});
+
+test('REG-STRENGTH-VOID-EFFECTS comma chains of discarded values have no effect', () => {
+  checkMacroCredits([
+    ['((void)(x), (void)0)', false],
+    ['do { { (void)(x); static_cast<void>(x); } } while (0)', false],
+    ['((void)(x), (void)0, (void)(x))', false],
+    ['do { (void)(x); verify(x); } while (false)', true],
+  ]);
+});
+
+test('REG-STRENGTH-VOID-EFFECTS a C-style cast preserves a conditional failure', () => {
+  checkMacroCredits([
+    ['(void)((x) || (abort(), false))', true],
+    ['(void)((x) ? 0 : throw 1)', true],
+    ['(void)((x) || ++a)', true],
+    ['(void)((x) || (a = 1))', true],
+  ]);
+});
+
+test('REG-STRENGTH-VOID-EFFECTS a static cast preserves a conditional failure', () => {
+  checkMacroCredits([
+    ['static_cast<void>((x) || (abort(), false))', true],
+    ['static_cast<void>(((void)(x), (void)0))', false],
+    ['static_cast<void>(((void)(x), verify(x)))', true],
+  ]);
+});
+
+function checkMacroCredits(cases) {
   const destination = 'cpp/tests/wrappers_native.cpp';
   const sources = cases.map((_, i) => 'tests/source' + i + '.test.mjs');
   const after = cases.map(([replacement], i) => [
@@ -1737,4 +1785,4 @@ test('REG-STRENGTH-DISCARD recognizes whole expansions across wrappers and neste
   for (const [i, [replacement, expected]] of cases.entries()) {
     assert.equal(credits.get(sources[i]) ?? 0, Number(expected), replacement);
   }
-});
+}

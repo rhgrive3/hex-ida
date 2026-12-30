@@ -283,17 +283,15 @@ function assertionCall(node) {
 // followed by && 0 disables the next CHECK. Splice before lexing, then
 // translate comment offsets and assertion spans back to physical Git lines.
 function nativeSource(text, onComment) {
-  const splices = [];
-  let removed = 0;
-  const logical = text.replace(/\\\r?\n/g, (match, index) => {
-    splices.push({ offset: index - removed, size: match.length });
-    removed += match.length;
+  let splices = [];
+  let logical = text.replace(/\\\r?\n/g, (match, index) => {
+    splices.push({ index, size: match.length });
     return '';
   });
   function physicalOffset(offset) {
     let result = offset;
     for (const splice of splices) {
-      if (splice.offset > offset) break;
+      if (splice.index > result) break;
       result += splice.size;
     }
     return result;
@@ -313,8 +311,29 @@ function nativeSource(text, onComment) {
     const start = match.index;
     const comment = token.startsWith('/');
     let end = tokens.lastIndex;
-    if (delimiter !== undefined || comment) {
-      const close = comment ? (token === '//' ? '\n' : '*/') : ')' + delimiter + '"';
+    if (delimiter !== undefined) {
+      // REG-STRENGTH-RAW-SPLICE (tests/validation/wo2-gates.test.mjs):
+      // )ta\ followed by g" must not end R"tag(... or expose its #if 0.
+      // Find the terminator in physical text and undo phase-2 splicing
+      // inside the token before mapping any following comments or calls.
+      const from = physicalOffset(end - 1) + 1;
+      const close = ')' + delimiter + '"';
+      const at = text.indexOf(close, from);
+      const to = at < 0 ? text.length : at + close.length;
+      let restored = 0;
+      splices = splices.filter(({ index, size }) => {
+        if (index < from || index >= to) return true;
+        restored += size;
+        return false;
+      });
+      const raw = text.slice(from, to);
+      if (restored) {
+        const oldEnd = end + raw.length - restored;
+        logical = logical.slice(0, end) + raw + logical.slice(oldEnd);
+      }
+      end += raw.length;
+    } else if (comment) {
+      const close = token === '//' ? '\n' : '*/';
       const at = logical.indexOf(close, end);
       end = at < 0 ? logical.length : at + (token === '//' ? 0 : close.length);
     } else {
@@ -350,33 +369,34 @@ function noopExpansion(expansion) {
     if (token === '(' || token === '{') stack.push(i);
     if (token === ')' || token === '}') pairs.set(stack.pop(), i);
   }
-  let start = 0, end = tokens.length;
-  while (start < end) {
-    if (tokens[end - 1] === ';') { end--; continue; }
-    if (tokens[start] === '(' && pairs.get(start) === end - 1) { start++; end--; continue; }
-    if (tokens[start] === 'do' && tokens[start + 1] === '{' && pairs.get(start + 1) === end - 5 &&
-        /^while\((?:0|false)\)$/.test(tokens.slice(end - 4, end).join(''))) {
-      start += 2;
-      end -= 5;
-      continue;
+  // REG-STRENGTH-VOID-EFFECTS (tests/validation/wo2-gates.test.mjs):
+  // ((void)(x), (void)0) does nothing, but (void)(x || (abort(), false))
+  // can fail. Inspect every operand and statement, even within void casts.
+  function hasEffect(start, end) {
+    for (let i = start; i < end; i++) {
+      const token = tokens[i];
+      if (token === 'do' && tokens[i + 1] === '{') {
+        const close = pairs.get(i + 1);
+        if (close + 4 < end && /^while\((?:0|false)\)$/.test(tokens.slice(close + 1, close + 5).join(''))) {
+          if (hasEffect(i + 2, close)) return true;
+          i = close + 4;
+          continue;
+        }
+      }
+      if (/^(?:throw|if|switch|for|while|return|goto|break|continue|new|delete|\+\+|--|=)$/.test(token)) return true;
+      if (token === '(' && i > start && /^[a-zA-Z_$]/.test(tokens[i - 1]) &&
+          !/^(?:void|sizeof|alignof|decltype|noexcept)$/.test(tokens[i - 1])) return true;
+      // Parentheses, blocks and cast operands group expressions. Commas
+      // and semicolons just separate them, so any one effect is sufficient.
+      const close = pairs.get(i);
+      if (close !== undefined) {
+        if (hasEffect(i + 1, close)) return true;
+        i = close;
+      }
     }
-    break;
+    return false;
   }
-  const body = tokens.slice(start, end);
-  if (body[0] === 'void' && pairs.get(start + 1) === end - 1) return true;
-  if (body.slice(0, 4).join('') === 'static_cast<void>' && pairs.get(start + 4) === end - 1) return true;
-  if (body.slice(0, 3).join('') === '(void)') {
-    for (let i = start + 3; i < end; i++) {
-      if (pairs.has(i)) i = pairs.get(i);
-      else if (/^[,?;]$/.test(tokens[i])) return false;
-    }
-    return true;
-  }
-  // A plain value or comparison has no check. Preserve calls, branches
-  // and mutations, including failure paths in conditional assertions.
-  return !body.some((token, i) =>
-    /^(?:throw|return|goto|break|continue|new|delete|\+\+|--|=)$/.test(token) ||
-    (token === '(' && /^[a-zA-Z_$]/.test(body[i - 1] ?? '')));
+  return !hasEffect(0, tokens.length);
 }
 
 // REG-STRENGTH-ACTIVE (tests/validation/wo2-gates.test.mjs): CHECK(a)
