@@ -22,9 +22,9 @@ export function rowGroup(title, rows, { note = '', cls = '' } = {}) {
 
 /** The words of a row: its name, and one line only where the name is not enough. */
 export function rowWords(label, hint = '') {
+  if (!hint) return h('span', 'ui-row-words ui-row-label ui-setting-label', label);
   const words = h('span', 'ui-row-words');
-  words.append(h('span', 'ui-row-label ui-setting-label', label));
-  if (hint) words.append(h('span', 'ui-row-hint', hint));
+  words.append(h('span', 'ui-row-label ui-setting-label', label), h('span', 'ui-row-hint', hint));
   return words;
 }
 

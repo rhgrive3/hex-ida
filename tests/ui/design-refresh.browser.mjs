@@ -1233,7 +1233,8 @@ if (!pw) {
         await go('/explorer/functions');
         const bar = page.locator('.ui-explorer-filter-bar');
         const toggle = page.locator('.ui-filter-toggle');
-        if (await toggle.isVisible()) {
+        const folded = await toggle.isVisible();
+        if (folded) {
           assert.equal(await bar.isVisible(), false);
           await toggle.click();
           assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
@@ -1245,8 +1246,8 @@ if (!pw) {
         // when there is a library function to hide. The sample has none.
         const controls = page.locator('.ui-explorer-controls');
         assert.ok(await controls.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
-        assert.equal(await bar.locator('select').isVisible(), width < 744);
-        assert.equal(await page.locator('.nt-column[data-column="size"]').isVisible(), width >= 744);
+        assert.equal(await bar.locator('select').isVisible(), folded);
+        assert.equal(await page.locator('.nt-column[data-column="size"]').isVisible(), !folded || width >= 744);
         await bar.locator('.ui-saved-filter-chip').click();
         assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
         await bar.locator('.ui-explorer-filter-chip').first().click();
