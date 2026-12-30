@@ -2750,6 +2750,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/question-first.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/question-reuse.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-query-service.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

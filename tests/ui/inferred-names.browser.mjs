@@ -41,19 +41,47 @@ async function open(width, height) {
 const go = (page, route) => page.evaluate(r => window.__hexUi.router.navigate(r), route);
 const NAME = 'getCoinField_Abstruct_Inventory_v11';
 /** Give the first function without a symbol an inferred name, as the engine would. */
-const infer = page => page.evaluate(name => {
+const infer = (page, { unnamed = false } = {}) => page.evaluate(({ name, unnamed }) => {
   const app = window.__app, list = app.symbols.functionList(app.codeRegion(), 500);
-  const target = list.find(fn => !fn.name || /^sub_/i.test(fn.name)) ?? list[0];
+  const isUnnamed = fn => !fn.name || /^sub_/i.test(fn.name);
+  const target = unnamed
+    ? (list.find(isUnnamed) ?? list[0])
+    : list.find(fn => !isUnnamed(fn));
+  if (!target) throw new Error(unnamed ? 'no function available' : 'no declared symbol available');
+  const addrBig = BigInt(target.addr);
+  if (unnamed && !isUnnamed(target) && app.symbols?.names && app.symbols?.addrs && typeof app.symbols.addrs.indexOf === 'function') {
+    const idx = app.symbols.addrs.indexOf(addrBig);
+    if (idx >= 0) app.symbols.names[idx] = `sub_${addrBig.toString(16)}`;
+    // Also clear any cached name lookup if present.
+    if (app.store?.get && app.store?.set) {
+      app.store.set({ symbolsGen: (Number(app.store.get('symbolsGen')) || 0) + 1 });
+    }
+  }
   const card = { naming:{ nameEn:name, labelJa:'コインの処理', confidence:'medium', reasons:['所属クラス: Coin::Abstruct'] } };
-  app.v6Workbench.ingestWasmAnalysis({ semanticNames:{ byFunction:new Map([[BigInt(target.addr), card]]) } });
+  app.v6Workbench.ingestWasmAnalysis({ semanticNames:{ byFunction:new Map([[addrBig, card]]) } });
   document.dispatchEvent(new CustomEvent('hex:wasm-analysis-updated'));
-  return { addr:BigInt(target.addr).toString(), hex:'0x' + BigInt(target.addr).toString(16).toUpperCase(), symbol:app.symbols.nameAt(BigInt(target.addr)) };
-}, NAME);
+  return { addr:addrBig.toString(), hex:'0x' + addrBig.toString(16).toUpperCase(), symbol:app.symbols.nameAt(addrBig) };
+}, { name:NAME, unnamed });
 const inside = locator => locator.evaluate(node => node.scrollWidth <= node.clientWidth + 1);
 
 for (const [width, height] of [[1440, 900], [320, 720]]) {
   const { page, close } = await open(width, height);
-  const target = await infer(page);
+  // Negative control (PR #10259): a declared file symbol must not be
+  // shadowed by an inferred label in Overview or Pseudo-C.
+  const namedTarget = await infer(page, { unnamed: false });
+  await check(`${width}: overview and pseudo-C defer to a declared file symbol`, async () => {
+    assert.ok(namedTarget.symbol && !/^sub_/i.test(namedTarget.symbol), `expected declared symbol, got ${namedTarget.symbol}`);
+    await go(page, `/function/${namedTarget.addr}/overview`);
+    await page.locator('.ui-workspace-content').waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.ui-inferred-fact').count(), 0);
+    await go(page, `/function/${namedTarget.addr}/pseudocode`);
+    await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+    assert.equal(await page.locator('.ui-inferred-note').isVisible(), false);
+  });
+  // Positive control: unnamed function (sub_<hex>) displays inferred name in all views.
+  const target = await infer(page, { unnamed: true });
+  assert.match(target.symbol, /^sub_/i, `expected unnamed symbol, got ${target.symbol}`);
   await check(`${width}: the function list finds the name and keeps symbol and address`, async () => {
     await go(page, '/explorer/functions?q=getCoinField');
     const row = page.locator('.ui-index-function.has-inferred');
@@ -66,6 +94,26 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     assert.match(text, new RegExp(target.hex, 'i'));
     assert.ok((await row.locator('.ui-fn-symbol').innerText()).length > 0);
     assert.ok(await inside(row.locator('.ui-inferred-name')), 'the inferred name is not cut off');
+    const symBox = await row.locator('.ui-fn-symbol').boundingBox();
+    const subBox = await row.locator('.ui-list-row-subtitle').boundingBox();
+    assert.ok(symBox && subBox && symBox.x + symBox.width <= subBox.x + 1, 'symbol and subtitle do not overlap');
+    // Also verify a long bookmark/comment preview in the subtitle never pushes onto the symbol.
+    const longBox = await row.evaluate(node => {
+      const sub = node.querySelector('.ui-list-row-subtitle');
+      const sym = node.querySelector('.ui-fn-symbol');
+      const inf = node.querySelector('.ui-inferred-name');
+      const prev = sub.textContent;
+      sub.textContent = prev + ' · very long bookmark note that exceeds mobile width';
+      const sr = sym.getBoundingClientRect();
+      const ur = sub.getBoundingClientRect();
+      const infFits = inf.scrollWidth <= inf.clientWidth + 1;
+      const subClipped = sub.scrollWidth > sub.clientWidth;
+      sub.textContent = prev;
+      return { symRight: sr.right, subLeft: ur.left, infFits, subClipped };
+    });
+    assert.ok(longBox.symRight <= longBox.subLeft + 1, `long subtitle overlaps symbol (${longBox.symRight} > ${longBox.subLeft})`);
+    assert.ok(longBox.infFits, 'inferred name still fits with long subtitle');
+    if (width <= 320) assert.ok(longBox.subClipped, 'long subtitle ellipsizes within its column at 320px');
     // The two lines of a phone row must not run into the address or each other.
     const apart = await row.evaluate(node => { const box = s => node.querySelector(s).getBoundingClientRect();
       const name = box('.ui-inferred-name'), symbol = box('.ui-fn-symbol'), at = box('.ui-list-row-subtitle'), all = node.getBoundingClientRect();
@@ -79,7 +127,7 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     assert.match(await page.locator('.ui-inferred-grounds').innerText(), /確からしさ 中\n+所属クラス: Coin::Abstruct/);
     assert.doesNotMatch(await page.locator('.ui-screen-title').first().textContent(), /getCoinField/, 'the title stays the symbol');
     // A second analysis replaces the row instead of adding one.
-    await infer(page);
+    await infer(page, { unnamed: true });
     assert.equal(await page.locator('.ui-inferred-fact').count(), 1);
   });
   await check(`${width}: the pseudo-C view names it above the code, not under it`, async () => {

@@ -1,6 +1,6 @@
 // @ts-check
 import { verdictRank } from '../evidence.js';
-import { savedValueDecision } from './auto-fusion-wasm.js';
+import { savedValueDecision, savedValueRow } from './auto-fusion-wasm.js';
 import { presetLabelId } from '../goals.js';
 
 /* REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs).
@@ -63,7 +63,8 @@ function savedPlace(candidate, items, timers) {
 export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdowns = null } = {}, symbols = null) {
   // Purchases and logins are routines. A saved "receipt" is not where they happen.
   if (goal?.expects?.call) return pin;
-  const items = stateKeys?.items || [], timers = countdowns?.rows || [], best = savedPlace(ranked?.[0], items, timers);
+  const items = stateKeys?.items || [], timers = countdowns?.rows || [], places = (ranked || []).slice(0, 4096).map(c => savedPlace(c, items, timers)),
+    from = savedValueRow(places.map((place, i) => ({ saved:!!place, form:!!ranked[i]?.reasons?.some(r => r.code === 'value-form') }))), best = places[from];
   if (!best) return pin;
   const cell = best.item.place, savedAs = best.item.key;
   // One row per write. The further writes of a function follow its listed one.
@@ -72,15 +73,15 @@ export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdow
     const access = writes.length;
     for (const part of [null, ...use.parts || []]) writes.push({ ...use, ...part, access });
   }
-  const placeId = candidate => {
-    const other = savedPlace(candidate, items, timers)?.item.place;
+  const placeId = i => {
+    const other = places[i]?.item.place;
     return !other ? 0 : other.base === cell.base && other.register === cell.register && other.offset === cell.offset && other.indirect === cell.indirect ? 1 : 2;
   };
   const { answer, verdict, order } = savedValueDecision({
     others:!!best.reason.detail?.others?.length, points:best.reason.points, named:savedAs != null, asksForMore:asksForMore(goal, savedAs),
     known:pin?.top ? verdictRank(pin.verdict) : -1, knownPlace:pin?.kind === 'location',
-  }, ranked.slice(0, 4096).map(candidate => ({ score:candidate.score, place:placeId(candidate) })),
-  writes.map(use => ({ ...use, first:use.addr === ranked[0].addr })));
+  }, ranked.slice(from, 4096).map((candidate, i) => ({ score:candidate.score, place:placeId(from + i) })),
+  writes.map(use => ({ ...use, first:use.addr === ranked[from].addr })));
   if (!answer) return pin;
   const writers = order.map(i => writes[i]);
   // earn() ends in `B set`: a call that gets the new value stored, not a store. A patch there would skip set().

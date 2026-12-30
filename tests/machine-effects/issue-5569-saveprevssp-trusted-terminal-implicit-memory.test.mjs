@@ -75,6 +75,26 @@ try {
   assert.equal(sgdtOutcome.result?.completeness, 'exact-with-intrinsic');
   const sgdtSummary = sgdtOutcome.result?.operations?.[0]?.effectSummary;
   assert.equal(sgdtSummary?.memoryWrite?.scope, 'accesses', 'SGDT keeps its explicit 10-byte pseudo-descriptor write');
+
+  // Default path (without closureMatrixTerminal) uses dedicated SGDT semantics
+  const sgdtDefault = dispatchX86MachineEffects(sgdtInstruction);
+  assert.equal(sgdtDefault.ownerId, 'system');
+  assert.equal(sgdtDefault.result?.completeness, 'exact-with-intrinsic');
+  assert.equal(sgdtDefault.result?.metadata?.terminalizedBy ?? null, null);
+  assert.equal(sgdtDefault.result?.operations?.[0]?.intrinsicId, 'x86.system.sgdt');
+  assert.equal(sgdtDefault.result?.controlEffect?.kind, 'fallthrough');
+
+  // Negative control: malformed/register-form SGDT stays fail-closed partial
+  const badSgdt = createX86DecodedInstruction({
+    ...sgdt[0],
+    instructionId: 'issue-5569:sgdt-malformed-register',
+    rawBytes: new Uint8Array([0x0f, 0x01, 0xc0]),
+    length: 3,
+    detail: { ...(sgdt[0].detail ?? {}), flagsKind: 'eflags' },
+  });
+  const badOutcome = dispatchX86MachineEffects(badSgdt, { closureMatrixTerminal: true });
+  assert.equal(badOutcome.result?.completeness, 'partial');
+  assert.equal(badOutcome.result?.metadata?.encodingValidated, false);
 } finally {
   capstone.close();
 }

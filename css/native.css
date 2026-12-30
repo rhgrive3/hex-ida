@@ -1061,7 +1061,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 374px) {
   /* REG-UI-SAMPLE-NAME (tests/ui/browser.mjs): at 320px WebKit needs
      room for both the name and menu chevron. Keep all button hit areas. */
-  .nt-title { padding-inline: 2px; }
+  /* #10256, REG-UI-SAMPLE-NAME (tests/ui/design-refresh.browser.mjs):
+     At 320px _apply_damage and the chevron need 135px in Noto Sans CJK.
+     Leave the full 136px for them before adding the usual title inset. */
+  .nt-title { padding-inline: clamp(0px, 50vw - 160px, 2px); }
   /* The wrap shortcut took that room again: `_apply_damage` ended in an
      ellipsis. The title menu has the same switch. */
   .app .ui-product-chrome > button.nt-wrap-toggle:not([hidden]) { display: none; }
@@ -1152,6 +1155,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card > .ui-card-title { padding: 7px 20px 0 0; }
   .app .ui-screen[data-screen="settings"] .ui-card-body > * + *::before { content: none; }
   :root .app .ui-screen[data-screen="settings"] :is(.ui-setting-row, .ui-choice-row, .ui-list-row, .ui-actions) { min-height: 34px; padding: 4px 0; }
+  :root .app .ui-screen[data-screen="settings"] .ui-about-build { padding-inline: 0; }
   .app .ui-screen[data-screen="settings"] :is(.ui-setting-row, .ui-choice-row) { display: grid; grid-template-columns: 170px minmax(0, 1fr); justify-items: start; align-items: center; gap: 0 18px; text-align: left; }
   .app .ui-screen[data-screen="settings"] .ui-list-row:not(.ui-choice-row) { justify-content: flex-start; gap: 28px; } .app .ui-screen[data-screen="settings"] .ui-list-row:not(.ui-choice-row) .ui-list-row-main { flex: none; min-width: 160px; } .app .ui-screen[data-screen="settings"] .ui-actions { margin: 0; }
   :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card .ui-actions { margin: 0; padding-inline: 0; } :root .app .ui-screen[data-screen="settings"] .ui-actions > button { margin-inline: 0; }
@@ -1217,6 +1221,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   :root .app .ui-screen[data-screen="function"] .ui-related .ui-list-row + .ui-list-row::before { content: none; }
   .app .ui-related .ui-card-body > .ui-list-row:nth-child(even) { background: var(--nt-stripe); } .app .ui-related .ui-list-row:hover { background: var(--nt-fill-2) !important; }
   .app .ui-related .ui-list-row .ui-list-row-main { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; } .app .ui-related .ui-list-row .ui-chevron { display: none; }
+  .app .ui-related .ui-list-row.is-unnamed .ui-list-row-main { grid-template-columns: 150px minmax(0, 1fr); }
   .app .ui-related .ui-list-row :is(.ui-list-row-title, .ui-list-row-subtitle) { overflow: hidden; font: 400 12px var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
 
   :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-card:not(.ui-related, .ui-facts) :is(.ui-list-row, .ui-role-reasons, summary) { padding-inline: 2px; }
@@ -1524,6 +1529,10 @@ html.ai-docked .nt-ins-facts { display: none; }
   background: color-mix(in srgb, var(--ui-warning) 20%, transparent);
   color: var(--nt-label);
 }
+/* REG-LONG-LINE-NUMBER: four and more digits get the width of the last line number. */
+.app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line.ui-pseudocode-line { padding-left: calc((var(--line-digits) + 1.25) * 1ch); }
+.app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line:not(.prelude)::before { width: calc((var(--line-digits) + .25) * 1ch); padding-right: 0; white-space: nowrap; }
+.app .ui-decompiler-provenance > .ui-cut-code-note { flex: none; margin: 0; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--nt-hair); }
 .ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
 .ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }
 
@@ -1672,6 +1681,55 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-index-function .ui-list-row-tail { display: flex; justify-content: flex-end; }
   .app .ui-index-function .ui-list-row-tail > :not(.ui-row-actions) { display: none; }
   .app .ui-index-function .ui-row-actions > :not(.ui-row-pseudocode) { display: none; }
+  /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): the 118px action
+     tail leaves only 178px in column 1 on a 320px phone, clipping both the
+     symbol and the inferred name. Span .ui-inferred-name across all three columns on
+     row 2 so it reads across the full row width without colliding with actions. */
+  .app .ui-explorer-content .ui-list-row.ui-index-function.has-inferred.has-inferred {
+    grid-template-columns: minmax(0, 1fr) auto var(--fn-actions);
+    grid-template-rows: auto auto;
+    align-content: center;
+    padding-block: 2px;
+  }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-list-row-main { display: contents; }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-list-row-title.ui-list-row-title { display: contents; }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-fn-symbol {
+    grid-area: 1 / 1;
+    justify-self: start;
+    align-self: center;
+    margin: 0;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-list-row-subtitle.ui-list-row-subtitle {
+    grid-area: 1 / 2;
+    justify-self: end;
+    align-self: center;
+    box-sizing: border-box;
+    max-width: 96px;
+    padding: 0 0 0 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .app .ui-explorer-content .ui-list-row.ui-index-function.has-inferred .ui-list-row-main > :is(.ui-fn-size, .nt-size.nt-size) { display: none; }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-list-row-tail {
+    grid-area: 1 / 3;
+    align-self: center;
+    height: 24px;
+  }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-row-actions > .ui-row-pseudocode { height: 24px; }
+  .app .ui-explorer-content .ui-index-function.has-inferred .ui-inferred-name {
+    grid-area: 2 / 1 / 3 / -1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.25;
+  }
 }
 
 /* REG-MISSION-NOT-PROGRESS: what the analysis does, apart from the checklist.

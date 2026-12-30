@@ -358,15 +358,12 @@ try {
     assert.equal(row.count, 1);
     assert.equal(row.semanticOk, true, `${engine}:${row.family}:${row.semanticError}`);
     assert.equal(row.closureMatrixTerminal, index % 2 === 1);
-    if (row.family === 'sgdt' && row.closureMatrixTerminal) {
-      assert.equal(row.completeness, 'exact-with-intrinsic');
+    if (row.family === 'sgdt') {
+      assert.equal(row.completeness, 'exact-with-intrinsic', `${engine}:${row.family}: dedicated system semantics`);
       assert.equal(row.memoryWrite?.scope, 'accesses', 'retain the explicit SGDT memory evidence');
       assert.ok(row.memoryWrite.accesses.some((access) => access.widthBits === 80));
-    } else if (row.family === 'sgdt') {
-      assert.equal(row.completeness, 'partial', `${engine}:${row.family}: unproven system state`);
-      assert.equal(row.controlKind, 'unknown', `${row.family}: no invented trap/fallthrough`);
+      assert.equal(row.controlKind, 'fallthrough', `${row.family}: dedicated control effect`);
       assert.equal(row.terminalizedBy, null);
-      assert.equal(row.reason, 'x86-extended-system-family-requires-dedicated-semantics');
     } else {
       assert.equal(row.completeness, 'exact-with-intrinsic', `${engine}:${row.family}: dedicated system semantics`);
       assert.notEqual(row.controlKind, 'unknown', `${row.family}: dedicated control effect`);

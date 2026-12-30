@@ -155,6 +155,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/state_key_rank.cpp',
   'cpp/src/analysis/member_scan.cpp',
   'cpp/src/analysis/member_rank.cpp',
+  'cpp/src/analysis/evidence_strings.cpp',
   'cpp/src/analysis/auto_role.cpp',
   'cpp/src/analysis/auto_tiny.cpp',
   'cpp/src/analysis/auto_depth_state.cpp',
@@ -703,6 +704,9 @@ export const HEX_ENGINE_WASM_BASE64 = ${JSON.stringify(b64)};
 
 function decodeBase64(b64) {
   if (!b64) return null;
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    return Uint8Array.fromBase64(b64);
+  }
   if (typeof Buffer === 'function') {
     const buf = Buffer.from(b64, 'base64');
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);

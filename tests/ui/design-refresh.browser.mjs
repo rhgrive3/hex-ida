@@ -85,6 +85,70 @@ if (!pw) {
         assert.match(titles[1], /関数/);
         assert.match(titles[2], /Function/);
       });
+      await check('a map that temporarily becomes empty clears the stationary tooltip', async () => {
+        const snapshots = await review.evaluate(async () => {
+          const { createFileMap } = await import('/js/ui/file-map.js');
+          let starts = [0n];
+          let region = { vmAddr:0n, size:100n };
+          const map = createFileMap({
+            starts: () => starts,
+            region: () => region,
+            nameAt: () => 'Synthetic region',
+            currentFunction: () => null,
+            bookmarks: () => [],
+            open: () => {},
+          });
+          map.root.style.cssText = 'display:block!important;position:fixed;width:160px;height:12px;left:0;top:0';
+          document.body.append(map.root);
+          const snapshot = () => [map.root.title, map.root.dataset.location ?? ''];
+          const hover = () => {
+            const box = map.root.getBoundingClientRect();
+            map.root.dispatchEvent(new MouseEvent('pointermove', { clientX:box.left + box.width / 2 }));
+            return snapshot();
+          };
+          try {
+            map.setVisible(true);
+            const initial = hover();
+            map.draw();
+            const unchanged = snapshot();
+            starts = [];
+            map.draw();
+            const empty = snapshot();
+            starts = [0n];
+            map.draw();
+            const restored = hover();
+            starts = [100n];
+            map.draw();
+            const allGap = snapshot();
+            starts = [0n];
+            map.draw();
+            hover();
+            region = { vmAddr:0n, size:0n };
+            map.draw();
+            const zeroArea = snapshot();
+            region = { vmAddr:0n, size:100n };
+            map.draw();
+            hover();
+            region = null;
+            map.draw();
+            return [initial, unchanged, empty, restored, allGap, zeroArea, snapshot()];
+          } finally {
+            map.destroy();
+          }
+        });
+        const [initial, unchanged, empty, restored, allGap, zeroArea, missing] = snapshots;
+        assert.match(initial[0], /Synthetic region/);
+        assert.ok(initial[1]);
+        assert.deepEqual(unchanged, initial);
+        assert.doesNotMatch(empty[0], /Synthetic region/);
+        assert.equal(empty[1], '');
+        assert.match(restored[0], /Synthetic region/);
+        assert.ok(restored[1]);
+        for (const snapshot of [allGap, zeroArea, missing]) {
+          assert.doesNotMatch(snapshot[0], /Synthetic region/);
+          assert.equal(snapshot[1], '');
+        }
+      });
       await check('#10172: legacy code scrolls the sheet and short workspace code leaves it still', async () => {
         const positions = await review.evaluate(async () => {
           const { createDecompilerProvenanceView } = await import('/js/ui/decompiler-provenance.js');
@@ -540,6 +604,36 @@ if (!pw) {
             delete window.warningFile;
           });
           assert.ok(await warning.isVisible(), 'a new file gets its own warning');
+        } finally {
+          await page.evaluate(() => window.__app._renderIntegrityBanner(null));
+          await page.setViewportSize({ width, height });
+        }
+      });
+
+      if (name === 'phone') await check('REG-WARNING-ORIGINALS: grouped warnings keep original text available on demand', async () => {
+        await page.setViewportSize({ width: 320, height: 568 });
+        const warning = page.locator('#integrity-banner');
+        const messages = Array.from({length:12}, (_, i) => `Ignored Mach-O initializer offset at 0x${(0x10+i).toString(16)} (raw 0x${(0x40+i).toString(16)}): fixture warning`);
+        try {
+          await page.evaluate(warnings => window.__app._renderIntegrityBanner({warnings}), messages);
+          const summary = warning.locator('.integrity-banner-body > summary');
+          await summary.press('Enter');
+          const detail = warning.locator('.integrity-banner-detail');
+          const grouped = detail.locator(':scope > p');
+          assert.equal(await grouped.count(), 2, 'title and one grouped warning remain compact');
+          assert.match(await grouped.last().innerText(), /11 件あります/);
+          const originals = detail.locator('.integrity-banner-originals');
+          const toggle = originals.locator(':scope > summary');
+          const raw = originals.locator('pre');
+          assert.ok(await raw.isHidden(), 'original warnings are collapsed by default');
+          await toggle.press('Enter');
+          assert.ok(await raw.isVisible());
+          assert.equal(await raw.textContent(), messages.join('\n'));
+          assert.ok(await toggle.evaluate(n => document.activeElement === n), 'native disclosure keeps keyboard focus');
+          assert.ok(await detail.evaluate(n => n.clientHeight <= innerHeight * 0.31 && n.scrollHeight > n.clientHeight && n.scrollWidth <= n.clientWidth + 1), 'originals scroll inside the existing bounded disclosure');
+          await toggle.press('Space');
+          assert.ok(await raw.isHidden());
+          assert.ok(await grouped.last().isVisible());
         } finally {
           await page.evaluate(() => window.__app._renderIntegrityBanner(null));
           await page.setViewportSize({ width, height });

@@ -28,6 +28,15 @@ export function inferredNameAt(app, address) {
   try { return readInferredName(app?.v6Workbench?.getSemanticName?.(BigInt(address))); } catch { return null; }
 }
 
+/** A file symbol or an explicit user rename is stronger than a suggested label. */
+export function workspaceInferredName(app, address) {
+  if (address == null) return null;
+  const symbols = app?.symbols;
+  const declaredName = symbols?.originalExact?.(address)?.name;
+  if ((declaredName && !isUnnamed(declaredName)) || symbols?.exact?.(address)?.mine) return null;
+  return inferredNameAt(app, address);
+}
+
 /**
  * What a function row shows beside its symbol: always for a function without a
  * name, otherwise only when the search found it by the inferred name. A real

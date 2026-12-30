@@ -698,6 +698,7 @@ export function closeMenu() {
 
 const openDialogs = [];
 const dialogOpeners = new WeakMap();
+let dialogSerial = 0;
 
 /**
  * @param {string} title
@@ -717,7 +718,14 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   d.setAttribute('role', 'alertdialog');
   d.setAttribute('aria-modal', 'true');
   d.tabIndex = -1;
-  d.append(el('h3', null, title), el('p', null, message));
+  const serial = ++dialogSerial;
+  const heading = el('h3', null, title);
+  const description = el('p', null, message);
+  heading.id = 'alert-dialog-title-' + serial;
+  description.id = 'alert-dialog-description-' + serial;
+  d.setAttribute('aria-labelledby', heading.id);
+  d.setAttribute('aria-describedby', description.id);
+  d.append(heading, description);
   const actions = el('div', 'actions');
   let closed = false;
   const cleanup = () => {

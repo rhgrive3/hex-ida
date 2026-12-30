@@ -705,6 +705,12 @@ bool finish_functions(double* p, unsigned n) {
   // mentions the goal among many other texts: TextFocus in auto_function.cpp.
   if (p[10] && p[0]>1) p[0]=1;
   else p[10]=0;
+  // REG-RELAY-UNSETTLED (tests/member-joint-answer.test.mjs): the question asks where
+  // a value changes, and this function only has texts about it and stores nothing.
+  // moon-buggy's score table, kapman's label and lordsawar's report of the
+  // turn were "likely" at 0.93 to 0.97. All four with a known answer were wrong.
+  if (p[17] && p[0]>1) p[0]=1;
+  else p[17]=0;
   // REG-NAMED-VALUE-FIRST (tests/goal-more-quantities.test.mjs). cdogs-sdl listed
   // the function that adds ammunition first, for a value changed next to its
   // name, and answered with one that only mentions the word. In 82 programs with
@@ -714,11 +720,35 @@ bool finish_functions(double* p, unsigned n) {
   // Nothing settled gives way: a verdict above ambiguous, or several verified.
   // Without any answer the first row was right 3 times of 12, so it is shown,
   // as an unsettled one: endless-sky and lgeneral had none for money and experience.
-  const bool named=p[0]<=1 && ties<2 && p[12]>=0 && p[11]>=12 && p[14]>=12;
-  if (named && !index_ok(p[12],n)) return false;
-  p[13]=named;
-  if (named) p[0]=1;
+  // REG-MEMBER-JOINT (tests/member-joint-answer.test.mjs): p[12] is the first row
+  // of the list with its points for a saved key (11) or a label (16) and for the change
+  // (14), p[15] the form that leads() in member_rank.cpp takes for the answer. The list
+  // adds up texts of every kind: answers from its first row were right for 26 of 152
+  // questions about 82 programs with known functions, answers from the form for 39.
+  // A key under which the program saves the value names it best.
+  double pick=-1;
+  if (p[0]<=1 && ties<2) {
+    const bool first=p[12]>=0 && p[14]>=12;
+    pick=first && p[11]>=12 ? p[12] : p[15]>=0 ? p[15] : first && p[16]>=12 ? p[12] : -1;
+  }
+  if (pick>=0 && !index_ok(pick,n)) return false;
+  p[13]=pick;
+  if (pick>=0) p[0]=1;
   p[8]=count; p[9]=ties;
+  return true;
+}
+// REG-SAVED-VALUE-FORM (tests/saved-value-answer.test.mjs): a game saves "coin" (56
+// points), and a function that a label and the form of a change put before it has
+// 105. The key is what the program itself calls the value, so rows which rank by a
+// form (2) without a saved place (1) of their own do not hide it. Other rows do.
+bool saved_row(double* p, unsigned n) {
+  p[0]=-1;
+  for (unsigned i=0;i<n;++i) {
+    if (!index_ok(p[H+i],4)) return false;
+    const unsigned row=unsigned(p[H+i]);
+    if (p[0]<0 && (row&1)) p[0]=i;
+    if (!row) break;
+  }
   return true;
 }
 // REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs): the value that the
@@ -820,6 +850,8 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
     return saved_value(p,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 41 && !m && n && n<=100000 && bytes==8*(H+4*uint64_t(n)))
     return answering(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 42 && !m && n && n<=4096 && bytes==8*(H+uint64_t(n)))
+    return saved_row(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
