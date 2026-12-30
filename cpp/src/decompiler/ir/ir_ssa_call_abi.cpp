@@ -3735,7 +3735,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
       const bool proven_zero_stack_self_call =
           s.callee_unread_stack ||
-          (ins.op == OP_ICALL && ins.subop == BLR_CHKSTK_DARWIN) ||
+          (ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_SWIFT_VWT)) ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr);
       uint32_t frame_bytes = 0u;
       bool mirror_guard = false;
@@ -3906,7 +3906,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const auto& ins = fn.insts[site.call_inst_id];
       if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
           (ins.op != OP_CALL && ins.op != OP_ICALL) ||
-          (ins.op == OP_ICALL && ins.subop == BLR_CHKSTK_DARWIN) ||
+          (ins.op == OP_ICALL && (ins.subop == BLR_CHKSTK_DARWIN || ins.subop == BLR_SWIFT_VWT)) ||
           site.callee_unread_stack ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr)) continue;
       const auto id = site.call_inst_id;

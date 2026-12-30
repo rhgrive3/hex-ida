@@ -902,6 +902,310 @@ static void test_hoisted_chained_jump_table() {
   }
 }
 
+static uint32_t enc_ldur64(uint32_t rt, uint32_t rn, int32_t imm9) {
+  return 0xF8400000u | (static_cast<uint32_t>(imm9 & 0x1FF) << 12u) | (rn << 5u) | rt;
+}
+
+static uint32_t enc_ldr64_uoff(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+  return 0xF9400000u | ((byte_off >> 3u) << 10u) | (rn << 5u) | rt;
+}
+
+static uint32_t enc_ldp64_post(uint32_t rt, uint32_t rt2, uint32_t rn, int32_t byte_off) {
+  return 0xA8C00000u | (static_cast<uint32_t>((byte_off >> 3) & 0x7F) << 15u) |
+         (rt2 << 10u) | (rn << 5u) | rt;
+}
+
+static uint32_t enc_b_rel(uint64_t from_pc, uint64_t to_pc) {
+  const int64_t imm26 = (static_cast<int64_t>(to_pc) - static_cast<int64_t>(from_pc)) >> 2;
+  return 0x14000000u | (static_cast<uint32_t>(imm26) & 0x03FFFFFFu);
+}
+
+static uint32_t enc_blr_reg(uint32_t rn) {
+  return 0xD63F0000u | (rn << 5u);
+}
+
+static uint32_t enc_mov64_reg(uint32_t rd, uint32_t rm) {
+  return 0xAA0003E0u | (rm << 16u) | rd;
+}
+
+static void test_swift_vwt_blr() {
+  constexpr uint64_t kFnBase = 0x100000000ULL;
+  static uint8_t arena_buf[512 * 1024];
+  auto count_vwt = [](const SsaFunction& fn, uint64_t* out_off, uint16_t* out_argc,
+                      uint8_t* out_width) -> uint32_t {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (!ins.dead && ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
+        if (out_off) *out_off = ins.imm;
+        if (out_argc) *out_argc = ins.call_arg_cnt;
+        if (out_width) *out_width = ins.width;
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  auto build_vwt_ssa = [&](const uint32_t* words, uint32_t count, hex::Arena& arena, SsaFunction* fn) {
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaBuildOptions opts{};
+    opts.is_swift_abi = true;
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    const HexStatus rc = build_arm64_ssa(arena, words, count, kFnBase, &opts, fn);
+    CHECK(rc == HEX_OK);
+  };
+
+  // Positive 1: destroy (0x08, argc=2, void) with self == xMeta (x1).
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),      // ldur x9, [x1, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x08),// ldr  x8, [x9, #0x08]
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 4u, arena, &fn);
+    uint64_t off = 999ULL;
+    uint16_t argc = 0u;
+    CHECK(count_vwt(fn, &off, &argc, nullptr) == 1u);
+    CHECK(off == 0x08ULL);
+    CHECK(argc == 2u);
+  }
+
+  // Positive 2: initializeWithCopy (0x10, argc=3, ptr) with non-aliasing mov between ldr and blr.
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 2u, -8),      // ldur x9, [x2, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x10),// ldr  x8, [x9, #0x10]
+        enc_mov64_reg(10u, 0u),      // mov  x10, x0 (non-aliasing)
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 5u, arena, &fn);
+    uint64_t off = 999ULL;
+    uint16_t argc = 0u;
+    uint8_t width = 0u;
+    CHECK(count_vwt(fn, &off, &argc, &width) == 1u);
+    CHECK(off == 0x10ULL);
+    CHECK(argc == 3u);
+    CHECK(width == 64u);
+  }
+
+  // Positive 3: getEnumTagSinglePayload (0x30, argc=3, uint32_t return).
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 2u, -8),      // ldur x9, [x2, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x30),// ldr  x8, [x9, #0x30]
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 4u, arena, &fn);
+    uint64_t off = 999ULL;
+    uint16_t argc = 0u;
+    uint8_t width = 0u;
+    CHECK(count_vwt(fn, &off, &argc, &width) == 1u);
+    CHECK(off == 0x30ULL);
+    CHECK(argc == 3u);
+    CHECK(width == 32u);
+  }
+
+  // Positive 4: storeEnumTagSinglePayload (0x38, argc=4, void).
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 3u, -8),      // ldur x9, [x3, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x38),// ldr  x8, [x9, #0x38]
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 4u, arena, &fn);
+    uint64_t off = 999ULL;
+    uint16_t argc = 0u;
+    CHECK(count_vwt(fn, &off, &argc, nullptr) == 1u);
+    CHECK(off == 0x38ULL);
+    CHECK(argc == 4u);
+  }
+
+  // Negative 1: self != xMeta (xMeta is x19, trailing self x1 is distinct).
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 19u, -8),     // ldur x9, [x19, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x08),// ldr  x8, [x9, #0x08]
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 4u, arena, &fn);
+    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+  }
+
+  // Negative 2: intervening clobber of xR (x9) between ldr x8 and blr x8.
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),      // ldur x9, [x1, #-8]
+        enc_ldr64_uoff(8u, 9u, 0x08),// ldr  x8, [x9, #0x08]
+        0x52800849u,                 // mov  w9, #0x42 (clobber x9!)
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 5u, arena, &fn);
+    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+  }
+
+  // Negative 3: intervening clobber of xMeta (x1) between ldur and blr.
+  {
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),      // ldur x9, [x1, #-8]
+        0x52800221u,                 // mov  w1, #0x11 (clobber x1!)
+        enc_ldr64_uoff(8u, 9u, 0x08),// ldr  x8, [x9, #0x08]
+        enc_blr_reg(8u),             // blr  x8
+        0xD65F03C0u,                 // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 5u, arena, &fn);
+    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+  }
+
+  // Negative 4: non-canonical offset (0x68 intentionally excluded, and 0x40).
+  const uint32_t bad_offs[2] = {0x68u, 0x40u};
+  for (uint32_t bi = 0u; bi < 2u; ++bi) {
+    const uint32_t bad_off = bad_offs[bi];
+    const uint32_t code[] = {
+        enc_ldur64(9u, 1u, -8),         // ldur x9, [x1, #-8]
+        enc_ldr64_uoff(8u, 9u, bad_off),// ldr  x8, [x9, #bad_off]
+        enc_blr_reg(8u),                // blr  x8
+        0xD65F03C0u,                    // ret
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    build_vwt_ssa(code, 4u, arena, &fn);
+    CHECK(count_vwt(fn, nullptr, nullptr, nullptr) == 0u);
+  }
+}
+
+static void test_outlined_epilogues_and_trampolines() {
+  constexpr uint64_t kFnBase   = 0x200000000ULL;
+  constexpr uint64_t kStubBase = 0x200001000ULL;
+  constexpr uint64_t kFinalTgt = 0x200002000ULL;
+  static uint8_t arena_buf[512 * 1024];
+
+  struct MemCtx {
+    uint64_t base;
+    uint32_t words[16];
+    uint32_t count;
+  };
+  auto read_cb = [](void* user, uint64_t addr, uint32_t size, uint8_t* out) -> bool {
+    const auto* ctx = static_cast<const MemCtx*>(user);
+    const uint64_t bytes = static_cast<uint64_t>(ctx->count) * 4ULL;
+    if (addr < ctx->base || addr + size > ctx->base + bytes) return false;
+    const uint64_t off = addr - ctx->base;
+    for (uint32_t i = 0u; i < size; ++i) {
+      const uint64_t bo = off + i;
+      out[i] = static_cast<uint8_t>((ctx->words[bo >> 2u] >> ((bo & 3ULL) * 8u)) & 0xFFu);
+    }
+    return true;
+  };
+
+  auto run = [&](const uint32_t* fn_words, uint32_t fn_count, MemCtx& ctx, SsaFunction* fn, hex::Arena& arena) {
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    SsaBuildOptions opts{};
+    opts.darwin_abi = true;
+    opts.run_optimize = false;
+    opts.read_mem = read_cb;
+    opts.read_mem_user = &ctx;
+    const HexStatus rc = build_arm64_ssa(arena, fn_words, fn_count, kFnBase, &opts, fn);
+    CHECK(rc == HEX_OK);
+  };
+
+  const uint32_t caller[] = {
+      enc_b_rel(kFnBase, kStubBase),  // b kStubBase
+  };
+
+  // Positive 1: EPILOGUE_RET (ldp x29, x30, [sp], #0x10; ret) -> TERM_RET, no OP_TAILCALL.
+  {
+    MemCtx ctx{kStubBase, {enc_ldp64_post(29u, 30u, 31u, 16), 0xD65F03C0u}, 2u};
+    hex::Arena arena;
+    SsaFunction fn{};
+    run(caller, 1u, ctx, &fn, arena);
+    CHECK(fn.num_blocks >= 1u && fn.terms[0].op == TERM_RET);
+    bool has_tc = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_TAILCALL) has_tc = true;
+    }
+    CHECK(!has_tc);
+  }
+
+  // Positive 2: EPILOGUE_TAIL (ldp x29, x30, [sp], #0x10; b kFinalTgt) -> OP_TAILCALL imm == kFinalTgt.
+  {
+    MemCtx ctx{kStubBase, {enc_ldp64_post(29u, 30u, 31u, 16), enc_b_rel(kStubBase + 4ULL, kFinalTgt)}, 2u};
+    hex::Arena arena;
+    SsaFunction fn{};
+    run(caller, 1u, ctx, &fn, arena);
+    CHECK(fn.num_blocks >= 1u && fn.terms[0].op == TERM_TAILCALL);
+    uint64_t tc_imm = 0ULL;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_TAILCALL) tc_imm = fn.insts[i].imm;
+    }
+    CHECK(tc_imm == kFinalTgt);
+  }
+
+  // Positive 3: TRAMPOLINE_B chain of depth 2 (kStubBase -> kStubBase+8 -> kFinalTgt).
+  {
+    MemCtx ctx{
+        kStubBase,
+        {
+            enc_b_rel(kStubBase + 0ULL, kStubBase + 8ULL),
+            0xD503201Fu, // nop
+            enc_b_rel(kStubBase + 8ULL, kFinalTgt),
+        },
+        3u,
+    };
+    hex::Arena arena;
+    SsaFunction fn{};
+    run(caller, 1u, ctx, &fn, arena);
+    CHECK(fn.num_blocks >= 1u && fn.terms[0].op == TERM_TAILCALL);
+    uint64_t tc_imm = 0ULL;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_TAILCALL) tc_imm = fn.insts[i].imm;
+    }
+    CHECK(tc_imm == kFinalTgt);
+  }
+
+  // Negative 1: cycle (kStubBase -> b kStubBase) fails closed (keeps kStubBase).
+  {
+    MemCtx ctx{kStubBase, {enc_b_rel(kStubBase, kStubBase)}, 1u};
+    hex::Arena arena;
+    SsaFunction fn{};
+    run(caller, 1u, ctx, &fn, arena);
+    CHECK(fn.num_blocks >= 1u && fn.terms[0].op == TERM_TAILCALL);
+    uint64_t tc_imm = 0ULL;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (!fn.insts[i].dead && fn.insts[i].op == OP_TAILCALL) tc_imm = fn.insts[i].imm;
+    }
+    CHECK(tc_imm == kStubBase);
+  }
+
+  // Negative 2: epilogue mutating x0 (ldp x0, x1, [sp], #0x10; ret) rejected.
+  {
+    MemCtx ctx{kStubBase, {enc_ldp64_post(0u, 1u, 31u, 16), 0xD65F03C0u}, 2u};
+    hex::Arena arena;
+    SsaFunction fn{};
+    run(caller, 1u, ctx, &fn, arena);
+    CHECK(fn.num_blocks >= 1u && fn.terms[0].op == TERM_TAILCALL);
+  }
+}
+
 int main() {
   test_func_ptr_ctype_and_printer();
   test_decompile_arm64_blr_vtable_and_zero_arg();
@@ -913,6 +1217,8 @@ int main() {
   test_got_chkstk_darwin_blr();
   test_run_got_only_fallback();
   test_hoisted_chained_jump_table();
+  test_swift_vwt_blr();
+  test_outlined_epilogues_and_trampolines();
   std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
   return 0;
 }

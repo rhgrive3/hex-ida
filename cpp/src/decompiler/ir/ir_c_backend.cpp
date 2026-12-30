@@ -3308,6 +3308,57 @@ struct LoweringCtx {
       return builder->make_call(hex::StringView("___chkstk_darwin"), &arg, 1u,
                                 CType::void_t(), ins.pc, ins.block);
     }
+    // Swift 5+ Value Witness Table indirect call (verified self == xMeta):
+    // lower to a clean typed vwt_<name>(...) call with no unresolved stack args.
+    if (ins.op == OP_ICALL && ins.subop == BLR_SWIFT_VWT) {
+      const char* vwt_name = nullptr;
+      uint32_t vwt_argc = 0u;
+      bool vwt_void = false;
+      bool vwt_ret_u32 = false;
+      switch (ins.imm) {
+        case 0x00ULL: vwt_name = "vwt_initializeBufferWithCopyOfBuffer"; vwt_argc = 3u; break;
+        case 0x08ULL: vwt_name = "vwt_destroy"; vwt_argc = 2u; vwt_void = true; break;
+        case 0x10ULL: vwt_name = "vwt_initializeWithCopy"; vwt_argc = 3u; break;
+        case 0x18ULL: vwt_name = "vwt_assignWithCopy"; vwt_argc = 3u; break;
+        case 0x20ULL: vwt_name = "vwt_initializeWithTake"; vwt_argc = 3u; break;
+        case 0x28ULL: vwt_name = "vwt_assignWithTake"; vwt_argc = 3u; break;
+        case 0x30ULL: vwt_name = "vwt_getEnumTagSinglePayload"; vwt_argc = 3u; vwt_ret_u32 = true; break;
+        case 0x38ULL: vwt_name = "vwt_storeEnumTagSinglePayload"; vwt_argc = 4u; vwt_void = true; break;
+        default: break;
+      }
+      if (vwt_name != nullptr && vwt_argc > 0u) {
+        CExpr* vargs[4] = {nullptr, nullptr, nullptr, nullptr};
+        uint32_t acnt = 0u;
+        const bool have_call_args =
+            call_args != nullptr && ins.call_arg_cnt == vwt_argc &&
+            ins.call_arg_off <= call_arg_count &&
+            ins.call_arg_cnt <= call_arg_count - ins.call_arg_off;
+        for (uint32_t a = 0u; a < vwt_argc; ++a) {
+          uint32_t vid = kNoVal;
+          if (have_call_args) {
+            vid = call_args[ins.call_arg_off + a];
+          } else if (a == 0u) {
+            vid = ins.src0;
+          } else if (a == 1u) {
+            vid = ins.src1;
+          } else if (a == 2u) {
+            vid = ins.src2;
+          }
+          if (vid == kNoVal || vid >= inst_count) {
+            acnt = 0u;
+            break;
+          }
+          vargs[acnt++] = build_val_expr(vid, depth + 1u);
+        }
+        if (acnt == vwt_argc) {
+          const CType vret = vwt_void
+              ? CType::void_t()
+              : (vwt_ret_u32 ? CType::u(32u) : CType::ptr_to(CType::void_t()));
+          return builder->make_call(hex::StringView(vwt_name), vargs, acnt,
+                                    vret, ins.pc, ins.block);
+        }
+      }
+    }
     const bool self_call = self_addr_known &&
         (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
         ins.imm == self_addr;

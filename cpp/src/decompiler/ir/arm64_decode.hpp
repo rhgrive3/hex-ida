@@ -464,6 +464,8 @@ enum DecBlrOp : uint8_t {
   BLR_REG = 0,
   BLR_SVC = 1,            // SVC #imm_u rewritten by SsaBuildOptions::mark_unmodeled_insns
   BLR_CHKSTK_DARWIN = 2,  // Verified __DATA_CONST.__got chained bind to libSystem ___chkstk_darwin
+  BLR_TLV_BOOTSTRAP = 3,  // Verified Darwin TLV bootstrap call
+  BLR_SWIFT_VWT = 4,      // Verified Swift 5+ Value Witness Table indirect call
 };
 
 enum DecTrapOp : uint8_t {

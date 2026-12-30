@@ -398,6 +398,364 @@ static bool read_target_bytes(const uint32_t* words,
   return false;
 }
 
+static bool lookup_swift_vwt_witness(uint64_t off,
+                                     uint8_t* out_argc,
+                                     bool* out_void,
+                                     uint8_t* out_ret_bits) {
+  switch (off) {
+    case 0x00ULL: // initializeBufferWithCopyOfBuffer(dest, src, self) -> ptr
+    case 0x10ULL: // initializeWithCopy(dest, src, self) -> ptr
+    case 0x18ULL: // assignWithCopy(dest, src, self) -> ptr
+    case 0x20ULL: // initializeWithTake(dest, src, self) -> ptr
+    case 0x28ULL: // assignWithTake(dest, src, self) -> ptr
+      if (out_argc) *out_argc = 3u;
+      if (out_void) *out_void = false;
+      if (out_ret_bits) *out_ret_bits = 64u;
+      return true;
+    case 0x08ULL: // destroy(value, self) -> void
+      if (out_argc) *out_argc = 2u;
+      if (out_void) *out_void = true;
+      if (out_ret_bits) *out_ret_bits = 64u;
+      return true;
+    case 0x30ULL: // getEnumTagSinglePayload(enumAddr, emptyCases, self) -> uint32_t
+      if (out_argc) *out_argc = 3u;
+      if (out_void) *out_void = false;
+      if (out_ret_bits) *out_ret_bits = 32u;
+      return true;
+    case 0x38ULL: // storeEnumTagSinglePayload(enumAddr, whichCase, emptyCases, self) -> void
+      if (out_argc) *out_argc = 4u;
+      if (out_void) *out_void = true;
+      if (out_ret_bits) *out_ret_bits = 64u;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static uint32_t follow_ssa_copies_local(const IrInst* insts, uint32_t num_insts, uint32_t id) {
+  for (uint32_t hops = 0u; hops < 16u && id < num_insts; ++hops) {
+    const IrInst& ins = insts[id];
+    if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < num_insts && ins.src0 != id) {
+      id = ins.src0;
+    } else {
+      break;
+    }
+  }
+  return id;
+}
+
+static bool dec_may_clobber_gp(const DecInsn& d, uint8_t reg) {
+  if (reg >= 31u) return false;
+  switch (d.kind) {
+    case DEC_NOP:
+    case DEC_BARRIER:
+    case DEC_CLREX:
+    case DEC_MSR:
+    case DEC_MSR_IMM:
+    case DEC_FP_CMP:
+    case DEC_FP_CCMP:
+    case DEC_FP_BINOP:
+    case DEC_FP_MADD:
+    case DEC_FP_UNOP:
+    case DEC_FP_CVT:
+    case DEC_FP_CSEL:
+    case DEC_SIMD_BINOP:
+    case DEC_SIMD_DUP:
+    case DEC_SIMD_MOVI:
+    case DEC_SIMD_FP_UNOP:
+    case DEC_SIMD_FP_ELEM:
+    case DEC_SIMD_STRUCT_LDST:
+    case DEC_SIMD_UNOP:
+    case DEC_SIMD_LANE:
+    case DEC_SIMD_TBL:
+    case DEC_SIMD_INS_GP:
+    case DEC_SIMD_INS_ELEM:
+    case DEC_NEON_OPAQUE:
+      return false;
+    case DEC_MEM_STORE:
+    case DEC_STP:
+      return (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) && d.rn == reg;
+    case DEC_MEM_LOAD:
+    case DEC_LDR_LIT:
+      if ((d.flags & DEC_FLAG_FP_SIMD) == 0u && d.rd == reg) return true;
+      return (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) && d.rn == reg;
+    case DEC_LDP:
+      if ((d.flags & DEC_FLAG_FP_SIMD) == 0u && (d.rd == reg || d.rm == reg)) return true;
+      return (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) && d.rn == reg;
+    case DEC_ADD_IMM:
+    case DEC_SUB_IMM:
+    case DEC_SP_ADD_IMM:
+    case DEC_FP_FROM_SP:
+    case DEC_SP_FROM_FP:
+    case DEC_ADD_REG:
+    case DEC_SUB_REG:
+    case DEC_ADD_EXT:
+    case DEC_SUB_EXT:
+    case DEC_MADD:
+    case DEC_MSUB:
+    case DEC_SMADDL:
+    case DEC_SMSUBL:
+    case DEC_UMADDL:
+    case DEC_UMSUBL:
+    case DEC_SMULH:
+    case DEC_UMULH:
+    case DEC_UDIV:
+    case DEC_SDIV:
+    case DEC_ADD_CARRY:
+    case DEC_LOGIC_IMM:
+    case DEC_LOGIC_REG:
+    case DEC_SHIFTV:
+    case DEC_UBFM:
+    case DEC_SBFM:
+    case DEC_BFM:
+    case DEC_EXTR:
+    case DEC_BITOP:
+    case DEC_MOVZ:
+    case DEC_MOVN:
+    case DEC_MOVK:
+    case DEC_COND_SEL:
+    case DEC_ADR:
+    case DEC_ADRP:
+    case DEC_FP_MOV:
+    case DEC_FP_CVT_INT:
+    case DEC_SIMD_SMOV:
+    case DEC_SIMD_UMOV:
+    case DEC_MRS:
+      return d.rd == reg;
+    default:
+      // Fail closed on calls, PAC, SVC, traps, atomics, and unknown ops.
+      return true;
+  }
+}
+
+static bool dec_may_alias_vwt_mem(const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_BL:
+    case DEC_BLR:
+    case DEC_PAC:
+    case DEC_SVC:
+    case DEC_TRAP:
+    case DEC_ATOMIC_LDXR:
+    case DEC_ATOMIC_STXR:
+    case DEC_ATOMIC_RMW:
+    case DEC_ATOMIC_SWP:
+    case DEC_ATOMIC_CAS:
+    case DEC_RCPC_STORE:
+    case DEC_STGP:
+    case DEC_CASP:
+    case DEC_SYS:
+    case DEC_SYSL:
+      return true;
+    case DEC_MEM_STORE:
+    case DEC_STP:
+      // Allow SP-relative frame spills; reject stores that could alias VWT/metadata.
+      return d.rn != 31u;
+    default:
+      return false;
+  }
+}
+
+static bool try_match_swift_vwt_blr(const DecInsn* dec,
+                                    uint32_t blk_start,
+                                    uint32_t blr_idx,
+                                    uint64_t* out_vwt_off,
+                                    uint8_t* out_argc,
+                                    bool* out_void,
+                                    uint8_t* out_ret_bits,
+                                    uint8_t* out_meta_reg) {
+  if (!dec || blr_idx < blk_start + 2u) return false;
+  const DecInsn& blr = dec[blr_idx];
+  if (blr.kind != DEC_BLR || blr.subop != BLR_REG || blr.rn != 8u) return false;
+
+  // Step 1: find LDR x8, [xR, #off] with canonical Swift 5+ VWT offset.
+  uint32_t fn_idx = kNoVal;
+  uint8_t vwt_reg = 31u;
+  uint64_t vwt_off = 0ULL;
+  uint8_t vwt_argc = 0u;
+  bool vwt_void = false;
+  uint8_t vwt_ret_bits = 64u;
+  for (uint32_t j = blr_idx; j > blk_start; --j) {
+    const uint32_t idx = j - 1u;
+    const DecInsn& ins = dec[idx];
+    if (ins.kind == DEC_MEM_LOAD &&
+        ins.width == 64u &&
+        (ins.flags & DEC_FLAG_FP_SIMD) == 0u &&
+        ins.rd == 8u &&
+        ins.rn < 31u &&
+        (ins.addr_mode == ADDR_UNSIGNED_OFFSET ||
+         ins.addr_mode == ADDR_UNSCALED ||
+         ins.addr_mode == ADDR_SIGNED_OFFSET) &&
+        ins.imm_s >= 0 &&
+        lookup_swift_vwt_witness(static_cast<uint64_t>(ins.imm_s), &vwt_argc, &vwt_void, &vwt_ret_bits)) {
+      fn_idx = idx;
+      vwt_reg = ins.rn;
+      vwt_off = static_cast<uint64_t>(ins.imm_s);
+      break;
+    }
+    if (dec_may_clobber_gp(ins, 8u) || dec_may_alias_vwt_mem(ins)) {
+      return false;
+    }
+  }
+  if (fn_idx == kNoVal || fn_idx <= blk_start || vwt_reg >= 31u) return false;
+
+  // Reject if xR is clobbered between fn_idx + 1 and blr_idx - 1.
+  for (uint32_t idx = fn_idx + 1u; idx < blr_idx; ++idx) {
+    if (dec_may_clobber_gp(dec[idx], vwt_reg)) return false;
+  }
+
+  // Step 2: find LDUR xR, [xMeta, #-8].
+  uint32_t vwt_ld_idx = kNoVal;
+  uint8_t meta_reg = 31u;
+  for (uint32_t j = fn_idx; j > blk_start; --j) {
+    const uint32_t idx = j - 1u;
+    const DecInsn& ins = dec[idx];
+    if (ins.kind == DEC_MEM_LOAD &&
+        ins.width == 64u &&
+        (ins.flags & DEC_FLAG_FP_SIMD) == 0u &&
+        ins.rd == vwt_reg &&
+        ins.rn < 31u &&
+        ins.rn != vwt_reg &&
+        (ins.addr_mode == ADDR_UNSCALED || ins.addr_mode == ADDR_SIGNED_OFFSET) &&
+        ins.imm_s == -8) {
+      vwt_ld_idx = idx;
+      meta_reg = ins.rn;
+      break;
+    }
+    if (dec_may_clobber_gp(ins, vwt_reg) || dec_may_alias_vwt_mem(ins)) {
+      return false;
+    }
+  }
+  if (vwt_ld_idx == kNoVal || meta_reg >= 31u) return false;
+
+  // Reject if xMeta is clobbered between vwt_ld_idx + 1 and blr_idx - 1.
+  for (uint32_t idx = vwt_ld_idx + 1u; idx < blr_idx; ++idx) {
+    if (dec_may_clobber_gp(dec[idx], meta_reg)) return false;
+  }
+
+  if (out_vwt_off) *out_vwt_off = vwt_off;
+  if (out_argc) *out_argc = vwt_argc;
+  if (out_void) *out_void = vwt_void;
+  if (out_ret_bits) *out_ret_bits = vwt_ret_bits;
+  if (out_meta_reg) *out_meta_reg = meta_reg;
+  return true;
+}
+
+enum class OutlinedTailKind : uint8_t {
+  NONE = 0,
+  EPILOGUE_RET = 1,
+  EPILOGUE_TAIL = 2,
+  TRAMPOLINE_B = 3,
+};
+
+static bool is_outlined_epilogue_prefix_insn(const DecInsn& d) {
+  if (d.kind == DEC_LDP) {
+    if (d.rn != 31u) return false;
+    if (d.addr_mode != ADDR_SIGNED_OFFSET &&
+        d.addr_mode != ADDR_POST_INDEX &&
+        d.addr_mode != ADDR_PRE_INDEX &&
+        d.addr_mode != ADDR_UNSCALED) {
+      return false;
+    }
+    const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
+    if (is_vec) {
+      return d.rd >= 8u && d.rd <= 15u && d.rm >= 8u && d.rm <= 15u;
+    }
+    return d.rd >= 19u && d.rd <= 30u && d.rm >= 19u && d.rm <= 30u;
+  }
+  if (d.kind == DEC_SP_ADD_IMM) {
+    return d.rd == 31u && d.rn == 31u;
+  }
+  if (d.kind == DEC_ADD_IMM) {
+    return d.rd == 31u && d.rn == 31u && (d.flags & DEC_FLAG_SETS_FLAGS) == 0u;
+  }
+  return false;
+}
+
+static bool read_insn_word_at(const uint32_t* words,
+                              uint64_t base_addr,
+                              uint32_t word_count,
+                              const SsaBuildOptions& opts,
+                              uint64_t addr,
+                              uint32_t* out_word) {
+  if ((addr & 3ULL) != 0ULL) return false;
+  uint8_t buf[4];
+  if (!read_target_bytes(words, base_addr, word_count, opts, addr, 4u, buf)) {
+    return false;
+  }
+  *out_word = static_cast<uint32_t>(buf[0]) |
+              (static_cast<uint32_t>(buf[1]) << 8u) |
+              (static_cast<uint32_t>(buf[2]) << 16u) |
+              (static_cast<uint32_t>(buf[3]) << 24u);
+  return true;
+}
+
+static OutlinedTailKind resolve_outlined_tailcall(const uint32_t* words,
+                                                  uint64_t base_addr,
+                                                  uint32_t word_count,
+                                                  const SsaBuildOptions& opts,
+                                                  uint64_t caller_pc,
+                                                  uint64_t initial_target,
+                                                  uint64_t* out_target) {
+  if (out_target) *out_target = initial_target;
+  uint64_t seen[4] = {caller_pc, initial_target, 0ULL, 0ULL};
+  uint32_t seen_cnt = 2u;
+  auto already_seen = [&](uint64_t a) {
+    for (uint32_t s = 0u; s < seen_cnt; ++s) {
+      if (seen[s] == a) return true;
+    }
+    return false;
+  };
+
+  uint64_t cur_pc = initial_target;
+  OutlinedTailKind result = OutlinedTailKind::NONE;
+  for (uint32_t depth = 0u; depth < 2u; ++depth) {
+    uint32_t w0 = 0u;
+    if (!read_insn_word_at(words, base_addr, word_count, opts, cur_pc, &w0)) {
+      return result;
+    }
+    DecInsn d0{};
+    if (!decode_arm64_for_lifting(w0, cur_pc, cur_pc, 7u, &d0)) {
+      return result;
+    }
+    if (d0.kind == DEC_B || d0.kind == DEC_B_TAIL) {
+      if (already_seen(d0.target_addr)) return OutlinedTailKind::NONE;
+      if (out_target) *out_target = d0.target_addr;
+      result = OutlinedTailKind::TRAMPOLINE_B;
+      if (seen_cnt < 4u) seen[seen_cnt++] = d0.target_addr;
+      cur_pc = d0.target_addr;
+      continue;
+    }
+    if (!is_outlined_epilogue_prefix_insn(d0)) {
+      return result;
+    }
+    // Scan up to 6 prefix instructions (k = 1..6) followed by RET or B.
+    for (uint32_t k = 1u; k <= 6u; ++k) {
+      uint32_t wk = 0u;
+      const uint64_t pk = cur_pc + static_cast<uint64_t>(k) * 4ULL;
+      if (!read_insn_word_at(words, base_addr, word_count, opts, pk, &wk)) {
+        return result;
+      }
+      DecInsn dk{};
+      if (!decode_arm64_for_lifting(wk, pk, cur_pc, 7u, &dk)) {
+        return result;
+      }
+      if (dk.kind == DEC_RET) {
+        return OutlinedTailKind::EPILOGUE_RET;
+      }
+      if (dk.kind == DEC_B || dk.kind == DEC_B_TAIL) {
+        if (already_seen(dk.target_addr)) return OutlinedTailKind::NONE;
+        if (out_target) *out_target = dk.target_addr;
+        return OutlinedTailKind::EPILOGUE_TAIL;
+      }
+      if (k == 6u || !is_outlined_epilogue_prefix_insn(dk)) {
+        return result;
+      }
+    }
+    return result;
+  }
+  return result;
+}
+
 // A lone B.LS may be the in-range edge into dispatch. Every other incoming
 // edge, including a later resolved BR or switch, makes it an ordinary join.
 constexpr uint8_t kOnlyLsTarget = 2u;
@@ -4056,6 +4414,7 @@ HexStatus build_arm64_ssa(
         }
 
         uint32_t last_term_inst = kNoVal;
+        bool tail_is_outlined_ret = false;
         for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
           const DecInsn& d = out->dec[i];
           // W2a: capture the register state reaching a potential call before it is lowered.
@@ -4915,6 +5274,56 @@ HexStatus build_arm64_ssa(
                 if (cid == kNoVal) return HEX_ERR_OOM;
                 break;
               }
+              // Swift 5+ Value Witness Table indirect call:
+              //   LDUR xR, [xMeta, #-8]; LDR x8, [xR, #off]; BLR x8
+              // Soundness guard: trailing self argument (x1/x2/x3 per argc-1) MUST
+              // resolve to the exact same SSA value ID as xMeta.
+              {
+                uint64_t vwt_off = 0ULL;
+                uint8_t vwt_argc = 0u;
+                bool vwt_void = false;
+                uint8_t vwt_ret_bits = 64u;
+                uint8_t meta_reg = 31u;
+                if (try_match_swift_vwt_blr(out->dec, out->blk_start[b], i,
+                                            &vwt_off, &vwt_argc, &vwt_void,
+                                            &vwt_ret_bits, &meta_reg)) {
+                  const uint8_t self_reg = static_cast<uint8_t>(vwt_argc - 1u);
+                  const uint32_t self_val = follow_ssa_copies_local(
+                      out->insts, out->num_insts, cur_val[reg_slot_gp(self_reg)]);
+                  const uint32_t meta_val = follow_ssa_copies_local(
+                      out->insts, out->num_insts, cur_val[reg_slot_gp(meta_reg)]);
+                  if (self_val != kNoVal && meta_val != kNoVal && self_val == meta_val) {
+                    uint32_t vargs[4] = {kNoVal, kNoVal, kNoVal, kNoVal};
+                    for (uint8_t a = 0u; a < vwt_argc && a < 4u; ++a) {
+                      vargs[a] = cur_val[reg_slot_gp(a)];
+                    }
+                    IrInst call = make_base_inst(OP_ICALL, vwt_ret_bits, b, d.pc);
+                    call.subop = BLR_SWIFT_VWT;
+                    call.reg_class = REG_CLASS_GP;
+                    call.imm = vwt_off;
+                    call.src0 = vargs[0];
+                    call.src1 = vargs[1];
+                    call.src2 = (vwt_argc >= 3u) ? vargs[2] : kNoVal;
+                    call.mem_token = cur_val[kSlotMemToken];
+                    if (out->call_args && out->num_call_args + vwt_argc <= out->call_arg_cap) {
+                      call.call_arg_off = out->num_call_args;
+                      call.call_arg_cnt = vwt_argc;
+                      for (uint8_t a = 0u; a < vwt_argc; ++a) {
+                        out->call_args[out->num_call_args++] = vargs[a];
+                      }
+                    }
+                    const uint32_t cid = add_inst(*out, call);
+                    if (cid == kNoVal) return HEX_ERR_OOM;
+                    if (!vwt_void) {
+                      if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+                      any_x0_written = true;
+                    }
+                    if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+                    if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
+                    break;
+                  }
+                }
+              }
               const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
               if (tgt == kNoVal) return HEX_ERR_OOM;
               IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
@@ -4940,9 +5349,16 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_B_TAIL: {
+              uint64_t tc_target = d.target_addr;
+              const OutlinedTailKind ot_kind = resolve_outlined_tailcall(
+                  words, base_addr, word_count, eff_opts, d.pc, d.target_addr, &tc_target);
+              if (ot_kind == OutlinedTailKind::EPILOGUE_RET) {
+                tail_is_outlined_ret = true;
+                break;
+              }
               IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
               tc.reg_class = REG_CLASS_GP;
-              tc.imm = d.target_addr;
+              tc.imm = tc_target;
               tc.src0 = cur_val[reg_slot_gp(0u)];
               tc.src1 = cur_val[reg_slot_gp(1u)];
               tc.mem_token = cur_val[kSlotMemToken];
@@ -6349,7 +6765,7 @@ HexStatus build_arm64_ssa(
           if (tm.val == kNoVal) return HEX_ERR_OOM;
           tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : synth_tail_blk[b];
           tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
-        } else if (last.kind == DEC_RET || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
+        } else if (last.kind == DEC_RET || tail_is_outlined_ret || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
           tm.op = TERM_RET;
           const bool explicit_void =
               eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::VOID;
