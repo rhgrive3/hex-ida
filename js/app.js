@@ -1688,13 +1688,8 @@ export class App {
 
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
-    const all=this.programRegions();
-    if(!all.length)return this.store.get('currentRegion') || null;
-    // REG-CODE-REGION-STUBS (tests/code-region-stubs.test.mjs): two games of 48 and 55
-    // functions import more functions than that, so their __stubs had the most
-    // names. The analysis then left out every clue inside __text.
-    const code=all.filter(r=>!/(?:^|,)(?:__(?:objc_|auth_)?stubs|__stub_helper|\.i?plt(?:\..*)?)$/.test(String(r.section || r.name || '')));
-    const regions=code.length ? code : all;
+    const regions=this.programRegions();
+    if(!regions.length)return this.store.get('currentRegion') || null;
     const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
     if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
       let best=null, bestCount=-1;

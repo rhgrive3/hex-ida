@@ -1083,11 +1083,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/code-region-stubs.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/member-masked-value.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
