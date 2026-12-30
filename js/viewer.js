@@ -15,7 +15,7 @@ import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 import { instructionCategory, instructionNote, variableInstructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
-import { VariableInstructionIndex, VARIABLE_DECODE_PAGE_BYTES } from './viewer/variable-instruction-index.js';
+import { VariableInstructionIndex, VARIABLE_DECODE_PAGE_BYTES, isUnmappedDecode } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
 const OVERSCAN = 6;
@@ -191,9 +191,12 @@ export class CodeViewer {
       // the page index converts an empty result into a generic marker.
       disassembleAt:async (address, options) => {
         const result = await this.backend.disassembleAt(address, options);
+        // REG-DECODE-EXTENT (tests/phase5/viewer/viewer-variable.test.mjs):
+        // found:false plus a row must reject before assigning a miss code.
+        const unmapped = isUnmappedDecode(result);
         if (result?.error) {
           const error = new Error(result.error.message || String(result.error));
-          if (result.found === false) error.code = 'UNMAPPED_ADDRESS';
+          if (unmapped) error.code = 'UNMAPPED_ADDRESS';
           throw error;
         }
         return result;

@@ -307,3 +307,27 @@ test('REG-BOUNDARY-PAYLOAD: ordinary misses retain the original address and stat
     }
   } finally { viewer.dispose(); }
 });
+
+for (const mode of ['short read', 'unmapped rows', 'viewer unmapped rows']) {
+  test('REG-DECODE-EXTENT: ' + mode + ' cannot establish a unique predecessor', async () => {
+    const { VariableInstructionIndex } = await import('../../../js/viewer/variable-instruction-index.js');
+    const first = { address:0x1000n, length:2, bytes:[1,2] };
+    const disassembleAt = async address => address === first.address
+      ? { instructions:[first], readLength:mode === 'short read' ? 1 : 2 }
+      : { supported:true, found:false, error:'decoder offline', instructions:mode === 'short read' ? [] : [{ address, length:0 }] };
+    let viewer;
+    if (mode.startsWith('viewer')) {
+      installDom();
+      viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend:{ ...makeViewerBackend(), disassembleAt } });
+    }
+    const index = viewer?.variableIndex ?? new VariableInstructionIndex({ disassembleAt });
+    try {
+      index.configureRegion({ vmAddr:0x1000n, size:16n });
+      await assert.rejects(index.previousBoundary(0x1002n), mode === 'short read'
+        ? /partial-final-instruction|outside-read/ : /unmapped|decoder offline/);
+    } finally {
+      if (viewer) viewer.dispose();
+      else index.dispose();
+    }
+  });
+}

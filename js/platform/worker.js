@@ -207,6 +207,14 @@ self.onmessage = async (event) => {
   if (msg.t === 'cancel') {
     // A paired open can fail in the other worker *after* this one replied.
     // Do not release the previous source until the backend adopts this file.
+    // REG-PLATFORM-OWNER (tests/audit-9993-legacy-worker.test.mjs):
+    // rollback for id 2 must not rewind or cancel id 3 at the same epoch.
+    // A pending parse and a completed stage both require the exact owner.
+    if (msg.openOutcome === 'rollback') {
+      const owner = stagedOpen ?? latestOpen;
+      if (msg.openRequestId == null || owner?.id !== msg.openRequestId ||
+          owner.epoch !== msg.epoch || currentEpoch !== msg.epoch || owner.transactional === false) return;
+    }
     if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
       if (stagedOpen && currentEpoch === msg.epoch && msg.epoch === stagedOpen.epoch) {
         settleStagedOpen(msg.openOutcome === 'commit');
@@ -244,7 +252,10 @@ self.onmessage = async (event) => {
     currentEpoch = msg.epoch;
   }
   const scheduledEntry = { id:msg.id, epoch:msg.epoch, cancelled:false };
-  if (isOpen) latestOpen = scheduledEntry;
+  if (isOpen) {
+    scheduledEntry.transactional = !!msg.transactional;
+    latestOpen = scheduledEntry;
+  }
   scheduled.add(scheduledEntry);
   const execute = async () => {
     if (!isDetect && msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
@@ -257,7 +268,7 @@ self.onmessage = async (event) => {
     const requestKey = msg.id == null ? null : `${msg.epoch}:${msg.id}`;
     if (requestKey != null && active.has(requestKey)) throw new Error(`Duplicate active request id ${msg.id} for epoch ${msg.epoch}.`);
     if (requestKey != null) active.set(requestKey, { id: msg.id, epoch: msg.epoch, controller, priority });
-    try { return await handle(msg, controller.signal); }
+    try { return await handle(msg, controller.signal, scheduledEntry); }
     finally {
       if (requestKey != null && active.get(requestKey)?.controller === controller) {
         active.delete(requestKey);
@@ -297,10 +308,10 @@ function progress(msg, phase, done, total, extra = {}) {
   self.postMessage({ t: 'analysisProgress', requestId: msg.id, epoch: msg.epoch, phase, done, total, ...extra });
 }
 
-async function handle(msg, signal) {
+async function handle(msg, signal, owner) {
   switch (msg.t) {
     case 'detect': return detectFile(msg, signal);
-    case 'open': return openFile(msg, signal);
+    case 'open': return openFile(msg, signal, owner);
     case 'setRegions': return setRegions(msg.regions);
     case 'chunk': return getChunk(msg, signal);
     case 'analyze': return analyzeImage(msg, signal);
@@ -475,7 +486,7 @@ function restoreOpen(previous) {
   ({ file, source, image, descriptor, regions, pointerImages, vmRegionIndex, vmRegionList, vmRegionIndexDisjoint } = previous);
 }
 
-async function openFile(msg, signal) {
+async function openFile(msg, signal, owner) {
   const candidateFile = msg.file;
   if (!candidateFile || !Number.isSafeInteger(candidateFile.size) || candidateFile.size <= 0) throw new Error('This file is empty or has an invalid size.');
   progress(msg, 'header', 0, 7);
@@ -510,6 +521,12 @@ async function openFile(msg, signal) {
     progress(msg, 'functions', 5, 7, { count: candidateImage.functions.length });
     progress(msg, 'expensive', 5, 7, { deferred: true });
 
+    // REG-PLATFORM-OWNER (tests/audit-9993-legacy-worker.test.mjs):
+    // if another epoch-2 open arrived while 0x22 was being parsed, it
+    // alone can publish. Its failure must restore epoch 1 with byte 0x11.
+    if (msg.transactional && (owner !== latestOpen || owner.cancelled || msg.epoch !== currentEpoch)) {
+      throw new Error('Transactional open superseded.');
+    }
     file = candidateFile;
     source = candidateSource;
     image = candidateImage;

@@ -784,3 +784,79 @@ for (const stage of ['open','setRegions']) test('REG-BRIDGE-LOSS: fatal during o
   assert.deepEqual(outcomes(legacy, parse.epoch), ['rollback']);
   assert.equal(b.pending.size, 0);
 });
+
+for (const order of ['before', 'after', 'both']) for (const event of ['fatal', 'messageerror', 'detach']) {
+  test('REG-BRIDGE-COMMIT: optional ' + event + ' at commit (' + order + ') keeps the platform descriptor', async t => {
+    const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+    const key = 'backend:arm64-bridge-init', before = getFallbackCount(key);
+    const { b, platform, legacy } = fixture(t);
+    const fatal = [];
+    b.onFatal = message => fatal.push(message);
+    for (const port of [platform, legacy]) port.postMessage = m => port.sent.push(m);
+    const accepted = { size:8 };
+    const opening = observe(b.open(accepted));
+    platform.reply(platform.sent.find(m => m.t === 'open'), { formatId:'elf', capability:{ architecture:'arm64' } });
+    await tick();
+    const stage = legacy.sent.find(m => m.t === 'open');
+    legacy.reply(stage, {});
+    await tick();
+    legacy.reply(legacy.sent.find(m => m.t === 'setRegions'), { ok:true });
+    await tick();
+    const ack = port => {
+      const request = port.sent.find(m => m.openOutcome === 'commit');
+      port.reply(request, { openRequestId:request.openRequestId });
+    };
+    if (order !== 'before') { ack(legacy); await tick(); }
+    if (order === 'both') ack(platform);
+    if (event === 'fatal') legacy.emit({ t:'fatal', error:'legacy import failed' });
+    else if (event === 'messageerror') legacy.onmessageerror({ message:'legacy import failed' });
+    else b.legacyWorker = null;
+    if (order !== 'both') {
+      await tick();
+      assert.equal(b.file, null);
+      ack(platform);
+    }
+    const result = await opening;
+    assert.ifError(result.error);
+    assert.equal(b.file, accepted);
+    assert.equal(b.arm64Bridge, false);
+    assert.deepEqual(fatal, []);
+    assert.match(result.value.arm64BridgeError, event === 'detach' ? /disconnect|replaced/ : /legacy import failed/);
+    assert.ok(result.value.warnings.includes(result.value.arm64BridgeError));
+    assert.equal(getFallbackCount(key) - before, 1);
+    assert.deepEqual(outcomes(legacy, stage.epoch), ['commit','rollback']);
+    assert.deepEqual(outcomes(platform, stage.epoch), ['commit']);
+    assert.equal(b.pending.size, 0);
+  });
+}
+
+for (const queued of [false,true]) for (const failed of [false,true]) {
+  test('REG-HEX-MERGE: late ' + (queued ? 'queued' : 'explicit') + ' hex ' + (failed ? 'failure' : 'reply') + ' keeps the successful decode', async t => {
+    const { b, legacy } = fixture(t);
+    const chunks = () => legacy.sent.filter(m => m.t === 'chunk');
+    b.request('text', 0, true);
+    legacy.fail(chunks()[0], 'decoder offline');
+    await tick();
+    const retry = b.fetchChunk('text', 0, true);
+    const hex = queued ? b.request('text', 0, false) : observe(b.fetchChunk('text', 0, false));
+    assert.deepEqual(chunks().map(m => m.wantAsm), [true,true,false]);
+    const bytes = Uint8Array.of(1,2,3,4);
+    legacy.reply(chunks()[1], { bytes, rows:1, mn:'nop', ops:'operand' });
+    await retry;
+    if (failed) legacy.fail(chunks()[2], 'read failed');
+    else legacy.reply(chunks()[2], { bytes, rows:1 });
+    if (!queued) {
+      const result = await hex;
+      if (failed) assert.match(result.error.message, /read failed/);
+      else assert.equal(result.value.error, undefined);
+    }
+    await tick();
+    const entry = b.peek('text', 0, false);
+    assert.equal(entry.error, undefined);
+    assert.deepEqual(entry.mn, ['nop']);
+    assert.deepEqual(entry.ops, ['operand']);
+    assert.deepEqual(entry.bytes, bytes);
+    b.request('text', 0, true);
+    assert.equal(chunks().length, 3);
+  });
+}

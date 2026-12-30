@@ -76,7 +76,10 @@ async function handleFor(architecture, decodeProfile = null) {
     opened = true;
     const handle = M.getValue(hp, 'i32');
     const skip = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
-    if (skip !== 0) throw new Error(`Capstone cannot enable skipdata (error ${skip})`);
+    // REG-SKIPDATA-OPTION (tests/phase6/browser/decode-worker.test.mjs):
+    // cs_option returning 6 must identify the failed option and close the
+    // opened handle before freeing hp. Never cache a partially set up handle.
+    if (skip !== 0) throw new Error(`Capstone cannot enable skipdata (error ${skip}): cs_option(CS_OPT_SKIPDATA)`);
     if (architecture === 'x86_64') {
       globalThis.HexX86CapstoneStructured.verifyVersion(M);
       const detailRc = M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_DETAIL, M.OPT_ON]);

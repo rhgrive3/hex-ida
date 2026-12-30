@@ -469,3 +469,45 @@ test('REG-PLATFORM-STAGE: late epoch 2 rollback cannot replace the standalone ep
   await scope.onmessage({ data:{ t:'cancel', epoch:2, openOutcome:'rollback' } });
   assert.equal((await read(5)).bytes[11], 0x33);
 });
+
+for (const valid of [false, true]) test('REG-PLATFORM-OWNER: same-epoch standalone successor ' + (valid ? 'succeeds' : 'fails'), async t => {
+  const replies = new Map();
+  const scope = await platformScope(t, data => replies.set(data.id, data));
+  const send = async data => { await scope.onmessage({ data }); return replies.get(data.id); };
+  await send({ t:'open', id:1, epoch:1, file:listingElf(0x11) });
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const staged = listingElf(0x22);
+  const slice = staged.slice.bind(staged);
+  staged.slice = (...args) => ({ async arrayBuffer() {
+    started.resolve();
+    await resume.promise;
+    return slice(...args).arrayBuffer();
+  } });
+  const pending = send({ t:'open', id:2, epoch:2, transactional:true, file:staged });
+  await started.promise;
+  const successor = send({ t:'open', id:3, epoch:2, file:valid ? listingElf(0x33) : new Blob() });
+  resume.resolve();
+  const [obsolete, current] = await Promise.all([pending, successor]);
+  assert.equal(current.t, valid ? 'ok' : 'err');
+  if (valid) await send({ t:'cancel', openOutcome:'rollback', epoch:2, openRequestId:2 });
+  const read = await send(chunk(4, valid ? 2 : 1));
+  assert.equal(read.t, 'ok', read.error);
+  assert.equal(read.result.bytes[11], valid ? 0x33 : 0x11);
+  assert.equal(obsolete.t, 'err');
+});
+
+test('REG-PLATFORM-OWNER: rollback needs the exact staged request, even at a reused epoch', async t => {
+  const replies = new Map();
+  const scope = await platformScope(t, data => replies.set(data.id, data));
+  const send = async data => { await scope.onmessage({ data }); return replies.get(data.id); };
+  await send({ t:'open', id:1, epoch:1, file:listingElf(0x11) });
+  await send({ t:'open', id:3, epoch:2, transactional:true, file:listingElf(0x33) });
+  for (const openRequestId of [2, undefined]) {
+    await send({ t:'cancel', openOutcome:'rollback', epoch:2, openRequestId });
+    const read = await send(chunk(4, 2));
+    assert.equal(read.t, 'ok', read.error);
+    assert.equal(read.result.bytes[11], 0x33);
+  }
+  await send({ t:'cancel', openOutcome:'rollback', epoch:2, openRequestId:3 });
+  assert.equal((await send(chunk(5, 1))).result.bytes[11], 0x11);
+});

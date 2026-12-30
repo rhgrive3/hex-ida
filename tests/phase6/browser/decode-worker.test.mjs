@@ -221,3 +221,23 @@ test('REG-DECODE-SIZE: Capstone cannot consume eight bytes from a four-byte inpu
     assert.equal(freed, true);
   } finally { cleanup(); }
 });
+
+test('REG-SKIPDATA-OPTION: classic worker closes the handle and identifies cs_option error 6', async () => {
+  const { scope, cleanup } = runClassicWorker();
+  try {
+    const calls = [];
+    scope.MCapstone = async () => ({
+      OPT_SKIPDATA:5, OPT_ON:3, _malloc:() => 8, getValue:() => 123,
+      _free:pointer => calls.push(['free', pointer]),
+      ccall(name, type, types, args) {
+        calls.push([name, ...args]);
+        return name === 'cs_option' ? 6 : 0;
+      },
+    });
+    const reply = await decodeThroughWorker(scope, { id:7, architecture:'arm64', address:0n, bytes:new Uint8Array(4) });
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /skipdata.*error 6/i);
+    assert.deepEqual(calls.slice(1), [['cs_option',123,5,3], ['cs_close',8], ['free',8]]);
+    assert.match(reply.error, /cs_option\(CS_OPT_SKIPDATA\)/);
+  } finally { cleanup(); }
+});

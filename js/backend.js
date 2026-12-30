@@ -534,7 +534,7 @@ export class Backend {
       // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): replacement
       // after the platform reply invalidates the whole paired attempt.
       const failure = error || workerFailureError(workerName, null, 'Open participant disconnected.');
-      this._cancelWorker(worker, this.transportEpoch, 'rollback');
+      this._cancelWorker(worker, this.transportEpoch, 'rollback', opening.participants.get(workerName).id);
       // REG-BRIDGE-LOSS (tests/audit-9993-backend.test.mjs): fatal
       // "legacy import failed" during ELF setup disables only the bridge.
       // Required participants still fail the transaction during settlement.
@@ -706,9 +706,11 @@ export class Backend {
     this._scanPool?.setIndexPriority?.(paused);
   }
 
-  _cancelWorker(worker, epoch, openOutcome) {
+  _cancelWorker(worker, epoch, openOutcome, openRequestId = undefined) {
     if (!worker) return;
-    try { worker.postMessage({ t: 'cancel', epoch, ...(openOutcome ? { openOutcome } : {}) }); }
+    // REG-PLATFORM-OWNER (tests/audit-9993-legacy-worker.test.mjs):
+    // two opens can share epoch 2. Only the staging id may roll it back.
+    try { worker.postMessage({ t:'cancel', epoch, ...(openOutcome ? { openOutcome, openRequestId } : {}) }); }
     catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
   }
 
@@ -716,7 +718,7 @@ export class Backend {
     this._indexPaused = false;
     for (const [name, worker] of [['legacy', this._legacyWorker], ['platform', this._platformWorker]]) {
       const participant = opening?.participants.get(name);
-      if (!participant || participant.worker === worker) this._cancelWorker(worker, epoch, openOutcome);
+      if (!participant || participant.worker === worker) this._cancelWorker(worker, epoch, openOutcome, participant?.id);
     }
   }
 
@@ -724,7 +726,7 @@ export class Backend {
     if (opening !== this._opening) throw new StaleRequestError();
     const participant = opening.participants.get(name);
     if (!required) {
-      if (participant) this._cancelWorker(participant.worker, this.transportEpoch, 'rollback');
+      if (participant) this._cancelWorker(participant.worker, this.transportEpoch, 'rollback', participant.id);
       return;
     }
     // REG-OPEN-ACK (tests/audit-9993-backend.test.mjs): a replacement
@@ -740,6 +742,11 @@ export class Backend {
       const result = await request;
       if (result?.openRequestId !== openRequestId) throw new Error('Wrong open commit acknowledgement.');
       participant.confirmed = true;
+    } catch (error) {
+      // REG-BRIDGE-COMMIT (tests/audit-9993-backend.test.mjs): if the
+      // optional port dies before its ack, disposal rolls back its stage.
+      // Still wait for the platform. A required port or protocol error fails.
+      if (name !== 'legacy' || !opening.optionalLegacy || !opening.legacyFailure) throw error;
     } finally { clearTimeout(timer); }
   }
 
@@ -950,7 +957,6 @@ export class Backend {
         nextFormat = platformInfo.formatId || platformInfo.capability?.format || detection?.formatId || 'unknown';
         const capability = platformInfo.capability || platformInfo.slices?.[0]?.capability;
         nextBridge = capability?.architecture === 'arm64';
-        let bridgeWarning;
         if (nextBridge) {
           try {
             await awaitLegacyOpen();
@@ -966,9 +972,7 @@ export class Backend {
             // REG-BRIDGE-INIT (tests/audit-9993-backend.test.mjs): a
             // rejected ARM64 region list leaves the platform file usable.
             // Keep the diagnostic separate from file truncation inference.
-            recordFallback('backend:arm64-bridge-init', error);
-            bridgeWarning = 'ARM64 bridge unavailable: ' + (error?.message || String(error));
-            nextBridge=false;
+            opening.legacyFailure ??= error;
           }
         } else {
           cancelSpeculativeLegacy();
@@ -978,10 +982,6 @@ export class Backend {
           [platformError?.message],
           Boolean(platformInfo?.truncated === true || detection?.truncated === true),
         );
-        if (bridgeWarning) {
-          platformInfo.arm64BridgeError = bridgeWarning;
-          platformInfo.warnings.push(bridgeWarning);
-        }
         result=platformInfo;
       } else {
         if (detection?.formatId === 'elf' || sniffedFormatId === 'elf' || platformError?.formatId === 'elf') {
@@ -1022,12 +1022,25 @@ export class Backend {
     assertCurrent();
     // REG-OPEN-PARTICIPANT (tests/audit-9993-backend.test.mjs): the
     // unused CAFEBABE stage rolls back even when its reply arrived first.
-    opening.optionalLegacy = !nextLegacy && !nextBridge;
+    // REG-BRIDGE-COMMIT (tests/audit-9993-backend.test.mjs): only a
+    // legacy descriptor requires that port. ELF can lose its bridge after
+    // setRegions and still use the acknowledged platform file.
+    opening.optionalLegacy = !nextLegacy;
     await Promise.all([
-      this._confirmOpen(opening, 'legacy', !!nextLegacy || nextBridge),
+      this._confirmOpen(opening, 'legacy', !!nextLegacy || (nextBridge && !opening.legacyFailure)),
       this._confirmOpen(opening, 'platform', !!initialPlatformInfo),
     ]);
     assertCurrent();
+    // REG-BRIDGE-COMMIT: a fatal "legacy import failed" can follow its
+    // ack while the platform is pending. Publish once with a warning and
+    // no bridge even when both promises have already resolved.
+    if (nextBridge && opening.legacyFailure) {
+      nextBridge = false;
+      const error = opening.legacyFailure;
+      recordFallback('backend:arm64-bridge-init', error);
+      result.arm64BridgeError = 'ARM64 bridge unavailable: ' + (error?.message || String(error));
+      result.warnings.push(result.arm64BridgeError);
+    }
     this._opening = null;
     this._committedWorkers.clear();
     for (const [name, { worker, id, confirmed }] of opening.participants) {
@@ -2734,8 +2747,7 @@ export class Backend {
       // REG-LISTING-SESSION (tests/audit-9993-backend.test.mjs):
       // a reply already resolved when B starts must not publish after rollback.
       if (session !== this._fileSession || !this._hasCommittedWorker(owner)) throw new StaleRequestError();
-      const entry = normalizeChunk(res, this.memoryProfile);
-      if (!wantAsm && cached?.missingBytes) entry.error = cached.error;
+      const entry = normalizeChunk(res, this.memoryProfile, wantAsm ? null : this.cache.get(key));
       if (gen === this.gen && cacheEpoch === this.cacheEpoch && !this.uiSuspended) this.cache.set(key, entry);
       return entry;
     }).finally(() => {
@@ -2806,6 +2818,9 @@ export class Backend {
     }
     const storeError = failure => {
       const prior = this.cache.get(job.key);
+      // REG-HEX-MERGE (tests/audit-9993-backend.test.mjs): after a retry
+      // returned nop, a failed bytes-only read cannot erase its listing.
+      if (!job.dispatchedWantAsm && (prior?.mn || prior?.bytes?.length)) return;
       this.cache.set(job.key, { bytes:prior?.bytes ?? new Uint8Array(0), rows:prior?.rows ?? 0,
         missingBytes:job.dispatchedWantAsm && !prior?.bytes?.length,
         mn:null, ops:null, error:failure.message || String(failure) });
@@ -2818,9 +2833,7 @@ export class Backend {
     }
 
     try {
-      const entry = normalizeChunk(result, this.memoryProfile);
-      const prior = this.cache.get(job.key);
-      if (!job.dispatchedWantAsm && prior?.missingBytes) entry.error = prior.error;
+      const entry = normalizeChunk(result, this.memoryProfile, job.dispatchedWantAsm ? null : this.cache.get(job.key));
       this.cache.set(job.key, entry);
       this.onChunk?.(job.regionId, job.chunk);
 
@@ -2873,12 +2886,17 @@ export class Backend {
   }
 }
 
-function normalizeChunk(res, profile) {
+function normalizeChunk(res, profile, current = null) {
   // Retain transferred, dedicated bytes as-is. A view onto a larger binary
   // must not keep the entire backing buffer alive in the listing LRU.
   const bytes = profile && res.bytes?.buffer && res.bytes.buffer.byteLength > res.bytes.byteLength
     ? new Uint8Array(res.bytes) : res.bytes;
-  return { bytes, rows: res.rows, mn: res.mn ? res.mn.split('\n') : null, ops: res.ops ? res.ops.split('\n') : null };
+  // REG-HEX-MERGE (tests/audit-9993-backend.test.mjs): a hex recovery
+  // launched at "decoder offline" may finish after a successful nop retry.
+  // Merge with the current decode, never with the failure seen at dispatch.
+  if (current?.mn) return { ...current, bytes, rows:res.rows ?? current.rows };
+  const entry = { bytes, rows:res.rows, mn:res.mn ? res.mn.split('\n') : null, ops:res.ops ? res.ops.split('\n') : null };
+  return current?.missingBytes ? { ...entry, error:current.error } : entry;
 }
 
 function legacyFallbackFormatId(legacy) {
