@@ -238,6 +238,37 @@ async function bytesAt(read, check, places) {
   return out;
 }
 
+/** @type {WeakMap<object, { rows:readonly any[], count:number, automatic:boolean, value:Promise<any> }>} */
+const running = new WeakMap();
+
+/**
+ * evidenceStrings() for callers that can come at the same time.
+ *
+ * REG-EVIDENCE-STRINGS-ONCE (tests/question-reuse.test.mjs): the overview and a
+ * question asked during it both made this list. The next question got the other
+ * copy, so the state indices keyed by it were built again (4.1 + 2.6 s on a game
+ * with 156,220 strings). Callers at the same time share one list. If the first one
+ * is cancelled or fails, the next one makes the list itself. The explicit
+ * JavaScript mode never makes it for an automatic caller.
+ * @type {typeof evidenceStrings}
+ */
+export async function sharedEvidenceStrings(input) {
+  const { rows, program, automatic = false, check = () => {} } = input;
+  if (!program || !Array.isArray(rows)) return evidenceStrings(input);
+  for (let other; (other = running.get(program))?.rows === rows && other.count === rows.length && (other.automatic || !automatic);) {
+    await other.value.catch(() => {});
+    check();
+    if (running.get(program) === other) running.delete(program);
+  }
+  const value = evidenceStrings(input), entry = { rows, count:rows.length, automatic, value };
+  running.set(program, entry);
+  try {
+    return await value;
+  } finally {
+    if (running.get(program) === entry) running.delete(program);
+  }
+}
+
 /** Whether the bytes of a row can be UTF-8. The engine decides that they are. */
 function narrow({ row, length }) {
   return countUtf8Bytes(row.text.replace(/\\[trn]/g, ' ')) === length || countUtf8Bytes(row.text) === length;

@@ -21,9 +21,10 @@ import { collectInvestigationRtti } from './investigation-rtti.js';
 import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
-import { evidenceStrings } from './evidence-strings.js';
+import { sharedEvidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
+import { QuestionGate } from './producer-wait.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { takeRegionFieldRows } from '../backend.js';
 
@@ -637,6 +638,8 @@ function typedRankedCandidates(ranked, context) {
 }
 
 export class InvestigationService {
+  #questions = new QuestionGate();
+
   constructor(app) {
     this.app = app;
     this.shared = new Map();
@@ -1371,7 +1374,7 @@ export class InvestigationService {
     const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
       await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
     abortIfNeeded(options.signal);
-    const usedStrings = await evidenceStrings({ rows:strings, program, automatic:options.autoWasm === true,
+    const usedStrings = await sharedEvidenceStrings({ rows:strings, program, automatic:options.autoWasm === true,
       arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
       read:typeof backend?.readAt === 'function'
         ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
@@ -1417,7 +1420,16 @@ export class InvestigationService {
     return /^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? '') && getEngineMode() !== 'js';
   }
 
-  async investigate(goal, options = {}) {
+  // The overview makes room for a question that a person waits for.
+  investigate(goal, options = {}) {
+    const answer = () => this.#investigate(goal, options);
+    return priorityOf(options) === 'background' ? answer() : this.#questions.run(answer);
+  }
+
+  /** Resolves when no question that a person waits for is running. */
+  questionsIdle(signal = null) { return this.#questions.idle(signal); }
+
+  async #investigate(goal, options) {
     this.#syncEpoch();
     const automatic = this.#automatic();
     if (automatic) {
@@ -1446,6 +1458,7 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
+    progress(options, { phase:'shapes', done:0, all:1 });
     let stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, stateFailed = false, stateComplete = true;
     const stateSources = [];
     let stateCuts = 0;
@@ -1459,6 +1472,7 @@ export class InvestigationService {
         stateSources.push(stateKeys);
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
+          progress(options, { phase:'shapes', done:1, all:2 });
           const index = await this.#stateEvidence(context, options, 'labels', input, automatic);
           const cut = { any:false };
           if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
@@ -1481,6 +1495,7 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
+    progress(options, { phase:'goals', done:0, all:1 });
     /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
      *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
     let ranked;
@@ -1619,7 +1634,7 @@ export class InvestigationService {
         abortIfNeeded(options.signal);
         if (undecided(candidate) && (semanticCandidates.length || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates,
-            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, { program:context.program, strings:evidenceRows(context) }) }) }));
+            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, evidenceRows(context)) }) }));
           candidate = pickWithFunction(beats, fn, field, candidate);
         }
         if (automatic) candidate = preferSavedValue(candidate, pinGoal, semanticCandidates, { stateKeys, countdowns }, symbols);
@@ -1685,8 +1700,10 @@ export class InvestigationService {
     assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
     const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
-    const { autoIndices } = await import('./auto-structure-wasm.js');
-    const { program, symbols } = autoIndices(context.program,context.symbols);
+    const { queryIndices } = await import('./auto-query.js');
+    const { program, symbols } = queryIndices(context);
+    const turn = () => this.questionsIdle(options.signal ?? null);
+    await turn();
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({
@@ -1698,6 +1715,7 @@ export class InvestigationService {
       });
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
     await nextTurn();
+    await turn();
     abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
@@ -1749,6 +1767,9 @@ export class InvestigationService {
       }
     }
     const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, new Map(), true);
+    // Before the budget of one function starts, never within it.
+    const startup = pinpointWorkerStartup.get(overviewAnalyzer);
+    pinpointWorkerStartup.set(overviewAnalyzer, async (...args) => { await turn(); return startup(...args); });
     let report;
     try {
       report = await autoAnalyze({
@@ -1783,6 +1804,7 @@ export class InvestigationService {
         analyze:overviewAnalyzer,
         scanAccess:this.#globalAccessScanner(options.signal || null, true),
         isCancelled:() => !!options.signal?.aborted,
+        turn,
         onProgress:(value) => progress(options, value),
       });
     } finally {
