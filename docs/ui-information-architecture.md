@@ -431,6 +431,12 @@ css/ux.css        compatibility entrypoint only
   css/theme.css       visual layer (cards, buttons, menus, welcome); after ai/, before mobile
   css/controls.css    buttons, choices, tabs, plates of cells; after theme
   css/mobile.css      phone/tablet responsive behavior
+  css/native.css      the look of a desktop/tablet app over all of the above
+  css/touch.css       touch controls: a 44px hit area around a smaller painted plate
+  css/screens/        one file per part of the app, last word on its own screens:
+    shell.css (sidebar, toolbar, menus, keyboard), code.css (assembly, hex, inspector),
+    function.css (tabs of a function), results.css (Investigate, Results),
+    library.css (Index, Settings, Advanced), progress.css (opening, background work, toasts)
 css/app.css           workbench application styles
 css/ai/               launcher.css, panel.css, message.css
 ```
@@ -447,10 +453,22 @@ graph transforms, and measured viewport values.
 1. Selection reveals contextual actions; global toolbars do not show irrelevant operations.
 2. Back/forward means browser navigation for canonical screens.
 3. Returning restores useful state (route, query, tab, list/code scroll) without retaining large DOM trees.
-4. Long-running work names user-level phases and supports explicit cancellation.
+4. Long-running work names user-level phases and supports explicit cancellation. A bar moves
+   only by measured work; a phase that cannot be measured shows a spinner and its name.
 5. Empty/error states explain why no result exists and offer a next action.
 6. Transient UI is destroyed on close; viewport/scroll observers have explicit cleanup.
 7. Japanese is the primary copy target; layout must tolerate longer English labels and 200% text scaling.
+
+These hold on every screen:
+
+- The side that was pressed never scrolls. Only the other pane may move, and only
+  if its linked line is out of view (`js/ui/view-sync.js`).
+- Every press on a line answers: the line is marked, and "none" and "unknown" are said
+  in different words.
+- A caveat is one short line; its explanation is behind ⓘ (`noteButton` in `js/ui/primitives.js`).
+- An inferred name stands in one place, the header of the function, behind the word 推定.
+- The lane of a branch arrow is computed from the code, not from what is on screen,
+  so scrolling never changes how a jump is drawn.
 
 ## Test contract
 
