@@ -550,6 +550,61 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
     });
   }
 
+  it('REG-MCP-ELF-PRINTF-TAIL: linked proof requires every exact unsigned caller word', async () => {
+    const { initHexEngineWasmAsync } = await import('../js/core/hex-engine-wasm.js');
+    const { wasmDecompileArm64Function } = await import('../js/core/hex-engine-bridge.js');
+    await initHexEngineWasmAsync();
+    const fileBytes = new Uint8Array(decodeAarch64ElfFixture('shared', LINKED_AARCH64_ELFS.shared));
+    const words = [0x2a0003e1, 0x90ffff80, 0x910eb400, 0x14000016];
+    const emit = (options = {}) => wasmDecompileArm64Function({
+      words, fileBytes, baseAddr:0x103ecn, funcName:'short_print', arch:'arm64', pointerSizeBytes:8,
+      allowGeneralObjcWasm:true, allowLinkedStorageDisplay:true,
+      symbolFor:va => va === 0x10450n ? 'printf' : null, ...options,
+    });
+    const exact = emit();
+    assert.equal(exact?.completeness, 'complete');
+    assert.match(exact.pseudocode, /\(int32_t\)a1\)/);
+    assert.match(exact.pseudocode, /\bunk_0\b/, 'borrowing proof does not enable global folding');
+    const mustRemainUnknown = (options) => {
+      const result = emit(options);
+      assert.equal(result?.completeness, 'partial');
+      assert.match(result.pseudocode, /variadic arguments not fully verified/);
+    };
+    mustRemainUnknown({ allowLinkedStorageDisplay:false });
+    // These non-canonical numbers coerce into valid uint32 words on a typed
+    // copy. They are not file-byte identity evidence for the incoming sequence.
+    mustRemainUnknown({ words:[words[0] + 0.5, ...words.slice(1)] });
+    mustRemainUnknown({ words:[words[0] + 0x100000000, ...words.slice(1)] });
+    mustRemainUnknown({ words:[words[0], words[1] | 0, ...words.slice(2)] });
+    const accessor = words.slice();
+    Object.defineProperty(accessor, 0, { get:() => words[0] });
+    mustRemainUnknown({ words:accessor });
+
+    const mutable = words.slice();
+    const stable = emit({
+      words:mutable,
+      symbolFor:va => {
+        if (va !== 0x10450n) return null;
+        // Resolve the genuine symbol after changing the caller-owned array;
+        // the checked snapshot must still supply the original input register.
+        mutable[0] = 0x2a0303e1;
+        return 'printf';
+      },
+    });
+    assert.notEqual(mutable[0], words[0], 'the resolver actually changed the caller-owned array');
+    assert.equal(stable?.completeness, 'complete');
+    assert.match(stable.pseudocode, /\(int32_t\)a1\)/);
+    assert.doesNotMatch(stable.pseudocode, /\(int32_t\)a4\)/);
+    const sparse = words.slice();
+    sparse.length++;
+    assert.notEqual(emit({ words:sparse })?.completeness, 'complete');
+    const otherCaller = fileBytes.slice();
+    const other = new DataView(otherCaller.buffer);
+    assert.equal(other.getUint32(0x3ec, true), words[0]);
+    other.setUint32(0x3ec, 0x2a0303e1, true);
+    mustRemainUnknown({ fileBytes:otherCaller });
+  });
+
   it('leaves invalid ELF string and live backing array references intact', async () => {
     const { projectElfStringDisplay } = await import('../js/decompiler/elf-string-display.js');
     const { openBinary } = await import('../js/binary/index.js');

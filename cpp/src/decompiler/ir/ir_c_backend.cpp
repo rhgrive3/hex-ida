@@ -4192,6 +4192,21 @@ struct LoweringCtx {
         CExpr* v = arg_buf[i];
         if (!a.is_variadic_anonymous || !v || a.param_index != static_cast<int32_t>(i) || a.is_aggregate) continue;
         const bool integer = v->type.ptr_depth == 0u && (v->type.kind == CTYPE_INT || v->type.kind == CTYPE_UINT);
+        if (i < 16u && (site->printf_string_args & (1u << i))) {
+          CType target = CType::custom(hex::StringView("char", 4u), 8u, 1u);
+          target.is_const = 1u;
+          if (integer && v->type.width_bits == 64u) {
+            const CType bits = emit_stdint_header ? CType::custom(hex::StringView("uintptr_t", 9u), 64u) : CType::u(64u);
+            v = required_cast(bits, v, ins.pc, ins.block);
+          } else if (!v->type.ptr_depth && v->type.kind != CTYPE_PTR) {
+            v = nullptr;
+          }
+          if (v) arg_buf[i] = required_cast(target, v, ins.pc, ins.block);
+          if (v && arg_buf[i]) continue;
+          fail_closed_unproto_decl = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
+          continue;
+        }
         if (a.abi_class == Class::INTEGER || a.abi_class == Class::WIDE_INTEGER) {
           const uint32_t promoted_bits = a.bits < 32u ? 32u : a.bits;
           const bool promoted_signed = a.bits < 32u || a.is_signed;
@@ -4349,6 +4364,11 @@ struct LoweringCtx {
     const CType direct_ret = effective_call_ret();
     CExpr* call_e = builder->make_call(direct_callee, arg_buf, argc, direct_ret, ins.pc, ins.block);
     if (call_e) {
+      if (site && site->printf_inputs_unproven) {
+        call_e->printf_inputs_unproven = true;
+        if (unknown_arg_count) ++*unknown_arg_count;
+        if (annotated_arg_count) count_uncertain_call(annotated_arg_count, ins.pc);
+      }
       call_e->call_sig = direct_call_sig;
       if (site && !fail_closed_unproto_decl) {
         const auto* sig = library_signature(*site, direct_callee, argc, direct_ret);

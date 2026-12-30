@@ -2591,6 +2591,24 @@ function localDwarfType(owner, dies, tag) {
     !t.attributes.has(DW_AT.abstract_origin) && !t.attributes.has(DW_AT.specification) ? t : null;
 }
 
+// A local C definition declares a homogeneous scalar FP calling convention.
+// Do not trust rendered type names, inherited/variadic formals or guessed return
+// banks. Additional scalar outputs (e.g. HFA returns) are not covered here.
+function linkedScalarFpCall(die, dies, definition, formals) {
+  if (!definition || !formals?.length || formals.length > 8 ||
+      die.children.length !== formals.length) return null;
+  const t = localDwarfType(die, dies, DW_TAG.base_type);
+  if (!t || Number(attributeValue(t, DW_AT.encoding)) !== 4) return null; // DW_ATE_float
+  const type = attributeValue(t, DW_AT.name);
+  if ((type !== 'float' && type !== 'double') ||
+      Number(attributeValue(t, DW_AT.byte_size)) !== (type === 'double' ? 8 : 4)) return null;
+  if (!formals.every((p, i) => p.complete === true && p.parent === die.offset &&
+      p.unit === die.unit && p.offset === die.children[i] &&
+      !p.attributes.has(DW_AT.artificial) && !p.attributes.has(DW_AT.abstract_origin) &&
+      !p.attributes.has(DW_AT.specification) && localDwarfType(p, dies, DW_TAG.base_type) === t)) return null;
+  return { ...definition, abi:'scalar-' + type, argCount:formals.length };
+}
+
 function hasSignedIntResult(die, dies) {
   const t = localDwarfType(die, dies, DW_TAG.base_type);
   return t && attributeValue(t, DW_AT.name) === 'int' &&
@@ -2732,6 +2750,7 @@ export function extractFunctionPrototypes(parsed) {
       ? dwarfRetX0Evidence(die, dies, lowPcBig, paramDies[0])
       : null;
     const definition = !hadEntry ? linkedCDefinition(die, dies, lowPcBig) : null;
+    const dwarfLinkedScalarFpCall = linkedScalarFpCall(die, dies, definition, paramDies);
     const dwarfLinkedGpCall = dwarfLinkedGpCallEvidence(die, dies, definition, paramDies);
     // REG-ELF-ENTRY-DATA: no inherited formals, unspecified parameters
     // or unknown children may be mistaken for an explicit void(void).
@@ -2753,6 +2772,7 @@ export function extractFunctionPrototypes(parsed) {
       ...(dwarfRetX0 ? { dwarfRetX0 } : {}),
       ...(dwarfVoidEntry ? { dwarfVoidEntry } : {}),
       ...(dwarfIntResult ? { dwarfIntResult } : {}),
+      ...(dwarfLinkedScalarFpCall ? { dwarfLinkedScalarFpCall } : {}),
       ...(dwarfLinkedGpCall ? { dwarfLinkedGpCall } : {}),
     };
   }
