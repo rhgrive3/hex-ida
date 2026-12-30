@@ -67,6 +67,8 @@ test('ordinary graphs keep their rows', () => {
   // A call graph has no entry: a caller stays above the function that also calls it back.
   const calls = layout(['f', 'caller', 'callee'], [['caller', 'f'], ['f', 'callee'], ['f', 'caller', 'back']], null);
   assert.deepEqual(['caller', 'f', 'callee'].map(calls.at), [0, 1, 2]);
+  const orphan = layout(['a', 'b', 'x'], [['a', 'b'], ['x', 'a']]);
+  assert.ok(orphan.rows.get(0).includes('a'), 'unreachable code that jumps to the entry does not push it down');
   const loose = layout(['a', 'b', 'x', 'y'], [['a', 'b'], ['x', 'y'], ['y', 'x']]);
   assert.deepEqual(['a', 'b', 'x', 'y'].map(loose.at), [0, 1, 0, 1], 'an unreachable loop still gets rows');
 });

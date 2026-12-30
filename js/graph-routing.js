@@ -39,12 +39,13 @@ const LANE_CLEARANCE = 10;
 function rankingEdges(nodes, edges, byId) {
   const succ = new Map(nodes.map((n) => [n.id, []]));
   const entry = nodes.find((n) => n.kind === 'entry')?.id;
-  const inner = edges.filter((e) => byId.has(e.from) && byId.has(e.to) && e.from !== e.to);
+  // Nothing is above the entry, not even unreachable code that jumps to it.
+  const inner = edges.filter((e) => byId.has(e.from) && byId.has(e.to) && e.from !== e.to && e.to !== entry);
   const reached = new Set(inner.filter((e) => e.kind !== 'back').map((e) => e.to));
   for (const e of inner) {
     // A backward jump can also be the only way into a block. It then places
     // the block. A call graph has no entry, and keeps its tags as they are.
-    if (e.kind === 'back' && (entry === undefined || e.to === entry || reached.has(e.to))) continue;
+    if (e.kind === 'back' && (entry === undefined || reached.has(e.to))) continue;
     succ.get(e.from).push(e.to);
   }
   const open = new Set(), done = new Set();
