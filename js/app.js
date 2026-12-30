@@ -8,7 +8,16 @@
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
-void initHexEngineWasmAsync();
+// REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): decoding
+// and compiling the embedded 4.7MB WASM synchronously during app.js module
+// evaluation added ~30ms (decodeBase64 + GC + compile start) to the boot long
+// task. Schedule browser pre-warming on the next task; callers requiring WASM
+// still await initHexEngineWasmAsync() directly.
+if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
+  setTimeout(() => { void initHexEngineWasmAsync(); }, 0);
+} else {
+  void initHexEngineWasmAsync();
+}
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
@@ -568,6 +577,7 @@ export class App {
       rows: this.dom.rows,
       instructionDetail: $('instruction-detail'),
       backend: this.backend,
+      deferMeasure: true,
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
       // 選んである行をもう一度クリック／タップしたときだけ「この 1 行の意味」を開く。
@@ -648,17 +658,28 @@ export class App {
     installFunctionAnalysisPresentation(this);
     this._reinstallPresentationWrapper = () => installFunctionAnalysisPresentation(this);
 
+    this.layout();
     this.applyTheme(this.prefs.theme || 'system');
-    this.applyTextSize(this.prefs.textSize || 'm');
+    this.applyTextSize(this.prefs.textSize || 'm', { measure: false });
     this.store.set({ hexJoined: !!this.prefs.hexJoined });
     this.viewer.setHexJoined(!!this.prefs.hexJoined);
     if (this.prefs.explain == null) this.prefs.explain = true;   // 初心者向けなので既定でオン
-    this.viewer.setNotes(this.prefs.explain, this.prefs.noteStyle || 'ja');
+    this.viewer.setNotes(this.prefs.explain, this.prefs.noteStyle || 'ja', { measure: false });
 
     this.bind();
     this.applyLabels();
-    this.layout();
     this.updateChrome();
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): defer
+    // the initial style/layout read until the browser has finished the boot task
+    // and can coalesce it with the first frame.
+    if (typeof requestAnimationFrame === 'function') {
+      const bootMeasureFrame = requestAnimationFrame(() => {
+        if (!this.viewer?.disposed) this.viewer?.measure?.();
+      });
+      this._lifecycleController?.signal?.addEventListener?.('abort', () => cancelAnimationFrame(bootMeasureFrame), { once: true });
+    } else {
+      this.viewer.measure();
+    }
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
     this.startupRestoreReady = startupRestore;
@@ -1472,13 +1493,13 @@ export class App {
     this.saveSettings();
   }
 
-  applyTextSize(size) {
+  applyTextSize(size, { measure = true } = {}) {
     if (!APP_TEXT_SIZES.includes(size)) size = 'm';
     const root = uiRoot();
     if (root) {
       for (const s of APP_TEXT_SIZES) root.classList.toggle('size-' + s, s === size);
     }
-    if (this.viewer) this.viewer.measure();
+    if (measure && this.viewer) this.viewer.measure();
   }
 
   setHexJoined(on) {
