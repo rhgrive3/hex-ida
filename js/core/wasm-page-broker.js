@@ -6,7 +6,7 @@
  * post-grow `memory.buffer` view re-acquisition across `js/`.
  */
 
-import { isRetiredEngine } from './wasm-telemetry.js';
+import { isRetiredEngine } from './wasm-scratch.js';
 import { WASM_MAX_MEMORY_BYTES } from './budgets/runtime-profile.js';
 
 export const WASM_PAGE_BYTES = 65536;

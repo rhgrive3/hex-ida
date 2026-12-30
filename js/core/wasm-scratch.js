@@ -1,7 +1,16 @@
 // @ts-check
-import { autoWasmRequired, isRetiredEngine, isWasmTrapError, recordFallback, retireEngine } from './wasm-telemetry.js';
+import { getHexEngineExports, getHexEngineWasmModule, invalidateHexEngineInstanceOnTrap } from './hex-engine-wasm.js';
+import { autoWasmRequired, bindLegacyWasmOwner, claimWasmTrap, isRetiredEngine, recordFallback, retireEngine } from './wasm-telemetry.js';
 
 export { autoWasmRequired, isRetiredEngine, retireEngine };
+
+// REG-WASM-OWNER (tests/wasm-trap-recovery.test.mjs): the pre-train
+// loader publishes module and exports together. Never call the resolving
+// getter when the cache is empty, including after direct invalidation.
+export const legacyWasmLoader = bindLegacyWasmOwner(invalidateHexEngineInstanceOnTrap, () => {
+  if (!getHexEngineWasmModule()) return null;
+  return getHexEngineExports({ _engine: 'wasm' }) || null;
+});
 
 // REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): a foreground
 // scan or owner query has separate memory. Mark it before init so traps
@@ -20,10 +29,9 @@ export function createPrivateEngine(module) {
 export function recordBridgeFailure(ex, reason, error) {
   // A constructor can trap before exports exist. Likewise, a duplicate
   // report for retired exports must never evict their replacement.
-  const trapError = isWasmTrapError(error) ? error : null;
-  const trapped = !!trapError && !!ex && !isRetiredEngine(ex);
+  const trapped = claimWasmTrap(error) && !!ex && !isRetiredEngine(ex);
   const trapMemory = trapped ? retireEngine(ex) : null;
-  recordFallback(reason, { isWasmTrap: !!trapMemory && !privateEngines.has(ex), trapError, trapMemory });
+  recordFallback(reason, { isWasmTrap: !!trapMemory && !privateEngines.has(ex), trapMemory });
 }
 export function resetScratchSafe(ex, domain) {
   if (isRetiredEngine(ex)) return false;

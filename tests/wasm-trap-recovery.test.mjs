@@ -383,3 +383,132 @@ test('REG-WASM-RETIRED: a worker filter trap stops the UTF-16 pass and teardown'
   assert.equal(result, null);
   assert.equal(reentry, 0);
 });
+
+test('REG-WASM-OWNER: direct invalidation fences held scans and leases before reinitialization', async () => {
+  const { invalidateHexEngineInstanceOnTrap, getHexEngineWasmModule } = await import('../js/core/hex-engine-wasm.js');
+  const { getPageBroker } = await import('../js/core/wasm-page-broker.js');
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const ex = getHexEngineExports(wasm);
+  const session = wasmCreateArm64ProgramScanSession(scanOptions);
+  const broker = getPageBroker(ex.memory);
+  const lease = broker.acquire(8);
+  lease.u8().fill(7);
+  assert.ok(session);
+  invalidateHexEngineInstanceOnTrap();
+  assert.throws(() => scanOne(session), /session_disposed/);
+  assert.throws(lease.u8, { code: 'WASM_ENGINE_RETIRED' });
+  assert.equal(isRetiredEngine(ex), true);
+  assert.equal(broker.tryEnsureCapacity(1).ok, false);
+  assert.equal(getHexEngineWasmModule(), null, 'checking a stale lease cannot instantiate a replacement');
+  lease.release();
+  session.dispose();
+});
+
+test('REG-WASM-OWNER: a separate scanner cannot evict the production singleton', async () => {
+  const { recordBridgeFailure, isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const shared = getHexEngineExports(wasm);
+  const session = wasmCreateArm64ProgramScanSession(scanOptions);
+  const other = { memory: new WebAssembly.Memory({ initial: 1 }) };
+  recordBridgeFailure(other, 'test:scanner', new WebAssembly.RuntimeError('scanner'));
+  assert.equal(isRetiredEngine(other), true);
+  assert.ok(getHexEngineExports(wasm) === shared);
+  scanOne(session);
+  session.dispose();
+});
+
+test('REG-WASM-OWNER: raw duplicate trap is counted twice but claimed once', async () => {
+  const { recordBridgeFailure } = await import('../js/core/wasm-scratch.js');
+  const first = getHexEngineExports(wasm);
+  const trap = new WebAssembly.RuntimeError('repeated trap');
+  recordFallback('test:raw', trap);
+  const second = getHexEngineExports(wasm);
+  assert.ok(first !== second);
+  recordFallback('test:raw', trap);
+  assert.equal(getFallbackCount('test:raw'), 2);
+  assert.ok(getHexEngineExports(wasm) === second);
+  recordBridgeFailure(second, 'test:outer', trap);
+  assert.ok(getHexEngineExports(wasm) === second);
+});
+
+test('REG-WASM-OWNER: outer catch cannot charge a private failure to shared memory', async () => {
+  const { recordBridgeFailure, isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { withOwnerTable } = await import('../js/core/wasm-auto-batch.js');
+  const shared = getHexEngineExports(wasm);
+  const table = { rows: new Uint32Array(10), data: new Uint32Array(6) };
+  const trap = new WebAssembly.RuntimeError('private trap');
+  assert.throws(() => withOwnerTable(table, 16, 39, () => { throw trap; }), { code: 'AUTO_WASM_REQUIRED' });
+  recordBridgeFailure(shared, 'test:outer', trap);
+  assert.equal(getFallbackCount('auto_structure.39:invalid_query'), 1);
+  assert.equal(getFallbackCount('test:outer'), 1);
+  assert.equal(isRetiredEngine(shared), false);
+  assert.ok(getHexEngineExports(wasm) === shared);
+});
+
+test('REG-WASM-OWNER: aliases cannot reset retired scratch', async () => {
+  const { resetScratchSafe, isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  let calls = 0;
+  const alias = { ...getHexEngineExports(wasm), hex_engine_scratch_reset() { calls++; } };
+  telemetry.getWasmCallTotal();
+  assert.equal(isRetiredEngine(alias), false, 'reading counters alone never retires a live engine');
+  recordFallback('test:alias', new WebAssembly.RuntimeError('retire shared'));
+  assert.equal(isRetiredEngine(alias), true);
+  assert.equal(resetScratchSafe(alias, 'test'), false);
+  assert.equal(calls, 0);
+});
+
+test('REG-WASM-OWNER: input accessors run before borrowing program scan scratch', t => {
+  const Native = WebAssembly.Instance;
+  let nativeCalls = 0, resets = 0;
+  t.mock.method(WebAssembly, 'Instance', function(module, imports) {
+    const ex = new Native(module, imports).exports;
+    return { exports: { ...ex,
+      hex_arm64_program_scan_chunk(...args) { ++nativeCalls; return ex.hex_arm64_program_scan_chunk(...args); },
+      hex_engine_scratch_reset() { ++resets; ex.hex_engine_scratch_reset(); },
+    } };
+  });
+  for (const key of ['buffer', 'byteOffset']) {
+    const session = wasmCreateArm64ProgramScanSession(scanOptions);
+    const words = Uint32Array.of(0xd503201f);
+    const value = words[key];
+    const before = resets;
+    Object.defineProperty(words, key, { get() {
+      recordFallback('test:accessor', new WebAssembly.RuntimeError('nested trap'));
+      return value;
+    } });
+    assert.throws(() => session.scanChunk(words, 1, () => assert.fail('stale output')), /session_disposed/);
+    assert.equal(nativeCalls, 0);
+    assert.equal(resets, before);
+    session.dispose();
+  }
+});
+
+test('REG-WASM-OWNER: input buffer is read once, never from inside a borrowed scan', () => {
+  const session = wasmCreateArm64ProgramScanSession(scanOptions);
+  const words = Uint32Array.of(0xd503201f);
+  const buffer = words.buffer;
+  let reads = 0, rows = 0;
+  Object.defineProperty(words, 'buffer', { get() {
+    if (++reads === 2) recordFallback('test:second', new WebAssembly.RuntimeError('second read'));
+    return buffer;
+  } });
+  session.scanChunk(words, 1, () => ++rows);
+  assert.equal(reads, 1);
+  assert.equal(rows, 1);
+  session.dispose();
+});
+
+test('REG-WASM-OWNER: verified-import callback retires exports before prototype registration', async () => {
+  const { registerDecompileTarget } = await import('../js/core/hex-engine-bridge.js');
+  const { recordBridgeFailure } = await import('../js/core/wasm-scratch.js');
+  let names = 0, checks = 0, protos = 0;
+  const ex = {
+    hex_engine_user_ctx_add_name() { ++names; return 0; },
+    hex_engine_user_ctx_add_call_proto() { ++protos; return 0; },
+  };
+  assert.equal(registerDecompileTarget(ex, 0n, { ptr: 8, len: 1 }, () => {
+    ++checks;
+    recordBridgeFailure(ex, 'test:registration', new WebAssembly.RuntimeError('nested'));
+    return true;
+  }), false);
+  assert.deepEqual([names, checks, protos], [1, 1, 0]);
+});

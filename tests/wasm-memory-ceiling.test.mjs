@@ -79,3 +79,59 @@ test('REG-WASM-PROFILE: both tiers and broker overrides respect the unified link
   assert.throws(() => broker.ensureCapacity(ceiling + 1), { code: 'WASM_MEMORY_SOFT_LIMIT' });
   resetHexEngineForTest();
 });
+
+test('REG-WASM-OWNER: production C++ broker clamps WASM only, including profile changes', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join, delimiter } = await import('node:path');
+  const dir = fs.mkdtempSync(join(tmpdir(), 'hex-broker-'));
+  const env = { ...process.env, PATH: ['/usr/lib/llvm-18/bin', process.env.PATH].join(delimiter) };
+  const cpp = `
+    #include "page_broker.hpp"
+    static hex::core::PageBroker broker;
+    #ifdef __wasm__
+    extern "C" __attribute__((export_name("pages"))) unsigned pages(unsigned mode) {
+      if (broker.init_wasm(HEX_PROFILE_DESKTOP) != HEX_OK) return 0;
+      if (mode == 1) return broker.capacity_pages();
+      if (mode == 2 && broker.set_profile(HEX_PROFILE_MOBILE, 256u << 20) != HEX_OK) return 0;
+      if (mode == 3 && broker.set_soft_limit_bytes(256u << 20) != HEX_OK) return 0;
+      if (mode == 4 && broker.set_soft_limit_bytes(65536) != HEX_OK) return 0;
+      return broker.soft_limit_pages();
+    }
+    #else
+    int main() {
+      alignas(65536) static unsigned char backing[65536];
+      if (broker.init_native(backing, sizeof(backing), HEX_PROFILE_DESKTOP) != HEX_OK) return 1;
+      return broker.soft_limit_bytes() == (256u << 20) ? 0 : 2;
+    }
+    #endif
+  `;
+  const build = (file, flags) => execFileSync('clang++', [
+    '-std=c++20', '-Oz', '-Icpp/include', '-Icpp/src/core', ...flags,
+    'cpp/src/core/page_broker.cpp', '-x', 'c++', '-', '-o', join(dir, file),
+  ], { cwd: new URL('../', import.meta.url), env, input: cpp });
+  try {
+    build('native', []);
+    execFileSync(join(dir, 'native'));
+    build('probe.wasm', ['--target=wasm32', '-nostdlib', '-ffreestanding', '-mbulk-memory',
+      '-Wl,--no-entry', '-Wl,--max-memory=' + ceiling]);
+    const { instance } = await WebAssembly.instantiate(fs.readFileSync(join(dir, 'probe.wasm')));
+    assert.deepEqual([0, 1, 2, 3, 4].map(mode => instance.exports.pages(mode)),
+      [1280, 1280, 1280, 1280, 1], 'desktop default, capacity, profile, setter, smaller limit');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('REG-WASM-OWNER: oversized callgraph override is rejected before growth', async () => {
+  const { analyzeCallGraphMetrics } = await import('../js/analysis/wasm-callgraph-metrics.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const before = getFallbackCount('callgraph:exceeds_max_wasm_bytes');
+  const ex = { memory: new WebAssembly.Memory({ initial: 1, maximum: 1 }), __heap_base: 8,
+    hex_callgraph_scratch_bytes: () => ceiling, hex_analyze_callgraph: () => 0 };
+  const result = analyzeCallGraphMetrics(2, [0], [1], {
+    engine: 'wasm', wasmExports: ex, maxWasmBytes: 128 * 1024 ** 2,
+  });
+  assert.equal(result.engine, 'js');
+  assert.equal(getFallbackCount('callgraph:exceeds_max_wasm_bytes'), before + 1);
+});

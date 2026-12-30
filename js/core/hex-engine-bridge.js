@@ -10,7 +10,7 @@
  *   silent fallbacks).
  */
 import { scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
-import { autoWasmRequired, createPrivateEngine, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, createPrivateEngine, isRetiredEngine, legacyWasmLoader, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
   recordFallback,
@@ -19,6 +19,7 @@ import {
   resetAllTelemetry,
   isWasmTrapError,
   registerWasmTrapObserver,
+  probeWasmBulkMemory,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS, RESERVED_C_POSIX_GLOBAL_NAMES } from './standard-c-headers.js';
 
@@ -91,7 +92,26 @@ function bridgeFailure(reason, error = new Error('hex-engine-wasm-unavailable'))
   return { ...bridgeInitError };
 }
 
+// REG-WASM-OWNER (tests/wasm-loader-dedup-and-async.test.mjs):
+// validate() throwing "probe denied" was swallowed by the pre-train
+// loader. Run the shared probe first so the original cause survives.
+let legacyProbeFailed = false;
+function checkLegacyProbe() {
+  // A loader-only reset also clears its probe cache. Only a published
+  // instance proves a previous success is still current.
+  if (!legacyWasmLoader || wasmModuleApi.getHexEngineWasmModule()) return true;
+  if (legacyProbeFailed) return false;
+  try {
+    return probeWasmBulkMemory();
+  } catch (error) {
+    legacyProbeFailed = true;
+    bridgeFailure('bulk_memory_unsupported', error);
+    return false;
+  }
+}
+
 function getHexEngineExportsSafe(opts = null) {
+  if (!checkLegacyProbe()) return null;
   if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineExports !== 'function') {
     bridgeFailure('loader_unavailable');
     return null;
@@ -113,7 +133,7 @@ export function isWasmBulkMemorySupported() {
     return false;
   }
   try {
-    return Boolean(wasmModuleApi.isWasmBulkMemorySupported());
+    return checkLegacyProbe() && Boolean(wasmModuleApi.isWasmBulkMemorySupported());
   } catch (error) {
     bridgeFailure('probe_failed', error);
     return false;
@@ -163,6 +183,10 @@ function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'co
 async function loadHexEngine(load, opts) {
   try {
     if (getEngineMode(opts) === 'js') return null;
+    if (!checkLegacyProbe()) {
+      notifyHexEngineDegraded({ error: bridgeInitError }, opts);
+      return null;
+    }
     const ex = await load();
     if (ex && !isRetiredEngine(ex)) {
       bridgeInitError = null;
@@ -189,7 +213,7 @@ export function preloadHexEngineWasm(url, opts = null) {
 
 export function getHexEngineLastError() {
   try {
-    return wasmModuleApi.getHexEngineLastError() || (bridgeInitError && { ...bridgeInitError });
+    return bridgeInitError ? { ...bridgeInitError } : wasmModuleApi.getHexEngineLastError();
   } catch (error) {
     return bridgeFailure('last_error_failed', error);
   }
@@ -197,10 +221,13 @@ export function getHexEngineLastError() {
 
 export function getHexEngineStatus() {
   try {
+    if (!checkLegacyProbe()) {
+      return { ready: false, failed: true, bulkMemorySupported: false, source: null, error: { ...bridgeInitError } };
+    }
     const status = wasmModuleApi.getHexEngineStatus();
-    if (status.ready) bridgeInitError = null;
-    if (!status.error && bridgeInitError) return { ...status, failed: true, error: { ...bridgeInitError } };
-    return status;
+    // REG-WASM-OWNER (wasm-loader-dedup-and-async.test.mjs): an old
+    // ready instance cannot erase a newer throwing configuration getter.
+    return bridgeInitError ? { ...status, failed: !status.ready, error: { ...bridgeInitError } } : status;
   } catch (error) {
     return { ready: false, failed: true, bulkMemorySupported: false, source: null,
       error: bridgeFailure('status_failed', error) };
@@ -211,6 +238,7 @@ export function resetHexEngineForTest() {
   sharedProgramScan.generation = foregroundProgramScan.generation = 0;
   degradedNotified = false;
   bridgeInitError = null;
+  legacyProbeFailed = false;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
   }
@@ -1819,6 +1847,8 @@ export function registerDecompileTarget(ex, target, symBuf, isVerifiedImport) {
   }
   if (typeof ex.hex_engine_user_ctx_add_call_proto !== 'function') return false;
   if (isVerifiedImport()) {
+    // REG-WASM-OWNER (tests/wasm-trap-recovery.test.mjs): returning
+    // true after a nested trap must register zero call prototypes.
     if (isRetiredEngine(ex)) return false;
     const protoFlags = HEX_CALL_PROTO_FLAG_CALLER_INFERRED | HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT;
     const st = ex.hex_engine_user_ctx_add_call_proto(
@@ -12269,16 +12299,27 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         if (disposed || slot.generation !== sessionGen || isRetiredEngine(ex)) {
           throw new Error('program_scan:session_disposed');
         }
-        if (!wordsU32 || typeof wordsU32.length !== 'number' || !wordsU32.buffer) {
-          throw new RangeError('program_scan:invalid_words');
-        }
-        const rawCount = count === undefined ? wordsU32.length : Number(count);
-        if (!Number.isInteger(rawCount) || rawCount < 0 || rawCount > wordsU32.length) {
-          throw new RangeError(`program_scan:count_out_of_bounds (${count} > ${wordsU32.length})`);
-        }
         inScanChunk = true;
         try {
-          const total = rawCount >>> 0;
+          // REG-WASM-OWNER (tests/wasm-trap-recovery.test.mjs): a
+          // second buffer getter trapped inside live scratch. Read each
+          // input once and validate the view before the liveness check.
+          const length = wordsU32?.length;
+          const buffer = wordsU32?.buffer;
+          const offset = wordsU32?.byteOffset;
+          if (!buffer || !Number.isSafeInteger(length) || length < 0 ||
+              !Number.isSafeInteger(offset) || offset < 0 || offset % 4) {
+            throw new RangeError('program_scan:invalid_words');
+          }
+          const total = count === undefined ? length : Number(count);
+          if (!Number.isSafeInteger(total) || total < 0 || total > length) {
+            throw new RangeError(`program_scan:count_out_of_bounds (${count} > ${length})`);
+          }
+          const input = new Uint32Array(buffer, offset, total);
+          if (input.buffer !== buffer) throw new RangeError('program_scan:invalid_words');
+          if (disposed || slot.generation !== sessionGen || isRetiredEngine(ex)) {
+            throw new Error('program_scan:session_disposed');
+          }
           let pos = 0;
           while (pos < total) {
             // REG-WASM-CLEANUP: user callbacks between chunks can retire this instance.
@@ -12311,7 +12352,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
               }
 
               const memBuf = ex.memory.buffer;
-              const srcWords = new Uint32Array(wordsU32.buffer, wordsU32.byteOffset + pos * 4, n);
+              const srcWords = input.subarray(pos, pos + n);
               new Uint32Array(memBuf, wordsPtr, n).set(srcWords);
 
               const st = ex.hex_arm64_program_scan_chunk(

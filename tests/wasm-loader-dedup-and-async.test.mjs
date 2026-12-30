@@ -677,3 +677,34 @@ it('REG-WASM-RETIRED: a trap after async resolution cannot publish stale exports
   assert.ok(replacement);
   assert.notEqual(replacement, ex);
 });
+
+it('REG-WASM-OWNER: production bridge retains a thrown bulk memory probe', async t => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  bridge.resetHexEngineForTest();
+  try {
+    assert.ok(await bridgeInitAsync());
+    resetHexEngineForTest();
+    t.mock.method(WebAssembly, 'validate', () => { throw new Error('probe denied'); });
+    let detail;
+    assert.equal(await bridgeInitAsync({ _engine: 'wasm', onDegraded(d) { detail = d; } }), null);
+    assert.equal(bridgeGetStatus().failed, true);
+    assert.equal(bridgeGetStatus().bulkMemorySupported, false);
+    assert.equal(bridgeGetLastError().message, 'probe denied');
+    assert.equal(detail.error.message, 'probe denied');
+    assert.equal(bridge.getFallbackCount('hex_engine_init:bulk_memory_unsupported'), 1);
+  } finally {
+    bridge.resetHexEngineForTest();
+  }
+});
+
+it('REG-WASM-OWNER: reading ready status preserves a more recent configuration failure', async () => {
+  assert.ok(await bridgeInitAsync());
+  assert.equal(await bridgeInitAsync({ get _engine() { throw new Error('bad configuration'); } }), null);
+  assert.equal(bridgeGetLastError().message, 'bad configuration');
+  const status = bridgeGetStatus();
+  assert.equal(status.ready, true);
+  assert.equal(bridgeGetLastError().message, 'bad configuration');
+  assert.equal(status.error.message, 'bad configuration');
+  assert.ok(await bridgeInitAsync());
+  assert.equal(bridgeGetLastError(), null);
+});
