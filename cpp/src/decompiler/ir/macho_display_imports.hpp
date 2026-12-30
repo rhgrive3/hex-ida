@@ -706,7 +706,11 @@ class MachoDisplayImports {
         name == "__ZSt9terminatev" || name == "__ZNSt11logic_errorC2EPKc" ||
         name == "__ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev" ||
         name == "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev" ||
-        name == "__ZNSt3__119__shared_weak_countD2Ev") return Cxx;
+        name == "__ZNSt3__119__shared_weak_countD2Ev" ||
+        name == "__ZNSt3__19to_stringEi" ||
+        name == "__ZNSt3__19to_stringEj" ||
+        name == "__ZNSt3__19to_stringEl" ||
+        name == "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_") return Cxx;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
         name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
@@ -718,7 +722,8 @@ class MachoDisplayImports {
         name == "_$ss6HasherV8_combineyys5UInt8VF" || name == "_$ss6HasherV8_combineyys6UInt64VF") return Swift;
     if (name == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||
         name == "_$sSo13os_log_type_ta0A0E5errorABvgZ") return SwiftOs;
-    if (name == "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ") return SwiftDispatch;
+    if (name == "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ" ||
+        name == "_$s8Dispatch0A3QoSV11unspecifiedACvgZ") return SwiftDispatch;
     if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF" ||
         name == "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" ||
         name == "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF") return SwiftFoundation;

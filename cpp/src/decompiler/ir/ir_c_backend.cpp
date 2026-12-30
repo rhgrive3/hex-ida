@@ -3567,7 +3567,7 @@ struct LoweringCtx {
           site->abi.uses_x8_sret && site->sret_value_id != kNoVal &&
           site->sret_value_id < inst_count;
       if (((site->abi.uses_x8_sret || site->abi.ret.kind == RetKind::SRET_X8) && !sret_lowered) ||
-          (!ret_handled_by_plan &&
+          (!ret_handled_by_plan && !(sret_lowered && site->library_proto && display_abi_gaps) &&
            (site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate))) {
         if (unhandled_op_count) ++*unhandled_op_count;
       }
@@ -3593,6 +3593,10 @@ struct LoweringCtx {
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       uint32_t bound_pieces = 0u;
       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
+        if (site->library_proto && display_abi_gaps && argc < kMaxCArgBuf) {
+          arg_src[argc] = site->sret_value_id;
+          arg_buf[argc++] = build_val_expr(site->sret_value_id, depth + 1u);
+        }
         ++bound_pieces;
       }
       const uint32_t max_args = (site->arg_count < hex::abi::kMaxClassifierArgs)
@@ -12483,18 +12487,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       } else if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
-        const CType sret_val_ty = resolve_inst_ctype(
-            builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
-        // PR #10194 D4-R6-001. A void SRET_X8 call cannot be assigned to
-        // *x8. Keep diagnostic output, but reject it even for zero arguments
-        // (test_ir_c_abi_restoration_native.cpp).
-        const bool unknown_sret = sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u;
-        if (unknown_sret) ++res.unhandled_op_count;
-        const CType pointee_ty = unknown_sret ? CType::u(64u) : sret_val_ty;
-        CExpr* sret_ptr = builder.make_cast(
-            CType::ptr_to(pointee_ty), lctx.build_val_expr(call_site->sret_value_id, 0u), ins.pc, b);
-        CExpr* lhs = builder.make_deref(sret_ptr, pointee_ty, ins.pc, b);
-        stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+        if (call_site->library_proto && config.display_abi_gaps) {
+          stmt = builder.make_expr_stmt(call_e, ins.pc, b);
+        } else {
+          const CType sret_val_ty = resolve_inst_ctype(
+              builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
+          // PR #10194 D4-R6-001. A void SRET_X8 call cannot be assigned to
+          // *x8. Keep diagnostic output, but reject it even for zero arguments
+          // (test_ir_c_abi_restoration_native.cpp).
+          const bool unknown_sret = sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u;
+          if (unknown_sret) ++res.unhandled_op_count;
+          const CType pointee_ty = unknown_sret ? CType::u(64u) : sret_val_ty;
+          CExpr* sret_ptr = builder.make_cast(
+              CType::ptr_to(pointee_ty), lctx.build_val_expr(call_site->sret_value_id, 0u), ins.pc, b);
+          CExpr* lhs = builder.make_deref(sret_ptr, pointee_ty, ins.pc, b);
+          stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+        }
       } else if (rp.kind == kRetPlanSingleFp || rp.kind == kRetPlanVec128) {
         CExpr* lhs = lctx.make_var_for_inst(rp.piece_ids[0], ins.pc, b);
         CExpr* rhs = (rp.kind == kRetPlanVec128) ? builder.make_bit_cast(rp.elem_type, call_e, ins.pc, b) : call_e;

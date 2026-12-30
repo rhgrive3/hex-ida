@@ -11253,6 +11253,49 @@ static void test_scalar_fp_mem_getter_proven_leaf() {
   }
 }
 
+static void test_verified_sret_x8_library_imports() {
+  using namespace hex::decompiler::passes;
+  using namespace hex::decomp::ir;
+  using namespace hex::abi;
+
+  struct Case {
+    const char* sym;
+    uint32_t expected_gp_args;
+    uint32_t expected_gp_mask;
+  };
+  const Case cases[] = {
+      {"__ZNSt3__19to_stringEi", 1u, (1u << 0) | (1u << 8)},
+      {"__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_",
+       2u, (1u << 0) | (1u << 1) | (1u << 8)},
+      {"__ZNSt3__19to_stringEj", 1u, (1u << 0) | (1u << 8)},
+      {"__ZNSt3__19to_stringEl", 1u, (1u << 0) | (1u << 8)},
+      {"_$s8Dispatch0A3QoSV11unspecifiedACvgZ", 0u, (1u << 8)},
+  };
+
+  for (const auto& c : cases) {
+    CallPrototype proto{};
+    TypeDesc args[8]{};
+    // Without verified_import proof, must fail closed.
+    CHECK(!resolve_known_library_call_proto(c.sym, &proto, args, 8u, false));
+
+    // With verified_import proof, must resolve as sret_x8 library_proto.
+    proto = CallPrototype{};
+    CHECK(resolve_known_library_call_proto(c.sym, &proto, args, 8u, true));
+    CHECK(proto.library_proto);
+    CHECK(proto.arg_count == c.expected_gp_args);
+    CHECK(proto.has_return);
+    CHECK(proto.ret.indirect_result);
+
+    IrCallSiteMaterialization mat{};
+    materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0x2000u, proto, mat);
+    CHECK(mat.uses_x8_sret);
+    CHECK(mat.ret.kind == CallReturnKind::SRET_X8);
+    CHECK(mat.ret.sret_reg == 8u);
+    CHECK(!mat.partial);
+    CHECK(mat.gp_arg_mask == c.expected_gp_mask);
+  }
+}
+
 int main() {
   test_scalar_fp_mem_getter_proven_leaf();
   test_default_name_is_upper_case();
@@ -11396,6 +11439,7 @@ int main() {
   test_joined_call_results_r17_l_param_base_entry();
   test_joined_call_results_r17_m();
   test_joined_call_results_r17_h_alu_div();
+  test_verified_sret_x8_library_imports();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   return 0;
 }

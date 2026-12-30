@@ -811,7 +811,16 @@ bool resolve_known_library_call_proto(
     constexpr auto fixed = []<size_t N, class... Args>(const char (&raw)[N], RetKind ret, Args... params) {
       return KnownSig{raw, N - 1u, ret, 2u, sizeof...(params), {params...}};
     };
+    constexpr auto sret_fixed = []<size_t N, class... Args>(const char (&raw)[N], Args... params) {
+      return KnownSig{raw, N - 1u, RET_VOID, 2u | 4u, sizeof...(params), {params...}};
+    };
     static constexpr KnownSig imports[] = {
+        sret_fixed("__ZNSt3__19to_stringEi", PK_INT),
+        sret_fixed("__ZNSt3__19to_stringEj", PK_UINT),
+        sret_fixed("__ZNSt3__19to_stringEl", PK_LONG),
+        sret_fixed("__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_",
+                   PK_PTR, PK_PTR),
+        sret_fixed("_$s8Dispatch0A3QoSV11unspecifiedACvgZ"),
         fixed("_objc_retainBlock", RET_PTR, PK_PTR),
         fixed("_swift_getWitnessTable", RET_PTR, PK_PTR, PK_PTR, PK_PTR),
         fixed("_swift_allocObject", RET_PTR, PK_PTR, PK_SIZE, PK_SIZE),
@@ -1144,7 +1153,13 @@ bool resolve_known_library_call_proto(
     arg_buf[ks->param_count - 1u].swift_role = hex::abi::SwiftParamRole::SWIFT_SELF;
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
   out->has_return = true;
-  out->ret = make_ret_type_desc(ks->ret);
+  if ((ks->flags & 4u) != 0u) {
+    out->ret = hex::abi::TypeDesc{};
+    out->ret.indirect_result = true;
+    out->ret.abi_class_hint = "indirect";
+  } else {
+    out->ret = make_ret_type_desc(ks->ret);
+  }
   // REG-MACHO-BOOL-ABI (test_verified_macho_imports): refine the exact
   // verified entries only. Unlike C bool, CFNumberGetValue returns
   // MacTypes.h Boolean, which may carry any unsigned byte.
