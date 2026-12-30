@@ -9,6 +9,8 @@
  * markers on or directly above added assertions in another test file.
  * Increases in skip/weakening patterns always fail.
  */
+import { execFileSync } from 'node:child_process';
+import { createScanner } from 'typescript/ast/scanner';
 import { API } from 'typescript/sync';
 import { SyntaxKind as K } from 'typescript/ast';
 import { prComparison } from './pr-merge-base.mjs';
@@ -22,7 +24,9 @@ const BASELINE_REL = 'tools/validation/assert-strength-baseline.json';
 const JS_ASSERT_RE = /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|t\.assert(?:\.[A-Za-z_$][\w$]*)?)\s*\(/g;
 const CPP_ASSERT_RE = /\b(?:CHECK|REQUIRE|EXPECT_[A-Z0-9_]+|ASSERT_[A-Z0-9_]+)\s*\(/g;
 const WEAKEN_RE = /(?:\b(?:test|it|describe|t)\.(?:skip|todo)\s*\(|[{,]\s*(?:skip|todo)\s*:\s*(?:true\b|['"`][^'"`]+['"`])|\bif\s*\(\s*false\s*\)|\|\|\s*true\b)/g;
-const MIGRATED_FROM_RE = /\bMIGRATED-FROM:\s*([^\s:]+):([1-9]\d*)\b/g;
+// REG-STRENGTH-TOKEN (tests/validation/wo2-gates.test.mjs): :1.5 is
+// not :1. Match the whole path (including spaces and colons) in the Git map.
+const MIGRATED_FROM_RE = /\bMIGRATED-FROM:\s*(?:\.\/)?(.+?):([1-9]\d*)(?=\s|$|\*\/)/g;
 
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -170,9 +174,7 @@ export function collectStrengthMap(repoRoot = DEFAULT_ROOT) {
       if (entry.isDirectory()) {
         walk(rel);
       } else if (entry.isFile()) {
-        const isJsTest = rel.startsWith('tests/') && (entry.name.endsWith('.mjs') || entry.name.endsWith('.js'));
-        const isCppTest = rel.startsWith('cpp/tests/') && entry.name.endsWith('_native.cpp');
-        if (!isJsTest && !isCppTest) continue;
+        if (!scannedTest(rel)) continue;
         const content = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
         map[rel] = analyzeTestFileStrength(rel, content);
       }
@@ -185,27 +187,106 @@ export function collectStrengthMap(repoRoot = DEFAULT_ROOT) {
   return sorted;
 }
 
+// REG-STRENGTH-SNAPSHOT (tests/validation/wo2-gates.test.mjs): replacing a
+// committed unrelated line with an unstaged marked call must still fail.
+// Read the candidate baseline and tests by blob ID from one committed tree.
+function committedCandidate(head) {
+  const git = (...args) => execFileSync('git', args, { cwd: DEFAULT_ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  const entries = [];
+  for (const record of git('ls-tree', '-rz', head, '--', BASELINE_REL, 'tests/', 'cpp/tests/').split('\0')) {
+    const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/s.exec(record);
+    if (!match) continue;
+    const [, id, file] = match;
+    if (file === BASELINE_REL || scannedTest(file)) entries.push({ id, file });
+  }
+  const batch = execFileSync('git', ['cat-file', '--batch'], {
+    cwd: DEFAULT_ROOT, input: entries.map(e => e.id + '\n').join(''), maxBuffer: 256 * 1024 * 1024,
+  });
+  const current = {}, texts = new Map();
+  let offset = 0, baseline;
+  for (const { id, file } of entries) {
+    const end = batch.indexOf(10, offset);
+    const [oid, type, size] = batch.toString('ascii', offset, end).split(' ');
+    if (end < 0 || oid !== id || type !== 'blob' || !/^\d+$/.test(size)) throw new Error('Missing Git blob for ' + file);
+    offset = end + 1 + Number(size);
+    if (batch[offset++] !== 10) throw new Error('Incomplete Git blob for ' + file);
+    const text = batch.toString('utf8', end + 1, offset - 1);
+    if (file === BASELINE_REL) baseline = JSON.parse(text)?.files;
+    else {
+      current[file] = analyzeTestFileStrength(file, text);
+      texts.set(file, text);
+    }
+  }
+  if (!baseline) throw new Error('Missing committed baseline ' + BASELINE_REL);
+  return { baseline, current, texts };
+}
+
+function scannedTest(file) {
+  return /^(?:tests\/.+\.m?js|cpp\/tests\/.+_native\.cpp)$/s.test(file) &&
+    !file.split('/').some(dir => ['node_modules', '.git', '.real-fixtures'].includes(dir));
+}
+
+// REG-STRENGTH-IDENTITY (tests/validation/wo2-gates.test.mjs): assert.ok((b))
+// is still assert.ok(b). Ignore grouping and trivia, preserving the parsed
+// argument structure, operators and literal values (including embedded spaces).
+function ungroup(node) {
+  while (node?.kind === K.ParenthesizedExpression) node = node.expression;
+  return node;
+}
+
+function structure(node) {
+  node = ungroup(node);
+  const parts = [node.kind, node.operator];
+  node.forEachChild(child => { parts.push(structure(child)); });
+  if (parts.length === 2) parts.push(node.text ?? node.getText());
+  return parts;
+}
+
+function assertionCall(node) {
+  const callee = ungroup(node.expression);
+  const name = expr => expr.kind === K.Identifier ? expr.text :
+    expr.kind === K.PropertyAccessExpression ? name(ungroup(expr.expression)) + '.' + expr.name.text : '';
+  if (/^(?:t\.)?assert(?:\.[A-Za-z_$][\w$]*)?$/.test(name(callee))) return true;
+  // REG-STRENGTH-TERMINAL (tests/validation/wo2-gates.test.mjs): expect(a)
+  // just constructs a matcher. Count the complete expect(a).not.toBe(b) call.
+  if (callee.kind !== K.PropertyAccessExpression || !/^to[A-Z]/.test(callee.name.text)) return false;
+  let receiver = ungroup(callee.expression);
+  while (receiver.kind === K.PropertyAccessExpression && /^(not|resolves|rejects)$/.test(receiver.name.text)) {
+    receiver = ungroup(receiver.expression);
+  }
+  return receiver.kind === K.CallExpression && name(ungroup(receiver.expression)) === 'expect';
+}
+
 // REG-STRENGTH-CALL / REG-STRENGTH-PATH (tests/validation/wo2-gates.test.mjs):
-// function assert() {} earns no credit. assert.ok\n(a) is one call with a
-// two-line span. Keep the established baseline metric separate from migration evidence.
-function assertionSpans(api, file, text) {
+// function assert() {} earns no credit. assert.ok\n(a) is one two-line call.
+function assertionSpans(api, file, text, onComment) {
   const calls = [];
   if (!text) return calls;
   if (file.endsWith('.cpp')) {
-    // Native tests use assertion macros. Balance their arguments on masked
-    // code so comments, strings and nested calls cannot terminate a span.
-    const code = stripComments(text, { allowRegex: false, maskLiterals: true });
+    // REG-STRENGTH-TERMINAL: void CHECK(int); is a declaration. Require
+    // a standalone macro statement inside a block, with balanced arguments.
+    const code = stripComments(text, { allowRegex: false, maskLiterals: true, onComment });
+    const original = stripComments(text, { allowRegex: false });
+    const blocks = [];
+    let cursor = 0;
     for (const match of code.matchAll(CPP_ASSERT_RE)) {
-      if (/^\s*#/.test(code.slice(code.lastIndexOf('\n', match.index) + 1, match.index))) continue;
+      for (; cursor < match.index; cursor++) {
+        if (code[cursor] === '{') {
+          const head = code.slice(0, cursor).trimEnd();
+          blocks.push(blocks.at(-1) || /\)(?:\s*(?:const|noexcept|override|final))*$/.test(head));
+        } else if (code[cursor] === '}') blocks.pop();
+      }
+      if (!blocks.at(-1) || !/[;{}]\s*$/.test(code.slice(0, match.index))) continue;
       let end = match.index + match[0].length, depth = 1;
       while (depth && end < code.length) {
         if (code[end] === '(') depth++;
         if (code[end++] === ')') depth--;
       }
-      if (depth || /^\s*\{/.test(code.slice(end))) continue;
+      if (depth || !/^\s*;/.test(code.slice(end))) continue;
       const start = code.slice(0, match.index).split('\n').length;
-      const body = code.slice(match.index, end);
-      calls.push({ start, end: start + body.split('\n').length - 1, key: body.replace(/\s/g, '') });
+      const body = original.slice(match.index, end);
+      const key = body.match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S/g).join('');
+      calls.push({ start, end: start + body.split('\n').length - 1, key });
     }
     return calls;
   }
@@ -213,19 +294,33 @@ function assertionSpans(api, file, text) {
   try {
     const source = lease.sourceFile;
     const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1;
+    const literals = new Map();
     function visit(node) {
-      if (node.kind === K.CallExpression) {
-        const name = node.expression.getText().replace(/\s/g, '');
-        if (/^(?:(?:t\.)?assert(?:\.[A-Za-z_$][\w$]*)?|expect)$/.test(name)) {
-          calls.push({
-            start: line(node.getStart()), end: line(node.end - 1),
-            key: stripComments(node.getText()).replace(/\s/g, ''),
-          });
-        }
+      if (node.kind === K.CallExpression && assertionCall(node)) {
+        calls.push({
+          start: line(node.getStart()), end: line(node.end - 1),
+          key: JSON.stringify(structure(node)),
+        });
+      }
+      if (node.kind === K.RegularExpressionLiteral || node.kind === K.TemplateMiddle || node.kind === K.TemplateTail) {
+        literals.set(node.getStart(), node.end);
       }
       node.forEachChild(visit);
     }
     visit(source);
+    // REG-STRENGTH-INTERSECT (tests/validation/wo2-gates.test.mjs): a
+    // marker inside a template interpolation is real trivia. Skip regex and
+    // template continuations using the parser's boundaries, including nested ones.
+    if (onComment && text.includes('MIGRATED-FROM:')) {
+      const scan = createScanner(false, undefined, text);
+      for (let token = scan.scan(); token !== K.EndOfFile; token = scan.scan()) {
+        const start = scan.getTokenStart();
+        if (literals.has(start)) scan.resetTokenState(literals.get(start));
+        else if (token === K.SingleLineCommentTrivia || token === K.MultiLineCommentTrivia) {
+          onComment(scan.getTokenText(), start);
+        }
+      }
+    }
   } finally {
     lease.dispose();
   }
@@ -249,7 +344,11 @@ function unmatched(calls, other, changed) {
   for (const { key } of other) counts.set(key, (counts.get(key) ?? 0) + 1);
   const candidates = [];
   for (const call of calls) {
-    if (changed.has(call.start)) candidates.push(call);
+    // REG-STRENGTH-INTERSECT: adding only (a) after an unchanged
+    // assert.ok line creates a call. A changed tail counts as evidence.
+    let line = call.start;
+    while (line <= call.end && !changed.has(line)) line++;
+    if (line <= call.end) candidates.push(call);
     else counts.set(call.key, (counts.get(call.key) ?? 0) - 1);
   }
   return candidates.filter(({ key }) => {
@@ -267,7 +366,7 @@ export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
   const changes = new Map();
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const file = fields[i + 1];
-    if (/^tests\/.+\.m?js$|^cpp\/tests\/.+_native\.cpp$/s.test(file)) changes.set(file, fields[i]);
+    if (scannedTest(file)) changes.set(file, fields[i]);
   }
   const credits = new Map(), cache = new Map();
   let api;
@@ -279,9 +378,19 @@ export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
     const { removed, added } = changedLines(patch);
     api ??= new API();
     const oldCalls = assertionSpans(api, file, before);
-    const newCalls = assertionSpans(api, file, after);
+    const markers = [];
+    const newCalls = assertionSpans(api, file, after, (comment, offset) => {
+      if (comment.includes('\n') || !comment.includes('MIGRATED-FROM:')) return;
+      const prefix = after.slice(0, offset);
+      const line = prefix.split('\n').length;
+      if (!added.has(line)) return;
+      const inline = !!prefix.slice(prefix.lastIndexOf('\n') + 1).trim();
+      for (const [, source, from] of comment.matchAll(MIGRATED_FROM_RE)) {
+        if (changes.has(source)) markers.push({ source, from: Number(from), line, inline });
+      }
+    });
     const data = {
-      added, after, remaining: newCalls.length - oldCalls.length,
+      markers, remaining: newCalls.length - oldCalls.length,
       lost: unmatched(oldCalls, newCalls, removed),
       gained: unmatched(newCalls, oldCalls, added),
     };
@@ -294,28 +403,18 @@ export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
       const after = readScannedTest(file, status).after;
       if (!after?.includes('MIGRATED-FROM:')) continue;
       const dest = evidence(file);
-      const markers = [];
-      const code = stripComments(after, {
-        allowRegex: !file.endsWith('.cpp'), maskLiterals: true,
-        onComment(comment, offset) {
-          if (comment.includes('\n') || !comment.includes('MIGRATED-FROM:')) return;
-          const line = after.slice(0, offset).split('\n').length;
-          if (!dest.added.has(line)) return;
-          for (const match of comment.matchAll(MIGRATED_FROM_RE)) {
-            markers.push({ source: match[1].replace(/^\.\//, ''), from: Number(match[2]), line });
-          }
-        },
-      }).split('\n');
-      for (const { source, from, line } of markers) {
+      for (const { source, from, line, inline } of dest.markers) {
         // REG-STRENGTH-DEST / REG-STRENGTH-SOURCE / REG-STRENGTH-UNIQUE
         // (tests/validation/wo2-gates.test.mjs): a marker naming :999,
         // a retained call or a second claim on :1 cannot repay a drop.
         // Consume both spans together, only after both have been verified.
         if (source === file || dest.remaining <= 0) continue;
         const lost = evidence(source)?.lost;
+        // REG-STRENGTH-SAMELINE: two deleted calls on :1 are two
+        // distinct spans. Splice only the matched one from the shared pool.
         const old = lost?.findIndex(call => call.start === from);
         if (old == null || old < 0) continue;
-        const next = dest.gained.findIndex(call => code[line - 1].trim()
+        const next = dest.gained.findIndex(call => inline
           ? call.start <= line && line <= call.end : call.start === line + 1);
         if (next < 0) continue;
         lost.splice(old, 1);
@@ -424,15 +523,19 @@ if (isMain) {
 
   let credits = new Map();
   let original;
-  let comparison;
+  let comparison, candidate;
   if (baseRef) {
     // REG-STRENGTH-BASE (tests/validation/wo2-gates.test.mjs): deleting
     // tests/a.test.mjs's row and its sole assertion must still fail unless
     // the diff credits a migration. Check both baselines against one scan.
     try {
+      const head = () => execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: DEFAULT_ROOT, encoding: 'utf8' }).trim();
+      const commit = head();
       comparison = prComparison(DEFAULT_ROOT, baseRef);
+      if (head() !== commit) throw new Error('HEAD moved during comparison');
       original = comparison.originalJson(BASELINE_REL)?.files;
       if (!original) throw new Error(`Invalid merge-base files in ${BASELINE_REL}`);
+      candidate = committedCandidate(commit);
     } catch (error) {
       // REG-STRENGTH-DIFF: an unresolved all-zero SHA provides no evidence.
       console.error(`[G-STRENGTH] FAIL: git diff failed or invalid merge-base evidence: ${error.message}`);
@@ -440,19 +543,19 @@ if (isMain) {
     }
   }
 
-  const current = collectStrengthMap(DEFAULT_ROOT);
+  const current = candidate?.current ?? collectStrengthMap(DEFAULT_ROOT);
   if (comparison) {
     const diff = comparison.diff(['--name-status', '-z', '--no-renames'], ['tests/', 'cpp/tests/']);
     credits = collectMigratedCreditsFromDiff(diff, (file, status) => ({
       get before() { return status === 'A' ? '' : comparison.originalText(file); },
-      get after() { return Object.hasOwn(current, file) ? fs.readFileSync(path.join(DEFAULT_ROOT, file), 'utf8') : ''; },
+      get after() { return candidate.texts.get(file) ?? ''; },
       get patch() {
         return comparison.diff(['-U0', '--inter-hunk-context=0', '--no-renames', '--no-color'], [':(literal)' + file]);
       },
     }));
   }
   const check = baseline => checkAssertStrength({ baseline, current, migratedCredits: credits });
-  const results = [check(null)];
+  const results = [check(candidate?.baseline)];
   if (original) results.push(check(original));
   if (results.every(result => result.ok)) {
     console.log(`[G-STRENGTH] PASS: ${results[0].fileCount} test files verified (0 assertion drops, 0 skip increases)`);

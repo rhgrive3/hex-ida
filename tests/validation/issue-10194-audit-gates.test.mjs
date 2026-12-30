@@ -394,3 +394,77 @@ test('REG-WASM-SWITCH joins only reachable exits and preserves known ordinary fi
     [true, 'const plant={grow(){}}; class Yard{#memory=plant; set(){this.#memory=ex.memory;} inc(){this.#memory.grow(1);}}'],
   ]);
 });
+
+test('REG-WASM-LABEL routes labeled breaks and continues to their targets', t => {
+  growthCases(t, [
+    [true, 'done: { break done; } ex.memory.grow(1);'],
+    [true, 'let m={grow(){}}; outer: for(let i=0;i<2;i++,m=ex.memory){m.grow(1);for(;;){continue outer;}}'],
+    [true, 'let m=ex.memory; out: for(;;){switch(x){default:break out;} m=garden;} m.grow(1);'],
+    [false, 'out: { for(;;){break out;} ex.memory.grow(1); }'],
+    [false, 'out: for(;;){for(;;){continue out;} ex.memory.grow(1);}'],
+  ]);
+});
+
+test('REG-WASM-HERITAGE evaluates extends and computed class keys in the outer state', t => {
+  growthCases(t, [
+    [true, 'class Patch extends base(ex.memory.grow(1)) {}'],
+    [true, 'const Patch=class { [ex.memory.grow(1)](){} };'],
+    [true, 'let m=garden; class Patch extends base(m=ex.memory) {} m.grow(1);'],
+    [false, 'class Yard extends base(garden.grow()) { [garden.grow()](){} }'],
+  ]);
+});
+
+test('REG-WASM-THROWN catches throwing operators after operands and binds explicit values', t => {
+  growthCases(t, [
+    [true, "let m=ex.memory; try {'x' in null; m={grow(){}};} catch {m.grow(1);}"],
+    [true, 'try {throw ex.memory;} catch(pages) {pages.grow(1);}'],
+    [true, 'let m=garden; try {(m=ex.memory) instanceof null; m=garden;} catch {m.grow(1);}'],
+    [true, 'function fail(){throw ex.memory;} try{fail();}catch(m){m.grow(1);}'],
+    [true, 'try{try {throw ex.memory;} finally {tick();}} catch(m) {m.grow(1);}'],
+    [false, 'try {throw {grow(){}};} catch(pages) {pages.grow();}'],
+    [false, 'let m=ex.memory; try {(m=garden) in null;} catch {m.grow();}'],
+  ]);
+});
+
+test('REG-WASM-VALUES joins possible callees, default arguments and return values', t => {
+  growthCases(t, [
+    [true, 'let m=ex.memory; let f=()=>m.grow(1); if(flag){f=()=>{};}else{f();} m={grow(){}};'],
+    [true, 'let m=ex.memory; let f=()=>m.grow(1); if(flag)f=()=>{}; f(); m=garden;'],
+    [true, 'function inc(p=ex.memory){p.grow(1);} inc(undefined);'],
+    [true, 'function inc(p=ex.memory){p.grow(1);} inc(flag ? undefined : garden);'],
+    [true, 'function getPages(){return ex.memory;} getPages().grow(1);'],
+    [true, 'const identity=x=>x; identity(ex.memory).grow(1);'],
+    [true, 'function get(){if(flag)return ex.memory; return garden;} get().grow(1);'],
+    [true, 'function make(){return ()=>ex.memory;} make()().grow(1);'],
+    [false, 'function inc(p=ex.memory){p.grow();} inc({grow(){}});'],
+    [false, 'function get(){return {grow(){}};} get().grow();'],
+  ]);
+});
+
+test('REG-WASM-REST snapshots array and object rest values and joins branch shapes', t => {
+  growthCases(t, [
+    [true, 'const [,...rest]=[null,ex.memory]; const [m]=rest; m.grow(1);'],
+    [true, 'const {other,...rest}={other:0,pages:ex.memory}; const {pages}=rest; pages.grow(1);'],
+    [true, 'let a=[ex.memory]; if(flag)a=[garden]; const [m]=a; m.grow(1);'],
+    [true, 'let m=ex.memory; const a={m}; m=garden; const {m:p}=a; p.grow(1);'],
+    [true, 'let rest; [,...rest]=[null,ex.memory]; rest[0].grow(1);'],
+    [false, 'const [,...rest]=[ex.memory,garden]; const [m]=rest; m.grow();'],
+    [false, 'const {pages,...rest}={pages:ex.memory}; const {pages:m}=rest; m.grow();'],
+  ]);
+});
+
+test('REG-WASM-SELECT uses known property values before memory name hints', t => {
+  growthCases(t, [
+    [false, 'const garden={grow(){}}; const {memory:m}={memory:garden}; m.grow();'],
+    [false, 'const o={memory:{grow(){}}}; o.memory.grow();'],
+    [true, 'const {memory:m}=ex; m.grow(1);'],
+    [true, 'const {memory:m}={memory:ex.memory}; m.grow(1);'],
+  ]);
+});
+
+test('REG-WASM-RECURSE recursive calls terminate and report one reachable site', t => {
+  growthCases(t, [
+    [true, 'function f(){if(flag)f();else ex.memory.grow(1);} f();'],
+    [false, 'function f(){if(flag)f();else garden.grow();} f();'],
+  ]);
+});

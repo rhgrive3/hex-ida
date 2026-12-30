@@ -1442,3 +1442,85 @@ test('REG-STRENGTH-SOURCE deleted calls cannot be claimed twice across destinati
     if (line === 1) assert.match(result.stderr, /deleted with 2 assertions .*credits: 1/);
   }
 });
+
+function migrationCase(t, original = 'assert.ok(a);', existing = 'assert.ok(b);', source = 'tests/a.test.mjs', count = 1) {
+  const fixture = gateRepo(t);
+  const { put, commit, gate, cwd } = fixture;
+  const destination = 'tests/b.test.mjs';
+  const baseline = 'tools/validation/assert-strength-baseline.json';
+  const kept = { [destination]: { assertions: existing.includes('(') ? 1 : 0, weakenings: 0 } };
+  put(source, original);
+  put(destination, existing);
+  put(baseline, { files: { ...kept, [source]: { assertions: count, weakenings: 0 } } });
+  const base = commit('migration base');
+  fs.unlinkSync(path.join(cwd, source));
+  put(baseline, { files: kept });
+  const marker = '// MIGRATED-FROM: ' + source + ':1';
+  const check = () => gate('assert-strength', '--base', base);
+  const attempt = (code, expected, file = destination) => {
+    put(file, code);
+    commit('candidate assertion');
+    const result = check();
+    assert.equal(result.status, expected, code + '\n' + result.stderr);
+    if (expected) assert.match(result.stderr, /deleted with .* assertions/);
+  };
+  return { ...fixture, marker, check, attempt, destination, baseline };
+}
+
+test('REG-STRENGTH-IDENTITY redundant parentheses and trivia cannot disguise a retained call', t => {
+  const { attempt, marker } = migrationCase(t);
+  attempt('assert.ok((b)); ' + marker + '\nassert.ok(c);', 1);
+  attempt('(assert.ok)(/* note */ ((b))); ' + marker + '\nassert.ok(c);', 1);
+  attempt('assert.ok(b);\nassert.ok((a)); ' + marker, 0);
+  const literal = migrationCase(t, 'assert.ok("a b");', 'assert.ok("ab");');
+  literal.attempt('assert.ok("a b"); ' + literal.marker + '\nassert.ok("ab");', 0);
+});
+
+test('REG-STRENGTH-TERMINAL requires executable macro calls and completed expect matchers', t => {
+  const native = migrationCase(t);
+  const file = 'cpp/tests/move_native.cpp';
+  native.attempt('void CHECK(int); ' + native.marker, 1, file);
+  native.attempt('void f(){ void CHECK(int); ' + native.marker + '\n}', 1, file);
+  native.attempt('void f(){ CHECK(a); ' + native.marker + '\n}', 0, file);
+  const { attempt, marker } = migrationCase(t, 'expect(a).toBe(true);');
+  attempt('assert.ok(b);\nexpect(a); ' + marker, 1);
+  attempt('assert.ok(b);\nexpect(a).not; ' + marker, 1);
+  attempt('assert.ok(b);\nexpect(a)\n.not.toBe(false); ' + marker, 0);
+});
+
+test('REG-STRENGTH-SNAPSHOT committed tests and baseline determine PR evidence', t => {
+  const { put, commit, check, marker, destination, baseline } = migrationCase(t);
+  put(destination, 'assert.ok(b);\nconst unrelated=1;');
+  commit('uncredited deletion');
+  assert.equal(check().status, 1);
+  put(destination, 'assert.ok(b);\nassert.ok(a); ' + marker);
+  assert.equal(check().status, 1);
+  commit('committed migration');
+  assert.equal(check().status, 0);
+  put(baseline, { files: {} });
+  put(destination, '// local edit');
+  assert.equal(check().status, 0);
+});
+
+test('REG-STRENGTH-TOKEN parses exact positive lines and resolves spaces or colons in changed paths', t => {
+  const { attempt, marker } = migrationCase(t);
+  for (const suffix of ['.5', 'e3', ':2']) attempt('assert.ok(b);\nassert.ok(a); ' + marker + suffix, 1);
+  for (const path of ['tests/a file.test.mjs', 'tests/a:colon.test.mjs']) {
+    const valid = migrationCase(t, 'assert.ok(a);', 'assert.ok(b);', path);
+    valid.attempt('assert.ok(b);\nassert.ok(a); ' + valid.marker, 0);
+  }
+});
+
+test('REG-STRENGTH-INTERSECT includes changed call tails and real template interpolation comments', t => {
+  const tail = migrationCase(t, 'assert.ok(a);', 'assert.ok\n');
+  tail.attempt('assert.ok\n(a); ' + tail.marker, 0);
+  const { attempt, marker } = migrationCase(t);
+  attempt('assert.ok(b);\nconst s = `raw ' + marker + '\nassert.ok(a);`;', 1);
+  attempt('assert.ok(b);\nconst s = `value ${\n' + marker + '\nassert.ok(a)\n}`;', 0);
+});
+
+test('REG-STRENGTH-SAMELINE spends two distinct calls on one source line independently', t => {
+  const { attempt, marker } = migrationCase(t, 'assert.ok(a); assert.ok(c);', 'assert.ok(b);', undefined, 2);
+  attempt('assert.ok(b);\nassert.ok(a); ' + marker, 1);
+  attempt('assert.ok(b);\nassert.ok(a); ' + marker + '\nassert.ok(c); ' + marker, 0);
+});
