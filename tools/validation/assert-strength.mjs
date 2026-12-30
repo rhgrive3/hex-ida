@@ -24,9 +24,16 @@ const BASELINE_REL = 'tools/validation/assert-strength-baseline.json';
 const JS_ASSERT_RE = /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|t\.assert(?:\.[A-Za-z_$][\w$]*)?)\s*\(/g;
 const CPP_ASSERT_RE = /\b(?:CHECK|REQUIRE|EXPECT_[A-Z0-9_]+|ASSERT_[A-Z0-9_]+)\s*\(/g;
 const WEAKEN_RE = /(?:\b(?:test|it|describe|t)\.(?:skip|todo)\s*\(|[{,]\s*(?:skip|todo)\s*:\s*(?:true\b|['"`][^'"`]+['"`])|\bif\s*\(\s*false\s*\)|\|\|\s*true\b)/g;
-// REG-STRENGTH-TOKEN (tests/validation/wo2-gates.test.mjs): :1.5 is
-// not :1. Match the whole path (including spaces and colons) in the Git map.
-const MIGRATED_FROM_RE = /\bMIGRATED-FROM:\s*(?:\.\/)?(.+?):([1-9]\d*)(?=\s|$|\*\/)/g;
+// REG-STRENGTH-ACTIVE (tests/validation/wo2-gates.test.mjs): toString()
+// and invented toX methods are not assertions. Require a supported matcher.
+const MATCHERS = new Set((
+  'toBe toEqual toStrictEqual toBeDefined toBeUndefined toBeNull toBeTruthy toBeFalsy toBeNaN ' +
+  'toBeGreaterThan toBeGreaterThanOrEqual toBeLessThan toBeLessThanOrEqual toBeCloseTo toBeInstanceOf ' +
+  'toContain toContainEqual toHaveLength toHaveProperty toMatch toMatchObject toThrow toThrowError ' +
+  'toHaveBeenCalled toHaveBeenCalledTimes toHaveBeenCalledWith toHaveBeenLastCalledWith ' +
+  'toHaveBeenNthCalledWith toHaveReturned toHaveReturnedTimes toHaveReturnedWith toHaveLastReturnedWith ' +
+  'toHaveNthReturnedWith toMatchSnapshot toMatchInlineSnapshot toThrowErrorMatchingSnapshot toThrowErrorMatchingInlineSnapshot'
+).split(' '));
 
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -237,7 +244,10 @@ function ungroup(node) {
 function structure(node) {
   node = ungroup(node);
   const parts = [node.kind, node.operator];
-  node.forEachChild(child => { parts.push(structure(child)); });
+  // REG-STRENGTH-RETAINED: assert.ok?.(b) retains assert.ok(b).
+  node.forEachChild(child => {
+    if (child.kind !== K.QuestionDotToken) parts.push(structure(child));
+  });
   if (parts.length === 2) parts.push(node.text ?? node.getText());
   return parts;
 }
@@ -249,12 +259,65 @@ function assertionCall(node) {
   if (/^(?:t\.)?assert(?:\.[A-Za-z_$][\w$]*)?$/.test(name(callee))) return true;
   // REG-STRENGTH-TERMINAL (tests/validation/wo2-gates.test.mjs): expect(a)
   // just constructs a matcher. Count the complete expect(a).not.toBe(b) call.
-  if (callee.kind !== K.PropertyAccessExpression || !/^to[A-Z]/.test(callee.name.text)) return false;
+  if (callee.kind !== K.PropertyAccessExpression || !MATCHERS.has(callee.name.text)) return false;
   let receiver = ungroup(callee.expression);
   while (receiver.kind === K.PropertyAccessExpression && /^(not|resolves|rejects)$/.test(receiver.name.text)) {
     receiver = ungroup(receiver.expression);
   }
   return receiver.kind === K.CallExpression && name(ungroup(receiver.expression)) === 'expect';
+}
+
+// REG-STRENGTH-ACTIVE (tests/validation/wo2-gates.test.mjs): CHECK(a)
+// inside #if 0 cannot repay a deletion. Preprocess the local conditions and
+// one numbered probe per candidate. Never include headers or compile/run
+// candidate code. A macro supplied by a header uses the gate's probe definition.
+function activeNativeCalls(code, candidates) {
+  if (!candidates.length) return new Set();
+  const names = new Set(candidates.map(c => c.name));
+  const define = name => '#define ' + name + '(n) HEX_ACTIVE_ASSERT(n)';
+  const byLine = new Map();
+  for (const [i, { start, name }] of candidates.entries()) {
+    byLine.set(start, (byLine.get(start) ?? '') + ' ' + name + '(' + i + ')');
+  }
+  const directives = code.split('\n').map((line, i) => {
+    const directive = /^\s*#\s*(\w+)\b(.*)$/.exec(line);
+    if (!directive) return byLine.get(i + 1) ?? '';
+    const [, kind, rest] = directive;
+    if (kind === 'define') {
+      const name = rest.trimStart().match(/^\w+/)?.[0];
+      if (names.has(name)) return define(name);
+    }
+    if (/^(if|ifdef|ifndef|elif|else|endif|define|undef)$/.test(kind)) return line.trimEnd().replace(/\\$/, '');
+    return '';
+  });
+  const wrappers = [...names].filter(name => !directives.includes(define(name))).map(define);
+  const input = [...wrappers, ...directives, ''].join('\n');
+  const expanded = execFileSync('c++', ['-E', '-P', '-nostdinc', '-x', 'c++', '-'], {
+    input, encoding: 'utf8', stdio: 'pipe',
+  });
+  return new Set([...expanded.matchAll(/\bHEX_ACTIVE_ASSERT\(\s*(\d+)\s*\)/g)].map(m => Number(m[1])));
+}
+
+// REG-STRENGTH-RETAINED (tests/validation/wo2-gates.test.mjs):
+// CHECK((b)) and CHECK(b) consume the same prior call. Strip only parentheses
+// wrapping a whole argument, leaving operator grouping and literals intact.
+function nativeIdentity(name, body) {
+  const tokens = body.slice(body.indexOf('(') + 1, -1).match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\w$]+|\S/g) ?? [];
+  const args = [];
+  let depth = 0, start = 0;
+  const pairs = new Map(), stack = [];
+  for (let i = 0; i <= tokens.length; i++) {
+    const token = tokens[i];
+    if (token === '(') { stack.push(i); depth++; }
+    if (token === ')') { pairs.set(stack.pop(), i); depth--; }
+    if (i === tokens.length || (token === ',' && depth === 0)) {
+      let end = i;
+      while (pairs.get(start) === end - 1) { start++; end--; }
+      args.push(tokens.slice(start, end));
+      start = i + 1;
+    }
+  }
+  return JSON.stringify([name, args]);
 }
 
 // REG-STRENGTH-CALL / REG-STRENGTH-PATH (tests/validation/wo2-gates.test.mjs):
@@ -276,7 +339,10 @@ function assertionSpans(api, file, text, onComment) {
           blocks.push(blocks.at(-1) || /\)(?:\s*(?:const|noexcept|override|final))*$/.test(head));
         } else if (code[cursor] === '}') blocks.pop();
       }
-      if (!blocks.at(-1) || !/[;{}]\s*$/.test(code.slice(0, match.index))) continue;
+      // REG-STRENGTH-ACTIVE: if (true) CHECK(a); is an executable
+      // statement even without its own braces. Ignore directive lines.
+      const prefix = code.slice(0, match.index).replace(/^[ \t]*#.*$/gm, '');
+      if (!blocks.at(-1) || !/(?:[;{}]|\b(?:if|while|for)\s*\([^;{}]*\)|\belse)\s*$/.test(prefix)) continue;
       let end = match.index + match[0].length, depth = 1;
       while (depth && end < code.length) {
         if (code[end] === '(') depth++;
@@ -285,10 +351,11 @@ function assertionSpans(api, file, text, onComment) {
       if (depth || !/^\s*;/.test(code.slice(end))) continue;
       const start = code.slice(0, match.index).split('\n').length;
       const body = original.slice(match.index, end);
-      const key = body.match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S/g).join('');
-      calls.push({ start, end: start + body.split('\n').length - 1, key });
+      const name = match[0].split('(')[0].trim();
+      calls.push({ name, start, end: start + body.split('\n').length - 1, key: nativeIdentity(name, body) });
     }
-    return calls;
+    const active = activeNativeCalls(code, calls);
+    return calls.filter((_, i) => active.has(i));
   }
   const lease = api.createSourceFile(file, text);
   try {
@@ -361,7 +428,7 @@ function unmatched(calls, other, changed) {
 // REG-STRENGTH-PATH (tests/validation/wo2-gates.test.mjs): Git quotes
 // tests/日本語.test.mjs in patch headers. Only --name-status -z supplies
 // raw names. --no-renames represents a move as deletion plus addition.
-export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
+export function collectMigratedCreditsFromDiff(diffText, readScannedTest, losses = []) {
   const fields = diffText.split('\0');
   const changes = new Map();
   for (let i = 0; i + 1 < fields.length; i += 2) {
@@ -369,6 +436,7 @@ export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
     if (scannedTest(file)) changes.set(file, fields[i]);
   }
   const credits = new Map(), cache = new Map();
+  const paths = [...changes.keys()].sort((a, b) => b.length - a.length);
   let api;
   function evidence(file) {
     if (cache.has(file)) return cache.get(file);
@@ -385,12 +453,19 @@ export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
       const line = prefix.split('\n').length;
       if (!added.has(line)) return;
       const inline = !!prefix.slice(prefix.lastIndexOf('\n') + 1).trim();
-      for (const [, source, from] of comment.matchAll(MIGRATED_FROM_RE)) {
-        if (changes.has(source)) markers.push({ source, from: Number(from), line, inline });
+      // REG-STRENGTH-LONGEST / REG-STRENGTH-TOKEN (tests/validation/wo2-gates.test.mjs):
+      // tests/a:1 strange.test.mjs:1 names one known path. Resolve it before
+      // parsing the line number and reject partial tokens such as :1.5.
+      for (const marker of comment.matchAll(/\bMIGRATED-FROM:\s*(?:\.\/)?/g)) {
+        const ref = comment.slice(marker.index + marker[0].length);
+        const source = paths.find(path => ref.startsWith(path + ':'));
+        if (!source) continue;
+        const number = /^:([1-9]\d*)(?=\s|$|\*\/)/.exec(ref.slice(source.length));
+        if (number) markers.push({ source, from: Number(number[1]), line, inline });
       }
     });
     const data = {
-      markers, remaining: newCalls.length - oldCalls.length,
+      markers, beforeCount: oldCalls.length, afterCount: newCalls.length, remaining: newCalls.length - oldCalls.length,
       lost: unmatched(oldCalls, newCalls, removed),
       gained: unmatched(newCalls, oldCalls, added),
     };
@@ -421,6 +496,18 @@ export function collectMigratedCreditsFromDiff(diffText, readScannedTest) {
         dest.gained.splice(next, 1);
         dest.remaining--;
         credits.set(source, (credits.get(source) ?? 0) + 1);
+      }
+    }
+    // REG-STRENGTH-ELIGIBLE (tests/validation/wo2-gates.test.mjs):
+    // replacing assert.ok(a) with a string or expect(a).toBe(true) with
+    // bare expect(a) preserves the regex count. Enforce the parsed merge-base
+    // count in addition to both historical baselines, even without markers.
+    for (const [file, status] of changes) {
+      if (status === 'A') continue;
+      const { beforeCount, afterCount } = evidence(file);
+      const credit = credits.get(file) ?? 0;
+      if (afterCount + credit < beforeCount) {
+        losses.push(`${file}: eligible assertions dropped ${beforeCount} -> ${afterCount} (MIGRATED-FROM credits: ${credit})`);
       }
     }
   } finally {
@@ -521,6 +608,7 @@ if (isMain) {
     process.exit(0);
   }
 
+  const losses = [];
   let credits = new Map();
   let original;
   let comparison, candidate;
@@ -529,13 +617,10 @@ if (isMain) {
     // tests/a.test.mjs's row and its sole assertion must still fail unless
     // the diff credits a migration. Check both baselines against one scan.
     try {
-      const head = () => execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: DEFAULT_ROOT, encoding: 'utf8' }).trim();
-      const commit = head();
       comparison = prComparison(DEFAULT_ROOT, baseRef);
-      if (head() !== commit) throw new Error('HEAD moved during comparison');
       original = comparison.originalJson(BASELINE_REL)?.files;
       if (!original) throw new Error(`Invalid merge-base files in ${BASELINE_REL}`);
-      candidate = committedCandidate(commit);
+      candidate = committedCandidate(comparison.head);
     } catch (error) {
       // REG-STRENGTH-DIFF: an unresolved all-zero SHA provides no evidence.
       console.error(`[G-STRENGTH] FAIL: git diff failed or invalid merge-base evidence: ${error.message}`);
@@ -552,17 +637,17 @@ if (isMain) {
       get patch() {
         return comparison.diff(['-U0', '--inter-hunk-context=0', '--no-renames', '--no-color'], [':(literal)' + file]);
       },
-    }));
+    }), losses);
   }
   const check = baseline => checkAssertStrength({ baseline, current, migratedCredits: credits });
   const results = [check(candidate?.baseline)];
   if (original) results.push(check(original));
-  if (results.every(result => result.ok)) {
+  if (!losses.length && results.every(result => result.ok)) {
     console.log(`[G-STRENGTH] PASS: ${results[0].fileCount} test files verified (0 assertion drops, 0 skip increases)`);
   } else {
     console.error('[G-STRENGTH] FAIL:');
     const failures = results.flatMap(result => [...result.regressions, ...result.weakenRegressions]);
-    for (const failure of new Set(failures)) console.error(`  - ${failure}`);
+    for (const failure of new Set([...failures, ...losses])) console.error(`  - ${failure}`);
     process.exit(1);
   }
 }

@@ -468,3 +468,76 @@ test('REG-WASM-RECURSE recursive calls terminate and report one reachable site',
     [false, 'function f(){if(flag)f();else garden.grow();} f();'],
   ]);
 });
+
+test('REG-WASM-INSTANCE defers instance field writes but applies static initialization', t => {
+  growthCases(t, [
+    [true, 'let m=ex.memory; class C { field=(m=garden); } m.grow(1);'],
+    [false, 'let m=ex.memory; class C { static field=(m=garden); } m.grow();'],
+    [true, 'class C { field=ex.memory.grow(1); }'],
+    [false, 'let m=garden; class C { field=(m=ex.memory); } m.grow();'],
+    [true, 'let m=garden; class C { field=(m=ex.memory); } new C(); m.grow(1);'],
+  ]);
+});
+
+test('REG-WASM-INVALID invalid destructuring and heritage take only the exceptional edge', t => {
+  growthCases(t, [
+    [true, 'let m=ex.memory; try {const {key}=null; m=garden;} catch {m.grow(1);}'],
+    [true, 'let m=ex.memory; try {class C extends 1 {} m=garden;} catch {m.grow(1);}'],
+    [true, 'let m=ex.memory; try {const [x]=undefined; m=garden;} catch {m.grow(1);}'],
+    [false, 'try {const {key}=null; ex.memory.grow(1);} catch {}'],
+    [false, 'try {class C extends 1 {static x=ex.memory.grow(1);} ex.memory.grow(1);} catch {}'],
+    [true, 'class C extends null {} ex.memory.grow(1);'],
+  ]);
+});
+
+test('REG-WASM-SPREAD expands ordered arguments and array elements, including unknown offsets', t => {
+  growthCases(t, [
+    [true, 'function inc(p){p.grow(1);} inc(...[ex.memory]);'],
+    [true, 'const [,...rest]=[null,...[ex.memory]]; rest[0].grow(1);'],
+    [true, 'const a=[garden,ex.memory]; function inc(x,p){p.grow(1);} inc(...a);'],
+    [true, 'function inc(x,p){p.grow(1);} inc(...unknown,ex.memory);'],
+    [true, 'const a=[...unknown,ex.memory]; a[2].grow(1);'],
+    [false, 'function inc(p){p.grow();} inc(...[garden,ex.memory]);'],
+    [false, 'const [,...rest]=[ex.memory,...[garden]]; rest[0].grow();'],
+  ]);
+});
+
+test('REG-WASM-CLOSURE later calls do not overwrite earlier captures', t => {
+  growthCases(t, [
+    [true, 'function capture(x){return ()=>x;} const a=capture(ex.memory); capture(garden); a().grow(1);'],
+    [true, 'function capture(x){const local=x;return ()=>local;} const a=capture(ex.memory); capture(garden); a().grow(1);'],
+    [true, 'function capture(x){return ()=>x;} function wrap(x){return capture(x);} const a=wrap(ex.memory); wrap(garden); a().grow(1);'],
+    [true, 'function capture(x){return ()=>x;} let a; for(const x of [ex.memory,garden]) {const f=capture(x); a ||= f;} a().grow(1);'],
+    [false, 'function capture(x){return ()=>x;} const a=capture(garden); capture(garden); a().grow();'],
+  ]);
+});
+
+test('REG-WASM-ABSENT rest preserves the alternative where a property is missing', t => {
+  growthCases(t, [
+    [true, 'const o=flag?{x:garden}:{}; const {...rest}=o; const {x=ex.memory}=rest; x.grow(1);'],
+    [true, 'const a=flag?[0,garden]:[0]; const [,...rest]=a; const [x=ex.memory]=rest; x.grow(1);'],
+    [false, 'const o=flag?{x:garden}:{x:tree}; const {...rest}=o; const {x=ex.memory}=rest; x.grow();'],
+  ]);
+});
+
+test('REG-WASM-RECURSIVE revisits a recursive function for newly reachable arguments', t => {
+  growthCases(t, [
+    [true, 'function f(p,n){if(n)f(ex.memory,0);else p.grow(1);} f(garden,1);'],
+    [true, 'function f(p,q){if(flag)f(q,ex.memory);else p.grow(1);} f(garden,garden);'],
+    [false, 'function f(p,n){if(n)f(garden,0);else p.grow();} f(garden,1);'],
+  ]);
+});
+
+test('REG-WASM-DEAD literal conditions skip unreachable growth and writes', t => {
+  growthCases(t, [
+    [false, 'false && ex.memory.grow(1);'],
+    [false, 'while(false) ex.memory.grow(1);'],
+    [false, 'true || ex.memory.grow(1);'],
+    [false, 'for(;0;) ex.memory.grow(1);'],
+    [false, 'if(false) ex.memory.grow(1);'],
+    [false, 'true ? garden.grow() : ex.memory.grow(1);'],
+    [true, 'do { ex.memory.grow(1); } while(false);'],
+    [true, 'false || ex.memory.grow(1);'],
+    [true, 'let m=ex.memory; while(false)m=garden; m.grow(1);'],
+  ]);
+});

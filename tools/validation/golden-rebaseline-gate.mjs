@@ -10,7 +10,6 @@
  *  5. Both totalBytes values MUST match their respective manifests.
  */
 import { prComparison } from './pr-merge-base.mjs';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -117,6 +116,7 @@ if (isMain) {
 
   let changedFiles = [];
   let baseManifestData = null;
+  let manifestData = null, changeData = null;
   if (isPullRequest && !baseRef) {
     console.error('[G-GOLDEN] FAIL: pull_request requires a non-empty --base ref or GITHUB_BASE_REF');
     process.exit(1);
@@ -127,23 +127,20 @@ if (isMain) {
     try {
       const comparison = prComparison(DEFAULT_ROOT, ref);
       changedFiles = comparison.diff(['--name-only', '--no-renames', '-z'], [MANIFEST_REL, CHANGE_REL]).split('\0').filter(Boolean);
-      if (changedFiles.includes(MANIFEST_REL)) baseManifestData = comparison.originalJson(MANIFEST_REL);
+      // REG-GOLDEN-COMMIT (tests/validation/wo2-gates.test.mjs): an
+      // unstaged 9500-byte manifest cannot hide a committed 10000 -> 8000
+      // drop. Require both blobs at the exact commit used by the diff.
+      if (changedFiles.includes(MANIFEST_REL)) {
+        baseManifestData = comparison.originalJson(MANIFEST_REL);
+        manifestData = comparison.candidateJson(MANIFEST_REL);
+        changeData = comparison.candidateJson(CHANGE_REL);
+      }
     } catch (error) {
-      console.error(`[G-GOLDEN] FAIL: git diff failed or invalid merge-base manifest: ${error.message}`);
+      console.error(`[G-GOLDEN] FAIL: git diff failed or invalid committed golden evidence: ${error.message}`);
       process.exit(1);
     }
   }
 
-  const changePath = path.join(DEFAULT_ROOT, CHANGE_REL);
-  let changeData = null;
-  if (fs.existsSync(changePath)) {
-    try { changeData = JSON.parse(fs.readFileSync(changePath, 'utf8')); } catch { changeData = null; }
-  }
-  const manifestPath = path.join(DEFAULT_ROOT, MANIFEST_REL);
-  let manifestData = null;
-  if (fs.existsSync(manifestPath)) {
-    try { manifestData = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch { manifestData = {}; }
-  }
   const res = validateGoldenRebaseline({ changedFiles, changeData, manifestData, baseManifestData });
   if (res.ok) {
     console.log(`[G-GOLDEN] PASS: manifestChanged=${res.manifestChanged}`);

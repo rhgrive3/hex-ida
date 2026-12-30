@@ -47,6 +47,7 @@ const logicalAssign = new Set([K.AmpersandAmpersandEqualsToken, K.BarBarEqualsTo
 // arm's callee. Bindings, return/throw payloads and aggregate slots all hold
 // immutable sets of possible values. Allocation sites give loops finite keys.
 const MEMORY = 'memory', ORDINARY = 'ordinary', EXTERNAL = 'external', UNKNOWN = 'unknown', UNDEFINED = 'undefined';
+const NULL = 'null', INVALID_BASE = 'non-constructor';
 const RESULT = Symbol('completion value');
 const single = value => new Set([value]);
 function union(...sets) {
@@ -82,11 +83,29 @@ function containsGrow(node) {
   return node.forEachChild(containsGrow);
 }
 
+// REG-WASM-DEAD (tests/validation/issue-10194-audit-gates.test.mjs):
+// false && ex.memory.grow(1) and while(false) have no edge to the call.
+// Only prune conditions whose literal value is certain.
+function truth(node) {
+  node = unwrap(node);
+  switch (node?.kind) {
+    case K.TrueKeyword: return true;
+    case K.FalseKeyword: case K.NullKeyword: case K.VoidExpression: return false;
+    case K.NumericLiteral: return Boolean(Number(node.text));
+    case K.StringLiteral: case K.NoSubstitutionTemplateLiteral: return Boolean(node.text);
+    case K.PrefixUnaryExpression:
+      if (node.operator === K.ExclamationToken) {
+        const operand = truth(node.operand);
+        if (operand !== undefined) return !operand;
+      }
+  }
+}
+
 function findGrowth(source, report) {
   let scope, state = new Map([...memoryNames].map(name => [name, single(MEMORY)]));
   let exits = new Map(), handlers = 0, invokingCallback = false;
   let hits = new Map();
-  const active = new Set(), sites = new Map(), privateFields = new Map();
+  const active = new Map(), privateFields = new Map();
   const mark = key => hits.set(key.getStart(), key);
 
   function run(entry, action) {
@@ -119,16 +138,17 @@ function findGrowth(source, report) {
     let owner = scope;
     if (declare) {
       while (hoisted && !owner.fn) owner = owner.parent;
-      if (!owner.names.has(name.text)) owner.names.set(name.text, name);
+      if (!owner.frame.has(name)) owner.frame.set(name, Symbol(name.text));
+      if (!owner.names.has(name.text)) owner.names.set(name.text, owner.frame.get(name));
     }
     for (; owner; owner = owner.parent) {
       if (owner.names.has(name.text)) return owner.names.get(name.text);
     }
     return name.text;
   }
-  function scoped(action, fn = false) {
+  function scoped(action, fn = false, frame = scope?.frame ?? new Map()) {
     const parent = scope;
-    scope = { names: new Map(), pending: new Set(), escaped: new Set(), parent, fn };
+    scope = { names: new Map(), pending: new Set(), escaped: new Set(), parent, fn, frame };
     const entry = state;
     action();
     // REG-WASM-CAPTURE (tests/validation/issue-10194-audit-gates.test.mjs):
@@ -137,15 +157,19 @@ function findGrowth(source, report) {
     for (const closure of scope.pending) {
       if (!closure.called || closure.escaped) {
         const captures = join(state, ...exits.values()) ?? entry;
-        run(captures, () => invoke(closure, []));
+        run(captures, () => invoke(closure, closure.node.parameters.map(() => single(UNKNOWN))));
       }
     }
     scope = parent;
   }
 
+  function allocation(site, create) {
+    if (!scope.frame.has(site)) scope.frame.set(site, create());
+    return scope.frame.get(site);
+  }
+
   function closureFor(node) {
-    if (!sites.has(node)) sites.set(node, { node, scope });
-    const closure = sites.get(node);
+    const closure = allocation(node, () => ({ node, scope }));
     scope.pending.add(closure);
     return closure;
   }
@@ -163,36 +187,75 @@ function findGrowth(source, report) {
     return branch(() => visit(initializer), () => defined);
   }
 
-  function invoke(closure, args) {
+  function invoke(closure, args, site = closure.node) {
     const { node } = closure;
-    // REG-WASM-RECURSE (tests/validation/issue-10194-audit-gates.test.mjs):
-    // function f(){if(flag)f();else ex.memory.grow(1)} f() must terminate
-    // and report the reachable grow site exactly once.
-    if (active.has(node)) return single(UNKNOWN);
-    active.add(node);
+    // REG-WASM-RECURSE / REG-WASM-RECURSIVE (tests/validation/issue-10194-audit-gates.test.mjs):
+    // f(garden,1) may recurse with f(ex.memory,0). Revisit the body for
+    // newly reachable arguments, but stop when f() calls itself unchanged.
+    const recursive = active.get(node);
+    if (recursive) {
+      for (let i = 0; i < node.parameters.length; i++) {
+        const prior = recursive.args[i] ?? single(UNDEFINED);
+        const merged = union(prior, args[i] ?? args.tail ?? single(UNDEFINED));
+        if (!same(prior, merged)) {
+          recursive.args[i] = merged;
+          recursive.changed = true;
+        }
+      }
+      return single(UNKNOWN);
+    }
+    // REG-WASM-CLOSURE (tests/validation/issue-10194-audit-gates.test.mjs):
+    // capture(ex.memory); capture(garden) must leave the first closure's
+    // parameter and locals intact. Give each call site its own lexical cells.
+    closure.frames ??= new Map();
+    if (!closure.frames.has(site)) closure.frames.set(site, new Map());
+    const frame = closure.frames.get(site);
+    args = Object.assign([...args], { tail: args.tail });
+    const summary = { args };
+    active.set(node, summary);
     closure.called = true;
     const caller = scope;
     scope = closure.scope;
-    const result = run(state, () => scoped(() => {
-      for (const [i, param] of node.parameters.entries()) {
-        const values = param.dotDotDotToken ? aggregate(param, args.slice(i).entries()) :
-          defaulted(args[i] ?? single(UNDEFINED), param.initializer, true);
-        assign(param.name, values, true);
-      }
-      if (node.body?.kind === K.Block) visit(node.body);
-      else {
-        const value = visit(node.body);
-        edge('return', state, value);
-        state = null;
-      }
-    }, true));
+    const entry = state;
+    let completed = null;
+    const results = new Set();
+    do {
+      summary.changed = false;
+      const result = run(entry, () => scoped(() => {
+        for (const [i, param] of node.parameters.entries()) {
+          const values = param.dotDotDotToken ? aggregate(param, sequenceEntries(args, i), true) :
+            defaulted(args[i] ?? args.tail ?? single(UNDEFINED), param.initializer, true);
+          assign(param.name, values, true);
+        }
+        if (node.body?.kind === K.Block) visit(node.body);
+        else {
+          const value = visit(node.body);
+          edge('return', state, value);
+          state = null;
+        }
+      }, true, frame));
+      const returned = result.exits.get('return');
+      for (const value of returned?.get(RESULT) ?? []) results.add(value);
+      if (result.state) results.add(UNDEFINED);
+      returned?.delete(RESULT);
+      completed = join(completed, forward(result, 'return'), returned);
+    } while (summary.changed);
     scope = caller;
     active.delete(node);
-    const returned = result.exits.get('return');
-    const values = union(returned?.get(RESULT), result.state && single(UNDEFINED));
-    returned?.delete(RESULT);
-    state = join(forward(result, 'return'), returned);
-    return values;
+    // REG-WASM-CLOSURE: two wrap(x) invocations can share the same inner
+    // capture(x) call site. Preserve previously escaped cells when reusing
+    // that frame, so a later wrap(garden) cannot erase wrap(ex.memory).
+    if ([...results].some(value => value.node || value.slots)) frame.escaped = true;
+    if (completed && frame.escaped) {
+      for (const cell of frame.values()) {
+        if (entry.has(cell)) completed.set(cell, union(completed.get(cell), entry.get(cell)));
+        for (const slot of cell.slots?.values() ?? []) {
+          if (entry.has(slot)) completed.set(slot, union(completed.get(slot), entry.get(slot)));
+        }
+      }
+    }
+    state = completed;
+    return results;
   }
 
   function unknownCall(args) {
@@ -200,6 +263,7 @@ function findGrowth(source, report) {
     for (const arg of args) for (const callback of arg) {
       if (!callback.node) continue;
       callback.escaped = true;
+      callback.scope.frame.escaped = true;
       callback.scope.escaped.add(callback);
     }
     // REG-WASM-CAPTURE: register(set); m=garden; trigger(); m.grow(1)
@@ -214,12 +278,52 @@ function findGrowth(source, report) {
     return single(UNKNOWN);
   }
 
+  // REG-WASM-SPREAD (tests/validation/issue-10194-audit-gates.test.mjs):
+  // inc(...[ex.memory]) and [null,...[ex.memory]] preserve the argument
+  // order. After an unknown-length iterable each subsequent value can
+  // occur at any remaining position, including a call's last formal.
+  function sequence(nodes, site) {
+    const output = [];
+    const append = values => {
+      if (output.tail) output.tail = union(output.tail, values);
+      else output.push(values);
+    };
+    for (const item of nodes) {
+      if (item.kind !== K.SpreadElement) {
+        append(visit(item));
+        continue;
+      }
+      const values = visit(item.expression);
+      mayThrow();
+      const fields = slots(values);
+      if ([...values].some(value => !value.array || value === scope.frame.get(site))) {
+        output.tail = union(output.tail, single(UNKNOWN), ...fields.values());
+        continue;
+      }
+      let index = 0;
+      while (fields.has(String(index))) {
+        const slot = fields.get(String(index++));
+        if (slot.has(UNDEFINED) && values.size > 1) output.tail = union(output.tail, single(UNKNOWN));
+        append(slot);
+      }
+      if (fields.has('*')) output.tail = union(output.tail, fields.get('*'));
+    }
+    return output;
+  }
+  function* sequenceEntries(values, start = 0) {
+    yield* values.slice(start).entries();
+    if (values.tail) yield ['*', values.tail];
+  }
+
   function call(node) {
     const targets = visit(node.expression);
-    const args = (node.arguments ?? []).map(arg => visit(arg));
+    const args = sequence(node.arguments ?? [], node);
     if (!state) return single(UNKNOWN);
     const actions = [];
-    for (const target of targets) if (target.node) actions.push(() => invoke(target, args));
+    for (const target of targets) {
+      if (target.node) actions.push(() => invoke(target, args, node));
+      else if (target.instance && node.kind === K.NewExpression) actions.push(() => initialize(target, args, node));
+    }
     if (actions.length !== targets.size || !actions.length) actions.push(() => unknownCall(args));
     const results = alternatives(actions);
     const ctor = unwrap(node.expression);
@@ -232,9 +336,8 @@ function findGrowth(source, report) {
   // REG-WASM-REST: [,...rest]=[null,ex.memory] must bind rest[0] to the
   // evaluated second value. Store slots in the path state, never re-read
   // an initializer after a captured identifier has changed.
-  function aggregate(site, entries) {
-    if (!sites.has(site)) sites.set(site, { slots: new Map() });
-    const shape = sites.get(site);
+  function aggregate(site, entries, array = false) {
+    const shape = allocation(site, () => ({ slots: new Map(), array }));
     for (const [name, values] of entries) {
       const key = String(name);
       if (!shape.slots.has(key)) shape.slots.set(key, Symbol(key));
@@ -249,6 +352,12 @@ function findGrowth(source, report) {
         if (state?.has(slot)) entries.set(key, union(entries.get(key), state.get(slot)));
       }
     }
+    // REG-WASM-ABSENT (tests/validation/issue-10194-audit-gates.test.mjs):
+    // {...rest} from flag ? {x:garden} : {} may omit x. Preserve that
+    // alternative so the following {x=ex.memory} can run its initializer.
+    for (const key of entries.keys()) {
+      if ([...values].some(v => !state?.has(v.slots?.get(key)))) entries.get(key).add(UNDEFINED);
+    }
     return entries;
   }
   function property(values, key) {
@@ -257,7 +366,7 @@ function findGrowth(source, report) {
       // REG-WASM-SELECT (tests/validation/issue-10194-audit-gates.test.mjs):
       // {memory:m}={memory:garden} selects garden. Only unresolved exports
       // use the memory name as a hint.
-      const slot = value.slots?.get(key);
+      const slot = value.slots?.get(key) ?? (/^\d+$/.test(key) ? value.slots?.get('*') : undefined);
       if (slot && state?.has(slot)) {
         for (const v of state.get(slot)) selected.add(v);
       } else if (value.slots) selected.add(UNDEFINED);
@@ -286,28 +395,65 @@ function findGrowth(source, report) {
     privateFields.set(field, union(privateFields.get(field), values));
   }
   function visitClass(node) {
-    // REG-WASM-HERITAGE (tests/validation/issue-10194-audit-gates.test.mjs):
-    // extends base(ex.memory.grow(1)) and [ex.memory.grow(1)]() run while
-    // defining the class, even if no instances or methods are ever used.
-    for (const clause of node.heritageClauses ?? []) visit(clause);
+    // REG-WASM-HERITAGE / REG-WASM-INVALID (tests/validation/issue-10194-audit-gates.test.mjs):
+    // extends base(ex.memory.grow(1)) runs before keys. extends 1 throws
+    // before any initializer or following statement, while extends null is valid.
+    for (const clause of node.heritageClauses ?? []) for (const type of clause.types) {
+      const bases = visit(type.expression);
+      if ([...bases].some(value => value !== NULL)) mayThrow();
+      if ([...bases].every(value => value === INVALID_BASE || value === UNDEFINED || value.slots)) {
+        state = null;
+        return;
+      }
+    }
     for (const member of node.members) {
       if (member.name?.kind === K.ComputedPropertyName) visit(member.name.expression);
     }
-    scoped(() => classMembers(node));
+    if (!state) return;
+    const definition = allocation(node, () => ({ instance: [], initializing: false }));
+    if (node.name) assign(node.name, single(definition), true);
+    scoped(() => {
+      definition.scope = scope;
+      definition.instance = [];
+      classMembers(node, definition);
+    });
+    return single(definition);
   }
-  function classMembers(node) {
+  function fieldInitializer(member) {
+    const value = visit(member.initializer);
+    if (member.name.kind === K.PrivateIdentifier && member.initializer) privateWrite(member.name, value);
+  }
+  function initialize(definition, args, site) {
+    if (definition.initializing) return single(UNKNOWN);
+    definition.initializing = true;
+    const caller = scope;
+    scope = definition.scope;
+    for (const member of definition.instance) fieldInitializer(member);
+    if (definition.ctor) invoke(definition.ctor, args, site);
+    scope = caller;
+    definition.initializing = false;
+    return single(ORDINARY);
+  }
+  function classMembers(node, definition) {
     const fields = [];
     for (const member of node.members) {
       if (member.name?.kind === K.PrivateIdentifier) fields.push(binding(member.name, true));
     }
     const methods = [];
     for (const member of node.members) {
-      if (isFunctionLike(member)) methods.push(closureFor(member));
-      else if (member.kind === K.PropertyDeclaration) {
-        const value = visit(member.initializer);
-        if (member.name.kind === K.PrivateIdentifier && member.initializer) privateWrite(member.name, value);
+      if (isFunctionLike(member)) {
+        const method = closureFor(member);
+        methods.push(method);
+        if (member.kind === K.Constructor) definition.ctor = method;
+      } else if (member.kind === K.PropertyDeclaration) {
+        if (member.modifiers?.some(mod => mod.kind === K.StaticKeyword)) fieldInitializer(member);
+        else definition.instance.push(member);
       } else visit(member);
     }
+    // REG-WASM-INSTANCE (tests/validation/issue-10194-audit-gates.test.mjs):
+    // class C { field=(m=garden) } cannot clear m at definition. Inspect
+    // deferred field code in isolation and apply writes at new C() only.
+    run(state, () => { for (const member of definition.instance) fieldInitializer(member); });
     if (!fields.length) return;
     // REG-WASM-SWITCH / REG-WASM-PATTERN: tend(){this.#memory.grow()}
     // before a constructor assigning a known garden must pass, whereas a
@@ -344,16 +490,24 @@ function findGrowth(source, report) {
     if (field?.kind === K.PrivateIdentifier) privateWrite(field, values);
     const array = name.kind === K.ArrayBindingPattern || name.kind === K.ArrayLiteralExpression;
     if (!array && name.kind !== K.ObjectBindingPattern && name.kind !== K.ObjectLiteralExpression) return;
+    // REG-WASM-INVALID: const {key}=null must reach catch, never the
+    // following assignment. Getters and iterators can also throw.
+    mayThrow();
+    if ([...values].every(value => value === NULL || value === UNDEFINED)) {
+      state = null;
+      return;
+    }
     const taken = new Set();
     for (const [i, item] of (name.elements ?? name.properties).entries()) {
       if (item.kind === K.OmittedExpression) continue;
       if (item.dotDotDotToken || item.kind === K.SpreadElement || item.kind === K.SpreadAssignment) {
         const rest = new Map();
         for (const [key, selected] of slots(values)) {
+          if (array && key === '*') rest.set('*', selected);
           if (array && Number(key) >= i) rest.set(Number(key) - i, selected);
           if (!array && !taken.has(key)) rest.set(key, selected);
         }
-        assign(item.name ?? item.expression, aggregate(item, rest), declaration, hoisted);
+        assign(item.name ?? item.expression, aggregate(item, rest, array), declaration, hoisted);
         continue;
       }
       const raw = item.propertyName ?? item.name;
@@ -416,6 +570,11 @@ function findGrowth(source, report) {
     const each = node.kind === K.ForInStatement || node.kind === K.ForOfStatement;
     const condition = node.kind === K.ForStatement ? node.condition : node.expression;
     const items = each ? visit(node.expression) : visit(node.initializer);
+    const test = each ? undefined : truth(condition);
+    if (!post && test === false) {
+      visit(condition);
+      return;
+    }
     // REG-WASM-LABEL (tests/validation/issue-10194-audit-gates.test.mjs):
     // continue outer inside an inner loop must run outer's m=ex.memory update.
     const continues = ['continue'];
@@ -427,7 +586,7 @@ function findGrowth(source, report) {
       const body = run(header, () => {
         if (!post) {
           if (!each) visit(condition);
-          if (each || (condition && condition.kind !== K.TrueKeyword)) done = join(done, state);
+          if (each || (condition && test !== true)) done = join(done, state);
         }
         if (each) {
           const target = node.initializer.declarations?.[0]?.name ?? node.initializer;
@@ -442,8 +601,8 @@ function findGrowth(source, report) {
       visit(node.incrementor);
       if (post) {
         visit(condition);
-        if (condition.kind !== K.TrueKeyword) done = join(done, state);
-        if (condition.kind === K.FalseKeyword) break;
+        if (test !== true) done = join(done, state);
+        if (test === false) break;
       }
       const next = join(header, state);
       if ([...next].every(([id, values]) => same(header.get(id), values))) break;
@@ -526,7 +685,16 @@ function findGrowth(source, report) {
       return write();
     }
     const left = visit(node.left);
-    if (logical.has(op)) return branch(() => visit(node.right), () => left);
+    if (logical.has(op)) {
+      const test = truth(node.left);
+      if (test !== undefined) {
+        const kind = unwrap(node.left).kind;
+        const right = op === K.AmpersandAmpersandToken ? test : op === K.BarBarToken ? !test :
+          kind === K.NullKeyword || kind === K.VoidExpression;
+        return right ? visit(node.right) : left;
+      }
+      return branch(() => visit(node.right), () => left);
+    }
     const right = visit(node.right);
     if (op === K.CommaToken) return right;
     // REG-WASM-THROWN: 'x' in null and instanceof can throw before a
@@ -567,9 +735,14 @@ function findGrowth(source, report) {
         state = null;
         return;
       }
-      case K.IfStatement: case K.ConditionalExpression:
-        visit(node.expression ?? node.condition);
-        return branch(() => visit(node.thenStatement ?? node.whenTrue), () => visit(node.elseStatement ?? node.whenFalse));
+      case K.IfStatement: case K.ConditionalExpression: {
+        const condition = node.expression ?? node.condition;
+        visit(condition);
+        const test = truth(condition);
+        const yes = node.thenStatement ?? node.whenTrue, no = node.elseStatement ?? node.whenFalse;
+        if (test !== undefined) return visit(test ? yes : no);
+        return branch(() => visit(yes), () => visit(no));
+      }
       case K.CallExpression: case K.NewExpression: return call(node);
       case K.ClassDeclaration: case K.ClassExpression: return visitClass(node);
       case K.VariableDeclaration: {
@@ -587,12 +760,13 @@ function findGrowth(source, report) {
       case K.PropertyAccessExpression: case K.ElementAccessExpression: return member(node);
       case K.ParenthesizedExpression: return visit(node.expression);
       case K.ObjectLiteralExpression: return objectLiteral(node);
-      case K.ArrayLiteralExpression: return aggregate(node, node.elements.map(element => visit(element)).entries());
+      case K.ArrayLiteralExpression: return aggregate(node, sequenceEntries(sequence(node.elements, node)), true);
       case K.BinaryExpression: return binary(node);
       case K.VoidExpression: visit(node.expression); return single(UNDEFINED);
       case K.OmittedExpression: return single(UNDEFINED);
       case K.StringLiteral: case K.NumericLiteral: case K.TrueKeyword: case K.FalseKeyword:
-      case K.NullKeyword: case K.NoSubstitutionTemplateLiteral: return single(ORDINARY);
+      case K.NoSubstitutionTemplateLiteral: return single(INVALID_BASE);
+      case K.NullKeyword: return single(NULL);
     }
     if (isFunctionLike(node)) return single(closureFor(node));
     node.forEachChild(child => { visit(child); });
