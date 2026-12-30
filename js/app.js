@@ -599,7 +599,7 @@ export class App {
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
-      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
+      onVariableBoundaryNotice: () => toast(pick('この上の命令は、区切りがずれて見えることがあります。', 'Instructions above this point may start at the wrong byte.')),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.slotCommentsFor = (start, end) => this._listingSlotComments(start, end);
@@ -1239,8 +1239,8 @@ export class App {
     this._wasmDegradedNotified = true;
     this.store?.set?.({ engineDegraded: true });
     toast(pick(
-      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します（処理速度が低下する場合があります）。',
-      'WASM engine failed to initialize; running in JS compatibility mode',
+      '自動解析は使えません。ページを再読み込みしてください。',
+      'Automatic analysis is unavailable. Reload the page.',
     ));
   }
 
@@ -3929,11 +3929,11 @@ export class App {
       const stages = this.getAutoAnalysisState()?.staged?.stages;
       const finished = !!stages && Object.values(stages).every(stage => stage.status === 'done');
       toast(finished
-        ? pick('前回の解析結果を復元しました', 'Restored the previous analysis results')
+        ? pick('前回の解析結果を開きました', 'Opened your previous results')
         : pick('前回の解析の続きから始めます', 'Continuing the previous analysis'));
     } else if (this._analysisRestore?.reason === 'version') {
-      toast(pick('アプリが更新されたので、解析をやり直します。名前やメモは残っています。',
-        'The app was updated, so the analysis runs again. Your names and notes are kept.'));
+      toast(pick('アプリの更新後なので解析し直します。名前とメモは残っています。',
+        'The app was updated, so this is analysed again. Names and notes are kept.'));
     }
   }
 
@@ -5043,7 +5043,7 @@ export class App {
       }
       catch (err) {
         if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
-        alertDialog(t('err.openTitle'), friendly(err.message), { signal });
+        alertDialog(t('err.openTitle'), openFailureText(err.message), { signal });
         return;
       }
       if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
@@ -5240,7 +5240,7 @@ export class App {
       await pending;
     } catch (err) {
       if (signal.aborted || (!opened && stale())) return;
-      alertDialog(t('err.openTitle'), friendly(err && err.message), { signal });
+      alertDialog(t('err.openTitle'), openFailureText(err && err.message), { signal });
     }
   }
 
@@ -5529,10 +5529,8 @@ export class App {
           void this.persistAnalysisSession(['symbols']);
           if (added) {
             toast(pick(
-              model.count + ' 個のクラスから、関数名 ' + added + ' 件とフィールド名 ' +
-                this.fields.fieldCount + ' 件を復元しました。',
-              'Recovered ' + added + ' function names and ' + this.fields.fieldCount +
-                ' field names from ' + model.count + ' classes'));
+              `関数名が ${added.toLocaleString()} 件見つかりました。`,
+              `Found ${added.toLocaleString()} function names.`));
           }
         }
       } catch (error) {
@@ -6169,6 +6167,18 @@ function describeRange(regions) {
 }
 
 /** エンジンやブラウザのエラーを、人が次にどうすればいいか分かる文にする。 */
+/**
+ * What to do after a file did not open. A reason written for people is kept;
+ * a parser's own words go to the console only (REG-OPEN-FAILURE-COPY,
+ * tests/ui/progress-measured.test.mjs).
+ */
+export function openFailureText(message) {
+  const text = friendly(message);
+  if (text !== t('err.unknown') && text !== String(message || '')) return text;
+  if (message) console.error('[hex] open failed', message);
+  return t('err.openText');
+}
+
 function friendly(message) {
   const m = String(message || '');
   if (/capstone\.wasm|WebAssembly|wasm/i.test(m)) return t('err.engineWasm');

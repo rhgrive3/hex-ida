@@ -406,7 +406,7 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
       label = {
         names: choose('名前を確認中', 'Finding names'),
         strings: choose('文字列を確認中', 'Finding strings'),
-        callgraph: choose('呼び出しを確認中', 'Finding calls'),
+        callgraph: choose('呼び出し確認中', 'Finding calls'),
         goals: choose('入口を選択中', 'Picking starting points'),
       }[id] || choose('ファイルを確認中', 'Studying the file');
     }

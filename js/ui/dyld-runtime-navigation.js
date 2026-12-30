@@ -196,9 +196,7 @@ export function installDyldRuntimeNavigation(app) {
         }
       }
       if (!opened) app.goToFileOffset(BigInt(result.fileOffset));
-      const cache = response.cache || {};
-      const extra = cache.uuid ? ` · UUID ${cache.uuid}` : '';
-      toast(`${runtimeLabel(result)}${extra}`);
+      toast(runtimeLabel(result));
     } catch (error) {
       if (disposed || controller.signal.aborted || error?.name === 'AbortError' || app.store.get('file') !== file) return;
       alertDialog(pick('実行時アドレスを開けません', 'Could not open runtime address'), String(error?.message || error));
