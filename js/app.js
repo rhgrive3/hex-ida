@@ -111,24 +111,59 @@ function isRawFile(info) {
   return info?.format === 'Raw binary' && info.raw?.id === 'raw' && !info.slices?.length && !info.truncated;
 }
 
+// REG-RESUME-PARTIAL / REG-LIVE-ARTIFACT: the metadata on the array
+// has the same meaning after a reload and during a same-slice retry.
+/** @param {Array<unknown> & {__hexAutoWasm?:boolean, complete?:boolean, truncated?:boolean}} index */
+function completedStringIndex(index) {
+  return Array.isArray(index) && index.__hexAutoWasm !== false &&
+    index.complete !== false && index.truncated !== true;
+}
+
 // REG-10218: a completed delta would skip the graph provider altogether.
 // A summary can outlive its index. Require proof from the graph stage itself
 // and never let a verified summary hide a loaded manual index.
-function stagedCacheForProgram(cache, program) {
+function stagedCacheForProgram(cache, program, app = null) {
   if (!cache) return cache;
   const graph = cache.stages?.callgraph;
-  if (graph?.completed === true && graph.autoWasm === true &&
-      (!program || program.__hexAutoWasm === true)) return cache;
-  return {
-    ...cache,
-    stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
-    goalCandidatesSummary: [],
-  };
+  const strings = app?.stringIndex;
+  // REG-LIVE-ARTIFACT (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // a live 4-call partial graph disproves a 99-call summary. A partial
+  // string replacement also invalidates goals, independently of the graph.
+  const matchesLiveGraph = !app || !program || (currentIndex(app, program, true) &&
+    (program.callCount == null || program.callCount === graph?.callCount) &&
+    (program.refCount == null || program.refCount === graph?.refCount));
+  const keepGraph = graph?.completed === true && graph.autoWasm === true && matchesLiveGraph &&
+    (!program || (program.__hexAutoWasm === true && !partialCallGraph(program)));
+  const keepStrings = strings == null || (completedStringIndex(strings) &&
+    currentIndex(app, strings) && strings.length === cache.stages?.strings?.count);
+  if (keepGraph && keepStrings) return cache;
+  const stages = { ...cache.stages, goals:{ completed:false } };
+  if (!keepGraph) stages.callgraph = { completed:false };
+  if (!keepStrings) stages.strings = { completed:false };
+  return { ...cache, stages, goalCandidatesSummary:[] };
+}
+
+// REG-LIVE-ARTIFACT: a different decoder or symbol generation can replace
+// an index on the same slice. Check producer stamps when present, preserving
+// compatibility with unstamped restored checkpoints.
+function currentIndex(app, index, graph = false) {
+  if (graph && ((index.gen != null && index.gen !== app.symbols?.gen) ||
+      hasStaleDiscoveryReason(index, app.symbols))) return false;
+  if (index.__hexEpoch == null && index.__hexArtifact == null) return true;
+  const identity = (app.backend?.binaryId ?? '') + '|slice:' + (app.store?.get?.('sliceIndex') ?? -1);
+  const arch = graph ? '|arch:' + (app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown') : '';
+  return index.__hexEpoch === app.backend?.gen && index.__hexArtifact === identity + arch;
+}
+
+function retryableGraphRead(program) {
+  const coverage = program.completeness;
+  return noProgramRegionsRead(program) || (Array.isArray(coverage?.reasons) &&
+    coverage.reasons.some(reason => /(?:^|:)program-scan-(?:failed|cancelled)$/.test(reason)));
 }
 
 function partialCallGraph(program) {
   const graph = program.graphCompleteness;
-  return program.completeness?.complete === false || program.statsComplete === false
+  return retryableGraphRead(program) || program.completeness?.complete === false || program.statsComplete === false
     || graph?.callsComplete === false || graph?.refsComplete === false
     || Boolean(program.callsCapped || program.refsCapped);
 }
@@ -146,8 +181,7 @@ function provenStagedCache(cache, app) {
     names:restored && !!app.symbols?.functionCount,
     // REG-RESUME-PARTIAL (tests/reload-resume.test.mjs): a partial string
     // or capped graph checkpoint cannot back an older "done" stage or its goals.
-    strings:restored && Array.isArray(app.stringIndex) && app.stringIndex.__hexAutoWasm !== false
-      && app.stringIndex.complete !== false && app.stringIndex.truncated !== true,
+    strings:restored && completedStringIndex(app.stringIndex),
     callgraph:restored && !!app.program && !partialCallGraph(app.program),
   };
   if (kept.names && kept.strings && kept.callgraph) return cache;
@@ -1879,7 +1913,7 @@ export class App {
     const primary=this.codeRegion()||regions[0];
     if (this.programKey === key) {
       if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
-          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && this.program.gen === this.symbols.gen && !retryableGraphRead(this.program)
           && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
       const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
       if (scan) {
@@ -2995,7 +3029,7 @@ export class App {
       // graph. detach() clears the live stages on file and slice changes.
       this.v6Workbench?.exportStagedAutoAnalysisCache?.()
         ?? this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis ?? null,
-      this.program,
+      this.program, this,
     );
     const recentBytesCache = new Map();
     const cacheFunctionBytes = (vaBig, bytes) => {
@@ -3358,6 +3392,7 @@ export class App {
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
         const reportStringsProgress = scanProgress(signal, onProgress);
         let strings = (this.stringIndex?.__hexAutoWasm === false
+          || (this.stringIndex && !currentIndex(this, this.stringIndex))
           || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
           ? null
           : (this.stringIndex || null);
@@ -3413,10 +3448,10 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
-        // The installed browser producer returns a retryable placeholder
-        // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
-          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
+        // REG-LIVE-ARTIFACT: one of two regions failed. Keep the partial
+        // observations visible but let the shared producer retry the read.
+        let program = this.program?.__hexAutoWasm === true && !retryableGraphRead(this.program)
+          && currentIndex(this, this.program, true) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.

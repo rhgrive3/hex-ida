@@ -1829,3 +1829,66 @@ test('REG-AUTO-FOREGROUND: name recovery and string windows yield to a selected 
   await selected;
   assert.equal(calls.length, 5);
 });
+
+test('REG-LIVE-ARTIFACT: a replaced partial graph and index invalidate live completions and retry the failed read', async t => {
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const cache = normalizeStagedAutoAnalysis({ version:2, stages:{
+    names:{completed:true}, strings:{completed:true, count:17},
+    callgraph:{completed:true, autoWasm:true, callCount:99}, goals:{completed:true, count:1},
+  }, goalCandidatesSummary:[{vaHex:'0x1000', name:'old', score:80}] });
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => cache;
+  app.stringIndex = Object.assign([], { __hexAutoWasm:true, complete:false, canContinue:true });
+  app.program = { __hexAutoWasm:true, callCount:4, completeness:{
+    complete:false, regionCount:1, expectedRegionCount:2, reasons:['text2:program-scan-failed'] } };
+  let attempts = 0;
+  app.ensureProgram = async options => {
+    assert.equal(options.autoWasm, true);
+    attempts++;
+    return app.program = { __hexAutoWasm:true, callCount:8, completeness:{complete:true} };
+  };
+  const providers = app._buildV6AutoProviders(1, 0);
+  const live = providers.cachedStagedAnalysis;
+  for (const stage of ['callgraph','strings','goals']) assert.equal(live.stages[stage].completed, false, stage);
+  assert.deepEqual(live.goalCandidatesSummary, []);
+  assert.equal((await providers.indexCallGraph()).callCount, 8);
+  assert.equal(attempts, 1);
+  assert.equal((await providers.indexCallGraph()).callCount, 8);
+  assert.equal(attempts, 1);
+  assert.equal(cache.stages.callgraph.callCount, 99);
+  app.stringIndex = Object.assign([], { __hexAutoWasm:false, complete:true });
+  const replaced = app._buildV6AutoProviders(1, 0).cachedStagedAnalysis;
+  assert.equal(replaced.stages.callgraph.completed, false, '8 calls cannot validate 99');
+  assert.equal(replaced.stages.strings.completed, false);
+  app.program.callCount = 99;
+  app.program.__hexEpoch = 1;
+  app.program.__hexArtifact = app.backend.binaryId + '|slice:0|arch:x86_64';
+  assert.equal(app._buildV6AutoProviders(1, 0).cachedStagedAnalysis.stages.callgraph.completed, false);
+  app.program.__hexArtifact = app.backend.binaryId + '|slice:0|arch:arm64';
+  const verified = app._buildV6AutoProviders(1, 0).cachedStagedAnalysis;
+  assert.equal(verified.stages.callgraph.completed, true);
+  assert.equal(verified.stages.goals.completed, false, 'the manual string index still invalidates goals');
+});
+
+test('REG-LIVE-ARTIFACT: the installed producer retries one failed region after publishing the other', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const [text] = app.store.get('regions');
+  app.store.set({regions:[text, {...text, id:'other', vmAddr:0x6000n}]});
+  app.symbols.functionStartsComplete = true;
+  app.recoverRangeAppleMetadata = async () => {};
+  let reads = 0;
+  app.backend.scanProgram = async regionId => {
+    if (regionId === 'other' && ++reads === 1) throw new Error('retry this read');
+    return {regionId, callCount:0, refCount:0};
+  };
+  installSharedAppArtifacts(app);
+  const run = () => app._buildV6AutoProviders(1, 0).indexCallGraph();
+  assert.equal((await run()).partial, true);
+  assert.equal(app.program.completeness.regionCount, 1);
+  assert.ok(app.program.completeness.reasons.includes('other:program-scan-failed'));
+  await run();
+  assert.equal(reads, 2);
+  assert.equal(app.program.completeness.regionCount, 2);
+});

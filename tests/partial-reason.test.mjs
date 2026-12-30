@@ -99,7 +99,7 @@ test('REG-REPORT-PAGES: page limits, cancellation and sparse final pages retain 
         status:offset ? { coverage:null } : reportStatus, page:offset && stop === 'missing' ? {} : { next } };
     } }, {}, null, { signal:controller.signal });
     assert.equal(result.completeness, 'partial', stop);
-    assert.equal(result.value.length, stop === 'cap' ? 5000 : 1000);
+    assert.equal(result.value.length, stop === 'cap' ? 5000 : ['missing', 'bad-next'].includes(stop) ? 500 : 1000, stop);
     assert.deepEqual(result.status, reportStatus);
     for (const [key, expected] of Object.entries(reportStatus)) assert.deepEqual(result[key], expected, stop + ' ' + key);
   }
@@ -134,7 +134,9 @@ test('REG-STRING-PAGES: incomplete page two retains validated metadata and the r
     } }, {}, {}, { signal:controller.signal });
     assert.equal(result.completeness, 'partial', stop);
     assert.deepEqual(result.page, ['end', 'cancel'].includes(stop) ? second : first, stop);
-    assert.deepEqual(result.status, { ...status, matchedCount:2 }, stop);
+    const valid = ['end', 'cancel'].includes(stop);
+    assert.deepEqual(result.status, valid ? { ...status, matchedCount:2 } : status, stop);
+    assert.equal(result.value.length, valid ? 2 : 1, stop);
   }
 });
 
@@ -153,5 +155,53 @@ test('REG-STRING-PAGES: stopping an advancing scan retains its page, finishing c
     assert.deepEqual(result.page, stop ? page : { ...page, total:1 });
     assert.equal(result.status.reason, stop ? 'budget' : null);
     assert.equal(calls, stop ? 1 : 2);
+  }
+});
+
+test('REG-CLAIM-PREFIX: inconsistent totals and AbortError preserve only verified rows, stale snapshots propagate', async () => {
+  for (const mode of ['total', 'abort', 'stale']) {
+    const load = () => loadCanonicalClaims({ async claims(_s, _q, {offset}) {
+      if (!offset) return {value:[{claimId:'one'}], completeness:'complete', status:reportStatus,
+        page:{ offset:0, returned:1, next:1, total:3 }};
+      if (mode !== 'total') throw Object.assign(new Error(mode), {name:mode === 'stale' ? 'AnalysisSnapshotStaleError' : 'AbortError'});
+      return {value:[{claimId:'two'}], completeness:'complete', status:{hasReport:false},
+        page:{ offset:1, returned:1, next:null, total:2 }};
+    } }, {});
+    if (mode === 'stale') { await assert.rejects(load, {name:'AnalysisSnapshotStaleError'}); continue; }
+    const result = await load();
+    assert.equal(result.completeness, 'partial');
+    assert.deepEqual(result.value, [{claimId:'one'}]);
+    assert.deepEqual(result.status, reportStatus);
+  }
+});
+
+test('REG-STRING-PREFIX: reject bad offsets, missing refreshes and thrown cancellation atomically', async () => {
+  for (const mode of ['offset', 'undefined', 'null', 'abort', 'total', 'row', 'count']) {
+    const refresh = ['undefined','null'].includes(mode);
+    const status = {matchedCount:2, reason:'budget', canContinue:true, cursor:{regionIndex:1, byteOffset:0}};
+    const page = {offset:0, limit:200, returned:1, next:refresh ? null : 1, total:refresh ? null : 2};
+    let calls = 0;
+    const result = await loadCanonicalStrings({async strings() {
+      if (++calls === 1) return {value:[{text:'first'}], completeness:'partial', status, page};
+      if (mode === 'undefined') return undefined;
+      if (mode === 'null') return null;
+      if (mode === 'abort') throw Object.assign(new Error('cancelled'), {name:'AbortError'});
+      return {value:[mode === 'row' ? null : {text:'bad'}], completeness:'partial', status:{matchedCount:mode === 'count' || mode === 'offset' ? 42 : 2},
+        page:{...page, offset:mode === 'offset' ? 0 : 1, next:null, total:mode === 'total' ? 3 : 2}};
+    }}, {}, {}, {continueScan:refresh}, {regionIndex:0, byteOffset:0});
+    assert.equal(calls, 2, mode);
+    assert.deepEqual(result.value, [{text:'first'}], mode);
+    assert.deepEqual(result.status, status, mode);
+    assert.deepEqual(result.page, page, mode);
+    assert.equal(result.completeness, 'partial', mode);
+  }
+});
+
+test('REG-STRING-PREFIX: absent or malformed cursors cannot schedule another search', async () => {
+  for (const status of [undefined, {canContinue:true}, {canContinue:true,cursor:{regionIndex:-1}}]) {
+    const result = await loadCanonicalStrings({async strings() {
+      return {value:[], completeness:'partial', status, page:{offset:0,limit:200,returned:0,next:null,total:null}};
+    }}, {});
+    assert.equal(result.status?.canContinue, false);
   }
 });

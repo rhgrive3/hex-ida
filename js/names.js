@@ -16,6 +16,7 @@
  * （内容fingerprint・active slice UUID/archで見分ける）。どこにも送信しません。
  */
 
+import { isPseudocodeVarName } from './decompiler/ida-style-lines.js';
 import { asByteSource } from './binary/source.js';
 import { hashByteSource, sha256TreeByteSource } from './platform/hash.js';
 import {
@@ -1528,7 +1529,7 @@ export class NoteStore {
     }
     if (replaceVars) {
       for (const [k, v] of iterEntries(vars)) {
-        if (v != null && v !== '') this.vars.set(String(k), String(v));
+        if (isPseudocodeVarName(v)) this.vars.set(String(k), v);
       }
     }
     this.structs = Array.isArray(structs) ? structs.slice() : [];
@@ -1627,6 +1628,10 @@ export class NoteStore {
     const kk = key(func) + ':' + k;
     if (!key(func)) return this._saveFailure('INVALID_KEY');
     const clean = cleanName(name);
+    // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+    // reject 'delete' before touching the prior value. Empty edits still
+    // remove legacy aliases, including invalid ones read from local storage.
+    if (clean && !isPseudocodeVarName(clean)) return this._saveFailure('INVALID_VAR_NAME');
     if (clean) this.vars.set(kk, clean);
     else this.vars.delete(kk);
     const meta = this._markLocalDirty('vars', kk, clean || null);
@@ -1786,7 +1791,7 @@ export class NoteStore {
       for (const [k, v] of Object.entries(vars)) {
         if (typeof v !== 'string') continue;
         const clean = cleanName(v);
-        if (!clean) continue;
+        if (!isPseudocodeVarName(clean)) continue;
         this.vars.set(k, clean);
         this._markLocalDirty('vars', k, clean);
         n++;

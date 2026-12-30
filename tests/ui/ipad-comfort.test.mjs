@@ -1014,3 +1014,13 @@ test('REG-RENAME-LEX: the mounted view ignores candidate names inside block comm
     } finally { view.destroy(); }
   } finally { dom.restore(); }
 });
+
+test('REG-LEX-BINDINGS: only local uses change across scopes, selectors, Unicode and spliced comments', async () => {
+  const { codeTextHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+  const untouched = ['v1::item; v1 ::item; obj::v1;', '[p v1:arg]; [p v1];', 'v1é; βv1; v1\u0301;', '// note\\', 'v1; // still a note'];
+  const input = [...untouched, '[p v1:v1]; [p set:v1 v1:v1]; return v1;'];
+  const expected = [...untouched, '[p v1:score]; [p set:score v1:score]; return score;'];
+  assert.deepEqual(applyUserVarNames(input, new Map([['v1','score']])), expected);
+  assert.equal(codeTextHasIdentifier(untouched.join('\n'), 'v1'), false);
+  assert.equal(codeTextHasIdentifier(input.join('\n'), 'v1'), true);
+});

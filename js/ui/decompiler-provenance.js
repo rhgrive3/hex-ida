@@ -2,7 +2,8 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/phase8/render-provenance.js';
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
-import { isPseudocodeVarName } from '../decompiler/wasm-user-overlay.js';
+import { isPseudocodeVarName } from '../decompiler/ida-style-lines.js';
+import { scanLineCodeState, objcSelectorOffsets } from '../decompiler/wasm-user-overlay.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
@@ -882,57 +883,36 @@ export function literalAddressFromRaw(raw) {
 // REG-RENAME-LEX (tests/ui/ipad-comfort.test.mjs): score on line two
 // of a block comment is neither an occurrence nor a clash. Both passes
 // carry the same state. A local v1 never owns p->v1 or data.v1.
-function mapIdentifiers(src, fn, state = { block:false, member:false }) {
-  const s = String(src ?? '');
-  let out = '';
-  let i = 0;
-  let changed = false;
-  while (i < s.length) {
-    if (state.block) {
-      const end = s.indexOf('*/', i);
-      if (end < 0) { out += s.slice(i); break; }
-      out += s.slice(i, end + 2);
-      i = end + 2;
-      state.block = false;
-      continue;
-    }
-    const ch = s[i];
-    if (ch === '"' || ch === '\'') {
-      state.member = false;
-      let j = i + 1;
-      while (j < s.length && s[j] !== ch) j += s[j] === '\\' ? 2 : 1;
-      out += s.slice(i, j + 1);
-      i = j + 1;
-      continue;
-    }
-    if (ch === '/' && s[i + 1] === '/') {
-      const end = s.indexOf('\n', i + 2);
-      if (end < 0) { out += s.slice(i); break; }
-      out += s.slice(i, end + 1);
-      i = end + 1;
-      continue;
-    }
-    if (ch === '/' && s[i + 1] === '*') {
-      state.block = true;
-      out += '/*';
-      i += 2;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
-      let j = i + 1;
-      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
-      const ident = s.slice(i, j);
-      const next = state.member ? null : fn(ident);
-      state.member = false;
-      if (next != null && next !== ident) { out += next; changed = true; } else out += ident;
-      i = j;
-      continue;
-    }
-    if (!/\s/.test(ch)) state.member = ch === '.' || (ch === '>' && s[i - 1] === '-') || (ch === ':' && s[i - 1] === ':');
-    out += ch;
-    i++;
+// REG-LEX-BINDINGS (tests/ui/ipad-comfort.test.mjs): v1::item, v1é and
+// the selector of [p v1:v1] are not local uses. A spliced // comment
+// still hides the next physical line, even in an array of source records.
+function mapIdentifiers(src, fn, state = { block:false, member:false, splice:false }) {
+  const line = String(src ?? '');
+  if (line.includes('\n')) return line.split('\n').map(row => mapIdentifiers(row, fn, state)).join('\n');
+  const spliced = /(?:\\|\?\?\/)\r?$/.test(line);
+  if (state.splice) {
+    state.splice = spliced;
+    return line;
   }
-  return changed ? out : s;
+  const { mask, nextInBlockComment, lineCommentStart } = scanLineCodeState(line, state.block);
+  state.block = nextInBlockComment;
+  state.splice = lineCommentStart >= 0 && spliced;
+  const selectors = line.includes('[') ? objcSelectorOffsets(line, mask) : null;
+  let out = '', start = 0;
+  for (const token of line.matchAll(/([\p{ID_Continue}$]+)|::|->|\S/gu)) {
+    const i = token.index;
+    if (!mask[i]) continue;
+    const word = token[1];
+    if (word && !state.member && !selectors?.has(i) && !/^\s*::/.test(line.slice(i + word.length))) {
+      const next = fn(word);
+      if (next != null && next !== word) {
+        out += line.slice(start, i) + next;
+        start = i + word.length;
+      }
+    }
+    state.member = token[0] === '.' || token[0] === '->' || token[0] === '::';
+  }
+  return start ? out + line.slice(start) : line;
 }
 
 /** True when `name` is a whole identifier in `src` (outside string/char
@@ -957,10 +937,10 @@ export function applyUserVarNames(lines, names) {
   const list = single ? lines.split('\n') : lines;
   if (!Array.isArray(list)) return lines;
   const idents = new Set();
-  const scan = { block:false, member:false };
+  const scan = { block:false, member:false, splice:false };
   for (const line of list) {
     const t = typeof line === 'string' ? line : line?.text;
-    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; }, scan);
+    mapIdentifiers(t, (id) => { idents.add(id); return null; }, scan);
   }
   const apply = new Map();
   for (const [from, to] of names) {
@@ -970,12 +950,12 @@ export function applyUserVarNames(lines, names) {
     apply.set(from, to);
   }
   if (apply.size === 0) return lines;
-  const replace = { block:false, member:false };
+  const replace = { block:false, member:false, splice:false };
   const rename = (id) => apply.get(id) ?? null;
   const out = list.map((line) => {
     if (typeof line === 'string') return mapIdentifiers(line, rename, replace);
+    const next = mapIdentifiers(line?.text, rename, replace);
     if (!line || typeof line !== 'object' || !line.text) return line;
-    const next = mapIdentifiers(line.text, rename, replace);
     return next === line.text ? line : { ...line, text: next };
   });
   return single ? out.join('\n') : out;

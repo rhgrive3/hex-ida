@@ -6,7 +6,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { sanitizeSymbolName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -3150,6 +3150,20 @@ export function createAppAnalysisQueryAdapter(app) {
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence
         ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
       if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
+      // REG-PRIMARY-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+      // nameAt also returns the saved label "return". Passing it separately
+      // as the primary name produces return_1 despite filtered overlay notes.
+      // Keep free-form labels for publish(), and preserve original symbols.
+      let codeName = renamedIMP && objcMethod ? analysisName : selectedName;
+      if (selectedName && !(renamedIMP && objcMethod)) {
+        const alias = names?.get?.(String(address)) ?? names?.get?.(address) ?? app?.notes?.nameOf?.(address);
+        if (selectedName === alias) {
+          codeName = sanitizeSymbolName(alias)
+            ?? sanitizeSymbolName(app?.symbols?.recoveredNames?.get(address))
+            ?? sanitizeSymbolName(app?.symbols?.originalExact?.(address)?.name)
+            ?? ('sub_' + address.toString(16));
+        }
+      }
       let analysisNotes = app?.notes;
       if (renamedIMP && objcMethod) {
         const remaining = new Map(names);
@@ -3170,7 +3184,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
-        name:renamedIMP && objcMethod ? analysisName : selectedName,
+        name:codeName,
         addr:address,
         symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),

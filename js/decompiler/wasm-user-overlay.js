@@ -21,33 +21,13 @@
  */
 
 import { arm64FieldOffset, arm64FieldSize } from '../core/hex-engine-bridge.js';
+import { isCKeyword, isPseudocodeVarName, isReservedIdentifier } from './ida-style-lines.js';
 import { NoteStore } from '../names.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 
 const IDENT_START_RE = /[A-Za-z_$]/;
 const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
 const VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const SYMBOL_PART_RE = /^[A-Za-z_$~][A-Za-z0-9_$<>~]*$/;
-
-const C_KEYWORDS = new Set([
-  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
-  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
-  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
-  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
-  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
-  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
-]);
-
-const DISPLAY_RESERVED = new Set([...C_KEYWORDS, ...(
-  'alignas alignof bool constexpr false nullptr static_assert thread_local true typeof typeof_unqual ' +
-  '_Alignas _Alignof _Atomic _BitInt _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Noreturn _Static_assert _Thread_local ' +
-  'and and_eq asm bitand bitor catch char8_t char16_t char32_t compl concept consteval constinit const_cast ' +
-  'co_await co_return co_yield decltype delete dynamic_cast explicit export friend mutable new noexcept not not_eq ' +
-  'operator or or_eq private protected public reinterpret_cast requires static_cast this throw try typeid typename using virtual wchar_t xor xor_eq'
-).split(/\s+/)]);
-export function isPseudocodeVarName(name) {
-  return typeof name === 'string' && VALID_IDENT_RE.test(name) && !DISPLAY_RESERVED.has(name);
-}
 
 const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
 const SIG_TAIL_RE = /^\s*(?:\{\s*)?(?:\/\/.*|\/\*.*\*\/)?$/;
@@ -111,32 +91,42 @@ function sanitizeIdentifier(raw) {
   return isPseudocodeVarName(trimmed) ? trimmed : null;
 }
 
-const VALID_OBJC_METHOD_RE = /^[-+]\[[A-Za-z_$][A-Za-z0-9_$.]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\s+[A-Za-z_$][A-Za-z0-9_$:]*\]$/;
+const VALID_OBJC_METHOD_RE = /^[-+]\[[A-Za-z_$][A-Za-z0-9_$.]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?[ \t]+(?:[A-Za-z_$][A-Za-z0-9_$]*|(?:[A-Za-z_$][A-Za-z0-9_$]*:)+)\]$/;
+const TEMPLATE_TYPE = /^(?:bool|char|short|int|long|float|double|void|signed|unsigned|wchar_t|char8_t|char16_t|char32_t)$/;
 
-function hasBalancedAngleBrackets(str) {
-  let depth = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    if (str[i] === '<') depth += 1;
-    else if (str[i] === '>') {
-      if (depth === 0) return false;
-      depth -= 1;
-    }
-  }
-  return depth === 0;
-}
-
-// REG-OVERLAY-NOTES (tests/decompiler/wasm-user-overlay.test.mjs):
-// "return" and "bad:name" cannot replace sub_1000. Preserve the actual
-// scope separator in Game::apply and selectors in -[Game setScore:].
+// REG-PRIMARY-ALIAS / REG-OVERLAY-NOTES (tests/decompiler/wasm-user-overlay.test.mjs):
+// balanced brackets alone admit Box<>bad and Game::~return. Parse the
+// supported single-argument template spelling and consume the entire name.
 function sanitizeCxxSymbolName(raw) {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!hasBalancedAngleBrackets(trimmed)) return null;
-  const parts = trimmed.split('::');
-  return parts.every(part => SYMBOL_PART_RE.test(part) && !DISPLAY_RESERVED.has(part)) ? trimmed : null;
+  const name = raw.trim();
+  const identifier = /[A-Za-z_$][A-Za-z0-9_$]*/y;
+  let at = 0;
+  const qualified = depth => {
+    if (depth > 32) return false;
+    do {
+      const destructor = name[at] === '~';
+      if (destructor) at++;
+      identifier.lastIndex = at;
+      const part = identifier.exec(name)?.[0];
+      if (!part) return false;
+      at += part.length;
+      if (isReservedIdentifier(part)) return depth > 0 && !destructor && TEMPLATE_TYPE.test(part) && name[at] === '>';
+      if (destructor) return depth === 0 && at === name.length;
+      if (name[at] === '<') {
+        at++;
+        if (!qualified(depth + 1) || name[at] !== '>') return false;
+        at++;
+      }
+      if (!name.startsWith('::', at)) return true;
+      at += 2;
+    } while (at < name.length);
+    return false;
+  };
+  return qualified(0) && at === name.length ? name : null;
 }
 
-function sanitizeSymbolName(raw) {
+export function sanitizeSymbolName(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (/[\r\n\u2028\u2029]/.test(trimmed)) return null;
@@ -169,6 +159,21 @@ function sanitizeCommentText(raw) {
   // REG-OVERLAY-NOTES: // input\ would splice the following call into
   // the note before C tokenization. Keep the text and terminate it visibly.
   return /(?:\\|\?\?\/)$/.test(singleLine) ? singleLine + ' .' : singleLine || null;
+}
+
+// REG-NATIVE-NOTE-LIMIT (tests/decompiler/decompile-engine-field.test.mjs):
+// 190 x's followed by a backslash grow to 193 bytes after normalization.
+// encodeInto never splits a code point. A cut can expose a new splice too.
+function nativeComment(raw) {
+  const text = sanitizeCommentText(raw);
+  if (!text || text.length < 64) return text;
+  const encoder = new TextEncoder();
+  const buffer = new Uint8Array(191);
+  const { read } = encoder.encodeInto(text, buffer);
+  if (read === text.length) return text;
+  const prefix = text.slice(0, read).trimEnd();
+  if (!/(?:\\|\?\?\/)$/.test(prefix)) return prefix;
+  return text.slice(0, encoder.encodeInto(text, buffer.subarray(0, 189)).read).trimEnd() + ' .';
 }
 
 function normalizeStructTypeName(typeStr) {
@@ -314,7 +319,7 @@ export function nativeOverlayOptions(options, addr) {
     return new Map([...all,...specific]);
   };
   const wire={
-    names:addressed(notes.names,sanitizeSymbolName),comments:addressed(notes.comments,sanitizeCommentText),
+    names:addressed(notes.names,sanitizeSymbolName),comments:addressed(notes.comments,nativeComment),
     structs:notes.structs,
     types:scoped(notes.types,sanitizeTypeString),vars:scoped(notes.vars,sanitizeIdentifier),
   };
@@ -590,7 +595,7 @@ export function displayCachedFunctionName(result, addr, notes, knownName = null)
   const meta = result.lines?.[i];
   if (result.lines && (result.lines.length !== rows.length || (meta?.text ?? meta) !== row)) return result;
   if (!expected.has(sig[3]) && meta?.kind !== 'sig') return result;
-  let canReplace = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(sig[3]) && !DISPLAY_RESERVED.has(alias) && /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(alias);
+  let canReplace = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(sig[3]) && !isReservedIdentifier(alias) && /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(alias);
   // A cached DTO can lack call or local binding identities. If a declaration
   // rename could strand a call, shadow a name, or change a function pointer,
   // show the alias on the signature without rewriting executable tokens.
@@ -632,7 +637,7 @@ export function displayAliases(opts, model) {
   const identifiers = new Map();
   const owners = new Map();
   const remember = (id, addr, alias) => {
-    if (!id || !/^[a-zA-Z_$][\w$]*$/.test(id) || C_KEYWORDS.has(id)) return;
+    if (!id || !/^[a-zA-Z_$][\w$]*$/.test(id) || isCKeyword(id)) return;
     // REG-DISPLAY-RENAME (decompile-engine-field): A, B, A sharing
     // _compute must stay ambiguous even when the first owner repeats.
     if (owners.has(id) && owners.get(id) !== addr) {
@@ -801,7 +806,7 @@ function collectCodeIdentifiers(rawLines, selectorsByLine = null) {
         let j = i + 1;
         while (j < line.length && mask[j] === 1 && IDENT_CHAR_RE.test(line[j])) j += 1;
         const tok = line.slice(i, j);
-        if (!C_KEYWORDS.has(tok) && !selectors?.has(i) && !isMemberAccessPrefix(line, i)) {
+        if (!isCKeyword(tok) && !selectors?.has(i) && !isMemberAccessPrefix(line, i)) {
           idents.add(tok);
         }
         i = j;
@@ -879,7 +884,7 @@ function parseParamEntry(paramStr) {
   const typePart = m[1].trim();
   const namePart = m[2];
   const arrSuffix = m[3] || '';
-  if (C_KEYWORDS.has(namePart)) {
+  if (isCKeyword(namePart)) {
     return { raw: trimmed, type: trimmed, name: null };
   }
   if (!typePart) return { raw: trimmed, type: '', name: namePart };
@@ -959,7 +964,7 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
   const mm = multiRe.exec(body);
   if (mm) {
     const baseWordM = mm[1].trim().split(/\s+/)[0];
-    const allowedBaseM = !C_KEYWORDS.has(baseWordM)
+    const allowedBaseM = !isCKeyword(baseWordM)
       || ['const', 'volatile', 'static', 'register', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool'].includes(baseWordM);
     const items = allowedBaseM ? splitTopLevelCommas(mm[2]) : [];
     if (items.length > 1) {
@@ -1038,7 +1043,7 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
     const ptrStars = ptrStarsSpaced || ptrStarsTight;
     const baseWord = baseType.trim().split(/\s+/)[0];
     if (
-      C_KEYWORDS.has(baseWord)
+      isCKeyword(baseWord)
       && !['const', 'volatile', 'static', 'register', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool'].includes(baseWord)
     ) {
       return line;
@@ -1193,7 +1198,7 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
     const m = localPtrDeclRe.exec(rawLines[i]);
     if (m) {
       const firstWord = m[1].trim().split(/[\s*]+/)[0];
-      if (C_KEYWORDS.has(firstWord) && !DECL_START_KWS.has(firstWord)) continue;
+      if (isCKeyword(firstWord) && !DECL_START_KWS.has(firstWord)) continue;
       record(m[1], m[2]);
     }
   }
@@ -1393,7 +1398,7 @@ function makeCastAliasTracker(sigIdx, varTypeMap) {
     if (line.includes('#') && /^\s*#\s*(?:if|ifdef|ifndef|define|undef)\b/.test(initialScan.codeOnly)) return false;
     if (i < sigIdx) {
       const alias = /^\s*typedef\s+(\S.*?(?:\s|\*))([A-Za-z_$][A-Za-z0-9_$]*)\s*;\s*$/.exec(initialScan.codeOnly);
-      if (alias && CAST_TYPE_INNER_RE.test(alias[1].trim()) && !C_KEYWORDS.has(alias[2])) castAliases.add(alias[2]);
+      if (alias && CAST_TYPE_INNER_RE.test(alias[1].trim()) && !isCKeyword(alias[2])) castAliases.add(alias[2]);
       return true;
     }
     if (!castAliases.size) return false;
@@ -1638,7 +1643,7 @@ function parseObjcSelectorAndArgs(s) {
 // #10212 (wasm-user-overlay, decompile-engine-field): in [self self:_cmd]
 // only the receiver and argument denote variables. Record exact offsets on
 // the original line, before any substitutions change token lengths.
-function objcSelectorOffsets(line, mask) {
+export function objcSelectorOffsets(line, mask) {
   const opens = [];
   const offsets = new Set();
   for (let i = 0; i < line.length; ++i) {

@@ -1190,3 +1190,14 @@ test('REG-OVERLAY-NOTES: a trailing line splice in a note must leave the followi
     assert.equal(out.pseudocode.split('\n')[4], '    sub_2000(a1, a2, 0xa1);');
   }
 });
+
+test('REG-PRIMARY-ALIAS: validate every qualified and selector component in both overlays', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const alias of ['Box<>bad', 'Box<return>', 'Game::~return', '-[Game setScore::]', '-[Game a:2bad:]', 'Game::Box<int>::get', 'Game::~Game', '-[Game setScore:forPlayer:]']) {
+    const notes = { names:new Map([[0x1000n, alias]]) };
+    const valid = ['Game::Box<int>::get', 'Game::~Game', '-[Game setScore:forPlayer:]'].includes(alias);
+    const out = applyWasmUserOverlay(makeSampleWasmResult(), { addr:0x1000n, notes });
+    assert.equal(out.pseudocode.includes('sub_1000('), !valid, alias);
+    assert.equal(nativeOverlayOptions({ autoWasm:true, notes }, 0x1000n).notes.names.has(0x1000n), valid, alias);
+  }
+});

@@ -1107,3 +1107,26 @@ test('[T3-08] an unreferenced mapped string opens its exact address, including z
     assert.equal(paths.length, 1);
   }
 });
+
+test('REG-CLAIM-PREFIX: a complete report over the display limit needs a known count and no rerun', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    doc.documentElement.setAttribute('lang', 'en');
+    const root = doc.createElement('div'), host = doc.createElement('main');
+    root.id = 'app';
+    host.id = 'ui-route-host';
+    root.append(host);
+    doc.body.append(root);
+    const snapshot = createAnalysisSnapshot({binaryId:'large-report', analysisEpoch:1});
+    const findings = Array.from({length:5001}, (_, i) => ({claimId:'row-' + i, title:'Match ' + i, verdict:'confirmed'}));
+    const app = {store:{get:key => key === 'fileInfo' ? {name:'fixture'} : null},
+      autoReport:{report:{findings}}, analysisQueries:{snapshot:async () => snapshot}};
+    const router = { onRoute() {}, navigate() {} };
+    wrapHardenedRoutes(app, {router});
+    const view = router.onRoute({ route:{id:'results'}, params:{} });
+    try {
+      await waitFor(() => host.querySelector('.ui-result-count'), 'no findings');
+      assert.equal(host.textContent.includes('Showing 5,000 of 5,001'), true);
+      assert.equal(/Total: Unknown|Run again/.test(host.textContent), false);
+    } finally { view.dispose(); }
+  });
+});

@@ -1802,3 +1802,68 @@ test('REG-OVERLAY-NOTES: automatic and manual display agree on a reserved parame
     }
   }
 });
+
+test('REG-NATIVE-NOTE-LIMIT: a normalized UTF-8 note cannot abort automatic ARM64 decompilation', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const notes = new NoteStore('native-boundary', [], { memoryOnly:true });
+  for (const raw of ['x'.repeat(191), 'x'.repeat(190) + '\\', '漢'.repeat(63) + 'x\\',
+    '漢'.repeat(64), 'x'.repeat(188) + '??/', 'x'.repeat(190) + '\\\r\nmore']) {
+    notes.setComment(opts.addr, raw, { save:false });
+    const result = decompile(model, { ...opts, notes, autoWasm:true });
+    assert.equal(result.engine, 'wasm');
+    assert.match(result.pseudocode, /return a1 \+ 1;/);
+    const packed = nativeOverlayOptions({ autoWasm:true, notes }, opts.addr).notes.comments.get(opts.addr);
+    assert.ok(Buffer.byteLength(packed) <= 191);
+    assert.doesNotMatch(packed, /(?:\\|\?\?\/)\s*$|\uFFFD/);
+    assert.ok(packed.startsWith(raw.slice(0, 60)));
+    if (raw === 'x'.repeat(191)) assert.equal(packed, raw);
+    assert.equal(notes.comment(opts.addr), raw);
+  }
+});
+
+test('REG-PRIMARY-ALIAS: a saved display alias cannot reach the native primary name', async () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, #1', word:0x11000400 }, { mn:'ret', word:0xd65f03c0 },
+  ]);
+  for (const alias of ['return', 'Box<>bad', 'Game::~return', '-[Game setScore::]', 'score']) {
+    const notes = new NoteStore('primary-name', [], { memoryOnly:true });
+    notes.setName(opts.addr, alias, { save:false });
+    const adapter = createAppAnalysisQueryAdapter({
+      notes, symbols:{ nameAt:() => notes.nameOf(opts.addr), originalExact:() => ({name:opts.name}) },
+      async analyzeFunction() { return { model, startAddress:opts.addr, completeness:{complete:true} }; },
+    });
+    for (const autoWasm of [true, false]) {
+      const result = (await adapter.decompile(null, opts.addr, { autoWasm })).value;
+      assert.match(result.pseudocode, alias === 'score' ? / score\(/ : / sub_10000\(/, result.pseudocode);
+      assert.equal(notes.nameOf(opts.addr), alias);
+    }
+  }
+});
+
+test('REG-VAR-ALIAS: storage, import, editor and native packing share the 63-byte variable rule', async () => {
+  const { isPseudocodeVarName } = await import('../../js/ui/decompiler-provenance.js');
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  const notes = new NoteStore('var-validation', [], { memoryOnly:true });
+  const key = '65536:a1', ok = 'v'.repeat(63);
+  for (const bad of ['delete', 'v'.repeat(64), '3bad', 'a b']) {
+    notes.vars.set(key, 'previous');
+    assert.equal(notes.setVarName(65536n, 'a1', bad, { save:false }), false);
+    assert.equal(notes.vars.get(key), 'previous');
+    assert.equal(isPseudocodeVarName(bad), false);
+    notes.fromJSON(JSON.stringify({vars:{[key]:bad}}));
+    assert.equal(notes.vars.get(key), 'previous');
+    notes.replaceAll({vars:{[key]:bad}}, {save:false});
+    assert.equal(notes.vars.has(key), false);
+    notes.vars.set(key, bad);
+    assert.equal(nativeOverlayOptions({autoWasm:true, notes}, 65536n).notes.vars.size, 0);
+    assert.equal(notes.setVarName(65536n, 'a1', ok, { save:false }), true);
+    assert.equal(notes.vars.get(key), ok);
+    assert.equal(nativeOverlayOptions({autoWasm:true, notes}, 65536n).notes.vars.get(key), ok);
+    notes.vars.set(key, bad);
+    assert.equal(notes.setVarName(65536n, 'a1', '', { save:false }), true);
+    assert.equal(notes.vars.has(key), false);
+  }
+});

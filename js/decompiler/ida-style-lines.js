@@ -98,3 +98,35 @@ export function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects
     text,
   };
 }
+
+// Shared spelling rules for pseudocode lines and persisted edits.
+const C_KEYWORDS = new Set([
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
+  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
+  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
+  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
+  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
+  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
+]);
+
+const DISPLAY_RESERVED = new Set([...C_KEYWORDS, ...(
+  'alignas alignof bool constexpr false nullptr static_assert thread_local true typeof typeof_unqual ' +
+  '_Alignas _Alignof _Atomic _BitInt _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Noreturn _Static_assert _Thread_local ' +
+  'and and_eq asm bitand bitor catch char8_t char16_t char32_t compl concept consteval constinit const_cast ' +
+  'co_await co_return co_yield decltype delete dynamic_cast explicit export friend mutable new noexcept not not_eq ' +
+  'operator or or_eq private protected public reinterpret_cast requires static_cast this throw try typeid typename using virtual wchar_t xor xor_eq'
+).split(/\s+/)]);
+export function isCKeyword(name) {
+  return C_KEYWORDS.has(name);
+}
+
+export function isReservedIdentifier(name) {
+  return DISPLAY_RESERVED.has(name);
+}
+
+// REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs): 'delete'
+// and 64 ASCII bytes cannot be used as aliases. The native 64-byte field
+// includes a NUL. This grammar is ASCII, so code units equal UTF-8 bytes.
+export function isPseudocodeVarName(name) {
+  return typeof name === 'string' && name.length <= 63 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) && !DISPLAY_RESERVED.has(name);
+}
