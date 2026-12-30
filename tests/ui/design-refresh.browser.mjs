@@ -1155,6 +1155,9 @@ if (!pw) {
             const graph = page.locator('.ui-graph-host .graphwrap');
             await graph.locator('.g-line').first().waitFor();
             await afterPaint();
+            // REG-UI-FLOW-OPEN-READABLE: text of 10px or more on open.
+            assert.ok(parseInt(await graph.locator('.graph-tools button').nth(1).innerText(), 10) >= 80);
+            await graph.getByRole('button', { name: '全体を画面に収める' }).click();
             assert.ok(await graph.evaluate(n => {
               const bounds = n.getBoundingClientRect();
               const bottom = n.querySelector('.graph-tools').getBoundingClientRect().top;
@@ -1166,26 +1169,29 @@ if (!pw) {
             }));
           } finally { await page.setViewportSize({ width: 320, height: 667 }); }
         });
-        await check('REG-UI-FLOW-READ: open fitted, then read the entry block at full size', async () => {
+        await check('REG-UI-FLOW-READ: open on the entry block at full size, then show the whole graph', async () => {
           await go('/function/' + damage + '/flow');
           const graph = page.locator('.ui-graph-host .graphwrap');
           await graph.locator('.g-line').first().waitFor();
           await afterPaint();
           const pct = graph.locator('.graph-tools button').nth(1);
+          const whole = graph.getByRole('button', { name: '全体を画面に収める' });
+          const entryVisible = () => graph.evaluate(n => {
+            const first = n.querySelector('.g-line').getBoundingClientRect();
+            const bounds = n.getBoundingClientRect();
+            return first.left >= bounds.left && first.top >= bounds.top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
+          });
+          // The frame test before this one left the function on 全体.
+          await graph.getByRole('button', { name: '先頭ブロックを等倍で読む' }).click();
+          assert.equal(await pct.innerText(), '100%');
+          assert.ok(await entryVisible());
+          await whole.click();
           const fitted = await pct.innerText();
           assert.ok(parseInt(fitted, 10) > 0 && parseInt(fitted, 10) < 100, fitted);
           assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
           await pct.click();
           assert.equal(await pct.innerText(), '100%');
-          assert.ok(await graph.evaluate(n => {
-            const first = n.querySelector('.g-line').getBoundingClientRect();
-            return first.top >= n.getBoundingClientRect().top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
-          }));
-          await graph.getByRole('button', { name: '全体を画面に収める' }).click();
-          assert.equal(await pct.innerText(), fitted);
-          assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
-          await pct.click();
-          assert.equal(await pct.innerText(), '100%');
+          assert.ok(await entryVisible());
         });
         await check('REG-UI-FLOW-SWIPE: a continuous drag on a block reaches the last instruction', async () => {
           const graph = page.locator('.ui-graph-host .graphwrap');

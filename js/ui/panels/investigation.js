@@ -717,6 +717,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     candidates = [listed, ...candidates.filter(candidate => candidate !== listed)];
   }
   let leadEntry = null;
+  const ranks = new Map();
   const entries = candidates.map(candidate => {
     // REG-ANSWER-LABEL (tests/ui/investigation-candidate-presentation.test.mjs):
     // a name-only lead may now be the direct answer. Use its resolved
@@ -726,6 +727,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const group = matches ? 'main' : candidateGroup(candidate, explicitLabel);
     const rank = groups.main.length + 1;
     const leads = isLead(candidate);
+    if (group === 'main' && address != null && !ranks.has(address.toString())) ranks.set(address.toString(), rank);
     const tag = matches ? verdictLabel(answer.verdict)
       : candidate.structuralOnly ? pick('構造候補', 'Structural lead')
       : group !== 'main' ? pick('未確認', 'Unverified') : '';
@@ -868,7 +870,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   }
   if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
-    return;
+    return ranks;
   }
   const field = el('div', 'field');
   const input = el('input');
@@ -890,6 +892,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   });
   field.append(input);
   host.append(field, results);
+  return ranks;
 }
 
 // #9993: a continuation belongs to this sheet and binary, even after an await.
@@ -997,7 +1000,8 @@ export function showCandidates(app, goal, previousCount = null) {
       reason.code === 'countdown' || (reason.code === 'state-key' && reason.detail?.writes)) ? supportedCandidates[0] : null;
     const shown = measured && navigableAddress(pin.top?.addr) !== navigableAddress(measured.addr)
       ? { kind:'function', verdict:pin.verdict, top:{ ...measured, kind:'function' } } : pin;
-    recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
+    const recordEvidence = (ranks = null) => recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin, ranks });
+    recordEvidence();
     const findCandidateByAddr = (targetAddr) => {
       const target = navigableAddress(targetAddr);
       return target == null ? null : functionCandidates.find((c) => navigableAddress(c.addr) === target) || null;
@@ -1166,7 +1170,7 @@ export function showCandidates(app, goal, previousCount = null) {
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
-    appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
+    const ranks = appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
       lead:jumpAddress != null ? {
         address:jumpAddress, at:leadInstruction, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
@@ -1176,6 +1180,8 @@ export function showCandidates(app, goal, previousCount = null) {
         && shown.kind !== 'field' && top.kind !== 'field'
         ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,
     });
+    // REG-EVIDENCE-RANK (tests/ui/evidence-rank.test.mjs): the evidence tab called row #1 "rank #3".
+    recordEvidence(ranks);
     // How the scan was sampled qualifies the list; it is not the answer to lead with.
     appendLeadSampling(host, result);
   }).catch((error) => {

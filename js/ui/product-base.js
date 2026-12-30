@@ -86,7 +86,7 @@ import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { workspaceInferredName, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { workspaceInferredName, inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -318,6 +318,12 @@ function addressText(value) {
     try { return addrHex(big); } catch { recordFallback('product-base:catch_L283'); }
   }
   return String(value || '—');
+}
+
+/** sub_10044CE34 already is the address; say what the engine read there instead. */
+function callSubtitle(app, addr) {
+  const inferred = isUnnamed(functionName(app, addr)) ? inferredNameAt(app, addr) : null;
+  return inferred ? inferredText(inferred.name) : addressText(addr);
 }
 
 function functionName(app, addr) {
@@ -6099,7 +6105,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (target == null) continue;
           list.append(listRow({
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
-            subtitle: addressText(target),
+            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
@@ -6128,7 +6134,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (target == null) continue;
           list.append(listRow({
             title: functionName(app, target),
-            subtitle: addressText(target),
+            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
           }));

@@ -2809,7 +2809,7 @@ async function renderClassicCalls(app, addr) {
     h, card:() => ({ root:h(), body:h() }), uiButton:h, loadingState:h, listRow:h,
     callGraph:program => { rendered.push(program); return { nodes:[], edges:[] }; },
     findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
-    safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+    safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
     graphViewKey:() => 'calls', renderGraph:h, graphLegend:h,
   });
   await render();
