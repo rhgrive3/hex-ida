@@ -76,7 +76,7 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
       };
       requestAnimationFrame(watch);
       try { await app.openFile(new File([await sample.arrayBuffer()], 'demo.dylib')); } finally { app.backend.open = open; }
-      await wait(1900);
+      await wait(2400);
       done = true;
       return { ...out, bad, gone: getComputedStyle(cover).visibility, landing: document.documentElement.classList.contains('is-landing') };
     });

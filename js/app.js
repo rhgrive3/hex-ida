@@ -1150,7 +1150,7 @@ export class App {
   holdOpening(ready) {
     const root = typeof document !== 'undefined' ? document.documentElement : null;
     if (!root?.classList || this.dom?.loading?.dataset?.kind !== 'open') return;
-    const HOLD = 1500;
+    const HOLD = 2000;
     clearInterval(this._openHoldTimer);
     const started = Date.now(); // clock-ok: limits how long the opening screen may cover the workbench (UI only)
     const epoch = this.backend?.gen;
