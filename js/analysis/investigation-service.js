@@ -21,6 +21,7 @@ import { collectInvestigationRtti } from './investigation-rtti.js';
 import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
+import { evidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
@@ -28,6 +29,8 @@ import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
 const THRESHOLD_LEAD_LIMIT = 2;
+// The list that a question ranks and cites. `context.strings` is the index itself.
+const evidenceRows = context => context.evidenceStrings ?? context.strings;
 const FORM_LEAD_LIMIT = 8; // shown in the overview; a question lists all of them
 function manualStateChecks(operationCode, { program, symbols }, candidates) {
   const validated = prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes:32768n,allowExact:true});
@@ -723,7 +726,7 @@ export class InvestigationService {
    * the automatic path never falls back (AUTO_WASM_REQUIRED).
    */
   async #stateEvidence(context, options, kind, input, automatic = false) {
-    const { symbols, strings } = context;
+    const { symbols } = context, strings = evidenceRows(context);
     if (!/^arm64(?:e)?$/i.test(input?.architecture ?? '') || !input.codeBytes || input.textVa == null || !symbols?.functionCount) return null;
     const regions = storeValue(this.app, 'regions');
     // Not `input`: a code-only and a full projection hold the same code.
@@ -1368,6 +1371,11 @@ export class InvestigationService {
     const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
       await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
     abortIfNeeded(options.signal);
+    const usedStrings = await evidenceStrings({ rows:strings, program, automatic:options.autoWasm === true,
+      arm64:/^arm64(?:e)?$/i.test(analysisArchitecture(this.app) ?? ''),
+      read:typeof backend?.readAt === 'function'
+        ? (address, length) => requestWithSignal(backend.readAt(address, length, false), options.signal) : null,
+      check:() => abortIfNeeded(options.signal) });
     if (epoch !== this.#syncEpoch() || sliceIndex !== strictInteger(storeValue(this.app, 'sliceIndex'), -1)) {
       throw Object.assign(new Error('investigation-analysis-binding-changed'), { code:'ANALYSIS_SNAPSHOT_STALE', stale:true });
     }
@@ -1383,6 +1391,7 @@ export class InvestigationService {
       snapshot,
       snapshotId:snapshot.snapshotId,
       strings,
+      evidenceStrings:usedStrings,
       program:binding.program,
       shapes:binding.shapes,
       cryptoScan,
@@ -1481,7 +1490,7 @@ export class InvestigationService {
       ? (engine = await import('./auto-query.js')).queryIndices(context) : context;
     const input = {
       goal,
-      strings:context.strings,
+      strings:evidenceRows(context),
       program,
       symbols,
       region:context.region,
@@ -1570,10 +1579,10 @@ export class InvestigationService {
         shapes:context.shapes,
         program,
         symbols,
-        strings:context.strings,
+        strings:evidenceRows(context),
         region:context.region,
         map:null,
-        textAt:stringLookup(context.strings || []),
+        textAt:stringLookup(evidenceRows(context) || []),
         signal:options.signal || null,
         analyze:analyzer,
         scanAccess:this.#globalAccessScanner(options.signal || null, automatic),
@@ -1610,7 +1619,7 @@ export class InvestigationService {
         abortIfNeeded(options.signal);
         if (undecided(candidate) && (semanticCandidates.length || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates,
-            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, context) }) }));
+            ...(automatic && { stringsByFunc:engine.stringsByFunction(program, { program:context.program, strings:evidenceRows(context) }) }) }));
           candidate = pickWithFunction(beats, fn, field, candidate);
         }
         if (automatic) candidate = preferSavedValue(candidate, pinGoal, semanticCandidates, { stateKeys, countdowns }, symbols);
@@ -1743,7 +1752,7 @@ export class InvestigationService {
     let report;
     try {
       report = await autoAnalyze({
-        strings:context.strings,
+        strings:evidenceRows(context),
         program,
         symbols,
         region:context.region,

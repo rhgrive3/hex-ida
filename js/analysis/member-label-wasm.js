@@ -185,7 +185,7 @@ export class MemberLabelIndex extends StateKeyScan {
     const passes = new Rows(PASS), rootIds = new Map(), { indexOf, forms } = this;
     this.starts.forEach((start, i) => indexOf.set(start, i));
     const textVa = Number(this.textVa), literals = new Map(), objects = new Map(), arguments_ = [];
-    for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
+    for (const s of this.strings || []) if (s?.addr != null && !s.oneOf && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
     const pointers = new Map();
     let lastWriter = -1;
     const all = this.all = Array.from(this.starts, (_, i) => i);

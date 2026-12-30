@@ -492,6 +492,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_evidence_strings_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_field_access_verifier_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

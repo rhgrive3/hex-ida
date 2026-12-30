@@ -1457,6 +1457,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/evidence-strings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/expr-magic-division-evicted.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
