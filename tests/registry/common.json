@@ -1296,7 +1296,17 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/evidence-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/overview-facts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/search-icon.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

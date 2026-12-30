@@ -579,11 +579,20 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         if (strings.length) {
           const used = card(text('使っている文字列', 'Strings used'));
           used.root.classList.add('ui-related', 'ui-related-strings');
-          for (const item of strings.slice(0, most)) used.body.append(listRow({
+          const stringRow = item => listRow({
             title:visibleStringText(clipAround(item.text, 80)).text, subtitle:addressText(item.site), mono:true,
             onClick:() => router.navigate(`/code/${item.site.toString()}`),
-          }));
-          if (strings.length > most) used.body.append(h('p', 'ui-hint', text(`ほかに ${strings.length - most} 件`, `${strings.length - most} more`)));
+          });
+          used.body.append(...strings.slice(0, most).map(stringRow));
+          if (strings.length > most) {
+            const rest = strings.length - most;
+            const more = uiButton(text(`あと${rest}件`, `Show ${rest} more`), { cls:'ui-secondary-action ui-more-strings', onClick:() => {
+              const rows = strings.slice(most).map(stringRow);
+              more.replaceWith(...rows);
+              rows[0]?.focus?.({ preventScroll:true });
+            } });
+            used.body.append(more);
+          }
           grid.append(used.root);
         }
         for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
@@ -601,6 +610,17 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
           }
           grid.append(related.root);
         }
+      }
+      // REG-OVERVIEW-BLANK (tests/ui/overview-facts.test.mjs): sub_100004A54
+      // uses no text and has no recorded call, and a wide window was blank.
+      if (!grid.querySelector('.ui-related')) {
+        const none = card(text('文字列と呼び出し', 'Strings and calls'));
+        none.root.classList.add('ui-related', 'ui-related-none');
+        none.body.append(
+          h('p', 'ui-hint', text('索引には、この関数が使う文字列も、呼び出し元と呼び出し先もありません。', 'The index has no strings, callers or callees for this function.')),
+          uiButton(text('疑似Cで読む', 'Read pseudo-C'), { cls:'ui-secondary-action', onClick:() => router.navigate(functionTabPath(address, 'pseudocode')) }),
+        );
+        grid.append(none.root);
       }
       content.replaceChildren(grid);
     } catch (error) {

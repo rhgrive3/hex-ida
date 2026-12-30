@@ -211,7 +211,7 @@ export function createPinpointEvidenceStore() {
     },
     list() {
       syncSource();
-      return Array.from(entries.values()).sort((a, b) => a.rank - b.rank);
+      return Array.from(entries.values()).sort((a, b) => (a.rank ?? Infinity) === (b.rank ?? Infinity) ? 0 : (a.rank ?? Infinity) - (b.rank ?? Infinity));
     },
     clear() {
       entries.clear();
@@ -228,7 +228,7 @@ export function createPinpointEvidenceStore() {
         sliceIndex:entry.sliceIndex ?? source?.sliceIndex ?? null,
         goalId: entry.goalId != null ? String(entry.goalId) : null,
         query: String(entry.query ?? ''),
-        rank: Number.isFinite(Number(entry.rank)) && Number(entry.rank) >= 1 ? Math.trunc(Number(entry.rank)) : (entries.size + 1),
+        rank: entry.rank === null ? null : Number.isFinite(Number(entry.rank)) && Number(entry.rank) >= 1 ? Math.trunc(Number(entry.rank)) : (entries.size + 1),
         score: Number.isFinite(Number(entry.score)) ? Number(entry.score) : 0,
         epoch: Number.isSafeInteger(entry.epoch) ? entry.epoch : source?.generation ?? null,
         reasons: Array.isArray(entry.reasons) ? entry.reasons.map(normalizeReason).filter(Boolean) : [],
@@ -248,6 +248,7 @@ export function recordPinpointEvidence(store, {
   candidates = [],
   pinpointResult = null,
   maxEntries = 20,
+  ranks = null,
 } = {}) {
   if (!store || typeof store.clear !== 'function' || typeof store.record !== 'function') return [];
   store.clear();
@@ -287,7 +288,8 @@ export function recordPinpointEvidence(store, {
       address: addr,
       goalId,
       query: queryText,
-      rank: recorded.length + 1,
+      // REG-EVIDENCE-RANK: the place in the list on screen, or none for a row without a number.
+      rank: ranks ? ranks.get(addr.toString()) ?? null : recorded.length + 1,
       score,
       epoch, binaryId, sliceIndex,
       reasons: extractCandidateReasons(candidate),
