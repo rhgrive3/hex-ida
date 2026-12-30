@@ -114,11 +114,16 @@
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell="address"] { grid-area: 2 / name; font-size: 11px; line-height: 14px; }
 /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): a function without a
    name is called after its address already. The guess takes the second line and
-   the room of the size, so that it can be read at 320px. */
+   the room of the size and of 「疑似C」, so that it can be read at 320px. */
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred [data-cell="name"] { display: contents; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred :is(.ui-fn-symbol, .ui-inferred-name, .ui-row-memo) { grid-area: 1 / name; margin: 0; padding: 0 0 0 8px; max-width: 100%; line-height: 18px; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred .ui-fn-symbol { justify-self: start; }
-.app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred :is(.ui-inferred-name, .ui-row-memo) { grid-area: 2 / name / 3 / span 2; font-size: 11px; line-height: 14px; }
+.app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred :is(.ui-inferred-name, .ui-row-memo) { grid-area: 2 / name; font-size: 11px; line-height: 14px; }
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns~="size"] .ui-index-row.has-inferred :is(.ui-inferred-name, .ui-row-memo) { grid-column-end: span 2; }
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns~="size"][data-columns~="pseudocode"] .ui-index-row.has-inferred :is(.ui-inferred-name, .ui-row-memo) { grid-column-end: span 3; }
+/* 28 letters need 220px, name and size have 204px at 320px: 「疑似C」 goes up to
+   the first line, and its 44px box still covers both. */
+.app .ui-screen[data-screen="explorer"][data-stacked][data-columns~="size"][data-columns~="pseudocode"] .ui-index-row.has-inferred button.ui-row-pseudocode.ui-row-pseudocode { align-items: flex-start; padding-top: 7px; z-index: 1; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred:has(.ui-row-memo) .ui-inferred-name { display: none; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred [data-cell="size"] { display: none; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row.has-inferred [data-cell="address"] { grid-area: 1 / size; line-height: 18px; padding: 0 0 0 6px; text-align: right; }
