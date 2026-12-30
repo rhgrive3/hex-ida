@@ -803,7 +803,36 @@ static void test_proven_gp_contract() {
     CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, &kVa, 1u, &out, nullptr, 0u, &missing, known, 1u) == HEX_OK);
     CHECK(missing == 0u);
     CHECK(!out.proven_gp_returns_x0);
+    CHECK(!out.proven_gp_contract);
+  }
+  // Positive: pure void function (passthrough X0 on one path, void-clobber on another -> 9u)
+  {
+    constexpr uint64_t kImport = kVa + 0x1000ull;
+    const std::vector<uint32_t> code = {
+        0xb40000a0u,  // cbz x0, +20 (idx 5)
+        0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+        0x94000000u | (static_cast<uint32_t>((kImport - (kVa + 8u)) >> 2u) & 0x3ffffffu),
+        0xa8c17bfdu,  // ldp x29, x30, [sp], #16
+        ret,
+        ret,
+    };
+    const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+    hex::Arena arena;
+    arena.init_fixed(mem.get(), 16u << 20);
+    const Arm64CodeRegion reg{kVa, code.data(), static_cast<uint32_t>(code.size())};
+    const Arm64KnownCallee known[] = {{kImport, 1ULL, 0ULL}};  // void imp(void*)
+    Arm64CalleeReads out{};
+    uint32_t missing = 0u;
+    CHECK(analyze_arm64_callee_reads(arena, &reg, 1u, &kVa, 1u, &out, nullptr, 0u, &missing, known, 1u) == HEX_OK);
+    CHECK(missing == 0u);
+    CHECK(!out.proven_gp_returns_x0);
     CHECK(out.proven_gp_contract && out.proven_gp_argc == 1u);
+  }
+  // Negative (W12-2B): proven_vec_ret must never be set when proven_gp_returns_x0 is true
+  {
+    // fadd s0, s0, s1; mov x0, #1; ret
+    const auto r_both = prove({0x1e212800u, 0xd2800020u, ret});
+    CHECK(r_both.proven_gp_contract && r_both.proven_gp_returns_x0 && r_both.proven_vec_ret == 0u);
   }
   // Positive & Negative: Display-only pure leaf X8 sret contract (W11-4A + W11-4B guards)
   {

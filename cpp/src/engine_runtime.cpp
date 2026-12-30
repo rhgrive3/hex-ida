@@ -1170,7 +1170,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           bool ok = true;
           for (uint32_t a = 0u; a < proto.arg_count; ++a) {
             const auto& ad = proto.args[a];
-            if (!ad.type_name || !ad.type_name[0]) { ok = false; break; }
+            if (!ad.type_name || !ad.type_name[0] ||
+                ad.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
             const hex::StringView tn(ad.type_name);
             if (tn == "double" || tn == "float") {
               if (fp_i >= 8u) { ok = false; break; }

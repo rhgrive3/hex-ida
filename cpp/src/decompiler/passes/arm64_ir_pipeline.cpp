@@ -826,6 +826,45 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
           retry_with(one_drop);
         }
       }
+      // When pgc_count exceeds kMaxPerTargetRetries, isolate a single failing
+      // contract via binary split so unaffected sibling contracts survive.
+      if (v2_st == HEX_ERR_UNSUPPORTED && pgc_count > kMaxPerTargetRetries) {
+        uint32_t lo = 0u, hi = reads_count;
+        uint32_t best_lo = 0u, best_hi = 0u;
+        bool have_best = false;
+        uint32_t steps = 0u;
+        auto try_drop_range = [&](uint32_t rlo, uint32_t rhi) -> bool {
+          reset_attempt();
+          auto* sub = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
+          if (!sub) return false;
+          for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+            sub[ri] = reads[ri];
+            if (ri >= rlo && ri < rhi) clear_pgc(sub[ri]);
+          }
+          retry_with(sub);
+          ++steps;
+          return v2_st != HEX_ERR_UNSUPPORTED;
+        };
+        while (lo + 1u < hi && steps < 14u) {
+          const uint32_t mid = lo + (hi - lo) / 2u;
+          if (try_drop_range(lo, mid)) {
+            have_best = true;
+            best_lo = lo;
+            best_hi = mid;
+            hi = mid;
+          } else if (try_drop_range(mid, hi)) {
+            have_best = true;
+            best_lo = mid;
+            best_hi = hi;
+            lo = mid;
+          } else {
+            break;
+          }
+        }
+        if (v2_st == HEX_ERR_UNSUPPORTED && have_best) {
+          try_drop_range(best_lo, best_hi);
+        }
+      }
       // Finally fall back to clearing all proven_gp_contract proofs.
       if (v2_st == HEX_ERR_UNSUPPORTED && pgc_count > 0u) {
         reset_attempt();
@@ -1065,6 +1104,8 @@ bool resolve_known_library_call_proto(
         fixed("__exit", RET_VOID, PK_INT),
         fixed("_exit", RET_VOID, PK_INT),
         fixed("___cxa_throw", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("___stack_chk_fail", RET_VOID),
+        fixed("_connectx", RET_INT, PK_INT, PK_PTR, PK_UINT, PK_UINT, PK_PTR, PK_UINT, PK_PTR, PK_PTR),
         fixed("___cxa_bad_typeid", RET_VOID),
         fixed("__ZNSt9bad_allocC1Ev", RET_VOID, PK_PTR),
         fixed("__ZNSt13runtime_errorC2EPKc", RET_VOID, PK_PTR, PK_PTR),
