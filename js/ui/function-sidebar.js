@@ -67,6 +67,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   let mounted = false;
   let scrollTop = 0;
   let suspendedView = null;
+  /** Where this module last left the list, and whether the reader moved it since. */
+  let placedTop = 0;
+  let readerMoved = false;
+  const placed = () => { placedTop = list?.root.scrollTop ?? 0; };
 
   const setLabels = () => {
     root.setAttribute('aria-label', text('関数一覧', 'Functions'));
@@ -142,6 +146,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     const index = rows.findIndex((item) => BigInt(item.addr) === current);
     // The row the reader just pressed is already in view: do not move the list.
     if (index >= 0) list.scrollToIndex(index);
+    // The function just opened is the one to hold from here on.
+    placed();
+    readerMoved = false;
   };
 
   const showFoot = (total, hidden, partial) => {
@@ -166,25 +173,43 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     }
   };
 
-  /** The address and offset to hold still: the open function when it is in
-   * view, otherwise the first visible row. Null at the untouched top. */
+  /** The address and offset to hold still while the list grows: the first
+   * visible row once the reader has scrolled, before that the open function.
+   * Null at the untouched top without one. */
   const visibleAnchor = () => {
-    if (!list || !rows.length || !list.root.scrollTop) return null;
+    if (!list || !rows.length) return null;
+    const scrolled = list.root.scrollTop;
+    if (Math.abs(scrolled - placedTop) > 1) { readerMoved = scrolled > 0; placedTop = scrolled; }
     const height = list.root.clientHeight;
-    const shown = [...list.window.querySelectorAll('[data-virtual-index]')].map((node) => {
-      const index = Number(node.dataset.virtualIndex);
-      return { index, top: node.getBoundingClientRect().top - list.root.getBoundingClientRect().top };
-    }).filter(({ index, top }) => rows[index] && top > -list.rowHeight && top < height);
-    if (!shown.length) return null;
-    const row = shown.find(({ index }) => BigInt(rows[index].addr) === current) || shown[0];
-    return { addr: BigInt(rows[row.index].addr), top: row.top };
+    const top = list.root.getBoundingClientRect().top;
+    const shown = [...list.window.querySelectorAll('[data-virtual-index]')].map((node) => ({
+      index: Number(node.dataset.virtualIndex), top: node.getBoundingClientRect().top - top,
+    })).filter((row) => rows[row.index] && row.top > -list.rowHeight && row.top < height);
+    // REG-SIDEBAR-GROW (workbench-columns.browser): 54 named functions became
+    // all 10,461 two seconds after opening. The list stood at its top, so
+    // nothing was held, and the marked function left the view. It stays where
+    // it is; only a list without it in view keeps its top (REG-DEVICE-LANDING).
+    const row = (!readerMoved && shown.find(({ index }) => BigInt(rows[index].addr) === current)) || (scrolled ? shown[0] : null);
+    return row ? { addr: BigInt(rows[row.index].addr), top: row.top } : null;
+  };
+  /** The row of an address, or the one that follows it. */
+  const indexOf = (addr) => {
+    // A filter ranks the rows; without one they are in address order.
+    if (search.value.trim()) {
+      const index = rows.findIndex((item) => BigInt(item.addr) === addr);
+      return index < 0 ? rows.findIndex((item) => BigInt(item.addr) > addr) : index;
+    }
+    let low = 0;
+    let high = rows.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (BigInt(rows[middle].addr) < addr) low = middle + 1; else high = middle;
+    }
+    return low < rows.length ? low : -1;
   };
   const restoreAnchor = ({ addr, top }) => {
-    // Rows are in address order for an empty filter; a filter ranks them.
-    let index = rows.findIndex((item) => BigInt(item.addr) === addr);
-    if (index < 0) index = rows.findIndex((item) => BigInt(item.addr) > addr);
-    if (index < 0) return;
-    list.placeRow(index, top);
+    const index = indexOf(addr);
+    if (index >= 0) list.placeRow(index, top);
   };
 
   async function refresh() {
@@ -208,6 +233,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       const saved = sameQuery ? suspendedView : null;
       const anchor = sameQuery ? visibleAnchor() ?? saved?.anchor : null;
       suspendedView = null;
+      if (!sameQuery) readerMoved = false;
+      // The window is rebuilt by position: a focused row would hand its focus
+      // to whatever function now stands at its number, and Enter would open that.
+      const focused = sameQuery && list?.window.contains?.(document.activeElement)
+        ? document.activeElement?.closest?.('[data-address]')?.dataset.address : null;
       rows = found || [];
       body.dataset.query = search.value;
       // REG-10194-NAMES (workbench-columns): the same long selector can
@@ -239,8 +269,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         if (anchor) restoreAnchor(anchor);
         else if (restored) { list.root.scrollTop = scrollTop; list.render(); }
         scrollTop = 0;
+        placed();
         current = null;
         markCurrent({ reveal: !anchor && !restored });
+        if (focused) (list.window.querySelector(`[data-address="${focused}"]`) ?? list.root).focus({ preventScroll: true });
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
     } catch (error) {
@@ -385,7 +417,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       // the first list and the first field there for keyboard and scripts.
       if (visible && !mounted) {
         mount(root);
-        if (list) { list.root.scrollTop = scrollTop; list.render(); }
+        if (list) { list.root.scrollTop = scrollTop; list.render(); placed(); }
       } else if (!visible && mounted) {
         scrollTop = list?.root.scrollTop ?? scrollTop;
         releaseRows();
@@ -410,6 +442,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       landing = null;
       suspendedView = null;
       scrollTop = 0;
+      readerMoved = false;
       search.value = '';
       showLibraries = app.uiResume?.explorerHideLibrary === false;
       delete body.dataset.query;
