@@ -49,6 +49,11 @@ test('REG-CANDIDATE-SITE: a listed candidate opens at the instruction its reason
   assert.equal(at(['name-match']), null);
   assert.equal(at(undefined), null);
   assert.equal(candidateInstruction(null), null);
+  // The same candidate shown as the answer: Patch must not offer the first line.
+  const answer = { kind:'function', addr:HP, reasons:[{ code:'state-key', detail:{ site:WRITE, writes:true } }] };
+  assert.deepEqual(answerInstruction(answer, HP, { ownerStart }), { address:WRITE, argument:1, recorded:true });
+  // Evidence of the answer itself still comes first.
+  assert.equal(answerInstruction({ ...answer, evidence:[form(HP + 0x10n)] }, HP, { ownerStart }).address, HP + 0x10n);
 });
 
 test('a call that stores the value leads on to the calculation before it', async () => {

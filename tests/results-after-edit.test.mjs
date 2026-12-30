@@ -103,6 +103,9 @@ test('claims from before an edit are given only on request, and never as complet
   assert.deepEqual([earlier.value.length, earlier.completeness, earlier.status.hasReport, earlier.status.beforeEdit], [1, 'partial', false, true]);
   assert.equal(earlier.value[0].originSnapshotId, 'snap-1');
   assert.equal((await claims({ beforeEdit:true, claimId:'other' })).value.length, 0);
+  assert.equal((await claims({ beforeEdit:true, verdict:['likely'] })).value.length, 1);
+  const confirmed = await claims({ beforeEdit:true, verdict:['confirmed'] });
+  assert.deepEqual([confirmed.value.length, confirmed.page.total], [0, 0]);
 });
 
 test('REG-METADATA-PATCH: a new analysis binds the class models read after the patch', async () => {

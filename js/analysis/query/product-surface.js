@@ -623,6 +623,8 @@ export function createProductSurfaceQueries(app) {
           let rows = claimRows(earlier, { snapshotId:earlier.snapshotId ?? null }).rows;
           const wanted = claimIdFilter(query.claimId);
           if (wanted != null) rows = rows.filter((row) => row.claimId === wanted);
+          const accepted = verdictFilter(query.verdict);
+          if (accepted) rows = rows.filter((row) => accepted.has(row.verdict));
           const { offset, limit } = pageOf(page);
           const value = rows.slice(offset, offset + limit);
           return queryEnvelope(snapshot, value, 'partial', { hasReport:false, beforeEdit:true, reason:'claim-report-before-edit', producer:'canonical-claim-adapter/v1' },
