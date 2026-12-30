@@ -950,39 +950,88 @@ class MachoDisplayImports {
   // A CBZ into the second setup, a different slot, an unmodeled write or
   // an indirect edge must not inherit the first send's declaration.
   static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc, uint32_t gp_required = UINT32_MAX) {
-    constexpr uint32_t max_words = 256;
+    constexpr uint32_t max_words = 8192;
     if (c.count > max_words || argc < 2 || argc > 5) return 0;
     uint64_t pages[31]{}, slots[31]{}, common = 0;
     uint32_t args = 0;
-    bool entry[max_words]{};
+    uint64_t entry[max_words / 64]{};
+    auto mark_entry = [&](uint32_t idx) { entry[idx >> 6] |= uint64_t(1) << (idx & 63); };
+    auto is_entry = [&](uint32_t idx) { return (entry[idx >> 6] & (uint64_t(1) << (idx & 63))) != 0; };
     const uint32_t required = gp_required == UINT32_MAX ? (1u << (argc - 2)) - 1u : gp_required;
+
+    // Pass 1: validate every instruction and mark all internal branch targets.
+    // Fail closed on undecoded instructions, indirect branches, or unexpected
+    // branches to the target address.
     for (uint32_t i = 0; i < c.count; ++i) {
       const auto pc = c.base + 4 * i;
       const auto w = c.words[i];
       DecInsn d{};
       if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
-      if (entry[i]) {
-        for (auto& p : pages) p = 0;
-        for (auto& sl : slots) sl = 0;
-        args = 0;
-      }
-      if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ) {
-        if (d.target_idx <= i || d.target_idx >= c.count) return 0;
-        entry[d.target_idx] = true;
+      if (d.kind == DEC_BR || d.kind == DEC_BLR) return 0;
+      if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
+        if (d.kind == DEC_BL && d.target_idx != kInvalidTargetIdx) return 0;
+        if (d.target_idx == kInvalidTargetIdx &&
+            (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
+        if (d.kind == DEC_B_TAIL && d.target_idx < c.count) {
+          mark_entry(d.target_idx);
+        }
         continue;
       }
-      if (d.kind == DEC_RET) return i + 1 == c.count && d.rn == 30 ? common : 0;
+      if (d.kind == DEC_B || d.kind == DEC_B_COND ||
+          d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+          d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+        if (d.target_addr == target) return 0;
+        if (d.target_idx >= c.count) return 0;
+        mark_entry(d.target_idx);
+        continue;
+      }
+      if (d.kind == DEC_RET && d.rn != 30) return 0;
+    }
+
+    auto clear_all = [&]() {
+      for (auto& p : pages) p = 0;
+      for (auto& sl : slots) sl = 0;
+      args = 0;
+    };
+    auto clear_reg = [&](uint32_t r) {
+      if (r >= 31) return;
+      pages[r] = 0;
+      slots[r] = 0;
+      if (r >= 2 && r <= 4) args &= ~(1u << (r - 2));
+    };
+
+    // Pass 2: track classref pages/slots and GP argument setup conservatively.
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto pc = c.base + 4 * i;
+      const auto w = c.words[i];
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
+      if (is_entry(i)) clear_all();
+      if (d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+          d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+        continue;
+      }
+      if (d.kind == DEC_B) {
+        clear_all();
+        continue;
+      }
+      if (d.kind == DEC_RET) {
+        if (i + 1 == c.count) return common;
+        clear_all();
+        continue;
+      }
+      if (d.kind == DEC_TRAP) {
+        clear_all();
+        continue;
+      }
       if (d.kind == DEC_BL || d.kind == DEC_B_TAIL) {
-        if (d.target_idx != kInvalidTargetIdx || (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
         if (d.target_addr == target) {
           if (!slots[0] || (common && slots[0] != common) || (args & required) != required) return 0;
           common = slots[0];
         }
         if (d.kind == DEC_B_TAIL) {
           if (i + 1 == c.count) return common;
-          for (auto& p : pages) p = 0;
-          for (auto& sl : slots) sl = 0;
-          args = 0;
+          clear_all();
           continue;
         }
         for (uint32_t r = 0; r < 19; ++r) { pages[r] = 0; slots[r] = 0; }
@@ -991,17 +1040,27 @@ class MachoDisplayImports {
         args = 0;
         continue;
       }
-      if (d.kind == DEC_STP && d.rn == 31) continue;
-      if (d.kind == DEC_LDP && d.rn == 31) {
-        for (auto& p : pages) p = 0;
-        for (auto& sl : slots) sl = 0;
-        args = 0;
+      if (d.kind == DEC_STP) {
+        if (d.rn < 31 && ((w >> 23) & 3u) != 2u) clear_reg(d.rn);
         continue;
       }
-      // REG-OBJC-ARRAY-CLASS (sdk_class_methods): SUB SP,SP,#80 and
-      // ADD SP,SP,#80 change no GP argument or saved page register.
+      if (d.kind == DEC_LDP) {
+        if (d.rn == 31) {
+          clear_all();
+        } else {
+          clear_reg(d.rd);
+          clear_reg(d.rm);
+          if (((w >> 23) & 3u) != 2u) clear_reg(d.rn);
+        }
+        continue;
+      }
+      if (d.kind == DEC_MEM_STORE) {
+        if (d.rn < 31) clear_reg(d.rn);
+        continue;
+      }
+      // SUB SP,SP,#imm and ADD SP,SP,#imm change no GP argument or saved page register.
       if ((w & 0xbf8003ffu) == 0x910003ffu) continue;
-      if (d.rd >= 31) return 0;
+      if (d.rd >= 31) continue;
       uint64_t page = 0;
       uint64_t slot = 0;
       if (d.rd >= 2 && d.rd <= 4) args &= ~(1u << (d.rd - 2));
@@ -1009,6 +1068,7 @@ class MachoDisplayImports {
         if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return 0;
         page = d.target_addr;
       } else if ((w & 0xffc00000u) == 0xf9400000u) {
+        if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
         if (d.rn < 31 && pages[d.rn]) {
           const auto delta = uint64_t((w >> 10) & 4095) * 8;
           if (pages[d.rn] > UINT64_MAX - delta) return 0;
@@ -1020,13 +1080,15 @@ class MachoDisplayImports {
           page = pages[d.rm];
           slot = slots[d.rm];
         }
-      } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN) {
+      } else if (d.kind == DEC_MOVZ || d.kind == DEC_MOVN || d.kind == DEC_MOVK ||
+                 d.kind == DEC_ADD_IMM || d.kind == DEC_SUB_IMM ||
+                 d.kind == DEC_MEM_LOAD) {
         if (d.rd >= 2 && d.rd <= 4) args |= 1u << (d.rd - 2);
-      } else if (d.kind != DEC_ADD_IMM && d.kind != DEC_FP_FROM_SP) return 0;
+      }
       pages[d.rd] = page;
       slots[d.rd] = slot;
     }
-    return 0;
+    return common;
   }
 
   // REG-OBJC-SDK-INSTANCE: class_receiver already checked the complete
@@ -1184,7 +1246,9 @@ class MachoDisplayImports {
     if (!p.ready()) return false;
     const auto cls = local(obj+32), metaclass = local(meta+32);
     if (!record(ro_, cls, 72) || !record(ro_, metaclass, 72) || !p.ready()) return false;
-    if (u32(p.at(cls)) != 0x80 || u32(p.at(metaclass)) != 0x81) return false;
+    const uint32_t cf = u32(p.at(cls)), mf = u32(p.at(metaclass));
+    constexpr uint32_t kSafeRoFlags = 0x194u;
+    if ((cf & ~kSafeRoFlags) != 0 || mf != (cf | 1u)) return false;
     const auto name = local(cls+24), list = local(metaclass+32);
     if (!contains(classNames_, name, 1) || name != local(metaclass+24) ||
         (list & 3) || !contains(methodLists_, list, 20)) return false;
@@ -1258,7 +1322,7 @@ class MachoDisplayImports {
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
     if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
-        c.count > factory_words || count > max_targets || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
+        c.count > 8192 || count > max_targets || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
     const uint32_t off = uint32_t(class_va_ - class_segment_);
     const uint32_t skip = off % info.page_size;
     const auto code = 4 * c.count;
@@ -1466,9 +1530,9 @@ class MachoDisplayImports {
       const bool nullary = local_sections() && rows[i].strong_objc && sel.find(':') == StringView::npos;
       if (!any_sel && !nullary) continue;
       const uint32_t argc = sel_argc ? sel_argc : 2u;
-      const auto general = count <= batch ? class_receiver(c, rows[i].target, argc, sel_argc ? gp_mask : 0u) : 0;
+      const auto general = (count <= batch || any_sel) ? class_receiver(c, rows[i].target, argc, sel_argc ? gp_mask : 0u) : 0;
       auto slot = general;
-      if (!slot && any_sel && rows[i].strong_objc) slot = adjacent_factory(c, rows[i].target, sel_argc >= 3);
+      if (!slot && any_sel && rows[i].strong_objc && c.count <= factory_words) slot = adjacent_factory(c, rows[i].target, sel_argc >= 3);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
       if (extra && !length) {
         extra[0] = {uint32_t(c.base - image_), code};

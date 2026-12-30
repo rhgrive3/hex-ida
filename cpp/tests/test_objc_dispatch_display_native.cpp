@@ -293,7 +293,7 @@ void sdk_class_methods() {
             if (typed) assert(c.find("_dictionary((void*)*(uint64_t*)unk_100008108)") != std::string::npos);
             return;
           }
-          if (is("")) {
+          if (is("") || is("wrong-base")) {
             assert(typed && !(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
             const auto* call = "_dictionary((void*)*(uint64_t*)unk_100008108)";
             const auto first = c.find(call);
