@@ -42,6 +42,9 @@ struct Node {
   uint8_t v0_ret_bits = 0u;  // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   uint16_t vec_arg_widths = 0u;  // 8 x 2-bit: 0=none, 1=32-bit, 2=64-bit, 3=128-bit
   bool uses_incoming_flags = false;
+  bool has_calls = false;
+  bool x8_stored_to = false;
+  bool x8_bad_use = false;
 };
 
 struct Edge {
@@ -281,6 +284,9 @@ struct BodyWalk {
   int32_t stack_hi = 0;
   bool abi_stack = false;
   bool uses_incoming_flags = false;
+  bool has_calls = false;
+  bool x8_stored_to = false;
+  bool x8_bad_use = false;
   bool failed = false;
 
   uint32_t find(uint64_t pc, bool add) {
@@ -927,6 +933,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
       if (d.kind == DEC_BL) {
+        bw.has_calls = true;
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
           if (k->noreturn) break;
           continue;
@@ -994,6 +1001,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       if (is_indirect_call(d) || d.kind == DEC_SVC) {
+        bw.has_calls = true;
         // Do not assume that the callee clobbers X0-X17. Darwin TLV
         // accessors and __chkstk_darwin preserve the argument registers, and
         // the caller goes on reading its own arguments from them.
@@ -1022,6 +1030,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
+          bw.has_calls = true;
           bw.apply_known_callee(s, *k);
           if (k->noreturn) {
             bw.leaders[l].returns = true;
@@ -1038,6 +1047,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.uses_incoming_flags = true;
       }
       const Arm64RegEffects eff = arm64_reg_effects(w, d);
+      if ((eff.reads & gp(8u)) != 0u && (s.written & gp(8u)) == 0u) {
+        const bool is_gp_store = ((w >> 26u) & 1u) == 0u;
+        const bool pure_x8_store_base =
+            (d.kind == DEC_MEM_STORE || d.kind == DEC_STP) &&
+            d.rn == 8u && d.addr_mode != ADDR_REG_OFFSET &&
+            (eff.writes & gp(8u)) == 0u &&
+            (!is_gp_store || (d.rd != 8u && (d.kind != DEC_STP || d.rm != 8u)));
+        if (pure_x8_store_base) bw.x8_stored_to = true;
+        else bw.x8_bad_use = true;
+      }
       step(bw, s, w, d);
       if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
       if ((eff.writes & 1ULL) != 0u) s.x0_state = 2u;
@@ -1071,6 +1090,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   result->v0_ret_bits = bw.exit_v0_bits;
   result->vec_arg_widths = bw.vec_arg_widths;
   result->uses_incoming_flags = bw.uses_incoming_flags;
+  result->has_calls = bw.has_calls;
+  result->x8_stored_to = bw.x8_stored_to;
+  result->x8_bad_use = bw.x8_bad_use;
   return true;
 }
 
@@ -1320,6 +1342,18 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
       e.may_write = vec(rd);
       return e;
     default:
+      // ARMv8-A Advanced SIMD FP by-element FMUL/FMULX (opcode 1001) and
+      // FMLA/FMLS (opcode 0001/0101), single/double precision (bit 23 == 1).
+      if ((w & 0x9F80F400u) == 0x0F809000u) {
+        e.reads = vec(rn) | vec(rm);
+        e.writes = vec(rd);
+        return e;
+      }
+      if ((w & 0xBF80B400u) == 0x0F801000u) {
+        e.reads = vec(rn) | vec(rm) | vec(rd);
+        e.writes = vec(rd);
+        return e;
+      }
       // Structure loads/stores, table lookups, by-element forms and anything
       // added later: every register that an encoding field can name, as the
       // first of a list of four where lists exist. Halfword by-element forms
@@ -1428,6 +1462,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     next.v0_ret_bits |= cur.v0_ret_bits;
     next.vec_arg_widths = merge_vec_widths(next.vec_arg_widths, cur.vec_arg_widths);
     next.uses_incoming_flags = next.uses_incoming_flags || cur.uses_incoming_flags;
+    next.has_calls = next.has_calls || cur.has_calls;
+    next.x8_stored_to = next.x8_stored_to || cur.x8_stored_to;
+    next.x8_bad_use = next.x8_bad_use || cur.x8_bad_use;
     if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
     next.abi_stack = next.abi_stack || cur.abi_stack;
     if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
@@ -1435,7 +1472,10 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack &&
         next.x0_ret == cur.x0_ret && next.v0_ret == cur.v0_ret && next.v0_ret_bits == cur.v0_ret_bits &&
         next.vec_arg_widths == cur.vec_arg_widths &&
-        next.uses_incoming_flags == cur.uses_incoming_flags) continue;
+        next.uses_incoming_flags == cur.uses_incoming_flags &&
+        next.has_calls == cur.has_calls &&
+        next.x8_stored_to == cur.x8_stored_to &&
+        next.x8_bad_use == cur.x8_bad_use) continue;
     cur.reads = next.reads;
     cur.written = next.written;
     cur.clobbers = next.clobbers;
@@ -1447,6 +1487,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     cur.v0_ret_bits = next.v0_ret_bits;
     cur.vec_arg_widths = next.vec_arg_widths;
     cur.uses_incoming_flags = next.uses_incoming_flags;
+    cur.has_calls = next.has_calls;
+    cur.x8_stored_to = next.x8_stored_to;
+    cur.x8_bad_use = next.x8_bad_use;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
   }
@@ -1522,6 +1565,23 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       if (v0_scalar_ret && (vec_mask != 0u || f.x0_ret != 2u)) {
         out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;
       }
+      for (uint8_t k = 0u; k < vec_argc; ++k) {
+        const uint8_t code = static_cast<uint8_t>((f.vec_arg_widths >> (k * 2u)) & 3u);
+        out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;
+      }
+    } else if (!out[i].stack && !f.has_calls && !f.uses_incoming_flags &&
+               f.clobbers == 0u && f.sp_exit == 0 && !out[i].never_reads_gp(8u) &&
+               f.x8_stored_to && !f.x8_bad_use && f.x0_ret == 1u &&
+               contiguous_gp && contiguous_vec) {
+      uint8_t argc = 0u;
+      for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
+      uint8_t vec_argc = 0u;
+      for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
+      out[i].proven_sret_x8 = true;
+      out[i].proven_gp_argc = argc;
+      out[i].proven_gp_returns_x0 = false;
+      out[i].proven_vec_argc = vec_argc;
+      out[i].proven_vec_ret = 0u;
       for (uint8_t k = 0u; k < vec_argc; ++k) {
         const uint8_t code = static_cast<uint8_t>((f.vec_arg_widths >> (k * 2u)) & 3u);
         out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;

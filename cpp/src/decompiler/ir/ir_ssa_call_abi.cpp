@@ -3221,8 +3221,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               }
             }
             for (uint32_t b = 0u; fn.terms && b < fn.num_blocks && !ret_used; ++b) {
-              if ((!fn.cfg.reachable_mask || fn.cfg.reachable_mask[b]) && fn.terms[b].val == i)
-                ret_used = true;
+              if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+              if (fn.terms[b].val != i) continue;
+              if (fn.terms[b].op == TERM_RET && fn.ret_is_fp) continue;
+              ret_used = true;
             }
           }
           // Guard (REG-ARM64-GP-CONTRACT): if the proven contract does not
@@ -3276,10 +3278,112 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             }
             s.proven_gp_contract = true;
           }
+        } else if (ins.op == OP_CALL && r->proven_sret_x8 && r->proven_gp_argc <= 8u &&
+                   r->proven_vec_argc <= 8u &&
+                   static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 15u) {
+          const SsaCallRegSnapshot* snap =
+              scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+          const bool inframe_x8 =
+              snap && scratch.sp_table.has_offset(snap->gp[8]) && scratch.sp_table.has_offset(snap->sp) &&
+              scratch.sp_table.offset_of(snap->gp[8]) >= scratch.sp_table.offset_of(snap->sp) &&
+              scratch.sp_table.offset_of(snap->gp[8]) < 0;
+          if (snap && (inframe_x8 || reads_indirect_result(fn, scratch, *snap, i))) {
+            bool ret_used = false;
+            uint32_t v0_clobber_id = kNoVal;
+            for (uint32_t ci = i + 1u; ci < fn.num_insts; ++ci) {
+              const auto& c = fn.insts[ci];
+              if (c.op != OP_CALL_CLOBBER || c.src0 != i) break;
+              if (!c.dead && c.reg_class == REG_CLASS_VEC && c.imm == 0u) {
+                v0_clobber_id = ci;
+                break;
+              }
+            }
+            for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
+              const auto& u = fn.insts[ui];
+              if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
+              if (u.reg_class == REG_CLASS_MEM) {
+                if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
+                    ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
+                  if (u.src0 == i || (v0_clobber_id != kNoVal && u.src0 == v0_clobber_id)) ret_used = true;
+                  else if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
+                            u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) &&
+                           (u.src1 == i || (v0_clobber_id != kNoVal && u.src1 == v0_clobber_id))) ret_used = true;
+                  else if (u.op == OP_ATOMIC_CAS && u.src2 == i) ret_used = true;
+                }
+                continue;
+              }
+              if (u.op == OP_PHI) {
+                if (fn.phi_args && u.phi_off <= fn.num_phi_args &&
+                    u.phi_cnt <= fn.num_phi_args - u.phi_off) {
+                  for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
+                    const uint32_t pv = fn.phi_args[u.phi_off + j].val;
+                    if (pv == i || (v0_clobber_id != kNoVal && pv == v0_clobber_id)) { ret_used = true; break; }
+                  }
+                }
+              } else {
+                if (u.src0 == i || u.src1 == i || u.src2 == i ||
+                    (v0_clobber_id != kNoVal && (u.src0 == v0_clobber_id || u.src1 == v0_clobber_id || u.src2 == v0_clobber_id))) {
+                  ret_used = true;
+                } else if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
+                           u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+                  for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
+                    const uint32_t av = fn.call_args[u.call_arg_off + j];
+                    if (av == i || (v0_clobber_id != kNoVal && av == v0_clobber_id)) { ret_used = true; break; }
+                  }
+                }
+              }
+            }
+            for (uint32_t b = 0u; fn.terms && b < fn.num_blocks && !ret_used; ++b) {
+              if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+              const uint32_t tv = fn.terms[b].val;
+              if (tv == i) {
+                if (fn.terms[b].op == TERM_RET && fn.ret_is_fp) continue;
+                ret_used = true;
+              } else if (v0_clobber_id != kNoVal && tv == v0_clobber_id) {
+                ret_used = true;
+              }
+            }
+            if (!ret_used) {
+              word.type_name = "uint64_t";
+              word.bits = 64u;
+              word.alignment = word.bytes = 8u;
+              word.is_signed = hex::abi::TriBool::FALSE_VAL;
+              uint32_t total_argc = 0u;
+              for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) contract_args[total_argc++] = word;
+              for (uint8_t v = 0u; v < r->proven_vec_argc; ++v) {
+                hex::abi::TypeDesc vt{};
+                if (r->proven_vec_arg_bits[v] == 32u) {
+                  vt.type_name = "float";
+                  vt.bits = 32u;
+                  vt.alignment = vt.bytes = 4u;
+                } else if (r->proven_vec_arg_bits[v] == 64u) {
+                  vt.type_name = "double";
+                  vt.bits = 64u;
+                  vt.alignment = vt.bytes = 8u;
+                } else {
+                  vt.type_name = "hex_vec128_t";
+                  vt.bits = 128u;
+                  vt.alignment = vt.bytes = 16u;
+                  vt.is_vector = hex::abi::TriBool::TRUE_VAL;
+                }
+                contract_args[total_argc++] = vt;
+              }
+              proto = {};
+              proto.has_args = true;
+              proto.has_return = true;
+              proto.args = total_argc ? contract_args : nullptr;
+              proto.arg_count = total_argc;
+              proto.fixed_param_count = -1;
+              proto.ret.type_name = "void";
+              proto.ret.bits = 0u;
+              proto.ret.alignment = proto.ret.bytes = 0u;
+              s.proven_sret_x8 = true;
+            }
+          }
         }
       }
     }
-    const bool have = (resolved || s.word_accessor || s.proven_gp_contract) && proto.has_args;
+    const bool have = (resolved || s.word_accessor || s.proven_gp_contract || s.proven_sret_x8) && proto.has_args;
     if (!have) {
       // Guard (PR #10016 review thread 4838360598, regression
       // test_ir_decompile_native test_return_only_fp_prototype): `double
@@ -3754,10 +3858,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.has_proto = true;
     s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
-    s.callee_inferred = proto.callee_inferred && !s.word_accessor && !s.proven_gp_contract && !s.proven_leaf;
+    s.callee_inferred = proto.callee_inferred && !s.word_accessor && !s.proven_gp_contract &&
+                        !s.proven_sret_x8 && !s.proven_leaf;
     s.leaf_gp_defined = proto.leaf_gp_defined;
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
+    if (s.proven_sret_x8) {
+      s.abi.ret.kind = hex::decomp::ir::CallReturnKind::SRET_X8;
+      s.abi.uses_x8_sret = true;
+      s.abi.gp_arg_mask |= (1u << 8);
+    }
     s.abi.call_inst_id = i;
     s.is_variadic = proto.variadic;
     if (proto.fixed_param_count >= 0) {

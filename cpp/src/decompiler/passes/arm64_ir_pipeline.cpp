@@ -752,6 +752,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     if (v2_st == HEX_ERR_UNSUPPORTED && reads && reads_count > 0u) {
       auto clear_pgc = [](hex::decompiler::ir::Arm64CalleeReads& r) {
         r.proven_gp_contract = false;
+        r.proven_sret_x8 = false;
         r.proven_gp_argc = 0u;
         r.proven_gp_returns_x0 = false;
         r.proven_vec_argc = 0u;

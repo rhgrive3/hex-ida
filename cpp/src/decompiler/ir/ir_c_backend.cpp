@@ -3624,7 +3624,7 @@ struct LoweringCtx {
           site->abi.uses_x8_sret && site->sret_value_id != kNoVal &&
           site->sret_value_id < inst_count;
       if (((site->abi.uses_x8_sret || site->abi.ret.kind == RetKind::SRET_X8) && !sret_lowered) ||
-          (!ret_handled_by_plan && !(sret_lowered && site->library_proto && display_abi_gaps) &&
+          (!ret_handled_by_plan && !(sret_lowered && (site->library_proto || site->proven_sret_x8) && display_abi_gaps) &&
            (site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate))) {
         if (unhandled_op_count) ++*unhandled_op_count;
       }
@@ -3650,7 +3650,7 @@ struct LoweringCtx {
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       uint32_t bound_pieces = 0u;
       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
-        if (site->library_proto && display_abi_gaps && argc < kMaxCArgBuf) {
+        if ((site->library_proto || site->proven_sret_x8) && display_abi_gaps && argc < kMaxCArgBuf) {
           arg_src[argc] = site->sret_value_id;
           arg_buf[argc++] = build_val_expr(site->sret_value_id, depth + 1u);
         }
@@ -4576,8 +4576,10 @@ struct LoweringCtx {
         // REG-ARM64-GP-CONTRACT: expose verified GP + FP/vector prefix arity
         // and return kind on direct calls/tailcalls without inventing source
         // pointer types.
-        if (!sig && site->proven_gp_contract && !site->partial && !site->abi.partial &&
-            argc == site->arg_count && argc <= 16u) {
+        const bool is_sret_contract = site->proven_sret_x8 && display_abi_gaps;
+        const uint32_t sret_prefix = is_sret_contract ? 1u : 0u;
+        if (!sig && (site->proven_gp_contract || is_sret_contract) && !site->partial && !site->abi.partial &&
+            argc == site->arg_count + sret_prefix && argc <= 16u) {
           static constexpr auto word = CType::u(64u);
           static constexpr auto f32 = CType::f(32u);
           static constexpr auto f64 = CType::f(64u);
@@ -4585,22 +4587,31 @@ struct LoweringCtx {
           auto* param_types = builder->alloc_zero<CType>(argc > 0u ? argc : 1u);
           auto* built_sig = builder->alloc_zero<CFuncSig>(1u);
           if (param_types && built_sig) {
-            for (uint32_t a = 0u; a < argc; ++a) {
+            if (is_sret_contract) {
+              param_types[0] = word;
+              auto*& arg0 = call_e->args[0];
+              if (arg0 && (arg0->type.ptr_depth || arg0->type.kind == CTYPE_PTR)) {
+                arg0 = required_cast(word, arg0, ins.pc, ins.block);
+                if (!arg0) return nullptr;
+              }
+            }
+            for (uint32_t a = 0u; a < site->arg_count; ++a) {
               const auto& ab = site->abi.args[a];
+              const uint32_t ca = a + sret_prefix;
               if (ab.is_fp) {
-                if (ab.bits == 32u) param_types[a] = f32;
-                else if (ab.bits == 64u) param_types[a] = f64;
-                else param_types[a] = v128;
+                if (ab.bits == 32u) param_types[ca] = f32;
+                else if (ab.bits == 64u) param_types[ca] = f64;
+                else param_types[ca] = v128;
               } else {
-                param_types[a] = word;
-                auto*& arg = call_e->args[a];
+                param_types[ca] = word;
+                auto*& arg = call_e->args[ca];
                 if (arg && (arg->type.ptr_depth || arg->type.kind == CTYPE_PTR)) {
                   arg = required_cast(word, arg, ins.pc, ins.block);
                   if (!arg) return nullptr;
                 }
               }
             }
-            CType ret_t = word;
+            CType ret_t = is_sret_contract ? CType::void_t() : word;
             if (site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
               ret_t = CType::void_t();
             } else if (site->abi.ret.is_fp) {
@@ -12562,7 +12573,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       } else if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
-        if (call_site->library_proto && config.display_abi_gaps) {
+        if ((call_site->library_proto || call_site->proven_sret_x8) && config.display_abi_gaps) {
           stmt = builder.make_expr_stmt(call_e, ins.pc, b);
         } else {
           const CType sret_val_ty = resolve_inst_ctype(

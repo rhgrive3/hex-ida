@@ -805,6 +805,38 @@ static void test_proven_gp_contract() {
     CHECK(!out.proven_gp_returns_x0);
     CHECK(!out.proven_gp_contract);
   }
+  // Positive & Negative: Display-only pure leaf X8 sret contract (W11-4A + W11-4B guards)
+  {
+    // 0x10185a004: ldr d0,[x0]; ldr d1,[x1]; fadd.2s v0,v0,v1; str d0,[x8]; ret
+    const auto r1 = prove({0xfd400000u, 0xfd400021u, 0x0e21d400u, 0xfd000100u, ret});
+    CHECK(!r1.proven_gp_contract);
+    CHECK(r1.proven_sret_x8 && r1.proven_gp_argc == 2u && r1.proven_vec_argc == 0u);
+    CHECK(!r1.proven_gp_returns_x0 && r1.proven_vec_ret == 0u);
+
+    // 0x10185a03c: ldr d1,[x0]; fmul.2s v0,v1,v0[0]; str d0,[x8]; ret
+    const auto r2 = prove({0xfd400001u, 0x0f809020u, 0xfd000100u, ret});
+    CHECK(!r2.proven_gp_contract);
+    CHECK(r2.proven_sret_x8 && r2.proven_gp_argc == 1u && r2.proven_vec_argc == 1u);
+    CHECK(!r2.proven_gp_returns_x0 && r2.proven_vec_ret == 0u);
+
+    // Negative (W11-4B): add x0, x0, x8; ret (X8 read as ALU operand, X0 modified)
+    const auto r3 = prove({0x8b080000u, ret});
+    CHECK(!r3.proven_sret_x8);
+
+    // Negative (W11-4B): str x8, [x0]; ret (X8 used as store value, not base!)
+    const auto r4 = prove({0xf9000008u, ret});
+    CHECK(!r4.proven_sret_x8);
+
+    // Negative (W11-4B): cbz x8, +8; str d0, [x8]; ret (X8 tested in branch)
+    const auto r5 = prove({0xb4000048u, 0xfd000100u, ret});
+    CHECK(!r5.proven_sret_x8);
+
+    // Positive (W11-4B): scalar FP leaf storing to [x8] must NOT collide with proven_vec_ret
+    // ldr d0,[x0]; fadd d0,d0,d1; str d0,[x8]; ret
+    const auto r6 = prove({0xfd400001u, 0x1e612800u, 0xfd000100u, ret});
+    CHECK(!r6.proven_gp_contract);
+    CHECK(r6.proven_sret_x8 && r6.proven_vec_ret == 0u && !r6.proven_gp_returns_x0);
+  }
   // Positive & Negative: direct tail-call B in Display mode vs Recompile mode
   {
     const std::vector<uint32_t> callee = {0xf9000001u, ret};  // void(uint64_t, uint64_t)
