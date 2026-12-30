@@ -45,7 +45,7 @@ import { MAX_CHARS, MAX_LINES, textUnits } from '../graph-routing.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
 import {
-  classifyOmnibox, intentLabel,
+  COMMANDS, classifyOmnibox, intentLabel,
 } from '../ai/interaction/omnibox.js';
 import {
   buildOmniboxCandidatesSync, buildOmniboxCandidates, dispatchOmniboxItem,
@@ -225,7 +225,7 @@ export function parseNoteEventAddr(ev) {
 let _productPanelsPromise = null;
 let _classTreePanelPromise = null;
 function productPanels() { return _productPanelsPromise ||= import('../panels.js'); }
-const graphicsLeadsTitle = () => text('3D 関連の候補', '3D leads');
+const graphicsLeadsTitle = () => commandLabel('graphics');
 const showGraphicsLeads = (app) => import('./panels/graphics-leads.js').then((panel) => panel.showGraphicsLeads(app));
 function lazyProductPanel(name) {
   return (...args) => productPanels().then((module) => {
@@ -864,15 +864,25 @@ function shouldUseTypeRedo(app) {
  */
 export function functionActionMenuItems(app, addr, { assistant = null, anchor = null, viewItems = [] } = {}) {
   const name = () => functionName(app, addr);
+  const glyph = (id) => menuIcon(COMMANDS.find((command) => command.id === id)?.icon);
   return [
     ...(assistant ? [askAiMenuItem(assistant, functionAiItems(assistant, { address: addr, name: name() }), anchor)] : []),
-    { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
-    { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
-    { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, name()) },
-    { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する（Shift+Y）', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
+    { icon: glyph('rename'), label: commandLabel('rename'), action: () => showRename(app, addr) },
+    { icon: glyph('comment'), label: commandLabel('comment'), action: () => showComment(app, addr) },
+    { icon: glyph('bookmark-note'), label: commandLabel('bookmark-note'), action: () => editBookmarkNote(app, addr, name()) },
+    ...(app.v6?.openTypeEditPopover ? [{ icon: glyph('type'), label: commandLabel('type') + text('（Y）', ' (Y)'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: addr })) }] : []),
+    { icon: glyph('patch'), label: commandLabel('patch'), action: () => requireFile(app, () => showPatches(app, addr)) },
+    ...(app.v6?.openManualRecoveryPopover ? [{ icon: glyph('recover'), label: commandLabel('recover') + text('（Shift+Y）', ' (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
     ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
   ];
+}
+
+function toggleBookmark(app, address) {
+  const name = bookmarkLabel(app, address);
+  app.bookmarks?.toggle?.(address, { name });
+  toast(app.bookmarks?.has?.(address)
+    ? text(`「${name}」をブックマークしました。`, `Bookmarked "${name}".`)
+    : text(`「${name}」のブックマークを解除しました。`, `Removed bookmark "${name}".`));
 }
 
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
@@ -1426,8 +1436,13 @@ function installViewportBridge() {
   let bootSyncFrame = 0;
   const sync = () => {
     if (disposed || typeof window === 'undefined') return;
-    const height = viewport ? viewport.height : window.innerHeight;
-    const offset = viewport ? viewport.offsetTop : 0;
+    // REG-KEYBOARD-PINCH (tests/ui/keyboard-blank.browser.mjs): pinched to 2x
+    // an iPad window of 820px reports a height of 410px and no keyboard at all,
+    // and the page was laid out as if one covered its lower half. The scale is
+    // taken out; where a zoomed page is panned to stays with the reader.
+    const scale = viewport?.scale > 0 ? viewport.scale : 1;
+    const height = viewport ? viewport.height * scale : window.innerHeight;
+    const offset = viewport && scale === 1 ? viewport.offsetTop : 0;
     const keyboard = Math.max(0, window.innerHeight - height - offset);
     if (height !== lastHeight) {
       lastHeight = height;
@@ -1437,7 +1452,10 @@ function installViewportBridge() {
       lastKeyboard = keyboard;
       root.style.setProperty('--ui-keyboard-inset', keyboard + 'px');
     }
-    const open = keyboard > 120;
+    // REG-KEYBOARD-PAN (same test): Safari pans the page up by offsetTop to
+    // show the field. That much less is hidden at the foot, but the keyboard
+    // is as open as before: panned by 300px of 380px it still counts.
+    const open = window.innerHeight - height > 120;
     if (open !== lastOpen) {
       lastOpen = open;
       root.classList.toggle('ui-keyboard-open', open);
@@ -7079,22 +7097,18 @@ function renderAdvanced(app, router) {
   const file = (action) => () => requireFile(app, action);
   const groups = [
     [text('ファイル', 'File'), [
-      { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
-      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
-      { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
+      { icon: 'info', title: commandLabel('file-info'), onClick: file(() => showFileInfo(app)) },
+      { icon: 'sections', title: commandLabel('sections'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
+      { icon: 'structure', title: commandLabel('structure'), onClick: file(() => showStructure(app)) },
       { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
       ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
-      { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
-      { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
+      { icon: 'tools', title: commandLabel('tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
+      { icon: 'diff', title: commandLabel('diff'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
-    [text('プロジェクト（.hexproj）', 'Project (.hexproj)'), [
-      { icon: 'history', title: text('保存世代と編集履歴', 'Snapshots & edit history'), onClick: file(() => projectHistoryFromProduct(app, router)) },
-      { icon: 'export', title: text('プロジェクトを書き出す', 'Export project'), onClick: file(() => exportProjectFromProduct(app)) },
-      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
-    ]],
+    // The project itself (snapshots, .hexproj, reports) is in the ⋯ menu of the window.
     [text('変更点（.json）', 'Changes (.json)'), [
-      { icon: 'export', title: text('変更点を書き出す', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
+      { icon: 'export', title: commandLabel('changes-export'), onClick: file(() => exportDeltaFromProduct(app)) },
+      { icon: 'import', title: commandLabel('changes-import'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -7102,7 +7116,7 @@ function renderAdvanced(app, router) {
     for (const row of rows) list.append(listRow(row));
     s.body.append(sectionTitle(title), list);
   }
-  const reset = uiButton(text('自動保存した変更を削除', 'Clear auto-saved changes'), {
+  const reset = uiButton(commandLabel('changes-reset'), {
     cls: 'ui-secondary-action ui-reset-file', icon: 'reset', onClick: file(() => resetDeltaFromProduct(app)),
   });
   s.body.append(reset);
@@ -7273,6 +7287,13 @@ export function pickLandingFunction(app, { sample = false } = {}) {
  */
 const menuIcon = (name) => uiIcon(name, { size: 18, cls: 'menu-icon' });
 
+/** One action has one name, in every menu and in the command search. */
+function commandLabel(id) {
+  const command = COMMANDS.find((item) => item.id === id);
+  if (!command) throw new Error('unknown command: ' + id);
+  return text(command.ja, command.en);
+}
+
 function byteRegionForJump(app, addr) {
   const current = app.store.get('currentRegion');
   return regionHasFileBackedBytesAt(current, addr) ? current
@@ -7311,7 +7332,7 @@ function dockLauncherOnTouch(nav) {
     // REG-DEVICE-LAUNCHER (tests/ui/pseudocode-layout.browser.mjs): once
     // the native shell owns the sidebar, its own breakpoint places the
     // launcher. A mouse resize through 899px otherwise covers Functions.
-    if (nav.parentNode === document.getElementById('app')) return;
+    if (nav.closest?.('.nt-source')) return;
     if (mq.matches) {
       if (launcherEl.parentNode !== nav) nav.append(launcherEl);
       launcherEl.classList.add('is-docked');
@@ -7363,7 +7384,9 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
   actionable(regionLabel, text('区画を切り替える', 'Switch section'), (event) => requireFile(app, () => {
     const regions = (app.store.get('regions') || []).filter((r) => r.size > 0n);
     const current = app.store.get('currentRegion');
-    const r = event.currentTarget.getBoundingClientRect();
+    // Asked for by name on another screen, the label itself is not shown.
+    const own = event.currentTarget.getBoundingClientRect();
+    const r = own.width > 1 ? own : { left: innerWidth / 2, width: 0, bottom: 60 };
     const items = [...regions].sort((a, b) => Number(!!b.exec) - Number(!!a.exec)).slice(0, 40).map((region) => ({
       literalLabel: true,
       label: (current?.id === region.id ? '✓ ' : '') + region.name + (region.exec ? '' : text('（データ）', ' (data)')),
@@ -7558,7 +7581,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       const entries = [addrXrefs, patchHere, patchList, search]
         .filter(button => !button.hidden && !button.disabled)
         .map(button => ({ label:button.textContent, action:() => button.click() }));
-      if (cur) entries.unshift({ label:text('ジャンプ', 'Jump') + ' · ' + cur.textContent, action:() => cur.click() });
+      if (cur) entries.unshift({ label: commandLabel('jump') + '…', action:() => cur.click() });
       if (regionLabel?.textContent) entries.push({
         label:text('区画を切り替える', 'Switch section') + ' · ' + regionLabel.textContent,
         action:() => regionLabel.click(),
@@ -8176,6 +8199,14 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     if (reveal) activeRow?.scrollIntoView?.({ block: 'nearest' });
   };
 
+  const withTarget = (target, act) => {
+    if (target != null) act(BigInt(target));
+    else toast(text('対象のアドレスが見つかりません。', 'No target address selected.'));
+  };
+  const openFunctionTab = (target, tab) => {
+    if (target != null) router.navigate(functionTabPath(target, tab));
+    else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
+  };
   const runCommand = (intent) => {
     const cmdId = intent.command || (/^(class-?tree|tree|クラスツリー|ツリー)$/i.test(String(intent.value || '').trim()) ? 'classtree' : null);
     switch (cmdId) {
@@ -8188,6 +8219,31 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'learn': router.navigate('/learn'); return true;
       case 'advanced': router.navigate('/advanced'); return true;
       case 'search': requireFile(app, () => showSearchPanel(app)); return true;
+      case 'bytes': requireFile(app, () => showSearchPanel(app, { kind: 'hex' })); return true;
+      case 'section': requireFile(app, () => document.getElementById('addr-region')?.click()); return true;
+      case 'undo': actions.run('edit.undo'); return true;
+      case 'redo': actions.run('edit.redo'); return true;
+      case 'comment': requireFile(app, () => withTarget(commandLineTarget(app, router.current), (target) => showComment(app, target))); return true;
+      case 'bookmark': requireFile(app, () => withTarget(router.current?.route?.id === 'code'
+        ? commandLineTarget(app, router.current) : commandFunctionTarget(app, router.current), (target) => toggleBookmark(app, target))); return true;
+      case 'bookmark-note': requireFile(app, () => withTarget(commandFunctionTarget(app, router.current) ?? currentAddress(app), (target) => editBookmarkNote(app, target, bookmarkLabel(app, target)))); return true;
+      case 'overview': case 'flow': case 'calls': case 'evidence': case 'run':
+        requireFile(app, () => openFunctionTab(commandFunctionTarget(app, router.current), cmdId === 'run' ? 'runtime' : cmdId));
+        return true;
+      case 'report-html': requireFile(app, () => exportReportFromProduct(app, 'html')); return true;
+      case 'report-md': requireFile(app, () => exportReportFromProduct(app, 'md')); return true;
+      case 'changes-export': requireFile(app, () => exportDeltaFromProduct(app)); return true;
+      case 'changes-import': requireFile(app, () => importDeltaFromProduct(app)); return true;
+      case 'changes-reset': requireFile(app, () => resetDeltaFromProduct(app)); return true;
+      case 'history': requireFile(app, () => projectHistoryFromProduct(app, router)); return true;
+      case 'sidebar': if (actions.has('sidebar.toggle')) actions.run('sidebar.toggle'); return true;
+      case 'sidebar-edit': if (actions.has('sidebar.edit')) actions.run('sidebar.edit'); return true;
+      case 'diagnostics': actions.run('app.diagnostics'); return true;
+      case 'file-info': requireFile(app, () => showFileInfo(app)); return true;
+      case 'sections': requireFile(app, () => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })); return true;
+      case 'structure': requireFile(app, () => showStructure(app)); return true;
+      case 'graphics': requireFile(app, () => showGraphicsLeads(app)); return true;
+      case 'tools': requireFile(app, () => showTools(app)); return true;
       case 'jump': requireFile(app, () => showJump(app)); return true;
       case 'patch': requireFile(app, () => showPatches(app)); return true;
       case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
@@ -8197,11 +8253,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'slice': requireFile(app, () => app.v6?.openSlicePanel?.({ va: commandLineTarget(app, router.current) })); return true;
       case 'recover': requireFile(app, () => app.v6?.openManualRecoveryPopover?.({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })); return true;
       case 'diff': router.navigate('/diff'); return true;
-      case 'pseudocode': requireFile(app, () => {
-        const target = commandFunctionTarget(app, router.current);
-        if (target != null) router.navigate('/function/' + BigInt(target).toString() + '/pseudocode');
-        else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
-      }); return true;
+      case 'pseudocode': requireFile(app, () => openFunctionTab(commandFunctionTarget(app, router.current), 'pseudocode')); return true;
       case 'investigate': router.navigate('/investigate'); return true;
       case 'ai': getAssistant()?.open(); return true;
       case 'agent': getAssistant()?.open({ mode: 'agent' }); return true;
@@ -8296,7 +8348,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
 
   const renderDropdown = (items, { autoSelectFirst = false, query = '' } = {}) => {
-    dropdownItems = items.slice(0, 10);
+    // `>` alone is the whole list of actions; it scrolls.
+    dropdownItems = items.length && items.every((item) => item.kind === 'command') ? items.slice() : items.slice(0, 10);
     dropdownQuery = query;
     activeIndex = -1;
     // Measure where the list goes only when it opens (and on resize/scroll,
@@ -8319,12 +8372,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       li.setAttribute('aria-selected', 'false');
       const left = h('span', 'ui-command-result-main');
       if (item.kind === 'command') {
-        const key = ({
-          jump:'forward', search:'investigate', interop:'exchange', xrefs:'callers',
-          recover:'reset', pseudocode:'code', functions:'explorer', agent:'assistant',
-          ai:'assistant', rename:'patch', slice:'tree', strings:'report', bookmarks:'bookmark',
-        })[item.command] || item.command;
-        const glyph = uiIcon(key) || uiIcon('advanced');
+        const glyph = uiIcon(COMMANDS.find((command) => command.id === item.command)?.icon || 'tree');
         if (glyph) left.append(glyph);
       } else if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       const symbol = ['function', 'external', 'data'].includes(item.kind);
@@ -8598,6 +8646,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   });
   host.append(form);
   actions.register('command.focus', () => { input.focus(); input.select(); });
+  actions.register('command.run', (id) => runCommand({ kind: 'command', command: id, value: id }));
   const refreshLanguage = () => {
     setPlaceholder();
     input.setAttribute('aria-label', text('検索と移動', 'Search and navigate'));
@@ -8746,7 +8795,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     currentFunction: shownFunction,
     open: openListedFunction,
     isBusy: () => app.store?.get?.('symbolsReady') === false || app.store?.get?.('fileLoading') === true || Boolean(app.functionsBusy),
-    mount: (root) => routeHost.before(root),
+    mount: (root) => {
+      const section = appRoot.querySelector('.nt-source-functions'); // js/ui/source-list.js
+      if (section) section.append(root); else routeHost.before(root);
+    },
   });
   const fileMap = createFileMap({
     starts: () => app.symbols?.funcs || null,
@@ -8761,7 +8813,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     const id = router?.current?.route?.id;
     const visible = !!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function');
     // On a phone the list slides in with the navigation, from any screen.
-    const slidIn = document.getElementById('app')?.classList.contains('nt-side-open') === true;
+    // It stays until the drawer has slid out again.
+    const drawer = document.getElementById('app')?.classList;
+    const slidIn = drawer?.contains('nt-side-open') === true || drawer?.contains('nt-side-closing') === true;
     functionSidebar.setVisible(visible || (slidIn && !!app.store?.get?.('fileInfo')), slidIn);
     fileMap.setVisible(visible);
     fileMap.markCurrent();
@@ -8952,11 +9006,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     icon: 'undo', iconOnly: true,
     cls: 'ui-chrome-undo',
     ariaLabel: text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)'),
-    onClick: () => {
-      if (typeof app.undoEdit === 'function') app.undoEdit();
-      else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
-      syncUndoRedoButtons();
-    },
+    onClick: () => actions.run('edit.undo'),
   });
   undoBtn.title = text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)');
   undoBtn.setAttribute('data-action', 'undo');
@@ -8964,11 +9014,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     icon: 'redo', iconOnly: true,
     cls: 'ui-chrome-redo',
     ariaLabel: text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)'),
-    onClick: () => {
-      if (typeof app.redoEdit === 'function') app.redoEdit();
-      else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
-      syncUndoRedoButtons();
-    },
+    onClick: () => actions.run('edit.redo'),
   });
   redoBtn.title = text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)');
   redoBtn.setAttribute('data-action', 'redo');
@@ -8982,6 +9028,16 @@ export function installProductUI(app, { beforeStart } = {}) {
     undoBtn.disabled = !canUndo;
     redoBtn.disabled = !canRedo;
   };
+  actions.register('edit.undo', () => {
+    if (typeof app.undoEdit === 'function') app.undoEdit();
+    else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
+    syncUndoRedoButtons();
+  });
+  actions.register('edit.redo', () => {
+    if (typeof app.redoEdit === 'function') app.redoEdit();
+    else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
+    syncUndoRedoButtons();
+  });
   syncUndoRedoButtons();
   const onUndoStateChanged = () => syncUndoRedoButtons();
   document.addEventListener('hex:undo-state-changed', onUndoStateChanged);
@@ -9232,6 +9288,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();
       syncFunctionSidebar();
+      document.dispatchEvent(new CustomEvent('hex:route-shown'));
       screenRestore?.save();
       // The saved session names the route too: a new tab has no screen note.
       if (screenRestore) app.scheduleDeltaSave?.();
@@ -9429,44 +9486,43 @@ export function installProductUI(app, { beforeStart } = {}) {
     };
   }
   commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
+  actions.register('app.diagnostics', () => {
+    const current = router.current;
+    void import('./app-diagnostics.js').then(({ showDiagnostics }) => {
+      if (chrome.isConnected && current === router.current) showDiagnostics(app, routeHost);
+    }).catch(() => toast(text('エラー一覧を開けませんでした。', 'Could not open the diagnostics list.')));
+  });
+  /*
+   * The menu of the window: the file as a whole, and the app. What belongs to
+   * the open function is in the ⋯ beside its name, what belongs to a line in
+   * the menu of that line (docs/ui-information-architecture.md). Every entry
+   * is a command, so the command search finds it under the same name.
+   */
+  const commandItem = (id) => ({
+    icon: menuIcon(COMMANDS.find((command) => command.id === id)?.icon), label: commandLabel(id), action: () => actions.run('command.run', id),
+  });
   const more = uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
-    let hasVirtualTree = false;
-    try { hasVirtualTree = Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { hasVirtualTree = false; }
     /* File actions need a file: without one they are left out, so the menu is
        only what works now (settings, learning, help). */
     const hasFile = !!app.store.get('fileInfo');
+    // The toolbar shows Undo and Redo where there is room for them. Elsewhere
+    // they stand first here, once there is something to undo.
+    const editing = hasFile && !undoBtn.offsetWidth && !(undoBtn.disabled && redoBtn.disabled);
     menu([
-      ...(hasFile ? [
-        ...(globalThis.matchMedia?.('(max-width: 1279px)')?.matches ? [
-          { header: text('編集', 'Edit'), section: true },
-          { label: text('バイト検索', 'Find bytes'), action: () => showSearchPanel(app, { kind: 'hex' }) },
-          { label: undoBtn.title, disabled: undoBtn.disabled, action: () => undoBtn.click() },
-          { label: redoBtn.title, disabled: redoBtn.disabled, action: () => redoBtn.click() },
-        ] : []),
-        { header: text('解析', 'Analysis'), section: true },
-        ...(hasVirtualTree ? [{ icon: menuIcon('tree'), label: text('クラスツリー', 'Class tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
-        ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
-        { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
-        { header: text('保存と共有', 'Save and share'), section: true },
-        { icon: menuIcon('history'), label: text('保存世代と編集履歴', 'Snapshots & edit history'), action: () => requireFile(app, () => projectHistoryFromProduct(app, router)) },
-        { icon: menuIcon('export'), label: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
-        { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す（HTML）', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す（Markdown）', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
-        ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('エクスポート / インポート', 'Export / Import'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
-        { header: text('アプリ', 'App'), section: true },
+      ...(editing ? [
+        { ...commandItem('undo'), disabled: undoBtn.disabled },
+        { ...commandItem('redo'), disabled: redoBtn.disabled },
       ] : []),
-      { icon: menuIcon('report'), label: text('エラー・警告一覧', 'Errors and warnings'), action: () => {
-        const current = router.current;
-        void import('./app-diagnostics.js').then(({ showDiagnostics }) => {
-          if (chrome.isConnected && current === router.current) showDiagnostics(app, routeHost);
-        }).catch(() => toast(text('エラー一覧を開けませんでした。', 'Could not open the diagnostics list.')));
-      } },
-      { icon: menuIcon('settings'), label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
-      { icon: menuIcon('learn'), label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
-      { icon: menuIcon('help'), label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
-      { icon: menuIcon('advanced'), label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
+      { header: text('ファイル', 'File'), section: true },
+      commandItem('open'),
+      ...(hasFile ? [
+        commandItem('import'), commandItem('export'), commandItem('report-html'), commandItem('report-md'),
+        ...(app.v6 ? [commandItem('interop')] : []),
+        commandItem('history'), commandItem('diff'),
+      ] : [commandItem('sample')]),
+      { header: text('アプリ', 'App'), section: true },
+      commandItem('sidebar-edit'), commandItem('settings'), commandItem('advanced'), commandItem('diagnostics'), commandItem('learn'), commandItem('help'),
     ], r.left + r.width / 2, r.bottom + 4);
   } });
   chrome.append(saveErrorBadge, more);
@@ -9761,12 +9817,7 @@ export function installProductUI(app, { beforeStart } = {}) {
           toast(text('対象のアドレスが見つかりません。', 'No target address selected.'));
           return;
         }
-        const name = bookmarkLabel(app, targetAddr);
-        app.bookmarks?.toggle?.(targetAddr, { name });
-        const saved = !!app.bookmarks?.has?.(targetAddr);
-        toast(saved
-          ? text(`「${name}」をブックマークしました。`, `Bookmarked "${name}".`)
-          : text(`「${name}」のブックマークを解除しました。`, `Removed bookmark "${name}".`));
+        toggleBookmark(app, targetAddr);
       });
     }
   };

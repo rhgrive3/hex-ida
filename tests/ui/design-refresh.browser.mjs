@@ -458,7 +458,12 @@ if (!pw) {
         const advanced = page.locator('[data-screen="advanced"]');
         assert.ok(await advanced.getByText('変更点（.json）', { exact: true }).isVisible());
         assert.ok(await advanced.getByText('現在の変更点をファイルの内容で置き換えます。').isVisible());
-        assert.ok(await advanced.getByText('同じバイナリを開いている場合のみ復元できます。').isVisible());
+        // REG-ENTRY-POINTS (tests/ui/entry-points.test.mjs): importing a project is
+        // in the ⋯ menu only. That it needs the same file is said when it is
+        // another one, not as a standing line under the row.
+        assert.equal(await advanced.getByText('プロジェクトを読み込む').count(), 0);
+        const refused = await page.evaluate(async () => (await import('/js/project/errors.js')).formatProjectError({ code: 'HEX_PROJECT_BINARY_MISMATCH' }, 'ja'));
+        assert.match(refused, /バイナリ/);
       });
 
       await check(`${name}: REG-UI-CHROME-CONTEXT: address stays in the jump control`, async () => {

@@ -850,7 +850,13 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
         const r = node.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight;
       });
       check(`${browserName}/${viewportName}: focused goal input stays visible with keyboard inset`, visible);
-      const navMoved = await page.locator('.ui-bottom-nav').evaluate((node) => getComputedStyle(node).pointerEvents === 'none');
+      // REG-KEYBOARD-BLANK (tests/ui/keyboard-blank.browser.mjs): the places are in the
+      // drawer now, not in a bar over the input, and stay pressable there.
+      const navMoved = await page.evaluate(() => {
+        const box = document.querySelector('.ui-command-input').getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return !document.querySelector('.ui-bottom-nav').getClientRects().length && !!hit?.closest('.ui-command-input');
+      });
       check(`${browserName}/${viewportName}: keyboard removes fixed nav from input hit area`, navMoved);
       await page.evaluate(() => { document.documentElement.classList.remove('ui-keyboard-open'); document.documentElement.style.setProperty('--ui-keyboard-inset', '0px'); });
     }

@@ -299,7 +299,6 @@
   }
 }
 
-.product-ui-ready.ui-keyboard-open .ui-bottom-nav { transform: translateY(110%); pointer-events: none; }
 .product-ui-ready.ui-keyboard-open .ui-route-host { padding-bottom: calc(var(--ui-space-4) + var(--ui-keyboard-inset)); }
 
 /*
