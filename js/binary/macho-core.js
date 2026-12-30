@@ -749,18 +749,6 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
       image.metadata.compactUnwind.partialReason ||= 'source-cache-budget';
     }
   }
-  // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs):
-  // demand the independent initializer at 0x4100 before walking 64 chain
-  // pages so a late miss cannot replay 131,072 pointers. Keep traditional
-  // initializer pointers first when both encodings are present.
-  const readInitOffsets = () => runOptionalCacheBounded(
-    'init-func-offsets:source-cache-budget',
-    'Mach-O init func offsets truncated by source cache limit',
-    () => { parseInitFuncOffsets(r, image, metadataBudget); return true; },
-  );
-  const earlyInitOffsets = fullMetadata && linkeditData.chainedFixups
-    && !image.sections.some(sec => (sec.flags & 0xff) === S_MOD_INIT_FUNC_POINTERS);
-  if (earlyInitOffsets) readInitOffsets();
   if (linkeditData.chainedFixups) {
     const command = { ...linkeditData.chainedFixups, bindingProgress:{} };
     const ok = runOptionalCacheBounded(
@@ -819,7 +807,14 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
     'Mach-O mod init/term functions truncated by source cache limit',
     () => { parseModLifecycleFunctions(r, image, bits, metadataBudget); return true; },
   );
-  if (fullMetadata && !earlyInitOffsets) readInitOffsets();
+  // REG-T3-INIT-ORDER (tests/chained-imports-unwind-budget.test.mjs):
+  // at 2,066 records both binds must survive. At 2,067 the terminator
+  // at BASE+0x804 gets priority over the initializer at BASE+0x800.
+  if (fullMetadata) runOptionalCacheBounded(
+    'init-func-offsets:source-cache-budget',
+    'Mach-O init func offsets truncated by source cache limit',
+    () => { parseInitFuncOffsets(r, image, metadataBudget); return true; },
+  );
 
   const namesByAddr = new Map();
   const nameIndexEntries = image.symbols.length + image.exports.length;
@@ -1023,10 +1018,10 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
         const size = st.nsyms * (image.bits === 64 ? 16 : 12);
         if (st.symoff + size > r.length || st.stroff + st.strsize > r.length) continue;
         if (size >= 65536) stage(BigInt(st.symoff), BigInt(size), 2);
-        // REG-T3-HINT-ALLOWANCE (tests/chained-imports-unwind-budget.test.mjs):
-        // one "_only" followed by 1,023 N_STAB rows must fit 21 reads.
-        // A name may cross a page boundary, but need not load all 16 pages.
-        if (st.strsize >= 65536 && st.nsyms) stage(BigInt(st.stroff), BigInt(st.strsize), 2, 2);
+        // REG-T3-READ-RESERVE (tests/chained-imports-unwind-budget.test.mjs):
+        // "_only" at 0x10001 and 1,023 N_STAB rows fit seven reads. Bring
+        // in only the requested name window. A crossing name requests more.
+        if (st.strsize >= 65536 && st.nsyms) stage(BigInt(st.stroff), BigInt(st.strsize), 2, 0);
       }
       if (functionStarts?.size >= 65536) stage(BigInt(functionStarts.offset), BigInt(functionStarts.size), 2);
     }
@@ -1047,7 +1042,13 @@ function prefetchMachOMetadata(r, image, segments, { chainedFixups: dc, function
   const unwind = fullMetadata && image.sections.find(s => s.name === '__unwind_info');
   if (unwind) stage(unwind.fileOffset, unwind.fileSize);
   const init = fullMetadata && image.sections.find(s => (s.flags & 0xff) === S_INIT_FUNC_OFFSETS);
-  if (init) stage(init.fileOffset, init.fileSize);
+  // REG-MACHO-DENSE-CHAINS / REG-T3-INIT-ORDER (tests/chained-imports-unwind-budget.test.mjs):
+  // bring the 4-byte slot at 0x4100 into the sparse cache before the
+  // 64-page walk. Decode and charge it only after binds and terminators.
+  if (init && init.fileSize >= 4n && init.fileSize <= remaining
+      && !stage(init.fileOffset, init.fileSize)) {
+    r.bytes.subarray(init.fileOffset, init.fileOffset + 4n);
+  }
   // REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs):
   // coalesce contiguous __DATA_CONST and __DATA pages so the last bind
   // after 64 dense pages needs no second walk. Never bridge a file gap.

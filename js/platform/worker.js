@@ -544,9 +544,12 @@ async function pointerImageForSlice(sliceIndex, signal) {
     ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
   });
   if (signal.aborted) throw new Error('Pointer resolution cancelled');
-  // REG-MACHO-RETRY (tests/issue-2516-macho-slice-parse-reuse.mjs):
-  // do not pin an interrupted secondary slice or publish it into a new file.
+  // REG-T3-SLICE-OWNER (tests/issue-2516-macho-slice-parse-reuse.mjs):
+  // A's slice 1 nlist at 0x28000 finishes after B opens in the same epoch.
+  // Reject A so B reads its own MH_DYLIB instead of A's MH_EXECUTE.
   if (owners !== pointerImages) throw new Error('Pointer image changed');
+  // REG-MACHO-RETRY (tests/issue-2516-macho-slice-parse-reuse.mjs):
+  // a records:0 slice is partial and must remain retryable.
   if (machOParseIncomplete(selected)) rememberScopedImage(owners, index, selected);
   else {
     owners.set(index, selected);

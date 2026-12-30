@@ -429,6 +429,13 @@ test('REG-T3-PREFETCH: a failed speculative tail read preserves earlier spans an
     if (at >= failAt) throw error;
     return file.slice(at, at+n);
   } });
+  const demand = await openBinarySource(source(table+4096, new DOMException('unused tail', 'AbortError')), { ranges });
+  assert.equal(demand.imports[0].name, '_only');
+  assert.equal(demand.metadata.machoMetadata.complete, true);
+  assert.equal(reads.filter(at => at > table).length, 0);
+  // Explicitly permit a tail request to exercise the failure and abort paths.
+  reads.length = 0;
+  ranges.maxSpeculativeReads = 1;
   const image = await openBinarySource(source(table+4096, new Error('unused tail')), { ranges });
   assert.equal(image.imports[0].name, '_only');
   assert.equal(image.metadata.machoMetadata.complete, true);
@@ -600,4 +607,51 @@ test('REG-T3-HINT-ALLOWANCE: one short name cannot spend the remaining nlist rea
   assert.equal(image.metadata.machoMetadata.complete, true);
   assert.equal(image.imports[0].name, '_only');
   assert.ok(image.metadata.sourceReads.requests <= 8);
+});
+
+test('REG-T3-READ-RESERVE: seven reads suffice for _only and 1,023 N_STAB rows', async () => {
+  const table = 0x10000, file = new Uint8Array(table + 65536), view = new DataView(file.buffer);
+  [0xfeedfacf, 0x0100000c, 0, 2, 1, 24, 0, 0, 2, 24, 0x8000, 1024, table, 65536].forEach((v,i) => view.setUint32(i*4, v, true));
+  for (let i = 1; i < 1024; i++) file[0x8004 + i*16] = 0xe0;
+  view.setUint32(0x8000, 1, true);
+  file[0x8004] = 1;
+  file.set(Buffer.from('_only'),table+1);
+  for (const prefetch of [false, true]) {
+    const reads = [];
+    const source = { size:BigInt(file.length), read(off,n) {
+      reads.push(Number(off));
+      return file.slice(Number(off), Number(off)+n);
+    } };
+    const image = await openBinarySource(source, { ranges:{ pageSize:4096, maxReads:7, maxParserPasses:8, prefetch } });
+    assert.equal(image.metadata.machoMetadata.complete, true);
+    assert.equal(image.imports[0].name, '_only');
+    assert.equal(image.metadata.sourceReads.requests, 7);
+    assert.equal(image.metadata.sourceReads.parserPasses, 8);
+    assert.ok(reads.every(off => off < 0x11000));
+  }
+});
+
+for (const records of [2066,2067]) test('REG-T3-INIT-ORDER: binds and terminator take priority over init offsets at records=' + records, async () => {
+  const { file, last } = denseChains(1,true);
+  const view = new DataView(file.buffer);
+  const section = 32 + 152 * 2 + 72; // __DATA section, leave its chained bind at offset zero intact
+  const term = Number(last) + 16;
+  view.setBigUint64(section + 32, BASE + BigInt(term), true);
+  view.setBigUint64(section + 40, 8n, true);
+  view.setUint32(section + 48, term, true);
+  view.setUint32(section + 64, 0xa, true);
+  view.setBigUint64(term, BASE + 0x804n, true);
+  view.setUint32(0x804, 0xd65f03c0, true);
+  const options = { metadataLimits:{ records } };
+  for (const image of [parseMachO(file,options), await openBinarySource(file, { ...options, ranges:{ pageSize:0x4000 } })]) {
+    assert.equal(image.metadata.chainedFixups.bindingSites, 2);
+    assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+    assert.deepEqual(image.imports.map(i => i.sites.length), [1,1,0]);
+    if (records === 2067) {
+      assert.equal(image.metadata.terminators?.[0]?.address, BASE + 0x804n);
+      assert.equal(image.metadata.terminators[0].valid, true);
+    }
+    assert.equal(image.metadata.initializers?.length ?? 0, 0);
+    assert.equal(image.metadata.machoMetadata.complete, false);
+  }
 });

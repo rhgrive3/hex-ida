@@ -216,6 +216,10 @@ function cacheKey(options = {}, source = null) {
       maxPageSize: normalizeScalar(ranges.maxPageSize),
       maxCachedBytes: normalizeScalar(ranges.maxCachedBytes),
       maxReads: normalizeScalar(ranges.maxReads),
+      // REG-T3-READ-RESERVE (tests/issue-2516-macho-slice-parse-reuse.mjs):
+      // a slice parsed with zero extra reads cannot satisfy an allowance
+      // of one or hide the validation failure for a negative limit.
+      maxSpeculativeReads: normalizeScalar(ranges.maxSpeculativeReads ?? 0),
       maxTotalBytes: normalizeScalar(ranges.maxTotalBytes),
     },
   });

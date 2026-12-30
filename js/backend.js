@@ -1006,17 +1006,23 @@ export class Backend {
     return this._archProbe;
   }
 
-  registerRegions(regions) {
-    // REG-T3-REGION-CACHE (tests/macho-large-image-metadata.test.mjs):
-    // VA 0 changes from FAT offset 0x18000 to 0x4000. Detach both the
-    // old and transitional caches so late replies cannot restore byte 91
-    // in place of 92 after registration.
+  async registerRegions(regions) {
+    // REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
+    // if one peer rejects before the other maps VA 0 from 0x18000 to
+    // 0x4000, wait for both. No overlapping registration may expose 91
+    // as a complete read from the new map (92 at byte 104).
+    this._regionMapGen = (this._regionMapGen ?? 0) + 1;
+    this._regionMapPending = (this._regionMapPending ?? 0) + 1;
     this._readAtAhead = null;
-    const jobs = [this._callTo('platform', 'setRegions', { regions })];
-    if (this.formatId === 'macho' || this.arm64Bridge) jobs.push(this._callTo('legacy', 'setRegions', { regions }));
-    return Promise.all(jobs).then(() => ({ ok: true })).finally(() => {
-      this._readAtAhead = null;
-    });
+    try {
+      const routes = this.formatId === 'macho' || this.arm64Bridge ? ['platform', 'legacy'] : ['platform'];
+      const jobs = routes.map(async route => this._callTo(route, 'setRegions', { regions }));
+      const results = await Promise.allSettled(jobs);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      return { ok: true };
+    } finally {
+      this._regionMapPending--;
+    }
   }
 
   search(params, onProgress) {
@@ -2136,18 +2142,33 @@ export class Backend {
       let at = null;
       try { at = BigInt(addr); } catch { at = null; }
       if (at != null && at >= 0n) {
+        // REG-T3-REGION-EPOCH (tests/macho-large-image-metadata.test.mjs):
+        // a delayed page from 0x18000 must reject even for its original
+        // caller after VA 0 moves to 0x4000. Recheck at final delivery,
+        // including cache hits and direct reads for a short block.
+        if (this._regionMapPending) {
+          const pending = /** @type {any} */ (Promise.reject(new StaleRequestError()));
+          pending.cancel = () => {};
+          return pending;
+        }
+        const regionGen = this._regionMapGen ?? 0;
         const gen = this.gen;
         if (!this._readAtAhead || this._readAtAhead.gen !== gen) {
           this._readAtAhead = { gen, entries: new Map(), inflight: new Map() };
         }
         const cache = this._readAtAhead;
         const transportEpoch = this.transportEpoch;
+        const isStale = () => gen !== this.gen || transportEpoch !== this.transportEpoch
+          || regionGen !== (this._regionMapGen ?? 0);
         const pageKey = at.toString();
         const cached = cache.entries.get(pageKey);
         if (cached) {
           cache.entries.delete(pageKey);
           cache.entries.set(pageKey, cached);
-          const p = /** @type {any} */ (Promise.resolve(cached));
+          const p = /** @type {any} */ (Promise.resolve().then(() => {
+            if (isStale()) throw new StaleRequestError();
+            return cached;
+          }));
           p.cancel = () => {};
           return p;
         }
@@ -2182,7 +2203,7 @@ export class Backend {
           rejectCaller = reject;
           shared.req.then((res) => {
             if (done) return;
-            if (gen !== this.gen || transportEpoch !== this.transportEpoch) throw new StaleRequestError();
+            if (isStale()) throw new StaleRequestError();
             // REG-T3-EMPTY-PAGE (tests/macho-large-image-metadata.test.mjs):
             // at EOF project even a zero-byte first page onto the requested
             // 65,536 bytes. No page enters the cache for an empty block.
@@ -2217,7 +2238,7 @@ export class Backend {
           }).then(
             value => {
               if (!release()) return;
-              if (gen !== this.gen || transportEpoch !== this.transportEpoch) reject(new StaleRequestError());
+              if (isStale()) reject(new StaleRequestError());
               else resolve(value);
             },
             error => { if (release()) reject(error); },

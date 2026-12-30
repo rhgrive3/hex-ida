@@ -227,3 +227,20 @@ test('REG-T3-HINT-ALLOWANCE: a covering hint leaves a read for the next required
   assert.deepEqual(image.data, new Uint8Array(4).fill(48));
   assert.deepEqual(reads, [18n,22n,48n]);
 });
+
+test('REG-T3-READ-RESERVE: three reads must cover [20,26) and [48,52) even if a hint at 22 fails', async () => {
+  const bytes = Uint8Array.from({ length:64 }, (_, i) => i);
+  const reads = [];
+  const source = { size:64n, maxReadLength:4, async readExactly(offset,n) {
+    reads.push(offset);
+    if (offset === 22n && reads.filter(off => off === 22n).length === 1) throw new Error('transient');
+    return bytes.slice(Number(offset), Number(offset)+n);
+  } };
+  const image = await parseSourceRanges(source, sparse => {
+    sparse.prefetchRange?.(18n,16n);
+    return { first:sparse.subarray(20n,26n), next:sparse.subarray(48n,52n), metadata:{}, attachSource() {} };
+  }, {}, { pageSize:4, maxReads:3, maxParserPasses:3 });
+  assert.deepEqual(image.first, bytes.slice(20,26));
+  assert.deepEqual(image.next, bytes.slice(48,52));
+  assert.deepEqual(reads, [20n,24n,48n]);
+});

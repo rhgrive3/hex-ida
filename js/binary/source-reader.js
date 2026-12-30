@@ -303,6 +303,11 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   const maxPageSize = options.maxPageSize ?? pageSize;
   const maxCachedBytes = options.maxCachedBytes ?? 64 * 1024 * 1024;
   const maxReads = options.maxReads ?? 4096;
+  // REG-T3-PREFETCH (tests/chained-imports-unwind-budget.test.mjs):
+  // the unused page at 0x5000 requires an explicit extra read. This
+  // allowance is shared by all hints and remains inside maxReads.
+  let extraReads = options.maxSpeculativeReads ?? 0;
+  if (!Number.isSafeInteger(extraReads) || extraReads < 0) throw new ByteSourceLimitError('maxSpeculativeReads must be a non-negative safe integer');
   if (!Number.isSafeInteger(pageSize) || pageSize <= 0) throw new ByteSourceLimitError('pageSize must be a positive safe integer');
   if (!Number.isSafeInteger(maxPageSize) || maxPageSize < pageSize) throw new ByteSourceLimitError('maxPageSize must be a safe integer at least as large as pageSize');
   if (!Number.isSafeInteger(maxCachedBytes) || maxCachedBytes <= 0) throw new ByteSourceLimitError('maxCachedBytes must be a positive safe integer');
@@ -348,8 +353,12 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
     // REG-T3-HINT-PREFIX (tests/issue-5554-source-reader-missing-spans.mjs):
     // with only two reads for [20,26), fetch at 20 and 24 directly. A
     // failed speculative read at 22 would leave no retry for the suffix.
-    if (reads + demandReads >= maxReads) return;
-    const allowance = Math.min(maxReads, Math.max(demandReads, batchReads));
+    // REG-T3-READ-RESERVE (tests/issue-5554-source-reader-missing-spans.mjs):
+    // a retry at 22 would steal the third read needed at 48. Keep a
+    // retry slot separate from the next required read for shifted hints.
+    const retryReserve = start < offset ? 1 : 0;
+    if (reads + demandReads + retryReserve >= maxReads) return;
+    const allowance = Math.min(maxReads, batchReads || demandReads + extraReads);
     const limit = start + BigInt(allowance) * BigInt(readSize);
     if (limit < missingEnd) return;
     if (limit < end) end = limit;
@@ -361,7 +370,9 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       bytes += size;
       requests += Math.ceil(size / readSize);
     }
-    if (bytes > maxCachedBytes - cachedBytes || requests > allowance || requests + reserveReads > maxReads - reads) return;
+    if (bytes > maxCachedBytes - cachedBytes || requests > allowance
+        || requests + reserveReads + retryReserve > maxReads - reads) return;
+    if (!batchReads) extraReads -= Math.max(0, requests - demandReads);
     for (const span of spans) {
       let at = span.start;
       while (at < span.end) {

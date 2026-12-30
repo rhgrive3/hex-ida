@@ -539,7 +539,9 @@ test('REG-T3-REGION-CACHE: late reads started before or during registration cann
   try {
     backend._callTo = () => registering.promise;
     backend.call = () => old.promise;
-    const before = read(), swap = backend.registerRegions([]), during = read();
+    const before = assert.rejects(read(), { name:'StaleRequestError' });
+    const swap = backend.registerRegions([]);
+    const during = assert.rejects(read(), { name:'StaleRequestError' });
     registering.resolve();
     await swap;
     backend.call = async () => page(92);
@@ -569,4 +571,100 @@ test('REG-T3-EMPTY-PAGE: a found legacy region starting at EOF projects an uncac
     }
     assert.equal(calls, 3);
   } finally { backend.dispose(); }
+});
+
+for (const legacy of [false,true]) for (const peerFails of [false,true]) {
+  test('REG-T3-REGION-EPOCH: ' + (legacy ? 'legacy' : 'platform') + ' stale page during ' + (peerFails ? 'peer failure' : 'slice change'), async () => {
+    const { Backend } = await import('../js/backend.js');
+    const { machoBytes } = await import('./helpers/performance-worker.mjs');
+    const file = universal(...[92,91].map(value => machoBytes(new Uint8Array(65536).fill(value))));
+    const backend = new Backend(), gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    let registered;
+    const region = fileOffset => ({ ...registered, vmAddr:0n, fileOffset, size:65536n });
+    const active = legacy ? 'legacy' : 'platform';
+    let client, register, direct;
+    try {
+      if (legacy) {
+        const { NodeBackend } = await import('./harness.mjs');
+        const worker = new NodeBackend();
+        registered = (await worker.open(new Blob([file]))).slices[0].regions[0];
+        direct = () => worker.readAt(0n,65536,false);
+        register = async regions => {
+          const post = globalThis.postMessage, replies = [];
+          try {
+            globalThis.postMessage = msg => replies.push(msg);
+            await self.onmessage({ data:{ t:'setRegions', id:90001, regions } });
+            assert.equal(replies.at(-1)?.t, 'ok', replies.at(-1)?.error);
+          } finally { globalThis.postMessage = post; }
+        };
+      } else {
+        client = await workerClient(new URL('../js/platform/worker.js?region-epoch-' + peerFails, import.meta.url));
+        registered = (await client.request({ t:'open', file:{ size:file.length, read:(off,n) => file.slice(Number(off),Number(off)+n) } })).slices[0].regions[0];
+        direct = () => client.request({ t:'readAt', addr:0n, len:65536 });
+        register = regions => client.request({ t:'setRegions', regions });
+      }
+      await register([region(0x18000n)]);
+      assert.equal((await direct()).bytes[104], 91);
+      backend.formatId = 'macho';
+      backend.call = async () => {
+        const response = await direct();
+        if (!peerFails) { entered.resolve(); await gate.promise; }
+        return response;
+      };
+      backend._callTo = async (route,_,{ regions }) => {
+        if (route !== active) {
+          if (peerFails) throw new Error('peer failed');
+          return;
+        }
+        if (peerFails) { entered.resolve(); await gate.promise; }
+        await register(regions);
+      };
+      const read = () => backend.readAt(0n,65536,false,{ readAhead:true });
+      if (peerFails) {
+        let settled = false;
+        const registration = assert.rejects(backend.registerRegions([region(0x4000n)]), /peer failed/).then(() => { settled = true; });
+        await entered.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        const early = settled;
+        const during = await Promise.allSettled([read()]);
+        gate.resolve();
+        await registration;
+        assert.equal(early, false, 'must wait for the surviving worker');
+        assert.equal(during[0].reason?.name, 'StaleRequestError');
+      } else {
+        const delayed = read();
+        await entered.promise;
+        await backend.registerRegions([region(0x4000n)]);
+        gate.resolve();
+        await assert.rejects(delayed, { name:'StaleRequestError' });
+      }
+      assert.equal((await direct()).bytes[104],92);
+      assert.equal((await read()).bytes[104],92);
+      assert.equal((await read()).bytes[104],92);
+    } finally { gate.resolve(); backend.dispose(); client?.close(); }
+  });
+}
+
+test('REG-T3-REGION-EPOCH: reject cached hits and short-block fallbacks across map changes', async () => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend(), started = Promise.withResolvers(), held = Promise.withResolvers();
+  const block = { found:true, bytes:new Uint8Array(65536).fill(91) };
+  const read = addr => backend.readAt(addr,65536,false,{ readAhead:true });
+  try {
+    backend._callTo = async () => ({ ok:true });
+    backend.call = async (_, { addr }) => {
+      if (addr === 0n) return block;
+      started.resolve();
+      return held.promise;
+    };
+    await read(0n);
+    const fallback = read(65536n);
+    await started.promise;
+    const hit = read(0n);
+    const change = backend.registerRegions([]);
+    held.resolve(block);
+    const results = await Promise.allSettled([hit,fallback]);
+    await change;
+    assert.deepEqual(results.map(r => r.reason?.name), ['StaleRequestError','StaleRequestError']);
+  } finally { held.resolve(block); backend.dispose(); }
 });
