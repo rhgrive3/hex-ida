@@ -675,14 +675,17 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
 // 10 ms result untouched. Recreate factory records because cloning alone
 // loses their WeakMap provenance, including explicit vs table likelihoods.
 function verificationDraft(candidate) {
-  const { rows } = automaticEvidenceInputs(candidate.evidence, {});
-  const { sites = [], verifications = [], fusion, accessors } = candidate;
-  const copy = structuredClone({ sites, verifications, fusion, accessors, rows });
-  const items = copy.rows.map(row => row.staticFactory
+  // REG-PIN-DRAFT-METADATA (pinpoint-precision-tempo.test.mjs): a
+  // 20 ms hook on a 10 ms request changed the next request's +0x10
+  // field to +0x44 and its width from 4 to 8. Clone the whole graph
+  // together so field, type and class aliases stay inside the draft.
+  const { evidence: items, sites = [], verifications = [], ...metadata } = candidate;
+  const { rows } = automaticEvidenceInputs(items, {});
+  const copy = structuredClone({ ...metadata, sites, verifications, evidence: rows });
+  copy.evidence = copy.evidence.map(row => row.staticFactory
     ? evidence(row.code, row.strength, row.detail, row.explicitLr ? row.lr : undefined)
     : adapterEvidence(row.code, row.strength, row.detail, row.lr));
-  return { ...candidate, sites: copy.sites, verifications: copy.verifications,
-    fusion: copy.fusion, accessors: copy.accessors, evidence: items };
+  return copy;
 }
 
 // Only the private handoff from rankFields has already been scored, sorted

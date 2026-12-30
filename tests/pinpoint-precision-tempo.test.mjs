@@ -786,3 +786,43 @@ for (const mode of ['accessor', 'deep']) {
     if (mode === 'accessor') assert.equal(result.top.verifications[0].result.verified, true);
   });
 }
+
+for (const mode of ['accessor', 'deep']) {
+  test('REG-PIN-DRAFT-METADATA: late ' + mode + ' edits cannot move the next request’s +0x10 field', async t => {
+    let now = 0, calls = 0;
+    t.mock.method(performance, 'now', () => now);
+    const fields = makeFieldIndex([{ name: 'GameScoreBoard',
+      ivars: [{ name: '_highscore', offset: 0x10, size: 4, type: { ...INT4, layout: Uint8Array.of(4) } }],
+      methods: [{ sel: 'highscore', addr: 0x1000n }],
+    }]);
+    const common = { fields, goal: goalFromPreset('score'), totalBudgetMs: 10 };
+    const edit = draft => {
+      ++calls;
+      now = 20;
+      draft.field.offset = 0x44;
+      draft.type.bytes = 8;
+      draft.type.layout[0] = 8;
+      draft.cls.methods[0].addr = 0x2000n;
+      draft.context.siblings = 77;
+      draft.verified = true;
+    };
+    const expired = await pinpointField({
+      ...common, skipAccessorBatch: mode === 'deep',
+      verifyAccessorsBatch: async candidates => edit(candidates[0]),
+      verifyDeepCandidate: async draft => edit(draft),
+    });
+    assert.equal(calls, 1);
+    assert.equal(expired.partialReason, 'total-budget-exceeded');
+    assert.equal(expired.checked, 0);
+    assert.equal(expired.top.verified, false);
+    const fresh = await pinpointField({ ...common, skipAccessorBatch: true });
+    assert.equal(fresh.top.offset, 0x10);
+    for (const candidate of [expired.top, fresh.top]) {
+      assert.equal(candidate.field.offset, 0x10);
+      assert.equal(candidate.type.bytes, 4);
+      assert.deepEqual(candidate.type.layout, Uint8Array.of(4));
+      assert.equal(candidate.cls.methods[0].addr, 0x1000n);
+      assert.notEqual(candidate.context.siblings, 77);
+    }
+  });
+}

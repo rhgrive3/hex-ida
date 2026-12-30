@@ -232,3 +232,31 @@ for (const late of ['startup', 'analysis']) {
     assert.deepEqual(report.deep, []);
   });
 }
+
+for (const stop of ['deadline', 'abort', 'none']) {
+  test('REG-PIN-DEEP-ROW: final name lookup before deep publication with ' + stop, async t => {
+    const { autoAnalyze } = await import('../js/auto.js');
+    const inputs = await automaticInputs();
+    const caller = new AbortController();
+    let deep = false, lookups = 0, now = 0;
+    t.mock.method(performance, 'now', () => now);
+    inputs.symbols.nameAt = () => {
+      if (deep && ++lookups === 2) {
+        if (stop === 'deadline') now = 6000;
+        if (stop === 'abort') caller.abort('user-cancelled');
+      }
+      return null;
+    };
+    const report = await autoAnalyze({
+      ...inputs, signal: caller.signal, totalBudgetMs: 5000, deepLimit: 1, pinpointBudget: 1,
+      analyze: async () => deep ? { instructions: [{ word: 0xd65f03c0, mn: 'ret' }] } : null,
+      onProgress: ({ phase }) => { if (phase === 'deep') deep = true; },
+    });
+    assert.equal(lookups, 2);
+    assert.equal(report.deep.length, stop === 'none' ? 1 : 0);
+    if (stop !== 'none') {
+      assert.equal(report.truncated, true);
+      assert.ok(report.notes.includes(stop === 'deadline' ? 'total-budget-exceeded' : 'deep-cancelled'));
+    }
+  });
+}

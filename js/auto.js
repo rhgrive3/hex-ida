@@ -632,6 +632,9 @@ export async function autoAnalyze(opts) {
         return true;
       }
       if (!cancelled()) return false;
+      // REG-PIN-DEEP-ROW: cancellation in the last name lookup leaves
+      // an incomplete report even when there is no next target.
+      report.truncated = true;
       report.notes.push('deep-cancelled');
       return true;
     };
@@ -667,13 +670,17 @@ export async function autoAnalyze(opts) {
         comparisons: compares.length, conditionals: f.conditionals || 0,
         calls: f.calls || 0, stores: f.stores || 0, verified: true,
       });
-      if (stopDeep()) break;
-      report.deep.push({
+      const row = {
         addr: t.addr, owner, name: symbols ? symbols.nameAt(t.addr) : null,
         why: t.why, goal: t.goal ? t.goal.id : null, goalLabel: t.goal ? t.goal.text : null,
         role, updates: updates.slice(0, 4).map(stripHeavyIrRefs), compares: compares.slice(0, 4),
         instructions: f.instructionCount || 0, selectors: selectors.slice(0, 4), strings: stringFacts.slice(0, 3),
-      });
+      };
+      // REG-PIN-DEEP-ROW (pinpoint-check-allowance.test.mjs): nameAt
+      // can reach 6000 ms under a 5000 ms budget while building the last
+      // row. Check after all callbacks so no late row reaches the report.
+      if (stopDeep()) break;
+      report.deep.push(row);
       await tick();
     }
     report.deep = control.deepOrder(report.deep);
