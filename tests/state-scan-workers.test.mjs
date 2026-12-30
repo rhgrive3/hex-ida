@@ -117,6 +117,8 @@ test('REG-STATE-SCAN-WORKERS: cancelling frees the workers at once, also from th
   real.run = task => { const job = run(task); if (real.seen.length === 2) setTimeout(() => again.abort(), 0); return job; };
   await assert.rejects(collectStateKeys({ ...input, automatic:true, remote:real, signal:again.signal }), { name:'AbortError' });
   assert.equal(real.pool.queuedCount, 0);
+  for (let i = 0; i < 500 && real.pool.busyWorkerCount; ++i) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(real.pool.busyWorkerCount, 0);
   real.pool.dispose();
 });
 

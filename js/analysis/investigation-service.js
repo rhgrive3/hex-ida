@@ -769,7 +769,7 @@ export class InvestigationService {
     for (;;) {
       let read = this.codeTails.get(codeBytes);
       if (!read) {
-        // REG-CODE-TAIL-SHARED (tests/state-scan-workers.test.mjs): the scans of
+        // REG-CODE-TAIL-SHARED (tests/state-key-rank.test.mjs): the scans of
         // keys and labels start together, and each read the same 6 to 32 MB.
         const flight = read = { reader:signal, tail:readCodeTail(this.app, input.textVa, codeBytes.length, signal)
           .then(tail => { if (!signal?.aborted) flight.reader = null; return tail; }) };
