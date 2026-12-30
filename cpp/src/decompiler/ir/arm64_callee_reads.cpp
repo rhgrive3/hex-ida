@@ -299,8 +299,7 @@ struct BodyWalk {
       if (((n.reads >> r) & 1ULL) && s.off[r] != kNotStack) stack_unbounded();
     s.written |= n.written;
     s.clobbers |= n.clobbers;
-    if (n.x0_ret != 0u) s.x0_state = n.x0_ret;
-    else s.x0_state = 3u;
+    s.x0_state = n.x0_ret;
     if (n.uses_incoming_flags) uses_incoming_flags = true;
     s.flags_defined = false;
     if (n.abi_stack) unknown_callee(s);

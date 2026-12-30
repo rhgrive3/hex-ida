@@ -406,11 +406,24 @@ static void test_overwritten_x0() {
   mapped[4] = bl(4u, 7u);
   mapped.push_back(0xaa0103e0u);  // Reads the wrapper's W1, not the caller's.
   mapped.push_back(ret);
-  CHECK(run(caller, mapped, flags) == fixed);
-  for (uint32_t pos : {2u, 3u}) {
-    auto other = mapped;
-    other[pos] = 0x52800040u;  // An incoming inline position could still escape.
-    CHECK(run(caller, other, flags) == unresolved);
+  auto run_proven = [&](const std::vector<uint32_t>& body) {
+    hex_engine_scratch_reset();
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(body.size() * 4u));
+    CHECK(p != nullptr);
+    std::memcpy(p, body.data(), body.size() * 4u);
+    CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+    CHECK(hex_engine_decompile_arm64(caller.data(), caller.size(), kVa, "f", 1u, flags) == HEX_OK);
+    CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  CHECK(run_proven(mapped).find("return sub_100400();") != std::string::npos);
+  {
+    auto reads_caller_x1 = mapped;
+    reads_caller_x1[2] = 0x52800040u;  // Replaces mov w1,#13: incoming X1 escapes (non-contiguous gp_mask=0x2).
+    CHECK(run(caller, reads_caller_x1, flags) == unresolved);
+    auto still_closed = mapped;
+    still_closed[3] = 0x52800040u;  // W1 is still defined at [2]; child only reads W1 -> proven 0-arg uint64_t().
+    CHECK(run_proven(still_closed).find("return sub_100400();") != std::string::npos);
   }
   const std::vector<uint32_t> with_x1 = {save, bl(1u, 0x200u), 0xd28000e1u, bl(3u, 0x100u), restore, ret};
   CHECK(run(with_x1, init, flags) == run(with_x1, {}, flags));
@@ -1028,6 +1041,48 @@ static void test_noreturn_known_callee_and_trap() {
   }
 }
 
+static void test_x0_ret_lattice_propagation() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  constexpr uint32_t save = 0xa9bf7bfdu;     // stp x29, x30, [sp, #-16]!
+  constexpr uint32_t restore = 0xa8c17bfdu;  // ldp x29, x30, [sp], #16
+  // Positive 1: wrapper calling a returning callee discovered later.
+  {
+    const auto r = prove({save, bl(1u, 4u), restore, ret, 0xd2800540u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 0u && r.proven_gp_returns_x0);
+  }
+  // Positive 2: wrapper calling a void 2-arg callee discovered later.
+  {
+    const auto r = prove({save, bl(1u, 4u), restore, ret, 0xf9000001u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 2u && !r.proven_gp_returns_x0);
+  }
+  // Positive 3: self-recursive function returning X0 on base case.
+  {
+    // cbz x0, +20; stp x29,x30,[sp,#-16]!; sub x0,x0,#1; bl 0; ldp x29,x30,[sp],#16; ret; mov x0,#1; ret
+    const auto r = prove({0xb40000c0u, save, 0xd1000400u, bl(3u, 0u), restore, ret, 0xd2800020u, ret});
+    CHECK(r.proven_gp_contract && r.proven_gp_argc == 1u && r.proven_gp_returns_x0);
+  }
+  // Negative 1: unmapped BL target still poisons x0_ret and stack.
+  {
+    const auto r = prove({save, bl(1u, 0x40u), restore, ret});
+    CHECK(!r.proven_gp_contract && r.stack);
+  }
+  // Negative 2: mapped callee reading caller stack ([sp]) rejects wrapper.
+  {
+    const auto r = prove({save, bl(1u, 4u), restore, ret, 0xf94003e0u, ret});
+    CHECK(!r.proven_gp_contract && r.stack);
+  }
+  // Negative 3: indirect call (blr x9) rejects wrapper.
+  {
+    const auto r = prove({save, 0xd63f0120u, restore, ret});
+    CHECK(!r.proven_gp_contract && r.stack);
+  }
+  // Negative 4: mixed x0_ret (one path writes X0, one leaves X0 unchanged) still rejected.
+  {
+    const auto r = prove({0xb4000040u, 0xd2800020u, ret});
+    CHECK(!r.proven_gp_contract);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1046,6 +1101,7 @@ int main() {
   test_proven_leaf_contract();
   test_atomic_effects_and_known_stubs();
   test_noreturn_known_callee_and_trap();
+  test_x0_ret_lattice_propagation();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
