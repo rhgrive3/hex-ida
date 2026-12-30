@@ -1671,3 +1671,68 @@ test('REG-STRENGTH-EXPANSION only active nonempty local macro expansions earn cr
   attempt('#define CHECK(x) assert(x)' + body, 0, file);
   attempt(body, 0, file);
 });
+
+test('REG-STRENGTH-RAW literal text cannot open a directive or provide a marker', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/literals_native.cpp';
+  const real = 'void f(){ CHECK(a); ' + marker + '\n}';
+  attempt('const char* s = R"(\n#if 0\n)";\n' + real, 0, file);
+  const raw = [
+    'const char* s = R"tag(before " // embedded quote',
+    '#if 0', 'void fake(){ CHECK(b); ' + marker, '}', ')tag";',
+    '/* block\n#if 0\n*/', '// #if 0', 'const char hash = \'#\';',
+    'const char* line = "escaped \\" #if 0";',
+  ].join('\n');
+  attempt(raw + '\nvoid f(){ CHECK(a); }', 1, file);
+  attempt(raw + '\n' + real, 0, file);
+});
+
+test('REG-STRENGTH-PHYSICAL continued statements use the physical macro token lines', t => {
+  for (const newline of ['\n', '\r\n']) {
+    const file = 'cpp/tests/continued_native.cpp';
+    const { attempt, source } = migrationCase(t, [
+      '#define CHECK(x) assert(x)', 'void f() { \\', '/* prefix */ CHECK(true);', '}',
+    ].join(newline), 'assert.ok(b);', file);
+    const moved = 'assert.ok(b);\nassert.ok(a); // MIGRATED-FROM: ' + source + ':';
+    attempt(moved + '2', 1);
+    attempt(moved + '3', 0);
+  }
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/end_native.cpp';
+  attempt('void f(){ CHECK(a); \\\nint other = 0; ' + marker + '\n}', 1, file);
+  attempt('void f(){ CHECK(\\\na); ' + marker + '\n}', 0, file);
+});
+
+test('REG-STRENGTH-DISCARD void casts and pure comparisons cannot replace assertions', t => {
+  const { attempt, marker } = migrationCase(t);
+  const file = 'cpp/tests/discard_native.cpp';
+  const body = '\nvoid f(int a, int b){ CHECK(a == b); ' + marker + '\n}';
+  attempt('#define CHECK(x) (void)(x)' + body, 1, file);
+  attempt('#define CHECK(x) ((x) ? (void)0 : abort())' + body, 0, file);
+  attempt('#define CHECK(x) do { if (!(x)) fail(); } while (0)' + body, 0, file);
+});
+
+test('REG-STRENGTH-DISCARD recognizes whole expansions across wrappers and nested operands', () => {
+  const cases = [
+    ['(void)x', false], ['((void)(((x) && (a != b))))', false],
+    ['do { static_cast<void>((x) || a < b); } while (0)', false],
+    ['do { (void)(x); } while (0)', false], ['(x)', false],
+    ['((a + b) * 2 >= b)', false], ['a', false], ['123', false],
+    ['assert(x)', true], ['do { if (!(x)) fail(); } while (0)', true],
+    ['((x) ? (void)0 : abort())', true], ['(void)0, verify(x)', true],
+  ];
+  const destination = 'cpp/tests/wrappers_native.cpp';
+  const sources = cases.map((_, i) => 'tests/source' + i + '.test.mjs');
+  const after = cases.map(([replacement], i) => [
+    '#define CHECK(x) ' + replacement,
+    'void f' + i + '(int a, int b){ CHECK(a == b); // MIGRATED-FROM: ' + sources[i] + ':1',
+    '}', '#undef CHECK',
+  ].join('\n')).join('\n');
+  const diff = [...sources.flatMap(file => ['D', file]), 'A', destination, ''].join('\0');
+  const credits = collectMigratedCreditsFromDiff(diff, file => file === destination
+    ? { before: '', after, patch: '@@ -0,0 +1,' + after.split('\n').length + ' @@' }
+    : { before: 'assert.ok(a);', after: '', patch: '@@ -1 +0,0 @@' });
+  for (const [i, [replacement, expected]] of cases.entries()) {
+    assert.equal(credits.get(sources[i]) ?? 0, Number(expected), replacement);
+  }
+});

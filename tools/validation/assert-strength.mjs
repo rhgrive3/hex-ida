@@ -281,21 +281,14 @@ function assertionCall(node) {
 // REG-STRENGTH-SPLICE (tests/validation/wo2-gates.test.mjs): #if 1 \
 // followed by && 0 disables the next CHECK. Splice before lexing, then
 // translate comment offsets and assertion spans back to physical Git lines.
-function nativeSource(text) {
-  const starts = [0, 1], ends = [0], splices = [];
-  let physical = 1, removed = 0;
-  const logical = text.replace(/\\\r?\n|\n/g, (match, index) => {
-    if (match === '\n') {
-      ends.push(physical++);
-      starts.push(physical);
-      return match;
-    }
+function nativeSource(text, onComment) {
+  const splices = [];
+  let removed = 0;
+  const logical = text.replace(/\\\r?\n/g, (match, index) => {
     splices.push({ offset: index - removed, size: match.length });
     removed += match.length;
-    physical++;
     return '';
   });
-  ends.push(physical);
   function physicalOffset(offset) {
     let result = offset;
     for (const splice of splices) {
@@ -304,23 +297,91 @@ function nativeSource(text) {
     }
     return result;
   }
-  return { logical, starts, ends, physicalOffset };
+  // REG-STRENGTH-PHYSICAL (tests/validation/wo2-gates.test.mjs): after
+  // "void f() { \" on line 2, CHECK on line 3 belongs only to line 3.
+  const physicalLine = offset => text.slice(0, physicalOffset(offset)).split('\n').length;
+
+  // REG-STRENGTH-RAW (tests/validation/wo2-gates.test.mjs): #if 0 and
+  // // MIGRATED-FROM inside R"tag(...)tag" are data, even after a quote.
+  // Keep all views aligned so a comment before CHECK cannot shift its span.
+  const tokens = /\b(?:u8|[uUL])?R"([^\s()\\]{0,16})\(|\/\/|\/\*|["']|\b\d[\w']*/g;
+  let code = '', original = '', directives = '', cursor = 0;
+  for (let match; (match = tokens.exec(logical));) {
+    const [token, delimiter] = match;
+    if (/^\d/.test(token)) continue; // C++ digit separators such as 1'000
+    const start = match.index;
+    const comment = token.startsWith('/');
+    let end = tokens.lastIndex;
+    if (delimiter !== undefined || comment) {
+      const close = comment ? (token === '//' ? '\n' : '*/') : ')' + delimiter + '"';
+      const at = logical.indexOf(close, end);
+      end = at < 0 ? logical.length : at + (token === '//' ? 0 : close.length);
+    } else {
+      while (end < logical.length && logical[end] !== '\n') {
+        const ch = logical[end++];
+        if (ch === token) break;
+        if (ch === '\\') end++;
+      }
+    }
+    const prefix = logical.slice(cursor, start);
+    const value = logical.slice(start, end);
+    const mask = value.replace(/[^\r\n]/g, ' ');
+    if (comment) onComment?.(value, physicalOffset(start));
+    code += prefix + mask;
+    original += prefix + (comment ? mask : value);
+    // Keep character constants in real #if expressions, but never send
+    // part of a multiline raw token to the isolated preprocessor.
+    directives += prefix + (delimiter !== undefined ? '""' + mask.slice(2) : comment ? mask : value);
+    cursor = tokens.lastIndex = end;
+  }
+  const tail = logical.slice(cursor);
+  return { code: code + tail, original: original + tail, directives: directives + tail, physicalLine };
 }
 
-// REG-STRENGTH-EXPANSION (tests/validation/wo2-gates.test.mjs): local
-// CHECK(x) ((void)0), empty replacements and aliases of empty macros are
-// not checks. Inspect their expanded tokens, not just the macro name.
+// REG-STRENGTH-EXPANSION / REG-STRENGTH-DISCARD (tests/validation/wo2-gates.test.mjs):
+// CHECK(a == b) expanding to (void)(a == b) or just a == b earns no
+// credit. Unwrap only whole statements so (x) ? (void)0 : abort() survives.
 function noopExpansion(expansion) {
-  const body = expansion.replace(/\s+/g, '').replace(/^do\{(.*)\}while\((?:0|false)\);?$/, '$1');
-  return /^[();]*(?:true|false|0)?[();]*$/.test(body) ||
-    /^\(*(?:\(void\)|static_cast<void>|void)\(*[\w.]*[);]*$/.test(body);
+  const tokens = expansion.match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\w$]+|[!=<>]=|\+\+|--|\S/g) ?? [];
+  const pairs = new Map(), stack = [];
+  for (const [i, token] of tokens.entries()) {
+    if (token === '(' || token === '{') stack.push(i);
+    if (token === ')' || token === '}') pairs.set(stack.pop(), i);
+  }
+  let start = 0, end = tokens.length;
+  while (start < end) {
+    if (tokens[end - 1] === ';') { end--; continue; }
+    if (tokens[start] === '(' && pairs.get(start) === end - 1) { start++; end--; continue; }
+    if (tokens[start] === 'do' && tokens[start + 1] === '{' && pairs.get(start + 1) === end - 5 &&
+        /^while\((?:0|false)\)$/.test(tokens.slice(end - 4, end).join(''))) {
+      start += 2;
+      end -= 5;
+      continue;
+    }
+    break;
+  }
+  const body = tokens.slice(start, end);
+  if (body[0] === 'void' && pairs.get(start + 1) === end - 1) return true;
+  if (body.slice(0, 4).join('') === 'static_cast<void>' && pairs.get(start + 4) === end - 1) return true;
+  if (body.slice(0, 3).join('') === '(void)') {
+    for (let i = start + 3; i < end; i++) {
+      if (pairs.has(i)) i = pairs.get(i);
+      else if (/^[,?;]$/.test(tokens[i])) return false;
+    }
+    return true;
+  }
+  // A plain value or comparison has no check. Preserve calls, branches
+  // and mutations, including failure paths in conditional assertions.
+  return !body.some((token, i) =>
+    /^(?:throw|return|goto|break|continue|new|delete|\+\+|--|=)$/.test(token) ||
+    (token === '(' && /^[a-zA-Z_$]/.test(body[i - 1] ?? '')));
 }
 
 // REG-STRENGTH-ACTIVE (tests/validation/wo2-gates.test.mjs): CHECK(a)
 // inside #if 0 cannot repay a deletion. Preprocess local definitions and
 // isolated probes without any includes. Only externally supplied names
 // get a synthetic replacement.
-function activeNativeCalls(code, candidates) {
+function activeNativeCalls(code, directiveText, candidates) {
   if (!candidates.length) return new Set();
   const external = new Set(candidates.map(c => c.name));
   const byLine = new Map();
@@ -330,14 +391,15 @@ function activeNativeCalls(code, candidates) {
   }
   // REG-STRENGTH-SPLICE: a CRLF after the continued predicate must
   // terminate the directive without leaving a CR that masks its #if.
+  const lines = directiveText.split(/\r?\n/);
   const directives = code.split(/\r?\n/).map((line, i) => {
     const directive = /^\s*#\s*(\w+)\b(.*)$/.exec(line);
     if (!directive) return byLine.get(i + 1) ?? '';
     const [, kind, rest] = directive;
     if (kind === 'define') external.delete(rest.trimStart().match(/^\w+/)?.[0]);
-    return /^(if|ifdef|ifndef|elif|else|endif|define|undef)$/.test(kind) ? line : '';
+    return /^(if|ifdef|ifndef|elif|else|endif|define|undef)$/.test(kind) ? lines[i] : '';
   });
-  const wrappers = [...external].map(name => '#define ' + name + '(...) HEX_EXTERNAL_ASSERT');
+  const wrappers = [...external].map(name => '#define ' + name + '(...) HEX_EXTERNAL_ASSERT()');
   const input = [...wrappers, ...directives, ''].join('\n');
   const expanded = execFileSync('c++', ['-E', '-P', '-nostdinc', '-x', 'c++', '-'], {
     input, encoding: 'utf8', stdio: 'pipe',
@@ -379,12 +441,7 @@ function assertionSpans(api, file, text, onComment) {
   if (file.endsWith('.cpp')) {
     // REG-STRENGTH-TERMINAL: void CHECK(int); is a declaration. Require
     // a standalone macro statement inside a block, with balanced arguments.
-    const { logical, starts, ends, physicalOffset } = nativeSource(text);
-    const code = stripComments(logical, {
-      allowRegex: false, maskLiterals: true,
-      onComment: (comment, offset) => onComment?.(comment, physicalOffset(offset)),
-    });
-    const original = stripComments(logical, { allowRegex: false });
+    const { code, original, directives, physicalLine } = nativeSource(text, onComment);
     const blocks = [];
     let cursor = 0;
     for (const match of code.matchAll(CPP_ASSERT_RE)) {
@@ -408,11 +465,11 @@ function assertionSpans(api, file, text, onComment) {
       const body = original.slice(match.index, end);
       const name = match[0].split('(')[0].trim();
       calls.push({
-        name, body, logicalStart, start: starts[logicalStart],
-        end: ends[logicalStart + body.split('\n').length - 1], key: nativeIdentity(name, body),
+        name, body, logicalStart, start: physicalLine(match.index),
+        end: physicalLine(end - 1), key: nativeIdentity(name, body),
       });
     }
-    const active = activeNativeCalls(original, calls);
+    const active = activeNativeCalls(code, directives, calls);
     return calls.filter((_, i) => active.has(i));
   }
   const lease = api.createSourceFile(file, text);
