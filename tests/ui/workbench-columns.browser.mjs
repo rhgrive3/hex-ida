@@ -1507,7 +1507,7 @@ async function readingScreens() {
         const host = document.querySelector('.ui-workspace-content'), rect = n => n.getBoundingClientRect();
         const rows = [...host.querySelectorAll('.ui-list-row')].map(rect);
         return { children:[...host.children].map(n => n.className), overflow:document.documentElement.scrollWidth - innerWidth,
-          left:Math.min(...[...host.querySelectorAll('.ui-list-row-title, .ui-card-title')].map(n => rect(n).left)) - rect(host).left,
+          left:Math.min(...[...host.querySelectorAll('.ui-list-row-title, .ui-card-title')].map(n => rect(n).left + parseFloat(getComputedStyle(n).paddingLeft))) - rect(host).left,
           right:Math.max(...rows.map(r => r.right)), width:innerWidth, text:host.innerText };
       });
       assert.deepEqual(box.children, ['ui-stack']);
@@ -1523,6 +1523,7 @@ async function readingScreens() {
       assert.ok(seen.overflow <= 1 && seen.repeated === 0, JSON.stringify(seen));
     });
     await check(`${name}: REG-WARNING-WALL: 193 skipped places take one line`, async () => {
+      await go(page, '/settings'); // the function screens keep the warning out of the way of the code
       await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings:Array.from({ length:193 },
         (_, i) => `Ignored Mach-O initializer offset at 0x${(0x1000 + i * 4).toString(16)} (raw 0x${i.toString(16)}): unmapped`) }));
       await page.locator('#integrity-banner summary').click();
