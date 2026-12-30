@@ -1,0 +1,117 @@
+/* Scratch: use the app the way a reader does, and keep what was on the screen. */
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { openSourceList, openTitleMenu, titleItem, openFunctionMenu, isPhone } from './phone-shell.mjs';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm' };
+const server = http.createServer((req, res) => {
+  const file = path.resolve(ROOT, decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html');
+  if (!file.startsWith(ROOT + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+  fs.createReadStream(file).pipe(res);
+});
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const OUT = '/tmp/use'; fs.mkdirSync(OUT, { recursive: true });
+const VIEW = process.env.VIEW || 'desktop';
+const [width, height] = { desktop: [1440, 900], phone: [393, 852], tablet: [820, 1180] }[VIEW];
+const wideMode = VIEW === 'desktop';
+const browser = await chromium.launch({ args: ['--no-sandbox'] });
+const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', timezoneId: 'Asia/Tokyo', hasTouch: !wideMode, acceptDownloads: true });
+const page = await context.newPage();
+page.setDefaultTimeout(12000);
+page.on('pageerror', (e) => console.log('  PAGEERROR ' + e.message.slice(0, 300)));
+page.on('console', (m) => { if (m.type() === 'error') console.log('  console.error ' + m.text().slice(0, 240)); });
+page.on('download', async (d) => { const f = `${OUT}/dl-${d.suggestedFilename()}`; await d.saveAs(f); console.log(`  DOWNLOAD ${d.suggestedFilename()} ${fs.statSync(f).size}`); });
+let n = 0;
+const shot = async (name) => {
+  const base = `${OUT}/${String(n).padStart(2, '0')}-${name}`;
+  await page.screenshot({ path: base + '.png' }).catch(() => {});
+  const text = await page.locator('body').ariaSnapshot({ timeout: 20000 }).catch((e) => 'SNAP ' + e.message);
+  fs.writeFileSync(base + '.txt', page.url() + '\n' + text);
+};
+async function step(name, run, wait = 700) {
+  n++;
+  const t = Date.now();
+  let note = 'ok';
+  try { const r = await run(); if (r !== undefined) note = 'ok ' + JSON.stringify(r); } catch (e) { note = 'MISS ' + String(e.message).split('\n').slice(0, 3).join(' | ').slice(0, 300); }
+  const took = Date.now() - t;
+  await page.waitForTimeout(wait);
+  const toast = await page.locator('.toast').allInnerTexts().catch(() => []);
+  await shot(name);
+  console.log(`${String(n).padStart(2, '0')} ${name} ${took}ms ${note} ${toast.length ? 'TOAST ' + JSON.stringify(toast) : ''} @${page.url().split('#')[1] || ''}`);
+}
+const press = (role, name, opt = {}) => page.getByRole(role, { name, ...opt }).filter({ visible: true }).first().click();
+const nav = async (name) => { await openSourceList(page); await page.locator('.ui-bottom-nav').getByRole('button', { name }).click(); };
+const tab = async (name) => { if (await isPhone(page)) { await openTitleMenu(page); await titleItem(page, name).first().click(); } else await page.getByRole('tab', { name }).first().click(); };
+const omni = async (text, enter = true) => {
+  const box = page.getByRole('searchbox', { name: '検索と移動' }).filter({ visible: true });
+  if (!await box.count()) await page.locator('.ui-global-command').first().click();
+  const b = page.getByRole('searchbox', { name: '検索と移動' }).filter({ visible: true }).first();
+  await b.click(); await b.fill(''); await b.pressSequentially(text, { delay: 25 });
+  await page.waitForTimeout(900);
+  if (enter) await b.press('Enter');
+};
+const esc = () => page.keyboard.press('Escape');
+const fnUrl = (addr, v) => page.evaluate(([a, w]) => window.__hexUi.router.navigate(`/function/${BigInt(a)}/${w}`), [addr, v]);
+
+await step('start', async () => { await page.goto(`http://127.0.0.1:${server.address().port}/`); await page.waitForFunction(() => !!window.__hexUi); });
+await step('guide', async () => press('button', /使い方/));
+await step('guide-closed', async () => { for (let i = 0; i < 3; i++) await esc(); });
+await step('open-file', async () => { await page.setInputFiles('#file-input', '/tmp/bainary-test'); await page.waitForFunction(() => !!window.__app.store.get('fileInfo')); });
+await step('open-10s', async () => page.waitForTimeout(10000));
+await step('investigate', async () => nav('調べる'));
+await step('ask-coin', async () => {
+  const box = page.locator('.ui-route-host').getByRole('textbox').or(page.locator('.ui-route-host').getByRole('searchbox')).filter({ visible: true }).first();
+  await box.fill('コインを増やす処理'); await box.press('Enter'); await page.waitForTimeout(2500);
+});
+await step('ask-coin-30s', async () => page.waitForTimeout(30000));
+await step('ask-coin-90s', async () => { await page.waitForFunction(() => !/解析しています|確認しています|探しています/.test(document.querySelector('.sheet:not(.parked)')?.innerText || ''), null, { timeout: 90000 }); });
+await step('ask-coin-open-first', async () => page.locator('.sheet:not(.parked), .ui-route-host').getByRole('button', { name: /sub_|0x1/ }).filter({ visible: true }).first().click(), 2500);
+await step('after-close', async () => { for (let i = 0; i < 2; i++) { await esc(); await page.waitForTimeout(300); } });
+await step('wait-index', async () => { await page.waitForFunction(() => ['done', 'error'].includes(window.__app.getAutoAnalysisState?.()?.staged?.status), null, { timeout: 240000 }); return page.evaluate(() => window.__app.getAutoAnalysisState().staged.status); });
+await step('results', async () => nav('結果'), 1500);
+await step('results-open-code', async () => { const r = page.locator('.ui-findings button.ui-list-row').first(); await r.click(); await page.waitForTimeout(500); await press('button', /コードを開く/); }, 3000);
+await step('click-line', async () => page.locator('.ui-pseudocode-line:not(.prelude)').nth(6).click(), 1000);
+await step('follow-call', async () => page.locator('.ui-pseudocode-line a, .ui-pseudocode-line [role=link]').filter({ visible: true }).first().click(), 2500);
+for (const [k, v] of [['overview', '概要'], ['assembly', 'アセンブリ'], ['flow', 'フロー'], ['calls', '呼び出し'], ['evidence', '根拠'], ['runtime', '実行']]) await step('tab-' + k, async () => tab(v), 2500);
+await step('back-1', async () => page.goBack(), 1500);
+await step('forward-1', async () => page.goForward(), 1500);
+await step('overview-strings', async () => fnUrl('0x100025110', 'overview'), 3500);
+await step('fn-pseudo', async () => tab('疑似C'), 3000);
+await step('fn-menu', async () => openFunctionMenu(page));
+await step('fn-menu-keys', async () => { await page.keyboard.press('End'); const last = await page.evaluate(() => document.activeElement?.textContent); await page.keyboard.press('ArrowDown'); return { last, wrapped: await page.evaluate(() => document.activeElement?.textContent) }; });
+await step('rename-open', async () => { await page.locator('.menu').getByText(/名前/).first().click(); });
+await step('rename-save', async () => { const i = page.locator('.sheet:not(.parked) input, .dialog input').filter({ visible: true }).first(); await i.fill('add_level_exp'); await i.press('Enter'); }, 1500);
+await step('bookmark', async () => press('button', /ブックマーク/), 1200);
+await step('bookmark-list', async () => omni('>ブックマーク'), 1500);
+await step('bookmark-note-open', async () => { await page.getByText(/メモ/).filter({ visible: true }).first().click(); });
+await step('bookmark-note-long', async () => { const i = page.locator('.sheet:not(.parked) input[type=text]').last(); await i.fill('あ'.repeat(501)); await i.press('Enter'); });
+await step('bookmark-note-ok', async () => { const i = page.locator('.sheet:not(.parked) input[type=text]').last(); await i.fill('経験値を足す所。ここを変えて試す'); await i.press('Enter'); }, 1200);
+await step('closed', async () => { for (let i = 0; i < 4; i++) { await esc(); await page.waitForTimeout(200); } });
+await step('omni-name', async () => omni('coin', false), 1200);
+await step('omni-name-enter', async () => omni('coin'), 2500);
+await step('omni-jp', async () => { await esc(); await esc(); await omni('ダメージ'); }, 2500);
+await step('omni-addr', async () => { await esc(); await esc(); await omni('0x100025110'); }, 2500);
+await step('omni-commands', async () => { await esc(); await omni('>', false); }, 1000);
+await step('omni-closed', async () => { await esc(); await esc(); });
+await step('explorer-strings', async () => { await page.evaluate(() => window.__hexUi.router.navigate('/explorer/strings?q=coin')); }, 2500);
+await step('explorer-string-open', async () => page.locator('.ui-route-host .ui-virtual-list button, .ui-route-host button.ui-list-row, .ui-route-host [role=listitem]').filter({ visible: true }).first().click(), 2000);
+await step('code-listing', async () => { for (let i = 0; i < 2; i++) await esc(); await page.evaluate(() => window.__hexUi.router.navigate('/code/' + 0x100025130n)); }, 2500);
+await step('patch-open', async () => { const b = page.locator('.nt-ins-action[data-action="patch"]').filter({ visible: true }); await b.first().click(); await page.locator('.inline-patch-input').waitFor(); });
+await step('patch-typed', async () => page.locator('.inline-patch-input').fill('mov w0, #100'), 800);
+await step('patch-enter', async () => page.locator('.inline-patch-input').press('Enter'), 1000);
+await step('patch-enter-2', async () => { const i = page.locator('.inline-patch-input'); if (await i.count()) await i.press('Enter'); await esc(); return page.evaluate(() => window.__app.patches.listAll().map((p) => [p.addr.toString(16), p.text])); }, 1000);
+await step('patch-list', async () => omni('>パッチ'), 1800);
+await step('more-menu', async () => { for (let i = 0; i < 3; i++) await esc(); await press('button', /^その他$/); });
+await step('settings', async () => { await esc(); await page.evaluate(() => window.__hexUi.router.navigate('/settings')); }, 1200);
+await step('learn', async () => page.evaluate(() => window.__hexUi.router.navigate('/learn')), 1200);
+await step('learn-next', async () => { await page.locator('.ui-route-host button.ui-list-row, .ui-route-host .ui-primary-action').filter({ visible: true }).first().click(); await page.waitForTimeout(800); await press('button', /次の章/); }, 1200);
+await step('export-project', async () => omni('>プロジェクト'), 1800);
+await step('export-project-press', async () => page.getByRole('button', { name: /書き出し/ }).filter({ visible: true }).first().click(), 3000);
+await step('before-reload', async () => { for (let i = 0; i < 3; i++) await esc(); await fnUrl('0x100025110', 'pseudocode'); }, 4000);
+await step('reload', async () => { await page.reload(); await page.waitForFunction(() => !!window.__app?.store?.get('fileInfo'), null, { timeout: 60000 }); }, 5000);
+await step('reload-20s', async () => { await page.waitForTimeout(20000); return page.evaluate(() => ({ name: window.__app.symbols.nameAt(0x100025110n), patches: window.__app.patches.size, marks: window.__app.bookmarks.count })); });
+await browser.close(); server.close();
