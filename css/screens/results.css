@@ -234,7 +234,7 @@
 .app .rs-file .ui-list-row :is(.ui-list-row-main, .ui-list-row-tail) { display: block; flex: none; width: 100%; max-width: none; min-width: 0; margin: 0; padding: 0; text-align: left; }
 .app .rs-file .ui-list-row .ui-list-row-title { display: block; font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }
 .app .rs-file .ui-list-row .ui-list-row-meta { display: block; font: 600 17px/1.4 var(--ui-sans); font-variant-numeric: tabular-nums; color: var(--nt-label); overflow-wrap: anywhere; }
-.rs-run-state { display: flex; align-items: center; margin: 0; font-size: 15px; line-height: 1.5; color: var(--nt-label); }
+.rs-run-state { display: flex; align-items: center; margin: 12px 0 4px; font-size: 15px; line-height: 1.5; color: var(--nt-label); }
 .app .rs-starters { margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
 .app .ui-screen-body .rs-starters > .ui-card-title.ui-card-title { margin: 0 0 8px; padding: 0; font: 600 17px/1.4 var(--ui-sans); color: var(--nt-label); }
 .app .rs-starters > .ui-card-body { display: block; margin: 0; padding: 0; border: 0; border-radius: 10px; background: var(--rs-plate); overflow: hidden; }
@@ -359,6 +359,10 @@
 .sheet .cand .cand-tie.is-strong { color: var(--nt-label); }
 .sheet .cand .cand-tie.is-strong::before { background: var(--nt-tint); box-shadow: none; }
 .sheet .list > li.cand .cand-meta { font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); overflow-wrap: anywhere; }
+.sheet .auto-secondary { margin: 0; padding: 0; border: 0; border-top: 1px solid var(--nt-hair); background: none; }
+.sheet .list + .auto-secondary { margin-top: 12px; }
+.sheet .auto-secondary > summary { min-height: 44px; padding: 0; font: 400 15px/1.4 var(--ui-sans); color: var(--nt-label); }
+.sheet .auto-secondary[open] { padding-bottom: 12px; }
 .sheet .auto-secondary > .doc-p.sub { padding: 0 0 8px; font-size: 13px; }
 
 /* REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): one block per candidate:
@@ -380,6 +384,7 @@
   .sheet .graphics-leads :is(.disc-sum, .chip, .btn-primary) { min-height: 44px; }
 }
 @media (max-width: 743.98px) {
+  .sheet .rs-scan-state > .ui-status-action { order: 1; margin-bottom: 12px; }
   /* A list needs the height; the strip above still closes the sheet. */
   .product-ui-ready .sheet.sheet.sheet:has(.inv-candidate-count) { --cand-h: calc(100dvh - 56px - env(safe-area-inset-top, 0px)); height: var(--cand-h); max-height: var(--cand-h); }
 }
