@@ -1,5 +1,6 @@
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
 import { overviewInputKey } from '../cache/analysis-resume.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
 const INSTALL_VERSION = 'auto-report-identity/v3';
 const STATE = new WeakMap();
@@ -133,7 +134,7 @@ function contentProof(app, bound, currentSnapshotId) {
   if (!currentSnapshotId || identity?.snapshotId !== currentSnapshotId) return bound;
   if (bound.restored || value?.restored || !identity?.binaryId || !Array.isArray(value?.report?.goals)) return bound;
   let inputKey = null;
-  try { inputKey = overviewInputKey(app); } catch { /* no content proof: the snapshot alone decides */ }
+  try { inputKey = overviewInputKey(app); } catch { recordFallback('auto-report:content-proof'); /* the snapshot alone decides */ }
   if (!inputKey) return bound;
   return { ...bound, restored:{
     binaryId:identity.binaryId, sliceIndex:identity.sliceIndex, analysisEpoch:identity.analysisEpoch,
