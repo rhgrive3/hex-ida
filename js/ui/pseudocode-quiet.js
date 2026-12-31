@@ -42,3 +42,33 @@ export function repeatedLossNote(span, note, seen) {
   }
   seen.add(note);
 }
+
+// REG-PSEUDO-GROUPS (tests/ui/pseudocode-quiet.test.mjs): in recursion_factorial,
+// "return 1;" ran straight into the next computation. Separate the two paths
+// without inserting source rows, splitting an else or doubling an existing gap.
+// The same paint cursor crosses chunk boundaries and resets on every redraw.
+/**
+ * @param {HTMLElement} row
+ * @param {string} content
+ * @param {{ inBlockComment: boolean, previous?: string }} state
+ */
+export function markPseudocodeLayout(row, content, state) {
+  const text = content.trim();
+  const previous = state.previous;
+  state.previous = '';
+  if (!text || state.inBlockComment || text.startsWith('#')) return 0;
+
+  const indent = /^ +/.exec(content)?.[0].length ?? 0;
+  if (indent) row.style?.setProperty?.('--pseudo-indent', indent + 'ch');
+  if (indent >= 8) row.classList.add('is-nested');
+  if (text.startsWith('//') || text.startsWith('/*')) return indent;
+
+  const entry = /^(?:if|for|while|switch|do|case|default)\b/.test(text);
+  const attached = /^(?:[{}]|else\b|while\b.*;\s*$)/.test(text);
+  if (!attached && (previous === 'end' || (entry && previous === 'statement'))) {
+    row.classList.add('is-group-start');
+  }
+  if (text === '}' || /^(?:return|break|continue|goto)\b/.test(text)) state.previous = 'end';
+  else if (text.endsWith(';')) state.previous = 'statement';
+  return indent;
+}

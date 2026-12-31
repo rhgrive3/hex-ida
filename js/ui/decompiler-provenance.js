@@ -7,6 +7,7 @@ import { scanLineCodeState, objcSelectorOffsets } from '../decompiler/wasm-user-
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
+import { compactPseudoC } from './pseudocode-compact.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { tidyDeclinedLines } from '../decompiler/declined-tidy.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
@@ -16,7 +17,7 @@ import { h, noteButton, uiButton, plainTextInput } from './primitives.js';
 import { glideTo } from './view-sync.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
-import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
+import { emptyBodyEnd, markPseudocodeLayout, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 export { isPseudocodeVarName };
@@ -113,10 +114,13 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
 export function appendHighlighted(row, content, opts = {}) {
   const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
+  const indent = commentState && !row.classList.contains('prelude')
+    ? markPseudocodeLayout(row, content, commentState) : 0;
   const original = content;
   let memoryAt = -1;
   let keywordAt = -1;
   let typeEnd = -1;
+  let pointerCasts = false;
   if (opts?.reading && !commentState?.inBlockComment) {
     content = opts.reader ? opts.reader.line(original, opts.index, isSig) : readingLine(original, isSig);
     if (content !== original) {
@@ -126,15 +130,26 @@ export function appendHighlighted(row, content, opts = {}) {
       // inside initializers. The address grammar never consumes a member
       // access, so only a newly introduced memory. denotes a helper.
       if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
+      // REG-READER-POINTER-LINK (pseudocode-quiet.test.mjs): in
+      // printf(Pointer<const char>(label), 21), only printf and label
+      // navigate. A source Pointer<4 or Pointer<int>(input) still names a symbol.
+      pointerCasts = content.includes('Pointer<') && !original.includes('Pointer<');
       if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
-      if (isSig || /^\s*(?:let \w+: |type stack_frame = )/.test(content)) {
-        keywordAt = content.search(/\S/);
+      // REG-READER-KEYWORDS (pseudocode-quiet.test.mjs): keep the warning
+      // before "function" a comment, and never link "let (x, y, z)" as a call.
+      if (isSig || /^\s*(?:let (?:\w+: |\()|type stack_frame = )/.test(content)) {
+        keywordAt = isSig ? content.indexOf('function ') : content.search(/\S/);
         typeEnd = content.indexOf('=');
         if (typeEnd < 0) typeEnd = content.length;
+      } else if (/^\s*\w+: Pointer</.test(content)) {
+        typeEnd = content.indexOf('<');
       }
     }
   }
-  let last = 0;
+  // REG-PSEUDO-CONTINUATION: preserve the literal spaces for selection
+  // and Copy. Wrapped panes set their visual width independently of the text.
+  if (indent) row.append(h('span', 'ui-code-indent', content.slice(0, indent)));
+  let last = indent;
   if (commentState?.inBlockComment) {
     const closeIdx = content.indexOf('*/');
     if (closeIdx < 0) {
@@ -149,13 +164,26 @@ export function appendHighlighted(row, content, opts = {}) {
   C_TOKEN.lastIndex = last;
   for (let match = C_TOKEN.exec(content); match; match = C_TOKEN.exec(content)) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
-    if (match.index > last) row.append(h('span', null, content.slice(last, match.index)));
+    if (match.index > last) {
+      const gap = content.slice(last, match.index);
+      // REG-C-DISPLAY-WRAP: Wrap already supplies the base indent and
+      // two spaces. Keep those characters selectable without painting twice.
+      if (indent && gap.includes('\n')) {
+        const parts = gap.split('\n');
+        row.append(parts[0]);
+        for (const part of parts.slice(1)) {
+          const width = Math.min(indent + 2, part.length - part.trimStart().length);
+          row.append('\n', h('span', 'ui-code-indent', part.slice(0, width)), part.slice(width));
+        }
+      } else row.append(h('span', null, gap));
+    }
     const group = match.slice(1).findIndex(value => value !== undefined);
     let cls = C_TOKEN_CLASS[group] || null;
     const tokenText = match[0];
     if (match.index === keywordAt) cls = 'tok-kw';
     if ((memoryAt >= 0 && (match.index === memoryAt || match.index === memoryAt + 'memory.'.length)) ||
-        (match.index < typeEnd && tokenText === 'Pointer' && content[match.index + 7] === '<')) cls = 'tok-type';
+        (tokenText === 'Pointer' && content[match.index + 7] === '<' &&
+          (match.index < typeEnd || pointerCasts))) cls = 'tok-type';
     if (cls === 'tok-cmt' && typeof onOpenAddress === 'function') {
       const addrMatch = CMT_ADDR_RE.exec(tokenText);
       if (addrMatch) {
@@ -1964,7 +1992,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       patchTitles.clear();
       selectedOrigIndices = null;
       looseRow = null;
-      const activeLines = cleanViewOn ? cleanLines : indexedRaw;
+      const activeLines = !cleanViewOn ? indexedRaw
+        : options.idaStyle === false || styleSkipped ? cleanLines
+        : compactPseudoC(cleanLines, displaySignatureIndex(cleanLines, preludeLength(cleanLines)),
+          { wrapExpressions: !reading.enabled });
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
       // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of
@@ -2227,6 +2258,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
         if (group && group.childElementCount) {
           group.style.setProperty('--chunk-rows', String(group.childElementCount));
+          const gaps = group.querySelectorAll('.is-group-start').length;
+          if (gaps) group.style.setProperty('--chunk-gaps', String(gaps));
           frag.append(group);
         }
         if (frag) {
