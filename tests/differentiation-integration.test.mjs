@@ -62,6 +62,7 @@ test('Track A x V6Workbench: all 5 type-edit paths, rollback restoration, nested
   wb.typeEditController.setDraft('int foo(int a)');
   wb.typeEditController.commit();
   assert.equal(notes.types.get('0x401000'), 'int foo(int a)');
+  assert.equal(notes._localDirty.get('types:0x401000')?.value, 'int foo(int a)');
   assert.equal(events.length, 1);
   assert.equal(events[0].name, 'hex:type-changed');
   assert.equal(events[0].detail.action, 'commit');
@@ -71,6 +72,7 @@ test('Track A x V6Workbench: all 5 type-edit paths, rollback restoration, nested
   // 2. onUndo via typeEditController (deletes key when beforeType is null)
   wb.typeEditController.undo();
   assert.equal(notes.types.has('0x401000'), false);
+  assert.equal(notes._localDirty.get('types:0x401000')?.deleted, true);
   assert.equal(events.length, 2);
   assert.equal(events[1].detail.action, 'undo');
   assert.deepEqual(events[1].detail.deletedKeys, ['0x401000']);
@@ -78,6 +80,7 @@ test('Track A x V6Workbench: all 5 type-edit paths, rollback restoration, nested
   // 3. onRedo via typeEditController
   wb.typeEditController.redo();
   assert.equal(notes.types.get('0x401000'), 'int foo(int a)');
+  assert.equal(notes._localDirty.get('types:0x401000')?.value, 'int foo(int a)');
   assert.equal(events.length, 3);
   assert.equal(events[2].detail.action, 'redo');
   assert.deepEqual(events[2].detail.deletedKeys, []);
@@ -131,6 +134,7 @@ test('Track A x V6Workbench: all 5 type-edit paths, rollback restoration, nested
   wb.typeEditController.commit();
   wb.typeTx.commit = origCommit;
   assert.equal(notes.types.get('0x405000'), 'int orig(void)');
+  assert.equal(notes._localDirty.has('types:0x405000'), false);
   assert.equal(wb.pinnedMasks['0x405000'], 1);
   assert.equal(events.length, 0);
 
@@ -200,6 +204,54 @@ test('Track A x V6Workbench: interop-json import supports real NoteStore and pla
   assert.equal(mockNotes.names.get('0x5000'), 'imported_fn');
   assert.equal(mockNotes.types.get('0x5000'), 'int imported_fn(int x)');
   wbMock.dispose();
+});
+
+// PR #10282 (discussion_r5106226206): after a remote clear, the ordinary
+// save must distinguish imported signatures from stale rows still in memory.
+test('V6Workbench interop-json marks only imported signatures as local type edits', async (t) => {
+  let saved;
+  let revision = 2; // The other tab cleared the revision-1 snapshot.
+  const idb = {
+    async loadStore() {
+      return {
+        found: true, meta: { revision: 1, structs: [] },
+        entries: { types: new Map([['0x4000', 'stale'], ['0x5000', 'old']]) },
+      };
+    },
+    async putDelta() { return { revision: ++revision }; },
+    async replaceStore(_id, snapshot) { saved = snapshot; return { revision: ++revision }; },
+  };
+  const notes = new NoteStore('interop-signatures', [], { idb, enableSync: false, storage: null });
+  const wb = new V6Workbench({ notes });
+  t.after(() => { wb.dispose(); notes.dispose(); });
+  await notes.hydrateFromIdb();
+  assert.equal(notes.types.get('0x4000'), 'stale');
+  assert.equal(notes.types.get('0x5000'), 'old');
+  assert.equal(notes.setComment(0x5000n, 'local'), true);
+  await notes.flush();
+
+  const functions = [
+    { va: '0x5000', name: 'changed', sig: 'int changed(void)' },
+    { va: '0x6000', name: 'added', sig: 'void added(int x)' },
+  ];
+  wb.exportInteropController.open({ format: 'interop-json', model: { functions: [], structs: [], globals: [] } });
+  const result = wb.exportInteropController.applyImport(JSON.stringify({
+    schema: INTEROP_SCHEMA_ID, functions, structs: [], globals: [],
+  }));
+  assert.equal(result.ok, true);
+  assert.equal(notes.setName(0x7000n, 'next'), true);
+  await notes.flush(); // Name deltas must not consume pending type edits.
+  assert.equal(notes.dirty, true);
+  assert.equal(await notes.saveAsync(), true);
+  assert.equal(saved.snapshotRevision, 1);
+  assert.ok(saved.baseRevision > 2);
+  assert.equal(saved.localDirty.has('types:0x4000'), false);
+  for (const { va, sig } of functions) {
+    assert.equal(saved.types[va], sig);
+    const edit = saved.localDirty.get('types:' + va);
+    assert.equal(edit?.value, sig);
+    assert.equal(edit.deleted, false);
+  }
 });
 
 test('Track A x Track B: multi-key undoTypeEdit deletedKeys persist as tombstones and do not resurrect on reopen', async () => {

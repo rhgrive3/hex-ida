@@ -588,3 +588,33 @@ test('#10273: ambiguous writes and opaque spreads retain possible memory slots',
     [false, 'const {memory:m,...rest}=ex; rest.memory?.grow();'],
   ]);
 });
+
+// Use real Node child processes instead of relying on the test driver's own
+// outer context to be set (this file is also runnable directly).
+test('REG-NESTED-TEST: refusing to start a nested runner is not a passing test', t => {
+  const dir = temp(t);
+  for (const [name, code] of [['pass', "import {writeFileSync} from 'node:fs'; writeFileSync('seen','yes')"],
+    ['fail', "throw new Error('intentional fixture failure')"]]) {
+    fs.writeFileSync(path.join(dir, name + '.test.mjs'), code);
+  }
+  const module = new URL('../../tools/validation/run-registry.mjs', import.meta.url).href;
+  const driver = `import { runRegistry } from ${JSON.stringify(module)};
+    const tests = ['pass','fail'].map(name => ({path:name+'.test.mjs',runner:'node-test'}));
+    const result = await runRegistry({repoRoot:process.cwd(), registries:[{tests}],
+      batch:process.env.BATCH === 'yes', batchChunkFiles:2,jobs:1});
+    console.log(JSON.stringify(result));`;
+  for (const batch of ['no','yes']) {
+    for (const nested of [true,false]) {
+      const env = {...process.env, BATCH:batch};
+      if (nested) env.NODE_TEST_CONTEXT = 'child-v8'; else delete env.NODE_TEST_CONTEXT;
+      const proc = spawnSync(process.execPath, ['--input-type=module','-e',driver], {cwd:dir,env,encoding:'utf8'});
+      assert.equal(proc.status, 0, proc.stderr);
+      const result = JSON.parse(proc.stdout);
+      assert.equal(result.failed, nested ? 2 : 1);
+      assert.equal(result.passed, nested ? 0 : 1);
+      if (nested) assert.ok(result.details.every(d => /NODE_TEST_CONTEXT/.test(d.reason)));
+      assert.equal(fs.existsSync(path.join(dir,'seen')), !nested);
+      fs.rmSync(path.join(dir,'seen'), {force:true});
+    }
+  }
+});

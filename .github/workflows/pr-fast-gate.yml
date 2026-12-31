@@ -2,8 +2,7 @@ name: PR fast gate
 
 on:
   pull_request:
-    # Re-evaluate G-ORDER on label and body changes without rebuilding registry shards.
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       sha:
@@ -18,25 +17,15 @@ permissions:
   packages: read
 
 concurrency:
-  # Metadata events (label/body edits) get their own group so they never
-  # cancel an in-flight code run (whose registry shards they do not repeat).
-  group: pr-fast-gate-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'ready_for_review' && 'ready' || contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'metadata' || 'code' }}
-  # Protect running metadata jobs. New events can still replace pending runs.
-  # Cancelling a running workflow can cancel downstream jobs before evaluating
-  # job-level `if: always()`, recording `cancelled` on cross-binary-dispatch and
-  # poisoning hex/final-head-admission.
-  cancel-in-progress: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+  # Keep ready events from cancelling in-flight registry shards.
+  group: pr-fast-gate-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'ready_for_review' && 'ready' || 'code' }}
+  cancel-in-progress: true
 
 jobs:
   fast:
-    # REG-PR-METADATA-COST (#10281, final-head-admission-controller):
-    # an edit must recheck the base. A successful PR base check or metadata
-    # verdict cannot supersede a failed or missing required source check.
+    name: fast
     outputs:
       accuracy: ${{ steps.accuracy.outputs.relevant }}
-    name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'PR base checks' || 'fast' }}
-    env:
-      FAST_METADATA: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -54,7 +43,7 @@ jobs:
       # The write job still checks the canonical paths afresh before dispatch.
       - name: Check whether to schedule the accuracy dispatcher
         id: accuracy
-        if: ${{ github.event_name == 'pull_request' && env.FAST_METADATA != 'true' && !github.event.pull_request.draft }}
+        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -65,34 +54,25 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - name: Syntax and source contracts
-        if: env.FAST_METADATA != 'true'
         run: npm run lint
       - name: Module boundary contracts
-        if: env.FAST_METADATA != 'true'
         run: npm run module-boundaries:test
       - name: Evidence writer contracts
-        if: env.FAST_METADATA != 'true'
         run: npm run evidence-writers:test
       - name: CodeFuse functionality lane contracts
-        if: env.FAST_METADATA != 'true'
         run: npm run codefuse:functionality:test
       - name: Core identity and evidence contracts
-        if: env.FAST_METADATA != 'true'
         env:
           NODE_COMPILE_CACHE: ${{ runner.temp }}/core-bytecode
         run: npm run core:test
       - name: Check offline release receipts
-        if: env.FAST_METADATA != 'true'
         run: python3 tools/validation/test_release_receipt.py
       - name: CI development-mode contract
-        if: env.FAST_METADATA != 'true'
         run: node tests/ci-development-mode.mjs
       - name: MachineEffects prerequisite contract
-        if: env.FAST_METADATA != 'true'
         run: node tests/ci/issue-8299-machine-effects-prerequisites.test.mjs
 
       - name: Final-head admission unit contract
-        if: env.FAST_METADATA != 'true'
         run: |
           node tests/ci/final-head-admission-6570.test.mjs
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs
@@ -127,55 +107,24 @@ jobs:
       # REG-CI-WO2-SELFTESTS (#10281): the CLI gates inspect the
       # live event. Their own test fixtures need neither the token nor edits.
       - name: WO-2 unit contracts
-        if: env.FAST_METADATA != 'true'
         run: |
           node --test tests/validation/runtime-size-gate.test.mjs
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
 
-  # REG-PR-METADATA-RECOVERY (#10281): use the same verdict on open and
-  # edit so a corrected phase or label can clear its own failure on this SHA.
-  metadata:
-    name: PR metadata
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          # These two gates read the ledger, the path rules and Git names.
-          # Neither imports npm packages or needs the rest of the working tree.
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /docs/ledger/phases.json
-            /tools/validation/phase-path-rules.json
-            /tools/validation/phase-order.mjs
-            /tools/validation/generated-output-policy.mjs
-          persist-credentials: false
-      - name: Assert exact target SHA
-        env:
-          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-      - name: WO-2 quality gates (G-ORDER, G-GENERATED)
+      # Manual exact-head recovery has no pull_request metadata workflow.
+      - name: Check phase order for manual recovery
+        if: github.event_name == 'workflow_dispatch'
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          PR_TITLE: ${{ github.event.pull_request.title || '' }}
-          PR_BODY: ${{ github.event.pull_request.body || '' }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
-          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
+        run: node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
 
   # Source PRs may not commit generated outputs. Build once at the exact head
   # and share the ephemeral projection across registry shards; generated-only
   # PRs deliberately exercise their committed outputs instead.
   registry-wasm:
     name: registry current-source WASM
-    if: ${{ !contains(fromJSON('["labeled","unlabeled","edited","ready_for_review"]'), github.event.action) }}
+    if: ${{ github.event.action != 'ready_for_review' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -288,7 +237,7 @@ jobs:
 
   pr-full:
     needs: registry-wasm
-    if: ${{ github.event_name == 'pull_request' && !contains(fromJSON('["labeled","unlabeled","edited","ready_for_review"]'), github.event.action) }}
+    if: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}
     name: registry pr-full
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -320,7 +269,7 @@ jobs:
   registry-pr-fast:
     name: registry pr-fast (${{ matrix.shard }}/3)
     # Metadata-only events cannot change test results of the same head.
-    if: ${{ !contains(fromJSON('["labeled","unlabeled","edited","ready_for_review"]'), github.event.action) }}
+    if: ${{ github.event.action != 'ready_for_review' }}
     needs: registry-wasm
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -340,11 +289,13 @@ jobs:
           # #10281: both checkout and Node setup are independent of apt.
           # Keep the process tracked by the runner, outside the checkout.
           dir=$(mktemp -d "$RUNNER_TEMP/native.XXXXXXXX")
+          # REG-NATIVE-START (#10282, ci-hardening-and-workflows): a fast
+          # join can read the deadline before the background shell runs.
+          date +%s > "$dir/started"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
           (
             cd "$dir"
             trap 'echo "$?" > status.tmp && mv status.tmp status' EXIT
-            date +%s > started
             export GITHUB_ENV="$dir/env" GITHUB_OUTPUT="$dir/output"
             touch env output
             # Reuse the frozen LLVM 18 binaries when the runner already has them.
@@ -565,10 +516,10 @@ jobs:
   # cross-binary-accuracy.yml on.push.paths (scripts/accuracy-trigger-paths.mjs).
   cross-binary-dispatch:
     name: cross-binary accuracy dispatch
-    needs: [fast, metadata]
-    # Evaluate even when a superseded metadata job is cancelled so
-    # metadata bursts record `skipped` instead of poisoning admission with `cancelled`.
-    if: ${{ always() && needs.fast.result == 'success' && needs.metadata.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && needs.fast.outputs.accuracy != 'false' }}
+    needs: fast
+    # Accuracy depends on source changes. A corrected phase declaration
+    # must not leave the same SHA without its required accuracy evidence.
+    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.fast.outputs.accuracy != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

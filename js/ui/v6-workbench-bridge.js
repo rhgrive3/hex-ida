@@ -794,7 +794,6 @@ export class V6Workbench {
             this.typeTx.commit();
             this._stampLatestTypeTx();
           }
-          if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
           this.app?._pseudocodeCache?.delete?.(vaKey);
           pendingEvent = {
             addr: vaKey,
@@ -822,6 +821,12 @@ export class V6Workbench {
           this._syncingTypeTx = false;
         }
         if (pendingEvent) {
+          // Commit first. A rollback or a pin-only change must not resurrect
+          // a stale signature after another tab cleared its notes.
+          const notes = this.app?.notes;
+          if (savedType !== afterType && typeof notes?.markTypeEdited === 'function') {
+            notes.markTypeEdited(notesKey);
+          } else if (typeof notes?._revCounter === 'number') notes._revCounter += 1;
           this._emitTypeChanged(pendingEvent);
           this._notifyUndoStateChanged();
           this.sessionPersistence?.notifyDeltaChanged?.();
@@ -877,6 +882,9 @@ export class V6Workbench {
               }
               if (fn.sig && notes.types instanceof Map) {
                 notes.types.set(vaHex, String(fn.sig));
+                // REG-NOTES-EXPLICIT-TYPE (#10282): before any listener can
+                // save, distinguish the import from pre-clear signatures.
+                notes.markTypeEdited?.(vaHex);
                 updatedTypeKeys.push(vaHex);
                 anyTypeUpdated = true;
               }
@@ -2245,29 +2253,28 @@ export class V6Workbench {
       }
     }
     const entries = tx?.deltas?.notesDelta;
-    if (!Array.isArray(entries) || !(this.app?.notes?.types instanceof Map)) return;
-    if (direction === 'undo') {
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i];
-        if (!entry?.key) continue;
-        if (entry.before == null || entry.before === '') {
-          this.app.notes.types.delete(entry.key);
-        } else {
-          this.app.notes.types.set(entry.key, entry.before);
-        }
-      }
-    } else {
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
-        if (!entry?.key) continue;
-        if (entry.after == null || entry.after === '') {
-          this.app.notes.types.delete(entry.key);
-        } else {
-          this.app.notes.types.set(entry.key, entry.after);
-        }
+    const notes = this.app?.notes;
+    if (!Array.isArray(entries) || !(notes?.types instanceof Map)) return;
+    const previous = new Map();
+    const undo = direction === 'undo';
+    for (const entry of undo ? [...entries].reverse() : entries) {
+      if (!entry?.key) continue;
+      if (!previous.has(entry.key)) previous.set(entry.key, notes.types.get(entry.key));
+      const value = undo ? entry.before : entry.after;
+      if (value == null || value === '') notes.types.delete(entry.key);
+      else notes.types.set(entry.key, value);
+    }
+    // A transaction may touch one key several times. Persist just its final
+    // change, including an explicit deletion, before notifying observers.
+    let marked = false;
+    if (typeof notes.markTypeEdited === 'function') {
+      for (const [key, old] of previous) {
+        if (notes.types.get(key) === old) continue;
+        notes.markTypeEdited(key);
+        marked = true;
       }
     }
-    if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
+    if (!marked && typeof notes._revCounter === 'number') notes._revCounter += 1;
   }
 
   _emitNotesDeltaTypeChange(tx, action) {

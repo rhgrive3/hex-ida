@@ -262,3 +262,45 @@ test('#9208 quiet runner completes real high-volume child process without error'
   assert.match(stdout.text(), /real-high-volume: PASS/);
 });
 
+
+test('QUIET-TAIL-LINEAR: retain the exact last 64 KiB without recopying the entire history per short write', async (t) => {
+  const cap = 64 * 1024;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-quiet-tail-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(), stderr: new EventEmitter(),
+  });
+  const err = captureSink();
+  const pending = runQuietCommand({
+    label: 'quiet-tail', command: 'fixture', tempRoot: tmp, env: { ...process.env, HEX_TEST_OUTPUT: 'quiet' },
+    spawnImpl: () => child, stdout: captureSink().stream, stderr: err.stream,
+  });
+  const initial = Buffer.alloc(cap + 7, 88);
+  const phrase = Buffer.from('🌱や');
+  const short = Array.from({ length: 10240 }, (_, i) => [i % 8 ? 'stdout' : 'stderr', phrase]);
+  const sequence = [['stdout', initial], ...short];
+  const expectedRaw = Buffer.concat(sequence.map(([, chunk]) => chunk));
+  const expectedTail = Buffer.concat(sequence.flatMap(([pipe, chunk]) =>
+    pipe === 'stderr' ? [Buffer.from('[stderr] '), chunk] : [chunk])).subarray(-cap).toString('utf8').trim();
+
+  // Observe only synchronous writes to the runner, not formatting/assertions.
+  // Even two extra full copies of the diagnostic stream fit the loose bound.
+  let copied = 0;
+  const concat = Buffer.concat;
+  const trace = t.mock.method(Buffer, 'concat', function (...args) {
+    const result = concat.apply(this, args);
+    copied += result.byteLength;
+    return result;
+  });
+  try {
+    for (const [pipe, chunk] of sequence) child[pipe].emit('data', chunk);
+  } finally {
+    trace.mock.restore();
+    child.emit('close', 7, null);
+  }
+  const result = await pending;
+  assert.equal(result.status, 7);
+  assert.deepEqual(fs.readFileSync(result.logPath), expectedRaw);
+  assert.ok(err.text().includes(`--- failure tail (max 64 KiB) ---\n${expectedTail}\n--- end failure tail ---`));
+  assert.ok(copied < 4 * expectedRaw.length, `copied ${copied} bytes for ${expectedRaw.length} bytes of output`);
+});
