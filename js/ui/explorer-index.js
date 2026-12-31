@@ -746,7 +746,7 @@ function resolveAmbiguousLabel(entries, query, hexQuery) {
 export async function queryFunctionsFast(
   app,
   query,
-  { signal, offset = 0, limit = 120, sort = 'address', filterSet = null, excludeSet = null, excludeMatch = null, prioritySet = null, savedSet = null, editedSet = null } = {},
+  { signal, offset = 0, limit = 120, sort = 'address', filterSet = null, excludeSet = null, excludeMatch = null, foldedKeys = null, prioritySet = null, savedSet = null, editedSet = null } = {},
 ) {
   if (signal?.aborted) throw abortError();
   const q = String(query || '').trim().toLowerCase();
@@ -771,7 +771,7 @@ export async function queryFunctionsFast(
 
   const symbols = app?.symbols;
   if (!symbols || !isAddrList(symbols.funcs)) {
-    const needsPostProcess = Boolean(normFilter || excluded || sort !== 'address' || q);
+    const needsPostProcess = Boolean(normFilter || excluded || foldedKeys || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
     const rows = await queryFunctions(app, query, { signal, offset: fetchOffset, limit: fetchLimit });
@@ -791,7 +791,7 @@ export async function queryFunctionsFast(
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
       if (dataEnd?.(addr) != null) continue;
-      if (excluded?.(addr)) { excludedCount++; continue; }
+      if (excluded?.(addr) || foldedKeys?.has(addr.toString())) { excludedCount++; continue; }
       matched.push({ ...row, addr, name, nameLower, hexLower, sortSizeNum: sortSizeOf(row), rank });
     }
     if (needsPostProcess) {
@@ -843,7 +843,7 @@ export async function queryFunctionsFast(
   const hits = reusable ? index.matches?.byWord.get(q) : null;
   let matched;
   let excludedCount = 0;
-  if (!q && !normFilter && !excluded && !dataEnd) {
+  if (!q && !normFilter && !excluded && !foldedKeys && !dataEnd) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
     // setPosterImage only matches three of 153,492 entries. Recheck the
@@ -870,12 +870,18 @@ export async function queryFunctionsFast(
           if (inferredRank >= 0) { rank = inferredRank + 4; byInferred = true; }
         }
         if (rank < 0) continue;
-        entry = { ...entry, rank, byInferred };
+        entry = { ...entry, rank, byInferred, decimalKey:null };
         if (remember?.length === MAX_REUSED_MATCHES) remember = null;
         remember?.push(entry);
       }
       if (dataEnd?.(entry.addr) != null) continue;
-      if (excluded?.(entry.addr)) { excludedCount++; continue; }
+      // REG-REPEAT-FOLDED-KEYS (tests/library-code.test.mjs): .cxx_destruct
+      // has 1,876 matches. Only retain decimal keys on bounded text hits.
+      if (excluded?.(entry.addr) || foldedKeys?.has(hits || remember
+          ? (entry.decimalKey ??= entry.addr.toString()) : entry.addr.toString())) {
+        excludedCount++;
+        continue;
+      }
       matched.push(entry);
     }
     if (signal?.aborted) throw abortError();

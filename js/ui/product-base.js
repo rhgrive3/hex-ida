@@ -2009,7 +2009,7 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
 // already owns exact decimal keys. Avoid rebuilding a BigInt set per search.
 export function libraryQueryFilter(query, folded) {
   if (!folded?.size) return {};
-  return query ? { excludeMatch: addr => folded.has(addr.toString()) } : { excludeSet: folded };
+  return query ? { foldedKeys: folded } : { excludeSet: folded };
 }
 
 async function matchingFunctionItems(app, query, options = {}) {

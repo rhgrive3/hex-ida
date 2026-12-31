@@ -408,3 +408,32 @@ test('REG-REPEAT-FUNCTION-QUERY: folded addresses are looked up only for matches
   assert.deepEqual(await queryFunctionsFast(app, '', libraryQueryFilter('', folded)),
     await queryFunctionsFast(app, '', { excludeSet: folded }));
 });
+
+test('REG-REPEAT-FOLDED-KEYS: refresh filtered priority results without repeating decimal conversions', async () => {
+  const { libraryQueryFilter } = await import('../js/ui/product-base.js');
+  const funcs = [0x20000000000000n, 0x20000000000001n, 0x20000000000002n];
+  const app = { symbols:{ funcs, addrs:funcs, names:funcs.map((_, i) => 'f' + i + '.cxx_destruct') } };
+  const folded = new Set([funcs[1].toString()]);
+  const find = savedSet => queryFunctionsFast(app, '.cxx_destruct', {
+    ...libraryQueryFilter('.cxx_destruct', folded), sort:'priority', savedSet,
+  });
+  const first = await find([funcs[2]]);
+  assert.deepEqual(first.items.map(row => row.addr), [funcs[2], funcs[0]]);
+  folded.clear();
+  folded.add(funcs[2].toString());
+  const original = BigInt.prototype.toString;
+  let conversions = 0;
+  BigInt.prototype.toString = function(radix) {
+    if (radix === undefined || radix === 10) conversions++;
+    return original.call(this, radix);
+  };
+  try {
+    const again = await find([funcs[0]]);
+    assert.deepEqual(again.items.map(row => row.addr), [funcs[0], funcs[1]]);
+    assert.equal(again.total, 2);
+    assert.equal(again.excludedCount, 1);
+    assert.equal(conversions, 0);
+  } finally {
+    BigInt.prototype.toString = original;
+  }
+});
