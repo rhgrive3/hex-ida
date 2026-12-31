@@ -5,13 +5,18 @@
 import { h, uiButton } from './primitives.js';
 import { icon } from './icons.js';
 
+let rowGroupCount = 0;
+
 /** @param {string} title @param {any[]} rows @param {{ note?: string, cls?: string }} [options] */
 export function rowGroup(title, rows, { note = '', cls = '' } = {}) {
   const root = h('section', ('ui-rows ' + cls).trim());
   if (title) {
-    const heading = h('h2', 'ui-rows-title', title);
+    const heading = h('h2', 'ui-rows-title');
+    const name = h('span', null, title);
+    name.id = `ui-row-group-${++rowGroupCount}`;
+    heading.append(name);
     root.append(heading);
-    root.setAttribute('aria-label', title);
+    root.setAttribute('aria-labelledby', name.id);
   }
   const list = h('div', 'ui-rows-list');
   list.append(...rows.filter(Boolean));

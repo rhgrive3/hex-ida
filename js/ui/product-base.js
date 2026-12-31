@@ -3414,7 +3414,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
           }
           return;
         }
-        const words = showRows(items, (item) => functionRow(item, { remark: item?.addr == null ? '' : libraryLabel(BigInt(item.addr)) }),
+        // REG-SOURCE-LIST-MALFORMED-ROWS (#10280): guard the remark lookup before constructing the row.
+        const words = showRows(items, (item) => {
+          const address = safeNonNegativeBigInt(item?.addr);
+          if (address == null) return listRow({ title: String(item?.name || '—'), subtitle: '—' });
+          return functionRow(item, { remark: libraryLabel(address) });
+        },
           hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })

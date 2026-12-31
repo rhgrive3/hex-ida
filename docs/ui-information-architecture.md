@@ -321,16 +321,20 @@ presentation must not blur the two vocabularies.
 
 Canonical breakpoints shared conceptually by CSS and JS:
 
-- **Phone:** `< 600px`
-- **Tablet:** `600–899px`
-- **Desktop:** `>= 900px`
+- **Phone layout:** width below 744px, or width below 1000px with height below 500px.
+- **Tablet layout:** width 744–999px and height at least 500px.
+- **Desktop layout:** width at least 1000px.
+
+These are the product sidebar/layout thresholds. Other components (such as the
+AI dock) have independent breakpoints.
 
 JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 
 ### Phone
 
 - the sidebar is a drawer that slides in and out; choosing something closes it;
-- 44px minimum touch target;
+- 44px minimum touch target for controls; a line of the assembly listing is 30px at the
+  standard text size (S 28, L 34, XL 38) and touches its neighbours (REG-LISTING-DENSITY);
 - address + assembly prioritized in ASM viewer, with the selected instruction
   and explanation repeated in a wrapping pane below fixed-height rows,
 - paging arrows for overflowing tab lists, outside the tablist focus group,
@@ -362,7 +366,7 @@ decide, not the viewport width, so a docked assistant takes its column first:
 
 | Room | Columns |
 |---|---|
-| pseudo-C area ≥ 840px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
+| pseudo-C area ≥ 780px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
 | wide window with the sidebar shown | functions (`js/ui/function-sidebar.js`) · the above |
 
 - The function list is a section of the sidebar and shows on Code and Function routes
@@ -370,8 +374,9 @@ decide, not the viewport width, so a docked assistant takes its column first:
   function keeps the current tab.
 - Selecting a pseudo-C line marks its instructions and the reverse.
 - Either column can be put away; the choice is remembered.
-- A column that is not displayed is not built. Rows are dense with a mouse and
-  44px with a finger.
+- A column that is not displayed is not built. Rows of lists are dense with a
+  mouse and 44px with a finger; lines of the assembly listing are
+  30px with a finger at the standard text size.
 
 The frame around the workbench is the same dark ink (`--hex-ink*`) in both
 themes; whatever is inside reads the ordinary tokens.

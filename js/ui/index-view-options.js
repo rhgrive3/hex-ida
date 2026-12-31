@@ -192,13 +192,20 @@ export function toggleIndexView(app, anchor, options = {}) {
     root.style.left = `${Math.round(Math.max(12, Math.min(at.right - box.width, innerWidth - box.width - 12)))}px`;
     root.style.top = `${Math.round(Math.max(12, Math.min(below, innerHeight - box.height - 12)))}px`;
   };
+  let outsideTimer = 0;
+  const outside = (event) => {
+    if (!root.contains(/** @type {Node} */ (event.target)) && !anchor.contains(/** @type {Node} */ (event.target))) close();
+  };
   const close = () => {
     if (open?.root !== root) return;
     open = null;
+    clearTimeout(outsideTimer);
+    document.removeEventListener('pointerdown', outside);
     const focused = root.contains(document.activeElement);
     removeEventListener('resize', close);
     removeEventListener('hashchange', close);
     anchor.setAttribute('aria-expanded', 'false');
+    if (layer && root.matches(':popover-open')) root.hidePopover();
     root.remove();
     if (focused && anchor.isConnected) anchor.focus({ preventScroll: true });
   };
@@ -209,10 +216,10 @@ export function toggleIndexView(app, anchor, options = {}) {
     root.addEventListener('toggle', event => { if (/** @type {any} */ (event).newState === 'closed') close(); });
   } else {
     root.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
-    setTimeout(() => document.addEventListener('pointerdown', function outside(event) {
-      if (open?.root !== root) { document.removeEventListener('pointerdown', outside); return; }
-      if (!root.contains(/** @type {Node} */ (event.target)) && !anchor.contains(/** @type {Node} */ (event.target))) { close(); document.removeEventListener('pointerdown', outside); }
-    }));
+    // clock-ok: defer the outside listener until the opening pointer event has finished.
+    outsideTimer = setTimeout(() => {
+      if (open?.root === root) document.addEventListener('pointerdown', outside);
+    });
   }
   addEventListener('resize', close);
   addEventListener('hashchange', close);

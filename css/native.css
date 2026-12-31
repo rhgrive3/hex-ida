@@ -221,7 +221,7 @@
   .statusbar #st-left { overflow: hidden; text-overflow: ellipsis; }
   .statusbar .nt-function-count { flex: none; }
   /* background work reports at the foot of the source list */
-  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { left: 0; right: auto; bottom: 0; width: calc(var(--nt-side) - 78px); height: 34px; padding: 0 0 0 12px; gap: 8px; border: 0; background: transparent; box-shadow: none; font-size: 11px; color: var(--nt-label-2); z-index: var(--ui-z-background-work); }
+  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { left: 0; right: auto; bottom: 0; height: 34px; padding: 0 0 0 12px; gap: 8px; border: 0; background: transparent; box-shadow: none; font-size: 11px; color: var(--nt-label-2); z-index: var(--ui-z-background-work); }
   .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { width: var(--nt-side); padding-right: 4px; min-width: 0; max-width: none; animation: none; }
   /* REG-DESKTOP-TOAST-HUD (tests/ui/workbench-boundaries.browser.mjs): .auto-hud
      sits in the left sidebar on wide/tablet layouts, so keep .toast in the lower
@@ -790,7 +790,7 @@
   .app .ui-product-chrome .ui-command-center > .ui-icon { display: block; } .app .ui-product-chrome .ui-command-center { min-width: 0; } .app .ui-command-center > .ui-global-command { padding-inline: 40px 8px; }
   .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 2px; gap: 0; } .app .ui-code-toolbar :is(.ui-secondary-action, button, summary, .ui-prelude-fold-bar) { flex: none; padding-inline: 3px; font-size: 13px; }
 }
-@media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
+@media (min-width: 1000px) and (any-pointer: coarse), (min-width: 744px) and (min-height: 500px) and (any-pointer: coarse) {
   .app .ui-nav-item { height: 44px; min-height: 44px; }
 }
 @media (min-width: 375px) and (max-width: 743.98px) { .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 6px; gap: 0; } .app .ui-code-toolbar > * { flex: none; } .app .ui-code-toolbar > :is(.ui-secondary-action, .ui-prelude-fold-bar) { padding-inline: 8px; font-size: 14px; } .app .ui-code-toolbar > .ui-decompile-notice { margin-left: auto; } }
@@ -1027,7 +1027,7 @@
 .sheet .type-evidence > summary { color: var(--nt-tint); padding: 12px 0; }
 .sheet .type-evidence p { margin: 0 0 8px; overflow-wrap: anywhere; }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  html.product-ui-ready:is(:root, :has(.auto-hud)) .toast.toast { bottom: calc(var(--nt-pane-h, 0px) + var(--nt-foot, 0px) + 10px); }
+  html.product-ui-ready:is(:root, :has(.auto-hud)) .toast.toast { bottom: calc(var(--nt-pane-h, 0px) + var(--nt-foot, 0px) + var(--nt-foot-moves, 0px) + 10px); }
 }
 
 .ui-tab .ui-patch-marker {

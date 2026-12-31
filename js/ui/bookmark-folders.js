@@ -1,6 +1,7 @@
 // @ts-check
 import { el, button, menu, Sheet, toast, alertDialog } from '../ui.js';
 import { pick } from '../i18n.js';
+import { toBigIntAddress } from '../core/address.js';
 import { icon } from './icons.js';
 import { folderName, MAX_FOLDER_UNITS } from '../cache/bookmark-folders.js';
 
@@ -118,12 +119,15 @@ export function createBookmarkFoldersBar(app, changed) {
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', pick('入れるブックマーク', 'Bookmarks to move'));
     for (const row of listed) {
+      // REG-SOURCE-LIST-MALFORMED-ROWS (#10280): omit a malformed member rather than abort the sheet.
+      const parsed = toBigIntAddress(row?.addr);
+      if (parsed == null) continue;
       const member = el('label', 'ui-folder-member');
       const box = el('input');
       box.type = 'checkbox';
-      const key = String(row.addr);
+      const key = String(parsed);
       box.addEventListener('change', () => { if (box.checked) chosen.add(key); else chosen.delete(key); label(); });
-      const address = '0x' + BigInt(row.addr).toString(16).toUpperCase();
+      const address = '0x' + parsed.toString(16).toUpperCase();
       member.append(box, el('span', 'ui-folder-member-name', row.name || address), el('span', 'ui-folder-member-addr', address));
       list.append(member);
     }

@@ -11,6 +11,7 @@ import {
 } from '../js/workspace.js';
 import { createHexProject, serializeHexProject } from '../js/project/index.js';
 import { PatchSet } from '../js/patch.js';
+import { NoteStore } from '../js/names.js';
 
 const SHA256_ID = 'bin_sha256_' + 'a'.repeat(64);
 const LEGACY_FNV = 'fnv1a64:0123456789abcdef';
@@ -339,6 +340,53 @@ describe('Track 5: ProductWorkspace resilience & SHA-256 identity', () => {
       );
       assert.equal(app.patches.list().length, 0, 'failed preflight must leave patches untouched');
     }
+  });
+
+  // #10285: event-only labels saw an empty symbol table while the primary
+  // was still being seeded. A superseded restoration must stay silent.
+  it('announces restored symbols once, after the active mirror seed is hydrated', async (t) => {
+    const previous = globalThis.document;
+    globalThis.document = new EventTarget();
+    t.after(() => {
+      if (previous === undefined) delete globalThis.document;
+      else globalThis.document = previous;
+    });
+    for (const superseded of [false, true]) {
+      const app = createMockApp();
+      let primary = { found: false };
+      const idb = {
+        async loadStore() { return primary; },
+        async seedIfMissing(_id, snapshot) {
+          primary = { found: true, meta: { revision: 1, structs: [] }, entries: { names: new Map(snapshot.names) } };
+          return { seeded: true, primaryPresent: true, revision: 1 };
+        },
+      };
+      app.notes = new NoteStore('workspace-seed', [], { idb, storage: null, enableSync: false });
+      t.after(() => app.notes.dispose());
+      await app.notes.hydrateFromIdb();
+      const project = createHexProject({
+        binary: binaryIdentity(app), userNames: [{ address: 0x1000n, value: 'restored' }],
+      });
+      const events = [];
+      const onRename = event => events.push([event.detail.bulk, app.symbols.renames.get('4096')]);
+      document.addEventListener('hex:symbol-renamed', onRename);
+      let active = true;
+      const restoring = applyWorkspaceProject(app, project, { automaticNotes: true, automaticGuard: () => active });
+      active = !superseded;
+      assert.deepEqual(events, [], 'no notification before the primary receipt');
+      await restoring;
+      document.removeEventListener('hex:symbol-renamed', onRename);
+      assert.deepEqual(events, superseded ? [] : [[true, 'restored']]);
+    }
+
+    const direct = createMockApp();
+    const events = [];
+    document.addEventListener('hex:symbol-renamed', () => events.push(direct.symbols.renames.get('4096')));
+    const project = createHexProject({
+      binary: binaryIdentity(direct), userNames: [{ address: 0x1000n, value: 'imported' }],
+    });
+    assert.equal(applyWorkspaceProject(direct, project), true);
+    assert.deepEqual(events, ['imported'], 'ordinary imports still notify synchronously');
   });
 
   it('uses symbols.renameMany({ replace: true }) and notes.replaceAll + save({ replace: true })', () => {

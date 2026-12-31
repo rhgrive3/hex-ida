@@ -438,7 +438,7 @@ function replayHistory(app, direction, restoreEntry = null) {
     if (index < 0 && (undo || !replay.branched)) return false;
     // REG-BULK-HISTORY (tests/a3-type-var-edit-undo.test.mjs): the
     // history picker needs an unsuccessful Undo to leave its row in place.
-    if (!ok && (undo || entry.type === 'var')) return false;
+    if (!ok && (undo || entry.type === 'var' || entry.type === 'comment')) return false;
     if (index >= 0) from.splice(index, 1);
     if (!ok) return false;
     if (!undo) {
@@ -1390,7 +1390,7 @@ export class App {
   _clearSaveError({ force = false } = {}) {
     // #10273 (browser-rtti-wiring): lightweight hosts also use this
     // badge reset without the optional delta-session binding.
-    const pending = !force && this._pendingFallbackError?.();
+    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError);
     if (pending) {
       // Another mirror can report success, even after an unrelated error
       // replaced the status text. Restore the current file's unresolved
@@ -3218,7 +3218,21 @@ export class App {
     hud.hidden = true;
     for (const { node, top } of foot) {
       const by = top - node.getBoundingClientRect().top;
-      if (by < -1 && by > -80) node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+      if (by >= -1 || by <= -80) continue;
+      const move = node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+      if (!node.classList.contains('nt-inspector')) continue;
+      // REG-TOAST-FOOT (tests/ui/opening-file.browser.mjs): a message that came
+      // while the pane was on its way lay 30px over it. It waits above, then follows.
+      const root = document.documentElement;
+      root.style.setProperty('--nt-foot-moves', `${-by}px`);
+      const rest = () => {
+        const toast = document.querySelector('.toast');
+        const from = toast?.getBoundingClientRect().top ?? 0;
+        root.style.removeProperty('--nt-foot-moves');
+        const drop = toast ? from - toast.getBoundingClientRect().top : 0;
+        if (drop) toast.animate([{ translate: `0 ${drop}px` }, { translate: '0 0' }], { duration: 120, easing: 'ease-out' });
+      };
+      move.finished.then(rest, rest);
     }
   }
 
@@ -4221,12 +4235,55 @@ export class App {
     if (entry.type === 'comment') {
       let addr;
       try { addr = BigInt(entry.addr); } catch { return false; }
+      const notes = this.notes;
+      if (!notes || notes === EMPTY_NOTES || typeof notes.comment !== 'function') return false;
       const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
-      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setComment(addr, value);
-      this.viewer?.invalidate?.();
-      this.updateChrome?.();
-      toast(isUndo ? pick('コメントの変更を元に戻しました。', 'Undid comment edit') : pick('コメントの変更をやり直しました。', 'Redid comment edit'));
-      return true;
+      const expected = isUndo ? (entry.after ?? '') : (entry.before ?? '');
+      const currentValue = () => notes.comment(addr) || '';
+      const confirmedValue = () => typeof notes.confirmedComment === 'function' ? notes.confirmedComment(addr) || '' : currentValue();
+      const before = currentValue(), canonical = confirmedValue();
+      // REG-COMMENT-UNDO-RECEIPT (#10285, tests/fe-sweep-r3-track-04.test.mjs):
+      // a replay already committed before an unrelated edit interrupted its
+      // confirmation. Move history without submitting the same write twice.
+      if (before === value && canonical === value) return true;
+      // REG-COMMENT-UNDO-RECEIPT: an older local draft must not overwrite an
+      // unrelated peer value. A failed replay can be retried only if its
+      // primary predecessor is still the expected text. Undo can also cancel
+      // an uncommitted draft whose canonical text already equals the target.
+      if ((before !== expected && !(before === value && canonical === expected)) ||
+          (canonical !== expected && canonical !== value)) {
+        toast(pick('メモが別の編集で変更されたため、履歴を適用していません。', 'The comment was changed by another edit. History was not applied.'));
+        return false;
+      }
+      const epoch = this.backend?.gen, file = this.store?.get?.('fileInfo'), slice = this.store?.get?.('sliceIndex');
+      const current = () => this.notes === notes && this.backend?.gen === epoch
+        && this.store?.get?.('fileInfo') === file && this.store?.get?.('sliceIndex') === slice;
+      const fromReplay = this._applyingUndo;
+      const publish = (ok, asynchronous = false) => {
+        if (!current() || (asynchronous && fromReplay && this._historyPending?.entry !== entry)) return false;
+        if (!ok || currentValue() !== value || confirmedValue() !== value) {
+          toast(pick('メモを保存できていません。履歴は移動していません。', 'The comment has not been saved. History was not moved.'));
+          return false;
+        }
+        this.viewer?.invalidate?.();
+        this.updateChrome?.();
+        toast(notes.memoryOnly
+          ? pick('メモの履歴を適用しました（このタブのみ）。', 'Comment history applied in this tab only.')
+          : isUndo ? pick('コメントの変更を元に戻しました。', 'Undid comment edit') : pick('コメントの変更をやり直しました。', 'Redid comment edit'));
+        return true;
+      };
+      if (!notes.setComment(addr, value)) return publish(false);
+      if (notes.requiresAtomicMirrorSeed === true) {
+        // The setter accepted the live draft, not necessarily its IDB write.
+        // Capture the exact primary receipt before any other user edit.
+        let receipt;
+        try { receipt = notes.confirmPrimarySave?.({commentAddr:addr}); }
+        catch { recordFallback('app:comment-undo-confirm-primary'); return publish(false); }
+        return Promise.resolve(receipt).then(ok => publish(ok === true, true), () => {
+          recordFallback('app:comment-undo-confirm-primary'); return publish(false, true);
+        });
+      }
+      return publish(true);
     }
     if (entry.type === 'patch') {
       let offset;
@@ -4486,8 +4543,10 @@ export class App {
     return fp ? makeDeltaKey(fp) : null;
   }
 
-  _captureDeltaEdits() {
+  _captureDeltaEdits({ automaticNotes = false } = {}) {
     const notes = this.notes;
+    // An explicit export can recover an unsaved draft. An automatic mirror must not publish it.
+    const entries = (key) => (automaticNotes ? notes?.persistenceEntries?.(key) : null) ?? notes?.[key] ?? [];
     const hasNotes = Boolean(notes && notes !== EMPTY_NOTES);
     const patchRows = typeof this.patches?.listAll === 'function'
       ? this.patches.listAll()
@@ -4505,10 +4564,10 @@ export class App {
       enabled: entry.enabled !== false,
     }));
     const delta = {
-      names: hasNotes ? Object.fromEntries(notes.names || []) : {},
-      comments: hasNotes ? Object.fromEntries(notes.comments || []) : {},
-      vars: hasNotes ? Object.fromEntries(notes.vars || []) : {},
-      types: hasNotes ? Object.fromEntries(notes.types || []) : {},
+      names: hasNotes ? Object.fromEntries(entries('names')) : {},
+      comments: hasNotes ? Object.fromEntries(entries('comments')) : {},
+      vars: hasNotes ? Object.fromEntries(entries('vars')) : {},
+      types: hasNotes ? Object.fromEntries(entries('types')) : {},
       structs: hasNotes && Array.isArray(notes.structs) ? notes.structs.slice() : [],
       bookmarks: this.bookmarks?.list?.() || [],
       patches,
@@ -4517,12 +4576,12 @@ export class App {
     return Object.assign(delta, this.v6?.exportV2DeltaFields?.() || {});
   }
 
-  _captureDeltaRecord() {
+  _captureDeltaRecord(options) {
     const fingerprint = this._currentDeltaFingerprint();
     const currentRegion = this.store.get('currentRegion') || null;
     const currentAddress = this.store.get('currentAddress') ?? null;
     const currentFn = currentAddress != null ? (this.symbols?.functionAt?.(currentAddress)?.start ?? null) : null;
-    const delta = this._captureDeltaEdits();
+    const delta = this._captureDeltaEdits(options);
     const routePath = this.store.get('routePath')
       || this.router?.currentPath
       || (typeof window !== 'undefined' && window.location?.hash ? window.location.hash.replace(/^#/, '') : null)
@@ -4555,13 +4614,13 @@ export class App {
     };
   }
 
-  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false, notesPersisted = false } = {}) {
+  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false, notesPersisted = false, automaticNotes = false } = {}) {
     if (!record || typeof record !== 'object' || !record.delta) return false;
     this._applyingDelta = true;
     try {
       const { delta, resume = {} } = record;
       const notes = this.notes;
-      if (notes && notes !== EMPTY_NOTES) {
+      if (notes && notes !== EMPTY_NOTES && !(automaticNotes && (notes.requiresAtomicMirrorSeed === true || notes.canRestoreNotesFromMirror === false))) {
         // REG-DELTA-REPLACE (tests/ui/project-settings-import.browser.mjs):
         // only auto-resume merges edits. If explicit replacement cannot be
         // saved, restore the live maps before touching bookmarks or history.
@@ -4849,7 +4908,13 @@ export class App {
     const isCurrent = () => epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')
       && this.store.get('fileInfo') === info && this.notes === notes;
     try {
-      const record = this._captureDeltaRecord();
+      // A failed or in-flight first read is not empty. Preserve the previous backup.
+      if (notes?.canCaptureNotesMirror === false || (notes?.canRestoreNotesFromMirror === false && !notes.hasAuthoritativeNoteSnapshot)) {
+        const error = new Error('Notes are not ready; the previous automatic backup was kept.');
+        error.code = 'NOTES_MIRROR_NOT_READY';
+        throw error;
+      }
+      const record = this._captureDeltaRecord({ automaticNotes: true });
       onCaptured?.(record);
       const pending = this.deltaSession.save(deltaKey, record);
       if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
@@ -4890,7 +4955,14 @@ export class App {
         opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
       let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
-      this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
+      const notes = this.notes;
+      if (notes?.requiresAtomicMirrorSeed && notes.canRestoreNotesFromMirror) {
+        const guard = () => notes === this.notes && epoch === this.backend.gen
+          && sliceIndex === this.store.get('sliceIndex') && info === this.store.get('fileInfo');
+        await notes.restoreNotesFromMirror(record.delta, { guard });
+        if (!guard()) return null;
+      }
+      this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true, automaticNotes: true });
       if (opened && this._analysisRestore.restored) {
         const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
         if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
@@ -5179,7 +5251,7 @@ export class App {
       this.updateChrome?.();
       // Ordinary note/bookmark listeners suppress autosave while applying a
       // delta. Capture the cleared full project before another file can bind.
-      if (mirror) mirrorReceipt = mirror.persistReset();
+      if (mirror) mirrorReceipt = mirror.persistReset(noteReceipt);
       // Edits made after the cleared snapshot are legitimate. Do not drop
       // their scheduled delta just because the reset receipt is still pending.
       reset.blockWrites = false;
@@ -5199,6 +5271,22 @@ export class App {
   }
 
   /* ── ファイルを開く ───────────────────────────────────────── */
+
+  _confirmCommentDiscard(signal) {
+    return new Promise((resolve) => {
+      const cancel = () => resolve(false);
+      signal.addEventListener('abort', cancel, { once: true });
+      alertDialog(pick('未保存のコメントがあります', 'Unsaved comments'), pick(
+        'コメントを保存できませんでした。現在のファイルに戻って保存をやり直すか、未保存の変更を破棄して次のファイルを開いてください。',
+        'Comments could not be saved. Stay and retry saving, or discard unsaved comment changes and open the next file.',
+      ), {
+        signal, focusCancel: true,
+        cancelLabel: pick('現在のファイルに戻る', 'Stay on this file'),
+        confirmLabel: pick('破棄して開く', 'Discard and open'),
+        onConfirm: () => resolve(true), onCancel: cancel,
+      });
+    });
+  }
 
   async openFile(file, opts) {
     if (!file || this._lifecycleController?.signal?.aborted) return;
@@ -5220,6 +5308,19 @@ export class App {
     }
     const fileSize = Number(file.size);
     if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
+    // Automatic mirrors only contain committed comments. Before replacing
+    // the backend, let pending writes settle and protect any failed drafts.
+    const outgoing = this.notes;
+    if (outgoing?.commentDraftRevision != null) {
+      try { await outgoing.flush(); }
+      catch { recordFallback('app:open-comment-flush'); }
+      if (signal.aborted || outgoing !== this.notes) return;
+      const draftRevision = outgoing.commentDraftRevision;
+      if (draftRevision != null) {
+        if (!await this._confirmCommentDiscard(signal)) return;
+        if (signal.aborted || outgoing !== this.notes || draftRevision !== outgoing.commentDraftRevision) return;
+      }
+    }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });

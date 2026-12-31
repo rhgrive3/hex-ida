@@ -11,6 +11,8 @@
  *  - narrow windows: the same column is a drawer over the content
  */
 import { pick } from '../i18n.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
+import { toBigIntAddress } from '../core/address.js';
 import { menu } from '../ui.js';
 import { attachTouchLongPress, h, uiButton } from './primitives.js';
 import { icon } from './icons.js';
@@ -180,8 +182,13 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   const syncBookmarks = () => {
     const hasFile = !!app.store?.get?.('fileInfo');
     const marks = hasFile && isOn('bookmarks') ? (app.bookmarks?.list?.() || []) : [];
-    const shown = marks.slice(-ROWS).reverse().map((mark) => ({ address: BigInt(mark.addr), label: mark.name || bookmarkLabel(app, mark.addr) }));
-    const rest = marks.length - shown.length;
+    // REG-SOURCE-LIST-MALFORMED-ROWS (#10280): one invalid address must not hide valid bookmarks.
+    const valid = marks.flatMap((mark) => {
+      const address = toBigIntAddress(mark?.addr);
+      return address == null ? [] : [{ address, mark }];
+    });
+    const shown = valid.slice(-ROWS).reverse().map(({ address, mark }) => ({ address, label: mark.name || bookmarkLabel(app, address) }));
+    const rest = valid.length - shown.length;
     draw('bookmarks', shown.length ? [pick('ja', 'en'), rest, ...shown.map(({ address, label }) => `${address} ${label}`)].join('\n') : null, () => [
       ...shown.map(({ address, label }) => row(label, { mono: true, onClick: () => openAddress(address) })),
       ...(rest > 0 ? [row(pick(`ほか ${rest.toLocaleString()} 件`, `${rest.toLocaleString()} more`), { onClick: () => actions.run('command.run', 'bookmarks') })] : []),
@@ -291,29 +298,44 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     if (keep) save({ width: next });
     return next;
   };
+  let stopResize = null;
   edge.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !wide.matches) return;
+    if (event.button !== 0 || !wide.matches || stopResize || !side.offsetWidth) return;
+    // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): synthetic/lost pointers cannot own a resize.
+    try { edge.setPointerCapture(event.pointerId); }
+    catch {
+      recordFallback('ui:source-list:set-pointer-capture-failed', { isWasmTrap: false });
+      return;
+    }
     event.preventDefault();
-    edge.setPointerCapture(event.pointerId);
     const start = side.offsetWidth - event.clientX;
     let frame = 0;
     let width = side.offsetWidth;
     root.classList.add('nt-side-resizing');
     const move = (next) => {
+      if (next.pointerId !== event.pointerId) return;
       width = start + next.clientX;
-      frame ||= requestAnimationFrame(() => { frame = 0; setWidth(width, { keep: false }); });
+      frame ||= requestAnimationFrame(() => { frame = 0; if (!signal.aborted) setWidth(width, { keep: false }); });
     };
-    const end = () => {
+    const end = (next) => {
+      if (next.pointerId !== event.pointerId) return;
+      stopResize?.();
+      if (!signal.aborted) setWidth(width);
+    };
+    stopResize = () => {
       cancelAnimationFrame(frame);
       edge.removeEventListener('pointermove', move);
       edge.removeEventListener('pointerup', end);
       edge.removeEventListener('pointercancel', end);
+      edge.removeEventListener('lostpointercapture', end);
       root.classList.remove('nt-side-resizing');
-      setWidth(width);
+      stopResize = null;
+      try { if (edge.hasPointerCapture(event.pointerId)) edge.releasePointerCapture(event.pointerId); } catch { recordFallback('ui:source-list:release-pointer-capture-failed', { isWasmTrap: false }); }
     };
     edge.addEventListener('pointermove', move);
     edge.addEventListener('pointerup', end);
     edge.addEventListener('pointercancel', end);
+    edge.addEventListener('lostpointercapture', end);
   }, { signal });
   edge.addEventListener('dblclick', () => { save({ width: null }); apply(); }, { signal });
   edge.addEventListener('keydown', (event) => {
@@ -423,6 +445,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   // With the keyboard up the places shrink to one row (css/screens/shell.css):
   // it is the row of the place that is open.
   globalThis.visualViewport?.addEventListener('resize', () => requestAnimationFrame(() => {
+    if (signal.aborted || !nav.isConnected) return;
     if (!root.classList.contains('ui-keyboard-open')) { nav.scrollTop = 0; return; }
     const open = /** @type {HTMLElement | null} */ (nav.querySelector('[aria-current="page"]'));
     if (open && nav.scrollHeight > nav.clientHeight + 1) nav.scrollTop = open.offsetTop - nav.offsetTop - 4;
@@ -446,7 +469,8 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     ...(wide.matches ? [{ label: pick('サイドバーを隠す', 'Hide sidebar'), action: () => setShown(false) }] : []),
   ], x, y);
   for (const area of [nav, foot]) area.addEventListener('contextmenu', (event) => { event.preventDefault(); contextMenu(event.clientX, event.clientY); }, { signal });
-  attachTouchLongPress(nav, ({ clientX, clientY }) => contextMenu(clientX, clientY));
+  // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): cancel a touch already waiting when the shell is removed.
+  const detachLongPress = attachTouchLongPress(nav, ({ clientX, clientY }) => contextMenu(clientX, clientY));
 
   const label = () => {
     side.setAttribute('aria-label', pick('サイドバー', 'Sidebar'));
@@ -482,6 +506,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     setDrawer, setShown, openEditor, sync,
     /** The window became wide or narrow. */
     place() {
+      if (!wide.matches) stopResize?.();
       if (wide.matches) setDrawer(false, { focus: false, animate: false });
       finish?.();
       if (!wide.matches) { side.hidden = false; side.inert = false; }
@@ -490,6 +515,8 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
       sync();
     },
     destroy() {
+      detachLongPress();
+      stopResize?.();
       finish?.();
       clearTimeout(drawerTimer);
       setDrawer(false, { focus: false, animate: false });

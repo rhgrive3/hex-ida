@@ -139,7 +139,10 @@ export function codePlate(app, site, { name, onOpen, title = '' }) {
     const waiting = h('span', 'ui-finding-excerpt is-waiting');
     waiting.style.setProperty('--lines', String(wantedRows(app, site).length));
     plate.append(waiting);
-    void found.then((lines) => { if (lines) waiting.replaceWith(codeLines(lines, target)); else waiting.remove(); });
+    void found.then((lines) => {
+      if (!waiting.isConnected) return;
+      if (lines) waiting.replaceWith(codeLines(lines, target)); else waiting.remove();
+    });
   }
   return plate;
 }

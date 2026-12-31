@@ -71,7 +71,88 @@ const contentLeft = (page) => page.evaluate(() => Math.round(document.querySelec
 const stored = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key))?.list, KEY);
 const placesShown = (page) => page.locator('.nt-source .ui-nav-item:visible .ui-nav-label').allTextContents();
 
+async function ordinaryUiBoundary(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 1000, height: 800 }, hasTouch: true });
+  const errors = [];
+  page.on('pageerror', error => errors.push(String(error)));
+  try {
+    await page.route(origin + '/ordinary-ui-fixture', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><html><body><div id="overlays"></div><div id="shell"><div id="chrome"></div><nav id="places"></nav></div></body></html>',
+    }));
+    await page.goto(origin + '/ordinary-ui-fixture');
+    const actual = await page.evaluate(async () => {
+      const { installSourceList } = await import('/js/ui/source-list.js');
+      const { createBookmarkFoldersBar } = await import('/js/ui/bookmark-folders.js');
+      const file = {};
+      let marks = [
+        { addr: 11n, name: 'valid A' }, { addr: 'not-an-address', name: 'invalid' },
+        { addr: '0x12', name: 'valid B' },
+      ];
+      const app = { store: { get: key => key === 'fileInfo' ? file : null }, bookmarks: { list: () => marks } };
+      const root = document.documentElement, shell = document.querySelector('#shell'), chrome = document.querySelector('#chrome'), nav = document.querySelector('#places');
+      const controller = new AbortController();
+      const common = { app, ui: { router: { current: { route: { id: 'settings' } } }, actions: { register() {} } }, shell, chrome, nav, wide: matchMedia('(min-width: 700px)'), signal: controller.signal, root };
+      const results = {};
+      try {
+        let source = installSourceList(common);
+        results.list = [...source.side.querySelectorAll('.nt-source-bookmarks .nt-source-row')].map(row => row.textContent);
+        source.destroy();
+      } catch (err) { results.list = String(err); }
+      // The preceding baseline may reject the malformed row. Test teardown with
+      // valid data separately, cancelling a long press before its timer fires.
+      marks = [{ addr: 11n, name: 'valid A' }];
+      controller.abort();
+      shell.innerHTML = '<div id="chrome2"></div><nav id="places2"></nav>';
+      const fresh = new AbortController();
+      const ownNav = shell.querySelector('#places2');
+      const source = installSourceList({ ...common, chrome: shell.querySelector('#chrome2'), nav: ownNav, signal: fresh.signal });
+      // REG-SOURCE-LIST-POINTER-LIFETIME (#10283): an expired pointer
+      // must report the failing control without starting a resize or a drag.
+      const { getFallbackCount } = await import('/js/core/wasm-telemetry.js');
+      const failedCapture = (node, control) => {
+        const reason = 'ui:' + control + ':set-pointer-capture-failed';
+        const before = getFallbackCount(reason);
+        node.setPointerCapture = () => { throw new DOMException('expired', 'NotFoundError'); };
+        node.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 23 }));
+        node.dispatchEvent(new PointerEvent('pointermove', { pointerId: 23, clientY: 55 }));
+        return getFallbackCount(reason) - before;
+      };
+      results.resizeFailure = failedCapture(source.side.querySelector('.nt-source-edge'), 'source-list');
+      results.resizing = root.classList.contains('nt-side-resizing');
+      const { openSourceListEditor } = await import('/js/ui/source-list-editor.js');
+      const { readSourceList } = await import('/js/ui/source-list-layout.js');
+      const editor = openSourceListEditor({ read: () => readSourceList(localStorage), change() {}, reset() {} });
+      results.dragFailure = failedCapture(editor.root.querySelector('.nt-edit-handle'), 'source-list-editor');
+      results.dragging = !!editor.root.querySelector('.is-moving');
+      editor.close();
+      ownNav.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', pointerId: 18, isPrimary: true }));
+      fresh.abort();
+      source.destroy();
+      await new Promise(resolve => setTimeout(resolve, 550));
+      results.menuAfterDestroy = !!document.querySelector('.menu');
+      const { closeMenu } = await import('/js/ui.js');
+      closeMenu();
+      // The invalid baseline also installed a one-click release guard.
+      document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      marks = [{ addr: 11n, name: 'valid A' }, { addr: 'not-an-address', name: 'invalid' }, { addr: '0x12', name: 'valid B' }];
+      const bar = createBookmarkFoldersBar(app, () => {});
+      document.body.append(bar.root); bar.refresh(marks);
+      bar.root.querySelector('.ui-folder-menu').click();
+      document.querySelector('.menu [role="menuitem"]').click();
+      results.members = [...document.querySelectorAll('.ui-folder-member-name')].map(row => row.textContent);
+      return results;
+    });
+    assert.deepEqual(actual, {
+      list: ['valid B', 'valid A'], menuAfterDestroy: false, members: ['valid A', 'valid B'],
+      resizeFailure: 1, resizing: false, dragFailure: 1, dragging: false,
+    });
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
 for (const [engine, browser] of engines) {
+  await check(`${engine}: REG-SOURCE-LIST-MALFORMED-ROWS and POINTER-LIFETIME`, () => ordinaryUiBoundary(browser, `http://127.0.0.1:${server.address().port}`));
   for (const [name, w, h] of /** @type {const} */ ([['landscape', 1180, 820], ['portrait', 820, 1180]])) {
     const { page, errors, close } = await open(browser, w, h);
     const toggle = page.locator('.nt-side-toggle');
@@ -173,6 +254,9 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(400);
       // by hand
       const handle = (id) => editor.locator(`[data-id="${id}"] .nt-edit-handle`);
+      // REG-SOURCE-LIST-POINTER-LIFETIME: a synthetic pointer never acquired capture.
+      await handle('results').dispatchEvent('pointerdown', { pointerId: 12345, pointerType: 'mouse', button: 0, clientY: 42 });
+      assert.equal(await editor.locator('.is-moving').count(), 0);
       const start = await handle('results').boundingBox();
       const target = await handle('investigate').boundingBox();
       await page.mouse.move(start.x + 20, start.y + 24);

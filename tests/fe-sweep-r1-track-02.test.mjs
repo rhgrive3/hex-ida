@@ -950,3 +950,36 @@ test('pending reset on file A does not block resetting a different file B', asyn
   releaseA(true);
   assert.equal(await resetA, false);
 });
+
+// REG-RESET-PRIMARY-MIRROR (#10285): the explicit reset owns an empty
+// project snapshot but must keep the previous backup until primary commit.
+test('reset publishes its captured project only after the note tombstone commits',async()=>{
+  for(const mode of ['local','queued'])for(const committed of [true,false]){
+    let release,start;
+    const writes=[];
+    const started=new Promise(resolve=>{start=resolve;});
+    const app=resetHarness(mode==='queued'?{loadProject:async()=>null,saveProject:async(k,v)=>writes.push([k,v])}:null);
+    if(mode==='local')app.workspace.storage.setItem=(k,v)=>writes.push([k,v]);
+    app.notes=new NoteStore('reset-primary',[],{enableSync:false,storage:null,idb:{
+      clearStore:()=>new Promise((resolve,reject)=>{
+        release=()=>committed?resolve({revision:1}):reject(new Error('clear failed'));
+        start();
+      }),
+      loadStore:async()=>({found:false}),
+    }});
+    await app.workspace.bind();
+    const key=app.workspace._localKey(app.workspace.identity);
+    const reset=app.resetDeltaSession();
+    await started;
+    assert.equal(writes.length,0);
+    release();
+    if(committed){
+      assert.equal(await reset,true);
+      assert.equal(writes.length,1);
+      assert.equal(writes[0][0],key);
+    }else{
+      await assert.rejects(reset,{code:'HEX_RESET_PERSISTENCE'});
+      assert.equal(writes.length,0);
+    }
+  }
+});

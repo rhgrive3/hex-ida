@@ -650,7 +650,8 @@ export class HexDbSessionPersistence {
     const notes = this._app?.notes;
     if (!notes || notes === EMPTY_NOTES) return;
     this._pendingSnapshot = null;
-    this.applySessionSnapshot(pending.snapshot, { binaryKey: pending.binaryKey });
+    const restored=this.applySessionSnapshot(pending.snapshot, { binaryKey: pending.binaryKey });
+    if(restored?.then) void restored.catch(error=>{ recordFallback('session-persistence:notes-seed-failed',error); });
   }
 
   _emitRestoredEvent(binaryKey, counts) {
@@ -756,17 +757,23 @@ export class HexDbSessionPersistence {
     this._saveTimer?.unref?.();
   }
 
-  captureSnapshot({ binaryKey = this._binaryKey, attachedStores = false } = {}) {
+  _mirrorReady(attachedStores) {
+    const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
+    return notes?.canCaptureNotesMirror !== false && (notes?.canRestoreNotesFromMirror !== false || notes.hasAuthoritativeNoteSnapshot === true);
+  }
+
+  captureSnapshot({ binaryKey = this._binaryKey, attachedStores = false, automaticNotes = false } = {}) {
     const key = binaryKey != null ? String(binaryKey) : '';
     // A pending edit belongs to the stores attached to its key. App may already
     // have cleared or replaced its stores before the workbench flushes them.
     const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
     const hasRealNotes = Boolean(notes && notes !== EMPTY_NOTES);
+    const entries = (key) => (automaticNotes ? notes?.persistenceEntries?.(key) : null) ?? notes?.[key];
     const notesPayload = {
-      names: hasRealNotes ? mapToPlainObject(notes.names) : {},
-      comments: hasRealNotes ? mapToPlainObject(notes.comments) : {},
-      types: hasRealNotes ? mapToPlainObject(notes.types) : {},
-      vars: hasRealNotes ? mapToPlainObject(notes.vars) : {},
+      names: hasRealNotes ? mapToPlainObject(entries('names')) : {},
+      comments: hasRealNotes ? mapToPlainObject(entries('comments')) : {},
+      types: hasRealNotes ? mapToPlainObject(entries('types')) : {},
+      vars: hasRealNotes ? mapToPlainObject(entries('vars')) : {},
     };
     const bookmarks = serializeBookmarks(attachedStores ? this._subscribedBookmarksRef : this._app?.bookmarks);
     const v2Delta = this._exportV2Delta ? this._exportV2Delta() : null;
@@ -797,6 +804,7 @@ export class HexDbSessionPersistence {
       binaryKey, shard: SESSION_SHARD, key: sessionStorageKey(binaryKey), bytes,
       deferred: this._pendingSnapshot?.binaryKey === binaryKey,
       snapshotState: this._subscribedNotesRef?._snapshotState,
+      canRestoreNotesFromMirror: this._subscribedNotesRef?.canRestoreNotesFromMirror !== false,
       notesCleared: this._notesCleared,
       bookmarksCleared: this._bookmarksCleared,
       localDelta: this._localDirtyV2Delta,
@@ -819,6 +827,7 @@ export class HexDbSessionPersistence {
     const context = { binaryKey: payload.binaryKey };
     scratch.applySessionSnapshot(local, context);
     notes._snapshotState = payload.snapshotState;
+    notes.canRestoreNotesFromMirror = payload.canRestoreNotesFromMirror !== false;
     scratch._notesCleared = payload.notesCleared;
     scratch._bookmarksCleared = payload.bookmarksCleared;
     scratch._localDirtyV2Delta = payload.localDelta;
@@ -835,7 +844,11 @@ export class HexDbSessionPersistence {
     this._queuedSaves.clear();
     if (latest && !this._dirtyPending) return latest;
     const binaryKey = this._binaryKey;
-    const snapshot = this.captureSnapshot({ binaryKey, attachedStores: true });
+    if (!this._mirrorReady(true)) {
+      this._notifySaveFailure({ binaryKey, reason: 'notes_mirror_not_ready' });
+      return latest;
+    }
+    const snapshot = this.captureSnapshot({ binaryKey, attachedStores: true, automaticNotes: true });
     const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) return latest;
     this._dirtyPending = false;
@@ -850,12 +863,17 @@ export class HexDbSessionPersistence {
       return { ok: false, reason: 'inactive' };
     }
     const binaryKey = this._binaryKey;
+    if (!this._mirrorReady(attachedStores)) {
+      this._dirtyPending = true;
+      this._notifySaveFailure({ binaryKey, reason: 'notes_mirror_not_ready' });
+      return { ok: false, reason: 'notes_mirror_not_ready' };
+    }
     const generation = ++this._saveGeneration;
     const isLatest = () => !this._disposed && this._binaryKey === binaryKey && this._saveGeneration === generation;
     this._dirtyPending = false;
     let snapshot;
     try {
-      snapshot = this.captureSnapshot({ binaryKey, attachedStores });
+      snapshot = this.captureSnapshot({ binaryKey, attachedStores, automaticNotes: true });
     } catch (err) {
       if (isLatest()) {
         this._dirtyPending = true;
@@ -889,10 +907,10 @@ export class HexDbSessionPersistence {
         return { ok: false, reason: 'hexdb_unavailable' };
       }
       let captured = queued;
-      if (restoredAfterCapture && isLatest()) {
+      if (restoredAfterCapture && isLatest() && this._mirrorReady(true)) {
         // Only the last save may coalesce a later edit. On an oversized edit
         // keep the earlier encodable save and leave the new edit pending.
-        const refreshed = this.captureSnapshot({ binaryKey, attachedStores: true });
+        const refreshed = this.captureSnapshot({ binaryKey, attachedStores: true, automaticNotes: true });
         const latest = encodeSessionSnapshot(refreshed, { maxBytes: this._maxBytes });
         if (latest.ok && latest.bytes) {
           encoded = latest;
@@ -975,7 +993,7 @@ export class HexDbSessionPersistence {
     return this.applySessionSnapshot(snapshot, { binaryKey: key });
   }
 
-  applySessionSnapshot(snapshot, { binaryKey = this._binaryKey } = {}) {
+  applySessionSnapshot(snapshot, { binaryKey = this._binaryKey, atomicNotesDone = false, seededNotes = null } = {}) {
     const counts = makeZeroCounts();
     let restoredVars = 0;
     if (this._disposed || !isPlainObject(snapshot) || snapshot.version !== SESSION_SCHEMA_VERSION) {
@@ -993,6 +1011,24 @@ export class HexDbSessionPersistence {
       return { restored: false, deferred: true, counts };
     }
 
+    if (!atomicNotesDone && notes?.requiresAtomicMirrorSeed && notes.canRestoreNotesFromMirror && !this._notesCleared) {
+      const guard=()=>!this._disposed&&this._app?.notes===notes&&this._binaryKey===key;
+      const seed = { tombstones:new Map() };
+      for (const section of ['names','comments','types','vars']) {
+        const excluded = new Set([...sanitizeKeyArray(snapshot.tombstones?.[section]),...this._tombstones[section]]);
+        seed[section] = new Map();
+        if (isPlainObject(snapshot.notes?.[section])) for (const [k,v] of Object.entries(snapshot.notes[section])) {
+          if (!UNSAFE_KEYS.has(k)&&!excluded.has(k)&&!this._localDirtyKeys.has(section+':'+k)&&typeof v==='string'&&v)
+            seed[section].set(k,v);
+        }
+        for (const k of excluded) if (!UNSAFE_KEYS.has(k)) seed.tombstones.set(section+':'+k,{});
+      }
+      return notes.restoreNotesFromMirror(seed,{guard}).then(receipt=>{
+        if(!guard())return {restored:false,counts};
+        return this.applySessionSnapshot(snapshot,{binaryKey:key,atomicNotesDone:true,
+          seededNotes:receipt.seeded&&receipt.refreshed?seed:null});
+      });
+    }
     if (notes && notes._snapshotState === 'tombstone') {
       return { restored: false, skipped: 'notes_tombstone', counts };
     }
@@ -1023,7 +1059,16 @@ export class HexDbSessionPersistence {
     const restoredNames = [];
     this._isRestoring = true;
     try {
-      if (notes && !this._notesCleared) {
+      if (seededNotes) {
+        for (const [section,countName] of [['names','renames'],['comments','comments'],['types','types'],['vars',null]]) {
+          for (const [k,v] of seededNotes[section]) if (notes[section]?.get(k)===v) {
+            if (countName) counts[countName]++;
+            else restoredVars++;
+            if(section==='names')restoredNames.push([k,v]);
+          }
+        }
+      }
+      if (notes && !this._notesCleared && notes.requiresAtomicMirrorSeed !== true && notes.canRestoreNotesFromMirror !== false) {
         const snapNotes = isPlainObject(snapshot.notes) ? snapshot.notes : {};
         const canApplyEntry = (section, k) => {
           if (UNSAFE_KEYS.has(k)) return false;

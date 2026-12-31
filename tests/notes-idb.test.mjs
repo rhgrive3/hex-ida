@@ -1224,12 +1224,280 @@ test('retrying a failed initial migration keeps legacy structures', async () => 
   const storage = {length:0, getItem:key => key === 'hex.notes.' + id ? JSON.stringify({v:2,structs}) : null};
   const notes = new NoteStore(id, [], {idb, storage, enableSync:false});
   assert.deepEqual(notes.structs, structs);
-  const write = idb.replaceStore.bind(idb);
-  idb.replaceStore = async () => { throw new Error('migration failed'); };
+  const write = idb.seedIfMissing.bind(idb);
+  idb.seedIfMissing = async () => { throw new Error('migration failed'); };
   assert.match((await notes.hydrateFromIdb()).error.message, /migration failed/);
-  idb.replaceStore = write;
+  idb.seedIfMissing = write;
   assert.equal(await notes.saveAsync(), true);
   assert.deepEqual((await idb.loadStore(id)).meta.structs, structs);
   await notes.hydrateFromIdb();
   assert.deepEqual(notes.structs, structs);
+});
+
+// REG-MEMO-CAS / REG-MEMO-PASSIVE. Authored text only: never let a
+// point receipt on a different key certify a stale snapshot or a peer edit.
+test('ordinary note drafts retain text on same-key peer update or delete',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  for(const peerValue of ['peer text',null]){
+    const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory}),b=new NotesIdbBackend({indexedDB:factory});
+    const id='plain-conflict';
+    await b.putDelta(id,'comments','7','initial text');
+    const notes=new NoteStore(id,[],{idb:a,enableSync:false,storage:null});
+    await notes.hydrateFromIdb();
+    await b.putDelta(id,'comments','7',peerValue);
+    notes.setComment('7','my unsaved draft');
+    await notes.flush();
+    assert.equal(await notes.confirmPrimarySave(),false);
+    assert.equal(notes.comment('7'),'my unsaved draft');
+    assert.equal((await b.loadStore(id)).entries.comments.get('7')??null,peerValue);
+    await notes.hydrateFromIdb();
+    assert.equal(notes.persistenceEntries('comments').get('7')??null,peerValue);
+    assert.equal(await notes.saveAsync(),false);
+    notes.setComment('7','explicit new draft');
+    await notes.flush();
+    assert.equal(await notes.confirmPrimarySave(),true);
+    assert.equal((await b.loadStore(id)).entries.comments.get('7'),'explicit new draft');
+    notes.dispose();await a.close();await b.close();
+  }
+});
+test('unrelated point receipt cannot authorize an older passive ordinary comment',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory}),b=new NotesIdbBackend({indexedDB:factory});
+  await b.putDelta('plain-passive','comments','7','old text');
+  const notes=new NoteStore('plain-passive',[],{idb:a,enableSync:false,storage:null});
+  await notes.hydrateFromIdb();
+  const changed=await b.putDelta('plain-passive','comments','7','peer latest');
+  notes.setComment('9','my unrelated text');
+  await notes.flush();
+  assert.equal(await notes.saveAsync(),true);
+  assert.equal((await b.loadStore('plain-passive')).entries.comments.get('7'),'peer latest');
+  await b.replaceStore('plain-passive',{baseRevision:changed.revision+1,snapshotRevision:changed.revision-1,
+    tombstones:new Map([['comments:7',{rev:800,updatedAt:Date.now()+1e6}]])});
+  assert.equal((await b.loadStore('plain-passive')).entries.comments.get('7'),'peer latest');
+  notes.dispose();await a.close();await b.close();
+});
+test('automatic memo seed checks primary and row absence inside the committing transaction',async()=>{
+  const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory}),b=new NotesIdbBackend({indexedDB:factory});
+  for(const peerOp of ['write','clear','delete']){
+    const id='plain-seed-'+peerOp;
+    assert.equal((await a.loadStore(id)).found,false);
+    if(peerOp==='write')await b.putDelta(id,'comments','9','new text');
+    if(peerOp==='clear')await b.clearStore(id);
+    if(peerOp==='delete')await b.putDelta(id,'comments','7',null);
+    assert.equal((await a.seedIfMissing(id,{comments:{7:'old backup'}})).seeded,false);
+    const after=await b.loadStore(id);
+    assert.equal(after.entries.comments.has('7'),false);
+    if(peerOp==='write')assert.equal(after.entries.comments.get('9'),'new text');
+  }
+  // The lightweight IDB mock does not serialize overlapping readwrite
+  // transactions across connections; real two-tab concurrency is covered
+  // by the independent Chromium fixture. Here exercise ordered receipts.
+  const x=await a.seedIfMissing('plain-race',{comments:{7:'first'}});
+  const y=await b.seedIfMissing('plain-race',{comments:{9:'second'}});
+  assert.equal([x,y].filter(r=>r.seeded).length,1);
+  assert.equal((await a.loadStore('plain-race')).entries.comments.size,1);
+  await a.close();await b.close();
+});
+test('older absent-key draft cannot cross a later explicit replacement',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory}),b=new NotesIdbBackend({indexedDB:factory});
+  const id='plain-aba';
+  await b.putDelta(id,'comments','1','initial');
+  const notes=new NoteStore(id,[],{idb:a,enableSync:false,storage:null});
+  await notes.hydrateFromIdb();
+  notes.setComment('9','older absent draft',{save:false});
+  await notes._localDirty.get('comments:9').commentBasis.witness?.ready;
+  await b.replaceStore(id,{comments:{1:'new replacement'}},{replace:true});
+  assert.equal(await notes.saveAsync(),false);
+  assert.equal(notes.comment('9'),'older absent draft');
+  assert.equal((await b.loadStore(id)).entries.comments.has('9'),false);
+  notes.dispose();await a.close();await b.close();
+});
+
+test('automatic ordinary memo mirrors wait through unconfirmed clear and replacement',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  for (const operation of ['clear','replace']){
+    const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory});
+    const id='plain-mirror-'+operation;
+    await a.putDelta(id,'comments','7','committed text');
+    const notes=new NoteStore(id,[],{idb:a,enableSync:false,storage:null});
+    await notes.hydrateFromIdb();
+    let release;const barrier=new Promise(r=>release=r);
+    const method=operation==='clear'?'clearStore':'replaceStore';
+    const original=a[method].bind(a);
+    a[method]=async()=>{await barrier;throw new DOMException('plain memo quota','QuotaExceededError')};
+    if(operation==='clear')notes.clear();
+    else notes.replaceAll({comments:{7:'pending replacement'}});
+    assert.equal(notes.canCaptureNotesMirror,false);
+    release();await notes.flush();
+    assert.equal(await notes.confirmPrimarySave(),false);
+    a[method]=original;
+    await notes.hydrateFromIdb({migrate:false});
+    assert.equal(notes.comment('7'),'committed text');
+    assert.equal(notes.persistenceEntries('comments').get('7'),'committed text');
+    assert.equal(notes.canCaptureNotesMirror,true);
+    notes.dispose();await a.close();
+  }
+});
+
+test('a queued full save does not conflict with its own committed ordinary edit',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  for (const newer of [false,true]){
+    const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory});
+    const id='plain-self-'+newer;
+    await a.putDelta(id,'comments','1','old');
+    const notes=new NoteStore(id,[],{idb:a,enableSync:false,storage:null});
+    await notes.hydrateFromIdb();
+    let release;const barrier=new Promise(r=>release=r);
+    const original=a.putDelta.bind(a);
+    a.putDelta=async(...args)=>{await barrier;return original(...args)};
+    notes.setComment('1','first');
+    const bulk=notes.saveAsync();
+    if(newer)notes.setComment('1','second');
+    release();const ok=await bulk;await notes.flush();
+    assert.equal(ok,!newer);
+    assert.equal(await notes.confirmPrimarySave(),true);
+    assert.equal((await a.loadStore(id)).entries.comments.get('1'),newer?'second':'first');
+    assert.equal(notes.comment('1'),newer?'second':'first');
+    notes.dispose();await a.close();
+  }
+});
+
+test('failed clear recovers confirmed notes before its negative receipt and a later edit',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory});
+  const id='plain-failed-clear';
+  await a.putDelta(id,'comments','1','old note');
+  await a.putDelta(id,'names','1','old_label');
+  const notes=new NoteStore(id,[],{idb:a,storage:null,enableSync:false});
+  await notes.hydrateFromIdb();
+  const original=a.clearStore.bind(a);
+  a.clearStore=async()=>{throw new DOMException('clear quota failure','QuotaExceededError')};
+  assert.equal(await notes.clear({durable:true}),false);
+  assert.equal(notes.comment('1'),'old note');
+  assert.equal(notes.nameOf('1'),'old_label');
+  assert.equal(notes.canCaptureNotesMirror,true);
+  a.clearStore=original;
+  notes.setComment('2','new later note');
+  await notes.flush();
+  assert.deepEqual(Object.fromEntries((await a.loadStore(id)).entries.comments),{'1':'old note','2':'new later note'});
+  notes.dispose();await a.close();
+});
+
+test('a draft entered while an attempted clear fails never silently adopts its fence',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {factory}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory});
+  const id='plain-failed-clear-draft';
+  await a.putDelta(id,'comments','1','old note');
+  const notes=new NoteStore(id,[],{idb:a,storage:null,enableSync:false});
+  await notes.hydrateFromIdb();
+  let release;const gate=new Promise(resolve=>release=resolve);
+  a.clearStore=async()=>{await gate;throw new DOMException('clear quota failure','QuotaExceededError')};
+  const clearing=notes.clear({durable:true});
+  notes.setComment('9','draft during failure');
+  release();assert.equal(await clearing,false);
+  await notes.flush();
+  assert.equal(notes.comment('1'),'old note');
+  assert.equal(notes.comment('9'),'draft during failure');
+  assert.equal((await a.loadStore(id)).entries.comments.has('9'),false);
+  assert.equal(await notes.confirmPrimarySave(),false);
+  notes.setComment('9','deliberately re-edited');
+  await notes.flush();
+  assert.equal((await a.loadStore(id)).entries.comments.get('9'),'deliberately re-edited');
+  notes.dispose();await a.close();
+});
+
+test('reserved native-style point never acknowledges a failed ordinary comment put',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {factory,stats}=createMockIndexedDB(),a=new NotesIdbBackend({indexedDB:factory});
+  const id='plain-reserved-quota';
+  await a.putDelta(id,'comments','1','old note');
+  let successes=0;
+  const notes=new NoteStore(id,[],{idb:a,enableSync:false,storage:null,onSaveSuccess:()=>successes++});
+  await notes.hydrateFromIdb();
+  // Do not wrap putDelta: this exercises the idle reservation path.
+  stats.failQuotaOnPut=true;
+  notes.setComment('1','failed draft');
+  await notes.flush();
+  assert.equal(await notes.confirmPrimarySave(),false);
+  assert.equal(successes,0);
+  assert.equal(notes.comment('1'),'failed draft');
+  assert.equal(notes.persistenceEntries('comments').get('1'),'old note');
+  stats.failQuotaOnPut=false;
+  assert.equal((await a.loadStore(id)).entries.comments.get('1'),'old note');
+  notes.setComment('1','explicit retry');
+  await notes.flush();
+  assert.equal(await notes.confirmPrimarySave(),true);
+  assert.equal((await a.loadStore(id)).entries.comments.get('1'),'explicit retry');
+  notes.dispose();await a.close();
+});
+
+// REG-COMMENT-SCOPED-RECEIPT (#10285): a staged signature from #10282
+// must not turn the committed comment into a failed comment receipt.
+test('a comment can commit independently of an unsaved workbench signature',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {ProductWorkspace}=await import('../js/workspace.js');
+  const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+  const id='scoped-comment', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+  const workspace=Object.assign(Object.create(ProductWorkspace.prototype),{
+    app:{notes},isBoundForReset:()=>true,autosave:()=>true,
+  });
+  await notes.hydrateFromIdb();
+  notes.types.set('0x10','int sig(void)');
+  notes.markTypeEdited('0x10');
+  notes.setComment(7n,'local comment');
+  const confirmed=workspace.confirmEditSave({commentAddr:7n});
+  const wrongKey=notes.confirmPrimarySave({commentAddr:8n});
+  assert.equal(await confirmed,'saved');
+  assert.equal(await wrongKey,false);
+  assert.equal(await notes.confirmPrimarySave(),false);
+  assert.equal(notes.dirty,true);
+  const loaded=await idb.loadStore(id);
+  assert.equal(loaded.entries.comments.get('7'),'local comment');
+  assert.equal(loaded.entries.types.size,0);
+  assert.equal(await notes.saveAsync(),true);
+  assert.equal((await idb.loadStore(id)).entries.types.get('0x10'),'int sig(void)');
+  notes.dispose();await idb.close();
+});
+
+// REG-COMMENT-CLEAR-EPOCH (#10285): an old row's receipt must not
+// reinstall its revision or consume a post-clear draft's clear ticket.
+for(const mode of ['point','snapshot'])for(const timing of ['during','after']){
+  test('older '+mode+' receipt cannot invalidate a comment edited '+timing+' clear',async()=>{
+    const {NoteStore}=await import('../js/names.js');
+    const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+    const id='clear-epoch', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+    await notes.hydrateFromIdb();
+    notes.setComment(1n,'before',{save:mode==='point'});
+    if(mode==='snapshot')notes.save();
+    const older=notes.confirmPrimarySave({commentAddr:1n});
+    const clearing=notes.clear({durable:true});
+    if(timing==='during')notes.setComment(1n,'after');
+    assert.equal(await clearing,true);
+    if(timing==='after')notes.setComment(1n,'after');
+    assert.equal(await older,false);
+    await notes.flush();
+    assert.equal(notes.lastSaveError,null);
+    assert.equal((await idb.loadStore(id)).entries.comments.get('1'),'after');
+    notes.dispose();await idb.close();
+  });
+}
+
+test('comment confirmation rejects a same-key successor but ignores other queued writes',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  for(const next of [1n,2n]){
+    const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+    const id='receipt-key', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+    await notes.hydrateFromIdb();
+    notes.setComment(1n,'first');
+    const captured=notes.confirmPrimarySave({commentAddr:1n});
+    const global=notes.confirmPrimarySave();
+    notes.setComment(next,'second');
+    assert.equal(await captured,next===2n);
+    assert.equal(await global,false);
+    await notes.flush();
+    assert.equal(notes.comment(1n),next===1n?'second':'first');
+    assert.equal(await notes.confirmPrimarySave(),true);
+    notes.dispose();await idb.close();
+  }
 });
