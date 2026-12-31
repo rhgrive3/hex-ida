@@ -3128,7 +3128,7 @@ class MachoDisplayImports {
     }
     propagate_instance_classes(local_meta);
 
-    if (count <= batch && local_count) {
+    if (count <= batch && local_count && (!out_consumed || local_count == 1)) {
       Pages pages{bytes + size, length - size, limit - size, extra};
       if (local_count == 1) {
         const uint32_t ci = local_candidates[0];

@@ -1538,11 +1538,11 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     const uint32_t vec_mask = static_cast<uint32_t>((f.reads >> 32u) & 0xFFu);
     const bool contiguous_gp = ((gp_mask + 1u) & gp_mask) == 0u;
     const bool contiguous_vec = ((vec_mask + 1u) & vec_mask) == 0u;
-    const bool x0_clobbered_mixed = ((f.x0_ret & 8u) != 0u) && ((f.x0_ret & 2u) != 0u);
-    const bool x0_poisoned = ((f.x0_ret & 4u) != 0u) || x0_clobbered_mixed;
+    const bool x0_poisoned = (f.x0_ret & 4u) != 0u;
     const bool x0_void_only = (f.x0_ret == 1u || f.x0_ret == 8u || f.x0_ret == 9u);
+    const bool x0_mixed_nonret = !out[i].stack && ((f.x0_ret & ~11u) == 0u) && (f.x0_ret != 0u);
     const bool x0_ok = !x0_poisoned &&
-                       (x0_void_only || f.x0_ret == 2u || (!out[i].stack && f.x0_ret == 3u));
+                       (x0_void_only || f.x0_ret == 2u || x0_mixed_nonret);
     const bool v0_poisoned = (f.v0_ret & 4u) != 0u;
     const bool v0_void_only = (f.v0_ret == 1u || f.v0_ret == 8u || f.v0_ret == 9u);
     const bool v0_scalar_ret = !v0_poisoned &&

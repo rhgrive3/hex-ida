@@ -2045,7 +2045,15 @@ bool verified_darwin_printf_slots(const hex::abi::CallPrototype& proto, const Ss
   // Exact _NSLog(NSString *fmt, ...) static __cfstring format proof.
   if (abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
     if (proto.arg_count < 1u || proto.arg_count > hex::abi::kMaxClassifierArgs ||
-        abi.gp_ret_mask != 0u || abi.stack_arg_bytes != (proto.arg_count - 1u) * 8u) return false;
+        abi.gp_ret_mask != 0u) return false;
+    const uint32_t full_stack = (proto.arg_count - 1u) * 8u;
+    const bool tail_i32 = (proto.arg_count >= 2u &&
+                           abi.args[proto.arg_count - 1u].abi_class == Class::INTEGER &&
+                           abi.args[proto.arg_count - 1u].is_signed &&
+                           abi.args[proto.arg_count - 1u].bits == 32u &&
+                           abi.args[proto.arg_count - 1u].bytes == 4u);
+    if (abi.stack_arg_bytes != full_stack &&
+        !(tail_i32 && abi.stack_arg_bytes == full_stack - 4u)) return false;
     for (uint32_t i = 0u; i < proto.arg_count; ++i) {
       const auto& arg = abi.args[i];
       if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
@@ -3943,7 +3951,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // call unchanged and a GP source. The C backend narrows it to int.
         if (printf_slots && snap && a >= 1u && expected_bytes == 4u && sv == kNoVal) {
           const uint32_t wide = resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, 8u, scratch);
-          if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && fn.insts[wide].width == 64u)
+          if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && (fn.insts[wide].width == 64u || fn.insts[wide].width == 32u))
             sv = wide;
         }
         s.arg_piece_value_ids[a][0] = sv;
