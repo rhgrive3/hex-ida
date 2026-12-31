@@ -356,6 +356,7 @@ export class NoteStore {
     this._pendingVarHistory = new Set();
     this._hydrateSeq = 0;
     this._localDirty = new Map();
+    this._typeWrites = new WeakSet(); // marked type rows with a write under way
     this._pingKey = this.id ? `${PREFIX}ping.${this.id}` : null;
     this._disposed = false;
     /** @type {Promise<boolean | void>} Serialized write receipts; the initial queue has no receipt. */
@@ -2216,6 +2217,26 @@ export class NoteStore {
     const meta = this._markLocalDirty('types', recordKey, this.types.get(recordKey) ?? null);
     this.dirty = true;
     return meta;
+  }
+
+  /**
+   * REG-TYPE-PRIMARY-SAVE (tests/notes-idb.test.mjs): the workbench writes
+   * "0x100000440" → "int add(int left, int right)" straight into the map and
+   * only marks it. Once #10285 required a primary receipt, that edit always
+   * read "has not been saved" and was gone after a reload. Write every marked
+   * row that has no write under way; a failed row can be tried again.
+   */
+  saveTypeEdits() {
+    if (this._transactionDepth > 0) return true;
+    let ok = true;
+    for (const edit of [...this._localDirty.values()]) {
+      if (edit.kind !== 'types' || this._typeWrites.has(edit)) continue;
+      if (!this._persistDelta('types', edit.key, edit.value, edit)) { ok = false; continue; }
+      if (!this._useIdb) continue;
+      this._typeWrites.add(edit);
+      void this._idbQueue.then((saved) => { if (saved === false) this._typeWrites.delete(edit); });
+    }
+    return ok;
   }
 
   setType(func, k, type, { save = true } = {}) {
