@@ -601,12 +601,17 @@ test('pending recovery on a later edit is coalesced and fenced by file and slice
   store.set({sliceIndex:0});
   notes.needsMirrorSeedRecovery=false;
   notes.hasAuthoritativeNoteSnapshot=true;
+  // A blocked write still permits a read of the surviving fallback.
+  app.deltaSession.isSaveBlocked = () => true;
   app.scheduleDeltaSave();
   app.scheduleDeltaSave();
   t.mock.timers.tick(400);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(loads,2);
   assert.equal(app._isDeltaReady(),true);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(app._deltaSaveTimer,null);
+  assert.equal(await app.flushDeltaSave(),false);
   app._resetDeltaReadiness();
   assert.equal(app._pendingDeltaRecovery,null);
   assert.equal(app._deltaSaveTimer,null);

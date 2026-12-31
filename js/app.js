@@ -4885,7 +4885,8 @@ export class App {
     const pending = ready ? null : this._pendingDeltaRecovery;
     if (!ready && (!pending?.current() || this._deltaSaveTimer != null)) return false;
     const deltaKey = this._currentDeltaKey();
-    if (this._resetBlocksDeltaSave(deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
+    // A write fence must not prevent the read that revalidates a fallback.
+    if (ready && (this._resetBlocksDeltaSave(deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey))) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
     // A later edit may be the first sign of recovery on a single tab.
     // Reuse the save debounce, but only retry a read for a pending restore.
