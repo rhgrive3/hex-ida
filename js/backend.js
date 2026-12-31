@@ -1709,7 +1709,7 @@ export class Backend {
 
   async _analyzeArtifact(sliceIndex, options = {}) {
     if (!Object.hasOwn(options, 'completeness')) throw new TypeError('analysis-artifact-completeness-required');
-    options = { ...options, debugFiles:this._attachedDebugFiles() };
+    options = { ...options, debugFiles:options.debugFiles ?? this._attachedDebugFiles() };
     const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
     const isCurrent = () => uiEpoch === this.gen && transportEpoch === this.transportEpoch && file === this.file;
     const descriptor = this._analysisArtifactDescriptor(sliceIndex, options);

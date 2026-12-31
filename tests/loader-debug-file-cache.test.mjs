@@ -65,6 +65,16 @@ test('an analysis under way when a file is attached keeps its own key', async ()
   assert.deepEqual([...(await late).funcs], [2n]);
 });
 
+test('a request that names its debug files is keyed and sent with those', async () => {
+  const backend = openedBackend();
+  const named = backend.analyze(0, { debugFiles:['named'] });
+  assert.deepEqual((await answer('analyze', result(3n))).debugFiles, ['named']);
+  assert.deepEqual([...(await named).funcs], [3n]);
+  const plain = backend.analyze(0);
+  assert.equal('debugFiles' in await answer('analyze', result(1n)), false);
+  assert.deepEqual([...(await plain).funcs], [1n]);
+});
+
 test('attached files do not outlive the opened file', async () => {
   const backend = openedBackend();
   const attached = backend.attachDebugFile({}, 0);

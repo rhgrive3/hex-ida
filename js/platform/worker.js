@@ -849,6 +849,7 @@ const debugCompanions = new WeakMap();
 async function attachDebugFile(msg, signal) {
   if (!image) return { matched:false, reason:'no-image' };
   const selected = await pointerImageForSlice(msg.sliceIndex, signal);
+  if (!selected) return { matched:false, reason:'no-image' };
   const input = createSource(msg.file);
   try {
     // A dSYM is often universal: take the slice of the open image.

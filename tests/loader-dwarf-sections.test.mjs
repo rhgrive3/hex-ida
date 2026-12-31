@@ -108,6 +108,22 @@ test('REG-DEBUG-FILE-IDENTITY a request uses only the debug files it names', () 
   assert.ok(signatures(await client.request({ t:'analyze', debugFiles:['one'] })).length > 5);
 }, 'named'));
 
+test('a debug file for a slice that does not exist is refused, not an error', async () => {
+  const arches = [[0x0100000c, 0, loaderTruth('m64.dylib')], [0x01000007, 3, loaderTruth('mx64.dylib')]];
+  const at = arches.map((_, i) => 0x4000 + 0x10000 * i), fat = new Uint8Array(0x24000), view = new DataView(fat.buffer);
+  view.setUint32(0, 0xcafebabe); view.setUint32(4, 2);
+  arches.forEach(([cpu, sub, bytes], i) => {
+    assert.ok(bytes.length <= 0x10000);
+    [cpu, sub, at[i], bytes.length, 14].forEach((value, j) => view.setUint32(8 + 20 * i + 4 * j, value));
+    fat.set(bytes, at[i]);
+  });
+  const client = await workerClient(new URL('../js/platform/worker.js?dwarf-fat', import.meta.url));
+  try {
+    await client.request({ t:'open', file:fileOf(fat) });
+    assert.deepEqual(await client.request({ t:'attachDebugFile', sliceIndex:9, file:fileOf(loaderTruth('full.debug')) }), { matched:false, reason:'no-image' });
+  } finally { client.close(); }
+});
+
 test('a stripped library takes names, extents and types from its debug file only', () => session('full.stripped', async (client) => {
   const before = await client.request({ t:'analyze' });
   assert.equal(before.names.includes('_ZL7on_loadv'), false);
