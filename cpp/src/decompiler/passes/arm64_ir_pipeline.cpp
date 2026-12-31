@@ -1286,6 +1286,22 @@ bool resolve_known_library_call_proto(
         fixed("_glBindFramebuffer", RET_VOID, PK_UINT, PK_UINT),
         fixed("_glGetFloatv", RET_VOID, PK_UINT, PK_PTR),
         fixed("_glDisable", RET_VOID, PK_UINT),
+        fixed("_swift_arrayInitWithCopy", RET_VOID, PK_PTR, PK_PTR, PK_SIZE, PK_PTR),
+        fixed("_qsort", RET_VOID, PK_PTR, PK_SIZE, PK_SIZE, PK_PTR),
+        fixed("_pthread_rwlock_wrlock", RET_INT, PK_PTR),
+        fixed("_vfprintf", RET_INT, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_cos", RET_DOUBLE, PK_DOUBLE),
+        fixed("_sin", RET_DOUBLE, PK_DOUBLE),
+        fixed("_sinf", RET_FLOAT, PK_FLOAT),
+        fixed("_exp2f", RET_FLOAT, PK_FLOAT),
+        fixed("_pow", RET_DOUBLE, PK_DOUBLE, PK_DOUBLE),
+        fixed("_isxdigit", RET_INT, PK_INT),
+        fixed("___dynamic_cast", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_LONG),
+        fixed("___memset_chk", RET_PTR, PK_PTR, PK_INT, PK_SIZE, PK_SIZE),
+        fixed("_puts", RET_INT, PK_PTR),
+        fixed("_swift_bridgeObjectRelease", RET_VOID, PK_PTR),
+        fixed("_swift_bridgeObjectRetain", RET_PTR, PK_PTR),
+        fixed("_swift_release", RET_VOID, PK_PTR),
     };
     const hex::StringView symbol(sym_name);
     for (const auto& entry : imports) {

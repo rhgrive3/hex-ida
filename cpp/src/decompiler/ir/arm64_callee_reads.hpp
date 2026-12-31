@@ -36,9 +36,11 @@ struct Arm64CalleeReads {
   // regs and SP preserved, and consistent return definition across all
   // reachable conforming RETs.
   bool proven_gp_contract = false;
+  bool proven_sparse_gp_contract = false;  // Non-contiguous GP mask (unused param holes).
   bool proven_sret_x8 = false;        // Display-only X8 indirect-result contract.
   bool proven_noreturn = false;       // Verified noreturn contract (all paths reach trap/noreturn).
   uint8_t proven_gp_argc = 0u;
+  uint8_t proven_gp_mask = 0u;
   bool proven_gp_returns_x0 = false;
   bool proven_gp_returns_x0_x1 = false;   // Both X0 and X1 defined on every conforming RET.
   bool proven_gp_passthrough_x0 = false;  // All returning paths preserve entry X0 (e.g. C++ ctors).

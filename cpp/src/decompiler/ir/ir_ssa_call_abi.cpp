@@ -3391,7 +3391,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           proto.fixed_param_count = -1;
           proto.ret = word;
           s.word_accessor = true;
-        } else if (r->proven_gp_contract && r->proven_gp_argc <= 8u && r->proven_vec_argc <= 8u &&
+        } else if ((r->proven_gp_contract || r->proven_sparse_gp_contract) &&
+                   r->proven_gp_argc <= 8u && r->proven_vec_argc <= 8u &&
                    static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 16u &&
                    !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
           // Check that no required GP/VEC argument at this site is an unresolved
@@ -3399,10 +3400,33 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           // without triggering undeclared_ref_count validation failure).
           const SsaCallRegSnapshot* gp_snap =
               scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
-          bool has_clobbered_arg = false;
+          bool has_clobbered_arg = r->proven_sparse_gp_contract && (!gp_snap || (r->proven_gp_mask & 1u) == 0u);
+          if (!has_clobbered_arg && r->proven_sparse_gp_contract) {
+            for (uint32_t ci = 0u; ci < fn.num_insts && !has_clobbered_arg; ++ci) {
+              const IrInst& cins = fn.insts[ci];
+              if (cins.dead || (cins.op != OP_CALL && cins.op != OP_TAILCALL) || cins.imm != s.target) continue;
+              const SsaCallRegSnapshot* csnap =
+                  scratch.call_snap_by_inst ? scratch.call_snap_by_inst[ci] : find_snapshot(fn, ci);
+              if (!csnap) { has_clobbered_arg = true; break; }
+              for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
+                const uint32_t av = csnap->gp[a];
+                const bool is_gap = ((r->proven_gp_mask >> a) & 1u) == 0u;
+                if (av == kNoVal || av >= fn.num_insts || fn.insts[av].op == OP_CALL_CLOBBER ||
+                    (is_gap && (fn.insts[av].op == OP_PARAM || fn.insts[av].op == OP_PHI))) {
+                  has_clobbered_arg = true;
+                  break;
+                }
+              }
+            }
+          }
           if (gp_snap) {
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
               const uint32_t av = gp_snap->gp[a];
+              if (r->proven_sparse_gp_contract &&
+                  (av == kNoVal || av >= fn.num_insts || fn.insts[av].op == OP_CALL_CLOBBER)) {
+                has_clobbered_arg = true;
+                break;
+              }
               if (av < fn.num_insts && fn.insts[av].op == OP_CALL_CLOBBER &&
                   fn.insts[av].subop == CLOBBER_FULL) {
                 has_clobbered_arg = true;
@@ -3564,9 +3588,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               ins.op == OP_TAILCALL && snap && snap->gp[8] < fn.num_insts &&
               fn.insts[snap->gp[8]].op == OP_PARAM && fn.insts[snap->gp[8]].reg_class == REG_CLASS_GP &&
               fn.insts[snap->gp[8]].imm == 8u;
+          const bool defined_gp_x8 =
+              ins.op == OP_CALL && snap && snap->gp[8] != kNoVal && snap->gp[8] < fn.num_insts &&
+              fn.insts[snap->gp[8]].op != OP_CALL_CLOBBER;
           const bool valid_x8 =
               ins.op == OP_TAILCALL ? forwarded_param_x8
-                                    : (inframe_x8 || reads_indirect_result(fn, scratch, *snap, i));
+                                    : (inframe_x8 || defined_gp_x8 || reads_indirect_result(fn, scratch, *snap, i));
           bool sret_clobbered_arg = false;
           if (snap) {
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {

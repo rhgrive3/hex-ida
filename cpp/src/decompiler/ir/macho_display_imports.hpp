@@ -305,6 +305,9 @@ class MachoDisplayImports {
     return {reinterpret_cast<const char*>(part_[Fixups] + (row.offset - ranges_[Fixups].offset)), row.length};
   }
 
+  uint64_t stubs_va() const { return stubs_; }
+  uint32_t stubs_size() const { return ranges_[Stubs].size; }
+
   bool resolve_stub_symbol(uint64_t target, StringView* out_sym) const {
     if (!stub(target)) return false;
     Row row{target, 0, 0, nullptr, 0};
@@ -763,7 +766,10 @@ class MachoDisplayImports {
         name == "_pthread_mutex_trylock" || name == "_pthread_mutex_destroy" ||
         name == "_os_unfair_lock_lock" || name == "_os_unfair_lock_unlock" ||
         name == "_memset_pattern16" ||
-        name == "___sincosf_stret" || name == "___sincos_stret") return System;
+        name == "___sincosf_stret" || name == "___sincos_stret" ||
+        name == "_qsort" || name == "_pthread_rwlock_wrlock" || name == "_vfprintf" ||
+        name == "_cos" || name == "_sin" || name == "_sinf" || name == "_pow" ||
+        name == "___maskrune" || name == "_isxdigit" || name == "_digittoint") return System;
     if (name == "___cxa_throw" || name == "___cxa_bad_typeid" ||
         name == "__ZNSt9bad_allocC1Ev" || name == "__ZNSt20bad_array_new_lengthC1Ev" ||
         name == "__ZNSt13runtime_errorC2EPKc" ||
@@ -785,10 +791,14 @@ class MachoDisplayImports {
         name == "__ZNSt3__19to_stringEi" ||
         name == "__ZNSt3__19to_stringEj" ||
         name == "__ZNSt3__19to_stringEl" ||
-        name == "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_") return Cxx;
+        name == "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_" ||
+        name == "__ZnwmSt11align_val_t") return Cxx;
     if (name == "_NSLog") return Foundation;
+    if (name == "_CFStringHasPrefix" || name == "_CFStringCreateWithSubstring" ||
+        name == "_CFStringGetCharacterAtIndex") return CoreFoundation;
     if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
-        name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
+        name == "_swift_arrayDestroy" || name == "_swift_arrayInitWithCopy" || name == "_swift_dynamicCastClass" ||
         name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
         name == "_swift_projectBox" || name == "_swift_unknownObjectWeakAssign" ||
         name == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
@@ -907,7 +917,7 @@ class MachoDisplayImports {
     // needs X0..X2 from libSystem. Neither the same name in another dylib
     // nor an arbitrary objc_ or swift_ prefix establishes a prototype.
     if (name == "_objc_storeStrong" || name == "_objc_loadWeakRetained" ||
-        name == "_objc_release" || name == "_objc_retain" || name == "_objc_alloc" ||
+        name == "_objc_release" || name == "_objc_lookUpClass" || name == "_sel_registerName" || name == "_objc_retain" || name == "_objc_alloc" ||
         name == "_objc_retainBlock" || name == "_objc_autoreleaseReturnValue" ||
         name == "_objc_retainAutoreleasedReturnValue" || name == "_objc_retainAutorelease" ||
         name == "_objc_autorelease" || name == "_objc_enumerationMutation" ||

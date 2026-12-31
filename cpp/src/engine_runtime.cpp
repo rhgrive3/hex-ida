@@ -1171,29 +1171,33 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
       ctx.tlv_vars_size = imports.tlv_vars_size();
     }
     constexpr uint32_t kMaxExtraKnown = 4096u;
-    constexpr uint32_t kMaxCalleeTargets = 8192u;
     hex::ArenaScope extra_known_scope(g_scratch_arena);
     const auto& callee_code = g_default_decomp_session.callee_code;
-    auto* extra_known = callee_code.count
+    auto* extra_known = (callee_code.count && imports.stubs_va() && imports.stubs_size() >= 12u)
         ? g_scratch_arena.alloc<hex::decompiler::ir::Arm64KnownCallee>(kMaxExtraKnown)
         : nullptr;
     uint32_t extra_known_count = 0u;
     if (extra_known) {
-      for (uint32_t ri = 0u; ri < callee_code.count && extra_known_count < kMaxExtraKnown; ++ri) {
+      const uint64_t stub_base = imports.stubs_va();
+      const uint64_t stub_end = stub_base + imports.stubs_size();
+      const uint32_t stub_count = imports.stubs_size() / 12u;
+      const uint32_t bitset_words = (stub_count + 31u) >> 5u;
+      auto* stub_seen = hex::arena_alloc_zeroed<uint32_t>(g_scratch_arena, bitset_words ? bitset_words : 1u);
+      for (uint32_t ri = 0u; stub_seen && ri < callee_code.count && extra_known_count < kMaxExtraKnown; ++ri) {
         const auto& reg = callee_code.regions[ri];
         if (!reg.words || !reg.count) continue;
-        hex::ArenaScope region_scope(g_scratch_arena);
-        auto* ctargets = g_scratch_arena.alloc<uint64_t>(kMaxCalleeTargets);
-        if (!ctargets) break;
-        const uint32_t cn = hex::decompiler::ir::collect_arm64_direct_targets(
-            reg.words, reg.count, reg.va, ctargets, kMaxCalleeTargets);
-        for (uint32_t ci = 0u; ci < cn && extra_known_count < kMaxExtraKnown; ++ci) {
-          const uint64_t t = ctargets[ci];
-          bool seen = false;
-          for (uint32_t k = 0u; k < extra_known_count; ++k) {
-            if (extra_known[k].target == t) { seen = true; break; }
-          }
-          if (seen) continue;
+        for (uint32_t wi = 0u; wi < reg.count && extra_known_count < kMaxExtraKnown; ++wi) {
+          const uint32_t w = reg.words[wi];
+          if ((w & 0x7C000000u) != 0x14000000u) continue;
+          const int32_t imm26 = static_cast<int32_t>((w & 0x03FFFFFFu) << 6u) >> 4;
+          const uint64_t t = reg.va + static_cast<uint64_t>(wi) * 4u + static_cast<int64_t>(imm26);
+          if (t < stub_base || t >= stub_end) continue;
+          const uint64_t delta = t - stub_base;
+          if ((delta % 12u) != 0u) continue;
+          const uint32_t si = static_cast<uint32_t>(delta / 12u);
+          if (si >= stub_count) continue;
+          if ((stub_seen[si >> 5u] & (1u << (si & 31u))) != 0u) continue;
+          stub_seen[si >> 5u] |= (1u << (si & 31u));
           hex::StringView sym{};
           if (!imports.resolve_stub_symbol(t, &sym) || sym.empty() || sym.size() >= 192u) continue;
           char sym_buf[192]{};

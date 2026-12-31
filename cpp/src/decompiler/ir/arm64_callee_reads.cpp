@@ -100,8 +100,14 @@ struct Ctx {
 };
 
 const Arm64KnownCallee* find_known(const Ctx& c, uint64_t target) {
-  for (uint32_t i = 0u; i < c.known_count; ++i)
-    if (c.known[i].target == target) return &c.known[i];
+  uint32_t lo = 0u, hi = c.known_count;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1u);
+    const uint64_t mt = c.known[mid].target;
+    if (mt == target) return &c.known[mid];
+    if (mt < target) lo = mid + 1u;
+    else hi = mid;
+  }
   return nullptr;
 }
 
@@ -726,9 +732,20 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
     }
     case DEC_LOGIC_IMM: {
       // AND SP,X9,#-16 aligns down. The result is unknown but not above X9.
+      // ORR Xd,Xn,#imm on an exact 16-byte-aligned SP-relative pointer with
+      // 0 < imm < 16 and (n & imm) == 0 is exact addition (n + imm) because
+      // AAPCS64 guarantees entry SP is 16-byte aligned.
       const bool to_sp = ((w >> 29u) & 3u) != 3u;
+      const bool is_orr64 = (w & 0xFF800000u) == 0xB2000000u;
       const int32_t n = rn == 31u ? kNotStack : s.off[rn];
-      set_reg(rd, n != kNotStack ? kUnknownStack : to_sp && rd == 31u ? kUnknownStack : kNotStack, to_sp);
+      const bool rn_inex = rn != 31u && ((s.off_inexact & (1u << rn)) != 0u);
+      if (is_orr64 && n != kNotStack && n != kUnknownStack && !rn_inex &&
+          d.imm_u > 0u && d.imm_u < 16u &&
+          (static_cast<uint32_t>(n) & static_cast<uint32_t>(d.imm_u)) == 0u) {
+        set_reg(rd, n + static_cast<int32_t>(d.imm_u), to_sp);
+      } else {
+        set_reg(rd, n != kNotStack ? kUnknownStack : to_sp && rd == 31u ? kUnknownStack : kNotStack, to_sp);
+      }
       break;
     }
     case DEC_ADD_REG:
@@ -1021,6 +1038,15 @@ bool decode_vreg_only_fallback(uint32_t w, Arm64RegEffects* out) {
       return true;
     }
   }
+  // Crypto 3-register SHA-1 (SHA1C/P/M: op=0..2, SHA1SU0: op=3) and SHA-256 (SHA256H/H2/SU1: op=4..6).
+  if ((w & 0xffe08c00u) == 0x5e000000u) {
+    const uint32_t opc = (w >> 12u) & 7u;
+    if (opc <= 6u) {
+      out->reads = vec(rd) | vec(rn) | vec(rm);
+      out->writes = out->may_write = vec(rd);
+      return true;
+    }
+  }
   // Crypto SHA512 2-register (SHA512SU0).
   if ((w & 0xfffffc00u) == 0xcec08000u) {
     out->reads = vec(rn) | vec(rd);
@@ -1028,6 +1054,15 @@ bool decode_vreg_only_fallback(uint32_t w, Arm64RegEffects* out) {
     return true;
   }
   return false;
+}
+
+static bool add_edge_unique(Ctx& c, uint32_t callee, uint32_t caller) {
+  for (uint32_t i = 0u; i < c.edge_count; ++i) {
+    if (c.edges[i].callee == callee && c.edges[i].caller == caller) return true;
+  }
+  if (c.edge_count == kMaxEdges) return false;
+  c.edges[c.edge_count++] = Edge{callee, caller};
+  return true;
 }
 
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
@@ -1205,8 +1240,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
           continue;
         }
         const uint32_t n = node_for(c, d.target_addr);
-        if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
-        c.edges[c.edge_count++] = Edge{n, self};
+        if (n == UINT32_MAX || !add_edge_unique(c, n, self)) return false;
         const uint64_t x8_overlap = c.nodes[n].reads & static_cast<uint64_t>(s.x8_regs);
         if (x8_overlap != 0u && c.nodes[n].sp_exit != kNoExit) {
           if (x8_overlap == gp(8u) && c.nodes[n].x8_stored_to && !c.nodes[n].x8_bad_use) {
@@ -1349,6 +1383,14 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
     case DEC_ADD_EXT:
     case DEC_SUB_EXT:
     case DEC_LOGIC_REG:
+      // EOR Wd/Xd, Wn/Xn, Wn/Xn with shift==0 (no invert, imm6==0) zeros rd without reading rn/rm.
+      if ((w & 0x7FE0FC00u) == 0x4A000000u && rn == rm) {
+        e.writes = gp(rd);
+        return e;
+      }
+      e.reads = gp(rn) | gp(rm);
+      e.writes = gp(rd);
+      return e;
     case DEC_SHIFTV:
     case DEC_EXTR:
     case DEC_UDIV:
@@ -1579,6 +1621,65 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
         e.writes = vec(rd);
         return e;
       }
+      // ARMv8-A Advanced SIMD shift by immediate (vector & scalar, immh != 0):
+      // SSHR/USHR/SSRA/USRA/SRSHR/URSHR/SRSRA/URSRA/SHL/SLI/SRI/SHRN/etc.
+      if (((w & 0x9F800400u) == 0x0F000400u || (w & 0xDF800400u) == 0x5F000400u) &&
+          ((w >> 19u) & 0xFu) != 0u) {
+        const uint32_t opc = (w >> 11u) & 0x1Fu;
+        const bool u_bit = ((w >> 29u) & 1u) != 0u;
+        const bool q_bit = ((w >> 30u) & 1u) != 0u;
+        const bool reads_vd = (opc == 2u || opc == 6u || opc == 8u ||
+                               (opc == 10u && u_bit) || (opc >= 16u && q_bit));
+        e.reads = vec(rn) | (reads_vd ? vec(rd) : 0ULL);
+        e.writes = vec(rd);
+        return e;
+      }
+      // ARMv8-A Advanced SIMD load/store multiple structures (LD1..LD4 / ST1..ST4).
+      if ((w & 0xBFBF0000u) == 0x0C000000u || (w & 0xBF800000u) == 0x0C800000u) {
+        const bool is_load = ((w >> 22u) & 1u) != 0u;
+        const bool post_idx = ((w >> 23u) & 1u) != 0u;
+        const uint32_t opc = (w >> 12u) & 0xFu;
+        uint32_t nreg = 0u;
+        if (opc == 0x7u) nreg = 1u;
+        else if (opc == 0xAu || opc == 0x8u) nreg = 2u;
+        else if (opc == 0x6u || opc == 0x4u) nreg = 3u;
+        else if (opc == 0x2u || opc == 0x0u) nreg = 4u;
+        if (nreg != 0u) {
+          uint64_t vmask = 0u;
+          for (uint32_t k = 0u; k < nreg; ++k) vmask |= vec((rd + k) & 31u);
+          e.reads = gp(rn) | (post_idx && rm != 31u ? gp(rm) : 0ULL);
+          if (is_load) {
+            e.writes = vmask | (post_idx ? gp(rn) : 0ULL);
+          } else {
+            e.reads |= vmask;
+            e.writes = post_idx ? gp(rn) : 0ULL;
+          }
+          return e;
+        }
+      }
+      // ARMv8-A Advanced SIMD load/store single structure (LD1..LD4 / LD1R..LD4R / ST1..ST4).
+      if ((w & 0xBFBF0000u) == 0x0D000000u || (w & 0xBF800000u) == 0x0D800000u) {
+        const bool is_load = ((w >> 22u) & 1u) != 0u;
+        const bool post_idx = ((w >> 23u) & 1u) != 0u;
+        const bool is_replicate = is_load && ((w & 0x0020C000u) == 0x0000C000u);
+        const uint32_t r_bit = (w >> 21u) & 1u;
+        const uint32_t op_hi = (w >> 13u) & 1u;
+        const uint32_t nreg = is_replicate ? (1u + r_bit + op_hi * 2u) : (1u + r_bit + op_hi * 2u);
+        uint64_t vmask = 0u;
+        for (uint32_t k = 0u; k < nreg; ++k) vmask |= vec((rd + k) & 31u);
+        e.reads = gp(rn) | (post_idx && rm != 31u ? gp(rm) : 0ULL);
+        if (is_replicate) {
+          e.writes = vmask | (post_idx ? gp(rn) : 0ULL);
+        } else if (is_load) {
+          e.reads |= vmask;
+          e.may_write = vmask | (post_idx ? gp(rn) : 0ULL);
+          e.writes = post_idx ? gp(rn) : 0ULL;
+        } else {
+          e.reads |= vmask;
+          e.writes = post_idx ? gp(rn) : 0ULL;
+        }
+        return e;
+      }
       // Structure loads/stores, table lookups, by-element forms and anything
       // added later: every register that an encoding field can name, as the
       // first of a list of four where lists exist. Halfword by-element forms
@@ -1632,8 +1733,28 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
   c.scratch = &scratch;
   c.regions = regions;
   c.region_count = region_count;
-  c.known = known;
-  c.known_count = known_count;
+  if (known && known_count > 1u) {
+    auto* sorted_known = scratch.alloc<Arm64KnownCallee>(known_count);
+    if (!sorted_known) return HEX_ERR_OOM;
+    for (uint32_t i = 0u; i < known_count; ++i) sorted_known[i] = known[i];
+    // Shell sort (freestanding, no std::sort dependency).
+    for (uint32_t gap = known_count >> 1u; gap > 0u; gap >>= 1u) {
+      for (uint32_t i = gap; i < known_count; ++i) {
+        const Arm64KnownCallee tmp = sorted_known[i];
+        uint32_t j = i;
+        while (j >= gap && sorted_known[j - gap].target > tmp.target) {
+          sorted_known[j] = sorted_known[j - gap];
+          j -= gap;
+        }
+        sorted_known[j] = tmp;
+      }
+    }
+    c.known = sorted_known;
+    c.known_count = known_count;
+  } else {
+    c.known = known;
+    c.known_count = known_count;
+  }
   c.nodes = scratch.alloc<Node>(kMaxNodes);
   c.node_hash = hex::arena_alloc_zeroed<uint32_t>(scratch, 2u * kMaxNodes);
   c.edges = scratch.alloc<Edge>(kMaxEdges);
@@ -1781,17 +1902,19 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     const bool v0_ok = (vec_mask == 0u) || (!v0_poisoned && (v0_void_only || v0_scalar_ret));
     const bool exit_ok = (f.sp_exit == 0 && x0_ok && v0_ok) || f.verified_noreturn;
     if (!out[i].stack && !f.uses_incoming_flags && exit_ok && out[i].never_reads_gp(8u) &&
-        contiguous_gp && contiguous_vec) {
+        contiguous_vec) {
       uint8_t argc = 0u;
       for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
       uint8_t vec_argc = 0u;
       for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
-      out[i].proven_gp_contract = true;
+      out[i].proven_gp_contract = contiguous_gp;
+      out[i].proven_sparse_gp_contract = !contiguous_gp;
       out[i].proven_noreturn = f.verified_noreturn;
       out[i].proven_gp_argc = argc;
+      out[i].proven_gp_mask = static_cast<uint8_t>(gp_mask);
       out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
       out[i].proven_gp_returns_x0_x1 = (f.x0_ret == 2u) && (f.x1_ret == 2u) && !v0_scalar_ret;
-      out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && argc >= 1u;
+      out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && (gp_mask & 1u) != 0u;
       out[i].proven_vec_argc = vec_argc;
       if (v0_scalar_ret && !out[i].proven_gp_returns_x0) {
         out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;
@@ -1803,13 +1926,14 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     } else if (!out[i].stack && !f.uses_incoming_flags &&
                f.clobbers == 0u && f.sp_exit == 0 && !out[i].never_reads_gp(8u) &&
                f.x8_stored_to && !f.x8_bad_use && !x0_poisoned && !v0_poisoned &&
-               contiguous_gp && contiguous_vec) {
+               contiguous_vec) {
       uint8_t argc = 0u;
       for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;
       uint8_t vec_argc = 0u;
       for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
       out[i].proven_sret_x8 = true;
       out[i].proven_gp_argc = argc;
+      out[i].proven_gp_mask = static_cast<uint8_t>(gp_mask);
       out[i].proven_gp_returns_x0 = false;
       out[i].proven_vec_argc = vec_argc;
       out[i].proven_vec_ret = 0u;
