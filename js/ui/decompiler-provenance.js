@@ -59,7 +59,7 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
   // Keep the copy contract visible without concatenating glossary entries.
   const hint = h('div', 'ui-hint ui-reading-hint', text(
     '演算はC準拠。一部はC表記。標準コピーは元の疑似C。',
-    'C arithmetic applies. Some C syntax remains. Default copy uses the original pseudo-C.',
+    'C arithmetic, some C syntax. Default copy uses original pseudo-C.',
   ));
   hint.hidden = !readingFiles.has(file);
   // Keep independent wrap choices for C and the longer annotated spelling.
@@ -129,11 +129,12 @@ export function appendHighlighted(row, content, opts = {}) {
       // REG-READER-LINK: retain actual memory.read(p) and Pointer<4
       // inside initializers. The address grammar never consumes a member
       // access, so only a newly introduced memory. denotes a helper.
-      if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
+      const source = original.split('//', 1)[0];
+      if (!source.includes('memory.')) memoryAt = content.indexOf('memory.');
       // REG-READER-POINTER-LINK (pseudocode-quiet.test.mjs): in
       // printf(Pointer<const char>(label), 21), only printf and label
       // navigate. A source Pointer<4 or Pointer<int>(input) still names a symbol.
-      pointerCasts = content.includes('Pointer<') && !original.includes('Pointer<');
+      pointerCasts = content.includes('Pointer<') && !source.includes('Pointer<');
       if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
       // REG-READER-KEYWORDS (pseudocode-quiet.test.mjs): keep the warning
       // before "function" a comment, and never link "let (x, y, z)" as a call.
@@ -291,6 +292,21 @@ export function appendHighlighted(row, content, opts = {}) {
    from its line texts (the folded preamble is plain text, with no tokens).
    Keyed by the view's code element; see pseudocodeHasIdentifier. */
 const identifierCheckers = new WeakMap();
+
+// REG-READER-CLEAN-ROWS (#10286): reserve a1_u32 even if its declaration
+// folds into an if. A saved rename must pass the same check before folding.
+export function trackPseudocodeIdentifiers(code, lines) {
+  identifierCheckers.set(code, name => codeTextHasIdentifier(
+    lines.map(line => typeof line === 'string' ? line : line?.text).join('\n'), name));
+}
+
+// REG-C-WRAP-FIND (#10286): keep the unbroken text searchable, including
+// function-pointer calls where the break after '(' adds new whitespace.
+export function paintedStatement(row, line, content) {
+  if (!line?.wrappedText) return content;
+  row.dataset.unwrapped = content;
+  return '    '.repeat(Math.max(0, line.indent || 0)) + line.wrappedText;
+}
 
 /** true/false from the view that owns `codeEl`, or null when it has none. */
 export function codeElementHasIdentifier(codeEl, name) {
@@ -1820,13 +1836,6 @@ export function createDecompilerProvenanceView(query, options = {}) {
 
     let preludeShown = false;
     let activePreludeCount = 0;
-    /* The lines on screen, folded preamble included (those rows are plain
-       text, without per-name tokens), for the rename clash check. */
-    let shownLines = [];
-    // REG-RENAME-LEX: run the clash check across lines too, so a note
-    // containing score cannot block renaming v1 to score in the editor.
-    identifierCheckers.set(code, name => codeTextHasIdentifier(
-      shownLines.map(line => typeof line === 'string' ? line : line?.text).join('\n'), name));
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,
@@ -1996,7 +2005,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         : options.idaStyle === false || styleSkipped ? cleanLines
         : compactPseudoC(cleanLines, displaySignatureIndex(cleanLines, preludeLength(cleanLines)),
           { wrapExpressions: !reading.enabled });
-      shownLines = activeLines;
+      // REG-RENAME-LEX: a note containing score cannot block a rename to score.
+      trackPseudocodeIdentifiers(code, cleanViewOn ? cleanLines : indexedRaw);
       const activePrelude = preludeLength(activeLines);
       // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of
       // YWP 0x100E91048 has 13,546 lines, and "2023" broke into "202" and "3".
@@ -2182,7 +2192,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           highlightOpts.reading = reading.enabled && index >= activePrelude;
           highlightOpts.reader = reader;
           highlightOpts.index = index;
-          appendHighlighted(row, content, highlightOpts);
+          appendHighlighted(row, paintedStatement(row, line, content), highlightOpts);
           if (notesOn && index >= activePrelude) {
             const lineNote = noteFor(line);
             if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));

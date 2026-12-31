@@ -310,7 +310,7 @@ html:not(.is-landing) .loading[hidden] {
   /* REG-KEYBOARD-HUD (tests/ui/keyboard-blank.browser.mjs): with the keyboard up the line is behind it, and
      its 44 px must not replace the room .nt-source leaves for the keyboard (2 of 7 found functions were visible). */
   .product-ui-ready:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .nt-source,
-  .product-ui-ready.nt-side-hidden:has(.auto-hud:not([hidden])) .app { padding-bottom: 44px; }
+  .product-ui-ready.nt-side-hidden:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .app { padding-bottom: 44px; }
 }
 html.product-ui-ready.nt-side-hidden:not(:has(.selbar:not([hidden]))):has(.auto-hud:not([hidden])) .toast { bottom: calc(76px + var(--ui-safe-bottom)); }
 /* REG-TOAST-ACTIONS (tests/ui/opening-file.browser.mjs): on an upright tablet the actions of a line are the

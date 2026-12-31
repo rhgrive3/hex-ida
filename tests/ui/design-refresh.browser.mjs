@@ -44,6 +44,142 @@ if (!pw) {
 } else {
   const browser = await pw.chromium.launch({ args: ['--no-sandbox'] });
   try {
+    // REG-UI-NOTE: a cancelled pointer must not swallow the next keyboard
+    // activation; disclosure geometry and the text-only description stay valid.
+    await check('note disclosure: cancellation, visible viewport, description and fallback dismissal', async () => {
+      const fixture = await browser.newPage({ viewport: {width:800,height:600}, hasTouch:true });
+      try {
+        const url = `http://127.0.0.1:${server.address().port}/note-disclosure-test`;
+        const setup = async (fallback) => {
+          await fixture.route(url, route => route.fulfill({contentType:'text/html',body:
+            '<link rel="stylesheet" href="/css/touch.css"><style>body{margin:0;height:2000px}#host{position:absolute;left:240px;top:540px}</style><button id="outside">Outside</button><div id="host" class="sheet"></div>'}));
+          await fixture.goto(url);
+          await fixture.unroute(url);
+          await fixture.evaluate(async fallback => {
+            if (fallback) Object.defineProperty(HTMLElement.prototype, 'showPopover', {value:undefined, configurable:true});
+            window.sheetEscapes = 0;
+            document.addEventListener('keydown', event => {
+              if (event.key === 'Escape') {
+                window.sheetEscapes++;
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            }, {capture:true});
+            const { noteButton } = await import('/js/ui/primitives.js');
+            const { rowGroup } = await import('/js/ui/setting-rows.js');
+            const wrap = noteButton(['An explanatory note.', 'Second explanation.'], {label:'About this setting'});
+            const extra = document.createElement('button');
+            extra.textContent = 'History action';
+            wrap.querySelector('.ui-note-popover').append(extra);
+            document.getElementById('host').append(rowGroup('Settings group', [wrap]));
+          }, fallback);
+        };
+        const button = fixture.locator('.ui-note-button');
+        const opened = (value) => fixture.waitForFunction(value =>
+          document.querySelector('.ui-note-button').getAttribute('aria-expanded') === value, value);
+        await setup(false);
+        await button.click();
+        await opened('true');
+        const cdp = await fixture.context().newCDPSession(fixture);
+        const rect = await button.boundingBox();
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[{x:rect.x+rect.width/2,y:rect.y+rect.height/2}]});
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchCancel',touchPoints:[]});
+        await fixture.keyboard.press('Escape');
+        await opened('false');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 0);
+        await button.focus();
+        await fixture.keyboard.press('Enter');
+        await opened('true');
+        await button.click();
+        await opened('false');
+        await button.click();
+        await opened('true');
+        const labels = await button.evaluate(el => ({
+          control: document.getElementById(el.getAttribute('aria-controls')) === el.nextElementSibling,
+          description: el.getAttribute('aria-describedby').split(' ').map(id => document.getElementById(id)?.textContent),
+          group: document.getElementById(el.closest('section').getAttribute('aria-labelledby'))?.textContent,
+        }));
+        assert.deepEqual(labels, {control:true,description:['An explanatory note.','Second explanation.'],group:'Settings group'});
+        const dynamicDescription = await fixture.evaluate(async () => {
+          const { noteButton } = await import('/js/ui/primitives.js');
+          const extra = noteButton(null);
+          const label = extra.querySelector('button');
+          const pop = extra.querySelector('.ui-note-popover');
+          const p = document.createElement('p'), action = document.createElement('button');
+          p.textContent = 'Late explanation';
+          action.textContent = 'Do an action';
+          pop.append(p, action);
+          document.body.append(extra);
+          await Promise.resolve();
+          const value = document.getElementById(label.getAttribute('aria-describedby'))?.textContent;
+          extra.remove();
+          return value;
+        });
+        assert.equal(dynamicDescription, 'Late explanation');
+        // #10283: UNKNOWN prepends the reasons after note creation. A later
+        // interactive region must never become part of the description.
+        const roleDescriptions = await fixture.evaluate(async () => {
+          const { noteButton } = await import('/js/ui/primitives.js');
+          const wrap = noteButton('Base classification');
+          const button = wrap.querySelector('button'), pop = wrap.querySelector('.ui-note-popover');
+          const reasons = document.createElement('div');
+          reasons.className = 'ui-role-reasons';
+          reasons.textContent = 'Signature hint. ';
+          const score = document.createElement('span');
+          score.textContent = 'Confidence 0%';
+          reasons.append(score);
+          document.body.append(wrap);
+          const read = () => button.getAttribute('aria-describedby').split(' ').map(id => document.getElementById(id)?.textContent);
+          pop.prepend(reasons);
+          await Promise.resolve();
+          const withScore = read();
+          const action = document.createElement('button');
+          action.textContent = 'Apply';
+          reasons.append(action);
+          await Promise.resolve();
+          const withAction = read();
+          action.remove();
+          await Promise.resolve();
+          reasons.setAttribute('role', 'button');
+          await Promise.resolve();
+          const asButton = read();
+          wrap.remove();
+          return { withScore, withAction, asButton };
+        });
+        assert.deepEqual(roleDescriptions, {
+          withScore: ['Signature hint. Confidence 0%', 'Base classification'],
+          withAction: ['Base classification'],
+          asButton: ['Base classification'],
+        });
+        await cdp.send('Accessibility.enable');
+        const ax = await cdp.send('Accessibility.getFullAXTree');
+        assert.equal(ax.nodes.find(x => x.name?.value === 'About this setting')?.description?.value, 'An explanatory note. Second explanation.');
+        const top = await fixture.locator('.ui-note-popover').evaluate(el=>el.getBoundingClientRect().top);
+        await fixture.evaluate(()=>scrollBy(0,100));
+        await fixture.waitForFunction(top=>document.querySelector('.ui-note-popover').getBoundingClientRect().top < top - 30, top);
+        await fixture.setViewportSize({width:393,height:350});
+        await fixture.waitForFunction(()=>{
+          const r = document.querySelector('.ui-note-popover').getBoundingClientRect();
+          return r.top >= 11 && r.left >= 11 && r.bottom <= innerHeight-11 && r.right <= innerWidth-11;
+        });
+        await fixture.keyboard.press('Escape');
+        await opened('false');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 0);
+        await fixture.setViewportSize({width:800,height:600});
+        await setup(true);
+        await button.click();
+        await opened('true');
+        await fixture.keyboard.press('Escape');
+        await opened('false');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 0);
+        await button.click();
+        await opened('true');
+        await fixture.locator('#outside').click();
+        await opened('false');
+        await fixture.keyboard.press('Escape');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 1, 'Escape must reach sheet shortcuts after the note closes');
+      } finally { await fixture.close(); }
+    });
     // #10172: exercise the scroll owner and initial focus in a real layout.
     const review = await browser.newPage({ viewport: { width: 1200, height: 800 }, colorScheme: 'dark', locale: 'en-US' });
     try {

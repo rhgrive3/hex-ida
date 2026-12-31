@@ -96,7 +96,7 @@ function installFakeDom({ insertBefore = true } = {}) {
   return () => { globalThis.document = prev; FakeNode.prototype.insertBefore = prevInsert; };
 }
 
-const { createDecompilerProvenanceView, preludeLength, findSignatureLineIndex } = await import('../../js/ui/decompiler-provenance.js');
+const { createDecompilerProvenanceView, codeElementHasIdentifier, preludeLength, findSignatureLineIndex } = await import('../../js/ui/decompiler-provenance.js');
 const { buildSemanticModel } = await import('../../js/blocks.js');
 const { decompile } = await import('../../js/decompile.js');
 const { DECOMPILE_PUBLIC_FIELDS } = await import('../../js/analysis/query/app-adapter.js');
@@ -357,7 +357,8 @@ test('REG-C-DISPLAY-WRAP: break conditional chains by arm, keeping casts, commen
   const rows = cleanBody('int f(int a1)', [[1, expr], [1, short], [1, literal],
     [1, 'return ((a1 + 2));'], [1, 'return (a1 + 2) * 3;'], [1, 'return (unsigned int)a1;']]);
   const result = await compact(rows);
-  assert.equal(result[2].text, 'return a1 > 50 ? 0xFFFFFFFE\n        : (a1 & 1) == 0 ? a1 << 1\n        : a1 + 1; // limit');
+  assert.equal(result[2].text, expr);
+  assert.equal(result[2].wrappedText, 'return a1 > 50 ? 0xFFFFFFFE\n        : (a1 & 1) == 0 ? a1 << 1\n        : a1 + 1; // limit');
   assert.equal(result[2]._origIdx, 2);
   assert.equal(result.length, rows.length);
   assert.deepEqual(result.slice(3, -1).map(l => l.text), [short, literal, 'return a1 + 2;', 'return (a1 + 2) * 3;', 'return (unsigned int)a1;']);
@@ -379,8 +380,9 @@ test('REG-C-DISPLAY-WRAP: nested true arms, long calls and boolean tests keep al
   ];
   const rows = await compact(cleanBody('int f(int a1)', expressions.map(t => [1, t])));
   for (const [i, expr] of expressions.entries()) {
-    assert.match(rows[i + 2].text, /\n/);
-    assert.equal(rows[i + 2].text.replace(/\n +/g, ' '), expr);
+    assert.equal(rows[i + 2].text, expr);
+    assert.match(rows[i + 2].wrappedText, /\n/);
+    assert.equal(rows[i + 2].wrappedText.replace(/\n +/g, ' '), expr);
   }
 });
 
@@ -395,7 +397,8 @@ test('REG-C-DISPLAY-COPY: a declaration inside a nested scope must keep its own 
 test('REG-C-DISPLAY-WRAP: an indirect call keeps the argument group together below the long pointer type', async () => {
   const call = 'return ((unsigned __int64 (*)(unsigned int, unsigned __int64, void *))v1)((unsigned int)a2, a2, v1);';
   const rows = await compact(cleanBody('int f(void)', [[1, call]]));
-  assert.equal(rows[2].text, call.replace('v1)(', 'v1)(\n        '));
+  assert.equal(rows[2].text, call);
+  assert.equal(rows[2].wrappedText, call.replace('v1)(', 'v1)(\n        '));
 });
 
 test('REG-C-DISPLAY-COPY: keep user identifiers and casts on a loop variable shadowing a parameter', async () => {
@@ -438,6 +441,9 @@ test('REG-READER-POINTER-LINK: generated pointer types in casts are not variable
     assert.deepEqual(row.querySelectorAll('[data-tok]').map(el => el.getAttribute('data-tok')),
       ['v', 'completed', 'printf', 'label', 'result', 'Pointer', 'x', 'Pointer', 'input', 'y', 'Pointer']);
     assert.deepEqual(calls, ['printf', 'Pointer']);
+    const call = new FakeElement('span');
+    appendHighlighted(call, 'printf((const char *)label, 21); // Pointer<int>', options);
+    assert.deepEqual(call.querySelectorAll('[data-tok]').map(el => el.getAttribute('data-tok')), ['printf', 'label']);
   } finally { restore(); }
 });
 
@@ -453,7 +459,9 @@ test('REG-READER-CLEAN-ROWS: switching to JS keeps the same compact body and the
     const clean = rowsOf(view);
     assert.doesNotMatch(clean.join('\n'), /a1_u32/);
     const toggle = () => view.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    assert.equal(codeElementHasIdentifier(view.code, 'a1_u32'), true, 'hidden declarations still block renames');
     toggle();
+    assert.equal(codeElementHasIdentifier(view.code, 'a1_u32'), true);
     assert.equal(rowsOf(view).length, clean.length);
     assert.doesNotMatch(view.getReadingText(), /a1_u32/);
     assert.match(view.getReadingText(), /function multi_return\(a1: uint32\)/);
@@ -462,4 +470,73 @@ test('REG-READER-CLEAN-ROWS: switching to JS keeps the same compact body and the
     toggle();
     assert.deepEqual(rowsOf(view), clean);
   }, { cleanView: true, idaStyle: true, hostViewMenu: true, text: ja => ja });
+});
+
+test('REG-C-DISPLAY-OWNER: keep else attached to its actual controlling condition', async () => {
+  for (const header of ['if ( a1 ) if ( a2 )', 'if ( a1 ) while ( a2 )']) {
+    for (const exit of [[[2, 'return;']], [[1, '{'], [2, 'return;'], [1, '}']]]) {
+      const lines = cleanBody('void f(int a1, int a2)', [
+        [1, header], ...exit, [1, 'else'], [2, 'switch ( a1 )'],
+        [2, '{'], [3, 'default:'], [4, 'work();'], [2, '}'],
+      ]);
+      assert.deepEqual(await compact(lines), lines, header);
+    }
+  }
+  const safe = cleanBody('void f(int a1)', [
+    [1, 'if ( f(a1) )'], [2, 'return;'], [1, 'else'], [2, 'return;'],
+  ]);
+  assert.equal((await compact(safe)).some(l => l.text === 'else'), false);
+});
+
+test('REG-C-DISPLAY-NAMES: preserve selectors, tags, label addresses and qualified names', async () => {
+  for (const use of [
+    '[obj a1_u32:a1_u32]', '[obj a1_u32]', '@selector(a1_u32:)',
+    'sizeof(struct a1_u32) + a1_u32', 'other::a1_u32', '&&a1_u32', 'ok &&&a1_u32 == p',
+  ]) {
+    const lines = cleanBody('int f(unsigned int a1)', [
+      [1, 'unsigned int a1_u32 = a1;'], [1, 'if ( a1_u32 )'], [2, 'return a1_u32;'], [1, 'return ' + use + ';'],
+    ]);
+    assert.deepEqual(await compact(lines), lines, use);
+  }
+  const indexed = cleanBody('int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'return table[a1_u32];'],
+  ]);
+  assert.equal((await compact(indexed))[2].text, 'return table[a1];');
+});
+
+test('REG-C-WRAP-NOTES: visual line breaks do not change the statement used for notes and goal matching', () => {
+  const expr = 'return a1 > 50 ? 0xFFFFFFFE : (a1 & 1) == 0 ? a1 << 1 : a2 + 1;';
+  const lines = cleanBody('unsigned int f(unsigned int a1, unsigned int a2)', [[1, expr]]);
+  let goal = [];
+  shown({ lines }, view => {
+    assert.ok(rowsOf(view).some(row => row.includes('0xFFFFFFFE\n')), 'visual break in the same row');
+    assert.match(view.code.textContent, /return the computed value and leave/);
+    assert.ok(goal.some(row => row.includes('0xFFFFFFFE :')), 'goal sees the complete logical statement');
+  }, { cleanView: true, idaStyle: true, lineNotes: true, text: (_ja, en) => en,
+    prepareLineHighlights(lines) { goal = lines; return null; } });
+});
+
+test('REG-C-DISPLAY-SOURCES: folding a copy does not link later uses to the first comparison', async () => {
+  const lines = cleanBody('uint32_t multi_return(uint64_t a1, uint64_t a2)', [
+    [1, 'uint32_t a1_u32 = a1;'], [1, ''], [1, 'if ( a1_u32 == 0 )'], [2, 'return 0;'],
+    [1, 'return a1_u32 > 50 ? 0xFFFFFFFE : (a1_u32 & 1) == 0 ? a1 << 1 : a2 + 1;'],
+  ]);
+  for (const [i, addr] of [[2, 0x10n], [4, 0x14n], [5, 0x18n], [6, 0x1cn]]) lines[i].addr = addr;
+  const restore = installFakeDom();
+  const view = createDecompilerProvenanceView({ value: { lines } }, { isPatched: addr => addr === 0x14n });
+  try {
+    const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+    const cmp = rows.find(r => r.textContent.trim().startsWith('if ('));
+    const ret = rows.find(r => r.textContent.includes('0xFFFFFFFE'));
+    assert.equal(cmp.classList.contains('patched'), true);
+    assert.equal(ret.classList.contains('patched'), false);
+    await view.selectLineAt(ret);
+    assert.deepEqual([...view.selectedAddresses()], [0x1cn]);
+    assert.equal(cmp.classList.contains('selected'), false);
+    for (const addr of [0x10n, 0x14n]) {
+      view.lookupAddress(addr);
+      assert.equal(cmp.classList.contains('selected'), true);
+      assert.equal(ret.classList.contains('selected'), false);
+    }
+  } finally { view.destroy(); restore(); }
 });

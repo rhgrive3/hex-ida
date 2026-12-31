@@ -377,6 +377,7 @@ export function uiButton(label, { cls = '', ariaLabel, pressed, onClick, icon = 
 }
 
 let noteCount = 0;
+const openNotes = [];
 
 /**
  * A note the reader can ask for: how a number was counted, what a view cannot
@@ -397,37 +398,138 @@ export function noteButton(words, { label = isJa() ? '補足' : 'About this', wa
   const note = h('div', 'ui-note-popover');
   note.id = `ui-note-${++noteCount}`;
   note.append(...[words].flat().filter(Boolean).map(text => h('p', null, text)));
-  button.setAttribute('aria-describedby', note.id);
+  button.setAttribute('aria-controls', note.id);
+  // #10283: UNKNOWN prepends its evidence and score even when a base paragraph
+  // exists. Keep IDs stable when a region gains a control and drops out of the
+  // description (design-refresh.browser.mjs, issue-bainary-L5-evidence-tab.test.mjs).
+  let nextTextId = 0;
+  const controls = 'button, input, select, textarea, a[href], area[href], summary, [role], [tabindex], [contenteditable], [controls], iframe';
+  const describe = () => {
+    const text = [...note.children].filter(child =>
+      (['P', 'UL', 'OL'].includes(child.tagName) ||
+        (child.tagName === 'DIV' && child.classList?.contains('ui-role-reasons'))) &&
+      !child.matches?.(controls) && !child.querySelector(controls));
+    for (const child of text) if (!child.id) child.id = `${note.id}-text-${nextTextId++}`;
+    if (text.length) button.setAttribute('aria-describedby', text.map(p => p.id).join(' '));
+    else button.removeAttribute?.('aria-describedby');
+  };
+  describe();
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(describe).observe(note, {
+      childList: true, subtree: true,
+      attributeFilter: ['class', 'href', 'role', 'tabindex', 'contenteditable', 'controls'],
+    });
+  } else {
+    // Callers finish assembling the disclosure immediately after noteButton returns.
+    queueMicrotask(describe);
+  }
   const layer = typeof note.showPopover === 'function';
   if (layer) note.setAttribute('popover', 'auto'); else note.hidden = true;
+  const isOpen = () => layer ? note.matches(':popover-open') : !note.hidden;
+  // REG-UI-NOTE: keep the whole note in the visible viewport, even if scroll,
+  // the keyboard or resizing changes it after the popover has been opened.
   const place = () => {
+    const vv = window.visualViewport;
+    const x = vv?.offsetLeft ?? 0, y = vv?.offsetTop ?? 0;
+    const width = vv?.width ?? innerWidth, height = vv?.height ?? innerHeight;
+    const margin = 12;
+    note.style.boxSizing = 'border-box';
+    note.style.maxWidth = `min(340px, ${Math.max(1, width - 2 * margin)}px)`;
+    note.style.maxHeight = `${Math.max(1, height - 2 * margin)}px`;
+    note.style.overflowY = 'auto';
     const at = button.getBoundingClientRect();
     const box = note.getBoundingClientRect();
-    const left = Math.max(12, Math.min(at.left + at.width / 2 - box.width / 2, innerWidth - box.width - 12));
+    const left = Math.max(x + margin, Math.min(at.left + at.width / 2 - box.width / 2, x + width - box.width - margin));
     const below = at.bottom + 4;
-    const top = below + box.height > innerHeight - 12 ? Math.max(12, at.top - box.height - 4) : below;
+    const preferred = below + box.height > y + height - margin ? at.top - box.height - 4 : below;
+    const top = Math.max(y + margin, Math.min(preferred, y + height - box.height - margin));
     note.style.left = `${Math.round(left)}px`;
     note.style.top = `${Math.round(top)}px`;
   };
-  note.addEventListener('toggle', (event) => {
-    const open = /** @type {any} */ (event).newState === 'open';
+  const owner = { isOpen: () => wrap.isConnected && isOpen() };
+  let listening = null, frame = 0, resizeObserver = null, detachObserver = null;
+  const stopListening = () => {
+    listening?.abort();
+    listening = null;
+    const index = openNotes.indexOf(owner);
+    if (index !== -1) openNotes.splice(index, 1);
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    detachObserver?.disconnect();
+    detachObserver = null;
+  };
+  const schedulePlace = () => {
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (wrap.isConnected && isOpen()) place();
+      else stopListening();
+    });
+  };
+  const sync = () => {
+    const open = isOpen();
     button.setAttribute('aria-expanded', String(open));
-    if (open) place();
-  });
+    if (!open) { stopListening(); return; }
+    place();
+    if (listening || !wrap.isConnected) return;
+    openNotes.push(owner);
+    listening = new AbortController();
+    const { signal } = listening;
+    window.addEventListener('resize', schedulePlace, { signal });
+    document.addEventListener('scroll', schedulePlace, { capture: true, signal });
+    window.visualViewport?.addEventListener('resize', schedulePlace, { signal });
+    window.visualViewport?.addEventListener('scroll', schedulePlace, { signal });
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(schedulePlace);
+      resizeObserver.observe(note);
+      resizeObserver.observe(button);
+    }
+    if (typeof MutationObserver === 'function') {
+      detachObserver = new MutationObserver(() => {
+        if (!wrap.isConnected) stopListening();
+      });
+      detachObserver.observe(document, { childList: true, subtree: true });
+    }
+    // Product keyboard shortcuts listen on document in capture phase. A
+    // note above a sheet must consume Escape before closing that sheet.
+    window.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      let top = openNotes.length - 1;
+      while (top >= 0 && !openNotes[top].isOpen()) top--;
+      if (openNotes[top] !== owner) return;
+      const focusInside = wrap.contains(document.activeElement);
+      if (layer) note.hidePopover(); else note.hidden = true;
+      sync();
+      if (focusInside) button.focus();
+      event.preventDefault();
+      event.stopPropagation();
+    }, { capture: true, signal });
+    if (!layer) {
+      document.addEventListener('click', event => {
+        if (!event.composedPath().includes(wrap)) { note.hidden = true; sync(); }
+      }, { capture: true, signal });
+    }
+  };
+  note.addEventListener('toggle', sync);
   // The button must not close the note on pointerdown and open it again on click.
+  // A cancelled pointer must not swallow a later keyboard click.
   let wasOpen = false;
-  button.addEventListener('pointerdown', () => { wasOpen = button.getAttribute('aria-expanded') === 'true'; });
+  button.addEventListener('pointerdown', () => { wasOpen = isOpen(); });
+  button.addEventListener('pointercancel', () => { wasOpen = false; });
   button.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
+    const closeFromPointer = event.detail > 0 && wasOpen;
+    wasOpen = false;
     if (!layer) {
       note.hidden = !note.hidden;
-      button.setAttribute('aria-expanded', String(!note.hidden));
-      if (!note.hidden) place();
-      return;
+    } else if (closeFromPointer) {
+      if (isOpen()) note.hidePopover();
+    } else {
+      note.togglePopover();
     }
-    if (wasOpen) { wasOpen = false; if (note.matches(':popover-open')) note.hidePopover(); return; }
-    note.togglePopover();
+    sync();
   });
   wrap.append(button, note);
   return wrap;
