@@ -210,7 +210,8 @@ export const UP_LANE = INNER_LANES + 1;
  * @typedef {{ from: number, to: number | null, down: boolean, always: boolean }} Jump
  *   Rows count from the first row of the block; `to` may lie outside it, and is
  *   null when the destination is not part of this function.
- * @typedef {{ lane: number, to: number, down: boolean, always: boolean, low: number, high: number, from: number[] }} Line
+ * @typedef {{ lane: number, to: number, down: boolean, always: boolean, low: number, high: number, from: number[], sure: Set<number> }} Line
+ *   `sure` has the starts that always jump; `always` says that one of them does.
  * @typedef {{ lines: Line[], stubs: Jump[], targets: Set<number> }} BranchLayout
  */
 
@@ -246,11 +247,12 @@ export function layoutBranches(jumps, size) {
       same.high = Math.max(same.high, high);
       same.always ||= always;
       same.from.push(from);
+      if (always) same.sure.add(from);
       placed = true;
     }
     for (let lane = first; lane <= last && !placed; lane++) {
       if (!free(lane)) continue;
-      const line = { lane, to, down, always, low, high, from: [from] };
+      const line = { lane, to, down, always, low, high, from: [from], sure: new Set(always ? [from] : []) };
       lanes[lane].push(line);
       lines.push(line);
       placed = true;

@@ -1865,15 +1865,18 @@ export class CodeViewer {
         if (at + line.high < from || at + line.low > to) continue;
         const x = laneX(line.lane), end = at + line.to;
         // Like IDA: a jump that always happens is solid, a conditional one dashed.
-        const quiet = line.always || !line.down ? 0 : 1;
+        // REG-BRANCH-CONDITION (tests/ui/branch-lanes.test.mjs): the b.ne at the
+        // end of a loop was solid because it jumps up, and a b.eq because a b
+        // to the same place shares its lane. Each start says it for itself.
+        const styleOf = always => always ? 0 : 1;
         const whole = chosen === end;
         let any = whole;
         for (const source of line.from) {
           const on = whole || chosen === at + source;
           any ||= on;
-          join(on ? 2 : quiet, x, at + source, end);
+          join(on ? 2 : styleOf(line.sure.has(source)), x, at + source, end);
         }
-        arrive(any ? 2 : quiet, x, end, line.down ? 1 : -1);
+        arrive(any ? 2 : styleOf(line.always), x, end, line.down ? 1 : -1);
       }
       for (const jump of layout.stubs) {
         const row = at + jump.from;
@@ -1895,6 +1898,10 @@ export class CodeViewer {
       let path = layer.children[i];
       if (!path) { path = svg('path'); layer.appendChild(path); }
       if (d !== path.getAttribute('d')) path.setAttribute('d', d);
+      // Dashes that fit a row a whole number of times: two starts on one line
+      // then fall on each other instead of filling each other's gaps.
+      const dash = i === 1 ? `${rowH / (2 * Math.max(1, Math.round(rowH / 6)))}` : '';
+      if (path.style.strokeDasharray !== dash) path.style.strokeDasharray = dash;
     });
   }
 

@@ -200,7 +200,8 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   const syncRecent = () => {
     const shown = isOn('recent') ? recent.slice(0, ROWS).map((address) => ({ address, label: bookmarkLabel(app, address) })) : [];
-    draw('recent', shown.length ? [pick('ja', 'en'), ...shown.map(({ label }) => label)].join('\n') : null,
+    // REG-RECENT-SAME-NAME: two functions of one name kept each other's place.
+    draw('recent', shown.length ? [pick('ja', 'en'), ...shown.map(({ address, label }) => `${address} ${label}`)].join('\n') : null,
       () => shown.map(({ address, label }) => row(label, { mono: true, onClick: () => openAddress(address) })));
   };
   const syncPlaces = () => {

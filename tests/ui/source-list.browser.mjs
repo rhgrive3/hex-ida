@@ -216,6 +216,48 @@ for (const [engine, browser] of engines) {
       await page.evaluate(() => { const app = window.__app; const [, second] = app.symbols.functionList(app.codeRegion(), 9); app.bookmarks.toggle(second.addr, { name: second.name }); });
       assert.equal(await marks.isVisible(), false);
     });
+    await check(`${engine} ${name}: REG-BOOKMARKS-FILTER: the way to all bookmarks shows bookmarks, whatever the index opens with`, async () => {
+      await page.evaluate(async () => {
+        const app = window.__app, { saveIndexView } = await import(new URL('js/ui/index-view.js', document.baseURI).href);
+        for (const { addr, name } of app.symbols.functionList(app.codeRegion(), 9).slice(0, 8)) app.bookmarks.toggle(addr, { name });
+        saveIndexView({ openFilter: 'all' });
+      });
+      await page.locator('.nt-source-bookmarks .nt-source-row').last().click();
+      await page.locator('.ui-screen[data-screen="explorer"] .ui-virtual-row').first().waitFor();
+      const chosen = () => page.locator('.ui-screen[data-screen="explorer"] [aria-pressed="true"]', { hasText: '保存済み' });
+      await chosen().first().waitFor({ state: 'attached' });
+      await go(page, '/code');
+      await go(page, '/explorer/functions');
+      assert.equal(await chosen().count(), 0, 'the plain way in keeps to the setting');
+    });
+    await check(`${engine} ${name}: REG-UNFILE-FROM-ALL: a bookmark leaves its folder from the list of all folders`, async () => {
+      const first = await page.evaluate(() => { const { bookmarks } = window.__app; const [one, two] = bookmarks.list(); bookmarks.moveAllToFolder([String(one.addr)], 'A'); bookmarks.moveAllToFolder([String(two.addr)], 'B'); return String(one.addr); });
+      await page.evaluate(() => window.__hexUi.actions.run('command.run', 'bookmarks'));
+      await page.locator('.ui-folder-menu').click();
+      await page.getByText('フォルダへ移動…').click();
+      const sheet = page.locator('.sheet:has(> .ui-folder-sheet)').last();
+      await sheet.locator('select').selectOption({ label: '未分類' });
+      await sheet.locator('.ui-folder-member', { hasText: '0x' + BigInt(first).toString(16).toUpperCase() }).click();
+      await sheet.locator('.btn-primary').click();
+      assert.deepEqual(await page.evaluate(() => window.__app.bookmarks.list().map((item) => item.folder).filter(Boolean)), ['B']);
+    });
+    await check(`${engine} ${name}: REG-RECENT-SAME-NAME: of two functions of one name, each row opens its own`, async () => {
+      const [a, b] = await page.evaluate(async (key) => {
+        const app = window.__app, { defaultSourceList } = await import(new URL('js/ui/source-list-layout.js', document.baseURI).href);
+        const list = defaultSourceList();
+        for (const item of list.sections) if (item.id === 'recent') item.on = true;
+        localStorage.setItem(key, JSON.stringify({ version: 1, list }));
+        return app.symbols.functionList(app.codeRegion(), 9).slice(0, 2).map(({ addr }) => String(addr));
+      }, KEY);
+      await page.reload();
+      await sample(page);
+      await page.evaluate((all) => { const { symbols } = window.__app; for (const addr of all) symbols.rename(BigInt(addr), 'same'); }, [a, b]);
+      for (const at of [a, b, a]) await go(page, `/function/${at}/overview`);
+      const rows = page.locator('.nt-source-recent .nt-source-row');
+      assert.deepEqual((await rows.allTextContents()).slice(0, 2), ['same', 'same']);
+      await rows.nth(1).click();
+      await page.waitForFunction((at) => String(BigInt(window.__hexUi.router.current.params.address)) === at, b);
+    });
     await check(`${engine} ${name}: no page errors`, async () => assert.deepEqual(errors, []));
     await close();
   }

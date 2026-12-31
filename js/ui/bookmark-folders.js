@@ -94,7 +94,9 @@ export function createBookmarkFoldersBar(app, changed) {
     const target = el('select', 'ui-input');
     target.setAttribute('aria-label', pick('移動先', 'Destination'));
     for (const name of names) target.append(option(name, ':' + name));
-    if (current() || !names.length) target.append(option(pick('未分類', 'Unfiled'), ':'));
+    // REG-UNFILE-FROM-ALL: "all folders" has no name either. Only the list of
+    // the unfiled ones has nothing to gain from this choice.
+    if (select.value !== ':' || !names.length) target.append(option(pick('未分類', 'Unfiled'), ':'));
     const { sheet, apply, close, submitOn } = dialog(
       fresh ? pick('新しいフォルダ', 'New folder') : pick('フォルダへ移動', 'Move to folder'), '', () => {
         const folder = fresh ? folderName(input.value) : target.value.slice(1);

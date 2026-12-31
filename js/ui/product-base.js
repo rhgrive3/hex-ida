@@ -2897,6 +2897,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const resumedFilter = app.uiResume?.explorerFilter;
   const initialFilter = restored?.filterMode
     ?? (restored?.savedOnly ? 'saved' : null)
+    ?? (VALID_EXPLORER_FILTERS.has(route.query.get('filter')) ? route.query.get('filter') : null)
     ?? (view.openFilter !== 'last' ? view.openFilter : null)
     ?? (VALID_EXPLORER_FILTERS.has(resumedFilter) ? resumedFilter : 'all');
   let filterMode = scope === 'functions' && VALID_EXPLORER_FILTERS.has(initialFilter) ? initialFilter : 'all';
@@ -8403,7 +8404,9 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'agent': getAssistant()?.open({ mode: 'agent' }); return true;
       case 'bookmarks':
         app.setUiResume?.({ explorerFilter: 'saved' });
-        router.navigate('/explorer/functions', { forcePush: true });
+        // REG-BOOKMARKS-FILTER: the route itself asks for them, so that
+        // 「開いたときの表示」 set to "all" cannot take their place.
+        router.navigate('/explorer/functions?filter=saved', { forcePush: true });
         return true;
       case 'open': {
         openFilePicker();

@@ -156,6 +156,21 @@ test('x86: a jump keeps its lane when more instructions are decoded around it', 
   assert.deepEqual(Object.entries(lanes(0, 1200)).slice(0, 3), Object.entries(alone).slice(0, 3));
 });
 
+test('REG-BRANCH-CONDITION: a jump is dashed when it depends on a condition, whatever its way and its neighbours', () => {
+  // b.ne up at the end of a loop; b.eq and b that meet in row 20; b up.
+  const jumps = new Map([[12, ['b.ne', 4]], [15, ['b.eq', 20]], [17, ['b', 20]], [30, ['b', 26]]]);
+  const mn = [], ops = [];
+  for (let i = 0; i < 1024; i++) { const [name, to] = jumps.get(i) ?? ['nop', null]; mn.push(name); ops.push(to == null ? '' : hex(to)); }
+  const { viewer } = mount({ chunks: new Map([[0, { mn, ops, bytes: new Uint8Array(4096) }]]) });
+  settle(viewer);
+  const [solid, dashed] = viewer.branches.children.map(path => [...path.getAttribute('d').matchAll(/M[-\d.]+ ([-\d.]+)H[-\d.]+q/g)]
+    .map(m => Math.floor((Number(m[1]) + (parseFloat(viewer.branches.style.top) || 0)) / viewer.rowH)).sort((a, b) => a - b));
+  assert.deepEqual({ solid, dashed }, { solid: [17, 30], dashed: [12, 15] });
+  // Two dashed starts on one line fall on each other: a row is a whole number of dashes.
+  const dash = Number(viewer.branches.children[1].style.strokeDasharray);
+  assert.ok(dash > 2 && dash < 4 && Math.abs(viewer.rowH / (2 * dash) % 1) < 1e-9, String(dash));
+});
+
 test('lanes never overlap, and far or leaving jumps are stubs', async () => {
   const { layoutBranches, BRANCH_REACH, UP_LANE, DOWN_LANE } = await import('../../js/viewer/architecture-presentation.js');
   // 1024 deterministic jumps, most of them more crowded than any real function.

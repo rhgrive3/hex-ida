@@ -55,7 +55,7 @@ function wantedRows(app, site) {
 export function instructionsAround(app, site) {
   if (!site || app.patches?.byAddress?.(site.address)) return null;
   const viewer = app.viewer;
-  if (viewer?.isVariableAsm?.()) return variableRows(viewer, site);
+  if (viewer?.isVariableAsm?.()) return variableRows(viewer, site, functionEnd(app, site.functionStart));
   if (String(app.store?.get?.('architecture') ?? '').toLowerCase() !== 'arm64') return null;
   const region = regionContainingAddress(app.store?.get?.('regions') || [], site.address);
   if (!region?.exec || typeof app.backend?.fetchChunk !== 'function') return null;
@@ -79,14 +79,15 @@ export function instructionsAround(app, site) {
     .then((entries) => read((chunk) => entries[chunks.indexOf(chunk)]), () => null);
 }
 
-function variableRows(viewer, site) {
+// REG-RESULT-NEXT-FUNCTION: after a lone ret came two lines of the next function.
+function variableRows(viewer, site, end) {
   if (viewer.mode !== 'asm') return null;
   const row = viewer.rowOfAddress?.(site.address);
   if (!Number.isSafeInteger(row) || row < 0) return null;
   const lines = [];
   for (let i = Math.max(0, row - BEFORE); i <= row + AFTER; i++) {
     const data = viewer.rowData(i);
-    const usable = data?.mnemonic && !data.patched && data.mnemonic !== '???' && data.address >= site.functionStart;
+    const usable = data?.mnemonic && !data.patched && data.mnemonic !== '???' && data.address >= site.functionStart && (end == null || data.address < end);
     if (i === row && (!usable || data.address !== site.address)) return null;
     if (usable) lines.push({ address:data.address, mnemonic:data.mnemonic, operands:data.operands || '' });
   }

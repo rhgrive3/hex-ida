@@ -81,3 +81,15 @@ test('a text is not named after the function its address would have', () => {
   assert.equal(claimSubject({ address:0x5000n, source:{ users:[], text:'coin' } }, name), '');
   assert.equal(claimSubject({ address:0x5000n, source:{ top:{ kind:'function' } } }, name), 'sub_5000');
 });
+
+test('REG-RESULT-NEXT-FUNCTION: code of variable length ends where its function ends', async () => {
+  const { instructionsAround } = await import('../../js/ui/result-view.js');
+  // One ret, and right behind it another function.
+  const rows = [[0x1000n, 'ret'], [0x1001n, 'push'], [0x1002n, 'mov']].map(([address, mnemonic]) => ({ address, mnemonic, operands: '' }));
+  const viewer = { mode: 'asm', isVariableAsm: () => true, rowOfAddress: (at) => rows.findIndex((row) => row.address === at), rowData: (i) => rows[i] };
+  const site = { address: 0x1000n, functionStart: 0x1000n };
+  const lines = (symbols) => instructionsAround({ viewer, symbols }, site).map((line) => line.mnemonic);
+  assert.deepEqual(lines({ functionAt: () => ({ start: 0x1000n, end: 0x1001n }) }), ['ret']);
+  assert.deepEqual(lines({ functionAt: () => ({ start: 0x1000n, index: 0 }), funcs: [0x1000n, 0x1001n] }), ['ret'], 'no size: up to the next function');
+  assert.deepEqual(lines({ functionAt: () => null }), ['ret', 'push', 'mov'], 'nothing known about the end');
+});
