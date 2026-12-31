@@ -180,7 +180,7 @@ for(const file of ['package.json','tests/oracle.py','scripts/accuracy-plan.mjs']
 assert.ok(!matchesTrigger('js/ai/provider.js',patterns)&&!matchesTrigger('js/userscript/loader.js',patterns),'unrelated trees stay excluded');
 assert.ok(!fs.existsSync('.github/workflows/cross-binary-accuracy-pr-dispatch.yml'),'the separate path-filtered dispatcher was folded into pr-fast-gate');
 const dispatch=section(fastGate,'cross-binary-dispatch');
-assert.match(dispatch,/needs: fast/,'accuracy starts only after the required fast gate passed');
+assert.match(dispatch,/needs: \[fast, metadata\]/,'accuracy starts only after the required fast gate passed');
 assert.match(dispatch,/!github\.event\.pull_request\.draft/);
 assert.match(dispatch,/node scripts\/accuracy-trigger-paths\.mjs --base "\$BASE_SHA" --head "\$HEAD_SHA"/);
 assert.match(dispatch,/actions: write/);

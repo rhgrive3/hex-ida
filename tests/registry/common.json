@@ -6036,11 +6036,13 @@
     {
       "path": "tests/issues-unlinked-batch-20260901.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
       "path": "tests/issues-unlinked-batch2-20260902.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -12682,6 +12684,7 @@
     {
       "path": "tests/phase6/abi/issue-6001-vectorcall-variadic-unsupported.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -18592,6 +18595,7 @@
     {
       "path": "tests/semantic-v2/x86-evex-43-independent-audit.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19553,6 +19557,7 @@
     {
       "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19669,6 +19674,7 @@
     {
       "path": "tests/audit-t03-security.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {

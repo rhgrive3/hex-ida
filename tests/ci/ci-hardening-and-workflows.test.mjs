@@ -1068,3 +1068,267 @@ test('#10275: both UI engines consume only exact main push inputs while a train 
     assert.ok(webkit.includes('- *'+anchor));
   }
 });
+
+// REG-PR-TRAIN-WASM: #10278 spent 109 s rebuilding a byte-identical
+// engine. Only a merged main manifest may certify the checkout.
+test('pr-full uses the merged engine only for unchanged inputs and both verified outputs', async () => {
+  const action = fs.readFileSync(new URL('../../.github/actions/registry-full/action.yml', import.meta.url), 'utf8');
+  assert.match(action, /github\.event_name == 'pull_request' && github\.base_ref == 'main'/);
+  assert.match(action, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.match(action, /steps\.committed-wasm\.outputs\.ready != 'true'[\s\S]+?node scripts\/build-wasm.mjs/);
+  const { verifiedEngine } = await import('../../tools/ci/committed-engine.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verified-engine-'));
+  const git = (...args) => {
+    const p = spawnSync('git', args, {cwd:root, encoding:'utf8'});
+    assert.equal(p.status, 0, p.stderr);
+    return p.stdout.trim();
+  };
+  const write = (p, value) => {
+    fs.mkdirSync(path.dirname(path.join(root, p)), {recursive:true});
+    fs.writeFileSync(path.join(root, p), value);
+  };
+  const commit = () => {
+    git('add','.');
+    git('-c','user.name=Fixture','-c','user.email=test@example.org','commit','-qm','fixture');
+    return git('rev-parse','HEAD');
+  };
+  try {
+    git('init','-q');
+    write('cpp/engine.cpp','initial');
+    const source = commit();
+    const { sourceFingerprint } = await import('../../tools/validation/generated-train.mjs');
+    const fingerprint = sourceFingerprint(root);
+    const files = ['wasm/hex_engine.wasm','js/core/hex-engine-wasm.js'];
+    const blobs = {};
+    for (const p of files) {
+      write(p, p);
+      blobs[p] = git('hash-object', p);
+    }
+    const manifest = {entries:'x'.repeat(1100000), baseCommit:source.slice(0,12), trainProjection:{version:1, sourceFingerprint:fingerprint, artifactBlobs:blobs}};
+    write('MANIFEST.json', JSON.stringify(manifest));
+    const base = commit();
+    write('docs/guide.md','unrelated');
+    commit();
+    assert.equal(verifiedEngine(root,base), true);
+    assert.equal(verifiedEngine(root,source), false);
+    assert.equal(verifiedEngine(root,''), false);
+    for (const p of [...files,'cpp/engine.cpp','wasm/other.c','third_party/header.h','scripts/build-wasm.mjs','tools/ci/compiler-cache.mjs']) {
+      write(p,'different');
+      commit();
+      assert.equal(verifiedEngine(root,base), false, p);
+      git('reset','--hard',base);
+    }
+    // #10281: a new, untracked header can affect a local compiler invocation.
+    write('cpp/local.h', 'untracked');
+    assert.equal(verifiedEngine(root,base), false, 'untracked compiler input');
+    fs.unlinkSync(path.join(root, 'cpp/local.h'));
+    write('cpp/engine.cpp', 'main ahead of its published engine');
+    const stale = commit();
+    assert.equal(verifiedEngine(root,stale), false, 'inherited change on main');
+    manifest.baseCommit = stale.slice(0,12);
+    write('MANIFEST.json',JSON.stringify(manifest));
+    assert.equal(verifiedEngine(root,commit()), false, 'incorrect train fingerprint');
+    git('reset','--hard',base);
+    manifest.baseCommit = source.slice(0,12);
+    write(files[0], 'dirty');
+    assert.equal(verifiedEngine(root,base), false);
+    blobs[files[0]] = git('hash-object',files[0]);
+    write('MANIFEST.json', JSON.stringify(manifest));
+    commit();
+    assert.equal(verifiedEngine(root,base), false, 'a PR cannot certify its own output');
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
+// REG-CI-BROWSER-PROBE: #10278 spent another 22 s on package setup
+// after a browser cache hit. A hit alone does not prove the OS libraries.
+test('the x86 shard only avoids provisioning after both browsers actually start', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const step = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
+  assert.match(step,/steps\.browsers\.outputs\.needed == 'true'/);
+  assert.match(step,/\[chromium, webkit\][\s\S]*?await browserType\.launch\([\s\S]*?await browser\.close\(/);
+  assert.match(step,/if ! probe_browsers; then[\s\S]*?! probe_browsers; then\s+npx --no-install playwright install --with-deps chromium webkit\s+fi/);
+});
+
+// REG-CI-NODE-CACHE: #10278 launches thousands of independent Node processes.
+// Reuse compiled modules in one runner only, never test outcomes across jobs.
+test('registry processes use a job-local Node compile cache', () => {
+  for (const [file, lane] of [
+    ['workflows/pr-fast-gate.yml', 'pr-fast'],
+    ['actions/registry-full/action.yml', 'pr-full'],
+  ]) {
+    const yaml = fs.readFileSync(new URL('../../.github/' + file, import.meta.url), 'utf8');
+    const step = yaml.split('- name: Run registry lane ' + lane)[1].split('- name: Upload registry summary')[0];
+    assert.match(step, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/registry-bytecode/);
+    assert.match(step, /run: node tools\/validation\/run-registry\.mjs --lane/);
+    assert.equal(yaml.match(/registry-bytecode/g)?.length, 1);
+  }
+});
+
+// REG-PR-BINARYEN: #10281 spent 34s installing just binaryen even after
+// the merged engine had made a local build unnecessary.
+test('pr-full requires wasm-opt for the local build and always checks LLVM', () => {
+  const action = fs.readFileSync(new URL('../../.github/actions/registry-full/action.yml', import.meta.url),'utf8');
+  const build = action.split('- name: Build current WASM for pr-full')[1].match(/if: (.+)/)[1];
+  assert.ok(action.includes('NEEDS_BUILD: ${{ ' + build + ' }}'));
+  assert.match(action, /id: committed-wasm[\s\S]+?Install the frozen native proof toolchain/);
+  assert.ok(action.includes('if frozen_present && { [[ "$NEEDS_BUILD" == false ]] || command -v wasm-opt >/dev/null; }; then'));
+  assert.match(action, /install .*binaryen[\s\S]+?for tool in "\$\{frozen_tools\[@\]\}"/);
+});
+
+// REG-CI-CORE-BYTECODE (#10281): 95 core files import overlapping modules.
+// Keep this local to the source step, outside credentialed WO-2 commands.
+test('the core suite reuses only private Node bytecode across processes', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const step = gate.split('- name: Core identity and evidence contracts')[1].split('- name:')[0];
+  assert.match(step, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/core-bytecode\s+run: npm run core:test/);
+  assert.equal(gate.split('core-bytecode').length, 2);
+});
+
+// REG-CI-WEBKIT-DEPS (#10281): cached WebKit needed libevent on Ubuntu 24.
+// Try the headless libraries only after a failed launch on a cache hit.
+// Any missing browser or failed repair must reach the full installer.
+test('cached browser repair requires a second live probe and preserves the installer on any miss', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const block = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
+  assert.match(block, /BROWSER_CACHE_HIT: \$\{\{ steps\.browser-cache\.outputs\.cache-hit \}\}/);
+  // #10281, run 52882342578: after libevent, WPE still could not load
+  // libwayland-server.so.0 and the full installer fetched another 203 MB.
+  assert.match(block, /\blibwayland-server0\b/);
+  assert.ok(block.includes('UBUNTU_SOURCE: ${{ steps.native-tools.outputs.source }}'));
+  const script = block.split('        run: |\n')[1].replace(/^          /gm, '');
+  const cases = [
+    ['true', 1, 0, 'probe'],
+    ['true', 2, 0, 'probe apt probe'],
+    ['true', 3, 0, 'probe apt probe full'],
+    ['true', 2, 1, 'probe apt full'],
+    ['true', 2, 0, 'probe full', ''],
+    ['false', 2, 0, 'probe full'],
+    ['', 2, 0, 'probe full'],
+  ];
+  for (const [hit, ready, apt, expected, source = '/tmp/official.list'] of cases) {
+    const r = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', [
+      'attempt=0',
+      'node() { cat >/dev/null; echo probe; (( ++attempt >= ' + ready + ' )); }',
+      'sudo() { echo apt; [[ "$*" == *libevent-2.1-7t64* && "$*" == *libwayland-server0* && "$*" == *Dir::Etc::sourcelist=/tmp/official.list* ]] || exit 7; return ' + apt + '; }',
+      'npx() { [[ "$*" == "--no-install playwright install --with-deps chromium webkit" ]] || exit 8; echo full; }',
+      script,
+    ].join('\n')], { env: { ...process.env, BROWSER_CACHE_HIT: hit, UBUNTU_SOURCE: source }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim().split(/\s+/).join(' '), expected);
+  }
+});
+
+// REG-CI-APT-STAGING (#10281): transport timeouts per request did not
+// bound the whole native tool download. Never replay a dpkg transaction.
+test('native registry packages use a bounded download and a single offline install', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const setup = gate.split('      - name: Install the frozen native proof toolchain')[1]
+    .split('          if frozen_present; then')[1].split('          for tool in "${frozen_tools[@]}"')[0];
+  const script = 'if frozen_present; then' + setup;
+  const cases = [
+    ['ready', 0, ''],
+    ['normal', 0, 'refresh mirror install'],
+    ['slow-index', 0, 'refresh refresh archive install'],
+    ['stale', 0, 'refresh mirror refresh archive install'],
+    ['update-fail', 100, 'refresh mirror refresh'],
+    ['download-fail', 124, 'refresh mirror refresh archive'],
+    ['install-fail', 100, 'refresh mirror install'],
+  ];
+  const stubs = [
+    'set -eo pipefail',
+    'frozen_present() { [[ "$MODE" == ready ]]; }',
+    'sudo() {',
+    '  [[ "$*" == *Dir::Etc::sourceparts=-* ]] || exit 21',
+    '  if [[ "$*" == *" update "* ]]; then',
+    '    echo refresh',
+    '    [[ "$1" == timeout && "$*" == *Error-Mode=any* ]] || exit 22',
+    '    if [[ "$*" == *ubuntu.sources* ]]; then [[ "$MODE" != slow-index ]] || return 124; elif [[ "$MODE" == update-fail ]]; then return 100; fi',
+    '  else',
+    '    [[ "$*" == *"clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross"* ]] || exit 23',
+    '    if [[ "$*" == *--download-only* ]]; then',
+    '      [[ "$1" == timeout && "$*" == *--kill-after=* ]] || exit 24',
+    '      if [[ "$*" == *ubuntu.sources* ]]; then',
+    '        echo mirror',
+    '        if [[ "$MODE" != normal && "$MODE" != install-fail ]]; then return 124; fi',
+    '      else',
+    '        echo archive',
+    '        if [[ "$MODE" == download-fail ]]; then return 124; fi',
+    '      fi',
+    '    else',
+    '      [[ "$1" == apt-get && "$*" == *--no-download* ]] || exit 25',
+    '      echo install',
+    '      if [[ "$MODE" == install-fail ]]; then return 100; fi',
+    '    fi',
+    '  fi',
+    '}',
+  ].join('\n');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apt-stage-'));
+  try {
+    for (const [mode, status, events] of cases) {
+      const output = path.join(dir, mode);
+      const r = spawnSync('bash',['-c', stubs + '\n' + script], {
+        env: { ...process.env, TMPDIR: dir, MODE: mode, GITHUB_OUTPUT: output }, encoding:'utf8',
+      });
+      assert.equal(r.status,status,mode + ': ' + r.stderr);
+      const calls = r.stdout.trim().split('\n').filter(line => /^(mirror|refresh|install|archive)$/.test(line));
+      assert.equal(calls.join(' '),events,mode);
+      if (!status && mode !== 'ready') {
+        const line = fs.readFileSync(output, 'utf8').trim();
+        assert.match(line,mode === 'normal' ? /^source=\/etc\/apt\/sources\.list\.d\/ubuntu\.sources$/ : /^source=.*\.list$/);
+      } else assert.equal(fs.existsSync(output),false);
+    }
+    assert.match(script,/signed-by=\/usr\/share\/keyrings\/ubuntu-archive-keyring.gpg/);
+    assert.doesNotMatch(script,/allow-unauthenticated|trusted=yes/);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+// #10281: checkout and tool installation used 113 runner-seconds in
+// 52883847284. Never run project scripts until the independent setup exits.
+test('native setup overlaps checkout and publishes its environment only on success', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const job = gate.split('\n  registry-pr-fast:\n')[1].split('\n  cross-binary-dispatch:')[0];
+  assert.match(job, /id: native-start[\s\S]*?actions\/checkout@[\s\S]*?Assert exact target SHA[\s\S]*?id: native-tools[\s\S]*?npm ci/);
+  const script = id => job.split('id: ' + id + '\n')[1].split('        run: |\n')[1]
+    .split('\n      - ')[0].replace(/^          /gm, '');
+  const launch = script('native-start');
+  const join = script('native-tools');
+  assert.ok(join.includes('status'));
+  assert.match(job, /NATIVE_DIR: \$\{\{ steps\.native-start\.outputs\.dir \}\}/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native join-'));
+  try {
+    fs.writeFileSync(path.join(dir,'started'),'0');
+    fs.writeFileSync(path.join(dir,'log'),'pending');
+    const expired = spawnSync('bash',['-ec',join], {
+      env: { ...process.env, NATIVE_DIR: dir }, encoding:'utf8', timeout:5000,
+    });
+    assert.equal(expired.status,1);
+    assert.match(expired.stdout,/did not finish/);
+    for (const code of [0, 100]) {
+      const env = { ...process.env, RUNNER_TEMP: dir, GITHUB_OUTPUT: path.join(dir,'start'+code),
+        GITHUB_ENV: path.join(dir,'env'+code) };
+      const body = launch.slice(0,launch.indexOf('frozen_tools=(')) + [
+        'echo CLANG=example >> "$GITHUB_ENV"',
+        'echo source=example >> "$GITHUB_OUTPUT"',
+        'echo example-log',
+        '(exit ' + code + ')',
+        'echo completed',
+      ].join('\n') + '\n' + launch.slice(launch.lastIndexOf(') </dev/null'));
+      const start = spawnSync('bash', ['-ec',body], {env,encoding:'utf8',timeout:5000});
+      assert.equal(start.status,0,start.stderr);
+      env.NATIVE_DIR = fs.readFileSync(env.GITHUB_OUTPUT,'utf8').match(/^dir=(.+)$/m)[1];
+      env.GITHUB_OUTPUT = path.join(dir,'joined'+code);
+      const end = spawnSync('bash',['-ec',join], {env,encoding:'utf8',timeout:5000});
+      assert.equal(end.status,code,end.stderr);
+      assert.match(end.stdout,/example-log/);
+      if (!code) {
+        assert.equal(fs.readFileSync(env.GITHUB_ENV,'utf8'),'CLANG=example\n');
+        assert.equal(fs.readFileSync(env.GITHUB_OUTPUT,'utf8'),'source=example\n');
+      } else {
+        assert.equal(fs.existsSync(env.GITHUB_OUTPUT),false);
+        assert.equal(fs.existsSync(env.GITHUB_ENV),false);
+      }
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
