@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseTpiStream, PdbDebugInfoProvider } from '../../../js/analysis/debug/pdb.js';
+import {
+  describeTypeIndex, fieldListSegments, parseTpiStream, PdbDebugInfoProvider,
+} from '../../../js/analysis/debug/pdb.js';
 
 // Only LF_MEMBER is modeled inside an LF_FIELDLIST. Any other valid field-list
 // subrecord (LF_STMEMBER, LF_BCLASS, LF_METHOD, ...) cannot be skipped
@@ -143,4 +145,158 @@ test('#10044: a padding byte at an aligned field boundary is invalid', () => {
   assert.equal(parsed.types.get(0x1000).members.length, 1);
   assert.equal(parsed.types.get(0x1000).complete, false);
   assert.equal(parsed.complete, false);
+});
+
+// REG-PDB-LF-INDEX: a list too long for one record ends in LF_INDEX, which
+// names the list that holds the rest. Only the first part was read.
+const u16 = (value) => [value & 0xff, value >> 8];
+const u32 = (value) => [...u16(value & 0xffff), ...u16(value >>> 16)];
+const padded = (bytes) => [...bytes, ...[0xf3, 0xf2, 0xf1].slice(3 - (-bytes.length & 3))];
+const text = (value) => [...Buffer.from(value), 0];
+const member = (name, offset, type = 0x74) => padded([...u16(0x150d), 3, 0, ...u32(type), ...u16(offset), ...text(name)]);
+const enumerate = (name, value) => padded([...u16(0x1502), 3, 0, ...u16(value), ...text(name)]);
+const method = (name) => padded([...u16(0x1511), 3, 0, ...u32(0x1000), ...text(name)]);
+const link = (index, pad = 0) => [...u16(0x1404), ...u16(pad), ...u32(index)];
+const list = (...children) => [...u16(0x1203), ...children.flat()];
+const struct = (name, count, fieldList, size = 64) => padded([
+  ...u16(0x1505), ...u16(count), 0, 0, ...u32(fieldList), ...u32(0), ...u32(0), ...u16(size), ...text(name)]);
+const enumeration = (name, count, fieldList) => padded([
+  ...u16(0x1507), ...u16(count), 0, 0, ...u32(0x74), ...u32(fieldList), ...text(name)]);
+const stream = (...records) => tpi(Uint8Array.from(records.flatMap((body) => [...u16(body.length), ...body])), { records: records.length });
+const layouts = (parsed) => new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed } });
+const names = (parsed, index) => [...fieldListSegments(parsed.types, parsed.types.get(index))]
+  .flatMap((segment) => segment.members.map(({ name }) => name));
+
+test('REG-PDB-LF-INDEX: a list split by LLVM keeps every name, type, offset and value in order', () => {
+  // Written by llvm-pdbutil 18.1.3 yaml2pdb from the layout clang gives to
+  //   struct Split { int first; float ratio; double total; int last; };
+  //   enum Color : int { Red, Green, Blue = 7 };
+  // with each list split in two (docs/ENGINE_METADATA.md has the commands).
+  const parsed = parseTpiStream(new Uint8Array(Buffer.from(
+    '0bca3101380000000010000006100000d00000000600ffff04000000ffff0300000000000000000000000000080000000000000000000000'
+    + '220003120d150300410000000800746f74616c000d1503007400000010006c61737400f1'
+    + '2a0003120d1503007400000000006669727374000d150300400000000400726174696f000414000000100000'
+    + '2600051504000002011000000000000000000000180053706c6974002e3f415553706c69744040000e000312021503000700426c756500f1'
+    + '2200031202150300000052656400f2f1021503000100477265656e000414000003100000'
+    + '22000715030000027400000004100000436f6c6f72002e3f415734436f6c6f72404000f1', 'hex')));
+  assert.equal(parsed.complete, true);
+  assert.equal(parsed.unmodelled.size, 0);
+  const [split] = layouts(parsed);
+  assert.deepEqual(split.members.map(({ name, offset, type }) => [name, offset, type.name]),
+    [['first', 0, 'int'], ['ratio', 4, 'float'], ['total', 8, 'double'], ['last', 16, 'int']]);
+  assert.deepEqual(describeTypeIndex(0x1002, parsed.types), { name: 'struct Split', sizeBytes: 24, isAggregate: true, complete: true });
+  assert.equal(parsed.types.get(0x1005).complete, true);
+  assert.deepEqual([...fieldListSegments(parsed.types, parsed.types.get(0x1004))].flatMap((segment) => segment.enumerators)
+    .map(({ name, value }) => [name, value]), [['Red', 0], ['Green', 1], ['Blue', 7]]);
+});
+
+test('REG-PDB-LF-INDEX: one, two and many parts give the same layout, in either record order', () => {
+  const all = Array.from({ length: 6 }, (_, i) => member(`m${i}`, i * 4));
+  const expected = layouts(parseTpiStream(stream(list(...all), struct('S', 6, 0x1000))));
+  assert.equal(expected[0].members.length, 6);
+  const same = (parsed, label) => {
+    assert.equal(parsed.complete, true, label);
+    assert.deepEqual(layouts(parsed).map(({ typeIndex, ...rest }) => rest), expected.map(({ typeIndex, ...rest }) => rest), label);
+  };
+  same(parseTpiStream(stream(list(...all.slice(3)), list(...all.slice(0, 3), link(0x1000)), struct('S', 6, 0x1001))), 'two');
+  same(parseTpiStream(stream(list(all[5]), ...[4, 3, 2, 1, 0].map((i, at) => list(all[i], link(0x1000 + at))),
+    struct('S', 6, 0x1005))), 'six');
+  same(parseTpiStream(stream(struct('S', 6, 0x1001), list(...all.slice(0, 2), link(0x1002)),
+    list(...all.slice(2, 4), link(0x1003)), list(...all.slice(4)))), 'forward');
+});
+
+test('REG-PDB-LF-INDEX: types may share a tail without changing it', () => {
+  const parsed = parseTpiStream(stream(
+    list(member('shared', 8)), list(member('a', 0), link(0x1000)), list(member('b', 4), link(0x1000)),
+    struct('A', 2, 0x1001), struct('B', 2, 0x1002), struct('T', 1, 0x1000)));
+  assert.equal(parsed.complete, true);
+  assert.deepEqual(layouts(parsed).map(({ name, members }) => [name, members.map((m) => m.name)]),
+    [['A', ['a', 'shared']], ['B', ['b', 'shared']], ['T', ['shared']]]);
+  assert.deepEqual(parsed.types.get(0x1000).members.map((m) => m.name), ['shared']);
+  assert.deepEqual(parsed.types.get(0x1001).members.map((m) => m.name), ['a'], 'each record keeps its own members');
+});
+
+test('REG-PDB-LF-INDEX: a link that is not backed by a whole list stays incomplete', () => {
+  const a = member('a', 0);
+  const tail = list(member('z', 4));
+  const cases = {
+    // name: [records, what 0x1000 may still show, reason]
+    self: [[list(a, link(0x1000))], ['a'], 'cycle'],
+    cycle: [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('b', 4), link(0x1000))], ['a'], 'cycle'],
+    'before a cycle': [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('b', 4), link(0x1002))], ['a', 'b'], 'cycle'],
+    'past the end': [[list(a, link(0x1002)), struct('S', 2, 0x1000)], ['a'], 'missing'],
+    'primitive index': [[list(a, link(0x74)), struct('S', 2, 0x1000)], ['a'], 'missing'],
+    'largest index': [[list(a, link(0xffffffff)), struct('S', 2, 0x1000)], ['a'], 'missing'],
+    'another record kind': [[list(a, link(0x1001)), struct('S', 2, 0x1000)], ['a'], 'not-a-field-list'],
+    'unmodelled record kind': [[list(a, link(0x1002)), struct('S', 2, 0x1000), [...u16(0x1206), ...link(0x1000)]], ['a'], 'not-a-field-list'],
+    'non-zero padding': [[list(a, link(0x1002, 1)), struct('S', 2, 0x1000), tail], ['a'], 'malformed'],
+    'not last': [[list(a, link(0x1002), member('b', 4)), struct('S', 2, 0x1000), tail], ['a'], 'malformed'],
+    'trailing filler': [[list(a, link(0x1002), [0xf1]), struct('S', 2, 0x1000), tail], ['a'], 'malformed'],
+    'not aligned': [[list(member('a', 0).slice(0, 12), [...u16(0x150d), 3, 0, ...u32(0x74), 4, 0, 0x62, 0x62, 0], link(0x1002)),
+      struct('S', 3, 0x1000), tail], ['a', 'bb'], 'malformed'],
+    'cut short': [[list(a, link(0x1002).slice(0, 6)), struct('S', 2, 0x1000), tail], ['a'], 'malformed'],
+    'no member of its own': [[list(link(0x1002)), struct('S', 1, 0x1000), tail], [], 'malformed'],
+    'incomplete tail': [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('z', 4), method('f'))], ['a', 'z'], null],
+    'unknown child before the link': [[list(a, method('f'), link(0x1002)), struct('S', 2, 0x1000), tail], ['a', 'z'], null],
+  };
+  for (const [label, [records, shown, reason]] of Object.entries(cases)) {
+    const parsed = parseTpiStream(stream(...records));
+    assert.equal(parsed.types.get(0x1000).complete, false, label);
+    assert.equal(parsed.complete, false, label);
+    assert.deepEqual(layouts(parsed), [], label);
+    assert.deepEqual(names(parsed, 0x1000), shown, label);
+    assert.deepEqual([...parsed.fieldListIssues.keys()], reason ? [reason] : [], label);
+  }
+});
+
+test('REG-PDB-LF-INDEX: the declared count is checked against the whole chain', () => {
+  const lists = [list(member('b', 4), member('c', 8)), list(member('a', 0), link(0x1000))];
+  for (const [count, published] of [[1, 0], [2, 0], [3, 1], [4, 0]]) {
+    const parsed = parseTpiStream(stream(...lists, struct('S', count, 0x1001)));
+    assert.equal(layouts(parsed).length, published, `struct ${count}`);
+    assert.equal(describeTypeIndex(0x1002, parsed.types).complete, published === 1);
+  }
+  const values = [list(enumerate('B', 1), enumerate('C', 2)), list(enumerate('A', 0), link(0x1000))];
+  for (const [count, complete] of [[1, false], [3, true], [4, false]]) {
+    const parsed = parseTpiStream(stream(...values, enumeration('E', count, 0x1001)));
+    assert.equal(parsed.types.get(0x1002).complete, complete, `enum ${count}`);
+    assert.equal(parsed.complete, complete);
+  }
+  // A member behind the link must not pass for an enumerator, nor the reverse.
+  for (const [tail, head] of [[member('x', 0), enumerate('A', 0)], [enumerate('A', 0), member('x', 0)]]) {
+    const parsed = parseTpiStream(stream(list(tail), list(head, link(0x1000)), enumeration('E', 1, 0x1001), struct('S', 1, 0x1001)));
+    assert.equal(parsed.types.get(0x1002).complete, false);
+    assert.deepEqual(layouts(parsed), []);
+  }
+});
+
+test('REG-PDB-LF-INDEX: the record budget admits an exact fit and nothing beyond it', () => {
+  const bytes = stream(list(member('c', 8)), list(member('b', 4), link(0x1000)), list(member('a', 0), link(0x1001)), struct('S', 3, 0x1002));
+  const exact = parseTpiStream(bytes, { maxRecords: 4 });
+  assert.equal(exact.complete, true);
+  assert.equal(layouts(exact)[0].members.length, 3);
+  assert.deepEqual(layouts(parseTpiStream(bytes, { maxRecords: 3 })), []);
+  // The tail comes after the budget ends: the read part must not look whole.
+  const forward = stream(struct('S', 2, 0x1001), list(member('a', 0), link(0x1002)), list(member('b', 4)));
+  const short = parseTpiStream(forward, { maxRecords: 2 });
+  assert.equal(short.types.get(0x1001).complete, false);
+  assert.deepEqual([...short.fieldListIssues], [['missing', 1]]);
+  assert.deepEqual(layouts(short), []);
+  assert.equal(layouts(parseTpiStream(forward, { maxRecords: 3 })).length, 1);
+});
+
+test('REG-PDB-LF-INDEX: long shared chains need no recursion and are not expanded once types run out', () => {
+  const depth = 20000;
+  const lists = Array.from({ length: depth }, (_, i) => (i ? list(member('m', 0), link(0x1000 + i - 1)) : list(member('m', 0))));
+  const owners = Array.from({ length: 2000 }, (_, i) => struct('S', depth - i, 0x1000 + depth - 1 - i));
+  const parsed = parseTpiStream(stream(...lists, ...owners));
+  assert.equal(parsed.complete, true);
+  const published = layouts(parsed);
+  assert.equal(published[0].members.length, depth);
+  assert.equal(published.length, 1, 'the type budget ended inside the first chain');
+  assert.equal(published.status.stopReason, 'budget-exhausted');
+  // The same chain closed into one cycle.
+  const closed = parseTpiStream(stream(list(member('m', 0), link(0x1000 + depth - 1)), ...lists.slice(1)));
+  assert.deepEqual([...closed.fieldListIssues], [['cycle', depth]]);
+  assert.deepEqual(names(closed, 0x1000 + depth - 1), ['m']);
 });

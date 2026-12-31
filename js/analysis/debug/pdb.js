@@ -28,7 +28,7 @@ import {
 } from './provider.js';
 
 export const PDB_PROVIDER_ID = 'phase7.debug.pdb';
-export const PDB_PROVIDER_VERSION = '1.1.0';
+export const PDB_PROVIDER_VERSION = '1.2.0';
 
 const MSF_MAGIC = 'Microsoft C/C++ MSF 7.00\r\n\u001aDS\0\0\0';
 const MSF_BLOCK_SIZES = Object.freeze([512, 1024, 2048, 4096]);
@@ -46,6 +46,7 @@ const LF_POINTER = 0x1002;
 const LF_PROCEDURE = 0x1008;
 const LF_ARGLIST = 0x1201;
 const LF_FIELDLIST = 0x1203;
+const LF_INDEX = 0x1404;
 const LF_STRUCTURE = 0x1505;
 const LF_CLASS = 0x1504;
 const LF_UNION = 0x1506;
@@ -511,17 +512,19 @@ export function parseSymbolRecords(bytes, budget = DEBUG_DEFAULT_BUDGET) {
 }
 
 /** Walks the TPI stream's leaf records. */
-function parseTpiStreamWithBudget(bytes, recordBudget, context) {
+function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   const types = new Map();
   const unmodelled = new Set();
-  if (!bytes || bytes.length < 56) return { types, unmodelled, complete: false, firstIndex: 0x1000 };
+  // Why a field list could not be joined with the rest of it, by reason.
+  const fieldListIssues = new Map();
+  if (!bytes || bytes.length < 56) return { types, unmodelled, fieldListIssues, complete: false, firstIndex: 0x1000 };
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const headerSize = view.getUint32(4, true);
   const firstIndex = view.getUint32(8, true);
   const lastIndex = view.getUint32(12, true);
   const typeRecordBytes = view.getUint32(16, true);
   if (headerSize < 56 || headerSize > bytes.length || firstIndex < 0x1000) {
-    return { types, unmodelled, complete: false, firstIndex };
+    return { types, unmodelled, fieldListIssues, complete: false, firstIndex };
   }
   // The header owns the record range: record data starts at HeaderSize and
   // covers exactly TypeRecordBytes bytes, and the declared index window
@@ -531,16 +534,17 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
   const typeDataStart = headerSize;
   const typeDataEnd = typeDataStart + typeRecordBytes;
   if (typeRecordBytes > bytes.length - typeDataStart) {
-    return { types, unmodelled, complete: false, firstIndex };
+    return { types, unmodelled, fieldListIssues, complete: false, firstIndex };
   }
   const expectedCount = lastIndex >= firstIndex ? lastIndex - firstIndex : -1;
   if (expectedCount < 0) {
-    return { types, unmodelled, complete: false, firstIndex };
+    return { types, unmodelled, fieldListIssues, complete: false, firstIndex };
   }
   let offset = typeDataStart;
   let index = firstIndex;
   let fieldListsComplete = true;
   let enumFieldListsComplete = true;
+  const continuations = new Map();
 
   while (offset + 4 <= typeDataEnd && index - firstIndex < expectedCount) {
     const length = view.getUint16(offset, true);
@@ -646,6 +650,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
     } else if (leaf === LF_FIELDLIST) {
       const fieldList = parseFieldList(view, bytes, body, end, unmodelled);
       if (!fieldList.complete) fieldListsComplete = false;
+      if (fieldList.malformedLink) countFieldListIssue(fieldListIssues, 'malformed');
+      if (fieldList.next != null) continuations.set(index, fieldList.next);
       types.set(index, {
         leaf, kind: 'field-list', members: fieldList.members, enumerators: fieldList.enumerators, complete: fieldList.complete,
       });
@@ -674,6 +680,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
     offset = end;
     index += 1;
   }
+  if (!linkFieldLists(types, continuations, fieldListIssues, signal)) fieldListsComplete = false;
+
   // LF_ENUM completeness also depends on the referenced LF_FIELDLIST: a
   // non-forward enum is not authoritative unless the reference resolves to a
   // complete enum-only field list whose LF_ENUMERATE count agrees with
@@ -686,8 +694,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
     const fieldListMatches = noMembers || (
       fields?.kind === 'field-list'
       && fields.complete === true
-      && fields.members.length === 0
-      && fields.enumerators.length === record.memberCount
+      && fieldListCount(fields, 'members') === 0
+      && fieldListCount(fields, 'enumerators') === record.memberCount
     );
     if (!fieldListMatches) {
       record.complete = false;
@@ -703,6 +711,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
   return {
     types,
     unmodelled,
+    fieldListIssues,
     complete: fieldListsComplete && enumFieldListsComplete
       && expectedCount >= 0 && offset >= typeDataEnd && index - firstIndex === expectedCount,
     firstIndex,
@@ -770,18 +779,36 @@ function readNumeric(view, bytes, offset, end = bytes.length) {
 /**
  * Parses the field-list children whose shapes this provider can validate.
  * LF_MEMBER supplies aggregate layout facts; LF_ENUMERATE supplies enum member
- * authority. Any other valid subrecord — LF_STMEMBER, LF_BCLASS, LF_METHOD,
- * LF_INDEX, ... — cannot be skipped reliably here, so the list is incomplete
- * instead of publishing a partial child set as exact evidence (#5773/#4058).
+ * authority. LF_INDEX names the list that holds the rest (linkFieldLists). Any
+ * other valid subrecord — LF_STMEMBER, LF_BCLASS, LF_METHOD, ... — cannot be
+ * skipped reliably here, so the list is incomplete instead of publishing a
+ * partial child set as exact evidence (#5773/#4058).
  */
 function parseFieldList(view, bytes, start, end, unmodelled) {
   const members = [];
   const enumerators = [];
   let offset = start;
   let complete = true;
+  let next = null;
+  let malformedLink = false;
   while (offset + 2 <= end) {
     const leaf = view.getUint16(offset, true);
     let nameEntry = null;
+    if (leaf === LF_INDEX) {
+      // REG-PDB-LF-INDEX (issue-5773 test): { u16 leaf, u16 zero, u32 index }
+      // ends the list on a 4-byte boundary. A list with nothing before the
+      // link is refused as well: 0x1000 -> 0x1001 -> ... of empty lists would
+      // make a walk longer than the member count that is checked.
+      if (offset + 8 !== end || ((offset - start) & 3) !== 0 || offset === start
+        || view.getUint16(offset + 2, true) !== 0) {
+        malformedLink = true;
+        complete = false;
+        break;
+      }
+      next = view.getUint32(offset + 4, true);
+      offset = end;
+      break;
+    }
     if (leaf === LF_MEMBER) {
       if (offset + 8 > end) { complete = false; break; }
       const typeIndex = view.getUint32(offset + 4, true);
@@ -837,7 +864,80 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
     if (cursor <= offset) { complete = false; break; }
     offset = cursor;
   }
-  return { members, enumerators, complete: complete && offset === end };
+  return { members, enumerators, complete: complete && offset === end, next, malformedLink };
+}
+
+function countFieldListIssue(issues, reason) {
+  issues.set(reason, (issues.get(reason) ?? 0) + 1);
+}
+
+/**
+ * REG-PDB-LF-INDEX: joins every list with the one its LF_INDEX names. Struct
+ * Wide (4000 members, clang 18) has 1255 of them in the first record; the rest
+ * were lost. Each record keeps its own members, `continuation` names the next
+ * record and holds the counts behind it, so a shared tail is neither copied nor
+ * visited twice. A list is complete only when everything behind it is.
+ *
+ * Runs after the stream walk (a link may point either way) and without
+ * recursion: a 64 MiB stream can chain more records than the stack holds.
+ * Returns false when a list stays incomplete.
+ */
+function linkFieldLists(types, continuations, issues, signal) {
+  const settled = new Set();
+  let allComplete = true;
+  const refuse = (record, reason) => {
+    record.complete = false;
+    allComplete = false;
+    countFieldListIssue(issues, reason);
+  };
+  for (const start of continuations.keys()) {
+    const path = [];
+    const position = new Map();
+    let index = start;
+    while (continuations.has(index) && !settled.has(index) && !position.has(index)) {
+      position.set(index, path.length);
+      path.push(index);
+      index = continuations.get(index);
+    }
+    // Every list on a cycle keeps only its own members, whichever came first.
+    const cycleStart = position.get(index) ?? path.length;
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      const record = types.get(path[i]);
+      settled.add(path[i]);
+      const target = continuations.get(path[i]);
+      const rest = types.get(target);
+      if (signal?.aborted) refuse(record, 'cancelled');
+      else if (i >= cycleStart) refuse(record, 'cycle');
+      else if (!rest) refuse(record, 'missing');
+      else if (rest.kind !== 'field-list') refuse(record, 'not-a-field-list');
+      else {
+        record.continuation = {
+          fieldList: target,
+          members: fieldListCount(rest, 'members'),
+          enumerators: fieldListCount(rest, 'enumerators'),
+        };
+        if (!rest.complete) {
+          record.complete = false;
+          allComplete = false;
+        }
+      }
+    }
+  }
+  return allComplete;
+}
+
+/** Members or enumerators of a list, with those behind its LF_INDEX. */
+function fieldListCount(fields, key) {
+  return fields[key].length + (fields.continuation?.[key] ?? 0);
+}
+
+/** The records of one field list in order; linkFieldLists admits no cycle. */
+export function* fieldListSegments(types, fields) {
+  let segment = fields?.kind === 'field-list' ? fields : null;
+  while (segment) {
+    yield segment;
+    segment = segment.continuation ? types.get(segment.continuation.fieldList) : null;
+  }
 }
 
 // #10044: a two-member aggregate with one parsed field is incomplete in
@@ -847,8 +947,8 @@ function completeAggregateFields(record, fields) {
   return (record.memberCount === 0 && !record.fieldList) || (
     fields?.kind === 'field-list'
     && fields.complete === true
-    && fields.enumerators.length === 0
-    && fields.members.length === record.memberCount
+    && fieldListCount(fields, 'enumerators') === 0
+    && fieldListCount(fields, 'members') === record.memberCount
   );
 }
 
@@ -1404,7 +1504,14 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
         status: status('partial', 'cancelled'),
       });
     }
-    const tpi = parseTpiStreamWithBudget(msf.streams[2]?.read(), recordBudget, 'TPI stream');
+    const tpi = parseTpiStreamWithBudget(msf.streams[2]?.read(), recordBudget, 'TPI stream', signal);
+    if (signal?.aborted) {
+      return createDebugProviderResult({
+        ecosystem: 'pdb',
+        identity: { verdict: 'unsupported', providerId: this.id, providerVersion: this.version, method: 'cancelled' },
+        status: status('partial', 'cancelled'),
+      });
+    }
     const sectionHeaderStream = parseSectionHeaderStream(findSectionHeaderStream(msf, dbi, dbiBytes));
     const sectionHeaders = sectionHeaderStream.headers;
     const imageBase = canonicalImageBase(image?.imageBase);
@@ -1430,6 +1537,9 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
     }
     if (tpi.unmodelled.size) {
       diagnostics.push(`unmodelled TPI leaf kinds: ${[...tpi.unmodelled].map((leaf) => `0x${leaf.toString(16)}`).slice(0, 8).join(', ')}`);
+    }
+    if (tpi.fieldListIssues.size) {
+      diagnostics.push(`LF_FIELDLIST continuations not linked: ${[...tpi.fieldListIssues].map(([reason, count]) => `${reason} (${count})`).join(', ')}`);
     }
     if (!sectionHeaders.length) diagnostics.push('no section header stream: symbol addresses stay unresolved');
     if (!sectionHeaderStream.complete && sectionHeaderStream.trailingBytes > 0) {
@@ -1566,15 +1676,18 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
       if (record.kind !== 'aggregate' || record.forwardReference || !record.fieldList) continue;
       const fields = parsed.tpi.types.get(record.fieldList);
       if (!completeAggregateFields(record, fields)) continue;
+      // REG-PDB-LF-INDEX: 2000 types on one 20000-part chain would copy it 2000
+      // times. Past the type budget every member is `unknown`, so stop there.
+      if (fields.continuation && renderContext.exhaustedReason != null) continue;
       out.push({
         typeIndex: index,
         name: record.name,
         sizeBytes: record.sizeBytes,
-        members: fields.members.map((member) => ({
+        members: [...fieldListSegments(parsed.tpi.types, fields)].flatMap((segment) => segment.members.map((member) => ({
           name: member.name,
           offset: member.offset,
           type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
-        })),
+        }))),
       });
     }
     return attachTypeRenderOutcome(out, result, renderContext);

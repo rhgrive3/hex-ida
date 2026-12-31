@@ -5,7 +5,9 @@ import { UnrealMetadataProvider } from '../js/metadata/unreal.js';
 import { bindUnrealMethods } from '../js/metadata/unreal-bindings.js';
 import { engineTypes, unityRegistration, unityLayout } from '../js/metadata/engine-layouts.js';
 import { parseMetadataAuto, parseMetadataAutoAsync } from '../js/il2cpp.js';
-import { parseTpiStream } from '../js/analysis/debug/pdb.js';
+import { gunzipSync } from 'node:zlib';
+import { parseTpiStream, PdbDebugInfoProvider } from '../js/analysis/debug/pdb.js';
+import { enginePdbLayouts, peCodeView } from '../js/metadata/engine-pdb.js';
 
 import { analysisFromBinaryImage, extractDwarfStructTypesAndFunctions } from '../js/platform/analysis-result.js';
 import { mergeMachOAnalysisResults } from '../js/macho-analysis-merge.js';
@@ -147,6 +149,51 @@ test('PDB-CLASS skips base and method records without certifying a partial field
   const result = parseTpiStream(tpi);
   assert.equal(result.complete, false);
   assert.deepEqual(result.types.get(4096).members, [{ name: 'hp', offset: 16, typeIndex: 116 }]);
+});
+
+test('REG-PDB-LF-INDEX the PDB button and the debug provider show a split structure whole', () => {
+  // lld-link 18.1.3 image and an llvm-pdbutil 18.1.3 PDB with the same GUID:
+  // struct Split { int first; float ratio; double total; int last; }, split after ratio.
+  const unpack = text => new Uint8Array(gunzipSync(Buffer.from(text, 'base64')));
+  const binary = unpack('H4sIAAAAAAACA/ONqmBgZGBgYGFABQ4MhEEFEPPJ7+Jj2MJ5VnEHo89ZxZCMzGKFgqL89KLEXIXkxLy8/BKFpFSFotI8hcw8BRf/YIXc/JRUPRUGhgBX'
+    + 'BoaUNmYGLXezbJh5HxiUFLiZ+BgYmBggGAYEwGQDI4wNlGODSrEhOxjqCSaGBEaYJhiFyYcw7RQYGJwYSABA9TIM1AN6JakVJUCaF8lv6JEBtDJBrygl'
+    + 'sSQRGAhQAbA6Now4c9CDKIO40QC7nUB1BxhGwSgAgm7WX/IMDMysPMA0dfjMKBhpAJQGYGUwqEhRApUdoDIOWLYEBbsEZ12NKBYtLmfy8XFRCHBx0gOV'
+    + 'wcUFOZklegUpSSgpKQ2oCyQLwwVAfgkQVyjAdKTk5IDLuCpQ+cWQmldSVDmaAQcYAABU1QZyAAgAAA==');
+  const pdb = unpack('H4sIAAAAAAACA+3dwUvbUBzA8V/StJ2KEmUV3al42EGhtSDMw8BqizKoICtDdyyaQjRrRpLhP+JftZOX/R3SnXay+700nZFtV9Hw/cBrfu81+b3w6OWR'
+    + '/tpj/zwK43CY1DvNztZW/bh/WH/X2N5enH/T7YtyRWw9LGh7L1MlAQAAAAAAL8kEAAAAAAAUnvxiDQAAAAAAKLp5vgIBAAAAAEDhLXxvWbsmcEUq2m41'
+    + 'rMhk4oipDXhc6f8qF29IaWWxVpL9dDwJk0Egpp+kqYJBnMh4MzsnSa8Y+pEOmn5be45Eg8QPxXk9nfutlGs6p225D3OsSf9r4CfS2Nv/lEbttixpTltz'
+    + 'VOUg+ObJeCPri3z0LuTn2MSWHEWeN0pzl1xzr1Vzhm3uw9F+JwzCyGQ93UlDTTvmkwAAAAAAKDSXJQAAAAAAoOhMDcD1XMuy0vih5Tm5eFXbujZLetZs'
+    + '7P7u/s5Kx2YvueR/Y9EBAAAAAHhi/927AwAAAACAwsjX/89qAcxD+n/V/wMAAAAAgJfpptH68+j/8sdZXIuv7V6vWz/pHjSWdazZ80dXH0bDUJqjwRcv'
+    + 'FlumBQHmgkqWxPyJQDWLy6wpAAAAAADPzew3/T+bWPf0sR53c++ZWv+5bMtfycbKue0+AAAAAAB4/n4D/OnUKwCwAAA=');
+  assert.deepEqual(enginePdbLayouts(binary, pdb, new Set(['Split'])).get('Split'), {
+    name: 'Split', byteSize: 24, source: 'PDB', fields: [
+      { name: 'first', offset: 0, type: 'int', size: 4 }, { name: 'ratio', offset: 4, type: 'float', size: 4 },
+      { name: 'total', offset: 8, type: 'double', size: 8 }, { name: 'last', offset: 16, type: 'int', size: 4 },
+    ],
+  });
+  const provider = new PdbDebugInfoProvider();
+  const image = { pdbBytes: pdb, identity: { codeView: peCodeView(binary) } };
+  const result = provider.probe(image);
+  assert.equal(result.identity.verdict, 'matched-authoritative');
+  assert.equal(result.parsed.tpi.complete, true);
+  assert.deepEqual(provider.aggregates(result)[0].members.map(m => m.name), ['first', 'ratio', 'total', 'last']);
+  assert.ok(!result.diagnostics.some(line => /LF_FIELDLIST|TPI/.test(line)));
+
+  // A stop that arrives while the lists are linked ends the probe as cancelled.
+  let reads = 0;
+  provider.probe(image, { signal: { get aborted() { reads += 1; return false; } } });
+  for (let stop = 1; stop <= reads; stop += 1) {
+    let left = stop;
+    const cancelled = provider.probe(image, { signal: { get aborted() { left -= 1; return left <= 0; } } });
+    assert.equal(cancelled.status.stopReason, 'cancelled', `read ${stop} of ${reads}`);
+    assert.equal(cancelled.parsed, undefined);
+  }
+  // One broken link: the count of what was not linked is reported.
+  const broken = pdb.slice();
+  const at = Buffer.from(broken.buffer).indexOf(Buffer.from('0414000000100000', 'hex'));
+  broken[at + 4] = 1;
+  assert.ok(provider.probe({ ...image, pdbBytes: broken }).diagnostics
+    .includes('LF_FIELDLIST continuations not linked: cycle (1)'));
 });
 
 import { inferCocos2d, cocosVirtualTargets } from '../js/metadata/cocos2d.js';

@@ -2,7 +2,7 @@
 import { parsePE } from '../binary/pe.js';
 import { mappedFileSpanForRva } from '../binary/pe-loader-core.js';
 import {
-  parseMsf, createPdbByteBudget, parsePdbInfoStream, parseDbiHeader, parseTpiStream, guidString, describeTypeIndex,
+  parseMsf, createPdbByteBudget, parsePdbInfoStream, parseDbiHeader, parseTpiStream, guidString, describeTypeIndex, fieldListSegments,
 } from '../analysis/debug/pdb.js';
 
 // PDB-CLASS (tests/metadata-engine-bindings.test.mjs). An RSDS string or
@@ -46,11 +46,15 @@ export function enginePdbLayouts(binary, pdb, wanted) {
     if (layouts.has(name)) { layouts.set(name, null); continue; }
     const list = types.get(record.fieldList);
     const fields = [];
-    for (const member of list?.members ?? []) {
-      if (--remaining < 0) throw new Error('PDB field budget exceeded');
-      const type = describeTypeIndex(member.typeIndex, types);
-      const size = type.widthBits && type.widthBits % 8 === 0 ? type.widthBits / 8 : type.sizeBytes;
-      fields.push({ name: member.name, offset: member.offset, type: type.name, size });
+    for (const segment of fieldListSegments(types, list)) {
+      // A continuation costs one field too: one holding methods only has none.
+      if (segment !== list && --remaining < 0) throw new Error('PDB field budget exceeded');
+      for (const member of segment.members) {
+        if (--remaining < 0) throw new Error('PDB field budget exceeded');
+        const type = describeTypeIndex(member.typeIndex, types);
+        const size = type.widthBits && type.widthBits % 8 === 0 ? type.widthBits / 8 : type.sizeBytes;
+        fields.push({ name: member.name, offset: member.offset, type: type.name, size });
+      }
     }
     layouts.set(name, { name, byteSize: record.sizeBytes, fields, source: 'PDB' });
   }

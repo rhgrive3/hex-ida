@@ -35,6 +35,30 @@ ARM64 の WASM 自動解析では、4,096 バイト以内の関数について�
 
 各画面から型名やフィールド名で検索し、型ごとに JSON をコピーできます。ネイティブの情報源は読み込んだ DWARF、または PE に対応する PDB です。PDB は PE の CodeView GUID と age、PDB 内の DBI age を照合します。PE と PDB はそれぞれ 128 MiB までです。PDB の既存 TPI 解析上限は 20 万レコードです。基底クラスや関数を含む部分的なリストでも読み取れたデータメンバーを表示し、完全性の判定は保留します。
 
+#### PDB の分割されたフィールド一覧（REG-PDB-LF-INDEX）
+
+1 レコードに収まらない `LF_FIELDLIST` は、末尾の `LF_INDEX`（`u16 0x1404`、`u16 0`、`u32 型索引`）で続きのリストを指します。`parseTpiStream()` は続きをたどり、メンバーと列挙値を元の順序で扱います。各レコードは自分のメンバーだけを持ち、`continuation` に続きの型索引と、その先の件数を持ちます。並び全体を読むときは `fieldListSegments()` を使います。
+
+次の場合はリンクを採用せず、型もストリームも不完全のままにします。理由と件数は `fieldListIssues` とプロバイダーの診断に出ます。
+
+- `malformed`: `LF_INDEX` が末尾にない、4 バイト境界にない、途中で切れている、パディングが 0 でない、または前に子要素がない
+- `missing`: 続きの型索引が範囲外、または予算切れで読めていない
+- `not-a-field-list`: 続きが別の種類のレコード
+- `cycle`: 自己参照または循環
+
+続きに未対応の子要素がある場合や、連結後の件数が宣言と違う場合も不完全です。`LF_METHODLIST` などほかのレコードはたどりません。
+
+解析は既存の JS プロバイダーに置いています。共有エンジンには MSF・TPI の解析がなく、連結だけを移すと、解析済みの型表を境界の両側に持つことになるためです。処理時間は連結の追加前後で変わりません（Node 22.24.0、中央値、各 40 回を 2 組）。1.3 MB の TPI は追加前 8.7〜9.3 ms、追加後 9.0〜10.2 ms、0.4 MB の TPI は追加前 2.0〜2.7 ms、追加後 1.9〜2.7 ms でした。
+
+テストの DLL と PDB は LLVM 18.1.3（clang、lld-link、llvm-pdbutil）で作りました。分割の再現には、メンバーが数千ある構造体を使います。
+
+```sh
+clang --driver-mode=cl --target=x86_64-pc-windows-msvc /c /Z7 /GS- /Zl wide.cpp /Fowide.obj
+lld-link /dll /noentry /debug /nodefaultlib /export:entry wide.obj /out:wide.dll /pdb:wide.pdb
+llvm-pdbutil dump -types wide.pdb        # LF_INDEX continuation = 0x…
+llvm-pdbutil yaml2pdb -pdb=split.pdb split.yaml  # 小さな分割済み PDB
+```
+
 Unity ではリトルエンディアンの 64 ビットで `g_MetadataRegistration`、`g_FieldOffsetTable`、`g_Il2CppTypeDefinitionSizesTable`、`g_Il2CppTypeTable` のシンボルが残る場合、各表の参照と型数を照合して型詳細で読み取ります。インスタンスと静的領域は別の基準位置です。値型の登録表はボックス化した場合の位置を含み得ます。定数や負の特殊値の位置は未確定です。型数の一致だけで別ファイルが同一ビルドかは保証できません。
 
 シンボル削除、最適化、インライン化、未対応の形式、解析上限などで失われた名前や配置は復元できない場合があります。宣言順から位置を推測する処理はありません。表示内容はファイルに書き戻しません。
