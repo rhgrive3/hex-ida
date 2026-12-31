@@ -124,7 +124,10 @@
 @keyframes nt-side-fade { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
   .app > .nt-source.nt-source, .app > .nt-side-scrim.nt-side-scrim { animation: none; }
-  .nt-side-moving .app, .nt-side-moving .addrbar .addr-modes, .nt-source .ui-function-list-toggle .ui-icon { transition: none; }
+  /* REG-SOURCE-LIST-MOTION (tests/ui/source-list.browser.mjs): reduced
+     motion skips nt-side-moving. Even the base 0.001ms duration lets
+     WebKit keep the old 216px grid column until the next frame. */
+  .product-ui-ready .app, .product-ui-ready .addrbar .addr-modes, .nt-source .ui-function-list-toggle .ui-icon { transition: none; }
 }
 
 /* ── the on-screen keyboard ────────────────────────────────────────────────

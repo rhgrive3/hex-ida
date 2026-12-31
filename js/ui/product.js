@@ -58,7 +58,15 @@ export function installProductUI(app, { beforeStart } = {}) {
         if (route?.route?.id === 'results' || route?.route?.id === 'finding') {
           return renderCanonicalProductRoute(app, router, route, routeContext);
         }
-        return baseOnRoute(route, routeContext);
+        const view = baseOnRoute(route, routeContext);
+        // REG-CODE-EMPTY-RESTORE (tests/ui/source-list.browser.mjs): WebKit
+        // can replay /code on reload before any file is open. Scheduling
+        // its ASM restore would open a modal over the next screen.
+        if (route?.route?.id === 'code' && routeContext?.restoredState &&
+            view?.restoreState && !app.store?.get?.('fileInfo')) {
+          return { ...view, restoreState: undefined };
+        }
+        return view;
       };
       if (typeof beforeStart === 'function') beforeStart(installed);
     },
