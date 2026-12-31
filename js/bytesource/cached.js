@@ -1,4 +1,4 @@
-import { ByteSource, asByteSource, nonNegativeBigInt } from '../binary/source.js';
+import { ByteSource, asByteSource, DEFAULT_MAX_READ_LENGTH, nonNegativeBigInt } from '../binary/source.js';
 
 export class ByteSourceCancelledError extends Error {
   constructor(message = 'ByteSource read was cancelled') {
@@ -13,6 +13,9 @@ function throwIfCancelled(signal) {
 }
 
 export class CachedByteSource extends ByteSource {
+  #pageCharge;
+  #otherCharges;
+
   constructor(input, options = {}) {
     const source = asByteSource(input, options.source || {});
     super(source.size, { maxReadLength: options.maxReadLength ?? source.maxReadLength });
@@ -36,22 +39,45 @@ export class CachedByteSource extends ByteSource {
     this.stats.largestRead = Math.max(this.stats.largestRead, range.length);
     if (range.length === 0) return new Uint8Array(0);
 
-    const out = new Uint8Array(range.length);
+    // A caller opting into abnormally large results keeps allocation failure
+    // before backend I/O, as before. The normal bounded range can wait.
+    let out = range.length > DEFAULT_MAX_READ_LENGTH ? new Uint8Array(range.length) : null;
     let done = 0;
-    const start = range.offset;
+    // Common file offsets fit exact Number arithmetic; keep arbitrary-size
+    // offsets on the BigInt path without narrowing them.
+    const small = range.offset <= 0xffff_ffffn && range.length <= 0xffff_ffff;
+    const start = small ? Number(range.offset) : range.offset;
     while (done < range.length) {
       throwIfCancelled(options.signal);
-      const absolute = start + BigInt(done);
-      const pageIndex = absolute / BigInt(this.pageSize);
-      const pageOffset = Number(absolute % BigInt(this.pageSize));
-      const page = await this.#page(pageIndex, options.signal);
+      // REG-CACHE-GEOMETRY: clear()+reconfiguration during an await changes
+      // page indices, not the absolute position of the next requested byte.
+      const absolute = small ? start + done : start + BigInt(done);
+      const span = small ? this.pageSize : BigInt(this.pageSize);
+      const pageIndex = small ? Math.floor(absolute / span) : absolute / span;
+      const pageOffset = Number(absolute % span);
+      // REG-CACHE-PAGE-EXTENT: a live view may grow during this await.
+      // Its appended bytes are not the next logical page (cached-cancellation-lifecycle).
+      const want = Math.min(this.pageSize - pageOffset, range.length - done);
+      const page = await this.#page(pageIndex, pageOffset + want, options.signal);
       throwIfCancelled(options.signal);
-      if (pageOffset >= page.length) break;
-      const take = Math.min(page.length - pageOffset, range.length - done);
+      const take = Math.min(page.length - pageOffset, want);
+      // REG-CACHE-WAIT-ALLOCATION: waiters on one slow page should not
+      // each pin a full private result before any bytes are available.
+      if (take <= 0) break;
+      if (!out && (take === range.length || take < want)) {
+        return new Uint8Array(page.subarray(pageOffset, pageOffset + take));
+      }
+      out ??= new Uint8Array(range.length);
       out.set(page.subarray(pageOffset, pageOffset + take), done);
       done += take;
+      if (take < want) break;
     }
-    return done === range.length ? out : out.subarray(0, done);
+    if (done === range.length) return out;
+    // REG-CACHE-SHORT-RESULT: a detached page can leave 0 or a few KiB of a
+    // multi-MiB read. Don't pin an empty buffer's unused capacity. For
+    // partial output, only copy when at least as many bytes are released.
+    if (done === 0) return new Uint8Array(0);
+    return done <= range.length - done ? out.slice(0, done) : out.subarray(0, done);
   }
 
   async readExactly(offset, length, options = {}) {
@@ -61,21 +87,26 @@ export class CachedByteSource extends ByteSource {
     return bytes;
   }
 
-  async #page(pageIndex, signal) {
+  #page(pageIndex, neededEnd, signal) {
     throwIfCancelled(signal);
     const key = pageIndex.toString();
     const cached = this.cache.get(key);
-    if (cached) {
+    if (cached && cached.byteLength >= neededEnd) {
       this.stats.hits++;
       this.cache.delete(key);
       this.cache.set(key, cached);
       return cached;
     }
 
+    if (cached) this.#drop(key);
+    return this.#loadPage(pageIndex, key, signal);
+  }
+
+  #loadPage(pageIndex, key, signal) {
     this.stats.misses++;
     let entry = this.inflight.get(key);
     if (!entry) {
-      const offset = pageIndex * BigInt(this.pageSize);
+      const offset = BigInt(pageIndex) * BigInt(this.pageSize);
       const remaining = this.size - offset;
       const length = Number(remaining < BigInt(this.pageSize) ? remaining : BigInt(this.pageSize));
       const generation = this.generation;
@@ -88,8 +119,9 @@ export class CachedByteSource extends ByteSource {
       };
       entry.promise = (async () => {
         const bytes = await this.source.readExactly(offset, length, { signal: entry.controller.signal });
-        this.stats.backendBytesRead += bytes.byteLength;
-        if (!entry.discard && generation === this.generation) this.#remember(key, bytes);
+        const received = Math.min(length, bytes.byteLength);
+        this.stats.backendBytesRead += received;
+        if (!entry.discard && generation === this.generation && received === length) this.#remember(key, bytes, length);
         return bytes;
       })().finally(() => {
         entry.settled = true;
@@ -144,20 +176,29 @@ export class CachedByteSource extends ByteSource {
     });
   }
 
-  #remember(key, bytes) {
+  #remember(key, bytes, length) {
     if (this.cache.has(key)) this.#drop(key);
+    if (!this.cache.size) this.#pageCharge = this.pageSize;
     this.cache.set(key, bytes);
-    this.cachedBytes += bytes.byteLength;
+    // Fixed geometry needs no per-page metadata except the final partial
+    // page. Remember any atypical charge at admission, not after a resize.
+    if (length !== this.#pageCharge) (this.#otherCharges ??= new Map()).set(key, length);
+    this.cachedBytes += length;
     while (this.cachedBytes > this.maxCachedBytes && this.cache.size) {
       this.#drop(this.cache.keys().next().value);
     }
   }
 
   #drop(key) {
-    const value = this.cache.get(key);
-    if (!value) return;
-    this.cachedBytes -= value.byteLength;
-    this.cache.delete(key);
+    // REG-CACHE-PAGE-EXTENT: transfer/resize can change a borrowed view's
+    // live length, not the logical charge recorded on admission.
+    if (!this.cache.delete(key)) return;
+    const charge = this.#otherCharges?.get(key);
+    this.cachedBytes -= charge ?? this.#pageCharge;
+    if (charge !== undefined) {
+      this.#otherCharges.delete(key);
+      if (!this.#otherCharges.size) this.#otherCharges = null;
+    }
   }
 
   clear() {
@@ -167,6 +208,7 @@ export class CachedByteSource extends ByteSource {
       entry.controller.abort();
     }
     this.cache.clear();
+    this.#otherCharges = null;
     this.inflight.clear();
     this.cachedBytes = 0;
   }
