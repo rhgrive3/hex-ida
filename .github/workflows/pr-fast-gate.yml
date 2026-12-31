@@ -29,6 +29,14 @@ concurrency:
 
 jobs:
   fast:
+    # REG-PR-METADATA-COST (#10281, final-head-admission-controller):
+    # an edit must recheck the base. A successful PR base check or metadata
+    # verdict cannot supersede a failed or missing required source check.
+    outputs:
+      accuracy: ${{ steps.accuracy.outputs.relevant }}
+    name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'PR base checks' || 'fast' }}
+    env:
+      FAST_METADATA: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -42,50 +50,64 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      # #10281: decide on the clean checkout before running any npm scripts.
+      # The write job still checks the canonical paths afresh before dispatch.
+      - name: Check whether to schedule the accuracy dispatcher
+        id: accuracy
+        if: ${{ github.event_name == 'pull_request' && env.FAST_METADATA != 'true' && !github.event.pull_request.draft }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/accuracy-trigger-paths.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
       - name: Syntax and source contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run lint
       - name: Module boundary contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run module-boundaries:test
       - name: Evidence writer contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run evidence-writers:test
       - name: CodeFuse functionality lane contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run codefuse:functionality:test
       - name: Core identity and evidence contracts
+        if: env.FAST_METADATA != 'true'
+        env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/core-bytecode
         run: npm run core:test
       - name: Check offline release receipts
+        if: env.FAST_METADATA != 'true'
         run: python3 tools/validation/test_release_receipt.py
       - name: CI development-mode contract
+        if: env.FAST_METADATA != 'true'
         run: node tests/ci-development-mode.mjs
       - name: MachineEffects prerequisite contract
+        if: env.FAST_METADATA != 'true'
         run: node tests/ci/issue-8299-machine-effects-prerequisites.test.mjs
 
       - name: Final-head admission unit contract
+        if: env.FAST_METADATA != 'true'
         run: |
           node tests/ci/final-head-admission-6570.test.mjs
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs
           node tests/ci/final-head-admission-default-base-selection.test.mjs
           node --test tests/ci/final-head-admission-controller.test.mjs
 
-      - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
+      - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-EVIDENCE, G-SILENT)
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          PR_TITLE: ${{ github.event.pull_request.title || '' }}
-          PR_BODY: ${{ github.event.pull_request.body || '' }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           node tools/validation/test-registry-check.mjs
           node tools/validation/runtime-size-gate.mjs
-          if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
-          node --test tests/validation/runtime-size-gate.test.mjs
           node tools/validation/assert-strength.mjs --base "$PR_BASE_SHA"
-          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
           node tools/validation/prove-wo2-gates-fail-closed.mjs
           if [ -n "${GH_TOKEN:-}" ]; then
             node tools/validation/ledger-evidence.mjs
@@ -102,7 +124,51 @@ jobs:
           # REG-FACTS-PR (tests/validation/wo1-quality-gates.test.mjs): a source
           # PR removing facts.json must fail the live docs check as well.
           node tools/docs/gen-facts.mjs --check
+      # REG-CI-WO2-SELFTESTS (#10281): the CLI gates inspect the
+      # live event. Their own test fixtures need neither the token nor edits.
+      - name: WO-2 unit contracts
+        if: env.FAST_METADATA != 'true'
+        run: |
+          node --test tests/validation/runtime-size-gate.test.mjs
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
+
+  # REG-PR-METADATA-RECOVERY (#10281): use the same verdict on open and
+  # edit so a corrected phase or label can clear its own failure on this SHA.
+  metadata:
+    name: PR metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          # These two gates read the ledger, the path rules and Git names.
+          # Neither imports npm packages or needs the rest of the working tree.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /docs/ledger/phases.json
+            /tools/validation/phase-path-rules.json
+            /tools/validation/phase-order.mjs
+            /tools/validation/generated-output-policy.mjs
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: WO-2 quality gates (G-ORDER, G-GENERATED)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
+          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
 
   # Source PRs may not commit generated outputs. Build once at the exact head
   # and share the ephemeral projection across registry shards; generated-only
@@ -263,6 +329,89 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
+      # Registered tests include Phase 5 / MachineEffects native-oracle proofs
+      # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
+      # Git-object prerequisites, so these jobs need a full checkout too.
+      - name: Install the frozen native proof toolchain
+        id: native-start
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          # #10281: both checkout and Node setup are independent of apt.
+          # Keep the process tracked by the runner, outside the checkout.
+          dir=$(mktemp -d "$RUNNER_TEMP/native.XXXXXXXX")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          (
+            cd "$dir"
+            trap 'echo "$?" > status.tmp && mv status.tmp status' EXIT
+            date +%s > started
+            export GITHUB_ENV="$dir/env" GITHUB_OUTPUT="$dir/output"
+            touch env output
+            # Reuse the frozen LLVM 18 binaries when the runner already has them.
+            # Otherwise install only the exact packages, without recommends (no gate
+            # uses llvm-18-dev or the clang runtime). Every binary is then run and
+            # its version is checked before the job continues.
+            frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18 /usr/bin/lldb-18)
+            cross_tools=(/usr/bin/aarch64-linux-gnu-gcc /usr/bin/qemu-aarch64 /usr/bin/qemu-riscv64)
+            frozen_present() {
+              local tool out
+              for tool in "${frozen_tools[@]}" "${cross_tools[@]}"; do
+                [[ -x "$tool" ]] || return 1
+              done
+              [[ -f /usr/aarch64-linux-gnu/include/stdio.h ]] || return 1
+              out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+              grep -Eq 'clang version 18[.]' <<<"$out"
+            }
+            if frozen_present; then
+              echo "Frozen LLVM 18 toolchain already present; skipping apt."
+            else
+              # #10281: the index and package transfers can stall independently.
+              # Run 52880869066 saw 404s with the image's stale package lists.
+              # Refresh Ubuntu once per mirror, sharing the index with WebKit.
+              source_file=/etc/apt/sources.list.d/ubuntu.sources
+              transport=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+              refresh_indexes() {
+                sources=(-o "Dir::Etc::sourcelist=$source_file" -o Dir::Etc::sourceparts=-)
+                sudo timeout --kill-after=10s "$1" apt-get "${sources[@]}" "${transport[@]}" \
+                  -o Acquire::Languages=none -o APT::Get::List-Cleanup=false -o APT::Update::Error-Mode=any update -qq
+              }
+              tool_packages() {
+                local mode=$1
+                shift
+                sudo "$@" apt-get "${sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+                  install -y -qq "$mode" --no-install-recommends --no-upgrade clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+              }
+              if ! refresh_indexes 30s || ! tool_packages --download-only timeout --kill-after=10s 45s; then
+                # Keep Ubuntu's signed packages and avoid a second attempt on the
+                # same stalled runner mirror. No third-party indexes are needed.
+                source_file=$(mktemp --suffix=.list)
+                printf '%s\n' 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main universe' \
+                  'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main universe' \
+                  'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu noble-security main universe' > "$source_file"
+                chmod 644 "$source_file"
+                refresh_indexes 120s
+                tool_packages --download-only timeout --kill-after=10s 150s
+              fi
+              tool_packages --no-download
+              echo "source=$source_file" >> "$GITHUB_OUTPUT"
+            fi
+            for tool in "${frozen_tools[@]}"; do
+              out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+              grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+              echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+            done
+            for tool in "${cross_tools[@]}"; do
+              "$tool" --version
+            done
+            echo 'int main(void) { return 0; }' | aarch64-linux-gnu-gcc -x c - -o "$RUNNER_TEMP/registry-smoke"
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$RUNNER_TEMP/registry-smoke"
+            {
+              echo "CLANG=/usr/bin/clang-18"
+              echo "CLANGXX=/usr/bin/clang++-18"
+              echo "LD_LLD=/usr/bin/ld.lld-18"
+              echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
+            } >> "$GITHUB_ENV"
+          ) </dev/null >"$dir/log" 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
@@ -277,60 +426,30 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - run: npm ci --no-audit --no-fund
-      # Registered tests include Phase 5 / MachineEffects native-oracle proofs
-      # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
-      # Git-object prerequisites, so these jobs need a full checkout too.
-      - name: Install the frozen native proof toolchain
+      - name: Check native setup before running project scripts
+        id: native-tools
         timeout-minutes: 8
+        env:
+          NATIVE_DIR: ${{ steps.native-start.outputs.dir }}
         run: |
           set -euo pipefail
-          # Reuse the frozen LLVM 18 binaries when the runner already has them.
-          # Otherwise install only the exact packages, without recommends (no gate
-          # uses llvm-18-dev or the clang runtime). Every binary is then run and
-          # its version is checked before the job continues.
-          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18 /usr/bin/lldb-18)
-          cross_tools=(/usr/bin/aarch64-linux-gnu-gcc /usr/bin/qemu-aarch64 /usr/bin/qemu-riscv64)
-          frozen_present() {
-            local tool out
-            for tool in "${frozen_tools[@]}" "${cross_tools[@]}"; do
-              [[ -x "$tool" ]] || return 1
-            done
-            [[ -f /usr/aarch64-linux-gnu/include/stdio.h ]] || return 1
-            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
-            grep -Eq 'clang version 18[.]' <<<"$out"
-          }
-          if frozen_present; then
-            echo "Frozen LLVM 18 toolchain already present; skipping apt."
-          else
-            # #10139: a stalled index refresh exhausted all eight minutes on
-            # shard 3. Bound each attempt and leave time for the actual install.
-            refresh_indexes() {
-              sudo timeout --kill-after=10s 120s apt-get -o Acquire::Retries=1 \
-                -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
-            }
-            refresh_indexes || refresh_indexes
-            # REG-CI-TOOL-TIMEOUTS: apt install fetches packages separately
-            # from the index refresh (tests/ci-development-mode.mjs).
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-              install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          fi
-          for tool in "${frozen_tools[@]}"; do
-            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
-            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
-            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          cd "${NATIVE_DIR:?}"
+          started=$(cat started)
+          deadline=$((started + 480))
+          while [[ ! -f status ]]; do
+            if (( $(date +%s) >= deadline )); then
+              cat log
+              echo "::error::Native setup did not finish in eight minutes"
+              exit 1
+            fi
+            sleep 0.5
           done
-          for tool in "${cross_tools[@]}"; do
-            "$tool" --version
-          done
-          echo 'int main(void) { return 0; }' | aarch64-linux-gnu-gcc -x c - -o "$RUNNER_TEMP/registry-smoke"
-          qemu-aarch64 -L /usr/aarch64-linux-gnu "$RUNNER_TEMP/registry-smoke"
-          {
-            echo "CLANG=/usr/bin/clang-18"
-            echo "CLANGXX=/usr/bin/clang++-18"
-            echo "LD_LLD=/usr/bin/ld.lld-18"
-            echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
-          } >> "$GITHUB_ENV"
+          cat log
+          status=$(cat status)
+          if [[ "$status" != 0 ]]; then exit "$status"; fi
+          cat env >> "$GITHUB_ENV"
+          cat output >> "$GITHUB_OUTPUT"
+      - run: npm ci --no-audit --no-fund
       # A7 attests the Git tree itself. The ordinary registry checkout receives
       # generated artifacts and cannot provide that clean-source identity.
       - name: Prepare clean source for the A7 proof
@@ -355,6 +474,7 @@ jobs:
             echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
           fi
       - name: Reuse the invariant suite browser cache (read only)
+        id: browser-cache
         if: steps.browsers.outputs.needed == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -362,7 +482,42 @@ jobs:
           key: playwright-${{ runner.os }}-${{ steps.browsers.outputs.os }}-${{ hashFiles('package-lock.json') }}
       - name: Provision browsers only on the x86 closure shard
         if: steps.browsers.outputs.needed == 'true'
-        run: npx --no-install playwright install --with-deps chromium webkit
+        # REG-CI-BROWSER-PROBE: require usable browsers, not just cached files.
+        env:
+          UBUNTU_SOURCE: ${{ steps.native-tools.outputs.source }}
+          BROWSER_CACHE_HIT: ${{ steps.browser-cache.outputs.cache-hit }}
+        run: |
+          probe_browsers() {
+            node --input-type=module <<'NODE'
+          import { chromium, webkit } from 'playwright';
+          for (const browserType of [chromium, webkit]) {
+            const browser = await browserType.launch({ headless: true, timeout: 10000 });
+            try {
+              const page = await browser.newPage();
+              await page.evaluate(() => {
+                if (!globalThis.Worker || !globalThis.WebAssembly) throw new Error('Worker or WASM unavailable');
+              });
+            } finally {
+              await browser.close();
+            }
+          }
+          NODE
+          }
+          # #10281: WebKit 2413 missed libevent on Ubuntu 24.04. The native
+          # step provides its refreshed source. Skip the quick repair if
+          # it did not need apt and the image's indexes may be stale.
+          if ! probe_browsers; then
+            if [[ "$BROWSER_CACHE_HIT" != true || -z "$UBUNTU_SOURCE" ]] ||
+               ! sudo timeout 90s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+                 -o "Dir::Etc::sourcelist=$UBUNTU_SOURCE" -o Dir::Etc::sourceparts=- \
+                 install -y -qq --no-install-recommends --no-upgrade libevent-2.1-7t64 libavif16 libgles2 \
+                 libgstreamer-gl1.0-0 libgstreamer-plugins-bad1.0-0 libgtk-4-1 libharfbuzz-icu0 libhyphen0 \
+                 libmanette-0.2-0 libopus0 libsecret-1-0 libwayland-server0 libx264-164 \
+                 glib-networking gstreamer1.0-plugins-base ||
+               ! probe_browsers; then
+              npx --no-install playwright install --with-deps chromium webkit
+            fi
+          fi
       # Runtime secrets and private build metadata must stay on the runner.
       # Build only where needed, using the same LPT selection as the registry.
       - name: Build userscript prerequisites for this shard
@@ -386,6 +541,8 @@ jobs:
           fi
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
         env:
+          # REG-CI-NODE-CACHE: bytecode only, private to this runner.
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/registry-bytecode
           HEX_X86_CLOSURE_PROOF: .cache/registry/x86-closure-proof.json
           HEX_X86_CLOSURE_TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
@@ -408,10 +565,10 @@ jobs:
   # cross-binary-accuracy.yml on.push.paths (scripts/accuracy-trigger-paths.mjs).
   cross-binary-dispatch:
     name: cross-binary accuracy dispatch
-    needs: fast
-    # Evaluate even when a superseded metadata-lane `fast` job is cancelled so
+    needs: [fast, metadata]
+    # Evaluate even when a superseded metadata job is cancelled so
     # metadata bursts record `skipped` instead of poisoning admission with `cancelled`.
-    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    if: ${{ always() && needs.fast.result == 'success' && needs.metadata.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && needs.fast.outputs.accuracy != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
