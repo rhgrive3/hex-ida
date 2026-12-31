@@ -36,6 +36,14 @@ export function openProjectHistory(app, t) {
     if (error.code === 'HEX_UNDO_CONFLICT') return t('競合したため、編集履歴は変更していません。','An edit conflicted. The history jump was rolled back.');
     if (error.code === 'HEX_HISTORY_PARTIAL') return t('復旧できない編集があります。現在の状態を確認してください。','Could not fully recover the previous edits. Inspect the current state.');
     if (error.code === 'HEX_SNAPSHOT_PINNED') return t('型を固定している間は保存世代を保存・復元できません。現在の編集は変更していません。','Cannot save or restore a snapshot while a type is pinned. Your current edits have not changed.');
+    // REG-SNAPSHOT-RECOVERY-FEEDBACK: readVersion rejects before import on
+    // missing or damaged storage. Explain recovery without suggesting deletion.
+    if (error.code === 'HEX_VERSION_MISSING')
+      return t('この保存世代は見つかりません。画面を開き直して一覧を更新してください。','This snapshot is no longer available. Reopen this panel to refresh the list.');
+    if (error.code === 'HEX_VERSION_INCOMPLETE')
+      return t('保存世代のデータが不完全または破損しているため、復元できませんでした。現在の編集は変更していません。別の保存世代または .hexproj のバックアップを使ってください。','This snapshot is incomplete or damaged and could not be restored. Your current edits have not changed. Use another snapshot or a .hexproj backup.');
+    if (error.code === 'HEX_VERSION_REPAIR_MARK_FAILED')
+      return t('保存世代のデータの破損を確認しましたが、保存領域にその情報を記録できませんでした。現在の編集は変更していません。ブラウザの保存領域を確認して再試行するか、別の保存世代または .hexproj のバックアップを使ってください。','The snapshot is damaged, but browser storage could not record the damage. Your current edits have not changed. Check browser storage and retry, or use another snapshot or a .hexproj backup.');
     if (error.code === 'HEX_VERSION_FULL') return t('保存上限です。不要な世代を削除して再試行してください。','Snapshot limit reached. Delete an older snapshot and try again.');
     if (error.code === 'HEX_PROJECT_TOO_LARGE') return t('プロジェクトが16 MiBを超えています。','The project exceeds 16 MiB.');
     if (error.name === 'QuotaExceededError' || error.code === 'QUOTA_EXCEEDED') return t('ブラウザの空き容量が不足しています。','The browser has insufficient free storage.');
@@ -53,7 +61,7 @@ export function openProjectHistory(app, t) {
     for (const control of body.querySelectorAll('button')) control.disabled = busy || !!confirmation;
     save.disabled = busy || !!confirmation || !ready;
   };
-  const run = async (fn, expected = revision) => {
+  const run = async (fn, expected = revision, onError = /** @type {((error: any) => void) | null} */ (null)) => {
     if (busy) {
       status.textContent = t('処理中です。完了してから再試行してください。','Operation in progress. Try again when it finishes.');
       return;
@@ -61,7 +69,7 @@ export function openProjectHistory(app, t) {
     const guard = guardAt(expected);
     busy = true; body.setAttribute('aria-busy','true'); syncActions();
     try { guard(); await fn(guard); }
-    catch (e) { status.textContent = problem(e); }
+    catch (e) { status.textContent = problem(e); onError?.(e); }
     finally { busy = false; body.removeAttribute('aria-busy'); syncActions(); }
   };
   const confirm = (title, message, fn) => {
@@ -147,8 +155,21 @@ export function openProjectHistory(app, t) {
     edits.append(picker,apply);
   };
   drawEdits(); body.append(edits,status);
+  // REG-SNAPSHOT-LOAD-RETRY: a transient opening/listing failure must not
+  // strand a name typed while loading. Retry in the same sheet, with the
+  // current visibility epoch and the normal operation lock.
+  const retry = button(t('保存世代の再読み込み','Retry loading snapshots'),'chip',() => loadSnapshots());
+  const loadSnapshots = (expected = revision) => run(async guard => {
+    db = await ws.idb.open(); guard();
+    const rows = await listVersions(db,ctx.owner,guard); guard();
+    drawVersions(rows); ready = true;
+    retry.remove(); status.textContent = '';
+  }, expected, error => {
+    if (error?.code === 'HEX_WORKSPACE_STALE') retry.remove();
+    else list.append(retry);
+  });
   if (!ws.idb?.open || app._isEphemeralMode?.() || !globalThis.crypto?.subtle || !globalThis.crypto?.randomUUID) {
     list.append(el('p','muted',t('このモードでは保存世代を利用できません。','Snapshots are unavailable in this mode.')));
-  } else void run(async guard => { db=await ws.idb.open(); guard(); const rows=await listVersions(db,ctx.owner,guard); guard(); drawVersions(rows); ready=true; }, null);
+  } else void loadSnapshots(null);
   return s;
 }

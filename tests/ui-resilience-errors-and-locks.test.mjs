@@ -669,3 +669,193 @@ test('pending recovery on a later edit is coalesced and fenced by file and slice
   assert.equal(app._pendingDeltaRecovery,null);
   assert.equal(app._deltaSaveTimer,null);
 });
+
+function mockHistoryDom() {
+  const prevDoc=globalThis.document, prevRaf=globalThis.requestAnimationFrame;
+  class HistoryNode {
+    constructor(tag) {
+      this.tag=tag; this.childNodes=[]; this.parent=null; this.classList=makeClassList();
+      this.attributes=new Map(); this.listeners=new Map(); this.dataset={}; this.style={};
+      this.value=''; this.disabled=false; this._text='';
+    }
+    get isConnected() { return this===overlay || !!this.parent?.isConnected; }
+    get textContent() { return this._text+this.childNodes.map(n=>n.textContent).join(''); }
+    set textContent(value) { this.replaceChildren(); this._text=String(value); }
+    append(...nodes) {
+      for(const node of nodes){node.remove();node.parent=this;this.childNodes.push(node);}
+    }
+    replaceChildren(...nodes) {
+      for(const node of [...this.childNodes])node.remove();
+      this._text='';this.append(...nodes);
+    }
+    remove() {
+      if(!this.parent)return;
+      this.parent.childNodes=this.parent.childNodes.filter(n=>n!==this);
+      this.parent=null;
+    }
+    setAttribute(k,v){this.attributes.set(k,v);}
+    removeAttribute(k){this.attributes.delete(k);}
+    getAttribute(k){return this.attributes.get(k)??null;}
+    addEventListener(k,fn){this.listeners.set(k,fn);}
+    focus(){}
+    click(){if(!this.disabled)this.listeners.get('click')?.();}
+    querySelectorAll(tag){
+      const match=node=>tag.startsWith('.')?(node.className||'').split(' ').includes(tag.slice(1)):node.tag===tag;
+      return this.childNodes.flatMap(node=>[...(match(node)?[node]:[]),...node.querySelectorAll(tag)]);
+    }
+    querySelector(tag){return this.querySelectorAll(tag)[0]??null;}
+  }
+  const overlay=new HistoryNode('div');
+  globalThis.document={activeElement:null,documentElement:new HistoryNode('html'),
+    createElement:tag=>new HistoryNode(tag),createElementNS:(_ns,tag)=>new HistoryNode(tag),
+    getElementById:id=>id==='overlays'?overlay:null,addEventListener(){},removeEventListener(){}};
+  globalThis.requestAnimationFrame=()=>1;
+  return {overlay,settle:()=>new Promise(resolve=>setImmediate(resolve)),restore:()=>{
+    globalThis.document=prevDoc;
+    globalThis.requestAnimationFrame=prevRaf;
+  }};
+}
+
+// REG-SNAPSHOT-LOAD-RETRY: use the real history sheet with a synthetic
+// workspace. No binary is loaded; the deferred IDB open/list is the only fake
+// storage boundary. This lock regression also runs without Playwright.
+test('runtime: failed initial snapshot load can be retried without losing the draft', async () => {
+  const {openProjectHistory}=await import('../js/ui/project-history.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const {settle,restore}=mockHistoryDom();
+  try {
+    for(const failure of ['open','list','stale']){
+      let attempts=0, transactions=0, current=true, first, releaseRetry;
+      const cause=new Error('temporary connection problem');
+      const db={transaction(){
+        transactions++;
+        if(failure==='list'&&transactions===1)throw cause;
+        const tx={objectStore(){return {get(){
+          const req={};
+          queueMicrotask(()=>{req.result={versions:[]};req.onsuccess();tx.oncomplete();});
+          return req;
+        }};}};
+        return tx;
+      }};
+      const workspace={
+        historyBinding:()=>({owner:'synthetic',guard:()=>{
+          if(!current)throw Object.assign(new Error('stale owner'),{code:'HEX_WORKSPACE_STALE'});
+        }}),
+        idb:{open(){
+          attempts++;
+          if(attempts===1)return new Promise((resolve,reject)=>{first=()=>failure==='list'?resolve(db):reject(cause);});
+          return new Promise(resolve=>{releaseRetry=()=>resolve(db);});
+        }},
+      };
+      try {
+        const sheet=openProjectHistory({workspace},(_ja,en)=>en), body=sheet.body;
+        const button=label=>body.querySelectorAll('button').find(b=>b.textContent===label);
+        const name=body.querySelector('input'), save=button('Save current state');
+        const status=body.querySelectorAll('p').find(n=>n.getAttribute('role')==='status');
+        name.value='draft while waiting';name.listeners.get('input')();
+        assert.equal(save.disabled,true);
+        first();await settle();
+        assert.equal(status.textContent,'Operation failed: temporary connection problem');
+        assert.equal(save.disabled,true);
+        assert.equal(name.value,'draft while waiting');
+        const retry=button('Retry loading snapshots');
+        assert.ok(retry,`missing Retry after ${failure} failure`);
+        assert.equal(retry.disabled,false);
+        if(failure==='stale'){
+          current=false;retry.click();await settle();
+          assert.match(status.textContent,/file or history changed/i);
+          assert.equal(button('Retry loading snapshots'),undefined);
+          assert.equal(save.disabled,true);
+          assert.equal(attempts,1);
+          assert.equal(name.value,'draft while waiting');
+          continue;
+        }
+        retry.click();
+        assert.equal(retry.disabled,true);
+        assert.equal(save.disabled,true);
+        retry.click();
+        assert.equal(attempts,2,'disabled retry must not start another operation');
+        releaseRetry();await settle();
+        assert.equal(button('Retry loading snapshots'),undefined);
+        assert.equal(status.textContent,'');
+        assert.equal(save.disabled,false);
+        assert.equal(name.value,'draft while waiting');
+        assert.match(body.textContent,/No snapshots yet\./);
+      } finally {closeAllSheets();}
+    }
+  } finally {restore();}
+});
+
+// REG-SNAPSHOT-RECOVERY-FEEDBACK: exercise the actual confirmation and
+// named-version read/verify path. Only the browser storage boundary is fake.
+test('runtime: named snapshot recovery errors are localized and preserve edits', async () => {
+  const {openProjectHistory}=await import('../js/ui/project-history.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const {packVersion,readVersion}=await import('../js/project/named-versions.js');
+  const owner='synthetic-notes',key=(kind,id='')=>JSON.stringify(['hex.named-versions.v1',owner,kind,id]);
+  const text=note=>JSON.stringify({format:'hexproj',binary:{hash:owner,embedded:false},user:{comments:[note]}});
+  const bad=await packVersion(text('snapshot note')), good=await packVersion(text('backup note'));
+  const snapshot={id:'target',name:'Target',at:1,refs:bad.refs,manifestDigest:bad.manifestDigest};
+  const backup={id:'backup',name:'Backup',at:2,refs:good.refs,manifestDigest:good.manifestDigest};
+  const [damagedHash]=[...bad.unique].find(([,v])=>v==='["snapshot note"]');
+  const cases=[
+    ['missing','この保存世代は見つかりません。画面を開き直して一覧を更新してください。','This snapshot is no longer available. Reopen this panel to refresh the list.'],
+    ['incomplete','保存世代のデータが不完全または破損しているため、復元できませんでした。現在の編集は変更していません。別の保存世代または .hexproj のバックアップを使ってください。','This snapshot is incomplete or damaged and could not be restored. Your current edits have not changed. Use another snapshot or a .hexproj backup.'],
+    ['mark','保存世代のデータの破損を確認しましたが、保存領域にその情報を記録できませんでした。現在の編集は変更していません。ブラウザの保存領域を確認して再試行するか、別の保存世代または .hexproj のバックアップを使ってください。','The snapshot is damaged, but browser storage could not record the damage. Your current edits have not changed. Check browser storage and retry, or use another snapshot or a .hexproj backup.'],
+  ];
+  cases.push(['corrupt',...cases[1].slice(1)]);
+  const observed=[];
+  const {overlay,settle,restore}=mockHistoryDom();
+  try {
+    for(const locale of ['ja','en']) for(const [failure,ja,en] of cases){
+      const records=new Map([[key('manifest'),{versions:[snapshot,backup]}]]);
+      for(const [hash,payload] of [...bad.unique,...good.unique])records.set(key('part',hash),{payload});
+      let writes=0,imports=0,flushes=0,live='unsaved note';
+      const db={transaction(_store,mode){
+        if(mode==='readwrite'&&failure==='mark')throw new Error('storage unavailable');
+        const tx={abort(){aborted=true;queueMicrotask(()=>tx.onabort());},objectStore(){return store;}};
+        let pending=0,aborted=false;
+        const queue=fn=>{
+          pending++;
+          queueMicrotask(()=>{
+            if(!aborted)fn();
+            if(--pending===0&&!aborted)tx.oncomplete();
+          });
+        };
+        const store={get(id){const req={};queue(()=>{req.result=structuredClone(records.get(id));req.onsuccess();});return req;},
+          put(record){queue(()=>{writes++;records.set(record.projectKey,structuredClone(record));});}};
+        return tx;
+      }};
+      const app={workspace:{historyBinding:()=>({owner,guard(){}}),idb:{open:async()=>db},
+        flushAutosave:async()=>{flushes++;return true;}},
+        importProjectFile:async raw=>{imports++;live=JSON.parse(raw).user.comments[0];}};
+      try {
+        const sheet=openProjectHistory(app,(j,e)=>locale==='ja'?j:e),body=sheet.body;
+        const status=body.querySelectorAll('p').find(n=>n.getAttribute('role')==='status');
+        const input=body.querySelector('input');
+        await settle();
+        input.value='next snapshot';
+        const restoreLabel=locale==='ja'?'復元':'Restore';
+        const restoreButton=body.querySelectorAll('button').find(b=>b.textContent===restoreLabel);
+        assert.ok(restoreButton);
+        // Simulate an external removal or corrupted stored part after listing.
+        if(failure==='missing')records.set(key('manifest'),{versions:[backup]});
+        else if(failure==='corrupt')records.set(key('part',damagedHash),{payload:'["tampered note"]'});
+        else records.delete(key('part',damagedHash));
+        restoreButton.click();
+        const dialog=overlay.querySelectorAll('div').find(n=>n.getAttribute('role')==='alertdialog');
+        assert.ok(dialog);
+        dialog.querySelectorAll('button').at(-1).click();
+        for(let i=0;i<500&&body.getAttribute('aria-busy')!==null;i++)await new Promise(r=>setTimeout(r,1));
+        assert.equal(body.getAttribute('aria-busy'),null,'snapshot verification must finish');
+        observed.push({locale,failure,message:status.textContent,expected:locale==='ja'?ja:en});
+        assert.deepEqual([imports,flushes,live,input.value],[0,0,'unsaved note','next snapshot']);
+        assert.equal(restoreButton.disabled,false);
+        assert.equal(writes,['incomplete','corrupt'].includes(failure)?1:0,'only the existing damage marker may be written');
+        assert.deepEqual(records.get(key('manifest')).versions,failure==='missing'?[backup]:[snapshot,backup]);
+        assert.equal(await readVersion(db,owner,'backup',()=>{}),text('backup note'),'healthy saved data remains readable');
+      } finally{closeAllSheets();}
+    }
+    assert.deepEqual(observed,observed.map(row=>({...row,message:row.expected})));
+  } finally{restore();}
+});
