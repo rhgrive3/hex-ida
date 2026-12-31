@@ -97,6 +97,18 @@ const FIXTURE = path.join(ROOT, 'tests/fixtures/cxx-dwarf-holdout/holdout.stripp
         window.__hexUi = { router:{ navigate() {} } };
         const host = document.querySelector('.ui-explorer-content');
         const mode = new URLSearchParams(location.search).get('mode');
+        let generation = 0;
+        window.__app.analysisQueries = {
+          snapshot:async () => ++generation,
+          functions:async (snapshot, query) => {
+            if (mode === 'lookup-error') throw new Error('lookup failed');
+            if (mode === 'retry' && snapshot === 1) {
+              throw Object.assign(new Error('stale'), { code:'ANALYSIS_SNAPSHOT_STALE' });
+            }
+            if (query.text !== 'late') throw new Error('wrong query');
+            return mode === 'retry' ? { value:[{}, {}], page:{ total:null } } : { page:{ total:1500 } };
+          },
+        };
         document.querySelector('.ui-search-field').oninput = event => {
           const q = event.target.value;
           if (!q || mode === 'stale') return;
@@ -116,18 +128,14 @@ const FIXTURE = path.join(ROOT, 'tests/fixtures/cxx-dwarf-holdout/holdout.stripp
           });
         };
       </script>` }));
-    await page.route('**/product-surface.js', route => route.fulfill({
-      contentType:'application/javascript',
-      body:`export const createProductSurfaceQueries = () => ({
-        snapshot:async () => ({}), functions:async () => ({ page:{ total:1500 } }),
-      });`,
-    }));
     const search = mode => runFunctionsSearch({
       page, baseUrl:'http://hex.test/index.html?mode=' + mode, binaryPath:FIXTURE,
       seed:123, durationMs:100, timeoutMs:mode === 'stale' ? 1000 : 5000,
     });
     await assert.rejects(search('stale'), /waitForFunction.*Timeout 1000ms/);
     await assert.rejects(search('error'), /fixture failed/);
+    await assert.rejects(search('lookup-error'), /lookup failed/);
+    assert.equal((await search('retry')).lateSearch.hits, 2);
     const { earlySearch, lateSearch } = await search('indexing');
     assert.deepEqual([earlySearch.uiState, earlySearch.hits, earlySearch.total, earlySearch.complete],
       ['analyzing', 0, null, false]);
@@ -178,6 +186,7 @@ try {
   for (const k of ['query', 'hits', 'ms']) assert.ok(k in fnSearch.lateSearch);
   assert.equal(fnSearch.earlySearch.hits, fnSearch.earlySearch.domHits);
   for (const result of [fnSearch.earlySearch, fnSearch.lateSearch]) {
+    assert.equal(result.hitQueryError, undefined);
     assert.ok(result.query && result.rangeText);
     assert.ok(Number.isSafeInteger(result.hits) && result.hits >= 0);
     assert.ok(Number.isSafeInteger(result.domHits) && result.domHits >= 0);

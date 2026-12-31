@@ -235,21 +235,25 @@ export async function runFunctionsSearch({ page, baseUrl, binaryPath, seed, dura
   // Preserve the historical late hit count, which may include libraries
   // hidden in the UI. Keep this separate lookup outside the UI timing.
   if (lateSearch.uiState !== 'zero-hits') {
-    const counts = await page.evaluate(async ({ query, domHits }) => {
+    lateSearch.hits = await page.evaluate(async ({ query, domHits }) => {
+      // REG-PROBE-FUNCTION-STATE: product-surface exposes strings, not
+      // functions. A failed count must fail the scenario, not look like
+      // a successful count of the virtualized DOM rows.
+      const queries = window.__app.analysisQueries;
+      const lookup = async () => queries.functions(await queries.snapshot(), { text:query }, { offset:0, limit:200 });
+      let res;
       try {
-        const { createProductSurfaceQueries } = await import('/js/analysis/query/product-surface.js');
-        const queries = createProductSurfaceQueries(window.__app);
-        if (queries) {
-          const res = await queries.functions(await queries.snapshot(), { text:query }, { offset:0, limit:200 });
-          if (typeof res?.page?.total === 'number') return { hits:res.page.total };
-          if (Array.isArray(res?.value)) return { hits:Math.max(domHits, res.value.length) };
-        }
-        return { hits:domHits };
+        res = await lookup();
       } catch (error) {
-        return { hits:domHits, hitQueryError:String(error?.message || error) };
+        // Discovery can advance the snapshot once during the first lookup.
+        if (error?.code !== 'ANALYSIS_SNAPSHOT_STALE' && error?.code !== 'analysis-snapshot-stale'
+            && error?.name !== 'AnalysisSnapshotStaleError') throw error;
+        res = await lookup();
       }
+      if (Number.isSafeInteger(res?.page?.total) && res.page.total >= 0) return res.page.total;
+      if (Array.isArray(res?.value)) return Math.max(domHits, res.value.length);
+      throw new Error('Missing function query result');
     }, lateSearch);
-    Object.assign(lateSearch, counts);
   }
   return { earlySearch, lateSearch };
 }
