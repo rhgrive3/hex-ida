@@ -1176,3 +1176,12 @@ test('pr-full requires wasm-opt for the local build and always checks LLVM', () 
   assert.ok(action.includes('if frozen_present && { [[ "$NEEDS_BUILD" == false ]] || command -v wasm-opt >/dev/null; }; then'));
   assert.match(action, /install .*binaryen[\s\S]+?for tool in "\$\{frozen_tools\[@\]\}"/);
 });
+
+// REG-CI-CORE-BYTECODE (#10281): 95 core files import overlapping modules.
+// Keep this local to the source step, outside credentialed WO-2 commands.
+test('the core suite reuses only private Node bytecode across processes', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const step = gate.split('- name: Core identity and evidence contracts')[1].split('- name:')[0];
+  assert.match(step, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/core-bytecode\s+run: npm run core:test/);
+  assert.equal(gate.split('core-bytecode').length, 2);
+});

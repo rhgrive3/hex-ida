@@ -180,24 +180,41 @@ export function entryWeight(entry, timings) {
  * (ties by lowest shard index). Returns the 0-based shard of every entry.
  */
 export function lptAssign(entries, total, timings) {
-  const order = entries.map((entry, i) => ({ i, path: entry.path, weight: entryWeight(entry, timings) }));
+  // REG-CI-SETUP-WEIGHT (#10281, ci-sharding-optimization): the runner
+  // spends 8+19 s restoring/provisioning browsers and 21 s on a private
+  // build before its parallel pool starts. Keep setup out of test budgets.
+  const order = [];
+  let userscript;
+  entries.forEach((entry, i) => {
+    const item = { i, path: entry.path, weight: entryWeight(entry, timings) };
+    if (entry.lane === 'pr-fast' && !entry.suiteHost) {
+      if (entry.path === 'tests/machine-effects/x86-long64-closure-matrix.test.mjs') {
+        item.weight += 27000 * SERIAL_WEIGHT_FACTOR;
+      }
+      // REG-CI-USERSCRIPT-AFFINITY (#10278): schedule all serial readers
+      // together, retaining every weight and paying for just one build.
+      if (entry.serial && entry.needs?.includes('userscript-build')) {
+        if (userscript) {
+          userscript.weight += item.weight;
+          userscript.readers.push(i);
+          return;
+        }
+        userscript = item;
+        userscript.readers = [];
+        userscript.weight += 21000 * SERIAL_WEIGHT_FACTOR;
+      }
+    }
+    order.push(item);
+  });
   order.sort((a, b) => (b.weight - a.weight) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) || (a.i - b.i));
   const loads = new Array(total).fill(0);
   const assigned = new Array(entries.length);
-  let userscriptShard;
   for (const item of order) {
     let best = 0;
     for (let s = 1; s < total; s += 1) if (loads[s] < loads[best]) best = s;
-    // REG-CI-USERSCRIPT-AFFINITY (#10278, ci-sharding-optimization):
-    // keep the two serial readers on the first reader's runner. Charge
-    // each its full weight. Never transfer private build data between jobs.
-    const entry = entries[item.i];
-    if (entry.lane === 'pr-fast' && entry.serial && entry.needs?.includes('userscript-build')) {
-      userscriptShard ??= best;
-      best = userscriptShard;
-    }
     loads[best] += item.weight;
     assigned[item.i] = best;
+    if (item.readers) for (const i of item.readers) assigned[i] = best;
   }
   return assigned;
 }

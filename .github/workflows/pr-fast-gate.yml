@@ -67,6 +67,8 @@ jobs:
         run: npm run codefuse:functionality:test
       - name: Core identity and evidence contracts
         if: env.FAST_METADATA != 'true'
+        env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/core-bytecode
         run: npm run core:test
       - name: Check offline release receipts
         if: env.FAST_METADATA != 'true'
@@ -98,7 +100,6 @@ jobs:
           node tools/validation/test-registry-check.mjs
           node tools/validation/runtime-size-gate.mjs
           if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
-          node --test tests/validation/runtime-size-gate.test.mjs
           node tools/validation/assert-strength.mjs --base "$PR_BASE_SHA"
           node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
           node tools/validation/prove-wo2-gates-fail-closed.mjs
@@ -117,6 +118,12 @@ jobs:
           # REG-FACTS-PR (tests/validation/wo1-quality-gates.test.mjs): a source
           # PR removing facts.json must fail the live docs check as well.
           node tools/docs/gen-facts.mjs --check
+      # REG-CI-WO2-SELFTESTS (#10281): the CLI gates above inspect the
+      # live event. Their own test fixtures need neither the token nor edits.
+      - name: WO-2 unit contracts
+        if: env.FAST_METADATA != 'true'
+        run: |
+          node --test tests/validation/runtime-size-gate.test.mjs
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
 
   # Source PRs may not commit generated outputs. Build once at the exact head

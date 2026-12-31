@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { entryWeight, loadRegistries, loadTimings, selectEntries } from '../../tools/validation/run-registry.mjs';
+import { entryWeight, lptAssign, loadRegistries, loadTimings, selectEntries } from '../../tools/validation/run-registry.mjs';
 
 const identity = (e) => `${e.registry}::${e.owner}::${e.lane}::${e.runner}::${e.path}`;
 
@@ -77,4 +77,22 @@ test('all serial userscript readers share a single pr-fast build', () => {
       assert.equal(readers.flat().filter(e => e.path === path).length, 1);
     }
   }
+});
+
+// REG-CI-SETUP-WEIGHT (#10281): browser setup (27 s) and a private
+// userscript build (21 s) occupy all four registry slots before tests start.
+test('LPT charges browser setup and a single private build before filling shards', () => {
+  const entries = [
+    {path:'tests/machine-effects/x86-long64-closure-matrix.test.mjs'},
+    ...['a','b'].map(path => ({path, serial:true, needs:['userscript-build']})),
+    ...Array.from({length:120}, (_, i) => ({path:'task-'+i})),
+  ].map(e => ({lane:'pr-fast', ...e}));
+  const table = {durations:new Map(), fallbackMs:2000};
+  const assigned = lptAssign(entries, 3, table);
+  assert.equal(assigned[1], assigned[2]);
+  const loads = [0,0,0];
+  assigned.forEach((shard, i) => { loads[shard] += entryWeight(entries[i],table) / 4; });
+  loads[assigned[0]] += 27000;
+  loads[assigned[1]] += 21000;
+  assert.ok(Math.max(...loads) - Math.min(...loads) <= 500, loads.join(', '));
 });

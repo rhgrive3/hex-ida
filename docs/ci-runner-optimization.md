@@ -115,9 +115,30 @@ rebuild vary, so one observation cannot establish a sustained improvement.
 - In #10281 a bot body edit started another 142-second fast job while
   the source job was running. Label and edit events now publish a separate
   `PR metadata` verdict. They retain checkout, SHA verification, installation
-  and all WO-2 checks. Only code events and ready-for-review still perform
-  the nine preceding source checks. A metadata success cannot replace the
+  and all live WO-2 commands. Code and ready-for-review events also run
+  the source checks and five WO-2 unit suites without the PR token. A metadata success cannot replace the
   required `fast` verdict. Either failure blocks final-head admission.
 - The first pr-full job on #10281 spent 34 seconds provisioning Binaryen
   without building WASM. Only the local build requires it. Keep the frozen
   LLVM checks on every path, and treat untracked native inputs as a cache miss.
+
+### Follow-up measurements on #10281
+
+The first two revisions used 2,188 and 1,972 runner-seconds including
+metadata. The second still spent 1,380 seconds inside the three pr-fast
+registry commands. The following changes address work within those jobs
+and the repeated event checks. Their effects must be measured on the new SHA.
+
+- Keep one frozen compiler inventory in each of the two regression processes
+  that previously launched version probes for every case. Retain every actual
+  compile, execution, diagnostics check and sanitizer flag probe.
+- Use a separate temporary Node bytecode directory for the 95 core files.
+  The core command, registry and individual test processes remain independent.
+- Refresh slow pr-fast rows using the largest positive observation from
+  runs 52819662632, 52820230466, 52827615711, 52834934497 and 52869377432
+  via buildTimingTable. Update a row only if it or a sample reached 10 s.
+  Account for the 27 s browser preparation and 21 s userscript build in
+  scheduling only, each at the cost of four occupied workers. Group the
+  serial readers before ranking so one private build is charged exactly once.
+  A balanced assignment can reduce elapsed time but does not establish any
+  reduction in total work.

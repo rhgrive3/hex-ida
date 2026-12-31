@@ -1080,3 +1080,26 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
     assert.equal(evaluate({checkRuns, workflowLineages:lineages}).state, expected);
   }
 });
+
+// REG-CI-WO2-SELFTESTS (#10281): edits recheck the current PR data.
+// Launching the same five test files again does not validate the new data.
+test('metadata retains live WO-2 commands while source events own its unit suites', () => {
+  const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const steps = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0].split('      - name: ');
+  const gates = steps.find(s => s.startsWith('WO-2 quality gates'));
+  const suites = steps.find(s => s.startsWith('WO-2 unit contracts'));
+  assert.ok(suites);
+  assert.match(suites, /if: env\.FAST_METADATA != 'true'/);
+  assert.doesNotMatch(suites, /GH_TOKEN|PR_BODY/);
+  for (const suite of ['runtime-size-gate','wo2-gates','gen-facts','wo1-quality-gates','wo1-q-corpus-and-measure']) {
+    const path = 'tests/validation/' + suite + '.test.mjs';
+    assert.equal(suites.split(path).length, 2);
+    assert.ok(!gates.split('\n').some(line => line.trimStart().startsWith('node --test ') && line.includes(path)));
+  }
+  assert.doesNotMatch(gates, /FAST_METADATA/);
+  for (const name of ['phase-order','test-registry-check','runtime-size-gate','generated-output-policy',
+    'assert-strength','prove-wo2-gates-fail-closed','ledger-evidence','silent-catch-owners','golden-rebaseline-gate']) {
+    assert.ok(gates.includes('node tools/validation/' + name + '.mjs'), name);
+  }
+  assert.ok(gates.includes('node tools/docs/gen-facts.mjs --check'));
+});

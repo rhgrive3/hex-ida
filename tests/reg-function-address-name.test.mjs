@@ -66,7 +66,11 @@ const symbolsFor = (map) => (a) => map[BigInt(a)] ?? null;
 const RET_ADDR = (lo) => ['adrp x0, 0x210000', `add x0, x0, #${lo}`, 'ret'];
 const ATEXIT_OF = (lo) => ['adrp x0, 0x210000', `add x0, x0, #${lo}`, 'bl 0x210600', 'ret'];
 
+// REG-CI-CC-PROBES (#10281): reuse discovery only. Each source, flag
+// combination and executable still goes through the original checks.
+let compilerInventory;
 function compilers() {
+  if (compilerInventory) return compilerInventory;
   const found = [];
   const seen = new Set();
   for (const bin of [process.env.CLANG, 'clang-18', 'clang', 'gcc'].filter(Boolean)) {
@@ -78,7 +82,8 @@ function compilers() {
     found.push(bin);
   }
   assert.ok(found.length > 0, 'a host C compiler (clang or gcc) is required');
-  return found;
+  compilerInventory = Object.freeze(found);
+  return compilerInventory;
 }
 
 const STRICT_FLAGS = ['-Werror=implicit-function-declaration', '-Werror=int-conversion', '-Werror=incompatible-pointer-types'];
@@ -528,4 +533,13 @@ test('REG-FUNCTION-ADDRESS-NAME: restored definition vs indirectly included head
   const alone = tuOf([strcasecmpDef, ['get_cmp', RET_ADDR('0x500'), 0x211000n]]);
   assert.equal(alone.completeness, 'complete', `${JSON.stringify(alone.unresolved)}\n${alone.source}`);
   assert.ok(!alone.unresolved.some((u) => u.kind === 'unresolved-function-definition'), JSON.stringify(alone.unresolved));
+});
+
+// REG-CI-CC-PROBES (#10281): the compiler set is fixed for this test
+// process. Rediscovery on every case repeated identical --version calls.
+test('compiler inventory is stable across independent compile cases', () => {
+  const inventory = compilers();
+  assert.ok(inventory.length > 0);
+  assert.strictEqual(compilers(), inventory);
+  assert.ok(Object.isFrozen(inventory));
 });
