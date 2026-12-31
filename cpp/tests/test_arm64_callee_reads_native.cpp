@@ -1894,6 +1894,110 @@ static void test_wave16_passthrough_x0_and_true_ret_use() {
   }
 }
 
+
+static void test_wave17_uniform_passthrough_self_call_and_clobber_guard() {
+  constexpr uint64_t kCaller = 0x100000ULL;
+  constexpr uint64_t kCtor = 0x100400ULL;
+  constexpr uint64_t kCtorD0 = 0x100800ULL;
+  auto bl_to = [](uint64_t pc, uint64_t target) -> uint32_t {
+    const int64_t delta = static_cast<int64_t>(target - pc) / 4;
+    return 0x94000000u | (static_cast<uint32_t>(delta) & 0x03FFFFFFu);
+  };
+
+  // 1. Mixed unused + used call sites to the same passthrough-X0 callee must
+  // emit a uniform uint64_t declaration with zero declaration conflict.
+  {
+    const uint32_t ctor_body[] = {
+        0xF9000001u,  // str x1, [x0]
+        0xD65F03C0u,  // ret (preserves X0 -> proven_gp_passthrough_x0)
+    };
+    const uint32_t caller_body[] = {
+        0xA9BF7BFDu,                          // stp x29, x30, [sp, #-16]!
+        0x910003FDu,                          // mov x29, sp
+        0xAA0003F3u,                          // mov x19, x0
+        bl_to(kCaller + 0x0Cu, kCtor),        // bl kCtor (X0 unused)
+        0xAA1303E0u,                          // mov x0, x19
+        0xD2800041u,                          // mov x1, #2
+        bl_to(kCaller + 0x18u, kCtor),        // bl kCtor (X0 used as return)
+        0xA8C17BFDu,                          // ldp x29, x30, [sp], #16
+        0xD65F03C0u,                          // ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p1 = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(ctor_body)));
+    CHECK(p1 != nullptr);
+    std::memcpy(p1, ctor_body, sizeof(ctor_body));
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kCtor), static_cast<uint32_t>(kCtor >> 32u), p1, 2u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    CHECK(hex_engine_decompile_arm64(caller_body, 9u, kCaller, "f_mix_pt", 8u, HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    const bool has_unknown = (hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u;
+    CHECK(!has_unknown);
+    uctx.reset();
+    hex_engine_callee_code_clear();
+  }
+
+  // 2. Passthrough-X0 callee that also writes D0 as scratch (e.g. C++ ctor
+  // initializing a double field) resolves cleanly when caller uses X0 and not D0.
+  {
+    const uint32_t ctor_d0_body[] = {
+        0x1E601000u,  // fmov d0, #2.0 (writes D0 -> proven_vec_ret == 64)
+        0xFD000000u,  // str d0, [x0] (preserves X0 -> proven_gp_passthrough_x0)
+        0xD65F03C0u,  // ret
+    };
+    const uint32_t caller_body[] = {
+        0xA9BF7BFDu,                          // stp x29, x30, [sp, #-16]!
+        0x910003FDu,                          // mov x29, sp
+        bl_to(kCaller + 0x08u, kCtorD0),      // bl kCtorD0
+        0xF900041Fu,                          // str xzr, [x0, #8] (uses X0, not D0)
+        0xA8C17BFDu,                          // ldp x29, x30, [sp], #16
+        0xD65F03C0u,                          // ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p2 = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(ctor_d0_body)));
+    CHECK(p2 != nullptr);
+    std::memcpy(p2, ctor_d0_body, sizeof(ctor_d0_body));
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kCtorD0), static_cast<uint32_t>(kCtorD0 >> 32u), p2, 3u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    CHECK(hex_engine_decompile_arm64(caller_body, 6u, kCaller, "f_ctor_d0", 9u, HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    const bool has_unknown = (hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u;
+    CHECK(!has_unknown);
+    uctx.reset();
+    hex_engine_callee_code_clear();
+  }
+
+  // 3. Direct self-recursive proven_gp_contract resolves without unknown call args.
+  {
+    const uint32_t self_body[] = {
+        0xB40000C0u,                          // cbz x0, +24 (ret)
+        0xA9BF7BFDu,                          // stp x29, x30, [sp, #-16]!
+        0x910003FDu,                          // mov x29, sp
+        0xD1000400u,                          // sub x0, x0, #1
+        bl_to(kCaller + 0x10u, kCaller),      // bl kCaller (self-recursive)
+        0xA8C17BFDu,                          // ldp x29, x30, [sp], #16
+        0xD65F03C0u,                          // ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p3 = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(self_body)));
+    CHECK(p3 != nullptr);
+    std::memcpy(p3, self_body, sizeof(self_body));
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kCaller), static_cast<uint32_t>(kCaller >> 32u), p3, 7u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    CHECK(hex_engine_decompile_arm64(self_body, 7u, kCaller, "f_self_rec", 10u, HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    const bool has_unknown = (hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u;
+    CHECK(!has_unknown);
+    uctx.reset();
+    hex_engine_callee_code_clear();
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1921,6 +2025,7 @@ int main() {
   test_wave14_soundness_and_fp_v0_passthrough();
   test_wave15_noreturn_ssa_and_x8_callee_saved();
   test_wave16_passthrough_x0_and_true_ret_use();
+  test_wave17_uniform_passthrough_self_call_and_clobber_guard();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
