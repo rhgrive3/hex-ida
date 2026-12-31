@@ -56,16 +56,25 @@ C++ のクラスが持つ子要素も数え、宣言件数と一致した型だ�
 
 | 子要素 | 数え方 | 指す先の条件 |
 | --- | --- | --- |
-| 基底クラス `LF_BCLASS`、`LF_BINTERFACE` | 1 | 構造体・クラス（前方宣言も可）。`LF_INTERFACE` のレコードは読まない |
+| 基底クラス `LF_BCLASS`、`LF_BINTERFACE` | 1 | 構造体・クラス（前方宣言も可）、`LF_INTERFACE` |
 | 仮想基底 `LF_VBCLASS`、`LF_IVBCLASS` | 1 | 構造体・クラスと、ポインター |
 | 仮想関数表 `LF_VFUNCTAB` | 1 | ポインター |
 | メソッド `LF_ONEMETHOD` | 1 | `LF_MFUNCTION` |
 | 多重定義 `LF_METHOD` | 多重定義の数 | 同じ件数の `LF_METHODLIST`。各項目はそれより前にある `LF_MFUNCTION` を指す |
 | 入れ子の型 `LF_NESTTYPE`、`LF_NESTTYPEEX` | 1 | 存在する型 |
+| 位置付きの仮想関数表 `LF_VFUNCOFF` | 1 | ポインター |
+| フレンド `LF_FRIENDCLS`、`LF_FRIENDFCN` | 1 | 存在する型 |
+| アクセスの変更 `LF_MEMBERMODIFY` | 1 | 構造体・クラス |
 
-`aggregates()` は `bases`、`virtualBases`、`hasVtablePointer` も返します。基底クラスのメンバーは派生クラスの `members` に混ぜません。`LF_METHODLIST` は件数と指す先の種類だけを調べ、メソッドの引数や戻り値は読みません。これ以外の子要素は長さが分からないため、そこで読むのをやめて不完全にします。2^53 を超える列挙値があるリストも不完全です。
+`aggregates()` は `bases`、`virtualBases`、`hasVtablePointer` も返します。基底クラスのメンバーは派生クラスの `members` に混ぜません。`LF_METHODLIST` は件数と指す先の種類だけを調べ、メソッドの引数や戻り値は読みません。これ以外の子要素は長さが分からないため、そこで読むのをやめて不完全にします。最後の 3 行と `LF_INTERFACE` は Microsoft の `cvinfo.h` の定義に従いますが、clang と手元の MSVC の PDB には現れず、合成データだけで確認しています。
 
-画面のレイアウトは、全メンバーを読めた型の `source` を `PDB`、一部だけの型を `PDB (partial)` とします（REG-PDB-PARTIAL）。ビットフィールドの型は `unknown` のままです。
+画面のレイアウトは、全メンバーを読めた型の `source` を `PDB`、一部だけの型を `PDB (partial)` とします（REG-PDB-PARTIAL）。
+
+メンバーと変数の型は次のように表します。
+
+- ビットフィールド（REG-PDB-BIT-FIELD）: `unsigned : 5` のように元の型と幅を示し、`bitOffset`、`bitSize`、格納単位の大きさを持ちます。画面では先頭のビットも `unsigned : 5 (bit 3)` と示します。単位からはみ出すものは `unknown` です。
+- 配列（REG-PDB-ARRAY）: 全体の大きさを要素の大きさで割り、`short[2][3]` のように示します。要素が前方宣言を指すときは、同じ修飾名の定義が 1 つだけある場合に使います。`int tail[]` のような 0 バイトの配列や割り切れない配列は `[]` のままで、完全とはしません。関数の引数の中の配列は、これまでどおり `int[]` です。
+- 列挙値（REG-PDB-ENUM-64）: 2^53 を超える値は BigInt で持ちます。値は記録のままです。clang 18 は `__int64` の列挙型の -1 を 2^64 - 1 と書くため、符号は `LF_ENUM` の元の型で判断します。
 
 続きを読む量には上限があります。
 

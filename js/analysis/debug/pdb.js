@@ -50,6 +50,8 @@ const LF_INDEX = 0x1404;
 const LF_STRUCTURE = 0x1505;
 const LF_CLASS = 0x1504;
 const LF_UNION = 0x1506;
+const LF_INTERFACE = 0x1519;
+const LF_BITFIELD = 0x1205;
 const LF_ENUM = 0x1507;
 const LF_ENUMERATE = 0x1502;
 const LF_ARRAY = 0x1503;
@@ -65,6 +67,10 @@ const LF_METHOD = 0x150f;
 const LF_NESTTYPE = 0x1510;
 const LF_ONEMETHOD = 0x1511;
 const LF_NESTTYPEEX = 0x1512;
+const LF_FRIENDCLS = 0x140a;
+const LF_FRIENDFCN = 0x150c;
+const LF_VFUNCOFF = 0x140c;
+const LF_MEMBERMODIFY = 0x1513;
 const LF_MFUNCTION = 0x1009;
 const LF_METHODLIST = 0x1206;
 
@@ -79,6 +85,9 @@ const CLASS_OPTION_FORWARD_REFERENCE = 0x0080;
 const CLASS_OPTION_HAS_UNIQUE_NAME = 0x0200;
 // LLVM's current ClassOptions set: all other bits are semantically unknown here.
 const CLASS_OPTIONS_KNOWN_MASK = 0x27ff;
+// The `hfa` bits of CV_prop_t in cvinfo.h: cl sets them on a class of floats such
+// as `TMatrix<float>` (REG-PDB-ARRAY). They say nothing about an enum.
+const CLASS_OPTIONS_HFA = 0x1800;
 
 /** CV_PUBSYMFLAGS: bit 1 marks a function. */
 const CVPSF_FUNCTION = 0x00000002;
@@ -589,13 +598,13 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     // known-leaf record must fail closed instead of reading the next record's
     // bytes as its fields, or faulting past the stream end.
     const bodyEnd = {
-      [LF_STRUCTURE]: body + 18, [LF_CLASS]: body + 18, [LF_UNION]: body + 10,
+      [LF_STRUCTURE]: body + 18, [LF_CLASS]: body + 18, [LF_INTERFACE]: body + 18, [LF_UNION]: body + 10,
       [LF_POINTER]: body + 8, [LF_MODIFIER]: body + 6, [LF_PROCEDURE]: body + 12,
       [LF_ARRAY]: body + 8, [LF_ENUM]: body + 12,
     }[leaf] ?? end;
     if (bodyEnd > end) break;
 
-    if (leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION) {
+    if (leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION || leaf === LF_INTERFACE) {
       const count = view.getUint16(body, true);
       const properties = view.getUint16(body + 2, true);
       // LF_UNION carries MemberCount/Properties/FieldList/Size/Name just like
@@ -616,9 +625,10 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
         if (!uniqueNameEntry) break;
         uniqueName = uniqueNameEntry.value;
       }
-      const knownProperties = (properties & ~CLASS_OPTIONS_KNOWN_MASK) === 0;
+      const knownProperties = (properties & ~(CLASS_OPTIONS_KNOWN_MASK | CLASS_OPTIONS_HFA)) === 0;
       if (!knownProperties) unmodelled.add(leaf);
-      const keyword = leaf === LF_UNION ? 'union' : leaf === LF_CLASS ? 'class' : 'struct';
+      const keyword = leaf === LF_UNION ? 'union' : leaf === LF_CLASS ? 'class'
+        : leaf === LF_INTERFACE ? '__interface' : 'struct';
       types.set(index, {
         leaf, kind: 'aggregate', keyword,
         // Bit 7 of the property field marks a forward reference: it names the
@@ -652,6 +662,11 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       if (!nameEntry) break;
       const { value: sizeBytes } = numeric;
       types.set(index, { leaf, kind: 'array', elementType: view.getUint32(body, true), sizeBytes, name: nameEntry.value });
+    } else if (leaf === LF_BITFIELD && end >= body + 6) {
+      types.set(index, {
+        leaf, kind: 'bit-field', underlying: view.getUint32(body, true),
+        bitSize: view.getUint8(body + 4), bitOffset: view.getUint8(body + 5),
+      });
     } else if (leaf === LF_ENUM) {
       // LF_ENUM is a TagRecord: NumEnumerators, Properties, UnderlyingType,
       // FieldListType, Name, and (when HasUniqueName is set) UniqueName.
@@ -796,6 +811,15 @@ export function parseTpiStream(bytes, budget = DEBUG_DEFAULT_BUDGET) {
 }
 
 /**
+ * REG-PDB-ENUM-64: a value a JS number cannot hold exactly is kept as a BigInt.
+ * It is the number in the record: clang 18 writes `-1` of an `__int64` enum as
+ * 2^64 - 1, so its sign follows from the underlying type of the LF_ENUM.
+ */
+function bigNumeric(value) {
+  return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? { value: Number(value) } : { value: null, exact: value };
+}
+
+/**
  * CodeView numeric leaves: a value below 0x8000 is the value itself; otherwise
  * the value's width is encoded in the leaf.
  *
@@ -829,11 +853,11 @@ function readNumeric(view, bytes, offset, end = bytes.length) {
     case 0x8006: return { value: view.getFloat64(offset + 2, true), next: offset + 10 };
     case 0x8009: {
       const quad = view.getBigInt64(offset + 2, true);
-      return { value: quad >= MIN_SAFE_BIGINT && quad <= MAX_SAFE_BIGINT ? Number(quad) : null, next: offset + 10 };
+      return { ...bigNumeric(quad), next: offset + 10 };
     }
     case 0x800a: {
       const uquad = view.getBigUint64(offset + 2, true);
-      return { value: uquad <= MAX_SAFE_BIGINT ? Number(uquad) : null, next: offset + 10 };
+      return { ...bigNumeric(uquad), next: offset + 10 };
     }
     // REAL80/REAL128/REAL48 have no exact JS number: consume the payload so
     // the record stays in sync, but report no value.
@@ -898,10 +922,11 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       if (offset + 4 > end) { complete = false; break; }
       const attributes = view.getUint16(offset + 2, true);
       const numeric = readNumeric(view, bytes, offset + 4, end);
-      if (!numeric || !Number.isSafeInteger(numeric.value)) { complete = false; break; }
+      const value = numeric?.exact ?? numeric?.value;
+      if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) { complete = false; break; }
       nameEntry = cstringWithNext(bytes, numeric.next, end);
       if (!nameEntry) { complete = false; break; }
-      enumerators.push({ name: nameEntry.value, value: numeric.value, attributes });
+      enumerators.push({ name: nameEntry.value, value, attributes });
     } else {
       const child = parseClassChild(view, bytes, leaf, offset, end);
       nameEntry = child;
@@ -992,6 +1017,17 @@ function parseClassChild(view, bytes, leaf, offset, end) {
     }
     case LF_VFUNCTAB:
       return { next: offset + 8, valid: second === 0, count: 1, vtablePointer: true, references: [reference(EXPECT_POINTER, typeIndex)] };
+    case LF_VFUNCOFF: // a vtable pointer at another offset, which follows as an i32
+      return offset + 12 <= end ? {
+        next: offset + 12, valid: second === 0 && view.getInt32(offset + 8, true) >= 0, count: 1,
+        vtablePointer: true, references: [reference(EXPECT_POINTER, typeIndex)],
+      } : null;
+    case LF_FRIENDCLS:
+      return { next: offset + 8, valid: second === 0, count: 1, references: [reference(EXPECT_ANY, typeIndex)] };
+    case LF_FRIENDFCN:
+      return named(offset + 8, second === 0, () => ({ references: [reference(EXPECT_ANY, typeIndex)] }));
+    case LF_MEMBERMODIFY: // new access for a member of a base
+      return named(offset + 8, true, () => ({ references: [reference(EXPECT_AGGREGATE, typeIndex)] }));
     case LF_NESTTYPE: case LF_NESTTYPEEX:
       return named(offset + 8, leaf === LF_NESTTYPEEX || second === 0, () => ({ references: [reference(EXPECT_ANY, typeIndex)] }));
     case LF_METHOD: // one name, `second` overloads
@@ -1393,6 +1429,10 @@ function renderTypeIndex(index, types, depth, context) {
           complete: returns.complete && argumentsComplete && canonicalProcedureAttributes,
         });
     }
+    // Only the type of a member or a variable has a storage unit and an extent of
+    // its own. #4210: an array inside a signature stays `int[]`.
+    if (record.kind === 'bit-field' && depth === 0) return finish(renderBitField(record, types, context));
+    if (record.kind === 'array' && depth === 0) return finish(renderArray(record, types, context));
     if (record.kind === 'array') {
       const element = renderTypeIndex(record.elementType, types, depth + 1, context);
       if (context.exhaustedReason != null) return finish(unknownTypeDescriptor());
@@ -1427,6 +1467,94 @@ function renderTypeIndex(index, types, depth, context) {
   } finally {
     context.active.delete(activeKey);
   }
+}
+
+/**
+ * REG-PDB-BIT-FIELD: `unsigned b : 5;` at bit 3 was an `unknown` at the offset of
+ * its storage unit. A field that leaves the unit is refused.
+ */
+function renderBitField({ underlying, bitSize, bitOffset }, types, context) {
+  const unit = renderTypeIndex(underlying, types, 1, context);
+  if (context.exhaustedReason != null) return unknownTypeDescriptor();
+  if ((unit.class !== 'integer' && unit.class !== 'boolean') || !(bitSize > 0) || !(bitOffset + bitSize <= unit.widthBits)) {
+    return unknownTypeDescriptor();
+  }
+  const name = context.admitName([unit.name, ` : ${bitSize}`]);
+  return name == null ? unknownTypeDescriptor() : {
+    name, sizeBytes: unit.widthBits / 8, class: 'bit-field', bitOffset, bitSize,
+    complete: unit.complete || wholeDefinition(types, definitionOf(types, underlying, context)),
+  };
+}
+
+/**
+ * REG-PDB-ARRAY: LF_ARRAY has the size of the whole array, so `int x[10]` is 40
+ * bytes of a 4-byte type. `Fwd x[4]` names the declaration of Fwd, whose size is
+ * 0; the definition has it. An array of 0 bytes, such as `int tail[]`, or one
+ * that is no multiple of its element keeps `[]` and is not exact.
+ */
+function renderArray(record, types, context) {
+  const dims = [];
+  const count = (size, unit) => (size > 0 && unit > 0 && size % unit === 0 ? size / unit : null);
+  let last = record;
+  for (let inner; (inner = types.get(last.elementType))?.kind === 'array'; last = inner) {
+    if (dims.length >= context.maxDepth) {
+      context.addReason(TYPE_RENDER_DEPTH_REASON);
+      return unknownTypeDescriptor();
+    }
+    if (!context.admitWork()) return unknownTypeDescriptor();
+    dims.push(count(last.sizeBytes, inner.sizeBytes));
+  }
+  const element = renderTypeIndex(last.elementType, types, 1, context);
+  if (context.exhaustedReason != null) return unknownTypeDescriptor();
+  const definition = element.complete ? null : definitionOf(types, last.elementType, context);
+  dims.push(count(last.sizeBytes, element.widthBits ? element.widthBits / 8 : definition?.sizeBytes ?? element.sizeBytes));
+  const known = dims.every((dim) => dim != null);
+  const name = context.admitName([element.name, known ? dims.map((dim) => `[${dim}]`).join('') : '[]']);
+  return name == null ? unknownTypeDescriptor() : {
+    name, sizeBytes: record.sizeBytes, class: 'array', dims: known ? dims : [], elementType: element.name,
+    complete: known && (element.complete || wholeDefinition(types, definition)),
+  };
+}
+
+/** Definitions by name, for one type table; null when two of them differ. */
+const definitionsByTypes = new WeakMap();
+
+/** What a declaration and its definition share. An unnamed type has nothing. */
+function definitionKey({ kind, keyword, uniqueName, name }) {
+  if (uniqueName) return `u${uniqueName}`;
+  return name && !/<unnamed|<anonymous|__unnamed/.test(name) ? `${kind} ${keyword} ${name}` : null;
+}
+
+/**
+ * The one definition behind a forward reference, through modifiers. A PDB may
+ * hold two types of one name, as the MSVC sample does: neither is used then.
+ */
+function definitionOf(types, typeIndex, context) {
+  let record = types.get(typeIndex);
+  for (let depth = 0; record?.kind === 'modifier'; depth += 1) {
+    if (depth >= context.maxDepth || !Number.isSafeInteger(record.modifiers) || (record.modifiers & ~MODIFIER_KNOWN_MASK) !== 0) return null;
+    record = types.get(record.underlying);
+  }
+  const declares = (type) => ((type.properties ?? 0) & CLASS_OPTION_FORWARD_REFERENCE) !== 0;
+  if (!record || (record.kind !== 'aggregate' && record.kind !== 'enum') || !declares(record)) return null;
+  let definitions = definitionsByTypes.get(types);
+  if (!definitions) {
+    definitions = new Map();
+    for (const type of types.values()) {
+      if ((type.kind !== 'aggregate' && type.kind !== 'enum') || declares(type)) continue;
+      const key = definitionKey(type);
+      if (key) definitions.set(key, definitions.has(key) ? null : type);
+    }
+    definitionsByTypes.set(types, definitions);
+  }
+  const found = definitions.get(definitionKey(record));
+  return found?.kind === record.kind ? found : null;
+}
+
+function wholeDefinition(types, definition) {
+  if (!definition) return false;
+  return definition.kind === 'enum' ? definition.complete === true
+    : definition.knownProperties !== false && completeAggregateFields(definition, types.get(definition.fieldList));
 }
 
 /** Renders a TPI type index as a nominal name plus machine facts. */

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
+import { pdbTypeLayouts } from '../../../js/metadata/engine-pdb.js';
 
 import {
   describeTypeIndex, fieldListSegments, parseTpiStream, PdbDebugInfoProvider,
@@ -571,4 +572,145 @@ test('REG-PDB-CLASS-CHILDREN: classes do not take the type budget of plain struc
     list(member('x', 0), member('y', 4)), struct('Small', 2, 0x1003)));
   const published = new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed, maxTypeWork: 2 } });
   assert.deepEqual(published.map(({ name, members }) => [name, members.map((m) => m.type.name)]), [['C', ['unknown']], ['Small', ['int', 'int']]]);
+});
+
+// TPI stream clang 18.1.3 and lld-link 18.1.3 write for
+//   struct Fwd; enum class Flag : unsigned char { None, All };
+//   struct Fwd { short a, b; };
+//   struct Bits { unsigned a : 3; unsigned b : 5; int c : 24; bool d : 1; Flag e : 2; unsigned long long f : 40; int plain; };
+//   struct Arrays { int one[10]; short two[2][3]; Fwd three[4]; const Fwd four[2]; int *five[5]; Flag six[7]; bool seven[1]; Bits eight[2][2]; int tail[]; };
+//   enum Big : unsigned long long { Zero = 0, Edge = 0x1fffffffffffff, Above = 0x20000000000001, Top = 0xffffffffffffffff };
+//   enum Low : long long { Bottom = -0x7fffffffffffffff - 1, Minus = -1 };
+//   struct Uses { Big big; Low low; };
+const bitsAndArrays = () => parseTpiStream(new Uint8Array(gunzipSync(Buffer.from('H4sIAAAAAAACA3WTz04TURTGfzPTfxTQS3G0okGsSogLggkLd7ZEWRg0LiQmrCx2KJPUDmkHiiv7DD6BC5/Gp+AV7vgA1XPnIMXUSZr5vjn3fuf2++6Z'
+    + '//nMew5gYMPAjwLMMZkUgMkkkArf9VfRtzwlvJq8b1AxqX4TjXWKIYx9rj07cTpk80VrX0CzSWarFGunQDCFi0GORa9eyfEW4JHZFYKaH8p53ib9CCvY'
+    + 'o9XrkdkG5dAHfw0oG9jttbvS7cO2oGaTX7lWxYDv5fgRsEFmDwhqi2FAYOScbQQXHD50uOjwJ4dLBgp0HJ5zOHK4asSbI4dTZ8NJrx33nRdl8OfNlRP1'
+    + 'GV48nelZazBof8lX5lB9882igQU8bhCE0i//L1jhS8pLyo3J+QLYxsw+u6OOa7I76jSbTrOmewzYKp4RLhlI7ZbWKqqflq73r2i9rHxLz+Mp97W+pfyu'
+    + '8o+XeroesN80m5vOP4k9s8KX5K6SjhLlywa2SY8HUZ5HaOAlR8npAFe/beAdR/FZlPM7Bs4Zxue6v27gK8PoLOq7/St/+o2J4u5x6vg9Axek7biHy2oO'
+    + '378/lenFf7Ja0fMvcXW3BPscIlnInV2d0in8k8XsWdofRnknAa7P67+zcRANknw2quOJex7wqtONLr95TmGN1mFyFjG9bjJ5n5yQ2VXKYQF8yeChkcnV'
+    + 'UdqJZZLspvaqjvU4450kTZPPMmPX9d7E/dMhqzqby5Krgb1klOvtJSPRa6hHjXzm4q5m8tjNVC8Zkdl19erJlFdmhg/T96cO9jduyQou3AQAAA==', 'base64'))));
+const shownMembers = (parsed, name) => layouts(parsed).find((l) => l.name === name).members.map((m) => [m.offset, m.name, m.type]);
+
+test('REG-PDB-BIT-FIELD: a bit-field has its type, width and first bit', () => {
+  const parsed = bitsAndArrays();
+  assert.equal(parsed.complete, true);
+  assert.equal(parsed.unmodelled.size, 0);
+  const field = (name, sizeBytes, bitOffset, bitSize) => ({ name, sizeBytes, class: 'bit-field', bitOffset, bitSize, complete: true });
+  assert.deepEqual(shownMembers(parsed, 'Bits').slice(0, 6), [
+    [0, 'a', field('unsigned : 3', 4, 0, 3)], [0, 'b', field('unsigned : 5', 4, 3, 5)], [0, 'c', field('int : 24', 4, 8, 24)],
+    [4, 'd', field('bool : 1', 1, 0, 1)], [4, 'e', field('enum Flag : 2', 1, 1, 2)], [8, 'f', field('unsigned __int64 : 40', 8, 0, 40)],
+  ]);
+  const [, , shown] = pdbTypeLayouts(parsed.types, new Set(['Bits'])).get('Bits').fields;
+  assert.deepEqual(shown, { name: 'c', offset: 0, type: 'int : 24 (bit 8)', size: 4, isBitfield: true, bitOffset: 8, bitSize: 24 });
+});
+
+test('REG-PDB-BIT-FIELD: one that does not fit its type stays unknown', () => {
+  const bits = (type, size, at) => [...u16(0x1205), ...u32(type), size, at];
+  const read = (record, sizeBytes = 4) => parseTpiStream(stream(padded(record), list(member('b', 0, 0x1000)), struct('S', 1, 0x1001, sizeBytes)));
+  const type = (record) => describeTypeIndex(0x1000, read(record).types);
+  assert.equal(type(bits(0x74, 32, 0)).name, 'int : 32');
+  assert.equal(type(bits(0x74, 1, 31)).complete, true);
+  for (const [label, ...record] of [['no bits', 0x74, 0, 0], ['past the unit', 0x74, 2, 31], ['too wide', 0x74, 33, 0], ['over a float', 0x40, 3, 0],
+    ['over a pointer', 0x674, 3, 0], ['over itself', 0x1000, 3, 0], ['over a missing type', 0x1009, 3, 0], ['over a structure', 0x1002, 3, 0]]) {
+    assert.deepEqual(type(bits(...record)), { name: 'unknown', complete: false }, label);
+  }
+  const cut = parseTpiStream(stream(bits(0x74, 3, 0).slice(0, 7)));
+  assert.deepEqual([...cut.unmodelled], [0x1205]);
+  assert.equal(describeTypeIndex(0x1000, cut.types).name, 'unknown');
+  // Only a member has bits: a pointer to them is no exact type.
+  const pointed = parseTpiStream(stream(padded(bits(0x74, 3, 0)), pointerTo(0x1000)));
+  assert.deepEqual([describeTypeIndex(0x1001, pointed.types).name, describeTypeIndex(0x1001, pointed.types).complete], ['unknown *', false]);
+  // The panel drops a field that ends behind its structure; the unit may.
+  assert.equal(pdbTypeLayouts(read(bits(0x74, 3, 0), 1).types, new Set(['S'])).get('S').fields[0].size, undefined);
+});
+
+test('REG-PDB-ARRAY: an array has its bounds, also when the element is declared before it is defined', () => {
+  const arrays = shownMembers(bitsAndArrays(), 'Arrays');
+  assert.deepEqual(arrays.map(([offset, name, type]) => [offset, type.name, name, type.sizeBytes, type.complete]), [
+    [0, 'int[10]', 'one', 40, true], [40, 'short[2][3]', 'two', 12, true], [52, 'struct Fwd[4]', 'three', 16, true],
+    [68, 'const struct Fwd[2]', 'four', 8, true], [80, 'int *[5]', 'five', 40, true], [120, 'enum Flag[7]', 'six', 7, true],
+    [127, 'bool[1]', 'seven', 1, true], [128, 'struct Bits[2][2]', 'eight', 96, true], [224, 'int[]', 'tail', 0, false],
+  ]);
+  assert.deepEqual(arrays[1][2].dims, [2, 3]);
+  assert.deepEqual(arrays[8][2].dims, []);
+});
+
+test('REG-PDB-ARRAY: bounds that the records do not prove are left open', () => {
+  const array = (element, size) => [...u16(0x1503), ...u32(element), ...u32(0x23), ...u16(size), 0, 0xf1];
+  const declared = (name, keyword = 0x1505) => { const record = struct(name, 0, 0, 0); record[0] = keyword & 255; record[4] = 0x80; return record; };
+  const type = (...records) => { const t = describeTypeIndex(0x1000, parseTpiStream(stream(...records)).types); return [t.name, t.complete]; };
+  assert.deepEqual(type(array(0x74, 12)), ['int[3]', true]);
+  assert.deepEqual(type(array(0x74, 10)), ['int[]', false]);
+  assert.deepEqual(type(array(0x3, 10)), ['void[]', false]);
+  assert.deepEqual(type(array(0x1000, 8)), ['unknown', false]);
+  assert.deepEqual(type(array(0x1001, 12), array(0x1000, 12)).at(1), false);
+  assert.deepEqual(type(array(0x1001, 12), array(0x74, 8)), ['int[]', false]);
+  const fields = list(member('a', 0)), other = list(member('b', 0));
+  const F = declared('F');
+  assert.deepEqual(type(array(0x1001, 8), F, fields, struct('F', 1, 0x1002, 4)), ['struct F[2]', true]);
+  // cl marks a class of floats (0x0800); a property nobody knows leaves the size.
+  const marked = (high) => { const record = struct('F', 1, 0x1002, 4); record[5] = high; return record; };
+  assert.deepEqual(type(array(0x1001, 8), F, fields, marked(0x08)), ['struct F[2]', true]);
+  assert.deepEqual(type(array(0x1001, 8), F, fields, marked(0x40)), ['struct F[2]', false]);
+  for (const [label, ...rest] of [
+    ['no definition', F, fields], ['of another name', F, fields, struct('G', 1, 0x1002, 4)], ['a class of that name', F, fields, declared('F', 0x1504)],
+    ['a definition with a wrong count', F, fields, struct('F', 2, 0x1002, 4)], ['two that differ', F, fields, struct('F', 1, 0x1002, 4), other, struct('F', 1, 0x1004, 8)],
+    ['unnamed', declared('<unnamed-tag>'), fields, struct('<unnamed-tag>', 1, 0x1002, 4)],
+  ]) assert.equal(type(array(0x1001, 8), ...rest)[1], false, label);
+  // The element itself is still a declaration.
+  assert.equal(describeTypeIndex(0x1001, parseTpiStream(stream(array(0x1001, 8), F, fields, struct('F', 1, 0x1002, 4))).types).complete, false);
+  // An enum keeps the width of its declaration, and is exact with its values.
+  const E = [...u16(0x1507), ...u16(0), 0x80, 0, ...u32(0x74), ...u32(0), ...text('E'), 0xf2, 0xf1];
+  const bitsOf = [...u16(0x1205), ...u32(0x1001), 3, 0, 0xf2, 0xf1];
+  assert.deepEqual(type(array(0x1001, 8), E), ['enum E[2]', false]);
+  assert.deepEqual(type(array(0x1001, 8), E, list(enumerate('A', 0)), enumeration('E', 1, 0x1002)), ['enum E[2]', true]);
+  assert.deepEqual(type(bitsOf, E), ['enum E : 3', false]);
+  assert.deepEqual(type(bitsOf, E, list(enumerate('A', 0)), enumeration('E', 1, 0x1002)), ['enum E : 3', true]);
+  // 200 nested arrays end at the depth limit.
+  const deep = Array.from({ length: 200 }, (_, i) => array(0x1001 + i, 4));
+  assert.equal(type(...deep, array(0x74, 4))[1], false);
+});
+
+test('REG-PDB-ENUM-64: enumerators above 2^53 are kept exactly', () => {
+  const parsed = bitsAndArrays();
+  const values = new Map([...parsed.types.values()].filter((r) => r.kind === 'enum')
+    .map((r) => [r.name, [r.complete, ...parsed.types.get(r.fieldList).enumerators.map((e) => e.value)]]));
+  assert.deepEqual(values.get('Big'), [true, 0, 2 ** 53 - 1, 2n ** 53n + 1n, 2n ** 64n - 1n]);
+  assert.deepEqual(values.get('Low'), [true, 2n ** 63n, 2n ** 64n - 1n]);
+  assert.deepEqual(shownMembers(parsed, 'Uses').map(([, , type]) => [type.name, type.widthBits, type.complete]), [['enum Big', 64, true], ['enum Low', 64, true]]);
+  const numeric = (leaf, ...bytes) => parseTpiStream(stream(list(padded([...u16(0x1502), 3, 0, ...u16(leaf), ...bytes, ...text('A')])), enumeration('E', 1, 0x1000)));
+  const low = numeric(0x8009, 0, 0, 0, 0, 0, 0, 0, 0x80);
+  assert.equal(low.complete, true);
+  assert.equal(low.types.get(0x1000).enumerators[0].value, -(2n ** 63n));
+  // A floating-point value is no enumerator, and an offset has to be a number.
+  assert.equal(numeric(0x8006, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f).complete, false);
+  const far = padded([...u16(0x150d), 3, 0, ...u32(0x74), ...u16(0x800a), 255, 255, 255, 255, 255, 255, 255, 255, ...text('m')]);
+  assert.equal(parseTpiStream(stream(list(far))).complete, false);
+});
+
+test('REG-PDB-CLASS-CHILDREN: interfaces and the older children of cvinfo.h are read', () => {
+  const interfaceOf = (...args) => { const record = struct(...args); record[0] = 0x19; return record; };
+  const a = member('a', 8);
+  const read = (count, child) => parseTpiStream(stream(interfaceOf('I', 0, 0, 8), pointerTo(0x1000), memberFunction, list(child, a), interfaceOf('J', count, 0x1003)));
+  const friendClass = (type, pad = 0) => [...u16(0x140a), ...u16(pad), ...u32(type)];
+  const named = (leaf, type, attributes = 0) => padded([...u16(leaf), ...u16(attributes), ...u32(type), ...text('f')]);
+  const vtableAt = (type, at, pad = 0) => [...u16(0x140c), ...u16(pad), ...u32(type), ...u32(at)];
+  for (const [label, child] of [['interface', [...u16(0x151a), ...base(0x1000).slice(2)]], ['friend class', friendClass(0x1000)], ['friend function', named(0x150c, 0x1002)],
+    ['changed access', named(0x1513, 0x1000, 3)], ['vtable at an offset', vtableAt(0x1001, 4)]]) {
+    const parsed = read(2, child);
+    assert.equal(parsed.complete, true, label);
+    const [, layout] = layouts(parsed).length === 2 ? layouts(parsed) : [null, layouts(parsed)[0]];
+    assert.deepEqual([layout.name, layout.members.map((m) => m.name)], ['J', ['a']], label);
+    assert.equal(layout.hasVtablePointer, label.startsWith('vtable'), label);
+    assert.equal(read(3, child).complete, false, label);
+  }
+  assert.equal(describeTypeIndex(0x1004, read(2, friendClass(0x1000)).types).name, '__interface J');
+  for (const [label, child] of [['friend that is missing', friendClass(0x1009)], ['friend with padding set', friendClass(0x1000, 1)], ['friend function with padding set', named(0x150c, 0x1002, 1)],
+    ['access in no class', named(0x1513, 0x1001, 3)], ['vtable that is a class', vtableAt(0x1000, 4)], ['vtable before the object', vtableAt(0x1001, 0xfffffffc)], ['vtable with padding set', vtableAt(0x1001, 4, 1)]]) {
+    const parsed = read(2, child);
+    assert.equal(parsed.complete, false, label);
+    assert.deepEqual(parsed.types.get(0x1003).members.map((m) => m.name), ['a'], label);
+  }
+  // Nothing says how long a child of another kind is.
+  assert.equal(read(2, [...u16(0x1530), 0, 0, ...u32(0)]).complete, false);
 });

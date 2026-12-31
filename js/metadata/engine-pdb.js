@@ -61,7 +61,13 @@ export function pdbTypeLayouts(types, wanted) {
         if (segment === list && --remaining < 0) throw new Error('PDB field budget exceeded');
         const type = describeTypeIndex(member.typeIndex, types);
         const size = type.widthBits && type.widthBits % 8 === 0 ? type.widthBits / 8 : type.sizeBytes;
-        fields.push({ name: member.name, offset: member.offset, type: type.name, size });
+        const field = { name: member.name, offset: member.offset, type: type.name, size };
+        if (type.class === 'bit-field') {
+          // Several share one offset, so the text has the first bit too.
+          Object.assign(field, { type: `${type.name} (bit ${type.bitOffset})`, isBitfield: true, bitOffset: type.bitOffset, bitSize: type.bitSize });
+          if (member.offset + size > record.sizeBytes) delete field.size;
+        }
+        fields.push(field);
       }
     }
     // REG-PDB-PARTIAL: a structure cut off at 1255 of 4000 fields looked whole.
