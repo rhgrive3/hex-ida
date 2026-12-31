@@ -336,17 +336,31 @@ jobs:
           if frozen_present; then
             echo "Frozen LLVM 18 toolchain already present; skipping apt."
           else
-            # #10139: a stalled index refresh exhausted all eight minutes on
-            # shard 3. Bound each attempt and leave time for the actual install.
-            refresh_indexes() {
-              sudo timeout --kill-after=10s 120s apt-get -o Acquire::Retries=1 \
-                -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+            # #10281: the index and package transfers can stall independently.
+            # First try the runner's signed indexes. Only download here: never
+            # interrupt dpkg or retry a failed installation as a transport error.
+            sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            transport=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            tool_packages() {
+              local mode=$1
+              shift
+              sudo "$@" apt-get "${sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+                install -y -qq "$mode" --no-install-recommends --no-upgrade clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             }
-            refresh_indexes || refresh_indexes
-            # REG-CI-TOOL-TIMEOUTS: apt install fetches packages separately
-            # from the index refresh (tests/ci-development-mode.mjs).
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-              install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            if ! tool_packages --download-only timeout --kill-after=10s 45s; then
+              # Keep Ubuntu's signed packages and avoid a second attempt on the
+              # same stalled runner mirror. No third-party indexes are needed.
+              archive=$(mktemp --suffix=.list)
+              printf '%s\n' 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main universe' \
+                'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main universe' \
+                'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu noble-security main universe' > "$archive"
+              chmod 644 "$archive"
+              sources=(-o "Dir::Etc::sourcelist=$archive" -o Dir::Etc::sourceparts=-)
+              sudo timeout --kill-after=10s 120s apt-get "${sources[@]}" "${transport[@]}" \
+                -o Acquire::Languages=none -o APT::Get::List-Cleanup=false -o APT::Update::Error-Mode=any update -qq
+              tool_packages --download-only timeout --kill-after=10s 150s
+            fi
+            tool_packages --no-download
           fi
           for tool in "${frozen_tools[@]}"; do
             out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
@@ -417,7 +431,7 @@ jobs:
           NODE
           }
           # #10281: WebKit 2413 missed libevent on Ubuntu 24.04. The native
-          # step already refreshed apt. Try headless libraries before fetching
+          # step used the runner's apt indexes. Try headless libraries before fetching
           # the full media and font sets for this Worker-only proof.
           if ! probe_browsers; then
             if [[ "$BROWSER_CACHE_HIT" != true ]] ||

@@ -1214,3 +1214,61 @@ test('cached browser repair requires a second live probe and preserves the insta
     assert.equal(r.stdout.trim().split(/\s+/).join(' '), expected);
   }
 });
+
+// REG-CI-APT-STAGING (#10281): transport timeouts per request did not
+// bound the whole native tool download. Never replay a dpkg transaction.
+test('native registry packages use a bounded download and a single offline install', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const setup = gate.split('      - name: Install the frozen native proof toolchain')[1]
+    .split('          if frozen_present; then')[1].split('          for tool in "${frozen_tools[@]}"')[0];
+  const script = 'if frozen_present; then' + setup;
+  const cases = [
+    ['ready', 0, ''],
+    ['cached', 0, 'mirror install'],
+    ['stale', 0, 'mirror refresh archive install'],
+    ['update-fail', 100, 'mirror refresh'],
+    ['download-fail', 124, 'mirror refresh archive'],
+    ['install-fail', 100, 'mirror install'],
+  ];
+  const stubs = [
+    'set -eo pipefail',
+    'frozen_present() { [[ "$MODE" == ready ]]; }',
+    'sudo() {',
+    '  [[ "$*" == *Dir::Etc::sourceparts=-* ]] || exit 21',
+    '  if [[ "$*" == *" update "* ]]; then',
+    '    echo refresh',
+    '    [[ "$1" == timeout && "$*" == *Error-Mode=any* ]] || exit 22',
+    '    if [[ "$MODE" == update-fail ]]; then return 100; fi',
+    '  else',
+    '    [[ "$*" == *"clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross"* ]] || exit 23',
+    '    if [[ "$*" == *--download-only* ]]; then',
+    '      [[ "$1" == timeout && "$*" == *--kill-after=* ]] || exit 24',
+    '      if [[ "$*" == *ubuntu.sources* ]]; then',
+    '        echo mirror',
+    '        if [[ "$MODE" != cached && "$MODE" != install-fail ]]; then return 124; fi',
+    '      else',
+    '        echo archive',
+    '        if [[ "$MODE" == download-fail ]]; then return 124; fi',
+    '      fi',
+    '    else',
+    '      [[ "$1" == apt-get && "$*" == *--no-download* ]] || exit 25',
+    '      echo install',
+    '      if [[ "$MODE" == install-fail ]]; then return 100; fi',
+    '    fi',
+    '  fi',
+    '}',
+  ].join('\n');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apt-stage-'));
+  try {
+    for (const [mode, status, events] of cases) {
+      const r = spawnSync('bash',['-c', stubs + '\n' + script], {
+        env: { ...process.env, TMPDIR: dir, MODE: mode }, encoding:'utf8',
+      });
+      assert.equal(r.status,status,mode + ': ' + r.stderr);
+      const calls = r.stdout.trim().split('\n').filter(line => /^(mirror|refresh|install|archive)$/.test(line));
+      assert.equal(calls.join(' '),events,mode);
+    }
+    assert.match(script,/signed-by=\/usr\/share\/keyrings\/ubuntu-archive-keyring.gpg/);
+    assert.doesNotMatch(script,/allow-unauthenticated|trusted=yes/);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});

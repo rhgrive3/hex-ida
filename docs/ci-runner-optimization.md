@@ -170,3 +170,16 @@ the following changes.
   path in the parallel pool. All other files still require positive
   per-file evidence for batch acceptance. An ambiguous result retains
   the individual fallback.
+
+[The following run](https://github.com/rhgrive3/hex-ida/actions/runs/52879387552/job/163704230239)
+timed out during native provisioning on shard 3. The runner mirror took
+58 seconds to fetch a 14.9 MB index. Nothing after reading package lists
+was logged before the step timed out, so no test-time saving can be inferred.
+The other two native setups took 16 and 20 seconds.
+
+Use the runner's signed Ubuntu indexes for a bounded download-only transaction
+first. If indexes are absent, packages have rotated or the mirror is too slow,
+fetch signed Noble indexes from Ubuntu's main and security archives and stage
+packages there. Install the staged packages once with downloads disabled.
+The existing eight-minute step limit, tool versions and cross-target smoke
+checks still apply. Never retry a failed package installation.
