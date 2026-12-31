@@ -357,3 +357,71 @@ test('REG-REPEAT-FUNCTION-QUERY: a broad match must not truncate results at the 
     assert.deepEqual(page.items.map(x=>x.addr), funcs.slice(4096));
   }
 });
+
+test('REG-COLD-FUNCTION-QUERY: only matching rows need extents, using unfiltered bounds and original indices', async () => {
+  const calls = [];
+  const symbols = {
+    funcs:[60n, 10n, 10n, 20n, 50n, 100n],
+    addrs:[10n, 20n, 50n, 60n, 100n],
+    names:['hitA', 'other', 'hitB', 'hitC', 'tail'],
+    _functionEnd(i) { calls.push(i); return i === 0 ? 80n : null; },
+  };
+  const app = { symbols };
+  const missing = await queryFunctionsFast(app, 'missing');
+  assert.equal(missing.total, 0);
+  assert.equal(calls.length, 0, 'a miss must not query any function end');
+  const hidden = await queryFunctionsFast(app, 'hit', { sort:'size', excludeSet:new Set([50n]) });
+  assert.equal(hidden.excludedCount, 1);
+  assert.deepEqual(hidden.items.map(r => [r.addr, r.size, r.estimatedSize]), [
+    [60n,20n,undefined], [10n,null,10n], [10n,null,10n],
+  ]);
+  assert.deepEqual(calls.slice().sort(), [0,1,2]);
+  const full = await queryFunctionsFast(app, 'hit', { sort:'size-asc' });
+  assert.deepEqual(full.items.map(r => r.addr), [10n,10n,50n,60n]);
+  assert.deepEqual(calls.slice().sort(), [0,1,2,4]);
+});
+
+test('REG-COLD-FUNCTION-QUERY: address pages keep hidden neighbours across rank changes', async () => {
+  const calls = [];
+  const funcs = [10n, 20n, 30n, 50n, 80n];
+  const symbols = {
+    funcs, addrs:funcs, names:['unrelated', 'hitPart', 'skip', 'hit', null],
+    _functionEnd(i) { calls.push(i); return null; },
+  };
+  const app = { symbols };
+  const page = await queryFunctionsFast(app, 'hit', { limit:1 });
+  assert.deepEqual(page.items, [{ addr:50n, name:'hit', size:null, estimatedSize:30n }]);
+  assert.deepEqual(calls, [3]);
+  const all = await queryFunctionsFast(app, 'hit');
+  assert.deepEqual(all.items.map(r => [r.addr, r.estimatedSize]), [[50n,30n],[20n,10n]]);
+  assert.deepEqual(calls, [3,1]);
+  assert.equal((await queryFunctionsFast(app, 'sub_ 50')).items[0].name, 'sub_50');
+  assert.equal((await queryFunctionsFast(app, '0x0050')).items[0].addr, 80n);
+});
+
+test('REG-COLD-FUNCTION-QUERY: deferred size ranking stops on cancellation or a file switch', async () => {
+  const funcs = Array.from({ length:4100 }, (_,i) => BigInt(i + 1));
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    let reads = 0;
+    const app = { symbols:{
+      funcs, addrs:funcs, names:funcs.map(() => 'hit'),
+      _functionEnd(i) {
+        if (++reads === 1) queueMicrotask(() => {
+          if (cancel) controller.abort();
+          else app.symbols = { funcs:[5000n], addrs:[5000n], names:['hit'] };
+        });
+        return funcs[i] + 1n;
+      },
+    } };
+    await queryFunctionsFast(app, 'absent');
+    assert.equal(reads, 0);
+    await assert.rejects(queryFunctionsFast(app, 'hit', {
+      sort:'size', signal:controller.signal,
+    }), { name:'AbortError' });
+    assert.equal(reads, 4096);
+    const next = await queryFunctionsFast(app, 'hit', { sort:'size', limit:1 });
+    assert.equal(next.total, cancel ? funcs.length : 1);
+    assert.equal(next.items[0].addr, cancel ? 1n : 5000n);
+  }
+});

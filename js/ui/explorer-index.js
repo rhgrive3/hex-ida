@@ -19,6 +19,13 @@ function abortError() {
   error.name = 'AbortError';
   return error;
 }
+// REG-COLD-FUNCTION-QUERY: keep the 4096-row cancellation boundary without
+// stacking browser timer clamps on every chunk of a large function list.
+async function yieldFunctionTurn(signal) {
+  if (signal?.aborted) throw abortError();
+  await nextTurn();
+  if (signal?.aborted) throw abortError();
+}
 async function yieldControl(signal) {
   if (signal?.aborted) throw abortError();
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -136,7 +143,8 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   }
   // REG-EXPLORER-SIZE: a text filter (or a discarded malformed row)
   // can hide intervening starts. Only unfiltered neighbours bound a gap.
-  estimateFunctionSizes(rows, sizeRegions(app), app.symbols, followingStart, !q && !invalidRows);
+  const resolveSize = sizeResolver(rows, sizeRegions(app), app.symbols, followingStart, !q && !invalidRows);
+  for (let i = 0; i < rows.length; i++) resolveSize(i);
   return attachQueryStatus(rows, result);
 }
 
@@ -174,7 +182,7 @@ function isAddrList(value) {
 async function hasOutOfOrderLabel(addrs, from, signal) {
   let previous = toBigAddr(addrs[from]);
   for (let i = from + 1; i < addrs.length; i++) {
-    if ((i & (YIELD_EVERY - 1)) === 0) await yieldControl(signal);
+    if ((i & (YIELD_EVERY - 1)) === 0) await yieldFunctionTurn(signal);
     const current = toBigAddr(addrs[i]);
     if (current == null) continue;
     if (previous != null && current < previous) return true;
@@ -276,26 +284,34 @@ function hasDeclaredExtent(symbols, addr, index) {
   return end != null && end > addr;
 }
 
-function estimateFunctionSizes(entries, regions, symbols, followingStart = null, allowEstimate = true) {
+// REG-COLD-FUNCTION-QUERY (tests/ux-search-xref-explorer-reliability.test.mjs):
+// a miss on bainary-test used to fetch 153,492 effective ends. The indexed
+// path leaves size undefined until needed. Null means no effective end.
+// Preserve original slots for ends and full sorted positions for gaps.
+function sizeResolver(entries, regions, symbols, followingStart = null, allowEstimate = true) {
   const regionEndAt = regionEndLookup(regions);
   const estimate = gapEstimator(regions, regionEndAt);
+  const hasFnEnd = typeof symbols?._functionEnd === 'function';
+  const funcEnds = isAddrList(symbols?.funcEnds) ? symbols.funcEnds : null;
   let next = 1;
-  for (let i = 0; i < entries.length; i++) {
+  return i => {
     const row = entries[i];
+    const { addr, sourceIndex } = row;
+    if (row.size === undefined) {
+      const end = toBigAddr(hasFnEnd ? symbols._functionEnd(sourceIndex) : funcEnds?.[sourceIndex]);
+      row.size = end != null && end > addr ? end - addr : null;
+    }
     if (row.size != null) {
-      row.size = boundedFunctionSize(row.addr, row.size, regions, regionEndAt);
-      if (row.size == null && 'sortSizeNum' in row) row.sortSizeNum = -1;
-      continue;
+      row.size = boundedFunctionSize(addr, row.size, regions, regionEndAt);
+    } else if (allowEstimate && !hasDeclaredExtent(symbols, addr, i)) {
+      // Addresses can restart at the next rank on a page of text results.
+      if (next <= i || entries[next - 1].addr !== addr) next = i + 1;
+      while (next < entries.length && entries[next].addr === addr) next++;
+      const gap = estimate(addr, entries[next]?.addr ?? followingStart);
+      if (gap != null) row.estimatedSize = gap;
     }
-    if (!allowEstimate || hasDeclaredExtent(symbols, row.addr, i)) continue;
-    if (next <= i) next = i + 1;
-    while (next < entries.length && entries[next].addr === row.addr) next++;
-    const gap = estimate(row.addr, entries[next]?.addr ?? followingStart);
-    if (gap != null) {
-      row.estimatedSize = gap;
-      if ('sortSizeNum' in row) row.sortSizeNum = Number(gap);
-    }
-  }
+    if ('sortSizeNum' in row) row.sortSizeNum = sizeNumOf(row.size ?? row.estimatedSize);
+  };
 }
 
 // Saved and edited lists can include non-function bookmarks. Look up each
@@ -346,9 +362,7 @@ async function getFunctionSearchIndex(app, signal) {
   const renames = symbols.renames instanceof Map ? symbols.renames : null;
   const hasRenames = Boolean(renames && renames.size > 0);
   const renameByBig = hasRenames ? normalizeAddrMap(renames) : null;
-  const hasFnEnd = typeof symbols._functionEnd === 'function';
   const ends = symbols.funcEnds;
-  const funcEnds = isAddrList(ends) ? ends : null;
   const changed = () => (symbols.gen ?? 0) !== gen || symbols.funcs !== funcs || funcs.length !== n || symbols.funcEnds !== ends;
 
   const entries = [];
@@ -358,12 +372,11 @@ async function getFunctionSearchIndex(app, signal) {
   let checkedLabelOrder = false;
   for (let i = 0; i < n; i++) {
     if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
-      await yieldControl(signal);
+      await yieldFunctionTurn(signal);
       if (changed()) return getFunctionSearchIndex(app, signal);
     }
     const addr = toBigAddr(funcs[i]);
     if (addr == null) continue;
-    const hexLower = addr.toString(16);
     let name = renameByBig ? (renameByBig.get(addr) || null) : null;
     // #9993: either list can invalidate a forward-only cursor. See the
     // independent order and repeated-name fixtures in the explorer UI tests.
@@ -386,7 +399,7 @@ async function getFunctionSearchIndex(app, signal) {
       namesByAddr = new Map();
       for (let j = 0; j < m; j++) {
         if ((j & (YIELD_EVERY - 1)) === 0 && j > 0) {
-          await yieldControl(signal);
+          await yieldFunctionTurn(signal);
           if (changed()) return getFunctionSearchIndex(app, signal);
         }
         const symAddr = toBigAddr(addrs[j]);
@@ -395,17 +408,8 @@ async function getFunctionSearchIndex(app, signal) {
     }
     if (!name && namesByAddr) name = namesByAddr.get(addr) || null;
     const syntheticName = !name;
-    if (syntheticName) name = `sub_${hexLower.toUpperCase()}`;
-    let end = null;
-    if (hasFnEnd) {
-      end = toBigAddr(symbols._functionEnd(i));
-    } else if (funcEnds && i < funcEnds.length) {
-      const candidateEnd = toBigAddr(funcEnds[i]);
-      if (candidateEnd != null && candidateEnd > addr) end = candidateEnd;
-    }
-    const size = end != null && end > addr ? end - addr : null;
     let demangledLower = '';
-    if (name.startsWith('_Z') || name.startsWith('__Z') || name.startsWith('_$s') || name.startsWith('$s') || name.startsWith('_R')) {
+    if (name && (name.startsWith('_Z') || name.startsWith('__Z') || name.startsWith('_$s') || name.startsWith('$s') || name.startsWith('_R'))) {
       try {
         const dm = demangleSymbol(name);
         if (dm && dm !== name) demangledLower = String(dm).toLowerCase();
@@ -414,21 +418,30 @@ async function getFunctionSearchIndex(app, signal) {
     entries.push({
       addr,
       name,
-      nameLower: name.toLowerCase(),
+      nameLower: name ? name.toLowerCase() : null,
       syntheticName,
       demangledLower,
-      hexLower,
-      size,
+      hexLower: null,
+      sourceIndex: i,
+      position: entries.length,
+      size: undefined,
       estimatedSize: null,
-      sortSizeNum: sizeNumOf(size),
+      sortSizeNum: -1,
     });
   }
-  if (namesByAddr) entries.sort(compareAddrBig);
+  if (namesByAddr) {
+    entries.sort(compareAddrBig);
+    for (let i = 0; i < entries.length; i++) entries[i].position = i;
+  }
   const regions = sizeRegions(app);
-  estimateFunctionSizes(entries, regions, symbols);
   const index = { gen, entries, regions, funcs, length:n, ends, lastMatches:null };
   functionSearchCache.set(symbols, index);
   return index;
+}
+
+function ensureAddressLabel(entry) {
+  entry.hexLower ??= entry.addr.toString(16);
+  entry.nameLower ??= 'sub_' + entry.hexLower;
 }
 
 function normalizeAddrMap(map) {
@@ -496,7 +509,7 @@ export function functionSizePriority(item) {
 }
 
 function functionItem({ addr, name, size, estimatedSize, inferred }) {
-  return { addr, name, size, ...(estimatedSize != null && { estimatedSize }), ...(inferred && { inferred }) };
+  return { addr, name:name ?? `sub_${addr.toString(16).toUpperCase()}`, size, ...(estimatedSize != null && { estimatedSize }), ...(inferred && { inferred }) };
 }
 
 function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, editedSet }) {
@@ -550,7 +563,7 @@ function resolveAmbiguousLabel(entries, query, hexQuery) {
   if (!/^sub_[a-f]+$/.test(query)) return entries;
   const exact = entries.filter(e => !e.syntheticName && e.nameLower === query);
   if (exact.length) return exact;
-  const byId = entries.find(e => e.hexLower === hexQuery);
+  const byId = entries.find(e => { ensureAddressLabel(e); return e.hexLower === hexQuery; });
   // If neither is exact, search the visible label, including generated prefixes.
   return byId ? [byId] : entries.filter(e => e.nameLower.includes(query));
 }
@@ -572,7 +585,8 @@ export async function queryFunctionsFast(
   const normExclude = normalizeAddrSet(excludeSet);
   // REG-FILTER-LIBRARY-MATCHES (ux-search-xref-explorer-reliability):
   // a library match still contributes to the hidden count, never to a page.
-  const dataEnd = sort === 'size' || sort === 'size-asc' || sort === 'priority' ? dataSectionAt(app) : null;
+  const rankBySize = sort === 'size' || sort === 'size-asc' || sort === 'priority';
+  const dataEnd = rankBySize ? dataSectionAt(app) : null;
   const excluded = normExclude || excludeMatch
     ? addr => normExclude?.has(addr) || excludeMatch?.(addr)
     : null;
@@ -633,11 +647,17 @@ export async function queryFunctionsFast(
   // sub_ label cannot match one, and a narrowed list is answered already.
   const searchInferred = q && hexQuery == null && entries === indexed;
   const source = searchInferred ? app.v6Workbench?.getSemanticNames?.() : null;
-  const inferred = searchInferred ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
+  const inferred = searchInferred ? await inferredSearchNames(app, entries, yieldFunctionTurn, signal) : null;
   // A warm lookup still crosses awaits. Do not return the old file's
   // matches or combine them with the new generation's discovery status.
-  if (signal?.aborted || app.symbols !== symbols || !currentFunctionIndex(index, app)
-      || (searchInferred && source !== app.v6Workbench?.getSemanticNames?.())) throw abortError();
+  const checkCurrent = () => {
+    if (signal?.aborted || app.symbols !== symbols || !currentFunctionIndex(index, app)
+        || (searchInferred && source !== app.v6Workbench?.getSemanticNames?.())) throw abortError();
+  };
+  checkCurrent();
+  // A generated sub_ label or hexadecimal address cannot contain a dot
+  // or other non-label character. Inferred names still need matching.
+  const searchAddresses = hexQuery != null || !/[^0-9a-fsu_\s-]/.test(q);
   const reusable = q && q.length <= 256 && entries === indexed;
   const previous = reusable && index.lastMatches;
   if (previous && previous.inferred !== inferred) index.lastMatches = null;
@@ -656,10 +676,11 @@ export async function queryFunctionsFast(
       let entry = candidates[i];
       if (normFilter && !normFilter.has(entry.addr)) continue;
       if (q && !hits) {
-        let rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
+        if (searchAddresses) ensureAddressLabel(entry);
+        let rank = entry.nameLower == null ? -1 : matchRank(entry.nameLower, entry.hexLower ?? '', q, hexQuery);
         let byInferred = false;
         if (entry.demangledLower) {
-          const dmRank = matchRank(entry.demangledLower, entry.hexLower, q, hexQuery);
+          const dmRank = matchRank(entry.demangledLower, entry.hexLower ?? '', q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
         }
         if (rank < 0 && inferred?.[i]) {
@@ -680,10 +701,33 @@ export async function queryFunctionsFast(
     if (remember) index.lastMatches = { q, inferred, hits:remember };
   }
 
-  sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
+  // The default address sort only needs sizes for the returned page.
+  // Other sorts consume names or sizes before the page is chosen.
+  const ordering = { sort, hasQuery:Boolean(q), prioritySet:normPriority, savedSet:normSaved, editedSet:normEdited };
+  const beforePage = rankBySize || sort === 'name';
+  if (!beforePage) sortMatchedEntries(matched, ordering);
+  const visible = beforePage ? matched : matched.slice(start, start + count);
+  const resolveSize = sizeResolver(indexed, index.regions, symbols);
+  for (let i = 0; i < visible.length; i++) {
+    if (i && i % YIELD_EVERY === 0) {
+      await yieldFunctionTurn(signal);
+      checkCurrent();
+    }
+    const row = visible[i];
+    if (sort === 'name' && row.syntheticName) ensureAddressLabel(row);
+    if (row.size !== undefined) continue;
+    const original = indexed[row.position];
+    if (original.size === undefined) resolveSize(row.position);
+    row.size = original.size;
+    row.estimatedSize = original.estimatedSize;
+    row.sortSizeNum = original.sortSizeNum;
+  }
+  if (signal?.aborted) throw abortError();
+  if (beforePage) sortMatchedEntries(matched, ordering);
 
   const total = matched.length;
-  const items = matched.slice(start, start + count).map(entry => functionItem(entry.byInferred
+  const page = beforePage ? matched.slice(start, start + count) : visible;
+  const items = page.map(entry => functionItem(entry.byInferred
     ? { ...entry, inferred:inferredNameAt(app, entry.addr)?.name } : entry));
   // REG-X64-QUERY-REASONS (tests/x86-64-analysis-completion.test.mjs):
   // local matches support pagination, but a miss in a partial index cannot
