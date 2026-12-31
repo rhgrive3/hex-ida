@@ -113,11 +113,15 @@ rebuild vary, so one observation cannot establish a sustained improvement.
 - Each registry runner keeps Node 22 module bytecode under its temporary
   directory. No cache archive or test verdict crosses job boundaries.
 - In #10281 a bot body edit started another 142-second fast job while
-  the source job was running. Label and edit events now publish a separate
-  `PR metadata` verdict. They retain checkout, SHA verification, installation
-  and all live WO-2 commands. Code and ready-for-review events also run
-  the source checks and five WO-2 unit suites without the PR token. A metadata success cannot replace the
-  required `fast` verdict. Either failure blocks final-head admission.
+  the source job was running. Every invocation publishes a separate
+  `PR metadata` verdict for G-ORDER and G-GENERATED. Both run against an
+  exact checkout of the two scripts and their two data files with full
+  Git history and no npm install. A corrected phase or label can replace
+  its own initial failure on the same SHA. Label and edit events still
+  run the remaining live WO-2 gates as `PR base checks`. Neither verdict
+  can replace the required `fast` source checks or their five WO-2 unit
+  suites. Any failure blocks final-head admission. Accuracy dispatch
+  requires both jobs to succeed on a non-draft source event.
 - The first pr-full job on #10281 spent 34 seconds provisioning Binaryen
   without building WASM. Only the local build requires it. Keep the frozen
   LLVM checks on every path, and treat untracked native inputs as a cache miss.

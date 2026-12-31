@@ -1047,10 +1047,10 @@ test('cross-binary-dispatch evaluates always() && needs.fast.result == success s
   const start = fastGate.indexOf('\n  cross-binary-dispatch:\n');
   assert.notEqual(start, -1, 'missing cross-binary-dispatch job');
   const dispatch = fastGate.slice(start);
-  assert.match(dispatch, /needs: fast/);
+  assert.match(dispatch, /needs: \[fast, metadata\]/);
   assert.match(
     dispatch,
-    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) && needs\.fast\.outputs\.accuracy != 'false' \}\}/,
+    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && needs\.metadata\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) && needs\.fast\.outputs\.accuracy != 'false' \}\}/,
   );
 });
 
@@ -1058,26 +1058,48 @@ test('cross-binary-dispatch evaluates always() && needs.fast.result == success s
 // fast job. A metadata verdict must never replace a failed source check.
 test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', () => {
   const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const fast = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
+  const [fast, metadata] = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0].split('\n  metadata:\n');
+  assert.ok(metadata, 'the initial event must publish an independent PR metadata verdict');
   const scope = `contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action)`;
-  assert.ok(fast.includes(scope + " && 'PR metadata' || 'fast'"));
+  assert.ok(fast.includes(scope + " && 'PR base checks' || 'fast'"));
   assert.ok(fast.includes('FAST_METADATA: ${{ ' + scope + ' }}'));
-  const steps = fast.split('      - name: ');
   for (const name of ['Syntax and source', 'Core identity', 'Final-head admission']) {
-    const step = steps.find(s => s.startsWith(name));
+    assert.ok(fast.includes('      - name: ' + name));
+    const step = fast.split('      - name: ').find(s => s.startsWith(name));
     assert.ok(step.includes("if: env.FAST_METADATA != 'true'"));
+    assert.ok(!metadata.includes('      - name: ' + name));
   }
-  const gates = steps.find(s => s.startsWith('WO-2 quality gates'));
-  assert.doesNotMatch(gates, /if: env.FAST_METADATA/);
-  assert.match(gates, /phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  assert.doesNotMatch(fast, /PR_BODY|PR_TITLE|PR_LABELS|phase-order\.mjs|generated-output-policy\.mjs/);
+  assert.match(metadata, /^    name: PR metadata$/m);
+  assert.doesNotMatch(metadata, /^    (?:if|needs):|^        if:/m);
+  assert.match(metadata, /Assert exact target SHA/);
+  assert.doesNotMatch(metadata, /npm ci|GH_TOKEN/);
+  for (const file of ['docs/ledger/phases.json', 'tools/validation/phase-path-rules.json',
+    'tools/validation/phase-order.mjs', 'tools/validation/generated-output-policy.mjs']) {
+    assert.ok(metadata.includes('            /' + file + '\n'), file);
+  }
+  assert.match(metadata, /phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  assert.match(metadata, /generated-output-policy\.mjs --check-pr --base "\$PR_BASE_SHA"/);
+
+  // REG-PR-METADATA-RECOVERY (#10281): correcting a bad phase declaration
+  // must replace the original metadata failure, never a failed source check.
   const lineages = proven([lineageRun(1, 101), lineageRun(2, 102)]);
-  for (const [code, metadata, expected] of [
-    ['failure','success','failure'], ['success','failure','failure'], ['success','success','success'],
+  for (const [code, initial, edited, expected] of [
+    ['failure', 'success', 'success', 'failure'],
+    ['success', 'success', 'failure', 'failure'],
+    ['success', 'success', 'success', 'success'],
+    ['success', 'failure', 'success', 'success'],
+    ['failure', 'failure', 'success', 'failure'],
   ]) {
-    const checkRuns = [exactCheck('fast', {suite:1, conclusion:code}),
-      exactCheck('PR metadata', {suite:2, conclusion:metadata}),
-      check('Run C++20 native unit tests', {suite:3})];
-    assert.equal(evaluate({checkRuns, workflowLineages:lineages}).state, expected);
+    const checkRuns = [
+      exactCheck('fast', { suite: 1, conclusion: code }),
+      exactCheck('PR metadata', { suite: 1, conclusion: initial }),
+      check('Run C++20 native unit tests', { suite: 3 }),
+    ];
+    if (initial === 'failure') assert.equal(evaluate({ checkRuns, workflowLineages: lineages }).state, 'failure');
+    checkRuns.push(exactCheck('PR base checks', { suite: 2, conclusion: 'success' }),
+      exactCheck('PR metadata', { suite: 2, conclusion: edited }));
+    assert.equal(evaluate({ checkRuns, workflowLineages: lineages }).state, expected);
   }
 });
 
@@ -1085,11 +1107,14 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
 // Launching the same five test files again does not validate the new data.
 test('metadata retains live WO-2 commands while source events own its unit suites', () => {
   const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const steps = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0].split('      - name: ');
-  const gates = steps.find(s => s.startsWith('WO-2 quality gates'));
+  const [source, live] = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0].split('\n  metadata:\n');
+  const steps = source.split('      - name: ');
+  const gates = [source, live].map(job =>
+    job.split('      - name: ').find(s => s.startsWith('WO-2 quality gates'))).join('\n');
   const suites = steps.find(s => s.startsWith('WO-2 unit contracts'));
   assert.ok(suites);
   assert.match(suites, /if: env\.FAST_METADATA != 'true'/);
+  assert.doesNotMatch(live, /node --test/);
   assert.doesNotMatch(suites, /GH_TOKEN|PR_BODY/);
   for (const suite of ['runtime-size-gate','wo2-gates','gen-facts','wo1-quality-gates','wo1-q-corpus-and-measure']) {
     const path = 'tests/validation/' + suite + '.test.mjs';

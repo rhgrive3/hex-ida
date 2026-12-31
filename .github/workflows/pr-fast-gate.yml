@@ -30,11 +30,11 @@ concurrency:
 jobs:
   fast:
     # REG-PR-METADATA-COST (#10281, final-head-admission-controller):
-    # an edit must recheck the base and phase declarations, but a metadata
-    # success cannot supersede a failed or missing required source check.
+    # an edit must recheck the base. A successful PR base check or metadata
+    # verdict cannot supersede a failed or missing required source check.
     outputs:
       accuracy: ${{ steps.accuracy.outputs.relevant }}
-    name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'PR metadata' || 'fast' }}
+    name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'PR base checks' || 'fast' }}
     env:
       FAST_METADATA: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-latest
@@ -99,20 +99,15 @@ jobs:
           node tests/ci/final-head-admission-default-base-selection.test.mjs
           node --test tests/ci/final-head-admission-controller.test.mjs
 
-      - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
+      - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-EVIDENCE, G-SILENT)
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          PR_TITLE: ${{ github.event.pull_request.title || '' }}
-          PR_BODY: ${{ github.event.pull_request.body || '' }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           node tools/validation/test-registry-check.mjs
           node tools/validation/runtime-size-gate.mjs
-          if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
           node tools/validation/assert-strength.mjs --base "$PR_BASE_SHA"
-          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
           node tools/validation/prove-wo2-gates-fail-closed.mjs
           if [ -n "${GH_TOKEN:-}" ]; then
             node tools/validation/ledger-evidence.mjs
@@ -129,13 +124,51 @@ jobs:
           # REG-FACTS-PR (tests/validation/wo1-quality-gates.test.mjs): a source
           # PR removing facts.json must fail the live docs check as well.
           node tools/docs/gen-facts.mjs --check
-      # REG-CI-WO2-SELFTESTS (#10281): the CLI gates above inspect the
+      # REG-CI-WO2-SELFTESTS (#10281): the CLI gates inspect the
       # live event. Their own test fixtures need neither the token nor edits.
       - name: WO-2 unit contracts
         if: env.FAST_METADATA != 'true'
         run: |
           node --test tests/validation/runtime-size-gate.test.mjs
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
+
+  # REG-PR-METADATA-RECOVERY (#10281): use the same verdict on open and
+  # edit so a corrected phase or label can clear its own failure on this SHA.
+  metadata:
+    name: PR metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          # These two gates read the ledger, the path rules and Git names.
+          # Neither imports npm packages or needs the rest of the working tree.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /docs/ledger/phases.json
+            /tools/validation/phase-path-rules.json
+            /tools/validation/phase-order.mjs
+            /tools/validation/generated-output-policy.mjs
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: WO-2 quality gates (G-ORDER, G-GENERATED)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
+          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
 
   # Source PRs may not commit generated outputs. Build once at the exact head
   # and share the ephemeral projection across registry shards; generated-only
@@ -532,10 +565,10 @@ jobs:
   # cross-binary-accuracy.yml on.push.paths (scripts/accuracy-trigger-paths.mjs).
   cross-binary-dispatch:
     name: cross-binary accuracy dispatch
-    needs: fast
-    # Evaluate even when a superseded metadata-lane `fast` job is cancelled so
+    needs: [fast, metadata]
+    # Evaluate even when a superseded metadata job is cancelled so
     # metadata bursts record `skipped` instead of poisoning admission with `cancelled`.
-    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && needs.fast.outputs.accuracy != 'false' }}
+    if: ${{ always() && needs.fast.result == 'success' && needs.metadata.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && needs.fast.outputs.accuracy != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
