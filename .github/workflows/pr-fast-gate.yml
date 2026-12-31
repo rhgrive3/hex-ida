@@ -362,7 +362,18 @@ jobs:
           key: playwright-${{ runner.os }}-${{ steps.browsers.outputs.os }}-${{ hashFiles('package-lock.json') }}
       - name: Provision browsers only on the x86 closure shard
         if: steps.browsers.outputs.needed == 'true'
-        run: npx --no-install playwright install --with-deps chromium webkit
+        # REG-CI-BROWSER-PROBE: require usable browsers, not just cached files.
+        run: |
+          if ! node --input-type=module <<'NODE'
+          import { chromium, webkit } from 'playwright';
+          for (const browserType of [chromium, webkit]) {
+            const browser = await browserType.launch({ headless: true, timeout: 10000 });
+            await browser.close();
+          }
+          NODE
+          then
+            npx --no-install playwright install --with-deps chromium webkit
+          fi
       # Runtime secrets and private build metadata must stay on the runner.
       # Build only where needed, using the same LPT selection as the registry.
       - name: Build userscript prerequisites for this shard
@@ -386,6 +397,8 @@ jobs:
           fi
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
         env:
+          # REG-CI-NODE-CACHE: bytecode only, private to this runner.
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/registry-bytecode
           HEX_X86_CLOSURE_PROOF: .cache/registry/x86-closure-proof.json
           HEX_X86_CLOSURE_TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json

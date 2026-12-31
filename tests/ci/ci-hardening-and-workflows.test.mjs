@@ -1068,3 +1068,96 @@ test('#10275: both UI engines consume only exact main push inputs while a train 
     assert.ok(webkit.includes('- *'+anchor));
   }
 });
+
+// REG-PR-TRAIN-WASM: #10278 spent 109 s rebuilding a byte-identical
+// engine. Only a merged main manifest may certify the checkout.
+test('pr-full uses the merged engine only for unchanged inputs and both verified outputs', async () => {
+  const action = fs.readFileSync(new URL('../../.github/actions/registry-full/action.yml', import.meta.url), 'utf8');
+  assert.match(action, /github\.event_name == 'pull_request' && github\.base_ref == 'main'/);
+  assert.match(action, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.match(action, /steps\.committed-wasm\.outputs\.ready != 'true'[\s\S]+?node scripts\/build-wasm.mjs/);
+  const { verifiedEngine } = await import('../../tools/ci/committed-engine.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verified-engine-'));
+  const git = (...args) => {
+    const p = spawnSync('git', args, {cwd:root, encoding:'utf8'});
+    assert.equal(p.status, 0, p.stderr);
+    return p.stdout.trim();
+  };
+  const write = (p, value) => {
+    fs.mkdirSync(path.dirname(path.join(root, p)), {recursive:true});
+    fs.writeFileSync(path.join(root, p), value);
+  };
+  const commit = () => {
+    git('add','.');
+    git('-c','user.name=Fixture','-c','user.email=test@example.org','commit','-qm','fixture');
+    return git('rev-parse','HEAD');
+  };
+  try {
+    git('init','-q');
+    write('cpp/engine.cpp','initial');
+    const source = commit();
+    const { sourceFingerprint } = await import('../../tools/validation/generated-train.mjs');
+    const fingerprint = sourceFingerprint(root);
+    const files = ['wasm/hex_engine.wasm','js/core/hex-engine-wasm.js'];
+    const blobs = {};
+    for (const p of files) {
+      write(p, p);
+      blobs[p] = git('hash-object', p);
+    }
+    const manifest = {entries:'x'.repeat(1100000), baseCommit:source.slice(0,12), trainProjection:{version:1, sourceFingerprint:fingerprint, artifactBlobs:blobs}};
+    write('MANIFEST.json', JSON.stringify(manifest));
+    const base = commit();
+    write('docs/guide.md','unrelated');
+    commit();
+    assert.equal(verifiedEngine(root,base), true);
+    assert.equal(verifiedEngine(root,source), false);
+    assert.equal(verifiedEngine(root,''), false);
+    for (const p of [...files,'cpp/engine.cpp','wasm/other.c','third_party/header.h','scripts/build-wasm.mjs','tools/ci/compiler-cache.mjs']) {
+      write(p,'different');
+      commit();
+      assert.equal(verifiedEngine(root,base), false, p);
+      git('reset','--hard',base);
+    }
+    write('cpp/engine.cpp', 'main ahead of its published engine');
+    const stale = commit();
+    assert.equal(verifiedEngine(root,stale), false, 'inherited change on main');
+    manifest.baseCommit = stale.slice(0,12);
+    write('MANIFEST.json',JSON.stringify(manifest));
+    assert.equal(verifiedEngine(root,commit()), false, 'incorrect train fingerprint');
+    git('reset','--hard',base);
+    manifest.baseCommit = source.slice(0,12);
+    write(files[0], 'dirty');
+    assert.equal(verifiedEngine(root,base), false);
+    blobs[files[0]] = git('hash-object',files[0]);
+    write('MANIFEST.json', JSON.stringify(manifest));
+    commit();
+    assert.equal(verifiedEngine(root,base), false, 'a PR cannot certify its own output');
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
+// REG-CI-BROWSER-PROBE: #10278 spent another 22 s on package setup
+// after a browser cache hit. A hit alone does not prove the OS libraries.
+test('the x86 shard only avoids provisioning after both browsers actually start', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const step = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
+  assert.match(step,/steps\.browsers\.outputs\.needed == 'true'/);
+  assert.match(step,/\[chromium, webkit\][\s\S]*?await browserType\.launch\([\s\S]*?await browser\.close\(/);
+  assert.match(step,/if ! node [\s\S]*?then\s+npx --no-install playwright install --with-deps chromium webkit\s+fi/);
+});
+
+// REG-CI-NODE-CACHE: #10278 launches thousands of independent Node processes.
+// Reuse compiled modules in one runner only, never test outcomes across jobs.
+test('registry processes use a job-local Node compile cache', () => {
+  for (const [file, lane] of [
+    ['workflows/pr-fast-gate.yml', 'pr-fast'],
+    ['actions/registry-full/action.yml', 'pr-full'],
+  ]) {
+    const yaml = fs.readFileSync(new URL('../../.github/' + file, import.meta.url), 'utf8');
+    const step = yaml.split('- name: Run registry lane ' + lane)[1].split('- name: Upload registry summary')[0];
+    assert.match(step, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/registry-bytecode/);
+    assert.match(step, /run: node tools\/validation\/run-registry\.mjs --lane/);
+    assert.equal(yaml.match(/registry-bytecode/g)?.length, 1);
+  }
+});

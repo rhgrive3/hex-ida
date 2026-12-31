@@ -86,14 +86,24 @@ runs:
         else
           echo "::warning::Main projection unavailable, rebuilding WASM from the checkout"
         fi
+    # REG-PR-TRAIN-WASM: #10278 rebuilt unchanged native inputs in pr-full.
+    - name: Check the merged engine against the PR checkout
+      id: committed-wasm
+      if: github.event_name == 'pull_request' && github.base_ref == 'main' && inputs.rebuilt == 'false'
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: node tools/ci/committed-engine.mjs
     - name: Build current WASM for pr-full
-      if: inputs.rebuilt != 'true' && steps.main-wasm.outputs.ready != 'true'
+      if: inputs.rebuilt != 'true' && steps.main-wasm.outputs.ready != 'true' && steps.committed-wasm.outputs.ready != 'true'
       shell: bash
       env:
         HEX_CI_WASM_INVENTORY: ${{ runner.temp }}/pr-full-wasm.json
       run: PATH="/usr/lib/llvm-18/bin:$PATH" node scripts/build-wasm.mjs
     - name: Run registry lane pr-full (consolidated 1/1)
       shell: bash
+      env:
+        NODE_COMPILE_CACHE: ${{ runner.temp }}/registry-bytecode
       run: node tools/validation/run-registry.mjs --lane pr-full --shard 1/1 --json-out .cache/registry/pr-full-1.json
     - name: Upload registry summary
       if: always()

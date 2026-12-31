@@ -184,9 +184,18 @@ export function lptAssign(entries, total, timings) {
   order.sort((a, b) => (b.weight - a.weight) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) || (a.i - b.i));
   const loads = new Array(total).fill(0);
   const assigned = new Array(entries.length);
+  let userscriptShard;
   for (const item of order) {
     let best = 0;
     for (let s = 1; s < total; s += 1) if (loads[s] < loads[best]) best = s;
+    // REG-CI-USERSCRIPT-AFFINITY (#10278, ci-sharding-optimization):
+    // keep the two serial readers on the first reader's runner. Charge
+    // each its full weight. Never transfer private build data between jobs.
+    const entry = entries[item.i];
+    if (entry.lane === 'pr-fast' && entry.serial && entry.needs?.includes('userscript-build')) {
+      userscriptShard ??= best;
+      best = userscriptShard;
+    }
     loads[best] += item.weight;
     assigned[item.i] = best;
   }

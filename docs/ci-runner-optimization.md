@@ -90,3 +90,25 @@ Both jobs on [PR #10090](https://github.com/rhgrive3/hex-ida/pull/10090) at `427
 | [quality](https://github.com/rhgrive3/hex-ida/actions/runs/50461413431/job/155701635856) | `7dce9301a9f214a61c9e05db9a260787806cb4bc11c6dafbf629964f496bd6b6` | 177.1 s | G-RECOMPILE recorded 136 hits and 144 misses. All 5,000 functions were compared with `39f0a3eaa`, with 3,163 Clang passes on each side and no changed functions. |
 
 Issue #10034 remains open. These two jobs each provide one production sample. A controlled comparison of same-head host and image runs, cold and warm builds, and end-to-end PR latency under comparable load remains outstanding.
+
+## PR runner cost after #10278
+
+The comparison uses the successful PR fast gate runs for #10274, #10273,
+#10276, #10277 and #10278. Add the durations of all executed jobs in the
+workflow, including overlapping jobs. Their mean was 2,013.6 runner-seconds
+per code event, or 2,061.4 per PR including two metadata runs on #10277.
+The 30% targets are at most 1,409 and 1,442 whole seconds respectively.
+Record elapsed time separately. Runner load and the need for a native
+rebuild vary, so one observation cannot establish a sustained improvement.
+
+- When the PR producer supplies a projection, pr-full still checks both hashes.
+  Otherwise only a PR targeting main can use its committed engine. Resolve the
+  merged manifest's source commit, verify its train fingerprint and ancestry,
+  compare all native inputs, and verify both blobs against main, HEAD and disk.
+  Missing history, changed inputs or legacy C targets keep the local build.
+- The x86 shard starts both cached browsers before omitting provisioning.
+  A missing dependency or broken browser still invokes the pinned installer.
+- LPT places the serial userscript readers together. Each keeps its own weight
+  and test process, and the private build remains on one runner.
+- Each registry runner keeps Node 22 module bytecode under its temporary
+  directory. No cache archive or test verdict crosses job boundaries.

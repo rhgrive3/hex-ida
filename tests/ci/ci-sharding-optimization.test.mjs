@@ -64,3 +64,17 @@ test('the Phase 3 corpus group owns all five checks and their scheduling cost on
     assert.equal(entryWeight(child, timings), 0);
   }
 });
+
+// REG-CI-USERSCRIPT-AFFINITY: #10278 rebuilt private assets on two
+// runners for two serial readers. No build output can leave its runner.
+test('all serial userscript readers share a single pr-fast build', () => {
+  for (const count of [2, 3, 4]) {
+    const shards = Array.from({length:count}, (_, i) => selectEntries({lane:'pr-fast',shard:(i+1)+'/'+count}));
+    const readers = shards.map(entries => entries.filter(e => e.needs?.includes('userscript-build')));
+    assert.equal(readers.filter(entries => entries.length).length, 1);
+    assert.ok(readers.flat().every(e => e.serial));
+    for (const path of ['tests/auth/build-acceptance.mjs','tests/userscript-host.mjs']) {
+      assert.equal(readers.flat().filter(e => e.path === path).length, 1);
+    }
+  }
+});
