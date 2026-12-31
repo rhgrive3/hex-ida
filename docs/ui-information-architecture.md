@@ -321,9 +321,12 @@ presentation must not blur the two vocabularies.
 
 Canonical breakpoints shared conceptually by CSS and JS:
 
-- **Phone:** `< 600px`
-- **Tablet:** `600–899px`
-- **Desktop:** `>= 900px`
+- **Phone layout:** width below 744px, or width below 1000px with height below 500px.
+- **Tablet layout:** width 744–999px and height at least 500px.
+- **Desktop layout:** width at least 1000px.
+
+These are the product sidebar/layout thresholds. Other components (such as the
+AI dock) have independent breakpoints.
 
 JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 
@@ -362,7 +365,7 @@ decide, not the viewport width, so a docked assistant takes its column first:
 
 | Room | Columns |
 |---|---|
-| pseudo-C area ≥ 840px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
+| pseudo-C area ≥ 780px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
 | wide window with the sidebar shown | functions (`js/ui/function-sidebar.js`) · the above |
 
 - The function list is a section of the sidebar and shows on Code and Function routes

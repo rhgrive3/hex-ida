@@ -165,6 +165,7 @@
     height: 44px; min-width: 44px; padding: 0 11px; border: 0 solid transparent; border-block-width: 6px; border-radius: 7px / 13px;
     background: var(--nt-fill); background-clip: padding-box; font: 400 13px var(--ui-sans);
   }
+  .nt-ins-action:focus-visible { outline-offset: -6px; }
   .nt-ins-action .ui-icon { display: none; }
   .nt-inspector.is-empty :is(.nt-ins-facts, .nt-ins-actions, .nt-ins-code) { display: none; }
   .nt-inspector.is-empty .nt-ins-note { grid-row: 1 / -1; }
@@ -181,6 +182,7 @@
   .nt-ins-body { grid-template-rows: 36px minmax(0, 1fr) 26px; }
   .nt-inspector .nt-ins-facts, .nt-ins-fact, .nt-ins-value { height: 26px; }
   .nt-ins-action { height: 28px; min-width: 0; border-block-width: 0; border-radius: 6px; }
+  .nt-ins-action:focus-visible { outline-offset: -2px; }
   .nt-ins-action:hover { background-color: var(--nt-fill-2); }
   .nt-ins-value:hover { text-decoration: underline; }
 }
@@ -270,7 +272,7 @@
    docked assistant), the restore notice stands above that row, not beside it. */
 @media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
   html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: 12px; bottom: 98px; width: auto; max-width: none; }
-  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast.toast { left: calc(var(--nt-side) + (100% - var(--nt-side)) * 2 / 3); max-width: 380px; }
+  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast.toast { left: min(calc(var(--nt-side) + (100% - var(--nt-side)) * 2 / 3), calc(100% - 202px)); max-width: min(380px, calc(100% - var(--nt-side) - 24px)); }
 }
 @media (min-width: 1000px) {
   html.ai-docked.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: calc(var(--ai-panel-width) + 12px); bottom: 98px; width: auto; }

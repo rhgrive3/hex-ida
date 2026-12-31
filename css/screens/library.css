@@ -233,7 +233,14 @@
   /* the kinds of index: a 44px box, a 30px plate on the chosen one */
   :root .app .ui-screen[data-screen="explorer"] .ui-tab-rail { height: 44px; min-height: 44px; }
   :root .app .ui-screen[data-screen="explorer"] .ui-tabs { padding: 0; }
+  /* The rail already has buttons and up-to-date overflow flags. Restore
+     the forward/back affordance only when there really is more to scroll. */
+  :root .app .ui-screen[data-screen="explorer"] .ui-tab-rail > .ui-tab-back:has(+ .can-scroll-left),
+  :root .app .ui-screen[data-screen="explorer"] .ui-tab-rail > .can-scroll-right + .ui-tab-forward { display: block; }
+  :root .app .ui-screen[data-screen="explorer"] .ui-tab-forward { background-image: linear-gradient(to right, transparent, var(--nt-bar) 45%); }
+  :root .app .ui-screen[data-screen="explorer"] .ui-tab-back { background-image: linear-gradient(to left, transparent, var(--nt-bar) 45%); }
   :root .app .ui-screen[data-screen="explorer"] .ui-tab { height: 44px; border: 0 solid transparent; border-block-width: 7px; border-radius: 7px / 14px; background-clip: padding-box; }
+  :root .app .ui-screen[data-screen="explorer"] :is(.ui-tab, .ui-explorer-page, .ui-explorer-more):focus-visible { outline-offset: -7px; }
 }
 
 /* ── rows of settings (js/ui/setting-rows.js) ─────────────────────────────
@@ -354,7 +361,7 @@
 .app .ui-rows .ui-layout-name { box-sizing: border-box; flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 0 solid transparent; border-radius: 7px; background: var(--nt-fill); background-clip: padding-box; box-shadow: none; color: var(--nt-label); font: 400 13px var(--ui-sans); }
 .app .ui-rows .ui-layout-form > button { flex: none; }
 
-@media (pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+@media (any-pointer: coarse), (pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-rows .ui-row, .app .ui-rows .ui-layout-name { font-size: 15px; }
   .app .ui-screen:is([data-screen="settings"], [data-screen="advanced"], [data-screen="help"]) .ui-rows .ui-row { min-height: 48px; }
   .ui-row-hint, .ui-rows-note { font-size: 13px; }
@@ -366,6 +373,7 @@
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-screen:is([data-screen="settings"], [data-screen="advanced"], [data-screen="help"]) > .ui-screen-body { max-width: none; padding: 16px; }
+  .product-ui-ready:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .app .ui-screen[data-screen="settings"] > .ui-screen-body { padding-bottom: 20px; }
   .ui-preview-addr { display: none; }
   /* A choice of three or more words gets the line below its name. */
   .app .ui-screen[data-screen="settings"] .ui-setting-row:has(> [data-setting-group="note-style"], > [data-setting-group="theme"]) { flex-wrap: wrap; row-gap: 0; padding-block: 8px; }

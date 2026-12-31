@@ -175,3 +175,68 @@ test('REG-NAV-KEYS: stale tabs merge different actions and recheck live collisio
   assert.equal(stored, '{invalid');
   assert.deepEqual(a.navigationKeys, {settings:'j'});
 });
+
+// REG-UI-SPLIT-CAPTURE: test actual component event handlers using a DOM double
+// with the same capture-failure contract as a browser.
+test('REG-UI-SPLIT-CAPTURE: invalid, competing and lost pointers cannot leave a stuck drag', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  class Element {
+    constructor() {
+      this.attrs = {}; this.dataset = {}; this.listeners = {}; this.children = [];
+      this.style = { setProperty: (key, value) => { this.style[key] = value; }, removeProperty: key => delete this.style[key] };
+      const values = new Set();
+      this.classList = { add: value => values.add(value), remove: value => values.delete(value), contains: value => values.has(value) };
+      this.clientWidth = 900; this.width = 300; this.capture = null;
+    }
+    setAttribute(key, value) { this.attrs[key] = value; }
+    append(...nodes) { this.children.push(...nodes); }
+    getBoundingClientRect() { return { width: this.width }; }
+    addEventListener(type, listener) { (this.listeners[type] ??= new Set()).add(listener); }
+    removeEventListener(type, listener) { this.listeners[type]?.delete(listener); }
+    setPointerCapture(id) { if (id !== 9) throw new DOMException('inactive', 'NotFoundError'); this.capture = id; }
+    hasPointerCapture(id) { return this.capture === id; }
+    releasePointerCapture() { this.capture = null; }
+    fire(type, id, clientX = 100) {
+      for (const listener of [...(this.listeners[type] || [])]) listener({ type, pointerId: id, clientX, button: 0, preventDefault() {} });
+    }
+  }
+  try {
+    globalThis.document = { createElement: () => new Element() };
+    const { createCodeSplit } = await import('../../js/ui/code-split.js');
+    const content = new Element(), pane = new Element(), saved = [];
+    const split = createCodeSplit({ content, text: (_ja, en) => en, onWidth: width => saved.push(width) });
+    const divider = split.divider, resizing = () => content.classList.contains('is-resizing');
+    split.open(pane);
+    assert.doesNotThrow(() => divider.fire('pointerdown', 8));
+    assert.equal(resizing(), false);
+    pane.width = 0;
+    divider.fire('pointerdown', 9);
+    assert.equal(divider.capture, null);
+    pane.width = 300;
+    divider.fire('pointerdown', 9);
+    assert.equal(resizing(), true);
+    divider.fire('pointermove', 8, 50);
+    assert.equal(content.style['--asm-width'], undefined);
+    divider.fire('pointermove', 9, 50);
+    assert.equal(content.style['--asm-width'], '350px');
+    divider.fire('pointerup', 8);
+    assert.equal(resizing(), true);
+    divider.capture = null;
+    divider.fire('lostpointercapture', 9);
+    assert.equal(resizing(), false);
+    assert.equal(divider.listeners.pointermove.size, 0);
+    assert.deepEqual(saved, [350]);
+    divider.fire('pointerdown', 9);
+    divider.fire('pointermove', 9, 80);
+    divider.fire('pointerup', 9);
+    assert.equal(divider.capture, null);
+    assert.deepEqual(saved, [350, 320]);
+    divider.fire('pointerdown', 9);
+    split.destroy();
+    assert.equal(divider.capture, null);
+    assert.equal(resizing(), false);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
+});

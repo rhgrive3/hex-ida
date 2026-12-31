@@ -36,6 +36,8 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
   let pane = null;
   /** @type {(() => void) | null} */
   let finishClosing = null;
+  /** @type {(() => void) | null} */
+  let finishDrag = null;
   let chosen = Number.isFinite(width) ? width : null;
 
   const widest = () => Math.max(NARROWEST, content.clientWidth - CODE_KEEPS);
@@ -55,27 +57,41 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
 
   divider.addEventListener('focus', describe);
   divider.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !pane) return;
+    if (event.button !== 0 || !pane || finishDrag) return;
+    // REG-UI-SPLIT-CAPTURE: synthetic/inactive pointers cannot acquire capture;
+    // a hidden pane has no starting width. Neither should start a drag.
+    const width = pane.getBoundingClientRect().width;
+    if (!Number.isFinite(width) || width <= 0) return;
+    const pointerId = event.pointerId;
+    try { divider.setPointerCapture(pointerId); } catch { return; }
     event.preventDefault();
     // The divider itself does not move under the finger, only the pane's edge.
-    const start = { x: event.clientX, width: current() };
-    divider.setPointerCapture(event.pointerId);
+    const start = { x: event.clientX, width: Math.round(width) };
     content.classList.add('is-resizing');
     let moved = false;
     const onMove = (move) => {
+      if (move.pointerId !== pointerId) return;
       const by = start.x - move.clientX;
       if (!moved && Math.abs(by) < 3) return;
       moved = true;
       setWidth(start.width + by);
     };
-    const onEnd = () => {
+    const endTypes = ['pointerup', 'pointercancel', 'lostpointercapture'];
+    const finish = () => {
+      if (finishDrag !== finish) return;
+      finishDrag = null;
       divider.removeEventListener('pointermove', onMove);
-      for (const type of ['pointerup', 'pointercancel']) divider.removeEventListener(type, onEnd);
+      for (const type of endTypes) divider.removeEventListener(type, onEnd);
       content.classList.remove('is-resizing');
+      try {
+        if (divider.hasPointerCapture(pointerId)) divider.releasePointerCapture(pointerId);
+      } catch { /* The pointer may already have gone away. */ }
       if (moved) onWidth?.(chosen);
     };
+    const onEnd = (end) => { if (end.pointerId === pointerId) finish(); };
+    finishDrag = finish;
     divider.addEventListener('pointermove', onMove);
-    for (const type of ['pointerup', 'pointercancel']) divider.addEventListener(type, onEnd);
+    for (const type of endTypes) divider.addEventListener(type, onEnd);
   });
   divider.addEventListener('dblclick', () => { setWidth(null); onWidth?.(null); });
   divider.addEventListener('keydown', (event) => {
@@ -91,6 +107,7 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
     divider,
     /** Put the pane in at once; a pane on its way out leaves first. */
     open(next, { animate = false } = {}) {
+      finishDrag?.();
       finishClosing?.();
       pane = next;
       if (animate && content.isConnected && !reducedMotion()) {
@@ -102,6 +119,7 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
     },
     /** Slide the pane out; `done` takes it out of the document. */
     close(done) {
+      finishDrag?.();
       const leaving = pane;
       pane = null;
       finishClosing?.();
@@ -118,7 +136,7 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
       leaving?.setAttribute('inert', '');
       const timer = setTimeout(finish, reducedMotion() || !leaving?.offsetWidth ? 0 : SLIDE_MS + 20); // clock-ok: ends a UI slide
     },
-    destroy() { finishClosing?.(); },
+    destroy() { finishDrag?.(); finishClosing?.(); },
   };
 }
 

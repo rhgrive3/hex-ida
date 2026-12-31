@@ -54,7 +54,12 @@
     background-color: var(--nt-control);
     box-shadow: inset 0 0 0 .5px var(--nt-edge);
   }
-  .product-ui-ready :is(.app, .sheet) button:focus-visible { outline-offset: calc(-1 * var(--plate-y)); }
+  /* Only inset rings around painted plates, not every borderless button. */
+  .product-ui-ready :is(.app, .sheet, .hex-modal, .hex-popover, .hex-drawer) :is(button.ui-secondary-action, button.ui-primary-action, button.btn-primary, button.btn-secondary, button.sheet-done):not(.ui-icon-action, .ui-star-btn, .ui-goal-input):focus-visible { outline-offset: calc(-1 * var(--plate-y)); }
+  .product-ui-ready :is(.app, .sheet) :is(.segmented, .ui-segmented, .ui-segment) > button:focus-visible { outline-offset: calc(-1 * (var(--plate-y) + 2px)); }
+  .app .ui-product-chrome > .nt-wrap-toggle:not([hidden]) { border: 0 solid transparent; border-block-width: var(--plate-y); border-radius: var(--plate-r) / calc(var(--plate-r) + var(--plate-y)); background-clip: padding-box; }
+  .app .ui-product-chrome > .nt-wrap-toggle:focus-visible { outline-offset: calc(-1 * var(--plate-y)); }
+  .product-ui-ready :is(.app, .sheet) .ui-note-button { min-width: 44px; min-height: 44px; }
 }
 
 /* Rows that hold 44px boxes. The 40px of a mouse window clipped them. */
