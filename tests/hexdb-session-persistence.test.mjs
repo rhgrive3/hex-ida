@@ -975,3 +975,46 @@ test('REG-BOOKMARK-FOLDER: one session mirror write restores forked membership a
     assert.equal(fresh.bookmarks.get(1n).note, 'review note');
   } finally { a.dispose(); b.dispose(); }
 });
+
+// REG-COMMENT-COMMIT-CAPTURE (#10285): a slow primary may outlive both
+// backup timers. The first backup sees the old text and the next must see
+// the committed value without another user edit.
+for (const mode of ['point','snapshot']) {
+  test('primary '+mode+' receipt reschedules automatic comment backups',async()=>{
+    const binaryKey='comment-receipt-'+mode;
+    let release;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const idb={
+      loadStore:async()=>({found:true,entries:{comments:new Map([['1','old']])},
+        meta:{revision:1,structs:[]},commentRevisions:new Map([['1',1]])}),
+      putDelta:()=>gate,replaceStore:()=>gate,
+    };
+    const notes=new NoteStore(binaryKey,[],{idb,storage:null,enableSync:false});
+    await notes.hydrateFromIdb();
+    const captures=[];
+    notes.setOnChange(ev=>{
+      if(!ev.remote)captures.push(notes.persistenceEntries('comments').get('1'));
+    });
+    const client=new HexDbClient({hostOptions:{env:{}}});
+    await client.open({binaryKey});
+    const session=new HexDbSessionPersistence({
+      app:makeMockApp({notes}),getHexdb:()=>client,debounceMs:60000,eventTarget:createEventBus(),
+    });
+    session.attachBinary(binaryKey);
+    try{
+      notes.setComment(1n,'committed',{save:mode==='point'});
+      if(mode==='snapshot')notes.save();
+      assert.equal((await session.flush()).ok,true);
+      assert.equal(session.hasPendingSave(),false);
+      const text=async()=>decodeSessionSnapshot(await client.get(SESSION_SHARD,sessionStorageKey(binaryKey))).notes.comments['1'];
+      assert.equal(await text(),'old');
+      assert.equal(captures.at(-1),'old');
+      release({revision:2,commentFenceRevision:0,commentKeys:['1']});
+      await notes.flush();
+      assert.equal(captures.at(-1),'committed');
+      assert.equal(session.hasPendingSave(),true);
+      assert.equal((await session.flush()).ok,true);
+      assert.equal(await text(),'committed');
+    }finally{session.dispose();notes.dispose();await client.close();}
+  });
+}
