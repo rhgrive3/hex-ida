@@ -834,7 +834,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     }
     if (ranked.notes?.includes('query-terms-capped')) totals.push(pick('長い質問のため主な語だけで検索', 'Only the main words of this long question were used'));
     const stored = storedValueNote(ranked.notes, ranked.coverageGaps?.storedValues);
-    if (stored) about = [...about, stored];
+    about = [...about, stored, ...supportingGapNotes(ranked.coverageGaps)].filter(Boolean);
   }
   let filtered = null;
   const updateCount = () => {
@@ -1199,7 +1199,7 @@ export function showCandidates(app, goal, previousCount = null) {
         host.append(none);
       }
       const stored = storedValueNote(result.ranked?.notes, result.ranked?.coverageGaps?.storedValues);
-      if (stored) host.append(el('p', 'hint', stored));
+      for (const line of [stored, ...supportingGapNotes(result.ranked?.coverageGaps)]) if (line) host.append(el('p', 'hint', line));
       appendLeadSampling(host, result);
       return;
     }

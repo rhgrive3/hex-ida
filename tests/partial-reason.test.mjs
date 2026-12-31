@@ -39,6 +39,8 @@ test('REG-PARTIAL-REASON: limits of the supporting scans are named even when the
     assert.equal(lines.length, 2);
     assert.match(lines[0], /6\.1 MB/); assert.match(lines[1], /1,335/);
     for (const line of lines) assert.equal(/[ぁ-ん]/.test(line), ja);
+    const [long] = supportingGapNotes({ longTexts:1 });
+    assert.match(long, /65,535/); assert.equal(/[ぁ-ん]/.test(long), ja);
     assert.deepEqual(supportingGapNotes(undefined), []);
     assert.deepEqual(supportingGapNotes({ numericCodeBytes:0 }), []);
   });
