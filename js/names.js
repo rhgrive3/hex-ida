@@ -308,6 +308,11 @@ export async function noteKeyFor(file, fileInfo, sliceIndex, options = {}) {
   return result;
 }
 
+function copyStructs(structs) {
+  if (!structs.length) return [];
+  return typeof structuredClone === 'function' ? structuredClone(structs) : JSON.parse(JSON.stringify(structs));
+}
+
 export class NoteStore {
   constructor(id, legacyIds = [], options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -366,6 +371,11 @@ export class NoteStore {
     this.onChange = null;
     this._listeners = new Set();
     this.load();
+    // REG-NOTES-CLEAR-BASE (#10282, tests/notes-idb.test.mjs): a delta
+    // or merged write receipt advances _idbRevision without refreshing
+    // untouched local rows. Only a full snapshot can advance their base.
+    /** @type {{revision: number, structs: object[], error?: ReturnType<typeof normalizeSaveError>}} */
+    this._idbSnapshot = { revision: 0, structs: this._useIdb ? copyStructs(this.structs) : [] };
     this._setupSync(opts.broadcastChannel || null);
   }
 
@@ -505,15 +515,25 @@ export class NoteStore {
     }
   }
 
-  _queueIdbWrite(workFn, onDone = null) {
+  _queueIdbWrite(workFn, onDone = null, snapshotBasis = null) {
     this._idbPendingWrites++;
     const task = this._idbQueue.then(async () => {
       try {
         const result = await workFn();
         if (this._disposed) return true;
         this._updateIdbRevision(result?.revision);
+        if (snapshotBasis) snapshotBasis.error = null;
         onDone?.(result);
         if (this._idbPendingWrites <= 1) {
+          // REG-NOTES-CONFLICT-RECEIPT (#10282, tests/notes-idb.test.mjs):
+          // acknowledge a committed delta without claiming the whole snapshot
+          // is durable. Only its own retry or a replacement retires this error.
+          if (this._idbSnapshot.error) {
+            this.dirty = true;
+            this.lastMutationSaved = false;
+            this.lastSaveError = this._idbSnapshot.error;
+            return true;
+          }
           if (this._localDirty.size === 0) this.dirty = false;
           this.lastMutationSaved = true;
           this.lastSaveError = null;
@@ -525,6 +545,7 @@ export class NoteStore {
         this.dirty = true;
         this.lastMutationSaved = false;
         this.lastSaveError = normalizeSaveError(error);
+        if (snapshotBasis) snapshotBasis.error = this.lastSaveError;
         this.onSaveError?.(this.lastSaveError);
         return false;
       } finally {
@@ -616,8 +637,9 @@ export class NoteStore {
           map.delete(tKey.slice(kind.length + 1));
         }
       }
-      if (Array.isArray(loaded.meta?.structs) && (!this.dirty || this.structs.length === 0)) {
-        this.structs = loaded.meta.structs.slice();
+      if (!this._idbSnapshot.error && Array.isArray(loaded.meta?.structs) && (!this.dirty || this.structs.length === 0)) {
+        this.structs = copyStructs(loaded.meta.structs);
+        this._idbSnapshot = { revision: loadedRev, structs: loaded.meta.structs };
       }
       if (typeof loaded.meta?.generation === 'string' && loaded.meta.generation) {
         this._snapshotGeneration = loaded.meta.generation;
@@ -628,13 +650,15 @@ export class NoteStore {
     const hasLocalData = this.count > 0 || this.structs.length > 0 || this._snapshotState === SNAPSHOT_VALID;
     if (hasLocalData) {
       try {
+        const structs = copyStructs(this.structs);
         const res = await this._idb.replaceStore(
           this.id,
-          { ...this._snapshotObject(), migratedFromLocalStorage: true },
+          { ...this._snapshotObject(), structs, migratedFromLocalStorage: true },
           { replace: true },
         );
         if (this._disposed || seq !== this._hydrateSeq) return { found: false, migrated: false };
         this._updateIdbRevision(res?.revision);
+        this._idbSnapshot = { revision: res?.revision ?? 0, structs };
         this._clearDeltas();
         return { found: false, migrated: true };
       } catch (error) {
@@ -790,9 +814,12 @@ export class NoteStore {
       this.comments.clear();
       this.vars.clear();
       this.types.clear();
-      this.structs = [];
       this._localDirty.clear();
-      this.dirty = false;
+      if (!this._idbSnapshot.error) {
+        this.structs = [];
+        this.dirty = false;
+        this._idbSnapshot = { revision: msg.idbRev ?? 0, structs: [] };
+      }
       this._snapshotState = SNAPSHOT_TOMBSTONE;
       const prevGeneration = this._snapshotGeneration;
       if (typeof msg.generation === 'string' && msg.generation) this._snapshotGeneration = msg.generation;
@@ -1315,8 +1342,8 @@ export class NoteStore {
       const generation = this._snapshotGeneration || nextNoteGeneration();
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
-      this.dirty = false;
-      this.lastMutationSaved = true;
+      this.dirty = Boolean(this._idbSnapshot.error);
+      this.lastMutationSaved = !this.dirty;
       const dirtyKey = `${kind}:${recordKey}`;
       this._queueIdbWrite(
         () => this._idb.putDelta(this.id, kind, String(recordKey), value, { generation, rev, updatedAt }),
@@ -1436,6 +1463,7 @@ export class NoteStore {
       this._snapshotState = SNAPSHOT_VALID;
       this._localDirty.clear();
       this._updateIdbRevision(result.revision);
+      this._idbSnapshot = { revision: result.revision, structs: copyStructs(snapshot.structs) };
       request.committed = request.publish(true);
       const next = ++this._revCounter;
       this._broadcastSync({ op:'save', replace:true, generation, rev:next, idbRev:result.revision });
@@ -1454,6 +1482,14 @@ export class NoteStore {
       const generation = nextNoteGeneration();
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);
+      // TypeStore edits nested members in place. Freeze this request's data,
+      // but let earlier commits on this same snapshot update its diff base.
+      const basis = this._idbSnapshot;
+      try {
+        snapshot.structs = copyStructs(snapshot.structs);
+      } catch (error) {
+        return this._saveFailure('INVALID_SNAPSHOT', error);
+      }
       const dirtySnapshot = new Map(this._localDirty);
       // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs):
       // a full save queued behind fixed → delete must include delete only
@@ -1461,8 +1497,8 @@ export class NoteStore {
       const history = [...this._pendingVarHistory];
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
-      this.dirty = false;
-      this.lastMutationSaved = true;
+      this.dirty = Boolean(this._idbSnapshot.error);
+      this.lastMutationSaved = !this.dirty;
       this._queueIdbWrite(
         () => {
           for (const pending of history) {
@@ -1473,11 +1509,16 @@ export class NoteStore {
           }
           return this._idb.replaceStore(
             this.id,
-            { ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot },
+            {
+              ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot,
+              snapshotRevision: basis.revision, baseStructs: basis.structs,
+            },
             { replace },
           );
         },
         (result) => {
+          if (replace && Number.isFinite(result?.revision)) basis.revision = result.revision;
+          basis.structs = snapshot.structs;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
             if (cur && cur.rev === meta.rev) this._localDirty.delete(k);
@@ -1486,6 +1527,7 @@ export class NoteStore {
           this._broadcastSync({ op: 'save', replace, generation, rev, idbRev });
           this._writePing(rev, idbRev);
         },
+        basis,
       );
       this._notifyChange('save');
       return true;
@@ -1689,7 +1731,7 @@ export class NoteStore {
       this.dirty = true;
       pending.receipt = this._idbQueue.then(saved => {
         this._pendingVarHistory.delete(pending);
-        if (!saved) this.dirty = this._localDirty.size > 0 || (wasDirty && !previousDelta);
+        if (!saved) this.dirty = Boolean(this._idbSnapshot.error) || this._localDirty.size > 0 || (wasDirty && !previousDelta);
         return saved && pending.committed;
       });
       return pending.receipt;
@@ -1760,10 +1802,13 @@ export class NoteStore {
       this.dirty = false;
       this.lastMutationSaved = true;
       this.migratedFrom = null;
+      const basis = { revision: 0, structs: [] };
+      this._idbSnapshot = basis;
       const receipt = this._queueIdbWrite(
         () => this._idb.clearStore(this.id, { generation, rev, updatedAt }),
         (result) => {
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
+          basis.revision = idbRev;
           this._broadcastSync({ op: 'clear', generation, rev, idbRev });
           this._writePing(rev, idbRev);
         },

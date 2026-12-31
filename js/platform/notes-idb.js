@@ -102,6 +102,38 @@ function clearRevision(meta) {
     : (meta?.cleared === true && Number.isFinite(meta.revision) ? meta.revision : 0);
 }
 
+// REG-NOTES-CLEAR-STRUCTS (#10282, tests/notes-idb.test.mjs): structures
+// have no per-key localDirty records. Replay only edits since the last local
+// snapshot, rejecting ambiguous legacy names or concurrent edits before I/O.
+function mergeClearedStructs(base, local, remote) {
+  if (!Array.isArray(base) || !Array.isArray(local)) return remote;
+  const byName = rows => {
+    const groups = new Map();
+    for (const row of rows) {
+      if (!groups.has(row?.name)) groups.set(row?.name, []);
+      groups.get(row?.name).push(row);
+    }
+    return groups;
+  };
+  const before = byName(base), after = byName(local), current = byName(remote);
+  const changes = new Map();
+  for (const name of new Set([...before.keys(), ...after.keys()])) {
+    const old = before.get(name) || [], next = after.get(name) || [], stored = current.get(name) || [];
+    const value = JSON.stringify(next);
+    if (value === JSON.stringify(old) || value === JSON.stringify(stored)) continue;
+    if (typeof name !== 'string' || !name || old.length > 1 || next.length > 1 ||
+        JSON.stringify(stored) !== JSON.stringify(old)) {
+      throw new Error('notes-structure-conflict');
+    }
+    changes.set(name, next);
+  }
+  const merged = remote.flatMap(row => changes.get(row?.name) ?? [row]);
+  for (const [name, rows] of changes) {
+    if (!current.has(name)) merged.push(...rows);
+  }
+  return merged;
+}
+
 // REG-NOTES-BULK-CLEAR (tests/notes-idb.test.mjs): clear may commit
 // between two bulk batches. Check its durable watermark in the SAME
 // transaction as every subsequent put/delete/publication, including the last
@@ -448,7 +480,12 @@ export class NotesIdbBackend {
    *   edits from another tab are never silently overwritten.
    *
    * @param {string} storeId
-   * @param {object} snapshot
+   * @param {{
+   *   v?: number, generation?: string, revision?: number, rev?: number, updatedAt?: number,
+   *   baseRevision?: number, snapshotRevision?: number, baseStructs?: object[], structs?: object[],
+   *   entries?: object, names?: object, comments?: object, vars?: object, types?: object,
+   *   tombstones?: object, localDirty?: object, cleared?: boolean, migratedFromLocalStorage?: boolean
+   * }} snapshot
    * @param {{ chunkSize?: number, replace?: boolean, guard?: () => boolean, expectedRevision?: number }} [options]
    * @returns {Promise<{ revision: number }>}
    */
@@ -611,7 +648,10 @@ export class NotesIdbBackend {
             : (Number.isFinite(snapshot?.revision) ? snapshot.revision : currentRev);
           const nextRevision = Math.max(currentRev + 1, requestedRev);
           const priorClear = clearRevision(existingMeta);
-          const remotelyCleared = priorClear > 0 && priorClear > baseRev;
+          // REG-NOTES-CLEAR-BASE (#10282, tests/notes-idb.test.mjs): the
+          // row OCC receipt may be newer than the last full snapshot.
+          const snapshotRev = Number.isFinite(snapshot?.snapshotRevision) ? snapshot.snapshotRevision : baseRev;
+          const remotelyCleared = priorClear > 0 && priorClear > snapshotRev;
 
           const existingByComp = new Map();
           for (const row of Array.isArray(existingRows) ? existingRows : []) {
@@ -699,7 +739,11 @@ export class NotesIdbBackend {
           // Note: Any existing records in IDB not in incomingLive / incomingTombstones / localDirty
           // are untouched entries from another tab and are deliberately preserved!
 
-          const hasLiveWrite = recordsToPut.some((rec) => !rec.deleted);
+          const remoteStructs = Array.isArray(existingMeta?.structs) ? existingMeta.structs : [];
+          const structs = remotelyCleared
+            ? mergeClearedStructs(snapshot?.baseStructs, snapshot?.structs, remoteStructs)
+            : (Array.isArray(snapshot?.structs) ? snapshot.structs : remoteStructs);
+          const hasLiveWrite = structs.length > 0 || recordsToPut.some((rec) => !rec.deleted);
           const nextCleared = snapshot?.cleared === true
             ? true
             : (remotelyCleared && existingMeta?.cleared === true && !hasLiveWrite);
@@ -708,11 +752,7 @@ export class NotesIdbBackend {
             storeId: id,
             revision: nextRevision,
             generation: snapshot?.generation ?? existingMeta?.generation ?? '',
-            structs: remotelyCleared
-              ? (Array.isArray(existingMeta?.structs) ? existingMeta.structs : [])
-              : (Array.isArray(snapshot?.structs)
-                ? snapshot.structs
-                : (Array.isArray(existingMeta?.structs) ? existingMeta.structs : [])),
+            structs,
             lastClearRevision: snapshot?.cleared === true ? nextRevision : priorClear,
             cleared: nextCleared,
             updatedAt: ts,

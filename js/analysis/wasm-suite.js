@@ -1250,6 +1250,8 @@ export function* wasmStructuralSteps(opts = {}) {
           stripPac,
           imageBase,
           dataVa: secVa,
+          relocatedSlots: sec.relocatedSlots,
+          cxxRuntimeSlots: sec.cxxRuntimeSlots,
           maxOut: o.vtableMaxOut,
         });
         if (vt.engine !== 'wasm') allVtWasm = false;

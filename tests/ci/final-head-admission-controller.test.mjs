@@ -590,7 +590,7 @@ test('all admission writers share the exact-head lock and status events remain l
   // GitHub workflow reruns still invalidate previous admission immediately.
   assert.match(workflow, /types: \[in_progress, completed\]/);
   assert.doesNotMatch(workflow, /github\.event\.state/);
-  for (const name of ['PR fast gate', 'C\\+\\+ Native Tests', 'Test registry', 'Pinned CI Toolchain Image']) {
+  for (const name of ['PR fast gate', 'PR metadata validation', 'C\\+\\+ Native Tests', 'Test registry', 'Pinned CI Toolchain Image']) {
     assert.match(workflow, new RegExp(`^      - ${name.replace(/[\\+]/g, '\\$&')}$`, 'm'));
   }
   assert.doesNotMatch(workflow, /^      - C\+\+ Native Tests$/m, 'unescaped + in workflow_run filter triggers startup_failure');
@@ -1042,15 +1042,15 @@ test('PR exact-head accuracy runs reconcile admission on default branch with exa
   }
 });
 
-test('cross-binary-dispatch evaluates always() && needs.fast.result == success so metadata cancellations skip', () => {
+test('accuracy requires a successful source check independently of mutable declarations', () => {
   const fastGate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   const start = fastGate.indexOf('\n  cross-binary-dispatch:\n');
   assert.notEqual(start, -1, 'missing cross-binary-dispatch job');
   const dispatch = fastGate.slice(start);
-  assert.match(dispatch, /needs: \[fast, metadata\]/);
+  assert.match(dispatch, /needs: fast$/m);
   assert.match(
     dispatch,
-    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && needs\.metadata\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) && needs\.fast\.outputs\.accuracy != 'false' \}\}/,
+    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && needs\.fast\.outputs\.accuracy != 'false' \}\}/,
   );
 });
 
@@ -1058,18 +1058,27 @@ test('cross-binary-dispatch evaluates always() && needs.fast.result == success s
 // fast job. A metadata verdict must never replace a failed source check.
 test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', () => {
   const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const [fast, metadata] = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0].split('\n  metadata:\n');
-  assert.ok(metadata, 'the initial event must publish an independent PR metadata verdict');
-  const scope = `contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action)`;
-  assert.ok(fast.includes(scope + " && 'PR base checks' || 'fast'"));
-  assert.ok(fast.includes('FAST_METADATA: ${{ ' + scope + ' }}'));
+  const edits = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
+  const fast = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
+  const [metadata, base] = edits.split('\n  metadata:\n')[1].split('\n  base:\n');
+  // REG-PR-FAST-SUITE: #10283's edited event shadowed the successful
+  // source suite. Separate triggers prevent even a skipped fast on edits.
+  assert.match(text, /^    types: \[opened, synchronize, reopened, ready_for_review\]$/m);
+  assert.match(fast, /^    name: fast$/m);
+  assert.doesNotMatch(fast, /^    if:|PR_BODY|PR_TITLE|PR_LABELS|generated-output-policy\.mjs/m);
+  assert.match(fast, /if: github\.event_name == 'workflow_dispatch'\n[^]*?run: node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  assert.match(edits, /^    types: \[opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited\]$/m);
+  assert.doesNotMatch(edits, /^    (?:paths|branches)|name: fast|run-registry|actions: write|cancel-in-progress: true/m);
+  assert.match(base, /^    name: PR base checks$/m);
+  assert.match(base, /if: \$\{\{ contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
+  assert.match(base, /Assert exact target SHA/);
+  assert.match(base, /npm ci/);
   for (const name of ['Syntax and source', 'Core identity', 'Final-head admission']) {
-    assert.ok(fast.includes('      - name: ' + name));
     const step = fast.split('      - name: ').find(s => s.startsWith(name));
-    assert.ok(step.includes("if: env.FAST_METADATA != 'true'"));
-    assert.ok(!metadata.includes('      - name: ' + name));
+    assert.ok(step, name);
+    assert.doesNotMatch(step, /^        if:/m);
+    assert.ok(!edits.includes('      - name: ' + name));
   }
-  assert.doesNotMatch(fast, /PR_BODY|PR_TITLE|PR_LABELS|phase-order\.mjs|generated-output-policy\.mjs/);
   assert.match(metadata, /^    name: PR metadata$/m);
   assert.doesNotMatch(metadata, /^    (?:if|needs):|^        if:/m);
   assert.match(metadata, /Assert exact target SHA/);
@@ -1083,21 +1092,22 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
 
   // REG-PR-METADATA-RECOVERY (#10281): correcting a bad phase declaration
   // must replace the original metadata failure, never a failed source check.
-  const lineages = proven([lineageRun(1, 101), lineageRun(2, 102)]);
-  for (const [code, initial, edited, expected] of [
+  const lineages = proven([lineageRun(1, 101), lineageRun(4, 201, 987), lineageRun(2, 202, 987)]);
+  for (const [code, initial, edited, expected, baseResult = 'success'] of [
     ['failure', 'success', 'success', 'failure'],
     ['success', 'success', 'failure', 'failure'],
     ['success', 'success', 'success', 'success'],
     ['success', 'failure', 'success', 'success'],
     ['failure', 'failure', 'success', 'failure'],
+    ['success', 'success', 'success', 'failure', 'failure'],
   ]) {
     const checkRuns = [
       exactCheck('fast', { suite: 1, conclusion: code }),
-      exactCheck('PR metadata', { suite: 1, conclusion: initial }),
+      exactCheck('PR metadata', { suite: 4, conclusion: initial }),
       check('Run C++20 native unit tests', { suite: 3 }),
     ];
     if (initial === 'failure') assert.equal(evaluate({ checkRuns, workflowLineages: lineages }).state, 'failure');
-    checkRuns.push(exactCheck('PR base checks', { suite: 2, conclusion: 'success' }),
+    checkRuns.push(exactCheck('PR base checks', { suite: 2, conclusion: baseResult }),
       exactCheck('PR metadata', { suite: 2, conclusion: edited }));
     assert.equal(evaluate({ checkRuns, workflowLineages: lineages }).state, expected);
   }
@@ -1107,13 +1117,17 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
 // Launching the same five test files again does not validate the new data.
 test('metadata retains live WO-2 commands while source events own its unit suites', () => {
   const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const [source, live] = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0].split('\n  metadata:\n');
+  const source = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
+  const live = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
+  const baseCommands = job => job.split('      - name: WO-2 quality gates (G-REGISTERED,')[1]
+    .split('      # REG-CI-WO2-SELFTESTS')[0].trim();
+  assert.equal(baseCommands(live), baseCommands(source), 'source and edit base gates must stay identical');
   const steps = source.split('      - name: ');
   const gates = [source, live].map(job =>
     job.split('      - name: ').find(s => s.startsWith('WO-2 quality gates'))).join('\n');
   const suites = steps.find(s => s.startsWith('WO-2 unit contracts'));
   assert.ok(suites);
-  assert.match(suites, /if: env\.FAST_METADATA != 'true'/);
+  assert.doesNotMatch(suites, /^        if:/m);
   assert.doesNotMatch(live, /node --test/);
   assert.doesNotMatch(suites, /GH_TOKEN|PR_BODY/);
   for (const suite of ['runtime-size-gate','wo2-gates','gen-facts','wo1-quality-gates','wo1-q-corpus-and-measure']) {
@@ -1138,7 +1152,7 @@ test('accuracy dispatch uses a clean exact-head decision before scheduling the w
   const decide = fast.indexOf('id: accuracy');
   assert.ok(decide > fast.indexOf('Assert exact target SHA') && decide < fast.indexOf('npm ci'));
   const command = fast.slice(decide, fast.indexOf('npm ci'));
-  assert.ok(command.includes("env.FAST_METADATA != 'true'") && command.includes('!github.event.pull_request.draft'));
+  assert.ok(command.includes("github.event_name == 'pull_request'") && command.includes('!github.event.pull_request.draft'));
   assert.match(command, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
   assert.match(command, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
   const dispatch = gate.split('\n  cross-binary-dispatch:\n')[1];

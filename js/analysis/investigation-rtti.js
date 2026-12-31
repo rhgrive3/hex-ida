@@ -42,6 +42,7 @@ export async function collectInvestigationRtti(app, { signal, symbols, autoWasm 
       const result = scanVtables(bytes, {
         textLo, textHi, ptrSize, imageBase:input.imageBase, dataVa:va,
         maxOut:MAX_VTABLES - vtables.length, autoWasm,
+        relocatedSlots:section.relocatedSlots, cxxRuntimeSlots:section.cxxRuntimeSlots,
       });
       truncated ||= result.truncated;
       scannedSections.push({ ...section, bytes, va });

@@ -1,0 +1,102 @@
+name: PR metadata validation
+
+# REG-PR-FAST-SUITE (#10283, final-head-admission-controller.test.mjs):
+# run 52899800942 followed 52899761321 on the same SHA. GitHub then
+# required a missing fast check despite the source job passing. Edits must
+# never create another suite in the workflow that owns the required check.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pr-metadata-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  # The same workflow must own both the initial and corrected declarations.
+  metadata:
+    name: PR metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          # These two gates read the ledger, the path rules and Git names.
+          # Neither imports npm packages or needs the rest of the working tree.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /docs/ledger/phases.json
+            /tools/validation/phase-path-rules.json
+            /tools/validation/phase-order.mjs
+            /tools/validation/generated-output-policy.mjs
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: WO-2 quality gates (G-ORDER, G-GENERATED)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"
+          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
+
+  base:
+    name: PR base checks
+    if: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-EVIDENCE, G-SILENT)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node tools/validation/test-registry-check.mjs
+          node tools/validation/runtime-size-gate.mjs
+          node tools/validation/assert-strength.mjs --base "$PR_BASE_SHA"
+          node tools/validation/prove-wo2-gates-fail-closed.mjs
+          if [ -n "${GH_TOKEN:-}" ]; then
+            node tools/validation/ledger-evidence.mjs
+          else
+            echo "::warning title=G-EVIDENCE OFFLINE::GH_TOKEN is empty; run IDs in docs/ledger/phases.json are NOT verified against the GitHub API (offline schema check only)."
+            echo "############################################################"
+            echo "## WARNING: G-EVIDENCE running --offline (GH_TOKEN is empty)"
+            echo "## run_id / head_sha / conclusion are NOT verified online."
+            echo "############################################################"
+            node tools/validation/ledger-evidence.mjs --offline
+          fi
+          node tools/validation/silent-catch-owners.mjs
+          node tools/validation/golden-rebaseline-gate.mjs --base "$PR_BASE_SHA"
+          # REG-FACTS-PR (tests/validation/wo1-quality-gates.test.mjs): a source
+          # PR removing facts.json must fail the live docs check as well.
+          node tools/docs/gen-facts.mjs --check

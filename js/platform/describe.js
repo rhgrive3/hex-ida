@@ -1,4 +1,6 @@
 import { isELFStringMetadata } from '../binary/region-lookup.js';
+import { cxxRuntimeSlots } from '../binary/cxx-runtime-slots.js';
+import { relocatedPointerSlots } from '../binary/elf-relocation-target.js';
 import { architectureCapability } from '../architecture/index.js';
 import { sectionHasMappedAddress } from '../binary/audit.js';
 import { DEPLOYED_CAPSTONE_SUPPORT } from './capstone-capability.js';
@@ -179,6 +181,10 @@ export function describeBinaryImage(image, options = {}) {
     supportDisplay,
     ...(Array.isArray(image.relocations) && image.relocations.length ? { relocations: image.relocations } : {}),
   };
+  const relocatedSlots = relocatedPointerSlots(image);
+  if (relocatedSlots) info.relocatedSlots = relocatedSlots;
+  const runtimeSlots = cxxRuntimeSlots(image);
+  if (runtimeSlots) info.cxxRuntimeSlots = runtimeSlots;
   const summary = image.summary();
   const formatMetadata = {
     format: image.format,

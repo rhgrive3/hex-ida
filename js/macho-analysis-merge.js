@@ -104,6 +104,7 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   else if (legacy?.functionDwarfTypes != null) dwarfExtra.functionDwarfTypes = legacy.functionDwarfTypes;
   if (normalized?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = normalized.dwarfGlobals;
   else if (legacy?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = legacy.dwarfGlobals;
+  if (normalized?.dwarfEnums != null) dwarfExtra.dwarfEnums = normalized.dwarfEnums;
   return {
     ...stripTransfer(hasLegacyAddrs ? legacy : normalized), ...dwarfExtra, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
     funcPrototypes: { ...(legacy?.funcPrototypes || {}), ...(normalized?.funcPrototypes || {}) },

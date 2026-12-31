@@ -51,10 +51,18 @@ export class CachedByteSource extends ByteSource {
       throwIfCancelled(options.signal);
       // REG-CACHE-GEOMETRY: clear()+reconfiguration during an await changes
       // page indices, not the absolute position of the next requested byte.
-      const absolute = small ? start + done : start + BigInt(done);
-      const span = small ? this.pageSize : BigInt(this.pageSize);
-      const pageIndex = small ? Math.floor(absolute / span) : absolute / span;
-      const pageOffset = Number(absolute % span);
+      let pageIndex, pageOffset;
+      if (typeof start === 'number') {
+        const absolute = start + done;
+        const span = this.pageSize;
+        pageIndex = Math.floor(absolute / span);
+        pageOffset = absolute % span;
+      } else {
+        const absolute = start + BigInt(done);
+        const span = BigInt(this.pageSize);
+        pageIndex = absolute / span;
+        pageOffset = Number(absolute % span);
+      }
       // REG-CACHE-PAGE-EXTENT: a live view may grow during this await.
       // Its appended bytes are not the next logical page (cached-cancellation-lifecycle).
       const want = Math.min(this.pageSize - pageOffset, range.length - done);

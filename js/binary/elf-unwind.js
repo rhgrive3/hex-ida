@@ -1,4 +1,5 @@
 import { functionSeed } from './model.js';
+import { ByteView } from './reader.js';
 import { elfExactFunctionStartRejection, mappedELFFileSpanForVa } from './elf-mapping.js';
 
 const DW_EH_PE_OMIT = 0xff;
@@ -545,8 +546,69 @@ function warnSection(image, message, budget = null) {
   image.warnings.push(`.eh_frame: ${message}`);
 }
 
-export function parseEhFrameSection(r, sec, image, bits, budget = null) {
+// Data relocations of `.eh_frame`, by machine: [width in bytes, operation].
+// RISC-V writes a length as an ADD and a SUB of two labels at one offset.
+const EH_FRAME_RELOCATIONS = new Map([
+  [3, new Map([[1, [4, 'set']], [2, [4, 'pc']]])],
+  [62, new Map([[1, [8, 'set']], [2, [4, 'pc']], [4, [4, 'pc']], [24, [8, 'pc']]])],
+  [183, new Map([[257, [8, 'set']], [260, [8, 'pc']], [261, [4, 'pc']]])],
+  [243, new Map([[35, [4, 'add']], [36, [8, 'add']], [39, [4, 'sub']], [40, [8, 'sub']], [57, [4, 'pc']]])],
+]);
+
+/**
+ * `.eh_frame` of an unlinked object, with its pointers filled in at the
+ * canonical section addresses.
+ *
+ * REG-ELF-OBJECT-EH-FRAME (tests/loader-object-files.test.mjs): the FDEs of a
+ * `.o` point at themselves until they are linked. Every one was rejected and a
+ * valid object opened with 28 warnings and partial metadata.
+ */
+function relocatedObjectEhFrame(r, sec, image, sections) {
+  const kinds = EH_FRAME_RELOCATIONS.get(Number(image.metadata?.machine));
+  if (Number(image.metadata?.type) !== 1 || !kinds) return null;
+  const start = Number(sectionOffset(sec)), size = Number(sectionFileSize(sec));
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || start + size > r.length) return null;
+  const bytes = r.slice(start, size).slice();
+  const view = new DataView(bytes.buffer);
+  const littleEndian = image.endian !== 'big';
+  const symbols = new Map();
+  for (const symbol of image.symbols) if (symbol?.index != null && typeof symbol.address === 'bigint') symbols.set(`${symbol.tableIndex}:${symbol.index}`, symbol.address);
+  // The assembler's own labels have no name and no `image.symbols` record.
+  const unnamedSymbol = (tableIndex, index) => {
+    const table = sections?.[tableIndex];
+    const wide = image.bits === 64, size = wide ? 24 : 16;
+    if (!table || Number(table.entsize) !== size || BigInt(index) >= table.size / BigInt(size)) return null;
+    const at = Number(table.offset) + index * size;
+    if (at + size > r.length) return null;
+    const owner = sections[r.u16(at + (wide ? 6 : 14))];
+    if (owner?.syntheticAddr == null || !owner.index) return null;
+    return owner.syntheticAddr + (wide ? r.u64(at + 8) : BigInt(r.u32(at + 4)));
+  };
+  for (const relocation of image.relocations) {
+    if (relocation.sectionRelative?.sectionIndex !== sec.index) continue;
+    const kind = kinds.get(Number(relocation.type));
+    const target = kind && (symbols.get(`${relocation.symbolTableIndex}:${relocation.symbolIndex}`)
+      ?? unnamedSymbol(relocation.symbolTableIndex, relocation.symbolIndex));
+    if (!kind || target == null) continue;
+    const at = Number(relocation.sectionRelative.offset);
+    if (at + kind[0] > size) continue;
+    const field = kind[0] === 8 ? view.getBigInt64(at, littleEndian) : BigInt(view.getInt32(at, littleEndian));
+    const value = target + (relocation.addend ?? (kind[1] === 'add' || kind[1] === 'sub' ? 0n : field));
+    const linked = kind[1] === 'pc' ? value - relocation.address
+      : kind[1] === 'add' ? field + value : kind[1] === 'sub' ? field - value : value;
+    if (kind[0] === 8) view.setBigInt64(at, BigInt.asIntN(64, linked), littleEndian);
+    else view.setInt32(at, Number(BigInt.asIntN(32, linked)), littleEndian);
+  }
+  return new ByteView(bytes, { littleEndian });
+}
+
+export function parseEhFrameSection(r, sec, image, bits, budget = null, sections = null) {
   if (!sec) return;
+  const linked = Number(sec.type) !== SHT_NOBITS ? relocatedObjectEhFrame(r, sec, image, sections) : null;
+  if (linked) {
+    r = linked;
+    sec = { ...sec, addr:sec.syntheticAddr ?? sec.addr, offset:0n, size:BigInt(linked.length), fileSize:BigInt(linked.length) };
+  }
   if (Number(sec?.type) === SHT_NOBITS) {
     warnSection(image, 'section has type SHT_NOBITS and carries no file bytes');
     return;
@@ -638,6 +700,8 @@ export function parseEhFrameSection(r, sec, image, bits, budget = null) {
           if (decoded.initial == null || decoded.range == null || decoded.range <= 0n) {
             throw new Error('FDE address range is empty or invalid');
           }
+          // Canonical object addresses start above 4 GiB, also for 32-bit code.
+          if (linked && bits === 32) decoded.initial += secAddr & ~0xffffffffn;
           if (!sameExecutableRange(image, decoded.initial, decoded.range)) {
             throw new Error('FDE range is not contained in executable mapping');
           }

@@ -489,10 +489,14 @@ test('PR fast checks the candidate independently of main history', () => {
   assert.equal(fs.existsSync(new URL('../../.github/workflows/red-main-freeze-release.yml', import.meta.url)), false);
   assert.match(fast, /node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
   assert.match(fast, /node --test tests\/ci\/final-head-admission-controller\.test\.mjs/);
-  assert.match(fast, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
-  // Metadata events must not cancel code runs and must not re-run registry shards.
-  assert.match(fast, /group: pr-fast-gate-[^\n]*'metadata' \|\| 'code'/);
-  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited","ready_for_review"\]'\), github\.event\.action\) \}\}/);
+  const edits = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
+  assert.match(edits, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  assert.match(edits, /node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  // Metadata events must not cancel code runs or re-run registry shards.
+  assert.match(fast, /group: pr-fast-gate-[^\n]*'ready' \|\| 'code'/);
+  assert.match(edits, /group: pr-metadata-.*head\.sha/);
+  assert.doesNotMatch(edits, /registry-pr-fast:|run-registry\.mjs/);
+  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ github\.event\.action != 'ready_for_review' \}\}/);
 });
 
 test('Standalone main history diagnostics still distinguish failed runs and invalid input', () => {
@@ -774,9 +778,11 @@ test('G-GENERATED CLI: fails closed when --base is empty or git diff fails (#991
   assert.notEqual(badBase.status, 0);
 });
 
-test('CI wiring: pr-fast-gate listens to label/edit events and passes --base to assert-strength (#9918/#9928)', () => {
+test('CI wiring: source and label/edit events pass --base to assert-strength (#9918/#9928)', () => {
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  assert.match(fast, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  const edits = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
+  assert.match(edits, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  assert.match(edits, /assert-strength\.mjs --base/);
   assert.match(fast, /assert-strength\.mjs --base/);
 });
 

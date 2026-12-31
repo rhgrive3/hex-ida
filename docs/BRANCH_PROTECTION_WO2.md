@@ -10,7 +10,8 @@ Per `docs/work-orders/WO2_REPO_INTEGRITY.md` (§4.6 & §7), GitHub branch protec
 2. **Require status checks to pass before merging**
    - Enable **Require branches to be up to date before merging** (exact-head verification).
    - Required status checks:
-     - `fast` (`PR fast gate` — includes `G-REGISTERED`, `G-STRENGTH`, `G-ORDER`, `G-EVIDENCE`, `G-GENERATED`, `G-SILENT`, `runtime-size-gate`)
+     - `fast` (`PR fast gate` — includes `G-REGISTERED`, `G-STRENGTH`, `G-EVIDENCE`, `G-SILENT`, `runtime-size-gate`)
+     - `PR metadata` (`PR metadata validation` runs `G-ORDER` and `G-GENERATED` on source and metadata events, with additional `PR base checks` on edits)
      - `registry pr-fast (1/3)` … `registry pr-fast (3/3)` (`pr-fast-gate.yml` — runs the `pr-fast` lane of `tests/registry/*.json`; known-failing entries fail once their deadline passes)
      - `registry pr-full` (`pr-fast-gate.yml` on PRs, `test-registry.yml` on main and manual runs)
      - `Run C++20 native unit tests` (`cpp-native-tests.yml` — includes ASan+UBSan)
