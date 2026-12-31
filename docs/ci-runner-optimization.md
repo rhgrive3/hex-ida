@@ -177,9 +177,16 @@ timed out during native provisioning on shard 3. The runner mirror took
 was logged before the step timed out, so no test-time saving can be inferred.
 The other two native setups took 16 and 20 seconds.
 
-Use the runner's signed Ubuntu indexes for a bounded download-only transaction
-first. If indexes are absent, packages have rotated or the mirror is too slow,
-fetch signed Noble indexes from Ubuntu's main and security archives and stage
-packages there. Install the staged packages once with downloads disabled.
-The existing eight-minute step limit, tool versions and cross-target smoke
-checks still apply. Never retry a failed package installation.
+[Run 52880869066](https://github.com/rhgrive3/hex-ida/actions/runs/52880869066)
+completed in 1,759 runner-seconds. Individual fallbacks fell from nine to
+two and the irrelevant dispatcher was skipped. The initial staging strategy
+tried the runner's stale package lists first. Package rotation caused HTTP
+404s for GCC and QEMU, and again for WebKit. Native setup took 118 s across
+the three jobs, up from 67 s on the previous complete run.
+
+Refresh only Ubuntu's signed indexes before staging packages. Share the
+chosen source with the cached browser repair. If the mirror cannot refresh
+or stage the packages in time, use signed Noble indexes from Ubuntu's main
+and security archives. Install the staged packages once with downloads
+disabled. The existing eight-minute step limit, tool versions and cross-target
+smoke checks still apply. Never retry a failed package installation.

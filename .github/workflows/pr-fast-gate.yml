@@ -315,6 +315,7 @@ jobs:
       # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
       # Git-object prerequisites, so these jobs need a full checkout too.
       - name: Install the frozen native proof toolchain
+        id: native-tools
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -337,30 +338,34 @@ jobs:
             echo "Frozen LLVM 18 toolchain already present; skipping apt."
           else
             # #10281: the index and package transfers can stall independently.
-            # First try the runner's signed indexes. Only download here: never
-            # interrupt dpkg or retry a failed installation as a transport error.
-            sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            # Run 52880869066 saw 404s with the image's stale package lists.
+            # Refresh Ubuntu once per mirror, sharing the index with WebKit.
+            source_file=/etc/apt/sources.list.d/ubuntu.sources
             transport=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            refresh_indexes() {
+              sources=(-o "Dir::Etc::sourcelist=$source_file" -o Dir::Etc::sourceparts=-)
+              sudo timeout --kill-after=10s "$1" apt-get "${sources[@]}" "${transport[@]}" \
+                -o Acquire::Languages=none -o APT::Get::List-Cleanup=false -o APT::Update::Error-Mode=any update -qq
+            }
             tool_packages() {
               local mode=$1
               shift
               sudo "$@" apt-get "${sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
                 install -y -qq "$mode" --no-install-recommends --no-upgrade clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             }
-            if ! tool_packages --download-only timeout --kill-after=10s 45s; then
+            if ! refresh_indexes 30s || ! tool_packages --download-only timeout --kill-after=10s 45s; then
               # Keep Ubuntu's signed packages and avoid a second attempt on the
               # same stalled runner mirror. No third-party indexes are needed.
-              archive=$(mktemp --suffix=.list)
+              source_file=$(mktemp --suffix=.list)
               printf '%s\n' 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main universe' \
                 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main universe' \
-                'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu noble-security main universe' > "$archive"
-              chmod 644 "$archive"
-              sources=(-o "Dir::Etc::sourcelist=$archive" -o Dir::Etc::sourceparts=-)
-              sudo timeout --kill-after=10s 120s apt-get "${sources[@]}" "${transport[@]}" \
-                -o Acquire::Languages=none -o APT::Get::List-Cleanup=false -o APT::Update::Error-Mode=any update -qq
+                'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu noble-security main universe' > "$source_file"
+              chmod 644 "$source_file"
+              refresh_indexes 120s
               tool_packages --download-only timeout --kill-after=10s 150s
             fi
             tool_packages --no-download
+            echo "source=$source_file" >> "$GITHUB_OUTPUT"
           fi
           for tool in "${frozen_tools[@]}"; do
             out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
@@ -412,6 +417,7 @@ jobs:
         if: steps.browsers.outputs.needed == 'true'
         # REG-CI-BROWSER-PROBE: require usable browsers, not just cached files.
         env:
+          UBUNTU_SOURCE: ${{ steps.native-tools.outputs.source }}
           BROWSER_CACHE_HIT: ${{ steps.browser-cache.outputs.cache-hit }}
         run: |
           probe_browsers() {
@@ -431,11 +437,12 @@ jobs:
           NODE
           }
           # #10281: WebKit 2413 missed libevent on Ubuntu 24.04. The native
-          # step used the runner's apt indexes. Try headless libraries before fetching
-          # the full media and font sets for this Worker-only proof.
+          # step provides its refreshed source. Skip the quick repair if
+          # it did not need apt and the image's indexes may be stale.
           if ! probe_browsers; then
-            if [[ "$BROWSER_CACHE_HIT" != true ]] ||
+            if [[ "$BROWSER_CACHE_HIT" != true || -z "$UBUNTU_SOURCE" ]] ||
                ! sudo timeout 90s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+                 -o "Dir::Etc::sourcelist=$UBUNTU_SOURCE" -o Dir::Etc::sourceparts=- \
                  install -y -qq --no-install-recommends --no-upgrade libevent-2.1-7t64 libavif16 libgles2 \
                  libgstreamer-gl1.0-0 libgstreamer-plugins-bad1.0-0 libgtk-4-1 libharfbuzz-icu0 libhyphen0 \
                  libmanette-0.2-0 libopus0 libsecret-1-0 libvpx9 libwoff1 libx264-164 libjxl0.7 \

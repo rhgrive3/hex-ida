@@ -1193,23 +1193,25 @@ test('cached browser repair requires a second live probe and preserves the insta
   const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   const block = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
   assert.match(block, /BROWSER_CACHE_HIT: \$\{\{ steps\.browser-cache\.outputs\.cache-hit \}\}/);
+  assert.ok(block.includes('UBUNTU_SOURCE: ${{ steps.native-tools.outputs.source }}'));
   const script = block.split('        run: |\n')[1].replace(/^          /gm, '');
   const cases = [
     ['true', 1, 0, 'probe'],
     ['true', 2, 0, 'probe apt probe'],
     ['true', 3, 0, 'probe apt probe full'],
     ['true', 2, 1, 'probe apt full'],
+    ['true', 2, 0, 'probe full', ''],
     ['false', 2, 0, 'probe full'],
     ['', 2, 0, 'probe full'],
   ];
-  for (const [hit, ready, apt, expected] of cases) {
+  for (const [hit, ready, apt, expected, source = '/tmp/official.list'] of cases) {
     const r = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', [
       'attempt=0',
       'node() { cat >/dev/null; echo probe; (( ++attempt >= ' + ready + ' )); }',
-      'sudo() { echo apt; [[ "$*" == *libevent-2.1-7t64* ]] || exit 7; return ' + apt + '; }',
+      'sudo() { echo apt; [[ "$*" == *libevent-2.1-7t64* && "$*" == *Dir::Etc::sourcelist=/tmp/official.list* ]] || exit 7; return ' + apt + '; }',
       'npx() { [[ "$*" == "--no-install playwright install --with-deps chromium webkit" ]] || exit 8; echo full; }',
       script,
-    ].join('\n')], { env: { ...process.env, BROWSER_CACHE_HIT: hit }, encoding: 'utf8' });
+    ].join('\n')], { env: { ...process.env, BROWSER_CACHE_HIT: hit, UBUNTU_SOURCE: source }, encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout.trim().split(/\s+/).join(' '), expected);
   }
@@ -1224,11 +1226,12 @@ test('native registry packages use a bounded download and a single offline insta
   const script = 'if frozen_present; then' + setup;
   const cases = [
     ['ready', 0, ''],
-    ['cached', 0, 'mirror install'],
-    ['stale', 0, 'mirror refresh archive install'],
-    ['update-fail', 100, 'mirror refresh'],
-    ['download-fail', 124, 'mirror refresh archive'],
-    ['install-fail', 100, 'mirror install'],
+    ['normal', 0, 'refresh mirror install'],
+    ['slow-index', 0, 'refresh refresh archive install'],
+    ['stale', 0, 'refresh mirror refresh archive install'],
+    ['update-fail', 100, 'refresh mirror refresh'],
+    ['download-fail', 124, 'refresh mirror refresh archive'],
+    ['install-fail', 100, 'refresh mirror install'],
   ];
   const stubs = [
     'set -eo pipefail',
@@ -1238,14 +1241,14 @@ test('native registry packages use a bounded download and a single offline insta
     '  if [[ "$*" == *" update "* ]]; then',
     '    echo refresh',
     '    [[ "$1" == timeout && "$*" == *Error-Mode=any* ]] || exit 22',
-    '    if [[ "$MODE" == update-fail ]]; then return 100; fi',
+    '    if [[ "$*" == *ubuntu.sources* ]]; then [[ "$MODE" != slow-index ]] || return 124; elif [[ "$MODE" == update-fail ]]; then return 100; fi',
     '  else',
     '    [[ "$*" == *"clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross"* ]] || exit 23',
     '    if [[ "$*" == *--download-only* ]]; then',
     '      [[ "$1" == timeout && "$*" == *--kill-after=* ]] || exit 24',
     '      if [[ "$*" == *ubuntu.sources* ]]; then',
     '        echo mirror',
-    '        if [[ "$MODE" != cached && "$MODE" != install-fail ]]; then return 124; fi',
+    '        if [[ "$MODE" != normal && "$MODE" != install-fail ]]; then return 124; fi',
     '      else',
     '        echo archive',
     '        if [[ "$MODE" == download-fail ]]; then return 124; fi',
@@ -1261,12 +1264,17 @@ test('native registry packages use a bounded download and a single offline insta
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apt-stage-'));
   try {
     for (const [mode, status, events] of cases) {
+      const output = path.join(dir, mode);
       const r = spawnSync('bash',['-c', stubs + '\n' + script], {
-        env: { ...process.env, TMPDIR: dir, MODE: mode }, encoding:'utf8',
+        env: { ...process.env, TMPDIR: dir, MODE: mode, GITHUB_OUTPUT: output }, encoding:'utf8',
       });
       assert.equal(r.status,status,mode + ': ' + r.stderr);
       const calls = r.stdout.trim().split('\n').filter(line => /^(mirror|refresh|install|archive)$/.test(line));
       assert.equal(calls.join(' '),events,mode);
+      if (!status && mode !== 'ready') {
+        const line = fs.readFileSync(output, 'utf8').trim();
+        assert.match(line,mode === 'normal' ? /^source=\/etc\/apt\/sources\.list\.d\/ubuntu\.sources$/ : /^source=.*\.list$/);
+      } else assert.equal(fs.existsSync(output),false);
     }
     assert.match(script,/signed-by=\/usr\/share\/keyrings\/ubuntu-archive-keyring.gpg/);
     assert.doesNotMatch(script,/allow-unauthenticated|trusted=yes/);
