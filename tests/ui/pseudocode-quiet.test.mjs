@@ -244,3 +244,222 @@ test('REG-DECLINED-CASTS: a body that the whole pass formats is untouched by the
   assert.equal(pass.styleSkipped ?? null, null);
   shown({ lines }, view => assert.deepEqual(rowsOf(view).filter(Boolean), pass.lines.map(l => l.text.trim()).filter(Boolean)), { cleanView: true, idaStyle: true });
 });
+
+test('REG-PSEUDO-GROUPS: separate changes in control flow without padding every statement', () => {
+  const body = [
+    '    a = load();', '    b = a + 1;', '    if (b)', '    {', '        use(b);',
+    '    }', '    else', '    {', '        return 0;', '    }', '    save(b);',
+    '', '    switch (a)', '    {', '    case 0:', '    case 1:', '        break;',
+    '    default:', '        break;', '    }', '    return b;',
+  ];
+  const lines = fn('int f(void)', body);
+  shown({ lines }, view => {
+    const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+    assert.deepEqual(rows.filter(r => r.classList.contains('is-group-start')).map(r => r.textContent.trim()),
+      ['if (b)', 'save(b);', 'default:', 'return b;']);
+    assert.equal(rows.length, lines.length);
+    assert.equal(view.code.textContent, lines.map(l => l.text).join('\n'));
+    assert.equal(view.getCompilableText(), view.code.textContent);
+  });
+  shown({ lines: fn('void f(void)', [
+    '    run();', '    /* note', '    if (comment)', '    */', '    do', '    {',
+    '        work();', '    }', '    while (more);', '    if (ok)', '        if (ready)', '            done();',
+  ]) }, view => {
+    assert.deepEqual(view.code.querySelectorAll('.is-group-start').map(r => r.textContent.trim()), ['if (ok)']);
+  });
+});
+
+test('REG-READER-KEYWORDS: the return warning stays a comment and grouped let is not a call', () => {
+  const lines = fn('/* unresolved GP/FP return */ uint64_t f(uint64_t a1)', [
+    '    uint32_t x, y, z;', '    struct stack_frame {', '        void * local_c8;', '    } frame;', '    return a1;',
+  ]);
+  shown({ lines }, view => {
+    view.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    assert.deepEqual(view.code.querySelectorAll('.tok-cmt').map(n => n.textContent), ['/* unresolved GP/FP return */']);
+    assert.deepEqual(view.code.querySelectorAll('.tok-kw').map(n => n.textContent), ['function', 'let', 'type', 'let', 'return']);
+    assert.deepEqual(view.code.querySelectorAll('.tok-fn').map(n => n.textContent), ['f']);
+    assert.ok(view.code.querySelectorAll('.tok-type').some(n => n.textContent === 'Pointer'));
+  }, { hostViewMenu: true, text: ja => ja });
+});
+
+const cleanBody = (sig, body) => [
+  line(sig, 'sig'), line('{', 'ctrl'),
+  ...body.map(([indent, text], i) => ({ ...line(text, text ? 'stmt' : 'blank'), indent, _origIdx: i + 2, row: i + 20 })),
+  line('}', 'ctrl'),
+];
+const compact = async lines => (await import('../../js/ui/pseudocode-compact.js')).compactPseudoC(lines, 0);
+
+test('REG-C-DISPLAY-COPY: identical parameter copies disappear with their gap, signed views stay linked', async () => {
+  const lines = cleanBody('unsigned int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'int a1_i32 = a1;'], [1, ''],
+    [1, 'if ( a1_u32 == 0 )'], [2, 'return 0;'], [1, 'return a1_i32 / a1_u32; // a1_u32'],
+  ]);
+  const was = structuredClone(lines);
+  const result = await compact(lines);
+  assert.deepEqual(result.slice(2, -1).map(l => l.text), [
+    'int a1_i32 = a1;', '', 'if ( a1 == 0 )', 'return 0;', 'return a1_i32 / a1; // a1_u32',
+  ]);
+  assert.ok(result[4]._origIdxs.includes(2));
+  assert.deepEqual(result[4].source.rows, [23, 20]);
+  assert.deepEqual(lines, was);
+  const plain = cleanBody('unsigned int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, ''], [1, 'return a1_u32 + a1;'],
+  ]);
+  assert.equal((await compact(plain))[2].text, 'return a1 + a1;');
+  shown({ lines: plain }, view => {
+    assert.doesNotMatch(rowsOf(view).join('\n'), /a1_u32/);
+    assert.match(view.getCompilableText(), /unsigned int a1_u32 = a1;/);
+  }, { cleanView: true, idaStyle: true });
+  shown({ lines: plain }, view => assert.match(rowsOf(view).join('\n'), /a1_u32/));
+});
+
+test('REG-C-DISPLAY-COPY: retain conversions, writes, address escapes, comments, strings and shadowing', async () => {
+  for (const [type, extra] of [
+    ['int', ''], ['unsigned __int64', ''], ['volatile unsigned int', ''],
+    ...['a1 = 2;', '++a1;', 'a1_u32 += 1;', 'return (&a1) == p;', 'return f(&a1_u32);',
+      'if ( (a1)++ )', 'int a1 = 3;', 'return s.a1_u32;', 'return "a1_u32";', '#ifdef X',
+      '/*', 'return a1_u32 = 2;', 'return (a1) = 2;'].map(text => ['unsigned int', text]),
+  ]) {
+    const lines = cleanBody('int f(' + type + ' a1)', [
+      [1, 'unsigned int a1_u32 = a1;'], [1, extra], [1, 'return a1_u32;'],
+    ]);
+    assert.deepEqual(await compact(lines), lines, type + ' ' + extra);
+  }
+});
+
+test('REG-C-DISPLAY-EXIT: lift the final return or switch only after an unconditional exit', async () => {
+  const body = [[1, 'if ( a1 )'], [2, 'return 1;'], [1, 'else'], [2, 'switch ( a1 )'],
+    [2, '{'], [3, 'case 0:'], [4, 'return 0;'], [2, '}']];
+  const result = await compact(cleanBody('int f(int a1)', body));
+  assert.deepEqual(result.slice(2, -1).map(l => [l.indent, l.text]), [
+    ...body.slice(0, 2), [1, 'switch ( a1 )'], [1, '{'], [2, 'case 0:'], [3, 'return 0;'], [1, '}'],
+  ]);
+  assert.ok(result[4]._origIdxs.includes(4));
+  const braced = [[1, 'if ( a1 )'], [1, '{'], [2, 'v1 = f();'], [2, 'return v1;'], [1, '}']];
+  const tail = [[1, 'else'], [2, 'return 0; // default']];
+  const lifted = await compact(cleanBody('int f(int a1)', [...braced, ...tail]));
+  assert.deepEqual(lifted.slice(-2).map(l => [l.indent, l.text]), [[1, 'return 0; // default'], [0, '}']]);
+  for (const unsafe of [
+    [[1, 'if ( a1 )'], [2, 'f();'], ...tail],
+    [...braced.slice(0, 2), [2, 'if ( v1 )'], [3, 'return 1;'], [1, '}'], ...tail],
+    [[1, 'while ( a1 )'], ...body.map(([n, t]) => [n + 1, t])],
+    [...body.slice(0, 2), [1, 'else // keep'], ...body.slice(3)],
+  ]) {
+    const lines = cleanBody('int f(int a1)', unsafe);
+    assert.deepEqual(await compact(lines), lines);
+  }
+});
+
+test('REG-C-DISPLAY-WRAP: break conditional chains by arm, keeping casts, comments and one source row', async () => {
+  const expr = 'return a1 > 50 ? 0xFFFFFFFE : (a1 & 1) == 0 ? a1 << 1 : a1 + 1; // limit';
+  const short = 'return a1 ? 1 : 0;';
+  const literal = 'return check("what ? : now", a1) ? "hello : there" : "really ?";';
+  const rows = cleanBody('int f(int a1)', [[1, expr], [1, short], [1, literal],
+    [1, 'return ((a1 + 2));'], [1, 'return (a1 + 2) * 3;'], [1, 'return (unsigned int)a1;']]);
+  const result = await compact(rows);
+  assert.equal(result[2].text, 'return a1 > 50 ? 0xFFFFFFFE\n        : (a1 & 1) == 0 ? a1 << 1\n        : a1 + 1; // limit');
+  assert.equal(result[2]._origIdx, 2);
+  assert.equal(result.length, rows.length);
+  assert.deepEqual(result.slice(3, -1).map(l => l.text), [short, literal, 'return a1 + 2;', 'return (a1 + 2) * 3;', 'return (unsigned int)a1;']);
+});
+
+test('REG-C-DISPLAY-FALLTHROUGH: a conditional goto must not consume the next statement', async () => {
+  const jump = [[1, 'goto loc_10;'], [1, 'loc_10:'], [1, 'return (int)a1;']];
+  const rows = await compact(cleanBody('int f(int a1)', jump));
+  assert.deepEqual(rows.slice(2, -1).map(l => l.text), ['loc_10:', 'return a1;']);
+  const guarded = cleanBody('int f(int a1)', [[1, 'if ( a1 )'], ...jump]);
+  assert.ok((await compact(guarded)).some(l => l.text === 'goto loc_10;'));
+});
+
+test('REG-C-DISPLAY-WRAP: nested true arms, long calls and boolean tests keep all tokens in order', async () => {
+  const expressions = [
+    'return a1 >= 0 ? a1 > 100 ? 0xFFFFFFFE : (unsigned int)a1 << 1 : 0xFFFFFFFF;',
+    'return test_value(long_argument_name, another_long_argument, final_argument, last_argument);',
+    'if ( first_condition_is_true && second_condition_is_true && third_condition_is_also_true )',
+  ];
+  const rows = await compact(cleanBody('int f(int a1)', expressions.map(t => [1, t])));
+  for (const [i, expr] of expressions.entries()) {
+    assert.match(rows[i + 2].text, /\n/);
+    assert.equal(rows[i + 2].text.replace(/\n +/g, ' '), expr);
+  }
+});
+
+test('REG-C-DISPLAY-COPY: a declaration inside a nested scope must keep its own name', async () => {
+  const lines = cleanBody('unsigned int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'if ( a1_u32 )'], [1, '{'],
+    [2, 'int a1_u32 = 0;'], [2, 'return a1_u32;'], [1, '}'], [1, 'return a1_u32;'],
+  ]);
+  assert.deepEqual(await compact(lines), lines);
+});
+
+test('REG-C-DISPLAY-WRAP: an indirect call keeps the argument group together below the long pointer type', async () => {
+  const call = 'return ((unsigned __int64 (*)(unsigned int, unsigned __int64, void *))v1)((unsigned int)a2, a2, v1);';
+  const rows = await compact(cleanBody('int f(void)', [[1, call]]));
+  assert.equal(rows[2].text, call.replace('v1)(', 'v1)(\n        '));
+});
+
+test('REG-C-DISPLAY-COPY: keep user identifiers and casts on a loop variable shadowing a parameter', async () => {
+  const names = cleanBody('int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'return 金額a1_u32 + a1_u32;'],
+  ]);
+  assert.deepEqual(await compact(names), names);
+  const loop = cleanBody('int f(int a1)', [
+    [1, 'for ( unsigned int a1 = 0; a1 < 3; ++a1 )'], [2, 'return (int)a1;'],
+  ]);
+  assert.deepEqual(await compact(loop), loop);
+});
+
+test('REG-C-DISPLAY-WRAP: drop redundant condition brackets, preserve short choices and the wrap preference', async () => {
+  const nested = 'return a1 > 0 ? (unsigned int)(a2 > 0 ? a2 : 0) * a1 : 0;';
+  const simple = 'consume(first_argument, second_argument, third_argument, fourth_argument, last_argument);';
+  const rows = cleanBody('int f(int a1, int a2)', [
+    [1, 'if ( ((a1 < a2)) )'], [2, nested], [1, simple], [1, 'if ( (a1 & 1) == 0 )'],
+  ]);
+  assert.deepEqual((await compact(rows)).slice(2, -1).map(l => l.text), [
+    'if ( a1 < a2 )', nested, simple, 'if ( (a1 & 1) == 0 )',
+  ]);
+});
+
+test('REG-READER-POINTER-LINK: generated pointer types in casts are not variables or callees', async () => {
+  const restore = installFakeDom();
+  try {
+    const { appendHighlighted } = await import('../../js/ui/decompiler-provenance.js');
+    const row = new FakeElement('span');
+    const calls = [];
+    const options = { reading: true, resolveCallee: name => { calls.push(name); return 1000n; }, onOpenCallee() {} };
+    for (const [source, output] of [
+      ['void *v = (void *)completed;', 'let v: Pointer<void> = Pointer<void>(completed);'],
+      ['printf((const char *)label, 21);', 'printf(Pointer<const char>(label), 21);'],
+      ['int result = Pointer<4;', 'let result: int32 = Pointer<4;'],
+      ['int x = Pointer<int>(input);', 'let x: int32 = Pointer<int>(input);'],
+      ['int y = Pointer(4);', 'let y: int32 = Pointer(4);'],
+    ]) appendHighlighted(row, source, { ...options, reader: { line: () => output } });
+    assert.equal(row.querySelectorAll('.tok-type').filter(n => n.textContent === 'Pointer').length, 3);
+    assert.deepEqual(row.querySelectorAll('[data-tok]').map(el => el.getAttribute('data-tok')),
+      ['v', 'completed', 'printf', 'label', 'result', 'Pointer', 'x', 'Pointer', 'input', 'y', 'Pointer']);
+    assert.deepEqual(calls, ['printf', 'Pointer']);
+  } finally { restore(); }
+});
+
+test('REG-READER-CLEAN-ROWS: switching to JS keeps the same compact body and the original C clipboard', () => {
+  // CodeFuse ARM64 multi_return. The styled signature has already narrowed
+  // the parameter to unsigned int. The original C still takes a uint64_t.
+  const lines = cleanBody('uint32_t multi_return(uint64_t a1)', [
+    [1, 'uint32_t a1_u32 = a1;'], [1, ''],
+    [1, 'if ( ((a1 >> 31) & 1) != 0 )'], [2, 'return 0xFFFFFFFF; // -1 as int32_t'],
+    [1, 'return a1_u32 > 50 ? 0xFFFFFFFE : (a1_u32 & 1) == 0 ? a1 << 1 : a1 + 1;'],
+  ]);
+  shown({ lines }, view => {
+    const clean = rowsOf(view);
+    assert.doesNotMatch(clean.join('\n'), /a1_u32/);
+    const toggle = () => view.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    toggle();
+    assert.equal(rowsOf(view).length, clean.length);
+    assert.doesNotMatch(view.getReadingText(), /a1_u32/);
+    assert.match(view.getReadingText(), /function multi_return\(a1: uint32\)/);
+    assert.equal(view.code.textContent, view.getReadingText());
+    assert.match(view.getCompilableText(), /uint32_t a1_u32 = a1;/);
+    toggle();
+    assert.deepEqual(rowsOf(view), clean);
+  }, { cleanView: true, idaStyle: true, hostViewMenu: true, text: ja => ja });
+});

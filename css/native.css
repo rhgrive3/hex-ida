@@ -966,9 +966,12 @@
   .app .ui-screen[data-screen="explorer"] .ui-tabs { display: flex; justify-content: space-between; gap: 0; padding: 5px 0; overflow-x: auto; scrollbar-width: none; -webkit-mask: none; mask: none; }
   .app .ui-screen[data-screen="explorer"] .ui-tab { flex: none; height: 24px; min-height: 24px; padding: 0 8px; border-radius: 5px; font-size: 12.5px; font-weight: 400; background: transparent; box-shadow: none; }
   .app .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); box-shadow: none; font-weight: 500; }
+  /* REG-READER-ONE-HINT (pseudocode-first-view.browser.mjs): the phone
+     inspector already explains the C copy action below the code. */
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-reading-hint { display: none; }
   /* Keep the gutter to four digits and a gap on phones. The Wrap control
      remains available for code that is longer than the pane. */
-  .app .ui-decompiler-provenance .ui-pseudocode .ui-pseudocode-line { padding-inline: 4ch 0; }
+  .app .ui-decompiler-provenance .ui-pseudocode .ui-pseudocode-line { --pseudo-gutter: 4ch; padding-right: 0; }
   .app .ui-pseudocode-line:not(.prelude)::before { width: 3.75ch; font-size: .88em; padding-right: 0; }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
@@ -1036,7 +1039,7 @@
   color: var(--nt-label);
 }
 /* REG-LONG-LINE-NUMBER: four and more digits get the width of the last line number. */
-.app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line.ui-pseudocode-line { padding-left: calc((var(--line-digits) + 1.25) * 1ch); }
+.app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line.ui-pseudocode-line { --pseudo-gutter: calc((var(--line-digits) + 1.25) * 1ch); }
 .app .ui-decompiler-provenance .ui-pseudocode.many-lines .ui-pseudocode-line:not(.prelude)::before { width: calc((var(--line-digits) + .25) * 1ch); padding-right: 0; white-space: nowrap; }
 .app .ui-decompiler-provenance > .ui-cut-code-note { flex: none; margin: 0; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--nt-hair); }
 .ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
