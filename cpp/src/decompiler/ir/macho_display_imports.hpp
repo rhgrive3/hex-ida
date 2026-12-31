@@ -824,6 +824,8 @@ class MachoDisplayImports {
         name == "_swift_initStaticObject" || name == "_swift_retain_n" ||
         name == "_swift_conformsToProtocol" || name == "_swift_dynamicCast" ||
         name == "_swift_isUniquelyReferenced_nonNull_native" ||
+        name == "_swift_getSingletonMetadata" || name == "_$sSaMa" ||
+        name == "_$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF" ||
         name == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") return Swift;
     if (name == "_object_getClass" || name == "_objc_opt_class" ||
         name == "_objc_opt_self" || name == "_objc_exception_throw") return Objc;

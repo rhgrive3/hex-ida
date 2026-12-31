@@ -1272,6 +1272,7 @@ bool resolve_known_library_call_proto(
         fixed("_dispatch_get_global_queue", RET_PTR, PK_LONG, PK_UINT64),
         fixed("_dispatch_queue_create", RET_PTR, PK_PTR, PK_PTR),
         fixed("_swift_getTypeByMangledNameInContext", RET_PTR, PK_PTR, PK_SIZE, PK_PTR, PK_PTR),
+        fixed("_$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF", RET_LONG, PK_PTR, PK_UINT64, PK_UINT64),
         fixed("__availability_version_check", RET_UINT, PK_UINT, PK_PTR),
         fixed("_sched_yield", RET_INT),
         fixed("_reallocf", RET_PTR, PK_PTR, PK_SIZE),
@@ -1298,6 +1299,18 @@ bool resolve_known_library_call_proto(
     const hex::StringView sv(sym_name);
     const bool is_f32 = (sv == hex::StringView("___sincosf_stret", 16u));
     const bool is_f64 = (sv == hex::StringView("___sincos_stret", 15u));
+    if ((sv == hex::StringView("_swift_getSingletonMetadata", 27u) ||
+         sv == hex::StringView("_$sSaMa", 7u)) && max_args >= 2u && arg_buf) {
+      *out = hex::abi::CallPrototype{};
+      out->library_proto = true;
+      out->has_args = true;
+      out->arg_count = 2u;
+      out->fixed_param_count = -1;
+      arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_UINT64);
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      out->args = arg_buf;
+      return true;
+    }
     if ((is_f32 || is_f64) && max_args >= 1u && arg_buf) {
       const uint32_t eb = is_f32 ? 32u : 64u;
       const uint32_t eby = is_f32 ? 4u : 8u;

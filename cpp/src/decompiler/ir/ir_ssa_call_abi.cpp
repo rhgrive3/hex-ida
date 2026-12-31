@@ -3499,7 +3499,39 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             proto.args = total_argc ? contract_args : nullptr;
             proto.arg_count = total_argc;
             proto.fixed_param_count = -1;
-            if (r->proven_gp_returns_x0 || passthrough_x0_return) {
+            bool use_gp2_ret = false;
+            if (r->proven_gp_returns_x0_x1) {
+              for (uint32_t ci = 0u; ci < fn.num_insts && !use_gp2_ret; ++ci) {
+                const IrInst& cins = fn.insts[ci];
+                if (cins.dead || cins.op != OP_CALL || cins.imm != s.target) continue;
+                for (uint32_t ci2 = ci + 1u; ci2 < fn.num_insts; ++ci2) {
+                  const IrInst& c = fn.insts[ci2];
+                  if (c.block != cins.block || c.op != OP_CALL_CLOBBER) break;
+                  if (c.reg_class == REG_CLASS_GP && c.imm == 1u) {
+                    if (is_call_result_truly_used(
+                            fn, out_arena, ci2, ci2, lookup, callee_reads, callee_reads_count,
+                            /*ignore_x0_term_ret=*/false, /*allow_void_caller_term_ret=*/false)) {
+                      use_gp2_ret = true;
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+            if (use_gp2_ret) {
+              static const hex::abi::MemberDesc kGp2Members[2] = {
+                  {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u, false},
+                  {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u, false},
+              };
+              proto.ret.type_name = "hex_ret_gp2_t";
+              proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+              proto.ret.bits = 128u;
+              proto.ret.bytes = 16u;
+              proto.ret.alignment = 8u;
+              proto.ret.has_layout = true;
+              proto.ret.members = kGp2Members;
+              proto.ret.member_count = 2u;
+            } else if (r->proven_gp_returns_x0 || passthrough_x0_return) {
               proto.ret = word;
             } else if (r->proven_vec_ret == 32u) {
               proto.ret.type_name = "float";

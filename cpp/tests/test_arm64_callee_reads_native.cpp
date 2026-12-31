@@ -1998,6 +1998,90 @@ static void test_wave17_uniform_passthrough_self_call_and_clobber_guard() {
   }
 }
 
+static void test_wave18_vreg_fallback_and_gp2_return() {
+  alignas(8) static uint8_t buf[1u << 21];
+  constexpr uint32_t kRet = 0xd65f03c0u;
+  const uint64_t kBase = 0x8000u;
+
+  // Positive 1: Pure V-register AdvSIMD/Crypto fallback (FADDP scalar pairwise,
+  // UMLSL three-different, SHA1H, SHA512SU0) does not abort callee analysis
+  // and tracks vector reads/writes conservatively.
+  {
+    const uint32_t code[] = {
+      0x7e30da10u,  // faddp s16, v16.2s (reads v16, writes v16)
+      0x2ea7a201u,  // umlsl v1.2d, v16.2s, v7.2s (reads v1,v16,v7; writes v1)
+      0x5e280803u,  // sha1h s3, s0 (reads v0; writes v3)
+      0xcec08230u,  // sha512su0 v16.2d, v17.2d (reads v16,v17; writes v16)
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 5u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    // Unpassed v16/v17 read must be detected (fail closed on contract, not decode_fail).
+    CHECK(!out[0].proven_gp_contract);
+  }
+  // Positive 2: Same V-reg fallback using only V0..V1 produces a clean proven_gp_contract.
+  {
+    const uint32_t code[] = {
+      0x5e280801u,  // sha1h s1, s0 (reads v0, writes v1)
+      0x7e30d821u,  // faddp s1, v1.2s (reads v1, writes v1)
+      0xd2800020u,  // mov x0, #1
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 4u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_argc == 0u);
+    CHECK(out[0].proven_vec_argc == 1u);
+    CHECK(out[0].proven_gp_returns_x0);
+  }
+  // Positive 3: 2-GP pair return (both X0 and X1 defined on every RET) sets proven_gp_returns_x0_x1.
+  {
+    const uint32_t code[] = {
+      0xf9400001u,  // ldr x1, [x0]
+      0x91002000u,  // add x0, x0, #8
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 3u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_argc == 1u);
+    CHECK(out[0].proven_gp_returns_x0);
+    CHECK(out[0].proven_gp_returns_x0_x1);
+  }
+  // Negative 4: One path leaves X1 untouched (passthrough) -> proven_gp_returns_x0_x1 MUST be false.
+  {
+    const uint32_t code[] = {
+      0xb4000060u,  // cbz x0, +12 (-> +0c)
+      0xd2800021u,  // mov x1, #1
+      0xd2800040u,  // mov x0, #2
+      kRet,
+      0xd2800060u,  // mov x0, #3 (X1 untouched!)
+      kRet,
+    };
+    const Arm64CodeRegion regions[] = {{kBase, code, 6u}};
+    const uint64_t targets[] = {kBase};
+    hex::Arena arena;
+    arena.init_external(buf, sizeof(buf));
+    Arm64CalleeReads out[1]{};
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, targets, 1u, out, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(out[0].proven_gp_contract);
+    CHECK(out[0].proven_gp_returns_x0);
+    CHECK(!out[0].proven_gp_returns_x0_x1);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -2026,6 +2110,7 @@ int main() {
   test_wave15_noreturn_ssa_and_x8_callee_saved();
   test_wave16_passthrough_x0_and_true_ret_use();
   test_wave17_uniform_passthrough_self_call_and_clobber_guard();
+  test_wave18_vreg_fallback_and_gp2_return();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

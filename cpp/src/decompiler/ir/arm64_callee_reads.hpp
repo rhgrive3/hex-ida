@@ -40,6 +40,7 @@ struct Arm64CalleeReads {
   bool proven_noreturn = false;       // Verified noreturn contract (all paths reach trap/noreturn).
   uint8_t proven_gp_argc = 0u;
   bool proven_gp_returns_x0 = false;
+  bool proven_gp_returns_x0_x1 = false;   // Both X0 and X1 defined on every conforming RET.
   bool proven_gp_passthrough_x0 = false;  // All returning paths preserve entry X0 (e.g. C++ ctors).
   uint8_t proven_vec_argc = 0u;
   uint8_t proven_vec_ret = 0u;       // 0=none, 32=float (s0), 64=double (d0)

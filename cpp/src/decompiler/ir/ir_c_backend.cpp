@@ -4663,6 +4663,8 @@ struct LoweringCtx {
             CType ret_t = is_sret_contract ? CType::void_t() : word;
             if (site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID) {
               ret_t = CType::void_t();
+            } else if (site->abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR2) {
+              ret_t = CType::custom(hex::StringView("hex_ret_gp2_t", 13u), 128u);
             } else if (site->abi.ret.is_fp) {
               ret_t = site->abi.ret.bits == 32u ? f32 : f64;
             }

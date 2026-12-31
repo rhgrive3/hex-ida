@@ -1206,9 +1206,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
               sym_buf, static_cast<uint32_t>(sym.size()));
           const bool ret_is_void = proto.ret.type_name && hex::StringView(proto.ret.type_name) == "void";
+          const bool arg_only_lib = proto.library_proto && proto.has_args && !proto.has_return;
           if (proto.variadic ||
               (!proto.has_args && proto.arg_count > 0u) ||
-              (!proto.has_return && !is_nr && !ret_is_void && !proto.ret.indirect_result) ||
+              (!proto.has_return && !is_nr && !ret_is_void && !proto.ret.indirect_result && !arg_only_lib) ||
               proto.arg_count > 8u) continue;
           uint64_t rmask = 0u;
           uint32_t gp_i = 0u, fp_i = 0u;
@@ -1238,7 +1239,14 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
                      proto.ret.member_count >= 1u && proto.ret.member_count <= 4u) {
               wmask = ((1ULL << proto.ret.member_count) - 1ULL) << 32u;
             }
+            else if (proto.ret.is_aggregate == hex::abi::TriBool::TRUE_VAL &&
+                     proto.ret.bits == 128u && proto.ret.is_hfa != hex::abi::TriBool::TRUE_VAL) {
+              wmask = 3ULL;
+            }
             else if (rn != "void") wmask = 1ULL;
+          } else if (arg_only_lib && !is_nr && !proto.ret.indirect_result) {
+            const bool swift_meta_pair = (sym == "_swift_getSingletonMetadata" || sym == "_$sSaMa");
+            wmask = swift_meta_pair ? 3ULL : 1ULL;
           }
           extra_known[extra_known_count++] = hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits};
         }

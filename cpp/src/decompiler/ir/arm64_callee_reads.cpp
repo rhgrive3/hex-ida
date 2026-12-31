@@ -39,6 +39,7 @@ struct Node {
   bool queued;
   uint8_t entry_gp_inputs = 0u;
   uint8_t x0_ret = 0u;  // bitmask: 0=none, 1=passthrough, 2=defined, 4=unknown/poisoned
+  uint8_t x1_ret = 0u;  // bitmask: 0=none, 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_ret = 0u;  // bitmask: 0=none, 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_ret_bits = 0u;  // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   uint16_t vec_arg_widths = 0u;  // 8 x 2-bit: 0=none, 1=32-bit, 2=64-bit, 3=128-bit
@@ -60,6 +61,7 @@ struct State {
   int32_t sp;
   int32_t off[31];
   uint8_t x0_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
+  uint8_t x1_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_bits = 0u;   // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
   uint32_t x8_regs = 0u;  // MAY-hold incoming X8 (sret) pointer
@@ -277,6 +279,7 @@ struct BodyWalk {
   uint64_t exit_clobbers = 0u;
   int32_t exit_sp = kNoExit;
   uint8_t exit_x0_ret = 0u;
+  uint8_t exit_x1_ret = 0u;
   uint8_t exit_v0_ret = 0u;
   uint8_t exit_v0_bits = 0u;
   uint16_t vec_arg_widths = 0u;
@@ -387,6 +390,11 @@ struct BodyWalk {
       t.in.x0_state = x0_joined;
       changed = true;
     }
+    const uint8_t x1_joined = static_cast<uint8_t>(t.in.x1_state | s.x1_state);
+    if (x1_joined != t.in.x1_state) {
+      t.in.x1_state = x1_joined;
+      changed = true;
+    }
     const uint8_t v0_joined = static_cast<uint8_t>(t.in.v0_state | s.v0_state);
     if (v0_joined != t.in.v0_state) {
       t.in.v0_state = v0_joined;
@@ -426,6 +434,7 @@ struct BodyWalk {
   void unknown_callee(State& s) {
     if (s.sp == kUnknownStack || s.sp >= 0) abi_stack = true;
     s.x0_state = 4u;
+    s.x1_state = 4u;
     s.v0_state = 4u;
     s.v0_bits |= 4u;
     uint16_t poison_widths = 0u;
@@ -459,6 +468,7 @@ struct BodyWalk {
     s.written |= n.written;
     s.clobbers |= n.clobbers;
     s.x0_state = n.x0_ret;
+    s.x1_state = n.x1_ret;
     s.v0_state = n.v0_ret;
     s.v0_bits = n.v0_ret_bits;
     if (n.uses_incoming_flags) uses_incoming_flags = true;
@@ -496,6 +506,7 @@ struct BodyWalk {
     // never preserves caller entry passthrough (1u). Preserve exact scalar FP
     // return width (float=1u, double=2u) when proven by the known signature.
     s.x0_state = (k.written & 1ULL) ? 2u : 8u;
+    s.x1_state = (k.written & 2ULL) ? 2u : 8u;
     const bool scalar_v0 = (k.written & vec(0u)) && (k.v0_ret_bits == 1u || k.v0_ret_bits == 2u);
     s.v0_state = (k.written & vec(0u)) ? (scalar_v0 ? 2u : 4u) : 8u;
     s.v0_bits = (k.written & vec(0u)) ? (scalar_v0 ? k.v0_ret_bits : 4u) : 0u;
@@ -545,11 +556,13 @@ struct BodyWalk {
       exit_clobbers = 0u;
       exit_sp = kNoExit;
       exit_x0_ret = 0u;
+      exit_x1_ret = 0u;
       exit_v0_ret = 0u;
       exit_v0_bits = 0u;
     }
     exit_clobbers |= s.clobbers;
     exit_x0_ret |= s.x0_state;
+    exit_x1_ret |= s.x1_state;
     exit_v0_ret |= s.v0_state;
     exit_v0_bits |= s.v0_bits;
     if (exit_sp == kNoExit) exit_sp = s.sp;
@@ -976,6 +989,45 @@ bool replaces_x0_before_call(const Ctx& c, uint64_t entry, bool& overwrites_void
   return call && exit && !mapped && all_inline_replaced;
 }
 
+// Pure V-register-only architectural fallback for AdvSIMD/Crypto encodings
+// not yet lifted by decode_arm64_for_lifting (zero GP/SP/flag/branch effects).
+bool decode_vreg_only_fallback(uint32_t w, Arm64RegEffects* out) {
+  const uint32_t rd = w & 31u;
+  const uint32_t rn = (w >> 5u) & 31u;
+  const uint32_t rm = (w >> 16u) & 31u;
+  // AdvSIMD scalar pairwise (FADDP, ADDP, FMAXP, FMINP, FMAXNMP, FMINNMP).
+  if ((w & 0x5f3e0c00u) == 0x5e300800u) {
+    out->reads = vec(rn);
+    out->writes = out->may_write = vec(rd);
+    return true;
+  }
+  // AdvSIMD three different (UMLSL, UMLAL, SMLSL, SMLAL, UMULL, SMULL, etc.).
+  if ((w & 0x9f200c00u) == 0x0e200000u) {
+    const uint32_t opc = (w >> 12u) & 0xfu;
+    const bool accum = (opc == 4u || opc == 5u || opc == 8u || opc == 9u || opc == 10u || opc == 11u);
+    out->reads = vec(rn) | vec(rm) | (accum ? vec(rd) : 0ULL);
+    out->writes = out->may_write = vec(rd);
+    return true;
+  }
+  // Crypto 2-register (SHA1H, SHA1SU1, SHA256SU0, AESE, AESD, AESMC, AESIMC).
+  if ((w & 0xffff0c00u) == 0x5e280800u) {
+    const uint32_t opc = (w >> 12u) & 0xfu;
+    if (opc <= 2u || (opc >= 4u && opc <= 7u)) {
+      const bool reads_rd = (opc == 1u || opc == 2u || opc == 4u || opc == 5u);
+      out->reads = vec(rn) | (reads_rd ? vec(rd) : 0ULL);
+      out->writes = out->may_write = vec(rd);
+      return true;
+    }
+  }
+  // Crypto SHA512 2-register (SHA512SU0).
+  if ((w & 0xfffffc00u) == 0xcec08000u) {
+    out->reads = vec(rn) | vec(rd);
+    out->writes = out->may_write = vec(rd);
+    return true;
+  }
+  return false;
+}
+
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
   hex::ArenaScope scope(*c.scratch);
@@ -1002,7 +1054,12 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       DecInsn d{};
-      if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
+      Arm64RegEffects vreg_fb{};
+      if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps) return false;
+      if (!decode_arm64_for_lifting(w, pc, pc, 1u, &d)) {
+        if (decode_vreg_only_fallback(w, &vreg_fb)) continue;
+        return false;
+      }
       if (l == 0u && unchanged_gp) {
         if (!exact_gp_operands(d)) {
           unchanged_gp = 0u;
@@ -1038,6 +1095,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   init.written = 0u;
   init.sp = 0;
   init.x0_state = 1u;
+  init.x1_state = 1u;
   init.v0_state = 1u;
   init.v0_bits = 0u;
   init.x8_regs = (1u << 8u);
@@ -1060,7 +1118,27 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       uint32_t w = 0u;
       DecInsn d{};
-      if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w) || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
+      if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w)) return false;
+      if (!decode_arm64_for_lifting(w, pc, pc, 1u, &d)) {
+        Arm64RegEffects vreg_fb{};
+        if (!decode_vreg_only_fallback(w, &vreg_fb)) return false;
+        const uint64_t new_reads = vreg_fb.reads & ~s.written;
+        bw.reads |= new_reads;
+        const uint32_t new_vec_reads = static_cast<uint32_t>((new_reads >> 32u) & 0xFFu);
+        if (new_vec_reads != 0u) {
+          uint16_t wm = 0u;
+          for (uint32_t k = 0u; k < 8u; ++k)
+            if ((new_vec_reads & (1u << k)) != 0u) wm |= static_cast<uint16_t>(3u << (k * 2u));
+          bw.vec_arg_widths = merge_vec_widths(bw.vec_arg_widths, wm);
+        }
+        s.written |= vreg_fb.writes;
+        s.clobbers |= vreg_fb.may_write & kCalleeSaved;
+        if ((vreg_fb.writes & vec(0u)) != 0u) {
+          s.v0_state = 2u;
+          s.v0_bits |= 4u;
+        }
+        continue;
+      }
       if (d.kind == DEC_TRAP) {
         // REG-CALLEE-READS-TRAP: `cbz w0,L; ret; L: str w1,[x20]; brk` needs
         // X20 from its caller. So does `bl g; str w1,[x20]; brk`: an earlier
@@ -1193,6 +1271,8 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
       if ((eff.writes & 1ULL) != 0u) s.x0_state = 2u;
       else if ((eff.may_write & 1ULL) != 0u) s.x0_state = 4u;
+      if ((eff.writes & 2ULL) != 0u) s.x1_state = 2u;
+      else if ((eff.may_write & 2ULL) != 0u) s.x1_state = 4u;
       if ((eff.writes & vec(0u)) != 0u) {
         const uint8_t wc = vec_write_width_code(w, d);
         s.v0_state = 2u;
@@ -1218,6 +1298,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   result->stack_hi = bw.stack_hi;
   result->abi_stack = bw.abi_stack;
   result->x0_ret = bw.exit_x0_ret;
+  result->x1_ret = bw.exit_x1_ret;
   result->v0_ret = bw.exit_v0_ret;
   result->v0_ret_bits = bw.exit_v0_bits;
   result->vec_arg_widths = bw.vec_arg_widths;
@@ -1584,6 +1665,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       next.stack_hi = 0;
       next.abi_stack = true;
       next.x0_ret = 4u;
+      next.x1_ret = 4u;
       next.v0_ret = 4u;
       next.v0_ret_bits = 4u;
       next.vec_arg_widths = 0xFFFFu;
@@ -1600,6 +1682,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     next.written &= cur.written;
     next.clobbers |= cur.clobbers;
     next.x0_ret |= cur.x0_ret;
+    next.x1_ret |= cur.x1_ret;
     next.v0_ret |= cur.v0_ret;
     next.v0_ret_bits |= cur.v0_ret_bits;
     next.vec_arg_widths = merge_vec_widths(next.vec_arg_widths, cur.vec_arg_widths);
@@ -1612,7 +1695,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
     if (next.reads == cur.reads && next.written == cur.written && next.clobbers == cur.clobbers &&
         next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack &&
-        next.x0_ret == cur.x0_ret && next.v0_ret == cur.v0_ret && next.v0_ret_bits == cur.v0_ret_bits &&
+        next.x0_ret == cur.x0_ret && next.x1_ret == cur.x1_ret && next.v0_ret == cur.v0_ret && next.v0_ret_bits == cur.v0_ret_bits &&
         next.vec_arg_widths == cur.vec_arg_widths &&
         next.uses_incoming_flags == cur.uses_incoming_flags &&
         next.has_calls == cur.has_calls &&
@@ -1626,6 +1709,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     cur.stack_hi = next.stack_hi;
     cur.abi_stack = next.abi_stack;
     cur.x0_ret = next.x0_ret;
+    cur.x1_ret = next.x1_ret;
     cur.v0_ret = next.v0_ret;
     cur.v0_ret_bits = next.v0_ret_bits;
     cur.vec_arg_widths = next.vec_arg_widths;
@@ -1704,6 +1788,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       out[i].proven_noreturn = f.verified_noreturn;
       out[i].proven_gp_argc = argc;
       out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
+      out[i].proven_gp_returns_x0_x1 = (f.x0_ret == 2u) && (f.x1_ret == 2u) && !v0_scalar_ret;
       out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && argc >= 1u;
       out[i].proven_vec_argc = vec_argc;
       if (v0_scalar_ret && !out[i].proven_gp_returns_x0) {
