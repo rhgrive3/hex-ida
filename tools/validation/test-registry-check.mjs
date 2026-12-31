@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isKnownFailingExpired, loadRegistries, validateNodeFlags, validateScriptArgs } from './run-registry.mjs';
+import { isKnownFailingExpired, loadRegistries, validateNeeds, validateNodeFlags, validateScriptArgs } from './run-registry.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const WAIVER_BASELINE_REL = 'tools/validation/known-failing-baseline.json';
@@ -121,6 +121,8 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       if (!VALID_RUNNERS.has(entry.runner)) {
         invalidEntries.push(`${reg.file}:${p}: invalid runner "${entry.runner}"`);
       }
+      const needsError = validateNeeds(entry.needs);
+      if (needsError) invalidEntries.push(`${reg.file}:${p}: ${needsError}`);
       const argError = validateScriptArgs(entry);
       if (argError) invalidEntries.push(`${reg.file}:${p}: ${argError}`);
       const flagCheck = validateNodeFlags(entry);

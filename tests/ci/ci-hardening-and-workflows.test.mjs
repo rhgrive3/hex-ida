@@ -154,7 +154,7 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   const reg = read('.github/workflows/test-registry.yml');
   const fullJob = read('.github/actions/registry-full/action.yml');
   assert.match(fullJob, /run-registry\.mjs --lane pr-full --shard 1\/1/);
-  assert.match(prFast, /cancel-in-progress: .*github\.event\.action/);
+  assert.match(prFast, /^  cancel-in-progress: true$/m);
   for (const workflow of [prFast, reg]) {
     const job = workflow.split(/^  pr-full:$/m)[1]?.split(/^  \S/m)[0];
     assert.ok(job, 'the pr-full registry job must exist');
@@ -905,10 +905,12 @@ test('PR registry shares only current-run WASM, retaining standalone builds', ()
   assert.doesNotMatch(full, /run-id:|continue-on-error:|github-token:/);
   assert.match(full, /if: inputs.rebuilt != 'true'[\s\S]*?node scripts\/build-wasm.mjs/);
   assert.match(full, /rebuilt:\n[\s\S]*?default: 'false'/);
-  assert.match(gate, /ready_for_review.*'ready'.*'metadata'.*'code'/);
+  assert.match(gate, /ready_for_review.*'ready'.*'code'/);
+  assert.match(gate, /^    types: \[opened, synchronize, reopened, ready_for_review\]$/m);
+  assert.doesNotMatch(read('workflows/pr-metadata.yml'), /registry-wasm:|registry-pr-fast:|pr-full:/);
   for (const job of ['registry-wasm','registry-pr-fast','pr-full']) {
     const block = gate.split('\n  '+job+':\n')[1].split(/^  \S/m)[0];
-    assert.match(block, /!contains\(fromJSON\('\["labeled","unlabeled","edited","ready_for_review"\]'/);
+    assert.match(block, /github\.event\.action != 'ready_for_review'/);
   }
   for (const name of ['toolchain-image','decompiler-quality']) {
     const workflow = read('workflows/'+name+'.yml');
@@ -1294,6 +1296,8 @@ test('native setup overlaps checkout and publishes its environment only on succe
     .split('\n      - ')[0].replace(/^          /gm, '');
   const launch = script('native-start');
   const join = script('native-tools');
+  // REG-NATIVE-START: status 100 was masked by cat: started: No such file.
+  assert.match(launch, /date \+%s > "\$dir\/started"\n[ ]*echo "dir=\$dir"[^\n]*\n[ ]*\(/);
   assert.ok(join.includes('status'));
   assert.match(job, /NATIVE_DIR: \$\{\{ steps\.native-start\.outputs\.dir \}\}/);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native join-'));

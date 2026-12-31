@@ -232,12 +232,16 @@ export class DynamicTaskGraph {
     while (this.state === DEV_TASK_GRAPH_STATE.RUNNING) {
       this.propagateDependencyFailures();
       this.markReady();
-      this.launchReadyTasks();
+      const nextRetryAt = this.launchReadyTasks();
       if (allTerminal(this.tasks)) {
         this.finalize();
         return;
       }
-      const retryWaitMs = this.nextRetryWaitMs();
+      // REG-RETRY-BOUNDARY (#10282, tests/dev-agent/agent-loop-resilience.mjs):
+      // The launch scan saw a future retry. If it just became due, rescan
+      // immediately instead of reporting a stalled graph or sleeping again.
+      const retryWaitMs = nextRetryAt == null ? null : nextRetryAt - Date.now();
+      if (retryWaitMs != null && retryWaitMs <= 0) continue;
       if (this.active.size === 0) {
         if (retryWaitMs != null) {
           await this.sleep(retryWaitMs);
@@ -278,10 +282,14 @@ export class DynamicTaskGraph {
 
   launchReadyTasks() {
     const currentMs = Date.now();
+    let nextRetryAt = null;
     for (const task of this.tasks.values()) {
       if (this.active.size >= this.maxConcurrency) break;
       if (task.state !== DEV_TASK_STATE.READY) continue;
-      if (task.retryNotBeforeMs > currentMs) continue;
+      if (task.retryNotBeforeMs > currentMs) {
+        if (nextRetryAt == null || task.retryNotBeforeMs < nextRetryAt) nextRetryAt = task.retryNotBeforeMs;
+        continue;
+      }
       task.retryNotBeforeMs = 0;
       task.state = DEV_TASK_STATE.RUNNING;
       if (!task.startedAt) task.startedAt = this.now();
@@ -290,17 +298,9 @@ export class DynamicTaskGraph {
         .finally(() => this.active.delete(task.id));
       this.active.set(task.id, running);
     }
-  }
-
-  nextRetryWaitMs() {
-    const currentMs = Date.now();
-    let next = null;
-    for (const task of this.tasks.values()) {
-      if (task.state !== DEV_TASK_STATE.READY || task.retryNotBeforeMs <= currentMs) continue;
-      const waitMs = task.retryNotBeforeMs - currentMs;
-      next = next == null ? waitMs : Math.min(next, waitMs);
-    }
-    return next;
+    // No timer can make progress when every worker is occupied. Completion
+    // of an active task will wake the scheduler and free a slot.
+    return this.active.size < this.maxConcurrency ? nextRetryAt : null;
   }
 
   retryDelayMs(task) {

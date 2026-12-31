@@ -692,7 +692,12 @@ export function parseHexProject(input) {
   else if (input instanceof Uint8Array) { assertProjectSize(input.byteLength); text = decodeProjectUtf8(input); }
   else if (input instanceof ArrayBuffer) { assertProjectSize(input.byteLength); text = decodeProjectUtf8(new Uint8Array(input)); }
   else throw new ProjectFormatError('project input must be JSON text or bytes');
-  assertProjectSize(encodedByteLength(text));
+  // REG-PROJECT-UTF8-BOUND (#5155 test): even a lone surrogate costs at most
+  // three UTF-8 bytes per UTF-16 unit. Only ambiguous lengths need counting.
+  if (text.length > Math.floor(MAX_PROJECT_BYTES / 3)) assertProjectSize(encodedByteLength(text));
+  // REG-PROJECT-TEXT-BOM (#5155 test): the byte decoder consumes precisely one
+  // leading BOM. Match it for text, after checking the original input budget.
+  if (typeof input === 'string' && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   let raw;
   try {
     raw = JSON.parse(text, (_key, value) => {
