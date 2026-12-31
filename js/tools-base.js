@@ -2054,6 +2054,8 @@ export function showComment(app, addr) {
 }
 
 export function showNotes(app) {
+  const current = captureNoteEditorScope(app);
+  let retrying = false;
   let unsubNotes = null;
   const sheet = new Sheet(pick('保存した名前とメモ', 'Saved names & notes'), {
     onClose: () => { unsubNotes?.(); unsubNotes = null; },
@@ -2066,10 +2068,30 @@ export function showNotes(app) {
         'Some changes have not been saved locally yet. Retry saving or export a backup before closing the page.',
       ), 'warn');
       const retry = el('div', 'chips');
-      retry.append(button(pick('保存を再試行', 'Retry save'), 'chip', () => {
-        if (app.notes.save()) { toast(pick('保存しました', 'Saved')); render(); }
+      // #10290 (fe-sweep-r3-track-04): a retry must finish the interrupted
+      // restore before attempting a full save or announcing a receipt.
+      const retryButton = button(pick('保存を再試行', 'Retry save'), 'chip', async () => {
+        if (retrying || !current() || !sheet.root.isConnected) return;
+        retrying = retryButton.disabled = true;
+        const notes = app.notes;
+        let saved = false;
+        try {
+          if (notes.needsMirrorSeedRecovery) await app._resumePendingDelta?.(notes);
+          if (!current() || !sheet.root.isConnected) return;
+          if (!notes.needsMirrorSeedRecovery) {
+            saved = notes.dirty
+              ? await (notes.saveAsync?.() ?? notes.save())
+              : await notes.confirmPrimarySave?.();
+          }
+        } catch { recordFallback('tools-base:notes-retry'); }
+        finally { retrying = false; }
+        if (!current() || !sheet.root.isConnected) return;
+        render();
+        if (saved) toast(pick('保存しました', 'Saved'));
         else notePersistenceFailure(app, pick('変更', 'Changes'));
-      }));
+      });
+      retryButton.disabled = retrying;
+      retry.append(retryButton);
       warning.append(retry);
       body.append(warning);
     }

@@ -337,6 +337,7 @@ export class NoteStore {
     this._confirmedMissingPrimary = false;
     this._authoritativeNotes = false;
     this._restoringMirror = false;
+    this._deferredSnapshot = false;
     this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
     this._mirrorSeedFailed = false;
@@ -487,6 +488,9 @@ export class NoteStore {
         ? this._idb?.captureCommentFence?.(this.id) : null,
     } : null;
     const dirty = {
+      // #10290 (notes-idb.test.mjs): transactions and save:false setters
+      // bypass _persistDelta. Include their rows in the same initial seed.
+      ...(this._waitingForInitialMirror ? { pendingSeed:true } : {}),
       ...(commentBasis ? { commentBasis } : {}),
       kind,
       key: String(recordKey),
@@ -505,7 +509,12 @@ export class NoteStore {
     for (const edit of this._localDirty.values()) if (edit.pendingSeed) return true;
     return false;
   }
-  get needsMirrorSeedRecovery() { return this.hasPendingProjectMirror || this.hasPendingPointWrites || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
+  get hasPendingMirrorEdits() { return this.hasPendingPointWrites || (this._deferredSnapshot && !this._authoritativeNotes); }
+  get _waitingForInitialMirror() {
+    return this._useIdb && !this._authoritativeNotes && !this._commentClearTicket
+      && (this._restoringMirror || this.needsMirrorSeedRecovery || this._awaitingDelta?.());
+  }
+  get needsMirrorSeedRecovery() { return this.hasPendingProjectMirror || this.hasPendingMirrorEdits || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
   get requiresAtomicMirrorSeed() { return this._useIdb; }
   get canCaptureNotesMirror() {
     return !this._useIdb || (!this._restoringMirror && !this.needsMirrorSeedRecovery
@@ -542,9 +551,15 @@ export class NoteStore {
       // copy of comment 7. Add edits held for this seed without replacing it.
       const pending = new Map(this._localDirty);
       const beforeSeed = this._idbQueue;
-      result = await this._idb.seedIfMissing(this.id, snapshot, { guard:current, pending });
+      const localStructs = this._deferredSnapshot ? copyStructs(this.structs) : undefined;
+      result = await this._idb.seedIfMissing(this.id, snapshot, {
+        guard:current, pending, localStructs, baseStructs:this._idbSnapshot.structs,
+      });
       if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
-      if (result.seeded && pending.size) {
+      if ((result.seeded || (result.empty && current())) && (pending.size || localStructs)) {
+        // Only a matching local basis may be refreshed by the complete read.
+        if (localStructs) this._idbSnapshot.structs = localStructs;
+        this._deferredSnapshot = false;
         for (const [key, edit] of pending) {
           if (this._localDirty.get(key) !== edit) continue;
           this._localDirty.delete(key);
@@ -723,6 +738,12 @@ export class NoteStore {
 
   async saveAsync({ replace = false, pendingImport = null } = {}) {
     if (!this._useIdb) return this.save({ replace });
+    // #10290 (notes-idb.test.mjs): a failed legacy migration has its own
+    // complete source. Retry its insert-only write, never replace a peer.
+    if (!replace && this._legacyRows && this._waitingForInitialMirror && this._mirrorSeedFailed && !this.hasPendingPointWrites) {
+      const result = await this.hydrateFromIdb();
+      return result.migrated && !this.dirty && !this.lastSaveError;
+    }
     const ok = this.save({ replace, pendingImport });
     if (!ok) return false;
     if (pendingImport) {
@@ -854,7 +875,7 @@ export class NoteStore {
     // #10290 (tests/notes-idb.test.mjs): a read-only miss after a failed
     // migration must not authorize an older mirror to replace local rows.
     // A held point edit is not a standalone legacy snapshot.
-    const pendingPoints = this.hasPendingPointWrites;
+    const pendingPoints = this.hasPendingMirrorEdits;
     const hasLocalRows = pendingPoints ? this._legacyRows : this.count > 0 || this.structs.length > 0;
     if (hasLocalRows && !migrate) this._confirmedMissingPrimary = false;
     const hasLocalData = hasLocalRows || (!pendingPoints && this._snapshotState === SNAPSHOT_VALID);
@@ -1598,8 +1619,7 @@ export class NoteStore {
       const commentEpoch=this._commentClearEpoch;
       const pointEdit = this._localDirty.get(dirtyKey);
       const submittedEdit = commentBasis ? pointEdit : null;
-      const recovering = !!(pointEdit?.pendingSeed || (!this._authoritativeNotes && !this._commentClearTicket
-        && (this._restoringMirror || this.needsMirrorSeedRecovery || this._awaitingDelta?.())));
+      const recovering = !!(pointEdit?.pendingSeed || this._waitingForInitialMirror);
       if (recovering) {
         // #10290: storage may still be offline. Mark the row before putDelta
         // can throw so the eventual seed also includes the rejected write.
@@ -1806,6 +1826,15 @@ export class NoteStore {
     if (this.memoryOnly) return this._commitInMemory('save');
     if (this._useIdb) {
       if (replace && pendingImport) return this._queueImport(pendingImport);
+      // #10290 (notes-idb.test.mjs): Retry save after renaming 42 must
+      // not create a partial primary that hides memo 7. A peer may already
+      // own the same row, so never bulk-write a held edit past its fence.
+      if (!replace && (this.hasPendingPointWrites || this._waitingForInitialMirror)) {
+        this._deferredSnapshot = true;
+        this.dirty = true;
+        this.lastMutationSaved = false;
+        return false;
+      }
       const generation = nextNoteGeneration();
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);

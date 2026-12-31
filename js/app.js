@@ -4947,7 +4947,7 @@ export class App {
   _resumePendingDelta(notes) {
     const pending = this._pendingDeltaRecovery;
     if (!pending || pending.notes !== notes || !pending.current() || this._isDeltaReady()) return;
-    void this.restoreDeltaSession(pending.epoch, pending.sliceIndex).catch(error => this._reportRestoreError(error));
+    return this.restoreDeltaSession(pending.epoch, pending.sliceIndex).catch(error => this._reportRestoreError(error));
   }
 
   async restoreDeltaSession(epoch = this.backend.gen, sliceIndex = this.store.get('sliceIndex')) {
@@ -5001,7 +5001,7 @@ export class App {
           if (loaded.error) throw loaded.error;
         }
         if (notes.canRestoreNotesFromMirror) {
-          if (!saved && !notes.hasPendingProjectMirror && !notes.hasPendingPointWrites) {
+          if (!saved && !notes.hasPendingProjectMirror && !notes.hasPendingMirrorEdits) {
             retryNotes = false;
             return null;
           }

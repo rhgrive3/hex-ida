@@ -584,6 +584,38 @@ it('ordinary label history records the accepted name and rejects overlong labels
   } finally { notes.dispose(); }
 });
 
+it('manual retry waits for the pending notes recovery and its receipt', async () => {
+  env = installMiniDom();
+  const recovered = Promise.withResolvers(), confirmed = Promise.withResolvers();
+  let reads = 0, saves = 0, receipts = 0;
+  const notes = {
+    dirty:true,needsMirrorSeedRecovery:true,comments:new Map(),nameEntries:()=>[],commentCount:()=>0,
+    save() { saves++; return true; },
+    confirmPrimarySave() { receipts++; return confirmed.promise; },
+  };
+  const app = {notes,async _resumePendingDelta(owner) {
+    assert.equal(owner,notes);
+    reads++;
+    await recovered.promise;
+    notes.needsMirrorSeedRecovery = false;
+    notes.dirty = false;
+  }};
+  showNotes(app);
+  const retry = env.overlays.querySelectorAll('button').find(b=>b.textContent==='保存を再試行');
+  retry.click();
+  assert.equal(saves,0);
+  assert.equal(reads,1);
+  assert.equal(receipts,0);
+  recovered.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(receipts,1);
+  assert.doesNotMatch(env.overlays.textContent,/保存しました/);
+  confirmed.resolve(true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saves,0);
+  assert.match(env.overlays.textContent,/保存しました/);
+});
+
 // #10290: under load the test's 20ms timer can expire before the receipt
 // microtasks even register Sheet.close()'s zero-delay cleanup. Wait for the
 // receipt first, then queue behind the cleanup on the same timer queue.

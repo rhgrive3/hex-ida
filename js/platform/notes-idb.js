@@ -453,8 +453,8 @@ export class NotesIdbBackend {
   // REG-NOTES-MIRROR-SEED (tests/notes-idb.test.mjs): a prior missing
   // read is only a hint. A peer's first write or clear must win if it
   // commits before this transaction; never replace an existing primary.
-  /** @param {string} storeId @param {{[key:string]:any}} snapshot @param {{guard?:()=>boolean, pending?:Map<string,any>}} [options] */
-  seedIfMissing(storeId, snapshot = {}, { guard = () => true, pending } = {}) {
+  /** @param {string} storeId @param {{[key:string]:any}} snapshot @param {{guard?:()=>boolean, pending?:Map<string,any>, localStructs?:object[], baseStructs?:object[]}} [options] */
+  seedIfMissing(storeId, snapshot = {}, { guard = () => true, pending, localStructs, baseStructs } = {}) {
     const id = normalizeStoreId(storeId);
     const rows = new Map();
     const ts = Date.now();
@@ -502,6 +502,9 @@ export class NotesIdbBackend {
           await done;
           return { seeded:false, primaryPresent:false, revision:0 };
         }
+        // #10290 (notes-idb.test.mjs): a structure added before recovery
+        // is an edit to the backup, not a complete legacy snapshot.
+        if (localStructs) meta.structs = mergeConcurrentStructs(baseStructs, localStructs, meta.structs, false);
         if (!rows.size && !meta.structs.length) {
           await done;
           return { seeded:false, primaryPresent:false, revision:0, empty:true };
