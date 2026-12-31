@@ -41,6 +41,58 @@ async function testRunScopedRetryUsesBackoff() {
   host.close();
 }
 
+// REG-RETRY-BOUNDARY (#10282, run 52908907267): time can cross the retry
+// deadline after the launch scan but before the scheduler decides to wait.
+async function testRetryDueDuringLaunchScan() {
+  for (const elapsed of [34, 35, 36]) {
+    const originalNow = Date.now;
+    let clock = originalNow();
+    const pool = new FakePool([
+      { result: { status: 'failed', error: { code: 'transient', message: 'retry' } } },
+      { result: { status: 'completed', responseText: 'done' } },
+    ]);
+    const graphId = 'deadline-' + elapsed;
+    const waits = [];
+    const host = graphHost(pool, {
+      retryBaseDelayMs: 35,
+      onWorkerCompletion({ attempt }) {
+        if (attempt !== 1) return;
+        const graph = host.requireGraph(graphId);
+        const scan = graph.launchReadyTasks.bind(graph);
+        graph.launchReadyTasks = () => {
+          graph.launchReadyTasks = scan;
+          const result = scan();
+          clock += elapsed;
+          return result;
+        };
+      },
+    });
+    host.sleep = async ms => {
+      waits.push(ms);
+      if (waits.length > 1) throw new Error('unexpected repeated wait');
+      clock += ms;
+    };
+    try {
+      Date.now = () => clock;
+      await host.start({
+        graphId, runId: graphId,
+        tasks: [{ id: 'retry', dependencies: [], instruction: 'retry', maxAttempts: 2 }],
+      });
+      const graph = host.requireGraph(graphId);
+      await graph.loopPromise;
+      const status = host.status({ graphId });
+      assert.equal(status.state, 'SUCCEEDED', JSON.stringify({ elapsed, error: status.error }));
+      assert.deepEqual(waits, elapsed < 35 ? [1] : []);
+      assert.equal(pool.claimTimes.length, 2);
+      assert.equal(pool.claimTimes[1] - pool.claimTimes[0], Math.max(35, elapsed));
+      assert.equal(pool.releaseCalls, 2);
+    } finally {
+      Date.now = originalNow;
+      host.close();
+    }
+  }
+}
+
 async function testCompletionDeliveryCannotRewriteSuccess() {
   const syncPool = new FakePool([{ result: { status: 'completed', responseText: 'sync' } }]);
   const syncHost = graphHost(syncPool, {
@@ -250,6 +302,7 @@ function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 await testSupervisorWatchdogBoundsUnattendedWait();
 await testRunScopedRetryUsesBackoff();
+await testRetryDueDuringLaunchScan();
 await testCompletionDeliveryCannotRewriteSuccess();
 await testSuccessfulWorkIsNotRetriedForCleanupFailure();
 await testSupervisorRestoreFailurePreservesWorkerCompletion();

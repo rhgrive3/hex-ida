@@ -211,3 +211,34 @@ test('#5155 oversized Blob input is rejected before its bytes are read', async (
   );
   assert.equal(read, false);
 });
+
+test('REG-PROJECT-TEXT-BOM: one leading BOM is encoding metadata across all import types', async () => {
+  const memo = '東京\uFEFF💡';
+  const document = projectText(memo);
+  for (const prefix of ['', '\uFEFF', '\uFEFF\uFEFF', ' \uFEFF']) {
+    const text = prefix + document;
+    const bytes = new NATIVE_ENCODER().encode(text);
+    for (const input of [text, bytes, bytes.buffer, new Blob([bytes])]) {
+      if (prefix.length > 1) {
+        await assert.rejects(importHexProject(input), { code: 'HEX_PROJECT_INVALID' });
+      } else {
+        assert.deepEqual((await importHexProject(input)).projectAnnotations, [memo]);
+      }
+    }
+  }
+  // Still count the BOM's three bytes before removing it.
+  const almostFull = projectText('a'.repeat(MAX_PROJECT_BYTES - oracleBytes(projectText('')) - 2));
+  assert.throws(() => parseHexProject('\uFEFF' + almostFull), { code: 'HEX_PROJECT_TOO_LARGE' });
+});
+
+test('REG-PROJECT-UTF8-BOUND: known in-budget JSON requires no redundant encoding pass', () => {
+  const memo = 'x東京💡'.repeat(400000);
+  const text = projectText(memo);
+  const bytes = new NATIVE_ENCODER().encode(text);
+  for (const input of [text, bytes, bytes.buffer]) {
+    const { result, calls } = withBoundedByteCountProbe(() => parseHexProject(input));
+    assert.deepEqual(result.projectAnnotations, [memo]);
+    assert.deepEqual(calls.encode, []);
+    assert.deepEqual(calls.encodeInto, []);
+  }
+});

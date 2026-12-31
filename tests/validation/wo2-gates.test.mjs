@@ -489,10 +489,14 @@ test('PR fast checks the candidate independently of main history', () => {
   assert.equal(fs.existsSync(new URL('../../.github/workflows/red-main-freeze-release.yml', import.meta.url)), false);
   assert.match(fast, /node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
   assert.match(fast, /node --test tests\/ci\/final-head-admission-controller\.test\.mjs/);
-  assert.match(fast, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
-  // Metadata events must not cancel code runs and must not re-run registry shards.
-  assert.match(fast, /group: pr-fast-gate-[^\n]*'metadata' \|\| 'code'/);
-  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited","ready_for_review"\]'\), github\.event\.action\) \}\}/);
+  const edits = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
+  assert.match(edits, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  assert.match(edits, /node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  // Metadata events must not cancel code runs or re-run registry shards.
+  assert.match(fast, /group: pr-fast-gate-[^\n]*'ready' \|\| 'code'/);
+  assert.match(edits, /group: pr-metadata-.*head\.sha/);
+  assert.doesNotMatch(edits, /registry-pr-fast:|run-registry\.mjs/);
+  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ github\.event\.action != 'ready_for_review' \}\}/);
 });
 
 test('Standalone main history diagnostics still distinguish failed runs and invalid input', () => {
@@ -774,9 +778,11 @@ test('G-GENERATED CLI: fails closed when --base is empty or git diff fails (#991
   assert.notEqual(badBase.status, 0);
 });
 
-test('CI wiring: pr-fast-gate listens to label/edit events and passes --base to assert-strength (#9918/#9928)', () => {
+test('CI wiring: source and label/edit events pass --base to assert-strength (#9918/#9928)', () => {
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  assert.match(fast, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  const edits = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
+  assert.match(edits, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  assert.match(edits, /assert-strength\.mjs --base/);
   assert.match(fast, /assert-strength\.mjs --base/);
 });
 
@@ -1826,3 +1832,30 @@ function checkMacroCredits(cases) {
     assert.equal(credits.get(sources[i]) ?? 0, Number(expected), replacement);
   }
 }
+
+test('REG-REGISTRY-NEEDS: malformed prerequisites cannot turn into a passing or skipped test', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-needs-contract-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'tests/registry'), { recursive: true });
+  const declared = [undefined, [], ['node'], ['fixtures:large'], ['playwrigth'], 'clang', null, false,
+    ['fixtures:large', 'misspelled'], [3]];
+  const entries = declared.map((needs, i) => {
+    const name = 'tests/entry-' + i + '.test.mjs';
+    fs.writeFileSync(path.join(root, name), "import { writeFileSync } from 'node:fs'; writeFileSync('ran-" + i + "', 'yes');");
+    return { path: name, runner: 'node-script', lane: 'pr-fast', needs };
+  });
+  fs.writeFileSync(path.join(root, 'tests/registry/check.json'), JSON.stringify({ tests: entries }));
+  const inventory = checkTestRegistry({ repoRoot: root });
+  assert.equal(inventory.ok, false);
+  assert.equal(inventory.invalidEntries.length, 6);
+  for (const entry of entries.slice(4)) {
+    assert.ok(inventory.invalidEntries.some(error => error.includes(entry.path) && error.includes('needs')));
+  }
+  {
+    const result = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 2 });
+    assert.equal(result.failed, 6);
+    assert.equal(result.passed, 3);
+    assert.equal(result.skipped, 1);
+    for (let i = 0; i < entries.length; i++) assert.equal(fs.existsSync(path.join(root, 'ran-' + i)), i < 3);
+  }
+});

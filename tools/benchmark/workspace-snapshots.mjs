@@ -1,15 +1,15 @@
 // Dependency-free measurement of ordinary local workspace metadata boundaries.
 // No browser, IndexedDB transaction, OS file I/O, third-party file or analyzer.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { cpus } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { createHexProject, parseHexProject, exportHexProject, importHexProject } from '../../js/project/index.js';
-import { serializeVersionProject, packVersion, unpackVersion } from '../../js/project/named-versions.js';
+import { observeWorkspaceRevision, measuredWorkspaceRevision } from './workspace-revision.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const revision = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim();
+const sourceAtStart = observeWorkspaceRevision(root);
+const { createHexProject, parseHexProject, exportHexProject, importHexProject } = await import('../../js/project/index.js');
+const { serializeVersionProject, packVersion, unpackVersion } = await import('../../js/project/named-versions.js');
 const labels = Array.from({length: 1024}, (_,i) =>
   ({address: String(i * 4), value: `見出し ${i} — page ${i % 32}`}));
 const stamp = '2000-01-01T00:00:00.000Z', rounds = 32, warmup = 4;
@@ -93,8 +93,10 @@ const summary = (scope, raw) => {
   const percentile = q => sorted[Math.ceil(q * sorted.length) - 1];
   return {scope, unit:'ms', raw, p50:percentile(.50), p95:percentile(.95), max:sorted.at(-1)};
 };
+const sourceAtEnd = observeWorkspaceRevision(root);
 console.log(JSON.stringify({
-  schema:'workspace-snapshot-benchmark-v2', revision,
+  schema:'workspace-snapshot-benchmark-v2', revision:measuredWorkspaceRevision(sourceAtStart, sourceAtEnd),
+  checkout:{start:sourceAtStart, end:sourceAtEnd},
   runtime:{node:process.version,platform:process.platform,arch:process.arch,cpu:cpus()[0]?.model || 'unknown'},
   fixture:{kind:'deterministic-generated-text',labels:labels.length,generations:rounds,warmup},
   restored:ok, uniquePayloadBytes:uniqueBytes, manifestBytes:manifestsBytes,

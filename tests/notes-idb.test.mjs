@@ -178,6 +178,15 @@ function createMockIndexedDB({ failQuotaOnPut = false, failErrorOnOpen = null, f
                 const idxKeyPath = def.indexes.get(indexName);
                 if (!idxKeyPath) throw new Error(`Index not found: ${indexName}`);
                 return {
+                  getAllKeys(query) {
+                    const req = new MockRequest();
+                    enqueueOp(() => ({
+                      req,
+                      result: [...def.records.values()].filter(rec => query === undefined || rec[idxKeyPath] === query)
+                        .map(rec => Array.isArray(def.keyPath) ? def.keyPath.map(k => rec[k]) : rec[def.keyPath]),
+                    }));
+                    return req;
+                  },
                   getAll(query) {
                     const req = new MockRequest();
                     enqueueOp(() => {
@@ -675,4 +684,552 @@ test('a damaged but parseable snapshot part cannot silently restore the wrong ed
   const key=JSON.stringify(['hex.named-versions.v1','toy','part',hash]);
   await backend.saveProject(key,'["wrong"]');
   await assert.rejects(readVersion(db,'toy',row.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+});
+
+test('REG-NOTES-CLEAR-ATOMIC: failed metadata write preserves ordinary notes and prior generation', async () => {
+  const { factory, stats } = createMockIndexedDB();
+  const backend = new NotesIdbBackend({indexedDB: factory});
+  for (const [k, text] of [['1', 'first'], ['2', 'second'], ['3', 'third']]) {
+    await backend.putDelta('note-book', 'comments', k, text, {generation:'before'});
+  }
+  await backend.putDelta('other-book', 'comments', '1', 'unrelated');
+  const before = await backend.loadStore('note-book');
+  stats.failQuotaOnPut = true;
+  await assert.rejects(backend.clearStore('note-book', {generation:'after', chunkSize:1}), {code:'QUOTA_EXCEEDED'});
+  stats.failQuotaOnPut = false;
+  const after = await backend.loadStore('note-book');
+  assert.deepEqual(after.entries.comments, before.entries.comments);
+  assert.deepEqual(after.meta, before.meta);
+  const done = await backend.clearStore('note-book', {generation:'after', chunkSize:1});
+  const final = await backend.loadStore('note-book');
+  assert.equal(final.entries.comments.size, 0);
+  assert.equal(final.meta.generation, 'after');
+  assert.equal(final.meta.revision, done.revision);
+  assert.equal((await backend.loadStore('other-book')).entries.comments.get('1'), 'unrelated');
+  await backend.close();
+});
+
+test('named save repairs missing and same-length damaged shared notes without rewriting healthy parts', async () => {
+  const {packVersion,saveVersion,readVersion,listVersions}=await import('../js/project/named-versions.js');
+  const {factory,stats}=createMockIndexedDB(); const backend=new NotesIdbBackend({indexedDB:factory});
+  const db=await backend.open(),guard=()=>{},owner='notes';
+  const text=JSON.stringify({format:'hexproj',binary:{hash:'notes',embedded:false},user:{comments:['right'],names:['desk']}});
+  const packed=await packVersion(text), [first]=await saveVersion(db,owner,'one',packed,guard);
+  const partKey=value=>JSON.stringify(['hex.named-versions.v1',owner,'part',[...packed.unique].find(([,p])=>p===JSON.stringify([value]))[0]]);
+  await backend.saveProject(partKey('right'),'["wrong"]');
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(NOTES_STORE_PROJECTS,'readwrite');
+    tx.oncomplete=resolve; tx.onabort=()=>reject(tx.error);
+    tx.objectStore(NOTES_STORE_PROJECTS).delete(partKey('desk'));
+  });
+  await assert.rejects(readVersion(db,owner,first.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+  const before=await listVersions(db,owner,guard); stats.failPutAfter=stats.puts+1;
+  await assert.rejects(saveVersion(db,owner,'quota',packed,guard),'failed repair must not publish');
+  stats.failPutAfter=Infinity;
+  assert.deepEqual(await listVersions(db,owner,guard),before);
+  const puts=stats.puts,[second]=await saveVersion(db,owner,'two',packed,guard);
+  assert.equal(stats.puts-puts,3,'two damaged parts and the new manifest only');
+  for(const row of [first,second]) assert.equal(await readVersion(db,owner,row.id,guard),text);
+});
+
+test('mutation of a named pack inspection cannot poison a committed shared part', async () => {
+  const {packVersion,saveVersion,readVersion}=await import('../js/project/named-versions.js');
+  const {factory}=createMockIndexedDB(), db=await new NotesIdbBackend({indexedDB:factory}).open(),guard=()=>{};
+  const text=JSON.stringify({format:'hexproj',binary:{hash:'toy',embedded:false},user:{comments:['right']}});
+  const a=await packVersion(text),[old]=await saveVersion(db,'toy','old',a,guard);
+  const b=await packVersion(text),pending=saveVersion(db,'toy','new',b,guard);
+  const [hash]=[...b.unique].find(([,payload])=>payload==='["right"]');
+  b.unique.set(hash,'["wrong"]'); b.refs.find(ref=>ref.hash===hash).path[1]='wrong';
+  const [recent]=await pending;
+  for(const v of [old,recent])assert.equal(await readVersion(db,'toy',v.id,guard),text);
+  const portable=structuredClone(b),[third]=await saveVersion(db,'toy','from clone',portable,guard);
+  assert.equal(await readVersion(db,'toy',third.id,guard),text);
+  portable.unique.set(hash,'["wrong"]');
+  await assert.rejects(saveVersion(db,'toy','fake',portable,guard),{code:'HEX_VERSION_INVALID'});
+});
+
+test('recorded damage survives reopen, unrelated saves, deletion and failed repair',async()=>{
+  const {packVersion,saveVersion,readVersion,deleteVersion}=await import('../js/project/named-versions.js');
+  const {factory,stats}=createMockIndexedDB(),start=()=>new NotesIdbBackend({indexedDB:factory}),owner='prefs',guard=()=>{};
+  const fixture=value=>JSON.stringify({format:'hexproj',binary:{hash:'sample',embedded:false},user:{comments:[value]}});
+  const p=await packVersion(fixture('one')),q=await packVersion(fixture('two')),b=start(),db=await b.open();
+  const [old]=await saveVersion(db,owner,'old',p,guard),[other]=await saveVersion(db,owner,'same',p,guard);
+  const [hash]=[...p.unique].find(([,v])=>v==='["one"]');
+  const key=JSON.stringify(['hex.named-versions.v1',owner,'part',hash]);
+  await b.saveProject(key,'["bad"]');
+  stats.failQuotaOnPut=true;
+  await assert.rejects(readVersion(db,owner,old.id,guard),{code:'HEX_VERSION_REPAIR_MARK_FAILED'});
+  stats.failQuotaOnPut=false;
+  await assert.rejects(readVersion(db,owner,old.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+  await b.close(); const reopened=await start().open();
+  const [independent]=await saveVersion(reopened,owner,'other',q,guard);
+  assert.equal(await readVersion(reopened,owner,independent.id,guard),fixture('two'));
+  await deleteVersion(reopened,owner,old.id,guard);
+  stats.failQuotaOnPut=true;
+  await assert.rejects(saveVersion(reopened,owner,'no room',p,guard));
+  stats.failQuotaOnPut=false;
+  const [latest]=await saveVersion(reopened,owner,'repair',structuredClone(p),guard);
+  for(const v of [other,latest])assert.equal(await readVersion(reopened,owner,v.id,guard),fixture('one'));
+});
+
+test('a delayed ordinary note snapshot cannot revive pre-clear text after another writer edits', async () => {
+  const { factory } = createMockIndexedDB();
+  const client = () => new NotesIdbBackend({ indexedDB: factory });
+  const a = client(), b = client();
+  for (const chunkSize of [1, 128]) {
+    const id = 'notes-' + chunkSize;
+    // No clear has happened in this document, even if no base was known.
+    await a.replaceStore(id, { baseRevision:-1, entries:{ comments:{ initial:'before clear' } } }, { chunkSize });
+    assert.equal((await a.loadStore(id)).entries.comments.get('initial'), 'before clear');
+    const { revision: before } = await a.putDelta(id, 'comments', 'old', 'discarded');
+    const { revision: clear } = await b.clearStore(id);
+    await b.putDelta(id, 'comments', 'new', 'fresh');
+    const stale = { entries: { comments: { old: 'discarded', extra: 'also stale' } }, baseRevision: before };
+    await a.replaceStore(id, stale, { chunkSize });
+    let saved = await client().loadStore(id);
+    assert.deepEqual([...saved.entries.comments], [['new', 'fresh']]);
+    assert.equal(saved.meta.cleared, false);
+    // An explicit user edit survives, but the rest of its old snapshot does not.
+    await a.replaceStore(id, { ...stale, localDirty: { 'comments:old': { value: 'recreated on purpose' } } }, { chunkSize });
+    saved = await client().loadStore(id);
+    assert.deepEqual(Object.fromEntries(saved.entries.comments), { new: 'fresh', old: 'recreated on purpose' });
+    // A snapshot starting exactly at the clear revision is not pre-clear.
+    await a.replaceStore(id, { entries:{ comments:{ added:'after clear' } }, baseRevision:clear }, { chunkSize });
+    assert.equal((await a.loadStore(id)).entries.comments.get('added'), 'after clear');
+  }
+});
+
+// Pause a backend after the selected transaction really committed, before it
+// can schedule another one. Use two independent connections, not two tasks
+// waiting for the same single-writer queue.
+async function pauseCommittedBatch(backend) {
+  const db = await backend.open(), original = db.transaction;
+  let arrived, release;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const resumed = new Promise(resolve => { release = resolve; });
+  db.transaction = function(stores, mode) {
+    const tx = original.call(this, stores, mode);
+    if (mode === 'readwrite' && stores.includes(NOTES_STORE_ENTRIES)) {
+      db.transaction = original;
+      let callback;
+      Object.defineProperty(tx, 'oncomplete', {
+        set(fn) { callback = fn; },
+        get() { return event => { arrived(); resumed.then(() => callback.call(tx, event)); }; },
+      });
+    }
+    return tx;
+  };
+  return { paused, release };
+}
+
+test('REG-NOTES-BULK-CLEAR: a retired save never publishes over clear or deletes a newer staged save', async () => {
+  for (const replace of [false, true]) {
+    const {factory} = createMockIndexedDB();
+    const client = () => new NotesIdbBackend({indexedDB:factory});
+    const a = client(), b = client(), id = 'published-text';
+    const {revision:base} = await a.putDelta(id, 'comments', 'kept', 'original');
+    const stale = {baseRevision:base, comments:{a:'a', b:'b', c:'c'}};
+    const blockOld = await pauseCommittedBatch(a);
+    const writeOld = a.replaceStore(id, stale, {replace,chunkSize:1});
+    await blockOld.paused;
+    const clear = await b.clearStore(id);
+    const blockNew = await pauseCommittedBatch(b);
+    const writeNew = b.replaceStore(id, {baseRevision:clear.revision, comments:{kept:'fresh', b:'new b'}}, {chunkSize:1});
+    await blockNew.paused;
+    const noStale = assert.rejects(writeOld, /notes-snapshot-cleared/);
+    blockOld.release();
+    try { await noStale; } finally { blockNew.release(); }
+    const fresh = await writeNew;
+    const read = async () => {
+      const reopened = client();
+      try { return await reopened.loadStore(id); } finally { await reopened.close(); }
+    };
+    let result = await read();
+    assert.deepEqual(Object.fromEntries(result.entries.comments), {kept:'fresh', b:'new b'});
+    assert.equal(result.meta.revision, fresh.revision);
+    assert.equal(result.meta.lastClearRevision, clear.revision);
+    await a.replaceStore(id, stale, {chunkSize:1}); // ordinary retry, not a new intent
+    result = await read();
+    assert.deepEqual(Object.fromEntries(result.entries.comments), {kept:'fresh', b:'new b'});
+    await a.replaceStore(id, {...stale, localDirty:{'comments:a':{value:'explicit fresh change'}}}, {chunkSize:1});
+    assert.deepEqual(Object.fromEntries((await read()).entries.comments), {kept:'fresh', b:'new b', a:'explicit fresh change'});
+    await Promise.all([a.close(),b.close()]);
+  }
+});
+
+test('REG-NOTES-BULK-CLEAR: a stale metadata commit cannot rewind revision and let an old snapshot equal a later clear', async () => {
+  const {factory} = createMockIndexedDB();
+  const a = new NotesIdbBackend({indexedDB:factory}), b = new NotesIdbBackend({indexedDB:factory}), id = 'revision-monotonicity';
+  const {revision:base} = await a.putDelta(id, 'comments', 'a', 'original');
+  const barrier = await pauseCommittedBatch(a);
+  const pending = a.replaceStore(id, {baseRevision:base, comments:{x:'x',y:'y'}}, {chunkSize:1});
+  await barrier.paused;
+  await b.putDelta(id, 'comments', 'first', 'one');
+  await b.putDelta(id, 'comments', 'second', 'two');
+  const seen = await b.loadStore(id);
+  const rejected = assert.rejects(pending, /notes-snapshot-changed/);
+  barrier.release();
+  await rejected;
+  const cleared = await b.clearStore(id);
+  assert.ok(cleared.revision > seen.meta.revision);
+  await a.replaceStore(id,{baseRevision:seen.meta.revision,comments:seen.entries.comments},{chunkSize:1});
+  assert.equal((await b.loadStore(id)).entries.comments.size,0);
+  await Promise.all([a.close(),b.close()]);
+});
+
+// REG-NAMED-UNREAD (#10282): storage damage need not have been discovered
+// by an earlier read. A new generation must never inherit that damage.
+test('a named save verifies shared rows before reuse even without a prior read', async () => {
+  const {packVersion, saveVersion, readVersion} = await import('../js/project/named-versions.js');
+  const {factory, stats} = createMockIndexedDB();
+  const backend = new NotesIdbBackend({indexedDB:factory});
+  const db = await backend.open(), guard = () => {}, owner = 'unread';
+  const text = JSON.stringify({format:'hexproj', binary:{hash:'unread',embedded:false}, user:{names:['desk'], comments:['right']}});
+  const packed = await packVersion(text);
+  const [first] = await saveVersion(db, owner, 'one', packed, guard);
+  const part = value => JSON.stringify(['hex.named-versions.v1', owner, 'part',
+    [...packed.unique].find(([, payload]) => payload === JSON.stringify([value]))[0]]);
+  await backend.saveProject(part('right'), '["wrong"]');
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(NOTES_STORE_PROJECTS, 'readwrite');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+    tx.objectStore(NOTES_STORE_PROJECTS).delete(part('desk'));
+  });
+  const before = stats.puts;
+  const [second] = await saveVersion(db, owner, 'two', packed, guard);
+  for (const row of [second, first]) assert.equal(await readVersion(db, owner, row.id, guard), text);
+  assert.equal(stats.puts - before, 3, 'write just two repairs and the manifest');
+  await backend.close();
+});
+
+// REG-NOTES-CLEAR-BASE (#10282): a successful receipt advances the writer
+// revision, but does not replace the stale snapshot held by an offline tab.
+test('queued and repeated saves cannot restore notes removed in another tab', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'repeated-clear';
+  await remote.putDelta(id, 'comments', 'old', 'before');
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  assert.equal(notes.comments.get('old'), 'before');
+  await remote.clearStore(id);
+  await remote.putDelta(id, 'comments', 'new', 'after');
+  assert.equal(notes.save(), true);
+  assert.equal(notes.save(), true);
+  await notes.flush();
+  assert.equal(notes.lastSaveError, null);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual([...((await remote.loadStore(id)).entries.comments)], [['new', 'after']]);
+});
+
+// REG-NOTES-CLEAR-STRUCTS (#10282): TypeStore mutates the array in place.
+// Retain an added structure and the remote edits, never the old array.
+test('a structure added after a remote clear survives without restoring old structures', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { TypeStore } = await import('../js/types-legacy.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'struct-clear';
+  await remote.replaceStore(id, {structs:[{name:'Retired', members:[]}]});
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  assert.equal(notes.structs[0].name, 'Retired');
+  await remote.clearStore(id);
+  await remote.putDelta(id, 'comments', 'new', 'after');
+  await remote.replaceStore(id, {structs:[{name:'Remote', members:[]}]});
+  const types = new TypeStore(notes);
+  types.add('Local', []);
+  await notes.flush();
+  assert.equal(notes.lastSaveError, null);
+  for (let i = 0; i < 2; i++) {
+    const loaded = await remote.loadStore(id);
+    assert.deepEqual(loaded.meta.structs.map(s => s.name).sort(), ['Local','Remote']);
+    assert.equal(loaded.entries.comments.get('new'), 'after');
+    assert.equal(await notes.saveAsync(), true);
+  }
+});
+
+// REG-NOTES-CLEAR-BASE (#10282): delta receipts are not full snapshots either.
+test('a local delta after a remote clear does not authorize stale rows on save', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'clear-delta';
+  await remote.putDelta(id, 'comments', 'old', 'before');
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  assert.equal(notes.setComment('1234', 'local'), true);
+  await notes.flush();
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual([...((await remote.loadStore(id)).entries.comments.values())], ['local']);
+});
+
+// REG-NOTES-EXPLICIT-TYPE (#10282): imports use raw keys (no ":field"
+// suffix). A delta receipt after another tab cleared the store must
+// neither drop a subsequent edit nor bring back untouched signatures.
+test('explicit workbench signatures and deletions survive a remote clear and later delta', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'clear-signatures';
+  await remote.putDelta(id, 'types', '0x10', 'retired');
+  await remote.putDelta(id, 'types', '0x20', 'before');
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  await remote.putDelta(id, 'types', '0x40', 'remote');
+  assert.equal(notes.setComment('1234', 'local'), true);
+  await notes.flush();
+  assert.equal(notes.types.get('0x10'), 'retired');
+  for (const [key, signature] of [['0x20', 'changed'], ['0x30', 'imported']]) {
+    notes.types.set(key, signature);
+    notes.markTypeEdited(key);
+  }
+  assert.equal(await notes.saveAsync(), true);
+  const loaded = await remote.loadStore(id);
+  assert.deepEqual([...loaded.entries.types].sort(), [['0x20','changed'], ['0x30','imported'], ['0x40','remote']]);
+  assert.deepEqual([...loaded.entries.comments.values()], ['local']);
+  notes.types.delete('0x30');
+  notes.markTypeEdited('0x30');
+  assert.equal(notes.dirty, true);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual([...(await remote.loadStore(id)).entries.types].sort(), [['0x20','changed'], ['0x40','remote']]);
+  await remote.clearStore(id);
+  assert.equal(await notes.saveAsync(), true);
+  assert.equal((await remote.loadStore(id)).entries.types.size, 0);
+});
+
+// REG-NOTES-CLEAR-STRUCTS (#10282): conflicting changes must reject the
+// whole save before even explicit note edits reach the database.
+test('a conflicting structure after clear rejects the save without partial edits', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'struct-conflict';
+  await remote.putDelta(id, 'comments', 'old', 'before');
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  const structs = [{name:'Same', members:[]}];
+  await remote.replaceStore(id, {structs});
+  notes.structs.push({name:'Same', members:[{name:'local'}]});
+  assert.equal(notes.setComment('1234', 'local', {save:false}), true);
+  assert.equal(await notes.saveAsync(), false);
+  assert.match(notes.lastSaveError.message, /notes-structure-conflict/);
+  const loaded = await remote.loadStore(id);
+  assert.deepEqual(loaded.meta.structs, structs);
+  assert.equal(loaded.entries.comments.size, 0);
+  assert.equal(notes.dirty, true);
+});
+
+// REG-NOTES-CLEAR-STRUCTS (#10282): edits after enqueue must neither leak
+// into that write nor mutate the baseline used by a subsequent save.
+test('a structure alone revives the cleared store and queued members are detached', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'struct-queued';
+  await remote.putDelta(id, 'comments', 'old', 'before');
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  notes.structs.push({name:'Added', members:[]});
+  assert.equal(notes.save(), true);
+  notes.structs[0].members.push({name:'later'});
+  await notes.flush();
+  const first = await remote.loadStore(id);
+  assert.equal(first.meta.cleared, false);
+  assert.deepEqual(first.meta.structs, [{name:'Added', members:[]}]);
+  assert.equal(await notes.saveAsync(), true);
+  const second = await remote.loadStore(id);
+  assert.deepEqual(second.meta.structs, [{name:'Added', members:[{name:'later'}]}]);
+  assert.equal(second.entries.comments.size, 0);
+});
+
+// REG-NOTES-CLEAR-BASE (#10282): ordinary row OCC still uses the writer
+// revision for consecutive full saves without an intervening remote clear.
+test('a later full snapshot updates the same row when no clear intervenes', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const idb = new NotesIdbBackend({indexedDB:factory}), id = 'successive-snapshots';
+  const notes = new NoteStore(id, [], {idb, enableSync:false, storage:null});
+  notes.comments.set('key', 'one');
+  assert.equal(await notes.saveAsync(), true);
+  notes.comments.set('key', 'two');
+  assert.equal(await notes.saveAsync(), true);
+  assert.equal((await idb.loadStore(id)).entries.comments.get('key'), 'two');
+});
+
+// REG-NOTES-CONFLICT-RECEIPT (#10282): a later delta has its own receipt.
+// It cannot make a rejected structure edit durable or authorize its discard.
+test('a successful queued delta cannot hide a structure conflict from sync or retry', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'struct-conflict-delta';
+  let successes = 0;
+  const notes = new NoteStore(id, [], {
+    idb:backend(), enableSync:false, storage:null, onSaveSuccess:() => { successes++; },
+  });
+  await remote.replaceStore(id, {structs:[{name:'Retired', members:[]}]});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  const structs = [{name:'Same', members:[]}];
+  await remote.replaceStore(id, {structs});
+  const local = {name:'Same', members:[{name:'local'}]};
+  notes.structs.push(local);
+  assert.equal(notes.save(), true);
+  assert.equal(notes.setComment('1234', 'local'), true);
+  await notes.flush();
+  assert.equal(notes.dirty, true);
+  assert.equal(notes.lastMutationSaved, false);
+  assert.match(notes.lastSaveError.message, /notes-structure-conflict/);
+  assert.equal(successes, 0);
+  assert.deepEqual([...((await remote.loadStore(id)).entries.comments.values())], ['local']);
+  assert.equal(notes.setComment('1234', 'later'), true);
+  assert.equal(notes.dirty, true);
+  await notes.flush();
+  await remote.putDelta(id, 'comments', 'remote', 'other');
+  await notes.hydrateFromIdb();
+  assert.equal(notes.comments.get('remote'), 'other');
+  assert.equal(notes.structs[1], local);
+  assert.equal(await notes.saveAsync(), false);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, structs);
+  assert.equal(successes, 0);
+  local.name = 'Resolved';
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, [...structs, local]);
+  assert.equal(notes.dirty, false);
+  assert.equal(notes.lastSaveError, null);
+  assert.equal(notes.lastMutationSaved, true);
+  assert.equal(successes, 1);
+});
+
+// REG-NOTES-CONFLICT-RECEIPT (#10282): an empty list can itself be an
+// unsaved deletion. A hydrate must not replace it or advance its diff base.
+test('a conflicting structure deletion survives hydrate until explicit discard', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'struct-conflict-delete';
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await remote.replaceStore(id, {structs:[{name:'Same', members:[]}]});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  const structs = [{name:'Same', members:[{name:'new'}]}];
+  await remote.replaceStore(id, {structs});
+  notes.structs.length = 0;
+  assert.equal(await notes.saveAsync(), false);
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, []);
+  assert.equal(await notes.saveAsync(), false);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, structs);
+  assert.equal(await notes.clear({durable:true}), true);
+  assert.equal(notes.dirty, false);
+  assert.equal(notes.lastSaveError, null);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, []);
+});
+
+// REG-NOTES-STRUCT-SYNC (#10282): a pending signature is unrelated to
+// structures. The open TypeStore and its diff base must both follow hydration.
+test('a pending signature does not mask structures synchronized from another tab', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { TypeStore } = await import('../js/types-legacy.js');
+  const { factory } = createMockIndexedDB();
+  const remote = new NotesIdbBackend({indexedDB:factory}), id = 'pending-signature';
+  const notes = new NoteStore(id, [], {idb:new NotesIdbBackend({indexedDB:factory}), enableSync:false, storage:null});
+  const a = {name:'A', members:[]}, b = {name:'B', members:[]};
+  await remote.replaceStore(id, {structs:[a]});
+  await notes.hydrateFromIdb();
+  const editor = new TypeStore(notes);
+  notes.types.set('0x10', 'int sig(void)');
+  notes.markTypeEdited('0x10');
+  await remote.replaceStore(id, {structs:[a,b]});
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, [a,b]);
+  assert.deepEqual(editor.list(), [a,b]);
+  assert.equal(notes.dirty, true);
+  assert.equal(await notes.saveAsync(), true);
+  const loaded = await remote.loadStore(id);
+  assert.deepEqual(loaded.meta.structs, [a,b]);
+  assert.equal(loaded.entries.types.get('0x10'), 'int sig(void)');
+  // An unsaved deletion, even of every structure, is a real local edit.
+  notes.structs.length = 0;
+  notes.dirty = true;
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, []);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, []);
+});
+
+// REG-NOTES-STRUCT-SYNC: a remote commit can also beat its notification.
+// A retry must preserve disjoint changes and reject competing member edits.
+test('ordinary saves merge unsynchronized structure edits against the last local snapshot', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const remote = new NotesIdbBackend({indexedDB:factory}), id = 'ordinary-merge';
+  const notes = new NoteStore(id, [], {idb:new NotesIdbBackend({indexedDB:factory}), enableSync:false, storage:null});
+  const a = {name:'A', members:[]}, b = {name:'B', members:[]};
+  await remote.replaceStore(id, {structs:[a]});
+  await notes.hydrateFromIdb();
+  const local = {name:'A', members:[{name:'local'}]};
+  notes.structs[0].members.push({name:'local'});
+  await remote.replaceStore(id, {structs:[a,b]});
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs[0], local);
+  assert.equal(await notes.saveAsync(), true);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, [local,b]);
+  const other = {name:'A', members:[{name:'other'}]};
+  await remote.replaceStore(id, {structs:[other,b]});
+  notes.structs[0].members.push({name:'more'});
+  assert.equal(await notes.saveAsync(), false);
+  assert.match(notes.lastSaveError.message, /notes-structure-conflict/);
+  assert.deepEqual((await remote.loadStore(id)).meta.structs, [other,b]);
+});
+
+// REG-NOTES-STRUCT-SYNC: TypeStore.add() writes back its retained array.
+test('an open structure editor cannot restore the old array after clear', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { TypeStore } = await import('../js/types-legacy.js');
+  for (const external of [false, true]) {
+    const { factory } = createMockIndexedDB();
+    const remote = new NotesIdbBackend({indexedDB:factory}), id = 'open-editor';
+    const notes = new NoteStore(id, [], {idb:new NotesIdbBackend({indexedDB:factory}), enableSync:false, storage:null});
+    await remote.replaceStore(id, {structs:[{name:'Retired', members:[]}]});
+    await notes.hydrateFromIdb();
+    const editor = new TypeStore(notes);
+    if (external) {
+      const { revision } = await remote.clearStore(id);
+      notes._handleBroadcastMessage({tabId:'other', storeId:id, op:'clear', idbRev:revision});
+    } else {
+      assert.equal(await notes.clear({durable:true}), true);
+    }
+    editor.add('New', []);
+    await notes.flush();
+    assert.deepEqual((await remote.loadStore(id)).meta.structs.map(s => s.name), ['New']);
+  }
+});
+
+// REG-NOTES-STRUCT-SYNC: an empty database is not a deletion of the
+// localStorage structures whose first migration failed.
+test('retrying a failed initial migration keeps legacy structures', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const idb = new NotesIdbBackend({indexedDB:factory}), id = 'legacy-struct';
+  const structs = [{name:'Original', members:[]}];
+  const storage = {length:0, getItem:key => key === 'hex.notes.' + id ? JSON.stringify({v:2,structs}) : null};
+  const notes = new NoteStore(id, [], {idb, storage, enableSync:false});
+  assert.deepEqual(notes.structs, structs);
+  const write = idb.replaceStore.bind(idb);
+  idb.replaceStore = async () => { throw new Error('migration failed'); };
+  assert.match((await notes.hydrateFromIdb()).error.message, /migration failed/);
+  idb.replaceStore = write;
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual((await idb.loadStore(id)).meta.structs, structs);
+  await notes.hydrateFromIdb();
+  assert.deepEqual(notes.structs, structs);
 });

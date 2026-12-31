@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkNeeds, runRegistry } from '../tools/validation/run-registry.mjs';
+import { checkNeeds } from '../tools/validation/run-registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/validation/independent-verify');
@@ -288,12 +288,25 @@ test('registry retains other results on independent verifier preflight failure',
     fs.mkdirSync(iv, { recursive: true });
     fs.writeFileSync(path.join(iv, '__init__.py'), '');
     fs.writeFileSync(path.join(iv, 'selftest.py'), 'def _missing_tools():\n    raise RuntimeError("broken preflight")\n');
-    fs.writeFileSync(path.join(root, 'ok.test.mjs'), 'import {test} from "node:test"; test("ok", () => {});');
+    fs.writeFileSync(path.join(root, 'ok.test.mjs'), 'import {writeFileSync} from "node:fs"; import {test} from "node:test"; test("ok", () => writeFileSync("executed", "yes"));');
+    // This synthetic fixture intentionally starts a separate test runner.
+    const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+    const registry = new URL('../tools/validation/run-registry.mjs', import.meta.url).href;
     for (const serial of [true, false]) {
-      const result = await runRegistry({ repoRoot: root, batch: true, registries: [{owner: 'probe', file: 'probe.json', tests: [
+      const entries = [
         {path: 'ok.test.mjs', runner: 'node-test'},
         {path: 'verifier.test.mjs', runner: 'node-test', serial, needs: ['independent-verify-toolchain']},
-      ]}] });
+      ];
+      const driver = `import {runRegistry} from ${JSON.stringify(registry)};
+        console.log(JSON.stringify(await runRegistry({repoRoot:process.cwd(),batch:true,
+          registries:[{owner:'probe',file:'probe.json',tests:${JSON.stringify(entries)}}]})));`;
+      const child = await spawnBounded(process.execPath, ['--input-type=module','-e',driver],
+        {cwd:root,env,encoding:'utf8',timeout:20000});
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr);
+      const result = JSON.parse(child.stdout);
+      assert.equal(fs.readFileSync(path.join(root,'executed'),'utf8'), 'yes');
+      fs.unlinkSync(path.join(root,'executed'));
       assert.equal(result.passed, 1);
       assert.equal(result.failed, 1);
       assert.equal(result.details.length, 2);
