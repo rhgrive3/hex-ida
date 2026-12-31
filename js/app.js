@@ -5900,11 +5900,19 @@ export class App {
         // bainary-test 0x1018c0eac is -[NSString(NJPurchaseAddition) JSONData].
         // Its class pointer is a bind, so only the loader can name the class.
         // The worker answers for the exact stored word, or not at all.
+        // REG-OBJC-IMPORT-PASS: release even on cancellation or a failed build.
+        const imports = backend.beginPointerImportPass?.(slice, producerController.signal);
         const bindingAt = async (address, raw) => {
-          const name = await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
+          const name = imports ? await imports.lookup(raw, address)
+            : await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
           return name ? { name, complete:true } : null;
         };
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
+        let model;
+        try {
+          model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
+        } finally {
+          imports?.release();
+        }
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
         // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
         // even if the file epoch did not change. Recheck ownership after waiting.
