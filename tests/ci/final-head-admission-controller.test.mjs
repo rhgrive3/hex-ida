@@ -1050,7 +1050,7 @@ test('cross-binary-dispatch evaluates always() && needs.fast.result == success s
   assert.match(dispatch, /needs: fast/);
   assert.match(
     dispatch,
-    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/,
+    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) && needs\.fast\.outputs\.accuracy != 'false' \}\}/,
   );
 });
 
@@ -1102,4 +1102,23 @@ test('metadata retains live WO-2 commands while source events own its unit suite
     assert.ok(gates.includes('node tools/validation/' + name + '.mjs'), name);
   }
   assert.ok(gates.includes('node tools/docs/gen-facts.mjs --check'));
+});
+
+// REG-CI-DISPATCH-COST (#10281): an irrelevant change still checked out the
+// entire repo on an actions:write runner. Only a proven negative can omit it.
+test('accuracy dispatch uses a clean exact-head decision before scheduling the write job', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const fast = gate.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
+  assert.match(fast, /accuracy: \$\{\{ steps\.accuracy\.outputs\.relevant \}\}/);
+  const decide = fast.indexOf('id: accuracy');
+  assert.ok(decide > fast.indexOf('Assert exact target SHA') && decide < fast.indexOf('npm ci'));
+  const command = fast.slice(decide, fast.indexOf('npm ci'));
+  assert.ok(command.includes("env.FAST_METADATA != 'true'") && command.includes('!github.event.pull_request.draft'));
+  assert.match(command, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.match(command, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  const dispatch = gate.split('\n  cross-binary-dispatch:\n')[1];
+  const trigger = 'node scripts/accuracy-trigger-paths.mjs --base "$BASE_SHA" --head "$HEAD_SHA"';
+  assert.ok(command.includes(trigger) && dispatch.includes(trigger));
+  assert.match(dispatch, /^    if: .*needs\.fast\.outputs\.accuracy != 'false' /m);
+  assert.match(dispatch, /if: steps\.relevant\.outputs\.relevant == 'true'/);
 });

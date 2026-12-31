@@ -1148,7 +1148,7 @@ test('the x86 shard only avoids provisioning after both browsers actually start'
   const step = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
   assert.match(step,/steps\.browsers\.outputs\.needed == 'true'/);
   assert.match(step,/\[chromium, webkit\][\s\S]*?await browserType\.launch\([\s\S]*?await browser\.close\(/);
-  assert.match(step,/if ! node [\s\S]*?then\s+npx --no-install playwright install --with-deps chromium webkit\s+fi/);
+  assert.match(step,/if ! probe_browsers; then[\s\S]*?! probe_browsers; then\s+npx --no-install playwright install --with-deps chromium webkit\s+fi/);
 });
 
 // REG-CI-NODE-CACHE: #10278 launches thousands of independent Node processes.
@@ -1184,4 +1184,33 @@ test('the core suite reuses only private Node bytecode across processes', () => 
   const step = gate.split('- name: Core identity and evidence contracts')[1].split('- name:')[0];
   assert.match(step, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/core-bytecode\s+run: npm run core:test/);
   assert.equal(gate.split('core-bytecode').length, 2);
+});
+
+// REG-CI-WEBKIT-DEPS (#10281): cached WebKit needed libevent on Ubuntu 24.
+// Try the headless libraries only after a failed launch on a cache hit.
+// Any missing browser or failed repair must reach the full installer.
+test('cached browser repair requires a second live probe and preserves the installer on any miss', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const block = gate.split('      - name: Provision browsers only on the x86 closure shard')[1].split('\n      - name:')[0];
+  assert.match(block, /BROWSER_CACHE_HIT: \$\{\{ steps\.browser-cache\.outputs\.cache-hit \}\}/);
+  const script = block.split('        run: |\n')[1].replace(/^          /gm, '');
+  const cases = [
+    ['true', 1, 0, 'probe'],
+    ['true', 2, 0, 'probe apt probe'],
+    ['true', 3, 0, 'probe apt probe full'],
+    ['true', 2, 1, 'probe apt full'],
+    ['false', 2, 0, 'probe full'],
+    ['', 2, 0, 'probe full'],
+  ];
+  for (const [hit, ready, apt, expected] of cases) {
+    const r = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', [
+      'attempt=0',
+      'node() { cat >/dev/null; echo probe; (( ++attempt >= ' + ready + ' )); }',
+      'sudo() { echo apt; [[ "$*" == *libevent-2.1-7t64* ]] || exit 7; return ' + apt + '; }',
+      'npx() { [[ "$*" == "--no-install playwright install --with-deps chromium webkit" ]] || exit 8; echo full; }',
+      script,
+    ].join('\n')], { env: { ...process.env, BROWSER_CACHE_HIT: hit }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim().split(/\s+/).join(' '), expected);
+  }
 });

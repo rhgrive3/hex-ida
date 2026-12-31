@@ -434,3 +434,24 @@ test('native timeout permits the compiler owner to clean up before hard kill', {
   assert.match(res.details[0].reason, /^timeout/);
   assert.equal(fs.readFileSync(path.join(root, 'cleaned'), 'utf8'), 'yes');
 });
+
+// REG-CI-SCRIPT-SUMMARY (#10281): Node 22 emits test:complete without
+// test:summary for top-level assertions. A speculative batch runs them twice.
+test('standalone node-test entries run once, retaining their own exit status', async (t) => {
+  const root = writeFixtureRepo();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const code of [0, 3]) {
+    fs.writeFileSync(path.join(root, 'tests', 'top-level.mjs'),
+      "import fs from 'node:fs'; fs.appendFileSync('count','x'); process.exitCode = " + code + ";");
+    fs.writeFileSync(path.join(root, 'count'), '');
+    const registries = [{ tests: [
+      nt('pass-a.test.mjs'), nt('top-level.mjs', { batch: false }), nt('pass-c.test.mjs'),
+    ] }];
+    const run = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, batch: true, batchChunkFiles: 3 });
+    assert.equal(fs.readFileSync(path.join(root, 'count'), 'utf8'), 'x');
+    assert.equal(run.failed, code ? 1 : 0);
+    assert.equal(run.passed, code ? 2 : 3);
+    assert.equal(run.batching.batchedPass, 2);
+    assert.equal(run.batching.rerun, 0);
+  }
+});

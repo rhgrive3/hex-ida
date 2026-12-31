@@ -21,6 +21,7 @@
  * falls back to the round-robin split (`rr`) with a warning; the split only ever
  * decides which shard runs a test, never whether it runs.
  *
+ * Set batch: false for node-test scripts without a file-level test:summary.
  * Batching: eligible `node-test` entries (no knownFailing, not serial, needs met)
  * with a small expected duration run as chunks of one
  * `node --test --test-concurrency=1 <files...>` (every file still gets its own
@@ -631,7 +632,9 @@ export async function runRegistry({
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
-    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
+    // #10281: top-level assertions and re-exec wrappers may emit no Node
+    // file summary. Run those once through the authoritative path.
+    if (!batch || e.batch === false || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
         || e.nodeFlags !== undefined || e.args !== undefined
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;

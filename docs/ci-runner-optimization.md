@@ -142,3 +142,31 @@ and the repeated event checks. Their effects must be measured on the new SHA.
   serial readers before ranking so one private build is charged exactly once.
   A balanced assignment can reduce elapsed time but does not establish any
   reduction in total work.
+
+### Removing duplicate starts on #10281
+
+[Run 52876730527](https://github.com/rhgrive3/hex-ida/actions/runs/52876730527)
+used 1,775 runner-seconds, including 1,280 in the three pr-fast test
+commands. Elapsed time was 574 s. There were no metadata jobs on this
+revision. The 13.9% saving against the five-PR mean leaves 333 whole
+seconds to reach the 30% target. These are the measurements **before**
+the following changes.
+
+- The dispatcher checked out a second copy of an irrelevant diff and used
+  15 s. Run the canonical path classifier on the clean fast checkout first.
+  Only an explicit negative omits the write job. A missing output retains
+  the existing dispatch path, which checks the diff again in a fresh
+  checkout and verifies the live branch head before sending a request.
+- The cached WebKit build lacked libevent. The full installer fetched
+  222 MB. On a cache hit and failed probe, try the Ubuntu 24.04 libraries
+  for the headless Worker test using the native step's package index.
+  Open pages and check Worker and WebAssembly in both engines. Fall back
+  to the normal Playwright installer on a miss, failed repair or failed
+  second probe. The full browser matrix remains mandatory.
+- Nine batched files fell back to individual execution. For seven of them,
+  Node 22 locally emitted a file completion without a file summary. The
+  registry now sets `batch: false` for those assertion scripts and the
+  VM re-exec wrapper. Each goes straight to the ordinary `node --test`
+  path in the parallel pool. All other files still require positive
+  per-file evidence for batch acceptance. An ambiguous result retains
+  the individual fallback.

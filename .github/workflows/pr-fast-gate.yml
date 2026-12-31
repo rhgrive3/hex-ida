@@ -32,6 +32,8 @@ jobs:
     # REG-PR-METADATA-COST (#10281, final-head-admission-controller):
     # an edit must recheck the base and phase declarations, but a metadata
     # success cannot supersede a failed or missing required source check.
+    outputs:
+      accuracy: ${{ steps.accuracy.outputs.relevant }}
     name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'PR metadata' || 'fast' }}
     env:
       FAST_METADATA: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
@@ -48,6 +50,15 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      # #10281: decide on the clean checkout before running any npm scripts.
+      # The write job still checks the canonical paths afresh before dispatch.
+      - name: Check whether to schedule the accuracy dispatcher
+        id: accuracy
+        if: ${{ github.event_name == 'pull_request' && env.FAST_METADATA != 'true' && !github.event.pull_request.draft }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/accuracy-trigger-paths.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
@@ -377,6 +388,7 @@ jobs:
             echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
           fi
       - name: Reuse the invariant suite browser cache (read only)
+        id: browser-cache
         if: steps.browsers.outputs.needed == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -385,16 +397,38 @@ jobs:
       - name: Provision browsers only on the x86 closure shard
         if: steps.browsers.outputs.needed == 'true'
         # REG-CI-BROWSER-PROBE: require usable browsers, not just cached files.
+        env:
+          BROWSER_CACHE_HIT: ${{ steps.browser-cache.outputs.cache-hit }}
         run: |
-          if ! node --input-type=module <<'NODE'
+          probe_browsers() {
+            node --input-type=module <<'NODE'
           import { chromium, webkit } from 'playwright';
           for (const browserType of [chromium, webkit]) {
             const browser = await browserType.launch({ headless: true, timeout: 10000 });
-            await browser.close();
+            try {
+              const page = await browser.newPage();
+              await page.evaluate(() => {
+                if (!globalThis.Worker || !globalThis.WebAssembly) throw new Error('Worker or WASM unavailable');
+              });
+            } finally {
+              await browser.close();
+            }
           }
           NODE
-          then
-            npx --no-install playwright install --with-deps chromium webkit
+          }
+          # #10281: WebKit 2413 missed libevent on Ubuntu 24.04. The native
+          # step already refreshed apt. Try headless libraries before fetching
+          # the full media and font sets for this Worker-only proof.
+          if ! probe_browsers; then
+            if [[ "$BROWSER_CACHE_HIT" != true ]] ||
+               ! sudo timeout 90s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+                 install -y -qq --no-install-recommends --no-upgrade libevent-2.1-7t64 libavif16 libgles2 \
+                 libgstreamer-gl1.0-0 libgstreamer-plugins-bad1.0-0 libgtk-4-1 libharfbuzz-icu0 libhyphen0 \
+                 libmanette-0.2-0 libopus0 libsecret-1-0 libvpx9 libwoff1 libx264-164 libjxl0.7 \
+                 libsoup-3.0-0 glib-networking gstreamer1.0-plugins-base ||
+               ! probe_browsers; then
+              npx --no-install playwright install --with-deps chromium webkit
+            fi
           fi
       # Runtime secrets and private build metadata must stay on the runner.
       # Build only where needed, using the same LPT selection as the registry.
@@ -446,7 +480,7 @@ jobs:
     needs: fast
     # Evaluate even when a superseded metadata-lane `fast` job is cancelled so
     # metadata bursts record `skipped` instead of poisoning admission with `cancelled`.
-    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && needs.fast.outputs.accuracy != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
