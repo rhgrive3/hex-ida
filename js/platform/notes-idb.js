@@ -105,7 +105,7 @@ function clearRevision(meta) {
 // REG-NOTES-CLEAR-STRUCTS (#10282, tests/notes-idb.test.mjs): structures
 // have no per-key localDirty records. Replay only edits since the last local
 // snapshot, rejecting ambiguous legacy names or concurrent edits before I/O.
-export function mergeConcurrentStructs(base, local, remote, remotelyCleared) {
+function mergeConcurrentStructs(base, local, remote, remotelyCleared) {
   if (!Array.isArray(local)) return remote;
   if (!Array.isArray(base)) return remotelyCleared ? remote : local;
   // REG-NOTES-STRUCT-SYNC (#10282, tests/notes-idb.test.mjs): an
@@ -252,6 +252,13 @@ export class NotesIdbBackend {
     this._writePending = 0;
     this._commentFenceReads = new Map();
     this._closed = false;
+  }
+
+  // #10290 (issue-458-ghidra-trigger.mjs, notes-idb.test.mjs): names.js
+  // also serves the decompiler. Reuse the active storage adapter for late
+  // edits without pulling browser persistence into the decompiler graph.
+  mergeRecoveredStructs(base, local, meta) {
+    return mergeConcurrentStructs(base, local, meta.structs, !!meta.cleared);
   }
 
   /**

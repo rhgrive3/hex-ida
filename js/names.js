@@ -18,7 +18,6 @@
 
 import { isPseudocodeVarName } from './decompiler/ida-style-lines.js';
 import { asByteSource } from './binary/source.js';
-import { mergeConcurrentStructs } from './platform/notes-idb.js';
 import { hashByteSource, sha256TreeByteSource } from './platform/hash.js';
 import {
   MAX_PROJECT_BYTES,
@@ -857,7 +856,7 @@ export class NoteStore {
         let incoming;
         try {
           incoming = copyStructs(this._deferredSnapshot
-            ? mergeConcurrentStructs(this._idbSnapshot.structs, this.structs, loaded.meta.structs, !!loaded.meta.cleared)
+            ? this._idb.mergeRecoveredStructs(this._idbSnapshot.structs, this.structs, loaded.meta)
             : loaded.meta.structs);
         } catch (error) {
           this._mirrorRefreshRequired = true;
