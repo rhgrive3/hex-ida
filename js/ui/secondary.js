@@ -292,32 +292,13 @@ function renderHelp(app, router) {
     id: 'help',
   });
 
-  const start = sectionTitle(pick('すぐ始める', 'Quick start'));
-  const actions = list();
-  actions.append(listRow({
-    icon: 'investigate',
-    title: pick('調べる', 'Investigate'),
-    onClick: () => router.navigate('/investigate'),
-  }));
-  actions.append(listRow({
-    icon: 'learn',
-    title: pick('ARM64 入門', 'ARM64 basics'),
-    onClick: () => router.navigate('/learn'),
-  }));
-  actions.append(listRow({
-    icon: 'type',
-    title: pick('用語集', 'Glossary'),
-    onClick: () => router.navigate('/learn?mode=glossary'),
-  }));
-  actions.append(listRow({
-    icon: 'sample',
-    title: pick('サンプルを開く', 'Open sample'),
-    onClick: () => app.openSample(),
-  }));
+  const start = rowGroup(pick('すぐ始める', 'Quick start'), [
+    actionRow(pick('調べる', 'Investigate'), () => router.navigate('/investigate'), { glyph: 'investigate', opens: true }),
+    actionRow(pick('ARM64 入門', 'ARM64 basics'), () => router.navigate('/learn'), { glyph: 'learn', opens: true }),
+    actionRow(pick('用語集', 'Glossary'), () => router.navigate('/learn?mode=glossary'), { glyph: 'type', opens: true }),
+    actionRow(pick('サンプルを開く', 'Open sample'), () => app.openSample(), { glyph: 'sample' }),
+  ]);
 
-
-  const shortcuts = card(pick('キーボードショートカット', 'Keyboard Shortcuts'), { className: 'ui-shortcuts-card' });
-  const shortcutRows = h('dl', 'ui-shortcuts');
   const savedKeys = readNavBindings(app.prefs?.navigationKeys);
   const navigationRows = NAV_ACTIONS.map(a => {
     const keys = navActionKeys(savedKeys, a).map(k => k.toUpperCase());
@@ -342,23 +323,26 @@ function renderHelp(app, router) {
     ['Ctrl/Cmd+Z', '元に戻す（名前・メモ・パッチ）', 'Undo rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
   ];
+  const shortcutRows = h('dl', 'ui-rows-list ui-shortcuts');
   for (const [keys, ja, en] of shortcutItems) {
-    const row = h('div', 'ui-shortcut');
-    const combo = h('dd');
+    const row = h('div', 'ui-row ui-shortcut');
+    const combo = h('dd', 'ui-key-caps');
     // "A · / · B" are alternatives; "Alt+←/→" stays one key cap.
     for (const key of keys.split(' · ')) combo.append(h('kbd', null, key));
-    row.append(h('dt', null, pick(ja, en)), combo);
+    row.append(h('dt', 'ui-row-words', pick(ja, en)), combo);
     shortcutRows.append(row);
   }
-  shortcuts.body.append(shortcutRows);
+  const shortcuts = rowGroup(pick('キーボードショートカット', 'Keyboard shortcuts'), [], { cls: 'ui-shortcuts-card' });
+  shortcuts.querySelector('.ui-rows-list').replaceWith(shortcutRows);
 
-  const faq = h('div', 'ui-list ui-faq');
-  for (const [q, a] of FAQ) {
+  const faq = rowGroup(pick('よくある質問', 'Frequently asked questions'), FAQ.map(([q, a]) => {
     const item = h('details', 'ui-faq-item');
-    item.append(h('summary', null, pick(q[0], q[1])), h('p', 'ui-help-answer', pick(a[0], a[1])));
-    faq.append(item);
-  }
-  s.body.append(start, actions, sectionTitle(pick('よくある質問', 'Frequently asked questions')), faq, shortcuts.root);
+    const question = h('summary', 'ui-row');
+    question.append(rowWords(pick(q[0], q[1])));
+    item.append(question, h('p', 'ui-help-answer', pick(a[0], a[1])));
+    return item;
+  }), { cls: 'ui-faq' });
+  s.body.append(start, faq, shortcuts);
   return { root: s.root };
 }
 
@@ -466,7 +450,7 @@ function renderChapter(app, router, chapter) {
   toGlossary.append(uiButton(pick('用語集を開く', 'Open glossary'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn?mode=glossary') }));
   side.append(toGlossary, chapterList(router, progress, { open: chapter }));
   const text = pane('nt-text-pane');
-  const heading = pane('nt-text-title', true);
+  const heading = pane('nt-text-title');
   heading.setAttribute('aria-hidden', 'true'); // the screen's own heading says it
   heading.append(h('span', null, pick(`第${index + 1}章`, `Chapter ${index + 1}`)), h('strong', null, chapter.title));
   s.body.classList.add('nt-reader');
@@ -488,6 +472,29 @@ function renderChapter(app, router, chapter) {
   return { root: s.root };
 }
 
+/**
+ * The text of a term. REG-GLOSSARY-LINES (tests/ui/guide-screens.browser.mjs):
+ * twenty terms explain registers, flags or instructions line by line. The lines
+ * ran together in one paragraph; each stands alone now, its name before what it
+ * means.
+ */
+function termBody(body) {
+  const parts = [];
+  for (const block of String(body || '').split('\n\n')) {
+    let lines = null;
+    for (const line of block.split('\n')) {
+      if (!line.startsWith('\u3000')) { lines = null; parts.push(h('p', 'ui-learn-paragraph', line)); continue; }
+      if (!lines) parts.push(lines = h('dl', 'ui-term-lines'));
+      const text = line.trim();
+      const [, name, meaning] = /^([^\s→][^→]*?)(?:[\u3000 ]*…\s*|[ \u3000]*\u3000\s*)(\S.*)$/.exec(text) ?? [];
+      const row = h('div');
+      row.append(...(name ? [h('dt', null, name), h('dd', null, meaning)] : [h('dd', 'is-whole', text)]));
+      lines.append(row);
+    }
+  }
+  return parts;
+}
+
 function renderGlossary(router, selectedTerm, query = '') {
   const entry = selectedTerm && Object.hasOwn(GLOSSARY, selectedTerm) ? GLOSSARY[selectedTerm] : null;
   const s = screen(pick('用語集', 'Glossary'), {
@@ -502,7 +509,7 @@ function renderGlossary(router, selectedTerm, query = '') {
   if (entry) {
     const term = card(entry.term, { subtitle: entry.read && entry.read !== entry.term ? entry.read : '' });
     if (entry.short) term.body.append(h('strong', 'ui-glossary-short', entry.short));
-    for (const p of String(entry.body || '').split('\n\n')) term.body.append(h('p', 'ui-learn-paragraph', p));
+    term.body.append(...termBody(entry.body));
     if (entry.related?.length) {
       term.body.append(sectionTitle(pick('関連する用語', 'Related terms')));
       const related = h('div', 'ui-setting-chips');

@@ -22,6 +22,7 @@
 @import url("./screens/results.css");
 @import url("./screens/library.css");
 @import url("./screens/progress.css");
+@import url("./screens/guide.css");
 
 /* REG-IPAD-BUDGET (tests/ui/mobile-state.mjs). The native shell above is
    unlayered. Keep hit boxes and the virtualizer's CSS metrics together here. */

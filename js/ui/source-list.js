@@ -29,9 +29,8 @@ const MOVE_MS = 220;
  * @returns {Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>}
  */
 export function storageOf() {
-  try { if (globalThis.localStorage) return globalThis.localStorage; } catch { /* as if there were none */ }
-  const none = () => { throw new Error('storage-unavailable'); };
-  return { getItem:() => null, setItem:none, removeItem:() => {} };
+  const none = { getItem: () => null, setItem() { throw new Error('storage-unavailable'); }, removeItem() { /* nothing was kept */ } };
+  try { return globalThis.localStorage ?? none; } catch { return none; }
 }
 /** Rows a short section shows; the rest is one tap away. */
 const ROWS = 5;

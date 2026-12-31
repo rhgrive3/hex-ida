@@ -397,7 +397,6 @@
 .product-ui-ready .ui-runtime-result { margin-top: var(--ui-space-4); display: grid; gap: var(--ui-space-3); min-width: 0; }
 .product-ui-ready .ui-user-prototype { margin: 0; padding: 4px 12px; color: var(--ui-text-muted); font-size: var(--ui-font-sm); overflow-wrap: anywhere; }
 .product-ui-ready .ui-decompiler-provenance { display: grid; gap: var(--ui-space-3); min-width: 0; }
-.product-ui-ready .ui-help-answer { margin: 0; line-height: var(--ui-line); }
 .product-ui-ready .ui-glossary-short { display: block; margin-bottom: var(--ui-space-2); color: var(--ui-accent-strong); }
 
 /* Learning chapters: readable measure, clear rhythm. */

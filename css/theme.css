@@ -196,14 +196,6 @@
 @media (hover: hover) { .product-ui-ready .menu button:hover:not(:disabled) { background: var(--ui-surface-2); } }
 
 /* ── help and learning ─────────────────────────────────────────────────── */
-.product-ui-ready .ui-faq-item { background: var(--ui-surface); }
-.product-ui-ready .ui-faq-item > summary { display: flex; align-items: center; gap: var(--ui-space-3); min-height: 48px; padding: 10px 14px; font-weight: 600; cursor: pointer; }
-.product-ui-ready .ui-faq-item > summary:hover { background: var(--ui-surface-2); }
-.product-ui-ready .ui-faq-item > summary:focus-visible { outline-offset: -3px; }
-.product-ui-ready .ui-faq-item > .ui-help-answer { padding: 0 14px 14px; color: var(--ui-text-muted); }
-.product-ui-ready .ui-shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); column-gap: var(--ui-space-8); margin: 0; }
-.product-ui-ready .ui-shortcut { display: flex; align-items: center; justify-content: space-between; gap: var(--ui-space-3); min-height: 44px; border-bottom: 1px solid var(--ui-border); font-size: var(--ui-font-sm); }
-.product-ui-ready .ui-shortcut dd { display: flex; flex: none; gap: 4px; margin: 0; }
 .product-ui-ready kbd {
   padding: 3px 8px;
   border: 1px solid var(--ui-border);
