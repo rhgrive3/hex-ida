@@ -9,6 +9,14 @@ import {
 const MAX_PROJECT_MIB = Math.round(MAX_PROJECT_BYTES / (1024 * 1024));
 
 const MESSAGES = {
+  DELTA_FALLBACK_CONFLICT: {
+    ja: '別の保存済みセッションが優先されるため、現在の編集の保存を確認できませんでした。作業を失わないよう、プロジェクトファイルに書き出してから保存済みセッションを確認してください。',
+    en: 'Another saved session takes precedence, so the current edits could not be confirmed as saved. Export your project before reopening the saved session.',
+  },
+  DELTA_FALLBACK_UNVERIFIED: {
+    ja: '別の保存先の状態を確認できなかったため、現在の編集の保存を保証できません。作業を失わないよう、プロジェクトファイルに書き出してください。',
+    en: 'Could not confirm all saved copies of the session. Export your project to protect your current edits.',
+  },
   HEX_PROJECT_TOO_LARGE: {
     ja: `プロジェクトデータが上限（${MAX_PROJECT_MIB} MiB）を超えています。不要なデータを減らしてから保存・読み込みしてください。`,
     en: `Project data exceeds the ${MAX_PROJECT_MIB} MiB safety limit. Reduce the data size and try again.`,
@@ -72,6 +80,10 @@ const MESSAGES = {
   HEX_PROJECT_INVALID: {
     ja: 'プロジェクトファイルの形式が不正なため読み込めませんでした。正しい .hexproj ファイルか確認してください。',
     en: 'The project file format is invalid and could not be loaded.',
+  },
+  HEX_PROJECT_INVALID_SECTION: {
+    ja: 'プロジェクトファイルの一部の項目の形式が不正です。正しい .hexproj ファイルを書き出し直してください。',
+    en: 'A section of the project file is malformed. Export a valid .hexproj file and try again.',
   },
   'resource-limit': {
     ja: 'プロジェクトファイルのデータ量が安全上限を超えているため読み込めませんでした。不要なデータを削除して再試行してください。',
@@ -156,6 +168,10 @@ const MESSAGES = {
   HEX_WORKSPACE_STALE: {
     ja: '別のファイルまたはスライスへ切り替わったため、処理を取り消しました。もう一度お試しください。',
     en: 'The operation was cancelled because the active file or slice changed. Please try again.',
+  },
+  'open-file-first': {
+    ja: 'ファイルが開かれていません。先にバイナリを開いてください。',
+    en: 'No file is open. Open a binary file first.',
   },
   'project-unbound': {
     ja: 'ファイルが開かれていないため、プロジェクト操作を実行できません。先にバイナリを開いてください。',

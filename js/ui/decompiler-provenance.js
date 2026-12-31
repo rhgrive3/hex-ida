@@ -2,19 +2,25 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/phase8/render-provenance.js';
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
+import { isPseudocodeVarName } from '../decompiler/ida-style-lines.js';
+import { scanLineCodeState, objcSelectorOffsets } from '../decompiler/wasm-user-overlay.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
+import { compactPseudoC } from './pseudocode-compact.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { tidyDeclinedLines } from '../decompiler/declined-tidy.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
-import { h, uiButton, plainTextInput } from './primitives.js';
+import { h, noteButton, uiButton, plainTextInput } from './primitives.js';
+import { glideTo } from './view-sync.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
-import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
+import { emptyBodyEnd, markPseudocodeLayout, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
+
+export { isPseudocodeVarName };
 
 const EMPTY = Object.freeze([]);
 
@@ -53,7 +59,7 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
   // Keep the copy contract visible without concatenating glossary entries.
   const hint = h('div', 'ui-hint ui-reading-hint', text(
     '演算はC準拠。一部はC表記。標準コピーは元の疑似C。',
-    'C arithmetic applies. Some C syntax remains. Default copy uses the original pseudo-C.',
+    'C arithmetic, some C syntax. Default copy uses original pseudo-C.',
   ));
   hint.hidden = !readingFiles.has(file);
   // Keep independent wrap choices for C and the longer annotated spelling.
@@ -108,10 +114,13 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
 export function appendHighlighted(row, content, opts = {}) {
   const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
+  const indent = commentState && !row.classList.contains('prelude')
+    ? markPseudocodeLayout(row, content, commentState) : 0;
   const original = content;
   let memoryAt = -1;
   let keywordAt = -1;
   let typeEnd = -1;
+  let pointerCasts = false;
   if (opts?.reading && !commentState?.inBlockComment) {
     content = opts.reader ? opts.reader.line(original, opts.index, isSig) : readingLine(original, isSig);
     if (content !== original) {
@@ -120,16 +129,28 @@ export function appendHighlighted(row, content, opts = {}) {
       // REG-READER-LINK: retain actual memory.read(p) and Pointer<4
       // inside initializers. The address grammar never consumes a member
       // access, so only a newly introduced memory. denotes a helper.
-      if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
+      const source = original.split('//', 1)[0];
+      if (!source.includes('memory.')) memoryAt = content.indexOf('memory.');
+      // REG-READER-POINTER-LINK (pseudocode-quiet.test.mjs): in
+      // printf(Pointer<const char>(label), 21), only printf and label
+      // navigate. A source Pointer<4 or Pointer<int>(input) still names a symbol.
+      pointerCasts = content.includes('Pointer<') && !source.includes('Pointer<');
       if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
-      if (isSig || /^\s*(?:let \w+: |type stack_frame = )/.test(content)) {
-        keywordAt = content.search(/\S/);
+      // REG-READER-KEYWORDS (pseudocode-quiet.test.mjs): keep the warning
+      // before "function" a comment, and never link "let (x, y, z)" as a call.
+      if (isSig || /^\s*(?:let (?:\w+: |\()|type stack_frame = )/.test(content)) {
+        keywordAt = isSig ? content.indexOf('function ') : content.search(/\S/);
         typeEnd = content.indexOf('=');
         if (typeEnd < 0) typeEnd = content.length;
+      } else if (/^\s*\w+: Pointer</.test(content)) {
+        typeEnd = content.indexOf('<');
       }
     }
   }
-  let last = 0;
+  // REG-PSEUDO-CONTINUATION: preserve the literal spaces for selection
+  // and Copy. Wrapped panes set their visual width independently of the text.
+  if (indent) row.append(h('span', 'ui-code-indent', content.slice(0, indent)));
+  let last = indent;
   if (commentState?.inBlockComment) {
     const closeIdx = content.indexOf('*/');
     if (closeIdx < 0) {
@@ -144,13 +165,26 @@ export function appendHighlighted(row, content, opts = {}) {
   C_TOKEN.lastIndex = last;
   for (let match = C_TOKEN.exec(content); match; match = C_TOKEN.exec(content)) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
-    if (match.index > last) row.append(h('span', null, content.slice(last, match.index)));
+    if (match.index > last) {
+      const gap = content.slice(last, match.index);
+      // REG-C-DISPLAY-WRAP: Wrap already supplies the base indent and
+      // two spaces. Keep those characters selectable without painting twice.
+      if (indent && gap.includes('\n')) {
+        const parts = gap.split('\n');
+        row.append(parts[0]);
+        for (const part of parts.slice(1)) {
+          const width = Math.min(indent + 2, part.length - part.trimStart().length);
+          row.append('\n', h('span', 'ui-code-indent', part.slice(0, width)), part.slice(width));
+        }
+      } else row.append(h('span', null, gap));
+    }
     const group = match.slice(1).findIndex(value => value !== undefined);
     let cls = C_TOKEN_CLASS[group] || null;
     const tokenText = match[0];
     if (match.index === keywordAt) cls = 'tok-kw';
     if ((memoryAt >= 0 && (match.index === memoryAt || match.index === memoryAt + 'memory.'.length)) ||
-        (match.index < typeEnd && tokenText === 'Pointer' && content[match.index + 7] === '<')) cls = 'tok-type';
+        (tokenText === 'Pointer' && content[match.index + 7] === '<' &&
+          (match.index < typeEnd || pointerCasts))) cls = 'tok-type';
     if (cls === 'tok-cmt' && typeof onOpenAddress === 'function') {
       const addrMatch = CMT_ADDR_RE.exec(tokenText);
       if (addrMatch) {
@@ -258,6 +292,21 @@ export function appendHighlighted(row, content, opts = {}) {
    from its line texts (the folded preamble is plain text, with no tokens).
    Keyed by the view's code element; see pseudocodeHasIdentifier. */
 const identifierCheckers = new WeakMap();
+
+// REG-READER-CLEAN-ROWS (#10286): reserve a1_u32 even if its declaration
+// folds into an if. A saved rename must pass the same check before folding.
+export function trackPseudocodeIdentifiers(code, lines) {
+  identifierCheckers.set(code, name => codeTextHasIdentifier(
+    lines.map(line => typeof line === 'string' ? line : line?.text).join('\n'), name));
+}
+
+// REG-C-WRAP-FIND (#10286): keep the unbroken text searchable, including
+// function-pointer calls where the break after '(' adds new whitespace.
+export function paintedStatement(row, line, content) {
+  if (!line?.wrappedText) return content;
+  row.dataset.unwrapped = content;
+  return '    '.repeat(Math.max(0, line.indent || 0)) + line.wrappedText;
+}
 
 /** true/false from the view that owns `codeEl`, or null when it has none. */
 export function codeElementHasIdentifier(codeEl, name) {
@@ -874,69 +923,52 @@ export function literalAddressFromRaw(raw) {
   try { return BigInt(cleaned); } catch { return null; }
 }
 
-// Replace whole identifiers outside string/char literals and comments.
-// `fn(ident)` returns the replacement or null to keep it.
-function mapIdentifiers(src, fn) {
-  const s = String(src ?? '');
-  let out = '';
-  let i = 0;
-  let changed = false;
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch === '"' || ch === '\'') {
-      let j = i + 1;
-      while (j < s.length && s[j] !== ch) j += s[j] === '\\' ? 2 : 1;
-      out += s.slice(i, j + 1);
-      i = j + 1;
-      continue;
-    }
-    if (ch === '/' && s[i + 1] === '/') { out += s.slice(i); break; }
-    if (ch === '/' && s[i + 1] === '*') {
-      const end = s.indexOf('*/', i + 2);
-      const j = end < 0 ? s.length : end + 2;
-      out += s.slice(i, j);
-      i = j;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
-      let j = i + 1;
-      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
-      const ident = s.slice(i, j);
-      const next = fn(ident);
-      if (next != null && next !== ident) { out += next; changed = true; } else out += ident;
-      i = j;
-      continue;
-    }
-    out += ch;
-    i++;
+// REG-LOGICAL-RENAME / REG-LEX-BINDINGS (tests/ui/ipad-comfort.test.mjs):
+// v1 /* c */ ::item is qualified, [p\nv1:v1] has one local argument,
+// and a spliced literal or // comment hides the next physical line.
+// Remove splices before lexing and retain original offsets for edits.
+function localIdentifiers(source) {
+  const splices = [];
+  let removed = 0;
+  const logical = source.replace(/(?:\\|\?\?\/)\r?\n/g, (splice, at) => {
+    splices.push({ at:at - removed, size:splice.length });
+    removed += splice.length;
+    return '';
+  });
+  const mask = new Uint8Array(logical.length);
+  const literals = logical.includes('[') ? new Uint8Array(logical.length) : null;
+  let block = false, offset = 0;
+  for (const row of logical.split('\n')) {
+    const state = scanLineCodeState(row, block, false, literals?.subarray(offset));
+    mask.set(state.mask, offset);
+    block = state.nextInBlockComment;
+    offset += row.length + 1;
   }
-  return changed ? out : s;
+  // Blanking trivia keeps selector offsets aligned with the token stream.
+  const code = logical.replace(/[\s\S]/g, (ch, i) => mask[i] ? ch : ' ');
+  // REG-QUOTED-SELECTOR (tests/ui/ipad-comfort.test.mjs): [p v1:"x"]
+  // needs an argument for selector parsing. Keep literals out of code.
+  // REG-LEX-BINDINGS: blank a preceding // note too, or 'note' makes
+  // the following [p v1:arg] look like an array subscript.
+  const selectors = literals ? objcSelectorOffsets(
+    logical.replace(/[\s\S]/g, (ch, i) => mask[i] || literals[i] ? ch : ' '), mask) : null;
+  const spans = [];
+  let member = false, spliceIndex = 0, shift = 0;
+  for (const token of code.matchAll(/([\p{ID_Continue}$]+)|::|->|\S/gu)) {
+    const i = token.index, id = token[1];
+    while (spliceIndex < splices.length && splices[spliceIndex].at <= i) shift += splices[spliceIndex++].size;
+    if (id && !member && !selectors?.has(i) && !/^\s*::/.test(code.slice(i + id.length))) {
+      // Never collapse physical rows when an identifier itself is split.
+      const split = spliceIndex < splices.length && splices[spliceIndex].at < i + id.length;
+      spans.push({ id, start:i + shift, split });
+    }
+    member = token[0] === '.' || token[0] === '->' || token[0] === '::';
+  }
+  return spans;
 }
 
-/** True when `name` is a whole identifier in `src` (outside string/char
- * literals and comments). */
 export function codeTextHasIdentifier(src, name) {
-  if (!name || !String(src ?? '').includes(name)) return false;
-  let found = false;
-  mapIdentifiers(src, (id) => { if (id === name) found = true; return null; });
-  return found;
-}
-
-// The names the decompiler's own overlay accepts for a variable
-// (wasm-user-overlay sanitizeIdentifier): a plain C identifier, not a keyword.
-const C_VAR_KEYWORDS = new Set([
-  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
-  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
-  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
-  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
-  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
-  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
-]);
-
-/** Whether `name` is a variable name the pseudo-C view can show. */
-export function isPseudocodeVarName(name) {
-  const n = String(name ?? '');
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n) && !C_VAR_KEYWORDS.has(n);
+  return !!name && localIdentifiers(String(src ?? '')).some(span => span.id === name);
 }
 
 /** Apply the user's variable names to identifiers the decompiler left
@@ -951,27 +983,45 @@ export function applyUserVarNames(lines, names) {
   const single = typeof lines === 'string';
   const list = single ? lines.split('\n') : lines;
   if (!Array.isArray(list)) return lines;
-  const idents = new Set();
-  for (const line of list) {
-    const t = typeof line === 'string' ? line : line?.text;
-    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; });
-  }
+  const texts = list.map(line => typeof line === 'string' ? line : line?.text ?? '');
+  const spans = localIdentifiers(texts.join('\n'));
+  const idents = new Set(spans.map(span => span.id));
+  const split = new Set(spans.filter(span => span.split).map(span => span.id));
   const apply = new Map();
   for (const [from, to] of names) {
-    if (!from || !to || from === to || !idents.has(from)) continue;
+    // REG-SPLIT-IDENT (tests/ui/ipad-comfort.test.mjs): v\\\n1 followed
+    // by v1 must keep both spellings to avoid a partially renamed local.
+    if (!isPseudocodeVarName(from) || split.has(from) || !to || from === to || !idents.has(from)) continue;
     if (!isPseudocodeVarName(to) || idents.has(to)) continue;
     idents.add(to);
     apply.set(from, to);
   }
   if (apply.size === 0) return lines;
-  const rename = (id) => apply.get(id) ?? null;
-  const out = list.map((line) => {
-    if (typeof line === 'string') return mapIdentifiers(line, rename);
-    if (!line || typeof line !== 'object' || !line.text) return line;
-    const next = mapIdentifiers(line.text, rename);
-    return next === line.text ? line : { ...line, text: next };
+  let base = 0, cursor = 0;
+  const out = list.map((line, index) => {
+    const text = texts[index];
+    let next = '', from = 0;
+    while (cursor < spans.length && spans[cursor].start < base + text.length) {
+      const { start, id } = spans[cursor++];
+      if (!apply.has(id)) continue;
+      next += text.slice(from, start - base) + apply.get(id);
+      from = start - base + id.length;
+    }
+    base += text.length + 1;
+    if (!from) return line;
+    next += text.slice(from);
+    return typeof line === 'string' ? next : { ...line, text:next };
   });
   return single ? out.join('\n') : out;
+}
+
+/** Whether a line of C does something, as opposed to a brace, a label or `uint64_t v1;`. */
+export function lineComputes(line, kind = 'stmt') {
+  if (kind === 'sig' || kind === 'blank' || kind === 'comment') return false;
+  const c = String(line ?? '').replace(/"(?:\\.|[^"\\])*"/g, '""').replace(/\/\*.*?\*\//g, '').replace(/\/\/.*$/, '').trim();
+  if (/^(?:\}\s*)?(?:else|do)?\s*[{}]*;?$/.test(c) || /^(?:default|case\b.*|[A-Za-z_]\w*)\s*:$/.test(c)) return false;
+  if (/^(?:#|typedef\b|extern\b)/.test(c)) return false;
+  return /[()]|\+\+|--|[^=!<>]=[^=]|^(?:return|goto|break|continue)\b/.test(c);
 }
 
 export function createDecompilerProvenanceView(query, options = {}) {
@@ -995,6 +1045,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
   foldBar.setAttribute('aria-expanded', 'false');
   foldBar.setAttribute('aria-controls', codeId);
   if (options.hostViewMenu) foldBar.classList.add('in-toolbar');
+  /* REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): the answer to
+     a press, the instruction chip and the occurrence counter stand in a bar of
+     fixed height that the host gives. In the toolbar and under the code they
+     changed the height of the pane the reader had just pressed. */
+  const statusHost = options.statusHost ?? null;
   const status = h('p', 'ui-hint');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
@@ -1002,6 +1057,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const toolbarAddr = h('span', 'ui-toolbar-addr');
   toolbarAddr.hidden = true;
   let currentSelectedAddr = null;
+  let selectedAddrs = [];
   /* Each clickable code row's own select action, so a menu opened on a row
      (right click / long press) can act on that row, not the one selected
      before. */
@@ -1027,13 +1083,69 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let activeOrigIndices = null;
   // A later render chunk can contain more rows for an already selected origin.
   let selectedOrigIndices = null;
+  let selectionPainted = false;
   let ensureRenderedThrough = null;
+  /** The pressed row when it stands for no original line (a brace, a note). */
+  let looseRow = null;
   let nextScroll = 'center';
+  /** Viewport height the reader's finger is at, for a line asked for from the assembly. */
+  let nextAt = null;
+  /** An instruction pressed in the assembly beside the code asks for its line. */
+  let fromAssembly = null;
+  /** Display position of an original line below the preamble; set by each render. */
+  let positionOfOrig = null;
+  /** Rows that compute something, so that their missing instructions are a gap. */
+  const computingRows = new WeakSet();
   const declarations = createDeclarationFold(codeId, text);
+  // The element that scrolls the code: the pane itself, the sheet, or on a
+  // phone the whole route.
+  const scrollerOfCode = () => {
+    const own = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+    return own === code && code.scrollHeight <= code.clientHeight ? code.closest?.('.ui-route-host') ?? code : own;
+  };
+  /** The first visible line and how far below the top edge it starts. */
+  const takePlace = () => {
+    const scroller = code.isConnected ? scrollerOfCode() : null;
+    if (typeof scroller?.getBoundingClientRect !== 'function') return null;
+    const place = { top: scroller.scrollTop, left: code.scrollLeft, line: null, offset: 0, loose: looseRow ? rows.indexOf(looseRow) : -1 };
+    if (!place.top) return place;
+    const edge = scroller.getBoundingClientRect().top;
+    for (const [idx, row] of rows.entries()) {
+      const box = row?.getBoundingClientRect();
+      if (!box?.height || box.bottom <= edge) continue;
+      return { ...place, line: idx, offset: box.top - edge };
+    }
+    return place;
+  };
+  const putPlace = (place) => {
+    const scroller = place && code.isConnected ? scrollerOfCode() : null;
+    if (typeof scroller?.getBoundingClientRect !== 'function') return;
+    ensureRenderedThrough?.([place.line, place.loose].filter((idx) => idx != null && idx >= 0));
+    const loose = place.loose >= 0 ? rows[place.loose] : null;
+    if (loose) pressLoose(loose, computingRows.has(loose), { quiet: true });
+    scroller.scrollTop = place.top;
+    code.scrollLeft = place.left;
+    const box = place.line == null ? null : rows[place.line]?.getBoundingClientRect();
+    if (box?.height) scroller.scrollTop += box.top - scroller.getBoundingClientRect().top - place.offset;
+  };
+  /* A drag that marks text is not a press on the line. Text that was already
+     marked is: an iPad keeps the old selection until after the click, so the
+     next tap on any line did nothing. */
+  let markedAtPress = '';
+  const markedText = () => (typeof window === 'undefined' ? '' : window.getSelection?.()?.toString() || '');
+  code.addEventListener('pointerdown', () => { markedAtPress = markedText(); }, true);
+  const pressIsNotForLine = (event, row) => {
+    const marked = markedText();
+    if (marked && marked !== markedAtPress) return true;
+    const link = event?.target?.closest?.('.tok-fn-link, .tok-addr-link');
+    return !!link && row.contains?.(link) === true;
+  };
   const scrollRowIntoView = (row) => {
     declarations.reveal(row);
     const block = nextScroll;
+    const at = nextAt;
     nextScroll = 'center';
+    nextAt = null;
     if (!row || typeof row.scrollIntoView !== 'function') return;
     const doScroll = () => {
       if (options.signal?.aborted || options.isCurrent?.() === false) return;
@@ -1043,11 +1155,21 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.scrollIntoView({ block });
         return;
       }
-      const scroller = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+      // REG-PSEUDO-PHONE-REVEAL (tests/ui/patch-editor-safety.browser.mjs): on a
+      // phone the code pane grows with its text and the route scrolls, so
+      // `?addr=` selected a line 70px below the screen and showed the top.
+      const scroller = scrollerOfCode();
+      // Tapping a line that is on screen must leave the page where it is.
+      const still = block === 'nearest' || (scroller !== code && scroller.classList.contains('ui-route-host'));
       if (scroller.scrollHeight <= scroller.clientHeight) return;
       const pane = scroller.getBoundingClientRect();
       const line = row.getBoundingClientRect();
-      if (block === 'nearest' && line.top >= pane.top && line.bottom <= pane.bottom) return;
+      if (still && line.top >= pane.top && line.bottom <= pane.bottom) return;
+      if (at != null) {
+        // Beside the instruction that was pressed, so the eye moves straight across.
+        glideTo(scroller, scroller.scrollTop + line.top - Math.max(pane.top, Math.min(at, pane.bottom - line.height)));
+        return;
+      }
       scroller.scrollTop += block === 'nearest'
         ? (line.top < pane.top ? line.top - pane.top : line.bottom - pane.bottom)
         : line.top - pane.top - (pane.height - line.height) / 2;
@@ -1104,31 +1226,89 @@ export function createDecompilerProvenanceView(query, options = {}) {
     toolbarAddr.append(chip);
     toolbarAddr.hidden = false;
   };
+  // REG-PSEUDO-PAINT (tests/ui/decompiler-provenance-initial-jump.test.mjs):
+  // selecting [0, 399] before row 399 arrives must later clear both rows.
+  // Resolve both selections against the current groups, including split and
+  // merged lines, without keeping a second index of rendered nodes.
+  const selectionRows = (active, loose) => {
+    const result = new Set();
+    if (loose) result.add(loose);
+    if (active) for (const oi of active) {
+      for (const row of rowsByOrig.get(oi) ?? EMPTY) result.add(row);
+    }
+    return result;
+  };
+  const markSelected = (row, on) => {
+    row.classList.toggle('selected', on);
+    row.setAttribute('aria-current', String(on));
+  };
+  const paintSelection = (active, loose = null) => {
+    const previous = selectionRows(selectedOrigIndices, looseRow);
+    const next = selectionRows(active, loose);
+    selectedOrigIndices = active;
+    looseRow = loose;
+    // applyPseudoState in product-base.js can replace the whole selection
+    // with one restored row. A late chunk may still carry the old selection,
+    // so check for restoration if even one expected mark is missing.
+    let checkRestored = !previous.size;
+    for (const row of previous) {
+      if (!row.classList.contains('selected')) checkRestored = true;
+      else if (!next.has(row)) markSelected(row, false);
+    }
+    if (checkRestored) {
+      for (const row of code.querySelectorAll?.('.ui-pseudocode-line.selected') ?? EMPTY) {
+        if (!next.has(row)) markSelected(row, false);
+      }
+    }
+    // REG-PSEUDO-PAINT: the first selection gives mapped rows an explicit
+    // current state. Keep that work off the initial render of an idle view.
+    if (!selectionPainted) {
+      selectionPainted = true;
+      for (const group of rowsByOrig.values()) for (const row of group) {
+        if (!next.has(row) && row.getAttribute('aria-current') == null) row.setAttribute('aria-current', 'false');
+      }
+    }
+    for (const row of next) {
+      if (!row.classList.contains('selected')) markSelected(row, true);
+    }
+  };
+  /** The words in the fixed bar; `certainty` is confirmed, inferred, none or unknown. */
+  const say = (certainty, words) => {
+    status.setAttribute('data-certainty', certainty);
+    status.textContent = words;
+    if (statusHost) status.title = words;
+  };
+  /* REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): pressing `{`,
+     the signature or `uint64_t v1;` did nothing at all. Every line now takes
+     the selection. "None" is only said of a line that computes nothing; a
+     statement whose instructions the engine did not record is "not known". */
+  const reportUnmappedWords = () => say('none', text('この命令は疑似Cに現れません', 'This instruction does not appear in the pseudo-C'));
+  const pressLoose = (row, computes, { quiet = false } = {}) => {
+    action++;
+    details.replaceChildren();
+    history.replaceChildren();
+    setToolbarAddresses([], null);
+    currentSelectedAddr = null;
+    paintSelection(null, row);
+    if (computes) say('unknown', text('この行に対応する命令は分かっていません', 'The instructions of this line are not known'));
+    else say('none', text('この行に対応する命令はありません', 'This line has no instructions of its own'));
+    if (!quiet) try { options.onSelectNothing?.(); } catch { recordFallback('decompiler-provenance:select-nothing'); }
+  };
+  code.addEventListener('click', (event) => {
+    const row = event?.target?.closest?.('.ui-pseudocode-line');
+    if (!row || rowSelectors.has(row) || pressIsNotForLine(event, row)) return;
+    pressLoose(row, computingRows.has(row));
+  });
   const show = outcome => {
     details.replaceChildren();
     history.replaceChildren();
     setToolbarAddresses([], null);
-    const active = new Set(outcome.entities.map(entity => entity.lineIndex));
-    selectedOrigIndices = active;
-    const selectedRows = new Set();
-    for (const [origKey, group] of rowsByOrig) {
-      if (active.has(origKey)) {
-        for (const row of group) selectedRows.add(row);
-      }
-    }
-    const seenRows = new Set();
-    for (const group of rowsByOrig.values()) {
-      for (const row of group) {
-        if (seenRows.has(row)) continue;
-        seenRows.add(row);
-        const on = selectedRows.has(row);
-        row.classList.toggle('selected', on);
-        row.setAttribute('aria-current', on ? 'true' : 'false');
-      }
-    }
+    paintSelection(new Set(outcome.entities.map(entity => entity.lineIndex)));
     // REG-RESULT-LOSS: an invalid lookup after a selection must also
     // clear the address used by bookmark and assembly actions.
     currentSelectedAddr = null;
+    const asked = fromAssembly;
+    fromAssembly = null;
     if (outcome.state !== 'ready') {
       status.setAttribute('data-certainty', 'unknown');
       status.textContent = unknownResult(text) + ' · ' + reasonText(outcome.reason);
@@ -1143,6 +1323,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (current.state !== 'ready') show(current);
       else showHistory(offset);
     };
+    // REG-HISTORY-COLON (tests/phase8/provenance/navigation.test.mjs):
+    // adding zero with one shared source leaves no elided references.
+    // Omit empty labels rather than printing "Elided expression origins: ".
+    const historyLine = (label, refs) => refs.length ? label + refs.join(', ') + '\n' : '';
     const showHistory = offset => {
       history.replaceChildren();
       for (const record of recordsWithHistory.slice(offset, offset + 16)) {
@@ -1150,7 +1334,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         item.append(h('summary', 'ui-hint', `${record.rule} (${record.proof})`));
         if (record.suppressedRender) {
           item.append(h('p', 'ui-hint', text('初期表示で省略: ', 'Omitted during initial rendering: ') + record.suppressedRender.reason));
-          item.append(h('pre', 'mono', text('元の命令: ', 'Original instructions: ') + record.origin.ir.join(', ') + '\n'
+          item.append(h('pre', 'mono', historyLine(text('元の命令: ', 'Original instructions: '), record.origin.ir)
             + text('対応する変換前のC行はありません。意味上の削除や等価性の証明ではありません。',
               'No pre-transform C line exists. This is not proof of semantic deletion or equivalence.')));
           history.append(item);
@@ -1166,9 +1350,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
             + (record.removedRefs?.length ? '' : text(' — 対応未確定', ' — binding unresolved'))));
         }
         item.append(h('pre', 'mono',
-          text('変換前: ', 'Consumed: ') + origins.consumedRefs.join(', ') + '\n'
-          + text('変換後: ', 'Produced: ') + origins.producedRefs.join(', ') + '\n'
-          + text('式の出典から除去: ', 'Elided expression origins: ') + origins.elidedRefs.join(', ') + '\n'
+          historyLine(text('変換前: ', 'Consumed: '), origins.consumedRefs)
+          + historyLine(text('変換後: ', 'Produced: '), origins.producedRefs)
+          + historyLine(text('式の出典から除去: ', 'Elided expression origins: '), origins.elidedRefs)
           + (record.renderedBinding === 'producer-bound'
             ? text('この式を使う表示行に対応しています。IRの削除を意味しません。',
               'Bound to the rendered consumer of this expression. This does not mean canonical IR was deleted.')
@@ -1180,6 +1364,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (offset + 16 < recordsWithHistory.length) history.append(uiButton(text('次の履歴', 'Next history'), { onClick:() => changeHistoryPage(offset + 16) }));
     };
     showHistory(0);
+    if (!outcome.entities.length && statusHost && asked != null && !recordsWithHistory.length) {
+      reportUnmappedWords();
+      return;
+    }
     if (!outcome.entities.length) {
       currentSelectedAddr = null;
       status.textContent = recordsWithHistory.length && recordsWithHistory.every(record => record.suppressedRender)
@@ -1189,9 +1377,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
         : text('この命令に対応する表示行はありません。', 'No rendered line maps to this instruction.');
       return;
     }
-    status.textContent = `${outcome.entities.length} ` + text('行が対応しています。下のアドレスを押すと元の命令へ移動します。', 'matching lines. Press an address below to jump to its instruction.');
+    if (statusHost) say('confirmed', text(`${outcome.entities.length} 行が対応します`, `${outcome.entities.length} matching line${outcome.entities.length === 1 ? '' : 's'}`));
+    else status.textContent = `${outcome.entities.length} ` + text('行が対応しています。下のアドレスを押すと元の命令へ移動します。', 'matching lines. Press an address below to jump to its instruction.');
     const addresses = [...new Set(outcome.entities.flatMap(entity => Array.isArray(entity?.origins?.addresses) ? entity.origins.addresses : []).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
+    selectedAddrs = addresses.map(safeBigInt).filter((value) => value != null);
     if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr, addresses.map(safeBigInt).filter((value) => value != null)); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
     setToolbarAddresses(addresses, async (value) => {
       const serial = ++action;
@@ -1239,7 +1429,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
     };
     renderAddresses(0);
   };
-  const select = async operation => {
+  // REG-PRESS-STILL (tests/ui/function-press-sync.browser.mjs): pressing line 40
+  // of sub_61F2C centred it under the finger. `reveal` is for a line somebody
+  // asked for from elsewhere; a pressed line is already where the reader looks.
+  const select = async (operation, { reveal = true } = {}) => {
     const serial = ++action;
     const outcome = await operation();
     if (serial !== action) return;
@@ -1250,7 +1443,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (outcome.state === 'ready' && outcome.entities.length) {
       const targetEntity = outcome.entities.find((e) => rows[e.lineIndex]);
       const row = targetEntity ? rows[targetEntity.lineIndex] : null;
-      scrollRowIntoView(row);
+      if (reveal) scrollRowIntoView(row);
       row?.focus?.({ preventScroll:true });
     }
   };
@@ -1291,32 +1484,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return out;
   };
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
-  const selectSource = (idx, mergedIdxs = null, preferredAddress = null) => {
+  /** The number printed beside an original line. */
+  const lineNumberOf = (idx) => {
+    const at = positionOfOrig?.(idx);
+    return at == null ? null : at + 1;
+  };
+  const selectSource = (idx, mergedIdxs = null, preferredAddress = null, { reveal = true, quiet = false } = {}) => {
     action++;
+    const asked = fromAssembly;
+    fromAssembly = null;
     const idxList = Array.isArray(mergedIdxs) && mergedIdxs.length ? mergedIdxs : [idx];
     ensureRenderedThrough?.(idxList);
     details.replaceChildren();
     history.replaceChildren();
     setToolbarAddresses([], null);
     const addrs = sourceAddrsOf(idx, idxList);
-    const activeSet = new Set(idxList);
-    selectedOrigIndices = activeSet;
-    const selectedRows = new Set();
-    for (const [origKey, group] of rowsByOrig) {
-      if (activeSet.has(origKey)) {
-        for (const row of group) selectedRows.add(row);
-      }
-    }
-    const seenRows = new Set();
-    for (const group of rowsByOrig.values()) {
-      for (const row of group) {
-        if (seenRows.has(row)) continue;
-        seenRows.add(row);
-        const on = selectedRows.has(row);
-        row.classList.toggle('selected', on);
-        row.setAttribute('aria-current', on ? 'true' : 'false');
-      }
-    }
+    paintSelection(new Set(idxList));
     if (!addrs.length) {
       currentSelectedAddr = null;
       status.setAttribute('data-certainty', 'unknown');
@@ -1337,8 +1520,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       if (at > 0) addrs.unshift(...addrs.splice(at, 1));
     }
+    const exact = asked == null || addrs.includes(asked);
     currentSelectedAddr = addrs[0];
-    try { options.onSelectAddress?.(currentSelectedAddr, addrs); } catch { recordFallback('decompiler-provenance:catch_L803'); }
+    selectedAddrs = addrs;
+    if (!quiet) try { options.onSelectAddress?.(currentSelectedAddr, addrs); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
     });
@@ -1346,13 +1531,21 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.textContent = addrs.length > 1
       ? text(`対応する命令（${addrs.length}件）`, `Source instructions (${addrs.length})`)
       : text('対応する命令', 'Source instruction');
-    if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); status.title = navigation.reason; }
+    if (statusHost) {
+      const at = lineNumberOf(idx);
+      if (asked == null) say('inferred', text(`対応する命令 ${addrs.length}件`, `${addrs.length} matching instruction${addrs.length === 1 ? '' : 's'}`));
+      else if (exact) say('inferred', at == null ? text('疑似Cの対応する行です', 'This is its line in the pseudo-C') : text(`疑似Cの ${at} 行目に対応します`, `Matches pseudo-C line ${at}`));
+      // The line before an instruction is only its neighbour, and is said to be one.
+      else say('unknown', at == null ? text('この命令そのものの行はありません。直前の行を示しています', 'No line of its own. Showing the line before it')
+        : text(`この命令そのものの行はありません。直前の ${at} 行目を示しています`, `No line of its own. Showing line ${at}, just before it`));
+    }
+    if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); if (!statusHost) status.title = navigation.reason; }
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {
         if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
       } }));
     }
-    scrollRowIntoView(rows[idx]);
+    if (reveal) scrollRowIntoView(rows[idx]);
   };
   // The nearest line before an address only stands for it while control can run
   // from one to the other. REG-UNMAPPED-INSN: 0x100007728 in sub_10000761C is a
@@ -1394,8 +1587,18 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return visibleNearest >= 0 ? visibleNearest : hiddenNearest;
   };
   const reportUnmapped = (address) => {
-    status.setAttribute('data-certainty', 'unknown');
-    status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
+    const asked = fromAssembly;
+    fromAssembly = null;
+    if (statusHost) {
+      setToolbarAddresses([address], (value) => {
+        if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
+      });
+      if (asked != null) reportUnmappedWords();
+      else say('none', text(`${label(address)} の命令は疑似Cに現れません`, `The instruction at ${label(address)} does not appear in the pseudo-C`));
+    } else {
+      status.setAttribute('data-certainty', 'unknown');
+      status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
+    }
     try { options.onUnmappedAddress?.(address); } catch { recordFallback('decompiler-provenance:unmapped'); }
   };
   const find = uiButton(text('行へ', 'Go to line'), { cls:'ui-secondary-action ui-addr-lookup-go', ariaLabel:text('命令アドレスの行へ移動', 'Go to the line for this instruction address'), onClick:() => {
@@ -1414,13 +1617,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         details.replaceChildren();
         history.replaceChildren();
         setToolbarAddresses([], null);
-        selectedOrigIndices = null;
-        for (const group of rowsByOrig.values()) {
-          for (const row of group) {
-            row.classList.remove('selected');
-            row.setAttribute('aria-current', 'false');
-          }
-        }
+        paintSelection(null);
         currentSelectedAddr = null;
         reportUnmapped(address);
       }
@@ -1542,7 +1739,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   });
   const tokActions = h('span', 'ui-tok-actions');
   tokNav.append(tokCount, tokPrev, tokNext, tokActions);
-  controls.append(tokNav);
+  if (!statusHost) controls.append(tokNav);
   const syncTokActions = (token) => {
     tokActions.replaceChildren();
     if (!token || typeof options.tokenActions !== 'function') return;
@@ -1657,13 +1854,6 @@ export function createDecompilerProvenanceView(query, options = {}) {
 
     let preludeShown = false;
     let activePreludeCount = 0;
-    /* The lines on screen, folded preamble included (those rows are plain
-       text, without per-name tokens), for the rename clash check. */
-    let shownLines = [];
-    identifierCheckers.set(code, (name) => shownLines.some((line) => {
-      const lineText = typeof line === 'string' ? line : line?.text;
-      return typeof lineText === 'string' && codeTextHasIdentifier(lineText, name);
-    }));
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,
@@ -1739,7 +1929,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           notesOn = !cleanViewOn;
           notesToggle.setAttribute('aria-pressed', String(notesOn));
         }
-        renderActiveLines();
+        redraw();
       },
     });
     addViewToggle(cleanToggle);
@@ -1750,7 +1940,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (reading.enabled) root.insertBefore(reading.hint, code);
       else reading.hint.remove();
       options.onReadingChange?.(reading.enabled);
-      renderActiveLines();
+      redraw();
     };
     const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
       cls: 'ui-secondary-action',
@@ -1759,7 +1949,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         notesOn = !notesOn;
         notesTouched = true;
         notesToggle.setAttribute('aria-pressed', String(notesOn));
-        renderActiveLines();
+        redraw();
       },
     });
     addViewToggle(notesToggle);
@@ -1787,20 +1977,30 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (destroyed || options.signal?.aborted) return;
       const fn = typeof nextStringAt === 'function' ? nextStringAt : null;
       if (fn === stringAt && nextSlots === dataSlots) return;
-      const prevAddr = currentSelectedAddr;
       stringAt = fn;
       dataSlots = nextSlots;
       noteCache.clear();
       literalAddr.clear();
       cleanLines = styleLines();
+      redraw();
+    };
+    /* REG-PRESS-STILL (tests/ui/function-press-sync.browser.mjs): names of
+       strings arrive after the first paint and draw every row again. The pane
+       went back to the top, then jumped to centre the selected line, and the
+       assembly was told about a press nobody made. Keep the first visible row
+       where it is, and put the selection back without a word. */
+    const redraw = () => {
+      const place = takePlace();
+      const prevAddr = currentSelectedAddr;
       renderActiveLines();
       if (prevAddr != null) {
-        if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
+        if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr), { reveal: false });
         else if (sourceMap) {
           const idx = sourceLineFor(prevAddr);
-          if (idx >= 0) selectSource(idx, null, prevAddr);
+          if (idx >= 0) selectSource(idx, null, prevAddr, { reveal: false, quiet: true });
         }
       }
+      putPlace(place);
     };
     const renderActiveLines = () => {
       action++;
@@ -1818,9 +2018,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rowsByOrig.clear();
       patchTitles.clear();
       selectedOrigIndices = null;
-      const activeLines = cleanViewOn ? cleanLines : indexedRaw;
-      shownLines = activeLines;
+      selectionPainted = false;
+      looseRow = null;
+      const activeLines = !cleanViewOn ? indexedRaw
+        : options.idaStyle === false || styleSkipped ? cleanLines
+        : compactPseudoC(cleanLines, displaySignatureIndex(cleanLines, preludeLength(cleanLines)),
+          { wrapExpressions: !reading.enabled });
+      // REG-RENAME-LEX: a note containing score cannot block a rename to score.
+      trackPseudocodeIdentifiers(code, cleanViewOn ? cleanLines : indexedRaw);
       const activePrelude = preludeLength(activeLines);
+      // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of
+      // YWP 0x100E91048 has 13,546 lines, and "2023" broke into "202" and "3".
+      const digits = String(activeLines.length - activePrelude).length;
+      code.classList.toggle('many-lines', digits > 3);
+      if (digits > 3) code.style.setProperty('--line-digits', String(digits));
       const signature = displaySignatureIndex(activeLines, activePrelude);
       const appendFolded = declarations.prepare(activeLines, signature);
       const returnOnlyEnd = query.value.returnsImmediately === true ? emptyBodyEnd(activeLines, signature) : -1;
@@ -1850,10 +2061,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (!activeLineByOrig.has(oi)) activeLineByOrig.set(oi, activeLines[i]);
         }
       }
+      positionOfOrig = (oi) => {
+        const at = origToActivePos.get(oi);
+        return at == null || at < activePrelude ? null : at - activePrelude;
+      };
       let commentInserted = false;
       const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
+      const REVEAL_LINES_BELOW = 80;
       // One set of highlight callbacks for the whole view, not one per line.
       const highlightOpts = {
         isSig: false,
@@ -1895,8 +2111,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const jumpToFirst = () => {
         if (renderEpoch !== renderSeq || options.signal?.aborted || !highlights?.indices.length) return;
         if (highlights.indices[0] < activePrelude && !preludeShown) togglePrelude();
-        if (firstMatch) scrollRowIntoView(firstMatch);
+        if (firstMatch) revealMatch();
         else jumpPending = true;
+      };
+      // Choosing the line also shows its instructions in the assembly beside it.
+      const revealMatch = () => {
+        scrollRowIntoView(firstMatch);
+        void rowSelectors.get(firstMatch)?.();
       };
       const highlights = options.prepareLineHighlights?.(activeLines.map((line, i) => {
         const note = notesOn && i >= activePrelude && line && typeof line === 'object' ? noteFor(line) : null;
@@ -1922,11 +2143,26 @@ export function createDecompilerProvenanceView(query, options = {}) {
         preludeAnchor = document.createTextNode('');
         code.append(preludeAnchor);
       }
+      // #10273 (large-function-view.browser): a 13,546-line result
+      // exceeded 60 s in layout. Offscreen groups can skip layout, but
+      // CSS counters do not cross their containment boundaries. Number
+      // rows once, including folded declarations and excluding the prelude.
+      let bodyNumber = 0;
+      const numberRow = (node) => {
+        if (digits > 3) node.setAttribute('data-display-line', String(++bodyNumber));
+        return node;
+      };
+      if (digits > 3 && fnComment && signature < 0) {
+        code.prepend(numberRow(makeCommentRow()));
+        commentInserted = true;
+      }
       const renderChunk = (startIdx, endIdx, late = false) => {
         const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
           ? document.createDocumentFragment()
           : null;
-        const container = frag || code;
+        const group = canDefer && !late && digits > 3 && startIdx >= activePrelude
+          ? h('span', 'ui-code-chunk') : null;
+        const container = group || frag || code;
         const foldState = late ? preludeCommentState : commentState;
         for (let index = startIdx; index < endIdx; index++) {
         const rawLine = activeLines[index];
@@ -1942,7 +2178,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (isSig) {
           rowClasses.push('is-sig');
           if (fnComment && !commentInserted) {
-            container.append(makeCommentRow());
+            container.append(numberRow(makeCommentRow()));
             commentInserted = true;
           }
         }
@@ -1954,9 +2190,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (index === returnOnlyEnd) {
           const note = h('span', 'ui-pseudocode-line is-body-note');
           note.append(h('span', 'tok-cmt', '    // ' + text('この関数は何もせずに戻ります（ret のみ）', 'This function does nothing and returns (ret only)')), h('span', null, '\n'));
-          container.append(note);
+          container.append(numberRow(note));
         }
         const row = h('span', rowClasses.join(' '));
+        if (index >= activePrelude) numberRow(row);
         if (isSig) row.setAttribute('data-certainty', uncertainty.uncertainReturn || uncertainty.fallback ? 'unknown' : 'inferred');
         if (matchIndices?.has(index)) {
           highlights.apply(row, index);
@@ -1974,13 +2211,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
           highlightOpts.reading = reading.enabled && index >= activePrelude;
           highlightOpts.reader = reader;
           highlightOpts.index = index;
-          appendHighlighted(row, content, highlightOpts);
+          appendHighlighted(row, paintedStatement(row, line, content), highlightOpts);
           if (notesOn && index >= activePrelude) {
             const lineNote = noteFor(line);
             if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
           }
           if (hasTail) row.append(h('span', null, '\n'));
         }
+        if (!isSig && index >= activePrelude && lineComputes(content, line.kind)) computingRows.add(row);
         const mergedOrigIdxs = origIndicesOf(line);
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
@@ -1999,13 +2237,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.setAttribute('role', 'button');
             row.setAttribute('aria-label', text('行の根拠を見る: ', 'Inspect line origins: ') + content.trim());
             const invokeSelect = () => (semanticIdxs.length > 1
-              ? select(() => navigation.selectLines(semanticIdxs))
-              : select(() => navigation.selectLine(semanticIdxs[0])));
+              ? select(() => navigation.selectLines(semanticIdxs), { reveal: false })
+              : select(() => navigation.selectLine(semanticIdxs[0]), { reveal: false }));
             rowSelectors.set(row, invokeSelect);
             row.addEventListener('click', (event) => {
-              if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
-              const tokEl = event?.target?.closest?.('[data-tok]');
-              if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
+              if (pressIsNotForLine(event, row)) return;
               return invokeSelect();
             });
             row.addEventListener('keydown', event => {
@@ -2016,22 +2252,17 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.tabIndex = 0;
             row.setAttribute('role', 'button');
             row.classList.add('has-source');
-            rowSelectors.set(row, () => selectSource(primaryOrigIdx, mergedOrigIdxs));
+            rowSelectors.set(row, () => selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false }));
             row.addEventListener('click', (event) => {
-              if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
-              const tokEl = event?.target?.closest?.('[data-tok]');
-              if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-              selectSource(primaryOrigIdx, mergedOrigIdxs);
+              if (pressIsNotForLine(event, row)) return;
+              selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false });
             });
             row.addEventListener('keydown', event => {
               if (event.defaultPrevented) return;
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs); }
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false }); }
             });
           }
-          if (selectedOrigIndices?.size && mergedOrigIdxs.some(oi => selectedOrigIndices.has(oi))) {
-            row.classList.add('selected');
-            row.setAttribute('aria-current', 'true');
-          }
+          if (selectedOrigIndices?.size && mergedOrigIdxs.some(oi => selectedOrigIndices.has(oi))) markSelected(row, true);
           for (const oi of mergedOrigIdxs) {
             let group = rowsByOrig.get(oi);
             if (!group) { group = []; rowsByOrig.set(oi, group); }
@@ -2051,6 +2282,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (appendFolded) appendFolded(container, index, row);
         else container.append(row);
       }
+        if (group && group.childElementCount) {
+          group.style.setProperty('--chunk-rows', String(group.childElementCount));
+          const gaps = group.querySelectorAll('.is-group-start').length;
+          if (gaps) group.style.setProperty('--chunk-gaps', String(gaps));
+          frag.append(group);
+        }
         if (frag) {
           if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
           else code.append(frag);
@@ -2058,6 +2295,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (jumpPending && firstMatch) {
           jumpPending = false;
           scrollRowIntoView(firstMatch);
+          // Selecting can render further rows: wait until this chunk is counted.
+          queueMicrotask(() => { if (renderEpoch === renderSeq && !options.signal?.aborted) void rowSelectors.get(firstMatch)?.(); });
         }
         tokenHighlight?.refresh?.();
       };
@@ -2113,8 +2352,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (pos < activePrelude && pos > maxPreludePos) maxPreludePos = pos;
         }
         if (maxPreludePos >= preludeNext) renderPreludeThrough(maxPreludePos + 1);
-        if (maxPos >= nextIdx) {
-          const targetEnd = Math.min(activeLines.length, maxPos + 1);
+        if (maxPos >= 0 && nextIdx < activeLines.length && maxPos + REVEAL_LINES_BELOW >= nextIdx) {
+          // REG-REVEAL-CENTRE (tests/ui/decompiler-provenance-initial-jump.test.mjs): with
+          // nothing below the line yet, it could only be scrolled to the last
+          // row of the pane, and the goal banner pushed it out of sight.
+          const targetEnd = Math.min(activeLines.length, maxPos + 1 + REVEAL_LINES_BELOW);
           renderChunk(nextIdx, targetEnd);
           nextIdx = targetEnd;
         }
@@ -2134,7 +2376,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         setTimeout(pump, 0);
       }
       if (fnComment && !commentInserted) {
-        code.prepend(makeCommentRow());
+        code.prepend(numberRow(makeCommentRow()));
         commentInserted = true;
       }
       // Rebind Find after the synchronous slice and once after the last
@@ -2173,11 +2415,27 @@ export function createDecompilerProvenanceView(query, options = {}) {
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
   status.setAttribute('data-certainty', navigation.available ? 'confirmed' : 'unknown');
   status.textContent = navigation.available ? statusMessage : unknownResult(text) + ' · ' + statusMessage;
+  /* The short state stays in the bar; what it rests on is behind the ⓘ, with
+     every instruction of the line when there are more than the chip can show. */
+  if (statusHost) {
+    const mapped = navigation.available || sourceMap;
+    say(mapped ? 'none' : 'unknown', mapped ? text('行を押すと、対応する命令を示します', 'Press a line to see its instructions')
+      : text('この関数では、行と命令の対応を示せません', 'Lines cannot be matched to instructions in this function'));
+    const note = noteButton(navigation.available
+      ? text('行と命令の対応は、疑似Cを作るときの記録から示しています。', 'Lines are matched to instructions from the record kept while the pseudo-C was made.')
+      : sourceMap ? [
+        text('対応は、エンジンが各行に残した命令の位置から示しています。正しいと確かめたものではありません。', 'Lines are matched by the instruction positions the engine left on each line. The match has not been checked.'),
+        text('読みやすく並べ替えられた行では、前後の命令とずれることがあります。', 'Where lines were rearranged for reading, neighbouring instructions can be off.'),
+      ] : reasonText(navigation.reason), { label: text('行と命令の対応について', 'About matching lines and instructions') });
+    note.querySelector('.ui-note-popover')?.append(details, history);
+    statusHost.replaceChildren(status, tokNav, toolbarAddr, note);
+  }
   if (!navigation.available && navigation.reason) {
     status.setAttribute('data-reason', navigation.reason);
     status.title = navigation.reason;
   }
-  controls.append(toolbarAddr, viewMenu);
+  if (!statusHost) controls.append(toolbarAddr);
+  controls.append(viewMenu);
   /* A host screen that already has its own "•••" menu shows the display
      toggles there (see viewMenuItems) instead of a second "More" menu. The
      address lookup is left out: the host's Find bar accepts 0x… too. */
@@ -2186,9 +2444,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
      a thin bar of its own above the code: a full 44px touch target that
      costs no extra row. */
   if (options.hostViewMenu) {
-    if (typeof toolbarAddr.before === 'function') toolbarAddr.before(foldBar);
+    if (typeof viewMenu.before === 'function') (statusHost ? viewMenu : toolbarAddr).before(foldBar);
     else controls.append(foldBar);
-    root.append(controls, code, status, details, history);
+    root.append(controls, code, ...(statusHost ? [] : [status, details, history]));
   } else {
     root.append(controls, foldBar, code, status, details, history);
   }
@@ -2240,6 +2498,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
+    /** Every instruction of the selected line, the current one first. */
+    selectedAddresses: () => (currentSelectedAddr == null ? [] : [currentSelectedAddr, ...selectedAddrs.filter((a) => a !== currentSelectedAddr)]),
     /** Select the code row that holds `el` (as a click on it would) and
      * resolve to its instruction address; null when that row has none. */
     selectLineAt: async (el) => {
@@ -2263,14 +2523,34 @@ export function createDecompilerProvenanceView(query, options = {}) {
     addressLookup: Object.freeze({ input, button:find }),
     /** Select the line(s) for an instruction address; false when unavailable.
         `scroll: 'nearest'` leaves the screen alone when the line is visible. */
-    lookupAddress: (address, { scroll = 'center' } = {}) => {
-      if (find.disabled) return false;
+    lookupAddress: (address, { scroll = 'center', from = null, at = null } = {}) => {
       const big = safeBigInt(address);
-      if (big == null || big < 0n) return false;
+      if (find.disabled || big == null || big < 0n) {
+        if (from === 'assembly') {
+          paintSelection(null);
+          currentSelectedAddr = null;
+          details.replaceChildren();
+          setToolbarAddresses([], null);
+          say('unknown', text('この命令に対応する行は分かっていません', 'The line of this instruction is not known'));
+        }
+        return false;
+      }
       input.value = addrHex(big);
       nextScroll = scroll;
+      nextAt = at;
+      fromAssembly = from === 'assembly' ? big : null;
       find.click();
       return true;
+    },
+    /** Where the reader is, to hand over to the view that replaces this one. */
+    takePlace: () => ({ ...takePlace(), selected: currentSelectedAddr }),
+    putPlace: (place) => {
+      if (!place) return;
+      if (place.selected != null && sourceMap && !navigation.available) {
+        const idx = sourceLineFor(place.selected);
+        if (idx >= 0) selectSource(idx, null, place.selected, { reveal: false, quiet: true });
+      }
+      putPlace(place);
     },
     destroy: () => {
       destroyed = true;

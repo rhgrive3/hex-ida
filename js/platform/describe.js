@@ -1,4 +1,6 @@
 import { isELFStringMetadata } from '../binary/region-lookup.js';
+import { cxxRuntimeSlots } from '../binary/cxx-runtime-slots.js';
+import { relocatedPointerSlots } from '../binary/elf-relocation-target.js';
 import { architectureCapability } from '../architecture/index.js';
 import { sectionHasMappedAddress } from '../binary/audit.js';
 import { DEPLOYED_CAPSTONE_SUPPORT } from './capstone-capability.js';
@@ -162,7 +164,12 @@ export function describeBinaryImage(image, options = {}) {
     isArm64: image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64ec',
     isArm64e: image.arch === 'arm64e',
     isArm64ec: image.arch === 'arm64ec',
-    textVM: (regions.find((r) => r.exec)?.vmAddr ?? image.imageBase ?? 0n),
+    // REG-OBJC-RANGE-BASE (tests/bytesource/objc-range-reader-parity.test.mjs):
+    // Mach-O textVM is the __TEXT segment base (0x100000000, matching macho.js),
+    // not the first executable section __text (+0x4000). Using __text shifted
+    // chained ObjC pointers into __text and caused 65-100% file reads.
+    // PE/ELF keep the first executable region address for compatibility.
+    textVM: ((image.format === 'macho' ? image.imageBase : null) ?? regions.find((r) => r.exec)?.vmAddr ?? image.imageBase ?? 0n),
     /* Parser evidence is the encryption authority: cryptid != 0 marks an
        encrypted (App Store FairPlay) image. Images without encryption
        metadata keep the legacy plaintext default (#4994). */
@@ -174,6 +181,10 @@ export function describeBinaryImage(image, options = {}) {
     supportDisplay,
     ...(Array.isArray(image.relocations) && image.relocations.length ? { relocations: image.relocations } : {}),
   };
+  const relocatedSlots = relocatedPointerSlots(image);
+  if (relocatedSlots) info.relocatedSlots = relocatedSlots;
+  const runtimeSlots = cxxRuntimeSlots(image);
+  if (runtimeSlots) info.cxxRuntimeSlots = runtimeSlots;
   const summary = image.summary();
   const formatMetadata = {
     format: image.format,

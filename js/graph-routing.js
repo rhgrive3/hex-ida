@@ -27,55 +27,89 @@ const EXTERNAL_PAD = 34;
 const EXTERNAL_LANE_GAP = 24;
 const LANE_CLEARANCE = 10;
 
-export function layoutNodes(nodes, edges, byId) {
-  const succ = new Map();
-  const indeg = new Map();
-  for (const n of nodes) { succ.set(n.id, []); indeg.set(n.id, 0); }
-  for (const e of edges) {
-    if (!byId.has(e.from) || !byId.has(e.to) || e.kind === 'back' || e.from === e.to) continue;
+/**
+ * The edges that decide the rows, without a cycle.
+ * REG-FLOW-ENTRY-TOP (tests/issue-9495-graph-self-loop-routing.test.mjs): sub_100025110 of
+ * bainary-test-small has a loop whose increment comes before its header, so
+ * the header is reached by falling through and that edge is not tagged 'back'.
+ * One such cycle left every later block without a row; they were ranked from
+ * zero around the loop, and two blocks of loop bodies stood beside the entry.
+ * Cut a cycle where a walk from the entry returns to a block it is still in.
+ */
+function rankingEdges(nodes, edges, byId) {
+  const succ = new Map(nodes.map((n) => [n.id, []]));
+  const entry = nodes.find((n) => n.kind === 'entry')?.id;
+  // Nothing is above the entry, not even unreachable code that jumps to it.
+  const inner = edges.filter((e) => byId.has(e.from) && byId.has(e.to) && e.from !== e.to && e.to !== entry);
+  const reached = new Set(inner.filter((e) => e.kind !== 'back').map((e) => e.to));
+  const skipped = new Map();
+  for (const e of inner) {
+    // A backward jump can also be the only way into a block. It then places
+    // the block. A call graph has no entry, and keeps its tags as they are.
+    if (e.kind === 'back' && (entry === undefined || reached.has(e.to))) {
+      if (entry !== undefined) {
+        if (!skipped.has(e.from)) skipped.set(e.from, []);
+        skipped.get(e.from).push(e.to);
+      }
+      continue;
+    }
     succ.get(e.from).push(e.to);
-    indeg.set(e.to, indeg.get(e.to) + 1);
   }
+  // A non-back predecessor in a different (or cyclic) component may not
+  // actually connect it to the entry. Keep the already chosen layout edges
+  // and admit an omitted tagged edge only when it reaches an otherwise
+  // unplaced part of the entry's graph. The rendered edge list is unchanged.
+  if (entry !== undefined && skipped.size) {
+    const placed = new Set([entry]), queue = [entry];
+    let expanded = 0;
+    const admit = (to) => { placed.add(to); queue.push(to); };
+    const expand = () => {
+      while (expanded < queue.length) {
+        for (const to of succ.get(queue[expanded++])) if (!placed.has(to)) admit(to);
+      }
+    };
+    expand();
+    for (let i = 0; i < queue.length; i++) {
+      const from = queue[i];
+      for (const to of skipped.get(from) || []) {
+        if (placed.has(to)) continue;
+        succ.get(from).push(to);
+        admit(to);
+        expand();
+      }
+    }
+  }
+  const open = new Set(), done = new Set();
+  for (const root of entry === undefined ? nodes.map((n) => n.id) : [entry, ...nodes.map((n) => n.id)]) {
+    if (done.has(root)) continue;
+    const path = [[root, 0]];
+    open.add(root);
+    while (path.length) {
+      const top = path[path.length - 1], targets = succ.get(top[0]);
+      if (top[1] >= targets.length) { open.delete(top[0]); done.add(top[0]); path.pop(); continue; }
+      const to = targets[top[1]];
+      if (open.has(to)) { targets.splice(top[1], 1); continue; }
+      top[1]++;
+      if (!done.has(to)) { open.add(to); path.push([to, 0]); }
+    }
+  }
+  return succ;
+}
+
+export function layoutNodes(nodes, edges, byId) {
+  const succ = rankingEdges(nodes, edges, byId);
+  const indeg = new Map(nodes.map((n) => [n.id, 0]));
+  for (const targets of succ.values()) for (const to of targets) indeg.set(to, indeg.get(to) + 1);
 
   const rank = new Map();
-  const remIndeg = new Map(indeg);
-  const work = nodes.filter((n) => remIndeg.get(n.id) === 0).map((n) => n.id);
+  const work = nodes.filter((n) => indeg.get(n.id) === 0).map((n) => n.id);
   for (const id of work) rank.set(id, 0);
-  let head = 0;
-  while (head < work.length) {
-    const id = work[head++];
-    const nextRank = (rank.get(id) || 0) + 1;
-    for (const s of succ.get(id) || []) {
-      if (!rank.has(s) || rank.get(s) < nextRank) {
-        if (nextRank <= nodes.length) rank.set(s, nextRank);
-      }
-      const rem = (remIndeg.get(s) || 0) - 1;
-      remIndeg.set(s, rem);
-      if (rem === 0) work.push(s);
-    }
-  }
-  // Fallback for any nodes left in unmarked cycles (edges not tagged 'back').
-  if (work.length < nodes.length) {
-    const cyc = [];
-    for (const n of nodes) {
-      if (!rank.has(n.id)) {
-        rank.set(n.id, 0);
-        cyc.push(n.id);
-      }
-    }
-    let guard = 0;
-    let cHead = 0;
-    const maxGuard = Math.max(20000, nodes.length * 16);
-    while (cHead < cyc.length && guard++ < maxGuard) {
-      const id = cyc[cHead++];
-      const nextRank = (rank.get(id) || 0) + 1;
-      if (nextRank > nodes.length) continue;
-      for (const s of succ.get(id) || []) {
-        if ((rank.get(s) || 0) < nextRank) {
-          rank.set(s, nextRank);
-          cyc.push(s);
-        }
-      }
+  for (let head = 0; head < work.length; head++) {
+    const id = work[head], nextRank = rank.get(id) + 1;
+    for (const s of succ.get(id)) {
+      if (!rank.has(s) || rank.get(s) < nextRank) rank.set(s, nextRank);
+      indeg.set(s, indeg.get(s) - 1);
+      if (indeg.get(s) === 0) work.push(s);
     }
   }
   for (const n of nodes) if (!rank.has(n.id)) rank.set(n.id, 0);

@@ -62,6 +62,9 @@ class MockWorker {
   postMessage(msg, transfer) {
     if (this.terminated) throw new Error('Worker already terminated');
     this.sent.push({ msg, transfer });
+    if (msg.openOutcome === 'commit') {
+      this.emitMessage({ t:'ok', id:msg.id, epoch:msg.epoch, result:{ openRequestId:msg.openRequestId } });
+    }
     if (typeof this._onPost === 'function') {
       this._onPost(this, msg, transfer);
     }

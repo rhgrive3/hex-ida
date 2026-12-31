@@ -1,6 +1,6 @@
 /* Binary patching and the small ARM64 patch assembler. */
 import { parseOperands } from './arm64.js';
-import { encodeArm64Extended, encodeMovImmediate } from './patch-arm64-asm.js';
+import { ARM64_PATCH_MNEMONICS, encodeArm64Extended, encodeMovImmediate } from './patch-arm64-asm.js';
 
 export function instructionPatchArchitectureSupported(value) {
   const architecture = String(value || '').toLowerCase();
@@ -211,6 +211,15 @@ function sortByOffset(items) { return items.sort((a, b) => (a.offset < b.offset 
 const CONDS = ['eq', 'ne', 'cs', 'cc', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le', 'al', 'nv'];
 const COND_ALIASES = Object.freeze({ hs: 'cs', lo: 'cc' });
 
+/** `mvo` for `mov`: two neighbouring letters swapped. Other near words can be real instructions. */
+function nearMnemonic(mn) {
+  for (let i = 0; i + 1 < mn.length; i++) {
+    const swapped = mn.slice(0, i) + mn[i + 1] + mn[i] + mn.slice(i + 2);
+    if (swapped !== mn && ARM64_PATCH_MNEMONICS.includes(swapped)) return swapped;
+  }
+  return null;
+}
+
 /**
  * Split patch source into instruction statements. `;` and newlines separate
  * statements; `//` starts a comment (kept out of the encoded text).
@@ -371,6 +380,8 @@ function assembleOneRaw(text, at, options = {}) {
   }
   const ext = encodeArm64Extended(mn, ops, at, options, line);
   if (ext) return ext.error ? ext : wordsOf(ext);
+  const near = nearMnemonic(mn);
+  if (near) return { error: `このアセンブラは ${mn} に対応していません。${near} の打ち間違いではありませんか？`, errorEn: `The assembler does not support ${mn}. Did you mean ${near}?` };
   return { error: 'このアセンブラは ' + mn + ' に対応していません。16 進で直接指定してください。', errorEn: `The assembler does not support ${mn}. Enter raw hex bytes instead.` };
 }
 

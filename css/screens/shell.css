@@ -1,0 +1,247 @@
+/* the window: source list, toolbar, menus, keyboard */
+
+/* ── the source list ──────────────────────────────────────────────────────
+   One column in one flow (js/ui/source-list.js): the file, the places, the
+   sections, and at its foot the way to change it. Nothing in it is placed by
+   an offset, so its parts can be moved, added and switched off. */
+.nt-source { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--nt-sidebar); }
+.nt-source[hidden] { display: none; }
+.nt-source > .titlebar { flex: none; }
+.nt-source-body { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.nt-source-body > * { flex: none; }
+.app .nt-source .ui-bottom-nav { position: static; inset: auto; z-index: auto; display: flex; flex-direction: column; gap: 1px; width: auto; height: auto; margin: 0; padding: 4px 10px 0; border: 0; background: transparent; box-shadow: none; transform: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.app .nt-source :is(.ui-bottom-nav, .ui-nav-item)[hidden] { display: none; }
+
+.nt-source-section { display: flex; flex-direction: column; gap: 1px; padding: 0 10px; }
+.nt-source-section[hidden] { display: none; }
+.nt-source-title, .nt-source .ui-function-list::before { margin: 0; padding: 14px 8px 4px; color: var(--nt-label-2); font: 600 12px/18px var(--ui-sans); letter-spacing: 0; }
+.app .nt-source-row { display: flex; align-items: center; width: 100%; min-width: 0; height: 28px; min-height: 0; padding: 0 8px; border: 0 solid transparent; border-radius: 6px; background: transparent; background-clip: padding-box; box-shadow: none; color: var(--nt-label); font-size: 13px; font-weight: 400; text-align: left; }
+.nt-source-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nt-source-row.mono { font-family: var(--ui-mono); }
+
+/* One look for the selected row, and only the innermost one has it: with a
+   section open below, the place it belongs to is named in bold instead. */
+.app .nt-source :is(.ui-nav-item[aria-current="page"], .nt-source-row[aria-current="page"], .ui-function-list-row.ui-function-list-row[aria-current="true"]) { background-color: color-mix(in srgb, var(--nt-tint) 16%, transparent); color: var(--nt-label); font-weight: 600; box-shadow: none; }
+.app .nt-source:has(.nt-source-row[aria-current="page"], .ui-function-list[data-current]:not(.is-collapsed)) .ui-nav-item[aria-current="page"]:not(:focus-visible) { background-color: transparent; }
+
+/* the functions: a title with its switch, the filter, the rows, the count */
+.nt-source-functions { flex: 1 0 220px; min-height: 0; display: flex; flex-direction: column; }
+.nt-source-functions:is(:empty, [hidden]) { display: none; }
+.nt-source-functions:has(> .is-collapsed) { flex: none; }
+.app .nt-source .ui-function-list {
+  position: static; display: grid; flex: 1 1 0; width: auto; height: auto; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; animation: none;
+  grid-template: "title toggle" auto "filter filter" auto "rows rows" minmax(0, 1fr) "count count" auto / minmax(0, 1fr) auto;
+}
+.nt-source .ui-function-list::before { content: attr(aria-label); grid-area: title; align-self: end; padding-left: 18px; }
+.nt-source .ui-function-list-head { display: contents; }
+.app .nt-source .ui-function-filter { grid-area: filter; width: auto; margin: 0 10px 4px; }
+.app .nt-source .ui-function-list-toggle { grid-area: toggle; align-self: end; display: grid; place-items: center; width: 28px; min-width: 28px; height: 28px; min-height: 28px; margin-right: 10px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label-2); }
+.nt-source .ui-function-list-toggle .ui-icon { width: 14px; height: 14px; transform: rotate(90deg); transition: transform .18s cubic-bezier(.2, .8, .2, 1); }
+.nt-source .ui-function-list.is-collapsed .ui-function-list-toggle .ui-icon { transform: none; }
+.app .nt-source .ui-function-list-body { grid-area: rows; display: block; min-height: 0; }
+.app .nt-source .ui-function-list-foot { grid-area: count; position: static; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: auto; min-height: 28px; margin: 0; padding: 0 18px; border: 0; background: transparent; font-size: 11px; color: var(--nt-label-2); }
+.app .nt-source .ui-function-list.is-collapsed > :is(.ui-function-list-body, .ui-function-list-foot),
+.app .nt-source .ui-function-list.is-collapsed .ui-function-filter { display: none; }
+
+.nt-source-foot { flex: none; display: flex; padding: 0 10px 4px; border-top: 1px solid var(--nt-hair); }
+.app .nt-source-edit { min-height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label-2); font-size: 12px; }
+.nt-source-edit:is(:hover, :focus-visible) { color: var(--nt-label); }
+
+/* ── beside the content ──────────────────────────────────────────────────── */
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app > .nt-source { grid-area: 1 / 1 / -1 / 2; justify-self: end; position: relative; z-index: var(--ui-z-raised); width: var(--nt-side-w); border-right: 1px solid var(--nt-line); }
+  .nt-source > .titlebar { height: 52px; }
+  :root.nt-side-hidden { --nt-side: 0px; }
+  /* background work reports at the foot of the column */
+  .product-ui-ready:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .nt-source { padding-bottom: 34px; }
+
+  /* REG-SOURCE-LIST-MOTION: the column of the grid moves, the parts beside it
+     keep one width meanwhile (holdContent in js/ui/source-list.js), so a frame lays
+     out two boxes and no text. A transform would leave the content under or beside
+     the column until the end. The switch follows the middle of the content: its
+     `left` comes from the same column width and must move in step with it. */
+  .nt-side-moving .app { transition: grid-template-columns .22s cubic-bezier(.2, .8, .2, 1); }
+  .nt-side-moving .addrbar .addr-modes { transition: left .22s cubic-bezier(.2, .8, .2, 1); }
+  .nt-side-moving .nt-source { pointer-events: none; }
+  .nt-side-resizing, .nt-side-resizing * { cursor: col-resize !important; -webkit-user-select: none; user-select: none; }
+
+  .nt-source-edge { position: absolute; inset: 0 -4px 0 auto; width: 8px; cursor: col-resize; touch-action: none; outline: 0; }
+  .nt-source-edge::after { content: ""; position: absolute; inset: 0 3px 0 auto; width: 2px; background: var(--nt-tint); opacity: 0; transition: opacity .12s; }
+  :is(.nt-source-edge:focus-visible, .nt-side-resizing .nt-source-edge)::after { opacity: 1; }
+  @media (hover: hover) { .nt-source-edge:hover::after { opacity: .5; } }
+
+  /* The categories stand in the column. Without it the index shows its tabs. */
+  .nt-scopes-listed .ui-screen[data-screen="explorer"] .ui-tab-rail { display: none; }
+
+  /* Hidden, the column cannot hold the progress of background work: a line of
+     its own below the content does, on every screen. */
+  .product-ui-ready.nt-side-hidden:not(.ui-keyboard-open):has(.auto-hud:not([hidden])) .app { padding-bottom: 34px; }
+  .product-ui-ready.nt-side-hidden .auto-hud.auto-hud:not([hidden]) { left: 0; right: 0; width: auto; border-top: 1px solid var(--nt-line); background: var(--nt-bar); }
+}
+@media (min-width: 1000px) and (any-pointer: coarse), (min-width: 744px) and (min-height: 500px) and (any-pointer: coarse) {
+  /* The boxes are 44px and touch each other; the plate leaves a gap. */
+  .app .nt-source :is(.ui-nav-item, .nt-source-row, .ui-function-list-row) { border: 0 solid transparent; border-block-width: 3px; border-radius: 8px / 11px; background-clip: padding-box; }
+  .app .nt-source-row { height: 44px; font-size: 15px; }
+  .app .nt-source-row.mono { font-size: 13px; }
+  .app .nt-source .ui-bottom-nav, .nt-source-section { gap: 0; }
+  .app .nt-source .ui-function-list-toggle { width: 44px; height: 44px; margin: -8px 2px -8px 0; }
+  .app .nt-source .ui-function-list-foot { min-height: 34px; }
+  .app .nt-source-edit { min-height: 44px; font-size: 13px; }
+  .nt-source-edge { inset-inline-end: -8px; width: 16px; }
+  .nt-source-edge::after { right: 7px; }
+}
+
+/* ── over the content ────────────────────────────────────────────────────── */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .nt-side-toggle, .nt-source-edge { display: none !important; }
+  .app > .nt-source {
+    position: fixed; inset: 0 auto 0 0; z-index: var(--ui-z-drawer); width: var(--nt-side); display: none;
+    padding: var(--ui-safe-top, 0px) 0 var(--ui-safe-bottom, 0px); box-shadow: 0 0 28px rgb(0 0 0 / .26);
+  }
+  .app:is(.nt-side-open, .nt-side-closing) > .nt-source { display: flex; animation: nt-side-in .22s cubic-bezier(.2, .8, .2, 1); }
+  .app.nt-side-closing > .nt-source { animation: nt-side-out .22s cubic-bezier(.4, 0, .6, 1) forwards; pointer-events: none; }
+  .nt-side-scrim, .app > .nt-source, .nt-source :is(.ui-virtual-list, .nt-source-row, button) { touch-action: pan-y; } /* sideways is ours: it closes the drawer */
+  .nt-side-scrim { position: fixed; inset: 0; z-index: var(--ui-z-drawer-scrim); background: rgb(0 0 0 / .28); animation: nt-side-fade .22s; }
+  .app.nt-side-closing > .nt-side-scrim { animation: nt-side-fade .22s reverse forwards; pointer-events: none; }
+  .nt-source > .titlebar { display: flex; height: 60px; min-height: 0; padding: 8px 8px 0 18px; gap: 8px; border: 0; background: transparent; }
+  .app .nt-source-row { height: 44px; padding: 0 10px; font-size: 15px; }
+  .app .nt-source-row.mono { font-size: 13px; }
+  .nt-source-title { padding-inline: 10px; }
+  .nt-source .ui-function-list::before { padding-left: 20px; }
+  .app .nt-source .ui-function-list-toggle { display: none; } /* the drawer always shows the functions */
+  .nt-source-functions { flex-basis: 260px; }
+  .app .nt-source-edit { min-height: 44px; font-size: 13px; }
+}
+@media (max-width: 999.98px) and (max-height: 499.98px) {
+  .nt-source > .titlebar { height: 48px; padding-top: 2px; }
+  /* A phone on its side: the places are one row of icons, and the functions
+     are worth more than the sections above them. */
+  .nt-source-functions { flex-basis: 200px; }
+  .app .nt-source .ui-bottom-nav { display: grid; grid-template: auto / repeat(auto-fit, minmax(44px, 1fr)); padding: 0 8px; }
+}
+@keyframes nt-side-in { from { transform: translateX(-100%); } }
+@keyframes nt-side-out { to { transform: translateX(-100%); } }
+@keyframes nt-side-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .app > .nt-source.nt-source, .app > .nt-side-scrim.nt-side-scrim { animation: none; }
+  /* REG-SOURCE-LIST-MOTION (tests/ui/source-list.browser.mjs): reduced
+     motion skips nt-side-moving. Even the base 0.001ms duration lets
+     WebKit keep the old 216px grid column until the next frame. */
+  .product-ui-ready .app, .product-ui-ready .addrbar .addr-modes, .nt-source .ui-function-list-toggle .ui-icon { transition: none; }
+}
+
+/* ── the on-screen keyboard ────────────────────────────────────────────────
+   REG-KEYBOARD-BLANK (tests/ui/keyboard-blank.browser.mjs): with the keyboard
+   up, the window used to become as high as the visible part. Safari shows what
+   is below it while the keyboard slides, behind its rounded corners and when
+   the page is panned, and that was the empty page: a white area over the
+   bottom half when 「関数を絞り込む」 had the focus.
+
+   The window now always has the full height. --ui-covered is the part of it
+   that cannot be seen; what must stay reachable ends above it, everything else
+   simply goes on behind the keyboard. */
+html.product-ui-ready, html.product-ui-ready body { background: var(--nt-window); }
+:root { --ui-layout-height: 100vh; --ui-covered: max(0px, calc(var(--ui-layout-height) - var(--ui-visual-height, var(--ui-layout-height)))); }
+@supports (height: 100dvh) {
+  :root { --ui-layout-height: 100dvh; }
+}
+.product-ui-ready .app { height: 100vh; height: var(--ui-layout-height); min-height: 0; }
+.product-ui-ready.ui-keyboard-open .app { position: relative; top: var(--ui-visual-top, 0px); }
+
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  /* The window is one column here: all of it stands above the keyboard, and
+     its background is drawn below. */
+  .product-ui-ready .app { border-bottom: var(--ui-covered) solid transparent; }
+  .product-ui-ready.ui-keyboard-open .app > .nt-source {
+    /* fixed: Safari does not pan it along with the window */
+    padding-top: calc(var(--ui-visual-top, 0px) + var(--ui-safe-top, 0px));
+    padding-bottom: max(0px, calc(var(--ui-covered) - var(--ui-visual-top, 0px)));
+  }
+}
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  /* Typing in the column or the toolbar changes nothing beside it: heights
+     taken from the visible part are taken from the whole window instead. */
+  .product-ui-ready .app { --ui-visual-height: var(--ui-layout-height); }
+  .product-ui-ready .app .ui-command-center { --ui-visual-height: calc(var(--ui-layout-height) - var(--ui-covered)); }
+  .product-ui-ready.ui-keyboard-open .app > .nt-source { padding-bottom: var(--ui-covered); }
+  /* Typing in the content: that part ends above the keyboard. */
+  .product-ui-ready.ui-keyboard-open .app:has(> .ui-route-host :focus) { --ui-visual-height: calc(var(--ui-layout-height) - var(--ui-covered)); }
+  .product-ui-ready.ui-keyboard-open .app > .ui-route-host:has(:focus) { box-sizing: border-box; padding-bottom: 0; border-bottom: var(--ui-covered) solid transparent; }
+}
+/* While the filter has the keyboard its results are what matters: the places
+   give way first, down to one row, and the other sections step aside. */
+.ui-keyboard-open .nt-source-body:has(.ui-function-filter:focus) { overflow: hidden; }
+.app .nt-source-body:has(.ui-function-filter:focus) > .ui-bottom-nav { overflow-y: auto; }
+.ui-keyboard-open .app .nt-source-body:has(.ui-function-filter:focus) > .ui-bottom-nav { flex: 0 100 auto; min-height: 48px; }
+.ui-keyboard-open .app .nt-source-body > .ui-bottom-nav > :is(.ui-nav-item, .ai-launcher) { flex-shrink: 0; }
+.ui-keyboard-open .nt-source-body:has(.ui-function-filter:focus) > .nt-source-functions { flex: 1 1 320px; }
+.ui-keyboard-open .nt-source-body:has(.ui-function-filter:focus) > .nt-source-section,
+.ui-keyboard-open .nt-source:has(.ui-function-filter:focus) > .nt-source-foot { display: none; }
+
+@media (max-width: 999.98px) and (max-height: 499.98px) {
+  /* 200px are left on a phone on its side: the filter and what it finds. The
+     file name gives way only when the space is really gone, so nothing moves
+     under the finger otherwise (REG-SOURCE-LIST-KEYBOARD). */
+  .ui-keyboard-open .nt-source:has(.ui-function-filter:focus) > .titlebar { flex: 0 1 48px; height: auto; padding-block: 0; overflow: hidden; }
+  .ui-keyboard-open .nt-source:has(.ui-function-filter:focus) > .nt-source-body { flex: 1 0 min(100%, 230px); }
+  .ui-keyboard-open .nt-source .ui-function-list:has(.ui-function-filter:focus)::before,
+  .ui-keyboard-open .app .nt-source .ui-function-list:has(.ui-function-filter:focus) > .ui-function-list-foot { display: none; }
+}
+
+/* ── editing the source list (js/ui/source-list-editor.js) ───────────────── */
+.nt-edit-title { margin: 18px 12px 6px; color: var(--nt-label-2); font: 600 12px/18px var(--ui-sans); }
+.nt-side-editor .sheet-body > .nt-edit-title:first-child { margin-top: 6px; }
+.nt-edit-list { margin: 0; padding: 0; list-style: none; border-radius: 10px; background: var(--nt-cell, var(--nt-window)); overflow: clip; }
+.nt-edit-list > li { position: relative; display: flex; align-items: center; min-height: 48px; background: var(--nt-cell, var(--nt-window)); }
+.nt-edit-list > li + li::before { content: ""; position: absolute; top: 0; left: 44px; right: 0; height: 1px; background: var(--nt-hair); }
+.nt-edit-list > li:not(:has(.nt-edit-label > svg)) + li::before { left: 12px; }
+.nt-edit-list > li:not(:has(.nt-edit-handle)) .nt-edit-label { padding-right: 60px; }
+.nt-edit-label { flex: 1; min-width: 0; min-height: 48px; display: flex; align-items: center; gap: 12px; padding: 6px 12px; cursor: default; }
+.nt-edit-label > svg { flex: none; color: var(--nt-tint); }
+.nt-edit-words { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 15px; line-height: 1.35; }
+.nt-edit-words > small { color: var(--nt-label-2); font-size: 12px; }
+.app .nt-switch, .sheet .nt-switch { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 42px; height: 26px; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 13px; background: var(--nt-fill-2); box-shadow: inset 0 0 0 1px var(--nt-hair); transition: background-color .18s; }
+.nt-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / .25); transition: transform .18s cubic-bezier(.2, .8, .2, 1); }
+.sheet .nt-switch:checked { background: var(--nt-tint); box-shadow: none; }
+.nt-switch:checked::after { transform: translateX(16px); }
+.nt-switch:focus-visible { outline: 2px solid var(--nt-tint); outline-offset: 2px; }
+.nt-edit-handle { flex: none; display: grid; place-content: center; gap: 3px; width: 48px; height: 48px; margin: 0; padding: 0; border: 0; border-radius: 8px; background: transparent; touch-action: none; cursor: grab; }
+.nt-edit-handle > span { width: 16px; height: 1.5px; border-radius: 1px; background: var(--nt-label-3); }
+.nt-edit-handle:is(:hover, :focus-visible) > span { background: var(--nt-label); }
+.nt-edit-handle:focus-visible { outline: 2px solid var(--nt-tint); outline-offset: -4px; }
+.nt-edit-list.is-moving > li { transition: transform .18s cubic-bezier(.2, .8, .2, 1); }
+.nt-edit-list.is-moving > li.is-held { z-index: var(--ui-z-raised); transition: none; border-radius: 8px; background: var(--nt-control); box-shadow: 0 2px 10px rgb(0 0 0 / .18); }
+.nt-edit-reset { margin-top: 20px; }
+.nt-edit-said { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+.nt-edit-warning { margin: 4px 12px 0; color: var(--ui-warning); font-size: 13px; line-height: 1.6; }
+@media (prefers-reduced-motion: reduce) { .nt-edit-list.is-moving > li, .nt-switch, .nt-switch::after { transition: none; } }
+
+/* ── toolbar ──────────────────────────────────────────────────────────────── */
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .ui-product-chrome .nt-side-toggle { order: -3; flex: none; display: grid; place-items: center; min-width: 30px; width: 30px; min-height: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label); }
+}
+@media (min-width: 1000px) and (any-pointer: coarse), (min-width: 744px) and (min-height: 500px) and (any-pointer: coarse) {
+  /* 44px to the finger, 34px to the eye (REG-TOUCH-PLATE, css/touch.css). */
+  .app .ui-product-chrome :is(.nt-side-toggle, .ui-chrome-back, .ui-chrome-forward, .ui-chrome-undo, .ui-chrome-redo, .ui-more-button, .ai-launcher.is-docked) { width: 44px; height: 44px; border: 0 solid transparent; border-block-width: 5px; border-radius: 8px / 13px; background-clip: padding-box !important; }
+  .app #btn-explain { height: 44px; border: 0 solid transparent; border-block-width: 5px; border-radius: 8px / 13px; background-clip: padding-box !important; }
+  .app .ui-product-chrome .ui-command-center { height: 44px; border: 0 solid transparent; border-block-width: 5px; border-radius: 8px / 13px; background-clip: padding-box !important; }
+  .app .ui-product-chrome .ui-command-center .ui-global-command { height: 44px; margin-block: -5px; font-size: 16px; }
+}
+
+/* ── where in the file ────────────────────────────────────────────────────
+   Drawn like the track of a scroll bar and no louder than one. It can be
+   switched off in 「サイドバーを編集」. */
+.app > .ui-file-map.ui-file-map:not([hidden]) { box-sizing: border-box; height: 8px; padding: 2px 14px; border: 0; background: transparent; cursor: default; }
+/* REG-FILE-MAP-NARROW (tests/ui/analysis-navigation.mjs): the script draws in
+   the box the canvas has. Without a size of its own that was the last drawing:
+   from 1440 to 375px it stayed 1168px wide and the page scrolled sideways. */
+.ui-file-map > canvas { display: block; width: 100%; height: 100%; border-radius: 2px; }
+.nt-map-off .app > .ui-file-map.ui-file-map { display: none; }
+
+/* ── menus ────────────────────────────────────────────────────────────────── */
+/* What cannot be used now looks so: native.css paints every row in the full
+   text colour, and 「元に戻す」 with nothing to undo read as usable. */
+.menu button:is(:disabled, .is-disabled), .menu button:is(:disabled, .is-disabled) svg { color: var(--nt-label-3); }
+/* Rows without a picture start where the words of the others do. */
+.menu:has(> button > svg) > button:not(:has(> svg, > .menu-check)) { padding-left: 35px; }
+@media (pointer: coarse) { .menu:has(> button > svg) > button:not(:has(> svg, > .menu-check)) { padding-left: 38px; } }

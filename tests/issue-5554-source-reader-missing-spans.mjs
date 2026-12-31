@@ -192,3 +192,92 @@ test('#5554 byte-level read tracking still charges real fetches', async () => {
   assert.equal(image.metadata.sourceReads.requests, reads,
     'read accounting covers every real fetch');
 });
+
+for (const [length, maxReads] of [[16n, 4096], [8n, 2]]) test('REG-T3-HINT-PREFIX: a transient failure at 22 still fills [20,26) before the second pass with ' + maxReads + ' reads', async () => {
+  const bytes = Uint8Array.from({ length:64 }, (_, i) => i);
+  for (const prefetch of [false, true]) {
+    let failed = false;
+    const source = { size:64n, maxReadLength:4, async readExactly(offset,n) {
+      if (offset === 22n && !failed) {
+        failed = true;
+        throw new Error('transient read at 22');
+      }
+      return bytes.slice(Number(offset), Number(offset)+n);
+    } };
+    const image = await parseSourceRanges(source, sparse => {
+      sparse.prefetchRange?.(18n,length);
+      return { data:sparse.subarray(20n,26n), metadata:{}, attachSource() {} };
+    }, {}, { pageSize:4, maxParserPasses:2, maxReads, prefetch });
+    assert.deepEqual(image.data, bytes.slice(20,26));
+    assert.equal(image.metadata.sourceReads.parserPasses, 2);
+  }
+});
+
+test('REG-T3-HINT-ALLOWANCE: a covering hint leaves a read for the next required range', async () => {
+  const reads = [];
+  const source = { size:64n, maxReadLength:4, async readExactly(offset,n) {
+    reads.push(offset);
+    return new Uint8Array(n).fill(Number(offset));
+  } };
+  const image = await parseSourceRanges(source, sparse => {
+    sparse.prefetchRange?.(18n,16n);
+    sparse.subarray(20n,26n);
+    return { data:sparse.subarray(48n,52n), metadata:{}, attachSource() {} };
+  }, {}, { pageSize:4, maxReads:4, maxParserPasses:3 });
+  assert.deepEqual(image.data, new Uint8Array(4).fill(48));
+  assert.deepEqual(reads, [18n,22n,48n]);
+});
+
+test('REG-T3-READ-RESERVE: three reads must cover [20,26) and [48,52) even if a hint at 22 fails', async () => {
+  const bytes = Uint8Array.from({ length:64 }, (_, i) => i);
+  const reads = [];
+  const source = { size:64n, maxReadLength:4, async readExactly(offset,n) {
+    reads.push(offset);
+    if (offset === 22n && reads.filter(off => off === 22n).length === 1) throw new Error('transient');
+    return bytes.slice(Number(offset), Number(offset)+n);
+  } };
+  const image = await parseSourceRanges(source, sparse => {
+    sparse.prefetchRange?.(18n,16n);
+    return { first:sparse.subarray(20n,26n), next:sparse.subarray(48n,52n), metadata:{}, attachSource() {} };
+  }, {}, { pageSize:4, maxReads:3, maxParserPasses:3 });
+  assert.deepEqual(image.first, bytes.slice(20,26));
+  assert.deepEqual(image.next, bytes.slice(48,52));
+  assert.deepEqual(reads, [20n,24n,48n]);
+});
+
+test('REG-T3-ALIGNED-HINT: an aligned 8-byte hint cannot displace the required read at 56', async () => {
+  const bytes = Uint8Array.from({ length:64 }, (_,i) => i);
+  for (const prefetch of [false,true]) {
+    const reads = [];
+    const source = { size:64n, maxReadLength:8, async readExactly(offset,n) {
+      reads.push([Number(offset),n]);
+      if (offset === 20n && n === 8) throw new Error('unsupported wide read');
+      return bytes.slice(Number(offset),Number(offset)+n);
+    } };
+    const image = await parseSourceRanges(source, sparse => {
+      sparse.prefetchRange?.(20n,8n);
+      const data = [20n,48n,56n].map(off => sparse.subarray(off,off+4n));
+      return { data, metadata:{}, attachSource() {} };
+    }, {}, { pageSize:4, maxPageSize:8, maxReads:3, maxParserPasses:4, prefetch });
+    assert.deepEqual(image.data, [20,48,56].map(off => bytes.slice(off,off+4)));
+    assert.deepEqual(reads, [[20,4],[48,4],[56,4]]);
+  }
+});
+
+test('REG-T3-BATCH-RESERVE: a widened batch cannot spend the reads reserved for 48 and 56', async () => {
+  for (const start of [18n,20n]) {
+    const reads = [];
+    const source = { size:64n, maxReadLength:8, async readExactly(offset,n) {
+      reads.push([Number(offset),n]);
+      if (n === 8) throw new Error('unsupported batch');
+      return new Uint8Array(n).fill(Number(offset));
+    } };
+    const image = await parseSourceRanges(source, sparse => {
+      sparse.prefetchRange?.(start,8n,2,1);
+      const data = [20n,48n,56n].map(off => sparse.subarray(off,off+4n)[0]);
+      return { data, metadata:{}, attachSource() {} };
+    }, {}, { pageSize:4, maxPageSize:8, maxReads:3, maxParserPasses:4 });
+    assert.deepEqual(image.data, [20,48,56]);
+    assert.deepEqual(reads, [[20,4],[48,4],[56,4]]);
+  }
+});

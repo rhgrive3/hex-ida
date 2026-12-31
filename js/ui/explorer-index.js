@@ -2,7 +2,9 @@ import { getCanonicalCounts } from './canonical-counts.js';
 import { discoveryIncompleteReason } from '../symbols.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
+import { isGlobalDataSection } from '../linkage.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { nextTurn } from '../core/steps.js';
 import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
@@ -180,6 +182,23 @@ async function hasOutOfOrderLabel(addrs, from, signal) {
 // REG-EXPLORER-SIZE (tests/ui/explorer-query-regressions.mjs): bainary-test
 // has starts but no recorded ends. The gap is a UI hint only. Never supply
 // it to function ownership, or infer it from the filtered or sorted page.
+// #10273 (explorer-query-regressions): a data section can share an
+// executable segment. Its symbols stay searchable but cannot win a size rank.
+function dataSectionAt(app) {
+  const ranges = [];
+  for (const r of app?.store?.get?.('regions') || []) {
+    if (!isMappedRegion(r)) continue;
+    const section = r.section ?? r.name;
+    if (!isGlobalDataSection(section) && !/(?:^|,)__(?:cstring|got|objc_(?:classrefs|selrefs|superrefs))$/.test(section)
+        && !(r.exec === false && r.section)) continue;
+    const start = toBigAddr(r.vmAddr), size = toBigAddr(r.declaredSize ?? r.size);
+    if (start != null && size > 0n) ranges.push({ start, end:start + size });
+  }
+  if (!ranges.length) return null;
+  ranges.sort((a,b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+  return regionEndLookup(ranges);
+}
+
 function sizeRegions(app) {
   const raw = app?.store?.get?.('regions');
   const stored = Array.isArray(raw) && raw.length > 0;
@@ -542,6 +561,7 @@ export async function queryFunctionsFast(
   const normExclude = normalizeAddrSet(excludeSet);
   // REG-FILTER-LIBRARY-MATCHES (ux-search-xref-explorer-reliability):
   // a library match still contributes to the hidden count, never to a page.
+  const dataEnd = sort === 'size' || sort === 'size-asc' || sort === 'priority' ? dataSectionAt(app) : null;
   const excluded = normExclude || excludeMatch
     ? addr => normExclude?.has(addr) || excludeMatch?.(addr)
     : null;
@@ -570,6 +590,7 @@ export async function queryFunctionsFast(
       const hexLower = addr.toString(16);
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
+      if (dataEnd?.(addr) != null) continue;
       if (excluded?.(addr)) { excludedCount++; continue; }
       matched.push({ ...row, addr, name, nameLower, hexLower, sortSizeNum: sortSizeOf(row), rank });
     }
@@ -602,7 +623,7 @@ export async function queryFunctionsFast(
     ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
   let matched;
   let excludedCount = 0;
-  if (!q && !normFilter && !excluded) {
+  if (!q && !normFilter && !excluded && !dataEnd) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
     matched = [];
@@ -623,6 +644,7 @@ export async function queryFunctionsFast(
         }
         if (rank < 0) continue;
       }
+      if (dataEnd?.(entry.addr) != null) continue;
       if (excluded?.(entry.addr)) { excludedCount++; continue; }
       matched.push(q ? { ...entry, rank, byInferred } : entry);
     }
@@ -643,43 +665,59 @@ export async function queryFunctionsFast(
   };
 }
 
-function stringIndexState(rows) {
+// REG-EXPLORER-STRING-CACHE (tests/ui/explorer-query-regressions.mjs):
+// keep the two strings per position, not a record retaining each source row.
+// Preserve the existing conservative estimate including per-entry overhead.
+function stringIndexState(rows, create) {
   let state = stringCache.get(rows);
-  if (!state) { state = { records:[], normalized:0, heapBytes:0 }; stringCache.set(rows, state); }
+  if (state && state.lower.length > rows.length) {
+    // Count the shorter side so dropping one row or clearing a large list
+    // does not require copying or rescanning the full cache.
+    const n = rows.length;
+    if (n < state.lower.length / 2) {
+      state.heapBytes = 0;
+      for (let i = 0; i < n; i++) state.heapBytes += state.lower[i].length * 2 + 64;
+    } else {
+      for (let i = n; i < state.lower.length; i++) state.heapBytes -= state.lower[i].length * 2 + 64;
+    }
+    state.lower.length = state.raw.length = n;
+    state.trims++;
+  } else if (!state && create) {
+    state = { raw: [], lower: [], heapBytes: 0, revision: 0, trims: 0 };
+    stringCache.set(rows, state);
+  }
   return state;
 }
-async function normalizedStringRecord(rows, state, index, signal) {
-  if (index < state.normalized) {
-    const cached = state.records[index];
-    const row = rows[index];
-    const rawTextRef = row?.text;
-    if (cached && cached.row === row && cached.rawTextRef === rawTextRef) return cached;
-    const lower = String(rawTextRef || '').toLowerCase();
-    const priorBytes = cached ? (cached.lower.length * 2) + 64 : 0;
-    state.records[index] = { row, rawTextRef, lower };
-    state.heapBytes += (lower.length * 2) + 64 - priorBytes;
-    return state.records[index];
-  }
-  for (let i = state.normalized; i <= index; i++) {
-    if (i < state.normalized) { i = state.normalized - 1; continue; }
-    if (signal?.aborted) throw abortError();
-    if ((i & (YIELD_EVERY - 1)) === 0) {
-      await yieldControl(signal);
-      if (i < state.normalized) { i = state.normalized - 1; continue; }
-    }
-    if (signal?.aborted) throw abortError();
-    const rawTextRef = rows[i]?.text;
-    const text = String(rawTextRef || '');
-    const lower = text.toLowerCase();
-    state.records[i] = { row:rows[i], rawTextRef, lower };
-    state.heapBytes += (lower.length * 2) + 64;
-    state.normalized = i + 1;
-  }
-  return state.records[index];
+
+function sameStringText(raw, row, text) {
+  // Lazy text objects can be shared between rows. Recheck their identity
+  // together with the row, as in the original cache.
+  return typeof text === 'string' ? raw === text : typeof raw === 'object' && raw.row === row && raw.text === text;
 }
+
+function stringTextDescriptor(row) {
+  for (let owner = row; owner != null; owner = Object.getPrototypeOf(owner)) {
+    const label = Object.getOwnPropertyDescriptor(owner, 'text');
+    if (label) return label;
+  }
+  return undefined;
+}
+
+function normalizedString(row, state, index, text) {
+  if (sameStringText(state.raw[index], row, text)) return state.lower[index];
+  const lower = String(text || '').toLowerCase();
+  const old = state.lower[index];
+  // A concurrent search can refresh the shared cache before we publish.
+  if (old !== undefined && old !== lower) state.revision++;
+  state.heapBytes += old === undefined ? lower.length * 2 + 64 : (lower.length - old.length) * 2;
+  state.raw[index] = typeof text === 'string' ? text : { row, text };
+  state.lower[index] = lower;
+  return lower;
+}
+
 export function stringQueryIndexStats(rows) {
   const state = stringCache.get(rows || []);
-  return { normalizedRows:state?.normalized || 0, estimatedHeapBytes:state?.heapBytes || 0 };
+  return { normalizedRows:state?.lower.length || 0, estimatedHeapBytes:state?.heapBytes || 0 };
 }
 export async function queryStrings(rows, query, options = {}) {
   const { signal, offset, limit } = options || {};
@@ -691,6 +729,7 @@ export async function queryStrings(rows, query, options = {}) {
   const safeOffset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
   const safeLimit = Number.isFinite(rawLimit) ? Math.max(0, Math.trunc(rawLimit)) : 200;
   const q = String(query || '').trim().toLowerCase();
+  const state = stringIndexState(sourceRows, !!q);
   if (!q) {
     if (!hasPaging) return sourceRows;
     const out = safeLimit > 0 ? sourceRows.slice(safeOffset, safeOffset + safeLimit) : [];
@@ -703,18 +742,62 @@ export async function queryStrings(rows, query, options = {}) {
     }
     return out;
   }
-  const state = stringIndexState(sourceRows);
   const out = [];
   let matched = 0;
   let scanned = 0;
-  for (let i = 0; i < sourceRows.length && out.length < safeLimit; i++) {
+  let replayThrough = 0;
+  let revision = state.revision;
+  let trims = state.trims;
+  while (safeLimit > 0) {
+    // Let aborts and continueStrings promise chains settle before publishing.
+    // Even the last lazy label can queue an append across several microtasks.
+    if (scanned >= sourceRows.length || out.length >= safeLimit) await nextTurn();
+    else if (scanned >= state.lower.length) await yieldControl(signal);
+    else await Promise.resolve();
     if (signal?.aborted) throw abortError();
-    const record = await normalizedStringRecord(sourceRows, state, i, signal);
-    scanned = i + 1;
-    if (!record.lower.includes(q)) continue;
-    if (matched++ < safeOffset) continue;
-    out.push(record.row);
+    if (state.lower.length > sourceRows.length) stringIndexState(sourceRows, false);
+    if (trims === state.trims && (scanned >= sourceRows.length || out.length >= safeLimit)) {
+      // PR #10291 (explorer-query-regressions.mjs): a hit can become a
+      // miss while we yield. Inspect data properties without invoking lazy
+      // getters twice: a getter can itself queue another append.
+      for (let i = 0; i < scanned; i++) {
+        if (i && !(i & (YIELD_EVERY - 1))) {
+          // Allow input and painting during long validation passes.
+          await nextTurn();
+          if (signal?.aborted) throw abortError();
+          if (state.lower.length > sourceRows.length) stringIndexState(sourceRows, false);
+          if (trims !== state.trims) break;
+        }
+        const row = sourceRows[i];
+        const label = stringTextDescriptor(row);
+        if (label?.get) continue;
+        const text = label?.value;
+        if (!sameStringText(state.raw[i], row, text)) normalizedString(row, state, i, text);
+      }
+      if (trims === state.trims && revision === state.revision && (scanned >= sourceRows.length || out.length >= safeLimit)) break;
+    }
+    if (trims !== state.trims) {
+      // A shorter list may also have changed its surviving lazy labels.
+      // Restart from the source, even if another query observed the trim.
+      trims = state.trims;
+      replayThrough = out.length = matched = scanned = 0;
+    } else if (revision !== state.revision) {
+      // Replay cached labels in the same bounded batches after an edit.
+      replayThrough = Math.min(Math.max(scanned, replayThrough), state.lower.length);
+      out.length = matched = scanned = 0;
+    }
+    const end = Math.min(sourceRows.length, scanned + YIELD_EVERY);
+    for (; scanned < end && out.length < safeLimit; scanned++) {
+      if (signal?.aborted) throw abortError();
+      const row = sourceRows[scanned];
+      const lower = scanned < replayThrough ? state.lower[scanned] : normalizedString(row, state, scanned, row?.text);
+      if (lower.includes(q) && matched++ >= safeOffset) out.push(scanned);
+    }
+    revision = state.revision;
   }
+  if (signal?.aborted) throw abortError();
+  // A replacement can have identical text but different metadata.
+  for (let i = 0; i < out.length; i++) out[i] = sourceRows[out[i]];
   const hasMore = safeLimit > 0 && scanned < sourceRows.length;
   Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
     total:safeLimit === 0 || hasMore || sourceRows.complete === false ? null : matched,
@@ -722,6 +805,6 @@ export async function queryStrings(rows, query, options = {}) {
   for (const key of ['complete','truncated','truncationReason','scannedBytes','scannedRegions','totalRegions','unscannedRegions']) {
     if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
   }
-  out.queryIndexStats = { normalizedRows:state.normalized, estimatedHeapBytes:state.heapBytes };
+  out.queryIndexStats = { normalizedRows:state.lower.length, estimatedHeapBytes:state.heapBytes };
   return out;
 }

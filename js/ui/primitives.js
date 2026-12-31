@@ -150,6 +150,14 @@ const REASONS = {
     'この関数は、疑似Cに正しく直せない命令や値の受け渡しを含むため、表示を止めました。アセンブリで確認できます。',
     'This function has an instruction or a value transfer that could not be turned into correct pseudo-C. You can read it in Assembly.',
   ],
+  'arm64-display-data': [
+    'この範囲の先頭は命令として読めません。関数ではなく、コード領域に置かれた定数表などのデータの可能性が高いです。アセンブリで中身を確認してください。',
+    'This range does not start with an instruction. It is probably data in the code section, such as a table of constants, and not a function. Check its contents in Assembly.',
+  ],
+  'arm64-display-limit': [
+    'この関数は大きすぎて、解析エンジンが使えるメモリ（80 MB）に収まりません。アセンブリかフローで、読みたい部分を選んで確認してください。',
+    'This function is too large for the memory that the analysis engine may use (80 MB). Read the part you need in Assembly or Flow.',
+  ],
   'arm64-engine-failed': [
     '解析エンジンを実行できず、疑似Cを作れませんでした。もう一度開くか、ページを再読み込みしてください。',
     'The analysis engine could not run, so there is no pseudo-C. Open the function again or reload the page.',
@@ -366,6 +374,165 @@ export function uiButton(label, { cls = '', ariaLabel, pressed, onClick, icon = 
   if (pressed != null) node.setAttribute('aria-pressed', String(!!pressed));
   if (onClick) node.addEventListener('click', onClick);
   return node;
+}
+
+let noteCount = 0;
+const openNotes = [];
+
+/**
+ * A note the reader can ask for: how a number was counted, what a view cannot
+ * prove. The words stay out of the page until the button is pressed, and are
+ * read out as the button's description. Something that changes what the reader
+ * should do next does not belong here: say it where the action is.
+ *
+ * @param {string | string[]} words one string for each paragraph
+ * @param {{ label?: string, warning?: boolean }} [options]
+ */
+export function noteButton(words, { label = isJa() ? '補足' : 'About this', warning = false } = {}) {
+  const wrap = h('span', 'ui-note');
+  const button = h('button', warning ? 'ui-note-button is-warning' : 'ui-note-button');
+  button.type = 'button';
+  button.append(lineIcon('info', { size: 17 }) || '');
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-expanded', 'false');
+  const note = h('div', 'ui-note-popover');
+  note.id = `ui-note-${++noteCount}`;
+  note.append(...[words].flat().filter(Boolean).map(text => h('p', null, text)));
+  button.setAttribute('aria-controls', note.id);
+  // #10283: UNKNOWN prepends its evidence and score even when a base paragraph
+  // exists. Keep IDs stable when a region gains a control and drops out of the
+  // description (design-refresh.browser.mjs, issue-bainary-L5-evidence-tab.test.mjs).
+  let nextTextId = 0;
+  const controls = 'button, input, select, textarea, a[href], area[href], summary, [role], [tabindex], [contenteditable], [controls], iframe';
+  const describe = () => {
+    const text = [...note.children].filter(child =>
+      (['P', 'UL', 'OL'].includes(child.tagName) ||
+        (child.tagName === 'DIV' && child.classList?.contains('ui-role-reasons'))) &&
+      !child.matches?.(controls) && !child.querySelector(controls));
+    for (const child of text) if (!child.id) child.id = `${note.id}-text-${nextTextId++}`;
+    if (text.length) button.setAttribute('aria-describedby', text.map(p => p.id).join(' '));
+    else button.removeAttribute?.('aria-describedby');
+  };
+  describe();
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(describe).observe(note, {
+      childList: true, subtree: true,
+      attributeFilter: ['class', 'href', 'role', 'tabindex', 'contenteditable', 'controls'],
+    });
+  } else {
+    // Callers finish assembling the disclosure immediately after noteButton returns.
+    queueMicrotask(describe);
+  }
+  const layer = typeof note.showPopover === 'function';
+  if (layer) note.setAttribute('popover', 'auto'); else note.hidden = true;
+  const isOpen = () => layer ? note.matches(':popover-open') : !note.hidden;
+  // REG-UI-NOTE: keep the whole note in the visible viewport, even if scroll,
+  // the keyboard or resizing changes it after the popover has been opened.
+  const place = () => {
+    const vv = window.visualViewport;
+    const x = vv?.offsetLeft ?? 0, y = vv?.offsetTop ?? 0;
+    const width = vv?.width ?? innerWidth, height = vv?.height ?? innerHeight;
+    const margin = 12;
+    note.style.boxSizing = 'border-box';
+    note.style.maxWidth = `min(340px, ${Math.max(1, width - 2 * margin)}px)`;
+    note.style.maxHeight = `${Math.max(1, height - 2 * margin)}px`;
+    note.style.overflowY = 'auto';
+    const at = button.getBoundingClientRect();
+    const box = note.getBoundingClientRect();
+    const left = Math.max(x + margin, Math.min(at.left + at.width / 2 - box.width / 2, x + width - box.width - margin));
+    const below = at.bottom + 4;
+    const preferred = below + box.height > y + height - margin ? at.top - box.height - 4 : below;
+    const top = Math.max(y + margin, Math.min(preferred, y + height - box.height - margin));
+    note.style.left = `${Math.round(left)}px`;
+    note.style.top = `${Math.round(top)}px`;
+  };
+  const owner = { isOpen: () => wrap.isConnected && isOpen() };
+  let listening = null, frame = 0, resizeObserver = null, detachObserver = null;
+  const stopListening = () => {
+    listening?.abort();
+    listening = null;
+    const index = openNotes.indexOf(owner);
+    if (index !== -1) openNotes.splice(index, 1);
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    detachObserver?.disconnect();
+    detachObserver = null;
+  };
+  const schedulePlace = () => {
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (wrap.isConnected && isOpen()) place();
+      else stopListening();
+    });
+  };
+  const sync = () => {
+    const open = isOpen();
+    button.setAttribute('aria-expanded', String(open));
+    if (!open) { stopListening(); return; }
+    place();
+    if (listening || !wrap.isConnected) return;
+    openNotes.push(owner);
+    listening = new AbortController();
+    const { signal } = listening;
+    window.addEventListener('resize', schedulePlace, { signal });
+    document.addEventListener('scroll', schedulePlace, { capture: true, signal });
+    window.visualViewport?.addEventListener('resize', schedulePlace, { signal });
+    window.visualViewport?.addEventListener('scroll', schedulePlace, { signal });
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(schedulePlace);
+      resizeObserver.observe(note);
+      resizeObserver.observe(button);
+    }
+    if (typeof MutationObserver === 'function') {
+      detachObserver = new MutationObserver(() => {
+        if (!wrap.isConnected) stopListening();
+      });
+      detachObserver.observe(document, { childList: true, subtree: true });
+    }
+    // Product keyboard shortcuts listen on document in capture phase. A
+    // note above a sheet must consume Escape before closing that sheet.
+    window.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      let top = openNotes.length - 1;
+      while (top >= 0 && !openNotes[top].isOpen()) top--;
+      if (openNotes[top] !== owner) return;
+      const focusInside = wrap.contains(document.activeElement);
+      if (layer) note.hidePopover(); else note.hidden = true;
+      sync();
+      if (focusInside) button.focus();
+      event.preventDefault();
+      event.stopPropagation();
+    }, { capture: true, signal });
+    if (!layer) {
+      document.addEventListener('click', event => {
+        if (!event.composedPath().includes(wrap)) { note.hidden = true; sync(); }
+      }, { capture: true, signal });
+    }
+  };
+  note.addEventListener('toggle', sync);
+  // The button must not close the note on pointerdown and open it again on click.
+  // A cancelled pointer must not swallow a later keyboard click.
+  let wasOpen = false;
+  button.addEventListener('pointerdown', () => { wasOpen = isOpen(); });
+  button.addEventListener('pointercancel', () => { wasOpen = false; });
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const closeFromPointer = event.detail > 0 && wasOpen;
+    wasOpen = false;
+    if (!layer) {
+      note.hidden = !note.hidden;
+    } else if (closeFromPointer) {
+      if (isOpen()) note.hidePopover();
+    } else {
+      note.togglePopover();
+    }
+    sync();
+  });
+  wrap.append(button, note);
+  return wrap;
 }
 
 export function screen(title, { subtitle, actions, id } = {}) {
@@ -763,7 +930,10 @@ export class VirtualList {
     this.root.scrollTop = next.maxVirtualRow > 0 ? (clampedRow / next.maxVirtualRow) * next.maxScroll : 0;
   }
 
-  setItems(items) {
+  /** `at` puts one row at an offset in the view instead of starting at the
+   * top, so the rows are built once.
+   * @param {any} items @param {{ index: number, offset: number } | null} [at] */
+  setItems(items, at = null) {
     this.items = Array.isArray(items) || validLazySource(items) ? items : [];
     const totalHeight = sourceLength(this.items) * this.rowHeight;
     const spacerHeight = Number.isFinite(totalHeight) ? Math.min(totalHeight, MAX_SPACER_HEIGHT) : MAX_SPACER_HEIGHT;
@@ -777,7 +947,8 @@ export class VirtualList {
     this._lastTranslateY = null;
     this._renderedAnchorRow = null;
     this._renderedAtBottom = false;
-    this.render(true);
+    if (at && at.index >= 0 && at.index < sourceLength(this.items)) this.placeRow(at.index, at.offset);
+    else this.render(true);
   }
 
   render(reset = false) {
@@ -801,6 +972,7 @@ export class VirtualList {
     const maxScroll = Math.max(0, spacerHeight - height);
     const rawScrollTop = Number(this.root.scrollTop);
     const scrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(maxScroll, rawScrollTop)) : 0;
+    this.renderedTop = scrollTop; // reading it back after the rows changed would force a layout
     let first;
     let translateY;
     let offsetInRow = 0;

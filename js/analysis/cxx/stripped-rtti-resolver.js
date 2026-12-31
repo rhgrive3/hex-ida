@@ -2325,6 +2325,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
     const rawEntryCount = planned ? 0 : (toSafeNonNegInt(v.entryCount) ?? 0);
     if (planned ? planned.truncated : rawEntryCount > maxSlotsPerVtable) truncated = true;
     const minSlotCount = planned ? planned.minimum : Math.min(rawEntryCount,maxSlotsPerVtable);
+    const slotCap = !planned && v.exactEntryCount === true ? minSlotCount : maxSlotsPerVtable;
 
     if (vtableVa != null && minSlotCount > 0) {
       const vtableVaNum = canUseFastChained64 ? Number(vtableVa) : -1;
@@ -2360,7 +2361,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
           vtableVaNum,
           vtId,
           minSlotCount,
-          maxSlotsPerVtable,
+          slotCap,
           textLoOffNum,
           textHiOffNum,
           knownVtableHeadersNum,
@@ -2380,7 +2381,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
         const decoded = readSlots?.(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,false,planned.limit);
         const targets = decoded ? new BigUint64Array(decoded.buffer) : null;
         const slotStrideBig = BigInt(slotStride);
-        for (let pos=0;pos<(decoded ? decoded.length/4 : maxSlotsPerVtable);++pos) {
+        for (let pos=0;pos<(decoded ? decoded.length/4 : slotCap);++pos) {
           const s = decoded ? decoded[pos*4+2] : pos;
           let dec;
           if (decoded) dec={isBind:!!decoded[pos*4+3],va:targets[pos*2]};

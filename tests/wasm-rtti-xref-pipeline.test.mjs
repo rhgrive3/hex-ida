@@ -867,3 +867,196 @@ test('REG-DEEP-CONDITION: Clang 18 Form predicates returned through bool wrapper
   bytes.writeUInt32LE(0x121f0000, 88); // and w0, w0, #2
   assert.equal(scan(), undefined);
 });
+
+// REG-FLOW-PROTOCOL: check the actual pass 7 header independently of the
+// bridge so dropping a marker in either direction cannot select its own oracle.
+async function revisedFlowEngine() {
+  const { requireAutoBatch } = await import('../js/core/wasm-auto-batch.js');
+  const header = requireAutoBatch('auto_tiny.flow', 'hex_auto_tiny', 24, (run, buffer, ptr) => {
+    const packet = new Uint32Array(buffer, ptr, 6);
+    packet.set([0, 0, 4, 0, 0, 0xd65f03c0]);
+    assert.equal(run(ptr, 24, 1, 0, 4, 0n, 7), 0);
+    return packet[0];
+  });
+  assert.ok(header === 0 || header === 0x40000000);
+  if (process.env.HEX_FLOW_PROTOCOL) assert.equal(header, Number(process.env.HEX_FLOW_PROTOCOL));
+  return header === 0x40000000;
+}
+
+function assertPreTrain(flows) {
+  assert.equal(flows.partial, true);
+  assert.equal(flows.undecided, 'legacy-condition-flow');
+  assert.deepEqual(flows.reasons, ['legacy-condition-flow']);
+}
+
+test('REG-FLOW-PROTOCOL: successful pre-train calls explicitly report partial evidence', async () => {
+  const { scan } = await authenticatedFlow();
+  const flows = scan();
+  if (await revisedFlowEngine()) {
+    assert.equal(flows.partial, undefined);
+    assert.equal(flows.reasons, undefined);
+  } else assertPreTrain(flows);
+});
+
+async function authenticatedFlow() {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const f = conditionFixture();
+  const { syn, fn2, write, call } = f;
+  const vt = syn.dataVa + 0x100n;
+  syn.functions[1].end = syn.functions[1].start + 4n;
+  write(-16, 0x14000008); // transparent wrapper
+  syn.functions.splice(4, 1);
+  syn.functions[3].end = fn2 + 64n;
+  write(0, 0x90000048); write(1, 0x91040108); write(2, 0xf9400509);
+  write(3, 0xd63f0120); // blr x9
+  write(4, 0x35000040); call(5, 32);
+  call(6, 20); write(7, 0x35000040); call(8, 32);
+  call(9, -8); write(10, 0x34000040); call(11, 32);
+  call(12, 20); write(13, 0x34000040); call(14, 32);
+  write(15, 0xd65f03c0);
+  const row = va => ({ vtableVas: [{ va, slotStride: 8 }],
+    methods: [{ vtableVa: va, slotIndex: 1, fnVa: syn.addrs.fn1 }] });
+  const scan = (classes = [row(vt)]) =>
+    runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64e', null, { classes }));
+  return { ...f, scan, row, vt };
+}
+
+test('REG-FLOW-TIE: opposite groups preserve all matched sites once and suppress ambiguous polarity', async () => {
+  const { fn2, scan, call, write } = await authenticatedFlow();
+  if (!await revisedFlowEngine()) return assertPreTrain(scan());
+  const expected = { kind: 'condition-check', predicates: 2, sites: 2, depth: 2, indirect: 1, virtualSites: 1 };
+  assert.deepEqual(scan().get(fn2), expected);
+  call(11, 36); call(14, 36); // equally strong different handlers
+  assert.deepEqual(scan().get(fn2), expected);
+  write(3, 0xd63f0140); // wrong register; one direct group still survives
+  assert.equal(scan().get(fn2).virtualSites, 0);
+});
+
+test('REG-FLOW-PAC: authenticated calls use Rn and LR-only epilogues preserve W0', async () => {
+  const { syn, fn2, scan, write } = await authenticatedFlow();
+  syn.functions[3].end = fn2 + 40n;
+  write(9, 0xd65f03c0);
+  syn.functions[2].end += 4n;
+  write(-5, 0xd65f03c0);
+  if (!await revisedFlowEngine()) {
+    write(3, 0xd73f092a);
+    return assertPreTrain(scan());
+  }
+  for (const op of [0xd73f092a, 0xd73f0d2a, 0xd63f093f, 0xd63f0d3f]) {
+    write(3, op);
+    for (const auth of [0xd50323bf, 0xd50323ff, 0xd503239f, 0xd50323df, 0xd50320ff]) {
+      write(-6, auth);
+      assert.equal(scan().get(fn2)?.virtualSites, 1, [op, auth].map(w => w.toString(16)).join(' '));
+    }
+  }
+  write(3, 0xd63f0120);
+  for (const load of [0xf8201509, 0xf8a01509]) {
+    write(2, load);
+    assert.equal(scan().get(fn2)?.virtualSites, 1);
+    write(2, load | 0x800); // pre-indexed load
+    assert.equal(scan().has(fn2), false);
+    write(2, load | 0x400000); // negative slot
+    assert.equal(scan().has(fn2), false);
+  }
+  write(2, 0xf9400509);
+  write(-6, 0xdac11020); // autia x0, x1 writes the predicate
+  assert.equal(scan().has(fn2), false);
+  write(-6, 0xd50323bf); write(3, 0xd73f0949); // modifier X9 is not the target X10
+  assert.equal(scan().has(fn2), false);
+});
+
+test('REG-FLOW-PROBE: exhausting a slot probe differs from a miss, even without a winning group', async () => {
+  const { syn, fn2, scan, row, vt, call, write } = await authenticatedFlow();
+  const collisions = Array.from({ length: 64 }, (_, i) => row(vt + (BigInt(i + 1) << 35n)));
+  if (!await revisedFlowEngine()) return assertPreTrain(scan(collisions));
+  assert.equal(scan([...collisions.slice(1), row(vt)]).get(fn2).virtualSites, 1);
+  for (const classes of [collisions, [...collisions, row(vt)]]) {
+    const flows = scan(classes);
+    assert.equal(flows.partial, true);
+    assert.equal(flows.get(fn2).undecided, 'vtable-probe-limit');
+    assert.equal(flows.get(fn2).virtualSites, null);
+    assert.equal(flows.get(fn2).indirect, 1);
+  }
+  const { buildSemanticNames } = await import('../js/analysis/semantic-namer.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const byFunction = new Map([[fn2, { primaryOwner: 'Form', slotIndex: 0, isShared: false }]]);
+  const tinyFunctions = { byAddress: new Map([[fn2, { kind: 'tiny' }]]) };
+  const names = buildSemanticNames({ cxxRtti: { byFunction }, autoWasm: true, autoTree, tinyFunctions, conditionFlows: scan(collisions) });
+  assert.equal(names.stats.conditionFlowUndecided, 'vtable-probe-limit');
+  assert.match(names.byFunction.get(fn2).naming.reasons.join(' '), /探索回数/);
+  const cls = row(vt);
+  cls.methods = Array(131073).fill(cls.methods[0]);
+  // Two direct groups tie even though the virtual site is unresolved.
+  call(9, -8); write(10, 0x35000040);
+  call(12, -8); write(13, 0x34000040);
+  call(15, 20); write(16, 0x34000040); call(17, 32); write(18, 0xd65f03c0);
+  syn.functions[3].end = fn2 + 76n;
+  assert.equal(scan([cls]).get(fn2).undecided, 'vtable-row-limit');
+  write(9, 0xd65f03c0);
+  const limited = scan(collisions);
+  assert.equal(limited.size, 0);
+  assert.equal(limited.undecided, 'vtable-probe-limit');
+  assert.equal(limited.warnings.get(fn2), 'vtable-probe-limit');
+  const named = buildSemanticNames({ cxxRtti: { byFunction }, autoWasm: true, autoTree, conditionFlows: limited });
+  assert.equal(named.byFunction.get(fn2).conditionFlowWarning, 'vtable-probe-limit');
+  assert.doesNotMatch(named.byFunction.get(fn2).naming.nameEn, /^check/);
+});
+
+test('REG-FLOW-LIMIT: a 262145th predicate is an explicit partial scan', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const body = new Uint32Array(2 * 262145);
+  const functions = Array.from({ length: body.length / 2 }, (_, i) => {
+    body[i*2] = 0x1a9f17e0; body[i*2+1] = 0xd65f03c0;
+    return { start: BigInt(i*8), end: BigInt(i*8+8) };
+  });
+  const flows = runSteps(conditionFlowSteps(functions, new Uint8Array(body.buffer), 0n, 'arm64'));
+  assert.equal(flows.partial, true);
+  assert.equal(flows.undecided, 'predicate-key-limit');
+});
+
+test('REG-FLOW-LIMIT: 64 guarded sites fit, 65 are reported without a truncated score', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const code = new Uint32Array(1024);
+  code.set([0x1a9f17e0, 0xd65f03c0, 0x1a9f07e0, 0xd65f03c0, 0xd65f03c0]);
+  const scan = count => {
+    let i = 5;
+    const call = dest => { code[i] = 0x94000000 | ((dest-i) & 0x03ffffff); i++; };
+    for (let j = 0; j < count; ++j) {
+      call(j % 2 ? 0 : 2); code[i++] = 0x35000040; call(4);
+    }
+    code.fill(0xd63f0120, i, 1023);
+    code[1023] = 0xd65f03c0;
+    const functions = [[0, 2], [2, 4], [4, 5], [5, 1024]].map(([a,b]) => ({ start: BigInt(a*4), end: BigInt(b*4) }));
+    return runSteps(conditionFlowSteps(functions, new Uint8Array(code.buffer), 0n, 'arm64'));
+  };
+  assert.deepEqual(scan(64).get(20n), { kind: 'condition-check', sites: 64, predicates: 2, indirect: 826, virtualSites: 0 });
+  const overflow = scan(65);
+  assert.equal(overflow.size, 0);
+  if (!await revisedFlowEngine()) return assertPreTrain(overflow);
+  assert.equal(overflow.undecided, 'guarded-site-limit');
+});
+
+test('REG-FLOW-WARNING: a 28-byte caller padded to 4100 bytes has an address-specific warning only', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { buildSemanticNames } = await import('../js/analysis/semantic-namer.js');
+  const code = new Uint32Array(1030);
+  code.set([0x1a9f17e0, 0xd65f03c0, 0x1a9f07e0, 0xd65f03c0, 0xd65f03c0,
+    0x97fffffb, 0x35000040, 0x97fffffd, 0x97fffffa, 0x35000040, 0x97fffffa, 0xd65f03c0]);
+  const scan = size => runSteps(conditionFlowSteps([[0,8],[8,16],[16,20],[20,20+size]]
+    .map(([start,end]) => ({ start: BigInt(start), end: BigInt(end) })), new Uint8Array(code.buffer), 0n, 'arm64'));
+  assert.equal(scan(28).get(20n).kind, 'condition-check');
+  const flows = scan(4100);
+  assert.equal(flows.size, 0);
+  assert.equal(flows.partial, true);
+  assert.equal(flows.warnings.get(20n), 'body-size-limit');
+  assert.ok(flows.reasons.includes('body-size-limit'));
+  const byFunction = new Map([[20n, { primaryOwner: 'Form', slotIndex: 0, isShared: false }]]);
+  const named = buildSemanticNames({ cxxRtti: { byFunction }, conditionFlows: flows });
+  assert.equal(named.stats.conditionFlowWarnings.get(20n), 'body-size-limit');
+  assert.equal(named.byFunction.get(20n).conditionFlowWarning, 'body-size-limit');
+  assert.doesNotMatch(named.byFunction.get(20n).naming.nameEn, /^check/);
+});

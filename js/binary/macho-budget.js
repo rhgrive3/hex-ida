@@ -23,6 +23,23 @@ export const MACHO_METADATA_LIMITS = Object.freeze({
 // objects first. Retry that cut too, leaving the original image partial.
 export const MACHO_POINTER_RECORDS = 1_500_000;
 
+// REG-MACHO-POINTER-PASS (tests/chained-imports-unwind-budget.test.mjs).
+// At site 1,048,577 the accumulated 32-byte column allocations alone cost
+// 128 MiB. Leave bounded room for bind objects and names on this lazy pass.
+// Explicit per-resource limits (including zero) always take precedence.
+const POINTER_LIMITS = Object.freeze({
+  ...MACHO_METADATA_LIMITS,
+  records:MACHO_POINTER_RECORDS, objects:750_000, operations:3_000_000,
+  inputBytes:96 * 1024 * 1024, estimatedHeapBytes:192 * 1024 * 1024,
+});
+
+export function machOParseIncomplete(image) {
+  const meta = image?.metadata;
+  return meta?.machoMetadata?.complete === false || meta?.chainedFixups?.complete === false
+    || meta?.chainedFixups?.bindingSitesComplete === false || meta?.sourceReads?.cacheBudgetExhausted === true
+    || meta?.sourceStrings?.cancelled === true || meta?.sourceStrings?.capped === true;
+}
+
 /** True if the shared budget cut chains that a pointer-only pass can recover. */
 export function machOPointersCut(image) {
   return image?.format === 'macho' && image.metadata?.chainedFixups?.bindingSitesComplete === false
@@ -30,6 +47,9 @@ export function machOPointersCut(image) {
     // leave too little heap for the last chain page. Any shared resource can
     // run out first. Cancellation and explicit deadlines remain terminal.
     && (image.metadata.machoMetadata?.reasons || []).some(reason => {
+      // REG-MACHO-CACHE-CUT (tests/chained-imports-unwind-budget.test.mjs):
+      // missing chain bytes under a 36 KiB cache can be read on a fresh pass.
+      if (reason === 'chained-fixups:bindings:source-cache-budget' || reason === 'chained-fixups:imports:source-cache-budget') return true;
       if (typeof reason !== 'string' || !reason.startsWith('budget:')) return false;
       const resource = reason.slice(reason.lastIndexOf(':') + 1);
       return resource !== 'wallClockMs' && Object.hasOwn(MACHO_METADATA_LIMITS, resource);
@@ -70,16 +90,16 @@ function metadataCost(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-export function resolveMachOMetadataLimits(overrides = {}) {
+export function resolveMachOMetadataLimits(overrides = {}, pointersOnly = false) {
   const out = {};
-  for (const [key, fallback] of Object.entries(MACHO_METADATA_LIMITS)) {
+  for (const [key, fallback] of Object.entries(pointersOnly === true ? POINTER_LIMITS : MACHO_METADATA_LIMITS)) {
     out[key] = metadataLimit(key, overrides[key], fallback);
   }
   return out;
 }
 
 export function createMachOMetadataBudget(image, options = {}) {
-  const limits = resolveMachOMetadataLimits(options.limits || options.metadataLimits || {});
+  const limits = resolveMachOMetadataLimits(options.limits || options.metadataLimits || {}, options.pointersOnly);
   const signal = options.signal || null;
   const started = Date.now();
   const used = {

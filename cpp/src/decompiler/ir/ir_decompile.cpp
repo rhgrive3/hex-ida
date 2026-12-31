@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/elf_display_printf.hpp"
 #include "decompiler/ir/arm64_dispatch.hpp"
 
 #include "decompiler/ir/ir_call_abi.hpp"
@@ -10,7 +11,7 @@ namespace hex::decompiler::ir {
 
 namespace {
 
-static constexpr uint32_t kMaxIrV2Words = 8192u;
+static constexpr uint32_t kMaxIrV2Words = kMaxSsaWords;
 static constexpr uint32_t kMaxAstWalkDepth = 128u;
 
 // #10016, test_joined_call_results_q_copy and test_joined_checked_x1_pair.
@@ -2588,6 +2589,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   SsaFunction fn{};
   root_ctx.fn = &fn;
+  ElfDisplayPrintf printf_sites{in.protos, in.user_ctx, fn, ElfDisplayStrings(in.display_elf)};
+  const SsaCallProtoLookup per_site{ElfDisplayPrintf::resolve, &printf_sites};
+  if (in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 &&
+      in.protos && in.protos->resolve && printf_sites.strings.valid())
+    root_ctx.protos = &per_site;
   const HexStatus ssa_st = build_and_optimize_arm64_ssa(
       scratch_arena, in.words, in.word_count, in.base_addr, &ssa_opts, &fn);
   if (ssa_st != HEX_OK) {
@@ -2737,10 +2743,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // (2) Materialize caller-side call ABI bindings.
   ObjcCallSiteProtoAdapter site_adapter{};
   SsaCallProtoLookup site_lookup{};
-  const SsaCallProtoLookup* call_protos = in.protos;
+  const SsaCallProtoLookup* call_protos = root_ctx.protos;
   if (in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
       in.user_ctx && !in.user_ctx->objc_c_syntax && in.user_ctx->objc_callsite_proto_count) {
-    site_adapter.inner = in.protos;
+    site_adapter.inner = root_ctx.protos;
     site_adapter.uctx = in.user_ctx;
     site_adapter.fn = &fn;
     site_lookup.resolve = ObjcCallSiteProtoAdapter::resolve;
@@ -2758,6 +2764,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
     return abi_st;
+  }
+
+  // printf(fmt, i, d) and printf(fmt, d, i) can compile identically; even
+  // printf(fmt) and printf(fmt, i, d) can be identical with forwarded inputs.
+  // A single written bank cannot prove the other bank was unused. Keep a
+  // display estimate, but do not advertise it as complete or recompilable.
+  if (in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64) {
+    for (uint32_t i = 0; i < table.count; ++i) {
+      auto& site = table.sites[i];
+      if (!site.library_proto || !printf_sites.verified(site.target) ||
+          !printf_sites.unproven_inputs(site)) continue;
+      if (in.output_intent == IrV2OutputIntent::Recompile) site.variadic_extent_unknown = true;
+      else site.printf_inputs_unproven = true;
+    }
   }
 
   // #10016, test_resume_swift_error_carrier. A failed X21 capture proof

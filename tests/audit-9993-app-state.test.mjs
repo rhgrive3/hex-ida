@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { App } from '../js/app.js';
+import { lang, setLang } from '../js/i18n.js';
 import { SymbolIndex } from '../js/symbols.js';
 
 function fixture() {
@@ -75,20 +76,25 @@ test('193 a file switch while metadata is pending never republishes a stale prog
 
 test('194 invalid and regressing stage samples leave the HUD finite and monotonic per generation', () => {
   const { app } = fixture();
-  for (const [completed, total, part] of [[Infinity, 2, .05], [2, Infinity, .05], ['?', 2, .05], [-1, 2, .05], [3, 2, .95]]) {
-    assert.equal(app._autoAnalysisStageView(staged({ status: 'running', completed, total })).fraction, part / 4);
+  // REG-PROGRESS-MEASURED: an invalid sample is not 5% done and a full count is
+  // not 95%. The bar shows the counted part or nothing. Names found are a result,
+  // not a share of the work, so the samples go to the strings step.
+  const running = (strings) => { const state = staged({ status: 'done' }); state.staged.activeStage = 'strings'; state.staged.stages.strings = { status: 'running', ...strings }; return state; };
+  for (const [completed, total, part] of [[Infinity, 2, 0], [2, Infinity, 0], ['?', 2, 0], [-1, 2, 0], [3, 2, 1]]) {
+    assert.equal(app._autoAnalysisStageView(running({ completed, total })).fraction, (1 + part) / 4);
   }
-  const model = staged({ status: 'running', completed: 5, total: 10 });
+  assert.equal(app._autoAnalysisStageView(staged({ status: 'running', completed: 1, total: 2 })).fraction, 0);
+  const model = running({ completed: 5, total: 10 });
   app._renderAutoAnalysisStatus(model);
   app._autoHudMaxFraction = Infinity;
   app._renderAutoAnalysisStatus(model);
-  assert.equal(app.dom.stAutoFill.style.width, '13%');
-  model.staged.stages.names.completed = 1;
+  assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.375)');
+  model.staged.stages.strings.completed = 1;
   app._renderAutoAnalysisStatus(model);
-  assert.equal(app.dom.stAutoFill.style.width, '13%');
+  assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.375)');
   model.generation++;
   app._renderAutoAnalysisStatus(model);
-  assert.equal(app.dom.stAutoFill.style.width, '3%');
+  assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.275)');
 });
 
 test('194 both worker phases clamp samples monotonically and reset on a new region', async () => {
@@ -373,3 +379,177 @@ for (const make of [fixture, installedFixture]) {
     assert.deepEqual(symbols.functionDiscovery.reasons, ['one:function-start-cap-reached']);
   });
 }
+
+// REG-LAYOUT-PROFILE: global display presets never carry file-specific state.
+import {LAYOUT_KEY, captureLayout, readLayouts, saveLayout, currentLayout, deleteLayout} from '../js/ui/layout-profiles.js';
+function layoutStore() {
+  const cells = new Map();
+  return {getItem: k => cells.get(k) ?? null, setItem: (k, v) => cells.set(k, v)};
+}
+test('layout profiles retain only display preferences and reject duplicate or unsafe names', () => {
+  const s = layoutStore();
+  const original = {theme:'dark', textSize:'xl', functionList:false, sideAssembly:true, lang:'en', file:'sensitive', route:'/code/123'};
+  const name = saveLayout(s, '  比較  ', original);
+  assert.equal(name, '比較');
+  assert.deepEqual(readLayouts(s), [{name, layout:{theme:'dark', textSize:'xl', functionList:false, sideAssembly:true}}]);
+  assert.doesNotMatch(s.getItem(LAYOUT_KEY), /sensitive|route|lang/);
+  for (const bad of ['  ', 'x'.repeat(41), 'x\u202eA']) assert.throws(() => saveLayout(s, bad, {}), /name/);
+  assert.throws(() => saveLayout(s, name, {}), /duplicate/);
+  for (let i=1; i<12; ++i) saveLayout(s, String(i), {});
+  const raw = s.getItem(LAYOUT_KEY);
+  assert.throws(() => saveLayout(s, '13', {}), /limit/);
+  assert.equal(s.getItem(LAYOUT_KEY), raw);
+});
+test('malformed, oversize, and unknown layout formats never overwrite stored layouts', () => {
+  const s = layoutStore();
+  for (const raw of ['{', '{}', JSON.stringify({version:2, layouts:[]}), 'x'.repeat(8193),
+    JSON.stringify({version:1, layouts:[{name:'x', layout:{...captureLayout({}), route:'/file'}}]})]) {
+    s.setItem(LAYOUT_KEY, raw); assert.throws(() => saveLayout(s, 'ok', {}), /invalid/);
+    assert.equal(s.getItem(LAYOUT_KEY), raw);
+  }
+});
+test('stale rows cannot apply or delete a replacement layout from a different tab', () => {
+  const s = layoutStore(); saveLayout(s, 'wide', {}); const row = readLayouts(s)[0];
+  deleteLayout(s, row); saveLayout(s, 'wide', {theme:'dark'});
+  assert.throws(() => currentLayout(s, row), /stale/);
+  assert.throws(() => deleteLayout(s, row), /stale/);
+  assert.equal(readLayouts(s)[0].layout.theme, 'dark');
+});
+test('app applies all four display choices atomically and preserves unrelated settings on quota failure', t => {
+  const storage = layoutStore();
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable:true, value:storage});
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'localStorage', old); else delete globalThis.localStorage; });
+  const {app} = fixture(); let themes=0, sizes=0;
+  app.applyTheme = () => { ++themes; }; app.applyTextSize = () => { ++sizes; };
+  app.prefs = {lang:'en', theme:'light', textSize:'m'};
+  const desired = captureLayout({theme:'dark', textSize:'l', functionList:false, sideAssembly:false});
+  assert.equal(app.applyLayoutProfile(desired), true); assert.deepEqual(app.prefs, {lang:'en', ...desired});
+  assert.deepEqual(JSON.parse(storage.getItem('hexviewer.prefs.v1')), app.prefs);
+  assert.equal(app.applyLayoutProfile({...desired, textSize:'garbage'}), false);
+  // Tab B changed language/verbosity after tab A opened settings.
+  storage.setItem('hexviewer.prefs.v1', JSON.stringify({...app.prefs, lang:'ja', explain:true}));
+  assert.equal(app.applyLayoutProfile({...desired, theme:'system'}), true);
+  assert.deepEqual(JSON.parse(storage.getItem('hexviewer.prefs.v1')), {...desired, theme:'system', lang:'ja', explain:true});
+  storage.setItem('hexviewer.prefs.v1', '{');
+  assert.equal(app.applyLayoutProfile(desired), false); assert.equal(storage.getItem('hexviewer.prefs.v1'), '{');
+  storage.setItem('hexviewer.prefs.v1', '{}');
+  storage.setItem = () => { throw Error('quota'); };
+  assert.equal(app.applyLayoutProfile({...desired, theme:'system'}), false);
+  assert.deepEqual(app.prefs, {lang:'en', ...desired, theme:'system'}); assert.deepEqual([themes,sizes], [2,1]);
+});
+
+test('ordinary settings controls in an older tab do not erase newer layout or shortcut settings', t => {
+  const {app} = fixture(), s = layoutStore();
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable:true,value:s});
+  t.after(() => desc ? Object.defineProperty(globalThis,'localStorage',desc) : delete globalThis.localStorage);
+  const storageKey = 'hexviewer.prefs.v1';
+  const oldPrefs = {lang:'ja',theme:'light',textSize:'s',functionList:true,sideAssembly:true};
+  const tabB = {theme:'dark',textSize:'xl',lang:'en',hexJoined:true,explain:true,noteStyle:'both',
+    functionList:false,sideAssembly:false,navigationKeys:{help:'h'},custom:'unchanged'};
+  app.applyLabels=app.applyTextSize=app.applyTheme=()=>{};
+  app.viewer={setHexJoined(){},setNotes(){},setSymbols(){}};
+  app.dom.explain={setAttribute(){}};
+  for(const [key,val,act] of [['theme','system',()=>app.setTheme('system')],['textSize','m',()=>app.setTextSize('m')],
+    ['lang','ja',()=>app.setLanguage('ja')],['hexJoined',false,()=>app.setHexJoined(false)],
+    ['explain',false,()=>app.setExplain(false)],['noteStyle','ja',()=>app.setNoteStyle('ja')]]) {
+    app.prefs={...oldPrefs};s.setItem(storageKey,JSON.stringify(tabB));act();
+    assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:val},key);
+  }
+  for (const key of ['functionList','sideAssembly']) {
+    app.prefs={...oldPrefs};s.setItem(storageKey,JSON.stringify(tabB));
+    assert.equal(app.setLayoutPanel(key,true),true);
+    assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:true});
+    s.setItem(storageKey,'{');
+    assert.equal(app.setLayoutPanel(key,false),false);
+    assert.equal(app.prefs[key],true);
+    assert.equal(s.getItem(storageKey),'{');
+  }
+  assert.equal(app.setLayoutPanel('lang',true),false);
+  assert.equal(app.setLayoutPanel('functionList','yes'),false);
+  for(const key of ['sideAssembly','functionList','guideSeen','rowDetailHintSeen']){
+    app.prefs={...oldPrefs,[key]:true};s.setItem(storageKey,JSON.stringify(tabB));
+    assert.equal(app.saveSettings(key),true);
+    assert.deepEqual(JSON.parse(s.getItem(storageKey)),{...tabB,[key]:true});
+  }
+});
+
+test('appearance setters report whether their current-tab choice reached durable preferences', t => {
+  const {app} = fixture(), s = layoutStore();
+  const previousLang = lang();
+  t.after(() => setLang(previousLang));
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: s});
+  t.after(() => descriptor ? Object.defineProperty(globalThis, 'localStorage', descriptor) : delete globalThis.localStorage);
+  app.applyTextSize = app.applyTheme = app.applyLabels = () => {};
+  app.prefs = {};
+  const setters = [['theme', 'light', 'dark', x => app.setTheme(x)],
+    ['textSize', 's', 'xl', x => app.setTextSize(x)], ['lang', 'en', 'ja', x => app.setLanguage(x)]];
+  for (const [, first,, set] of setters) assert.equal(set(first), true);
+  const original = s.getItem('hexviewer.prefs.v1');
+  s.setItem = () => { throw new DOMException('Storage quota reached', 'QuotaExceededError'); };
+  for (const [field,, last, set] of setters) {
+    assert.equal(set(last), false);
+    assert.equal(app.prefs[field], last, 'failed saves still apply in this tab');
+    assert.equal(s.getItem('hexviewer.prefs.v1'), original, 'durable values are unchanged');
+  }
+});
+
+test('another storage success cannot clear an unconfirmed fallback draft warning', () => {
+  const {app,state} = fixture();
+  let key = 'ordinary';
+  app._currentDeltaKey = () => key;
+  let pending = {code:'DELTA_FALLBACK_CONFLICT'};
+  app.deltaSession = {
+    get hasPendingFallbackErrors() { return pending !== null; },
+    getPendingFallbackError: key => key === 'ordinary' ? pending : null,
+  };
+  app._lastSaveErrorToastAt = Date.now();
+  app._reportSaveError(pending);
+  const text=state.saveError;
+  app._clearSaveError();
+  assert.equal(state.saveError,text);
+  assert.equal(app._hasPendingFallbackError(),true);
+  // A second storage failure replaces the global status before that storage
+  // reports success. The first, unresolved fallback warning must return.
+  app._reportSaveError({code:'UNRELATED_STORAGE_ERROR'});
+  app._clearSaveError();
+  assert.equal(state.saveError,text);
+  assert.equal(app._lastSaveError,pending);
+  // A different binding never shows the previous binding's warning.
+  key='other';
+  app._clearSaveError();
+  assert.equal(state.saveError,null);
+  assert.equal(app._hasPendingFallbackError(),false);
+  assert.ok(pending);
+  key='ordinary';
+  app._clearSaveError();
+  assert.equal(state.saveError,text);
+  pending = null;
+  app._clearSaveError();
+  assert.equal(state.saveError,null);
+});
+
+test('#10273: selecting a slice restores only its own outstanding save warning', async () => {
+  const {app,state} = fixture();
+  state.fileInfo = {slices:[{},{}]};
+  state.sliceIndex = 0;
+  app.backend.advanceEpoch = function () { this.gen++; };
+  const warning = {code:'DELTA_FALLBACK_UNVERIFIED'};
+  Object.assign(app, {
+    flushDeltaSave(){}, forgetSemantics(){}, _resetDeltaReadiness(){},
+    clearUndoHistory(){}, _createPatchSet(){}, _emitUiResumeChanged(){},
+    applySlice(index){ state.sliceIndex=index; }, attachNotes:async()=>null,
+    _startV6AutoAnalysis(){}, _currentDeltaKey:()=>state.sliceIndex,
+    _lastSaveErrorToastAt:Date.now(),
+    deltaSession:{hasPendingFallbackErrors:true, getPendingFallbackError:key=>key===1 ? warning : null},
+  });
+  await app.selectSlice(1);
+  await app.analysisResumeReady;
+  assert.equal(app._lastSaveError,warning);
+  assert.ok(state.saveError);
+  await app.selectSlice(0);
+  await app.analysisResumeReady;
+  assert.equal(state.saveError,null);
+});

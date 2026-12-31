@@ -25,6 +25,12 @@ const KIB = 1024;
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 
+// Keep the profile independent of the optional page broker. Importing
+// it here loads module 200 at startup (tests/issue-2622-startup-module-graph.mjs).
+export const WASM_MAX_MEMORY_BYTES = 80 * MIB;
+// REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the linked
+// memory section starts at 178 pages, before any dynamic arena growth.
+const WASM_INITIAL_MEMORY_BYTES = 178 * 64 * KIB;
 export const HEX_FIXED_SLOTS_TOTAL_BYTES = 1024 * KIB; // Slots 0..4 = 1 MiB
 
 /**
@@ -32,11 +38,11 @@ export const HEX_FIXED_SLOTS_TOTAL_BYTES = 1024 * KIB; // Slots 0..4 = 1 MiB
  */
 export const MOBILE_CPP_RUNTIME_LIMITS = Object.freeze({
   profile_tier: HEX_PROFILE_MOBILE,
-  type_arena_max_bytes: 8 * MIB,
+  type_arena_max_bytes: 18 * MIB,
   slot5a_bytes: 512 * KIB,
   slot5b_bytes: 512 * KIB,
-  volatile_a_bytes: 4 * MIB,
-  volatile_b_bytes: 2 * MIB,
+  volatile_a_bytes: 8 * MIB,
+  volatile_b_bytes: 8 * MIB,
   max_sig_prop_nodes: 8192,
   max_sig_prop_iters: 6,
 });
@@ -57,6 +63,8 @@ export const DESKTOP_CPP_RUNTIME_LIMITS = Object.freeze({
 
 /**
  * Extended 64-byte POD limits from §16.2 for PROFILE_MOBILE_256M (id=0).
+ * This separate ABI retains its 8 MiB budget. The unified engine reports
+ * its own arena size in the 32-byte C++ descriptor above.
  */
 export const MOBILE_HEX_RUNTIME_LIMITS = Object.freeze({
   profile_id: PROFILE_ID_MOBILE_256M,
@@ -132,9 +140,11 @@ export const MOBILE_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 64,
   }),
   wasm: Object.freeze({
-    initialMemoryBytes: 122 * 64 * KIB, // 7.625 MiB
-    maxLinearBytes: 15.625 * MIB,
-    typeArenaMaxBytes: 8 * MIB,
+    initialMemoryBytes: WASM_INITIAL_MEMORY_BYTES,
+    // REG-WASM-PROFILE (tests/wasm-memory-ceiling.test.mjs): the
+    // 18 MiB arena already exceeds the old 15.625 MiB linear estimate.
+    maxLinearBytes: WASM_MAX_MEMORY_BYTES,
+    typeArenaMaxBytes: MOBILE_CPP_RUNTIME_LIMITS.type_arena_max_bytes,
   }),
 });
 
@@ -171,9 +181,9 @@ export const DESKTOP_RUNTIME_PROFILE = Object.freeze({
     emuMaxCowPages: 512,
   }),
   wasm: Object.freeze({
-    initialMemoryBytes: 122 * 64 * KIB, // 7.625 MiB
-    maxLinearBytes: 55.625 * MIB,
-    typeArenaMaxBytes: 48 * MIB,
+    initialMemoryBytes: WASM_INITIAL_MEMORY_BYTES,
+    maxLinearBytes: WASM_MAX_MEMORY_BYTES,
+    typeArenaMaxBytes: DESKTOP_CPP_RUNTIME_LIMITS.type_arena_max_bytes,
   }),
 });
 
@@ -343,7 +353,6 @@ export function detectRuntimeProfile(options = {}) {
   const hardwareConcurrency = options.hardwareConcurrency !== undefined
     ? options.hardwareConcurrency
     : nav?.hardwareConcurrency;
-  const innerWidth = options.innerWidth !== undefined ? options.innerWidth : env?.innerWidth;
 
   // 2. Safari / iPadOS / iOS WebKit forced protection
   if (/iPhone|iPad|iPod/i.test(ua)) {
@@ -381,6 +390,7 @@ export function detectRuntimeProfile(options = {}) {
   if (/Android|Mobile|Tablet/i.test(ua)) {
     return { ...MOBILE_RUNTIME_PROFILE, reason: 'mobile-ua' };
   }
+  const innerWidth = options.innerWidth !== undefined ? options.innerWidth : env?.innerWidth;
   if (typeof innerWidth === 'number' && innerWidth > 0 && innerWidth < 768) {
     return { ...MOBILE_RUNTIME_PROFILE, reason: 'narrow-viewport' };
   }

@@ -45,7 +45,7 @@ const list = (value, name) => {
 const UTF8_COUNT_CHUNK_UNITS = 8 * 1024;
 const UTF8_COUNT_CHUNK_BYTES = (UTF8_COUNT_CHUNK_UNITS * 3) + 3;
 
-function encodedByteLength(text) {
+export function encodedByteLength(text) {
   if (text.length > MAX_PROJECT_BYTES) return text.length;
   const encoder = new TextEncoder();
   const scratch = new Uint8Array(UTF8_COUNT_CHUNK_BYTES);
@@ -665,7 +665,7 @@ function hasSupportedBigIntEncoding(raw) {
   return true;
 }
 
-export function serializeHexProject(project, { compact = false } = {}) {
+export function serializeHexProject(project, { compact = false, compactIfNeeded = false } = {}) {
   const normalized = {
     ...validateHexProject(project),
     [BIGINT_ENCODING_FIELD]: BIGINT_ENCODING_VERSION,
@@ -673,10 +673,16 @@ export function serializeHexProject(project, { compact = false } = {}) {
   const replacer = (_key, value) => (
     typeof value === 'bigint' ? { [BIGINT_TAG]: value.toString(16) } : escapeBigIntTag(value)
   );
-  const text = compact
+  let text = compact
     ? JSON.stringify(normalized, replacer)
     : JSON.stringify(normalized, replacer, 2);
-  assertProjectSize(encodedByteLength(text));
+  let bytes = encodedByteLength(text);
+  // REG-EXPORT-BYTES: indentation is optional; the actual exported UTF-8 bytes remain bounded.
+  if (!compact && compactIfNeeded && bytes > MAX_PROJECT_BYTES) {
+    text = JSON.stringify(normalized, replacer);
+    bytes = encodedByteLength(text);
+  }
+  assertProjectSize(bytes);
   return text;
 }
 
@@ -686,7 +692,12 @@ export function parseHexProject(input) {
   else if (input instanceof Uint8Array) { assertProjectSize(input.byteLength); text = decodeProjectUtf8(input); }
   else if (input instanceof ArrayBuffer) { assertProjectSize(input.byteLength); text = decodeProjectUtf8(new Uint8Array(input)); }
   else throw new ProjectFormatError('project input must be JSON text or bytes');
-  assertProjectSize(encodedByteLength(text));
+  // REG-PROJECT-UTF8-BOUND (#5155 test): even a lone surrogate costs at most
+  // three UTF-8 bytes per UTF-16 unit. Only ambiguous lengths need counting.
+  if (text.length > Math.floor(MAX_PROJECT_BYTES / 3)) assertProjectSize(encodedByteLength(text));
+  // REG-PROJECT-TEXT-BOM (#5155 test): the byte decoder consumes precisely one
+  // leading BOM. Match it for text, after checking the original input budget.
+  if (typeof input === 'string' && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   let raw;
   try {
     raw = JSON.parse(text, (_key, value) => {
@@ -727,7 +738,7 @@ export function parseHexProject(input) {
 }
 
 export function tryParseHexProject(input) { try { return { ok: true, project: parseHexProject(input) }; } catch (error) { return { ok: false, error: error?.message || String(error), code: error?.code || 'HEX_PROJECT_INVALID' }; } }
-export function exportHexProject(project, name = 'analysis.hexproj') { const text = serializeHexProject(project); if (typeof File !== 'undefined') return new File([text], name, { type: HEX_PROJECT_MIME }); if (typeof Blob !== 'undefined') return new Blob([text], { type: HEX_PROJECT_MIME }); return new TextEncoder().encode(text); }
+export function exportHexProject(project, name = 'analysis.hexproj') { const text = serializeHexProject(project, { compactIfNeeded: true }); if (typeof File !== 'undefined') return new File([text], name, { type: HEX_PROJECT_MIME }); if (typeof Blob !== 'undefined') return new Blob([text], { type: HEX_PROJECT_MIME }); return new TextEncoder().encode(text); }
 export async function importHexProject(input) {
   if (typeof Blob !== 'undefined' && input instanceof Blob) {
     assertProjectSize(input.size);

@@ -17,9 +17,10 @@ import {
 } from '../decompile.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { getHexEngineWasmModule } from '../core/hex-engine-wasm.js';
-import { recordFallback } from '../core/wasm-telemetry.js';
+import { autoWasmRequired, recordFallback } from '../core/wasm-telemetry.js';
 import { SymbolIndex } from '../symbols.js';
 import { NoteStore } from '../names.js';
+import { resolveCodeSymbolName } from '../decompiler/wasm-user-overlay.js';
 import { DECOMPILE_INTERNAL_FIELDS } from '../analysis/query/decompile-dto-fields.js';
 
 export function extractDecompileLimitationMeta(result, extraReasons = []) {
@@ -134,8 +135,25 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
     // they take tens of milliseconds. Only when they decline does the slow JS
     // decompiler run, and it runs in a worker so the page keeps painting and
     // the caller's AbortSignal (Cancel, route change) takes effect at once.
-    const displayOpts = withOriginalSymbols(opts, rpcOpts.offThreadFallback.symbols);
-    const fast = tryDecompileFastPath(model, displayOpts);
+    const displayOpts = pageOptions(model, withOriginalSymbols(opts, rpcOpts.offThreadFallback.symbols));
+    // REG-LARGE-FUNCTION-WORKER (tests/decompiler/large-function.test.mjs):
+    // a 33 KB function needs nearly all of the 80 MB that one engine may use,
+    // and seconds. The engine of the page also holds the analysis of the file,
+    // so it ran out of memory. A worker has an empty engine and can be stopped.
+    if (model?.codeWords instanceof Uint32Array) {
+      const whole = await decompileFallbackInWorker(model, opts, null, rpcOpts, signal, true);
+      if (whole) return whole;
+      if (signal?.aborted) throw new AbortError(signal.reason ?? 'aborted');
+    }
+    let fast;
+    try {
+      fast = tryDecompileFastPath(model, displayOpts);
+    } catch (error) {
+      if (error?.code !== 'AUTO_WASM_REQUIRED' || error.limit !== 'memory') throw error;
+      const fresh = await decompileFallbackInWorker(model, opts, null, rpcOpts, signal, true);
+      if (fresh) return fresh;
+      throw error;
+    }
     let out = fast.result;
     if (!out) {
       const reduced = await decompileFallbackInWorker(model, opts, fast.fallbackReason, rpcOpts, signal);
@@ -150,11 +168,19 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
   }
 
   // In-worker or direct sync-compatible path with AbortSignal & metadata normalization
-  const out = syncDecompile(model, opts);
+  const out = syncDecompile(model, isInEngineWorker() ? opts : pageOptions(model, opts));
   if (signal?.aborted) {
     throw new AbortError(signal.reason ?? 'aborted');
   }
   return normalizeSyncDecompileResult(out);
+}
+
+/**
+ * Without a worker, a page keeps the memory of its engine for the analysis of
+ * the file: it shows the C of the instruction model only.
+ */
+function pageOptions(model, opts) {
+  return model?.codeWords && typeof document !== 'undefined' ? { ...opts, modelOnly:true } : opts;
 }
 
 function normalizeSyncDecompileResult(out) {
@@ -198,8 +224,9 @@ function fallbackStateMissing() {
   return Object.assign(new Error('decompile-fallback-state-missing'), { code: FALLBACK_STATE_MISSING });
 }
 const INTERNAL_RESULT_FIELDS = new Set(DECOMPILE_INTERNAL_FIELDS);
-const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons']);
-const NOTE_FIELDS = ['id', 'names', 'comments', 'vars', 'types', 'structs', 'dirty', '_revCounter'];
+const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons', 'wholeFunction']);
+const NOTE_MAP_FIELDS = ['names', 'comments', 'vars', 'types'];
+const NOTE_FIELDS = ['id', ...NOTE_MAP_FIELDS, 'structs', 'dirty', '_revCounter'];
 const NOTE_LOOKUPS = ['nameOf', 'comment', 'varName', 'typeOf', 'nameEntries'];
 
 const fallbackHost = {
@@ -262,14 +289,31 @@ function hasPrototypeMethods(obj, proto, names) {
   return true;
 }
 
+// REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+// A rejected alias can fall back to custom_original or custom_recovered.
+// Structured clone copies map entries, not an overridden get or originalExact.
+function isPlainMap(value) {
+  return value instanceof Map && Object.getPrototypeOf(value) === Map.prototype && Reflect.ownKeys(value).length === 0;
+}
+
 function isPlainSymbolIndex(symbols) {
   return symbols instanceof SymbolIndex
-    && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', '_floor']);
+    && hasPrototypeMethods(symbols, SymbolIndex.prototype, ['nameAt', 'exact', 'originalExact', '_floor'])
+    && isPlainMap(symbols.renames) && isPlainMap(symbols.recoveredNames);
 }
 
 function isPlainNoteStore(notes) {
-  return notes instanceof NoteStore
-    && hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS);
+  // REG-WORKER-IMP-NOTES (tests/platform/decompile-offthread-fallback.test.mjs):
+  // A renamed -[Bag last] inherits notes but filters names for rendering.
+  // One snapshot cannot also supply its original names for recursive calls.
+  if (Object.getPrototypeOf(notes) !== NoteStore.prototype ||
+      !hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS)) return false;
+  // REG-WORKER-NOTE-MAPS (tests/platform/decompile-offthread-fallback.test.mjs):
+  // Keep custom_return_t on the caller. Cloning entries loses types.get,
+  // even when typeOf itself is the unmodified NoteStore method.
+  const structs = Object.getOwnPropertyDescriptor(notes, 'structs')?.value;
+  return Array.isArray(structs) && Object.getPrototypeOf(structs) === Array.prototype
+    && NOTE_MAP_FIELDS.every(key => isPlainMap(Object.getOwnPropertyDescriptor(notes, key)?.value));
 }
 
 // Option keys whose values are plain data: a structured clone of them is,
@@ -288,11 +332,18 @@ function isPlainNoteStore(notes) {
 // tests/platform/decompile-offthread-fallback.test.mjs ("identity-bearing
 // options stay on the main thread").
 const FALLBACK_WORKER_PLAIN_KEYS = new Set([
+  // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+  // The query's true flag must still allow the x19 fallback to run off-thread.
+  'primaryNameLimitForCalls',
   'name', 'addr', 'architectureId', 'objcSyntax', 'allowGeneralObjcWasm', 'returnsValue',
   'symbols', 'sections', 'regions', 'relocations', 'addressRefs',
   'functionPrototype', 'dwarfTypes', 'functionDwarfTypes', 'dwarfGlobals',
   'profile', 'decompilerTimeBudgetMs', 'phase8TimeBudgetMs', 'phase8WorkBudget',
   'renderProvenanceBudget', 'renderProvenanceBindingBudget', 'globalDataDisplay', 'objcVoidMethod',
+]);
+
+const ENGINE_WORKER_KEYS = new Set([
+  'autoWasm', 'engineOnly', 'allowLinkedStorageDisplay', 'dwarfLinkedGpCalls', 'linkedCallInputs', 'cxxEvidence',
 ]);
 
 function isPlainDataValue(value) {
@@ -311,10 +362,13 @@ function isPlainDataValue(value) {
 /**
  * Which calls may run in the worker: every option key must be known plain
  * data (above), `symbolFor`, `notes` or `fileBytes`. `offThreadFallback.symbols`
- * is the symbol table behind the caller's `symbolFor` closure, which must be
- * exactly `(a) => symbols?.nameAt?.(a) ?? null`.
+ * is the symbol table behind the caller's `symbolFor` closure. Queries with
+ * primaryNameLimitForCalls use resolveCodeSymbolName on the nameAt result.
+ * Other callers use the nameAt result directly. With `engine` the worker runs
+ * the WASM engine. It then omits C++ member names: their evidence is tied to
+ * objects of this thread, and the C without them is complete.
  */
-function fallbackWorkerEligible(opts, fallbackReason, rpcOpts) {
+function fallbackWorkerEligible(opts, fallbackReason, rpcOpts, engine) {
   if (globalThis.__HEX_DECOMPILE_OFFTHREAD__ === false) return false;
   if (isMainThreadWasmGuardEnabled()) return false;
   if (!fallbackHost.client && typeof Worker !== 'function') return false;
@@ -324,7 +378,9 @@ function fallbackWorkerEligible(opts, fallbackReason, rpcOpts) {
   if (typeof WebAssembly !== 'object' || !(wasmModule instanceof WebAssembly.Module)) return false;
   const symbols = rpcOpts.offThreadFallback.symbols ?? null;
   for (const [key, value] of Object.entries(opts || {})) {
-    if (key === 'symbolFor') {
+    if (engine && ENGINE_WORKER_KEYS.has(key)) {
+      if (key !== 'cxxEvidence' && !isPlainDataValue(value)) return false;
+    } else if (key === 'symbolFor') {
       if (typeof value !== 'function' || (symbols != null && !isPlainSymbolIndex(symbols))) return false;
     } else if (key === 'notes') {
       if (value != null && !isPlainNoteStore(value)) return false;
@@ -465,14 +521,15 @@ export function isReducedDecompileResult(value) {
   return value !== null && typeof value === 'object' && reducedFallbackResults.has(value);
 }
 
-async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, signal) {
-  if (!fallbackWorkerEligible(opts, fallbackReason, rpcOpts)) return null;
+async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, signal, engine = false) {
+  if (!fallbackWorkerEligible(opts, fallbackReason, rpcOpts, engine)) return null;
   const aborted = () => new AbortError(signal?.reason ?? 'aborted');
-  const keyOrder = Object.keys(opts);
+  const keyOrder = Object.keys(opts).filter((key) => !engine || key !== 'cxxEvidence');
   const symbols = 'symbolFor' in opts ? (rpcOpts.offThreadFallback.symbols ?? null) : undefined;
   const notes = opts.notes != null ? notesSnapshot(opts.notes) : null;
   const hasNotesKey = Object.prototype.hasOwnProperty.call(opts, 'notes');
   let forceSymbols = false;
+  let memoryRetried = false;
   clearFallbackIdleRelease();
   fallbackHost.inFlight++;
   try {
@@ -502,6 +559,8 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
           opts: cloneOpts,
           keyOrder,
           fallbackReason,
+          engine,
+          allowPrefix:memoryRetried,
           fileBytesId: lease ? lease.id : null,
           notes: hasNotesKey ? { value: notes, raw: opts.notes == null ? opts.notes : undefined } : null,
           // null: no table (or no symbolFor at all), so symbolFor answers null.
@@ -538,6 +597,18 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
         const at = fallbackHost.pendingCalls.indexOf(pending);
         if (at >= 0) fallbackHost.pendingCalls.splice(at, 1);
       }
+      const required = res.ok ? res.value?.engineRequired : null;
+      if (required) {
+        // WASM memory never shrinks. An engine that already ran other work can
+        // fail where an empty one succeeds, so try one new worker.
+        if (required.limit === 'memory' && required.reused && !memoryRetried) {
+          memoryRetried = true;
+          if (!fallbackHost.pendingCalls.some((call) => call.client === client)) disposeFallbackClient(client);
+          continue;
+        }
+        autoWasmRequired(required.domain, required.operation, required.limit);
+      }
+      if (res.ok && engine) return markReducedFallbackResult(res.value);
       if (res.ok) {
         // The worker's telemetry is its own; keep this thread's result counter whole.
         recordFallback('decompile_result:js');
@@ -556,6 +627,7 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
     return null;
   } catch (err) {
     if (err instanceof AbortError || signal?.aborted) throw err instanceof AbortError ? err : aborted();
+    if (engine && err?.code === 'AUTO_WASM_REQUIRED') throw err;
     recordFallback('decompile:offthread_fallback_failed', err);
     return null;
   } finally {
@@ -577,6 +649,7 @@ function disposeFallbackClient(client) {
 // ---- worker side ----------------------------------------------------------
 
 const workerSymbols = { key: null, index: null };
+let workerEngineUsed = false;
 
 function rebuildSymbolIndex(data) {
   const index = Object.create(SymbolIndex.prototype);
@@ -624,6 +697,7 @@ export function reduceDecompileResultForTransfer(out) {
 export function runDecompileFallbackInWorker(args, host) {
   const opts = {};
   const keyOrder = Array.isArray(args?.keyOrder) ? args.keyOrder : Object.keys(args?.opts || {});
+  const notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
   let symbolFor;
   if (args?.symbols) {
     if (args.symbols.data) {
@@ -633,7 +707,13 @@ export function runDecompileFallbackInWorker(args, host) {
       throw fallbackStateMissing();
     }
     const index = workerSymbols.index;
-    symbolFor = (a) => index.nameAt(a) ?? null;
+    // REG-QUERY-WORKER-NAMES (tests/platform/decompile-offthread-fallback.test.mjs):
+    // Resolve bogus@GLIBC_2.17 to sub_20000 in both threads. Only queries
+    // opt into this policy, and each call supplies its own notes snapshot.
+    const context = { notes, symbols:index };
+    symbolFor = args.opts?.primaryNameLimitForCalls === true
+      ? (a) => resolveCodeSymbolName(index.nameAt(a), a, context)
+      : (a) => index.nameAt(a) ?? null;
   } else {
     symbolFor = () => null;
   }
@@ -641,7 +721,7 @@ export function runDecompileFallbackInWorker(args, host) {
     if (key === 'symbolFor') {
       opts.symbolFor = symbolFor;
     } else if (key === 'notes') {
-      opts.notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
+      opts.notes = notes;
     } else if (key === 'fileBytes') {
       const bytes = host.getStoredBinary(String(args.fileBytesId));
       if (!bytes) throw fallbackStateMissing();
@@ -651,6 +731,28 @@ export function runDecompileFallbackInWorker(args, host) {
     }
   }
   const displayOpts = withOriginalSymbols(opts, args.symbols ? workerSymbols?.index : null);
-  const out = normalizeSyncDecompileResult(decompileJsFallback(args.model, displayOpts, args.fallbackReason ?? null));
-  return reduceDecompileResultForTransfer(out);
+  const reused = workerEngineUsed;
+  workerEngineUsed = true;
+  let out;
+  if (args.engine === true) {
+    const run = (wholeOnly) => {
+      const runOpts = wholeOnly ? { ...displayOpts, wholeOnly } : displayOpts;
+      const fast = tryDecompileFastPath(args.model, runOpts);
+      return fast.result ?? decompileJsFallback(args.model, runOpts, fast.fallbackReason);
+    };
+    try {
+      try {
+        out = run(reused && !args.allowPrefix);
+      } catch (error) {
+        if (error?.code !== 'AUTO_WASM_REQUIRED' || !reused || args.allowPrefix || error.limit === 'memory') throw error;
+        out = run(false);
+      }
+    } catch (error) {
+      if (error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+      return { engineRequired:{ domain:error.domain, operation:error.operation, limit:error.limit ?? null, reused } };
+    }
+  } else {
+    out = decompileJsFallback(args.model, displayOpts, args.fallbackReason ?? null);
+  }
+  return reduceDecompileResultForTransfer(normalizeSyncDecompileResult(out));
 }

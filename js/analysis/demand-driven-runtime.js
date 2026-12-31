@@ -1,3 +1,4 @@
+import { instructionLabelQuery } from '../format.js';
 import { queryAddress as addressOf } from '../core/address.js';
 import { requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { deferLargeDiscovery } from '../symbols.js';
@@ -945,6 +946,8 @@ function installDemandQueryAPI(app, recognitionVersion) {
       return result;
     },
     async search(_snapshot, query, page = {}, options = {}) {
+      // #10273: displayed call operands use the same source in both adapters.
+      if (query?.kind === 'asm' && instructionLabelQuery(query.query)) return base.search(_snapshot, query, page, options);
       if (!query || typeof query !== 'object' || typeof app?.backend?.search !== 'function') return unsupported('typed-search-producer-unavailable');
       abortIfNeeded(options.signal); const request = app.backend.search(query, options.onProgress);
       const value = await waitForSearchRequest(request, options.signal);

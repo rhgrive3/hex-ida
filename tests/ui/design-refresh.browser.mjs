@@ -44,6 +44,142 @@ if (!pw) {
 } else {
   const browser = await pw.chromium.launch({ args: ['--no-sandbox'] });
   try {
+    // REG-UI-NOTE: a cancelled pointer must not swallow the next keyboard
+    // activation; disclosure geometry and the text-only description stay valid.
+    await check('note disclosure: cancellation, visible viewport, description and fallback dismissal', async () => {
+      const fixture = await browser.newPage({ viewport: {width:800,height:600}, hasTouch:true });
+      try {
+        const url = `http://127.0.0.1:${server.address().port}/note-disclosure-test`;
+        const setup = async (fallback) => {
+          await fixture.route(url, route => route.fulfill({contentType:'text/html',body:
+            '<link rel="stylesheet" href="/css/touch.css"><style>body{margin:0;height:2000px}#host{position:absolute;left:240px;top:540px}</style><button id="outside">Outside</button><div id="host" class="sheet"></div>'}));
+          await fixture.goto(url);
+          await fixture.unroute(url);
+          await fixture.evaluate(async fallback => {
+            if (fallback) Object.defineProperty(HTMLElement.prototype, 'showPopover', {value:undefined, configurable:true});
+            window.sheetEscapes = 0;
+            document.addEventListener('keydown', event => {
+              if (event.key === 'Escape') {
+                window.sheetEscapes++;
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            }, {capture:true});
+            const { noteButton } = await import('/js/ui/primitives.js');
+            const { rowGroup } = await import('/js/ui/setting-rows.js');
+            const wrap = noteButton(['An explanatory note.', 'Second explanation.'], {label:'About this setting'});
+            const extra = document.createElement('button');
+            extra.textContent = 'History action';
+            wrap.querySelector('.ui-note-popover').append(extra);
+            document.getElementById('host').append(rowGroup('Settings group', [wrap]));
+          }, fallback);
+        };
+        const button = fixture.locator('.ui-note-button');
+        const opened = (value) => fixture.waitForFunction(value =>
+          document.querySelector('.ui-note-button').getAttribute('aria-expanded') === value, value);
+        await setup(false);
+        await button.click();
+        await opened('true');
+        const cdp = await fixture.context().newCDPSession(fixture);
+        const rect = await button.boundingBox();
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[{x:rect.x+rect.width/2,y:rect.y+rect.height/2}]});
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchCancel',touchPoints:[]});
+        await fixture.keyboard.press('Escape');
+        await opened('false');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 0);
+        await button.focus();
+        await fixture.keyboard.press('Enter');
+        await opened('true');
+        await button.click();
+        await opened('false');
+        await button.click();
+        await opened('true');
+        const labels = await button.evaluate(el => ({
+          control: document.getElementById(el.getAttribute('aria-controls')) === el.nextElementSibling,
+          description: el.getAttribute('aria-describedby').split(' ').map(id => document.getElementById(id)?.textContent),
+          group: document.getElementById(el.closest('section').getAttribute('aria-labelledby'))?.textContent,
+        }));
+        assert.deepEqual(labels, {control:true,description:['An explanatory note.','Second explanation.'],group:'Settings group'});
+        const dynamicDescription = await fixture.evaluate(async () => {
+          const { noteButton } = await import('/js/ui/primitives.js');
+          const extra = noteButton(null);
+          const label = extra.querySelector('button');
+          const pop = extra.querySelector('.ui-note-popover');
+          const p = document.createElement('p'), action = document.createElement('button');
+          p.textContent = 'Late explanation';
+          action.textContent = 'Do an action';
+          pop.append(p, action);
+          document.body.append(extra);
+          await Promise.resolve();
+          const value = document.getElementById(label.getAttribute('aria-describedby'))?.textContent;
+          extra.remove();
+          return value;
+        });
+        assert.equal(dynamicDescription, 'Late explanation');
+        // #10283: UNKNOWN prepends the reasons after note creation. A later
+        // interactive region must never become part of the description.
+        const roleDescriptions = await fixture.evaluate(async () => {
+          const { noteButton } = await import('/js/ui/primitives.js');
+          const wrap = noteButton('Base classification');
+          const button = wrap.querySelector('button'), pop = wrap.querySelector('.ui-note-popover');
+          const reasons = document.createElement('div');
+          reasons.className = 'ui-role-reasons';
+          reasons.textContent = 'Signature hint. ';
+          const score = document.createElement('span');
+          score.textContent = 'Confidence 0%';
+          reasons.append(score);
+          document.body.append(wrap);
+          const read = () => button.getAttribute('aria-describedby').split(' ').map(id => document.getElementById(id)?.textContent);
+          pop.prepend(reasons);
+          await Promise.resolve();
+          const withScore = read();
+          const action = document.createElement('button');
+          action.textContent = 'Apply';
+          reasons.append(action);
+          await Promise.resolve();
+          const withAction = read();
+          action.remove();
+          await Promise.resolve();
+          reasons.setAttribute('role', 'button');
+          await Promise.resolve();
+          const asButton = read();
+          wrap.remove();
+          return { withScore, withAction, asButton };
+        });
+        assert.deepEqual(roleDescriptions, {
+          withScore: ['Signature hint. Confidence 0%', 'Base classification'],
+          withAction: ['Base classification'],
+          asButton: ['Base classification'],
+        });
+        await cdp.send('Accessibility.enable');
+        const ax = await cdp.send('Accessibility.getFullAXTree');
+        assert.equal(ax.nodes.find(x => x.name?.value === 'About this setting')?.description?.value, 'An explanatory note. Second explanation.');
+        const top = await fixture.locator('.ui-note-popover').evaluate(el=>el.getBoundingClientRect().top);
+        await fixture.evaluate(()=>scrollBy(0,100));
+        await fixture.waitForFunction(top=>document.querySelector('.ui-note-popover').getBoundingClientRect().top < top - 30, top);
+        await fixture.setViewportSize({width:393,height:350});
+        await fixture.waitForFunction(()=>{
+          const r = document.querySelector('.ui-note-popover').getBoundingClientRect();
+          return r.top >= 11 && r.left >= 11 && r.bottom <= innerHeight-11 && r.right <= innerWidth-11;
+        });
+        await fixture.keyboard.press('Escape');
+        await opened('false');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 0);
+        await fixture.setViewportSize({width:800,height:600});
+        await setup(true);
+        await button.click();
+        await opened('true');
+        await fixture.keyboard.press('Escape');
+        await opened('false');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 0);
+        await button.click();
+        await opened('true');
+        await fixture.locator('#outside').click();
+        await opened('false');
+        await fixture.keyboard.press('Escape');
+        assert.equal(await fixture.evaluate(()=>window.sheetEscapes), 1, 'Escape must reach sheet shortcuts after the note closes');
+      } finally { await fixture.close(); }
+    });
     // #10172: exercise the scroll owner and initial focus in a real layout.
     const review = await browser.newPage({ viewport: { width: 1200, height: 800 }, colorScheme: 'dark', locale: 'en-US' });
     try {
@@ -61,6 +197,116 @@ if (!pw) {
         assert.notEqual(ring[1], 'none');
         assert.notEqual(ring[2], ring[3]);
       });
+      // REG-SHELL-INTERACTIONS: ordinary UI only; no analysis fixture needed.
+      await check('context menu: arrows skip separators/disabled items; Tab at the edge dismisses', async () => {
+        await review.evaluate(async () => {
+          const { menu } = await import('/js/ui.js');
+          const anchor = document.createElement('button');
+          anchor.id = 'reg-kbd-anchor';
+          anchor.style.cssText = 'position:fixed;left:8px;top:8px';
+          document.body.append(anchor);
+          anchor.focus();
+          menu([{label: 'First', action() {}}, '-', {label: 'Off', disabled: true, action() {}},
+            {header: 'Section'}, {label: 'Last', checked: true, action() {}}], 100, 100, anchor);
+        });
+        const focusText = () => review.evaluate(() => document.activeElement?.textContent);
+        await review.waitForFunction(() => document.activeElement?.textContent === 'First');
+        for (const [key, expected] of [['ArrowDown', '✓Last'], ['ArrowDown', 'First'], ['End', '✓Last'],
+          ['Home', 'First'], ['ArrowUp', '✓Last']]) {
+          await review.keyboard.press(key);
+          assert.equal(await focusText(), expected, key);
+        }
+        await review.keyboard.press('Home');
+        await review.keyboard.press('Shift+Tab');
+        assert.equal(await review.getByRole('menu').count(), 0);
+        await review.evaluate(() => document.getElementById('reg-kbd-anchor')?.remove());
+      });
+      await check('context menu: pending initial focus does not undo an early keypress', async () => {
+        const focus = await review.evaluate(async () => {
+          const { menu, closeMenu } = await import('/js/ui.js');
+          const anchor = document.createElement('button');
+          document.body.append(anchor);
+          anchor.focus();
+          // Delay only the menu's initial focus callback to reproduce an
+          // early keyboard event deterministically, without timer races.
+          const requestFrame = window.requestAnimationFrame;
+          let pending;
+          try {
+            window.requestAnimationFrame = callback => { pending = callback; return 1; };
+            menu([{label: 'First', action() {}}, {label: 'Last', action() {}}], 100, 100, anchor);
+          } finally {
+            window.requestAnimationFrame = requestFrame;
+          }
+          try {
+            document.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true, cancelable: true}));
+            const chosen = document.activeElement?.textContent;
+            pending(performance.now());
+            return [chosen, document.activeElement?.textContent];
+          } finally {
+            closeMenu();
+            anchor.remove();
+          }
+        });
+        assert.deepEqual(focus, ['Last', 'Last']);
+      });
+      await check('duplicate confirmations never grant two operations or strand the later caller', async () => {
+        const outcomes = await review.evaluate(async () => {
+          const { alertDialog } = await import('/js/ui.js');
+          const ask = (op) => new Promise(resolve => {
+            alertDialog('Review item', 'Same text', {
+              confirmLabel: 'Allow', cancelLabel: 'Cancel',
+              onConfirm: () => resolve(op + ':yes'), onCancel: () => resolve(op + ':no'),
+            });
+          });
+          const again = async (accept) => {
+            const first = ask('first'), second = ask('second');
+            const ds = document.querySelectorAll('#overlays [role="alertdialog"]');
+            const actions = ds[0].querySelectorAll('button');
+            actions[accept ? actions.length - 1 : 0].click();
+            return [ds.length, ...await Promise.race([Promise.all([first, second]), new Promise(r => setTimeout(() => r(['pending']), 100))])];
+          };
+          const ok = await again(true), cancel = await again(false);
+          const notice = alertDialog('Review item', 'Same text');
+          const sameNotice = alertDialog('Review item', 'Same text');
+          const explicit = ask('confirm');
+          const dialogs = document.querySelectorAll('#overlays [role="alertdialog"]');
+          dialogs[dialogs.length - 1].querySelector('button').click();
+          const distinct = [notice === sameNotice, dialogs.length, await Promise.race([explicit, new Promise(r => setTimeout(() => r('pending'), 100))])];
+          if (notice.isConnected) notice.querySelector('button').click();
+          return [ok, cancel, distinct];
+        });
+        assert.deepEqual(outcomes, [[1, 'first:yes', 'second:no'], [1, 'first:no', 'second:no'], [true, 2, 'confirm:no']]);
+      });
+      await check('settings About names and describes the alert to assistive technology', async () => {
+        await review.evaluate(() => window.__hexUi.router.navigate('/settings'));
+        await review.locator('.ui-about-version').click();
+        const named = review.getByRole('alertdialog', { name: /App information|アプリ情報/ });
+        assert.equal(await named.count(), 1);
+        const description = await named.evaluate(dialog => {
+          return document.getElementById(dialog.getAttribute('aria-describedby'))?.textContent?.trim();
+        });
+        assert.ok(description, 'dialog must reference a nonempty description');
+        assert.equal(description, await named.locator('p').textContent());
+        await review.keyboard.press('Escape');
+        await review.evaluate(() => window.__hexUi.router.navigate('/code'));
+      });
+      await check('phone title is interactive only where it has a menu; semantics track route and width', async () => {
+        await review.setViewportSize({width:390, height:820});
+        try {
+          for (const [route, screen, active] of [['/settings', 'settings', false], ['/results', 'results', false],
+            ['/explorer/functions', 'explorer', false], ['/code', 'code', true]]) {
+            await review.evaluate(r => window.__hexUi.router.navigate(r), route);
+            await review.waitForFunction(s => document.querySelector('#app')?.dataset.at === s, screen);
+            const title = review.locator('.nt-title');
+            assert.equal(await title.getAttribute('role'), active ? 'button' : null, route);
+            assert.equal(await title.getAttribute('tabindex'), active ? '0' : null, route);
+            assert.equal(await title.getAttribute('aria-haspopup'), active ? 'menu' : null, route);
+          }
+        } finally { await review.setViewportSize({width:1200,height:800}); }
+        await review.waitForFunction(() => document.querySelector('.nt-title')?.getAttribute('aria-hidden') === 'true');
+        assert.equal(await review.locator('.nt-title').getAttribute('role'), null);
+      });
+      // END-REG-SHELL-INTERACTIONS
       await check('#10172: the map follows Hex language while the host stays English', async () => {
         const titles = await review.evaluate(async () => {
           const { createFileMap } = await import('/js/ui/file-map.js');
@@ -85,6 +331,70 @@ if (!pw) {
         assert.match(titles[1], /関数/);
         assert.match(titles[2], /Function/);
       });
+      await check('a map that temporarily becomes empty clears the stationary tooltip', async () => {
+        const snapshots = await review.evaluate(async () => {
+          const { createFileMap } = await import('/js/ui/file-map.js');
+          let starts = [0n];
+          let region = { vmAddr:0n, size:100n };
+          const map = createFileMap({
+            starts: () => starts,
+            region: () => region,
+            nameAt: () => 'Synthetic region',
+            currentFunction: () => null,
+            bookmarks: () => [],
+            open: () => {},
+          });
+          map.root.style.cssText = 'display:block!important;position:fixed;width:160px;height:12px;left:0;top:0';
+          document.body.append(map.root);
+          const snapshot = () => [map.root.title, map.root.dataset.location ?? ''];
+          const hover = () => {
+            const box = map.root.getBoundingClientRect();
+            map.root.dispatchEvent(new MouseEvent('pointermove', { clientX:box.left + box.width / 2 }));
+            return snapshot();
+          };
+          try {
+            map.setVisible(true);
+            const initial = hover();
+            map.draw();
+            const unchanged = snapshot();
+            starts = [];
+            map.draw();
+            const empty = snapshot();
+            starts = [0n];
+            map.draw();
+            const restored = hover();
+            starts = [100n];
+            map.draw();
+            const allGap = snapshot();
+            starts = [0n];
+            map.draw();
+            hover();
+            region = { vmAddr:0n, size:0n };
+            map.draw();
+            const zeroArea = snapshot();
+            region = { vmAddr:0n, size:100n };
+            map.draw();
+            hover();
+            region = null;
+            map.draw();
+            return [initial, unchanged, empty, restored, allGap, zeroArea, snapshot()];
+          } finally {
+            map.destroy();
+          }
+        });
+        const [initial, unchanged, empty, restored, allGap, zeroArea, missing] = snapshots;
+        assert.match(initial[0], /Synthetic region/);
+        assert.ok(initial[1]);
+        assert.deepEqual(unchanged, initial);
+        assert.doesNotMatch(empty[0], /Synthetic region/);
+        assert.equal(empty[1], '');
+        assert.match(restored[0], /Synthetic region/);
+        assert.ok(restored[1]);
+        for (const snapshot of [allGap, zeroArea, missing]) {
+          assert.doesNotMatch(snapshot[0], /Synthetic region/);
+          assert.equal(snapshot[1], '');
+        }
+      });
       await check('#10172: legacy code scrolls the sheet and short workspace code leaves it still', async () => {
         const positions = await review.evaluate(async () => {
           const { createDecompilerProvenanceView } = await import('/js/ui/decompiler-provenance.js');
@@ -99,16 +409,22 @@ if (!pw) {
             sheet.append(view.root);
             view.code.style.cssText = 'height:auto;max-height:none;overflow:hidden';
             const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+            // REG-PRESS-STILL (function-press-sync.browser.mjs): a press
+            // scrolled the text away under the finger. It leaves the sheet
+            // still now; a line looked up from elsewhere is still brought in.
             rows[60].click();
+            const pressed = sheet.scrollTop;
+            view.lookupAddress(1060n);
             const legacy = sheet.scrollTop;
             sheet.classList.add('ui-workspace-content');
             sheet.scrollTop = 0;
-            rows[55].click();
-            return [legacy, sheet.scrollTop];
+            view.lookupAddress(1055n);
+            return [legacy, sheet.scrollTop, pressed];
           } finally { abort.abort(); sheet.remove(); }
         });
         assert.ok(positions[0] > 0);
         assert.equal(positions[1], 0);
+        assert.equal(positions[2], 0);
       });
       await review.evaluate(() => window.__app.openSample());
       await check('#10172: desktop recovery focuses a visible control inside the dialog', async () => {
@@ -154,7 +470,10 @@ if (!pw) {
       } finally { await page.close(); }
     });
     for (const [name, width, height] of [['phone', 393, 852], ['landscape', 844, 390], ['desktop', 1440, 900]]) {
-      const page = await browser.newPage({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 });
+      // The shortcut persistence check opens two real tabs in one storage origin.
+      // browser.newPage() creates a single-page-owned context, not a shareable one.
+      const viewportContext = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 });
+      const page = await viewportContext.newPage();
       // #10172: exercise the 25/120 ms search debounces under a controlled
       // clock. A timeout on the host says nothing about a busy page's timers.
       await page.clock.install();
@@ -286,6 +605,97 @@ if (!pw) {
         });
       }
 
+      if (name === 'desktop') await check('REG-NAV-KEYS: remap, reload, input ownership and restore', async () => {
+        await go('/settings');
+        const field = page.locator('select[data-nav-key=help]');
+        await field.selectOption('h');
+        await page.getByText('ヘルプ / ショートカット: H', { exact:true }).waitFor();
+        assert.ok(await page.locator('select[data-nav-key=settings] option[value=h]').isDisabled());
+        await page.reload();
+        await field.waitFor();
+        assert.equal(await field.inputValue(), 'h');
+        const fire = flags => page.evaluate(init => {
+          const event = new KeyboardEvent('keydown', { key:'h', bubbles:true, cancelable:true, ...init });
+          return document.body.dispatchEvent(event);
+        }, flags);
+        await page.evaluate(() => {
+          window.__navStorageWrite = Storage.prototype.setItem;
+          window.__navStorageAttempts = 0;
+          Storage.prototype.setItem = () => { window.__navStorageAttempts++; throw new DOMException('Quota', 'QuotaExceededError'); };
+        });
+        try {
+          await field.selectOption('k');
+          await page.getByText('キー設定を保存できませんでした。変更前の割り当てを使用します。').waitFor();
+          assert.equal(await field.inputValue(), 'h', 'storage failure retains the active binding');
+          await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+          await page.waitForFunction(() => window.__navStorageAttempts >= 2);
+          assert.equal(await field.inputValue(), 'h');
+          assert.ok(await page.getByText('キー設定を保存できませんでした。変更前の割り当てを使用します。').isVisible());
+        } finally {
+          await page.evaluate(() => { Storage.prototype.setItem = window.__navStorageWrite; delete window.__navStorageWrite; delete window.__navStorageAttempts; });
+        }
+        await field.focus();
+        await page.keyboard.press('h');
+        assert.ok(await field.isVisible(), 'typing into a select must not navigate');
+        assert.equal(await fire({ isComposing:true }), true);
+        assert.equal(await fire({ key:'?', shiftKey:true }), true, 'old binding released');
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press('h');
+        const help = page.locator('[data-screen=help]');
+        await help.waitFor();
+        assert.equal(await help.locator('.ui-shortcut').filter({ hasText:'ヘルプ / ショートカット' }).locator('kbd').innerText(), 'H');
+        await go('/settings');
+        await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+        await page.getByText('キーを既定に戻しました。', { exact:true }).waitFor();
+        assert.equal(await field.inputValue(), 'default');
+        assert.equal(await page.locator('select[data-nav-key=settings] option[value=h]').isDisabled(), false);
+        assert.equal(await fire({ key:'h' }), true);
+        assert.equal(await fire({ key:'?', shiftKey:true }), false);
+        await help.waitFor();
+      });
+      if (name === 'desktop') await check('REG-NAV-KEYS: cross-tab merge, live collision, rerender while saving', async () => {
+        await go('/settings');
+        const other = await page.context().newPage();
+        const field = (tab, id) => tab.locator('select[data-nav-key=' + id + ']');
+        const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('hexviewer.prefs.v1')).navigationKeys || {});
+        const theme = await page.evaluate(() => window.__app.store.get('theme') || 'system');
+        const chooseTheme = key => page.locator('[data-setting-group=theme]').getByRole('radio', {
+          name: { light:'ライト', dark:'ダーク', system:'端末に合わせる' }[key], exact:true,
+        });
+        try {
+          await other.goto(new URL('/#/settings', page.url()).href);
+          await field(other, 'settings').waitFor();
+          // Hold the same-origin lock in the other tab. This creates a
+          // deterministic pending write without arbitrary sleeps.
+          await other.evaluate(() => {
+            navigator.locks.request('hexviewer.navigation-keys.v1', () => new Promise(resolve => { window.__keyUnlock = resolve; }));
+          });
+          await other.waitForFunction(() => !!window.__keyUnlock);
+          await field(page, 'help').selectOption('h');
+          await page.waitForFunction(async () => (await navigator.locks.query()).pending.some(l => l.name === 'hexviewer.navigation-keys.v1'));
+          await chooseTheme(theme === 'light' ? 'dark' : 'light').click();
+          const checkedTheme = page.locator('[data-setting-group=theme] [aria-checked=true]');
+          await checkedTheme.focus();
+          assert.equal(await field(page, 'help').inputValue(), 'default');
+          await other.evaluate(() => window.__keyUnlock());
+          await page.getByText('ヘルプ / ショートカット: H', { exact:true }).waitFor();
+          assert.equal(await field(page, 'help').inputValue(), 'h');
+          assert.equal(await checkedTheme.evaluate(node => document.activeElement === node), true);
+          await field(other, 'settings').selectOption('h');
+          await other.getByText('このキーは使用できません。', { exact:true }).waitFor();
+          assert.deepEqual(await stored(), {help:'h'});
+          assert.equal(await field(other, 'help').inputValue(), 'h');
+          await field(other, 'settings').selectOption('j');
+          await other.getByText('設定: J', { exact:true }).waitFor();
+          assert.deepEqual(await stored(), {help:'h', settings:'j'});
+        } finally {
+          await other.evaluate(() => window.__keyUnlock?.()).catch(() => {});
+          await other.close();
+          await page.getByRole('button', { name:'キーを既定に戻す' }).click();
+          await page.getByText('キーを既定に戻しました。', { exact:true }).waitFor();
+          await chooseTheme(theme).click();
+        }
+      });
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
@@ -300,7 +710,12 @@ if (!pw) {
         const advanced = page.locator('[data-screen="advanced"]');
         assert.ok(await advanced.getByText('変更点（.json）', { exact: true }).isVisible());
         assert.ok(await advanced.getByText('現在の変更点をファイルの内容で置き換えます。').isVisible());
-        assert.ok(await advanced.getByText('同じバイナリを開いている場合のみ復元できます。').isVisible());
+        // REG-ENTRY-POINTS (tests/ui/entry-points.test.mjs): importing a project is
+        // in the ⋯ menu only. That it needs the same file is said when it is
+        // another one, not as a standing line under the row.
+        assert.equal(await advanced.getByText('プロジェクトを読み込む').count(), 0);
+        const refused = await page.evaluate(async () => (await import('/js/project/errors.js')).formatProjectError({ code: 'HEX_PROJECT_BINARY_MISMATCH' }, 'ja'));
+        assert.match(refused, /バイナリ/);
       });
 
       await check(`${name}: REG-UI-CHROME-CONTEXT: address stays in the jump control`, async () => {
@@ -540,6 +955,36 @@ if (!pw) {
             delete window.warningFile;
           });
           assert.ok(await warning.isVisible(), 'a new file gets its own warning');
+        } finally {
+          await page.evaluate(() => window.__app._renderIntegrityBanner(null));
+          await page.setViewportSize({ width, height });
+        }
+      });
+
+      if (name === 'phone') await check('REG-WARNING-ORIGINALS: grouped warnings keep original text available on demand', async () => {
+        await page.setViewportSize({ width: 320, height: 568 });
+        const warning = page.locator('#integrity-banner');
+        const messages = Array.from({length:12}, (_, i) => `Ignored Mach-O initializer offset at 0x${(0x10+i).toString(16)} (raw 0x${(0x40+i).toString(16)}): fixture warning`);
+        try {
+          await page.evaluate(warnings => window.__app._renderIntegrityBanner({warnings}), messages);
+          const summary = warning.locator('.integrity-banner-body > summary');
+          await summary.press('Enter');
+          const detail = warning.locator('.integrity-banner-detail');
+          const grouped = detail.locator(':scope > p');
+          assert.equal(await grouped.count(), 2, 'title and one grouped warning remain compact');
+          assert.match(await grouped.last().innerText(), /11 件あります/);
+          const originals = detail.locator('.integrity-banner-originals');
+          const toggle = originals.locator(':scope > summary');
+          const raw = originals.locator('pre');
+          assert.ok(await raw.isHidden(), 'original warnings are collapsed by default');
+          await toggle.press('Enter');
+          assert.ok(await raw.isVisible());
+          assert.equal(await raw.textContent(), messages.join('\n'));
+          assert.ok(await toggle.evaluate(n => document.activeElement === n), 'native disclosure keeps keyboard focus');
+          assert.ok(await detail.evaluate(n => n.clientHeight <= innerHeight * 0.31 && n.scrollHeight > n.clientHeight && n.scrollWidth <= n.clientWidth + 1), 'originals scroll inside the existing bounded disclosure');
+          await toggle.press('Space');
+          assert.ok(await raw.isHidden());
+          assert.ok(await grouped.last().isVisible());
         } finally {
           await page.evaluate(() => window.__app._renderIntegrityBanner(null));
           await page.setViewportSize({ width, height });
@@ -857,6 +1302,9 @@ if (!pw) {
             const graph = page.locator('.ui-graph-host .graphwrap');
             await graph.locator('.g-line').first().waitFor();
             await afterPaint();
+            // REG-UI-FLOW-OPEN-READABLE: text of 10px or more on open.
+            assert.ok(parseInt(await graph.locator('.graph-tools button').nth(1).innerText(), 10) >= 80);
+            await graph.getByRole('button', { name: '全体を画面に収める' }).click();
             assert.ok(await graph.evaluate(n => {
               const bounds = n.getBoundingClientRect();
               const bottom = n.querySelector('.graph-tools').getBoundingClientRect().top;
@@ -868,26 +1316,29 @@ if (!pw) {
             }));
           } finally { await page.setViewportSize({ width: 320, height: 667 }); }
         });
-        await check('REG-UI-FLOW-READ: open fitted, then read the entry block at full size', async () => {
+        await check('REG-UI-FLOW-READ: open on the entry block at full size, then show the whole graph', async () => {
           await go('/function/' + damage + '/flow');
           const graph = page.locator('.ui-graph-host .graphwrap');
           await graph.locator('.g-line').first().waitFor();
           await afterPaint();
           const pct = graph.locator('.graph-tools button').nth(1);
+          const whole = graph.getByRole('button', { name: '全体を画面に収める' });
+          const entryVisible = () => graph.evaluate(n => {
+            const first = n.querySelector('.g-line').getBoundingClientRect();
+            const bounds = n.getBoundingClientRect();
+            return first.left >= bounds.left && first.top >= bounds.top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
+          });
+          // The frame test before this one left the function on 全体.
+          await graph.getByRole('button', { name: '先頭ブロックを等倍で読む' }).click();
+          assert.equal(await pct.innerText(), '100%');
+          assert.ok(await entryVisible());
+          await whole.click();
           const fitted = await pct.innerText();
           assert.ok(parseInt(fitted, 10) > 0 && parseInt(fitted, 10) < 100, fitted);
           assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
           await pct.click();
           assert.equal(await pct.innerText(), '100%');
-          assert.ok(await graph.evaluate(n => {
-            const first = n.querySelector('.g-line').getBoundingClientRect();
-            return first.top >= n.getBoundingClientRect().top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
-          }));
-          await graph.getByRole('button', { name: '全体を画面に収める' }).click();
-          assert.equal(await pct.innerText(), fitted);
-          assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
-          await pct.click();
-          assert.equal(await pct.innerText(), '100%');
+          assert.ok(await entryVisible());
         });
         await check('REG-UI-FLOW-SWIPE: a continuous drag on a block reaches the last instruction', async () => {
           const graph = page.locator('.ui-graph-host .graphwrap');
@@ -957,9 +1408,12 @@ if (!pw) {
           const rgb = (color) => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
           const lum = (c) => { const f = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
           // Each text against what it stands on: the selected row and the pane have their own colours.
+          // REG-LISTING-DENSITY: the selected row used to be solid --nt-select with white text on it. It is
+          // a tint now, so that its syntax colours survive: measure the tint as painted over the page.
+          const tinted = (row) => { const pane = getComputedStyle(document.documentElement).getPropertyValue('--syntax-pane').trim(); ctx.fillStyle = pane; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = getComputedStyle(row).backgroundColor; ctx.fillRect(0, 0, 1, 1); return lum([...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)); };
           const token = (name) => lum(rgb(getComputedStyle(document.documentElement).getPropertyValue(name).trim()));
           return [...document.querySelectorAll('#rows .row .c-addr, ' + explained)].filter((n) => n.textContent.trim())
-            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? token('--nt-select') : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
+            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? tinted(n.closest('.row.sel')) : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
             .filter(([, ratio]) => ratio < 4.5);
         }, explained);
         assert.deepEqual(poor, [], JSON.stringify(poor.slice(0, 4)));
@@ -1045,17 +1499,26 @@ if (!pw) {
         await go('/explorer/functions');
         const bar = page.locator('.ui-explorer-filter-bar');
         const toggle = page.locator('.ui-filter-toggle');
-        if (await toggle.isVisible()) {
+        const folded = await toggle.isVisible();
+        if (folded) {
           assert.equal(await bar.isVisible(), false);
           await toggle.click();
           assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
         }
-        await bar.locator('select').waitFor();
-        assert.ok(await bar.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        // REG-INDEX-FOOT / REG-INDEX-COLUMNS (tests/ui/index-table.browser.mjs):
+        // on a wide window the bar is laid out by the row of controls itself and
+        // the column titles sort, so the list of orders is only there on a phone.
+        // The library switch stands with the counts under the list, and only
+        // when there is a library function to hide. The sample has none.
+        const controls = page.locator('.ui-explorer-controls');
+        assert.ok(await controls.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        assert.equal(await bar.locator('select').isVisible(), folded);
+        assert.equal(await page.locator('.nt-column[data-column="size"]').isVisible(), !folded || width >= 744);
         await bar.locator('.ui-saved-filter-chip').click();
-        assert.equal(await bar.locator('.ui-library-filter-chip').isVisible(), false);
+        assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
         await bar.locator('.ui-explorer-filter-chip').first().click();
-        assert.ok(await bar.locator('.ui-library-filter-chip').isVisible());
+        await page.locator('.ui-index-foot .ui-function-breakdown').waitFor();
+        assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
       });
 
       await check(`${name}: REG-UI-VERDICT: the function preserves the investigation verdict`, async () => {
@@ -1281,7 +1744,7 @@ if (!pw) {
         }
         assert.deepEqual(errors, []);
       });
-      await page.close();
+      await viewportContext.close();
     }
   } finally { await browser.close(); }
 }

@@ -99,3 +99,80 @@ for (const mode of ['quiet', 'verbose']) {
     }
   });
 }
+
+for (const mode of ['quiet', 'verbose']) {
+  test(`CLI-01 graceful child cleanup cannot pass a cancelled ${mode} command`,
+    { skip:process.platform === 'win32' }, async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-interrupt-clean-'));
+      const ready = path.join(root, 'ready');
+      const stop = new AbortController();
+      const output = [];
+      const capture = { write(chunk) { output.push(String(chunk)); } };
+      let child;
+      try {
+        const result = runQuietCommand({
+          label:'graceful-interrupt', command:process.execPath,
+          args:['-e', 'process.on("SIGTERM",()=>process.exit(0));require("node:fs").writeFileSync(process.argv[1],"ready");setInterval(()=>{},1000)', ready],
+          spawnImpl(...args) { child = spawn(...args); return child; },
+          env:{...process.env, HEX_TEST_OUTPUT:mode}, tempRoot:root,
+          stdout:capture, stderr:capture, signal:stop.signal,
+        });
+        await waitUntil(() => fs.existsSync(ready), 5000);
+        stop.abort('SIGINT');
+        const outcome = await result;
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.status, null);
+        assert.equal(outcome.signal, 'SIGINT');
+        assert.doesNotMatch(output.join(''), /: PASS/);
+        if (mode === 'quiet') assert.match(output.join(''), /cancelled/);
+      } finally {
+        if (child?.pid && alive(child.pid)) process.kill(child.pid, 'SIGKILL');
+        fs.rmSync(root, { recursive:true, force:true });
+      }
+    });
+}
+
+test('CLI-01 abort during child creation does not wait for ordinary completion', async () => {
+  const aborter = new AbortController();
+  const child = new EventEmitter();
+  let signalSent = null;
+  child.kill = signal => {
+    signalSent = signal;
+    queueMicrotask(() => child.emit('close', null, signal));
+    return true;
+  };
+  const result = await runQuietCommand({
+    label:'abort-before-listener', command:'unused', signal:aborter.signal,
+    env:{HEX_TEST_OUTPUT:'verbose'},
+    spawnImpl() {
+      // No process was actually launched. The fallback close bounds this
+      // fixture even if the abort event is missed by the runner.
+      aborter.abort('SIGINT');
+      setImmediate(() => child.emit('close', 0, null));
+      return child;
+    },
+  });
+  assert.equal(signalSent, 'SIGTERM');
+  assert.equal(result.ok, false);
+  assert.equal(result.status, null);
+  assert.equal(result.signal, 'SIGTERM', 'a real nonzero/signal child outcome is preserved');
+});
+
+test('CLI-01 cancellation during the final log close cannot publish PASS', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-final-close-'));
+  const aborter = new AbortController();
+  const log = new MockLog();
+  log.end = () => setImmediate(() => { aborter.abort('SIGTERM'); log.emit('close'); });
+  try {
+    const out = [];
+    const result = await runQuietCommand({
+      label:'interrupt-close', command:process.execPath, args:['-e','process.exit(0)'],
+      signal:aborter.signal, tempRoot:dir, env:{...process.env,HEX_TEST_OUTPUT:'quiet'},
+      createLogStream:() => log, stdout:{write(s){out.push(s);}}, stderr:sink(),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.status, null);
+    assert.equal(result.signal, 'SIGTERM');
+    assert.doesNotMatch(out.join(''), /PASS/);
+  } finally { fs.rmSync(dir, {recursive:true,force:true}); }
+});

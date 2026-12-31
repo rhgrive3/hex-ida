@@ -90,3 +90,160 @@ Both jobs on [PR #10090](https://github.com/rhgrive3/hex-ida/pull/10090) at `427
 | [quality](https://github.com/rhgrive3/hex-ida/actions/runs/50461413431/job/155701635856) | `7dce9301a9f214a61c9e05db9a260787806cb4bc11c6dafbf629964f496bd6b6` | 177.1 s | G-RECOMPILE recorded 136 hits and 144 misses. All 5,000 functions were compared with `39f0a3eaa`, with 3,163 Clang passes on each side and no changed functions. |
 
 Issue #10034 remains open. These two jobs each provide one production sample. A controlled comparison of same-head host and image runs, cold and warm builds, and end-to-end PR latency under comparable load remains outstanding.
+
+## PR runner cost after #10278
+
+The comparison uses the successful PR fast gate runs for #10274, #10273,
+#10276, #10277 and #10278. Add the durations of all executed jobs in the
+workflow, including overlapping jobs. Their mean was 2,013.6 runner-seconds
+per code event, or 2,061.4 per PR including two metadata runs on #10277.
+The 30% targets are at most 1,409 and 1,442 whole seconds respectively.
+Record elapsed time separately. Runner load and the need for a native
+rebuild vary, so one observation cannot establish a sustained improvement.
+
+- When the PR producer supplies a projection, pr-full still checks both hashes.
+  Otherwise only a PR targeting main can use its committed engine. Resolve the
+  merged manifest's source commit, verify its train fingerprint and ancestry,
+  compare all native inputs, and verify both blobs against main, HEAD and disk.
+  Missing history, changed inputs or legacy C targets keep the local build.
+- The x86 shard starts both cached browsers before omitting provisioning.
+  A missing dependency or broken browser still invokes the pinned installer.
+- LPT places the serial userscript readers together. Each keeps its own weight
+  and test process, and the private build remains on one runner.
+- Each registry runner keeps Node 22 module bytecode under its temporary
+  directory. No cache archive or test verdict crosses job boundaries.
+- In #10281 a bot body edit started another 142-second fast job while
+  the source job was running. Every PR event publishes a separate
+  `PR metadata` verdict for G-ORDER and G-GENERATED. Both run against an
+  exact checkout with full Git history. Source events need only two
+  scripts and two data files, with no npm install. A corrected phase or label can replace
+  its own initial failure on the same SHA. Label and edit events still
+  run the remaining live WO-2 gates on the same runner, sharing a single
+  full checkout and Node setup even if the declaration fails. Neither
+  verdict can replace the required `fast` source checks or their five WO-2 unit
+  suites. Any failure blocks final-head admission. On #10283 GitHub
+  reported `fast` missing after a second run of the same workflow on a
+  body edit. Keep both initial and corrected declarations in the separate
+  `PR metadata validation` workflow. Source events alone own `fast` and
+  schedule relevant accuracy work after it succeeds on non-draft PRs.
+  Correcting a declaration therefore needs no second source run. Manual
+  recovery still checks phase order in the exact-head workflow.
+- The first pr-full job on #10281 spent 34 seconds provisioning Binaryen
+  without building WASM. Only the local build requires it. Keep the frozen
+  LLVM checks on every path, and treat untracked native inputs as a cache miss.
+
+### Follow-up measurements on #10281
+
+The first two revisions used 2,188 and 1,972 runner-seconds including
+metadata. The second still spent 1,380 seconds inside the three pr-fast
+registry commands. The following changes address work within those jobs
+and the repeated event checks. Their effects must be measured on the new SHA.
+
+- Keep one frozen compiler inventory in each of the two regression processes
+  that previously launched version probes for every case. Retain every actual
+  compile, execution, diagnostics check and sanitizer flag probe.
+- Use a separate temporary Node bytecode directory for the 95 core files.
+  The core command, registry and individual test processes remain independent.
+- Refresh slow pr-fast rows using the largest positive observation from
+  runs 52819662632, 52820230466, 52827615711, 52834934497 and 52869377432
+  via buildTimingTable. Update a row only if it or a sample reached 10 s.
+  Account for the 27 s browser preparation and 21 s userscript build in
+  scheduling only, each at the cost of four occupied workers. Group the
+  serial readers before ranking so one private build is charged exactly once.
+  A balanced assignment can reduce elapsed time but does not establish any
+  reduction in total work.
+
+### Removing duplicate starts on #10281
+
+[Run 52876730527](https://github.com/rhgrive3/hex-ida/actions/runs/52876730527)
+used 1,775 runner-seconds, including 1,280 in the three pr-fast test
+commands. Elapsed time was 574 s. There were no metadata jobs on this
+revision. The 13.9% saving against the five-PR mean leaves 333 whole
+seconds to reach the 30% target. These are the measurements **before**
+the following changes.
+
+- The dispatcher checked out a second copy of an irrelevant diff and used
+  15 s. Run the canonical path classifier on the clean fast checkout first.
+  Only an explicit negative omits the write job. A missing output retains
+  the existing dispatch path, which checks the diff again in a fresh
+  checkout and verifies the live branch head before sending a request.
+- The cached WebKit build lacked libevent. The full installer fetched
+  222 MB. On a cache hit and failed probe, try the Ubuntu 24.04 libraries
+  for the headless Worker test using the native step's package index.
+  Open pages and check Worker and WebAssembly in both engines. Fall back
+  to the normal Playwright installer on a miss, failed repair or failed
+  second probe. The full browser matrix remains mandatory.
+- Nine batched files fell back to individual execution. For seven of them,
+  Node 22 locally emitted a file completion without a file summary. The
+  registry now sets `batch: false` for those assertion scripts and the
+  VM re-exec wrapper. Each goes straight to the ordinary `node --test`
+  path in the parallel pool. All other files still require positive
+  per-file evidence for batch acceptance. An ambiguous result retains
+  the individual fallback.
+
+[The following run](https://github.com/rhgrive3/hex-ida/actions/runs/52879387552/job/163704230239)
+timed out during native provisioning on shard 3. The runner mirror took
+58 seconds to fetch a 14.9 MB index. Nothing after reading package lists
+was logged before the step timed out, so no test-time saving can be inferred.
+The other two native setups took 16 and 20 seconds.
+
+[Run 52880869066](https://github.com/rhgrive3/hex-ida/actions/runs/52880869066)
+completed in 1,759 runner-seconds. Individual fallbacks fell from nine to
+two and the irrelevant dispatcher was skipped. The initial staging strategy
+tried the runner's stale package lists first. Package rotation caused HTTP
+404s for GCC and QEMU, and again for WebKit. Native setup took 118 s across
+the three jobs, up from 67 s on the previous complete run.
+
+Refresh only Ubuntu's signed indexes before staging packages. Share the
+chosen source with the cached browser repair. If the mirror cannot refresh
+or stage the packages in time, use signed Noble indexes from Ubuntu's main
+and security archives. Install the staged packages once with downloads
+disabled. The existing eight-minute step limit, tool versions and cross-target
+smoke checks still apply. Never retry a failed package installation.
+
+### Overlapping independent work on #10281
+
+Run 52883847284 took 1,576 runner-seconds, including 35 s for the three
+checkouts, 11 s for Node setup and 78 s for the native toolchains. The
+host-only installation can start in a private temporary directory while
+checkout and Node setup run. Join before npm, with an eight-minute deadline
+from the start of setup. Publish compiler paths and the package source only
+after all probes and the cross-target smoke test succeed. The installation
+step now measures launch time and the join measures the remaining wait.
+
+The 332 s verifier in shard 1 started about 144 s into the pool. For a
+pr-fast LPT pool, move only its largest unit to the front if it requires
+more than half the average work per worker and would otherwise finish
+after that average given the preceding work. Preserve the relative order
+of all other units, batch membership, per-file limits, serial barrier and
+report order. Sorting every unit by duration previously caused timeouts.
+
+Replaying four recorded sets of file durations against the same four
+slots gives the following **estimates** for the first shard. Neither other
+shard changes order. Replay holds durations fixed and cannot model the
+effect of contention on individual tests.
+
+| Run | Previous order (s) | One unit first (s) |
+| --- | ---: | ---: |
+| 52876730527 | 501 | 458 |
+| 52880869066 | 527 | 488 |
+| 52882342578 | 577 | 538 |
+| 52883847284 | 505 | 463 |
+
+### Sharing the Phase 8 serial observation on #10281
+
+The DCE premise test decompiled all 135 functions a second time to read
+their IR. It used the same indices, frozen toolchain, deep profile,
+deterministic transforms and 20,000 ms allowance as the serial corpus test.
+Use the existing retaining observer for that serial pass and check each
+semantic function's use lists there. Compare the retained IDs with the
+entire frozen inventory before reading the IR. The two-worker comparison,
+verifier, repeatability and production-mode runs are still independent.
+The DCE unit file also checks that omitting each kind of use is detected.
+
+The previous DCE file took 79–140 s in five runs, or roughly 20–35
+runner-seconds at four-way concurrency. This is the old cost, not a
+measured saving. Remove its obsolete timing so LPT uses the standard
+fallback until it has a new sample. The new split puts Wrangler's embed
+build on the same shard as both userscript readers. Run serial readers
+before build writers and preserve path order in the summary.

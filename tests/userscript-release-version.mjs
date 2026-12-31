@@ -10,6 +10,17 @@ assert.equal(same.version, '2.0.41');
 assert.equal(same.changed, false);
 assert.equal(same.state.serial, 41);
 
+// Release metadata is typed JSON; a one-element array is not an identifier.
+for (const candidate of [
+  { releaseIdentity: [a], buildId: buildA },
+  { releaseIdentity: a, buildId: [buildA] },
+  { releaseIdentity: a, buildId: [] },
+]) {
+  assert.throws(() => resolveUserscriptReleaseVersion(
+    { serial: 41, releaseIdentity: a, buildId: buildA }, candidate,
+  ), /release identity|buildId/);
+}
+
 const sameUppercasePrevious = resolveUserscriptReleaseVersion(
   { serial: 41, releaseIdentity: a.toUpperCase(), buildId: buildA.toUpperCase() },
   { releaseIdentity: a, buildId: buildA },

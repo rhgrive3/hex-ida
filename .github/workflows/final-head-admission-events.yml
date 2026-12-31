@@ -17,15 +17,18 @@ on:
     # a head. Regression: tests/ci/final-head-admission-controller.test.mjs.
     branches-ignore: [main]
     # Keep `in_progress` for every attempt. A first attempt can also start after
-    # a success (label/body edits rerun `fast`, a dispatch starts a new check),
+    # a success (label/body edits recheck metadata, a dispatch starts a new check),
     # so narrowing this to reruns would leave a stale success standing.
     workflows:
       - PR fast gate
+      - PR metadata validation
       - Decompiler Quality (G-RECOMPILE)
       # `+` is a filter-pattern operator; unescaped "C++" fails trigger parsing
       # (startup_failure on every workflow_run via deleted BuildFailed workflow).
       - C\+\+ Native Tests
       - Test registry
+      # #10274: run 52820230345 finished last but admission stayed pending.
+      - Pinned CI Toolchain Image
       - Sandbox security
       - Invariant Gates
       - Agent loop resilience

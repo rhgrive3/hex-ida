@@ -8,7 +8,7 @@
  * run, including for failing, hanging, XPASS, expired and early-exit files.
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildTimingTable } from '../../tools/validation/build-registry-timings.mjs';
 import {
-  TIMINGS_SCHEMA, entryWeight, loadTimings, runRegistry, selectEntries,
+  TIMINGS_SCHEMA, entryWeight, loadTimings, planPool, runRegistry, selectEntries,
 } from '../../tools/validation/run-registry.mjs';
 
 // When this file itself runs under `node --test`, spawned `node --test` children
@@ -145,6 +145,65 @@ test('buildTimingTable keeps only positive finite durations and the larger obser
     null,
   ], ['1']);
   assert.deepEqual(table, { schema: TIMINGS_SCHEMA, generatedFrom: ['1'], durationsMs: { a: 9 } });
+});
+
+test('REG-TIMINGS-PUBLISH: preserve previous weights on absent evidence or failed write', (t) => {
+  const dir = tmpDir('hex-timing-publish');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'table.json');
+  const input = path.join(dir, 'run.json');
+  const prior = JSON.stringify({ schema: TIMINGS_SCHEMA, generatedFrom: [], durationsMs: { old: 42 } });
+  fs.writeFileSync(out, prior);
+  const run = (...extra) => spawnSync(process.execPath, [
+    ...extra, path.join(ROOT, 'tools/validation/build-registry-timings.mjs'),
+    '--out', out, input,
+  ], { encoding: 'utf8' });
+  fs.writeFileSync(input, '{"details":[]}');
+  assert.notEqual(run().status, 0);
+  assert.equal(fs.readFileSync(out, 'utf8'), prior);
+
+  fs.writeFileSync(input, '{"details":[{"path":"tiny","durationMs":0.2}]}');
+  const preload = path.join(dir, 'partial.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const write = fs.writeFileSync;',
+    "fs.writeFileSync = (file, text, opts) => { write(file, text.slice(0, 8), opts); throw new Error('injected short write'); };",
+  ].join('\n'));
+  const partial = run('--import', preload);
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /injected short write/);
+  assert.equal(fs.readFileSync(out, 'utf8'), prior);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['partial.mjs', 'run.json', 'table.json']);
+  const ok = run();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(loadTimings(ROOT, out).durations, new Map([['tiny', 1]]));
+});
+
+test('REG-TIMINGS-PUBLISH: preserve shared permissions; refuse split hardlinks', { skip: process.platform === 'win32' }, (t) => {
+  const dir = tmpDir('hex-timing-mode');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'table.json');
+  const input = path.join(dir, 'run.json');
+  fs.writeFileSync(input, '{"details":[{"path":"valid","durationMs":3}]}');
+  const cli = () => spawnSync(process.execPath, [
+    '--import', 'data:text/javascript,process.umask(0o077)',
+    path.join(ROOT, 'tools/validation/build-registry-timings.mjs'), '--out', out, input,
+  ], { encoding: 'utf8' });
+  assert.equal(cli().status, 0);
+  assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+  fs.chmodSync(out, 0o664);
+  assert.equal(cli().status, 0);
+  assert.equal(fs.statSync(out).mode & 0o777, 0o664);
+  const alias = path.join(dir, 'other.json');
+  fs.linkSync(out, alias);
+  const before = fs.readFileSync(out);
+  fs.writeFileSync(input, '{"details":[{"path":"different","durationMs":2}]}');
+  const blocked = cli();
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /hard-linked/);
+  assert.deepEqual(fs.readFileSync(out), before);
+  assert.deepEqual(fs.readFileSync(alias), before);
+  assert.equal(fs.statSync(out).ino, fs.statSync(alias).ino);
 });
 
 test('CLI: --shard-strategy rr/lpt list the same lane, a bogus strategy fails', () => {
@@ -433,4 +492,160 @@ test('native timeout permits the compiler owner to clean up before hard kill', {
   assert.equal(res.details[0].status, 'failed');
   assert.match(res.details[0].reason, /^timeout/);
   assert.equal(fs.readFileSync(path.join(root, 'cleaned'), 'utf8'), 'yes');
+});
+
+test('REG-CLI-CANCEL: an interrupted registry reaps running work and never starts the next file', {
+  skip: process.platform === 'win32', timeout: 30000,
+}, async t => {
+  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    const root = tmpDir('registry-interrupt');
+    const cli = path.join(root, 'tools/validation/run-registry.mjs');
+    fs.mkdirSync(path.dirname(cli), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'tools/validation/run-registry.mjs'), cli);
+    fs.mkdirSync(path.join(root, 'tests/registry'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tests/registry/a.json'), JSON.stringify({ owner: 'FIX', tests: [
+      nt('a.mjs', { runner: 'node-script' }), nt('z.mjs', { runner: 'node-script' }),
+    ] }));
+    fs.writeFileSync(path.join(root, 'tests/a.mjs'), `
+      import fs from 'node:fs';
+      fs.writeFileSync('ready', String(process.pid));
+      setInterval(() => {}, 250);
+      setTimeout(() => process.exit(0), 10000);
+    `);
+    fs.writeFileSync(path.join(root, 'tests/z.mjs'), "import fs from 'node:fs'; fs.writeFileSync('queued', 'started');");
+    const proc = spawn(process.execPath, [cli, '--lane', 'pr-fast', '--jobs', '1', '--no-batch'], { cwd: root, stdio:'ignore' });
+    const exit = new Promise((resolve, reject) => {
+      proc.once('error', reject);
+      proc.once('close', (code, sig) => resolve({code, sig}));
+    });
+    let pid = null;
+    try {
+      const ready = path.join(root, 'ready');
+      const end = Date.now() + 6000;
+      while (!fs.existsSync(ready) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+      pid = Number(fs.readFileSync(ready, 'utf8'));
+      assert.ok(Number.isInteger(pid) && pid > 0, 'fixture child has started');
+      assert.ok(proc.kill(signal));
+      assert.deepEqual(await exit, { code: expectedCode, sig: null });
+      assert.equal(await waitDead(pid), true, 'the interrupted child must not outlive its registry');
+      assert.equal(fs.existsSync(path.join(root, 'queued')), false, 'no queued test may start after interrupt');
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+      if (pid > 0 && alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* raced with exit */ } }
+      await exit;
+      fs.rmSync(root, { recursive:true, force:true });
+    }
+  }
+});
+
+
+test('REG-CLI-CANCEL: cancellation inside a batch does not count unstarted retries', {
+  skip: process.platform === 'win32', timeout: 20000,
+}, async t => {
+  const root = tmpDir('registry-batch-interrupt');
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  fs.mkdirSync(path.join(root, 'tests'));
+  const ready = path.join(root, 'ready');
+  fs.writeFileSync(path.join(root, 'tests/a.test.mjs'), `
+    import fs from 'node:fs';
+    import test from 'node:test';
+    test('ordinary wait', async () => {
+      fs.writeFileSync('ready', 'yes');
+      await new Promise(resolve => setTimeout(resolve, 9000));
+    });
+  `);
+  fs.writeFileSync(path.join(root, 'tests/b.test.mjs'), 'import test from "node:test"; test("ordinary arithmetic", () => {});');
+  const ctrl = new AbortController();
+  const result = runRegistry({ repoRoot: root, jobs: 1, timeoutMs: 12000, batch: true,
+    batchChunkFiles: 2, cancellation: ctrl.signal,
+    registries: [{ owner: 'FIX', file: 'r', tests: [nt('a.test.mjs'), nt('b.test.mjs')] }] });
+  try {
+    const end = Date.now() + 7000;
+    while (!fs.existsSync(ready) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(ready), 'a batch test must be running');
+  } finally { ctrl.abort(); }
+  const r = await result;
+  assert.deepEqual(r.batching, { chunks: 1, batchedPass: 0, rerun: 0 });
+  assert.equal(r.passed, 0);
+  assert.equal(r.failed, 2);
+});
+
+// REG-CI-SCRIPT-SUMMARY (#10281): Node 22 emits test:complete without
+// test:summary for top-level assertions. A speculative batch runs them twice.
+test('standalone node-test entries run once, retaining their own exit status', async (t) => {
+  const root = writeFixtureRepo();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const code of [0, 3]) {
+    fs.writeFileSync(path.join(root, 'tests', 'top-level.mjs'),
+      "import fs from 'node:fs'; fs.appendFileSync('count','x'); process.exitCode = " + code + ";");
+    fs.writeFileSync(path.join(root, 'count'), '');
+    const registries = [{ tests: [
+      nt('pass-a.test.mjs'), nt('top-level.mjs', { batch: false }), nt('pass-c.test.mjs'),
+    ] }];
+    const run = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, batch: true, batchChunkFiles: 3 });
+    assert.equal(fs.readFileSync(path.join(root, 'count'), 'utf8'), 'x');
+    assert.equal(run.failed, code ? 1 : 0);
+    assert.equal(run.passed, code ? 2 : 3);
+    assert.equal(run.batching.batchedPass, 2);
+    assert.equal(run.batching.rerun, 0);
+  }
+});
+
+// #10281, run 52883847284: the 332 s verifier started about 144 s into
+// the pool. Starting every corpus test together previously caused timeouts.
+test('REG-CI-LONG-TAIL advances only one dominant unit and keeps other chunks intact', () => {
+  const units = [20, 60, 10, 10, 10, 100, 10, 10, 10, 10, 10, 10].map((weight, i) =>
+    Object.freeze({ weight, indices: [i] }));
+  Object.freeze(units);
+  const planned = planPool(units, 4);
+  assert.deepEqual(planned, [units[5], ...units.slice(0, 5), ...units.slice(6)]);
+  assert.deepEqual(planPool(units, 1), units);
+  assert.deepEqual(planPool(planned, 4), planned);
+  const small = Array.from({ length: 100 }, (_, i) => ({ weight: i === 99 ? 2 : 1, indices: [i] }));
+  assert.deepEqual(planPool(small, 4), small);
+  assert.deepEqual(planPool([], 4), []);
+  assert.deepEqual(planPool([{ weight: 0 }, { weight: 0 }], 2), [{ weight: 0 }, { weight: 0 }]);
+});
+
+test('REG-CI-LONG-TAIL keeps a promoted failure on its own path before the serial barrier', async (t) => {
+  const root = writeFixtureRepo();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const timingsFile = path.join(root, 'timings.json');
+  const files = ['a', 'b', 'c', 'd', 'e'].map(name => 'tests/' + name + '.mjs');
+  const tests = files.map((path, i) => ({ path, runner: 'node-script', lane: 'pr-fast', serial: i === 4 }));
+  const durationsMs = Object.fromEntries(files.map((path, i) => [path, [10, 10, 10, 100, 500][i]]));
+  fs.writeFileSync(timingsFile, JSON.stringify({ schema: TIMINGS_SCHEMA, durationsMs }));
+  for (const file of files) fs.writeFileSync(path.join(root, file), file === files[3] ? 'process.exitCode = 2;' : '');
+  const completed = [];
+  const res = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 2, timingsFile,
+    registries: [{ tests }], onResult: detail => completed.push(detail.path) });
+  assert.deepEqual(res.details.map(d => d.path), files);
+  assert.deepEqual(res.details.map(d => d.status), ['passed', 'passed', 'passed', 'failed', 'passed']);
+  assert.equal(res.failed, 1);
+  assert.equal(completed.at(-1), files[4]);
+});
+
+// #10281: once DCE stops running a duplicate corpus, LPT puts the
+// userscript host and Wrangler's embed build on the same shard.
+test('both serial userscript readers see the staged build before another test replaces it', async t => {
+  const root = writeFixtureRepo();
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  fs.mkdirSync(path.join(root, '.runtime-build'));
+  const secrets = '.runtime-build/runtime-secrets.js';
+  fs.writeFileSync(path.join(root, secrets), 'staged');
+  fs.writeFileSync(path.join(root, '.runtime-build/standard-runtime.metafile.json'), '{}');
+  const names = ['a-reader', 'b-builder', 'c-reader'];
+  const tests = names.map((name, index) => {
+    const file = 'tests/' + name + '.mjs';
+    const source = index === 1
+      ? `fs.writeFileSync('${secrets}', 'replaced');`
+      : `assert.equal(fs.readFileSync('${secrets}', 'utf8'), 'staged');`;
+    fs.writeFileSync(path.join(root, file), "import fs from 'node:fs'; import assert from 'node:assert/strict'; " + source);
+    return { path:file, runner:'node-script', lane:'pr-fast', serial:true,
+      needs:index === 1 ? [] : ['userscript-build'] };
+  });
+  const run = await runRegistry({ repoRoot:root, lane:'pr-fast', registries:[{ tests }], jobs:4 });
+  assert.deepEqual(run.details.map(d => d.path), tests.map(e => e.path));
+  assert.equal(run.passed, 3);
+  assert.equal(fs.readFileSync(path.join(root, secrets), 'utf8'), 'replaced');
 });

@@ -6,15 +6,24 @@
  * それに panels.js のシート群をつなぐ。
  */
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
-import { Store, loadPrefs, savePrefs } from './state.js';
+import { Store, loadPrefs, persistPrefFields, fileIntegrityDiagnostics } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
-void initHexEngineWasmAsync();
+// REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): decoding
+// and compiling the embedded 4.7MB WASM synchronously during app.js module
+// evaluation added ~30ms (decodeBase64 + GC + compile start) to the boot long
+// task. Schedule browser pre-warming on the next task; callers requiring WASM
+// still await initHexEngineWasmAsync() directly.
+if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
+  setTimeout(() => { void initHexEngineWasmAsync(); }, 0);
+} else {
+  void initHexEngineWasmAsync();
+}
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
-import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
+import { alertDialog, toast, measuredBar, measuredFraction, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, plainWarningText } from './i18n.js';
+import { t, setLang, detectLang, lang, isJa, pick, groupedWarningTexts, plainWarningText, warningEffectText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
@@ -28,10 +37,10 @@ import { autoIndices, scanOrderOps, symbolWindowEnds } from './analysis/auto-str
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
-import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
+import { artifactSourceGeneration, sourceObjectId, ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
-import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
+import { NoteStore, typeBeforeEdit, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
 import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
@@ -47,7 +56,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, bindCheckpointSource, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -111,19 +120,86 @@ function isRawFile(info) {
   return info?.format === 'Raw binary' && info.raw?.id === 'raw' && !info.slices?.length && !info.truncated;
 }
 
+// REG-RESUME-PARTIAL / REG-LIVE-ARTIFACT: the metadata on the array
+// has the same meaning after a reload and during a same-slice retry.
+/** @param {Array<unknown> & {__hexAutoWasm?:boolean, complete?:boolean, truncated?:boolean}} index */
+function completedStringIndex(index) {
+  return Array.isArray(index) && index.__hexAutoWasm !== false &&
+    index.complete !== false && index.truncated !== true;
+}
+
+// REG-GOAL-INPUTS (tests/ux-review-51-staged-auto-analysis.test.mjs):
+// rebuilding one string and zero calls after a patch cannot validate the
+// old ranking. Keep weak identity tokens until ranking runs on the new pair.
+const goalInputs = new WeakMap();
+function rememberGoalInputs(app) {
+  goalInputs.set(app, {
+    source:artifactSourceGeneration(app),
+    strings:sourceObjectId(app.stringIndex),
+    graph:sourceObjectId(app.program),
+  });
+}
+
 // REG-10218: a completed delta would skip the graph provider altogether.
 // A summary can outlive its index. Require proof from the graph stage itself
 // and never let a verified summary hide a loaded manual index.
-function stagedCacheForProgram(cache, program) {
+function stagedCacheForProgram(cache, program, app = null) {
   if (!cache) return cache;
   const graph = cache.stages?.callgraph;
-  if (graph?.completed === true && graph.autoWasm === true &&
-      (!program || program.__hexAutoWasm === true)) return cache;
-  return {
-    ...cache,
-    stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
-    goalCandidatesSummary: [],
-  };
+  const strings = app?.stringIndex;
+  // REG-LIVE-ARTIFACT (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // a live 4-call partial graph disproves a 99-call summary. A partial
+  // string replacement also invalidates goals, independently of the graph.
+  const matchesLiveGraph = !app || !program || (currentIndex(app, program, true) &&
+    (program.callCount == null || program.callCount === graph?.callCount) &&
+    (program.refCount == null || program.refCount === graph?.refCount));
+  const keepGraph = graph?.completed === true && graph.autoWasm === true && matchesLiveGraph &&
+    (!program || (program.__hexAutoWasm === true && !partialCallGraph(program)));
+  const keepStrings = strings == null || (completedStringIndex(strings) &&
+    currentIndex(app, strings) && strings.length === cache.stages?.strings?.count);
+  let keepGoals = true;
+  if (app && cache.stages?.goals?.completed) {
+    const ranked = goalInputs.get(app);
+    if (!ranked) rememberGoalInputs(app);
+    else keepGoals = ranked.source === artifactSourceGeneration(app) &&
+      ranked.strings === sourceObjectId(strings) && ranked.graph === sourceObjectId(program);
+  }
+  if (keepGraph && keepStrings && keepGoals) return cache;
+  const stages = { ...cache.stages, goals:{ completed:false } };
+  if (!keepGraph) stages.callgraph = { completed:false };
+  if (!keepStrings) stages.strings = { completed:false };
+  return { ...cache, stages, goalCandidatesSummary:[] };
+}
+
+// REG-LIVE-ARTIFACT: a different decoder or symbol generation can replace
+// an index on the same slice. Check producer stamps when present, preserving
+// compatibility with unstamped restored checkpoints.
+function currentIndex(app, index, graph = false) {
+  // REG-STAGE-SOURCE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // patches.version 0 → 1 invalidates both shortcuts and their dependent
+  // goals. Only the first source can accept unstamped legacy checkpoints.
+  if ((index.__hexSourceGeneration ?? 1) !== artifactSourceGeneration(app)) return false;
+  if (graph && ((index.gen != null && index.gen !== app.symbols?.gen) ||
+      hasStaleDiscoveryReason(index, app.symbols))) return false;
+  if (index.__hexEpoch == null && index.__hexArtifact == null) return true;
+  const identity = (app.backend?.binaryId ?? '') + '|slice:' + (app.store?.get?.('sliceIndex') ?? -1);
+  const arch = graph ? '|arch:' + (app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown') : '';
+  return index.__hexEpoch === app.backend?.gen && index.__hexArtifact === identity + arch;
+}
+
+function retryableGraphRead(program) {
+  const coverage = program.completeness;
+  // REG-STAGE-PARTIAL-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // "text:short-source" still needs a fresh read even with some usable edges.
+  return coverage?.backendIncomplete === true || noProgramRegionsRead(program) || (Array.isArray(coverage?.reasons) &&
+    coverage.reasons.some(reason => /(?:^|:)program-scan-(?:failed|cancelled)$/.test(reason)));
+}
+
+function partialCallGraph(program) {
+  const graph = program.graphCompleteness;
+  return retryableGraphRead(program) || program.completeness?.complete === false || program.statsComplete === false
+    || graph?.callsComplete === false || graph?.refsComplete === false
+    || Boolean(program.callsCapped || program.refsCapped);
 }
 
 // REG-RELOAD-STAGES (tests/reload-resume.test.mjs): the edit record outlives an
@@ -137,8 +213,10 @@ function provenStagedCache(cache, app) {
     && cache.analysisIdentity === app.analysisResume?.analysisIdentity;
   const kept = {
     names:restored && !!app.symbols?.functionCount,
-    strings:restored && Array.isArray(app.stringIndex),
-    callgraph:restored && !!app.program,
+    // REG-RESUME-PARTIAL (tests/reload-resume.test.mjs): a partial string
+    // or capped graph checkpoint cannot back an older "done" stage or its goals.
+    strings:restored && completedStringIndex(app.stringIndex),
+    callgraph:restored && !!app.program && !partialCallGraph(app.program),
   };
   if (kept.names && kept.strings && kept.callgraph) return cache;
   const stages = { ...cache.stages, goals:{ completed:false } };
@@ -338,6 +416,67 @@ export async function ensureRecognitionState(app, options = {}) {
 }
 
 
+// REG-IDB-HISTORY (tests/a3-type-var-edit-undo.test.mjs): when writing
+// "delete" rejects, leave "fixed" on Undo and never publish Redo. Other
+// edits and synchronous note stores keep their boolean return contract.
+function replayHistory(app, direction, restoreEntry = null) {
+  const undo = direction === 'undo';
+  const from = undo ? app._undoStack : app._redoStack;
+  const to = undo ? app._redoStack : app._undoStack;
+  if (!restoreEntry && !from.length) return false;
+  const entry = restoreEntry ?? from[from.length - 1];
+  const replay = {entry, notes:app.notes, branched:false, cancelled:false, queued:[], done:null};
+  const finish = ok => {
+    // REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs): a new
+    // comment above a pending variable Undo stays on Undo. Move only the
+    // committed variable entry, and never repopulate a cleared session.
+    if (restoreEntry) return ok && !replay.cancelled;
+    const index = from.lastIndexOf(entry);
+    // REG-REDO-BRANCH (tests/a3-type-var-edit-undo.test.mjs): after a
+    // comment clears Redo, only a successful pending write belongs on Undo.
+    if (replay.cancelled || (undo ? app._undoStack : app._redoStack) !== from) return false;
+    if (index < 0 && (undo || !replay.branched)) return false;
+    // REG-BULK-HISTORY (tests/a3-type-var-edit-undo.test.mjs): the
+    // history picker needs an unsuccessful Undo to leave its row in place.
+    if (!ok && (undo || entry.type === 'var' || entry.type === 'comment')) return false;
+    if (index >= 0) from.splice(index, 1);
+    if (!ok) return false;
+    if (!undo) {
+      entry._seq = app.nextEditSeq();
+      entry._ts = Date.now(); // clock-ok: undo/redo timestamp fallback for UI ordering; not an analysis result
+      entry._typeTxRevisionAtRecord = app.v6?.typeTx?.revision ?? null;
+    }
+    to.push(entry);
+    if (to.length > app._undoLimit) to.splice(0, to.length - app._undoLimit);
+    app._notifyUndoStateChanged();
+    return true;
+  };
+  app._applyingUndo = true;
+  try {
+    const result = app._applyUndoEntry(entry, direction);
+    if (!(result instanceof Promise)) return finish(result);
+    app._historyPending = replay;
+    replay.done = result.then(finish).finally(() => {
+      if (app._historyPending === replay) app._historyPending = null;
+    }).then(ok => {
+      // REG-SAME-VAR (tests/a3-type-var-edit-undo.test.mjs): direct
+      // edits queued behind Undo of fixed → delete start at delete only
+      // if the write committed. Record them in submission order.
+      if (!replay.cancelled && replay.notes === app.notes && replay.queued.length) {
+        let before = ok ? (undo ? entry.before : entry.after) : replay.queued[0].before;
+        for (const edit of replay.queued) {
+          if (edit.after !== before) app.recordUndo({...edit, before});
+          before = edit.after;
+        }
+      }
+      return ok;
+    });
+    return replay.done;
+  } finally {
+    app._applyingUndo = false;
+  }
+}
+
 // One display line contains several independently addressable words in hex.
 // Preserve BigInt identities all the way through the localized counters.
 function displayLineCount(app, total) {
@@ -358,6 +497,13 @@ function rowStatusText(app, row, total) {
   const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
 }
+
+/** A table of jumps to imports. `stubs` is the Mach-O section type (js/macho.js); the names cover other readers. */
+const STUB_SECTION = /^(?:__stubs|__objc_stubs|__auth_stubs|__stub_helper|__(?:pic)?symbol_?stub\w*|\.iplt|\.plt(?:\..*)?)$/;
+const isStubRegion = (r) => r.stubs === true || [r.section, r.name].some((n) => STUB_SECTION.test(String(n ?? '')));
+
+/** @type {WeakMap<object, any[]>} what the Objective-C names in these symbols were read from */
+const objcReads = new WeakMap();
 
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
@@ -447,6 +593,7 @@ export class App {
     this._redoStack = [];
     this._undoLimit = 20;
     this._applyingUndo = false;
+    this._historyPending = null;
     this._editHistorySeq = 0;
     this.bookmarks = new BookmarkStore({
       onChange: () => {
@@ -518,6 +665,8 @@ export class App {
       empty: $('empty'),
       loading: $('loading'),
       loadingText: $('loading-text'),
+      loadingStep: $('loading-step'),
+      loadingTrack: $('loading-track'),
       loadingMeta: $('loading-meta'),
       stLeft: $('st-left'),
       stRight: $('st-right'),
@@ -568,6 +717,7 @@ export class App {
       rows: this.dom.rows,
       instructionDetail: $('instruction-detail'),
       backend: this.backend,
+      deferMeasure: true,
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
       // 選んである行をもう一度クリック／タップしたときだけ「この 1 行の意味」を開く。
@@ -580,7 +730,9 @@ export class App {
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
-      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
+      onVariableBoundaryNotice: ({ direction, address, cause }) => toast(cause
+        ? pick(`0x${address.toString(16)} から${direction === 'forward' ? '後' : '前'}の命令を読み込めませんでした。`, `Could not read the instructions ${direction === 'forward' ? 'after' : 'before'} 0x${address.toString(16)}.`)
+        : pick('この上の命令は、区切りがずれて見えることがあります。', 'Instructions above this point may start at the wrong byte.')),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.slotCommentsFor = (start, end) => this._listingSlotComments(start, end);
@@ -648,17 +800,28 @@ export class App {
     installFunctionAnalysisPresentation(this);
     this._reinstallPresentationWrapper = () => installFunctionAnalysisPresentation(this);
 
+    this.layout();
     this.applyTheme(this.prefs.theme || 'system');
-    this.applyTextSize(this.prefs.textSize || 'm');
+    this.applyTextSize(this.prefs.textSize || 'm', { measure: false });
     this.store.set({ hexJoined: !!this.prefs.hexJoined });
     this.viewer.setHexJoined(!!this.prefs.hexJoined);
     if (this.prefs.explain == null) this.prefs.explain = true;   // 初心者向けなので既定でオン
-    this.viewer.setNotes(this.prefs.explain, this.prefs.noteStyle || 'ja');
+    this.viewer.setNotes(this.prefs.explain, this.prefs.noteStyle || 'ja', { measure: false });
 
     this.bind();
     this.applyLabels();
-    this.layout();
     this.updateChrome();
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): defer
+    // the initial style/layout read until the browser has finished the boot task
+    // and can coalesce it with the first frame.
+    if (typeof requestAnimationFrame === 'function') {
+      const bootMeasureFrame = requestAnimationFrame(() => {
+        if (!this.viewer?.disposed) this.viewer?.measure?.();
+      });
+      this._lifecycleController?.signal?.addEventListener?.('abort', () => cancelAnimationFrame(bootMeasureFrame), { once: true });
+    } else {
+      this.viewer.measure();
+    }
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
     this.startupRestoreReady = startupRestore;
@@ -897,7 +1060,9 @@ export class App {
     this._resizeTimer = null;
     if (this._busyTimer) clearInterval(this._busyTimer);
     this._busyTimer = null;
+    this._releaseOpening?.();
     clearTimeout(this._autoHudHideTimer);
+    this._autoHudOutside?.abort();
     this._autoHudHideTimer = null;
     clearTimeout(this._autoHudPrepareTimer);
     this._autoHudPrepareTimer = null;
@@ -961,6 +1126,10 @@ export class App {
     // an instruction selected, Enter and Space belong to the disclosure
     // and paging keys must scroll its diagnostics instead of the listing.
     if (target?.closest?.('button, a, [role="button"], [role="tab"], .integrity-banner-body')) return;
+    // REG-NAV-KEYS: the product shell owns these plain keys, including when the
+    // user disabled or reassigned them. Do not reopen legacy Help/Jump on bubble.
+    if (!meta && !e.altKey && (e.key === '?' || e.key === '/' || (!e.shiftKey && e.key?.toLowerCase() === 'g'))
+      && uiRoot()?.classList.contains('product-ui-ready')) return;
     if (!meta && !e.altKey && e.key === '?') { e.preventDefault(); showHelp(this); return; }
     if (!this.store.get('currentRegion')) return;
     // Viewer shortcuts must not consume native button activation or scroll
@@ -1039,21 +1208,30 @@ export class App {
     this.dom.app.classList.toggle('wide', wide);
   }
 
-  setBusy(on, text) {
-    /** @type {{ loading?: HTMLElement | null, loadingText?: HTMLElement | null, loadingMeta?: HTMLElement | null, app?: HTMLElement | null } | null} */
+  /** `progress` is { done, total } of counted work, or left out when nothing was counted. */
+  setBusy(on, text, progress = null) {
+    /** @type {{ loading?: HTMLElement | null, loadingText?: HTMLElement | null, loadingStep?: HTMLElement | null, loadingTrack?: HTMLElement | null, loadingMeta?: HTMLElement | null, app?: HTMLElement | null } | null} */
     const dom = this.dom || null;
+    // Opening a file covers the window; other work only gets a small plate.
+    if (on && dom?.loading?.dataset) dom.loading.dataset.kind = this.store?.get?.('fileLoading') ? 'open' : 'work';
     if (dom?.loading) dom.loading.hidden = !on;
     if (text && dom?.loadingText) dom.loadingText.textContent = text;
     dom?.app?.setAttribute?.('aria-busy', on ? 'true' : 'false');
     if (on) {
-      if (!this._busyStartedAt) this._busyStartedAt = Date.now();
+      if (!this._busyStartedAt) {
+        this._busyStartedAt = Date.now();
+        this._busyBar = null;
+        if (dom?.loadingStep) dom.loadingStep.textContent = '';
+      }
+      this._busyBar ||= measuredBar(dom?.loadingTrack);
+      this._busyBar.show('work', progress);
       // 長い読み込みでも「止まっていない」と分かるように、経過秒数を出す。
       if (!this._busyTimer && dom?.loadingMeta && typeof setInterval === 'function') {
         const tick = () => {
-          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000);
-          if (sec < 2) { dom.loadingMeta.textContent = ''; return; }
+          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000); // clock-ok: the seconds shown to the reader (UI only)
+          if (sec < 4) { dom.loadingMeta.textContent = ''; return; }
           const elapsed = t('status.elapsed', { s:sec });
-          dom.loadingMeta.textContent = sec >= 6 ? elapsed + ' · ' + t('status.slowHint') : elapsed;
+          dom.loadingMeta.textContent = sec >= 8 ? elapsed + pick('。', '. ') + t('status.slowHint') : elapsed;
         };
         tick();
         const timer = setInterval(tick, 1000);
@@ -1066,6 +1244,62 @@ export class App {
     this._busyTimer = null;
     this._busyStartedAt = 0;
     if (dom?.loadingMeta) dom.loadingMeta.textContent = '';
+  }
+
+  /**
+   * The step named under the file name, from Backend.open()'s reports. The
+   * worker starts on the structure while the file is still being read; the
+   * step with a counted size stays on screen until all its bytes are in.
+   */
+  _showOpenProgress(progress) {
+    const dom = this.dom || null;
+    this._busyBar ||= measuredBar(dom?.loadingTrack);
+    const reading = progress?.phase === 'read' && measuredFraction(progress);
+    if (progress?.phase !== 'read' && this._openPhase === 'read') return;
+    if (typeof reading === 'number' && reading < 1) {
+      this._openPhase = 'read';
+      this._busyBar.show('read', progress);
+      if (dom?.loadingStep) {
+        dom.loadingStep.textContent = pick(
+          `ファイルを読んでいます（${sizeText(progress.done)} / ${sizeText(progress.total)}）`,
+          `Reading the file (${sizeText(progress.done)} of ${sizeText(progress.total)})`,
+        );
+      }
+      return;
+    }
+    if (this._openPhase === 'structure') return;
+    this._openPhase = 'structure';
+    this._busyBar.show('structure');
+    if (dom?.loadingStep) dom.loadingStep.textContent = pick('ファイルの構造を調べています', 'Reading its structure');
+  }
+
+  /**
+   * REG-OPEN-ONE-CUT (tests/ui/opening-file.browser.mjs): the listing appeared
+   * at the first byte of the code with empty rows, then jumped to the first
+   * function up to 0.8 s later. Keep the opening screen until the first
+   * readable lines are there, for at most HOLD ms: a file whose symbols take
+   * longer must not keep the reader waiting.
+   * @param {() => boolean} ready
+   */
+  holdOpening(ready) {
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (!root?.classList || this.dom?.loading?.dataset?.kind !== 'open') return;
+    const HOLD = 2000;
+    this._releaseOpening?.();
+    const started = Date.now(); // clock-ok: limits how long the opening screen may cover the workbench (UI only)
+    const epoch = this.backend?.gen;
+    // Also called by dispose(): the class is on the page, which outlives the app.
+    const release = this._releaseOpening = () => {
+      clearInterval(this._openHoldTimer);
+      this._openHoldTimer = null;
+      this._releaseOpening = null;
+      root.classList.remove('is-landing');
+    };
+    root.classList.add('is-landing');
+    if (this.dom.loadingStep) this.dom.loadingStep.textContent = pick('関数を探しています', 'Finding functions');
+    this._openHoldTimer = setInterval(() => {
+      if (epoch !== this.backend?.gen || this.store?.get?.('fileLoading') || ready() || Date.now() - started > HOLD) release(); // clock-ok: UI only
+    }, 32);
   }
 
   _applySymbolRenames(entries, { replace = false } = {}) {
@@ -1127,7 +1361,8 @@ export class App {
       return;
     }
     const msg = formatProjectError(error, lang());
-    this.store?.set?.({ restoreError: msg || null });
+    const original = typeof error === 'string' ? error : error.message || error.code;
+    this.store?.set?.({ restoreError: msg || null, restoreErrorOriginal: typeof original === 'string' && original !== msg ? original : null });
     const now = Date.now(); // clock-ok: rate-limits the restore-error toast (UI notification only)
     if (!this._lastRestoreErrorToastAt || now - this._lastRestoreErrorToastAt >= 10000) {
       this._lastRestoreErrorToastAt = now;
@@ -1140,12 +1375,29 @@ export class App {
     this._wasmDegradedNotified = true;
     this.store?.set?.({ engineDegraded: true });
     toast(pick(
-      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します（処理速度が低下する場合があります）。',
-      'WASM engine failed to initialize; running in JS compatibility mode',
+      '自動解析は使えません。ページを再読み込みしてください。',
+      'Automatic analysis is unavailable. Reload the page.',
     ));
   }
 
-  _clearSaveError() {
+  _pendingFallbackError() {
+    if (!this.deltaSession?.hasPendingFallbackErrors) return null;
+    return this.deltaSession.getPendingFallbackError(this._currentDeltaKey());
+  }
+
+  _hasPendingFallbackError() { return Boolean(this._pendingFallbackError()); }
+
+  _clearSaveError({ force = false } = {}) {
+    // #10273 (browser-rtti-wiring): lightweight hosts also use this
+    // badge reset without the optional delta-session binding.
+    const pending = !force && (this._pendingFallbackError?.() || this.notes?.lastSaveError);
+    if (pending) {
+      // Another mirror can report success, even after an unrelated error
+      // replaced the status text. Restore the current file's unresolved
+      // fallback warning instead of clearing it.
+      if (!this._saveErrorActive || this._lastSaveError !== pending) this._reportSaveError(pending);
+      return;
+    }
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
     this._lastSaveError = null;
@@ -1179,18 +1431,7 @@ export class App {
     const banner = this.dom?.integrityBanner || (typeof document !== 'undefined' ? document.getElementById?.('integrity-banner') : null);
     if (!banner) return;
     clearTimeout(this._integrityHideTimer);
-    const truncated = Boolean(info?.truncated || slice?.info?.truncated || slice?.truncated);
-    const warnings = [];
-    const seen = new Set();
-    for (const src of [info?.warnings, slice?.warnings, slice?.info?.diagnostics, slice?.error ? [slice.error] : null]) {
-      if (!Array.isArray(src)) continue;
-      for (const item of src) {
-        const text = String(item || '').trim();
-        if (!text || seen.has(text)) continue;
-        seen.add(text);
-        warnings.push(text);
-      }
-    }
+    const { truncated, warnings } = fileIntegrityDiagnostics(info, slice);
     const raw = isRawFile(info);
     // REG-WARNING-READ (design-refresh.browser): rendering again rebuilt
     // a dismissed banner. Match the original diagnostics, not translations.
@@ -1209,7 +1450,13 @@ export class App {
     }
     banner.textContent = '';
     const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-    const detail = [truncated && t('err.truncatedBannerDetail'), ...warnings.map(w => plainWarningText(w))].filter(Boolean).join(' / ');
+    const truncatedDetail = truncated && t('err.truncatedBannerDetail');
+    const grouped = groupedWarningTexts(warnings);
+    const detail = [truncatedDetail, ...grouped].filter(Boolean);
+    // The grouped view, and the new initializer translation, must not lose
+    // warning text that the previous disclosure contained.
+    const showOriginals = grouped.length < warnings.length || warnings.some(warning =>
+      warning.startsWith('Ignored Mach-O initializer offset at ') && plainWarningText(warning) !== warning);
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
       // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
@@ -1226,15 +1473,65 @@ export class App {
         if (!label) others++;
         else if (!labels.includes(label)) labels.push(label);
       }
-      if (labels.length) {
-        summary.className = 'integrity-limits';
-        summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
-      } else summary.textContent = warnings.length === 1 ? detail : `${bannerTitle} (${warnings.length})`;
+      // REG-CAVEAT-ONCE (tests/ui/opening-file.browser.mjs): one plain line with
+      // the state and what it means for the reader. "compact unwind … page 15"
+      // and the like is in the details, and no toast repeats it.
+      summary.className = 'integrity-limits';
+      const state = doc.createElement('span');
+      state.className = 'integrity-state';
+      state.textContent = labels.length
+        ? labels.join(pick('、', ', ')) + (others ? ` +${others}` : '')
+        : pick('読み取れなかった部分があります', 'Some parts could not be read') + (warnings.length > 1 ? pick(`（${warnings.length} か所）`, ` (${warnings.length})`) : '');
+      summary.append(state);
+      const effectText = truncated
+        ? pick('完全なファイルを開き直してください。', 'Open the complete file instead.')
+        : warnings.map(warningEffectText).find(Boolean);
+      if (effectText) {
+        const effect = doc.createElement('span');
+        effect.className = 'integrity-effect';
+        effect.textContent = effectText;
+        summary.append(effect);
+      }
       const explanation = doc.createElement('div');
       explanation.className = 'integrity-banner-detail';
       explanation.tabIndex = 0;
-      explanation.textContent = `${bannerTitle} — ${detail}`;
+      const heading = doc.createElement('p');
+      heading.textContent = bannerTitle;
+      explanation.append(heading, ...detail.map(line => {
+        const item = doc.createElement('p');
+        item.textContent = line;
+        return item;
+      }));
+      if (showOriginals) {
+        const originals = doc.createElement('details');
+        originals.className = 'integrity-banner-originals';
+        const originalSummary = doc.createElement('summary');
+        originalSummary.textContent = pick('すべての警告の原文を表示', 'Show all original warnings');
+        const originalText = doc.createElement('pre');
+        originalText.textContent = warnings.join('\n');
+        originals.append(originalSummary, originalText);
+        explanation.append(originals);
+      }
       disclosure.append(summary, explanation);
+      // The details float over the page like any other note: a tap elsewhere or Escape closes them.
+      let outside = null;
+      disclosure.addEventListener('toggle', () => {
+        outside?.abort();
+        outside = null;
+        if (!disclosure.open || typeof doc.addEventListener !== 'function') return;
+        outside = new AbortController();
+        doc.addEventListener('pointerdown', (event) => {
+          if (!banner.contains(/** @type {Node} */ (event.target))) disclosure.open = false;
+        }, { capture: true, signal: outside.signal });
+      });
+      disclosure.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || !disclosure.open) return;
+        event.preventDefault();
+        event.stopPropagation();
+        disclosure.open = false;
+        summary.focus();
+      });
+      if (banner.dataset) banner.dataset.level = truncated ? 'damaged' : 'partial';
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'integrity-banner-close';
@@ -1278,7 +1575,10 @@ export class App {
         }, 9000);
       }
     } else {
-      banner.textContent = `${bannerTitle} — ${detail}`;
+      const fallback = showOriginals
+        ? [...detail, `${pick('すべての警告の原文', 'All original warnings')}: ${warnings.join(' / ')}`]
+        : detail;
+      banner.textContent = `${bannerTitle} — ${fallback.join(' / ')}`;
     }
     banner.hidden = false;
   }
@@ -1375,40 +1675,27 @@ export class App {
 
   /*
    * Selecting a row only selects it: the address bar, 疑似C, 参照元 and
-   * 書き換え then act on it without a sheet in the way. The detail
-   * 「この 1 行の意味」 opens on a second click/tap on the selected row, on
-   * Enter, or from the row's menu. The first selection shows a one-time hint.
+   * 書き換え then act on it without a sheet in the way. The pane below the
+   * code explains the line and has 詳細 as a button; a second click/tap on
+   * the row, Enter and the row's menu open the same sheet. There is no hint
+   * about the second tap any more: it covered the pane it talked about.
    */
   onSelectRow(row) {
     this.store.set({ selectedRow: row });
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
-    // Switching to hex also selects a row. Save the one-time instruction
-    // hint for an actual instruction, leaving the final hex rows visible.
-    if (row != null && row >= 0 && this.viewer?.mode !== 'hex') this._maybeShowRowDetailHint();
   }
 
-  openRowDetail(row) {
+  openRowDetail(row, { now = false } = {}) {
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
     if (row == null || row < 0) return;
     // マウスのときは少しだけ待つ。ダブルクリック（分岐先へ移動）なら説明画面は出さない。
-    if (this.viewer?.lastPointerType === 'mouse') {
+    if (!now && this.viewer?.lastPointerType === 'mouse') {
       this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260); // clock-ok: waits out a double-click before opening the row detail (UI only)
       return;
     }
     showDetail(this, row);
-  }
-
-  _maybeShowRowDetailHint() {
-    if (this._rowDetailHintShown || this.prefs?.rowDetailHintSeen) return;
-    this._rowDetailHintShown = true;
-    if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
-    const pointer = this.viewer?.lastPointerType;
-    const touch = pointer ? pointer !== 'mouse' : globalThis.matchMedia?.('(pointer: coarse)')?.matches;
-    toast(touch
-      ? pick('再タップで命令の詳細を表示', 'Tap the line again to see what it does')
-      : pick('もう一度クリックすると命令の詳細を表示します。', 'Click the line again (or press Enter) to see what it does'));
   }
 
   /* ── 範囲選択 ─────────────────────────────────────────────── */
@@ -1449,13 +1736,36 @@ export class App {
 
   /* ── 設定 ─────────────────────────────────────────────────── */
 
-  saveSettings() { savePrefs(this.prefs); }
+  saveSettings(field) {
+    if (typeof field !== 'string' || !Object.hasOwn(this.prefs, field)) return false;
+    return persistPrefFields({[field]: this.prefs[field]}, this.prefs);
+  }
+
+  setLayoutPanel(key, visible) {
+    if ((key !== 'functionList' && key !== 'sideAssembly') || typeof visible !== 'boolean') return false;
+    if (!persistPrefFields({[key]: visible}, this.prefs)) return false;
+    this.prefs[key] = visible;
+    return true;
+  }
+
+  applyLayoutProfile(layout) {
+    const { theme, textSize, functionList, sideAssembly } = layout;
+    if (!APP_THEMES.includes(theme) || !APP_TEXT_SIZES.includes(textSize) ||
+        typeof functionList !== 'boolean' || typeof sideAssembly !== 'boolean') return false;
+    const fields = {theme, textSize, functionList, sideAssembly};
+    if (!persistPrefFields(fields, this.prefs)) return false;
+    const resize = this.prefs.textSize !== textSize;
+    Object.assign(this.prefs, fields);
+    this.applyTheme(theme);
+    if (resize) this.applyTextSize(textSize);
+    return true;
+  }
 
   setTheme(theme) {
     if (!APP_THEMES.includes(theme)) return;
     this.applyTheme(theme);
     this.prefs.theme = theme;
-    this.saveSettings();
+    return this.saveSettings('theme');
   }
 
   applyTheme(theme) {
@@ -1469,44 +1779,44 @@ export class App {
     if (!APP_TEXT_SIZES.includes(size)) return;
     this.applyTextSize(size);
     this.prefs.textSize = size;
-    this.saveSettings();
+    return this.saveSettings('textSize');
   }
 
-  applyTextSize(size) {
+  applyTextSize(size, { measure = true } = {}) {
     if (!APP_TEXT_SIZES.includes(size)) size = 'm';
     const root = uiRoot();
     if (root) {
       for (const s of APP_TEXT_SIZES) root.classList.toggle('size-' + s, s === size);
     }
-    if (this.viewer) this.viewer.measure();
+    if (measure && this.viewer) this.viewer.measure();
   }
 
   setHexJoined(on) {
     this.store.set({ hexJoined: on });
     this.viewer.setHexJoined(on);
     this.prefs.hexJoined = on;
-    this.saveSettings();
+    this.saveSettings('hexJoined');
   }
 
   setExplain(on) {
     this.prefs.explain = !!on;
     this.viewer.setNotes(!!on, this.prefs.noteStyle || 'ja');
     this.dom.explain.setAttribute('aria-pressed', String(!!on));
-    this.saveSettings();
+    this.saveSettings('explain');
   }
 
   setNoteStyle(style) {
     if (!APP_NOTE_STYLES.includes(style)) return;
     this.prefs.noteStyle = style;
     this.viewer.setNotes(this.prefs.explain, style);
-    this.saveSettings();
+    this.saveSettings('noteStyle');
   }
 
   setLanguage(l) {
     this.prefs.lang = l;
     setLang(l);
     clearBriefCache();
-    this.saveSettings();
+    const saved = this.saveSettings('lang');
     this.applyLabels();
     this.viewer.setSymbols(this.symbols);   // 解説を作り直させる
     // Semantic Model は言語に依存しないので、見出しだけ作り直せばよい
@@ -1516,6 +1826,7 @@ export class App {
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:language-changed', { detail: { lang: l } }));
     }
+    return saved;
   }
 
   /* ── 意味の層 ─────────────────────────────────────────────── */
@@ -1688,8 +1999,16 @@ export class App {
 
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
-    const regions=this.programRegions();
-    if(!regions.length)return this.store.get('currentRegion') || null;
+    const all=this.programRegions();
+    if(!all.length)return this.store.get('currentRegion') || null;
+    // REG-CODE-REGION-STUBS (tests/ui/code-region-and-jump-latency.test.mjs):
+    // bainary-test-small has more import stubs than functions, so __objc_stubs
+    // won the count below and the file map, call index and AI context were
+    // built for a table of jumps instead of __text.
+    const hasFunctions=(r)=>!this.symbols?.funcs?.length || (typeof this.symbols.functionCountIn==='function' ? this.symbols.functionCountIn(r)
+      : typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0)>0;
+    const code=all.filter(r=>!isStubRegion(r));
+    const regions=code.some(hasFunctions) ? code : all;
     const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
     if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
       let best=null, bestCount=-1;
@@ -1869,7 +2188,7 @@ export class App {
     const primary=this.codeRegion()||regions[0];
     if (this.programKey === key) {
       if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
-          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && this.program.gen === this.symbols.gen && !retryableGraphRead(this.program)
           && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
       const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
       if (scan) {
@@ -2576,28 +2895,36 @@ export class App {
     icon.className = 'auto-hud-icon';
     icon.setAttribute('aria-hidden', 'true');
 
-    const main = document.createElement('div');
+    // The line itself opens the steps. Its place on screen is decided by CSS only.
+    const main = document.createElement('button');
+    main.type = 'button';
     main.className = 'auto-hud-main';
-
-    const kicker = document.createElement('span');
-    kicker.className = 'auto-hud-kicker';
-    kicker.textContent = pick('バックグラウンド', 'Background');
+    main.setAttribute('aria-expanded', 'false');
 
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';
     textEl.className = 'st-auto-text';
 
+    const count = document.createElement('span');
+    count.className = 'auto-hud-count';
+    main.append(textEl, count);
+
+    const panel = document.createElement('div');
+    panel.className = 'auto-hud-panel';
+    panel.id = 'st-auto-steps';
+    panel.setAttribute('aria-live', 'off'); // percentages are for the eye; the line announces the step
+    main.setAttribute('aria-controls', panel.id);
     const steps = document.createElement('ol');
     steps.className = 'auto-hud-steps';
-    steps.setAttribute('aria-hidden', 'true');
+    const note = document.createElement('p');
+    note.className = 'auto-hud-note';
+    panel.append(steps, note);
 
     const bar = document.createElement('div');
     bar.className = 'auto-hud-bar';
     bar.setAttribute('aria-hidden', 'true');
     const fill = document.createElement('i');
     bar.append(fill);
-
-    main.append(kicker, textEl, steps, bar);
 
     const cancelBtn = document.createElement('button');
     cancelBtn.id = 'st-auto-cancel';
@@ -2607,20 +2934,30 @@ export class App {
     cancelBtn.textContent = pick('停止', 'Stop');
     cancelBtn.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     cancelBtn.addEventListener?.('click', () => {
+      this._toggleAutoHudSteps(false);
       this.cancelBackgroundAutoAnalysis();
     });
 
-    wrap.append(icon, main, cancelBtn);
+    wrap.append(icon, main, cancelBtn, bar, panel);
     // REG-UI-AUTO-HUD-DISMISS: on a 390px phone the finished card
     // ("Auto-analysis done · Names 13 / 13") sat over the code listing for 5 s
     // with no way to dismiss it. A finished card now hides on tap.
     wrap.addEventListener?.('click', (event) => {
-      if (event?.target === cancelBtn || cancelBtn.contains?.(event?.target)) return;
-      this._dismissFinishedAutoHud();
+      if (event?.target === cancelBtn || cancelBtn.contains?.(event?.target) || panel.contains?.(event?.target)) return;
+      // Done or stopped: nothing left to look up. Unfinished parts stay readable.
+      if (/:(?:done|cancelled)$/.test(this._autoHudFinishedKey || '')) this._dismissFinishedAutoHud();
+      else this._toggleAutoHudSteps();
     });
     wrap.addEventListener?.('keydown', (event) => {
-      if (!this._autoHudFinishedKey) return;
       if (event?.metaKey || event?.ctrlKey || event?.altKey) return;
+      if (event?.key === 'Escape' && wrap.dataset?.open === 'true') {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this._toggleAutoHudSteps(false);
+        main.focus?.();
+        return;
+      }
+      if (!/:(?:done|cancelled)$/.test(this._autoHudFinishedKey || '')) return;
       if (event?.key === 'Enter' || event?.key === ' ' || event?.key === 'Escape') {
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -2640,55 +2977,114 @@ export class App {
     this.dom.stAutoCancel = cancelBtn;
     this.dom.stAutoSteps = steps;
     this.dom.stAutoFill = fill;
+    this.dom.stAutoMain = main;
+    this.dom.stAutoCount = count;
+    this.dom.stAutoNote = note;
     return wrap;
   }
 
-  /** 4 つの段階（名前・文字列・呼び出し・候補）の状態と、全体の進み具合（0〜1）。 */
+  /** Show or hide the steps above the background line. A tap elsewhere closes them. */
+  _toggleAutoHudSteps(open) {
+    const wrap = this.dom?.stAuto;
+    if (!wrap?.dataset) return;
+    const next = open ?? wrap.dataset.open !== 'true';
+    if (next === (wrap.dataset.open === 'true')) return;
+    wrap.dataset.open = String(next);
+    this.dom.stAutoMain?.setAttribute?.('aria-expanded', String(next));
+    this._autoHudOutside?.abort();
+    this._autoHudOutside = null;
+    // REG-HUD-STEPS-LEAVE (tests/ui/progress-measured.test.mjs): the 2.5 s of a
+    // finished line can end while its steps are open. Start them again on
+    // closing, or "解析が完了しました" stays over the page for good.
+    if (!next && !wrap.hidden && this._autoHudFinishedKey) this._renderAutoAnalysisStatus();
+    if (!next || typeof document?.addEventListener !== 'function') return;
+    this._autoHudOutside = new AbortController();
+    document.addEventListener('pointerdown', (event) => {
+      if (!wrap.contains(/** @type {Node} */ (event.target))) this._toggleAutoHudSteps(false);
+    }, { capture: true, signal: this._autoHudOutside.signal });
+  }
+
+  /**
+   * 4 つの段階（名前・文字列・呼び出し・候補）の状態と、全体の進み具合（0〜1）。
+   *
+   * REG-PROGRESS-MEASURED (tests/ui/progress-measured.test.mjs): finished steps
+   * plus the counted part of the running one. A step that reports no total adds
+   * nothing (it used to stand at 5%), and the names step reports how many
+   * functions have a name, which is a result and not how far the search is:
+   * a stripped file with 368 of 10,829 names is not "3% done".
+   */
   _autoAnalysisStageView(state) {
     const stages = state?.staged?.stages || {};
     const order = [
       ['names', pick('名前', 'Names')],
       ['strings', pick('文字列', 'Strings')],
       ['callgraph', pick('呼び出し', 'Calls')],
-      ['goals', pick('候補', 'Candidates')],
+      ['goals', pick('読み始める場所', 'Starting points')],
     ];
     let sum = 0;
     const items = order.map(([id, label]) => {
-      const st = String(stages[id]?.status || 'idle');
+      const stage = stages[id] || {};
+      const st = String(stage.status || 'idle');
       let part = 0;
+      let measured = null;
       if (st === 'running') {
-        const rawDone = Number(stages[id]?.completed ?? 0);
-        const done = Number.isFinite(rawDone) ? Math.max(0, rawDone) : 0;
-        const rawTotal = Number(stages[id]?.total ?? 0);
-        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
-        const ratio = total > 0 ? done / total : NaN;
-        part = Number.isFinite(ratio) ? Math.max(0.05, Math.min(0.95, ratio)) : 0.05;
+        measured = id === 'names' ? null : measuredFraction({ done: stage.completed, total: stage.total });
+        part = measured ?? 0;
       } else if (st === 'done' || st === 'complete' || st === 'completed' || st === 'skipped') {
         part = 1;
       }
       sum += part;
-      return { id, label, status: stages[id]?.partial ? 'partial' : st };
+      const amount = (value) => (Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value).toLocaleString() : '');
+      const found = id === 'names' && amount(stage.total)
+        ? `${amount(stage.completed) || 0} / ${amount(stage.total)}`
+        : amount(id === 'callgraph' ? stage.callCount : stage.count);
+      return { id, label, status: stage.partial ? 'partial' : st, measured, found };
     });
-    const rawFraction = sum / order.length;
-    return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
+    return { items, fraction: sum / order.length };
   }
 
-  _renderAutoHudSteps(items) {
+  _renderAutoHudSteps(items, model = null) {
     const steps = this.dom?.stAutoSteps;
     if (!steps || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
-    const nodes = items.map((item) => {
-      const li = document.createElement('li');
-      li.className = 'auto-hud-step';
-      if (li.dataset) li.dataset.status = item.status;
-      li.textContent = item.label;
-      return li;
+    // Four rows for the life of the element: progress events come many times a second.
+    if (steps.children?.length !== items.length && typeof steps.replaceChildren === 'function') {
+      steps.replaceChildren(...items.map(() => {
+        const li = document.createElement('li');
+        li.className = 'auto-hud-step';
+        li.append(document.createElement('span'), document.createElement('span'));
+        return li;
+      }));
+    }
+    const put = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+    items.forEach((item, index) => {
+      const li = steps.children?.[index];
+      if (!li) return;
+      if (li.dataset && li.dataset.status !== item.status) li.dataset.status = item.status;
+      const { found } = item;
+      const words = {
+        running: item.measured != null ? `${Math.floor(item.measured * 100)}%` : found ? pick(`${found} 件`, found) : pick('調べています', 'Working'),
+        partial: found ? pick(`${found} 件（途中まで）`, `${found} (partial)`) : pick('途中まで', 'Partial'),
+        skipped: pick('省略', 'Skipped'),
+        error: pick('できませんでした', 'Failed'),
+        aborted: pick('停止', 'Stopped'),
+        idle: pick('まだ', 'Not yet'),
+      }[item.status] ?? (found ? pick(`${found} 件`, found) : pick('済み', 'Done'));
+      put(li.children?.[0], item.label);
+      put(li.children?.[1], words);
     });
-    if (typeof steps.replaceChildren === 'function') steps.replaceChildren(...nodes);
+    put(this.dom.stAutoNote, model?.partial || model?.failed || model?.cancelled
+      ? pick('ここに出ないものも、ファイルの中にはあるかもしれません。', 'The file may still hold things that are not listed here.')
+      : pick('終わるのを待たずに、読んだり検索したりできます。', 'You can read and search while this runs.'));
   }
 
   _renderAutoAnalysisStatus(state = this.getAutoAnalysisState()) {
     const model = formatStagedAutoAnalysisStatus(state);
-    try { this.store?.set?.({ autoAnalysisStatus: model }); } catch { recordFallback('app:catch_L2156'); /* non-fatal */ }
+    // Several events a second repeat the same line; do not wake every subscriber.
+    const said = `${model.text}|${model.running}|${model.done}|${model.partial}|${model.failed}|${model.cancelled}|${model.activeStage}|${model.canCancel}`;
+    if (said !== this._autoStatusSaid || this.store?.get?.('autoAnalysisStatus') == null) {
+      this._autoStatusSaid = said;
+      try { this.store?.set?.({ autoAnalysisStatus: model }); } catch { recordFallback('app:catch_L2156'); /* non-fatal */ }
+    }
     const wrap = this._ensureAutoAnalysisStatusDom();
     if (!wrap) return model;
     const hasFile = Boolean(this.store?.get?.('fileInfo'));
@@ -2736,11 +3132,9 @@ export class App {
         }, PREPARE_WINDOW_MS - (Date.now() - this._autoHudOpenedAt) + 50);
         this._autoHudPrepareTimer?.unref?.();
       }
-      if (this.dom.stAutoText) {
-        this.dom.stAutoText.textContent = findingFunctions
-          ? pick('関数を探しています…', 'Finding functions…')
-          : pick('自動解析を準備しています…', 'Preparing auto-analysis…');
-      }
+      this._putAutoHudLine(findingFunctions
+        ? pick('関数を検索中', 'Finding functions')
+        : pick('解析を準備中', 'Preparing'));
       const canCancelPrepare = !findingFunctions && typeof this.v6Workbench?.cancelStagedAutoAnalysis === 'function';
       if (this.dom.stAutoCancel) {
         this.dom.stAutoCancel.hidden = !canCancelPrepare;
@@ -2749,8 +3143,8 @@ export class App {
           this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
         }
       }
-      if (this.dom.stAutoFill?.style) this.dom.stAutoFill.style.width = '';
-      this._renderAutoHudSteps(this._autoAnalysisStageView(state).items);
+      this._putAutoHudBar(null);
+      this._renderAutoHudSteps(this._autoAnalysisStageView(state).items, model);
       return model;
     }
     if (this._autoHudPrepareTimer) {
@@ -2759,13 +3153,14 @@ export class App {
     }
     if (!hasFile || !model.visible || (finishedKey && this._autoHudHiddenKey === finishedKey)) {
       wrap.hidden = true;
+      this._toggleAutoHudSteps(false);
       if (this.dom.stAutoText) this.dom.stAutoText.textContent = '';
       if (this.dom.stAutoCancel) this.dom.stAutoCancel.hidden = true;
       return model;
     }
     wrap.hidden = false;
     if (typeof wrap.setAttribute === 'function') {
-      if (finishedKey) {
+      if (model.done || model.cancelled) {
         wrap.setAttribute('title', pick('タップで閉じる', 'Tap to dismiss'));
         wrap.setAttribute('tabindex', '0');
       } else {
@@ -2777,10 +3172,10 @@ export class App {
       wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : (model.failed || model.partial ? 'incomplete' : 'idle')));
       wrap.dataset.stage = model.activeStage || '';
     }
-    if (this.dom.stAutoText) this.dom.stAutoText.textContent = model.text;
+    this._putAutoHudLine(model.label, model.step ? `${model.step}/${model.steps}` : '');
     if (this.dom.stAutoCancel) {
       this.dom.stAutoCancel.hidden = !model.canCancel;
-      this.dom.stAutoCancel.textContent = model.cancelLabel;
+      if (this.dom.stAutoCancel.textContent !== model.cancelLabel) this.dom.stAutoCancel.textContent = model.cancelLabel;
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
@@ -2788,10 +3183,8 @@ export class App {
     const nextFraction = Number.isFinite(view.fraction) ? Math.max(0, Math.min(1, view.fraction)) : 0;
     const fraction = Math.max(prevMax, model.done ? 1 : nextFraction);
     this._autoHudMaxFraction = fraction;
-    if (this.dom.stAutoFill?.style) {
-      this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
-    }
-    this._renderAutoHudSteps(view.items);
+    this._putAutoHudBar(fraction);
+    this._renderAutoHudSteps(view.items, model);
     // 終わったら少し見せてから、自動で引っ込める（同じ結果では二度と出さない）。
     if (finishedKey && typeof setTimeout === 'function') {
       if (this._autoHudHideTimer && this._autoHudHideTimerKey !== finishedKey) {
@@ -2804,14 +3197,57 @@ export class App {
         this._autoHudHideTimer = setTimeout(() => {
           this._autoHudHideTimer = null;
           this._autoHudHideTimerKey = null;
-          if (this._autoHudFinishedKey !== finishedKey) return;
+          if (this._autoHudFinishedKey !== finishedKey || this.dom?.stAuto?.dataset?.open === 'true') return;
           this._autoHudHiddenKey = finishedKey;
-          if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
+          this._autoHudLeaves();
         }, model.done ? 2500 : 3500);
         this._autoHudHideTimer?.unref?.();
       }
     }
     return model;
+  }
+
+  // REG-HUD-LEAVES (tests/ui/opening-file.browser.mjs): the line went and what
+  // stood above it was 40px lower at once, under the thumb. Everything is laid
+  // out once, at its new place; only the picture of the foot slides there.
+  _autoHudLeaves() {
+    const hud = this.dom?.stAuto;
+    if (!hud) return;
+    const still = !hud.animate || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const foot = still ? [] : [...document.querySelectorAll('.app > .nt-inspector, .app > .ui-file-map, .ui-mission-card, .ui-explorer-search-row, .ui-index-foot, .ui-complete-note')].map((node) => ({ node, top: node.getBoundingClientRect().top }));
+    hud.hidden = true;
+    for (const { node, top } of foot) {
+      const by = top - node.getBoundingClientRect().top;
+      if (by >= -1 || by <= -80) continue;
+      const move = node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+      if (!node.classList.contains('nt-inspector')) continue;
+      // REG-TOAST-FOOT (tests/ui/opening-file.browser.mjs): a message that came
+      // while the pane was on its way lay 30px over it. It waits above, then follows.
+      const root = document.documentElement;
+      root.style.setProperty('--nt-foot-moves', `${-by}px`);
+      const rest = () => {
+        const toast = document.querySelector('.toast');
+        const from = toast?.getBoundingClientRect().top ?? 0;
+        root.style.removeProperty('--nt-foot-moves');
+        const drop = toast ? from - toast.getBoundingClientRect().top : 0;
+        if (drop) toast.animate([{ translate: `0 ${drop}px` }, { translate: '0 0' }], { duration: 120, easing: 'ease-out' });
+      };
+      move.finished.then(rest, rest);
+    }
+  }
+
+  _putAutoHudLine(line, count = '') {
+    const { stAutoText, stAutoCount } = this.dom || {};
+    if (stAutoText && stAutoText.textContent !== line) stAutoText.textContent = line;
+    if (stAutoCount && stAutoCount.textContent !== count) stAutoCount.textContent = count;
+  }
+
+  /** Steps done plus the counted part of the running one; null draws no bar. */
+  _putAutoHudBar(fraction) {
+    const fill = this.dom?.stAutoFill;
+    if (!fill?.style) return;
+    const next = fraction == null ? '' : `scaleX(${Math.round(fraction * 1000) / 1000})`;
+    if (fill.style.transform !== next) fill.style.transform = next;
   }
 
   /** Hide a finished (done / stopped) auto-analysis card for good. */
@@ -2980,9 +3416,12 @@ export class App {
     };
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
     const cachedStagedAnalysis = stagedCacheForProgram(
-      this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
-        ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.() ?? null,
-      this.program,
+      // REG-INDEX-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // after restoring names and finishing strings, retry only the failed
+      // graph. detach() clears the live stages on file and slice changes.
+      this.v6Workbench?.exportStagedAutoAnalysisCache?.()
+        ?? this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis ?? null,
+      this.program, this,
     );
     const recentBytesCache = new Map();
     const cacheFunctionBytes = (vaBig, bytes) => {
@@ -3345,7 +3784,11 @@ export class App {
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
         const reportStringsProgress = scanProgress(signal, onProgress);
         let strings = (this.stringIndex?.__hexAutoWasm === false
-          || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
+          || (this.stringIndex && !currentIndex(this, this.stringIndex))
+          // REG-STAGE-PARTIAL-RETRY: the cursor can end after just 32 bytes.
+          // Ask the producer to retry that gap, but retain local budget stops.
+          || (this.stringIndex?.complete === false && (this.stringIndex.canContinue !== false
+            || this.stringIndex.backendIncomplete === true)))
           ? null
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
@@ -3400,10 +3843,10 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
-        // The installed browser producer returns a retryable placeholder
-        // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
-          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
+        // REG-LIVE-ARTIFACT: one of two regions failed. Keep the partial
+        // observations visible but let the shared producer retry the read.
+        let program = this.program?.__hexAutoWasm === true && !retryableGraphRead(this.program)
+          && currentIndex(this, this.program, true) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
@@ -3427,15 +3870,18 @@ export class App {
         this.viewer?.invalidate?.();
         try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
-        const graph = program.graphCompleteness;
-        const partial = program.completeness?.complete === false || program.statsComplete === false
-          || graph?.callsComplete === false || graph?.refsComplete === false
-          || Boolean(program.callsCapped || program.refsCapped);
+        const partial = partialCallGraph(program);
         return { functionCount, callCount, refCount, partial, autoWasm:program.__hexAutoWasm === true };
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        const libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        let libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        // Two halves of about 65 ms each on a 6 MB file, right after it was opened:
+        // let the page answer in between.
+        const { symbols } = this, generation = symbols?.gen;
+        await (await import('./core/steps.js')).nextTurn();
+        if (!isCurrent() || signal?.aborted) return null;
+        if (this.symbols !== symbols || symbols?.gen !== generation) libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
         const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({
@@ -3446,6 +3892,7 @@ export class App {
           goal: item?.category || item?.goal || null,
         })).filter((c) => Boolean(c.vaHex));
         if (!isCurrent() || signal?.aborted) return null;
+        rememberGoalInputs(this);
         this.stagedGoalCandidates = candidates;
         try { this.store?.set?.({ goalCandidates: candidates }); } catch { recordFallback('app:catch_L2791'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2792'); /* non-fatal */ }
@@ -3667,11 +4114,11 @@ export class App {
       const stages = this.getAutoAnalysisState()?.staged?.stages;
       const finished = !!stages && Object.values(stages).every(stage => stage.status === 'done');
       toast(finished
-        ? pick('前回の解析結果を復元しました', 'Restored the previous analysis results')
+        ? pick('前回の解析結果を開きました', 'Opened your previous results')
         : pick('前回の解析の続きから始めます', 'Continuing the previous analysis'));
     } else if (this._analysisRestore?.reason === 'version') {
-      toast(pick('アプリが更新されたので、解析をやり直します。名前やメモは残っています。',
-        'The app was updated, so the analysis runs again. Your names and notes are kept.'));
+      toast(pick('アプリの更新後なので解析し直します。名前とメモは残っています。',
+        'The app was updated, so this is analysed again. Names and notes are kept.'));
     }
   }
 
@@ -3707,9 +4154,23 @@ export class App {
     }
   }
 
+  // REG-SAME-VAR (tests/ui/ipad-comfort.test.mjs): Save on 4096:a1
+  // must wait for Undo of fixed → initial, without blocking 4096:a2.
+  pendingVarReplay(addr, varKey) {
+    const replay = this._historyPending;
+    return replay?.notes === this.notes && replay?.entry?.type === 'var' &&
+      replay.entry.varKey === varKey && BigInt(replay.entry.addr) === BigInt(addr) ? replay.done : null;
+  }
+
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
     if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'patch-toggle' && entry.type !== 'var') return false;
+    // REG-SAME-VAR: the note store defers 4096:a1 until its pending
+    // replay settles. Keep its history entry in the same order.
+    if (entry.type === 'var' && this.pendingVarReplay(entry.addr, entry.varKey)) {
+      this._historyPending.queued.push(entry);
+      return true;
+    }
     const stamped = entry._seq != null ? entry : { ...entry, _seq: this.nextEditSeq() };
     stamped._ts = Date.now();
     stamped._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
@@ -3717,6 +4178,10 @@ export class App {
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
+    // REG-REDO-BRANCH / REG-HISTORY-ORDER (tests/a3-type-var-edit-undo.test.mjs):
+    // a new comment clears Redo even if a pending variable write rejects.
+    // The receipt retains its own entry independently of the stack.
+    if (this._historyPending) this._historyPending.branched = true;
     this._redoStack.length = 0;
     if (this.v6?.typeTx?.redoStack) {
       this.v6.typeTx.redoStack.length = 0;
@@ -3750,24 +4215,75 @@ export class App {
       try { funcAddr = BigInt(entry.addr); } catch { return false; }
       if (!entry.varKey) return false;
       const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
-      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setVarName(funcAddr, entry.varKey, value);
-      /** @type {any} */ (this)._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
-      this.updateChrome?.();
-      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-        document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
-      }
-      toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
-      return true;
+      // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): never
+      // announce Undo of "fixed" when restoring "delete" failed to save.
+      const notes = this.notes;
+      if (!notes || notes === EMPTY_NOTES) return false;
+      const saved = notes.setVarName(funcAddr, entry.varKey, value, { fromHistory:true });
+      const publish = ok => {
+        if (ok === false || notes !== this.notes) return false;
+        /** @type {any} */ (this)._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
+        this.updateChrome?.();
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
+        }
+        toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
+        return true;
+      };
+      return saved instanceof Promise ? saved.then(publish) : publish(saved);
     }
     if (entry.type === 'comment') {
       let addr;
       try { addr = BigInt(entry.addr); } catch { return false; }
+      const notes = this.notes;
+      if (!notes || notes === EMPTY_NOTES || typeof notes.comment !== 'function') return false;
       const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
-      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setComment(addr, value);
-      this.viewer?.invalidate?.();
-      this.updateChrome?.();
-      toast(isUndo ? pick('コメントの変更を元に戻しました。', 'Undid comment edit') : pick('コメントの変更をやり直しました。', 'Redid comment edit'));
-      return true;
+      const expected = isUndo ? (entry.after ?? '') : (entry.before ?? '');
+      const currentValue = () => notes.comment(addr) || '';
+      const confirmedValue = () => typeof notes.confirmedComment === 'function' ? notes.confirmedComment(addr) || '' : currentValue();
+      const before = currentValue(), canonical = confirmedValue();
+      // REG-COMMENT-UNDO-RECEIPT (#10285, tests/fe-sweep-r3-track-04.test.mjs):
+      // a replay already committed before an unrelated edit interrupted its
+      // confirmation. Move history without submitting the same write twice.
+      if (before === value && canonical === value) return true;
+      // REG-COMMENT-UNDO-RECEIPT: an older local draft must not overwrite an
+      // unrelated peer value. A failed replay can be retried only if its
+      // primary predecessor is still the expected text. Undo can also cancel
+      // an uncommitted draft whose canonical text already equals the target.
+      if ((before !== expected && !(before === value && canonical === expected)) ||
+          (canonical !== expected && canonical !== value)) {
+        toast(pick('メモが別の編集で変更されたため、履歴を適用していません。', 'The comment was changed by another edit. History was not applied.'));
+        return false;
+      }
+      const epoch = this.backend?.gen, file = this.store?.get?.('fileInfo'), slice = this.store?.get?.('sliceIndex');
+      const current = () => this.notes === notes && this.backend?.gen === epoch
+        && this.store?.get?.('fileInfo') === file && this.store?.get?.('sliceIndex') === slice;
+      const fromReplay = this._applyingUndo;
+      const publish = (ok, asynchronous = false) => {
+        if (!current() || (asynchronous && fromReplay && this._historyPending?.entry !== entry)) return false;
+        if (!ok || currentValue() !== value || confirmedValue() !== value) {
+          toast(pick('メモを保存できていません。履歴は移動していません。', 'The comment has not been saved. History was not moved.'));
+          return false;
+        }
+        this.viewer?.invalidate?.();
+        this.updateChrome?.();
+        toast(notes.memoryOnly
+          ? pick('メモの履歴を適用しました（このタブのみ）。', 'Comment history applied in this tab only.')
+          : isUndo ? pick('コメントの変更を元に戻しました。', 'Undid comment edit') : pick('コメントの変更をやり直しました。', 'Redid comment edit'));
+        return true;
+      };
+      if (!notes.setComment(addr, value)) return publish(false);
+      if (notes.requiresAtomicMirrorSeed === true) {
+        // The setter accepted the live draft, not necessarily its IDB write.
+        // Capture the exact primary receipt before any other user edit.
+        let receipt;
+        try { receipt = notes.confirmPrimarySave?.({commentAddr:addr}); }
+        catch { recordFallback('app:comment-undo-confirm-primary'); return publish(false); }
+        return Promise.resolve(receipt).then(ok => publish(ok === true, true), () => {
+          recordFallback('app:comment-undo-confirm-primary'); return publish(false, true);
+        });
+      }
+      return publish(true);
     }
     if (entry.type === 'patch') {
       let offset;
@@ -3776,19 +4292,24 @@ export class App {
       try {
         const metaOf = (p, fallback) => p?.meta || (
           p && (p.addr != null || p.text != null || p.label != null || p.reason != null)
-            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
+            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null,
+                ...(p.lines ? { lines: p.lines } : {}), ...(p.source ? { source: p.source } : {}) }
             : fallback
         );
+        // REG-PATCH-PARKED (tests/answer-patch-site.test.mjs): a switched-off
+        // patch came back switched on, so the export contained it.
+        const restore = (p) => (p.enabled === false ? this.patches.addDisabled(offset, p.before, p.after, metaOf(p, entry.meta))
+          : this.patches.add(offset, p.before, p.after, metaOf(p, entry.meta)));
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;
             if (prev && typeof prev === 'object' && !ArrayBuffer.isView(prev) && !Array.isArray(prev) && prev.before && prev.after) {
-              this.patches.add(offset, prev.before, prev.after, metaOf(prev, entry.meta));
+              restore(prev);
             } else if (entry.origBytes) {
               this.patches.add(offset, entry.origBytes, prev, entry.meta);
             }
           } else if (entry.prevPatch && entry.prevPatch.before && entry.prevPatch.after) {
-            this.patches.add(offset, entry.prevPatch.before, entry.prevPatch.after, metaOf(entry.prevPatch, entry.meta));
+            restore(entry.prevPatch);
           } else {
             this.patches.remove(offset);
           }
@@ -3848,17 +4369,7 @@ export class App {
     if (!appUndoTop) return true;
     const typeTx = this.v6.typeTx;
     const typeUndoTop = typeTx.undoStack?.[typeTx.undoStack.length - 1];
-    if (typeof typeUndoTop?._seq === 'number' && typeof appUndoTop?._seq === 'number') {
-      return typeUndoTop._seq >= appUndoTop._seq;
-    }
-    // Type transactions committed outside the bridge carry no edit sequence:
-    // order them by the typeTx revision observed when the app entry was recorded.
-    if (appUndoTop._typeTxRevisionAtRecord != null && typeof typeTx.revision === 'number') {
-      return typeTx.revision > appUndoTop._typeTxRevisionAtRecord;
-    }
-    const typeTs = Number(typeUndoTop?.committedAt ?? typeUndoTop?.startedAt ?? 0);
-    const appTs = Number(appUndoTop._ts ?? 0);
-    return typeTs > appTs;
+    return typeBeforeEdit(appUndoTop, typeUndoTop, typeTx.revision);
   }
 
   _shouldUseTypeRedo() {
@@ -3874,6 +4385,8 @@ export class App {
   }
 
   clearUndoHistory() {
+    if (this._historyPending) this._historyPending.cancelled = true;
+    this._historyPending = null;
     this._undoStack.length = 0;
     this._redoStack.length = 0;
     this.v6?.typeTx?.clear?.();
@@ -3881,7 +4394,15 @@ export class App {
     this._notifyUndoStateChanged();
   }
 
+  // Compensate a failed range without moving or restamping its entries.
+  // Reuse the pending-write guard for variable edits during compensation.
+  _restoreUndoEntry(entry) {
+    if (this._historyPending) return false;
+    return replayHistory(this, 'redo', entry);
+  }
+
   undoEdit() {
+    if (this._historyPending) return false;
     if (!this._applyingTypeTx && this._shouldUseTypeUndo()) {
       this._applyingTypeTx = true;
       try {
@@ -3890,25 +4411,11 @@ export class App {
         this._applyingTypeTx = false;
       }
     }
-    if (!this._undoStack.length) return false;
-    const entry = this._undoStack.pop();
-    this._applyingUndo = true;
-    try {
-      const ok = this._applyUndoEntry(entry, 'undo');
-      if (ok) {
-        this._redoStack.push(entry);
-        if (this._redoStack.length > this._undoLimit) {
-          this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
-        }
-        this._notifyUndoStateChanged();
-      }
-      return ok;
-    } finally {
-      this._applyingUndo = false;
-    }
+    return replayHistory(this, 'undo');
   }
 
   redoEdit() {
+    if (this._historyPending) return false;
     if (!this._applyingTypeTx && this._shouldUseTypeRedo()) {
       this._applyingTypeTx = true;
       try {
@@ -3917,25 +4424,7 @@ export class App {
         this._applyingTypeTx = false;
       }
     }
-    if (!this._redoStack.length) return false;
-    const entry = this._redoStack.pop();
-    this._applyingUndo = true;
-    try {
-      const ok = this._applyUndoEntry(entry, 'redo');
-      if (ok) {
-        entry._seq = this.nextEditSeq();
-        entry._ts = Date.now(); // clock-ok: undo/redo timestamp fallback for UI ordering; not an analysis result
-        entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
-        this._undoStack.push(entry);
-        if (this._undoStack.length > this._undoLimit) {
-          this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
-        }
-        this._notifyUndoStateChanged();
-      }
-      return ok;
-    } finally {
-      this._applyingUndo = false;
-    }
+    return replayHistory(this, 'redo');
   }
 
   /* ── 軽量デルタセッション永続化 ───────────────────────────── */
@@ -4054,8 +4543,10 @@ export class App {
     return fp ? makeDeltaKey(fp) : null;
   }
 
-  _captureDeltaEdits() {
+  _captureDeltaEdits({ automaticNotes = false } = {}) {
     const notes = this.notes;
+    // An explicit export can recover an unsaved draft. An automatic mirror must not publish it.
+    const entries = (key) => (automaticNotes ? notes?.persistenceEntries?.(key) : null) ?? notes?.[key] ?? [];
     const hasNotes = Boolean(notes && notes !== EMPTY_NOTES);
     const patchRows = typeof this.patches?.listAll === 'function'
       ? this.patches.listAll()
@@ -4073,10 +4564,10 @@ export class App {
       enabled: entry.enabled !== false,
     }));
     const delta = {
-      names: hasNotes ? Object.fromEntries(notes.names || []) : {},
-      comments: hasNotes ? Object.fromEntries(notes.comments || []) : {},
-      vars: hasNotes ? Object.fromEntries(notes.vars || []) : {},
-      types: hasNotes ? Object.fromEntries(notes.types || []) : {},
+      names: hasNotes ? Object.fromEntries(entries('names')) : {},
+      comments: hasNotes ? Object.fromEntries(entries('comments')) : {},
+      vars: hasNotes ? Object.fromEntries(entries('vars')) : {},
+      types: hasNotes ? Object.fromEntries(entries('types')) : {},
       structs: hasNotes && Array.isArray(notes.structs) ? notes.structs.slice() : [],
       bookmarks: this.bookmarks?.list?.() || [],
       patches,
@@ -4085,17 +4576,17 @@ export class App {
     return Object.assign(delta, this.v6?.exportV2DeltaFields?.() || {});
   }
 
-  _captureDeltaRecord() {
+  _captureDeltaRecord(options) {
     const fingerprint = this._currentDeltaFingerprint();
     const currentRegion = this.store.get('currentRegion') || null;
     const currentAddress = this.store.get('currentAddress') ?? null;
     const currentFn = currentAddress != null ? (this.symbols?.functionAt?.(currentAddress)?.start ?? null) : null;
-    const delta = this._captureDeltaEdits();
+    const delta = this._captureDeltaEdits(options);
     const routePath = this.store.get('routePath')
       || this.router?.currentPath
       || (typeof window !== 'undefined' && window.location?.hash ? window.location.hash.replace(/^#/, '') : null)
       || null;
-    const staged = this.v6?.exportStagedAutoAnalysisCache?.() ?? null;
+    const staged = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.() ?? null, this.program, this);
     const resume = {
       lastAddress: currentAddress,
       lastFunction: currentFn,
@@ -4123,13 +4614,13 @@ export class App {
     };
   }
 
-  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false, notesPersisted = false } = {}) {
+  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false, notesPersisted = false, automaticNotes = false } = {}) {
     if (!record || typeof record !== 'object' || !record.delta) return false;
     this._applyingDelta = true;
     try {
       const { delta, resume = {} } = record;
       const notes = this.notes;
-      if (notes && notes !== EMPTY_NOTES) {
+      if (notes && notes !== EMPTY_NOTES && !(automaticNotes && (notes.requiresAtomicMirrorSeed === true || notes.canRestoreNotesFromMirror === false))) {
         // REG-DELTA-REPLACE (tests/ui/project-settings-import.browser.mjs):
         // only auto-resume merges edits. If explicit replacement cannot be
         // saved, restore the live maps before touching bookmarks or history.
@@ -4166,7 +4657,9 @@ export class App {
         this.bookmarks.restore(Array.isArray(delta.bookmarks) ? delta.bookmarks : []);
       }
 
-      if (this.patches?.clear) {
+      // REG-PATCH-RESTORE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // skip empty → empty restores, avoiding an unnecessary clear event.
+      if (this.patches?.clear && (this.patches.totalSize !== 0 || delta.patches?.length)) {
         this.patches.clear();
         for (const entry of delta.patches || []) {
           if (entry?.offset == null) continue;
@@ -4198,7 +4691,15 @@ export class App {
         const nextEntries = (notes && notes !== EMPTY_NOTES)
           ? notes.nameEntries()
           : Object.entries(delta.names || {}).map(([k, v]) => ({ addr: k, name: v }));
-        this._applySymbolRenames(nextEntries, { replace: true });
+        // REG-RESTORE-ALIASES (tests/ux-review-51-staged-auto-analysis.test.mjs):
+        // replacing {} with {} or 4096 → original with the same alias
+        // increments symbols.gen and invalidates a restored ProgramIndex.
+        const current = this.symbols.renames;
+        const aliases = new Map(nextEntries.map(({addr,name}) => [String(addr), name]));
+        if (!(current instanceof Map) || current.size !== aliases.size ||
+            [...aliases].some(([addr,name]) => current.get(addr) !== name)) {
+          this._applySymbolRenames(nextEntries, { replace: true });
+        }
         this.viewer?.setSymbols?.(this.symbols);
         this.syncSymbolsStore();
       }
@@ -4206,7 +4707,15 @@ export class App {
       if (resume.lastGoal?.text) {
         this.lastGoal = { text: resume.lastGoal.text };
       }
-      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program);
+      // REG-PATCH-RESTORE: only bind restored goals after the delta's
+      // bytes are known. A changed byte invalidates both old indexes.
+      const restoring = mergeExisting && this._analysisRestore?.restored === true;
+      if (restoring) {
+        bindCheckpointSource(this, this.stringIndex);
+        bindCheckpointSource(this, this.program);
+        goalInputs.delete(this);
+      }
+      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program, restoring ? this : null);
       // A manual index invalidates prior completions even for imports without
       // a summary. An incomplete import alone cannot invalidate a live WASM graph.
       const invalidateGraph = Boolean(this.program && this.program.__hexAutoWasm !== true);
@@ -4214,7 +4723,7 @@ export class App {
         // An explicit import can arrive after analysis. Keep verified live
         // results together instead of replacing only the candidate list.
         if (!mergeExisting && !invalidateGraph && !staged.stages?.goals?.completed) {
-          const live = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.(), this.program);
+          const live = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.(), this.program, this);
           if (live?.stages?.goals?.completed) {
             staged = {
               ...staged,
@@ -4399,12 +4908,22 @@ export class App {
     const isCurrent = () => epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')
       && this.store.get('fileInfo') === info && this.notes === notes;
     try {
-      const record = this._captureDeltaRecord();
+      // A failed or in-flight first read is not empty. Preserve the previous backup.
+      if (notes?.canCaptureNotesMirror === false || (notes?.canRestoreNotesFromMirror === false && !notes.hasAuthoritativeNoteSnapshot)) {
+        const error = new Error('Notes are not ready; the previous automatic backup was kept.');
+        error.code = 'NOTES_MIRROR_NOT_READY';
+        throw error;
+      }
+      const record = this._captureDeltaRecord({ automaticNotes: true });
       onCaptured?.(record);
       const pending = this.deltaSession.save(deltaKey, record);
       if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
       const saved = await pending;
-      if (!saved && this.deltaSession.lastError && isCurrent()) this._reportSaveError(this.deltaSession.lastError);
+      if (isCurrent()) {
+        if (!saved && this.deltaSession.lastError) this._reportSaveError(this.deltaSession.lastError);
+        else if (saved && (this._lastSaveError?.code === 'DELTA_FALLBACK_CONFLICT'
+            || this._lastSaveError?.code === 'DELTA_FALLBACK_UNVERIFIED')) this._clearSaveError();
+      }
       return saved;
     } catch (error) {
       if (isCurrent()) this._reportSaveError(error);
@@ -4434,9 +4953,20 @@ export class App {
       const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
       const stagedAutoAnalysis = stagedCacheForProgram(
         opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
-      const record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
+      let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
-      this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
+      const notes = this.notes;
+      if (notes?.requiresAtomicMirrorSeed && notes.canRestoreNotesFromMirror) {
+        const guard = () => notes === this.notes && epoch === this.backend.gen
+          && sliceIndex === this.store.get('sliceIndex') && info === this.store.get('fileInfo');
+        await notes.restoreNotesFromMirror(record.delta, { guard });
+        if (!guard()) return null;
+      }
+      this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true, automaticNotes: true });
+      if (opened && this._analysisRestore.restored) {
+        const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
+        if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
+      }
       const restoreInfo = {
         deltaKey,
         savedCount: record.savedCount,
@@ -4721,7 +5251,7 @@ export class App {
       this.updateChrome?.();
       // Ordinary note/bookmark listeners suppress autosave while applying a
       // delta. Capture the cleared full project before another file can bind.
-      if (mirror) mirrorReceipt = mirror.persistReset();
+      if (mirror) mirrorReceipt = mirror.persistReset(noteReceipt);
       // Edits made after the cleared snapshot are legitimate. Do not drop
       // their scheduled delta just because the reset receipt is still pending.
       reset.blockWrites = false;
@@ -4741,6 +5271,22 @@ export class App {
   }
 
   /* ── ファイルを開く ───────────────────────────────────────── */
+
+  _confirmCommentDiscard(signal) {
+    return new Promise((resolve) => {
+      const cancel = () => resolve(false);
+      signal.addEventListener('abort', cancel, { once: true });
+      alertDialog(pick('未保存のコメントがあります', 'Unsaved comments'), pick(
+        'コメントを保存できませんでした。現在のファイルに戻って保存をやり直すか、未保存の変更を破棄して次のファイルを開いてください。',
+        'Comments could not be saved. Stay and retry saving, or discard unsaved comment changes and open the next file.',
+      ), {
+        signal, focusCancel: true,
+        cancelLabel: pick('現在のファイルに戻る', 'Stay on this file'),
+        confirmLabel: pick('破棄して開く', 'Discard and open'),
+        onConfirm: () => resolve(true), onCancel: cancel,
+      });
+    });
+  }
 
   async openFile(file, opts) {
     if (!file || this._lifecycleController?.signal?.aborted) return;
@@ -4762,6 +5308,19 @@ export class App {
     }
     const fileSize = Number(file.size);
     if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
+    // Automatic mirrors only contain committed comments. Before replacing
+    // the backend, let pending writes settle and protect any failed drafts.
+    const outgoing = this.notes;
+    if (outgoing?.commentDraftRevision != null) {
+      try { await outgoing.flush(); }
+      catch { recordFallback('app:open-comment-flush'); }
+      if (signal.aborted || outgoing !== this.notes) return;
+      const draftRevision = outgoing.commentDraftRevision;
+      if (draftRevision != null) {
+        if (!await this._confirmCommentDiscard(signal)) return;
+        if (signal.aborted || outgoing !== this.notes || draftRevision !== outgoing.commentDraftRevision) return;
+      }
+    }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });
@@ -4777,10 +5336,15 @@ export class App {
       if (typeof document !== 'undefined') document.body?.classList?.add('is-file-loading');
       this.setBusy(true, t('status.reading', { name:file.name }));
       this.updateChrome();
-      try { info = await this.backend.open(file); }
+      this._openPhase = null;
+      try {
+        info = await this.backend.open(file, {
+          onProgress: (progress) => { if (openSeq === this._openSequence) this._showOpenProgress(progress); },
+        });
+      }
       catch (err) {
         if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
-        alertDialog(t('err.openTitle'), friendly(err.message), { signal });
+        alertDialog(t('err.openTitle'), openFailureText(err.message), { signal });
         return;
       }
       if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
@@ -4788,7 +5352,7 @@ export class App {
       resolvedOpenEpoch = openEpoch;
       this.analysisResumeReady = Promise.resolve(false);
       this.workspace?.invalidate();
-      this._clearSaveError();
+      this._clearSaveError({ force: true });
       this.activeProject=null;
       closeAllSheets();
       this.sampleOpen=sampleOpen;
@@ -4881,7 +5445,6 @@ export class App {
       if (!sampleOpen) this._announceAnalysisRestore(restored);
       return restored;
     }).catch(() => false);
-    if (info.warnings && info.warnings.length) toast(friendlyWarning(info.warnings[0]));
     const slice=this.currentSlice();
     if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'), { signal });
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -4978,7 +5541,7 @@ export class App {
       await pending;
     } catch (err) {
       if (signal.aborted || (!opened && stale())) return;
-      alertDialog(t('err.openTitle'), friendly(err && err.message), { signal });
+      alertDialog(t('err.openTitle'), openFailureText(err && err.message), { signal });
     }
   }
 
@@ -5092,7 +5655,12 @@ export class App {
     if (!isCurrent()) return;
     const allRegions = this.store.get('regions') || [];
     const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
-    if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
+    // REG-OBJC-ONCE (tests/question-reuse.test.mjs): each question on a program with
+    // incomplete function starts read all Objective-C lists again (271 passes, 1.4 s)
+    // to add names that these symbols already had. Only a complete read counts.
+    const objcKey = [backend, epoch, capturedFile, slice, allRegions, capturedPatches, patchVersion, autoWasm];
+    const objcRead = objcReads.get(capturedSymbols);
+    if (hasObjc && !objcKey.every((x, i) => x === objcRead?.[i]) && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
       try {
         // #8712: keep the range reader out of the startup module graph.
         const { RangeReader } = await import('./bytesource/range-reader.js');
@@ -5136,6 +5704,7 @@ export class App {
               capturedSymbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
               capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
             }
+            if (objc?.completeness === 'complete') objcReads.set(capturedSymbols, objcKey);
           } finally {
             if (!(file instanceof RangeReader)) reader.clear();
           }
@@ -5261,10 +5830,8 @@ export class App {
           void this.persistAnalysisSession(['symbols']);
           if (added) {
             toast(pick(
-              model.count + ' 個のクラスから、関数名 ' + added + ' 件とフィールド名 ' +
-                this.fields.fieldCount + ' 件を復元しました。',
-              'Recovered ' + added + ' function names and ' + this.fields.fieldCount +
-                ' field names from ' + model.count + ' classes'));
+              `関数名が ${added.toLocaleString()} 件見つかりました。`,
+              `Found ${added.toLocaleString()} function names.`));
           }
         }
       } catch (error) {
@@ -5474,7 +6041,7 @@ export class App {
       /* end の証明はしない。局所的な境界（証明済み end か同一領域内の次開始）
          で締めた解析窓として返し、complete:false で未証明を正直に伝える。 */
       const loaderWindow=this.symbols?.functionAnalysisWindow?.(fn.start)??null;
-      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??null;
+      const windowEnd=loaderWindow?.end??this.symbols?.functionWindowBound?.(fn.start)??this.symbols?.largeFunctionWindowBound?.(fn.start)??null;
       const regionEnd=region.vmAddr+region.size;
       if(windowEnd==null||windowEnd<=fn.start||windowEnd>regionEnd)return {ok:false,reason:'function-end-unproven',function:fn,region};
       if(loaderWindow){
@@ -5500,9 +6067,12 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n && !isStubRegion(r));
     if (text) return text;
-    const execs = regions.filter((r) => r.exec && r.size > 0n);
+    // REG-CODE-REGION-STUBS: open the file at code, not at a larger stub table.
+    const every = regions.filter((r) => r.exec && r.size > 0n);
+    const code = every.filter((r) => !isStubRegion(r));
+    const execs = code.length ? code : every;
     if (execs.length) {
       let largest = execs[0];
       for (let i = 1; i < execs.length; i++) if (BigInt(execs[i].size) > BigInt(largest.size)) largest = execs[i];
@@ -5538,7 +6108,6 @@ export class App {
     void this.persistAnalysisSession();
     this.workspace?.autosave({ immediate: true });
     this.workspace?.invalidate();
-    this._clearSaveError();
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
@@ -5567,6 +6136,9 @@ export class App {
     const file=this.store.get('file');
     const epoch=this.backend.gen;
     this.applySlice(index,info);
+    // #10273 (audit-9993-app-state): the warning is keyed by slice.
+    // Check the newly selected binding, not the one being left behind.
+    this._clearSaveError();
     const projectReady = this.attachNotes(file,info,index,epoch)
       .then((notes)=>{
         if(!notes || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
@@ -5609,15 +6181,26 @@ export class App {
   }
 
   async exportProjectFile(){
-    if(!this.store.get('fileInfo'))throw new Error('open-file-first');
-    if(!this.workspace.identity)this.activeProject=await this.workspace.bind();
-    return this.workspace.exportProject();
+    const info=this.store.get('fileInfo');
+    if(!info)throw new Error('open-file-first');
+    const ws=this.workspace, slice=this.store.get('sliceIndex'), epoch=this.backend.gen;
+    if(!ws.isBoundForReset()){
+      const pending=ws.bind(), sequence=ws.bindSequence;
+      const project=await pending;
+      // REG-EXPORT-BIND: an A->B switch must not export B's notes or clear B's activeProject.
+      if(!project || ws.bindSequence!==sequence || this.store.get('fileInfo')!==info ||
+         this.store.get('sliceIndex')!==slice || this.backend.gen!==epoch){
+        throw Object.assign(new Error('workspace-binding-changed'),{code:'HEX_WORKSPACE_STALE'});
+      }
+      this.activeProject=project;
+    }
+    return ws.exportProject();
   }
 
-  async importProjectFile(file){
+  async importProjectFile(file, options = {}){
     if(!this.store.get('fileInfo'))throw new Error('open-file-first');
     if(!this.workspace.identity)await this.workspace.bind();
-    const project = await this.workspace.importProject(file);
+    const project = await this.workspace.importProject(file, options);
     // REG-IMPORT-HISTORY (tests/ui/project-settings-import.browser.mjs):
     // failed imports keep the current undo and redo stacks intact.
     this.clearUndoHistory();
@@ -5898,6 +6481,18 @@ function describeRange(regions) {
 }
 
 /** エンジンやブラウザのエラーを、人が次にどうすればいいか分かる文にする。 */
+/**
+ * What to do after a file did not open. A reason written for people is kept;
+ * a parser's own words go to the console only (REG-OPEN-FAILURE-COPY,
+ * tests/ui/progress-measured.test.mjs).
+ */
+export function openFailureText(message) {
+  const text = friendly(message);
+  if (text !== t('err.unknown') && text !== String(message || '')) return text;
+  if (message) console.error('[hex] open failed', message);
+  return t('err.openText');
+}
+
 function friendly(message) {
   const m = String(message || '');
   if (/capstone\.wasm|WebAssembly|wasm/i.test(m)) return t('err.engineWasm');

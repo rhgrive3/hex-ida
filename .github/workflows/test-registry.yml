@@ -1,7 +1,7 @@
 name: Test registry
 
 # Runs the tests registered in tests/registry/*.json (WO-2 §4.1).
-#   pr-full  : every pull_request and push to main, consolidated 1 shard (228 entries, ~90s).
+#   pr-full  : main push and dispatch. PR fast gate owns PRs and shares its WASM.
 #   nightly  : daily schedule + workflow_dispatch (large fixtures, clang).
 #   browser  : daily schedule + workflow_dispatch (Playwright).
 # pr-fast runs in pr-fast-gate.yml; cpp-native runs in cpp-native-tests.yml.
@@ -9,8 +9,6 @@ name: Test registry
 # `expires` date has passed; then they fail it.
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   schedule:
@@ -27,7 +25,7 @@ permissions:
 
 concurrency:
   group: test-registry-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   HEX_FIXTURE_BATTLECATS_URL: https://raw.githubusercontent.com/rhgrive3/hex/bd7bd61d093592d07fdd9e9b14a859e19dd4c3a9/tests/battlecats
@@ -36,75 +34,39 @@ env:
 
 jobs:
   pr-full:
-    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      actions: read
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     name: registry pr-full
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.sha || github.sha }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
       - name: Assert exact target SHA
         env:
-          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          TARGET_SHA: ${{ inputs.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      # #10274: c5f91ca9 predates the action. Keep manual verification
+      # tooling at the workflow revision, separate from the exact target.
+      - name: Get the workflow's action for a historical target
+        if: inputs.sha && inputs.sha != github.sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      # Registered tests include Phase 5 / MachineEffects native-oracle proofs
-      # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
-      # Git-object prerequisites, so these jobs need a full checkout too.
-      - name: Install the frozen native proof toolchain
-        timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
-          frozen_present() {
-            local tool out
-            for tool in "${frozen_tools[@]}"; do
-              [[ -x "$tool" ]] || return 1
-            done
-            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
-            grep -Eq 'clang version 18[.]' <<<"$out"
-          }
-          if frozen_present && command -v wasm-opt >/dev/null; then
-            echo "Frozen LLVM 18 toolchain already present; skipping apt."
-          else
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 binaryen
-          fi
-          for tool in "${frozen_tools[@]}"; do
-            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
-            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
-            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
-          done
-          {
-            echo "CLANG=/usr/bin/clang-18"
-            echo "CLANGXX=/usr/bin/clang++-18"
-            echo "LD_LLD=/usr/bin/ld.lld-18"
-            echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
-          } >> "$GITHUB_ENV"
-      # REG-PR-FULL-WASM: a source PR can fix layout or ABI handling before
-      # the generated train publishes it. Test that source in this checkout.
-      - name: Build current WASM for pr-full
-        env:
-          HEX_CI_WASM_INVENTORY: ${{ runner.temp }}/pr-full-wasm.json
-        run: PATH="/usr/lib/llvm-18/bin:$PATH" node scripts/build-wasm.mjs
-      - name: Run registry lane pr-full (consolidated 1/1)
-        run: node tools/validation/run-registry.mjs --lane pr-full --shard 1/1 --json-out .cache/registry/pr-full-1.json
-      - name: Upload registry summary
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: registry-pr-full-1
-          path: .cache/registry/pr-full-1.json
-          if-no-files-found: warn
-          retention-days: 14
+          ref: ${{ github.sha }}
+          path: .registry-workflow
+          sparse-checkout: .github/actions/registry-full
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.registry-workflow/.github/actions/registry-full
+        if: inputs.sha && inputs.sha != github.sha
+      - uses: ./.github/actions/registry-full
+        if: "!inputs.sha || inputs.sha == github.sha"
 
   nightly:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -174,6 +136,18 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Benchmark local workspace snapshots (synthetic text)
+        run: |
+          mkdir -p .cache/workspace-bench
+          npm run --silent benchmark:workspace-snapshots > .cache/workspace-bench/snapshots.json
+      - name: Retain workspace snapshot metrics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-snapshot-benchmark
+          path: .cache/workspace-bench/snapshots.json
+          if-no-files-found: error
+          retention-days: 30
+
   browser:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: registry browser
@@ -192,6 +166,36 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Install Playwright browsers
         run: npx --no-install playwright install --with-deps chromium webkit
+      - name: Install the frozen native proof toolchain
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if frozen_present; then
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+            echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
+          } >> "$GITHUB_ENV"
       # The sandbox browser test imports .runtime-build/runtime-secrets.js and
       # reads its runtime asset from dist, as in the userscript-host workflow.
       - name: Build secure userscript runtime

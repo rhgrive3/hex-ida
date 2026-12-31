@@ -250,3 +250,165 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
   const classes = new Map([['RootVC',{methods:Array(13),classMethods:Array(2)}],['Other',{methods:Array(1)}]]);
   assert.deepEqual(classItems({fields:{classes}},'').map(c=>c.methods),[15,1]);
 }
+
+// #10273: __data can inherit the enclosing segment's execute flag.
+{
+  const regions = [{ vmAddr:0n, size:1024n, exec:true }, { section:'__data', vmAddr:512n, size:200n, exec:true }];
+  const source = { store:{ get:k => k === 'regions' ? regions : null },
+    symbols:{funcs:[8n, 512n], funcEnds:[12n, 712n]} };
+  for (const sort of ['size','size-asc','priority']) {
+    const ranked = await queryFunctionsFast(source,'',{sort});
+    assert.deepEqual(ranked.items.map(x => x.addr),[8n]);
+    assert.equal(ranked.excludedCount,0,'data is not a hidden library');
+  }
+  assert.equal((await queryFunctionsFast(source,'')).items.length,2);
+}
+
+// REG-EXPLORER-STRING-CACHE: a shortened collection used to retain all
+// discarded rows. A warm scan also queued a promise per row.
+{
+  const { stringQueryIndexStats } = await import('../../js/ui/explorer-index.js');
+  const { createHook } = await import('node:async_hooks');
+  const rows = Array.from({ length: 5000 }, (_, i) => ({ text: 'Label-' + i }));
+  await queryStrings(rows, 'missing');
+  const before = stringQueryIndexStats(rows);
+  let promises = 0;
+  const hook = createHook({ init(_id, type) { if (type === 'PROMISE') promises++; } });
+  hook.enable();
+  try {
+    const page = await queryStrings(rows, 'label-4999');
+    assert.equal(page[0], rows[4999]);
+  } finally { hook.disable(); }
+  assert.ok(promises < 50, `warm scan created ${promises} promises for 5000 rows`);
+
+  const controller = new AbortController();
+  const pending = queryStrings(rows, 'missing', { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  Object.defineProperty(rows[4000], 'text', { get() {
+    queueMicrotask(() => { rows.length = 1; });
+    return 'Label-4000';
+  } });
+  const concurrent = queryStrings(rows, 'label', { limit: rows.length });
+  assert.deepEqual(Array.from(await concurrent), [rows[0]]);
+  assert.equal(stringQueryIndexStats(rows).normalizedRows, 1);
+  const single = [{ text: rows[0].text }];
+  await queryStrings(single, 'label');
+  assert.deepEqual(stringQueryIndexStats(rows), stringQueryIndexStats(single));
+  assert.ok(stringQueryIndexStats(rows).estimatedHeapBytes < before.estimatedHeapBytes);
+  rows[0] = { text: 'Label-0' };
+  rows.push({ text: 'new caption' });
+  assert.equal((await queryStrings(rows, 'label'))[0], rows[0]);
+  assert.equal((await queryStrings(rows, 'CAPTION'))[0], rows[1]);
+  assert.equal((await queryStrings(rows, 'label-1')).length, 0);
+  delete rows[0];
+  assert.equal((await queryStrings(rows, 'label-0')).length, 0);
+  rows.pop();
+  await queryStrings(rows, '');
+  assert.equal(stringQueryIndexStats(rows).estimatedHeapBytes, 64);
+}
+
+// REG-EXPLORER-STRING-CACHE: continueStrings can append to a warm array
+// and update completeness across chained microtasks. Publish a consistent page.
+{
+  const rows = Object.assign([{ text: 'old-0' }, { text: 'old-1' }], { complete: false });
+  await queryStrings(rows, '針');
+  const pending = queryStrings(rows, '針');
+  queueMicrotask(() => queueMicrotask(() => {
+    rows.push({ text: '新しい針' });
+    rows.complete = true;
+  }));
+  const page = await pending;
+  assert.deepEqual(Array.from(page), [rows[2]]);
+  assert.equal(page.complete, true);
+  assert.equal(page.queryPage.total, 1);
+
+  const controller = new AbortController();
+  const cancelled = queryStrings(rows, 'old-1', { signal: controller.signal, limit: 1 });
+  queueMicrotask(() => queueMicrotask(() => controller.abort()));
+  await assert.rejects(cancelled, { name: 'AbortError' });
+
+  // Lazy labels can queue work while the final batch itself is being read.
+  const duringRead = fn => Object.defineProperty(rows[0], 'text', {
+    configurable: true,
+    get() {
+      queueMicrotask(() => queueMicrotask(fn));
+      return 'old-0';
+    },
+  });
+  duringRead(() => rows.push({ text: 'late' }));
+  assert.deepEqual(Array.from(await queryStrings(rows, 'late')), [rows[3]]);
+  const lateAbort = new AbortController();
+  duringRead(() => lateAbort.abort());
+  await assert.rejects(queryStrings(rows, 'missing', { signal: lateAbort.signal }), { name: 'AbortError' });
+}
+
+// PR #10291: edits queued during a warm scan must affect membership, page
+// boundaries and the returned row identities, even with no length change.
+{
+  const rows = [{ text: 'hit' }, { text: 'miss' }, { text: 'hit' }, { text: 'hit' }];
+  await queryStrings(rows, 'warm');
+  const first = queryStrings(rows, 'hit', { limit: 1 });
+  queueMicrotask(() => {
+    rows[0].text = 'gone';
+    rows[1] = { text: 'hit' };
+  });
+  const page = await first;
+  assert.equal(page[0], rows[1]);
+  assert.equal(page.queryPage.next, 1);
+  const rest = queryStrings(rows, 'hit', { offset: 1 });
+  queueMicrotask(() => {
+    rows[0].text = 'hit';
+    rows[2] = { text: 'hit' };
+    rows[3].text = 'gone';
+  });
+  const result = await rest;
+  assert.deepEqual(Array.from(result), rows.slice(1, 3));
+  assert.equal(result[1], rows[2]);
+  assert.equal(result.queryPage.total, 3);
+
+  const replaced = queryStrings(rows, 'hit', { limit: 1 });
+  queueMicrotask(() => { rows[0] = { text: 'hit', address: 7n }; });
+  assert.equal((await replaced)[0], rows[0]);
+
+  const pending = queryStrings(rows, 'hit');
+  await Promise.resolve();
+  delete rows[0];
+  rows[1].text = 'gone';
+  // A second scan can see the new text and update the shared cache first.
+  const other = queryStrings(rows, 'gone');
+  assert.deepEqual(Array.from(await pending), [rows[2]]);
+  assert.deepEqual(Array.from(await other), [rows[1], rows[3]]);
+}
+
+// PR #10291: validation must not trigger another append by rereading
+// a lazy label. Exercise both own and inherited text getters.
+for (const inherited of [false, true]) {
+  const rows = [{ text: 'hit' }, { text: 'hit' }];
+  await queryStrings(rows, 'warm');
+  let reads = 0;
+  const owner = inherited ? {} : rows[0];
+  if (inherited) rows[0] = Object.create(owner);
+  Object.defineProperty(owner, 'text', { get() {
+    reads++;
+    queueMicrotask(() => {
+      rows[1].text = 'gone';
+      rows.push({ text: 'hit' });
+    });
+    return 'hit';
+  } });
+  const result = await queryStrings(rows, 'hit');
+  assert.equal(reads, 1);
+  assert.equal(result.queryPage.total, 2);
+  assert.deepEqual(Array.from(result), [rows[0], rows[2]]);
+}
+
+// PR #10291: after a trim the surviving lazy label must be read afresh.
+{
+  let label = 'hit';
+  const rows = [{ get text() { return label; } }, { text: 'tail' }];
+  await queryStrings(rows, 'warm');
+  const pending = queryStrings(rows, 'hit');
+  queueMicrotask(() => { label = 'gone'; rows.pop(); });
+  assert.equal((await pending).length, 0);
+}

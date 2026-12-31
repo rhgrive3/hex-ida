@@ -1,4 +1,5 @@
 #include "hex_abi.hpp"
+#include "arm64_insn_bits.hpp"
 #include "targets/arm64_decode.hpp"
 #include "arm64_value_scan.hpp"
 
@@ -251,14 +252,6 @@ inline bool is_simd_inline(uint32_t w) {
          (w & 0xbf000000u) == 0x0d000000u;
 }
 
-inline bool is_nop_inline(uint32_t w) {
-  return w == 0xd503201fu ||
-         (w & 0xffffff1fu) == 0xd503241fu ||
-         (w & 0xfffff01fu) == 0xd503201fu ||
-         w == 0xd503233fu || w == 0xd503237fu ||
-         w == 0xd50323bfu || w == 0xd50323ffu;
-}
-
 // Inline 1:1 mirror of hex_arm64_classify_word + canonical_program_kind folded
 // directly into the 16-way (w >> 25) & 0xf dispatch (eliminates 7M cross-TU calls
 // and per-instruction canonical mask checks).
@@ -363,8 +356,11 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
         fk = HEX_ARM64_KIND_BRANCH;
       } else if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {
         fk = HEX_ARM64_KIND_CONDBR;
-      } else if (is_nop_inline(w)) {
-        fk = HEX_ARM64_KIND_NOP;
+      } else if ((w & 0xfffff01fu) == 0xd503201fu) {
+        // REG-PAC-SCAN: PACIASP is SYS, unlike an ordinary HINT.
+        fk = hex_arm64_is_pac_word(w) ? HEX_ARM64_KIND_SYS : HEX_ARM64_KIND_NOP;
+      } else if (hex::arm64::is_ret_sppc_imm(w)) {
+        fk = HEX_ARM64_KIND_RET;
       } else if ((w & 0xffe0001fu) == 0xd4200000u) {
         fk = HEX_ARM64_KIND_TRAP;
       } else if ((w & 0xffc00000u) == 0xd5000000u) {
@@ -379,7 +375,7 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
         fk = HEX_ARM64_KIND_BRANCH;
       } else if ((w & 0x7e000000u) == 0x36000000u) {
         fk = HEX_ARM64_KIND_CONDBR;
-      } else if ((w & 0xfffffc1fu) == 0xd65f0000u || (w & 0xfffffbffu) == 0xd65f0bffu) {
+      } else if ((w & 0xfffffc1fu) == 0xd65f0000u || (w & 0xfffffbe0u) == 0xd65f0be0u) {
         fk = HEX_ARM64_KIND_RET;
       } else if ((w & 0xfffffc1fu) == 0xd63f0000u ||
                  (w & 0xfffff81fu) == 0xd63f081fu ||
@@ -396,6 +392,8 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
     case 14:
       if ((w & 0x3b000000u) == 0x18000000u) {
         fk = is_prefetch_literal(w) ? HEX_ARM64_KIND_OTHER : HEX_ARM64_KIND_LITERAL;
+      } else if (hex::arm64::is_ldraa_ldrab_insn(w)) {
+        fk = HEX_ARM64_KIND_LOAD;
       } else {
         fk = classify_memory_kind_inline(w);
       }
@@ -406,7 +404,9 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
       }
       return fk;
     case 13:
-      if ((w & 0x1fe00000u) == 0x1a400000u) {
+      if (hex_arm64_is_pac_word(w)) {
+        fk = HEX_ARM64_KIND_SYS;
+      } else if ((w & 0x1fe00000u) == 0x1a400000u) {
         fk = HEX_ARM64_KIND_CMP;
       } else if ((w & 0x1f000000u) == 0x1b000000u && (((w >> 21) & 7u) != 4u)) {
         fk = HEX_ARM64_KIND_MUL;
@@ -855,6 +855,16 @@ void scan_chunk_impl(
       }
     }
 
+    // REG-PAC-SCAN (test_auto_scan_edges_native.cpp): PACIA1716
+    // invalidates a saved X17 base in both the scan and the loop prepass.
+    if (kind == HEX_ARM64_KIND_SYS) {
+      const uint32_t reg = hex::arm64::pauth_destination(w);
+      if (reg < 31) {
+        active_page_mask &= ~(1u << reg);
+        active_fallback_mask &= ~(1u << reg);
+      }
+      continue;
+    }
     if (((kKillLowRegKinds >> kind) & 1u) != 0u || lane_writes_gp(w)) {
       if (!writes_fp_dest_reg(w, kind) && !is_prefetch_literal(w)) {
         const uint32_t rb = 1u << (w & 0x1fu);
@@ -1134,6 +1144,11 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
     if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
       forget(mem.base);
     }
+    return;
+  }
+  if (kind == HEX_ARM64_KIND_SYS) {
+    const uint32_t reg = hex::arm64::pauth_destination(word);
+    if (reg < 31) forget(reg);
     return;
   }
   if (lane_writes_gp(word) || (((kKillLowRegKinds >> kind) & 1u) &&

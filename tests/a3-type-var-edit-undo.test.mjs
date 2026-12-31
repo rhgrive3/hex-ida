@@ -175,7 +175,7 @@ test('A3-03: unified chronological Undo/Redo orders type edits, renames, and loc
   const prevDoc = globalThis.document;
   globalThis.document = makeFakeDoc();
   try {
-  const notes = new NoteStore('test-a3-03', [], { storage: null, enableSync: false });
+  const notes = new NoteStore('test-a3-03', [], { memoryOnly:true });
   const app = Object.assign(Object.create(App.prototype), {
     notes,
     symbols: { rename() {} },
@@ -202,7 +202,7 @@ test('A3-03: unified chronological Undo/Redo orders type edits, renames, and loc
   const seqName = app._undoStack[0]._seq;
 
   // 3. Local variable rename (var)
-  notes.setVarName(0x100000490n, 'a1', 'target_entity');
+  assert.equal(notes.setVarName(0x100000490n, 'a1', 'target_entity'), true);
   app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'target_entity' });
   const seqVar = app._undoStack[1]._seq;
 
@@ -276,7 +276,7 @@ test('A3-06: QA P0 repro — type edit -> global Undo -> var edit -> reopen type
   const prevDoc = globalThis.document;
   globalThis.document = makeFakeDoc();
   try {
-    const notes = new NoteStore('test-a3-06', [], { storage: null, enableSync: false });
+    const notes = new NoteStore('test-a3-06', [], { memoryOnly:true });
     const app = Object.assign(Object.create(App.prototype), {
       notes,
       symbols: { rename() {} },
@@ -307,7 +307,7 @@ test('A3-06: QA P0 repro — type edit -> global Undo -> var edit -> reopen type
     assert.equal(app.canRedoEdit(), true);
 
     // 3. New variable edit via recordUndo -> must atomically discard ALL redo
-    notes.setVarName(0x100000490n, 'a1', 'target_hp');
+    assert.equal(notes.setVarName(0x100000490n, 'a1', 'target_hp'), true);
     app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'target_hp' });
     assert.equal(app.canRedoEdit(), false);
 
@@ -331,7 +331,7 @@ test('A3-07: mixed type / var / comment / patch / name edits undo & redo in exac
   const prevDoc = globalThis.document;
   globalThis.document = makeFakeDoc();
   try {
-    const notes = new NoteStore('test-a3-07', [], { storage: null, enableSync: false });
+    const notes = new NoteStore('test-a3-07', [], { memoryOnly:true });
     const patchMap = new Map();
     const patches = {
       add(off, before, after, meta) { patchMap.set(off.toString(), { before, after, meta }); },
@@ -360,7 +360,7 @@ test('A3-07: mixed type / var / comment / patch / name edits undo & redo in exac
     wb.typeEditController.setDraft('int32_t _apply_damage(int64_t a1)');
     wb.typeEditController.commit();
     // 2. Var rename
-    notes.setVarName(0x100000490n, 'a1', 'dmg');
+    assert.equal(notes.setVarName(0x100000490n, 'a1', 'dmg'), true);
     app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'dmg' });
     // 3. Comment
     notes.setComment(0x100000490n, 'damage calc');
@@ -438,4 +438,344 @@ test('A3-08: clearUndoHistory on binary/slice switch clears both stacks; invalid
   assert.equal(wb.typeTx.canUndo(), false);
   assert.equal(wb.typeTx.canRedo(), false);
   wb.dispose();
+});
+
+test('REG-VAR-HISTORY: legacy values survive Undo and failed writes leave the edit retryable', () => {
+  const prev = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  try {
+    const notes = new NoteStore('history-vars', [], {memoryOnly:true});
+    const app = Object.assign(Object.create(App.prototype), {notes, _undoStack:[], _redoStack:[], _undoLimit:20, updateChrome() {}});
+    notes.vars.set('4096:a1','delete');
+    assert.equal(notes.setVarName(4096n, 'a1', 'fixed'), true);
+    app.recordUndo({type:'var', addr:4096n, varKey:'a1', before:'delete', after:'fixed'});
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.varName(4096n,'a1'), 'delete');
+    assert.equal(app.redoEdit(), true);
+    const persist = notes._persistDelta.bind(notes);
+    notes._persistDelta = () => false;
+    assert.equal(app.undoEdit(), false);
+    assert.equal(notes.varName(4096n,'a1'), 'fixed');
+    assert.equal(app.canUndoEdit(), true);
+    assert.equal(app.canRedoEdit(), false);
+    notes._persistDelta = persist;
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.varName(4096n,'a1'), 'delete');
+    assert.equal(notes.setVarName(4096n,'a1','delete'), false);
+  } finally { globalThis.document = prev; }
+});
+
+test('REG-VAR-IMPORT-GUARDS: bulk imports reject delete with a local REG-VAR-ALIAS reference at both writes', () => {
+  const notes = new NoteStore('import-guards', [], {memoryOnly:true});
+  const vars = {'4096:a1':'delete', '4096:a2':'fixed'};
+  for (const load of [() => notes.replaceAll({vars}), () => notes.fromJSON(JSON.stringify({vars}))]) {
+    notes.vars.clear();
+    load();
+    assert.deepEqual([...notes.vars], [['4096:a2','fixed']]);
+  }
+  const source = fs.readFileSync(new URL('../js/names.js', import.meta.url), 'utf8');
+  for (const method of ['  replaceAll(', '  fromJSON(']) {
+    const guard = source.indexOf('isPseudocodeVarName(', source.indexOf(method));
+    assert.match(source.slice(guard - 300,guard), /REG-VAR-ALIAS[^]*decompile-engine-field\.test\.mjs[^]*delete/);
+  }
+});
+
+test('REG-IDB-HISTORY: rejected variable Undo and Redo restore pending deltas and remain retryable', async () => {
+  const prev = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  let fail = false, stored;
+  const idb = {async putDelta(id, kind, key, value) {
+    if (fail) throw new Error('write failed');
+    stored = value;
+    return {revision:1};
+  }};
+  const notes = new NoteStore('history-idb', [], {idb,enableSync:false});
+  const app = Object.assign(Object.create(App.prototype), {notes, _undoStack:[], _redoStack:[], _undoLimit:20, updateChrome() {}});
+  const wb = app.v6 = new V6Workbench(app);
+  try {
+    assert.equal(notes.setVarName(4096n,'a1','fixed'), true);
+    await notes.flush();
+    assert.equal(stored, 'fixed');
+    app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'delete',after:'fixed'});
+    for (const undo of [true,false]) {
+      const current = undo ? 'fixed' : 'delete';
+      const action = () => undo ? app.undoEdit() : app.redoEdit();
+      if (!undo) notes.setVarName(4096n,'a1',current,{save:false,fromHistory:true});
+      const pending = [...notes._localDirty.entries()];
+      fail = true;
+      const result = action();
+      assert.equal(typeof result.then, 'function');
+      assert.equal(notes.lastMutationSaved,false);
+      assert.equal(action(), false);
+      assert.equal(app._undoStack.length, Number(undo));
+      assert.equal(app._redoStack.length, Number(!undo));
+      assert.equal(await result, false);
+      await notes.flush();
+      assert.equal(notes.varName(4096n,'a1'),current);
+      assert.equal(stored,current);
+      assert.deepEqual([...notes._localDirty.entries()],pending);
+      assert.equal(app.canUndoEdit(),undo);
+      assert.equal(app.canRedoEdit(),!undo);
+      const controller = wb.typeEditController;
+      const retry = undo ? controller.undo() : controller.redo();
+      assert.equal(typeof retry.then,'function');
+      assert.equal((await retry).ok,false);
+      fail = false;
+      assert.equal(await action(),true);
+      assert.equal(stored,undo ? 'delete' : 'fixed');
+      assert.equal(notes.varName(4096n,'a1'),stored);
+      assert.equal(app.canRedoEdit(),undo);
+    }
+  } finally { wb.dispose(); globalThis.document = prev; }
+});
+
+async function queuedHistoryFixture(t, waitForInitial = true) {
+  const previous = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  t.after(() => { globalThis.document = previous; });
+  const write = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const saved = {snapshots:[],value:null};
+  const idb = {
+    async putDelta(_id,_kind,_key,value) {
+      if (value === 'delete') { started.resolve(); await write.promise; }
+      saved.value = value;
+      return {revision:1};
+    },
+    async replaceStore(_id,snapshot) {
+      saved.snapshots.push(snapshot);
+      saved.value = snapshot.vars['4096:a1'];
+      return {revision:2};
+    },
+  };
+  const notes = new NoteStore('queued-history',[],{idb,enableSync:false});
+  const app = Object.assign(Object.create(App.prototype),{notes,_undoStack:[],_redoStack:[],_undoLimit:20,updateChrome() {}});
+  notes.setVarName(4096n,'a1','fixed');
+  if (waitForInitial) await notes.flush();
+  app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'delete',after:'fixed'});
+  const result = app.undoEdit();
+  await started.promise;
+  return {app,notes,saved,write,result};
+}
+
+test('REG-HISTORY-SNAPSHOT: a queued full save sees the outcome of the pending variable Undo', async t => {
+  for (const success of [false,true]) {
+    const {notes,saved,write,result} = await queuedHistoryFixture(t);
+    const visible = notes.varName(4096n,'a1');
+    const dirty = [...notes._localDirty];
+    assert.equal(notes.save({replace:true}),true);
+    if (success) write.resolve(); else write.reject(new Error('write failed'));
+    assert.equal(await result,success);
+    await notes.flush();
+    const expected = success ? 'delete' : 'fixed';
+    assert.equal(saved.value,expected);
+    assert.equal(notes.varName(4096n,'a1'),expected);
+    assert.equal(saved.snapshots.length,1);
+    assert.equal(visible,'fixed');
+    assert.deepEqual(dirty,[]);
+  }
+});
+
+test('REG-HISTORY-SNAPSHOT: a rejected Undo cannot resurrect an earlier committed delta', async t => {
+  const {notes,saved,write,result} = await queuedHistoryFixture(t,false);
+  write.reject(new Error('write failed'));
+  assert.equal(await result,false);
+  await notes.flush();
+  assert.equal(saved.value,'fixed');
+  assert.equal(notes.varName(4096n,'a1'),'fixed');
+  assert.equal(notes._localDirty.size,0);
+  assert.equal(notes.dirty,false);
+});
+
+test('REG-HISTORY-ORDER: newer comments do not strand a committed variable Undo', async t => {
+  const {app,notes,write,result} = await queuedHistoryFixture(t);
+  app.recordUndo({type:'comment',addr:4096n,before:'',after:'new'});
+  write.resolve();
+  assert.equal(await result,true);
+  assert.equal(notes.varName(4096n,'a1'),'delete');
+  assert.deepEqual(app._undoStack.map(entry => entry.type),['comment']);
+  assert.deepEqual(app._redoStack.map(entry => entry.type),['var']);
+  const redo = app.redoEdit();
+  app.recordUndo({type:'comment',addr:4096n,before:'new',after:'newer'});
+  assert.equal(await redo,true);
+  assert.equal(notes.varName(4096n,'a1'),'fixed');
+  assert.deepEqual(app._undoStack.map(entry => entry.type),['comment','comment','var']);
+  assert.equal(app.canRedoEdit(),false);
+});
+
+test('REG-REDO-BRANCH: a newer comment clears a rejected Redo but leaves the comment undoable', async t => {
+  const {app,notes,write,result} = await queuedHistoryFixture(t);
+  write.resolve();
+  assert.equal(await result,true);
+  const redoWrite = Promise.withResolvers();
+  notes._idb.putDelta = () => redoWrite.promise;
+  const redo = app.redoEdit();
+  app.recordUndo({type:'comment',addr:4096n,before:'',after:'new'});
+  redoWrite.reject(new Error('rejected redo'));
+  assert.equal(await redo,false);
+  assert.equal(app.canRedoEdit(),false);
+  assert.equal(app.redoEdit(),false);
+  assert.equal(notes.varName(4096n,'a1'),'delete');
+  assert.deepEqual(app._undoStack.map(entry => entry.type),['comment']);
+});
+
+test('REG-SAME-VAR: direct edits wait for their own pending history write and keep the committed predecessor', async t => {
+  const {app,notes,write,result} = await queuedHistoryFixture(t);
+  const later = notes.setVarName(4096n,'a1','latest');
+  app.recordUndo({type:'var',addr:4096n,varKey:'a1',before:'fixed',after:'latest'});
+  assert.equal(notes.varName(4096n,'a1'),'fixed');
+  assert.equal(notes.setVarName(4096n,'a2','independent',{save:false}),true);
+  assert.equal(notes.varName(4096n,'a2'),'independent');
+  write.resolve();
+  assert.equal(await result,true);
+  assert.equal(await later,true);
+  await notes.flush();
+  assert.equal(notes.varName(4096n,'a1'),'latest');
+  assert.equal(app._undoStack.at(-1).before,'delete');
+  assert.equal(app.canRedoEdit(),false);
+  assert.equal(await app.undoEdit(),true);
+  assert.equal(notes.varName(4096n,'a1'),'delete');
+});
+
+test('history picker restores selected unnamed edit, refuses stale selection, and compensates a middle conflict', async () => {
+  const {captureEditHistory, undoThrough} = await import('../js/project/edit-history.js');
+  const app=Object.assign(Object.create(App.prototype),{_undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){}});
+  const state=new Map();
+  app.notes={comment:addr=>state.get(Number(addr))};
+  app._applyUndoEntry=(entry,dir)=>{ if (entry.blocked && dir==='undo')return false; state.set(entry.addr,dir==='undo'?entry.before:entry.after);return true; };
+  for (let i=1;i<=3;i++) {app.recordUndo({type:'comment',addr:i,before:'',after:'updated'});state.set(i,'updated');}
+  const first=captureEditHistory(app), guard=()=>{};
+  assert.equal(undoThrough(app,first,2,guard),2);
+  assert.deepEqual([...state.values()],['updated','','']);
+  assert.throws(()=>undoThrough(app,first,1,guard),{code:'HEX_HISTORY_CHANGED'});
+  assert.ok(app.redoEdit());assert.ok(app.redoEdit());
+  const conflict=captureEditHistory(app);conflict[1].entry.blocked=true;
+  assert.throws(()=>undoThrough(app,conflict,3,guard),{code:'HEX_UNDO_CONFLICT'});
+  assert.deepEqual([...state.values()],['updated','updated','updated']);
+  assert.equal(app._undoStack.length,3);assert.equal(app._redoStack.length,0);
+  assert.throws(()=>undoThrough(app,conflict,2,()=>{throw new Error('file changed');}),/file changed/);
+});
+
+test('bulk history preflights the whole annotation chain and refuses stale or unsupported ranges without mutation', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  let value='current', calls=0;
+  const app=Object.assign(Object.create(App.prototype),{
+    _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+    notes:{comment:()=>value},
+    _applyUndoEntry(entry,dir){ calls++; value=dir==='undo'?entry.before:entry.after;return true; },
+  });
+  const add=(before,after)=>app.recordUndo({type:'comment',addr:1n,before,after});
+  app._undoStack.push({type:'unsupported-metadata',_seq:0});
+  add('','middle');add('middle','current');
+  const captured=captureEditHistory(app), guard=()=>{};
+  assert.throws(()=>undoThrough(app,captured,3,guard),{code:'HEX_HISTORY_SINGLE_STEP'});
+  assert.equal(calls,0);assert.equal(app._undoStack.length,3);
+  value='changed separately';
+  assert.throws(()=>undoThrough(app,captured,2,guard),{code:'HEX_UNDO_CONFLICT'});
+  assert.equal(calls,0);assert.equal(value,'changed separately');
+  value='current';
+  assert.equal(undoThrough(app,captured,2,guard),2);assert.equal(value,'');assert.equal(calls,2);
+  assert.equal(app._undoStack.length,1);
+});
+
+test('bulk history does not compensate a stale document into a replacement workspace', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  let value='new', writes=0;
+  const replacementNotes={comment:()=> 'other document'},replacementUndo=[],replacementRedo=[];
+  const app=Object.assign(Object.create(App.prototype),{
+    _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+    notes:{comment:()=>value},
+    _applyUndoEntry(entry,dir){writes++;value=entry.before;return true},
+  });
+  app.recordUndo({type:'comment',addr:4n,before:'old',after:'new'});
+  app._notifyUndoStateChanged=()=>{app.notes=replacementNotes;app._undoStack=replacementUndo;app._redoStack=replacementRedo;};
+  assert.throws(()=>undoThrough(app,captureEditHistory(app),1,()=>{}),{code:'HEX_HISTORY_CHANGED'});
+  assert.equal(writes,1);assert.deepEqual(replacementUndo,[]);assert.deepEqual(replacementRedo,[]);
+  assert.equal(app.notes.comment(),'other document');
+});
+
+test('bulk history never overwrites a replacement row inserted by a synchronous observer', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  const values=new Map([[1n,'one'],[2n,'two']]);
+  const app=Object.assign(Object.create(App.prototype),{
+    _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+    notes:{comment:addr=>values.get(addr)},
+    _applyUndoEntry(entry,dir){values.set(entry.addr,dir==='undo'?entry.before:entry.after);return true;},
+  });
+  for(const [addr,after] of values) app.recordUndo({type:'comment',addr,before:'',after});
+  const late={type:'comment',addr:3n,before:'',after:'late'};
+  app._notifyUndoStateChanged=()=>{app._undoStack.push(late);values.set(3n,'late');};
+  assert.throws(()=>undoThrough(app,captureEditHistory(app),2,()=>{}),{code:'HEX_HISTORY_PARTIAL'});
+  assert.equal(app._undoStack.at(-1),late);assert.equal(values.get(3n),'late');
+});
+
+test('bulk annotation undo handles exceptions before and after stack commit without overwriting a competing value', async () => {
+  const { captureEditHistory, undoThrough } = await import('../js/project/edit-history.js');
+  for(const outcome of ['write then throw','notify then throw','competing value']){
+    let value='B', error=new Error('interrupted');
+    const app=Object.assign(Object.create(App.prototype),{
+      _undoStack:[],_redoStack:[],_undoLimit:20,_editHistorySeq:0,_notifyUndoStateChanged(){},
+      notes:{comment:()=>value},
+      _applyUndoEntry(entry,dir){
+        if(dir==='redo'){value=entry.after;return true;}
+        value=outcome==='competing value'?'independent':entry.before;
+        if(outcome==='write then throw')throw error;
+        return true;
+      },
+    });
+    app.recordUndo({type:'comment',addr:1n,before:'A',after:'B'});
+    if(outcome==='notify then throw') app._notifyUndoStateChanged=()=>{throw error};
+    const run=()=>undoThrough(app,captureEditHistory(app),1,()=>{});
+    if(outcome==='competing value'){
+      assert.throws(run,{code:'HEX_HISTORY_PARTIAL'});assert.equal(value,'independent');
+    }else{
+      assert.throws(run,e=>e===error);assert.equal(value,'B');assert.equal(app._undoStack.length,1);assert.equal(app._redoStack.length,0);
+    }
+  }
+});
+
+test('REG-BULK-HISTORY: picker awaits variable writes and their compensation before restoring the stacks', async t => {
+  const {captureEditHistory, undoThrough} = await import('../js/project/edit-history.js');
+  const previous = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  t.after(() => { globalThis.document = previous; });
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const writes = [];
+  let fail = true;
+  const notes = new NoteStore('bulk-history', [], {enableSync:false, idb:{
+    async putDelta(_id, _kind, key, value) {
+      writes.push([key,value]);
+      if (fail && value === 'first') throw new Error('write failed');
+      if (fail && value === 'secondFixed') { started.resolve(); await release.promise; }
+      return {revision:1};
+    },
+  }});
+  const app = Object.assign(Object.create(App.prototype), {notes, _undoStack:[], _redoStack:[], _undoLimit:20,
+    _editHistorySeq:0, updateChrome() {}, _notifyUndoStateChanged() {}});
+  for (const [varKey,before] of [['a1','first'],['a2','second']]) {
+    const after = before + 'Fixed';
+    notes.vars.set('4096:' + varKey,after);
+    app.recordUndo({type:'var',addr:4096n,varKey,before,after});
+  }
+  const history = captureEditHistory(app), guard = () => {};
+  const pending = undoThrough(app,history,2,guard);
+  assert.equal(typeof pending.then,'function');
+  assert.equal(app._undoStack.length,2);
+  assert.throws(() => undoThrough(app,history,2,guard), {code:'HEX_HISTORY_CHANGED'});
+  await started.promise;
+  assert.equal(app.undoEdit(),false);
+  assert.equal(app.redoEdit(),false);
+  assert.equal(app._redoStack.length,1);
+  release.resolve();
+  await assert.rejects(pending,{code:'HEX_UNDO_CONFLICT'});
+  assert.deepEqual(writes.map(([,value])=>value),['second','first','secondFixed']);
+  assert.deepEqual(captureEditHistory(app),history);
+  assert.equal(app._redoStack.length,0);
+  assert.equal(notes.varName(4096n,'a2'),'secondFixed');
+  fail = false;
+  assert.equal(await undoThrough(app,history,2,guard),2);
+  assert.equal(notes.varName(4096n,'a1'),'first');
+  assert.equal(notes.varName(4096n,'a2'),'second');
+  assert.equal(app._undoStack.length,0);
+  assert.equal(app._redoStack.length,2);
 });

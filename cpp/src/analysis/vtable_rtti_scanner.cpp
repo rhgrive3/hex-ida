@@ -2,6 +2,10 @@
 #include <stdint.h>
 #include "hex_abi.hpp"
 
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
 namespace {
 
 inline uint32_t read_u32_le(const uint8_t* p) {
@@ -533,3 +537,184 @@ uint32_t hex_scan_vtables_ext(
 }
 
 }  // extern "C"
+
+// REG-LOADER-VTABLES-WASM (tests/loader-cxx-vtables-wasm.test.mjs): vtables
+// proved by the loader's own columns. js/analysis/cxx/loader-vtables.js is the
+// manual-mode twin and explains the rule: [offset-to-top, &typeinfo, function...].
+namespace {
+
+constexpr uint32_t kLoaderHeaderWords = 16u;
+constexpr uint32_t kNoResume = 0xFFFFFFFFu;
+
+bool valid_loader_packet(const void* block, uint32_t bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(block);
+  if (addr == 0u || (addr & 7u) != 0u || (bytes & 7u) != 0u ||
+      bytes < kLoaderHeaderWords * 4u || bytes > 8u * 1024u * 1024u) return false;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* arena = hex::runtime::shared_scratch_arena();
+  const uintptr_t base = reinterpret_cast<uintptr_t>(arena->base());
+  return addr >= base && bytes <= arena->used() && addr - base <= arena->used() - bytes;
+#elif defined(__wasm__)
+  return static_cast<uint64_t>(addr) + bytes <= static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * 65536u;
+#else
+  return true;
+#endif
+}
+
+struct AddressSet {
+  const uint64_t* rows;
+  uint32_t count;
+  bool ascending() const {
+    for (uint32_t i = 1u; i < count; ++i) if (rows[i] <= rows[i - 1u]) return false;
+    return true;
+  }
+  bool has(uint64_t value) const {
+    if (count == 0u || value < rows[0] || value > rows[count - 1u]) return false;
+    uint32_t lo = 0u, hi = count;
+    while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo) / 2u;
+      if (rows[mid] < value) lo = mid + 1u; else hi = mid;
+    }
+    return lo < count && rows[lo] == value;
+  }
+};
+
+struct LoaderScan {
+  const uint8_t* data;
+  uint32_t len, width;
+  uint64_t va, text_lo, text_hi, image_base;
+  AddressSet typeinfos, imported;
+  bool last;
+  uint8_t* out;
+  uint32_t cap, count = 0u, resume = kNoResume;
+
+  bool code(uint64_t v) const { return v >= text_lo && v < text_hi; }
+  uint64_t word(uint32_t at) const { return read_ptr_raw(data + at, width); }
+  // Chained fixups keep the link to the next word in the high bits. A target
+  // is an address (DYLD_CHAINED_PTR_64) or an offset from the image base.
+  uint64_t decode(uint64_t raw, bool offset) const {
+    if (!offset) return width == 8u ? raw & 0x0000FFFFFFFFFFFFULL : raw;
+    return (raw >> 63) != 0ULL || ((raw >> 36) & 0x7FFFULL) != 0ULL ? 0ULL
+      : image_base + (raw & 0xFFFFFFFFFULL);
+  }
+
+  /** `at` holds the typeinfo pointer. False: the packet ends inside the table. */
+  bool read(uint32_t at, uint64_t typeinfo, bool offset) {
+    const int64_t top = width == 8u ? static_cast<int64_t>(read_u64_le(data + at - width))
+      : static_cast<int32_t>(read_u32_le(data + at - width));
+    if (top > 0 || top < -0x100000) return true;
+    uint32_t entries = 0u, empty = 0u, slot = at + width;
+    uint64_t first = 0ULL;
+    for (; empty <= 8u; slot += width) {
+      if (slot > len - width) {
+        if (!last) { resume = at - width; return false; }
+        break;
+      }
+      const uint64_t address = va + slot;
+      if (typeinfos.has(address)) break;
+      const uint64_t raw = word(slot), target = decode(raw, offset);
+      if (code(target)) {
+        if (first == 0ULL) first = target;
+      } else if (!imported.has(address)) {
+        if (raw != 0ULL) break;
+        ++empty;
+        continue;
+      }
+      entries = (slot - at) / width;
+      empty = 0u;
+    }
+    if (entries == 0u) return true;
+    if (count == cap) { resume = at - width; return false; }
+    write_vtable_record(out, count++, at + width, entries, static_cast<int32_t>(top),
+                        offset ? 5u : 1u, typeinfo, first);
+    return true;
+  }
+};
+
+/** Header: [len, width, flags, cap, va, textLo, textHi, imageBase (u64), count, resume]. */
+bool scan_loader_tables(uint32_t* p, uint32_t bytes, uint32_t slot_count,
+                        uint32_t typeinfo_count, uint32_t imported_count) {
+  const uint32_t len = p[0], width = p[1], flags = p[2], cap = p[3];
+  if ((width != 4u && width != 8u) || flags > 7u || len < width) return false;
+  const uint64_t columns = static_cast<uint64_t>(slot_count) + typeinfo_count + imported_count;
+  const uint64_t facts = kLoaderHeaderWords * 4u + 8ULL * columns;
+  const uint64_t data = facts + ((static_cast<uint64_t>(slot_count) + 7u) & ~7ULL);
+  const uint64_t out = data + ((static_cast<uint64_t>(len) + 7u) & ~7ULL);
+  if (out + 32ULL * cap != bytes) return false;
+  auto* base = reinterpret_cast<uint8_t*>(p);
+  const auto* wide = reinterpret_cast<const uint64_t*>(p);
+  const AddressSet slots{wide + 8, slot_count};
+  LoaderScan scan{base + data, len, width, wide[2], wide[3], wide[4], wide[5],
+    {slots.rows + slot_count, typeinfo_count}, {slots.rows + slot_count + typeinfo_count, imported_count},
+    (flags & 2u) != 0u, base + out, cap};
+  if (!slots.ascending() || !scan.typeinfos.ascending() || !scan.imported.ascending()) return false;
+
+  if ((flags & 1u) != 0u) {
+    // The C++ runtime is linked in. Only relocated words can point to a
+    // typeinfo, and the host looked up whether that is [relocated, relocated name].
+    for (uint32_t i = 0u; i < slot_count; ++i) {
+      const uint64_t place = slots.rows[i] - scan.va;
+      if (slots.rows[i] < scan.va || place > len - width) return false;
+      const uint32_t at = static_cast<uint32_t>(place);
+      if (at < width || at % width != 0u) continue;
+      const uint64_t typeinfo = scan.word(at);
+      if (typeinfo == 0ULL || typeinfo % width != 0ULL || scan.code(typeinfo)) continue;
+      if (base[facts + i] == 0u) continue;
+      if (slots.has(slots.rows[i] - width)) continue;
+      if (!scan.read(at, typeinfo, false)) break;
+    }
+  } else {
+    for (uint32_t at = width; at <= len - width; at += width) {
+      const uint64_t raw = scan.word(at);
+      if (raw == 0ULL) continue;
+      // REG-LOADER-VTABLES-REL: a REL relative word needs no correction, so it
+      // has no slot. The column only rules tables out here.
+      const uint64_t direct = scan.decode(raw, false);
+      bool more = true;
+      if (scan.typeinfos.has(direct)) {
+        if (!slots.has(scan.va + at - width)) more = scan.read(at, direct, false);
+      } else if (width == 8u && (flags & 4u) == 0u) {
+        const uint64_t chained = scan.decode(raw, true);
+        if (scan.typeinfos.has(chained)) more = scan.read(at, chained, true);
+      }
+      if (!more) break;
+    }
+  }
+  p[12] = scan.count;
+  p[13] = scan.resume;
+  return true;
+}
+
+/**
+ * Prefer loader tables over scanned runs that overlap them. Rows are
+ * [offset, bytes]; the answer lists row indexes, bit 31 marks a loader table.
+ */
+bool merge_loader_tables(uint32_t* p, uint32_t bytes, uint32_t scanned, uint32_t known, uint32_t flags) {
+  const uint64_t rows = static_cast<uint64_t>(scanned) + known;
+  if (flags > 3u || kLoaderHeaderWords * 4ULL + 8ULL * rows + ((4ULL * rows + 7u) & ~7ULL) != bytes) return false;
+  const bool more_scanned = (flags & 1u) != 0u, more_known = (flags & 2u) != 0u;
+  const uint32_t *a = p + kLoaderHeaderWords, *b = a + 2u * scanned;
+  uint32_t* out = p + kLoaderHeaderWords + 2u * rows;
+  uint32_t i = 0u, j = 0u, n = 0u;
+  for (; i < scanned; ++i) {
+    while (j < known && static_cast<uint64_t>(b[2u * j]) + b[2u * j + 1u] <= a[2u * i]) out[n++] = j++ | 0x80000000u;
+    if (j == known && more_known) break;
+    if (j < known && b[2u * j] < static_cast<uint64_t>(a[2u * i]) + a[2u * i + 1u]) continue;
+    out[n++] = i;
+  }
+  if (i == scanned && !more_scanned) while (j < known) out[n++] = j++ | 0x80000000u;
+  p[0] = i;
+  p[1] = j;
+  p[2] = n;
+  return true;
+}
+
+}  // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_loader_vtables")
+HexStatus hex_loader_vtables(uint32_t* p, uint32_t bytes, uint32_t op, uint32_t a, uint32_t b, uint32_t c) {
+  if (!valid_loader_packet(p, bytes)) return HEX_ERR_INVALID_ARG;
+  const bool ok = op == 0u ? scan_loader_tables(p, bytes, a, b, c)
+    : op == 1u && merge_loader_tables(p, bytes, a, b, c);
+  return ok ? HEX_OK : HEX_ERR_INVALID_ARG;
+}

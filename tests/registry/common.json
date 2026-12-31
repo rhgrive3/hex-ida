@@ -1078,6 +1078,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/member-joint-answer.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/member-masked-value.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1089,6 +1094,11 @@
     },
     {
       "path": "tests/state-key-scan.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/state-scan-workers.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1291,6 +1301,21 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/evidence-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/overview-facts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/search-icon.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/phone-status.browser.mjs",
       "runner": "node-script",
       "lane": "browser",
@@ -1353,6 +1378,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/large-function-view.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/pseudocode-first-view.browser.mjs",
       "runner": "node-script",
       "lane": "browser",
@@ -1362,6 +1395,11 @@
     },
     {
       "path": "tests/ui/pseudocode-light-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/goal-line-selected.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1444,6 +1482,11 @@
     {
       "path": "tests/evidence-canonical-roundtrip.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/evidence-strings.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -5695,7 +5738,17 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/results-after-edit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-bainary-L5-canonical-counts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/large-function.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -5983,11 +6036,13 @@
     {
       "path": "tests/issues-unlinked-batch-20260901.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
       "path": "tests/issues-unlinked-batch2-20260902.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -7372,6 +7427,21 @@
       "path": "tests/patch-emulate-ux.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/patch-encoding-guards.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/patch-hazards.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/answer-patch-site.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/patch-studio-assembler.test.mjs",
@@ -12614,6 +12684,7 @@
     {
       "path": "tests/phase6/abi/issue-6001-vectorcall-variadic-unsupported.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -17945,7 +18016,7 @@
       "path": "tests/semantic-v2/integration-current-corpus.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "serial": true
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/integration-decoder-identity.test.mjs",
@@ -17971,7 +18042,8 @@
     {
       "path": "tests/semantic-v2/integration-memory.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/integration-pipeline.test.mjs",
@@ -18523,6 +18595,7 @@
     {
       "path": "tests/semantic-v2/x86-evex-43-independent-audit.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19484,6 +19557,7 @@
     {
       "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19600,6 +19674,7 @@
     {
       "path": "tests/audit-t03-security.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19614,6 +19689,205 @@
     },
     {
       "path": "tests/audit-track-07-managed-sandbox.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/entry-points.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/index-table.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/index-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/keyboard-blank.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/opening-file.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/progress-measured.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/result-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/results-screens.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/source-list-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/source-list.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/guide-screens.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/scroll-rows.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/phone-mode-switch.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/touch-plates.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/function-overview.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/function-press-sync.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/branch-lanes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/line-inspector.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/listing-density.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/loader-macho-unwind-tail.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-elf-plt-stubs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-elf-relocated-data.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-dwarf-cxx.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-dwarf-optimized.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-dwarf-sections.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-object-files.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-cxx-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-cxx-vtables.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-macho-export-trie.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-go-functions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-cxx-vtables-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-debug-file-cache.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

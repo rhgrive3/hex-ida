@@ -1859,15 +1859,16 @@ static void test_budget_and_empty_inputs() {
     CHECK(res.failed_stage == IRV2_DECODE);
   }
 
-  // 8193 words -> HEX_ERR_RESOURCE_LIMIT + IRV2_BUDGET.
+  // 32769 words -> HEX_ERR_RESOURCE_LIMIT + IRV2_BUDGET (REG-LARGE-FUNCTION-LINEAR
+  // moved the limit from 8192, see docs/ARCH_CONSOLIDATION_LEDGER.md).
   {
-    static uint32_t big_prog[8193u];
-    for (uint32_t i = 0u; i < 8192u; ++i) big_prog[i] = 0xD503201Fu;  // nop
-    big_prog[8192u] = enc_ret();
+    static uint32_t big_prog[32769u];
+    for (uint32_t i = 0u; i < 32768u; ++i) big_prog[i] = 0xD503201Fu;  // nop
+    big_prog[32768u] = enc_ret();
 
     IrV2Inputs in{};
     in.words = big_prog;
-    in.word_count = 8193u;
+    in.word_count = 32769u;
     in.base_addr = kBase;
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);

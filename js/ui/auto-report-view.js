@@ -4,6 +4,19 @@ import { pick } from '../i18n.js';
 import { canonicalClaimVerdict } from '../analysis/query/product-surface.js';
 import { reasonText } from './primitives.js';
 
+// #10273: client-side observations cannot establish a server decision.
+export function serverDecisionNote(goal) {
+  const id = goal?.id;
+  const query = String(goal?.text ?? '');
+  if (id === 'gacha' || /ガチャ|\bgacha\b/i.test(query)) return pick(
+    '抽選結果はサーバー側で決まる場合があります。このファイルだけでは判定場所を確認できません。',
+    'The server may determine the draw result. This file alone cannot establish where the decision is made.');
+  if (id === 'purchase' || id === 'premium' || /課金|購入|\b(?:purchase|payment|iap)\b/i.test(query)) return pick(
+    '購入の承認や利用権の確認はサーバー側で行われる場合があります。このファイルだけでは確認できません。',
+    'The server may verify payments or entitlements. This file alone cannot establish the outcome.');
+  return '';
+}
+
 // REG-RESULT-INVESTIGATION (tests/ui/browser.mjs and
 // tests/ui/investigation-candidate-presentation.test.mjs): a location
 // without an address still has a goal. Resolve its ID from the live
@@ -79,9 +92,9 @@ export function savedPlace(top) {
 
 export function reportSections(t) {
   return [
-    ['candidates', t('未確認の候補（判定不明）', 'Unverified candidates · Verdict: Unknown')],
+    ['candidates', t('未確認の候補', 'Unverified candidates')],
     ['references', t('参照のある手がかり', 'Referenced leads')],
-    ['secondary', t('参照元が未確認の手がかり（参照元不明）', 'Leads without known references · Source: Unknown')],
+    ['secondary', t('参照元が未確認の手がかり', 'Leads without known references')],
   ];
 }
 
@@ -133,6 +146,9 @@ export function supportingGapNotes(gaps) {
   if (gaps?.swiftWitnessTables > 0) out.push(pick(
     `Swiftのプロトコル実装表${gaps.swiftWitnessTables.toLocaleString()}個は、項目との対応を確定できないため読み取っていません。`,
     `${gaps.swiftWitnessTables.toLocaleString()} Swift protocol implementation tables were not read, because their entries cannot be matched exactly.`));
+  if (gaps?.longTexts > 0) out.push(pick(
+    `1つで65,535文字を超える文字列${gaps.longTexts.toLocaleString()}個は、目的の手がかりとして調べていません。`,
+    `${gaps.longTexts.toLocaleString()} string${gaps.longTexts === 1 ? '' : 's'} longer than 65,535 characters ${gaps.longTexts === 1 ? 'was' : 'were'} not searched for clues.`));
   return out;
 }
 

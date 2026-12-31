@@ -272,6 +272,9 @@ export async function pinpointLocation(opts) {
     const range = program ? program.functionRange(cand.addr) : null;
     let model = null;
     try { model = await o.analyze(cand.addr, range ? range.end : null); } catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
+    // REG-PIN-PUBLISH (pinpoint-check-allowance.test.mjs): a location
+    // analyzer can cancel and still return instructions. Do not count them.
+    if (cancelled()) break;
     if (!model) continue;
     checked++;
 
@@ -1020,13 +1023,22 @@ export async function pinpointFunction(opts) {
         progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
         charge(o);
         const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+        // REG-PIN-PUBLISH (pinpoint-check-allowance.test.mjs): a
+        // verification that crosses the deadline before resuming must
+        // publish neither its proof records nor a checked function.
+        const draft = { ...c, evidence: c.evidence.slice(), verifications: c.verifications.slice() };
+        try {
+          await verifyFunctionCandidate(draft, goal, o);
+          if (cancelled()) { aborted = true; break; }
+          Object.assign(c, draft);
+        } catch (err) {
           if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
           if (isCancellationError(err)) {
             aborted = true;
             diagnostics.push({ phase, key: c.key, cancelled: true, message: String(err?.message || err) });
             break;
           }
+          if (cancelled()) { aborted = true; break; }
           diagnostics.push({ phase, key: c.key, message: String(err?.message || err) });
         }
         if (c.evidence.length !== beforeLen) dirty.push(c);
@@ -1106,11 +1118,10 @@ export async function pinpointFunction(opts) {
     const texts = functionTexts(result.top.addr, o);
     inPassing = native ? native.namedInPassing(result.top, texts) : namedInPassing(result.top, texts, goal);
   }
-  // The first ranked function, and how clearly it changes a value next to its name.
-  const first = goal.expects?.call || !ranked.length ? null
-    : { candidate:candidates.find(c => c.addr === ranked[0].addr), ...namedValue(ranked[0]) };
+  const relay = !!(goal.expects?.store && result.top?.isStringRelay);
+  const value = goal.expects?.call ? null : namedValue(ranked, candidates);
   const finished = o.autoWasm
-    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted, inPassing, first?.candidate ? first : null) : null;
+    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted, inPassing, value, relay) : null;
   if (finished) result = finished.result;
   else if (o.analyze && result.verdict === VERDICT.CONFIRMED && candidates.length >= 2) {
     const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
@@ -1139,6 +1150,10 @@ export async function pinpointFunction(opts) {
   if (!finished && inPassing) {
     result = { ...result, verdict: VERDICT.AMBIGUOUS, missing: [...result.missing, 'need-text-focus'] };
   }
+  // REG-RELAY-UNSETTLED: as finish_functions (auto_fusion.cpp).
+  if (!finished && relay && verdictRank(result.verdict) > verdictRank(VERDICT.AMBIGUOUS)) {
+    result = { ...result, verdict: VERDICT.AMBIGUOUS, missing: [...result.missing, 'no-value-change'] };
+  }
 
   const dedupedCandidates = finished ? finished.candidates : dedupeFunctionCandidates(candidates);
   for (const c of dedupedCandidates) {
@@ -1152,18 +1167,17 @@ export async function pinpointFunction(opts) {
     (c) => c.fusion && c.fusion.verified > 0 && c.fusion.probability >= CONFIRM_P).length;
   // REG-NAMED-VALUE-FIRST: the rule and its counts are in finish_functions (auto_fusion.cpp).
   const named = finished ? finished.named
-    : !!first?.candidate && verdictRank(result.verdict) <= verdictRank(VERDICT.AMBIGUOUS) && tiedVerified < 2
-      && first.name >= 12 && first.change >= 12;
+    : verdictRank(result.verdict) <= verdictRank(VERDICT.AMBIGUOUS) && tiedVerified < 2 ? pickNamedValue(value) : null;
   if (named) {
-    const others = dedupedCandidates.filter(c => c !== first.candidate);
-    dedupedCandidates.splice(0, dedupedCandidates.length, first.candidate, ...others);
+    const others = dedupedCandidates.filter(c => c !== named);
+    dedupedCandidates.splice(0, dedupedCandidates.length, named, ...others);
     // The reasons are about the answer: that the texts of the function replaced here
     // are about something else (need-text-focus) says nothing about this one.
-    const missing = result.top === first.candidate ? result.missing : [...decide([first.candidate, ...others.slice(0, 1)]).missing,
+    const missing = result.top === named ? result.missing : [...decide([named, ...others.slice(0, 1)]).missing,
       ...result.missing.filter(m => m === 'verification-budget')];
     // "Nothing ties this to the goal" is not true of a value next to its name.
-    result = { ...result, missing:missing.filter(m => m !== 'need-name-evidence'), verdict:VERDICT.AMBIGUOUS, top:first.candidate, runnerUp:others[0] ?? null, margin:0, marginRatio:1 };
-    first.candidate.stars = stars(first.candidate.fusion, result.verdict);
+    result = { ...result, missing:missing.filter(m => m !== 'need-name-evidence'), verdict:VERDICT.AMBIGUOUS, top:named, runnerUp:others[0] ?? null, margin:0, marginRatio:1 };
+    named.stars = stars(named.fusion, result.verdict);
   }
   const finalCandidates = dedupedCandidates.slice(0, resultLimit(o.limit, 12));
   if (o.evidenceStore) {
@@ -1242,6 +1256,10 @@ async function verifyShapes(list, o, progress, cancelled) {
       let model = null;
       try { model = await o.analyze(start, range.end != null ? range.end : null); }
       catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
+      // REG-PIN-SHAPE-CANCEL (pinpoint-precision-tempo.test.mjs):
+      // cancellation while returning a valid +0x20 decrement leaves zero
+      // proofs. A completed analysis of the same instructions yields one.
+      if (cancelled()) return;
       if (!model) continue;
       const native = o.autoWasm ? autoChangeAt(model, start, e.offset, o.textAt) : null;
       const purpose = native ? native.purpose : describePurpose({
@@ -1456,10 +1474,17 @@ const REASON_TO_EVIDENCE = {
   countdown: 'fn-countdown',
 };
 
-/** Points of a ranked function for the name or save key of a value, and for visibly changing one. */
-function namedValue(candidate) {
-  const reasons = candidate?.reasons ?? [], points = (...codes) => Math.max(0, ...reasons.filter(r => codes.includes(r.code)).map(r => r.points));
-  return { name:points('field-label', 'state-key'), change:points('value-form') };
+/** The first ranked function with its points for a saved key, a label and a visible change, and the one that leads()
+ * marks. That is read from the merged candidates: a ranked row may be empty (REG-FN-MERGE). */
+function namedValue(ranked, candidates) {
+  const reasons = ranked[0]?.reasons ?? [], points = code => Math.max(0, ...reasons.filter(r => r.code === code).map(r => r.points));
+  return { first:ranked[0] && candidates.find(c => c.addr === ranked[0].addr), key:points('state-key'), label:points('field-label'), change:points('value-form'),
+    answer:candidates.find(c => c.evidence.some(e => e.code === 'fn-value-form' && e.detail?.answers)) };
+}
+/** Manual mode only: the same choice as finish_functions (auto_fusion.cpp). */
+function pickNamedValue(value) {
+  const first = value?.change >= 12 ? value.first : null;
+  return (value?.key >= 12 && first) || value?.answer || (value?.label >= 12 && first) || null;
 }
 
 function buildFunctionCandidate(c, goal, o) {
@@ -1992,7 +2017,7 @@ async function verifyFunctionCandidate(c, goal, o) {
   const program = o.program;
   const range = program ? program.functionRange(c.addr) : null;
   const model = await o.analyze(c.addr, range ? range.end : null);
-  if (!model) return;
+  if (!model || o.isCancelled?.()) return;
   c.instructions = (model.instructions || []).length;
 
   const field = o.field || null;

@@ -60,6 +60,13 @@ const DW_TAG = Object.freeze({
   typedef: 0x16,
   volatile_type: 0x35,
   subroutine_type: 0x15,
+  ptr_to_member_type: 0x1f,
+  restrict_type: 0x37,
+  unspecified_type: 0x3b,
+  rvalue_reference_type: 0x42,
+  atomic_type: 0x47,
+  unspecified_parameters: 0x18,
+  enumerator: 0x28,
 });
 
 const SUPPORTED_DW_TAGS = new Set(Object.values(DW_TAG));
@@ -85,6 +92,7 @@ const DW_AT = Object.freeze({
   count: 0x37,
   data_member_location: 0x38,
   declaration: 0x3c,
+  variable_parameter: 0x4b,
   encoding: 0x3e,
   external: 0x3f,
   frame_base: 0x40,
@@ -94,6 +102,12 @@ const DW_AT = Object.freeze({
   str_offsets_base: 0x72,
   addr_base: 0x73,
   rnglists_base: 0x74,
+  containing_type: 0x1d,
+  entry_pc: 0x52,
+  trampoline: 0x56,
+  signature: 0x69,
+  linkage_name: 0x6e,
+  gnu_dwo_id: 0x2131,
 });
 
 const DW_FORM = Object.freeze({
@@ -106,11 +120,13 @@ const DW_FORM = Object.freeze({
   loclistx: 0x22, rnglistx: 0x23, ref_sup8: 0x24,
   strx1: 0x25, strx2: 0x26, strx3: 0x27, strx4: 0x28,
   addrx1: 0x29, addrx2: 0x2a, addrx3: 0x2b, addrx4: 0x2c,
+  // Pre-standard split DWARF 4 and dwz supplementary files (GCC, Clang).
+  gnu_addr_index: 0x1f01, gnu_str_index: 0x1f02, gnu_ref_alt: 0x1f20, gnu_strp_alt: 0x1f21,
 });
 
 // DWARF5 address forms carry a zero-based index into the unit's `.debug_addr`
 // address array (#6184), not an address themselves.
-const ADDRX_FORMS = Object.freeze([DW_FORM.addrx, DW_FORM.addrx1, DW_FORM.addrx2, DW_FORM.addrx3, DW_FORM.addrx4]);
+const ADDRX_FORMS = Object.freeze([DW_FORM.addrx, DW_FORM.addrx1, DW_FORM.addrx2, DW_FORM.addrx3, DW_FORM.addrx4, DW_FORM.gnu_addr_index]);
 const ADDRX_FORM_SET = new Set(ADDRX_FORMS);
 /** Forms whose resolved value is an absolute address (direct or addrx-resolved). */
 const ADDRESS_CLASS_FORMS = Object.freeze([DW_FORM.addr, ...ADDRX_FORMS]);
@@ -118,7 +134,7 @@ const ADDRESS_CLASS_FORM_SET = new Set(ADDRESS_CLASS_FORMS);
 // DWARF5 indexed string forms resolve through `.debug_str_offsets` after the
 // attribute list is read, because DW_AT_str_offsets_base may arrive on the unit
 // root that owns them.
-const STRX_FORMS = Object.freeze([DW_FORM.strx, DW_FORM.strx1, DW_FORM.strx2, DW_FORM.strx3, DW_FORM.strx4]);
+const STRX_FORMS = Object.freeze([DW_FORM.strx, DW_FORM.strx1, DW_FORM.strx2, DW_FORM.strx3, DW_FORM.strx4, DW_FORM.gnu_str_index]);
 const STRX_FORM_SET = new Set(STRX_FORMS);
 /** The largest extent the canonical DebugRecord `sizeBytes` domain can hold. */
 const MAX_EXACT_DEBUG_EXTENT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -161,9 +177,11 @@ function debugExtentBetween(low, high) {
 // identity-validated debug object (#4206), while ref_sig8 belongs to the
 // type-signature namespace rather than the section-offset namespace (#4240).
 // Until those resolvers exist, both classes fail closed on numeric collisions.
-const NON_CURRENT_DIE_OFFSET_REFERENCE_FORMS = Object.freeze([DW_FORM.ref_sup4, DW_FORM.ref_sup8, DW_FORM.ref_sig8]);
-const DEFAULT_MAX_ADDR_CONTRIBUTION_SCANS = 4096;
-const DEFAULT_MAX_STR_OFFSETS_CONTRIBUTION_SCANS = 4096;
+const NON_CURRENT_DIE_OFFSET_REFERENCE_FORMS = Object.freeze([DW_FORM.ref_sup4, DW_FORM.ref_sup8, DW_FORM.ref_sig8, DW_FORM.gnu_ref_alt]);
+const DEFAULT_MAX_ADDR_CONTRIBUTION_SCANS = 65536;
+const DEFAULT_MAX_STR_OFFSETS_CONTRIBUTION_SCANS = 65536;
+
+const DW_LANG_GO = 0x16;
 
 const DW_UT = Object.freeze({
   compile: 0x01,
@@ -386,9 +404,11 @@ function decodedUtf16CodeUnits(bytes, start, end) {
 function decodeSectionString(bytes, offset, byteBudget = null, decodedBudget = null) {
   if (!bytes || offset < 0 || offset >= bytes.length) return null;
   let end = offset;
+  let ascii = true;
   while (end < bytes.length) {
     byteBudget?.charge(1);
     if (bytes[end] === 0) break;
+    if (bytes[end] >= 0x80) ascii = false;
     end += 1;
   }
   if (end === bytes.length) return null;
@@ -396,7 +416,7 @@ function decodeSectionString(bytes, offset, byteBudget = null, decodedBudget = n
   if (decodedBudget) {
     // Count the exact retained UTF-16 footprint with bounded transient chunks,
     // reserve it, and only then allow the one full TextDecoder allocation.
-    const codeUnits = decodedUtf16CodeUnits(bytes, offset, end);
+    const codeUnits = ascii ? end - offset : decodedUtf16CodeUnits(bytes, offset, end);
     decodedBudget.charge(codeUnits * DECODED_STRING_BYTES_PER_CHAR);
   }
   return new TextDecoder('utf8').decode(bytes.subarray(offset, end));
@@ -554,6 +574,10 @@ function readFormDirect(cursor, currentForm, unit, sections, currentImplicit, st
     case DW_FORM.data8: case DW_FORM.ref8:
       return { value: cursor.u64() };
     case DW_FORM.ref_sig8:
+      return { value: null, unsupported: true, signature: cursor.u64() };
+    case DW_FORM.gnu_ref_alt: case DW_FORM.gnu_strp_alt:
+      if (unit.offsetSize === 8) cursor.u64(); else cursor.u32();
+      return { value: null, unsupported: true };
     case DW_FORM.ref_sup8:
       cursor.u64();
       return { value: null, unsupported: true };
@@ -561,6 +585,7 @@ function readFormDirect(cursor, currentForm, unit, sections, currentImplicit, st
     case DW_FORM.sdata: return { value: cursor.sleb() };
     case DW_FORM.udata: case DW_FORM.ref_udata: case DW_FORM.strx: case DW_FORM.addrx:
     case DW_FORM.loclistx: case DW_FORM.rnglistx:
+    case DW_FORM.gnu_addr_index: case DW_FORM.gnu_str_index:
       return { value: cursor.uleb() };
     case DW_FORM.string: {
       const start = cursor.offset;
@@ -653,9 +678,12 @@ function strOffsetsContributionAtBase(table, base, expectedOffsetSize, state = n
   if (!table || !Number.isSafeInteger(base) || base < 0 || base > table.length) return null;
   const cacheKey = `${base}:${expectedOffsetSize}`;
   if (state?.cache?.has(cacheKey)) return state.cache.get(cacheKey);
-  let start = 0;
-  let resolved = null;
-  while (start < table.length) {
+  // REG-DWARF-LINEAR-CONTRIBUTIONS: see debugAddrContributionAtBase.
+  const walk = state ? (state.walk ||= { next: 0, seen: new Map() }) : { next: 0, seen: new Map() };
+  const known = walk.seen.get(base);
+  let start = walk.next;
+  let resolved = known?.entrySize === expectedOffsetSize ? known : null;
+  while (known == null && start <= base && start < table.length) {
     if (state && state.scans >= state.maxScans) {
       state.exhausted = true;
       break;
@@ -663,6 +691,8 @@ function strOffsetsContributionAtBase(table, base, expectedOffsetSize, state = n
     if (state) state.scans += 1;
     const contribution = strOffsetsContributionAt(table, start, littleEndian);
     if (!contribution) break;
+    walk.seen.set(contribution.entriesStart, contribution);
+    walk.next = contribution.end;
     if (base === contribution.entriesStart) {
       resolved = contribution.entrySize === expectedOffsetSize ? contribution : null;
       break;
@@ -684,6 +714,12 @@ function strxString(index, unit, sections, contributionState = null, strings = n
   const entrySize = unit.offsetSize;
   let contribution;
   let base = unit.strOffsetsBase;
+  // The pre-standard split format has bare offsets with no contribution header.
+  if (unit.version < 5) {
+    if (!unit.split) return null;
+    contribution = { end: table.length };
+    base = 0;
+  } else
   if (base == null) {
     // Split DWARF object files may omit the base because their contribution is
     // not link-concatenated. Without package-index context, only a single
@@ -717,14 +753,25 @@ function strxString(index, unit, sections, contributionState = null, strings = n
  * the base is not a header/interior offset and binds it to the header fields
  * that define the entry layout (#6184).
  */
-function debugAddrContributionAtBase(table, base, state = null, littleEndian = true) {
+function debugAddrContributionAtBase(table, base, state = null, littleEndian = true, sharedTable = false) {
   if (!table || !Number.isSafeInteger(base) || base < 0 || base > table.length) return null;
   const view = new DataView(table.buffer, table.byteOffset, table.byteLength);
-  let offset = 0;
-  while (offset < table.length) {
-    // A lookup for a later contribution re-inspects earlier headers. Charge
-    // each header before reading it so the shared parse-wide budget bounds the
-    // actual work across all distinct addrBase values, not just lookup count.
+  // REG-DWARF-LINEAR-CONTRIBUTIONS (tests/loader-dwarf-sections.test.mjs): each
+  // unit has its own base. Walking from the section start for every one spent
+  // the 4,096-header budget at unit 90 of a 189-unit Go binary, and 6,100 of
+  // its 6,144 functions lost their address. One walk serves all bases.
+  const walk = state ? (state.walk ||= { next: 0, seen: new Map() }) : { next: 0, seen: new Map() };
+  if (walk.seen.has(base)) return walk.seen.get(base);
+  // REG-DWARF-GO-SHARED-ADDR (tests/loader-dwarf-sections.test.mjs): the Go
+  // linker writes one contribution for the program and lets every unit's
+  // base point at its own first entry inside it.
+  const holds = (c) => sharedTable && base > c.entriesStart && base < c.end && (base - c.entriesStart) % c.addressSize === 0;
+  if (base < walk.next) {
+    for (const c of sharedTable ? walk.seen.values() : []) if (holds(c)) return c;
+    return null;
+  }
+  let offset = walk.next;
+  while (offset <= base && offset < table.length) {
     if (state && state.scans >= state.maxScans) {
       state.exhausted = true;
       return null;
@@ -763,10 +810,12 @@ function debugAddrContributionAtBase(table, base, state = null, littleEndian = t
       addressSize: view.getUint8(bodyStart + 2),
       segmentSelectorSize: view.getUint8(bodyStart + 3),
     };
+    walk.seen.set(entriesStart, contribution);
+    walk.next = end;
     if (base === entriesStart) return contribution;
     // A base inside this contribution but not at its first entry is not the
     // authority described by this header (including header/interior offsets).
-    if (base >= offset && base < end) return null;
+    if (base >= offset && base < end) return holds(contribution) ? contribution : null;
     offset = end;
   }
   return null;
@@ -777,13 +826,18 @@ function addrxAddress(index, unit, sections, state = null) {
   const table = sections.debug_addr;
   const base = unit.addrBase;
   let contribution;
+  if (unit.version < 5) {
+    // GNU split DWARF 4: DW_AT_GNU_addr_base of the skeleton, no header.
+    if (!unit.split || !table || base == null) return null;
+    contribution = { version: 5, addressSize: unit.addressSize, segmentSelectorSize: 0, end: table.length };
+  } else
   if (state?.cache?.has(base)) {
     contribution = state.cache.get(base);
   } else {
     // The shared state is charged by contribution header below, not once per
     // lookup: a late base may otherwise make a fresh full-section walk for
     // every distinct CU and exceed the global work budget (#6184).
-    contribution = debugAddrContributionAtBase(table, base, state, unit.littleEndian);
+    contribution = debugAddrContributionAtBase(table, base, state, unit.littleEndian, unit.language === DW_LANG_GO);
     if (state?.cache) state.cache.set(base, contribution);
   }
   if (!contribution
@@ -855,8 +909,12 @@ function readRetCuIntervals(table, target, byteBudget, endian) {
  * DIEs are kept flat, keyed by their section offset, with a `parent` link. That
  * is what DW_AT_type references need, and it avoids building a deep object
  * graph for a structure that is already addressed by offset.
+ *
+ * `skeletons` marks the input as split DWARF (`.dwo`) and maps each unit's dwo
+ * id to the skeleton facts the executable keeps (`{ addrBase }`). `typesOffset`
+ * is where a DWARF 4 `.debug_types` section was appended to `.debug_info`.
  */
-export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal = null, endian = null } = {}) {
+export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal = null, endian = null, skeletons = null, typesOffset = null } = {}) {
   const info = sections.debug_info;
   const diagnostics = [];
   const dies = new Map();
@@ -886,6 +944,8 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     : DEFAULT_MAX_DIE_ATTRIBUTE_ENTRIES;
 
   const units = [];
+  const typeUnits = new Map();          // type signature -> DIE offset
+  const pendingSignatures = [];         // attributes waiting for that map
   const structurallyMalformedUnits = new Set();
   let rangeRoot = null;
   const byteBudget = createByteBudget(maxBytesScanned);
@@ -919,6 +979,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     isCancelled: () => signal?.aborted === true,
   };
   let recordCount = 0;
+  let foreignUnits = 0;
   let complete = true;
   let cancelled = false;
 
@@ -1010,6 +1071,19 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     // DWARF5 extends the common unit header according to unit_type. These bytes
     // are metadata, not DIE abbreviation codes (#3810). Reads stay unit-local so
     // truncated type signatures/type_offsets/dwo_ids fail closed.
+    let typeSignature = null, typeOffset = null, dwoId = null;
+    if (version === 4 && typesOffset != null && unitStart >= typesOffset) {
+      unitType = DW_UT.type;
+      try {
+        typeSignature = cursor.u64();
+        typeOffset = offsetSize === 8 ? Number(cursor.u64()) : cursor.u32();
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        diagnostics.push(isByteBudgetError(error) ? BYTE_BUDGET_DIAGNOSTIC : `truncated type unit header at 0x${unitStart.toString(16)}`);
+        complete = false;
+        break;
+      }
+    }
     if (version === 5) {
       const validUnitType = unitType === DW_UT.compile
         || unitType === DW_UT.type
@@ -1026,10 +1100,10 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       }
       try {
         if (unitType === DW_UT.type || unitType === DW_UT.split_type) {
-          cursor.u64();
-          if (offsetSize === 8) cursor.u64(); else cursor.u32();
+          typeSignature = cursor.u64();
+          typeOffset = offsetSize === 8 ? Number(cursor.u64()) : cursor.u32();
         } else if (unitType === DW_UT.skeleton || unitType === DW_UT.split_compile) {
-          cursor.u64();
+          dwoId = cursor.u64();
         }
       } catch (error) {
         if (isByteBudgetError(error)) {
@@ -1045,7 +1119,19 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       }
     }
 
-    const unit = { start: unitStart, version, addressSize, offsetSize, abbrevOffset, unitType, strOffsetsBase: null, addrBase: null, littleEndian };
+    const unit = { start: unitStart, version, addressSize, offsetSize, abbrevOffset, unitType, strOffsetsBase: null, addrBase: null, littleEndian,
+      ...(skeletons ? { split: true } : {}), ...(dwoId != null ? { dwoId } : {}) };
+    if (typeSignature != null && !typeUnits.has(typeSignature)) typeUnits.set(typeSignature, unitStart + typeOffset);
+    // REG-DWARF-FOREIGN-SPLIT-UNIT (tests/loader-dwarf-sections.test.mjs): one
+    // `.dwo` can hold units of several builds. A unit no skeleton names is not
+    // read: its types would describe another program and spend the budget.
+    if (skeletons && dwoId != null && !skeletons.has(dwoId)) {
+      foreignUnits += 1;
+      cursor.offset = unitEnd;
+      cursor.limit = info.length;
+      continue;
+    }
+    if (skeletons && dwoId != null) unit.addrBase = skeletons.get(dwoId)?.addrBase ?? null;
     let abbrev;
     let duplicateCode = false;
     let invalidChildByte = false;
@@ -1108,6 +1194,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
 
     const stack = [];
     let rootDie = null;
+    let foreign = false;
     let unitComplete = true;
     // A structural violation (wrong root tag, extra top-level DIE) fails the
     // unit closed but does not stop the walk: later DIE offsets and their
@@ -1189,9 +1276,11 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       if (stack.length === 0) {
         if (rootDie == null) {
           rootDie = dieOffset;
+          unit.root = dieOffset;
           let validRoot = false;
           if (version < 5) {
-            validRoot = declaration.tag === DW_TAG.compile_unit || declaration.tag === DW_TAG.partial_unit;
+            validRoot = declaration.tag === DW_TAG.compile_unit || declaration.tag === DW_TAG.partial_unit
+              || (unitType === DW_UT.type && declaration.tag === DW_TAG.type_unit);
           } else if (unitType === DW_UT.compile || unitType === DW_UT.split_compile) {
             validRoot = declaration.tag === DW_TAG.compile_unit;
           } else if (unitType === DW_UT.partial) {
@@ -1221,21 +1310,31 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // publish a DIE from an ambiguous abbreviation table as complete
       // evidence (#5728).
       let dieComplete = !duplicateCode && !invalidChildByte && tagSupported;
+      // #8733 (tests/phase7/debug/issue-8733-dwarf-strp-alias-budget.test.mjs):
+      // A direct string offset is resolved in readForm. Avoid allocating a
+      // second iterator and key/value pairs for each already-resolved DIE.
+      let deferred = false;
+      let signatures = null;
       try {
-        for (const spec of declaration.attributes) {
+        for (let i = 0; i < declaration.attributes.length; i++) {
+          const spec = declaration.attributes[i];
           // The declaration parse was bounded once per abbreviation table; this
           // is the bound on applying it. Zero-byte forms create the same
           // retained per-DIE state as a wide form, so they are charged too.
           attributeBudget.charge(1);
           const read = readForm(cursor, spec.form, unit, sections, spec.implicitConst, strings, attributeBudget, strings.decodedBudget);
           const resolvedForm = read.form ?? spec.form;
-          if (read.unsupported) {
+          if (read.signature != null) {
+            (signatures ||= []).push({ attribute: spec.attribute, signature: read.signature });
+          } else if (read.unsupported) {
             dieComplete = false;
             diagnostics.push(`unsupported form 0x${resolvedForm.toString(16)} at 0x${dieOffset.toString(16)}`);
             if (read.fatal) { unitComplete = false; break; }
           }
           // strx forms need the unit's str_offsets base, which may appear in this
           // very DIE, so they are resolved after the whole attribute list is read.
+          deferred ||= STRX_FORM_SET.has(resolvedForm) || ADDRX_FORM_SET.has(resolvedForm)
+            || (spec.attribute === DW_AT.location && resolvedForm === DW_FORM.exprloc);
           attributes.set(spec.attribute, { form: resolvedForm, value: read.value });
         }
       } catch (error) {
@@ -1263,6 +1362,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           complete = false;
         }
       }
+      if (stack.length === 0) unit.language = Number(attributes.get(DW_AT.language)?.value ?? 0);
       if (attributes.has(DW_AT.addr_base)) {
         const rawBig = bigNumeric(attributes.get(DW_AT.addr_base).value);
         const base = rawBig != null && rawBig >= 0n && rawBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rawBig) : null;
@@ -1277,21 +1377,31 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           complete = false;
         }
       }
+      if (skeletons && unit.dwoId == null && attributes.has(DW_AT.gnu_dwo_id)) {
+        unit.dwoId = bigNumeric(attributes.get(DW_AT.gnu_dwo_id).value);
+        if (!skeletons.has(unit.dwoId)) { foreign = true; break; }
+        unit.addrBase = skeletons.get(unit.dwoId)?.addrBase ?? null;
+      }
       try {
-        for (const [attribute, entry] of attributes) {
+        if (deferred) for (const [attribute, entry] of attributes) {
           // Deferred index resolution is per-DIE work too: charging it keeps a
           // small-byte form from moving the same amplification sideways (#8752).
           if (STRX_FORM_SET.has(entry.form) || ADDRX_FORM_SET.has(entry.form)) attributeBudget.charge(1);
-          // REG-DWARF-SCALAR-ADDRX: a whole, single-op DW_OP_addrx
-          // location, with a canonical one-byte ULEB. Never treat the index
-          // itself as an address or discard an expression suffix.
+          // REG-DWARF-SCALAR-ADDRX: a whole DW_OP_addrx location, optionally
+          // moved by DW_OP_plus_uconst (a member of a merged global). Never
+          // treat the index itself as an address or discard another suffix.
           if (declaration.tag === DW_TAG.variable && attribute === DW_AT.location &&
-              unit.version === 5 && unit.addressSize === 8 && unit.addrBase != null &&
-              entry.form === DW_FORM.exprloc && entry.value instanceof Uint8Array &&
-              entry.value.length === 2 && entry.value[0] === 0xa1 && entry.value[1] < 128) {
+              (unit.addressSize === 8 || unit.addressSize === 4) && unit.addrBase != null &&
+              (entry.form === DW_FORM.exprloc || entry.form === DW_FORM.block1) && entry.value instanceof Uint8Array &&
+              (entry.value[0] === DW_OP.addrx || entry.value[0] === DW_OP.gnu_addr_index)) {
             attributeBudget.charge(1);
-            const addr = addrxAddress(entry.value[1], unit, sections, addrContributionState);
-            if (addr != null) entry.indexedAddress = addr;
+            const index = readExprUleb(entry.value, 1);
+            const add = index && entry.value[index.next] === DW_OP.plus_uconst ? readExprUleb(entry.value, index.next + 1) : null;
+            if (index && (add ?? index).next === entry.value.length) {
+              const addr = addrxAddress(index.value, unit, sections, addrContributionState);
+              if (addr != null) entry.indexedAddress = BigInt.asUintN(unit.addressSize * 8, addr + (add?.value ?? 0n));
+              if (add) entry.indexedOffset = true;
+            }
           }
           if (STRX_FORM_SET.has(entry.form)) {
             const resolved = strxString(entry.value, unit, sections, strOffsetsContributionState, strings);
@@ -1314,7 +1424,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
             // An unresolvable index stays unknown (null) and marks the DIE
             // partial: publishing the raw index as an address would point
             // consumers at a function start that does not exist.
-            const resolved = unit.version >= 5 ? addrxAddress(entry.value, unit, sections, addrContributionState) : null;
+            const resolved = unit.version >= 5 || unit.split ? addrxAddress(entry.value, unit, sections, addrContributionState) : null;
             attributes.set(attribute, { form: entry.form, value: resolved, addressForm: resolved != null });
             if (resolved == null) {
               // An address the parser cannot establish must make the whole unit's
@@ -1405,14 +1515,22 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
         attributes,
         parent: stack.length ? stack[stack.length - 1] : null,
         unit,
-        complete: dieComplete,
+        complete: dieComplete && !signatures,
         childrenComplete: !declaration.hasChildren,
         children: [],
       };
       dies.set(dieOffset, die);
       recordCount += 1;
+      if (signatures) pendingSignatures.push({ die, signatures, complete: dieComplete });
       if (die.parent != null) dies.get(die.parent)?.children.push(dieOffset);
       if (declaration.hasChildren) stack.push(dieOffset);
+    }
+    if (foreign) {
+      // DWARF 4 keeps the id on the root DIE, which is not stored yet.
+      foreignUnits += 1;
+      cursor.offset = unitEnd;
+      cursor.limit = info.length;
+      continue;
     }
     // A unit whose bytes exactly fill its declared length can still end with a
     // child/sibling chain that was never closed by its terminating null entry;
@@ -1475,6 +1593,26 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
   // Optional coverage is read once, only after a complete root traversal.
   // A read failure, incomplete unit or exhausted shared byte budget leaves
   // the range witness absent. Other consumers still see #5731 partial data.
+  // DW_FORM_ref_sig8 names a type by signature. It binds only to a type unit of
+  // this very input; an unmatched one stays unknown (#4240).
+  for (const { die, signatures, complete: ownComplete } of pendingSignatures) {
+    let resolved = true;
+    for (const { attribute, signature } of signatures) {
+      const target = typeUnits.get(signature);
+      if (target != null && dies.has(target)) {
+        die.attributes.set(attribute, { form: DW_FORM.ref_addr, value: BigInt(target) });
+        // A unit keeps a nameless declaration in place of a type it moved out.
+        if (attribute === DW_AT.signature) die.signatureTarget = dies.get(target);
+      }
+      else {
+        resolved = false;
+        complete = false;
+        diagnostics.push(`unsupported form 0x${DW_FORM.ref_sig8.toString(16)} at 0x${die.offset.toString(16)}`);
+      }
+    }
+    die.complete = ownComplete && resolved;
+  }
+  if (foreignUnits) dropUnusedTypeUnits(dies, units);
   const root = dies.get(rangeRoot);
   if (root?.childrenComplete && units.length === 1 && !structurallyMalformedUnits.size &&
       !cancelled && cursor.offset === info.length && !signal?.aborted) {
@@ -1487,7 +1625,111 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       diagnostics.push(isByteBudgetError(error) ? BYTE_BUDGET_DIAGNOSTIC : 'invalid CU range list');
     }
   }
-  return { dies, units, diagnostics, complete, cancelled };
+  const rangesOf = (die) => {
+    try {
+      return dieCodeRanges(die, dies, sections, addrContributionState);
+    } catch (error) {
+      if (error instanceof RangeError) return null;
+      throw error;
+    }
+  };
+  return { dies, units, diagnostics, complete, cancelled, rangesOf };
+}
+
+/** Beside foreign units, a type unit counts only when an accepted unit refers to it. */
+function dropUnusedTypeUnits(dies, units) {
+  const isType = (unit) => unit.unitType === DW_UT.type || unit.unitType === DW_UT.split_type;
+  const byUnit = new Map();
+  for (const die of dies.values()) {
+    const list = byUnit.get(die.unit);
+    if (list) list.push(die); else byUnit.set(die.unit, [die]);
+  }
+  const used = new Set(units.filter((unit) => !isType(unit))), queue = [...used];
+  while (queue.length) {
+    for (const die of byUnit.get(queue.pop()) || []) {
+      for (const { form, value } of die.attributes.values()) {
+        const owner = form === DW_FORM.ref_addr && typeof value === 'bigint' ? dies.get(Number(value))?.unit : null;
+        if (owner && !used.has(owner)) { used.add(owner); queue.push(owner); }
+      }
+    }
+  }
+  for (const [offset, die] of dies) if (!used.has(die.unit)) dies.delete(offset);
+  units.splice(0, units.length, ...units.filter((unit) => used.has(unit)));
+}
+
+const MAX_RANGE_ENTRIES = 4096;
+
+/**
+ * Code intervals of a DIE described by DW_AT_ranges, in list order, or null.
+ *
+ * REG-DWARF-SPLIT-FUNCTION (tests/loader-dwarf-optimized.test.mjs): GCC -O2
+ * moves `cold` blocks away, so `main` has DW_AT_ranges and no DW_AT_low_pc.
+ * Its name and prototype were dropped. The DIE itself stays incomplete (#5731);
+ * this only answers where its code is.
+ */
+function dieCodeRanges(die, dies, sections, addrState) {
+  const entry = die?.attributes?.get(DW_AT.ranges);
+  const unit = die?.unit;
+  const value = bigNumeric(entry?.value);
+  if (!entry || value == null || value < 0n || ![4, 8].includes(unit.addressSize)) return null;
+  const root = dies.get(unit.root);
+  const modern = unit.version >= 5;
+  const table = modern ? sections.debug_rnglists : sections.debug_ranges;
+  if (!(table instanceof Uint8Array)) return null;
+  let at = Number(value);
+  if (entry.form === DW_FORM.rnglistx) {
+    // The base names the offset array; its entries are relative to the base.
+    const named = bigNumeric(attributeValue(root, DW_AT.rnglists_base));
+    const base = named != null ? Number(named) : unit.split || unit.unitType === DW_UT.split_compile ? (unit.offsetSize === 8 ? 20 : 12) : null;
+    if (base == null) return null;
+    const slot = new Cursor(table, base + at * unit.offsetSize, null, unit.littleEndian ? 'little' : 'big');
+    at = base + (unit.offsetSize === 8 ? Number(slot.u64()) : slot.u32());
+  }
+  if (!Number.isSafeInteger(at) || at < 0 || at >= table.length) return null;
+  const r = new Cursor(table, at, null, unit.littleEndian ? 'little' : 'big');
+  const address = () => readUnsignedWidth(r, unit.addressSize);
+  const indexed = () => addrxAddress(r.uleb(), unit, sections, addrState);
+  const mask = unit.addressSize === 8 ? 0xffffffffffffffffn : 0xffffffffn;
+  let base = bigNumeric(attributeValue(root, DW_AT.low_pc)) ?? 0n;
+  const out = [];
+  for (let i = 0; i < MAX_RANGE_ENTRIES; i += 1) {
+    let start = null, end = null;
+    if (!modern) {
+      const lo = address(), hi = address();
+      if (lo === 0n && hi === 0n) return out;
+      if (lo === mask) { base = hi; continue; }
+      start = base + lo; end = base + hi;
+    } else {
+      const op = r.u8();
+      if (op === 0) return out;                                            // end_of_list
+      if (op === 1) { base = indexed(); if (base == null) return null; continue; } // base_addressx
+      if (op === 5) { base = address(); continue; }                          // base_address
+      if (op === 2) { start = indexed(); end = indexed(); }                  // startx_endx
+      else if (op === 3) { start = indexed(); end = r.uleb(); end = start == null ? null : start + end; } // startx_length
+      else if (op === 4) { start = base + r.uleb(); end = base + r.uleb(); } // offset_pair
+      else if (op === 6) { start = address(); end = address(); }             // start_end
+      else if (op === 7) { start = address(); end = start + r.uleb(); }      // start_length
+      else return null;
+      if (start == null || end == null) return null;
+    }
+    if (start > end || end > mask + 1n) return null;
+    if (start !== end) out.push([start, end]);
+  }
+  return null;
+}
+
+/** Entry address of a concrete subprogram, from low_pc or its range list. */
+export function subprogramEntry(die, parsed) {
+  const low = bigNumeric(attributeValue(die, DW_AT.low_pc));
+  if (low != null) return low >= 0n ? low : null;
+  if (!die.attributes.has(DW_AT.ranges)) return null;
+  const ranges = parsed.rangesOf?.(die);
+  if (!ranges?.length) return null;
+  const entry = die.attributes.get(DW_AT.entry_pc);
+  const value = bigNumeric(entry?.value);
+  // DWARF5 2.18: an address, or an offset from the first range.
+  if (value != null) return ADDRESS_CLASS_FORM_SET.has(entry.form) ? value : ranges[0][0] + value;
+  return ranges[0][0];
 }
 
 function attributeValue(die, attribute) {
@@ -1516,8 +1758,8 @@ function currentDebugInfoReferenceTarget(entry, owner, dies) {
   if (rawBig == null || rawBig < 0n || rawBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
   const raw = Number(rawBig);
   const isUnitRelative = [DW_FORM.ref1, DW_FORM.ref2, DW_FORM.ref4, DW_FORM.ref8, DW_FORM.ref_udata].includes(entry.form);
-  const target = isUnitRelative && owner.unit ? owner.unit.start + raw : raw;
-  return dies.get(target) ?? null;
+  const target = dies.get(isUnitRelative && owner.unit ? owner.unit.start + raw : raw);
+  return target?.signatureTarget ?? target ?? null;
 }
 
 /** Resolves one DW_AT_specification target, honoring reference namespaces. */
@@ -1605,9 +1847,10 @@ function byteSizeToWidthBits(byteSize) {
   return Number.isSafeInteger(widthBits) && widthBits >= 0 ? widthBits : null;
 }
 
-/** @returns {{name:string, complete:boolean, cyclic?:boolean, widthBits?:number|null, class?:string|null, aliases?:string[], sizeBytes?:number|null, isAggregate?:boolean, isUnion?:boolean, dims?:number[], elementType?:string}} */
-function describeType(die, dies, depth = 0, seen = new Set()) {
-  if (!die) return { name: 'unknown', complete: false };
+/** @returns {{name:string, complete:boolean, cyclic?:boolean, widthBits?:number|null, class?:string|null, aliases?:string[], sizeBytes?:number|null, isAggregate?:boolean, isUnion?:boolean, dims?:number[], elementType?:string, function?:boolean, returns?:string, parameters?:string}} */
+function describeType(die, dies, depth = 0, seen = new Set(), work = { left: 512 }) {
+  // Function types branch, so a depth limit alone does not bound a hostile DAG.
+  if (!die || (work.left -= 1) < 0) return { name: 'unknown', complete: false };
   if (seen.has(die.offset)) return { name: 'unknown', complete: false, cyclic: true };
   // #10044: reaching T34's traversal limit does not invalidate its known
   // typedef name (issue-5738-dwarf-specification-inheritance.test.mjs).
@@ -1634,9 +1877,9 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       };
     }
     case DW_TAG.pointer_type:
-    case DW_TAG.reference_type: {
-      const isRef = die.tag === DW_TAG.reference_type;
-      const suffix = isRef ? '&' : '*';
+    case DW_TAG.reference_type:
+    case DW_TAG.rvalue_reference_type: {
+      const suffix = die.tag === DW_TAG.reference_type ? '&' : die.tag === DW_TAG.rvalue_reference_type ? '&&' : '*';
       const specificationComplete = specificationResolved(die, dies);
       const effectiveType = effectiveAttribute(die, DW_AT.type, dies);
       const explicitWidthBits = byteSizeToWidthBits(byteSize);
@@ -1657,9 +1900,9 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       }
 
       const targetDie = currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies);
-      const target = describeType(targetDie, dies, depth + 1, seen);
+      const target = describeType(targetDie, dies, depth + 1, seen, work);
       return {
-        name: `${target.name} ${suffix}`,
+        name: target.function ? `${target.returns} (${suffix})(${target.parameters})` : `${target.name} ${suffix}`,
         widthBits,
         class: 'pointer',
         complete: die.complete && specificationComplete && byteSizeValid && target.complete,
@@ -1670,7 +1913,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       const effectiveType = effectiveAttribute(die, DW_AT.type, dies);
       const target = !effectiveType
         ? (specificationComplete ? { name: 'void', widthBits: null, class: 'void', complete: true } : { name: 'unknown', complete: false })
-        : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen);
+        : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen, work);
       if (target.cyclic) return { name: 'unknown', complete: false, cyclic: true };
       return {
         name: name ?? target.name,
@@ -1680,20 +1923,43 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
         complete: die.complete && specificationComplete && target.complete,
       };
     }
-    case DW_TAG.const_type: case DW_TAG.volatile_type: {
+    case DW_TAG.ptr_to_member_type: {
+      // Itanium ABI: a data member pointer is one ptrdiff_t, a member function
+      // pointer two words. Neither is an ordinary pointer.
+      const owner = currentDebugInfoReferenceTarget(die.attributes.get(DW_AT.containing_type), die, dies);
+      const ownerName = attributeName(owner ?? die, dies);
+      const target = describeType(referencedType(die, dies), dies, depth + 1, seen, work);
+      const words = target.function ? 2 : 1;
+      if (!ownerName || target.name === 'unknown') return { name: 'unknown', complete: false };
+      return {
+        name: target.function ? `${target.returns} (${ownerName}::*)(${target.parameters})` : `${target.name} ${ownerName}::*`,
+        widthBits: byteSize != null ? byteSize * 8 : die.unit.addressSize * 8 * words,
+        class: 'member-pointer',
+        complete: die.complete && target.complete,
+      };
+    }
+    case DW_TAG.unspecified_type:
+      return { name: name ?? 'unknown', widthBits: die.unit.addressSize * 8, class: 'pointer', complete: die.complete && name != null };
+    case DW_TAG.const_type: case DW_TAG.volatile_type: case DW_TAG.restrict_type: case DW_TAG.atomic_type: {
       const specificationComplete = specificationResolved(die, dies);
       const effectiveType = effectiveAttribute(die, DW_AT.type, dies);
       const target = !effectiveType
         ? (specificationComplete ? { name: 'void', complete: true } : { name: 'unknown', complete: false })
-        : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen);
+        : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen, work);
       if (target.cyclic) return { name: 'unknown', complete: false, cyclic: true };
+      const complete = target.complete && die.complete && specificationComplete;
+      // `restrict` promises something about aliasing, not about the value.
+      if (die.tag === DW_TAG.restrict_type) return { ...target, complete };
+      if (die.tag === DW_TAG.atomic_type) return { ...target, name: `_Atomic(${target.name})`, complete };
       const qualifier = die.tag === DW_TAG.const_type ? 'const' : 'volatile';
+      // A qualifier of the pointer itself is written after the star.
+      if (target.class === 'pointer' && /[*&]$/.test(target.name)) return { ...target, name: `${target.name} ${qualifier}`, complete };
       return { ...target, name: `${qualifier} ${target.name}`, complete: target.complete && die.complete && specificationComplete };
     }
     case DW_TAG.structure_type: case DW_TAG.class_type: case DW_TAG.union_type: {
       const keyword = die.tag === DW_TAG.union_type ? 'union' : die.tag === DW_TAG.class_type ? 'class' : 'struct';
       return {
-        name: name ? `${keyword} ${name}` : `${keyword} <anonymous>`,
+        name: name ? (die.unit.language === DW_LANG_GO ? name : `${keyword} ${name}`) : `${keyword} <anonymous>`,
         sizeBytes: byteSize,
         // A DW_AT_declaration DIE is a forward declaration: it names the type
         // but says nothing about its layout, so it is not a complete fact.
@@ -1708,7 +1974,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       return { name: name ? `enum ${name}` : 'enum <anonymous>', widthBits, class: 'integer', complete: die.complete && !attributeFlag(die, DW_AT.declaration) && byteSizeValid };
     }
     case DW_TAG.array_type: {
-      const element = describeType(referencedType(die, dies), dies, depth + 1, seen);
+      const element = describeType(referencedType(die, dies), dies, depth + 1, seen, work);
       const dims = [];
       let allDimsKnown = true;
       for (const childOff of die.children || []) {
@@ -1733,8 +1999,28 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
         complete: false,
       };
     }
-    case DW_TAG.subroutine_type:
-      return { name: 'subroutine', class: 'code', complete: die.complete };
+    case DW_TAG.subroutine_type: {
+      const returned = referencedType(die, dies);
+      const returns = die.attributes.has(DW_AT.type) ? describeType(returned, dies, depth + 1, new Set(seen), work) : { name: 'void', complete: true };
+      const parameters = [];
+      let complete = die.complete && returns.complete;
+      for (const offset of die.children || []) {
+        const child = dies.get(offset);
+        if (child?.tag === DW_TAG.unspecified_parameters) { parameters.push('...'); continue; }
+        if (child?.tag !== DW_TAG.formal_parameter) continue;
+        // `this` of a member function type belongs to the `T::*` spelling.
+        if (attributeFlag(child, DW_AT.artificial)) continue;
+        if (parameters.length >= 64) { complete = false; break; }
+        const parameter = describeType(referencedType(child, dies), dies, depth + 1, new Set(seen), work);
+        parameters.push(parameter.name === 'unknown' ? 'uint64' : parameter.name);
+        complete &&= parameter.complete;
+      }
+      // `function` marks the two halves a declarator has to be written between.
+      return {
+        name: 'subroutine', class: 'code', complete, function: true,
+        returns: returns.name === 'unknown' ? 'uint64' : returns.name, parameters: parameters.join(', ') || 'void',
+      };
+    }
     default:
       return { name: name ?? 'unknown', complete: false };
   }
@@ -2241,7 +2527,7 @@ function maybeDecompressDwarfSection(raw, { isZdebug, endian, maxBytes, onBudget
 }
 
 /** Accepts `.debug_info`, `.zdebug_info`, `__debug_info` (Mach-O/dSYM), and `debug_info` spellings for section keys. */
-function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES, diagnostics = /** @type {string[]} */ ([]) } = {}) {
+export function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES, diagnostics = /** @type {string[]} */ ([]) } = {}) {
   const out = {};
   // #10044: a 512-byte string table can expose its first name under a
   // 128-byte scan budget. Only decompression is subject to the expansion cap.
@@ -2254,7 +2540,7 @@ function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAU
     if (!diagnostics.includes(reason)) diagnostics.push(reason);
   };
   const options = { endian, maxBytes: cap, onBudgetExhausted };
-  for (const key of ['debug_info', 'debug_abbrev', 'debug_str', 'debug_line_str', 'debug_str_offsets', 'debug_line', 'debug_addr', 'debug_rnglists', 'debug_loclists']) {
+  for (const key of ['debug_info', 'debug_abbrev', 'debug_str', 'debug_line_str', 'debug_str_offsets', 'debug_line', 'debug_addr', 'debug_rnglists', 'debug_loclists', 'debug_ranges', 'debug_loc', 'debug_types']) {
     const zkey = `z${key}`;
     const raw = sections[key] ?? sections[`.${key}`] ?? sections[`__${key}`] ?? null;
     if (raw != null) {
@@ -2273,6 +2559,8 @@ function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAU
 
 export const DW_OP = Object.freeze({
   addr: 0x03,
+  addrx: 0xa1,
+  gnu_addr_index: 0xfb,
   plus_uconst: 0x23,
   reg0: 0x50,
   reg29: 0x6d,
@@ -2591,6 +2879,24 @@ function localDwarfType(owner, dies, tag) {
     !t.attributes.has(DW_AT.abstract_origin) && !t.attributes.has(DW_AT.specification) ? t : null;
 }
 
+// A local C definition declares a homogeneous scalar FP calling convention.
+// Do not trust rendered type names, inherited/variadic formals or guessed return
+// banks. Additional scalar outputs (e.g. HFA returns) are not covered here.
+function linkedScalarFpCall(die, dies, definition, formals) {
+  if (!definition || !formals?.length || formals.length > 8 ||
+      die.children.length !== formals.length) return null;
+  const t = localDwarfType(die, dies, DW_TAG.base_type);
+  if (!t || Number(attributeValue(t, DW_AT.encoding)) !== 4) return null; // DW_ATE_float
+  const type = attributeValue(t, DW_AT.name);
+  if ((type !== 'float' && type !== 'double') ||
+      Number(attributeValue(t, DW_AT.byte_size)) !== (type === 'double' ? 8 : 4)) return null;
+  if (!formals.every((p, i) => p.complete === true && p.parent === die.offset &&
+      p.unit === die.unit && p.offset === die.children[i] &&
+      !p.attributes.has(DW_AT.artificial) && !p.attributes.has(DW_AT.abstract_origin) &&
+      !p.attributes.has(DW_AT.specification) && localDwarfType(p, dies, DW_TAG.base_type) === t)) return null;
+  return { ...definition, abi:'scalar-' + type, argCount:formals.length };
+}
+
 function hasSignedIntResult(die, dies) {
   const t = localDwarfType(die, dies, DW_TAG.base_type);
   return t && attributeValue(t, DW_AT.name) === 'int' &&
@@ -2656,6 +2962,34 @@ function dwarfLinkedGpCallEvidence(die, dies, definition, paramDies) {
 }
 
 /**
+ * Formals the machine function really receives.
+ *
+ * REG-DWARF-CONSTPROP (tests/loader-dwarf-optimized.test.mjs): GCC's
+ * `helper.constprop.0` takes only `a`; `b` stays listed with a constant value.
+ * Counting it would shift every later argument register.
+ */
+export function receivedFormals(die, formals, dies) {
+  if (!formals?.length || !die.attributes.has(DW_AT.abstract_origin)) return formals;
+  const root = dies.get(die.unit?.root);
+  const producer = root ? attributeValue(root, DW_AT.producer) : null;
+  if (typeof producer !== 'string' || !producer.startsWith('GNU ')) return formals;
+  return formals.filter((p) => !p.attributes.has(DW_AT.const_value) || p.attributes.has(DW_AT.location));
+}
+
+function isVariadic(die, dies) {
+  return resolveSpecificationChain(die, dies).chain.some((owner) => (owner.children || [])
+    .some((offset) => dies.get(offset)?.tag === DW_TAG.unspecified_parameters));
+}
+
+/** C declarator: `int (*)(int)` and `cb` become `int (*cb)(int)`. */
+function declare(type, name) {
+  const open = /\((?:[A-Za-z_]\w*::)?[*&]+\)\(/.exec(type);
+  if (!open) return `${type} ${name}`;
+  const at = open.index + open[0].length - 2;
+  return type.slice(0, at) + name + type.slice(at);
+}
+
+/**
  * Extracts function prototypes keyed by decimal address string from a parsed
  * DWARF DIE forest (`parseDebugInfo` output).
  *
@@ -2680,9 +3014,13 @@ export function extractFunctionPrototypes(parsed) {
 
   for (const die of dies.values()) {
     if (die.tag !== DW_TAG.subprogram) continue;
-    const lowPc = attributeValue(die, DW_AT.low_pc);
-    const lowPcBig = bigNumeric(lowPc);
-    if (lowPcBig == null || lowPcBig < 0n) continue;
+    const lowPcBig = subprogramEntry(die, parsed);
+    if (lowPcBig == null) continue;
+    // REG-DWARF-THUNK-VOID (tests/loader-dwarf-cxx.test.mjs): Clang describes a
+    // vtable thunk by a nameless artificial DIE. It says nothing about the
+    // parameters, so `void (void)` would be an invented prototype.
+    if (attributeName(die, dies) == null
+        && (attributeFlag(die, DW_AT.artificial) || die.attributes.has(DW_AT.trampoline))) continue;
 
     let returnType = 'void';
     const typeAttr = effectiveAttribute(die, DW_AT.type, dies);
@@ -2706,6 +3044,14 @@ export function extractFunctionPrototypes(parsed) {
       }
     }
 
+    if (paramDies && paramDies === paramsByParent.get(die.offset)) paramDies = receivedFormals(die, paramDies, dies);
+    // Go lists results as formals with DW_AT_variable_parameter set.
+    if (paramDies && die.unit.language === DW_LANG_GO) {
+      const results = paramDies.filter((p) => attributeFlag(p, DW_AT.variable_parameter))
+        .map((p) => { const { name } = describeType(referencedType(p, dies), dies); return name === 'unknown' ? 'uint64' : name; });
+      if (results.length) returnType = results.length === 1 ? results[0] : `(${results.join(', ')})`;
+      paramDies = paramDies.filter((p) => !attributeFlag(p, DW_AT.variable_parameter));
+    }
     const params = [];
     if (paramDies) {
       for (let i = 0; i < paramDies.length; i += 1) {
@@ -2719,9 +3065,8 @@ export function extractFunctionPrototypes(parsed) {
     }
 
     const fnName = attributeName(die, dies) || null;
-    const paramList = params.length > 0
-      ? params.map((param) => `${param.type} ${param.name}`).join(', ')
-      : 'void';
+    const variadic = isVariadic(die, dies);
+    const paramList = [...params.map((param) => declare(param.type, param.name)), ...(variadic ? ['...'] : [])].join(', ') || 'void';
     const signature = fnName ? `${returnType} ${fnName}(${paramList})` : `${returnType}(${paramList})`;
 
     const addrKey = lowPcBig.toString();
@@ -2732,6 +3077,7 @@ export function extractFunctionPrototypes(parsed) {
       ? dwarfRetX0Evidence(die, dies, lowPcBig, paramDies[0])
       : null;
     const definition = !hadEntry ? linkedCDefinition(die, dies, lowPcBig) : null;
+    const dwarfLinkedScalarFpCall = linkedScalarFpCall(die, dies, definition, paramDies);
     const dwarfLinkedGpCall = dwarfLinkedGpCallEvidence(die, dies, definition, paramDies);
     // REG-ELF-ENTRY-DATA: no inherited formals, unspecified parameters
     // or unknown children may be mistaken for an explicit void(void).
@@ -2750,9 +3096,11 @@ export function extractFunctionPrototypes(parsed) {
       returnType,
       params,
       signature,
+      ...(variadic ? { variadic } : {}),
       ...(dwarfRetX0 ? { dwarfRetX0 } : {}),
       ...(dwarfVoidEntry ? { dwarfVoidEntry } : {}),
       ...(dwarfIntResult ? { dwarfIntResult } : {}),
+      ...(dwarfLinkedScalarFpCall ? { dwarfLinkedScalarFpCall } : {}),
       ...(dwarfLinkedGpCall ? { dwarfLinkedGpCall } : {}),
     };
   }

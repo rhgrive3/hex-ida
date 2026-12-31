@@ -25,14 +25,16 @@ const setupOnly = process.argv.includes('--setup-only');
 async function measure(name, iterations, operation, options = {}) {
   let last;
   const warmupIterations = Math.min(5, iterations);
+  // PERF-SETUP-COUNTS: report actual timed calls, not the full run's planned count.
+  const timedIterations = setupOnly ? 1 : iterations;
   for (let i = 0; i < warmupIterations; i++) last = await operation();
   const samplesMs = [];
   for (let repeat = 0; repeat < (setupOnly ? 1 : 7); repeat++) {
     const start = performance.now();
-    for (let i = 0; i < (setupOnly ? 1 : iterations); i++) last = await operation();
-    samplesMs.push((performance.now() - start) / (setupOnly ? 1 : iterations));
+    for (let i = 0; i < timedIterations; i++) last = await operation();
+    samplesMs.push((performance.now() - start) / timedIterations);
   }
-  const result = { name, iterations, warmupIterations, repetitions: samplesMs.length,
+  const result = { name, iterations: timedIterations, warmupIterations, repetitions: samplesMs.length,
     medianMs: median(samplesMs), samplesMs, outputSha256: digest(last), ...options };
   results.push(result);
   console.log(`${name}: ${result.medianMs.toFixed(6)} ms`);
@@ -99,5 +101,7 @@ try {
 } finally { client.close(); }
 fs.mkdirSync(path.dirname(path.resolve(output)), { recursive: true });
 fs.writeFileSync(output, JSON.stringify({ root, sourceManifest: sourceManifest(root), node: process.version, platform: process.platform, arch: process.arch,
-  cpu: os.cpus()[0]?.model, timestamp: new Date().toISOString(), procedure: '7 median samples after explicit warmups; milliseconds per operation; deterministic inputs; no timing thresholds',
+  cpu: os.cpus()[0]?.model, timestamp: new Date().toISOString(), mode: setupOnly ? 'setup-only' : 'timed',
+  procedure: setupOnly ? '1 setup sample; one timed operation per case after explicit warmups; not performance evidence'
+    : '7 samples after explicit warmups; median milliseconds per operation; deterministic inputs; no timing thresholds',
   maxRssKiB: process.resourceUsage().maxRSS, results }, null, 2));

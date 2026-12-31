@@ -590,7 +590,7 @@ test('REG-UI-GRAPH-AUTOFIT: a tall Flow never rounds to an invisible SVG or zero
   });
 });
 
-test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, until manually zoomed', () => {
+test('REG-UI-GRAPH-AUTOFIT: Calls and Flow open readably, then 全体 fits below 20% until manually zoomed', () => {
   withGraphDom((flush) => {
     const previous = globalThis.ResizeObserver;
     let resize;
@@ -625,9 +625,11 @@ test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, u
           assert.ok(wrap.classList.contains('graph-fits-y'));
           return scale;
         };
+        assert.equal(+svg.getAttribute('width'), w, kind + ' opens at 100% when the labels would be unreadable');
+        tools.children[3].dispatch('click');
         assert.ok(checkFit() < 0.2, kind + ' exercises the old zoom floor');
-        if (kind === 'flow') {
-          const read = tools.children.find(b => /Read the entry block|先頭ブロック/.test(b.getAttribute?.('aria-label') || ''));
+        {
+          const read = tools.children.find(b => /Read the entry block|先頭ブロック|Read the current function|現在の関数/.test(b.getAttribute?.('aria-label') || ''));
           assert.ok(read, 'a named control opens a legible view without guessing the percentage shortcut');
           read.dispatch('click');
           assert.equal(+svg.getAttribute('width'), w);
@@ -666,6 +668,73 @@ test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, u
         checkFit();
         wrap.dispose();
       }
+    } finally { globalThis.ResizeObserver = previous; }
+  });
+});
+
+test('REG-UI-FLOW-OPEN-READABLE: Flow opens on its entry block at a legible size and keeps the view it was left in', () => {
+  withGraphDom((flush) => {
+    const previous = globalThis.ResizeObserver;
+    let resize;
+    globalThis.ResizeObserver = class { constructor(callback) { resize = callback; } observe() {} disconnect() {} };
+    try {
+      const open = (viewKey, width, height, nodes = bigNodes, edges = bigEdges) => {
+        const wrap = renderGraph(nodes, edges, { viewKey, instructions: true });
+        wrap.closest = selector => selector === '.ui-graph-shell' ? {} : null;
+        const [svg, tools] = wrap.children;
+        tools.offsetHeight = 38;
+        wrap.clientWidth = width;
+        wrap.clientHeight = height;
+        flush();
+        const [, , w, h] = svg.getAttribute('viewBox').split(' ').map(Number);
+        const box = svg.children.find(c => c.getAttribute?.('data-node-id') === '0').children[0];
+        const entry = { x: +box.getAttribute('x'), y: +box.getAttribute('y'), w: +box.getAttribute('width') };
+        const atEntry = () => {
+          assert.equal(+svg.getAttribute('width'), w, 'full size');
+          assert.equal(tools.children[1].textContent, '100%');
+          assert.ok(wrap.scrollLeft <= entry.x, 'the start of the entry text is visible');
+          if (entry.w <= wrap.clientWidth) assert.ok(wrap.scrollLeft + wrap.clientWidth >= entry.x + entry.w);
+          assert.ok(wrap.scrollTop <= entry.y && entry.y - wrap.scrollTop < 40, 'the entry block is at the top');
+        };
+        return { wrap, svg, tools, w, h, atEntry };
+      };
+      for (const [width, height] of [[320, 330], [768, 700], [1100, 800]]) {
+        const { wrap, atEntry } = open('flow:readable:1', width, height);
+        atEntry();
+        wrap.dispatch('scroll'); // the event of the placement itself
+        wrap.clientWidth = width + 60;
+        resize();
+        atEntry();
+        wrap.dispose();
+      }
+      // A block wider than the panel starts at its left edge.
+      const narrow = open('flow:readable:2', 120, 330);
+      narrow.atEntry();
+      narrow.wrap.dispose();
+      // 全体 is kept when the function is shown again, and follows the panel.
+      const whole = open('flow:readable:3', 320, 330);
+      whole.tools.children[3].dispatch('click');
+      whole.wrap.dispose();
+      const again = open('flow:readable:3', 390, 420);
+      assert.equal(+again.svg.getAttribute('width'), Math.round(again.w * Math.min((390 - 24) / again.w, (420 - 38 - 24) / again.h)));
+      again.wrap.dispose();
+      // A pan is kept, also through a resize.
+      const panned = open('flow:readable:4', 320, 330);
+      panned.wrap.scrollTop += 200;
+      const top = panned.wrap.scrollTop;
+      panned.wrap.dispatch('scroll');
+      panned.wrap.clientWidth = 390;
+      resize();
+      assert.equal(panned.wrap.scrollTop, top);
+      panned.wrap.dispose();
+      const back = open('flow:readable:4', 390, 330);
+      assert.equal(back.wrap.scrollTop, top);
+      back.wrap.dispose();
+      // A Flow that is readable as a whole shows all of it.
+      const small = open('flow:readable:5', 900, 700, [{ id: 0, title: '0x1000', kind: 'entry', lines: ['ret'] }], []);
+      assert.equal(+small.svg.getAttribute('width'), small.w);
+      assert.ok(small.wrap.classList.contains('graph-fits-y'));
+      small.wrap.dispose();
     } finally { globalThis.ResizeObserver = previous; }
   });
 });
@@ -731,4 +800,67 @@ test('P1-5: the graph zoom bar sticks to the visible corner instead of scrolling
   const pb = readText('js/ui/product-base.js');
   assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('flow'\), instructions: true \}\)/g) || []).length, 2);
   assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('calls'\) \}\)/g) || []).length, 1);
+});
+
+test('REG-GRAPH-EDGE-DOM: direct calls allocate only the paths they display and still highlight', () => {
+  withGraphDom((flush) => {
+    const create = document.createElementNS;
+    let paths = 0;
+    document.createElementNS = (ns, tag) => {
+      if (tag === 'path') paths++;
+      return create(ns, tag);
+    };
+    const nodes = Array.from({ length: 101 }, (_, id) => ({ id, kind: id ? '' : 'entry', title: 'f' + id }));
+    const edges = nodes.slice(1).map(({ id }) => ({ from: 0, to: id, kind: 'call' }));
+    edges.push({ from: 1, to: 0, kind: 'back' });
+    const wrap = renderGraph(nodes, edges);
+    flush();
+    const [svg] = wrap.children;
+    const groups = svg.children.filter(g => g.getAttribute('class') === 'g-edge-group');
+    assert.equal(groups.length, edges.length);
+    for (const group of groups) {
+      const [hit, ...paint] = group.children;
+      const path = paint.at(-1);
+      const back = path.getAttribute('class') === 'g-edge back';
+      assert.equal(paint.length, back ? 2 : 1);
+      svg.dispatch('pointerover', { target: hit });
+      assert.equal(+path.style.strokeWidth, back ? 4.1 : 3.2);
+      if (back) assert.equal(+paint[0].style.strokeWidth, 9.4);
+      svg.dispatch('pointerout', { target: hit });
+      assert.equal(+path.style.strokeWidth, back ? 2.5 : 1.6);
+      if (back) assert.equal(+paint[0].style.strokeWidth, 7);
+    }
+    const markerPaths = svg.children[0].children.length;
+    assert.equal(paths, markerPaths + groups.reduce((sum, g) => sum + g.children.length, 0));
+    wrap.dispose();
+  });
+});
+
+test('REG-GRAPH-VIEWPORT-DOM: pan and zoom write only changed overview coordinates', () => {
+  withGraphDom((flush) => {
+    const wrap = renderGraph(bigNodes, bigEdges, { viewKey: 'viewport-writes', instructions: true });
+    flush();
+    const [, bar] = wrap.children;
+    const rect = bar.children.find(c => c.getAttribute('class') === 'graph-overview').children[1];
+    const writes = [];
+    const set = rect.setAttribute.bind(rect);
+    rect.setAttribute = (name, value) => { writes.push(name); set(name, value); };
+    const y = +rect.getAttribute('y');
+    for (let i = 0; i < 100; i++) {
+      wrap.scrollTop += 1;
+      wrap.dispatch('scroll');
+    }
+    assert.ok(+rect.getAttribute('y') > y);
+    assert.equal(writes.length, 100);
+    assert.ok(writes.every(key => key === 'y'));
+    writes.length = 0;
+    const h = +rect.getAttribute('height');
+    bar.children[2].dispatch('click');
+    assert.ok(+rect.getAttribute('height') < h);
+    assert.equal(new Set(writes).size, writes.length, 'zoom draws the final position once');
+    writes.length = 0;
+    wrap.dispatch('scroll');
+    assert.deepEqual(writes, [], 'the scroll event after zoom has the same position');
+    wrap.dispose();
+  });
 });

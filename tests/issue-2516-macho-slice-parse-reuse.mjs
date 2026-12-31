@@ -156,3 +156,71 @@ test('#2516 platform worker routes slice analysis/pointer work through the share
   const chained = fs.readFileSync(new URL('../js/chained.js', import.meta.url), 'utf8');
   assert.match(chained, /parseImage/);
 });
+
+test('REG-MACHO-RETRY: a budget-stopped selected slice shares work only while in flight', async () => {
+  const bytes = fatFixture(), view = new DataView(bytes.buffer);
+  view.setUint32(28 + 12, 40);
+  view.setUint32(0x8010, 1, true);
+  view.setUint32(0x8014, 8, true);
+  view.setUint32(0x8020, 0x1b, true);
+  view.setUint32(0x8024, 8, true);
+  const source = countedSource(bytes);
+  const parse = () => parseMachOSource(source, { sliceIndex:1, metadataLimits:{ records:0 } });
+  const [a, b] = await Promise.all([parse(), parse()]);
+  assert.equal(a.metadata.machoMetadata.complete, false);
+  assert.deepEqual(a.metadata.machoMetadata, b.metadata.machoMetadata);
+  const reads = source.reads;
+  await parse();
+  assert.equal(source.reads, reads * 2);
+});
+
+test('REG-T3-SLICE-OWNER: opening B while A slice 1 is paused cannot publish A into B', async () => {
+  const { workerClient } = await import('./helpers/performance-worker.mjs');
+  const client = await workerClient(new URL('../js/platform/worker.js?slice-owner', import.meta.url));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const second = 0x8000, symoff = 0x20000; // nlist is outside the cached FAT headers.
+  const a = new Uint8Array(second + symoff + 32), view = new DataView(a.buffer);
+  a.set(fatFixture());
+  view.setUint32(40, symoff + 32);
+  [1,24,0,0,2,24,symoff,1,symoff + 16,16].forEach((v,i) => view.setUint32(second + 16 + i*4,v,true));
+  a[second + symoff + 4] = 0xe0;
+  const b = a.slice();
+  new DataView(b.buffer).setUint32(second + 12, 6, true); // MH_DYLIB in B, MH_EXECUTE in A
+  let pause = false, bReads = 0;
+  const query = { t:'metadata', kind:'summary', sliceIndex:1 };
+  try {
+    await client.request({ t:'open', file:{ size:a.length, async read(off,n) {
+      if (pause) { entered.resolve(); await release.promise; }
+      return a.slice(Number(off),Number(off)+n);
+    } } });
+    pause = true;
+    const pending = client.request(query);
+    await Promise.race([entered.promise, pending.then(() => assert.fail('A did not pause'))]);
+    // Keep the same transport epoch so epoch cancellation cannot mask an ownership failure.
+    await client.request({ t:'open', transactional:true, file:{ size:b.length, read(off,n) {
+      bReads++;
+      return b.slice(Number(off),Number(off)+n);
+    } } });
+    release.resolve();
+    await assert.rejects(pending, error => JSON.parse(error.message).at(-1).error === 'Pointer image changed');
+    const before = bReads;
+    const result = await client.request(query);
+    assert.ok(bReads > before);
+    assert.equal(result.metadata.filetype, 6);
+    const after = bReads;
+    assert.deepEqual(await client.request(query), result);
+    assert.equal(bReads, after);
+  } finally { release.resolve(); client.close(); }
+});
+
+test('REG-T3-READ-RESERVE: a cached parse cannot hide a changed speculative read allowance', async () => {
+  const source = countedSource(fatFixture());
+  const parse = maxSpeculativeReads => parseMachOSource(source, { sliceIndex:1, ranges:{ ...RANGES, maxSpeculativeReads } });
+  await parse(0);
+  const reads = source.reads;
+  await parse(1);
+  assert.equal(source.reads, reads*2);
+  await parse(1);
+  assert.equal(source.reads, reads*2);
+  await assert.rejects(parse(-1), /maxSpeculativeReads/);
+});

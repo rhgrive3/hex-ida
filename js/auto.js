@@ -12,7 +12,7 @@ import { prepareRankContextSteps, rankAutoCandidatesSteps } from './rank.js';
 import { nextTurn, paceSteps } from './core/steps.js';
 import { vendorsOf } from './vendors.js';
 import { stripHeavyIrRefs } from './dataflow.js';
-import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
+import { analyzePinpointDeep, createPinpointDeadline, pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { preferSavedValue } from './analysis/saved-value-answer.js';
 import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
@@ -291,8 +291,8 @@ export function findings(strings, program, symbols, limit = 50) {
  * restored after a reload runs only this part again.
  */
 export async function autoStructuralAnalysis(o, { program, symbols, strings, cancelled, diagnose }) {
-  const [{ autoStringsByFunction }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
-    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-structure-wasm.js'),
+  const [{ stringsByFunction }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+    import('./analysis/auto-query.js'), import('./analysis/auto-structure-wasm.js'),
     import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
   ]);
   let stringsByFunc=o.stringsByFunc ?? null;
@@ -343,7 +343,7 @@ export async function autoStructuralAnalysis(o, { program, symbols, strings, can
       const textHi = o.textHi ?? (o.region?.vmAddr != null && o.region?.size != null
         ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
         : imgTextHi);
-      stringsByFunc ??= autoStringsByFunction(program,strings);
+      stringsByFunc ??= stringsByFunction(program,strings);
       const paced = await paceSteps(wasmStructuralSteps({
         autoWasm: true, autoStructure, autoTree, autoXref, autoObjc, codeBytes,
         dataBytes,
@@ -369,7 +369,7 @@ export async function autoStructuralAnalysis(o, { program, symbols, strings, can
         accessesByFunc: o.accessesByFunc ?? null,
         program,
         symbols,
-      }), { isCancelled: cancelled });
+      }), { isCancelled: cancelled, turn: o.turn });
       if (paced.cancelled) {
         return { cancelled:true, wasmAnalysis:null, stringsByFunc };
       }
@@ -395,7 +395,7 @@ export async function autoAnalyze(opts) {
   // values may be invoked. Truthy non-functions must not raise TypeError
   // mid-analysis (#3308).
   const progress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
-  const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+  const cancelled = () => !!o.signal?.aborted || (typeof o.isCancelled === 'function' && o.isCancelled());
   const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
   const control = createAutoControl(o, GOALS.length);
   const [{ autoStringSummarySteps, autoNotable, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoIndices }] = await Promise.all([
@@ -435,9 +435,14 @@ export async function autoAnalyze(opts) {
     report.diagnostics.push({ phase, type, message, retryable, detail });
   };
 
+  // `o.turn` waits while a question runs (REG-QUESTION-FIRST in producer-wait.js).
+  const turn = typeof o.turn === 'function' ? o.turn : null;
+  const pace = { isCancelled: cancelled, turn };
+  const tick = async () => { await nextTurn(); if (turn) await turn(); };
+
   progress({ phase: 'features', done: 0, all: 1 });
   await tick();
-  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), { isCancelled: cancelled });
+  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), pace);
   if (summary.cancelled) {
     report.notes.push('cancelled');
     return report;
@@ -452,7 +457,7 @@ export async function autoAnalyze(opts) {
   // PR #10225: use the engine matches for the automatic report. The manual
   // findings() regexes are not a fallback for a missing native operation.
   const { GRAPHICS_GROUPS, classifyGraphics } = await import('./analysis/auto-graphics-report.js');
-  const graphics = await classifyGraphics({ symbols, program, strings, isCancelled:cancelled });
+  const graphics = await classifyGraphics({ symbols, program, strings, ...pace });
   if (!graphics) {
     report.notes.push('cancelled');
     return report;
@@ -495,7 +500,7 @@ export async function autoAnalyze(opts) {
   const prepared = await paceSteps(prepareRankContextSteps({
     strings, symbols, region, vendors, classOwners, program,
     stateKeys: o.stateKeys ?? null, fieldLabels: o.fieldLabels ?? null, valueForms: o.valueForms ?? null, autoWasm: true,
-  }), { isCancelled: cancelled });
+  }), pace);
   if (prepared.cancelled) { report.notes.push('cancelled'); return report; }
   let sharedRankCtx = prepared.value;
   for (let i = 0; i < GOALS.length; i++) {
@@ -504,7 +509,7 @@ export async function autoAnalyze(opts) {
     const goal = goalFromPreset(GOALS[i].id, { autoWasm: true });
     const pacedRank = await paceSteps(rankAutoCandidatesSteps({
       goal, limit: 12, cryptoConstants, sharedContext: sharedRankCtx,
-    }), { isCancelled: cancelled });
+    }), pace);
     if (pacedRank.cancelled) {
       sharedRankCtx = null;
       report.notes.push('cancelled');
@@ -551,10 +556,20 @@ export async function autoAnalyze(opts) {
       return startup(addr, end, options);
     });
   }
+  // REG-PIN-BURST (pinpoint-check-allowance.test.mjs): a 5 ms burst
+  // without shapes must stop after a 10 ms analysis and leave unfinished
+  // goals unexamined, including the interrupted goal before next() counts it.
+  const pinpointDeadline = enabled ? createPinpointDeadline(o) : null;
   if (enabled) {
+    const truncate = i => {
+      report.truncated = true;
+      report.notes.push('total-budget-exceeded');
+      report.unexamined.push(...ordered.slice(i).map(item => item.goal));
+    };
     const shapeIndex = autoShapeIndex(o.shapes);
     let rttiGoals;
-    for (const [i, { goal, ranked: entry, row }] of ordered.entries()) {
+    goals: for (const [i, { goal, ranked: entry, row }] of ordered.entries()) {
+      if (pinpointDeadline.expired) { truncate(i); break; }
       const stop = cancelled();
       if (stop) report.notes.push('pin-cancelled');
       else progress({ phase: 'pinpoint', done: i, all });
@@ -571,7 +586,7 @@ export async function autoAnalyze(opts) {
         cxxRtti: report.wasmAnalysis?.cxxRtti || null,
         binaryContextPreference: true,
         shapes: o.shapes || null, analyze: memo, scanAccess: o.scanAccess || null,
-        isCancelled: cancelled, limit: 12,
+        isCancelled: cancelled, signal: o.signal, pinpointDeadline, limit: 12,
       };
       const next = control.begin(ranked);
       let task = next();
@@ -593,6 +608,7 @@ export async function autoAnalyze(opts) {
         // check can expire in pinpoint even when the analyzer resolves.
         // Keep the partial status even if another mode wins this goal.
         if (pin?.budgetExceeded?.length) report.truncated = true;
+        if (pinpointDeadline.expired) { truncate(i); break goals; }
         task = next(pin, budget.left);
       }
       const best = preferSavedValue(task.best, goal, ranked, o, symbols);
@@ -611,19 +627,39 @@ export async function autoAnalyze(opts) {
   if (report.notable.sampled) report.notes.push('notable-functions-sampled');
 
   {
-    const targets = control.targets(report, rankedByGoal);
+    // REG-PIN-DEEP-DEADLINE (pinpoint-check-allowance.test.mjs): the
+    // first 6000 ms call in a 5000 ms burst must truncate the report,
+    // publish no late model and never dispatch the second target.
+    const stopDeep = () => {
+      if (pinpointDeadline?.expired) {
+        report.truncated = true;
+        if (!report.notes.includes('total-budget-exceeded')) report.notes.push('total-budget-exceeded');
+        return true;
+      }
+      if (!cancelled()) return false;
+      // REG-PIN-DEEP-ROW: cancellation in the last name lookup leaves
+      // an incomplete report even when there is no next target.
+      report.truncated = true;
+      report.notes.push('deep-cancelled');
+      return true;
+    };
+    const targets = stopDeep() ? [] : control.targets(report, rankedByGoal);
     for (let i = 0; i < targets.length; i++) {
-      if (cancelled()) { report.notes.push('deep-cancelled'); break; }
+      if (stopDeep()) break;
       progress({ phase: 'deep', done: i, all: targets.length });
       const t = targets[i];
       const range = program ? program.functionRange(t.addr) : null;
       let model = null;
       try {
-        if (startup) await pinpointWorkerStartup.get(memo)(t.addr, range?.end ?? null);
-        model = await (memo || o.analyze)(t.addr, range ? range.end : null);
+        const result = await analyzePinpointDeep({
+          analyze: memo || o.analyze, signal: o.signal, isCancelled: cancelled, pinpointDeadline,
+        }, t.addr, range?.end ?? null);
+        model = result.model;
       } catch (error) {
+        if (stopDeep()) break;
         diagnose('deep-analyze', error, { address: t.addr.toString() });
       }
+      if (stopDeep()) break;
       if (!model) continue;
       const updates = autoDeepUpdates(model._autoVisible);
       const compares = model._autoScoped;
@@ -639,12 +675,17 @@ export async function autoAnalyze(opts) {
         comparisons: compares.length, conditionals: f.conditionals || 0,
         calls: f.calls || 0, stores: f.stores || 0, verified: true,
       });
-      report.deep.push({
+      const row = {
         addr: t.addr, owner, name: symbols ? symbols.nameAt(t.addr) : null,
         why: t.why, goal: t.goal ? t.goal.id : null, goalLabel: t.goal ? t.goal.text : null,
         role, updates: updates.slice(0, 4).map(stripHeavyIrRefs), compares: compares.slice(0, 4),
         instructions: f.instructionCount || 0, selectors: selectors.slice(0, 4), strings: stringFacts.slice(0, 3),
-      });
+      };
+      // REG-PIN-DEEP-ROW (pinpoint-check-allowance.test.mjs): nameAt
+      // can reach 6000 ms under a 5000 ms budget while building the last
+      // row. Check after all callbacks so no late row reaches the report.
+      if (stopDeep()) break;
+      report.deep.push(row);
       await tick();
     }
     report.deep = control.deepOrder(report.deep);
@@ -679,9 +720,6 @@ export function autoNextSteps(report) {
   steps.push({ code: 'verify-runtime', detail: null });
   return steps;
 }
-
-// clock-ok: cooperative event-loop yield (never alters analysis results)
-function tick() { return nextTurn(); }
 
 /*
  * Cache only successful, non-null analysis. Rejections/nulls are retryable.

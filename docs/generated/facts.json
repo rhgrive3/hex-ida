@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
   "wasm": {
-    "rawBytes": 4724214,
-    "gzip9Bytes": 1853398,
+    "rawBytes": 4739679,
+    "gzip9Bytes": 1860434,
     "gzipVarianceNote": "±0.5% across zlib versions",
-    "exports": 418,
+    "exports": 419,
     "imports": 0,
     "maxMemoryPages": 1280
   },
   "testRegistry": {
-    "totalRegistered": 5239,
+    "totalRegistered": 5290,
     "unregisteredBaseline": 0,
     "knownFailing": 0,
     "byOwner": {
-      "COMMON": 3895,
+      "COMMON": 3940,
       "independent-verify": 1,
-      "WO-1": 309,
-      "WO-2": 213,
+      "WO-1": 311,
+      "WO-2": 214,
       "WO-3": 65,
-      "WO-4": 204,
-      "WO-5": 550,
+      "WO-4": 205,
+      "WO-5": 552,
       "x86-64-isa-oracle": 2
     }
   },

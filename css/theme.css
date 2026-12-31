@@ -195,53 +195,7 @@
 .product-ui-ready .menu .is-section .menu-header-title { color: var(--ui-text-muted); font-family: inherit; font-size: 12px; font-weight: 700; }
 @media (hover: hover) { .product-ui-ready .menu button:hover:not(:disabled) { background: var(--ui-surface-2); } }
 
-/* ── investigate ───────────────────────────────────────────────────────── */
-.product-ui-ready .ui-investigate-hero > .ui-card-title { font-size: 1.25rem; }
-.product-ui-ready .ui-mission-card > .ui-card-body { margin-top: 0; }
-.product-ui-ready .ui-mission-step.is-done { border-style: solid; background: var(--ui-surface-2); }
-
-/* ── settings ──────────────────────────────────────────────────────────── */
-.product-ui-ready .ui-setting-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--ui-space-2) var(--ui-space-4);
-  padding-block: var(--ui-space-3);
-}
-.product-ui-ready .ui-setting-row + .ui-setting-row,
-.product-ui-ready .ui-choice-row + .ui-setting-row { border-top: 1px solid var(--ui-border); }
-.product-ui-ready .ui-setting-row:first-child { padding-top: 0; }
-.product-ui-ready .ui-setting-row:last-child { padding-bottom: 0; }
-.product-ui-ready .ui-setting-label { font-weight: 600; }
-/* On/off reads as a switch, at the end of its row. */
-.product-ui-ready .ui-choice-row.toggle { padding-block: 0 var(--ui-space-3); }
-.product-ui-ready .ui-choice-row.toggle:hover { background: transparent; }
-.product-ui-ready .ui-choice-row.toggle .ui-choice-mark {
-  margin-left: auto;
-  order: 2;
-  width: 48px;
-  height: 28px;
-  padding: 3px;
-  border: 0;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ui-text-muted) 70%, var(--ui-surface));
-  place-items: center start;
-  transition: background-color 160ms ease;
-}
-.product-ui-ready .ui-choice-row.toggle .ui-choice-mark::before { content: ""; width: 22px; height: 22px; border-radius: 50%; background: var(--ui-surface); grid-area: 1 / 1; }
-.product-ui-ready .ui-choice-row.toggle[aria-pressed="true"] .ui-choice-mark { place-items: center end; background: var(--ui-accent); }
-.product-ui-ready .ui-choice-row.toggle[aria-pressed="true"] .ui-choice-mark::after { grid-area: 1 / 1; width: 22px; color: var(--ui-accent-strong); text-align: center; }
-
 /* ── help and learning ─────────────────────────────────────────────────── */
-.product-ui-ready .ui-faq-item { background: var(--ui-surface); }
-.product-ui-ready .ui-faq-item > summary { display: flex; align-items: center; gap: var(--ui-space-3); min-height: 48px; padding: 10px 14px; font-weight: 600; cursor: pointer; }
-.product-ui-ready .ui-faq-item > summary:hover { background: var(--ui-surface-2); }
-.product-ui-ready .ui-faq-item > summary:focus-visible { outline-offset: -3px; }
-.product-ui-ready .ui-faq-item > .ui-help-answer { padding: 0 14px 14px; color: var(--ui-text-muted); }
-.product-ui-ready .ui-shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); column-gap: var(--ui-space-8); margin: 0; }
-.product-ui-ready .ui-shortcut { display: flex; align-items: center; justify-content: space-between; gap: var(--ui-space-3); min-height: 44px; border-bottom: 1px solid var(--ui-border); font-size: var(--ui-font-sm); }
-.product-ui-ready .ui-shortcut dd { display: flex; flex: none; gap: 4px; margin: 0; }
 .product-ui-ready kbd {
   padding: 3px 8px;
   border: 1px solid var(--ui-border);
@@ -261,21 +215,6 @@
 .product-ui-ready .ui-learn-progress .ui-actions { margin-top: var(--ui-space-4); }
 
 /* ── results ───────────────────────────────────────────────────────────── */
-.product-ui-ready .auto-index .ui-card-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: var(--ui-space-3); }
-.product-ui-ready .auto-index .ui-card-body > .ui-list-row {
-  flex-direction: column-reverse;
-  align-items: flex-start;
-  justify-content: flex-end;
-  gap: 2px;
-  padding: 14px 16px;
-  border: 0;
-  border-radius: var(--ui-radius-md);
-  background: var(--ui-surface-2);
-}
-.product-ui-ready .auto-index .ui-list-row-main { flex: none; }
-.product-ui-ready .auto-index .ui-list-row-title { color: var(--ui-text-muted); font-size: var(--ui-font-sm); font-weight: 500; }
-.product-ui-ready .auto-index .ui-list-row-tail { max-width: 100%; }
-.product-ui-ready .auto-index .ui-list-row-meta { color: var(--ui-text); font-size: 1.25rem; font-weight: 700; text-align: start; }
 .product-ui-ready .ui-reason-list { display: grid; gap: var(--ui-space-2); margin: var(--ui-space-3) 0; padding: 0; list-style: none; }
 .product-ui-ready .ui-reason-list > li { position: relative; margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
 .product-ui-ready .ui-reason-list > li::before { content: ""; position: absolute; left: 4px; top: .62em; width: 7px; height: 7px; border-radius: 2px; background: var(--ui-accent); transform: rotate(45deg); }
@@ -341,15 +280,6 @@
 /* Addresses are something to read and copy, not decoration. */
 .product-ui-ready .rows > .row { --code-addr: var(--ui-text-muted); }
 
-/* ── results: the row explains, the button beside it opens the code ───── */
-.product-ui-ready .ui-finding-row { display: flex; align-items: center; background: var(--ui-surface); }
-.product-ui-ready .ui-finding-row > .ui-list-row { flex: 1 1 0; min-width: 0; }
-.product-ui-ready .ui-finding-code { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-right: var(--ui-space-3); }
-@media (max-width: 599px) {
-  .product-ui-ready .ui-finding-code { min-width: 44px; justify-content: center; padding-inline: 0; margin-right: var(--ui-space-2); }
-  .product-ui-ready .ui-finding-code > span { display: none; }
-}
-
 /* ── wide workbench: functions · pseudo-C · assembly ───────────────────── */
 /* Both side columns appear where the space left for the code allows it, not at
    a viewport width: the docked assistant takes its column first. */
@@ -359,10 +289,10 @@
 
 @container hex-shell (min-width: 700px) {
   /* One row, also beside the docked assistant: the tabs scroll instead of pushing the actions down. */
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-tab-rail { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head .ui-tab,
-  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-screen-actions { flex: none; }
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-workspace-head > .ui-tab-rail { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-workspace-head .ui-tab,
+  .product-ui-ready .nt-source ~ .ui-route-host .ui-workspace-head > .ui-screen-actions { flex: none; }
 }
 @container hex-shell (min-width: 1180px) {
   .ui-function-list {
@@ -377,8 +307,8 @@
   .ui-function-list.is-collapsed > .ui-function-list-body,
   .ui-function-list.is-collapsed > .ui-function-list-foot,
   .ui-function-list.is-collapsed .ui-function-filter { display: none; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: none; margin-inline: 0; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: min(100%, 1680px); }
+  .product-ui-ready .nt-source ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: none; margin-inline: 0; }
+  .product-ui-ready .nt-source ~ .ui-route-host > .ui-screen[data-screen="function"] { width: min(100%, 1680px); }
 }
 .ui-function-list-head { display: flex; gap: 4px; padding: 6px; }
 .ui-function-filter { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-bg); color: var(--ui-text); font: inherit; font-size: var(--ui-font-sm); }
@@ -418,14 +348,18 @@
 .product-ui-ready .ui-function-list-libraries { min-height: 28px; padding: 0 4px; border: 0; background: transparent; color: var(--ui-accent-strong); font-size: inherit; font-weight: 600; cursor: pointer; }
 
 .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-body:has(.ui-asm-pane, .ui-asm-strip) { container: hex-code / inline-size; }
+/* REG-SCROLL-ROWS (tests/ui/scroll-rows.browser.mjs): a rule that ends in
+   `:has(…) > *` or `:has(…) > :last-child` makes the browser style the whole
+   page again whenever a listing row changes: 5 ms for every row that scrolls
+   in. Name the children instead. */
 @container hex-code (min-width: 840px) {
+  .product-ui-ready .ui-workspace-content > :is(.ui-decompiler-provenance, .ui-code-status) { grid-column: 1; min-width: 0; }
   .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 44px;
     column-gap: var(--ui-space-2);
     align-items: start;
   }
-  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > * { grid-column: 1; min-width: 0; }
   .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > .goal-candidate-summary { grid-column: 1 / -1; }
   .product-ui-ready .ui-workspace-content > .ui-asm-strip {
     grid-column: 2;
@@ -453,7 +387,6 @@
     column-gap: var(--ui-space-2);
     align-items: start;
   }
-  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > * { grid-column: 1; min-width: 0; }
   .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > .goal-candidate-summary { grid-column: 1 / -1; }
   /* A line brought into view stops below the pinned toolbar. */
   .product-ui-ready .ui-pseudocode-line { scroll-margin: 76px 0 24px; }
@@ -483,6 +416,10 @@
 .product-ui-ready .ui-asm-head > .ui-icon-action { min-width: 40px; min-height: 40px; padding: 0; border-color: transparent; background: transparent; color: var(--ui-text-muted); }
 .product-ui-ready .ui-asm-head > .ui-icon-action:hover { background: var(--ui-surface-2); color: var(--ui-text); }
 .ui-asm-body { flex: 1 1 0; min-height: 0; }
+.ui-asm-comment:not([hidden]) {
+  flex: none; max-height: 30%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  padding: 8px 12px; border-top: 1px solid var(--ui-border); user-select: text; -webkit-user-select: text;
+}
 .ui-asm-body > .ui-hint { padding: var(--ui-space-3); color: inherit; }
 .product-ui-ready .ui-asm-body > .ui-virtual-list { height: 100%; min-height: 0; max-height: none; border: 0; border-radius: 0; background: transparent; }
 .product-ui-ready .ui-asm-pane .ui-virtual-row,
@@ -674,8 +611,8 @@
 }
 @container hex-shell (min-width: 920px) {
   /* The function screen is a workbench: its panes meet the frame. */
-  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
-  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
+  .product-ui-ready .nt-source ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
+  .product-ui-ready .nt-source ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
   .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { margin-bottom: 0; min-height: 44px; }
   .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: round(nearest, 1.0625rem, 1px); }
   .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 0; }
@@ -887,7 +824,8 @@
 .mode-hex .byte-text { color: var(--syntax-reg); }
 .mode-hex .byte-ctrl { color: var(--syntax-num); }
 .mode-hex .byte-ff { color: var(--syntax-flow); }
-.product-ui-ready .mode-hex .row:is(.sel,.hit,:hover) :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); }
+.product-ui-ready .mode-hex .row:is(.sel,.hit) :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); }
+@media (hover: hover) { .product-ui-ready .mode-hex .row:hover :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); } }
 .product-ui-ready .mode-hex .row.sel .c-hex { box-shadow: inset 0 -2px var(--ui-accent); }
 @media (min-width: 900px) and (min-height: 481px) {
   .product-ui-ready .app.ui-code-route > #instruction-detail:not([hidden]) {
@@ -912,7 +850,7 @@
 .product-ui-ready .graph.tracing .connected .g-edge { filter: drop-shadow(0 0 2px var(--ui-accent)); }
 .product-ui-ready .graph .g-node.entry .g-line { font-weight: 600; }
 
-/* A ruler and four-byte colour swatches share the cell geometry of the dump. */
+/* The ruler shares the cell geometry of the dump. */
 .product-ui-ready .app.hex-joined .mode-hex .row .c-hex { width: 8.5ch; }
 .product-ui-ready .app[data-words] .mode-hex-head .c-hex {
   /* --word includes a percentage. Keep the offset ruler relative to the
@@ -931,20 +869,6 @@
 .hex-joined .mode-hex-head .c-hex::after { content: '+04'; }
 .app.hex-joined[data-words="4"] .mode-hex-head::before { content: '+08'; }
 .app.hex-joined[data-words="4"] .mode-hex-head::after { content: '+0C'; }
-@container code-canvas (min-width: 880px) {
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span::after {
-    --swatch: 0;
-    /* One solid cell per byte: the page reads as a picture of its contents. */
-    content: ''; position: absolute; pointer-events: none; opacity: .6;
-    height: 100%; top: 0; width: 7px; background: currentColor;
-    left: calc((4 - var(--col)) * 4 * var(--cell) + 4ch + var(--col) * 28px + var(--swatch) * 7px);
-  }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(2)::after { --swatch: 1; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(3)::after { --swatch: 2; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(4)::after { --swatch: 3; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-zero::after { opacity: .14; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-raw::after { opacity: .28; }
-}
 .graph-overview { display: none; }
 @container (min-width: 560px) {
   .ui-graph-shell .graph-tools .graph-overview {

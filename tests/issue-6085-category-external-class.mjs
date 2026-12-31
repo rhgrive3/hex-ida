@@ -351,3 +351,41 @@ test('issue #6085 accepts explicit class-reference fallback and rejects incomple
 });
 
 console.log('Issue #6085 category external-class regressions PASS!');
+
+test('REG-T3-OBJC-FIELD: a symbolic class bind discharges a numeric miss only when resolved', async () => {
+  const unknown = await parseFixture();
+  assert.equal(unknown.categories[0].completeness.complete, false);
+  assert.equal(unknown.completeness.complete, false);
+  const bound = await parseFixture({ parserOptions:{ bindingAt:() => ({ name:'_OBJC_CLASS_$_NSString', complete:true }) } });
+  assert.equal(bound.completeness.complete, true);
+  assert.equal(bound.completeness.pointerFailures, undefined);
+});
+
+test('REG-T3-ZERO-CLASS: a readable category with cls=0 is retained but incomplete', async () => {
+  const result = await parseFixture({ rawClassPointer:0n, parserOptions:{
+    bindingAt:() => ({ name:'_OBJC_CLASS_$_NSString', complete:true }),
+  } });
+  const category = result.categories[0];
+  assert.equal(category.name, 'HexAudit');
+  assert.equal(category.targetClass, null);
+  assert.equal(category.methods[0].implementationProven, true);
+  assert.equal(category.completeness.complete, false);
+  assert.equal(result.completeness.complete, false);
+  assert.equal(result.completeness.pointerFailures.unresolved, 1);
+});
+
+test('REG-T3-MAPPED-CLASS: a decoded address without a matching class cannot prove the category owner', async () => {
+  const result = await parseFixture({ rawClassPointer:CLASS_POINTER, parserOptions:{
+    bindingAt:() => ({ name:'_OBJC_CLASS_$_NSString', complete:true }),
+  } });
+  const category = result.categories[0];
+  assert.equal(category.classAddress, 0x4000n);
+  assert.equal(category.targetClass, null);
+  assert.equal(category.methods[0].implementationProven, true);
+  assert.equal(category.completeness.complete, false);
+  assert.equal(result.completeness.complete, false);
+  assert.equal(result.completeness.pointerFailures.unresolved, 1);
+  const local = await parseFixture({ local:true });
+  assert.equal(local.categories[0].targetClass, 'LocalClass');
+  assert.equal(local.completeness.complete, true);
+});

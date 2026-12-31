@@ -56,9 +56,9 @@ const MAX_DEPTH = 8;         // 重ねすぎ（＝DOM の持ちすぎ）を防�
 export class Sheet {
   /**
    * @param {string} title
-   * @param {{ onClose?: (() => void) | null, anchor?: string, dim?: string, size?: string }} [opts]
+   * @param {{ onClose?: (() => void) | null, onPark?: (() => void) | null, anchor?: string, dim?: string, size?: string }} [opts]
    */
-  constructor(title, { onClose, anchor, dim, size } = {}) {
+  constructor(title, { onClose, onPark, anchor, dim, size } = {}) {
     closeMenu();
     // A row hint has served its purpose when its inspector opens. Keep
     // actionable notifications (for example Undo) alive.
@@ -134,6 +134,7 @@ export class Sheet {
     this.root.append(head, this.trail, this.body);
 
     this.onClose = onClose;
+    this.onPark = onPark;
     /* 背景を押したときは 1 枚戻る。全部消えるより迷わない。 */
     this.backdrop.addEventListener('click', () => this.back());
     overlays().append(this.backdrop, this.root);
@@ -242,6 +243,7 @@ export class Sheet {
     this.root.setAttribute('inert', '');
     this.root.setAttribute('aria-hidden', 'true');
     if (openSheet === this) openSheet = null;
+    this.onPark?.();
   }
 
   /** 親として待たせていたものを、また表に出す。 */
@@ -553,10 +555,30 @@ function armMenuDismiss(entry) {
     closeMenu();
   };
   const key = (e) => {
+    if (e.defaultPrevented || e.isComposing || openMenu !== entry) return;
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       closeMenu();
+      return;
     }
+    if (e.ctrlKey || e.metaKey || e.altKey || !['Tab', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    /** @type {HTMLElement[]} */
+    const items = Array.from(entry.m.querySelectorAll('button:not([disabled])'));
+    const at = items.findIndex(item => item === document.activeElement);
+    if (e.key === 'Tab') {
+      // Permit normal Tab within the menu. On leaving, close it first so
+      // focus cannot move into the page behind a still-visible menu.
+      if (at < 0 || (e.shiftKey ? at === 0 : at === items.length - 1)) closeMenu();
+      return;
+    }
+    if (!items.length) return;
+    const end = items.length - 1;
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? end
+      : e.key === 'ArrowDown' ? (at + 1) % items.length : (at <= 0 ? end : at - 1);
+    e.preventDefault();
+    e.stopPropagation();
+    items[next].focus();
   };
   const move = (e) => {
     if (e && containsNode(entry.m, e.target)) return;
@@ -675,7 +697,9 @@ export function menu(items, x, y, anchor = null, { wrapLabels = false } = {}) {
   backdrop.addEventListener('click', () => closeMenu());
   armMenuDismiss(entry);
   requestAnimationFrame(() => {
-    if (openMenu !== entry || !m.isConnected) return;
+    // REG-SHELL-INTERACTIONS (tests/ui/design-refresh.browser.mjs): End can
+    // focus the last item before this frame. Preserve that keyboard choice.
+    if (openMenu !== entry || !m.isConnected || containsNode(m, document.activeElement)) return;
     const first = m.querySelector('button:not([disabled])');
     if (first) first.focus({ preventScroll: true });
   });
@@ -698,17 +722,23 @@ export function closeMenu() {
 
 const openDialogs = [];
 const dialogOpeners = new WeakMap();
+let dialogSerial = 0;
 
 /**
  * @param {string} title
  * @param {string} message
- * @param {{ confirmLabel?: string, cancelLabel?: string, onConfirm?: (() => void) | null, onCancel?: (() => void) | null, signal?: AbortSignal }} [opts]
+ * @param {{ confirmLabel?: string, cancelLabel?: string, focusCancel?: boolean, onConfirm?: (() => void) | null, onCancel?: (() => void) | null, signal?: AbortSignal }} [opts]
  */
-export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel, signal } = {}) {
+export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), focusCancel = false, onConfirm, onCancel, signal } = {}) {
   if (signal?.aborted) return;
-  const dialogKey = `${title ?? ''}\0${message ?? ''}`;
+  const dialogKey = JSON.stringify([title, message, confirmLabel, onConfirm ? cancelLabel : null, !!onCancel]);
   const existing = openDialogs.find((node) => node.isConnected !== false && node._dialogKey === dialogKey);
-  if (existing) return existing;
+  if (existing) {
+    // Coalesce identical prompts, not decisions. One click must not approve
+    // two independent operations, nor leave a duplicate caller waiting.
+    onCancel?.();
+    return existing;
+  }
   closeMenu();
   const backdrop = el('div', 'backdrop');
   const d = el('div', 'dialog');
@@ -717,7 +747,14 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   d.setAttribute('role', 'alertdialog');
   d.setAttribute('aria-modal', 'true');
   d.tabIndex = -1;
-  d.append(el('h3', null, title), el('p', null, message));
+  const serial = ++dialogSerial;
+  const heading = el('h3', null, title);
+  const description = el('p', null, message);
+  heading.id = 'alert-dialog-title-' + serial;
+  description.id = 'alert-dialog-description-' + serial;
+  d.setAttribute('aria-labelledby', heading.id);
+  d.setAttribute('aria-describedby', description.id);
+  d.append(heading, description);
   const actions = el('div', 'actions');
   let closed = false;
   const cleanup = () => {
@@ -774,9 +811,8 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
       else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
     }
   };
-  if (onConfirm) {
-    actions.append(button(cancelLabel, null, cancel));
-  }
+  const cancelButton = onConfirm ? button(cancelLabel, null, cancel) : null;
+  if (cancelButton) actions.append(cancelButton);
   const ok = button(confirmLabel, null, confirm);
   actions.append(ok);
   d.append(actions);
@@ -787,16 +823,78 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   signal?.addEventListener('abort', cleanup, { once: true });
   backdrop.addEventListener('click', cancel);
   document.addEventListener('keydown', key, true);
-  requestAnimationFrame(() => { if (!closed) ok.focus({ preventScroll: true }); });
+  requestAnimationFrame(() => { if (!closed) (focusCancel && cancelButton ? cancelButton : ok).focus({ preventScroll: true }); });
   return d;
+}
+
+/* ── Measured progress ──────────────────────────────────────── */
+
+/**
+ * REG-PROGRESS-MEASURED (tests/ui/progress-measured.test.mjs): the bar on the
+ * opening card slid from side to side while nothing was known, and a step with
+ * no number stood at 5%. A bar may only show done / total of work that was
+ * really counted. Anything else is null, and null draws no bar.
+ * @param {{done?: unknown, total?: unknown} | null | undefined} sample
+ * @returns {number | null}
+ */
+export function measuredFraction(sample) {
+  if (sample?.done == null || sample?.total == null) return null;
+  const done = Number(sample.done), total = Number(sample.total);
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0 || done < 0) return null;
+  return Math.min(1, done / total);
+}
+
+/**
+ * One bar. It moves only when show() is called with a larger measured value of
+ * the same phase; CSS eases it to that value and never beyond. No timers here.
+ * @param {HTMLElement | null | undefined} track
+ */
+export function measuredBar(track) {
+  let phase = null;
+  let value = null;
+  return {
+    get value() { return value; },
+    show(nextPhase, sample = null) {
+      if (nextPhase !== phase) {
+        phase = nextPhase;
+        value = null;
+        // A new element starts at zero instead of easing back from the old phase.
+        const old = track?.firstElementChild;
+        if (old) old.replaceWith(old.cloneNode(false));
+      }
+      const measured = measuredFraction(sample);
+      if (measured != null) value = Math.max(value ?? 0, measured);
+      if (!track) return value;
+      if (track.dataset) track.dataset.measured = String(value != null);
+      const fill = /** @type {HTMLElement | null} */ (track.firstElementChild);
+      if (fill?.style) fill.style.transform = value == null ? '' : `scaleX(${value})`;
+      if (value == null) track.removeAttribute?.('aria-valuenow');
+      else track.setAttribute?.('aria-valuenow', String(Math.floor(value * 100)));
+      return value;
+    },
+  };
 }
 
 /* ── Toast ──────────────────────────────────────────────────── */
 
-let toastEl = null, toastTimer = 0;
+let toastEl = null, leavingToast = null, toastTimer = 0;
 
+/** Fade the message out where the browser can animate; it is gone either way. */
+function leave(node) {
+  node.classList?.add?.('is-leaving');
+  const still = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const fade = !still && node.isConnected !== false ? node.animate?.({ opacity: [1, 0] }, { duration: 160, easing: 'ease-out' }) : null;
+  if (fade) fade.onfinish = fade.oncancel = () => node.remove();
+  else node.remove();
+}
+
+/** One message at a time. A new one replaces the words of the one on screen. */
 export function toast(text, { action = null, duration = null } = {}) {
   if (toastEl && toastEl.isConnected === false) toastEl = null;
+  // REG-ONE-TOAST (tests/ui/project-settings-import.browser.mjs): "notice 19" was
+  // still fading when 「初期化できませんでした」 came, and both were read out.
+  leavingToast?.remove?.();
+  leavingToast = null;
   if (!toastEl) {
     toastEl = el('div', 'toast');
     toastEl.setAttribute('role', 'status');
@@ -816,7 +914,17 @@ export function toast(text, { action = null, duration = null } = {}) {
     toastEl.append(b);
   }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, duration ?? (action ? 5000 : 1900));
+  // Time to read it: 1.9 s covers a few words, a full sentence needs longer.
+  const reading = Math.min(5000, Math.max(1900, 900 + String(text ?? '').length * 70));
+  toastTimer = setTimeout(() => { if (toastEl) { leave(toastEl); leavingToast = toastEl; toastEl = null; } }, duration ?? (action ? 5000 : reading));
+}
+
+/** Appearance changes may still be useful in the current tab when browser storage is full. */
+export function reportAppearanceSave(saved) {
+  if (saved === false) toast(pickUi(
+    'この設定は現在のタブにのみ適用しました。ブラウザに保存できていません。',
+    'Applied in this tab only. This setting could not be saved for your next visit.',
+  ), {duration: 5500});
 }
 
 /** Keep technical exceptions in the console and return copy suitable for UI. */

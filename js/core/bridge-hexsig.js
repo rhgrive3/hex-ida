@@ -6,7 +6,7 @@
  * inside wasm/hex_engine.wasm. Every batch call enforces <= 128 KiB scratch
  * framing and resets the WASM scratch arena in a try/finally block.
  */
-import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { ensureSharedEngineReady, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import * as wasmModuleApi from './hex-engine-wasm.js';
 import { recordWasmCall, recordFallback } from './wasm-telemetry.js';
 
@@ -67,24 +67,18 @@ function noteFallback(reason, err = undefined, ex = null) {
 
 function getExportsSafe() {
   if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineExports !== 'function') {
-    return null;
+    return noteFallback('loader_unavailable');
   }
   try {
-    return wasmModuleApi.getHexEngineExports() || null;
+    const ex = wasmModuleApi.getHexEngineExports();
+    return ex && !isRetiredEngine(ex) ? ex : null;
   } catch {
-    return null;
+    return noteFallback('loader_failed');
   }
 }
 
 export async function ensureHexSigWasmReady() {
-  if (typeof wasmModuleApi.initHexEngineWasmAsync === 'function') {
-    try {
-      await wasmModuleApi.initHexEngineWasmAsync();
-    } catch {
-      /* fail-closed below */
-    }
-  }
-  return getExportsSafe() !== null;
+  return ensureSharedEngineReady(DOMAIN);
 }
 
 export function hexsigStripArm64LandingPads(codeBytes, maxSkip = 2) {

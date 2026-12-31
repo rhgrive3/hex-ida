@@ -13,6 +13,7 @@ import { pick } from './i18n.js';
 import { ROLE, levelOf } from './blocks.js';
 import { goalById } from './goals.js';
 import { shortName } from './rtti.js';
+import { evidenceExcerpt } from './format.js';
 
 /* ── 役割の見出し ──────────────────────────────────────────── */
 
@@ -988,8 +989,8 @@ export function reasonText(r) {
   const d = r.detail || {};
   switch (r.code) {
     case 'string-ref':
-      return pick('「' + trim(d.text, 28) + '」という文字列を、この関数が実際に参照している',
-        'this function really does reference the text “' + trim(d.text, 28) + '”');
+      return pick('「' + evidenceExcerpt(d.text, 28, d.term) + '」という文字列を、この関数が実際に参照している',
+        'this function really does reference the text “' + evidenceExcerpt(d.text, 28, d.term) + '”');
     case 'name-match':
       return pick('関数の名前「' + trim(shortName(d.name), 40) + '」が目的の言葉を含んでいる',
         'the function name “' + trim(shortName(d.name), 40) + '” contains the word you are looking for');
@@ -1105,8 +1106,8 @@ export function factText(f) {
         : pick('メソッドを呼んでいる', 'sends a message');
     case 'string-ref': {
       const at = hex(d.addr);
-      return pick('文字列「' + trim(d.text, 32) + '」' + (at ? '（' + at + '）' : '') + 'を参照している',
-        'references the text “' + trim(d.text, 32) + '”' + (at ? ' at ' + at : ''));
+      return pick('文字列「' + evidenceExcerpt(d.text, 32, d.term) + '」' + (at ? '（' + at + '）' : '') + 'を参照している',
+        'references the text “' + evidenceExcerpt(d.text, 32, d.term) + '”' + (at ? ' at ' + at : ''));
     }
     case 'loops':
       return pick('後方分岐が ' + (d.n ?? 0) + ' か所あります（ループの可能性）', (d.n ?? 0) + ' backward branches — loops');

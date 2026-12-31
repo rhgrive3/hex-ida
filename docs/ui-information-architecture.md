@@ -41,10 +41,35 @@ from the link below them or on an explicit replay request in Settings.
 When moving through the index, rows shared by successive viewports keep their
 DOM nodes and focus. Search waits for IME composition to finish.
 
-The four entries live in the chrome row as compact tabs from 900px up, and are
-pinned to the bottom of the viewport below that. There is no left navigation
-rail: the width it would reserve belongs to the code (see Desktop for the
-function list, which appears only where the code keeps enough room).
+The four entries stand first in the sidebar (below).
+
+### The sidebar
+
+One column (`js/ui/source-list.js`): the open file, the places, the categories
+of the index, bookmarks, recently opened functions (off by default) and the
+function list. On wide windows (from 1000px, or 744 x 500px) it stands beside
+the content; on narrower ones the same column is a drawer.
+
+- The sidebar button, `⌃⌘S`, `Ctrl+Alt+S` and the command search hide and show
+  it. Hidden, the index shows its categories as tabs and background work
+  reports in a line below the content.
+- Dragging its edge (or arrow keys on it) sets the width; a double click
+  returns to the default.
+- 「サイドバーを編集」 (foot of the sidebar, its context menu, ⋯, Settings, command
+  search) reorders and hides places and sections and adds shortcuts: byte
+  search, Settings, Advanced, Learn, Help.
+- Kept in this browser as `hexviewer.source-list.v1`
+  (`js/ui/source-list-layout.js`). It is a view over `PRIMARY_NAV`, which stays
+  the registry. Data that cannot be read is reported and never overwritten;
+  Settings is always in ⋯, so nobody can hide their way out.
+- One row is marked as selected: the innermost. Its place is only bold.
+
+### The on-screen keyboard
+
+The window keeps its full height; `--ui-covered` (`css/screens/shell.css`) is
+the part behind the keyboard. On wide windows only the pane that has the focus
+ends above it. While the function filter is used, the places shrink to one row
+so that the results are visible. Pinch zoom is not a keyboard.
 
 **Code is the default route**, before a file exists as well as after. With no
 file open the workbench shows a compact open/sample card in the viewer area;
@@ -53,10 +78,30 @@ or an overview sheet. Investigate remains one tap away for a structured goal,
 and the AI Assistant answers natural-language questions from wherever the user
 already is.
 
-Secondary destinations live in More: Settings, Learn, Help, and Advanced.
-Functions, Sections, Structure, Search, and Tools are never repeated there.
-Diff (`/diff`) is a canonical non-primary route reached contextually rather
-than a fifth persistent navigation item.
+Diff (`/diff`) is a canonical non-primary route reached from ⋯ rather than a
+fifth persistent navigation item.
+
+## Where each action is
+
+Every action is a command (`COMMANDS` in `js/ai/interaction/omnibox.js`) with
+one home, one name and one icon; menus take them from there. All of them are
+in the command search (`>`), also by their whole name without `>`.
+`tests/ui/entry-points.test.mjs` lists them and fails if one is lost.
+
+| Home | What it is about | Actions |
+|---|---|---|
+| Sidebar | where to go | 調べる, コード, 索引, 結果, 関数一覧, 文字列一覧, ブックマーク |
+| Toolbar | everywhere | back, forward, undo, redo (first in ⋯ where the toolbar has no room), command search, AI |
+| ⋯ of the window: ファイル | the file as a whole | open, import and export the project, report (HTML, Markdown), exchange with other tools, snapshots and edit history, compare versions |
+| ⋯ of the window: アプリ | the app | edit sidebar, Settings, Advanced, errors and warnings, Learn, Help |
+| ⋯ of the address bar | the place in the code | jump, byte search, switch section |
+| ⋯ of a function | this function | rename, comment, bookmark note, type and signature, patches, manual recovery, display |
+| Tabs of a function | this function | overview, pseudo-C, flow, calls, evidence, run |
+| Menu of a line (long press) | this line | jump to the target, details, pseudo-C, 参照元, rename, copy, inspect, edit |
+| 高度な機能 | rarely used | file information, sections, structure, 3D leads, analysis tools, changes as .json, clear auto-saved changes |
+
+Buttons in the content for the thing they stand beside (the inspector, the
+address bar) are shortcuts to these actions and use the same names.
 
 ## Route hierarchy
 
@@ -276,16 +321,20 @@ presentation must not blur the two vocabularies.
 
 Canonical breakpoints shared conceptually by CSS and JS:
 
-- **Phone:** `< 600px`
-- **Tablet:** `600–899px`
-- **Desktop:** `>= 900px`
+- **Phone layout:** width below 744px, or width below 1000px with height below 500px.
+- **Tablet layout:** width 744–999px and height at least 500px.
+- **Desktop layout:** width at least 1000px.
+
+These are the product sidebar/layout thresholds. Other components (such as the
+AI dock) have independent breakpoints.
 
 JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 
 ### Phone
 
-- persistent 4-item bottom navigation;
-- 44px minimum touch target;
+- the sidebar is a drawer that slides in and out; choosing something closes it;
+- 44px minimum touch target for controls; a line of the assembly listing is 30px at the
+  standard text size (S 28, L 34, XL 38) and touches its neighbours (REG-LISTING-DENSITY);
 - address + assembly prioritized in ASM viewer, with the selected instruction
   and explanation repeated in a wrapping pane below fixed-height rows,
 - paging arrows for overflowing tab lists, outside the tablist focus group,
@@ -293,13 +342,12 @@ JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 - code and pseudocode own their horizontal scrolling;
 - Function Workspace is full route content, not nested sheets;
 - graphs use available screen space and include a text representation;
-- keyboard visibility uses `visualViewport` and `--ui-keyboard-inset`;
-- bottom navigation withdraws while the soft keyboard is open.
+- keyboard visibility uses `visualViewport`, `--ui-covered` and `--ui-keyboard-inset`.
 
 ### Landscape phone
 
-On short landscape viewports, primary navigation becomes a compact right-side
-rail and chrome height is reduced so code/graph regions retain vertical space.
+On short landscape viewports the places in the drawer are one row of icons, so
+that the function list keeps its room.
 
 ### iPad / tablet
 
@@ -318,16 +366,17 @@ decide, not the viewport width, so a docked assistant takes its column first:
 
 | Room | Columns |
 |---|---|
-| pseudo-C area ≥ 840px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
-| shell ≥ 1180px | functions (`js/ui/function-sidebar.js`) · the above |
+| pseudo-C area ≥ 780px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
+| wide window with the sidebar shown | functions (`js/ui/function-sidebar.js`) · the above |
 
-- The function list belongs to the shell and shows on Code and Function routes
+- The function list is a section of the sidebar and shows on Code and Function routes
   only; its filter and scroll position survive navigation, and opening a
   function keeps the current tab.
 - Selecting a pseudo-C line marks its instructions and the reverse.
 - Either column can be put away; the choice is remembered.
-- A column that is not displayed is not built. Rows are dense with a mouse and
-  44px with a finger.
+- A column that is not displayed is not built. Rows of lists are dense with a
+  mouse and 44px with a finger; lines of the assembly listing are
+  30px with a finger at the standard text size.
 
 The frame around the workbench is the same dark ink (`--hex-ink*`) in both
 themes; whatever is inside reads the ordinary tokens.
@@ -339,9 +388,10 @@ themes; whatever is inside reads the ordinary tokens.
   frame, and background analysis reports in a strip along the bottom that takes
   its height from the page. Below 900px that strip sits on the navigation and
   takes the place of the status row.
-- The code map (`js/ui/file-map.js`) draws every function on one band under the
-  frame and opens the one pressed. It repeats the function list for the pointer,
-  so it is hidden from assistive technology.
+- The file map (`js/ui/file-map.js`) is a thin track below the code, drawn like
+  a scroll bar: where in the file the reader is, and the bookmarks. Pressing it
+  goes there. 「サイドバーを編集」 switches it off. It repeats the function list, so
+  it is hidden from assistive technology.
 - With a mouse, controls beside the code may be 28–34px. Primary navigation and
   the assistant button stay 44px everywhere.
 
@@ -386,6 +436,12 @@ css/ux.css        compatibility entrypoint only
   css/theme.css       visual layer (cards, buttons, menus, welcome); after ai/, before mobile
   css/controls.css    buttons, choices, tabs, plates of cells; after theme
   css/mobile.css      phone/tablet responsive behavior
+  css/native.css      the look of a desktop/tablet app over all of the above
+  css/touch.css       touch controls: a 44px hit area around a smaller painted plate
+  css/screens/        one file per part of the app, last word on its own screens:
+    shell.css (sidebar, toolbar, menus, keyboard), code.css (assembly, hex, inspector),
+    function.css (tabs of a function), results.css (Investigate, Results),
+    library.css (Index, Settings, Advanced), progress.css (opening, background work, toasts)
 css/app.css           workbench application styles
 css/ai/               launcher.css, panel.css, message.css
 ```
@@ -402,10 +458,22 @@ graph transforms, and measured viewport values.
 1. Selection reveals contextual actions; global toolbars do not show irrelevant operations.
 2. Back/forward means browser navigation for canonical screens.
 3. Returning restores useful state (route, query, tab, list/code scroll) without retaining large DOM trees.
-4. Long-running work names user-level phases and supports explicit cancellation.
+4. Long-running work names user-level phases and supports explicit cancellation. A bar moves
+   only by measured work; a phase that cannot be measured shows a spinner and its name.
 5. Empty/error states explain why no result exists and offer a next action.
 6. Transient UI is destroyed on close; viewport/scroll observers have explicit cleanup.
 7. Japanese is the primary copy target; layout must tolerate longer English labels and 200% text scaling.
+
+These hold on every screen:
+
+- The side that was pressed never scrolls. Only the other pane may move, and only
+  if its linked line is out of view (`js/ui/view-sync.js`).
+- Every press on a line answers: the line is marked, and "none" and "unknown" are said
+  in different words.
+- A caveat is one short line; its explanation is behind ⓘ (`noteButton` in `js/ui/primitives.js`).
+- An inferred name stands in one place, the header of the function, behind the word 推定.
+- The lane of a branch arrow is computed from the code, not from what is on screen,
+  so scrolling never changes how a jump is drawn.
 
 ## Test contract
 

@@ -19,7 +19,9 @@ import { nodeIndexForAddress, syncAddressFor } from './view-sync.js';
 import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
-import { menu } from '../ui.js';
+import { installSourceList } from './source-list.js';
+import { copyText, menu } from '../ui.js';
+import { prettyName } from '../rtti.js';
 import { functionCountLabel, functionScopeText, getCanonicalCounts, growingNote, onFunctionIndexChange } from './canonical-counts.js';
 
 
@@ -58,13 +60,24 @@ export function installNativeShell(app, ui) {
   // origin during keyboard animation. Leave pinch zoom under user control.
   const viewport = window.visualViewport;
   if (viewport) {
+    // REG-BOOT-LONGTASK (tests/perf/long-task.spec.mjs, run 52672937635): skip
+    // writing --ui-visual-top when unchanged from the CSS 0px default to avoid
+    // unnecessary root style invalidation during boot.
+    let lastTop = 0;
     const syncOrigin = () => {
       const top = viewport.scale === 1 ? Math.max(0, viewport.offsetTop) : 0;
+      if (top === lastTop) return;
+      lastTop = top;
       root.style.setProperty('--ui-visual-top', top + 'px');
     };
-    syncOrigin();
+    const bootOriginFrame = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => { if (!signal.aborted) syncOrigin(); })
+      : (syncOrigin(), 0);
     for (const type of ['scroll', 'resize']) viewport.addEventListener(type, syncOrigin, { passive: true, signal });
-    signal.addEventListener('abort', () => root.style.removeProperty('--ui-visual-top'), { once: true });
+    signal.addEventListener('abort', () => {
+      if (bootOriginFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(bootOriginFrame);
+      root.style.removeProperty('--ui-visual-top');
+    }, { once: true });
   }
 
   /** @type {(selector: string) => HTMLElement | null} */
@@ -94,11 +107,12 @@ export function installNativeShell(app, ui) {
   const insNote = h('p', 'nt-ins-note');
   const facts = h('dl', 'nt-ins-facts');
   const actions = h('div', 'nt-ins-actions');
+  const insBody = h('div', 'nt-ins-body');
   const inspector = h('aside', 'nt-inspector is-empty');
-  inspector.append(insName, insNote, facts, actions);
+  insBody.append(insName, insNote, facts, actions);
+  inspector.append(insBody);
   shell.append(inspector);
 
-  const text = (selector) => one(selector)?.textContent || '';
   // The address bar carries these out, for the line explained here: that line
   // may have scrolled away while the bar already names another one.
   const press = (name) => () => {
@@ -106,9 +120,9 @@ export function installNativeShell(app, ui) {
     if (!selected) {
       // Nothing is explained yet: the views still open for the line on top.
       if (name === 'pseudo') one('.addr-pseudo:not([hidden])')?.click();
-      else if (name === 'flow') openView('flow');
       return;
     }
+    if (name === 'copy') { openCopyMenu(); return; }
     one('.addrbar')?.dispatchEvent(new CustomEvent('hex:line-action', { detail: { action: name, address: BigInt('0x' + selected.addr) } }));
   };
   const action = (glyph, label, name) => {
@@ -121,38 +135,88 @@ export function installNativeShell(app, ui) {
     button.addEventListener('click', press(name));
     return button;
   };
+  const nameButton = (button, label) => {
+    button.querySelector('span').textContent = label;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  };
   let selected = null;
+  /** @type {(facts: { mnemonic: string, operands: string }) => string} */
+  const instructionText = ({ mnemonic, operands }) => `${mnemonic} ${operands}`.trim();
+  const openCopyMenu = () => {
+    const box = actions.querySelector('[data-action="copy"]').getBoundingClientRect();
+    const { addr, bytes, note } = selected;
+    const code = instructionText(selected);
+    menu([
+      ['0x' + addr, pick('アドレス', 'Address'), pick('アドレスをコピーしました', 'Address copied')],
+      [bytes, pick('バイト', 'Bytes'), pick('バイトをコピーしました', 'Bytes copied')],
+      [code, pick('命令', 'Instruction'), pick('命令をコピーしました', 'Instruction copied')],
+      [note, pick('説明', 'Explanation'), pick('説明をコピーしました', 'Explanation copied')],
+      [['0x' + addr, bytes, code, note].filter(Boolean).join('  '), pick('この行すべて', 'Whole line'), pick('この行をコピーしました', 'Line copied')],
+    ].filter(([value]) => value).map(([value, label, done]) => ({ label, action: () => copyText(value, done) })),
+    box.left + box.width / 2, box.top - 4);
+  };
+  /** One fact: its name, and the value as something to press. */
+  const fact = (name, ...values) => {
+    const row = h('div', 'nt-ins-fact');
+    const value = h('dd', 'mono');
+    value.append(...values);
+    row.append(h('dt', null, name), value);
+    return row;
+  };
+  const valueButton = (label, title, run) => {
+    const button = h('button', 'nt-ins-value', label);
+    button.type = 'button';
+    button.title = title;
+    button.setAttribute('aria-label', `${title}: ${label}`);
+    button.addEventListener('click', run);
+    return button;
+  };
+  const addressButton = (address, title) => {
+    const own = prettyName(app.symbols?.nameAt?.(address) || '');
+    const button = valueButton(own || '0x' + address.toString(16).toUpperCase(), title, () => lineAction('goto', address));
+    button.classList.add('is-jump');
+    return button;
+  };
   const showSelected = () => {
     if (shell.dataset.at === 'function') { showFunction(); return; }
     inspector.classList.remove('is-function');
-    for (const button of actions.children) button.hidden = ['copy', 'assembly'].includes(button.dataset.action);
+    for (const button of actions.children) {
+      button.hidden = ['assembly', 'flow'].includes(button.dataset.action);
+      if (button.dataset.action === 'copy') nameButton(button, pick('コピー', 'Copy')); // the function screen calls it otherwise
+    }
     inspector.classList.toggle('is-empty', !selected);
     if (!selected) {
       insName.textContent = '';
-      insNote.textContent = pick('命令未選択', 'No instruction selected');
+      insNote.textContent = pick('命令を選ぶと、意味と移動先をここで確認できます。', 'Select an instruction to see what it does and where it goes.');
       facts.replaceChildren();
       return;
     }
-    const { addr, bytes, mnemonic, operands, note } = selected;
+    const { addr, bytes, mnemonic, operands, note, comment, target, sources } = selected;
     const patch = actions.querySelector('[data-action="patch"]');
     if (patch) patch.hidden = !!one('.addr-patch')?.hasAttribute('hidden'); // ARM64 code only
     insName.replaceChildren(h('b', null, mnemonic), ' ', h('span', null, operands));
-    insNote.textContent = note;
-    facts.replaceChildren(...[
-      [pick('アドレス', 'Address'), '0x' + addr],
-      [pick('バイト', 'Bytes'), bytes],
-      [pick('区画', 'Section'), [text('.addr-region'), text('.addr-range')].filter(Boolean).join(' ')],
-    ].filter(([, value]) => value).flatMap(([key, value]) => [h('dt', null, key), h('dd', 'mono', value)]));
+    insNote.replaceChildren(...[comment && h('span', 'nt-ins-comment', comment), note].filter(Boolean));
+    const copy = (value, title, done) => valueButton(value, title, () => copyText(value, done));
+    facts.replaceChildren(
+      fact(pick('アドレス', 'Address'), copy('0x' + addr, pick('アドレスをコピー', 'Copy address'), pick('アドレスをコピーしました', 'Address copied'))),
+      ...(target ? [fact(target.jump ? pick('移動先', 'Goes to') : pick('参照先', 'Refers to'), addressButton(target.address, target.jump ? pick('移動先を開く', 'Open where it goes') : pick('参照先を開く', 'Open what it refers to')))] : []),
+      ...(sources.length ? [fact(pick('ここへ来る行', 'Reached from'), ...sources.slice(0, 2).map((address) => addressButton(address, pick('ジャンプ元を開く', 'Open the jump'))),
+        ...(sources.length > 2 ? [h('span', null, `+${sources.length - 2}`)] : []))] : []),
+      ...(bytes ? [fact(pick('バイト', 'Bytes'), copy(bytes, pick('バイトをコピー', 'Copy bytes'), pick('バイトをコピーしました', 'Bytes copied')))] : []),
+    );
   };
   const labelInspector = () => {
     inspector.setAttribute('aria-label', pick('選んだ命令', 'Selected instruction'));
     actions.replaceChildren(
       action('callers', pick('参照元', 'References'), 'xrefs'),
       action('patch', pick('書き換え', 'Patch'), 'patch'),
-      action('copy', pick('コピー', 'Copy'), 'copy'),
+      action('report', pick('メモ', 'Note'), 'comment'),
       action('code', pick('疑似C', 'Pseudo-C'), 'pseudo'),
+      action('copy', pick('コピー', 'Copy'), 'copy'),
       action('sections', pick('アセンブリ', 'Assembly'), 'assembly'),
       action('tree', pick('フロー', 'Flow'), 'flow'),
+      action('info', pick('詳細', 'Details'), 'detail'),
     );
     showSelected();
   };
@@ -168,16 +232,27 @@ export function installNativeShell(app, ui) {
       showSelected();
       return;
     }
+    // This runs on every frame of a scroll. Work out the rest only when the
+    // line itself, its note or the known names have changed.
     const next = {
       region: app.viewer.region,
-      addr: row.querySelector('.c-addr')?.textContent || '',
-      bytes: row.querySelector('.c-hex')?.textContent || '',
+      addr: row._addr || '',
+      bytes: row._hex || '',
       mnemonic: row._mn,
       operands: row._ops || '',
-      note: row._note || '',
+      written: row.classList.contains('has-comment') ? row._note || '' : '',
+      jumpEntry: row.classList.contains('jump-entry'),
+      gen: app.symbols?.gen,
     };
     if (selected && Object.keys(next).every((key) => next[key] === selected[key])) return;
-    selected = next;
+    const line = app.viewer.lineFacts(app.viewer.selectedRow);
+    selected = {
+      ...next,
+      note: line?.note || (next.written ? '' : row._note || ''),
+      comment: next.written,
+      target: line?.target || null,
+      sources: next.jumpEntry ? app.viewer.jumpsInto(app.viewer.selectedRow) : [],
+    };
     showSelected();
   };
 
@@ -202,15 +277,16 @@ export function installNativeShell(app, ui) {
     for (const button of actions.children) {
       const name = button.dataset.action;
       if (name === 'copy') {
-        const label = reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy');
-        button.querySelector('span').textContent = label;
-        button.setAttribute('aria-label', label);
-        button.title = label;
+        nameButton(button, reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy'));
       }
-      button.hidden = name === 'patch' || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
+      button.hidden = ['patch', 'comment', 'detail'].includes(name) || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
     }
-    insName.textContent = line ? line.textContent.replace(/^\s*\d+(?=\s)/, '').trim() : '';
-    insNote.textContent = line ? '' : reading || '';
+    // REG-PRESS-ANSWER (tests/ui/function-press-sync.browser.mjs): the pressed
+    // line is marked in the code above. Repeating it here made the row grow
+    // over that very line; the answer to the press stands here instead.
+    const answer = tab === 'pseudocode' ? one('.ui-code-status > [role="status"]')?.textContent || '' : '';
+    insName.textContent = '';
+    insNote.textContent = line ? answer : reading || answer;
     const links = line ? all('.ui-provenance-details > button') : [];
     facts.replaceChildren();
     if (!links.length) return;
@@ -230,6 +306,17 @@ export function installNativeShell(app, ui) {
   };
 
   /* The title names what is open; on a phone it also opens the other views. */
+  const titleHasMenu = () => !wide.matches && (shell.dataset.at === 'code' || shell.dataset.at === 'function');
+  const syncTitleRole = () => {
+    // REG-SCROLL-ROWS: this runs for every line that scrolls past. Writing an
+    // attribute again, even with the value it has, makes the browser match
+    // every :has() rule of the page once more.
+    const hasMenu = titleHasMenu();
+    for (const [key, value] of [['role', hasMenu && 'button'], ['tabindex', hasMenu && '0'], ['aria-haspopup', hasMenu && 'menu'], ['aria-hidden', wide.matches && 'true']]) {
+      if (title.getAttribute(key) === (value || null)) continue;
+      if (value) title.setAttribute(key, value); else title.removeAttribute(key);
+    }
+  };
   const openTitleMenu = () => {
     const at = shell.dataset.at;
     const modes = all('#mode-switch .seg');
@@ -268,63 +355,28 @@ export function installNativeShell(app, ui) {
       if (more) entries.push({ label: pick('関数の操作…', 'Function actions…'), action: () => requestAnimationFrame(() => more.click()) });
     } else return;
     const box = title.getBoundingClientRect();
-    menu(entries, box.left + 110, box.bottom - 4);
+    menu(entries, box.left + 110, box.bottom - 4, title);
   };
-  title.addEventListener('click', () => { if (!wide.matches) openTitleMenu(); }, { signal });
+  title.addEventListener('click', () => { if (titleHasMenu()) openTitleMenu(); }, { signal });
   title.addEventListener('keydown', (event) => {
-    if (wide.matches || (event.key !== 'Enter' && event.key !== ' ')) return;
+    if (!titleHasMenu() || (event.key !== 'Enter' && event.key !== ' ')) return;
     event.preventDefault();
     openTitleMenu();
   }, { signal });
 
-  /* ── the source list, on a phone ────────────────────────────────────── */
-  const sideButton = h('button', 'nt-side-button');
-  sideButton.type = 'button';
-  sideButton.append(icon('sidebar', { size: 21 }) || '');
-  chrome.prepend(sideButton);
-  const scrim = h('div', 'nt-side-scrim');
-  scrim.hidden = true;
-  shell.append(scrim);
-  const sideParts = () => [one('.titlebar'), nav, one('.ui-function-list'), scrim];
-  let sideOpen = false;
-  const setSide = (open, { focus = true } = {}) => {
-    if (open === sideOpen) return;
-    sideOpen = open;
-    shell.classList.toggle('nt-side-open', open);
-    scrim.hidden = !open;
-    sideButton.setAttribute('aria-expanded', String(open));
-    document.dispatchEvent(new CustomEvent('hex:source-list')); // the function list joins or leaves
-    const parts = sideParts();
-    for (const node of /** @type {Iterable<HTMLElement>} */ (/** @type {unknown} */ (shell.children))) node.inert = open && !parts.includes(node);
-    if (focus) (open ? nav.querySelector('[aria-current="page"], .ui-nav-item') : sideButton)?.focus({ preventScroll: true });
-  };
-  const labelSide = () => {
+  /* ── the source list (js/ui/source-list.js) ─────────────────────────── */
+  const source = installSourceList({
+    app, ui, shell, wide, signal, root,
+    chrome: /** @type {HTMLElement} */ (chrome), nav: /** @type {HTMLElement} */ (nav),
+  });
+  const labelWrap = () => {
     wrapButton.title = pick('折り返し', 'Wrap lines');
     wrapButton.setAttribute('aria-label', wrapButton.title);
-    const label = pick('一覧を開く', 'Show the source list');
-    sideButton.setAttribute('aria-label', label);
-    sideButton.title = label;
   };
-  labelSide();
-  sideButton.setAttribute('aria-expanded', 'false');
-  sideButton.addEventListener('click', () => setSide(true), { signal });
-  scrim.addEventListener('click', () => setSide(false), { signal });
-  shell.addEventListener('click', (event) => {
-    // Choosing something in the list closes it; its own controls do not.
-    if (sideOpen && /** @type {Element | null} */ (event.target)?.closest?.('.ui-nav-item, .ai-launcher, .ui-function-list-row, .titlebar button')) setSide(false, { focus: false });
-  }, { signal });
-  document.addEventListener('keydown', (event) => {
-    if (!sideOpen || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
-    if (document.querySelector('.menu, .sheet:not(.parked), .dialog, [aria-modal="true"][data-open="true"]')) return;
-    if (event.target instanceof HTMLInputElement && event.target.value) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setSide(false);
-  }, { signal, capture: true });
-  window.addEventListener('hashchange', () => setSide(false, { focus: false }), { signal });
+  labelWrap();
 
   labelInspector();
-  document.addEventListener('hex:language-changed', labelSide, { signal });
+  document.addEventListener('hex:language-changed', labelWrap, { signal });
   document.addEventListener('hex:language-changed', labelInspector, { signal });
   document.addEventListener('hex:file-opened', () => { selected = null; showSelected(); }, { signal });
 
@@ -337,19 +389,16 @@ export function installNativeShell(app, ui) {
     // append. Restore it after clearing the toolbar's inert state.
     const focused = launcher?.matches(':focus');
     if (wide.matches) {
-      if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== chrome) { launcher.classList.add('is-docked'); chrome.append(launcher); }
-      setSide(false, { focus: false });
+      source.place();
       if (focused) launcher.focus({ preventScroll: true });
     } else {
-      if (nav.parentNode !== shell) shell.append(nav);
+      const inSide = source.side.contains(document.activeElement);
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
-      if (!sideOpen && (focused || sideParts().some(part => part?.contains(document.activeElement)))) sideButton.focus({ preventScroll: true });
+      source.place();
+      if (!source.drawerOpen && (focused || inSide)) source.sideButton.focus({ preventScroll: true });
     }
-    for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
-      if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
-    }
-    if (wide.matches) title.setAttribute('aria-hidden', 'true'); else title.removeAttribute('aria-hidden');
+    syncTitleRole();
   };
   wide.addEventListener('change', () => queueMicrotask(place), { signal });
   place();
@@ -358,7 +407,7 @@ export function installNativeShell(app, ui) {
   // Written only when something changed: the observer below watches the screen, not this pane.
   let shownFunction = '';
   const showFunctionSoon = () => {
-    const key = [location.hash, activeTab(), one('.ui-pseudocode-line.selected')?.textContent, one('.ui-provenance-details')?.textContent, one('.ui-reading-hint')?.hidden].join('|');
+    const key = [location.hash, activeTab(), one('.ui-pseudocode-line.selected')?.textContent, one('.ui-provenance-details')?.textContent, one('.ui-code-status > [role="status"]')?.textContent, one('.ui-reading-hint')?.hidden].join('|');
     if (key === shownFunction && inspector.classList.contains('is-function')) return;
     shownFunction = key;
     showFunction();
@@ -398,8 +447,9 @@ export function installNativeShell(app, ui) {
   };
   const sync = () => {
     const wrap = wrapControl();
-    wrapButton.hidden = !wrap;
-    if (wrap) wrapButton.setAttribute('aria-pressed', wrap.getAttribute('aria-pressed') || 'false');
+    if (wrapButton.hidden !== !wrap) wrapButton.hidden = !wrap;
+    const pressed = wrap?.getAttribute('aria-pressed') || 'false';
+    if (wrap && wrapButton.getAttribute('aria-pressed') !== pressed) wrapButton.setAttribute('aria-pressed', pressed);
     const screen = one('.ui-route-host:not([hidden]) > .ui-screen');
     if (screen) {
       const heading = screen.querySelector('.ui-screen-title');
@@ -408,7 +458,8 @@ export function installNativeShell(app, ui) {
       set(sub, screen.getAttribute('data-screen') === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
         : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]:not([data-result-count])')?.textContent || totalOf(screen) : totalOf(screen)) : one('#tb-name')?.textContent || ''));
-      shell.dataset.at = screen.getAttribute('data-screen') || '';
+      const at = screen.getAttribute('data-screen') || '';
+      if (shell.dataset.at !== at) shell.dataset.at = at;
       if (shell.dataset.at === 'function') {
         const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();
         if (!wide.matches && tab) set(sub, tab);
@@ -423,9 +474,9 @@ export function installNativeShell(app, ui) {
       const mode = one('#mode-switch .seg[aria-selected="true"]')?.textContent.trim() || '';
       set(sub, !wide.matches && hasFile ? mode : '');
       const cameBack = shell.dataset.at !== 'code';
-      shell.dataset.at = 'code';
-      if (cameBack) showSelected();
+      if (cameBack) { shell.dataset.at = 'code'; showSelected(); }
     }
+    syncTitleRole();
   };
   let queued = false;
   const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (!signal.aborted) sync(); }); } };
@@ -461,9 +512,7 @@ export function installNativeShell(app, ui) {
     root.style.removeProperty('--nt-pane-h');
     abort.abort();
     if (app.viewer) app.viewer.onInstruction = null;
-    setSide(false, { focus: false });
-    sideButton.remove();
-    scrim.remove();
+    source.destroy();
     title.remove();
     wrapButton.remove();
     inspector.remove();

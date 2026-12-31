@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { machOParseIncomplete, machOPointersCut } from '../js/binary/macho-budget.js';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -65,6 +66,7 @@ function createWorkerHarness({ openImage = fixtureImage(), sliceImage = openImag
     },
     fingerprintVendors() { return []; },
     async hashByteSource() { return 'hash'; },
+    machOParseIncomplete, machOPointersCut,
     boundedOffset, checkedChunkIndex, chunkLength, exactExternalInteger, regionSize, utf8Len, isExactFunctionSeed,
     analysisFromBinaryImage() { return {}; },
     emptyAnalysis() { return {}; },

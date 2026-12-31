@@ -1,7 +1,7 @@
 // @ts-check
 import { getHexEngineExports, getHexEngineWasmModule } from './hex-engine-wasm.js';
 import { getEngineMode, recordFallback, recordWasmCall } from './hex-engine-bridge.js';
-import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, createPrivateEngine, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 
 export { autoWasmRequired };
 
@@ -30,7 +30,7 @@ export function runAutoBatch(domain, name, size, call) {
     result = call(ex[name], ex.memory.buffer, ptr);
     if (result == null) recordFallback(domain + ':invalid_result');
   } catch (error) {
-    if (!ex) recordFallback(domain + ':init_exception', error);
+    if (!ex) recordFallback(domain + ':init_exception', { isWasmTrap: false });
     else recordBridgeFailure(ex, domain + ':exception', error);
     return null;
   } finally {
@@ -74,12 +74,16 @@ export function withOwnerTable(table,bytes,op,call,xref=false) {
   const offset=rows.byteLength+data.byteLength;
   if (!Number.isSafeInteger(bytes) || bytes<=0 || rows.length%(xref || op===47 ? 4 : 10) || (!xref && data.length%6) ||
       offset+bytes>8388608) autoWasmRequired(domain,name);
+  let ex;
   try {
     const engine=getHexEngineExports(), module=getHexEngineWasmModule();
     if (!engine || isRetiredEngine(engine) || !module || typeof engine[name]!=='function')
       autoWasmRequired(domain,name);
     let resident=ownerTables.get(table);
-    const upload=!resident || resident.engine!==engine || resident.module!==module;
+    // REG-WASM-PRIVATE (tests/wasm-trap-recovery.test.mjs): the same
+    // compiled module survives shared traps. Only replace a private table
+    // for a different module, a new upload, or its own retirement.
+    const upload=!resident || resident.module!==module || isRetiredEngine(resident.ex);
     // REG-SITE-RESIDENT (wasm-auto-structure.test.mjs). Site linking
     // and owner lookups can alternate. Reuse the private instance but
     // invalidate the prior table before overwriting any part of it.
@@ -87,15 +91,16 @@ export function withOwnerTable(table,bytes,op,call,xref=false) {
       resident=previousInstance?.deref();
       ownerTables=new WeakMap();
     }
-    if (!resident || resident.engine!==engine || resident.module!==module) {
-      const ex=/** @type {any} */ (new WebAssembly.Instance(module).exports);
+    if (!resident || resident.module!==module || isRetiredEngine(resident.ex)) {
+      ex=createPrivateEngine(module);
       if (ex.hex_engine_init()!==0) autoWasmRequired(domain,name);
       const ptr=ex.hex_engine_scratch_alloc(8388608)>>>0;
       if (!ptr || ptr+8388608>ex.memory.buffer.byteLength) autoWasmRequired(domain,name);
-      resident={engine,module,ex,ptr};
+      resident={module,ex,ptr};
       if (typeof WeakRef==='function') previousInstance=new WeakRef(resident);
     }
-    const {ex,ptr}=resident;
+    ex=resident.ex;
+    const {ptr}=resident;
     const buffer=ex.memory.buffer;
     if (upload) {
       new Uint32Array(buffer,ptr,rows.length).set(rows);
@@ -103,13 +108,13 @@ export function withOwnerTable(table,bytes,op,call,xref=false) {
       ownerTables.set(table,resident);
     }
     const result=call(ex[name],buffer,ptr,offset,ex.hex_auto_fusion);
-    if (result==null) autoWasmRequired(domain,name);
+    if (result==null || isRetiredEngine(ex)) autoWasmRequired(domain,name);
     recordWasmCall(domain);
     return result;
   } catch (error) {
     ownerTables=new WeakMap();
     previousInstance=undefined;
-    recordFallback(domain+':invalid_query',error);
+    recordBridgeFailure(ex,domain+':invalid_query',error);
     autoWasmRequired(domain,name);
   }
 }

@@ -22,9 +22,21 @@ export function requestTextScores(goal) {
   return texts => goalLabelledTexts(dictionary ??= rankQueryDictionary(goal), texts);
 }
 
+// REG-QUERY-INDICES (tests/question-reuse.test.mjs): the overview and every
+// question sorted the same calls and references again, 0.3 to 1.1 s each time on
+// a program with 293,794 functions. One pair serves them all. It holds what was
+// derived from the names and extents, so a rename or a new function list ends it.
+const indices = new WeakMap();
+const VERSION = ['gen', 'funcs', 'funcEnds', 'functionRegions', 'names', 'renames'];
 /** @param {any} context */
 export function queryIndices({ program, symbols }) {
-  return autoIndices(program ?? null, symbols ?? null);
+  if (!program || !symbols) return autoIndices(program ?? null, symbols ?? null);
+  const known = indices.get(program);
+  if (known?.symbols === symbols && program.symbols === known.owner
+    && VERSION.every((name, i) => symbols[name] === known.version[i])) return known.value;
+  const value = autoIndices(program, symbols);
+  indices.set(program, { symbols, owner:program.symbols, version:VERSION.map(name => symbols[name]), value });
+  return value;
 }
 
 export function stateChecks(code, program, symbols, candidates) {
@@ -32,18 +44,19 @@ export function stateChecks(code, program, symbols, candidates) {
     windows:automaticWindows(program, symbols, { maxBytes:32768, exact:true }) });
 }
 
-// One index serves every question about the same strings and program.
+// One index serves the overview and every question about the same strings and
+// program. `program` is the one of queryIndices().
 const texts = new WeakMap();
 /**
- * @param {object} program
- * @param {{ program: object, strings?: readonly object[] }} context
+ * @param {object | null} program
+ * @param {readonly object[] | null | undefined} strings
  */
-export function stringsByFunction(program, { program:key, strings }) {
+export function stringsByFunction(program, strings) {
   if (!program || !strings) return null;
-  const known = texts.get(key);
+  const known = texts.get(program);
   if (known?.strings === strings && known.count === strings.length) return known.value;
   const value = autoStringsByFunction(program, strings);
-  texts.set(key, { strings, count:strings.length, value });
+  texts.set(program, { strings, count:strings.length, value });
   return value;
 }
 

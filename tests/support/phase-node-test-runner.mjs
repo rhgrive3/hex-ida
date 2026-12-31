@@ -66,6 +66,11 @@ const DEADLINE_PROOFS = new Set([
   "phase9/browser/review-cases.test.mjs",
   "phase9/egraph/c4-05-acceptance.test.mjs",
   "phase9/egraph/family-width-matrix.test.mjs",
+  // #10277 (REG-PHASE-PROOF-DEADLINE): concurrent tests left the
+  // distinct-input check partial (Stage 1 run 52852663561) and the
+  // edge fixture unknown instead of refuted. Preserve both deadlines.
+  "phase9/egraph/target-input-binding.test.mjs",
+  "phase9/verify/edge-feasibility.test.mjs",
   "phase9/memory/expression-input-hardening.test.mjs",
   "phase9/taint/performance.test.mjs",
   "phase9/taint/proof-async-review.test.mjs",

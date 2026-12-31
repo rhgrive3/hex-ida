@@ -55,11 +55,15 @@ bool g_initialized = false;
 constexpr uint32_t kDecompScratchLeaseTag = 0x574F3553u;  // "WO5S"
 constexpr uint32_t kDecompEmitLeaseTag = 0x574F3545u;     // "WO5E"
 constexpr uint32_t kMinDynamicScratchBytes = 2u * 1024u * 1024u;
-constexpr uint32_t kMaxDynamicScratchBytes = 36u * 1024u * 1024u;
+constexpr uint32_t kMidTierWords = 8192u;
+constexpr uint32_t kMidScratchBytes = 36u * 1024u * 1024u;
+// The two largest leases together fit the 80 MiB WASM memory after the static
+// data. The scratch lease shrinks to what is left (ensure_dynamic_decomp_leases).
+constexpr uint32_t kMaxDynamicScratchBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxDynamicEmitBytes = 4u * 1024u * 1024u;
 
 #if !defined(__wasm__)
-constexpr size_t kNativeDecompPoolBytes = 42u * 1024u * 1024u;
+constexpr size_t kNativeDecompPoolBytes = 70u * 1024u * 1024u;
 #endif
 
 extern "C" uint32_t hex_type_arena_reserved_end_page(void) __attribute__((weak));
@@ -69,7 +73,7 @@ extern "C" uint32_t hex_type_arena_reserved_end_page(void) __attribute__((weak))
 struct DecompMemory {
 #if !defined(__wasm__)
   // PR #10197: embedding the pool beside PageBroker's nonzero defaults
-  // adds 42 MiB to .data. Give it separate zero-initialized storage in BSS.
+  // adds the whole pool to .data. Give it separate zero-initialized storage in BSS.
   alignas(64) static inline uint8_t native_pool[kNativeDecompPoolBytes]{};
 #endif
   hex::core::PageBroker broker{};
@@ -135,7 +139,8 @@ uint32_t desired_decomp_scratch_bytes(uint32_t word_count) {
   if (word_count <= 64u) return 0u;
   if (word_count <= 512u) return 6u * 1024u * 1024u;
   if (word_count <= 2048u) return 18u * 1024u * 1024u;
-  return kMaxDynamicScratchBytes;  // 36 MiB cap for 2049..8192 words
+  if (word_count <= kMidTierWords) return kMidScratchBytes;
+  return kMaxDynamicScratchBytes;
 }
 
 uint32_t desired_decomp_emit_bytes(uint32_t word_count) {
@@ -190,6 +195,15 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
   if (cur_mem_pages > g_decomp_memory.broker.committed_pages() ||
       ext_end > g_decomp_memory.broker.base_page()) {
     const uint32_t next_start = (ext_end > cur_mem_pages) ? ext_end : cur_mem_pages;
+    // REG-LARGE-FUNCTION-LEASE (tests/decompiler/large-function.test.mjs): moving
+    // past the other owner gives up the current pages for good. When the rest of
+    // the memory is not larger, a 9,000-word function left no lease at all, and
+    // every later function above 512 words failed with OOM.
+    const uint32_t max_pages = HEX_WASM_MAX_MEMORY_BYTES / hex::core::kWasmPageBytes;
+    const uint32_t room = (max_pages > next_start) ? max_pages - next_start : 0u;
+    if (cur_emit != 0u && cur_scratch != 0u && room <= (cur_emit + cur_scratch) / hex::core::kWasmPageBytes) {
+      return true;
+    }
     if (g_decomp_memory.broker.init_wasm_at(
             next_start, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes) != HEX_OK) {
       release_all_dynamic_decomp_leases();
@@ -391,7 +405,7 @@ bool should_retry_decomp_at_max_tier(
     size_t active_scratch_cap,
     size_t active_emit_cap) {
   return first_status == HEX_ERR_OOM && !external_arenas_bound &&
-         (active_scratch_cap < kMaxDynamicScratchBytes ||
+         (active_scratch_cap < kMidScratchBytes ||
           active_emit_cap < kMaxDynamicEmitBytes);
 }
 
@@ -481,7 +495,10 @@ static HexStatus hex_engine_decompile_arm64_core(
   // below for dense IR. Always pass the true word count to the pipeline
   // (wave3-wasm-engine-bridge.test.mjs).
 #if defined(__wasm__)
-  const uint32_t first_tier = word_count > 2048u ? 2048u : word_count;
+  // A function above the middle tier never fits the 18 MiB one.
+  const uint32_t first_tier = word_count > kMidTierWords ? kMidTierWords
+                              : word_count > 2048u       ? 2048u
+                                                         : word_count;
 #else
   const uint32_t first_tier = word_count;
 #endif
@@ -502,21 +519,27 @@ static HexStatus hex_engine_decompile_arm64_core(
   // try the 4 MiB emit buffer with the same 18 MiB scratch tier as a
   // large input before growing memory again (wo5-large-function-oom).
   uint32_t tier = first_tier;
-  while (tier < HEX_ENGINE_MAX_DECOMP_WORDS &&
-         hex::runtime::should_retry_decomp_at_max_tier(
-             ir_st, g_decomp_memory.external,
-             active_scratch->capacity(), active_emit->capacity())) {
+  // Only a function above the middle tier may take nearly all of the memory:
+  // the other analyses of this engine need the rest.
+  const uint32_t last_tier = word_count > kMidTierWords ? HEX_ENGINE_MAX_DECOMP_WORDS : kMidTierWords;
+  while (tier < last_tier &&
+         (hex::runtime::should_retry_decomp_at_max_tier(
+              ir_st, g_decomp_memory.external,
+              active_scratch->capacity(), active_emit->capacity()) ||
+          (ir_st == HEX_ERR_OOM && !g_decomp_memory.external && last_tier > kMidTierWords))) {
 #if defined(__wasm__)
-    tier = tier <= 512u ? 2048u : HEX_ENGINE_MAX_DECOMP_WORDS;
+    tier = tier <= 512u ? 2048u : tier < kMidTierWords ? kMidTierWords : last_tier;
 #else
-    tier = HEX_ENGINE_MAX_DECOMP_WORDS;
+    tier = last_tier;
 #endif
+    const size_t old_capacity = active_emit->capacity() + active_scratch->capacity();
     bool retry_oom = false;
     hex::Arena* retry_emit = select_decomp_emit_arena(tier, &retry_oom);
     if (retry_oom || !retry_emit) break;
     hex::Arena* retry_scratch = select_decomp_scratch_arena(
         tier, scratch_lease, dynamic_scratch_arena, &retry_oom);
     if (retry_oom || !retry_scratch) break;
+    if (retry_emit->capacity() + retry_scratch->capacity() <= old_capacity) break;
     active_emit = retry_emit;
     active_scratch = retry_scratch;
     hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);

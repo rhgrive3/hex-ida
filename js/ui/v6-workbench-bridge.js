@@ -358,6 +358,10 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
       text = choose('文字列の参照を索引中…', 'Indexing string references…');
     } else if (activeStage === 'callgraph' || staged.stages.callgraph?.status === AUTO_ANALYSIS_STATUS.RUNNING) {
       text = choose('呼び出しグラフを構築中…', 'Building call graph…');
+    } else if (staged.overviewRunning && staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.DONE) {
+      // REG-HUD-OVERVIEW (tests/ui/progress-measured.test.mjs): the overview runs
+      // for seconds after the last step, and the line still named that step.
+      text = choose('概要を作成しています…', 'Writing the overview…');
     } else if (activeStage === 'goals' || staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.RUNNING) {
       text = choose('読み始める関数を選択中…', 'Selecting starting functions…');
     } else {
@@ -390,8 +394,32 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
     text = choose('自動解析を停止しました', 'Auto-analysis stopped');
   }
 
+  // One short line for the narrow strip; counts and reasons are in its steps.
+  const order = STAGED_AUTO_ANALYSIS_STAGES;
+  let step = 0;
+  let label = text;
+  if (running) {
+    if (staged.overviewRunning && staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.DONE) label = choose('概要を作成中', 'Writing overview');
+    else {
+      const id = order.includes(activeStage) ? activeStage : order.find(key => staged.stages[key]?.status === AUTO_ANALYSIS_STATUS.RUNNING);
+      step = order.indexOf(id) + 1;
+      label = {
+        names: choose('名前を確認中', 'Finding names'),
+        strings: choose('文字列を確認中', 'Finding strings'),
+        callgraph: choose('呼び出し確認中', 'Finding calls'),
+        goals: choose('入口を選択中', 'Picking entries'),
+      }[id] || choose('ファイルを確認中', 'Studying the file');
+    }
+  } else if (failed) label = choose('一部を調べられませんでした', 'Some steps failed');
+  else if (partial) label = choose('一部だけ調べました', 'Partly finished');
+  else if (done) label = choose('調べ終わりました', 'Finished');
+  else if (cancelled) label = choose('停止しました', 'Stopped');
+
   return {
     visible: Boolean(text),
+    label,
+    step,
+    steps: order.length,
     running,
     done,
     failed,
@@ -699,6 +727,8 @@ export class V6Workbench {
       },
     });
 
+    // REG-IDB-HISTORY (tests/a3-type-var-edit-undo.test.mjs): a pending
+    // variable Undo is truthy even when putDelta ultimately rejects.
     this.typeEditController = createTypeEditPopoverController({
       history: {
         canUndo: () => (typeof this.app?.canUndoEdit === 'function'
@@ -711,13 +741,13 @@ export class V6Workbench {
         redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
         undo: () => {
           if (typeof this.app?.undoEdit === 'function' && !this.app._applyingTypeTx) {
-            return { ok: Boolean(this.app.undoEdit()) };
+            return this.app.undoEdit();
           }
           return this._replayPopoverEdit('undo');
         },
         redo: () => {
           if (typeof this.app?.redoEdit === 'function' && !this.app._applyingTypeTx) {
-            return { ok: Boolean(this.app.redoEdit()) };
+            return this.app.redoEdit();
           }
           return this._replayPopoverEdit('redo');
         },
@@ -764,7 +794,6 @@ export class V6Workbench {
             this.typeTx.commit();
             this._stampLatestTypeTx();
           }
-          if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
           this.app?._pseudocodeCache?.delete?.(vaKey);
           pendingEvent = {
             addr: vaKey,
@@ -792,6 +821,12 @@ export class V6Workbench {
           this._syncingTypeTx = false;
         }
         if (pendingEvent) {
+          // Commit first. A rollback or a pin-only change must not resurrect
+          // a stale signature after another tab cleared its notes.
+          const notes = this.app?.notes;
+          if (savedType !== afterType && typeof notes?.markTypeEdited === 'function') {
+            notes.markTypeEdited(notesKey);
+          } else if (typeof notes?._revCounter === 'number') notes._revCounter += 1;
           this._emitTypeChanged(pendingEvent);
           this._notifyUndoStateChanged();
           this.sessionPersistence?.notifyDeltaChanged?.();
@@ -847,6 +882,9 @@ export class V6Workbench {
               }
               if (fn.sig && notes.types instanceof Map) {
                 notes.types.set(vaHex, String(fn.sig));
+                // REG-NOTES-EXPLICIT-TYPE (#10282): before any listener can
+                // save, distinguish the import from pre-clear signatures.
+                notes.markTypeEdited?.(vaHex);
                 updatedTypeKeys.push(vaHex);
                 anyTypeUpdated = true;
               }
@@ -2215,29 +2253,28 @@ export class V6Workbench {
       }
     }
     const entries = tx?.deltas?.notesDelta;
-    if (!Array.isArray(entries) || !(this.app?.notes?.types instanceof Map)) return;
-    if (direction === 'undo') {
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i];
-        if (!entry?.key) continue;
-        if (entry.before == null || entry.before === '') {
-          this.app.notes.types.delete(entry.key);
-        } else {
-          this.app.notes.types.set(entry.key, entry.before);
-        }
-      }
-    } else {
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
-        if (!entry?.key) continue;
-        if (entry.after == null || entry.after === '') {
-          this.app.notes.types.delete(entry.key);
-        } else {
-          this.app.notes.types.set(entry.key, entry.after);
-        }
+    const notes = this.app?.notes;
+    if (!Array.isArray(entries) || !(notes?.types instanceof Map)) return;
+    const previous = new Map();
+    const undo = direction === 'undo';
+    for (const entry of undo ? [...entries].reverse() : entries) {
+      if (!entry?.key) continue;
+      if (!previous.has(entry.key)) previous.set(entry.key, notes.types.get(entry.key));
+      const value = undo ? entry.before : entry.after;
+      if (value == null || value === '') notes.types.delete(entry.key);
+      else notes.types.set(entry.key, value);
+    }
+    // A transaction may touch one key several times. Persist just its final
+    // change, including an explicit deletion, before notifying observers.
+    let marked = false;
+    if (typeof notes.markTypeEdited === 'function') {
+      for (const [key, old] of previous) {
+        if (notes.types.get(key) === old) continue;
+        notes.markTypeEdited(key);
+        marked = true;
       }
     }
-    if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
+    if (!marked && typeof notes._revCounter === 'number') notes._revCounter += 1;
   }
 
   _emitNotesDeltaTypeChange(tx, action) {
@@ -2982,6 +3019,8 @@ export class V6Workbench {
 
   cancelAutoAnalysis({ resetState = true } = {}) {
     this._autoGen += 1;
+    // A superseded generation cannot clear this flag in its finally block.
+    if (this._autoAnalysisState?.staged) this._autoAnalysisState.staged.overviewRunning = false;
     if (this._idleTimer != null) {
       clearTimeout(this._idleTimer);
       this._idleTimer = null;

@@ -12,7 +12,7 @@
 namespace hex::decompiler::ir {
 
 // Maximum supported function word count (matches HEX_ENGINE_MAX_DECOMP_WORDS).
-static constexpr uint32_t kMaxSsaWords = 8192u;
+static constexpr uint32_t kMaxSsaWords = 32768u;
 
 // Subop encodings for OP_NEON_INTRINSIC
 enum IrNeonSubop : uint8_t {
@@ -261,6 +261,7 @@ struct SsaFunction {
   IrInst* insts = nullptr;           // [inst_cap]
   uint32_t num_insts = 0u;
   uint32_t inst_cap = 0u;
+  bool inst_overflow = false;        // a definition was refused; the graph is incomplete
 
   PhiArg* phi_args = nullptr;        // [phi_arg_cap]
   uint32_t num_phi_args = 0u;

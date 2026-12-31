@@ -39,9 +39,44 @@ export function safeLabel(value) {
   return `${sanitized.slice(0, 96)}-${digest}`;
 }
 
-function appendTail(current, chunk) {
-  const next = Buffer.concat([current, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-  return next.length <= MAX_FAILURE_TAIL_BYTES ? next : next.subarray(next.length - MAX_FAILURE_TAIL_BYTES);
+// QUIET-TAIL-LINEAR: small writes from a verbose child used to recopy
+// the accumulated 64 KiB on every data event, even when the command passed.
+// Retain exactly the newest bytes; allocate only as output arrives.
+function createFailureTail() {
+  let buf = null;
+  let used = 0;
+  let end = 0;
+  return {
+    append(bytes) {
+      if (!bytes.length) return;
+      const limit = MAX_FAILURE_TAIL_BYTES;
+      const needed = Math.min(limit, used + bytes.length);
+      if (!buf || needed > buf.length) {
+        // A wrapped buffer must already be at the final capacity.
+        const next = Buffer.allocUnsafe(Math.min(limit, Math.max(needed, (buf?.length || 128) * 2)));
+        if (used && bytes.length < limit) buf.copy(next, 0, 0, used);
+        buf = next;
+        end = used;
+      }
+      if (bytes.length >= limit) {
+        bytes.copy(buf, 0, bytes.length - limit);
+        used = limit;
+        end = 0;
+        return;
+      }
+      const first = Math.min(bytes.length, buf.length - end);
+      bytes.copy(buf, end, 0, first);
+      if (first < bytes.length) bytes.copy(buf, 0, first);
+      end = (end + bytes.length) % buf.length;
+      used = needed;
+    },
+    text() {
+      if (!used) return '';
+      if (used < buf.length || end === 0) return buf.toString('utf8', 0, used);
+      // Decode after joining: the ring seam may split one UTF-8 character.
+      return Buffer.concat([buf.subarray(end), buf.subarray(0, end)]).toString('utf8');
+    },
+  };
 }
 
 function commandForPlatform(command) {
@@ -188,12 +223,23 @@ export async function runCommandLine(run) {
 async function waitForTree(child, controller, signal) {
   signal?.addEventListener('abort', controller.request);
   try {
-    const status = await Promise.race([waitForChild(child), controller.requestedPromise]);
-    return status ?? await controller.settledStatus;
+    const closed = waitForChild(child);
+    if (signal?.aborted) controller.request();
+    return await Promise.race([closed, controller.requestedPromise]) ?? await controller.settledStatus;
   } finally {
     signal?.removeEventListener('abort', controller.request);
     controller.stop();
   }
+}
+
+// REG-QUIET-CANCEL-CLEAN-EXIT: a child may cleanly exit after TERM or
+// cancellation may arrive during log flush. A zero child exit is then
+// not a completed command. Preserve independent nonzero exits and errors.
+function finalStatus(status, signal) {
+  if (status.code !== 0 || status.error || !signal?.aborted) return status;
+  const reason = signal.reason;
+  const interrupt = typeof reason === 'string' && Object.hasOwn(os.constants.signals, reason) ? reason : null;
+  return { ...status, code:null, signal:interrupt, cancelled:true };
 }
 
 export async function runQuietCommand({
@@ -224,7 +270,7 @@ export async function runQuietCommand({
 
   if (verbose) {
     const child = spawnImpl(commandForPlatform(command), args, { cwd, env, stdio: 'inherit', detached:process.platform !== 'win32' });
-    const status = await waitForTree(child, createTerminationController(child, limits), signal);
+    const status = finalStatus(await waitForTree(child, createTerminationController(child, limits), signal), signal);
     if (status.error) throw status.error;
     return Object.freeze({
       ok: status.code === 0,
@@ -252,7 +298,7 @@ export async function runQuietCommand({
   // 'finish' flushes writes but can precede descriptor close. NFS cleanup
   // must wait for 'close' so an open log cannot leave a transient .nfs entry.
   const logClosed = new Promise((resolve) => log.once('close', resolve));
-  let tail = Buffer.alloc(0);
+  const tail = createFailureTail();
   let logError = null;
   let firstInfrastructureError = null;
   let firstInfrastructureKind = null;
@@ -330,22 +376,23 @@ export async function runQuietCommand({
     source?.on('data', (chunk) => {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const accepted = log.write(bytes);
-      tail = appendTail(tail, Buffer.concat([Buffer.from(prefix), bytes]));
+      if (prefix) tail.append(prefix);
+      tail.append(bytes);
       if (!accepted) {
         pauseSources();
       }
     });
   };
-  capture(child.stdout, '');
-  capture(child.stderr, '[stderr] ');
+  capture(child.stdout, null);
+  capture(child.stderr, Buffer.from('[stderr] '));
 
-  const status = await childStatus;
+  const childOutcome = await childStatus;
   const controlledError = firstInfrastructureKind === 'pipe'
     ? firstInfrastructureError
-    : status.error;
+    : childOutcome.error;
   if (controlledError) {
     const diagnostic = Buffer.from(`${controlledError.stack || controlledError}\n`);
-    tail = appendTail(tail, diagnostic);
+    tail.append(diagnostic);
     try { log.write(diagnostic); } catch {}
   }
   try { log.end(); } catch {}
@@ -355,6 +402,7 @@ export async function runQuietCommand({
     try { cleanupDirectory(); } catch {}
     throw firstInfrastructureError;
   }
+  const status = controlledError ? childOutcome : finalStatus(childOutcome, signal);
   const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
   if (!controlledError && status.code === 0) {
     let cleanupError = null;
@@ -377,9 +425,9 @@ export async function runQuietCommand({
     ? `pipe error: ${controlledError.code || controlledError.message}`
     : status.error
       ? `spawn error: ${status.error.code || status.error.message}`
-      : (status.signal ? `signal ${status.signal}` : `exit ${status.code}`);
+      : status.cancelled ? 'cancelled' : (status.signal ? `signal ${status.signal}` : `exit ${status.code}`);
   stderr.write(`${label}: FAIL (${statusText}, ${(durationMs / 1000).toFixed(1)}s)\n`);
-  const text = tail.toString('utf8').trim();
+  const text = tail.text().trim();
   if (text) stderr.write(`--- failure tail (max 64 KiB) ---\n${text}\n--- end failure tail ---\n`);
   if (infrastructureFailure) {
     if (spawnCleanupError) {

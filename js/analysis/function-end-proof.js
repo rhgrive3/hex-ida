@@ -317,6 +317,21 @@ function isUndecodedOrInvalid(insn, base) {
   return false;
 }
 
+/**
+ * REG-DATA-IN-TEXT (tests/decompiler/large-function.test.mjs): an assembly file
+ * can put a table of constants into `__text`, and the loader lists it as a
+ * function. True when execution from the first row reaches a word that is not
+ * an instruction before any branch, call or return.
+ */
+export function entryIsNotCode(model) {
+  for (const insn of model?.instructions ?? []) {
+    const base = typeof insn?.mnemonic === 'string' ? insn.mnemonic.trim().toLowerCase() : '';
+    if (isUndecodedOrInvalid(insn, base)) return true;
+    if (CONTROL_FLOW_STOP_MN_RE.test(base)) return false;
+  }
+  return false;
+}
+
 function resolveCallName(insn, callNameByRow, symbols) {
   const fromCalls = callNameByRow.get(insn.row);
   if (fromCalls) return fromCalls;

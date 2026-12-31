@@ -1,5 +1,7 @@
 // @ts-check
 import { requireAutoBatch, runAutoBatch } from '../core/wasm-auto-batch.js';
+import { callEngineBlock } from '../core/worker-scans-wasm.js';
+import { getEngineMode, recordFallback } from '../core/hex-engine-bridge.js';
 import { MAX_CODE_BYTES } from './wasm-input-builder.js';
 import { ScanGaps } from './scan-gaps.js';
 
@@ -30,6 +32,8 @@ const MAX_FUNCTIONS = 65536;
 const SCRATCH = 8 << 20, MAX_SUMMARIES = 240000, MAX_BINDS = 65536, MAX_KEY = 40;
 const STATE_SECTION = /^(?:__data|__bss|__common|\.data|\.bss)$/;
 const TEXT_SECTION = /^(?:__cstring|\.rodata)$/;
+// Below this much code, starting workers costs more than they save.
+const REMOTE_BYTES = 8 << 20;
 
 const big = value => {
   try { return value == null ? null : BigInt(value); } catch { return null; }
@@ -80,7 +84,7 @@ function extentsOf(symbols, textVa, bytes) {
 }
 
 export class StateKeyScan {
-  constructor({ codeBytes, codeTail = null, textVa, regions, symbols, strings, signal = null, automatic = false }) {
+  constructor({ codeBytes, codeTail = null, textVa, regions, symbols, strings, signal = null, automatic = false, remote = null }) {
     this.code = codeBytes instanceof Uint8Array ? codeBytes : null;
     this.textVa = big(textVa);
     this.gaps = new ScanGaps();
@@ -97,6 +101,7 @@ export class StateKeyScan {
     this.signal = signal;
     this.batch = automatic ? requireAutoBatch : runAutoBatch;
     this.starts = this.textVa == null || (this.textVa & 3n) ? null : extentsOf(symbols, this.textVa, this.size);
+    this.remote = getEngineMode() !== 'js' && remote?.blocks ? remote : null;
     this.summaries = [];
     this.complete = this.tail !== null || (this.code?.length ?? 0) <= MAX_CODE_BYTES;
     if (!this.complete) this.gaps.bytes = (this.code?.length ?? 0) - this.head;
@@ -126,76 +131,147 @@ export class StateKeyScan {
   coverage() { return this.complete ? { complete:true } : { complete:false, gaps:this.gaps }; }
   dropRow() { this.complete = false; ++this.gaps.rows; }
 
-  // Sites and functions in the callback are text byte offsets / start indexes.
-  async pass(op, cells, visit) {
-    const { starts } = this;
-    const fixed = HEADER + this.ranges.byteLength + (this.summaries.length + cells.length) * 24 +
-      CAPACITY[op] * RECORD[op] + STATE_KEY_WORKSPACE + 8;
-    const room = SCRATCH - fixed, each = 8 + (CAPACITY[op] ? 0 : RECORD[op]);
-    let partial = 0;
-    for (let first = 0; first < starts.length;) {
-      if (first) await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
-      this.signal?.throwIfAborted();
-      if (this.end(first) - starts[first] > MAX_FUNCTION) { this.tooLarge(first); ++first; continue; }
-      let last = first + 1;
-      while (last < starts.length && last - first < MAX_FUNCTIONS && this.end(last) - starts[first] <= WINDOW &&
-        this.end(last) - starts[first] + (last - first + 1) * each <= room &&
-        this.end(last) - starts[last] <= MAX_FUNCTION) ++last;
-      const next = this.run(op, cells, first, last, visit);
-      if (next == null) return false;
-      partial += next.partial;
-      first = next.next;
-    }
+  /**
+   * Run blocks of whole functions and visit their results in program order.
+   * REG-STATE-SCAN-WORKERS (tests/state-scan-workers.test.mjs): the first
+   * question about YWP (79 MB of code) held the main thread for about six
+   * seconds in these blocks. Each needs only its own bytes, so workers can run
+   * several while the results are still read in the order of the program.
+   *
+   * `plan(from)` returns the block that starts at a position, or null at the
+   * end: `to` is the position behind it, `next(n)` the one after its first n
+   * functions. `accept` reads the rows and returns the functions cut short.
+   */
+  async blocks(plan, bytes, signal = this.signal) {
+    const queue = [], waiting = new Set();
+    let from = 0, partial = 0, stopped;
+    // Also the block whose answer is awaited: the pool is needed for the next question.
+    const stop = () => { for (const job of waiting) job.cancel(); };
+    const start = block => {
+      const job = { block, result:/** @type {any} */ (null), cancel:() => {}, settled:true };
+      if (bytes < REMOTE_BYTES || !this.remote) return job;
+      const data = new ArrayBuffer(block.spec.outAt);
+      block.fill(data, 0);
+      const task = this.remote.run({ ...block.spec, block:data });
+      if (!task) { this.remote = null; return job; }
+      const settle = () => { job.settled = true; waiting.delete(job); };
+      job.settled = false;
+      job.cancel = () => task.cancel?.();
+      waiting.add(job);
+      job.result = Promise.resolve(task).then(value => { settle(); return value; }, error => {
+        settle();
+        // REG-STATE-SCAN-WORKERS (tests/state-scan-workers.test.mjs): losing a
+        // worker allows local retry. Losing the file or backend ends the scan.
+        // Observe even queued rejections here, then throw in the consumer.
+        if (error?.stale || error?.code === 'BACKEND_DISPOSED' || error?.name === 'AbortError') {
+          stopped ??= error;
+          return null;
+        }
+        if (!signal?.aborted) { this.remote = null; recordFallback(block.spec.domain + ':worker'); }
+        return null;
+      });
+      return job;
+    };
+    const watched = this.remote && bytes >= REMOTE_BYTES ? signal : null;
+    watched?.addEventListener('abort', stop);
+    try {
+      for (let first = true;; first = false) {
+        for (const room = this.remote && bytes >= REMOTE_BYTES ? this.remote.blocks : 1; queue.length < room;) {
+          const block = plan(from);
+          if (!block) break;
+          from = block.to;
+          queue.push(start(block));
+        }
+        const job = queue.shift();
+        if (!job) break;
+        if (!first && job.settled) await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
+        signal?.throwIfAborted();
+        const { block } = job, { spec } = block;
+        let result = await job.result;
+        signal?.throwIfAborted();
+        if (stopped) throw stopped;
+        result ??= this.batch(spec.domain, spec.name, spec.bytes, (run, buffer, ptr) => {
+          block.fill(buffer, ptr);
+          return callEngineBlock(run, buffer, ptr, spec);
+        });
+        if (!result) return false;
+        const data = new Uint32Array(result.head);
+        partial += block.accept(result, data);
+        // A full result table ends a block early. The rest comes before the blocks behind it.
+        const next = block.next(data[10]);
+        if (next === block.to) continue;
+        if (!queue.length) from = next;
+        else { const rest = plan(next, block.to); if (rest) queue.unshift(start(rest)); }
+      }
+    } finally { watched?.removeEventListener('abort', stop); stop(); }
     this.gaps.partial = Math.max(this.gaps.partial, partial);
     return true;
   }
-  run(op, cells, first, last, visit) {
+
+  // Sites and functions in the callback are text byte offsets / start indexes.
+  pass(op, cells, visit) {
+    const { starts, summaries, ranges } = this;
+    // The same for every block of this pass: known accessors, then the wanted cells.
+    const table = new Uint8Array((summaries.length + cells.length) * 24), view = new DataView(table.buffer);
+    let at = 0;
+    for (const row of summaries) {
+      view.setBigUint64(at, row.addr, true);
+      view.setBigUint64(at + 8, row.value, true);
+      view.setUint32(at + 16, row.flags, true);
+      at += 24;
+    }
+    for (const cell of cells) {
+      view.setBigUint64(at, cell.base, true);
+      view.setInt32(at + 8, cell.off, true);
+      view.setUint32(at + 12, cell.span, true);
+      view.setUint32(at + 16, cell.kind, true);
+      at += 24;
+    }
+    const fixed = HEADER + ranges.byteLength + table.length + CAPACITY[op] * RECORD[op] + STATE_KEY_WORKSPACE + 8;
+    const room = SCRATCH - fixed, each = 8 + (CAPACITY[op] ? 0 : RECORD[op]);
+    return this.blocks((from, limit = starts.length) => {
+      let first = from;
+      while (first < limit && this.end(first) - starts[first] > MAX_FUNCTION) this.tooLarge(first++);
+      if (first >= limit) return null;
+      let last = first + 1;
+      while (last < limit && last - first < MAX_FUNCTIONS && this.end(last) - starts[first] <= WINDOW &&
+        this.end(last) - starts[first] + (last - first + 1) * each <= room &&
+        this.end(last) - starts[last] <= MAX_FUNCTION) ++last;
+      return this.block(op, table, cells.length, first, last, visit);
+    }, starts.length ? this.end(starts.length - 1) - starts[0] : 0);
+  }
+  block(op, table, cells, first, last, visit) {
     const { starts, summaries, ranges } = this;
     const base = starts[first], words = (this.end(last - 1) - base) >>> 2, n = last - first;
     const capacity = CAPACITY[op] || n;
-    const codeBytes = (words * 4 + 7) & ~7;
-    const head = HEADER + ranges.byteLength + n * 8, tail = head + summaries.length * 24 + cells.length * 24;
-    const bytes = tail + codeBytes + capacity * RECORD[op] + STATE_KEY_WORKSPACE;
-    const code = this.bytes(base, words * 4);
-    const result = this.batch('state_key_scan', 'hex_state_key_scan', bytes, (scan, buffer, ptr) => {
-      const data = new Uint32Array(buffer, ptr, HEADER / 4), view = new DataView(buffer, ptr, tail);
-      data.fill(0);
-      view.setBigUint64(0, this.address(base), true);
-      data.set([words, ranges.length / 3, n, summaries.length, cells.length, capacity], 2);
-      new BigUint64Array(buffer, ptr + HEADER, ranges.length).set(ranges);
-      const extents = new Uint32Array(buffer, ptr + HEADER + ranges.byteLength, n * 2);
-      for (let i = 0; i < n; ++i) {
-        extents[2 * i] = (starts[first + i] - base) >>> 2;
-        extents[2 * i + 1] = (this.end(first + i) - base) >>> 2;
-      }
-      let at = head;
-      for (const row of summaries) {
-        view.setBigUint64(at, row.addr, true);
-        view.setBigUint64(at + 8, row.value, true);
-        view.setUint32(at + 16, row.flags, true);
-        view.setUint32(at + 20, 0, true);
-        at += 24;
-      }
-      for (const cell of cells) {
-        view.setBigUint64(at, cell.base, true);
-        view.setInt32(at + 8, cell.off, true);
-        view.setUint32(at + 12, cell.span, true);
-        view.setUint32(at + 16, cell.kind, true);
-        view.setUint32(at + 20, 0, true);
-        at += 24;
-      }
-      const raw = new Uint8Array(buffer, ptr + tail, codeBytes);
-      raw.fill(0, code.length);
-      raw.set(code);
-      const count = scan(ptr, bytes, op);
-      if (count < 0 || count > capacity || data[8] !== count || !data[10] || data[10] > n) return null;
-      const from = ptr + tail + codeBytes;
-      return { rows:new DataView(buffer.slice(from, from + count * RECORD[op])), count, next:first + data[10], partial:data[9] + data[11] };
-    });
-    if (!result) return null;
-    if (result.partial) this.complete = false;
-    for (let i = 0; i < result.count; ++i) visit(result.rows, i * RECORD[op], first, base);
-    return result;
+    const head = HEADER + ranges.byteLength + n * 8, tail = head + table.length;
+    const outAt = tail + ((words * 4 + 7) & ~7);
+    return {
+      to:last, next:done => first + done,
+      spec:{ functions:n, domain:'state_key_scan', name:'hex_state_key_scan', op, bytes:outAt + capacity * RECORD[op] + STATE_KEY_WORKSPACE, outAt, record:RECORD[op], capacity },
+      fill:(buffer, ptr) => {
+        const data = new Uint32Array(buffer, ptr, HEADER / 4);
+        data.fill(0);
+        new DataView(buffer, ptr, HEADER).setBigUint64(0, this.address(base), true);
+        data.set([words, ranges.length / 3, n, summaries.length, cells, capacity], 2);
+        new BigUint64Array(buffer, ptr + HEADER, ranges.length).set(ranges);
+        const extents = new Uint32Array(buffer, ptr + HEADER + ranges.byteLength, n * 2);
+        for (let i = 0; i < n; ++i) {
+          extents[2 * i] = (starts[first + i] - base) >>> 2;
+          extents[2 * i + 1] = (this.end(first + i) - base) >>> 2;
+        }
+        new Uint8Array(buffer, ptr + head, table.length).set(table);
+        const raw = new Uint8Array(buffer, ptr + tail, outAt - tail);
+        raw.fill(0, words * 4);
+        raw.set(this.bytes(base, words * 4));
+      },
+      accept:({ rows, count }, data) => {
+        const partial = data[9] + data[11], view = new DataView(rows);
+        if (partial) this.complete = false;
+        for (let i = 0; i < count; ++i) visit(view, i * RECORD[op], first, base);
+        return partial;
+      },
+    };
   }
 
   // An accessor may only forward to another accessor, so scan twice.
@@ -217,7 +293,7 @@ export class StateKeyScan {
     const encoder = new TextEncoder(), literals = new Map(), rows = [];
     for (const s of this.strings || []) {
       const addr = big(s?.addr);
-      if (addr != null && typeof s.text === 'string' && s.text.length >= 2 && s.text.length <= MAX_KEY) literals.set(addr, s.text);
+      if (addr != null && !s.oneOf && typeof s.text === 'string' && s.text.length >= 2 && s.text.length <= MAX_KEY) literals.set(addr, s.text);
     }
     const done = await this.pass(1, [], (view, at, first) => {
       const length = view.getUint32(at + 28, true), raw = new Uint8Array(view.buffer, at + 40, 24);

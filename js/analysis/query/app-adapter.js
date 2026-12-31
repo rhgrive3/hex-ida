@@ -1,12 +1,14 @@
+import { instructionLabelQuery } from '../../format.js';
 import { isPlainObject } from '../../core/validation.js';
 import { queryAddress as addressOf } from '../../core/address.js';
 import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
+import { prettyName } from '../../rtti.js';
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, wasmObjcClassCallAbi, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { resolveCodeSymbolName, displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -23,7 +25,7 @@ import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
 import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
-import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
+import { entryIsNotCode, proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
 import { PatchSet, overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { DECOMPILE_PUBLIC_FIELDS, DECOMPILE_INTERNAL_FIELDS } from './decompile-dto-fields.js';
@@ -401,7 +403,7 @@ function prototypeSignatureKey(proto) {
 
 // Only pass DWARF facts for actual direct-call targets in this preview, not
 // the full debug-symbol table (or prototypes supplied as query arguments).
-function linkedDwarfCallEvidence(app, address, insns) {
+function linkedDwarfCallEvidence(app, address, insns, includeGp, includeFp) {
   if (address == null || app?.patches?.size > 0 || formatOf(app) !== 'elf' ||
       !Array.isArray(insns) || insns.length > 4096 || addressOf(insns[0]?.address) !== address) return null;
   const words = extractArm64Words(insns);
@@ -415,7 +417,8 @@ function linkedDwarfCallEvidence(app, address, insns) {
     if (!tail && (w >>> 26) !== 0b100101) continue;
     const target = address + BigInt(i + ((w << 6) >> 6)) * 4n;
     if (target <= 0n || target > 0xffffffffffffffffn || Object.hasOwn(entries, target.toString())) continue;
-    const witness = app?.symbols?.functionPrototypeAt?.(target)?.dwarfLinkedGpCall;
+    const proto = app?.symbols?.functionPrototypeAt?.(target);
+    const witness = (includeFp && proto?.dwarfLinkedScalarFpCall) || (includeGp && proto?.dwarfLinkedGpCall);
     // REG-DWARF-CALL-ABI: only the exact C pointer signature covers
     // sibling branches too. The forwarded GP preview stays BL-only.
     if (!witness || (callerOverride && witness.abi === 'int-const-char-pointer') ||
@@ -1520,6 +1523,92 @@ function paged(values, page, completeness = 'complete', status = {}) {
   };
 }
 
+// #10273 (audit-9993-search-continuation): the listing uses a display name,
+// while the result annotation can contain the original (mangled) spelling.
+// Match either, once per target, before the region's result cap.
+function matchingLabel(symbols, target, called, filter) {
+  const raw = symbols.nameAt(target);
+  const shown = raw ? prettyName(raw) || raw
+    : (called || symbols.isFunctionStart?.(target) ? 'sub_' : 'loc_') + target.toString(16).toUpperCase();
+  const normalize = name => name.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (filter.rawLabel) {
+    return raw && normalize(shown) === filter.label && normalize(raw) === filter.rawLabel
+      ? shown + ' ; ' + raw : null;
+  }
+  const matches = name => {
+    const key = normalize(name);
+    if (!filter.mnemonic) return key.includes(filter.label);
+    return key.startsWith(filter.label) || (key.startsWith('_') && key.slice(1).startsWith(filter.label));
+  };
+  if (matches(shown)) return shown;
+  return raw && raw !== shown && matches(raw) ? shown + ' ; ' + raw : null;
+}
+
+async function displayedLabelPage(app, region, from, filter, query, page, options) {
+  const { signal } = options;
+  throwIfAborted(signal);
+  const program = await app.ensureProgram({ signal, priority:'user-visible' });
+  throwIfAborted(signal);
+  const coverage = program?.graphCompleteness;
+  if (!coverage?.supported || !program.callFrom || !program.callTo || !app.symbols?.nameAt) {
+    return filter.includeDecoder ? null : unsupportedPage(null, page, 'program-index-unavailable');
+  }
+  const start = BigInt(region.vmAddr);
+  const end = start + BigInt(region.size);
+  const lower = start + from;
+  const covered = program.regions?.some(r => r.id === region.id && BigInt(r.vmAddr) === start && BigInt(r.size) === BigInt(region.size));
+  if (!covered) return filter.includeDecoder ? null : unsupportedPage(null, page, 'program-index-region-unavailable');
+  const calls = new Map(), branches = new Map();
+  const rows = new Map();
+  const first = program.callSiteLowerBound?.(lower) ?? 0;
+  const stop = program.callSiteLowerBound?.(end) ?? program.callCount;
+  const cap = 1000;
+  let capped = false, partial = !coverage.callsComplete;
+  for (let i = first; i < stop; ++i) {
+    if (i > first && (i - first) % 16384 === 0) {
+      options.onProgress?.({done:i-first,all:stop-first,hits:rows.size});
+      await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield between display batches
+      throwIfAborted(signal);
+    }
+    const site = program.callFrom[i];
+    if (site < lower || site + 4n > end) continue;
+    // Resolved indirect calls have a register operand, not a displayed name.
+    const kind = program.callKind ? program.callKind[i] : 0;
+    const mn = kind === 0 || kind === 'direct' ? 'bl' : kind === 1 || kind === 'tail' ? 'b' : null;
+    if (!mn || (filter.mnemonic && filter.mnemonic !== mn)) continue;
+    const target = program.callTo[i];
+    if (filter.target != null && filter.target !== target) continue;
+    const labels = mn === 'bl' ? calls : branches;
+    if (!labels.has(target)) {
+      if (labels.size === 16384) labels.clear();
+      labels.set(target, matchingLabel(app.symbols, target, mn === 'bl', filter));
+    }
+    const label = labels.get(target);
+    if (!label || rows.has(site)) continue;
+    if (rows.size === cap) { capped = true; break; }
+    const byteOff = Number(site - start);
+    rows.set(site, {addr:site, byteOff, row:byteOff / 4, text:mn + ' ' + label});
+  }
+  // A fragment like "ld" can occur both in an instruction and in a name.
+  // Keep raw hits, deduplicate by site and apply pagination after the union.
+  if (filter.includeDecoder && typeof app.backend?.search === 'function') {
+    const decoded = await requestWithSignal(app.backend.search(query, options.onProgress), signal);
+    throwIfAborted(signal);
+    if (decoded?.unsupported && !rows.size) return unsupportedPage(null, page, decoded.unsupportedReason ?? 'search-kind-unsupported');
+    partial ||= !!(decoded?.cancelled || decoded?.unsupported);
+    capped ||= !!decoded?.capped;
+    for (const hit of decoded?.results || []) {
+      const site = addressOf(hit.addr);
+      if (site != null && site >= lower && site + 4n <= end && !rows.has(site)) rows.set(site, hit);
+    }
+  }
+  const hits = [...rows.values()].sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
+  if (capped || hits.length > cap) return paged(hits.slice(0, cap), page, 'truncated', {reason:'search-result-cap'});
+  return partial ? paged(hits, page, 'partial', {
+    reason:program.queryIncompleteReason || 'program-analysis-incomplete',
+  }) : paged(hits, page);
+}
+
 function artifactVersions(app) {
   const value = app?.analysisArtifactVersions ?? app?.artifactVersions;
   const versions = isPlainObject(value) ? { ...value } : {};
@@ -1808,6 +1897,13 @@ function descriptorMetadata(app) {
 // callbacks are not query values: AnalysisQueryAPI must be able to detach and
 // freeze every published result. The lookup is reconstructed only on the
 // app-owned presentation sidecar below, never published through the query API.
+/** The message code (js/ui/primitives.js) for a function that the engine did not turn into C. */
+function engineRejectionReason(error, model) {
+  if (error.operation === 'wasm_rejected' && entryIsNotCode(model)) return 'arm64-display-data';
+  if (error.limit) return 'arm64-display-limit';
+  return error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed';
+}
+
 function cloneableLegacyModel(model) {
   if (!model || typeof model !== 'object' || typeof model.blockOfRow !== 'function') return model;
   const { blockOfRow: _blockOfRow, ...data } = model;
@@ -2256,10 +2352,25 @@ export function createAppAnalysisQueryAdapter(app) {
           provenEnd = proof.provenEnd;
         }
       }
+      // REG-LARGE-FUNCTION-WORDS (tests/decompiler/large-function.test.mjs):
+      // prove the end from every instruction, not from the shorter model.
+      const { tailInstructions, ...analysed } = value ?? {};
+      let codeEndProven = false;
+      if (tailInstructions?.length && effectiveModel?.codeWords) {
+        codeEndProven = range.complete !== false;
+        const proof = codeEndProven ? null : proveFunctionEnd({ ...effectiveModel, truncated:false,
+          instructions:effectiveModel.instructions.concat(tailInstructions) }, range, symbols);
+        if (proof?.proven) {
+          codeEndProven = true;
+          const codeRows = Number((proof.provenEnd - range.start) / 4n);
+          effectiveModel = { ...effectiveModel, codeRows, codeWords:effectiveModel.codeWords.slice(0, codeRows) };
+        }
+      }
       const completeness = value?.truncated ? 'truncated' : !effectiveComplete ? 'partial' : 'complete';
       const queryValue = effectiveModel
         ? {
-            ...value,
+            ...analysed,
+            ...(codeEndProven ? { codeEndProven } : {}),
             ...(provenEnd != null ? { endRow: effectiveModel.endRow, endAddr: provenEnd - 4n } : {}),
             model: cloneableLegacyModel(effectiveModel),
           }
@@ -2466,6 +2577,8 @@ export function createAppAnalysisQueryAdapter(app) {
     }
     return {address,returnsValue,projectionIr,cxxEvidence};
   };
+
+  const codeSymbolName = (selectedName, target) => resolveCodeSymbolName(selectedName, target, app);
 
   const adapter = {
     async currentIdentity(options = {}) {
@@ -2993,6 +3106,9 @@ export function createAppAnalysisQueryAdapter(app) {
       // a DECOMPILER_QUERY_OPTION_KEYS entry: translationUnit() forwards those,
       // and its cache key must never match a display result.
       const globalDisplay = options.globalDataDisplay === true;
+      // Explicit bytes (including the short alias) can name a different ELF
+      // to the one indexed by app.symbols. Do not reuse its DWARF or cached C.
+      const externalImage = options.fileBytes != null || options.bytes != null;
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -3031,6 +3147,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
+        && !externalImage
         && !nativeOnly
         && !methodDisplay
         && (
@@ -3120,7 +3237,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // A cached IMP from before a rename must not hide the new spelling.
       const unversionedNotes = displayDeclaration && app?.notes?._revCounter == null &&
         hasUserFuncNotesOverlay(app?.notes, address);
-      const decCache = app && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
+      const decCache = app && !externalImage && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
         const cached = decCache.get(cacheKey);
         decCache.delete(cacheKey);
@@ -3128,8 +3245,9 @@ export function createAppAnalysisQueryAdapter(app) {
         return cached;
       }
       const symbolBounds = symbolBoundsForDecompile(app?.symbols);
-      const dwarfLinkedGpCalls = storageDisplay && startPatchSize === 0
-        ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
+      const fpDisplay = globalDisplay && !externalImage && options.ir == null;
+      const dwarfLinkedGpCalls = (storageDisplay || fpDisplay) && startPatchSize === 0
+        ? linkedDwarfCallEvidence(app, address, result.value.model.instructions, storageDisplay, fpDisplay) : null;
       const callInputs = storageDisplay && startPatchSize === 0
         ? await linkedCallInputs(result.value.model, options.signal) : null;
       const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
@@ -3150,6 +3268,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence
         ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
       if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
+      const codeName = renamedIMP && objcMethod ? analysisName : codeSymbolName(selectedName, address);
       let analysisNotes = app?.notes;
       if (renamedIMP && objcMethod) {
         const remaining = new Map(names);
@@ -3170,9 +3289,15 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
-        name:renamedIMP && objcMethod ? analysisName : selectedName,
+        name:codeName,
         addr:address,
-        symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
+        // REG-MACHO-IMPORT-MARKER (tests/reg-macho-object-branch26.test.mjs):
+        // _score_at_ab_x is a symbolic import. Escaping its temporary token
+        // leaks a synthetic address and invalidates the relocation projection.
+        // REG-REJECTED-CALL-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // A rejected bogus@GLIBC_2.17 must resolve to sub_20000, never bogus().
+        symbolFor:(a)=>localProjection?.imports.get(a) ?? codeSymbolName(app?.symbols?.nameAt?.(a) ?? null, a),
+        primaryNameLimitForCalls:true,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(analysisNotes ? { notes:analysisNotes } : {}),
@@ -3189,14 +3314,16 @@ export function createAppAnalysisQueryAdapter(app) {
         signal:options.signal ?? null,
         // A slow JS-fallback decompile runs in a worker so the page stays
         // responsive; `symbols` is the table behind `symbolFor` above. The
-        // worker rebuilds symbolFor from that table alone, so a local
+        // worker rebuilds symbolFor from that table and notes, so a local
         // projection's import names (looked up first above) keep the call on
         // the main thread (REG-DECOMPILE-OFFTHREAD-LOCAL-IMPORTS).
         offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },
       });
       } catch (error) {
-        if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
-        return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+        if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+        const reason = engineRejectionReason(error, result.value.model);
+        if (options.autoWasm) throw Object.assign(error, { displayReason:reason });
+        return unsupported(id, reason);
       }
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
@@ -3214,7 +3341,15 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         functionStatus.reason = 'macho-object-symbolic-imports';
       }
-      const publishedResult = publish(annotateCppDisplay(projection, cppDisplay), localProjection?.imports.size ? 'partial' : result.status?.completeness, functionStatus);
+      // REG-LARGE-FUNCTION-WORDS (tests/decompiler/large-function.test.mjs): the
+      // budget cut the instruction model, not the words that the engine read.
+      let bodyCompleteness = result.status?.completeness;
+      if (projection?.wholeFunction === true && functionStatus.reason === 'analysis-budget') {
+        const proven = result.value.codeEndProven === true;
+        bodyCompleteness = proven ? 'complete' : 'partial';
+        functionStatus.reason = proven ? null : 'function-end-unproven';
+      }
+      const publishedResult = publish(annotateCppDisplay(projection, cppDisplay), localProjection?.imports.size ? 'partial' : bodyCompleteness, functionStatus);
       if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
         decCache.set(cacheKey, publishedResult);
@@ -3232,7 +3367,7 @@ export function createAppAnalysisQueryAdapter(app) {
         if (addr == null) return null;
         try {
           const parsed = BigInt(addr);
-          return app?.symbols?.nameAt?.(parsed) ?? app?.symbols?.label?.(parsed) ?? null;
+          return codeSymbolName(app?.symbols?.nameAt?.(parsed) ?? app?.symbols?.label?.(parsed) ?? null, parsed);
         } catch {
           return null;
         }
@@ -3376,8 +3511,10 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
           } catch (error) {
-            if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
-            return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+            if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+            const reason = engineRejectionReason(error, result.value.model);
+            if (options.autoWasm) throw Object.assign(error, { displayReason:reason });
+            return unsupported(id, reason);
           }
           if (cachedDecompiler && tuRebuildCacheMeta) {
             rebuiltDecompilerByCached.set(cachedDecompiler, { ...tuRebuildCacheMeta, projection: producer });
@@ -3429,6 +3566,16 @@ export function createAppAnalysisQueryAdapter(app) {
             value?.reason ?? value?.unsupportedReason ?? value?.status?.reason ?? 'search-kind-unsupported');
         }
         return paged(Array.isArray(value) ? value : value?.results || [], page, completenessOf(value));
+      }
+      if (query?.kind === 'asm' && typeof app?.ensureProgram === 'function' && supportsArm64SemanticAnalysis(architectureOf(app))) {
+        const match = instructionLabelQuery(query.query);
+        const region = match && storeValue(app, 'regions')?.find(r => r.id === query.regionId);
+        const from = addressOf(query.from ?? 0);
+        if (region?.exec && region.vmAddr != null && region.size > 0n && region.size <= Number.MAX_SAFE_INTEGER
+            && from != null && from >= 0n && from % 4n === 0n) {
+          const result = await displayedLabelPage(app, region, from, match, query, page, options);
+          if (result) return result;
+        }
       }
       if (!query || typeof query !== 'object' || typeof app?.backend?.search !== 'function') return unsupported(null, 'typed-search-producer-unavailable');
       throwIfAborted(options.signal);

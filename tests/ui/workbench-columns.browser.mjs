@@ -9,7 +9,7 @@
  * - One row of frame above the workbench, and nothing floating over it.
  */
 import assert from 'node:assert/strict';
-import { openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
+import { openSourceList, openTitleMenu, openFunctionMenu, titleItem } from './phone-shell.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -173,11 +173,15 @@ async function findings() {
     await check(`${name}: REG-RESULT-SECTIONS: folded leads are named on the first screen and open from there`, async () => {
       await go(page, '/results?sections');
       const results = page.locator('[data-screen="results"]');
-      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり（参照元不明） 1' });
+      // Three findings leave room for the headings of the folded parts, so the
+      // heading itself is the way there. Its label used to say "(参照元不明)"
+      // after 参照元が未確認 and broke into two lines beside its count.
+      const section = results.locator('details.auto-secondary');
+      const jump = section.locator('summary').filter({ hasText: '参照元が未確認の手がかり 1' });
       await jump.waitFor();
       const box = await jump.boundingBox();
       assert.ok(box.y >= 0 && box.y + box.height <= height, JSON.stringify(box));
-      const section = results.locator('details.auto-secondary');
+      assert.equal(await results.locator('.ui-result-jump').count(), 0);
       assert.equal(await section.evaluate((el) => el.open), false);
       await jump.click();
       const row = section.locator('button.ui-list-row');
@@ -185,6 +189,27 @@ async function findings() {
       assert.equal(await row.count(), 1);
       const at = await row.boundingBox();
       assert.ok(at.y >= 0 && at.y + at.height <= height, JSON.stringify(at));
+      // Enough findings to push those headings out of the window: name them above.
+      await page.evaluate(() => {
+        const app = window.__app, report = app.autoReport.report;
+        window.__savedReport = app.autoReport;
+        const [one] = report.pinned;
+        const pinned = Array.from({ length: 16 }, (_, i) => ({ ...one, top: { ...one.top, key: `${one.top.key}#${i}` } }));
+        app.autoReport = { ...app.autoReport, report: { ...report, goals: [], confirmed: [], pinned } };
+      });
+      try {
+        await go(page, '/results?many');
+        const above = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり 1' });
+        await above.waitFor();
+        assert.equal(await results.locator('.ui-findings .ui-list-row').count(), 16);
+        const button = await above.boundingBox();
+        assert.ok(button.y >= 0 && button.y + button.height <= height, JSON.stringify(button));
+        await above.click();
+        await row.waitFor();
+        await page.waitForFunction((bottom) => { const r = document.querySelector('details.auto-secondary button.ui-list-row')?.getBoundingClientRect(); return r && r.top >= 0 && r.bottom <= bottom; }, height);
+      } finally {
+        await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+      }
       // Without a supported finding the candidates are the result.
       await page.evaluate(() => {
         const app = window.__app;
@@ -424,7 +449,8 @@ async function columns() {
   await check('desktop: REG-WORKBENCH-COLUMNS: both columns can be put away, and that is remembered', async () => {
     await list.getByRole('button', { name: '関数一覧を隠す' }).click();
     await pane.getByRole('button', { name: 'アセンブリを隠す' }).click();
-    assert.equal(await pane.count(), 0);
+    // The pane slides out (js/ui/code-split.js), then leaves the document.
+    await pane.waitFor({ state: 'detached' });
     assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('ui-asm-strip')), 'focus stays where the pane was');
     await load(page);
     await pseudocode(page, '_apply_damage');
@@ -471,7 +497,7 @@ async function narrower() {
     // A tablet has the sidebar of a desktop window; the assembly column needs more room.
     ['tablet', 820, 1180, {}, { list: true, pane: false }],
     ['small desktop', 1100, 800, {}, { list: true, pane: true }],
-    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44 }],
+    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44, code: 24 }],
   ]) {
     const { page, errors, close } = await open(width, height, options);
     if (name === 'phone') await check('phone: #10182 keeps the jump and its full address in view', async () => {
@@ -504,7 +530,12 @@ async function narrower() {
           return values.every(height => height > 0) && values;
         }, rows);
         const values = await heights.jsonValue();
-        for (const [index, row] of rows.entries()) assert.ok(values[index] >= wants.row, row);
+        // REG-ASM-BASELINE (function-press-sync.browser.mjs): 44px rows of
+        // assembly stood beside 24px lines of C, so the two could not be read
+        // across. A row is a line of code now; the list keeps its 44px.
+        const line = await page.locator('.ui-pseudocode-line').filter({ hasText: 'return' }).first().evaluate(n => n.getBoundingClientRect().height);
+        for (const [index, least] of [wants.code, wants.row].entries()) assert.ok(values[index] >= least, rows[index]);
+        assert.ok(Math.abs(values[0] - line) <= 1, `row ${values[0]} beside line ${line}`);
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
@@ -757,6 +788,17 @@ async function controls() {
           assert.equal(await pressed.getAttribute('aria-pressed'), to);
         }
       } finally { await page.setViewportSize({ width, height }); }
+    });
+    if (name === 'phone') await check('#10273: indexed references are readable separately from pseudo-C', async () => {
+      await pseudocode(page, '_apply_damage');
+      const before = await page.locator('.ui-pseudocode').first().textContent();
+      await openFunctionMenu(page);
+      await titleItem(page, '参照文字列').tap();
+      const sheet = page.locator('#overlays .sheet:not(.parked)').last();
+      await sheet.locator('.sheet-title').filter({ hasText: /^参照文字列$/ }).waitFor();
+      assert.match(await sheet.textContent(), /512件の参照/);
+      await sheet.locator('.sheet-done').tap();
+      assert.equal(await page.locator('.ui-pseudocode').first().textContent(), before);
     });
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
       await pseudocode(page, '_apply_damage');
@@ -1084,7 +1126,7 @@ async function largeList() {
     const t = window.__big = { rows: all(150_000, 16), all, current: null };
     const app = { prefs: {}, symbols: { get funcs() { return t.rows; } } };
     t.sidebar = createFunctionSidebar({
-      app, text: (ja) => ja, labelOf: (item) => item.name, currentFunction: () => t.current, open: () => {}, isBusy: () => false,
+      app, text: (ja) => ja, labelOf: (item) => item.name, currentFunction: () => t.current, open: address => { t.opened = address; }, isBusy: () => false,
       mount: (root) => { root.id = 'big-list'; root.style.cssText = 'position:fixed;inset:0 auto 0 0;width:232px;height:900px;z-index:9999;display:flex;flex-direction:column'; document.body.append(root); },
       query: async (q) => t.rows.filter((row) => row.name.includes(q)),
     });
@@ -1120,6 +1162,49 @@ async function largeList() {
     assert.match(seen.foot, /190,000/);
     assert.equal(seen.after, seen.before);
   });
+  // REG-SIDEBAR-GROW: a large file first lists its 54 named functions and two
+  // seconds later all 10,461. At the top of the list nothing was held: the
+  // open function went from the first row to row 5,000, out of view.
+  await check('desktop: REG-SIDEBAR-GROW: the list grows around the function that is open, or the row the reader scrolled to', async () => {
+    const seen = await page.evaluate(async () => {
+      const t = window.__big; const root = document.querySelector('#big-list'); const body = root.querySelector('.ui-function-list-body');
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const every = (step) => t.all(Math.ceil(10_800 / step), 16 * step);
+      const show = async (rows) => {
+        t.rows = rows; t.sidebar.invalidate();
+        for (let i = 0; i < 400 && !root.querySelector('.ui-function-list-foot').textContent.startsWith(rows.length.toLocaleString() + ' '); i++) await pause(20);
+      };
+      const at = (address) => {
+        const row = root.querySelector(`[data-address="${address}"]`); const box = body.querySelector('.ui-virtual-list').getBoundingClientRect();
+        return row && row.getBoundingClientRect().bottom > box.top && row.getBoundingClientRect().top < box.bottom ? Math.round(row.getBoundingClientRect().top - box.top) : null;
+      };
+      t.sidebar.reset(); t.current = null;
+      const named = every(200);
+      t.current = named[20].addr; t.sidebar.setLanding(t.current);
+      await show(named);
+      const scroller = () => body.querySelector('.ui-virtual-list');
+      const out = { top: scroller().scrollTop, open: [at(t.current)] };
+      root.querySelector(`[data-address="${t.current}"]`).focus({ preventScroll: true });
+      for (const step of [20, 1]) { await show(every(step)); out.open.push(at(t.current)); }
+      out.focus = document.activeElement.dataset?.address === t.current.toString();
+      // Scrolled a little: the open function is still in view, and what the
+      // reader put at the top counts.
+      await show(every(20));
+      scroller().scrollTop += 137; await pause(60);
+      const box = scroller().getBoundingClientRect();
+      const first = [...root.querySelectorAll('.ui-function-list-row')].find((row) => row.getBoundingClientRect().bottom > box.top + 1).dataset.address;
+      out.openInView = at(t.current) != null;
+      out.first = [at(first)];
+      for (const step of [4, 1]) { await show(every(step)); out.first.push(at(first)); }
+      return out;
+    });
+    assert.equal(seen.top, 0);
+    assert.ok(seen.open[0] > 0);
+    assert.deepEqual(seen.open, [seen.open[0], seen.open[0], seen.open[0]], 'the open function stays where it is');
+    assert.equal(seen.focus, true, 'the focus stays on its function');
+    assert.equal(seen.openInView, true);
+    assert.deepEqual(seen.first, [seen.first[0], seen.first[0], seen.first[0]], 'the first row the reader sees stays');
+  });
   await check('desktop: REG-SIDEBAR-OBJC-NAMES: methods of one class can be told apart', async () => {
     const shown = await page.evaluate(async () => {
       const t = window.__big; const root = document.querySelector('#big-list'); const input = root.querySelector('input');
@@ -1141,6 +1226,68 @@ async function largeList() {
     const fits = await list.locator('.ui-fn-class, .ui-fn-selector').evaluateAll(nodes =>
       nodes.map(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
     assert.deepEqual(fits, [true, true, true, true]);
+    await list.locator('.ui-fn-selector').nth(1).evaluate(node => node.click());
+    assert.equal(await page.evaluate(() => window.__big.opened), 4100n, 'nested selector opens its own function');
+  });
+  await check('REG-SIDEBAR-WORK: moving the selection and refreshing measure only the needed rows', async () => {
+    const seen = await list.evaluate(async root => {
+      const t = window.__big, input = root.querySelector('input');
+      const refresh = async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await new Promise(requestAnimationFrame);
+      };
+      const marked = () => [...root.querySelectorAll('[aria-current="true"]')].map(row => row.dataset.address);
+      let reads = 0;
+      const rows = t.all(10_800, 16);
+      t.rows = rows.map(({ addr, name }) => ({ name, get addr() { reads++; return addr; } }));
+      input.value = '';
+      t.current = rows[9000].addr;
+      await refresh();
+      const scroller = root.querySelector('.ui-virtual-list');
+      const before = scroller.scrollTop;
+      let removals = 0, measurements = 0;
+      for (const row of root.querySelectorAll('.ui-function-list-row')) {
+        const remove = row.removeAttribute.bind(row);
+        row.removeAttribute = key => { if (key === 'aria-current') removals++; remove(key); };
+        const wrapper = row.parentElement, rect = wrapper.getBoundingClientRect.bind(wrapper);
+        wrapper.getBoundingClientRect = () => { measurements++; return rect(); };
+      }
+      reads = 0;
+      t.current = rows[9001].addr;
+      t.sidebar.markCurrent();
+      const result = { reads, removals, selected: marked(), expected: String(t.current), stayed: before === scroller.scrollTop };
+      // A refresh can clear the selection even when no markCurrent call preceded it.
+      t.current = null;
+      await refresh();
+      result.measurements = measurements;
+      result.cleared = marked();
+      result.anchored = before > 0 && Math.abs(scroller.scrollTop - before) <= 1;
+      // A missing address is not the next address (the anchor fallback).
+      const top = scroller.scrollTop;
+      t.current = rows[1].addr - 1n;
+      t.sidebar.markCurrent();
+      result.missing = scroller.scrollTop === top && !marked().length;
+      // Until the cleared input publishes, the displayed results are still ranked.
+      t.rows.reverse();
+      input.value = 'sub_';
+      await refresh();
+      input.value = '';
+      t.current = rows[10].addr;
+      t.sidebar.markCurrent();
+      result.ranked = marked();
+      result.rankedExpected = String(t.current);
+      t.current = null;
+      t.rows = [];
+      await refresh();
+      result.empty = !root.hasAttribute('data-current') && !root.querySelector('.ui-virtual-list');
+      return result;
+    });
+    assert.deepEqual(seen.selected, [seen.expected]);
+    assert.ok(seen.stayed && seen.anchored && seen.missing, JSON.stringify(seen));
+    assert.deepEqual(seen.ranked, [seen.rankedExpected]);
+    assert.ok(seen.reads <= 32 && seen.removals === 1 && seen.measurements <= 2, JSON.stringify(seen));
+    assert.deepEqual(seen.cleared, []);
+    assert.equal(seen.empty, true);
   });
   await close();
 }
@@ -1237,7 +1384,8 @@ async function inspector() {
       assert.equal(await page.locator('#addr-cur').textContent(), expected);
       await page.keyboard.press(';');
       const note = page.locator('#overlays .sheet-form:not(.parked)');
-      const target = (await note.locator('.hint').textContent()).split('\n')[0];
+      // #10285 added a separate status hint for pending saves.
+      const target = (await note.locator('.hint:not([role="status"])').textContent()).split('\n')[0];
       await note.locator('.sheet-done').click();
       await note.waitFor({ state: 'detached' });
       assert.equal(target, expected);
@@ -1291,7 +1439,7 @@ async function inspector() {
     const priority = tablet.page.locator('.nt-column[data-column="priority"]');
     await priority.click();
     await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
-    assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
+    assert.equal(await tablet.page.getByLabel('並び順', { exact: true }).evaluate((node) => node.value), 'priority');
   });
   await check('tablet: #10214: the inspector needs a proven instruction in the open function', () => lastFunctionInspector(tablet.page));
   await tablet.close();
@@ -1477,8 +1625,68 @@ async function reviewRegressions() {
   await close();
 }
 
+/* What the reading screens look like once laid out (REG-CODE-EVEN-LINES,
+   REG-EVIDENCE-LAYOUT, REG-WARNING-WALL, REG-OVERVIEW-WALL). */
+async function readingScreens() {
+  for (const [name, width, height] of [['phone', 390, 844], ['iPad', 820, 1180], ['desktop', 1440, 900]]) {
+    const { page, errors, close } = await open(width, height);
+    const fn = await address(page, '_apply_damage');
+    await check(`${name}: REG-CODE-EVEN-LINES: a line of pseudo-C that can be pressed is as high as the others`, async () => {
+      await pseudocode(page, '_apply_damage');
+      const heights = await page.locator('.ui-pseudocode-line:not(.prelude)').evaluateAll((lines) => lines.map((n) => {
+        const style = getComputedStyle(n);
+        return [n.getAttribute('role') === 'button', parseFloat(style.minHeight), n.getBoundingClientRect().height, n.textContent.slice(0, 30)];
+      }));
+      const [pressable, plain] = [heights.filter(h => h[0]), heights.filter(h => !h[0])];
+      assert.ok(pressable.length && plain.length, 'both kinds of line are on the screen');
+      const one = Math.min(...plain.map(h => h[2]).filter(Boolean));
+      assert.ok(pressable.every(h => h[1] >= 24), 'the target size stays');
+      assert.ok(Math.min(...pressable.map(h => h[2])) <= one + 2, JSON.stringify(heights.slice(0, 8)));
+    });
+    await check(`${name}: REG-EVIDENCE-LAYOUT: evidence stands inside the margins and fits the screen`, async () => {
+      await page.evaluate((addr) => {
+        const app = window.__app;
+        app.pinpointEvidence.record({ address:BigInt(addr), query:'HP', rank:1, score:37.849999999999994, binaryId:app.backend.binaryId ?? app.store.get('fileInfo').binaryId,
+          sliceIndex:app.store.get('sliceIndex'), epoch:app.backend.gen, reasons:[{ kind:'calls-match', text:'有力候補「sub_1000255BC」を呼んでいる', hop:null }] });
+      }, fn);
+      await go(page, `/function/${fn}/evidence`);
+      await page.locator('.ui-screen .ui-workspace-content .ui-card').first().waitFor();
+      const box = await page.evaluate(() => {
+        const host = document.querySelector('.ui-workspace-content'), rect = n => n.getBoundingClientRect();
+        const rows = [...host.querySelectorAll('.ui-list-row')].map(rect);
+        return { children:[...host.children].map(n => n.className), overflow:document.documentElement.scrollWidth - innerWidth,
+          left:Math.min(...[...host.querySelectorAll('.ui-list-row-title, .ui-card-title')].map(n => rect(n).left + parseFloat(getComputedStyle(n).paddingLeft))) - rect(host).left,
+          right:Math.max(...rows.map(r => r.right)), width:innerWidth, text:host.innerText };
+      });
+      assert.deepEqual(box.children, ['ui-stack']);
+      assert.ok(box.left >= 12, `text starts ${box.left}px from the edge`);
+      assert.ok(box.right <= box.width + 1 && box.overflow <= 1, JSON.stringify(box));
+      assert.doesNotMatch(box.text, /calls-match|段数不明|37\.849/);
+    });
+    await check(`${name}: REG-OVERVIEW-WALL: the overview fits, and no unnamed row repeats its address`, async () => {
+      await go(page, `/function/${fn}/overview`);
+      await page.locator('.ui-overview').waitFor();
+      const seen = await page.evaluate(() => ({ overflow:document.documentElement.scrollWidth - innerWidth,
+        repeated:[...document.querySelectorAll('.ui-related .is-unnamed .ui-list-row-subtitle')].filter(n => /^0x/i.test(n.textContent)).length }));
+      assert.ok(seen.overflow <= 1 && seen.repeated === 0, JSON.stringify(seen));
+    });
+    await check(`${name}: REG-WARNING-WALL: 193 skipped places take one line`, async () => {
+      await go(page, '/settings'); // the function screens keep the warning out of the way of the code
+      await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings:Array.from({ length:193 },
+        (_, i) => `Ignored Mach-O initializer offset at 0x${(0x1000 + i * 4).toString(16)} (raw 0x${i.toString(16)}): unmapped`) }));
+      await page.locator('.integrity-banner-body > summary').click();
+      const lines = await page.locator('.integrity-banner-detail > p').allInnerTexts();
+      assert.equal(lines.length, 2, lines.join('|').slice(0, 200));
+      assert.match(lines[1], /ほかに 192 件/);
+      await page.locator('.integrity-banner-close').click();
+    });
+    await check(`${name}: the reading screens raise no page errors`, async () => assert.deepEqual(errors, []));
+    await close();
+  }
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await reviewRegressions(); await findings(); await deviceOpen(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await reviewRegressions(); await findings(); await deviceOpen(); await readingScreens(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

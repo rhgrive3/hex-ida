@@ -335,6 +335,7 @@
     {
       "path": "tests/wo3-stage-c.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {

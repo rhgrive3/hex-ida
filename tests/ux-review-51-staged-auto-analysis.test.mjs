@@ -320,7 +320,8 @@ test('Review 5.1: cancelling via status bar cancel trigger aborts remaining stag
     assert.ok(executed.includes('strings'), 'should reach strings stage');
     assert.equal(app.dom.stAuto.hidden, false, 'status bar auto indicator must be visible');
     assert.equal(app.dom.stAutoCancel.hidden, false, 'cancel button must be visible while running');
-    assert.equal(app.dom.stAutoText.textContent, '文字列の参照を索引中…');
+    // REG-HUD-ONE-LINE: the line on screen is the short name of the step.
+    assert.equal(app.dom.stAutoText.textContent, '文字列を確認中');
 
     // Click the bottom status bar cancel button
     app.dom.stAutoCancel.click();
@@ -329,7 +330,7 @@ test('Review 5.1: cancelling via status bar cancel trigger aborts remaining stag
     assert.equal(observedAbortInStrings, true, 'AbortController signal must abort in-flight stage');
     assert.ok(!executed.includes('callgraph'), 'callgraph stage must NOT run after cancel');
     assert.equal(app.dom.stAutoCancel.hidden, true, 'cancel button hides after stopping');
-    assert.equal(app.dom.stAutoText.textContent, '自動解析を停止しました');
+    assert.equal(app.dom.stAutoText.textContent, '停止しました');
     assert.equal(app.v6.getAutoAnalysisState().staged.stages.names.status, AUTO_ANALYSIS_STATUS.DONE);
     assert.equal(app.v6.getAutoAnalysisState().staged.stages.callgraph.status, AUTO_ANALYSIS_STATUS.ABORTED);
     app.v6.dispose();
@@ -1365,6 +1366,31 @@ test('REG-10218: a completed delta must not mask a restored legacy graph on reop
   assert.equal(stagedAutoAnalysis.stages.callgraph.completed, true);
 });
 
+test('REG-INDEX-RETRY: keep a completed live string stage when the restored delta only had names', async t => {
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const saved = normalizeStagedAutoAnalysis({ version:2, stages:{ names:{ completed:true, recovered:1, total:4 } } });
+  app.lastDeltaRestore = { record:{ resume:{ stagedAutoAnalysis:saved } } };
+  let strings = 0, graphs = 0;
+  app.ensureStrings = async () => { strings++; return [{ text:'alpha' }]; };
+  app.ensureProgram = async () => {
+    if (++graphs === 1) throw new Error('graph unavailable');
+    return { __hexAutoWasm:true, callCount:3, refCount:0 };
+  };
+  app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+  const first = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  assert.equal((await first).stages.callgraph.status, 'error');
+  app.retryIndexing();
+  const done = await waitForIndexes(app.v6);
+  assert.equal(done.status, 'done');
+  assert.equal(graphs, 2);
+  assert.equal(strings, 1);
+  assert.equal(done.stages.strings.restoredFromCache, true);
+  assert.equal(done.stages.strings.count, 1);
+  assert.equal(saved.stages.strings.completed, false);
+});
+
 test('REG-10218: a summary without a program needs proof of an automatic scan', async t => {
   const app = createHarnessApp();
   t.after(() => app.v6.dispose());
@@ -1628,19 +1654,63 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(failed.status, 'done');
   assert.equal(failed.recoveredNamesSummary.named, 2);
   assert.equal((await rerun(async () => ({ ready: true }))).overviewFailed, false);
-  const stopped = Promise.withResolvers();
-  const stop = app._buildV6AutoProviders(1, 0);
-  stop.cachedStagedAnalysis = null;
-  stop.runAutoOverview = async ({ signal }) => {
-    const { staged } = app.v6.getAutoAnalysisState();
-    app.v6.cancelAutoAnalysis({ resetState: false });
-    setImmediate(() => stopped.resolve([signal.aborted, staged, app.v6.getAutoAnalysisState().staged]));
-    signal.throwIfAborted();
+  // onBinaryReady schedules an unref'ed idle timer. Keep Node alive until
+  // each overview callback runs, and fail if that callback never arrives.
+  async function waitForOverview(promise) {
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('auto-overview timeout')), 5000);
+      });
+      return await Promise.race([promise, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  for (const userStop of [false, true]) {
+    const stopped = Promise.withResolvers();
+    const stop = app._buildV6AutoProviders(1, 0);
+    stop.cachedStagedAnalysis = null;
+    stop.runAutoOverview = async ({ signal }) => {
+      const { staged } = app.v6.getAutoAnalysisState();
+      if (userStop) app.v6.cancelStagedAutoAnalysis();
+      else app.v6.cancelAutoAnalysis({ resetState: false });
+      setImmediate(() => stopped.resolve([signal.aborted, staged, app.v6.getAutoAnalysisState().staged]));
+      signal.throwIfAborted();
+    };
+    app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
+    const [aborted, before, after] = await waitForOverview(stopped.promise);
+    assert.equal(aborted, true);
+    assert.deepEqual([before.overviewFailed, after.overviewFailed], [false, false]);
+    assert.deepEqual([before.overviewRunning, after.overviewRunning], [true, false]);
+    if (userStop) assert.equal(after.status, 'aborted');
+  }
+
+  // A late result from a cancelled generation must not clear a newer report's running state.
+  const oldEntered = Promise.withResolvers(), oldFinish = Promise.withResolvers();
+  const oldJob = app._buildV6AutoProviders(1, 0);
+  oldJob.cachedStagedAnalysis = null;
+  oldJob.runAutoOverview = ({ signal }) => {
+    oldEntered.resolve(signal);
+    return oldFinish.promise;
   };
-  app.v6.onBinaryReady(app._currentDeltaFingerprint(), stop);
-  const [aborted, ...states] = await stopped.promise;
-  assert.equal(aborted, true);
-  assert.deepEqual(states.map(staged => staged.overviewFailed), [false, false]);
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), oldJob);
+  const oldSignal = await waitForOverview(oldEntered.promise);
+  const nextEntered = Promise.withResolvers(), nextFinish = Promise.withResolvers();
+  const nextJob = app._buildV6AutoProviders(1, 0);
+  nextJob.cachedStagedAnalysis = null;
+  nextJob.runAutoOverview = () => { nextEntered.resolve(); return nextFinish.promise; };
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), nextJob);
+  await waitForOverview(nextEntered.promise);
+  assert.equal(oldSignal.aborted, true);
+  oldFinish.resolve({ ready: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.v6.getAutoAnalysisState().staged.overviewRunning, true);
+  assert.equal(app.v6.getAutoAnalysisState().staged.overviewFailed, false);
+  const finishedNext = waitForIndexes(app.v6);
+  nextFinish.resolve({ ready: true });
+  assert.equal((await finishedNext).overviewRunning, false);
 
   // Sample sessions must keep overview manual (sampleOpen === true).
   app.sampleOpen = true;
@@ -1803,4 +1873,397 @@ test('REG-AUTO-FOREGROUND: name recovery and string windows yield to a selected 
   release();
   await selected;
   assert.equal(calls.length, 5);
+});
+
+test('REG-LIVE-ARTIFACT: a replaced partial graph and index invalidate live completions and retry the failed read', async t => {
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const cache = normalizeStagedAutoAnalysis({ version:2, stages:{
+    names:{completed:true}, strings:{completed:true, count:17},
+    callgraph:{completed:true, autoWasm:true, callCount:99}, goals:{completed:true, count:1},
+  }, goalCandidatesSummary:[{vaHex:'0x1000', name:'old', score:80}] });
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => cache;
+  app.stringIndex = Object.assign([], { __hexAutoWasm:true, complete:false, canContinue:true });
+  app.program = { __hexAutoWasm:true, callCount:4, completeness:{
+    complete:false, regionCount:1, expectedRegionCount:2, reasons:['text2:program-scan-failed'] } };
+  let attempts = 0;
+  app.ensureProgram = async options => {
+    assert.equal(options.autoWasm, true);
+    attempts++;
+    return app.program = { __hexAutoWasm:true, callCount:8, completeness:{complete:true} };
+  };
+  const providers = app._buildV6AutoProviders(1, 0);
+  const live = providers.cachedStagedAnalysis;
+  for (const stage of ['callgraph','strings','goals']) assert.equal(live.stages[stage].completed, false, stage);
+  assert.deepEqual(live.goalCandidatesSummary, []);
+  assert.equal((await providers.indexCallGraph()).callCount, 8);
+  assert.equal(attempts, 1);
+  assert.equal((await providers.indexCallGraph()).callCount, 8);
+  assert.equal(attempts, 1);
+  assert.equal(cache.stages.callgraph.callCount, 99);
+  app.stringIndex = Object.assign([], { __hexAutoWasm:false, complete:true });
+  const replaced = app._buildV6AutoProviders(1, 0).cachedStagedAnalysis;
+  assert.equal(replaced.stages.callgraph.completed, false, '8 calls cannot validate 99');
+  assert.equal(replaced.stages.strings.completed, false);
+  app.program.callCount = 99;
+  app.program.__hexEpoch = 1;
+  app.program.__hexArtifact = app.backend.binaryId + '|slice:0|arch:x86_64';
+  assert.equal(app._buildV6AutoProviders(1, 0).cachedStagedAnalysis.stages.callgraph.completed, false);
+  app.program.__hexArtifact = app.backend.binaryId + '|slice:0|arch:arm64';
+  const verified = app._buildV6AutoProviders(1, 0).cachedStagedAnalysis;
+  assert.equal(verified.stages.callgraph.completed, true);
+  assert.equal(verified.stages.goals.completed, false, 'the manual string index still invalidates goals');
+});
+
+test('REG-LIVE-ARTIFACT: the installed producer retries one failed region after publishing the other', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const [text] = app.store.get('regions');
+  app.store.set({regions:[text, {...text, id:'other', vmAddr:0x6000n}]});
+  app.symbols.functionStartsComplete = true;
+  app.recoverRangeAppleMetadata = async () => {};
+  let reads = 0;
+  app.backend.scanProgram = async regionId => {
+    if (regionId === 'other' && ++reads === 1) throw new Error('retry this read');
+    return {regionId, callCount:0, refCount:0};
+  };
+  installSharedAppArtifacts(app);
+  const run = () => app._buildV6AutoProviders(1, 0).indexCallGraph();
+  assert.equal((await run()).partial, true);
+  assert.equal(app.program.completeness.regionCount, 1);
+  assert.ok(app.program.completeness.reasons.includes('other:program-scan-failed'));
+  await run();
+  assert.equal(reads, 2);
+  assert.equal(app.program.completeness.regionCount, 2);
+});
+
+test('REG-GOAL-INPUTS / REG-STAGE-SOURCE: a patch version change invalidates live stages and both producer shortcuts', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let graphs = 0, strings = 0;
+  app.patches.version = 0;
+  app.backend.scanProgram = async regionId => { graphs++; return {regionId, callCount:0, refCount:0}; };
+  app.backend.strings = async ({maxBytes}) => ({
+    complete:true, scannedBytes:maxBytes, results:[{addr:0x1000n, text:'read-' + ++strings}],
+  });
+  installSharedAppArtifacts(app);
+  const providers = () => app._buildV6AutoProviders(1,0);
+  const live = providers();
+  assert.equal((await live.indexStrings()).partial, false);
+  assert.equal((await live.indexCallGraph()).partial, false);
+  const cache = normalizeStagedAutoAnalysis({version:2, stages:{
+    names:{completed:true}, strings:{completed:true, count:1},
+    callgraph:{completed:true, autoWasm:true, callCount:0, refCount:0}, goals:{completed:true, count:1},
+  }, goalCandidatesSummary:[{vaHex:'0x1000',name:'old',score:90}]});
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => cache;
+  assert.deepEqual([strings,graphs], [1,1]);
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, true);
+  app.patches.version++;
+  const next = providers().cachedStagedAnalysis;
+  for (const stage of ['strings','callgraph','goals']) assert.equal(next.stages[stage].completed, false, stage);
+  assert.deepEqual(next.goalCandidatesSummary, []);
+  await live.indexCallGraph();
+  await live.indexStrings();
+  assert.deepEqual([strings,graphs], [2,2]);
+  assert.equal(app.stringIndex[0].text, 'read-2');
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, false);
+  assert.deepEqual(providers().cachedStagedAnalysis.goalCandidatesSummary, []);
+  app.getBeginnerAutoGuide = () => ({starterFunctions:[{vaHex:'0x1000',name:'new',score:90}]});
+  const ranked = await live.rankGoalCandidates();
+  cache.goalCandidatesSummary = ranked.candidates;
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed, true);
+  await live.indexCallGraph();
+  await live.indexStrings();
+  assert.deepEqual([strings,graphs], [2,2]);
+});
+
+test('REG-SOURCE-LEAF: producer and stage checks share a tracker without app properties', async () => {
+  const shared = await import('../js/analysis/shared-app-artifacts.js');
+  const program = await import('../js/program.js');
+  const app = {patches:{version:0}};
+  assert.equal(shared.artifactSourceGeneration(app), 1);
+  assert.equal(Object.hasOwn(app,'artifactSourceGeneration'), false);
+  assert.equal(shared.artifactSourceGeneration,program.artifactSourceGeneration);
+  app.patches.version++;
+  assert.equal(program.artifactSourceGeneration(app),2);
+});
+
+for (const preload of [false,true]) test('REG-SEALED-SOURCE: patch after sealed ' + (preload ? 'preload' : 'scan'), async t => {
+  const {installSharedAppArtifacts} = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let graphs = 0, strings = 0;
+  app.patches.version = 0;
+  app.backend.scanProgram = async regionId => { graphs++; return {regionId,callCount:0,refCount:0}; };
+  app.backend.strings = async ({maxBytes}) => ({
+    complete:true, scannedBytes:maxBytes, results:[{addr:0x1000n,text:'read-' + ++strings}],
+  });
+  Object.assign(app,{programBusy:null,programBusyEpoch:-1,stringsBusy:null,stringsBusyEpoch:-1,programKey:null,
+    programScan:null,program:preload ? {__hexAutoWasm:true,callCount:0,refCount:0} : null,
+    stringIndex:preload ? Object.assign([{text:'preloaded'}],{__hexAutoWasm:true}) : null});
+  installSharedAppArtifacts(app);
+  Object.seal(app);
+  const providers = () => app._buildV6AutoProviders(1,0);
+  const live = providers();
+  await live.indexStrings();
+  await live.indexCallGraph();
+  const count = preload ? 0 : 1;
+  assert.deepEqual([strings,graphs],[count,count]);
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => normalizeStagedAutoAnalysis({version:2,stages:{
+    names:{completed:true}, strings:{completed:true,count:1},
+    callgraph:{completed:true,autoWasm:true,callCount:0,refCount:0},goals:{completed:true,count:1},
+  },goalCandidatesSummary:[{vaHex:'0x1000',name:'old',score:90}]});
+  assert.equal(providers().cachedStagedAnalysis.stages.goals.completed,true);
+  app.patches.version++;
+  const next = providers().cachedStagedAnalysis;
+  for (const stage of ['strings','callgraph','goals']) assert.equal(next.stages[stage].completed,false,stage);
+  await live.indexCallGraph();
+  await live.indexStrings();
+  assert.deepEqual([strings,graphs],[count+1,count+1]);
+});
+
+async function patchStageFixture(t) {
+  const {PatchSet} = await import('../js/patch.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.patches = new PatchSet();
+  app.stringIndex = Object.assign([{text:'old'}],{__hexAutoWasm:true});
+  app.program = {__hexAutoWasm:true,callCount:0,refCount:0};
+  const cache = normalizeStagedAutoAnalysis({version:2,stages:{
+    names:{completed:true}, strings:{completed:true,count:1},callgraph:{completed:true,autoWasm:true,callCount:0,refCount:0},
+    goals:{completed:true,count:1}},goalCandidatesSummary:[{vaHex:'0x1000',name:'old',score:90}]});
+  cache.analysisIdentity = 'test-version';
+  app.v6Workbench.exportStagedAutoAnalysisCache = () => cache;
+  return {app,cache};
+}
+
+test('REG-PATCH-PRELOAD: a real patch before the first stage lookup invalidates preloaded indexes', async t => {
+  const {app} = await patchStageFixture(t);
+  const reads = [];
+  app.ensureStrings = async () => { reads.push('strings'); return [{text:'fresh'}]; };
+  app.ensureProgram = async () => { reads.push('graph'); return {__hexAutoWasm:true,callCount:0,refCount:0}; };
+  Object.freeze(app);
+  app.patches.add(4n,[0],[1]);
+  const live = app._buildV6AutoProviders(1,0);
+  await live.indexStrings();
+  await live.indexCallGraph();
+  assert.deepEqual(reads,['strings','graph']);
+  for (const stage of ['strings','callgraph','goals']) assert.equal(live.cachedStagedAnalysis.stages[stage].completed,false,stage);
+  assert.deepEqual(live.cachedStagedAnalysis.goalCandidatesSummary,[]);
+});
+
+test('REG-PATCH-RESTORE: empty patches preserve verified stages, changed bytes invalidate the checkpoint', async t => {
+  for (const changed of [false,true]) {
+    const {app,cache} = await patchStageFixture(t);
+    app._deltaReadyEpoch = -1;
+    app._analysisRestore = {epoch:1,sliceIndex:0,restored:true};
+    app.analysisResume = {analysisIdentity:cache.analysisIdentity};
+    const patches = changed ? [{offset:4n,before:[0],after:[1]}] : [];
+    app.deltaSession = {load:async () => ({delta:{patches},resume:{stagedAutoAnalysis:cache}})};
+    const restored = await app.restoreDeltaSession(1,0);
+    assert.ok(restored);
+    assert.equal(app.patches.size,Number(changed));
+    const live = app._buildV6AutoProviders(1,0).cachedStagedAnalysis;
+    for (const stage of ['strings','callgraph','goals']) {
+      assert.equal(live.stages[stage].completed,!changed,stage);
+      assert.equal(restored.record.resume.stagedAutoAnalysis.stages[stage].completed,!changed,stage);
+    }
+  }
+});
+
+test('REG-RESTORE-ALIASES: real restored graphs survive identical aliases and matching patch bytes only', async t => {
+  const {applyAppAnalysisState,captureAppAnalysisState} = await import('../js/cache/analysis-resume.js');
+  const {ProgramIndex,artifactSourceGeneration} = await import('../js/program.js');
+  for (const mode of ['empty','matching','changed-byte','changed-name']) {
+    const {app,cache} = await patchStageFixture(t);
+    const patched = mode === 'matching' || mode === 'changed-byte';
+    if (patched) app.patches.add(4n,[0],[1]);
+    if (mode === 'matching') app.notes.setName(4096n,'original',{save:false});
+    app.symbols.functionStartsComplete = true;
+    app.symbols.functionDiscovery = {complete:true};
+    app.programScan = {__hexAutoWasm:true,regions:app.store.get('regions'),callCount:0,refCount:0,
+      completeness:{complete:true,reasons:[]}};
+    app.program = new ProgramIndex(app.programScan,app.symbols,app.codeRegion());
+    for (const index of [app.program,app.stringIndex]) {
+      Object.defineProperty(index,'__hexSourceGeneration',{value:artifactSourceGeneration(app),configurable:true});
+    }
+    const checkpoint = structuredClone(captureAppAnalysisState(app,['symbols','strings','programScan']));
+    app.patches.clear();
+    assert.equal(applyAppAnalysisState(app,checkpoint),true);
+    assert.ok(app.program instanceof ProgramIndex);
+    assert.equal(app.program.gen,app.symbols.gen);
+    assert.equal(app.program.completeness.complete,true);
+    const graph = app.program;
+    app._deltaReadyEpoch = -1;
+    app._analysisRestore = {epoch:1,sliceIndex:0,restored:true};
+    app.analysisResume = {analysisIdentity:cache.analysisIdentity};
+    const patches = patched ? [{offset:4n,before:[0],after:[mode === 'matching' ? 1 : 2]}] : [];
+    const names = mode === 'changed-name' ? {'4096':'different'} : Object.fromEntries(app.notes.names);
+    app.deltaSession = {load:async () => ({delta:{patches,names},resume:{stagedAutoAnalysis:cache}})};
+    const restored = await app.restoreDeltaSession(1,0);
+    assert.ok(restored);
+    assert.equal(app.program,graph);
+    assert.equal(app.symbols.gen === graph.gen,mode !== 'changed-name',mode);
+    const live = app._buildV6AutoProviders(1,0).cachedStagedAnalysis;
+    const same = mode === 'matching' || mode === 'empty';
+    for (const summary of [live,restored.record.resume.stagedAutoAnalysis]) {
+      assert.equal(summary.stages.strings.completed,mode !== 'changed-byte',mode);
+      assert.equal(summary.stages.callgraph.completed,same,mode);
+      assert.equal(summary.stages.goals.completed,same,mode);
+    }
+  }
+});
+
+for (const kind of ['strings', 'callgraph']) test('REG-STAGE-PARTIAL-RETRY: a transient short ' + kind + ' response is retried on the next analysis', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let reads = 0;
+  app.backend.strings = async ({maxBytes}) => ++reads === 1
+    ? { results:[], status:'partial', scannedBytes:32, reasons:['short-source'] }
+    : { results:[], complete:true, scannedBytes:maxBytes };
+  app.backend.scanProgram = async regionId => ++reads === 1
+    ? {regionId, callCount:0, refCount:0, truncated:true, reasons:['short-source']}
+    : {regionId, callCount:0, refCount:0};
+  installSharedAppArtifacts(app);
+  const run = () => {
+    const providers = app._buildV6AutoProviders(1, 0);
+    return kind === 'strings' ? providers.indexStrings() : providers.indexCallGraph();
+  };
+  assert.equal((await run()).partial, true);
+  assert.equal(reads, 1);
+  if (kind === 'strings') assert.ok(app.stringIndex.reasons.includes('short-source'));
+  else assert.ok(app.program.completeness.reasons.some(reason => reason.endsWith(':short-source')));
+  const retried = await run();
+  assert.equal(reads, 2);
+  assert.equal(retried.partial, false);
+  assert.equal((await run()).partial, false);
+  assert.equal(reads, 2, 'reuse the successful replacement');
+});
+
+test('REG-STAGE-PARTIAL-RETRY: local retention and edge limits remain reusable', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let graphs = 0, strings = 0;
+  app.backend.scanProgram = async regionId => {
+    graphs++;
+    return {regionId, callCount:0, refCount:0, truncated:true, callsCapped:true};
+  };
+  app.backend.strings = async () => { strings++; throw new Error('unexpected rescan'); };
+  installSharedAppArtifacts(app);
+  app.stringIndex = Object.assign([], {__hexAutoWasm:true, complete:false, canContinue:false,
+    truncated:true, truncationReason:'heap-budget'});
+  for (let i = 0; i < 2; i++) {
+    const providers = app._buildV6AutoProviders(1, 0);
+    assert.equal((await providers.indexCallGraph()).partial,true);
+    assert.equal((await providers.indexStrings()).partial,true);
+  }
+  assert.equal(graphs,1);
+  assert.equal(strings,0);
+});
+
+// REG-GRAPH-RETRY-LIMITS: eight ARM64 sections just over 64 MiB exhaust
+// kind statistics. A failed second section must still be read next time,
+// including when the first section exhausted its own call-edge allowance.
+for (const [limit, fault] of [
+  ['kind-stat-budget', null],
+  ['call-edge-memory-budget', 'failed'],
+  ['call-edge-memory-budget', null],
+  [null, 'failed'],
+  ['reference-memory-budget', 'cancelled'],
+  ['program-index-memory-budget', 'short-source'],
+]) {
+  test(`REG-GRAPH-RETRY-LIMITS: ${limit ?? 'uncapped'} with ${fault ?? 'no read failure'}`, async t => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    const [text] = app.store.get('regions');
+    const size = 8n * 1024n * 1024n + 4n;
+    const regions = Array.from({length:8}, (_, i) => ({
+      ...text, id:'text' + i, size, vmAddr:text.vmAddr + BigInt(i) * size,
+    }));
+    app.store.set({ regions, currentRegion:regions[0] });
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    const reads = [];
+    app.backend.scanProgram = async regionId => {
+      reads.push(regionId);
+      if (reads.length === 2 && fault === 'failed') throw new Error('one-shot worker failure');
+      if (reads.length === 2 && fault === 'cancelled') return { cancelled:true };
+      const reasons = regionId === 'text0' && limit ? [limit] : [];
+      if (reads.length === 1 && fault === 'short-source') reasons.push(fault);
+      return {
+        regionId, callCount:0, refCount:0, complete:!reasons.length, truncated:!!reasons.length,
+        callsCapped:reasons.includes('call-edge-memory-budget'),
+        refsCapped:reasons.includes('reference-memory-budget'),
+        budgetCapped:reasons.includes('program-index-memory-budget'),
+        completeness:{ complete:!reasons.length, reasons },
+      };
+    };
+    installSharedAppArtifacts(app);
+    const run = () => app._buildV6AutoProviders(1, 0).indexCallGraph();
+    const ids = regions.map(r => r.id);
+    assert.equal((await run()).partial, true);
+    assert.deepEqual(reads, ids);
+    const first = app.program;
+    assert.equal(first.completeness.regionCount, fault === 'failed' || fault === 'cancelled' ? 7 : 8);
+    if (limit) assert.ok(first.completeness.reasons.includes('text0:' + limit));
+    if (fault) assert.ok(first.completeness.reasons.includes(fault === 'short-source'
+      ? 'text0:short-source' : 'text1:program-scan-' + fault));
+    assert.equal((await run()).partial, !!limit);
+    const expected = fault ? [...ids, ...ids] : ids;
+    assert.deepEqual(reads, expected);
+    assert.equal(first === app.program, !fault);
+    assert.equal(app.program.completeness.regionCount, 8);
+    assert.deepEqual(app.program.completeness.reasons, limit ? ['text0:' + limit] : []);
+    const recovered = app.program;
+    assert.equal((await run()).partial, !!limit);
+    assert.equal(await app.ensureProgram({autoWasm:true}), recovered);
+    assert.deepEqual(reads, expected, 'both caches retain the graph after recovery');
+  });
+}
+
+test('REG-GRAPH-RETRY-LIMITS: confirming starts invalidates stale discovery even with a kind budget', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = false;
+  app.symbols.functionDiscovery = { complete:false };
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  let scans = 0;
+  app.backend.scanProgram = async regionId => {
+    scans++;
+    return { regionId, truncated:true, truncationReason:'kind-stat-budget' };
+  };
+  installSharedAppArtifacts(app);
+  const run = () => app._buildV6AutoProviders(1, 0).indexCallGraph();
+  assert.equal((await run()).partial, true);
+  assert.ok(app.program.completeness.reasons.includes('function-discovery-incomplete'));
+  const gen = app.symbols.gen;
+  app.symbols.functionStartsComplete = true;
+  app.symbols.functionDiscovery = { complete:true };
+  assert.equal(app.symbols.gen, gen);
+  assert.equal((await run()).partial, true);
+  assert.deepEqual(app.program.completeness.reasons, ['text:kind-stat-budget']);
+  const refreshed = app.program;
+  assert.equal((await run()).partial, true);
+  assert.equal(app.program, refreshed);
+  assert.equal(scans, 2);
 });

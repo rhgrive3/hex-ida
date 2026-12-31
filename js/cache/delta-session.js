@@ -8,6 +8,7 @@
  * Never persists raw binary bytes or derived analysis caches.
  */
 
+import { folderName, folderFields } from '../project/limits.js';
 import { idbRequest, txDone } from './analysis-cache.js';
 import {
   MAX_COMMENT_LENGTH, MAX_NAME_LENGTH, MAX_TYPE_LENGTH, ProjectFormatError, validatePatchEntries,
@@ -18,6 +19,7 @@ export const DELTA_SESSION_FORMAT = 'hex-delta-session';
 export const DELTA_SESSION_VERSION = 2;
 export const SUPPORTED_DELTA_VERSIONS = new Set([1, 2]);
 export const MAX_BOOKMARKS = 500;
+export const MAX_BOOKMARK_NOTE_UNITS = 500;
 export const MAX_RECENT_DELTAS = 25;
 export const MAX_DELTA_ENTRY_BYTES = 512 * 1024;      // 512 KiB per-binary
 export const MAX_DELTA_TOTAL_BYTES = 2 * 1024 * 1024; // 2 MiB total localStorage budget
@@ -198,6 +200,16 @@ function normalizeStringMap(input, { addressKeys = false, maxValueLen }) {
   return out;
 }
 
+// REG-BOOKMARK-NOTE-LIMIT: never split a surrogate pair or silently drop
+// part of a note; reject before mutating the existing bookmark or storage.
+function bookmarkNoteValue(raw) {
+  const note = String(raw ?? '').trim();
+  if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
+    throw new DeltaValidationError('DELTA_ANNOTATION_TOO_LONG', `Bookmark note exceeds ${MAX_BOOKMARK_NOTE_UNITS} UTF-16 units`);
+  }
+  return note;
+}
+
 function normalizeBookmarkForStorage(entry) {
   if (!entry || typeof entry !== 'object') return null;
   const addrStr = toAddressDecimalString(entry.addr ?? entry.address);
@@ -205,10 +217,10 @@ function normalizeBookmarkForStorage(entry) {
   const name = entry.name != null && String(entry.name).trim()
     ? String(entry.name).trim().slice(0, 120)
     : null;
-  const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
+  const note = bookmarkNoteValue(entry.note);
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
   const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
-  return { addr: addrStr, name, note, tag, createdAt };
+  return { addr: addrStr, name, note, tag, createdAt, ...folderFields(entry.folder) };
 }
 
 function hydrateBookmark(entry) {
@@ -218,10 +230,10 @@ function hydrateBookmark(entry) {
   const name = entry.name != null && String(entry.name).trim()
     ? String(entry.name).trim().slice(0, 120)
     : null;
-  const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
+  const note = bookmarkNoteValue(entry.note);
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
   const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
-  return { addr, name, note, tag, createdAt };
+  return { addr, name, note, tag, createdAt, ...folderFields(entry.folder) };
 }
 
 function normalizePatchForStorage(entry) {
@@ -447,6 +459,14 @@ export function normalizeStagedAutoAnalysis(raw) {
     recoveredNamesSummary,
     goalCandidatesSummary,
   };
+}
+
+function isSupportedStoredDelta(raw) {
+  return !!raw && raw.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(raw.version);
+}
+
+function isSupportedLocalDelta(raw) {
+  return isSupportedStoredDelta(raw) && !hasForbiddenJsonKeys(raw);
 }
 
 function normalizeDeltaForStorage(input) {
@@ -817,6 +837,7 @@ export class BookmarkStore {
       this._notify({ type: 'remove', addr: big, item: prev ? { ...prev } : null });
       return false;
     }
+    const note = bookmarkNoteValue(meta?.note);
     if (this.items.size >= this._maxEntries) {
       const oldestKey = this.items.keys().next().value;
       if (oldestKey !== undefined) this.items.delete(oldestKey);
@@ -826,7 +847,8 @@ export class BookmarkStore {
       name: meta?.name != null && String(meta.name).trim()
         ? String(meta.name).trim().slice(0, 120)
         : null,
-      note: meta?.note != null ? String(meta.note).slice(0, 500).trim() : '',
+      note,
+      ...folderFields(meta?.folder),
       tag: meta?.tag != null ? String(meta.tag).slice(0, 40).trim() : '',
       createdAt: (meta?.createdAt != null && meta.createdAt !== '' && Number.isFinite(Number(meta.createdAt))) ? Number(meta.createdAt) : Date.now(),
     };
@@ -835,10 +857,55 @@ export class BookmarkStore {
     return true;
   }
 
+  moveToFolder(addr, raw) {
+    const item = this.items.get(toAddressDecimalString(addr));
+    const folder = folderName(raw);
+    if (!item || folder === null) return false;
+    if ((item.folder || '') === folder) return true;
+    if (folder) item.folder = folder;
+    else delete item.folder;
+    this._notify({ type: 'update', addr: item.addr, item: { ...item } });
+    return true;
+  }
+
+  /** Moves several bookmarks at once. Returns how many are in the folder now. */
+  moveAllToFolder(addrs, raw) {
+    const folder = folderName(raw);
+    if (folder === null) return 0;
+    const members = addrs.map(addr => this.items.get(toAddressDecimalString(addr))).filter(Boolean);
+    const moved = members.filter(item => (item.folder || '') !== folder);
+    for (const item of moved) {
+      if (folder) item.folder = folder;
+      else delete item.folder;
+    }
+    // One autosave and one redraw, as for renameFolder.
+    if (moved.length) this._notify({ type: 'folders', addrs: moved.map(item => item.addr) });
+    return members.length;
+  }
+
+  renameFolder(from, to) {
+    const source = folderName(from), dest = folderName(to);
+    if (!source || dest === null || source === dest) return 0;
+    const members = [];
+    for (const item of this.items.values()) {
+      if (dest && item.folder === dest) return 0;
+      if (item.folder === source) members.push(item);
+    }
+    if (!members.length) return 0;
+    for (const item of members) {
+      if (dest) item.folder = dest;
+      else delete item.folder;
+    }
+    // One autosave/invalidation for the entire folder, even at the 500-mark cap.
+    this._notify({ type: 'folders', addrs: members.map(item => item.addr) });
+    return members.length;
+  }
+
   setNote(addr, { note, tag, name } = {}) {
     const big = toBigIntAddress(addr);
     if (big == null) return null;
     const k = big.toString();
+    const nextNote = note === undefined ? undefined : bookmarkNoteValue(note);
     let item = this.items.get(k);
     if (!item) {
       if (this.items.size >= this._maxEntries) {
@@ -854,7 +921,7 @@ export class BookmarkStore {
       };
       this.items.set(k, item);
     }
-    if (note !== undefined) item.note = note != null ? String(note).slice(0, 500).trim() : '';
+    if (nextNote !== undefined) item.note = nextNote;
     if (tag !== undefined) item.tag = tag != null ? String(tag).slice(0, 40).trim() : '';
     if (name !== undefined) {
       item.name = name != null && String(name).trim() ? String(name).trim().slice(0, 120) : null;
@@ -882,19 +949,21 @@ export class BookmarkStore {
     return had;
   }
 
+  validateRestore(items) {
+    return Array.isArray(items) ? items.slice(-this._maxEntries).map(hydrateBookmark) : [];
+  }
+
   restore(items, { silent = false } = {}) {
+    const entries = this.validateRestore(items);
     this.items.clear();
-    if (Array.isArray(items)) {
-      for (const raw of items.slice(-this._maxEntries)) {
-        const hydrated = hydrateBookmark(raw);
-        if (!hydrated) continue;
-        const k = hydrated.addr.toString();
-        if (this.items.size >= this._maxEntries && !this.items.has(k)) {
-          const oldestKey = this.items.keys().next().value;
-          if (oldestKey !== undefined) this.items.delete(oldestKey);
-        }
-        this.items.set(k, hydrated);
+    for (const hydrated of entries) {
+      if (!hydrated) continue;
+      const k = hydrated.addr.toString();
+      if (this.items.size >= this._maxEntries && !this.items.has(k)) {
+        const oldestKey = this.items.keys().next().value;
+        if (oldestKey !== undefined) this.items.delete(oldestKey);
       }
+      this.items.set(k, hydrated);
     }
     if (!silent) this._notify({ type: 'restore', count: this.items.size });
     return this.items.size;
@@ -930,6 +999,7 @@ export class DeltaSessionStore {
     this._rejectedLs = new Set();
     /** @type {Map<string, ReturnType<typeof normalizeDeltaForStorage>>} */
     this._pendingUnsaved = new Map();
+    this._pendingFallbackErrors = new Map();
     this.lastError = null;
     this.storageFailureCount = 0;
     this.lastStorageFailure = null;
@@ -943,6 +1013,14 @@ export class DeltaSessionStore {
   getPendingUnsaved(deltaKey) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
     return this._pendingUnsaved.get(deltaKey.trim()) ?? null;
+  }
+
+  get hasPendingFallbackErrors() { return this._pendingFallbackErrors.size > 0; }
+
+  getPendingFallbackError(deltaKey) {
+    if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
+    const key = deltaKey.trim();
+    return this._pendingUnsaved.has(key) ? this._pendingFallbackErrors.get(key) ?? null : null;
   }
 
   isSaveBlocked(deltaKey) {
@@ -1183,9 +1261,38 @@ export class DeltaSessionStore {
     const tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
     const sessions = tx.objectStore(SESSIONS_STORE);
     const recents = tx.objectStore(RECENTS_STORE);
-    sessions.put({ deltaKey, ...storageRecord });
-    recents.put(recentEntry);
-    await txDone(tx);
+    const done = txDone(tx);
+    const prunedKeys = [];
+    // REG-RECENTS-KEEP-SAVED (tests/delta-session.mjs): selecting victims
+    // after commit lets two tabs remove each other's just-saved notes. Use a
+    // single IDB transaction for the new row, the index and its evictions.
+    try {
+      sessions.put({ deltaKey, ...storageRecord });
+      recents.put(recentEntry);
+      const req = recents.getAll();
+      req.onsuccess = () => {
+        const rows = req.result;
+        if (rows.length <= this.maxRecents) return;
+        // A clock rollback or equal timestamps do not make this save a victim.
+        const others = rows.filter(row => row.deltaKey !== deltaKey).sort(
+          (a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0),
+        );
+        for (const row of others.slice(this.maxRecents - 1)) {
+          if (!row?.deltaKey) continue;
+          if (!this.isSaveBlocked(row.deltaKey)) sessions.delete(row.deltaKey);
+          recents.delete(row.deltaKey);
+          prunedKeys.push(row.deltaKey);
+        }
+      };
+    } catch (error) {
+      // Only synchronous request setup can leave earlier puts pending.
+      // An asynchronous abort is already terminal (REG-RECENTS-ABORT, #10282).
+      try { tx.abort(); }
+      catch (abortError) { this._noteStorageFailure('IDB_ABORT_FAILED'); }
+      await Promise.allSettled([done]);
+      throw error;
+    }
+    await done;
 
     const dropLocalStorageKeys = (keys) => {
       if (!this.localStorage || !keys.length) return;
@@ -1201,38 +1308,49 @@ export class DeltaSessionStore {
         }
       } catch { this._noteStorageFailure('LOCAL_CLEANUP_FAILED'); }
     };
-    dropLocalStorageKeys([deltaKey]);
-
-    // Enforce maxRecents cap (25) by pruning oldest entries.
-    try {
-      const readTx = db.transaction([RECENTS_STORE], 'readonly');
-      const readDone = txDone(readTx);
-      const allRecents = await idbRequest(readTx.objectStore(RECENTS_STORE).getAll());
-      await readDone;
-      if (Array.isArray(allRecents) && allRecents.length > this.maxRecents) {
-        const sorted = allRecents.slice().sort(
-          (a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0),
-        );
-        const victims = sorted.slice(this.maxRecents);
-        const prunedKeys = [];
-        const pruneTx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
-        const sStore = pruneTx.objectStore(SESSIONS_STORE);
-        const rStore = pruneTx.objectStore(RECENTS_STORE);
-        for (const v of victims) {
-          if (v?.deltaKey) {
-            // Bound the recent list without discarding a rejected session.
-            if (!this.isSaveBlocked(v.deltaKey)) sStore.delete(v.deltaKey);
-            rStore.delete(v.deltaKey);
-            prunedKeys.push(v.deltaKey);
-          }
-        }
-        await txDone(pruneTx);
-        dropLocalStorageKeys(prunedKeys);
-      }
-    } catch { this._noteStorageFailure('IDB_PRUNE_FAILED'); }
+    dropLocalStorageKeys([deltaKey, ...prunedKeys]);
 
     this.lastError = null;
     return true;
+  }
+
+  // An IDB write failure is not permission to overwrite an unrelated,
+  // newer fallback copy, or to report a local write that normal load() hides.
+  async _fallbackCopy(db, key) {
+    const tx = db.transaction([SESSIONS_STORE], 'readonly');
+    const done = txDone(tx);
+    const [raw] = await Promise.all([idbRequest(tx.objectStore(SESSIONS_STORE).get(key)), done]);
+    if (!raw) return null;
+    if (!isSupportedStoredDelta(raw)) {
+      throw new DeltaValidationError('DELTA_FALLBACK_UNVERIFIED', 'The existing saved session could not be confirmed.');
+    }
+    return hydrateDeltaRecord(raw);
+  }
+
+  _fallbackLocalCopy(key) {
+    if (!this.localStorage) return null;
+    const text = this.localStorage.getItem(this._lsKey(key));
+    if (!text) return null;
+    const raw = JSON.parse(text);
+    if (!isSupportedLocalDelta(raw)) {
+      throw new DeltaValidationError('DELTA_FALLBACK_UNVERIFIED', 'The existing local session could not be confirmed.');
+    }
+    return hydrateDeltaRecord(raw);
+  }
+
+  _fallbackSameContent(a, b) {
+    if (!a || !b) return false;
+    // Compare the actual ordinary read representation on both sides.
+    const wanted = hydrateDeltaRecord(b);
+    const equal = (x, y) => {
+      if (x === y) return true;
+      if (!x || !y || typeof x !== 'object' || typeof y !== 'object'
+          || Array.isArray(x) !== Array.isArray(y)) return false;
+      const keys = Object.keys(x);
+      return keys.length === Object.keys(y).length
+        && keys.every(key => Object.hasOwn(y, key) && equal(x[key], y[key]));
+    };
+    return equal(a.fingerprint, wanted.fingerprint) && equal(a.delta, wanted.delta) && equal(a.resume, wanted.resume);
   }
 
   async save(deltaKey, payload) {
@@ -1288,16 +1406,65 @@ export class DeltaSessionStore {
       if (db) {
         try {
           const ok = await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
-          if (ok) this._pendingUnsaved.delete(cleanKey);
+          if (ok) {
+            this._pendingUnsaved.delete(cleanKey);
+            this._pendingFallbackErrors.delete(cleanKey);
+          }
           return ok;
         } catch {
           this._noteStorageFailure('IDB_WRITE_FAILED');
           // Fall back to localStorage if IDB transaction fails.
         }
       }
+      const fallbackFailed = (code, message) => {
+        this.lastError = { code, message };
+        this._pendingUnsaved.set(cleanKey, storageRecord);
+        this._pendingFallbackErrors.set(cleanKey, this.lastError);
+        return false;
+      };
+      // Only do the additional reads on the fallback of a failed IDB write;
+      // successful IDB and IDB-unavailable local-only saves keep their path.
+      if (db) {
+        try {
+          const primary = await this._fallbackCopy(db, cleanKey);
+          const local = this._fallbackLocalCopy(cleanKey);
+          const preferred = local && (!primary || local.updatedAt > primary.updatedAt) ? local : primary;
+          if (preferred && preferred.updatedAt >= storageRecord.updatedAt
+              && this._fallbackSameContent(preferred, storageRecord)) {
+            this._pendingUnsaved.delete(cleanKey);
+            this._pendingFallbackErrors.delete(cleanKey);
+            this.lastError = null;
+            return true;
+          }
+          // load() prefers IDB on equal timestamps; localStorage does not
+          // have that tie-break against its own replacement. Keep existing
+          // same-timestamp local editing behavior, checking actual readback.
+          if ((primary && primary.updatedAt >= storageRecord.updatedAt)
+              || (local && local.updatedAt > storageRecord.updatedAt)) {
+            return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'A different saved session takes precedence over the proposed fallback.');
+          }
+        } catch {
+          return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'Existing saved copies could not be checked safely.');
+        }
+      }
       const ok = this._saveLocalStorage(cleanKey, storageRecord, json, bytes, recentEntry);
+      if (ok && db) {
+        // A different tab may have committed since the first read. Verify
+        // the normal read precedence before claiming this fallback is saved.
+        try {
+          const primary = await this._fallbackCopy(db, cleanKey);
+          const local = this._fallbackLocalCopy(cleanKey);
+          const preferred = local && (!primary || local.updatedAt > primary.updatedAt) ? local : primary;
+          if (!this._fallbackSameContent(preferred, storageRecord)) {
+            return fallbackFailed('DELTA_FALLBACK_CONFLICT', 'Another saved copy currently takes precedence over the fallback.');
+          }
+        } catch {
+          return fallbackFailed('DELTA_FALLBACK_UNVERIFIED', 'The fallback was written, but the preferred saved copy could not be confirmed.');
+        }
+      }
       if (ok) {
         this._pendingUnsaved.delete(cleanKey);
+        this._pendingFallbackErrors.delete(cleanKey);
       } else {
         // Keep the latest failed record in memory so UI/retry can distinguish
         // an unpersisted draft from an older copy still on disk.
@@ -1329,7 +1496,7 @@ export class DeltaSessionStore {
         const tx = db.transaction([SESSIONS_STORE], 'readonly');
         const done = txDone(tx);
         const [raw] = await Promise.all([idbRequest(tx.objectStore(SESSIONS_STORE).get(cleanKey)), done]);
-        if (raw && raw.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(raw.version)) {
+        if (isSupportedStoredDelta(raw)) {
           idbRecord = hydrateDeltaRecord(raw);
         }
         this._rejectedIdb.delete(cleanKey);
@@ -1350,7 +1517,7 @@ export class DeltaSessionStore {
         rawText = this.localStorage.getItem(lsKey);
         if (rawText) {
           const parsed = JSON.parse(rawText);
-          if (parsed && !hasForbiddenJsonKeys(parsed) && parsed.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(parsed.version)) {
+          if (isSupportedLocalDelta(parsed)) {
             lsRecord = hydrateDeltaRecord(parsed);
           } else {
             try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1237'); /* ignore */ }
@@ -1458,7 +1625,10 @@ export class DeltaSessionStore {
           return false;
         }
       }
-      if (removed) this._pendingUnsaved.delete(cleanKey);
+      if (removed) {
+        this._pendingUnsaved.delete(cleanKey);
+        this._pendingFallbackErrors.delete(cleanKey);
+      }
       return removed && !this.isSaveBlocked(cleanKey);
     };
     const pending = this._writeChain.then(task, task);
@@ -1530,7 +1700,9 @@ export class DeltaSessionStore {
           cleared = true;
         } catch { recordFallback('delta-session:catch_L1342'); /* ignore */ }
       }
-      return cleared && !this._rejectedIdb.size && !this._rejectedLs.size;
+      const success = cleared && !this._rejectedIdb.size && !this._rejectedLs.size;
+      if (success) this._pendingFallbackErrors.clear();
+      return success;
     };
     const pending = this._writeChain.then(task, task);
     this._writeChain = pending.catch(() => false);

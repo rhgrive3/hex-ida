@@ -30,7 +30,11 @@ export function parseMetadataFileInWorker(file, options = {}) {
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
-      try { worker.terminate(); } catch { /* worker may already be gone */ }
+      // REG-IL2CPP-DETACH (tests/issue-4500-il2cpp-abort-race.mjs):
+      // abort racing a queued result must release every handler before termination.
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      try { worker.terminate(); }
+      catch (error) { console.warn('[il2cpp] worker termination failed', error); }
       fn(value);
     };
     const onAbort = () => finish(reject, abortError(signal));

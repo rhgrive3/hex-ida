@@ -24,7 +24,7 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
-import { cleanName, MAX_NAME_LENGTH } from './names.js';
+import { cleanName, cleanComment, MAX_NAME_LENGTH } from './names.js';
 import { addrHex } from './format.js';
 import { arm64DisplayOptions, decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -47,7 +47,7 @@ import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
-import { examplePluginSource, isLegacyBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample, isPrefixBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { layoutButton } from './ui/panels/engine-layouts.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
@@ -56,6 +56,8 @@ import { pick, lang, t } from './i18n.js';
 import { plainTextInput } from './ui/primitives.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+import { patchHazards, loadPatchContext, editedFunction, startsFunction } from './ui/patch-hazards.js';
+import { patchStart } from './ui/value-producer.js';
 
 function captureAppEpoch(app) {
   return { epoch: app?.backend?.gen, sliceIndex: app?.store?.get?.('sliceIndex') };
@@ -982,11 +984,18 @@ function showGraphHelp(kind) {
 
 export async function showTypes(app, addr) {
   const snap = captureAppEpoch(app);
+  const sourceNotes = app.notes;
   const sheet = new Sheet(pick('引数・戻り値・変数', 'Arguments, Return & Variables'), { size: 'inspector' });
+  const sourceCurrent = () => app.notes === sourceNotes && isAppEpochCurrent(app, snap, sheet);
+  const guardEdit = () => {
+    if (sourceCurrent()) return true;
+    toast(pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.'));
+    return false;
+  };
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
-  if (!isAppEpochCurrent(app, snap, sheet)) return;
+  if (!sourceCurrent()) return;
   if (!res || !res.model) { status.textContent = pick('この場所は関数として解析できませんでした。', 'Could not analyse this location as a function.'); return; }
   status.remove();
 
@@ -994,6 +1003,7 @@ export async function showTypes(app, addr) {
   sheet.body.append(el('div', 'hint', fnName(app, addr)));
 
   const render = () => {
+    if (!sourceCurrent()) return;
     body.replaceChildren();
     const evidence = el('details', 'type-evidence');
     evidence.append(el('summary', null, pick('型の推定根拠', 'Type evidence')));
@@ -1019,7 +1029,7 @@ export async function showTypes(app, addr) {
         sub: pick('レジスタ ', 'Register ') + a.reg + '  ·  ' + pick(typeJa(custom || a.type), custom || a.type) +
           (custom ? pick('\n（自分で決めた型）', '\n(Custom type)') : ''),
         right: mark(a),
-        onTap: event => pickType(app, addr, 'a' + a.index, custom || a.type, render, event.currentTarget),
+        onTap: event => pickType(app, addr, 'a' + a.index, custom || a.type, render, event.currentTarget, guardEdit),
       }));
     }
     body.append(args);
@@ -1032,7 +1042,7 @@ export async function showTypes(app, addr) {
       mono: true,
       sub: pick(typeJa(rt) === rt ? '' : typeJa(rt), ''),
       right: mark(types.ret),
-      onTap: event => pickType(app, addr, 'ret', rt, render, event.currentTarget),
+      onTap: event => pickType(app, addr, 'ret', rt, render, event.currentTarget, guardEdit),
     }));
     body.append(ret);
 
@@ -1047,7 +1057,7 @@ export async function showTypes(app, addr) {
         mono: true,
         sub: l.slot + '  ·  ' + pick(typeJa(custom || l.type), custom || l.type),
         right: mark(l),
-        onTap: event => pickType(app, addr, l.slot, custom || l.type, render, event.currentTarget),
+        onTap: event => pickType(app, addr, l.slot, custom || l.type, render, event.currentTarget, guardEdit),
       }));
     }
     body.append(locals);
@@ -1081,12 +1091,14 @@ function confidenceMark(conf) {
   return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][n];
 }
 
-function pickType(app, funcAddr, key, current, onDone, anchor) {
+function pickType(app, funcAddr, key, current, onDone, anchor, guardEdit) {
+  if (!guardEdit()) return;
   /** @type {Array<'-' | { label: string, checked?: boolean, literalLabel?: boolean, action: () => void }>} */
   const items = BASIC_TYPES.map((t) => ({
     label: pick(t.name + ' — ' + t.ja, t.name),
     checked: t.name === current,
     action: () => {
+      if (!guardEdit()) return;
       if (!app.notes.setType(funcAddr, key, t.name)) { notePersistenceFailure(app, pick('型', 'Type')); onDone(); return; }
       toast(pick('型を ' + t.name + ' にしました', 'Type set to ' + t.name)); onDone();
     },
@@ -1098,6 +1110,7 @@ function pickType(app, funcAddr, key, current, onDone, anchor) {
   }
   items.push('-');
   items.push({ label: pick('推測にもどす', 'Use inferred type'), action: () => {
+    if (!guardEdit()) return;
     if (!app.notes.setType(funcAddr, key, '')) notePersistenceFailure(app, pick('型', 'Type'));
     onDone();
   } });
@@ -1411,9 +1424,9 @@ export function showCxxClasses(app) {
   const classes = findCxxClasses(app.symbols);
   if (!classes.length) return showCxxScopes(app, sheet, controller.signal);
 
-  const search = input('クラス名で絞り込む');
-  sheet.body.append(field(search, '探す', () => render()));
-  const status = el('div', 'hint', classes.length + ' 個のクラスが見つかりました。');
+  const search = input(pick('クラス名で絞り込む', 'Filter by class name'));
+  sheet.body.append(field(search, pick('探す', 'Search'), () => render()));
+  const status = el('div', 'hint');
   const l = list();
   sheet.body.append(status, l, el('div', 'hint', pick(
     '実行時型情報（RTTI）や仮想関数テーブルから復元した候補です。',
@@ -1433,12 +1446,13 @@ export function showCxxClasses(app) {
     l.replaceChildren();
     for (const c of hits.slice(0, 300)) {
       l.append(tapRow(c.name, {
-        sub: (c.vtable != null ? 'vtable ' + addrHex(c.vtable) : '仮想関数なし') +
-          (c.typeinfo != null ? '  ·  RTTI あり' : ''),
+        sub: (c.vtable != null ? 'vtable ' + addrHex(c.vtable) : pick('仮想関数表が見つかりません', 'No vtable found')) +
+          (c.typeinfo != null ? pick('  ·  RTTI あり', '  ·  RTTI present') : ''),
         onTap: () => showVtable(app, c),
       }));
     }
-    status.textContent = hits.length + ' 個' + (hits.length > 300 ? '（先頭 300 個を表示）' : '');
+    status.textContent = pick(hits.length + ' 個' + (hits.length > 300 ? '（先頭 300 個を表示）' : ''),
+      `${hits.length} ${hits.length === 1 ? 'class' : 'classes'}${hits.length > 300 ? ' (showing the first 300)' : ''}`);
   }
   render();
   search.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') render(); });
@@ -1448,16 +1462,29 @@ async function showVtable(app, cls) {
   const snap = captureAppEpoch(app);
   const sheet = new Sheet(cls.name);
   if (cls.vtable == null) {
-    sheet.body.append(noteBox(pick('このクラスには仮想関数の表がありません。', 'This class has no virtual method table.')));
+    sheet.body.append(noteBox(pick('このクラスの仮想関数表は見つかりませんでした。', 'No virtual method table was found for this class.')));
     return;
   }
   const status = el('div', 'hint', pick('読み込んでいます…', 'Loading…'));
   sheet.body.append(status);
   const read = (a, len) => app.backend.readAt(a, len).then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
-  const pointerContext = rttiPointerContextForSlice(
+  const fileContext = rttiPointerContextForSlice(
     app.currentSlice?.(),
     app.pointerResolutionContextFor?.(cls.vtable) ?? {},
   );
+  // REG-ELF-RELOCATED-DATA: the file word is not the pointer when a dynamic
+  // relocation or a chained fixup owns it. Ask the loader, as Swift reads do.
+  const resolvePointer = async (raw, { address }) => {
+    const target = await app.backend.resolvePointer(raw, { address, sliceIndex:snap.sliceIndex });
+    if (target != null) return target;
+    return { binding:await app.backend.resolvePointerImport?.(raw, { address, sliceIndex:snap.sliceIndex }) ?? null };
+  };
+  const code = app.executableRegions?.() || [];
+  const pointerContext = {
+    ...fileContext,
+    ...(typeof app.backend.resolvePointer === 'function' ? { resolvePointer } : {}),
+    ...(code.length ? { isExecutable:(a) => code.some((r) => a >= r.vmAddr && a < r.vmAddr + r.size) } : {}),
+  };
   const vt = await readVtable(read, cls.vtable, app.symbols, 64, pointerContext);
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!vt || !vt.slots.length) { status.textContent = pick('仮想関数の表を読めませんでした。', 'Could not read the virtual method table.'); return; }
@@ -1671,13 +1698,101 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
   );
 }
 
-export function showRename(app, addr) {
+function captureNoteEditorScope(app) {
   const noteSource = app.notes;
   const sourceGen = app.backend?.gen;
   const sourceSlice = app.store?.get?.('sliceIndex');
-  const sourceCurrent = () => app.notes === noteSource && app.backend?.gen === sourceGen
+  return () => app.notes === noteSource && app.backend?.gen === sourceGen
     && app.store?.get?.('sliceIndex') === sourceSlice;
-  const sheet = new Sheet(pick('名前を付ける', 'Rename'));
+}
+
+// REG-COMMENT-SAVE-RECEIPT: setComment() may have only queued a durable write.
+// Confirm the captured workspace before reporting success, without letting
+// a late receipt close or update a different editor.
+function confirmCommentReceipt(app, sheet, commentAddr, sourceCurrent, feedback, unlock, complete, onConfirmed = null, confirmsPriorEdit = null) {
+  const settle = (receipt, primarySaved = false) => {
+    unlock();
+    const current = sourceCurrent();
+    // Primary history and the whole-workspace save indicator have different
+    // receipts. The mirror can fail after the actual primary text commits.
+    if (current && (receipt === 'saved' || (receipt !== 'stale' && primarySaved && confirmsPriorEdit?.()))) onConfirmed?.();
+    if (!sheet.root.isConnected) return;
+    if (!current || receipt === 'stale') {
+      feedback.textContent = pick('この画面では保存結果を確認できません。', 'The save result could not be confirmed in this view.');
+      return;
+    }
+    if (receipt !== 'saved' && receipt !== 'tab-only') {
+      feedback.textContent = app.notes.lastSaveError?.code === 'NOTES_COMMENT_CONFLICT'
+        ? pick('別の場所でメモが変更されました。入力中のメモは保存できていません。再度「保存」を押すと確定済みのメモを上書きします。',
+          'Another editor changed this comment. Your draft has not been saved. Press Save again to replace the confirmed comment.')
+        : pick('メモはこの画面には反映されていますが、保存できていません。', 'The comment is applied here but has not been saved.');
+      return;
+    }
+    const message = receipt === 'tab-only'
+      ? pick('メモを反映しました（このタブのみ）', 'Comment applied in this tab only')
+      : pick('保存しました', 'Saved');
+    feedback.textContent = message;
+    // A parked child can still be reopened from its parent. Never close the
+    // parent, or pop a status toast over an unrelated visible screen.
+    if (!sheet.root.classList.contains('parked')) complete(receipt);
+  };
+  const notes = app.notes;
+  if (!app.workspace?.confirmEditSave && notes.memoryOnly) {
+    settle('tab-only');
+    return;
+  }
+  feedback.textContent = pick('保存中…', 'Saving…');
+  // Capture the very same writer queue now, before another edit can change
+  // its generation. This is a read of the receipt, not an extra save.
+  let primaryReceipt = null;
+  if (confirmsPriorEdit && typeof notes.confirmPrimarySave === 'function') {
+    try {
+      primaryReceipt = Promise.resolve(notes.confirmPrimarySave({commentAddr})).catch(() => {
+        recordFallback('tools-base:comment-confirm-primary'); return false;
+      });
+    } catch { recordFallback('tools-base:comment-confirm-primary'); }
+  }
+  void (async () => {
+    let receipt;
+    try {
+      if (app.workspace?.confirmEditSave) receipt = await app.workspace.confirmEditSave({commentAddr});
+      else receipt = await (primaryReceipt || notes.confirmPrimarySave?.({commentAddr})) ? 'saved' : 'failed';
+    }
+    catch { recordFallback('tools-base:comment-confirm-save'); receipt = 'failed'; }
+    settle(receipt, primaryReceipt ? await primaryReceipt : false);
+  })();
+}
+
+// A conflict may preserve the local draft while primary storage contains the
+// peer's text. An explicit retry then replaces the canonical peer value;
+// record that history only after confirmation, not when the retry is queued.
+function planCommentHistory(app, addr, after, pending) {
+  const prior = app.notes.comment(addr) || '';
+  const canonical = typeof app.notes.confirmedComment === 'function'
+    ? app.notes.confirmedComment(addr) || '' : prior;
+  const conflict = app.notes.lastSaveError?.code === 'NOTES_COMMENT_CONFLICT' && canonical !== prior;
+  // A primary write might have succeeded while a mirror receipt failed.
+  // Carry the same deferred entry through a subsequent receipt-only retry.
+  const deferred = conflict ? { type:'comment', addr, before:canonical, after }
+    : pending && pending.after === after && prior === after && canonical === after ? pending : null;
+  return { prior, deferred };
+}
+
+function recordConfirmedCommentHistory(app, entry) {
+  if (entry && entry.before !== entry.after) app.recordUndo?.(entry);
+}
+
+function notifyCommentReceipt(app, after, receipt, savedMessage = undefined) {
+  if (receipt === 'tab-only') toast(pick('メモを反映しました（このタブのみ）', 'Comment applied in this tab only'));
+  else if (after) commentSaved(app, savedMessage);
+  else toast(pick('メモを削除しました', 'Comment deleted'));
+}
+
+/** `suggested` fills an empty name field, for example with an inferred name; nothing is saved before 決定. */
+export function showRename(app, addr, { suggested = '' } = {}) {
+  const sourceCurrent = captureNoteEditorScope(app);
+  const confirmationLifetime = new AbortController();
+  const sheet = new Sheet(pick('名前を付ける', 'Rename'), { onClose: () => confirmationLifetime.abort() });
   sheet.root.classList.add('sheet-form');
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
@@ -1698,6 +1813,7 @@ export function showRename(app, addr) {
   // keystroke away and typing still replaces it.
   const shownName = initialName || (cur ? readableName(cur) : '');
   const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), shownName);
+  if (suggested && !initialName) nameIn.value = suggested;
   sheet.body.append(field(nameIn, pick('決定', 'Save'), apply));
   sheet.body.append(el('div', 'hint', pick(
     '日本語の名前も使えます。空白や記号を含む名前は表示用ラベルです。疑似Cの関数名にも使う場合は、文字または _ で始め、空白や句読点を避けてください。',
@@ -1706,6 +1822,12 @@ export function showRename(app, addr) {
   const feedback = el('div', 'hint');
   feedback.setAttribute('role', 'status');
   sheet.body.append(feedback);
+  function currentEditor() {
+    if (!sheet.root.isConnected || sheet.root.classList.contains('parked')) return false;
+    if (sourceCurrent()) return true;
+    feedback.textContent = pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.');
+    return false;
+  }
   nameIn.addEventListener('input', () => { feedback.textContent = ''; nameIn.removeAttribute('aria-invalid'); });
   nameIn.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -1715,19 +1837,31 @@ export function showRename(app, addr) {
 
   const memo = textArea(initialComment, 4);
   sheet.body.append(heading(pick('メモ（覚えておきたいこと）', 'Comment')), memo);
+  let pendingMemoHistory = null;
   sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
-    const nextComment = memo.value.trim();
+    if (savingRename || !currentEditor()) return;
+    const nextComment = cleanComment(memo.value);
+    const history = planCommentHistory(app, addr, nextComment, pendingMemoHistory);
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
-    if (nextComment !== initialComment) {
-      app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
-      initialComment = nextComment;
+    pendingMemoHistory = history.deferred;
+    if (!history.deferred && nextComment !== history.prior) {
+      app.recordUndo?.({ type: 'comment', addr, before: history.prior, after: nextComment });
     }
-    if (nextComment) commentSaved(app);
-    else toast(pick('メモを削除しました', 'Comment deleted'));
+    initialComment = nextComment;
+    savingRename = true;
+    nameIn.disabled = memo.disabled = true;
+    confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === nextComment, feedback, () => {
+      savingRename = false;
+      nameIn.disabled = memo.disabled = false;
+    }, receipt => notifyCommentReceipt(app, nextComment, receipt), () => {
+      recordConfirmedCommentHistory(app, pendingMemoHistory);
+      pendingMemoHistory = null;
+    }, pendingMemoHistory ? () => (app.notes.confirmedComment(addr) || '') === nextComment : null);
   }));
 
   if (initialName) {
     sheet.body.append(button(pick('付けた名前を消す', 'Remove custom name'), 'tb-btn danger', () => {
+      if (savingRename || !currentEditor()) return;
       const saved = app.notes.setName(addr, '');
       app.symbols.rename(addr, '');
       if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -1748,10 +1882,7 @@ export function showRename(app, addr) {
   let savingRename = false;
   async function apply(confirmedName = null) {
     if (savingRename) return;
-    if (!sourceCurrent()) {
-      feedback.textContent = pick('対象ファイルが変わりました。名前は変更していません。', 'The active file changed. The name was not changed.');
-      return;
-    }
+    if (!currentEditor()) return;
     // Keep a prefilled original name intact, even when longer than the user limit.
     let v = nameIn.value.trim();
     const keptOriginal = !initialName && v === shownName && v !== '';
@@ -1777,6 +1908,7 @@ export function showRename(app, addr) {
           `「${v}」は ${addrHex(duplicate.addr)} にも付いています。`,
           `"${v}" is already assigned to ${addrHex(duplicate.addr)}.`), {
           confirmLabel: pick('同じ名前を使う', 'Use the same name'),
+          signal: confirmationLifetime.signal,
           onConfirm: () => apply(v),
         });
         return;
@@ -1788,7 +1920,7 @@ export function showRename(app, addr) {
       try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { recordFallback('tools-base:catch_L1384'); /* ignore */ }
     }
     app.viewer.setSymbols(app.symbols);
-    const nextComment = memo.value.trim();
+    const nextComment = cleanComment(memo.value);
     const commentChanged = nextComment !== initialComment;
     let savedComment = true;
     if (commentChanged) {
@@ -1811,11 +1943,21 @@ export function showRename(app, addr) {
       try { receipt = await app.workspace.confirmEditSave(); }
       catch { recordFallback('tools-base:rename-confirm-save'); receipt = 'failed'; }
       finally { savingRename = false; nameIn.disabled = memo.disabled = false; }
-      if (!sheet.root.isConnected || !sourceCurrent() || receipt === 'stale') return;
+      if (!sheet.root.isConnected) return;
+      if (!sourceCurrent() || receipt === 'stale') {
+        feedback.textContent = pick('この画面では保存結果を確認できません。', 'The save result could not be confirmed in this view.');
+        return;
+      }
       if (receipt !== 'saved') {
         feedback.textContent = receipt === 'tab-only'
           ? pick('名前はこのタブにのみ反映されます。', 'Name applied in this tab only.')
           : pick('名前はこの画面には反映されていますが、保存できていません。', 'The name is applied here but has not been saved.');
+        return;
+      }
+      // Back keeps this sheet as a forward entry. Closing it now would
+      // destroy its parent, which may already be the visible screen.
+      if (sheet.root.classList.contains('parked')) {
+        feedback.textContent = pick('保存しました', 'Saved');
         return;
       }
     }
@@ -1826,21 +1968,46 @@ export function showRename(app, addr) {
 }
 
 export function showComment(app, addr) {
+  const sourceCurrent = captureNoteEditorScope(app);
+  const guardEdit = () => {
+    if (!sheet.root.isConnected || sheet.root.classList.contains('parked')) return false;
+    if (sourceCurrent()) return true;
+    feedback.textContent = pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.');
+    return false;
+  };
   const sheet = new Sheet(pick('メモ', 'Comment'));
   sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
-  const save = () => {
-    const after = memo.value.trim();
-    if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
-    if (after !== before) {
-      app.recordUndo?.({ type: 'comment', addr, before, after });
+  const feedback = el('div', 'hint');
+  feedback.setAttribute('role', 'status');
+  let saving = false;
+  let pendingMemoHistory = null;
+  const saveValue = (value) => {
+    if (saving || !guardEdit()) return;
+    const after = cleanComment(value);
+    const history = planCommentHistory(app, addr, after, pendingMemoHistory);
+    if (!app.notes.setComment(addr, value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    memo.value = value;
+    pendingMemoHistory = history.deferred;
+    if (!history.deferred && after !== history.prior) {
+      app.recordUndo?.({ type: 'comment', addr, before: history.prior, after });
     }
-    sheet.close();
-    if (after) commentSaved(app, pick('保存しました', 'Comment saved'));
-    else toast(pick('メモを削除しました', 'Comment deleted'));
+    saving = true;
+    memo.disabled = true;
+    confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === after, feedback, () => {
+      saving = false;
+      memo.disabled = false;
+    }, receipt => {
+      sheet.close();
+      notifyCommentReceipt(app, after, receipt, pick('保存しました', 'Comment saved'));
+    }, () => {
+      recordConfirmedCommentHistory(app, pendingMemoHistory);
+      pendingMemoHistory = null;
+    }, pendingMemoHistory ? () => (app.notes.confirmedComment(addr) || '') === after : null);
   };
+  const save = () => saveValue(memo.value);
   memo.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -1850,14 +2017,9 @@ export function showComment(app, addr) {
   sheet.body.append(memo);
   const actions = field(null, pick('保存', 'Save'), save);
   if (before) {
-    actions.append(button(pick('削除', 'Delete'), 'chip danger', () => {
-      if (!app.notes.setComment(addr, '')) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
-      app.recordUndo?.({ type: 'comment', addr, before, after: '' });
-      sheet.close();
-      toast(pick('メモを削除しました', 'Comment deleted'));
-    }));
+    actions.append(button(pick('削除', 'Delete'), 'chip danger', () => saveValue('')));
   }
-  sheet.body.append(actions);
+  sheet.body.append(actions, feedback);
   setTimeout(() => { memo.focus(); memo.select?.(); }, 50) // clock-ok: UI focus timer;
 }
 
@@ -2147,15 +2309,7 @@ export function showPatches(app, targetAddr = null) {
       }));
     }
     body.append(more);
-    const info = app?.store?.get?.('fileInfo');
-    const slice = app?.currentSlice?.();
-    const fmt = String(
-      info?.formatId
-      || info?.capability?.format
-      || slice?.capability?.format
-      || info?.detection?.formatId
-      || ''
-    ).toLowerCase();
+    const fmt = patchFileFormat(app);
     if (fmt === 'macho') {
       body.append(noteBox(t('patches.signing')));
     }
@@ -2182,6 +2336,17 @@ export function showPatches(app, targetAddr = null) {
 
   sheet.body.append(body);
   render();
+}
+
+function patchFileFormat(app) {
+  const info = app?.store?.get?.('fileInfo');
+  return String(
+    info?.formatId
+    || info?.capability?.format
+    || app?.currentSlice?.()?.capability?.format
+    || info?.detection?.formatId
+    || ''
+  ).toLowerCase();
 }
 
 function patchImageBase(app) {
@@ -2321,9 +2486,10 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const safeInstructionAt = (at) => instructionAt(app, at).catch(() => null);
   const original = activePatch || !insnArg?.bytes ? await safeInstructionAt(addr) : null;
   const insn = activePatch ? original || insnArg : insnArg || original;
+  const context = asmSupported ? await loadPatchContext(app, addr) : null;
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
-  const fnRange = app.symbols?.functionAt?.(addr);
+  const fnRange = editedFunction(app.symbols, addr);
   const fnLabel = prettyName(app.symbols?.label?.(addr)) || null;
   sheet.body.append(el('div', 'hint mono patch-where', addrHex(addr) + (fnLabel ? '  ·  ' + fnLabel : '') + pick('  ·  ファイル +0x', '  ·  file +0x') + fileOffset.toString(16)));
   if (insn) {
@@ -2334,6 +2500,19 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     } catch { recordFallback('tools-base:catch_L1909'); /* 説明が作れなくても続ける */ }
     sheet.body.append(b);
   }
+
+  // REG-PATCH-SHARED (tests/ui/patch-editor-safety.browser.mjs): one edit changes
+  // the function for every caller, which the editor never mentioned.
+  let callers = [];
+  try { callers = (fnRange?.start != null && app.program?.callersOf?.(BigInt(fnRange.start), 100)) || []; } catch { recordFallback('tools-base:patch-callers'); }
+  if (callers.length > 1) {
+    const count = callers.length >= 100 ? pick('100 か所以上', '100 or more places') : pick(`${callers.length} か所`, `${callers.length} places`);
+    sheet.body.append(el('div', 'hint patch-callers', pick(`この関数は ${count}から呼ばれています。書き換えは、そのすべてに効きます。`,
+      `This function is called from ${count}. The edit applies to all of them.`)));
+  }
+  const related = el('div', 'patch-related');
+  sheet.body.append(related);
+  if (asmSupported) void showRelatedInstructions();
 
   if (activePatch) {
     const activeBlock = block(pick('適用中のパッチ', 'Active patch'));
@@ -2357,7 +2536,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const fnRem = fnRange && fnRange.end != null && BigInt(fnRange.end) > addr ? Number(BigInt(fnRange.end) - addr) : regionRem;
   const availableBytes = Math.max(0, Math.min(regionRem, fileRem, fnRem));
 
-  const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === BigInt(addr);
+  const atFunctionStart = startsFunction(app.symbols, addr);
   const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
 
   /* ワンタップの書き換え（Never / Always / Invert branch など）。表示はエディタの下。 */
@@ -2475,7 +2654,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
       ? pick(`${n} 命令 · ${candidate.bytes.length} バイト`, `${n} instruction${n === 1 ? '' : 's'} · ${candidate.bytes.length} bytes`)
       : pick(`${candidate.bytes.length} バイト`, `${candidate.bytes.length} byte${candidate.bytes.length === 1 ? '' : 's'}`);
     if (originals.length < n) ensureOriginals(n);
-    const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null });
+    const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null, context, statements: candidate.statements ?? null });
     if (!activePatch && plan.rows.length && plan.rows.every(row => row.unchanged)) {
       applyBtn.disabled = true;
       status.textContent = pick('変更はありません。', 'No changes.');
@@ -2536,13 +2715,34 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   });
   refresh();
 
+  /* 値を計算する命令と、その値を保存する命令を行き来できるようにする。 */
+  async function showRelatedInstructions() {
+    const site = typeof options?.valueSite === 'bigint' ? options.valueSite : addr;
+    const start = await patchStart(app, site, options?.argument).catch(() => null);
+    // Which argument of an arbitrary call matters is only known from an answer.
+    if (!start || (site === addr && (start.producer == null || (start.call && options?.valueSite == null))) || !isAppEpochCurrent(app, snap, sheet)) return;
+    const rows = list();
+    const row = async (at, label) => {
+      if (at == null || at === addr) return;
+      const found = await safeInstructionAt(at);
+      if (!found || !isAppEpochCurrent(app, snap, sheet)) return;
+      rows.append(tapRow(label, { sub: addrHex(at) + '  ' + (found.mnemonic + ' ' + found.operands).trim(), right: '›', onTap: () => {
+        closeChildSheet(sheet);
+        showPatchEditor(app, at, null, { ...options, valueSite: site });
+      } }));
+    };
+    await row(start.producer, pick('値を計算する命令', 'Calculates the value'));
+    if (site !== addr) await row(site, start.call ? pick('値を保存する処理を呼ぶ命令', 'Calls the code that stores it') : pick('値を書き込む命令', 'Writes the value'));
+    if (rows.children.length) related.append(rows);
+  }
+
   function applyEditor() {
     if (mode === 'asm' && !capability.supported) { toast(capability.reason); return; }
     candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol, alignment: asmSupported ? 4 : 1 });
     if (!candidate.ok) { refresh(); toast(candidate.error); return; }
     const kind = candidate.kind;
     const text = kind === 'hex' ? hexOf(candidate.bytes) : candidate.lines.join('; ');
-    commit(candidate.bytes, text, { rawHex: kind === 'hex' && !asmSupported, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null });
+    commit(candidate.bytes, text, { rawHex: kind === 'hex' && !asmSupported, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null, statements: candidate.statements ?? null });
   }
 
   function applyRawHex(text) {
@@ -2559,12 +2759,12 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   }
 
   let committing = false;
-  async function commit(bytes, text, { rawHex = false, lines = null, source = null } = {}) {
+  async function commit(bytes, text, { rawHex = false, lines = null, source = null, statements = null } = {}) {
     if (committing) return;
     committing = true;
     try {
-      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, replacing: activePatch, snap, sheet });
-      if (staged.stale) return;
+      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, statements, confirm: confirmHazards, replacing: activePatch, snap, sheet });
+      if (staged.stale || staged.hazards) return;
       if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return; }
       onChange?.();
       closeChildSheet(sheet);
@@ -2578,9 +2778,10 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 /**
  * Validate, read the original bytes, and stage one patch (with undo record).
  * Shared by the editor, one-tap menu actions and keyboard shortcuts.
- * Returns { ok:true, offset } | { ok:false, error } | { stale:true }.
+ * Returns { ok:true, offset } | { ok:false, error } | { stale:true }, or
+ * { ok:false, error, hazards } when a dangerous edit was not confirmed.
  */
-async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, replacing = null, snap = null, sheet = null }) {
+async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, statements = null, confirm = null, replacing = null, snap = null, sheet = null }) {
   const file = app.store.get('file');
   const valid = rawHex
     ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
@@ -2588,14 +2789,30 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
       ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
       : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
   if (valid.error) return { ok: false, error: pick(valid.error, valid.errorEn || valid.error) };
-  const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
+  const prevPatch = app.patches?.anyAt?.(valid.fileOffset) || app.patches?.at?.(valid.fileOffset) || null;
   // Replacing our own patch at the same start: drop it first so "before"
   // stays the original file bytes and the new patch may change length.
+  // REG-PATCH-PARKED (tests/answer-patch-site.test.mjs): a switched-off patch
+  // here was deleted without a record, so undo could not bring it back.
+  const wasEnabled = !prevPatch || app.patches?.isEnabled?.(valid.fileOffset) !== false;
   const replaced = replacing && replacing.offset === valid.fileOffset ? replacing : (prevPatch || null);
   const before = await app.backend.readAt(addr, bytes.length)
     .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
   if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
   if (!before || before.length !== bytes.length) return { ok: false, error: pick('元のバイトを読み取れませんでした。', 'Could not read original bytes.') };
+  if (!rawHex && bytes.length % 4 === 0) {
+    const context = await loadPatchContext(app, addr);
+    const lost = [];
+    for (let at = 0; statements && bytes.length > statements.length * 4 && at < bytes.length; at += 4) {
+      const insn = await instructionAt(app, addr + BigInt(at)).catch(() => null);
+      lost.push(insn ? (insn.mnemonic + ' ' + insn.operands).trim() : '');
+    }
+    const hazards = patchHazards({ addr, bytes, original: before, context, statements, lost }).filter((hazard) => hazard.level === 'danger');
+    if (hazards.length && !(typeof confirm === 'function' && await confirm(hazards))) {
+      return { ok: false, hazards, error: hazards.map((hazard) => hazard.text).join('\n') };
+    }
+    if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
+  }
   const meta = { addr, text };
   if (Array.isArray(lines) && lines.every((x) => typeof x === 'string')) meta.lines = lines.slice();
   if (source) meta.source = source;
@@ -2604,10 +2821,11 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
     try {
       app.patches.add(valid.fileOffset, before, bytes, meta);
     } catch (err) {
-      if (replaced) app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      if (replaced && wasEnabled) app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      else if (replaced) app.patches.addDisabled(replaced.offset, replaced.before, replaced.after, replaced);
       throw err;
     }
-    app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced, meta });
+    app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced && !wasEnabled ? { ...replaced, enabled: false } : replaced, meta });
     app.store?.set?.({ patches: app.patches.size });
   } catch (err) {
     return { ok: false, error: userError(err, pick('既存のパッチと重なっています。先のパッチを元に戻してからお試しください。', 'Overlaps an existing patch. Undo the previous patch first.')) };
@@ -2630,8 +2848,7 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
   const snap = captureAppEpoch(app);
   const insn = await instructionAt(app, a).catch(() => null) || insnArg;
   if (!isAppEpochCurrent(app, snap)) return false;
-  const fnRange = app.symbols?.functionAt?.(a);
-  const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === a;
+  const atFunctionStart = startsFunction(app.symbols, a);
   const action = patchQuickActions(insn, { addr: a, availableBytes: 8, atFunctionStart, arch: capability.architecture }).find((x) => x.id === actionId);
   if (!action) {
     if (capability.supported !== true) { toast(capability.reason); return false; }
@@ -2643,11 +2860,22 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
   if (!action.hex && capability.supported !== true) { toast(capability.reason); return false; }
   const built = action.hex ? { bytes: parseHexBytes(action.text), lines: null } : assemble(action.text, a);
   if (built.error || !built.bytes) { toast(pick(built.error || '組み立てられません', built.errorEn || 'Assembly error')); return false; }
-  const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, snap });
-  if (staged.stale) return false;
+  const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, confirm: confirmHazards, snap });
+  if (staged.stale || staged.hazards) return false;
   if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return false; }
   undoToast(app, pick(`${action.label} — 登録しました`, `${action.label} — staged`));
   return true;
+}
+
+/** Ask once more before an edit that breaks the code around it. @returns {Promise<boolean>} */
+function confirmHazards(hazards) {
+  return new Promise((resolve) => {
+    alertDialog(pick('動かなくなるおそれがあります', 'This edit is likely to crash'), hazards.map((hazard) => hazard.text).join('\n\n'), {
+      confirmLabel: pick('それでも書き換える', 'Patch anyway'),
+      onConfirm: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
 }
 
 /** 「元に戻す」ボタン付きのお知らせ。⌘Z / Ctrl+Z と同じ動き。 */
@@ -2663,8 +2891,9 @@ function undoToast(app, message) {
  * 行内エディタ用: アセンブリか 16 進を 1 つ受け取って、その場で登録する。
  * いまの位置にあるパッチは置き換える。
  * Returns { ok:true, bytes, lines } | { ok:false, error } | { stale:true }.
+ * A dangerous edit returns { ok:false, error, hazards } until `confirmed`.
  */
-export async function stagePatchText(app, addr, text, { hex = null } = {}) {
+export async function stagePatchText(app, addr, text, { hex = null, confirmed = false } = {}) {
   const capability = instructionPatchCapability(app);
   const mode = hex === true || (hex == null && looksLikeHexInput(text)) ? 'hex' : 'asm';
   if (mode !== 'hex' && capability.supported !== true) return { ok: false, error: capability.reason };
@@ -2685,6 +2914,8 @@ export async function stagePatchText(app, addr, text, { hex = null } = {}) {
     rawHex: mode === 'hex' && !asmSupported,
     lines: mode === 'asm' ? built.lines : null,
     source: mode === 'asm' ? String(text).trim() : null,
+    statements: built.statements ?? null,
+    confirm: confirmed ? () => Promise.resolve(true) : null,
     replacing, snap,
   });
   if (staged.stale) return staged;
@@ -2732,7 +2963,9 @@ async function savePatched(app) {
   try {
     const blob = await app.patches.apply(file);
     downloadBlob(blob, (file.name || 'patched') + '.patched');
-    toast(pick('保存しました', 'Saved'));
+    toast(patchFileFormat(app) === 'macho'
+      ? pick('保存しました。実機で動かすには再署名が必要です。', 'Saved. Re-sign it before running it on a device.')
+      : pick('保存しました', 'Saved'));
   } catch (err) {
     alertDialog(pick('保存できません', 'Cannot save'), userError(err, pick('ブラウザの保存設定を確認して、もう一度お試しください。', 'Check your browser download settings and try again.')));
   }
@@ -3297,7 +3530,8 @@ function showScriptHelp() {
   const entry = (code, ja, en) => code.padEnd(34) + pick(ja, en);
   const groups = [
     [pick('調べる', 'Analyze'), [
-      entry('await hex.functions()', '関数の一覧', 'List functions'),
+      entry('await hex.functions(100)', '関数の一覧（最大4096件）。complete で部分結果か確認', 'List up to 4096 functions. Check complete for partial results.'),
+      entry("await hex.functions({limit:30, sort:'size'})", ' サイズ順。estimatedSize は推定値', ' By size. estimatedSize is approximate.'),
       entry('await hex.name(addr)', '名前を引く', 'Look up a name'),
       entry('await hex.disasm(addr, 20)', '逆アセンブル', 'Disassemble instructions'),
       entry('await hex.decompile(addr)', '逆コンパイル', 'Decompile a function'),
@@ -3353,13 +3587,16 @@ export function showPlugins(app) {
     if (!app.plugins.plugins.length) l.append(tapRow(t('plugins.empty'), { disabled: true }));
     for (const p of app.plugins.plugins) {
       const legacyExample = isLegacyBundledExample(p);
+      const previousExample = isPreviousBundledExample(p);
+      const prefixExample = isPrefixBundledExample(p);
       const pluginRow = tapRow(p.name, {
         sub: [p.description, t('plugins.origin', { origin: p.origin }),
-          legacyExample && t('plugins.legacyExampleNotice')].filter(Boolean).join('\n'),
+          prefixExample ? pick('旧版は先頭256件だけを比較します。メニューから最新版を確認できます。', 'This older sample compares only the first 256 rows. Preview the update from the menu.')
+            : legacyExample ? t('plugins.legacyExampleNotice') : previousExample && t('plugins.previousExampleNotice')].filter(Boolean).join('\n'),
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
-            ...(legacyExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
+            ...(legacyExample || previousExample || prefixExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
             { label: t('plugins.run'), action: () => runPlugin(p) },
             { label: t('plugins.view'), action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
             { label: t('plugins.remove'), action: () => { app.plugins.remove(p.id); render(); toast(t('plugins.removed')); } },
@@ -3475,9 +3712,20 @@ export function showPlugins(app) {
       },
     });
     const status = el('div', 'hint', t('plugins.running'));
+    status.setAttribute('role', 'status');
     const out = el('div', 'codeview small');
+    out.setAttribute('role', 'region');
+    out.setAttribute('aria-label', t('plugins.outputLabel'));
+    out.setAttribute('tabindex', '0');
     s.body.append(status, out);
     out.classList.add('plugin-result');
+    let outputEntries = 0;
+    let terminal = false;
+    const finishStatus = (label) => {
+      terminal = true;
+      status.textContent = label + ' ' + t('plugins.outputEntries', { n: outputEntries })
+        + (outputEntries ? ' ' + t('plugins.outputScroll') : '');
+    };
     const isCurrent = () => (
       !controller.signal.aborted
       && runController === controller
@@ -3487,23 +3735,25 @@ export function showPlugins(app) {
     // REG-PLUGIN-ERROR-WRAP: only diagnostic rows wrap; regular tabular
     // plugin output keeps its original whitespace and scrolling.
     const write = (line, isError = false) => {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       const row = el('div', isError ? 'cl warn plugin-error-message' : 'cl');
       row.append(el('span', 'cl-text mono', line));
       out.append(row);
+      return true;
     };
-    app.plugins.run(p.id, write, { signal:controller.signal }).then((res) => {
+    const print = (line) => { if (!terminal && write(line)) outputEntries++; };
+    app.plugins.run(p.id, print, { signal:controller.signal }).then((res) => {
       if (!isCurrent()) return;
       if (res?.error) {
-        status.textContent = t('plugins.error');
+        finishStatus(t('plugins.error'));
         write('⚠ ' + (res.timedOut ? t('plugins.runTimeout') : res.error), true);
       } else {
-        status.textContent = t('plugins.finished');
+        finishStatus(t('plugins.finished'));
         write(t('plugins.done'));
       }
     }).catch((err) => {
       if (!isCurrent()) return;
-      status.textContent = t('plugins.error');
+      finishStatus(t('plugins.error'));
       write('⚠ ' + userError(err, t('plugins.runFailed')), true);
     }).finally(() => {
       if (runController === controller) runController = null;

@@ -194,7 +194,9 @@ test('assembly is a function tab between 疑似C and フロー, and opens the co
 test('explicit assembly fallbacks and the Space toggle carry their view intent; numeric links stay generic', () => {
   const base = read('js/ui/product-base.js');
   // The third Assembly action covers an ARM64 refusal without a JS retry.
-  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 3], ['Show it', 1]]) {
+  // 'Show it' stood in a toast. REG-PRESS-ANSWER (function-press-sync.browser.mjs)
+  // answers in the bar under the code, whose chip uses onOpenInstruction below.
+  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 3]]) {
     const entries = [...base.matchAll(new RegExp("'" + label + "'", 'g'))];
     assert.equal(entries.length, count, label);
     for (const entry of entries) assert.match(base.slice(entry.index, entry.index + 190), /router\.navigate\(functionTabPath\((?:addr|a), 'assembly'\)\)/);
@@ -233,8 +235,12 @@ test('duplicate assembly and Xrefs entry points are gone from the function scree
 test('the 呼び出し tab shows the callers and callees lists before the graph', () => {
   const base = read('js/ui/product-base.js');
   const body = base.slice(base.indexOf('const renderCalls = async () => {'), base.indexOf('const renderEvidence = (res) => {'));
-  const appendAt = body.indexOf('shell.append(listsGrid, origin.root, callsActions, graphWrap, legend)');
-  assert.ok(appendAt > 0, 'lists first, then entry paths, depth controls and graph');
+  // The lists and the entry paths share one box since the drawing fills the
+  // window (REG-FUNCTION-FRAME, function-overview.browser.mjs): they scroll beside it. The
+  // reading order is unchanged.
+  assert.ok(body.indexOf('side.append(listsGrid, origin.root)') > 0, 'lists first, then entry paths');
+  const appendAt = body.indexOf('shell.append(side, callsActions, graphWrap, legend)');
+  assert.ok(appendAt > 0, 'then depth controls and graph');
   assert.ok(body.indexOf('disposeGraphWraps();') > appendAt, 'the visible graph stays live throughout construction');
   assert.equal((body.match(/shell\.append\(/g) || []).length, 1, 'one append, in reading order');
   assert.doesNotMatch(body, /すべての参照元 \(Xrefs\)|どこから来る？/);
@@ -268,7 +274,7 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
         app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
         findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
         programAutoWasm:() => false, renderGraph:(_nodes, edges) => h('div', 'graph', 'edges=' + edges.length),
       });
@@ -425,7 +431,7 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
         ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
         findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
         renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => e.to)); return new MockElement(); },
       });
@@ -671,7 +677,7 @@ for (const autoWasm of [false, true]) {
         ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
         findEntryPaths, ja:() => false, functionName:() => 'main',
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
         renderGraph:(_nodes, edges) => { graphs.push(edges); return new MockElement(); },
       });
@@ -765,7 +771,7 @@ for (const autoWasm of [false, true]) {
           ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, emptyState, callGraph,
           tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
           findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
-          safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+          safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
           graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
           renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => [BigInt(e.from), BigInt(e.to)])); return new MockElement(); },
         });
@@ -849,7 +855,7 @@ for (const autoWasm of [false, true]) {
         ...priority, app, content, addr, text:(_ja,en) => en, ja:() => false, h, card, uiButton, loadingState, listRow,
         callGraph, findEntryPaths, functionName:(_app, a) => app.symbols.nameAt(a) ?? '0x' + a.toString(16),
         tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
-        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        safeBigInt:BigInt, addressText:String, callSubtitle:(_app, a) => String(a), disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(), renderGraph:() => new MockElement(),
       });
       const publication = ensureCurrentProgram(app, { autoWasm, priority:'background' });

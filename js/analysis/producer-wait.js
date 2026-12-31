@@ -247,3 +247,35 @@ export async function waitForInteractive(app, signal) {
     await waitForAppDependency(gate.promise, signal);
   }
 }
+
+// REG-QUESTION-FIRST (tests/question-first.test.mjs): a question asked while the
+// overview of a 43 MB game still ran shared the main thread and the workers with
+// it and took 24 to 36 s instead of 3. The overview pauses between its steps as
+// long as a question runs. Pause only where no result is being awaited by others:
+// a question must never wait for something that a paused step would deliver.
+export class QuestionGate {
+  #open = 0;
+  /** @type {Promise<void> | null} */
+  #closed = null;
+  #release = () => {};
+
+  /** @template T @param {() => Promise<T>} question */
+  async run(question) {
+    if (!this.#open++) this.#closed = new Promise(resolve => { this.#release = resolve; });
+    try {
+      return await question();
+    } finally {
+      if (!--this.#open) {
+        this.#closed = null;
+        this.#release();
+      }
+    }
+  }
+
+  /** Resolves once no question runs, or on abort: the caller checks its own signal. */
+  async idle(signal = null) {
+    while (this.#closed && !signal?.aborted) {
+      await waitForAppDependency(this.#closed, signal).catch(() => {});
+    }
+  }
+}

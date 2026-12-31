@@ -27,7 +27,7 @@ test('the query adapter lets the JS fallback run off the main thread, with the v
   const body = adapter.slice(start, end);
   // #10108: the worker can reconstruct the global symbol table only.
   // Both lookup priority and the local-import guard are required.
-  assert.match(body, /symbolFor:\(a\)=>localProjection\?\.imports\.get\(a\) \?\? app\?\.symbols\?\.nameAt\?\.\(a\)\?\?null/,
+  assert.match(body, /symbolFor:\(a\)=>localProjection\?\.imports\.get\(a\) \?\? codeSymbolName\(app\?\.symbols\?\.nameAt\?\.\(a\) \?\? null, a\)/,
     'local imports take precedence over global symbol lookup');
   // #10212 adds verified Objective-C evidence without changing the model
   // chosen for ordinary functions or the worker's cancellation contract.

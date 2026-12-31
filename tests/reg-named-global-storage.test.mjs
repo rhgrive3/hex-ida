@@ -179,7 +179,11 @@ function probeCompiler(bin, extraFlags = []) {
   }
 }
 
+// REG-CI-CC-PROBES (#10281): reuse discovery only. Each source, flag
+// combination and executable still goes through the original checks.
+let compilerInventory;
 function availableCompilers() {
+  if (compilerInventory) return compilerInventory;
   const found = [];
   const seen = new Set();
   for (const bin of [process.env.CLANG, 'clang-18', '/usr/bin/clang', 'clang', 'gcc', '/usr/bin/gcc'].filter(Boolean)) {
@@ -188,9 +192,11 @@ function availableCompilers() {
     const id = String(ver.stdout || '').split('\n')[0].trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    found.push({ bin, id, isGcc: /\bgcc\b/i.test(bin) || /\bgcc\b/i.test(id) });
+    _compilerCache.set(bin + '::', true);
+    found.push(Object.freeze({ bin, id, isGcc: /\bgcc\b/i.test(bin) || /\bgcc\b/i.test(id) }));
   }
-  return found;
+  compilerInventory = Object.freeze(found);
+  return compilerInventory;
 }
 
 function runCWith(bin, source, extraFlags = [], optFlag = '-O2') {
@@ -1287,4 +1293,13 @@ test('REG-GOT-SLOT-NAME: a GOT slot is never storage named after its target (Dev
   // Negative control: the same symbol in .data is the object itself and keeps its name.
   const data = textOf(run(RETURN_SLOT, { name: 'rd', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'garr' : null), sections: sectionsFor('.data'), regions: sectionsFor('.data') }));
   assert.match(data, /extern uint64 garr; \/\* hex: named global storage at 0x220438 \*\//, data);
+});
+
+// REG-CI-CC-PROBES (#10281): the compiler set is fixed for this test
+// process. Rediscovery on every case repeated identical --version calls.
+test('compiler inventory is stable across independent compile cases', () => {
+  const inventory = availableCompilers();
+  assert.ok(inventory.length > 0);
+  assert.strictEqual(availableCompilers(), inventory);
+  assert.ok(Object.isFrozen(inventory));
 });

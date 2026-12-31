@@ -16,6 +16,7 @@
  * （内容fingerprint・active slice UUID/archで見分ける）。どこにも送信しません。
  */
 
+import { isPseudocodeVarName } from './decompiler/ida-style-lines.js';
 import { asByteSource } from './binary/source.js';
 import { hashByteSource, sha256TreeByteSource } from './platform/hash.js';
 import {
@@ -25,6 +26,15 @@ import {
   MAX_TYPE_LENGTH,
 } from './project/limits.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+
+// Both the history picker and one-step Undo must use the same ordering.
+export function typeBeforeEdit(edit, type, revision) {
+  if (!type) return false;
+  if (!edit) return true;
+  if (typeof type._seq === 'number' && typeof edit._seq === 'number') return type._seq >= edit._seq;
+  if (edit._typeTxRevisionAtRecord != null && typeof revision === 'number') return revision > edit._typeTxRevisionAtRecord;
+  return Number(type.committedAt ?? type.startedAt ?? 0) > Number(edit._ts ?? 0);
+}
 
 const PREFIX = 'hex.notes.';
 export const MAX_NOTES_BYTES = MAX_PROJECT_BYTES;   // 16 MiB（MAX_PROJECT_BYTES と統一）
@@ -298,6 +308,11 @@ export async function noteKeyFor(file, fileInfo, sliceIndex, options = {}) {
   return result;
 }
 
+function copyStructs(structs) {
+  if (!structs.length) return [];
+  return typeof structuredClone === 'function' ? structuredClone(structs) : JSON.parse(JSON.stringify(structs));
+}
+
 export class NoteStore {
   constructor(id, legacyIds = [], options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -319,7 +334,22 @@ export class NoteStore {
     this._tabId = nextNoteGeneration();
     this._revCounter = 0;
     this._idbRevision = 0;
+    this._confirmedMissingPrimary = false;
+    this._authoritativeNotes = false;
+    this._restoringMirror = false;
+    this._mirrorRefreshRequired = false;
+    this._mirrorSeedFailed = false;
+    this._mirrorSaveError = null;
+    this._commentRevisions = new Map();
+    this._commentReceipts = new WeakMap();
+    this._commentClearEpoch = 0;
+    this._commentFenceRevision = 0;
+    this._commentViewRevision = 0;
+    this._commentCanonical = new Map();
+    this._commentClearTicket = null;
+    this._noteReplacePending = 0;
     this._idbPendingWrites = 0;
+    this._pendingVarHistory = new Set();
     this._hydrateSeq = 0;
     this._localDirty = new Map();
     this._pingKey = this.id ? `${PREFIX}ping.${this.id}` : null;
@@ -355,6 +385,11 @@ export class NoteStore {
     this.onChange = null;
     this._listeners = new Set();
     this.load();
+    // REG-NOTES-CLEAR-BASE (#10282, tests/notes-idb.test.mjs): a delta
+    // or merged write receipt advances _idbRevision without refreshing
+    // untouched local rows. Only a full snapshot can advance their base.
+    /** @type {{revision: number, structs: object[], error?: ReturnType<typeof normalizeSaveError>}} */
+    this._idbSnapshot = { revision: 0, structs: this._useIdb ? copyStructs(this.structs) : [] };
     this._setupSync(opts.broadcastChannel || null);
   }
 
@@ -438,18 +473,109 @@ export class NoteStore {
     }
   }
 
-  _markLocalDirty(kind, recordKey, value) {
+  _markLocalDirty(kind, recordKey, value, { deferFence = false } = {}) {
     const rev = ++this._revCounter;
     const updatedAt = Date.now();
-    this._localDirty.set(`${kind}:${recordKey}`, {
+    const commentBasis = this._useIdb && kind === 'comments' ? {
+      entryRevision:this._commentRevisions.get(String(recordKey)) || 0,
+      fenceRevision:this._commentFenceRevision, clearTicket:this._commentClearTicket,
+      witness:!deferFence && !(this._commentRevisions.get(String(recordKey))||this._commentClearTicket) && this._authoritativeNotes
+        ? this._idb?.captureCommentFence?.(this.id) : null,
+    } : null;
+    const dirty = {
+      ...(commentBasis ? { commentBasis } : {}),
       kind,
       key: String(recordKey),
       value: value == null ? null : String(value),
       deleted: value == null,
       rev,
       updatedAt,
-    });
-    return { rev, updatedAt };
+    };
+    this._localDirty.set(`${kind}:${recordKey}`,dirty);
+    return { rev, updatedAt, ...(commentBasis?{commentBasis}:{}) };
+  }
+
+  get hasAuthoritativeNoteSnapshot() { return this._useIdb && this._authoritativeNotes && !this._mirrorRefreshRequired; }
+  get requiresAtomicMirrorSeed() { return this._useIdb; }
+  get canCaptureNotesMirror() {
+    return !this._useIdb || (!this._restoringMirror && !this._mirrorRefreshRequired && !this._mirrorSeedFailed
+      && !this._commentClearTicket && !this._noteReplacePending && (this._authoritativeNotes || this._confirmedMissingPrimary));
+  }
+
+  // A read failure (or an in-flight first load) is not a confirmed empty
+  // primary. Only a successful "not found" may seed IDB from an old mirror.
+  get canRestoreNotesFromMirror() {
+    return !this._useIdb || (this._confirmedMissingPrimary && !this._authoritativeNotes && !this._restoringMirror
+      && this._idbPendingWrites === 0 && this._localDirty.size === 0);
+  }
+
+  // REG-NOTES-MIRROR-SEED. Auto-restore callers await the actual primary
+  // receipt; they never paint an old mirror in the live maps before commit.
+  /** @param {object} snapshot @param {{guard?:()=>boolean}} [options] */
+  async restoreNotesFromMirror(snapshot, { guard = () => true } = {}) {
+    if (!this.requiresAtomicMirrorSeed || !this.canRestoreNotesFromMirror || !guard())
+      return { seeded:false, refreshed:false };
+    const revision = this._revCounter;
+    const current = () => !this._disposed && revision === this._revCounter && guard();
+    this._restoringMirror = true;
+    this._confirmedMissingPrimary = false;
+    this._hydrateSeq++; // invalidate any read initiated before this seed
+    let result;
+    try {
+      if (typeof this._idb.seedIfMissing !== 'function') throw new Error('Atomic notes restoration unavailable');
+      result = await this._idb.seedIfMissing(this.id, snapshot, { guard:current });
+      if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
+      this._updateIdbRevision(result?.revision); // includes known competing receipt
+      this._authoritativeNotes ||= result.primaryPresent === true;
+      this._mirrorRefreshRequired = result.primaryPresent === true;
+      this._mirrorSeedFailed = false;
+    } catch (error) {
+      if (!this._disposed && guard()) {
+        this._mirrorSeedFailed = true;
+        this._mirrorSaveError = this.lastSaveError = normalizeSaveError(error);
+        this.onSaveError?.(this.lastSaveError);
+      }
+      return { seeded:false, refreshed:false, error:normalizeSaveError(error) };
+    } finally {
+      this._restoringMirror = false;
+    }
+    // Read primary again even when another tab won the seed race. Never
+    // treat a stale miss as proof of emptiness after a known receipt.
+    const loaded = await this.hydrateFromIdb({ migrate:false });
+    if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
+    const refreshed = loaded.found === true && !this._mirrorRefreshRequired;
+    return { ...result, refreshed, ...(loaded.error ? { error:loaded.error } : {}) };
+  }
+
+  // A later mirror receipt does not acknowledge a failed or queued primary
+  // edit. Await exactly the captured writer queue and reject newer edits.
+  async confirmPrimarySave({commentAddr = null} = {}) {
+    if (!this._useIdb) return !this.lastSaveError && this.lastMutationSaved !== false;
+    const edit = commentAddr == null ? null : this._localDirty.get('comments:' + key(commentAddr));
+    const receipt = this._commentReceipts.get(edit) ?? this._idbQueue;
+    const rev = this._revCounter, epoch = this._commentClearEpoch;
+    const result = await receipt;
+    if (this._disposed || result === false || epoch !== this._commentClearEpoch) return false;
+    // REG-COMMENT-SCOPED-RECEIPT (#10285, tests/notes-idb.test.mjs and
+    // fe-sweep-r3-track-04.test.mjs): only a successor on this row can
+    // invalidate its receipt. Another write can still block store-wide success.
+    if (edit) return Number.isSafeInteger(edit.committedRevision)
+      && this._commentRevisions.get(edit.key) === edit.committedRevision
+      && !this._localDirty.has('comments:' + edit.key) && this.confirmedComment(commentAddr) === edit.value;
+    return receipt === this._idbQueue && rev === this._revCounter && this._idbPendingWrites === 0
+      && this._localDirty.size === 0 && this.lastMutationSaved && !this.lastSaveError;
+  }
+
+  // Current live drafts are deliberately separate from primary durability.
+  // Ordinary comment projection is supplied by the comment-specific witness.
+  persistenceEntries(kind) {
+    const live=this._mapForDelta(kind);
+    if(kind!=='comments'||!this._commentCanonical.size)return live;
+    const persisted=new Map(live);
+    for(const [k,value] of this._commentCanonical) {
+      if(value===null)persisted.delete(k);else persisted.set(k,value);
+    }
+    return persisted;
   }
 
   _snapshotObject(generation = null) {
@@ -494,19 +620,43 @@ export class NoteStore {
     }
   }
 
-  _queueIdbWrite(workFn, onDone = null) {
+  _queueIdbWrite(workFn, onDone = null, snapshotBasis = null) {
     this._idbPendingWrites++;
     const task = this._idbQueue.then(async () => {
       try {
         const result = await workFn();
         if (this._disposed) return true;
+        if (Number.isSafeInteger(result?.revision) && result.revision > 0) this._authoritativeNotes = true;
         this._updateIdbRevision(result?.revision);
+        if (result?.commentConflict) {
+          if(this._idbSnapshot.error) {
+            this.dirty=true;this.lastMutationSaved=false;this.lastSaveError=this._idbSnapshot.error;
+            return false;
+          }
+          return this._saveFailure('NOTES_COMMENT_CONFLICT', new Error('Another editor changed these notes. Re-edit the local draft after refresh.'));
+        }
+        if (snapshotBasis) snapshotBasis.error = null;
         onDone?.(result);
         if (this._idbPendingWrites <= 1) {
-          if (this._localDirty.size === 0) this.dirty = false;
-          this.lastMutationSaved = true;
-          this.lastSaveError = null;
-          this.onSaveSuccess?.();
+          // REG-NOTES-CONFLICT-RECEIPT (#10282, tests/notes-idb.test.mjs):
+          // acknowledge a committed delta without claiming the whole snapshot
+          // is durable. Only its own retry or a replacement retires this error.
+          if (this._idbSnapshot.error) {
+            this.dirty = true;
+            this.lastMutationSaved = false;
+            this.lastSaveError = this._idbSnapshot.error;
+            return true;
+          }
+          this.dirty = this._localDirty.size > 0;
+          this.lastMutationSaved = !this.dirty;
+          // REG-POINT-RECOVERY (#10285, tests/names-multitab-sync.test.mjs):
+          // a successful later write clears a transient point failure. Dirty
+          // rows still block whole-store confirmation, and an uncommitted
+          // comment must keep its failure visible for a deliberate retry.
+          if (!this.dirty || !this._commentCanonical.size) {
+            this.lastSaveError = null;
+            this.onSaveSuccess?.();
+          }
         }
         return true;
       } catch (error) {
@@ -514,6 +664,7 @@ export class NoteStore {
         this.dirty = true;
         this.lastMutationSaved = false;
         this.lastSaveError = normalizeSaveError(error);
+        if (snapshotBasis) snapshotBasis.error = this.lastSaveError;
         this.onSaveError?.(this.lastSaveError);
         return false;
       } finally {
@@ -539,29 +690,53 @@ export class NoteStore {
       await this._idbQueue;
       return pendingImport.committed === true;
     }
-    await this.flush();
-    return this.lastSaveError == null;
+    const receipt = this._idbQueue;
+    const committed = await receipt;
+    return committed === true && this._localDirty.size === 0 && !this.lastSaveError;
   }
 
-  async hydrateFromIdb() {
-    if (!this._useIdb || !this._idb || this._disposed) return { found: false, migrated: false };
+  async hydrateFromIdb({ migrate = true, recoverClear = null } = {}) {
+    if (!this._useIdb || !this._idb || this._disposed || this._restoringMirror) return { found: false, migrated: false };
+    const recovering=()=>recoverClear!=null&&recoverClear===this._commentClearTicket&&recoverClear.recovering===true;
+    if (recoverClear&&!recovering() || this._commentClearTicket?.recovering&&!recovering())
+      return { found:false, migrated:false };
     const seq = ++this._hydrateSeq;
+    this._confirmedMissingPrimary = false;
     let loaded;
     try {
       loaded = await this._idb.loadStore(this.id);
     } catch (error) {
       if (this._disposed || seq !== this._hydrateSeq) return { found: false, migrated: false };
       this.lastSaveError = normalizeSaveError(error);
+      if (this._mirrorRefreshRequired || this._mirrorSeedFailed) this._mirrorSaveError=this.lastSaveError;
       this.onSaveError?.(this.lastSaveError);
       return { found: false, migrated: false, error: this.lastSaveError };
     }
-    if (this._disposed || seq !== this._hydrateSeq || this._idbPendingWrites > 0) {
+    if (this._disposed || seq !== this._hydrateSeq || (this._idbPendingWrites > 0&&!recovering()) ||
+        this._restoringMirror || (recoverClear&&!recovering())) {
       return { found: false, migrated: false };
     }
+    const loadedRev = Number.isFinite(loaded?.meta?.revision) ? loaded.meta.revision : 0;
+    if (loadedRev < this._idbRevision) return { found:false, migrated:false };
+    this._confirmedMissingPrimary = loaded?.found === false;
+    if(recovering()&&!loaded?.found){
+      this._commentClearTicket=null;
+      this._snapshotState=SNAPSHOT_MISSING;
+    }
     if (loaded?.found) {
-      const loadedRev = Number.isFinite(loaded.meta?.revision) ? loaded.meta.revision : 0;
-      if (loadedRev < this._idbRevision) {
-        return { found: false, migrated: false };
+      this._authoritativeNotes = true;
+      this._mirrorRefreshRequired = false;
+      this._mirrorSeedFailed = false;
+      if(this._mirrorSaveError===this.lastSaveError&&!this._localDirty.size&&!this._idbSnapshot.error)
+        this.lastSaveError=null;
+      this._mirrorSaveError=null;
+      this._commentViewRevision = loadedRev;
+      if(this._commentClearTicket&&!this._commentClearTicket.revision)this._commentClearTicket=null;
+      this._commentFenceRevision = Math.max(loaded.meta?.lastClearRevision || (loaded.meta?.cleared ? loadedRev : 0), loaded.meta?.lastNoteReplacementRevision || 0);
+      this._commentRevisions = loaded.commentRevisions instanceof Map ? new Map(loaded.commentRevisions) : new Map();
+      for(const [dirtyKey,edit] of this._localDirty) if(edit.kind==='comments') {
+        const value=loaded.entries?.comments?.get?.(edit.key) ?? null;
+        this._commentCanonical.set(edit.key,value===null?null:String(value));
       }
       const tombstones = loaded.tombstones instanceof Map
         ? loaded.tombstones
@@ -605,8 +780,16 @@ export class NoteStore {
           map.delete(tKey.slice(kind.length + 1));
         }
       }
-      if (Array.isArray(loaded.meta?.structs) && (!this.dirty || this.structs.length === 0)) {
-        this.structs = loaded.meta.structs.slice();
+      // REG-NOTES-STRUCT-SYNC (#10282, tests/notes-idb.test.mjs): dirty
+      // can mean an unrelated signature. Compare nested members against
+      // their own base, including a deletion that leaves the list empty.
+      if (!this._idbSnapshot.error && Array.isArray(loaded.meta?.structs)
+          && JSON.stringify(this.structs) === JSON.stringify(this._idbSnapshot.structs)) {
+        const incoming = copyStructs(loaded.meta.structs);
+        // TypeStore retains this array while an editor is open.
+        this.structs.length = 0;
+        for (const row of incoming) this.structs.push(row);
+        this._idbSnapshot = { revision: loadedRev, structs: loaded.meta.structs };
       }
       if (typeof loaded.meta?.generation === 'string' && loaded.meta.generation) {
         this._snapshotGeneration = loaded.meta.generation;
@@ -615,17 +798,15 @@ export class NoteStore {
       return { found: true, migrated: false };
     }
     const hasLocalData = this.count > 0 || this.structs.length > 0 || this._snapshotState === SNAPSHOT_VALID;
-    if (hasLocalData) {
+    if (hasLocalData && migrate && this._localDirty.size === 0) {
       try {
-        const res = await this._idb.replaceStore(
-          this.id,
-          { ...this._snapshotObject(), migratedFromLocalStorage: true },
-          { replace: true },
-        );
-        if (this._disposed || seq !== this._hydrateSeq) return { found: false, migrated: false };
-        this._updateIdbRevision(res?.revision);
+        const structs = copyStructs(this.structs);
+        // Automatic localStorage migration obeys the same atomic seed rule.
+        const res = await this.restoreNotesFromMirror({ ...this._snapshotObject(), structs, migratedFromLocalStorage:true });
+        if (this._disposed) return { found:false, migrated:false };
+        if (!res.seeded) return { found:res.primaryPresent===true, migrated:false, ...(res.error ? { error:res.error } : {}) };
         this._clearDeltas();
-        return { found: false, migrated: true };
+        return { found:false, migrated:true };
       } catch (error) {
         this.lastSaveError = normalizeSaveError(error);
         this.onSaveError?.(this.lastSaveError);
@@ -742,6 +923,25 @@ export class NoteStore {
   _handleBroadcastMessage(msg) {
     if (this._disposed || !msg || typeof msg !== 'object') return;
     if (msg.tabId === this._tabId || msg.storeId !== this.id) return;
+    if (this._useIdb && msg.op==='delta' && msg.kind==='comments') {
+      if (typeof msg.key!=='string') return;
+      // An unversioned localStorage notice is not a primary receipt.
+      if (!Number.isSafeInteger(msg.idbRev) || !Number.isSafeInteger(msg.commentFenceRevision)
+          || msg.commentFenceRevision!==this._commentFenceRevision || msg.idbRev<this._idbRevision) {
+        void this._idbQueue.then(()=>this.hydrateFromIdb());
+        return;
+      }
+      if(msg.idbRev<=(this._commentRevisions.get(msg.key)||0))return;
+      this._commentRevisions.set(msg.key,msg.idbRev);
+      this._authoritativeNotes=true;
+      this._updateIdbRevision(msg.idbRev);
+      const value=msg.deleted||msg.value==null?null:String(msg.value);
+      if(this._localDirty.has('comments:'+msg.key)) this._commentCanonical.set(msg.key,value);
+      else if(value===null)this.comments.delete(msg.key);
+      else this.comments.set(msg.key,value);
+      this._notifyChange('remote-sync',{op:'delta',kind:'comments',key:msg.key,value});
+      return;
+    }
     if (msg.op === 'delta') {
       const map = this._mapForDelta(msg.kind);
       if (!map || typeof msg.key !== 'string') return;
@@ -775,13 +975,35 @@ export class NoteStore {
       return;
     }
     if (msg.op === 'clear') {
+      if (this._useIdb && (!Number.isSafeInteger(msg.idbRev)||msg.idbRev<this._idbRevision)) {
+        void this._idbQueue.then(()=>this.hydrateFromIdb());
+        return;
+      }
+      const commentDrafts = this._useIdb ? [...this._localDirty].filter(([,edit])=>edit.kind==='comments') : [];
+      if(this._useIdb){
+        this._commentRevisions.clear();
+        this._commentFenceRevision=msg.idbRev;
+        this._commentViewRevision=msg.idbRev;
+      }
       this.names.clear();
       this.comments.clear();
       this.vars.clear();
       this.types.clear();
-      this.structs = [];
       this._localDirty.clear();
-      this.dirty = false;
+      if (!this._idbSnapshot.error) {
+        // REG-NOTES-STRUCT-SYNC: invalidate the open editor's rows too.
+        this.structs.length = 0;
+        this.dirty = false;
+        this._idbSnapshot = { revision: msg.idbRev ?? 0, structs: [] };
+      }
+      if(commentDrafts.length){
+        for(const [key,edit] of commentDrafts){
+          this._localDirty.set(key,edit);
+          if(edit.value!==null)this.comments.set(edit.key,edit.value);
+          this._commentCanonical.set(edit.key,null);
+        }
+        this._saveFailure('NOTES_COMMENT_CONFLICT',new Error('Another editor cleared these notes; local text remains a draft.'));
+      }
       this._snapshotState = SNAPSHOT_TOMBSTONE;
       const prevGeneration = this._snapshotGeneration;
       if (typeof msg.generation === 'string' && msg.generation) this._snapshotGeneration = msg.generation;
@@ -1304,14 +1526,67 @@ export class NoteStore {
       const generation = this._snapshotGeneration || nextNoteGeneration();
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
-      this.dirty = false;
-      this.lastMutationSaved = true;
+      // REG-NOTES-EXPLICIT-TYPE (#10282, differentiation-integration):
+      // a queued name delta cannot acknowledge an unsaved signature.
       const dirtyKey = `${kind}:${recordKey}`;
-      this._queueIdbWrite(
-        () => this._idb.putDelta(this.id, kind, String(recordKey), value, { generation, rev, updatedAt }),
+      this.lastMutationSaved = kind!=='comments' && !this._idbSnapshot.error;
+      this.dirty = !this.lastMutationSaved || this._localDirty.size > Number(this._localDirty.has(dirtyKey));
+      const commentBasis=meta?.commentBasis;
+      const commentEpoch=this._commentClearEpoch;
+      const submittedEdit=commentBasis?this._localDirty.get(dirtyKey):null;
+      // At an idle editor, reserve the real native write transaction now.
+      // If another backend operation/wrapper prevents it, preserve the old
+      // edit-time witness path instead of observing the fence later.
+      const reserved=commentBasis&&!commentBasis.clearTicket&&!commentBasis.witness&&!this._idbPendingWrites
+        ?this._idb?.tryReserveCommentDelta?.(this.id,String(recordKey),value,{generation,rev,updatedAt,
+          commentBasis:{entryRevision:commentBasis.entryRevision,fenceRevision:commentBasis.fenceRevision}}):null;
+      const reservedOutcome=reserved?reserved.then(result=>({result}),error=>({error})):null;
+      if(commentBasis&&!reserved&&!commentBasis.entryRevision&&!commentBasis.clearTicket&&!commentBasis.witness&&this._authoritativeNotes)
+        commentBasis.witness=this._idb?.captureCommentFence?.(this.id)||null;
+      const receipt=this._queueIdbWrite(
+        async () => {
+          if(reservedOutcome){
+            const outcome=await reservedOutcome;
+            if(outcome.error)throw outcome.error;
+            return outcome.result;
+          }
+          if(commentBasis && this._localDirty.get(dirtyKey)?.rev!==rev) return { commentSuperseded:true };
+          if(commentBasis?.witness?.ready)await commentBasis.witness.ready;
+          const ticket=commentBasis?.clearTicket;
+          const witness=commentBasis?{entryRevision:commentBasis.entryRevision,
+            fenceRevision:ticket?.revision||commentBasis.witness?.revision||commentBasis.fenceRevision}:undefined;
+          if(ticket&&!ticket.revision)return {commentConflict:true};
+          return this._idb.putDelta(this.id,kind,String(recordKey),value,{generation,rev,updatedAt,commentBasis:witness});
+        },
         (result) => {
+          // REG-COMMENT-CLEAR-EPOCH (#10285, tests/notes-idb.test.mjs):
+          // an earlier write must never reinstall a cleared row's revision
+          // or adopt the new draft and erase its pending clear ticket.
+          if(result?.commentSuperseded || (commentBasis && commentEpoch!==this._commentClearEpoch))return;
           const cur = this._localDirty.get(dirtyKey);
+          if(commentBasis&&Number.isSafeInteger(result?.revision)){
+            if(submittedEdit?.rev===rev)submittedEdit.committedRevision=result.revision;
+            const newer=(this._commentRevisions.get(String(recordKey))||0)>result.revision || this._commentFenceRevision>result.revision;
+            if(!newer){
+              this._commentFenceRevision=Math.max(this._commentFenceRevision,result.commentFenceRevision||0);
+              this._commentRevisions.set(String(recordKey),result.revision);
+              if(cur?.rev!==rev && cur?.commentBasis?.entryRevision===commentBasis.entryRevision) {
+                cur.commentBasis.entryRevision=result.revision;
+                cur.commentBasis.fenceRevision=result.commentFenceRevision;
+                cur.commentBasis.clearTicket=null;
+                cur.commentBasis.witness=null;
+              }
+            }
+            if(cur?.rev===rev){
+              if(newer) {
+                const canonical=this._commentCanonical.get(String(recordKey));
+                if(canonical==null)this.comments.delete(String(recordKey));else this.comments.set(String(recordKey),canonical);
+              }
+              this._commentCanonical.delete(String(recordKey));
+            }else if(cur && !newer)this._commentCanonical.set(String(recordKey),value==null?null:String(value));
+          }
           if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
+          meta?.commit?.();
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
           this._broadcastSync({
             op: 'delta',
@@ -1322,11 +1597,19 @@ export class NoteStore {
             generation,
             rev,
             idbRev,
+            ...(kind==='comments'?{commentFenceRevision:result?.commentFenceRevision}:{}),
             updatedAt,
           });
           this._writePing(rev, idbRev);
+          // REG-COMMENT-COMMIT-CAPTURE (#10285, tests/hexdb-session-persistence.test.mjs):
+          // slow writes may outlive both automatic backups of the old value.
+          if(commentBasis && submittedEdit?.committedRevision===result?.revision && Number.isSafeInteger(result?.revision)
+              && this._commentRevisions.get(String(recordKey))===result.revision)
+            this._notifyChange('comment',{key:String(recordKey),value,committed:true});
         },
       );
+      if(submittedEdit)this._commentReceipts.set(submittedEdit,receipt);
+      if(commentBasis)void receipt.then(saved=>{if(!saved&&!this._disposed)void this.hydrateFromIdb({migrate:false});});
       return true;
     }
     const storage = this._storage();
@@ -1361,7 +1644,7 @@ export class NoteStore {
       this._deltaTotalBytes += bytes - previousBytes;
       const cur = this._localDirty.get(dirtyKey);
       if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
-      this.dirty = false;
+      this.dirty = this._localDirty.size > 0;
       if (!this._cleanupPending) this.lastSaveError = null;
       this.lastMutationSaved = true;
       this.onSaveSuccess?.();
@@ -1410,7 +1693,8 @@ export class NoteStore {
     const generation = nextNoteGeneration();
     const { names, comments, vars, types, structs } = request.delta;
     const snapshot = { v:2, generation, names, comments, vars, types, structs:structs || [] };
-    this._queueIdbWrite(async () => {
+    this._noteReplacePending++;
+    const receipt=this._queueIdbWrite(async () => {
       if (!current()) return;
       const result = await this._idb.replaceStore(this.id, snapshot,
         { replace:true, guard:current, expectedRevision:this._idbRevision });
@@ -1423,13 +1707,22 @@ export class NoteStore {
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
       this._localDirty.clear();
+      this._commentCanonical.clear();
+      this._commentRevisions=new Map((result.commentKeys||[]).map(key=>[key,result.revision]));
+      this._commentFenceRevision=result.commentFenceRevision??result.revision;
+      this._commentViewRevision=result.revision;
       this._updateIdbRevision(result.revision);
+      this._idbSnapshot = { revision: result.revision, structs: copyStructs(snapshot.structs) };
       request.committed = request.publish(true);
       const next = ++this._revCounter;
       this._broadcastSync({ op:'save', replace:true, generation, rev:next, idbRev:result.revision });
       this._writePing(next, result.revision);
       this._notifyChange('save');
       return result;
+    });
+    void receipt.then(saved=>{
+      this._noteReplacePending--;
+      if(!saved)this._mirrorRefreshRequired=true;
     });
     return true;
   }
@@ -1442,27 +1735,109 @@ export class NoteStore {
       const generation = nextNoteGeneration();
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);
+      // TypeStore edits nested members in place. Freeze this request's data,
+      // but let earlier commits on this same snapshot update its diff base.
+      const basis = this._idbSnapshot;
+      const commentEpoch=this._commentClearEpoch;
+      const commentViewRevision=this._commentViewRevision;
+      const commentRevisions=new Map(this._commentRevisions);
+      try {
+        snapshot.structs = copyStructs(snapshot.structs);
+      } catch (error) {
+        return this._saveFailure('INVALID_SNAPSHOT', error);
+      }
       const dirtySnapshot = new Map(this._localDirty);
+      // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs):
+      // a full save queued behind fixed → delete must include delete only
+      // if that write committed. Preserve edits made after this save request.
+      const history = [...this._pendingVarHistory];
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
-      this.dirty = false;
-      this.lastMutationSaved = true;
-      this._queueIdbWrite(
-        () => this._idb.replaceStore(
-          this.id,
-          { ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot },
-          { replace },
-        ),
+      this.dirty = Boolean(this._idbSnapshot.error) || [...dirtySnapshot.values()].some(edit=>edit.kind==='comments');
+      this.lastMutationSaved = !this.dirty;
+      if(replace)this._noteReplacePending++;
+      const receipt=this._queueIdbWrite(
+        async () => {
+          for (const pending of history) {
+            if (!pending.committed || dirtySnapshot.get(pending.dirtyKey)?.rev > pending.rev) continue;
+            if (pending.value) snapshot.vars[pending.key] = pending.value;
+            else delete snapshot.vars[pending.key];
+            dirtySnapshot.delete(pending.dirtyKey);
+          }
+          for(const [key, edit] of dirtySnapshot) {
+            if(edit.kind==='comments'&&Number.isSafeInteger(edit.committedRevision))dirtySnapshot.delete(key);
+          }
+          for(const edit of dirtySnapshot.values()) if(edit.commentBasis) {
+            const basis=edit.commentBasis;
+            if(basis.witness?.ready)await basis.witness.ready;
+            if(basis.clearTicket&&!basis.clearTicket.revision)return {commentConflict:true};
+            basis.fenceRevision=basis.clearTicket?.revision||basis.witness?.revision||basis.fenceRevision;
+            basis.clearTicket=null;basis.witness=null;
+          }
+          return this._idb.replaceStore(
+            this.id,
+            {
+              ...snapshot, baseRevision: this._idbRevision, localDirty: dirtySnapshot,
+              snapshotRevision: basis.revision, baseStructs: basis.structs, commentViewRevision, commentRevisions,
+            },
+            { replace },
+          );
+        },
         (result) => {
+          // REG-COMMENT-CLEAR-EPOCH: a queued full save can predate clear too.
+          if (commentEpoch !== this._commentClearEpoch) return;
+          if (replace && Number.isFinite(result?.revision)) {
+            basis.revision = result.revision;
+            this._commentRevisions.clear();
+            this._commentViewRevision=result.revision;
+          }
+          for(const key of result?.commentKeys||[]) {
+            if((this._commentRevisions.get(key)||0)<=result.revision && this._commentFenceRevision<=result.revision)
+              this._commentRevisions.set(key,result.revision);
+          }
+          if(Number.isSafeInteger(result?.commentFenceRevision))
+            this._commentFenceRevision=Math.max(this._commentFenceRevision,result.commentFenceRevision);
+          basis.structs = snapshot.structs;
+          let commentsCommitted=false;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
+            if(meta.kind==='comments'&&Number.isSafeInteger(result?.revision)){
+              meta.committedRevision=result.revision;
+              commentsCommitted=true;
+              const newer=(this._commentRevisions.get(meta.key)||0)>result.revision||this._commentFenceRevision>result.revision;
+              if(cur?.rev===meta.rev){
+                if(newer){
+                  const value=this._commentCanonical.get(meta.key);
+                  if(value==null)this.comments.delete(meta.key);else this.comments.set(meta.key,value);
+                }
+                this._commentCanonical.delete(meta.key);
+              }else if(cur&&!newer&&cur.commentBasis?.entryRevision===meta.commentBasis?.entryRevision){
+                // A later draft may follow only this editor's own committed
+                // predecessor, not a more recent peer write.
+                cur.commentBasis.entryRevision=result.revision;
+                cur.commentBasis.fenceRevision=result.commentFenceRevision;
+                cur.commentBasis.clearTicket=null;
+                cur.commentBasis.witness=null;
+                this._commentCanonical.set(meta.key,meta.value??null);
+              }
+            }
             if (cur && cur.rev === meta.rev) this._localDirty.delete(k);
           }
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
           this._broadcastSync({ op: 'save', replace, generation, rev, idbRev });
           this._writePing(rev, idbRev);
+          // REG-COMMENT-COMMIT-CAPTURE: one backup refresh for the entire batch.
+          if(commentsCommitted)this._notifyChange('comment',{committed:true});
         },
+        basis,
       );
+      void receipt.then(saved=>{
+        if(replace){
+          this._noteReplacePending--;
+          if(!saved)this._mirrorRefreshRequired=true;
+        }
+        if(!saved&&!this._disposed)void this.hydrateFromIdb({migrate:false});
+      });
       this._notifyChange('save');
       return true;
     }
@@ -1517,6 +1892,7 @@ export class NoteStore {
     this.types.clear();
     if (replaceVars) this.vars.clear();
     this._localDirty.clear();
+    this._commentCanonical.clear();
     for (const [k, v] of iterEntries(names)) {
       if (v != null && v !== '') this.names.set(String(k), String(v));
     }
@@ -1528,7 +1904,9 @@ export class NoteStore {
     }
     if (replaceVars) {
       for (const [k, v] of iterEntries(vars)) {
-        if (v != null && v !== '') this.vars.set(String(k), String(v));
+        // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // a bulk replacement must reject "delete" just like a new edit.
+        if (isPseudocodeVarName(v)) this.vars.set(String(k), v);
       }
     }
     this.structs = Array.isArray(structs) ? structs.slice() : [];
@@ -1600,13 +1978,23 @@ export class NoteStore {
 
   comment(addr) { return this.comments.get(key(addr)) || null; }
 
+  // For an explicit retry of a conflicted draft, undo must start from the
+  // actual prior confirmed text, not the locally preserved uncommitted text.
+  confirmedComment(addr) {
+    const k=key(addr);
+    return this._commentCanonical.has(k)?this._commentCanonical.get(k):this.comment(addr);
+  }
+
   setComment(addr, text, { save = true } = {}) {
     const k = key(addr);
     if (!k) return this._saveFailure('INVALID_KEY');
-    const clean = (text || '').toString().slice(0, MAX_COMMENT_LENGTH).trim();
+    const clean = cleanComment(text);
+    if(this._useIdb&&!this._localDirty.has('comments:'+k))this._commentCanonical.set(k,this.comments.get(k)??null);
+    if(this._useIdb)this.lastMutationSaved=false;
     if (clean) this.comments.set(k, clean);
     else this.comments.delete(k);
-    const meta = this._markLocalDirty('comments', k, clean || null);
+    const deferFence=save&&!this._transactionDepth&&!this._idbPendingWrites&&typeof this._idb?.tryReserveCommentDelta==='function';
+    const meta = this._markLocalDirty('comments', k, clean || null,{deferFence});
     this.dirty = true;
     if (this._transactionDepth > 0 || !save) {
       this._notifyChange('comment', { key: k, value: clean || null });
@@ -1617,16 +2005,65 @@ export class NoteStore {
     return ok;
   }
 
+  // A discard decision applies only to the drafts the user saw.
+  get commentDraftRevision() {
+    for (const edit of this._localDirty.values()) {
+      if (edit.kind === 'comments') return this._revCounter;
+    }
+    return null;
+  }
+
   commentCount() { return this.comments.size; }
 
   /* ── 変数と型 ─────────────────────────────────────────── */
 
   varName(func, k) { return this.vars.get(key(func) + ':' + k) || null; }
 
-  setVarName(func, k, name, { save = true } = {}) {
+  setVarName(func, k, name, { save = true, fromHistory = false } = {}) {
     const kk = key(func) + ':' + k;
     if (!key(func)) return this._saveFailure('INVALID_KEY');
-    const clean = cleanName(name);
+    // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): undoing
+    // "delete" → "fixed" restores the saved spelling verbatim, including
+    // aliases predating the editor's validation rules.
+    const clean = fromHistory ? name : cleanName(name);
+    // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+    // reject a new "delete" edit without touching the previous spelling.
+    if (!fromHistory && clean && !isPseudocodeVarName(clean)) return this._saveFailure('INVALID_VAR_NAME');
+    // REG-SAME-VAR (tests/a3-type-var-edit-undo.test.mjs): defer direct
+    // writes to 4096:a1 until its pending history receipt settles. A write
+    // to 4096:a2 can still proceed independently.
+    for (const pending of this._pendingVarHistory) {
+      if (pending.key === kk) return pending.receipt.then(() =>
+        this._disposed ? false : this.setVarName(func, k, name, {save, fromHistory}));
+    }
+    const prior = this.vars.get(kk);
+    const dirtyKey = 'vars:' + kk;
+    const previousDelta = this._localDirty.get(dirtyKey);
+    const wasDirty = this.dirty;
+    // REG-HISTORY-SNAPSHOT (tests/a3-type-var-edit-undo.test.mjs): until
+    // delete commits, expose fixed and let any earlier write clear its own
+    // dirty revision. Rejection must never resurrect a committed delta.
+    if (fromHistory && save && !this._transactionDepth && this._useIdb) {
+      const pending = {key:kk, dirtyKey, value:clean, rev:++this._revCounter, committed:false};
+      const commit = () => {
+        pending.committed = true;
+        if (this._localDirty.get(dirtyKey)?.rev > pending.rev) return;
+        this._localDirty.delete(dirtyKey);
+        if (clean) this.vars.set(kk, clean);
+        else this.vars.delete(kk);
+        this._notifyChange('var', {key:kk, value:clean || null});
+      };
+      if (!this._persistDelta('vars', kk, clean || null, {rev:pending.rev, commit})) return false;
+      this._pendingVarHistory.add(pending);
+      this.lastMutationSaved = false;
+      this.dirty = true;
+      pending.receipt = this._idbQueue.then(saved => {
+        this._pendingVarHistory.delete(pending);
+        if (!saved) this.dirty = Boolean(this._idbSnapshot.error) || this._localDirty.size > 0 || (wasDirty && !previousDelta);
+        return saved && pending.committed;
+      });
+      return pending.receipt;
+    }
     if (clean) this.vars.set(kk, clean);
     else this.vars.delete(kk);
     const meta = this._markLocalDirty('vars', kk, clean || null);
@@ -1636,11 +2073,30 @@ export class NoteStore {
       return true;
     }
     const ok = this._persistDelta('vars', kk, clean || null, meta);
+    // REG-VAR-HISTORY (tests/a3-type-var-edit-undo.test.mjs): a
+    // synchronous failure restores fixed and its pending delta for retry.
+    if (!ok && fromHistory) {
+      if (prior === undefined) this.vars.delete(kk);
+      else this.vars.set(kk, prior);
+      if (previousDelta) this._localDirty.set(dirtyKey, previousDelta);
+      else this._localDirty.delete(dirtyKey);
+      this.dirty = wasDirty;
+      return false;
+    }
     this._notifyChange('var', { key: kk, value: clean || null });
     return ok;
   }
 
   typeOf(func, k) { return this.types.get(key(func) + ':' + k) || null; }
+
+  // REG-NOTES-EXPLICIT-TYPE (#10282, tests/notes-idb.test.mjs):
+  // workbench signatures use raw keys, unlike a function's field type.
+  // Track only committed edits, never rows copied from an old snapshot.
+  markTypeEdited(recordKey) {
+    const meta = this._markLocalDirty('types', recordKey, this.types.get(recordKey) ?? null);
+    this.dirty = true;
+    return meta;
+  }
 
   setType(func, k, type, { save = true } = {}) {
     const kk = key(func) + ':' + k;
@@ -1648,8 +2104,7 @@ export class NoteStore {
     const clean = (type || '').toString().slice(0, MAX_TYPE_LENGTH).trim();
     if (clean) this.types.set(kk, clean);
     else this.types.delete(kk);
-    const meta = this._markLocalDirty('types', kk, clean || null);
-    this.dirty = true;
+    const meta = this.markTypeEdited(kk);
     if (this._transactionDepth > 0 || !save) {
       this._notifyChange('type', { key: kk, value: clean || null });
       return true;
@@ -1665,8 +2120,12 @@ export class NoteStore {
 
   clear({durable = false} = {}) {
     this.names.clear(); this.comments.clear(); this.vars.clear(); this.types.clear();
-    this.structs = [];
+    // REG-NOTES-STRUCT-SYNC: TypeStore.add retains this array across clear.
+    this.structs.length = 0;
     this._localDirty.clear();
+    this._commentClearEpoch++;
+    this._commentRevisions.clear();
+    this._commentCanonical.clear();
     this.dirty = true;
     if (!this.id) {
       this._notifyChange('clear');
@@ -1683,10 +2142,34 @@ export class NoteStore {
       this.dirty = false;
       this.lastMutationSaved = true;
       this.migratedFrom = null;
+      const basis = { revision: 0, structs: [] };
+      const ticket={revision:0};
+      this._commentClearTicket=ticket;
+      this._idbSnapshot = basis;
       const receipt = this._queueIdbWrite(
-        () => this._idb.clearStore(this.id, { generation, rev, updatedAt }),
+        async () => {
+          try {
+            return await this._idb.clearStore(this.id,{generation,rev,updatedAt});
+          } catch(error) {
+            // REG-MEMO-CLEAR-RECOVERY: the primary still owns its old data
+            // on failure. Recover while this exact writer/ticket owns the
+            // queue, before resuming subsequent edits. Newer drafts stay
+            // dirty and never silently adopt a failed clear's witness.
+            if(!this._disposed&&this._commentClearTicket===ticket){
+              ticket.recovering=true;
+              try { await this.hydrateFromIdb({migrate:false,recoverClear:ticket}); }
+              finally { ticket.recovering=false; }
+            }
+            throw error;
+          }
+        },
         (result) => {
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
+          basis.revision = idbRev;
+          ticket.revision=idbRev;
+          this._commentFenceRevision=idbRev;
+          this._commentViewRevision=idbRev;
+          if(this._commentClearTicket===ticket)this._commentClearTicket=null;
           this._broadcastSync({ op: 'clear', generation, rev, idbRev });
           this._writePing(rev, idbRev);
         },
@@ -1775,8 +2258,9 @@ export class NoteStore {
         if (typeof v !== 'string') continue;
         const nk = key(k);
         if (!nk) continue;
-        const clean = v.slice(0, MAX_COMMENT_LENGTH).trim();
+        const clean = cleanComment(v);
         if (!clean) continue;
+        if(this._useIdb&&!this._localDirty.has('comments:'+nk))this._commentCanonical.set(nk,this.comments.get(nk)??null);
         this.comments.set(nk, clean);
         this._markLocalDirty('comments', nk, clean);
         n++;
@@ -1786,7 +2270,9 @@ export class NoteStore {
       for (const [k, v] of Object.entries(vars)) {
         if (typeof v !== 'string') continue;
         const clean = cleanName(v);
-        if (!clean) continue;
+        // REG-VAR-ALIAS (tests/decompiler/decompile-engine-field.test.mjs):
+        // importing "delete" must leave the prior valid alias unchanged.
+        if (!isPseudocodeVarName(clean)) continue;
         this.vars.set(k, clean);
         this._markLocalDirty('vars', k, clean);
         n++;
@@ -1819,6 +2305,11 @@ export function cleanName(name) {
   if (!s) return '';
   if (s.length > MAX_NAME_LENGTH) s = s.slice(0, MAX_NAME_LENGTH);
   return s;
+}
+
+// Storage and editor history must agree, including trimming after the cap.
+export function cleanComment(text) {
+  return (text || '').toString().slice(0, MAX_COMMENT_LENGTH).trim();
 }
 
 /** 何も保存しない置き場（ファイル未選択のとき）。 */

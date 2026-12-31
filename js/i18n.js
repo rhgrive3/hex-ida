@@ -35,6 +35,7 @@ const STRINGS = {
     'plugins.installExample': 'このサンプルを登録',
     'plugins.exampleOrigin': 'サンプル',
     'plugins.legacyExampleNotice': '旧版の同梱サンプルです。大きいファイルでは取得上限に達することがあります。',
+    'plugins.previousExampleNotice': '旧版の同梱サンプルです。一部のサイズが不明な場合の件数表示がありません。',
     'plugins.previewCurrentExample': '最新版のサンプルを見る',
     'plugins.installError': '登録できません',
     'plugins.installed': '登録しました',
@@ -46,6 +47,9 @@ const STRINGS = {
     'plugins.running': '実行しています…',
     'plugins.error': '実行中にエラーが発生しました。内容を確認してください。',
     'plugins.finished': '完了しました。',
+    'plugins.outputLabel': 'プラグインの出力',
+    'plugins.outputEntries': '出力 {n} 件。',
+    'plugins.outputScroll': '必要に応じて出力欄をスクロールできます。',
     'plugins.runTimeout': '制限時間を超えたため、プラグインを停止しました。',
     'plugins.done': '— 完了 —',
     'plugins.runFailed': 'プラグインの実行に失敗しました。',
@@ -70,6 +74,7 @@ const STRINGS = {
     'plugins.exampleDescription': '索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。',
     'plugins.exampleSampleScope': '索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。',
     'plugins.exampleNoFunctions': '索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。',
+    'plugins.examplePartialSizes': '対象{sampled}件のうちサイズが分かるのは{available}件です。その中から{shown}件を表示します。',
     'plugins.exampleUnknownSizes': 'この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。',
     'plugins.instructions': ' 命令',
 
@@ -160,10 +165,10 @@ const STRINGS = {
 
     /* ── 空の画面 ── */
     'empty.title': 'バイナリ解析',
-    'empty.text': '解析はブラウザ内（ローカル）で行い、バイナリ本体は外部に送信しません。AI に質問したときだけ、回答に必要な解析情報を送信します。',
+    'empty.text': 'ファイルはこの端末の中だけで解析します',
     'empty.raw': '生バイナリ',
     'empty.pseudo': '疑似C（ARM64）',
-    'empty.drop': 'ファイルをここにドロップして開きます。',
+    'empty.drop': 'ここにドロップしても開けます',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -176,10 +181,10 @@ const STRINGS = {
     /* ── 状態表示 ── */
     'status.rows': '{n} 行',
     'status.loading': '読み込み中…',
-    'status.reading': '{name} を読み込み中…',
+    'status.reading': '{name} を開いています',
     'status.analyzing': '解析中…',
     'status.elapsed': '{s} 秒経過',
-    'status.slowHint': '大きなファイルは読み込みに時間がかかる場合があります。',
+    'status.slowHint': '大きなファイルは時間がかかります。',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'データ',
     'status.saveFailed': '自動保存に失敗',
@@ -447,9 +452,10 @@ const STRINGS = {
     'glossary.related': '関連',
 
     /* ── エラー・お知らせ ── */
-    'err.openTitle': 'このファイルを開けませんでした。ファイル形式や破損の有無を確認して再試行してください。',
-    'err.emptyTitle': '中身が空です',
-    'err.emptyText': 'ファイルが空（0 バイト）のため解析できません。別のファイルを選択してください。',
+    'err.openTitle': 'ファイルを開けませんでした',
+    'err.openText': 'ファイルが壊れているか、途中で切れている可能性があります。元のファイルを入手し直して、もう一度開いてください。',
+    'err.emptyTitle': 'ファイルの中身が空です',
+    'err.emptyText': '別のファイルを選んでください。',
     'err.engineTitle': '解析エンジンが停止しました',
     'err.engineWasm':
       '逆アセンブルエンジンを読み込めませんでした。\n\ncapstone.js と capstone.wasm を index.html と同じ場所に配置し、http(s) 経由で開いてください（file:// では動作しません）。',
@@ -462,7 +468,7 @@ const STRINGS = {
     'err.disasmTitle': '逆アセンブル不可',
     'err.arm64Only':
       '{arch} は逆アセンブルに非対応です（対応アーキテクチャは ARM64 / AArch64 のみ）。「16進」タブでバイト列を確認できます。',
-    'err.notArm64': '{arch} は ARM64 ではないため、逆アセンブルせずバイト列のみ表示しています。',
+    'err.notArm64': '{arch} の命令は表示できません。バイト列を表示しています。',
     'err.nothingTitle': '表示するものがありません',
     'err.nothingText':
       '{name} にはファイル上のデータがありません{zero}。',
@@ -560,6 +566,7 @@ const STRINGS = {
     'plugins.installExample': 'Install this example',
     'plugins.exampleOrigin': 'Example',
     'plugins.legacyExampleNotice': 'Older bundled sample. Large files may reach the response limit.',
+    'plugins.previousExampleNotice': 'Older bundled sample. It does not report the count when only some sizes are known.',
     'plugins.previewCurrentExample': 'Preview current example',
     'plugins.installError': 'Cannot install plugin',
     'plugins.installed': 'Plugin installed',
@@ -571,6 +578,9 @@ const STRINGS = {
     'plugins.running': 'Running…',
     'plugins.error': 'An error occurred while running the plugin. Check the output below.',
     'plugins.finished': 'Finished.',
+    'plugins.outputLabel': 'Plugin output',
+    'plugins.outputEntries': 'Output entries: {n}.',
+    'plugins.outputScroll': 'Scroll the output area if needed.',
     'plugins.runTimeout': 'The plugin stopped because it exceeded the time limit.',
     'plugins.done': '— Done —',
     'plugins.runFailed': 'Plugin execution failed.',
@@ -595,6 +605,7 @@ const STRINGS = {
     'plugins.exampleDescription': 'List up to 30 functions by byte size among up to the first 256 indexed functions.',
     'plugins.exampleSampleScope': 'Sample limited to the first 256 indexed functions. This is not a whole-file ranking.',
     'plugins.exampleNoFunctions': 'No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.',
+    'plugins.examplePartialSizes': 'Sizes are known for {available} of {sampled} sampled functions; showing {shown} of those.',
     'plugins.exampleUnknownSizes': 'Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size.',
     'plugins.instructions': ' instructions',
 
@@ -683,7 +694,7 @@ const STRINGS = {
     'btn.clear': 'Clear',
 
     'empty.title': 'Binary analysis',
-    'empty.text': 'Files are cached on this device and never uploaded.',
+    'empty.text': 'Files are analysed on this device only',
     'empty.raw': 'Raw binary',
     'empty.pseudo': 'Pseudo-C (ARM64)',
     'empty.drop': 'You can also drop a file here',
@@ -697,10 +708,10 @@ const STRINGS = {
 
     'status.rows': '{n} rows',
     'status.loading': 'Loading…',
-    'status.reading': 'Reading {name}…',
+    'status.reading': 'Opening {name}',
     'status.analyzing': 'Analysing…',
     'status.elapsed': '{s}s elapsed',
-    'status.slowHint': 'Large files take a little longer',
+    'status.slowHint': 'Large files take longer.',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'data',
     'status.saveFailed': 'Autosave failed',
@@ -955,9 +966,10 @@ const STRINGS = {
     'glossary.none': 'Nothing matched.',
     'glossary.related': 'Related',
 
-    'err.openTitle': 'Could not open this file',
-    'err.emptyTitle': 'Empty file',
-    'err.emptyText': 'This file contains no data.',
+    'err.openTitle': 'Could not open the file',
+    'err.openText': 'It may be damaged or incomplete. Get the original file again and open that copy.',
+    'err.emptyTitle': 'The file is empty',
+    'err.emptyText': 'Choose another file.',
     'err.engineTitle': 'Analysis engine stopped',
     'err.engineWasm':
       'The disassembler engine could not be loaded.\n\n' +
@@ -972,7 +984,7 @@ const STRINGS = {
     'err.arm64Only':
       '{arch} cannot be disassembled here. This viewer decodes ARM64 (AArch64) only; ' +
       'the Hex tab still shows the bytes.',
-    'err.notArm64': '{arch} is not ARM64 — showing bytes only.',
+    'err.notArm64': 'Instructions for {arch} cannot be shown. Showing bytes.',
     'err.nothingTitle': 'Nothing to show',
     'err.nothingText': '{name} has no bytes in the file{zero}.',
     'err.zerofill': ' (it is zero-filled at load time)',
@@ -1132,6 +1144,13 @@ export function plainWarningText(message, summary = false) {
         'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
     }
   }
+  // REG-UNWIND-TEXT (tests/answer-patch-site.test.mjs): YWP showed this in English.
+  const unwind = /^compact unwind: (?:page (\d+) (?:produced|first)|(.+))/.exec(m);
+  if (unwind) {
+    if (summary) return pick('関数の範囲は一部のみ', 'Partial function ranges');
+    const where = unwind[1] ? `ページ ${unwind[1]} に正しくない項目があります` : unwind[2];
+    return pick(`関数の範囲表（compact unwind）を完全には読み取れませんでした（${where}）。一部の関数の範囲が分からない場合がありますが、解析は続行できます。`, m);
+  }
   const segment = /^(?:chained-fixups: )?segment (\d+) uses unsupported pointer format (\d+)$/.exec(m);
   if (segment && !summary) return pick(`セグメント ${segment[1]} のポインタ形式 ${segment[2]} には対応していません。ポインタ補正は一部のみです。`, m);
   if (m === 'Mach-O symbol table is truncated' && !summary) return pick('Mach-O のシンボル表は末尾が欠けています。', m);
@@ -1145,9 +1164,51 @@ export function plainWarningText(message, summary = false) {
   if (nameless && !summary) {
     return pick(`Mach-O の間接シンボル ${Number(nameless[1]).toLocaleString()} 件に対応する有効な LC_SYMTAB エントリがありません。`, m);
   }
+  const initializer = /^Ignored Mach-O initializer offset at (0x[0-9a-f]+) \(raw 0x[0-9a-f]+\): (.+)$/.exec(m);
+  if (initializer && !summary) {
+    return pick(`起動時に呼ばれる関数の登録（${initializer[1]}）は、指す先が使えないため読み飛ばしました（${initializer[2]}）。`, m);
+  }
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';
   return translateKnownWarning(m);
+}
+
+/** What a known warning changes for the reader, in one short sentence.
+ * @param {unknown} message
+ */
+export function warningEffectText(message) {
+  const m = String(message || '');
+  if (/^compact unwind: /.test(m)) return pick('一覧に漏れがあり得ます。', 'Some functions may be missing from the list.');
+  if (/^chained-fixups: chained import table is incomplete/.test(m)) return pick('名前のない外部関数があります。', 'Some external functions have no name.');
+  if (plainWarningText(m, true) === pick('ポインタ補正は一部のみ', 'Partial fixups')) return pick('参照に漏れがあり得ます。', 'Some references may lead nowhere.');
+  return '';
+}
+
+/**
+ * REG-WARNING-WALL (tests/ux-arch-symmetry-and-i18n.test.mjs): bainary-test
+ * reports 193 skipped initializers that differ only in their address, and the
+ * banner joined them into one paragraph. One line per kind, with its first
+ * place and how many more there are. Only fields that are known to be
+ * source locations in a specific diagnostic format are ignored. Section names
+ * and arbitrary reason text may contain "at 0x…" or "raw 0x…" themselves.
+ * @param {unknown[]} messages
+ */
+export function groupedWarningTexts(messages) {
+  const groups = new Map();
+  for (const message of messages) {
+    const m = String(message || '');
+    const location = /^(Ignored Mach-O (?:initializer offset|(?:constructor|terminator|TLV initializer) pointer) at )0x[0-9a-f]+ \(raw 0x[0-9a-f]+\): (.+)$/.exec(m)
+      || /^(Ignored Mach-O interpose tuple at )0x[0-9a-f]+: (.+)$/.exec(m)
+      || /^(\.eh_frame: (?:CIE|FDE) at )0x[0-9a-f]+ rejected: (.+)$/.exec(m);
+    // Keep unknown warning strings and the entire reason of known warnings
+    // distinct. Tag the keys to avoid collisions with literal diagnostics.
+    const kind = JSON.stringify(location ? ['location', location[1], location[2]] : ['literal', m]);
+    const group = groups.get(kind);
+    if (group) group.count++;
+    else groups.set(kind, { first:plainWarningText(m), count:1 });
+  }
+  return [...groups.values()].map(({ first, count }) => count === 1 ? first
+    : first + pick(` 同じ内容がほかに ${(count - 1).toLocaleString()} 件あります。`, ` (${(count - 1).toLocaleString()} more like this)`));
 }
 
 /** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。

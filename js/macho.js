@@ -722,7 +722,7 @@
           avail=sec.size;
         }
         regions.push({id:'sec'+(id++),kind:'section',name:sec.segment+','+sec.name,segment:sec.segment,section:sec.name,
-          fileOffset,vmAddr:sec.addr,size:avail,declaredSize:sec.size,exec:sec.exec,zerofill:sec.zerofill,cstrings:!!sec.cstrings,truncated:false});
+          fileOffset,vmAddr:sec.addr,size:avail,declaredSize:sec.size,exec:sec.exec,zerofill:sec.zerofill,cstrings:!!sec.cstrings,truncated:false,...(sec.stubs?{stubs:true}:{})});
       }
       // Some valid legacy Mach-O images intentionally have an executable
       // segment with nsects=0. In that case section-derived authority is absent,
@@ -788,9 +788,16 @@
   }
 
   /** セクションに定義されている（＝アドレスを持つ）シンボルだけを取り出す。 */
+  // REG-MACHO-NAME-CUT (tests/phase4/binary/issue-8745-legacy-macho-symbol-alias-budget.test.mjs):
+  // a one-byte name budget omits _name. Both projections must retain that gap.
+  function symbolRows(sym) {
+    const rows = attachTruncatedFlag([]);
+    return sym?.capped ? markTruncated(rows, sym.truncationReason) : rows;
+  }
+
   function definedSymbols(sym, opts = {}) {
     const allowZero = !!opts?.allowZero;
-    const out = [];
+    const out = symbolRows(sym);
     for (let i = 0; i < sym.names.length; i++) {
       const t = sym.types[i];
       if (t & N_STAB) continue;                   // デバッグ情報
@@ -1834,7 +1841,7 @@
    * これがあると「_printf を呼んでいる」と読めるようになる。
    */
   function stubSymbols(info, indirectBuf, sym) {
-    const out = attachTruncatedFlag([]);
+    const out = symbolRows(sym);
     if (!indirectBuf || !indirectBuf.length || !sym) return out;
     const dv = new DataView(indirectBuf.buffer, indirectBuf.byteOffset, indirectBuf.byteLength);
     const total = Math.floor(indirectBuf.length / 4);
@@ -1868,7 +1875,7 @@
           if (symIdx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
           const name = sym.names[symIdx];
           if (!name) continue;
-          if (out.length >= STUB_SYMBOLS_MAX) { out.truncated = true; return out; }
+          if (out.length >= STUB_SYMBOLS_MAX) return markTruncated(out, 'result-limit');
           out.push({ addr: sec.addr + BigInt(i) * entSizeBig, name, stub: !!sec.stubs });
         }
       }

@@ -591,9 +591,9 @@ for (const locale of ['en', 'ja']) {
   });
 }
 
-test('REG-PLUGIN-SAMPLE-BOUNDED: stock example requests one bounded page from the real API', async () => {
+test('REG-PLUGIN-SAMPLE-BOUNDED: archived stock example requests one bounded page from the real API', async () => {
   const { runInNewContext } = await import('node:vm');
-  const { examplePluginSource } = await import('../js/plugins.js');
+  const { prefixExampleSource } = await import('../js/plugins.js');
   const { createApi } = await import('../js/script.js');
   const { SANDBOX_EXECUTION_CONTEXT } = await import('../js/sandbox.js');
   const { SymbolIndex } = await import('../js/symbols.js');
@@ -620,13 +620,30 @@ test('REG-PLUGIN-SAMPLE-BOUNDED: stock example requests one bounded page from th
   let stock;
   setLang('en');
   try {
-    runInNewContext(examplePluginSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
+    runInNewContext(prefixExampleSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
     await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
     assert.deepEqual(counts, [{ cap:256, size:256 }]);
     assert.equal(output.length, 31);
     assert.match(output[0], /first 256 indexed functions/);
     assert.match(output[1], /7 B name_255_/);
     assert.ok(output.every(line => !line.includes('name_256_')));
+    // A sparse size index used to look like the sample silently stopped early.
+    symbols.funcEnds = new BigUint64Array(n);
+    symbols.funcEnds[255] = addrs[255] + 7n;
+    for (const [language, message] of [
+      ['en', 'Sizes are known for 1 of 256 sampled functions; showing 1 of those.'],
+      ['ja', '対象256件のうちサイズが分かるのは1件です。その中から1件を表示します。'],
+    ]) {
+      setLang(language);
+      runInNewContext(prefixExampleSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
+      output.length = 0;
+      await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
+      assert.equal(output.length, 3);
+      assert.equal(output[1], message);
+      assert.match(output[2], /7 B name_255_/);
+    }
+    setLang('en');
+    runInNewContext(prefixExampleSource(), { hex:{ plugin:(def) => { stock = def; } } }, { timeout:2000 });
     output.length = 0;
     symbols.funcEnds = null;
     await stock.run({ hex:api.hex, functions:(...args) => api.functions(...args, context) }, print);
@@ -694,7 +711,7 @@ test('REG-PLUGIN-LEGACY-EXAMPLE: preview is offered only for the exact previousl
     env.overlays.querySelector('.menu').querySelectorAll('button')
       .find(x => x.textContent === 'Preview current example').click();
     const preview = env.overlays.querySelectorAll('.sheet').at(-1);
-    assert.match(preview.textContent, /hex\.functions\(256\)/);
+    assert.match(preview.textContent, /hex\.functions\(\{ limit: 30, sort: 'size' \}\)/);
     assert.deepEqual(installs, []);
     preview.querySelectorAll('button').find(x => x.textContent === 'Install this example').click();
     await tick();
@@ -725,4 +742,211 @@ test('REG-PLUGIN-ERROR-WRAP: only terminal plugin errors get a wrapping row', as
     assert.ok(normal && !normal.classList.contains('plugin-error-message'));
     assert.equal(output.querySelector('.plugin-error-message').textContent, '⚠ ' + detail);
   } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});
+
+
+test('REG-PLUGIN-OUTPUT-STATUS: count emitted entries, keep terminal rows distinct and expose scrolling', async () => {
+  const env = installDom();
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { showPlugins } = await import('../js/tools-base.js');
+  const runs = [];
+  const app = { plugins:{
+    plugins:[{ id:'local', name:'Sample', description:'Example', origin:'local' }],
+    run: (_id, out, { signal }) => new Promise((resolve, reject) => runs.push({ out, signal, resolve, reject })),
+  } };
+  const run = () => {
+    env.overlays.querySelector('.plugin-row').click();
+    env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === 'Run').click();
+    const sheet = visibleSheet(env.overlays);
+    const output = sheet.querySelector('.plugin-result');
+    const status = sheet.querySelector('.hint');
+    const rows = () => output.querySelectorAll('.cl').map(row => row.textContent);
+    return { sheet, output, status, rows, ...runs.at(-1) };
+  };
+  setLang('en');
+  try {
+    showPlugins(app);
+    const first = run();
+    assert.equal(first.status.textContent, 'Running…');
+    assert.equal(first.status.getAttribute('role'), 'status');
+    assert.equal(first.output.getAttribute('tabindex'), '0');
+    assert.equal(first.output.getAttribute('aria-label'), 'Plugin output');
+    assert.equal(first.output.getAttribute('role'), 'region');
+    const lines = Array.from({ length:31 }, (_, i) => 'ordinary dummy ' + i);
+    for (const line of lines) first.out(line);
+    first.resolve({ ok:true });
+    await Promise.resolve();
+    first.out('late during terminal');
+    await tick();
+    assert.deepEqual(first.rows(), [...lines, '— Done —']);
+    assert.match(first.status.textContent, /Finished\. Output entries: 31\. Scroll the output area/);
+    first.out('late line');
+    assert.deepEqual(first.rows(), [...lines, '— Done —']);
+
+    first.sheet.querySelector('.back').click();
+    const superseded = run();
+    superseded.out('old');
+    superseded.sheet.querySelector('.back').click();
+    const next = run();
+    assert.equal(superseded.signal.aborted, true);
+    superseded.out('stale');
+    superseded.resolve({ error:'stale failure' });
+    next.out('one');
+    next.resolve({ error:'dummy failure' });
+    await tick();
+    assert.deepEqual(superseded.rows(), ['old']);
+    assert.deepEqual(next.rows(), ['one', '⚠ dummy failure']);
+    assert.match(next.status.textContent, /Output entries: 1\./);
+    assert.doesNotMatch(next.status.textContent, /Finished/);
+
+    next.sheet.querySelector('.back').click();
+    setLang('ja');
+    env.overlays.querySelector('.plugin-row').click();
+    env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === '実行する').click();
+    const emptySheet = visibleSheet(env.overlays);
+    runs.at(-1).resolve({ ok:true });
+    await tick();
+    const emptyStatus = emptySheet.querySelector('.hint');
+    assert.match(emptyStatus.textContent, /完了しました。 出力 0 件。/);
+    assert.doesNotMatch(emptyStatus.textContent, /スクロール/);
+  } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});
+
+test('REG-PLUGIN-PREVIOUS-SAMPLE: update notice targets only the exact previously bounded stock source', async () => {
+  const env = installDom();
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { showPlugins } = await import('../js/tools-base.js');
+  const { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample } = await import('../js/plugins.js');
+  // Historical strings and template are independent of the new example's source.
+  function oldBoundedSource(t) {
+  return `hex.plugin({
+  name: ${JSON.stringify(t('plugins.exampleName'))},
+  description: ${JSON.stringify(t('plugins.exampleDescription'))},
+  async run(hex, print) {
+    // The sandbox counts the whole RPC response, not just the printed rows.
+    const functions = await hex.functions(256);
+    const list = functions
+      .filter((f) => f.size)
+      .sort((a, b) => Number(b.size - a.size))
+      .slice(0, 30);
+    print(${JSON.stringify(t('plugins.exampleSampleScope'))});
+    if (!functions.length) {
+      print(${JSON.stringify(t('plugins.exampleNoFunctions'))});
+      return;
+    }
+    if (!list.length) {
+      print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
+      for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
+      return;
+    }
+    for (const f of list) {
+      print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
+    }
+  },
+});`;
+}
+  const catalogues = [
+    {
+      "lang": "ja",
+      "text": {
+        "plugins.exampleOrigin": "サンプル",
+        "plugins.exampleName": "大きい関数を並べる",
+        "plugins.exampleDescription": "索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。",
+        "plugins.exampleSampleScope": "索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。",
+        "plugins.exampleNoFunctions": "索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。",
+        "plugins.exampleUnknownSizes": "この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。"
+      }
+    },
+    {
+      "lang": "en",
+      "text": {
+        "plugins.exampleOrigin": "Example",
+        "plugins.exampleName": "Largest functions",
+        "plugins.exampleDescription": "List up to 30 functions by byte size among up to the first 256 indexed functions.",
+        "plugins.exampleSampleScope": "Sample limited to the first 256 indexed functions. This is not a whole-file ranking.",
+        "plugins.exampleNoFunctions": "No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.",
+        "plugins.exampleUnknownSizes": "Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size."
+      }
+    }
+  ];
+  const installs = [];
+  try {
+    for (const { lang, text } of catalogues) {
+      setLang(lang);
+      const bounded = {
+        id:'bounded:0', index:0, name:text['plugins.exampleName'], description:text['plugins.exampleDescription'],
+        origin:text['plugins.exampleOrigin'], source:oldBoundedSource(key => text[key]),
+      };
+      const current = { ...bounded, id:'current:0', source:examplePluginSource() };
+      const candidates = [
+        bounded, current,
+        { ...bounded, id:'edited:0', source:bounded.source + '\n// customized' },
+        { ...bounded, id:'other:0', origin:'imported.js' },
+        { ...bounded, id:'second:1', index:1 },
+      ];
+      assert.equal(isLegacyBundledExample(bounded), false);
+      assert.deepEqual(candidates.map(isPreviousBundledExample), [true,false,false,false,false]);
+      const originalSources = candidates.map(row => row.source);
+      showPlugins({ plugins:{ plugins:candidates, install:(...args) => { installs.push(args); return { added:[] }; } } });
+      const rows = env.overlays.querySelectorAll('.plugin-row');
+      const notice = lang === 'en' ? /does not report the count when only some sizes are known/ : /一部のサイズが不明な場合の件数表示がありません/;
+      assert.match(rows[0].textContent, notice);
+      for (const row of rows.slice(1)) assert.doesNotMatch(row.textContent, notice);
+      rows[0].click();
+      const label = lang === 'en' ? 'Preview current example' : '最新版のサンプルを見る';
+      env.overlays.querySelector('.menu').querySelectorAll('button').find(x => x.textContent === label).click();
+      assert.match(visibleSheet(env.overlays).textContent, /known\.length/);
+      const beforeInstall = installs.length;
+      assert.deepEqual(candidates.map(row => row.source), originalSources);
+      const installLabel = lang === 'en' ? 'Install this example' : 'このサンプルを登録';
+      visibleSheet(env.overlays).querySelectorAll('button').find(x => x.textContent === installLabel).click();
+      await tick();
+      assert.deepEqual(installs.slice(beforeInstall), [[current.source, bounded.origin]]);
+      assert.deepEqual(candidates.map(row => row.source), originalSources);
+      closeAllSheets();
+    }
+  } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+});
+test('#10273: limit objects, zero and large indices stay bounded before RPC', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { createApi } = await import('../js/script.js');
+  const { SANDBOX_EXECUTION_CONTEXT } = await import('../js/sandbox.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { examplePluginSource, prefixExampleSource, isPrefixBundledExample } = await import('../js/plugins.js');
+  const funcs = BigUint64Array.from({length:100000}, (_, i) => BigInt(i * 8));
+  const ends = BigUint64Array.from(funcs, addr => addr + 4n);
+  ends[1567] += 3n;
+  const regions = [{id:'code', vmAddr:0n, size:800000n, exec:true}];
+  const symbols = new SymbolIndex({funcs, addrs:funcs, names:Array.from(funcs, String), regions,
+    funcEnds:ends, discoveryComplete:true, allSeedsExact:true});
+  const controller = new AbortController();
+  const context = { [SANDBOX_EXECUTION_CONTEXT]: true, signal:controller.signal };
+  const lines = [];
+  const { api, print } = createApi({symbols, store:{get:k => k === 'regions' ? regions : null}}, s => lines.push(s));
+  const functions = (...args) => api.functions(...args, context);
+  assert.equal(functions(0).length, 0);
+  assert.deepEqual(functions({limit:5}), functions(5));
+  assert.equal(functions({limit:5}).length, 5);
+  assert.equal(functions().length, 4096);
+  assert.equal(functions().capped, true);
+  assert.throws(() => functions({limit:-1}), RangeError);
+  const top = await functions({limit:3, sort:'size'});
+  assert.equal(top.length, 3);
+  assert.equal(top[0].addr, funcs[1567]);
+  const original = prefixExampleSource();
+  const entry = {source:original,index:0,origin:'サンプル'};
+  assert.ok(isPrefixBundledExample(entry) || isPrefixBundledExample({...entry,origin:'Example'}));
+  assert.equal(isPrefixBundledExample({...entry,source:original+' '}), false);
+  let sample;
+  runInNewContext(examplePluginSource(), {hex:{plugin:def => {sample=def;}}}, {timeout:2000});
+  await sample.run({hex:api.hex, functions}, print);
+  assert.match(lines[1], /7 B 12536/);
+  assert.equal(lines.length, 31);
+  symbols.funcEnds = null;
+  lines.length = 0;
+  await sample.run({hex:api.hex, functions}, print);
+  assert.match(lines[1], /~8 B/);
+  const pending = functions({limit:10,sort:'size'});
+  controller.abort();
+  await assert.rejects(pending, {name:'AbortError'});
 });

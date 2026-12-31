@@ -894,6 +894,8 @@ export function stringLookup(list) {
     }
     if (best < 0) return null;
     const hit = sorted[best];
+    // A table of strings starts here. Which one the code picks is not known.
+    if (hit.entry.oneOf) return null;
     // 文字列の途中を指していることもある。UTF-8 バイト長の外なら別物。
     const bytes = validatedStringByteLength(hit.entry);
     const len = BigInt(bytes + 1);

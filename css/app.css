@@ -1436,6 +1436,9 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .cl.note .cl-text { padding-left: 2px; opacity: .85; }
 
 .hint.warn { color: var(--danger); }
+/* Keep bookmark validation below the input row, including at phone widths. */
+.bookmark-note-warning { overflow-wrap: anywhere; }
+.bookmark-note-warning:empty { padding-block: 0; }
 
 /* 図（CFG / コールグラフ） */
 .graphwrap {
@@ -2032,6 +2035,9 @@ body.is-file-loading #overlays {
   padding-bottom: 8px;
   user-select: text;
 }
+.integrity-banner-detail > p { margin: 0 0 6px; }
+.integrity-banner-originals > summary { cursor: pointer; padding-block: 4px; }
+.integrity-banner-originals > pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 4px 0 0; }
 .integrity-banner-close {
   flex: 0 0 auto;
   min-width: 32px;
@@ -2278,13 +2284,6 @@ body.is-file-loading #overlays {
   text-align: center;
   font: bold 14px/16px system-ui;
 }
-.product-ui-ready .auto-index .ui-list-row-meta {
-  max-width: none;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-align: end;
-}
-.product-ui-ready .auto-index .ui-list-row-tail { max-width: 56%; }
 .auto-secondary > summary {
   cursor: pointer;
   padding: 14px 8px;

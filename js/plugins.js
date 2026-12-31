@@ -7,7 +7,7 @@
  * the startup module graph and load only when a plugin is actually installed
  * or run, so the startup boundary below is dynamic-import only.
  */
-import { t } from './i18n.js';
+import { t, pick } from './i18n.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { stableDigest } from './core/identity/index.js';
 
@@ -536,10 +536,30 @@ export function isLegacyBundledExample(entry) {
     entry.origin === origin && entry.source === source);
 }
 
-export function examplePluginSource() {
-  return `hex.plugin({
-  name: ${JSON.stringify(t('plugins.exampleName'))},
-  description: ${JSON.stringify(t('plugins.exampleDescription'))},
+// REG-PLUGIN-PREVIOUS-SAMPLE: the first bounded sample still lacked a
+// partial-size count. Its two stock sources are frozen exactly as shipped
+// (before #10259), independent of subsequent UI language or catalog edits.
+const PREFIX_LABELS = [
+  [
+    "サンプル",
+    "大きい関数を並べる",
+    "索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。",
+    "索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。",
+    "索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。",
+    "この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。",
+  ],
+  [
+    "Example",
+    "Largest functions",
+    "List up to 30 functions by byte size among up to the first 256 indexed functions.",
+    "Sample limited to the first 256 indexed functions. This is not a whole-file ranking.",
+    "No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.",
+    "Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size.",
+  ],
+];
+const PREVIOUS_BOUNDED_EXAMPLES = PREFIX_LABELS.map(([origin, name, description, scope, empty, unknownSizes]) => [origin, `hex.plugin({
+  name: ${JSON.stringify(name)},
+  description: ${JSON.stringify(description)},
   async run(hex, print) {
     // The sandbox counts the whole RPC response, not just the printed rows.
     const functions = await hex.functions(256);
@@ -547,18 +567,103 @@ export function examplePluginSource() {
       .filter((f) => f.size)
       .sort((a, b) => Number(b.size - a.size))
       .slice(0, 30);
-    print(${JSON.stringify(t('plugins.exampleSampleScope'))});
+    print(${JSON.stringify(scope)});
     if (!functions.length) {
-      print(${JSON.stringify(t('plugins.exampleNoFunctions'))});
+      print(${JSON.stringify(empty)});
       return;
     }
     if (!list.length) {
-      print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
+      print(${JSON.stringify(unknownSizes)});
       for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
       return;
     }
     for (const f of list) {
       print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
+    }
+  },
+});`]);
+
+export function isPreviousBundledExample(entry) {
+  return entry?.index === 0 && PREVIOUS_BOUNDED_EXAMPLES.some(([origin, source]) =>
+    entry.origin === origin && entry.source === source);
+}
+
+// Keep the shipped 256-row sample recognizable in both languages. Never
+// replace a persisted installation or run different code in its place.
+export function prefixExampleSource(translate = t) {
+  return `hex.plugin({
+  name: ${JSON.stringify(translate('plugins.exampleName'))},
+  description: ${JSON.stringify(translate('plugins.exampleDescription'))},
+  async run(hex, print) {
+    // The sandbox counts the whole RPC response, not just the printed rows.
+    const functions = await hex.functions(256);
+    const known = functions.filter((f) => f.size);
+    const list = known
+      .sort((a, b) => Number(b.size - a.size))
+      .slice(0, 30);
+    print(${JSON.stringify(translate('plugins.exampleSampleScope'))});
+    if (!functions.length) {
+      print(${JSON.stringify(translate('plugins.exampleNoFunctions'))});
+      return;
+    }
+    if (!list.length) {
+      print(${JSON.stringify(translate('plugins.exampleUnknownSizes'))});
+      for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
+      return;
+    }
+    if (known.length < functions.length) {
+      print(${JSON.stringify(translate('plugins.examplePartialSizes'))}
+        .replace('{available}', String(known.length))
+        .replace('{sampled}', String(functions.length))
+        .replace('{shown}', String(list.length)));
+    }
+    for (const f of list) {
+      print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
+    }
+  },
+});`;
+}
+
+const PREFIX_EXAMPLES = PREFIX_LABELS.map(([origin, name, description, scope, empty, unknown]) => {
+  const historical = {
+    'plugins.exampleName': name, 'plugins.exampleDescription': description,
+    'plugins.exampleSampleScope': scope, 'plugins.exampleNoFunctions': empty,
+    'plugins.exampleUnknownSizes': unknown,
+    'plugins.examplePartialSizes': origin === 'サンプル'
+      ? '対象{sampled}件のうちサイズが分かるのは{available}件です。その中から{shown}件を表示します。'
+      : 'Sizes are known for {available} of {sampled} sampled functions; showing {shown} of those.',
+  };
+  return [origin, prefixExampleSource(key => historical[key])];
+});
+
+export function isPrefixBundledExample(entry) {
+  return entry?.index === 0 && PREFIX_EXAMPLES.some(([origin, source]) =>
+    entry.origin === origin && entry.source === source);
+}
+
+// #10273: selecting a prefix before sorting hid every larger row after 256.
+// Only the top 30 travel over RPC. Estimates retain their own display marker.
+export function examplePluginSource() {
+  return `hex.plugin({
+  name: ${JSON.stringify(t('plugins.exampleName'))},
+  description: ${JSON.stringify(pick('索引をサイズ順に並べて上位30件を表示します。', 'Show the 30 largest indexed functions.'))},
+  async run(hex, print) {
+    const rows = await hex.functions({ limit: 30, sort: 'size' });
+    if (!rows.length) {
+      print(${JSON.stringify(t('plugins.exampleNoFunctions'))});
+      return;
+    }
+    const known = rows.filter(f => (f.size ?? f.estimatedSize) > 0);
+    if (!known.length) {
+      print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
+      for (const f of rows.slice(0, 10)) print(hex.hex(f.addr), f.name.slice(0, 256));
+      return;
+    }
+    print(${JSON.stringify(pick('索引のサイズ上位（~ は推定値）', 'Largest indexed functions (~ means estimated)'))}, known.length);
+    if (!rows.indexComplete) print(${JSON.stringify(pick('関数の索引は未完成です。', 'Function indexing is incomplete.'))});
+    for (const f of known) {
+      const bytes = f.size == null ? '~' + String(f.estimatedSize) : String(f.size);
+      print(hex.hex(f.addr), bytes + ' B', f.name.length > 256 ? f.name.slice(0, 255) + '…' : f.name);
     }
   },
 });`;

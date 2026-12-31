@@ -4,6 +4,7 @@ import { installCanonicalProductEvidence } from '../../js/ui/product-evidence-ha
 import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../../js/analysis/query/index.js';
 import { SymbolIndex } from '../../js/symbols.js';
 import { App } from '../../js/app.js';
+import { extractCandidateReasons } from '../../js/analysis/pinpoint-evidence-store.js';
 import { getCanonicalCounts } from '../../js/ui/canonical-counts.js';
 import { NodeBackend } from '../harness.mjs';
 import { Backend, BACKEND_DEFAULT_ANALYSIS_ROUTE } from '../../js/backend.js';
@@ -67,6 +68,7 @@ class MiniNode {
   set textContent(val) { this.childNodes = []; this._text = String(val ?? ''); }
   setAttribute(k, v) { this.attrs.set(String(k), String(v)); if (k === 'lang') this.lang = String(v); }
   getAttribute(k) { return this.attrs.get(String(k)) ?? null; }
+  removeAttribute(k) { this.attrs.delete(String(k)); }
   append(...nodes) {
     for (const n of nodes) {
       if (n == null) continue;
@@ -695,6 +697,17 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
       const view = await open('function', { address:'4096', tab:'overview' });
       const confidence = view.root.querySelector('.ui-role-reasons')?.querySelector('span');
       assert.ok(confidence, view.root.textContent);
+      // PR #10283: UNKNOWN still describes the evidence and score, including
+      // when no base classification paragraph exists (no MutationObserver here).
+      const note = view.root.querySelectorAll('.ui-note').find(node => node.querySelector('.ui-role-reasons'));
+      const button = note.querySelector('.ui-note-button');
+      const popover = note.querySelector('.ui-note-popover');
+      assert.equal(button.getAttribute('aria-controls'), popover.id);
+      const reasons = popover.querySelector('.ui-role-reasons');
+      assert.ok(reasons.id);
+      assert.equal(reasons.querySelector('span'), confidence);
+      const descriptions = record ? [reasons, popover.querySelector('p')] : [reasons];
+      assert.equal(button.getAttribute('aria-describedby'), descriptions.map(node => node.id).join(' '));
       assert.equal(confidence.dataset.certainty, measured ? 'confirmed' : 'unknown');
       assert.ok(confidence.textContent.endsWith(measured ? record.confidence * 100 + '%' : unknown));
       view.dispose();
@@ -1267,4 +1280,44 @@ test('#10239 production adapter returns all 101 evidence rows without an unknown
   await rendered();
   assert.equal(view.root.querySelectorAll('.ui-list-row').length, 101);
   assert.ok(!view.root.querySelector('.ui-partial-note'));
+});
+
+// REG-EVIDENCE-RAW-CODES / REG-EVIDENCE-AUTO-ROW / REG-EVIDENCE-LAYOUT: for
+// sub_100025110 of bainary-test-small this tab read "スコア 37.849999999999994",
+// "calls-match: calls-match · 段数不明" and "根拠 1 不明", outside the tab's margins.
+test('Evidence tab says what each row means instead of printing codes', async () => {
+  setLang('ja'); setupDom('ja');
+  const address = 0x100025110n;
+  const reasons = extractCandidateReasons({ reasons: [
+    { code:'calls-match', points:8, detail:{ to:0x1000255bcn } },
+    { code:'called-by-match', points:8, detail:{ from:0x100030000n, fromName:'addExp' } },
+    { code:'string-ref', points:9, detail:{ text:'exp' } },
+    { code:'unlisted-code', points:1 },
+  ] });
+  const app = {
+    analysisEpoch:5,
+    store:{ get:k => k === 'fileInfo' ? { name:'game.bin' } : k === 'sliceIndex' ? 0 : null },
+    pinpointEvidence:{ get:() => ({ address, binaryId:'game', sliceIndex:0, query:'経験値', rank:1, score:37.849999999999994, epoch:5, reasons }) },
+    analysisQueries:{
+      snapshot:async () => ({ binaryId:'game', analysisEpoch:5 }),
+      evidence:async () => ({ value:[
+        { addr:address, why:'goal', goal:'exp', goalLabel:'経験値', updates:[{}, {}], compares:[{}, {}, {}, {}], strings:['exp_gain'], instructions:70 },
+      ], completeness:'complete', page:{ next:null } }),
+    },
+  };
+  const router = { current:null, onRoute:() => null, navigate:() => true };
+  installCanonicalProductEvidence(app, { router, actions:null });
+  const view = router.onRoute({ route:{ id:'function' }, params:{ address:address.toString(), tab:'evidence' }, fullPath:'/function/1/evidence' }, {});
+  await new Promise(r => setTimeout(r, 20));
+  const panel = view.root.querySelector('.ui-workspace-content'), shown = panel.textContent;
+  assert.match(shown, /スコア 37\.8(?!\d)/);
+  assert.doesNotMatch(shown, /calls-match|called-by-match|string-ref|段数不明|根拠 1/);
+  assert.match(shown, /sub_1000255BC/);
+  assert.match(shown, /addExp/);
+  assert.match(shown, /unlisted-code/, 'an unknown code is still shown rather than dropped');
+  assert.match(shown, /「経験値」の候補/);
+  assert.match(shown, /書き換える所 2 か所(?!以上).*比べる所 4 か所以上.*「exp_gain」/);
+  assert.deepEqual(panel.children.map(n => n.className), ['ui-stack']);
+  assert.equal(panel.querySelector('.ui-pinpoint-reason').querySelector('.evidence-badge').dataset.evidence, 'unverified');
+  view.dispose();
 });

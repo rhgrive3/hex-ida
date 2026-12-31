@@ -4,6 +4,8 @@
  * 目的検索（Pinpoint）1 回分の上位候補と根拠を保持し、L5 がダックタイピングで読む。
  */
 import { pick } from '../i18n.js';
+import { clipAround } from '../format.js';
+import { reasonText } from '../narrate.js';
 
 function toBigIntOrNull(value) {
   if (value == null) return null;
@@ -55,7 +57,9 @@ function reasonFromEvidenceItem(ev) {
   const sourceAddress = toBigIntOrNull(d.sourceAddress ?? d.site ?? d.to ?? d.addr);
 
   if (code === 'fn-string-ref' || code === 'fn-string-exclusive') {
-    const snippet = d.text ? String(d.text).slice(0, 48) : '';
+    // REG-EVIDENCE-CUT (tests/evidence-strings.test.mjs): a silent cut at 48
+    // showed "… Webview url is not v" as if the program held that text.
+    const snippet = d.text ? clipAround(d.text, 48, d.term) : '';
     return {
       kind: 'string-ref',
       text: snippet
@@ -137,6 +141,13 @@ function reasonFromEvidenceItem(ev) {
   return null;
 }
 
+/** REG-EVIDENCE-RAW-CODES: "calls-match: calls-match" told the reader nothing. */
+function describeReason(r) {
+  const d = r.detail && typeof r.detail === 'object' ? r.detail : {};
+  const unnamed = addr => { const at = toBigIntOrNull(addr); return at == null ? undefined : 'sub_' + at.toString(16).toUpperCase(); };
+  return reasonText({ ...r, detail:{ ...d, toName:d.toName ?? unnamed(d.to), fromName:d.fromName ?? unnamed(d.from) } });
+}
+
 export function extractCandidateReasons(candidate) {
   if (!candidate || typeof candidate !== 'object') return [];
   if (Array.isArray(candidate.pinpointReasons) && candidate.pinpointReasons.length) {
@@ -158,8 +169,8 @@ export function extractCandidateReasons(candidate) {
       const kind = r.code === 'string-ref' || r.code === 'formula' ? 'string-ref'
         : (r.code === 'store' ? 'store' : (r.code === 'name' || r.code === 'field' ? 'field-name' : String(r.code || 'string-ref')));
       const text = r.detail?.text
-        ? pick(`"${String(r.detail.text).slice(0, 48)}"`, `"${String(r.detail.text).slice(0, 48)}"`)
-        : String(r.code || kind);
+        ? `"${clipAround(r.detail.text, 48, r.detail.term)}"`
+        : describeReason(r) || String(r.code || kind);
       out.push({
         kind,
         text,
@@ -200,7 +211,7 @@ export function createPinpointEvidenceStore() {
     },
     list() {
       syncSource();
-      return Array.from(entries.values()).sort((a, b) => a.rank - b.rank);
+      return Array.from(entries.values()).sort((a, b) => (a.rank ?? Infinity) === (b.rank ?? Infinity) ? 0 : (a.rank ?? Infinity) - (b.rank ?? Infinity));
     },
     clear() {
       entries.clear();
@@ -217,7 +228,7 @@ export function createPinpointEvidenceStore() {
         sliceIndex:entry.sliceIndex ?? source?.sliceIndex ?? null,
         goalId: entry.goalId != null ? String(entry.goalId) : null,
         query: String(entry.query ?? ''),
-        rank: Number.isFinite(Number(entry.rank)) && Number(entry.rank) >= 1 ? Math.trunc(Number(entry.rank)) : (entries.size + 1),
+        rank: entry.rank === null ? null : Number.isFinite(Number(entry.rank)) && Number(entry.rank) >= 1 ? Math.trunc(Number(entry.rank)) : (entries.size + 1),
         score: Number.isFinite(Number(entry.score)) ? Number(entry.score) : 0,
         epoch: Number.isSafeInteger(entry.epoch) ? entry.epoch : source?.generation ?? null,
         reasons: Array.isArray(entry.reasons) ? entry.reasons.map(normalizeReason).filter(Boolean) : [],
@@ -237,6 +248,7 @@ export function recordPinpointEvidence(store, {
   candidates = [],
   pinpointResult = null,
   maxEntries = 20,
+  ranks = null,
 } = {}) {
   if (!store || typeof store.clear !== 'function' || typeof store.record !== 'function') return [];
   store.clear();
@@ -276,7 +288,8 @@ export function recordPinpointEvidence(store, {
       address: addr,
       goalId,
       query: queryText,
-      rank: recorded.length + 1,
+      // REG-EVIDENCE-RANK: the place in the list on screen, or none for a row without a number.
+      rank: ranks ? ranks.get(addr.toString()) ?? null : recorded.length + 1,
       score,
       epoch, binaryId, sliceIndex,
       reasons: extractCandidateReasons(candidate),

@@ -307,6 +307,9 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}, d
   };
   recordLoaderEntry(DT_INIT, 'DT_INIT', 'dt-init');
   recordLoaderEntry(DT_FINI, 'DT_FINI', 'dt-fini');
+  // i386 PIC stubs address their GOT slot relative to this value (%ebx).
+  const pltGot = singletonDynamicTag(tags, DT_PLTGOT);
+  if (pltGot != null) image.metadata.pltGot = pltGot;
 
   const derivedRelocationLimits = metaLimits ? {
     ...(metaLimits.records !== undefined ? { maxOutput: metaLimits.records } : {}),

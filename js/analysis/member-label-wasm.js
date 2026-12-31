@@ -30,6 +30,7 @@ const TEXT_BATCH = 8192, TEXT_BYTES = 1 << 20;
 // Passed rows go to the engine in batches; only the table of functions must
 // fit one: 400,000 rows of 16 bytes and a 1 MiB batch stay below 8 MiB.
 const SCRATCH = 8 << 20, MAX_ROOT_ROWS = 400000;
+const LABEL_POINTS = 55; // kPoints in member_rank.cpp
 const NO_LABEL = 0xffffffff, NO_QUANTITY = 0xffffffff;
 const MENTION = 16, CALLED = 16, MAX_NAMING = 32768, WRITERS = 4;
 // Bits beside the site of a call: a negative amount, and an amount in a register that is not known.
@@ -101,82 +102,74 @@ export class MemberLabelIndex extends StateKeyScan {
     if (id === undefined) { id = this.texts.length; this.texts.push(text); this.textIds.set(text, id); }
     return id;
   }
-  // Every function in `list`, packed into engine batches of whole functions.
-  async scan(op, list, tables, visit, signal = this.signal) {
+  // Every function in `list`, packed into engine blocks of whole functions.
+  scan(op, list, tables, visit, signal = this.signal) {
     const { starts } = this;
-    let partial = 0;
-    for (let from = 0; from < list.length;) {
-      if (from) await pause();
-      signal?.throwIfAborted();
+    let bytes = 0;
+    for (const fn of list) bytes += this.end(fn) - starts[fn];
+    return this.blocks((from, limit = list.length) => {
       const batch = [];
       let words = 0, at = from;
-      for (; at < list.length && batch.length < MAX_FUNCTIONS; ++at) {
+      for (; at < limit && batch.length < MAX_FUNCTIONS; ++at) {
         const size = (this.end(list[at]) - starts[list[at]]) >>> 2;
         if (size > MAX_WORDS) { this.tooLarge(list[at]); continue; }
         if (batch.length && (words + size) * 4 > WINDOW) break;
         batch.push({ function:list[at], first:words, size, index:at });
         words += size;
       }
-      if (!batch.length) { from = at; continue; }
-      const done = this.engine(op, batch, words, tables(batch), visit);
-      if (done == null) return false;
-      partial += done.partial;
-      from = done.next < batch.length ? batch[done.next].index : at;
-    }
-    this.gaps.partial = Math.max(this.gaps.partial, partial);
-    return true;
+      return batch.length ? this.engine(op, batch, words, at, tables(batch), visit) : null;
+    }, bytes, signal);
   }
-  engine(op, batch, words, { texts = [], inlines = [] }, visit) {
+  engine(op, batch, words, to, { texts = [], inlines = [] }, visit) {
     const { starts, ranges, counts } = this;
     const capacity = [ROWS, BINDS, CALLS][op], record = [ROW, BIND, CALL][op];
     const functions = HEADER + ranges.byteLength, textAt = functions + batch.length * 16;
     const inlineAt = textAt + texts.length * TEXT, codeAt = inlineAt + inlines.length * 16;
     const outAt = codeAt + ((words * 4 + 7) & ~7), countAt = outAt + capacity * record;
-    const bytes = countAt + (op ? 0 : OFFSETS * 4) + WORKSPACE;
-    const result = this.batch('member_scan', 'hex_member_scan', bytes, (run, buffer, ptr) => {
-      const data = new Uint32Array(buffer, ptr, HEADER / 4), view = new DataView(buffer, ptr, codeAt);
-      data.fill(0);
-      data.set([words, ranges.length / 3, batch.length, texts.length, inlines.length, capacity]);
-      new BigUint64Array(buffer, ptr + HEADER, ranges.length).set(ranges);
-      const code = new Uint8Array(buffer, ptr + codeAt, outAt - codeAt);
-      code.fill(0, words * 4);
-      batch.forEach((f, i) => {
-        const at = functions + i * 16, start = starts[f.function];
-        view.setUint32(at, f.first, true);
-        view.setUint32(at + 4, f.first + f.size, true);
-        view.setBigUint64(at + 8, this.address(start), true);
-        code.set(this.bytes(start, f.size * 4), f.first * 4);
-      });
-      texts.forEach((t, i) => {
-        const at = textAt + i * TEXT;
-        view.setBigUint64(at, BigInt(t.address), true);
-        view.setUint32(at + 8, t.label ? t.label.text : NO_LABEL, true);
-        view.setFloat32(at + 12, t.label?.weight ?? 0, true);
-        view.setInt8(at + 16, t.label?.item ?? -1);
-        view.setInt8(at + 17, t.label?.integer ?? -1);
-        view.setInt8(at + 18, t.label?.real ?? -1);
-        view.setUint8(at + 19, t.label?.key ?? 0);
-        view.setUint32(at + 20, Number(t.indirect), true);
-      });
-      inlines.forEach((t, i) => {
-        const at = inlineAt + i * 16;
-        view.setUint32(at, t.function, true);
-        view.setUint32(at + 4, t.site, true);
-        view.setUint32(at + 8, t.label ? t.label.text : NO_LABEL, true);
-        view.setFloat32(at + 12, t.label?.weight ?? 0, true);
-      });
-      const count = run(ptr, bytes, op);
-      if (count < 0 || count > capacity || data[8] !== count || !data[10] || data[10] > batch.length) return null;
-      if (!op) {
-        const used = new Uint32Array(buffer, ptr + countAt, OFFSETS);
-        for (let i = 0; i < OFFSETS; ++i) counts[i] += used[i];
-      }
-      return { rows:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * record)), count, next:data[10], partial:data[11] };
-    });
-    if (!result) return null;
-    if (result.partial) this.complete = false;
-    for (let i = 0; i < result.count; ++i) visit(result.rows, i * record, batch);
-    return result;
+    return {
+      to, next:done => done < batch.length ? batch[done].index : to,
+      spec:{ functions:batch.length, domain:'member_scan', name:'hex_member_scan', op, bytes:countAt + (op ? 0 : OFFSETS * 4) + WORKSPACE, outAt, record, capacity, countAt, counts:op ? 0 : OFFSETS },
+      fill:(buffer, ptr) => {
+        const data = new Uint32Array(buffer, ptr, HEADER / 4), view = new DataView(buffer, ptr, codeAt);
+        data.fill(0);
+        data.set([words, ranges.length / 3, batch.length, texts.length, inlines.length, capacity]);
+        new BigUint64Array(buffer, ptr + HEADER, ranges.length).set(ranges);
+        const code = new Uint8Array(buffer, ptr + codeAt, outAt - codeAt);
+        code.fill(0, words * 4);
+        batch.forEach((f, i) => {
+          const at = functions + i * 16, start = starts[f.function];
+          view.setUint32(at, f.first, true);
+          view.setUint32(at + 4, f.first + f.size, true);
+          view.setBigUint64(at + 8, this.address(start), true);
+          code.set(this.bytes(start, f.size * 4), f.first * 4);
+        });
+        texts.forEach((t, i) => {
+          const at = textAt + i * TEXT;
+          view.setBigUint64(at, BigInt(t.address), true);
+          view.setUint32(at + 8, t.label ? t.label.text : NO_LABEL, true);
+          view.setFloat32(at + 12, t.label?.weight ?? 0, true);
+          view.setInt8(at + 16, t.label?.item ?? -1);
+          view.setInt8(at + 17, t.label?.integer ?? -1);
+          view.setInt8(at + 18, t.label?.real ?? -1);
+          view.setUint8(at + 19, t.label?.key ?? 0);
+          view.setUint32(at + 20, Number(t.indirect), true);
+        });
+        inlines.forEach((t, i) => {
+          const at = inlineAt + i * 16;
+          view.setUint32(at, t.function, true);
+          view.setUint32(at + 4, t.site, true);
+          view.setUint32(at + 8, t.label ? t.label.text : NO_LABEL, true);
+          view.setFloat32(at + 12, t.label?.weight ?? 0, true);
+        });
+      },
+      accept:({ rows, count, counts:used }, data) => {
+        if (used) { const offsets = new Uint32Array(used); for (let i = 0; i < OFFSETS; ++i) counts[i] += offsets[i]; }
+        if (data[11]) this.complete = false;
+        const view = new DataView(rows);
+        for (let i = 0; i < count; ++i) visit(view, i * record, batch);
+        return data[11];
+      },
+    };
   }
 
   /** One pass over the program, independent of the question. */
@@ -184,7 +177,7 @@ export class MemberLabelIndex extends StateKeyScan {
     const passes = new Rows(PASS), rootIds = new Map(), { indexOf, forms } = this;
     this.starts.forEach((start, i) => indexOf.set(start, i));
     const textVa = Number(this.textVa), literals = new Map(), objects = new Map(), arguments_ = [];
-    for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
+    for (const s of this.strings || []) if (s?.addr != null && !s.oneOf && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
     const pointers = new Map();
     let lastWriter = -1;
     const all = this.all = Array.from(this.starts, (_, i) => i);
@@ -305,15 +298,15 @@ export class MemberLabelIndex extends StateKeyScan {
       });
       new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(this.edges.data.subarray(0, edges.count * EDGE));
       const count = run(ptr, bytes, 3);
-      if (count < 0 || count > MAX_LEADS || data[4] !== count) return null;
-      return {
+      if (count < 0 || count > MAX_LEADS || data[4] !== count || data[5] > count) return null;
+      return { answer:(data[5] - 1) * LEAD,
         leads:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * LEAD)),
         callers:edges.count ? new DataView(buffer.slice(ptr + callerAt, ptr + callerAt + count * CALLER)) : null,
       };
     });
     if (!rows) return null;
     const out = [];
-    const { leads, callers } = rows;
+    const { leads, callers, answer } = rows;
     for (let i = 0; i < leads.byteLength; i += LEAD) {
       const at = leads.getUint32(i + 8, true) * SHAPE, writer = forms.view.getUint32(at, true), how = forms.view.getUint32(at + 12, true);
       const fn = callers?.getUint32(i / LEAD * CALLER, true) ?? writer;
@@ -322,6 +315,7 @@ export class MemberLabelIndex extends StateKeyScan {
       const hint = hints[leads.getUint32(i + 12, true) - 1], mask = this.masks.get(at / SHAPE);
       out.push(Object.freeze({ addr:this.address(start), site, points:leads.getFloat64(i, true), how,
         detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256),
+          ...(i === answer ? { answers:true } : null),
           ...(mask ? { masked:mask } : null),
           ...(hint ? { text:this.texts[hint.text], where:hint.kind ? 'caller' : 'own' } : null),
           ...(fn === writer ? {} : { delegated:true, writer:this.address(this.starts[writer]) }) }) }));
@@ -333,9 +327,10 @@ export class MemberLabelIndex extends StateKeyScan {
    * Functions with the form of a value update for one question. Those that
    * name the quantity or are called by code that does come first, those that
    * callers tie to another quantity last; without any such text this is the
-   * same list for every quantity.
+   * same list for every quantity. `fields` are the rows of rank() for the same
+   * question. `detail.answers` marks the row that the engine takes for the answer.
    */
-  async leads(quantities, signal = this.signal, cut = { any:false }) {
+  async leads(quantities, signal = this.signal, cut = { any:false }, fields = null) {
     const { labels, label } = this.named(quantities, cut);
     if (!this.forms.count) return this.shapes;
     /** @type {Map<number, {function:number, kind:number, weight:number, text:number}>} */
@@ -352,8 +347,9 @@ export class MemberLabelIndex extends StateKeyScan {
     if (!this.spokenCalls) return null;
     const called = this.calledHints(labels, cut);
     if (!called) return null;
-    if (!own.size && !called.length) return this.shapes;
-    const rows = this.lead([...own.values(), ...called].sort((a, b) => a.function - b.function || a.kind - b.kind), cut);
+    const beside = (fields || []).map(row => ({ function:this.indexOf.get(Number(row.addr - this.textVa)), kind:3, weight:row.points / LABEL_POINTS, text:NO_LABEL }));
+    if (!own.size && !called.length && !beside.length) return this.shapes;
+    const rows = this.lead([...own.values(), ...called, ...beside].sort((a, b) => a.function - b.function || a.kind - b.kind), cut);
     return rows && await this.relays(rows, own, signal);
   }
 

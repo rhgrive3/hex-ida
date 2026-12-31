@@ -6,6 +6,7 @@
 // id resolved to null and the approval/stale-state contract diverged between
 // the UI report side and the mutation control-plane.
 import assert from 'node:assert/strict';
+import { BookmarkStore } from '../js/cache/delta-session.js';
 import { snapshotWorkspace, applyWorkspaceProject } from '../js/workspace.js';
 import { serializeHexProject, parseHexProject } from '../js/project/index.js';
 import { ProposalExecutor } from '../js/ai/interaction/proposal-executor.js';
@@ -17,7 +18,7 @@ function makeApp() {
     backend: { gen: 1, contentHash: 'hash-3767', async ensureContentHash() { return this.contentHash; } },
     notes: { id: 'notes', names: new Map(), comments: new Map(), types: new Map(), vars: new Map(), structs: [], dirty: false, lastSaveError: null, nameEntries() { return []; }, save() { return true; } },
     patches: { clear() {}, add() {}, list: () => [] },
-    bookmarks: { list: () => [], restore() {} },
+    bookmarks: new BookmarkStore(),
     navigation: { entries: [], index: -1, limit: 20, snapshot() { return { entries: this.entries, index: this.index }; }, onChange() {} },
     prefs: { lang: 'en', explain: false, textSize: 'm' },
     codeRegion: () => ({ id: 'text', vmAddr: 0x1000n, size: 0x1000n }),
@@ -43,6 +44,7 @@ function annotationState(app, id) {
 
 async function main() {
   const app = makeApp();
+  app.bookmarks.toggle(0x1000n, { name: 'Alpha', note: 'note', tag: 'review', folder: '確認' });
   seedCanonical(app, 'finding-1', { verdict: 'verified' });
 
   // Baseline: the canonical authority resolves the value before round-trip.
@@ -59,6 +61,7 @@ async function main() {
 
   const fresh = makeApp();
   applyWorkspaceProject(fresh, persisted);
+  assert.deepEqual(fresh.bookmarks.list(), app.bookmarks.list(), '.hexproj restores folder, tag and note together');
 
   const restored = await annotationState(fresh, 'finding-1');
   assert.deepEqual(restored, { verdict: 'verified' },

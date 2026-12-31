@@ -937,7 +937,7 @@ async function serializedQuotaBytes(fixtures) {
   assert.equal(parseDeltaJson(JSON.stringify({ ...base, extra: nested })).ok, false);
 }
 
-console.log('delta-session tests: PASS');
+
 
 // #10174: a failed replacement must keep its previous recents entry even
 // when the quota retry evicted a different session before giving up.
@@ -1142,4 +1142,228 @@ for (const stage of ['before-transaction', 'during-transaction']) {
   dual.indexedDB = mockIdb;
   assert.equal(await dual.save('P1', { delta: { comments: { 16: 'saved-draft' } } }), true);
   assert.equal(dual.getPendingUnsaved('P1'), null, 'IDB save success must clear pending unsaved draft');
+}
+
+// REG-BOOKMARK-FOLDER: folders organize existing user marks; moving or deleting
+// a folder must never remove its members, change notes/tags, or make new marks.
+{
+  const changes = [], bm = new BookmarkStore({ onChange: e => changes.push(e) });
+  const original = { addr: 0x20000000000001n, name: 'Alpha', note: 'memo', tag: 'review', createdAt: 17 };
+  bm.restore([original, { ...original, addr: 2n }, { ...original, addr: 3n }]);
+  assert.equal(bm.moveToFolder(original.addr, ' 予\u5b9a '), true);
+  bm.moveToFolder(2n, '予定');
+  assert.deepEqual(bm.get(original.addr), { ...original, folder: '予定' });
+  assert.equal(bm.moveToFolder(99n, '予定'), false);
+  assert.equal(bm.moveToFolder(2n, 'X'.repeat(65)), false);
+  assert.equal(bm.moveToFolder(2n, 'a\nb'), false);
+  assert.equal(bm.moveToFolder(2n, '\u200b'), false, 'invisible-only name rejected');
+  assert.equal(bm.moveToFolder(2n, '\ud800'), false, 'lone surrogate rejected');
+  assert.equal(bm.moveToFolder(2n, '👩‍🔬'), true, 'valid emoji ZWJ retained');
+  assert.equal(bm.moveToFolder(2n, '予定'), true);
+  const before = changes.length;
+  assert.equal(bm.renameFolder('予定', '実測'), 2);
+  assert.equal(changes.length - before, 1, 'one notification per folder action, not per member');
+  assert.equal(bm.renameFolder('実測', 'X'.repeat(65)), 0);
+  assert.equal(bm.moveToFolder(3n, 'Other'), true);
+  assert.equal(bm.renameFolder('実測', 'Other'), 0, 'never merge folders implicitly');
+  const parsed = parseDeltaJson(serializeDeltaJson({ delta: { bookmarks: bm.list() } }));
+  assert.equal(parsed.ok, true);
+  const fresh = new BookmarkStore(); fresh.restore(parsed.record.delta.bookmarks);
+  assert.deepEqual(fresh.list(), bm.list(), 'delta JSON round trip');
+  assert.equal(fresh.renameFolder('実測', ''), 2, 'deleting folder unfiles members');
+  assert.deepEqual(fresh.get(original.addr), original);
+  assert.equal(fresh.get(3n).folder, 'Other');
+  assert.equal(fresh.count, 3);
+  fresh.restore([{ ...original, folder: { bad: true } }]);
+  assert.deepEqual(fresh.get(original.addr), original, 'invalid imported folder leaves mark intact');
+}
+
+// REG-BOOKMARK-NOTE-LIMIT: reject atomically, without truncating UTF-16,
+// evicting an old entry, or clearing all current entries on a failed import.
+{
+  const bm = new BookmarkStore({ maxEntries:1 });
+  const good = 'a'.repeat(498) + '😀';
+  bm.setNote(1n, { note:good });
+  for (const over of ['a'.repeat(501), 'a'.repeat(499) + '😀']) {
+    for (const attempt of [
+      () => bm.setNote(1n, { note:over }),
+      () => bm.setNote(2n, { note:over }),
+      () => bm.toggle(2n, { note:over }),
+      () => bm.restore([{ addr:2n, note:over }]),
+    ]) {
+      assert.throws(attempt, { code:'DELTA_ANNOTATION_TOO_LONG' });
+      assert.equal(bm.count, 1);
+      assert.equal(bm.get(1n)?.note, good);
+    }
+  }
+}
+
+// Integration #10265/#10268: validate notes before eviction without losing the folder.
+{
+  const bm = new BookmarkStore({ maxEntries: 1 });
+  const note = 'あ'.repeat(498) + '😀';
+  assert.equal(bm.toggle(7n, { note, folder: 'Review' }), true);
+  const original = bm.get(7n);
+  assert.equal(original.note, note);
+  assert.equal(original.folder, 'Review');
+  assert.throws(() => bm.toggle(8n, { note: note + 'x', folder: 'Other' }), { code: 'DELTA_ANNOTATION_TOO_LONG' });
+  assert.deepEqual(bm.list(), [original]);
+}
+
+console.log('delta-session tests: PASS');
+
+// The fallback is not durable success merely because localStorage.setItem
+// succeeded: load() may prefer an existing IndexedDB copy. Exercise ordinary
+// user annotations and bookmarks only.
+{
+  const indexedDB = createMockIndexedDB(), localStorage = createMemoryLocalStorage();
+  const options = { indexedDB, localStorage };
+  const primary = new DeltaSessionStore(options), fallback = new DeltaSessionStore(options);
+  const row = addr => ({addr, name:null, note:'memo', tag:'', createdAt:1});
+  const record = (updatedAt, text, addr=1n) => ({updatedAt, delta:{comments:{'1':text},names:{'1':'label'},bookmarks:[row(addr)]}});
+  const key = 'ordinary-fallback';
+  assert.equal(await primary.save(key,record(102,'first')),true);
+  assert.equal(await primary.save('unrelated',record(50,'unrelated')),true);
+  const original = JSON.stringify(indexedDB._stores.get('sessions').data.get(key));
+  fallback._saveIndexedDB = async () => { throw Error('fixture: IDB write failed'); };
+  for (const updatedAt of [101,102]) {
+    assert.equal(await fallback.save(key,record(updatedAt,'second',2n)),false);
+    assert.equal(fallback.lastError.code,'DELTA_FALLBACK_CONFLICT');
+    assert.ok(fallback.getPendingUnsaved(key));
+    assert.equal(fallback.getPendingFallbackError(key)?.code,'DELTA_FALLBACK_CONFLICT');
+    assert.equal(fallback.getPendingFallbackError('another'),null);
+    assert.equal(localStorage.getItem(fallback._lsKey(key)),null);
+    assert.equal(JSON.stringify(indexedDB._stores.get('sessions').data.get(key)),original);
+    assert.equal((await new DeltaSessionStore(options).load(key)).delta.comments['1'],'first');
+  }
+  // The desired content is already durable; a failed duplicate write does
+  // not turn an unchanged view into a false failure.
+  assert.equal(await fallback.save(key,record(100,'first')),true);
+  assert.equal(fallback.getPendingUnsaved(key),null);
+  assert.equal(fallback.getPendingFallbackError(key),null);
+  // A newer fallback really is returned by the subsequent normal load path.
+  assert.equal(await fallback.save(key,record(103,'second',2n)),true);
+  const reopened = new DeltaSessionStore(options);
+  assert.equal((await reopened.load(key)).delta.comments['1'],'second');
+  assert.equal((await reopened.load(key)).delta.bookmarks[0].addr,2n);
+  assert.equal((await reopened.load('unrelated')).delta.comments['1'],'unrelated');
+  assert.equal(await fallback.save(key,record(101,'second',2n)),true);
+  assert.equal(localStorage.getItem(fallback._lsKey(key)) !== null,true);
+  assert.equal(await fallback.save(key,record(103,'same-timestamp local edit',2n)),true);
+  assert.equal((await reopened.load(key)).delta.comments['1'],'same-timestamp local edit');
+  // Successful IDB recovery is not affected by the fallback verification.
+  assert.equal(await primary.save(key,record(104,'third',3n)),true);
+  assert.equal(localStorage.getItem(fallback._lsKey(key)),null);
+  assert.equal((await new DeltaSessionStore(options).load(key)).delta.comments['1'],'third');
+  // Inject a competing newer IDB receipt between local write and readback.
+  const saveLocal = fallback._saveLocalStorage.bind(fallback);
+  fallback._saveLocalStorage = (...args) => {
+    const ok = saveLocal(...args);
+    if (ok) indexedDB._stores.get('sessions').data.set(key, {
+      ...indexedDB._stores.get('sessions').data.get(key), updatedAt:106,
+    });
+    return ok;
+  };
+  assert.equal(await fallback.save(key,record(105,'fourth',4n)),false);
+  assert.equal(fallback.lastError.code,'DELTA_FALLBACK_CONFLICT');
+  assert.ok(fallback.getPendingUnsaved(key));
+  assert.equal((await new DeltaSessionStore(options).load(key)).delta.comments['1'],'third');
+  // Unreadable IDB leaves the existing local rescue copy intact.
+  const existingLocal = localStorage.getItem(fallback._lsKey(key));
+  fallback._fallbackCopy = async () => {throw Error('fixture: IDB read failed');};
+  assert.equal(await fallback.save(key,record(107,'fifth',5n)),false);
+  assert.equal(fallback.lastError.code,'DELTA_FALLBACK_UNVERIFIED');
+  assert.equal(localStorage.getItem(fallback._lsKey(key)),existingLocal);
+}
+{
+  const indexedDB = createMockIndexedDB(), localStorage = createMemoryLocalStorage({quotaBytes:64});
+  const options = {indexedDB,localStorage};
+  const primary = new DeltaSessionStore(options), fallback = new DeltaSessionStore(options);
+  assert.equal(await primary.save('quota-fallback',{updatedAt:1,delta:{comments:{'1':'durable'}}}),true);
+  fallback._saveIndexedDB=async()=>{throw Error('fixture: IDB write failed');};
+  assert.equal(await fallback.save('quota-fallback',{updatedAt:2,delta:{comments:{'1':'unsaved'}}}),false);
+  assert.ok(fallback.getPendingUnsaved('quota-fallback'));
+  assert.equal((await new DeltaSessionStore(options).load('quota-fallback')).delta.comments['1'],'durable');
+}
+
+// A malformed existing LS copy is not evidence of successful durable save.
+{
+  const indexedDB = createMockIndexedDB(), localStorage = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({indexedDB,localStorage});
+  const key='ordinary-invalid-copy';
+  assert.equal(await store.save(key,{updatedAt:10,delta:{comments:{'1':'memo'}}}),true);
+  const desired=JSON.parse(JSON.stringify(indexedDB._stores.get('sessions').data.get(key)));
+  desired.updatedAt=12; desired.delta.comments['1']='desired memo';
+  let deep = null;
+  for (let i=0;i<40;i++) deep={metadata:deep};
+  const invalidCopies=[
+    JSON.stringify(desired).replace(/^\{/, '{"__proto__":{},'),
+    JSON.stringify({...desired,unknownMetadata:deep}),
+  ];
+  store._saveIndexedDB=async()=>{throw Error('fixture failure');};
+  for (const raw of invalidCopies) {
+    localStorage.setItem(store._lsKey(key),raw);
+    assert.equal(await store.save(key,{updatedAt:11,delta:{comments:{'1':'desired memo'}}}),false);
+    assert.equal(store.lastError.code,'DELTA_FALLBACK_UNVERIFIED');
+    assert.equal(localStorage.getItem(store._lsKey(key)),raw);
+    assert.ok(store.getPendingUnsaved(key));
+  }
+  assert.equal((await new DeltaSessionStore({indexedDB,localStorage}).load(key)).delta.comments['1'],'memo');
+}
+
+// REG-RECENTS-KEEP-SAVED: a clock correction or equal-millisecond writes at
+// capacity must not erase the ordinary note for which save() just returned true.
+for (const indexed of [false, true]) {
+  for (const times of [[10, 20, 5], [10, 20, 10], [10, 20, 30]]) {
+    const options = { indexedDB: indexed ? createMockIndexedDB() : null,
+      localStorage: createMemoryLocalStorage(), maxRecents: 2 };
+    const store = new DeltaSessionStore(options);
+    for (const [i, key] of ['a', 'b', 'z'].entries()) {
+      assert.equal(await store.save(key, {updatedAt: times[i], delta: {comments: {'1': key}}}), true);
+    }
+    const reopen = new DeltaSessionStore(options);
+    assert.equal((await reopen.load('z'))?.delta.comments['1'], 'z');
+    assert.equal((await reopen.load('b'))?.delta.comments['1'], 'b');
+    assert.equal(await reopen.load('a'), null);
+    assert.deepEqual((await reopen.listRecent()).map(r => r.deltaKey).sort(), ['b', 'z']);
+  }
+}
+
+// Separate store instances do not share their save queues. At least one
+// recent must survive two concurrent saves; the cap is never an empty slot.
+for (const times of [[12, 11], [11, 11], [11, 12]]) {
+  const options = { indexedDB: createMockIndexedDB(), localStorage: createMemoryLocalStorage(), maxRecents: 1 };
+  const [a, b] = [new DeltaSessionStore(options), new DeltaSessionStore(options)];
+  const save = (s, key, time) => s.save(key, {updatedAt: time, delta: {comments: {'1': key}}});
+  assert.deepEqual(await Promise.all([save(a, 'a', times[0]), save(b, 'b', times[1])]), [true, true]);
+  const fresh = new DeltaSessionStore(options);
+  const rows = await fresh.listRecent();
+  assert.equal(rows.length, 1);
+  assert.equal((await fresh.load(rows[0].deltaKey))?.delta.comments['1'], rows[0].deltaKey);
+  assert.equal(await fresh.load(rows[0].deltaKey === 'a' ? 'b' : 'a'), null);
+}
+
+// REG-RECENTS-ABORT (#10282): failure to prune must reject the entire
+// IndexedDB write. Do not discard a fallback copy after an aborted write.
+{
+  const localStorage = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({indexedDB:null, localStorage, maxRecents:1});
+  localStorage.setItem(store._lsKey('old'), 'still needed');
+  const failure = new Error('could not prune');
+  const req = {result:[{deltaKey:'new'}, {deltaKey:'old'}]};
+  const deleted = [];
+  const tx = {
+    objectStore(name) {
+      return {put() {}, getAll() { return req; }, delete(key) { deleted.push([name, key]); }};
+    },
+    abort() { this.abortedAgain = true; },
+  };
+  const pending = store._saveIndexedDB({transaction:() => tx}, 'new', {}, {deltaKey:'new'});
+  req.onsuccess();
+  assert.deepEqual(deleted, [['sessions','old'], ['recents','old']]);
+  tx.error = failure;
+  tx.onabort();
+  await assert.rejects(pending, error => error === failure);
+  assert.equal(tx.abortedAgain, undefined, 'the request failure is already terminal');
+  assert.equal(localStorage.getItem(store._lsKey('old')), 'still needed');
 }
