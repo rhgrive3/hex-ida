@@ -1,6 +1,18 @@
+// @ts-check
 // Readers of the relocated words published by relocatedPointerSlots()
 // (elf-relocation-target.js). Kept apart from the loader so the main thread
 // can use them without fetching the ELF parser.
+
+/** @import { relocatedPointerSlots } from './elf-relocation-target.js' */
+/** @import { cxxRuntimeSlots } from './cxx-runtime-slots.js' */
+
+/**
+ * Optional loader columns on image slices and the data sections they supply.
+ * @typedef {{
+ *   relocatedSlots?: NonNullable<ReturnType<typeof relocatedPointerSlots>>,
+ *   cxxRuntimeSlots?: NonNullable<ReturnType<typeof cxxRuntimeSlots>>
+ * }} LoaderSlots
+ */
 
 /** Index of the first slot at or after `address`. */
 function lowerBound(addresses, address) {

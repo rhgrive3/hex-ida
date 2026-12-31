@@ -1,3 +1,4 @@
+// @ts-check
 import { isELFStringMetadata } from '../binary/region-lookup.js';
 import { cxxRuntimeSlots } from '../binary/cxx-runtime-slots.js';
 import { relocatedPointerSlots } from '../binary/elf-relocation-target.js';
@@ -5,6 +6,8 @@ import { architectureCapability } from '../architecture/index.js';
 import { sectionHasMappedAddress } from '../binary/audit.js';
 import { DEPLOYED_CAPSTONE_SUPPORT } from './capstone-capability.js';
 import { supportDisplayForTruth, supportTruthForImage } from './support-capability.js';
+
+/** @import { LoaderSlots } from '../binary/relocated-slots.js' */
 
 function displayFormat(image) {
   if (image.format === 'elf') return `ELF ${image.bits || '?'}-bit`;
@@ -157,6 +160,14 @@ export function describeBinaryImage(image, options = {}) {
     const exclusions = dataInCode.filter((entry) => entry?.address != null && BigInt(entry.address) < hi && BigInt(entry.address) + BigInt(entry.length || 0) > lo);
     if (exclusions.length) region.dataInCode = exclusions.map((entry) => ({ ...entry }));
   }
+  /** @type {LoaderSlots & {
+   *   cpu: string, cpuSub: string, is64: boolean, isArm64: boolean,
+   *   isArm64e: boolean, isArm64ec: boolean, textVM: bigint,
+   *   encrypted: boolean, endian: string, format: string,
+   *   capability: typeof capability, support: typeof support,
+   *   supportDisplay: typeof supportDisplay, relocations?: typeof image.relocations,
+   *   descriptor?: typeof productDescriptor
+   * }} */
   const info = {
     cpu: image.arch || 'unknown',
     cpuSub: image.metadata?.subtypeName || (image.metadata?.subtypeBase == null ? 'all' : String(image.metadata.subtypeBase)),

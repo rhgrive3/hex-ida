@@ -3,6 +3,9 @@ import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
 import { buildWasmAnalysisInputs, MAX_SECTION_BYTES, MAX_TOTAL_IMAGE_BYTES } from './wasm-input-builder.js';
 import { scanVtables } from './wasm-vtable-scanner.js';
 
+/** @import { LoaderSlots } from '../binary/relocated-slots.js' */
+/** @typedef {NonNullable<Awaited<ReturnType<typeof buildWasmAnalysisInputs>>['dataSections']>[number]} DataSection */
+
 const MAX_VTABLES = 32768;
 const MAX_CLASSES = 16384;
 const MAX_SLOTS_PER_VTABLE = 256;
@@ -17,6 +20,7 @@ export async function collectInvestigationRtti(app, { signal, symbols, autoWasm 
   signal?.throwIfAborted();
   const input = await buildWasmAnalysisInputs(app, { rttiOnly:true, signal, autoWasm });
   signal?.throwIfAborted();
+  /** @type {Array<DataSection & LoaderSlots>} */
   const sections = input.dataSections ?? [
     { name:'data', bytes:app.dataBytes, va:app.dataVa, scanVtables:true },
     { name:'text-const', bytes:app.textConstBytes, va:app.textConstVa, scanVtables:true },

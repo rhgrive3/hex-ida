@@ -1,3 +1,4 @@
+// @ts-check
 import { functionSeed } from './model.js';
 import { ByteView } from './reader.js';
 import { elfExactFunctionStartRejection, mappedELFFileSpanForVa } from './elf-mapping.js';
@@ -548,6 +549,7 @@ function warnSection(image, message, budget = null) {
 
 // Data relocations of `.eh_frame`, by machine: [width in bytes, operation].
 // RISC-V writes a length as an ADD and a SUB of two labels at one offset.
+/** @type {Map<number, Map<number, [width: number, operation: string]>>} */
 const EH_FRAME_RELOCATIONS = new Map([
   [3, new Map([[1, [4, 'set']], [2, [4, 'pc']]])],
   [62, new Map([[1, [8, 'set']], [2, [4, 'pc']], [4, [4, 'pc']], [24, [8, 'pc']]])],
