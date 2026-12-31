@@ -342,6 +342,64 @@ describe('Track 5: ProductWorkspace resilience & SHA-256 identity', () => {
     }
   });
 
+  // #10290: a failed project seed followed by an empty delta must never
+  // re-enable pagehide autosave while the only copy of a memo is on disk.
+  for (const scenario of ['retry', 'persistent failure', 'peer', 'initial read failure', 'no delta']) {
+    it('preserves the project mirror across an empty delta: ' + scenario, async (t) => {
+      const { App } = await import('../js/app.js');
+      const app = Object.assign(Object.create(App.prototype), createMockApp(), {
+        _isEphemeralMode: () => false, _currentDeltaKey: () => 'backup',
+        deltaSession: { load: async () => scenario === 'no delta' ? null : ({ delta: {}, savedCount: 0 }) },
+        _applyDeltaRecord() {}, _reportRestoreError() {},
+      });
+      const storage = createMemoryStorage(), errors = [];
+      const ws = app.workspace = new ProductWorkspace(app, { storage, onRestoreError: error => errors.push(error) });
+      const key = ws._localKey(binaryIdentity(app));
+      const original = serializeHexProject(createHexProject({
+        binary: binaryIdentity(app), comments: [{ address: 0x1000n, value: 'project only' }],
+      }));
+      storage.setItem(key, original);
+      let primary = { found: false }, unavailable = true;
+      const idb = {
+        async loadStore() {
+          if (unavailable && scenario === 'initial read failure') throw new Error('read unavailable');
+          return primary;
+        },
+        async seedIfMissing(_id, snapshot) {
+          if (unavailable || scenario === 'persistent failure') throw new Error('write unavailable');
+          const comments = new Map(snapshot.comments || []);
+          if (!comments.size) return { seeded: false, primaryPresent: false, revision: 0, empty: true };
+          primary = { found: true, meta: { revision: 1, structs: [] }, entries: { comments } };
+          return { seeded: true, primaryPresent: true, revision: 1 };
+        },
+      };
+      const notes = app.notes = new NoteStore('project-notes', [], { idb, storage: null, enableSync: false });
+      t.after(() => notes.dispose());
+      await notes.hydrateFromIdb();
+      await ws.bind();
+      assert.equal(ws.autosave({ immediate: true }), false);
+      assert.equal(storage.getItem(key), original);
+      unavailable = false;
+      if (scenario === 'peer') {
+        primary = { found: true, meta: { revision: 2, structs: [] }, entries: { comments: new Map([['4096', 'peer']]) } };
+      }
+      await app.restoreDeltaSession();
+      if (scenario === 'persistent failure') {
+        assert.equal(notes.canCaptureNotesMirror, false);
+        assert.equal(ws.autosave({ immediate: true }), false);
+        assert.equal(storage.getItem(key), original);
+        assert.equal(notes.hasPendingProjectMirror, true);
+      } else {
+        const expected = scenario === 'peer' ? 'peer' : 'project only';
+        assert.equal(notes.comment(0x1000n), expected);
+        assert.equal(notes.hasPendingProjectMirror, false);
+        assert.equal(ws.autosave({ immediate: true }), true);
+        assert.ok(storage.getItem(key).includes(expected));
+      }
+      assert.equal(errors.length, 1, 'binding reports the incomplete project restore');
+    });
+  }
+
   // #10285: event-only labels saw an empty symbol table while the primary
   // was still being seeded. A superseded restoration must stay silent.
   it('announces restored symbols once, after the active mirror seed is hydrated', async (t) => {

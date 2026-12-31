@@ -1234,6 +1234,75 @@ test('retrying a failed initial migration keeps legacy structures', async () => 
   assert.deepEqual(notes.structs, structs);
 });
 
+// #10290: recovering a failed automatic migration must not seed a partial
+// delta over the older format's complete note set and Original structure.
+for (const scenario of ['seed-failed', 'read-only-miss', 'peer-won', 'empty-legacy']) {
+  test('delta restore gives unfinished localStorage migration priority: ' + scenario, async () => {
+    const [{ NoteStore }, { App }] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+    const { factory } = createMockIndexedDB();
+    const idb = new NotesIdbBackend({ indexedDB: factory }), id = 'legacy-retry-' + scenario;
+    const structs = [{ name: 'Original', members: [] }];
+    const legacy = scenario === 'empty-legacy' ? { v: 2 } : { v: 2, comments: { 7: 'original memo' }, structs };
+    const storage = { length: 0, getItem: key => key === 'hex.notes.' + id ? JSON.stringify(legacy) : null };
+    const notes = new NoteStore(id, [], { idb, storage, enableSync: false }), info = {};
+    const seed = idb.seedIfMissing.bind(idb), load = idb.loadStore.bind(idb);
+    const errors = [];
+    const app = Object.assign(Object.create(App.prototype), {
+      backend: { gen: 1 }, store: { get: k => k === 'fileInfo' ? info : 0, set() {} }, notes,
+      _currentDeltaKey: () => id, _isEphemeralMode: () => false,
+      deltaSession: { load: async () => ({ savedCount: 1, delta: { comments: { 7: 'older backup' } } }) },
+      _applyDeltaRecord() {}, _reportRestoreError: error => errors.push(error),
+    });
+    try {
+      if (scenario === 'read-only-miss') {
+        idb.loadStore = async () => { throw new Error('temporary read failure'); };
+        assert.ok((await notes.hydrateFromIdb()).error);
+        idb.loadStore = load;
+        await notes.hydrateFromIdb({ migrate: false });
+        assert.equal(notes.canRestoreNotesFromMirror, false);
+        assert.equal(notes.canCaptureNotesMirror, false);
+      } else {
+        idb.seedIfMissing = async () => { throw new Error('temporary migration failure'); };
+        assert.ok((await notes.hydrateFromIdb()).error);
+        idb.seedIfMissing = seed;
+      }
+      if (scenario === 'peer-won') await idb.putDelta(id, 'comments', '7', 'peer');
+      assert.ok(await app.restoreDeltaSession());
+      assert.deepEqual(errors, []);
+      const stored = await load(id);
+      const expected = scenario === 'peer-won' ? 'peer' : scenario === 'empty-legacy' ? 'older backup' : 'original memo';
+      assert.equal(notes.comment('7'), expected);
+      assert.equal(stored.entries.comments.get('7'), expected);
+      assert.deepEqual(stored.meta.structs, expected === 'original memo' ? structs : []);
+      assert.deepEqual(notes.structs, stored.meta.structs);
+      assert.equal(notes.canCaptureNotesMirror, true);
+    } finally {
+      idb.seedIfMissing = seed;
+      idb.loadStore = load;
+      notes.dispose();
+      await idb.close();
+    }
+  });
+}
+
+test('a recovered full read signals even an empty primary, not ordinary misses', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB(), idb = new NotesIdbBackend({ indexedDB: factory });
+  const notes = new NoteStore('read-recovered', [], { idb, storage: null, enableSync: false });
+  const load = idb.loadStore.bind(idb), events = [];
+  notes.onChange = e => events.push([e.kind, e.detail.source]);
+  try {
+    await notes.hydrateFromIdb();
+    assert.deepEqual(events, []);
+    idb.loadStore = async () => { throw new Error('temporary read failure'); };
+    assert.ok((await notes.hydrateFromIdb()).error);
+    idb.loadStore = load;
+    await notes.hydrateFromIdb({ migrate: false });
+    await notes.hydrateFromIdb({ migrate: false });
+    assert.deepEqual(events, [['remote-sync', 'idb-hydrate']]);
+  } finally { notes.dispose(); await idb.close(); }
+});
+
 // REG-MEMO-CAS / REG-MEMO-PASSIVE. Authored text only: never let a
 // point receipt on a different key certify a stale snapshot or a peer edit.
 test('ordinary note drafts retain text on same-key peer update or delete',async()=>{

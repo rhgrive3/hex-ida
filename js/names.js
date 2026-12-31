@@ -340,6 +340,7 @@ export class NoteStore {
     this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
     this._mirrorSeedFailed = false;
+    this._pendingProjectMirror = null;
     this._mirrorSaveError = null;
     this._commentRevisions = new Map();
     this._commentReceipts = new WeakMap();
@@ -497,10 +498,11 @@ export class NoteStore {
   }
 
   get hasAuthoritativeNoteSnapshot() { return this._useIdb && this._authoritativeNotes && !this._fullNoteReadFailed && !this._mirrorRefreshRequired; }
-  get needsMirrorSeedRecovery() { return this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
+  get hasPendingProjectMirror() { return this._pendingProjectMirror != null; }
+  get needsMirrorSeedRecovery() { return this.hasPendingProjectMirror || this._fullNoteReadFailed || this._mirrorSeedFailed || this._mirrorRefreshRequired; }
   get requiresAtomicMirrorSeed() { return this._useIdb; }
   get canCaptureNotesMirror() {
-    return !this._useIdb || (!this._restoringMirror && !this._fullNoteReadFailed && !this._mirrorRefreshRequired && !this._mirrorSeedFailed
+    return !this._useIdb || (!this._restoringMirror && !this.needsMirrorSeedRecovery
       && !this._commentClearTicket && !this._noteReplacePending && (this._authoritativeNotes || this._confirmedMissingPrimary));
   }
 
@@ -513,10 +515,15 @@ export class NoteStore {
 
   // REG-NOTES-MIRROR-SEED. Auto-restore callers await the actual primary
   // receipt; they never paint an old mirror in the live maps before commit.
-  /** @param {object} snapshot @param {{guard?:()=>boolean}} [options] */
-  async restoreNotesFromMirror(snapshot, { guard = () => true } = {}) {
-    if (!this.requiresAtomicMirrorSeed || !this.canRestoreNotesFromMirror || !guard())
-      return { seeded:false, refreshed:false };
+  /** @param {object} snapshot @param {{guard?:()=>boolean, project?:boolean, migration?:boolean}} [options] */
+  async restoreNotesFromMirror(snapshot, { guard = () => true, project = false, migration = false } = {}) {
+    if (!this.requiresAtomicMirrorSeed || this._disposed || !guard()) return { seeded:false, refreshed:false };
+    // #10290 (tests/workspace-resilience.test.mjs): if the only memo is in
+    // a project whose seed failed, an empty delta cannot stand in for it.
+    // Keep the staged rows until a complete primary read or explicit clear.
+    if (project) this._pendingProjectMirror = snapshot;
+    if (!this.canRestoreNotesFromMirror) return { seeded:false, refreshed:false };
+    if (!migration && this.hasPendingProjectMirror) snapshot = this._pendingProjectMirror;
     const revision = this._revCounter;
     const current = () => !this._disposed && revision === this._revCounter && guard();
     this._restoringMirror = true;
@@ -700,18 +707,19 @@ export class NoteStore {
     return committed === true && this._localDirty.size === 0 && !this.lastSaveError;
   }
 
-  async hydrateFromIdb({ migrate = true, recoverClear = null } = {}) {
+  async hydrateFromIdb({ migrate = true, recoverClear = null, guard = () => true } = {}) {
     if (!this._useIdb || !this._idb || this._disposed || this._restoringMirror) return { found: false, migrated: false };
     const recovering=()=>recoverClear!=null&&recoverClear===this._commentClearTicket&&recoverClear.recovering===true;
     if (recoverClear&&!recovering() || this._commentClearTicket?.recovering&&!recovering())
       return { found:false, migrated:false };
     const seq = ++this._hydrateSeq;
+    const recoveringRead = this._fullNoteReadFailed || (this._mirrorSeedFailed && !this._confirmedMissingPrimary);
     this._confirmedMissingPrimary = false;
     let loaded;
     try {
       loaded = await this._idb.loadStore(this.id);
     } catch (error) {
-      if (this._disposed || seq !== this._hydrateSeq) return { found: false, migrated: false };
+      if (this._disposed || seq !== this._hydrateSeq || !guard()) return { found: false, migrated: false };
       // A later point-save receipt cannot tell us which other rows we failed to read.
       this._fullNoteReadFailed = true;
       this.lastSaveError = normalizeSaveError(error);
@@ -719,7 +727,7 @@ export class NoteStore {
       this.onSaveError?.(this.lastSaveError);
       return { found: false, migrated: false, error: this.lastSaveError };
     }
-    if (this._disposed || seq !== this._hydrateSeq || (this._idbPendingWrites > 0&&!recovering()) ||
+    if (this._disposed || seq !== this._hydrateSeq || !guard() || (this._idbPendingWrites > 0&&!recovering()) ||
         this._restoringMirror || (recoverClear&&!recovering())) {
       return { found: false, migrated: false };
     }
@@ -735,6 +743,7 @@ export class NoteStore {
       this._authoritativeNotes = true;
       this._mirrorRefreshRequired = false;
       this._mirrorSeedFailed = false;
+      this._pendingProjectMirror = null;
       if(this._mirrorSaveError===this.lastSaveError&&!this._localDirty.size&&!this._idbSnapshot.error)
         this.lastSaveError=null;
       this._mirrorSaveError=null;
@@ -805,12 +814,16 @@ export class NoteStore {
       this._notifyChange('remote-sync', { source: 'idb-hydrate' });
       return { found: true, migrated: false };
     }
-    const hasLocalData = this.count > 0 || this.structs.length > 0 || this._snapshotState === SNAPSHOT_VALID;
+    // #10290 (tests/notes-idb.test.mjs): a read-only miss after a failed
+    // migration must not authorize an older mirror to replace local rows.
+    const hasLocalRows = this.count > 0 || this.structs.length > 0;
+    if (hasLocalRows && !migrate) this._confirmedMissingPrimary = false;
+    const hasLocalData = hasLocalRows || this._snapshotState === SNAPSHOT_VALID;
     if (hasLocalData && migrate && this._localDirty.size === 0) {
       try {
         const structs = copyStructs(this.structs);
         // Automatic localStorage migration obeys the same atomic seed rule.
-        const res = await this.restoreNotesFromMirror({ ...this._snapshotObject(), structs, migratedFromLocalStorage:true });
+        const res = await this.restoreNotesFromMirror({ ...this._snapshotObject(), structs, migratedFromLocalStorage:true }, { guard, migration:true });
         if (this._disposed) return { found:false, migrated:false };
         if (!res.seeded) return { found:res.primaryPresent===true, migrated:false, ...(res.error ? { error:res.error } : {}) };
         this._clearDeltas();
@@ -821,6 +834,9 @@ export class NoteStore {
         return { found: false, migrated: false, error: this.lastSaveError };
       }
     }
+    // #10290: a confirmed miss after an error can unblock a pending backup
+    // restore too. Ordinary empty reads must not trigger another restore.
+    if (recoveringRead && loaded?.found === false) this._notifyChange('remote-sync', { source: 'idb-hydrate' });
     return { found: false, migrated: false };
   }
 
@@ -2186,6 +2202,7 @@ export class NoteStore {
               this._fullNoteReadFailed=false;
               this._mirrorRefreshRequired=false;
               this._mirrorSeedFailed=false;
+              this._pendingProjectMirror=null;
               this._mirrorSaveError=null;
               this._hydrateSeq++;
             }

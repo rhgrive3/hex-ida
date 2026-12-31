@@ -525,3 +525,89 @@ test('product-base.js capture-phase shortcut guards fileLoading and tools-base.j
   const emptyGuards = toolsBaseSrc.match(/app\.symbols\s*&&\s*app\.symbols\s*!==\s*EMPTY_INDEX/g) || [];
   assert.ok(emptyGuards.length >= 2, `expected EMPTY_INDEX guard in both fallback paths, got ${emptyGuards.length}`);
 });
+
+test('attached notes resume a failed delta restore once and keep intervening edits', async () => {
+  const file = Object.assign(new Blob(['test']), { name:'recovery.bin' });
+  const info = { name:file.name, size:4, slices:[] };
+  const store = makeMockStore({ file, fileInfo:info, sliceIndex:0, currentAddress:1n });
+  let offline = true, loads = 0, saves = 0;
+  const applied = [], saved = [], errors = [];
+  const app = Object.assign(Object.create(App.prototype), {
+    store, backend:{gen:1,ensureBinaryId:async ()=>'bin_sha256_' + '1'.repeat(64)},
+    notesIdb:{async loadStore() {
+      if (offline) throw new Error('temporarily offline');
+      return {found:true, meta:{revision:1}, entries:{comments:new Map([['7','primary']])}};
+    }},
+    _currentDeltaKey:()=> 'recovery', _isEphemeralMode:()=>false,
+    _reportSaveError(){}, _clearSaveError(){}, _reportRestoreError:e=>errors.push(e),
+    deltaSession:{
+      async load() {
+        loads++;
+        return {savedCount:1,delta:{comments:{7:'stale'},bookmarks:[],projectAnnotations:['prior']},
+          resume:{lastAddress:2n,explorerSort:'name'}};
+      },
+      async save(key, record) { saved.push(record); return true; },
+    },
+    scheduleDeltaSave() { if (this._isDeltaReady()) saves++; },
+    _applyDeltaRecord(record, options) { applied.push({record,options}); },
+  });
+  const notes = await app.attachNotes(file,info,0,1);
+  try {
+    assert.ok(notes);
+    assert.equal(await app.restoreDeltaSession(),null);
+    assert.ok(errors.length);
+    assert.equal(await app.flushDeltaSave(),false);
+    assert.equal(saved.length,0);
+    store.set({currentAddress:9n});
+    app.projectAnnotations = ['new edit'];
+    offline=false;
+    await notes.hydrateFromIdb();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(app._isDeltaReady(),true);
+    assert.equal(applied.length,1);
+    assert.equal(applied[0].options.restoreNavigation,false);
+    assert.deepEqual(applied[0].record.delta.projectAnnotations,['new edit']);
+    assert.equal(applied[0].record.resume.explorerSort,'name');
+    assert.equal(notes.comment(7n),'primary');
+    assert.equal(saves,1);
+    assert.equal(await app.flushDeltaSave(),true);
+    assert.equal(saved[0].resume.lastAddress,9n);
+    assert.equal(saved[0].delta.comments['7'],'primary');
+    const previous=loads;
+    await notes.hydrateFromIdb();
+    assert.equal(loads,previous);
+    assert.equal(applied.length,1);
+  } finally { notes?.dispose(); }
+});
+
+test('pending recovery on a later edit is coalesced and fenced by file and slice', async (t) => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const info = {}, notes = {requiresAtomicMirrorSeed:true, needsMirrorSeedRecovery:true,
+    async hydrateFromIdb() { return {error:new Error('offline')}; }};
+  const store=makeMockStore({fileInfo:info,sliceIndex:0});
+  let loads=0;
+  const app=Object.assign(Object.create(App.prototype), {
+    notes,store,backend:{gen:1},_currentDeltaKey:()=> 'key',_isEphemeralMode:()=>false,
+    deltaSession:{async load(){ loads++; return {delta:{},savedCount:0}; }},
+    _reportRestoreError(){},_applyDeltaRecord(){},
+  });
+  await app.restoreDeltaSession();
+  assert.equal(loads,1);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(app.scheduleDeltaSave(),false);
+  store.set({sliceIndex:1});
+  t.mock.timers.tick(400);
+  assert.equal(loads,1);
+  store.set({sliceIndex:0});
+  notes.needsMirrorSeedRecovery=false;
+  notes.hasAuthoritativeNoteSnapshot=true;
+  app.scheduleDeltaSave();
+  app.scheduleDeltaSave();
+  t.mock.timers.tick(400);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(loads,2);
+  assert.equal(app._isDeltaReady(),true);
+  app._resetDeltaReadiness();
+  assert.equal(app._pendingDeltaRecovery,null);
+  assert.equal(app._deltaSaveTimer,null);
+});

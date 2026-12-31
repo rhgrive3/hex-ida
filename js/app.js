@@ -4860,6 +4860,7 @@ export class App {
   }
 
   _resetDeltaReadiness() {
+    this._pendingDeltaRecovery = null;
     this._deltaReadyEpoch = -1;
     this._deltaReadySlice = -1;
     if (this._deltaSaveTimer != null) {
@@ -4879,7 +4880,19 @@ export class App {
   }
 
   scheduleDeltaSave() {
-    if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo')) return false;
+    if (!this._isDeltaReady()) {
+      // A later edit can be the first sign of recovery on a single tab.
+      // Coalesce edits and retry the read, never write over the old backup.
+      const pending = this._pendingDeltaRecovery;
+      if (pending?.current() && this._deltaSaveTimer == null) {
+        this._deltaSaveTimer = setTimeout(() => {
+          this._deltaSaveTimer = null;
+          if (this._pendingDeltaRecovery === pending) this._resumePendingDelta(pending.notes);
+        }, 400);
+      }
+      return false;
+    }
     const deltaKey = this._currentDeltaKey();
     if (this._resetBlocksDeltaSave(deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
@@ -4931,16 +4944,34 @@ export class App {
     }
   }
 
+  // REG-DELTA-NOTE-RECOVERY (#10290, ui-resilience-errors-and-locks):
+  // retry only the interrupted binding. Consume the pending state before
+  // hydration so its own remote-sync cannot recursively start another read.
+  _resumePendingDelta(notes) {
+    const pending = this._pendingDeltaRecovery;
+    if (!pending || pending.notes !== notes || !pending.current() || this._isDeltaReady()) return;
+    void this.restoreDeltaSession(pending.epoch, pending.sliceIndex).catch(error => this._reportRestoreError(error));
+  }
+
   async restoreDeltaSession(epoch = this.backend.gen, sliceIndex = this.store.get('sliceIndex')) {
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo')) return null;
     if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
     if (this._isDeltaReady()) return this.lastDeltaRestore;
     const deltaKey = this._currentDeltaKey();
     if (!deltaKey) return null;
+    const pending = this._pendingDeltaRecovery;
+    const recovery = pending?.current() ? pending : null;
+    this._pendingDeltaRecovery = null;
     let saveRawChoice = false;
-    let retryNotes = false;
+    let retryNotes = !!recovery;
+    const owner = this.notes;
+    const fileInfo = this.store.get('fileInfo');
+    const current = () => owner === this.notes && epoch === this.backend.gen
+      && sliceIndex === this.store.get('sliceIndex') && fileInfo === this.store.get('fileInfo')
+      && !this._lifecycleController?.signal.aborted && deltaKey === this._currentDeltaKey();
     try {
       const saved = await this.deltaSession.load(deltaKey);
+      if (recovery && !current()) return null;
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
       // Before applying the saved view, only a manual choice can have set
       // this capability. Its initial save was deferred until the load ended.
@@ -4950,34 +4981,60 @@ export class App {
       // legacy patch set can coexist with a usable fallback. Finish loading
       // once, but warn before editing and keep pagehide from overwriting it.
       if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
+      if (!saved && !this.notes?.needsMirrorSeedRecovery) {
+        if (recovery && !this.notes?.canCaptureNotesMirror) return null;
+        retryNotes = false;
+        return null;
+      }
+      const notes = this.notes;
+      if (notes?.requiresAtomicMirrorSeed && (notes.canRestoreNotesFromMirror || notes.needsMirrorSeedRecovery || !notes.hasAuthoritativeNoteSnapshot)) {
+        const guard = () => current() && !this._isDeltaReady();
+        // A previous write may have failed or another tab may have populated
+        // the primary. Read it before trying the atomic insert again.
+        retryNotes = true;
+        if (notes.needsMirrorSeedRecovery || (!notes.canRestoreNotesFromMirror && !notes.hasAuthoritativeNoteSnapshot)) {
+          // #10290 (tests/notes-idb.test.mjs): retry localStorage migration
+          // before considering a delta missing the user's legacy structures.
+          const loaded = await notes.hydrateFromIdb({ guard });
+          if (!guard()) return null;
+          if (loaded.error) throw loaded.error;
+        }
+        if (notes.canRestoreNotesFromMirror) {
+          if (!saved && !notes.hasPendingProjectMirror) {
+            retryNotes = false;
+            return null;
+          }
+          const result = await notes.restoreNotesFromMirror(saved?.delta ?? {}, { guard });
+          if (!guard()) return null;
+          if (!result.refreshed) throw result.error || new Error('Memo backup could not be restored.');
+        } else if (!notes.hasAuthoritativeNoteSnapshot) {
+          throw new Error('Memo backup restoration is pending.');
+        }
+      }
+      retryNotes = false;
       if (!saved) return null;
       const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
       const stagedAutoAnalysis = stagedCacheForProgram(
         opened ? provenStagedCache(saved.resume?.stagedAutoAnalysis, this) : saved.resume?.stagedAutoAnalysis, this.program);
       let record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
-      const notes = this.notes;
-      if (notes?.requiresAtomicMirrorSeed && (notes.canRestoreNotesFromMirror || notes.needsMirrorSeedRecovery || !notes.hasAuthoritativeNoteSnapshot)) {
-        const guard = () => notes === this.notes && epoch === this.backend.gen
-          && sliceIndex === this.store.get('sliceIndex') && info === this.store.get('fileInfo');
-        // A previous write may have failed or another tab may have populated
-        // the primary. Read it before trying the atomic insert again.
-        retryNotes = true;
-        if (notes.needsMirrorSeedRecovery || (!notes.canRestoreNotesFromMirror && !notes.hasAuthoritativeNoteSnapshot)) {
-          const loaded = await notes.hydrateFromIdb({ migrate:false });
-          if (!guard()) return null;
-          if (loaded.error) throw loaded.error;
+      let restoreNavigation = true;
+      if (recovery) {
+        // Restore untouched fields from the backup, while preserving changes
+        // made in this tab since the failure. IDB owns the note maps.
+        const live = this._captureDeltaRecord({ automaticNotes:true });
+        record = { ...record, delta:{...record.delta}, resume:{...record.resume} };
+        for (const group of ['delta', 'resume']) {
+          for (const [field, value] of Object.entries(live[group] || {})) {
+            if (group === 'delta' && ['names','comments','vars','types','structs'].includes(field)) continue;
+            if (stableStringify(value) === recovery.before[group][field]) continue;
+            record[group][field] = value;
+            if (group === 'resume' && ['lastAddress','lastRegionId','history','historyIndex'].includes(field))
+              restoreNavigation = false;
+          }
         }
-        if (notes.canRestoreNotesFromMirror) {
-          const result = await notes.restoreNotesFromMirror(record.delta, { guard });
-          if (!guard()) return null;
-          if (!result.refreshed) throw result.error || new Error('Memo backup could not be restored.');
-        } else if (!notes.hasAuthoritativeNoteSnapshot) {
-          throw new Error('Memo backup restoration is pending.');
-        }
-        retryNotes = false;
       }
-      this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true, automaticNotes: true });
+      this._applyDeltaRecord(record, { restoreNavigation, mergeExisting: true, automaticNotes: true });
       if (opened && this._analysisRestore.restored) {
         const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
         if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
@@ -5000,10 +5057,20 @@ export class App {
       this._reportRestoreError(error);
       return null;
     } finally {
-      if (!retryNotes && epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
+      if (retryNotes && current() && !this._isDeltaReady()) {
+        if (recovery) this._pendingDeltaRecovery = recovery;
+        else {
+          const live = this._captureDeltaRecord({ automaticNotes:true });
+          const snapshot = fields => Object.fromEntries(Object.entries(fields || {})
+            .filter(([k]) => !['names','comments','vars','types','structs'].includes(k))
+            .map(([k,v]) => [k,stableStringify(v)]));
+          this._pendingDeltaRecovery = { notes:owner, epoch, sliceIndex, current,
+            before:{ delta:snapshot(live.delta), resume:snapshot(live.resume) } };
+        }
+      } else if (!retryNotes && (!recovery || current()) && epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
         this._deltaReadyEpoch = epoch;
         this._deltaReadySlice = sliceIndex;
-        if (saveRawChoice) this.scheduleDeltaSave();
+        if (saveRawChoice || recovery) this.scheduleDeltaSave();
       }
     }
   }
@@ -5506,6 +5573,7 @@ export class App {
             this.syncSymbolsStore?.();
           }
           this.viewer?.invalidate?.();
+          if (event.detail?.source === 'idb-hydrate') this._resumePendingDelta(notes);
           return;
         }
         this.viewer?.invalidate?.();
