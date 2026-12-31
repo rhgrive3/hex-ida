@@ -1777,6 +1777,110 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
   return n;
 }
 
+// REG-SSA-MAPPED-LAYOUT (test_mapped_layout). BL sum reads X0 at
+// offsets 0..32. A prefix ending at LDR X2,[X0,#32] could still escape
+// the pointer. Require the mapped RET, the complete incoming GP mask,
+// and the same direct target in machine code and in the live snapshot.
+// No caller names, ambient prototypes or recursively inferred summaries
+// enter the leaf solver. The returned facts own all of their storage.
+static bool mapped_leaf_layout(const IrV2Inputs& in, const SsaFunction& fn,
+                               const SsaCallAbiTable& table, hex::Arena& scratch,
+                               SsaDataLayout& layout, IrType* gp_types) {
+  if (!in.callee_code || in.callee_code->count > CalleeCode::kMaxRegions ||
+      table.count != 1u || fn.num_call_snaps != 1u || !fn.call_snaps ||
+      (in.budget && (in.budget->max_steps || in.budget->max_nodes))) return false;
+  const auto& site = table.sites[0];
+  const auto target = site.target;
+  if (!target || target == in.base_addr || (target & 3u) ||
+      site.call_inst_id >= fn.num_insts || fn.call_snaps[0].call_inst != site.call_inst_id ||
+      site.library_proto || site.ret_only_bound || site.gp_return_only ||
+      (site.has_proto && !site.proto_inferred && !site.callee_inferred && !site.word_accessor))
+    return false;
+  const auto& call = fn.insts[site.call_inst_id];
+  const uint64_t word = (call.pc - in.base_addr) / 4u;
+  if (call.dead || call.op != OP_CALL || call.imm != target || word >= in.word_count ||
+      fn.dec[word].kind != DEC_BL || fn.dec[word].target_addr != target) return false;
+  const auto* r = find_callee_reads(in.callee_reads, in.callee_reads_count, target);
+  if (!r || r->stack || !r->entry_gp_inputs ||
+      (r->entry_gp_inputs & (r->entry_gp_inputs + 1u)) ||
+      (r->reads & ~(1ULL << 30u)) != r->entry_gp_inputs) return false;
+
+  // The bridge's windows may overlap. Equal copies are harmless, but
+  // choosing the first of two different bytes would invalidate the proof.
+  uint32_t words[64];
+  uint32_t count = 0u;
+  uint32_t observed = 0u;
+  uint64_t incoming = r->entry_gp_inputs;
+  for (; count < 64u; ++count) {
+    const auto pc = target + count * 4u;
+    if (pc < target || (pc >= in.base_addr && (pc - in.base_addr) / 4u < in.word_count))
+      return false;
+    bool found = false;
+    for (uint32_t i = 0; i < in.callee_code->count; ++i) {
+      const auto& map = in.callee_code->regions[i];
+      if (pc < map.va || (pc - map.va) / 4u >= map.count) continue;
+      if (!map.words || (map.va & 3u)) return false;
+      const auto w = map.words[(pc - map.va) / 4u];
+      if (found && words[count] != w) return false;
+      words[count] = w;
+      found = true;
+    }
+    if (!found) return false;
+    if (words[count] == 0xd65f03c0u) break;  // RET X30
+    DecInsn d{};
+    if (!decode_arm64_for_lifting(words[count], pc, target, 64u, &d)) return false;
+    // Cross-check DCE against every decoded memory operand. A dead
+    // second load with a different width still contradicts the layout.
+    if (d.kind == DEC_LDP || d.kind == DEC_STP ||
+        d.kind == DEC_MEM_LOAD || d.kind == DEC_MEM_STORE) {
+      // A W0 write before LDR [X0] clears the high half even when an
+      // optimizer later elides it. Require the original physical base.
+      if (d.rn >= 8u || !(incoming & (1u << d.rn))) return false;
+      observed += (d.kind == DEC_LDP || d.kind == DEC_STP) ? 2u : 1u;
+    } else if (d.kind < DEC_NOP || d.kind > DEC_CCMP_IMM) return false;
+    incoming &= ~arm64_reg_effects(words[count], d).may_write;
+  }
+  if (count == 64u || !observed || observed > SsaDataLayout::capacity ||
+      (in.budget && in.budget->max_words && count + 1u > in.budget->max_words)) return false;
+
+  hex::ArenaScope scope(scratch);
+  SsaFunction leaf{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.require_lowerable_entry = true;
+  opts.darwin_abi = in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  if (build_and_optimize_arm64_ssa(scratch, words, count + 1u, target, &opts, &leaf) != HEX_OK ||
+      leaf.inst_overflow || leaf.num_blocks != 1u || leaf.num_call_snaps ||
+      leaf.terms[0].op != TERM_RET) return false;
+  auto* env = hex::arena_alloc_zeroed<TypeEnv>(scratch, 1u);
+  if (!env) return false;
+  env->reset();
+  auto* local = hex::arena_alloc_zeroed<SsaLayoutAnalysis>(scratch, 1u);
+  if (!local) return false;
+  env->layouts = local;
+  TypePropConfig cfg{};
+  cfg.abi_variant = in.abi_variant;
+  IrTypeMap map{};
+  if (propagate_ssa_types(leaf, *env, scratch, scratch, &map, &cfg) != HEX_OK ||
+      !local->result.complete || local->result.count != observed || env->get_conflict_count()) return false;
+  // The field observations can follow a linked-list PHI. Propagating
+  // an element type requires a stronger proof, namely the very same
+  // unchanged register from caller entry to BL, including all W writes.
+  uint64_t forwarded = call.block == 0u ? r->entry_gp_inputs : 0u;
+  for (uint32_t i = 0u; i < word && forwarded; ++i)
+    forwarded &= ~arm64_reg_effects(in.words[i], fn.dec[i]).may_write;
+  for (uint32_t i = 0u; i < leaf.num_insts; ++i) {
+    const auto& p = leaf.insts[i];
+    if (p.dead || p.op != OP_PARAM || p.reg_class != REG_CLASS_GP || p.width != 64u ||
+        p.imm >= 8u || !(forwarded & (1u << p.imm))) continue;
+    const IrType type = map.type_of(i);
+    if (type.kind == TypeKind::PTR && type.name_len && map.source_of(i) <= TypeSource::INFERRED)
+      gp_types[p.imm] = type;
+  }
+  layout = local->result;
+  return true;
+}
+
 // Sibling branches and proven direct BL/RET wrappers both forward the
 // callee's return registers. Recover that shape only from a known ABI.
 static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite& site,
@@ -3369,8 +3473,29 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   IrTypeMap types{};
   TypePropStats type_stats{};
+  // Borrow the automatic summary for this solve only. Restore the
+  // caller's sink even on error, preserving any explicit input summaries.
+  auto* sink = env->layouts;
+  if (root_ctx.mapped && in.callee_code && table.count == 1u &&
+      (!sink || (!sink->callees && !sink->callee_count))) {
+    const size_t mark = scratch_arena.used();
+    auto* automatic = hex::arena_alloc_zeroed<SsaLayoutAnalysis>(scratch_arena, 1u);
+    auto* leaf = scratch_arena.alloc<SsaDataLayout>(1u);
+    auto* gp_types = hex::arena_alloc_zeroed<IrType>(scratch_arena, 8u);
+    if (automatic && leaf && gp_types &&
+        mapped_leaf_layout(in, fn, table, scratch_arena, *leaf, gp_types)) {
+      automatic->callees = leaf;
+      automatic->callee_count = 1u;
+      automatic->direct_gp_types = gp_types;
+      env->layouts = automatic;
+    } else {
+      scratch_arena.restore(mark);
+    }
+  }
   const HexStatus type_st =
       propagate_ssa_types(fn, *env, scratch_arena, scratch_arena, &types, &type_cfg, &type_stats);
+  if (sink && env->layouts != sink) sink->result = env->layouts->result;
+  env->layouts = sink;
   if (type_st != HEX_OK && type_st != HEX_ERR_RESOURCE_LIMIT) {
     out->status = type_st;
     out->failed_stage = (type_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_TYPES;

@@ -2891,8 +2891,35 @@ HexStatus propagate_ssa_types(
           param.imm >= kImplicitParamRegs || param.slot != reg_slot_gp(static_cast<uint8_t>(param.imm)))
         continue;
       const uint32_t start = out.count;
-      if (!visit_param_accesses(ctx, v, [](uint32_t, const SsaLayoutAccess&) { return true; }, env.layouts))
+      if (!visit_param_accesses(ctx, v, [](uint32_t, const SsaLayoutAccess&) { return true; }, env.layouts)) {
         out.count = start;
+        continue;
+      }
+      // REG-SSA-MAPPED-LAYOUT (test_mapped_layout). Only a direct,
+      // unchanged register forward with no other live uses takes the
+      // leaf's homogeneous type. An alias passed twice could escape in
+      // the other register. A local access or self-link needs its own
+      // storage view and cannot inherit the leaf's element type.
+      const IrType& prior = ctx.type_at(v);
+      if (!env.layouts->direct_gp_types || !out.complete || out.count == start ||
+          fn.num_call_snaps != 1u || !fn.call_snaps ||
+          ctx.use_off[v + 1u] != ctx.use_off[v] + 1u ||
+          ctx.use_ids[ctx.use_off[v]] != fn.call_snaps[0].call_inst ||
+          (!prior.is_unknown() && !is_weak_u64(prior, sources[v]))) continue;
+      uint32_t reg = kImplicitParamRegs;
+      for (uint32_t gp = 0u; gp < kImplicitParamRegs; ++gp) {
+        if (fn.call_snaps[0].gp[gp] != v) continue;
+        if (reg != kImplicitParamRegs) { reg = kImplicitParamRegs; break; }
+        reg = gp;
+      }
+      if (reg != param.imm) continue;
+      const auto& type = env.layouts->direct_gp_types[reg];
+      if (type.kind == TypeKind::PTR && type.name_len) {
+        const uint32_t tid = ctx.intern_type(type);
+        if (tid == kNoVal) { out_map->reset(); return HEX_ERR_OOM; }
+        ctx.type_ids[v] = tid;
+        sources[v] = TypeSource::INFERRED;
+      }
     }
   }
 

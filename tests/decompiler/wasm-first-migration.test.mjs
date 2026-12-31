@@ -1283,6 +1283,72 @@ test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across c
   assert.equal(reads, 1);
 });
 
+test('REG-SSA-MAPPED-LAYOUT: linked ELF forwards the storage type of an unnamed ARM64 leaf', () => {
+  const base = 0x400100n;
+  const words = [0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0xd65f03c0];
+  const file = new Uint8Array(1024);
+  const code = new Uint32Array(file.buffer);
+  const header = new DataView(file.buffer);
+  file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  header.setUint16(16, 2, true);
+  header.setUint16(18, 183, true);
+  header.setUint32(20, 1, true);
+  header.setBigUint64(32, 64n, true);
+  header.setBigUint64(40, 768n, true);
+  header.setUint16(52, 64, true);
+  header.setUint16(54, 56, true);
+  header.setUint16(56, 1, true);
+  header.setUint16(58, 64, true);
+  header.setUint16(60, 2, true);
+  code.set([1, 5], 16); // PT_LOAD, read + execute
+  header.setBigUint64(80, 0x400000n, true);
+  header.setBigUint64(96, 1024n, true);
+  header.setBigUint64(104, 1024n, true);
+  code.set([0, 1, 6], 208); // SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR
+  header.setBigUint64(848, base, true);
+  header.setBigUint64(856, 256n, true);
+  header.setBigUint64(864, 512n, true);
+  code.set(words, 64);
+  code.set([0xa9400801, 0x8b020021, 0xa9410c02, 0x8b020021, 0xf9401002, 0x8b030020,
+    0x8b020000, 0xd65f03c0], 128);
+  const run = () => wasmDecompileArm64Function({
+    words, baseAddr: base, funcName: 'wrapper', fileBytes: file.slice(),
+    autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
+  }).pseudocode;
+  assert.match(run(), /wrapper\(uint64_t\* a1/);
+  const unproven = () => assert.doesNotMatch(run(), /wrapper\(uint64_t\* a1/);
+  code[17] = 7; // writable segment
+  unproven();
+  code[17] = 5;
+  code[210] = 7; // writable section
+  unproven();
+  code[210] = 6;
+  header.setBigUint64(96, 512n, true); // callee is in the zero-fill tail
+  unproven();
+  header.setBigUint64(96, 1024n, true);
+  header.setBigUint64(856, 252n, true); // section and loader offsets disagree
+  unproven();
+  header.setBigUint64(856, 256n, true);
+  header.setUint16(56, 2, true);
+  code.set([1, 5], 30); // second PT_LOAD aliases only the callee
+  header.setBigUint64(128, 512n, true);
+  header.setBigUint64(136, base + 256n, true);
+  header.setBigUint64(152, 32n, true);
+  header.setBigUint64(160, 32n, true);
+  unproven();
+  code.fill(0, 30, 44);
+  header.setUint16(56, 1, true);
+  code[64] = 0xd503201f; // caller in a different image
+  unproven();
+  code[64] = words[0];
+  header.setUint16(16, 1, true); // unlinked BL
+  unproven();
+  header.setUint16(16, 3, true); // linked PIE
+  assert.match(run(), /wrapper\(uint64_t\* a1/);
+  code[135] = 0xd503201f; // no RET
+  unproven();
+});
+
 test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forwarded X1 proof', () => {
   const base = 0x100004000n;
   const words = [0xa9bf7bfd, 0xd28000e0, 0x9400003e, 0xa8c17bfd, 0xd65f03c0];

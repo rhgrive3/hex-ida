@@ -303,6 +303,55 @@ static void test_forwarded_gp_inputs() {
   hex_engine_scratch_reset();
 }
 
+// REG-SSA-MAPPED-LAYOUT. Forward X0 into the linked-list sum leaf. Neither
+// the name nor the call ABI reveals the five 64-bit reads at 0..32.
+static void test_mapped_layout() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  const std::vector<uint32_t> wrapper = {0xa9bf7bfdu, bl(1, 0x100), 0xa8c17bfdu, ret};
+  const std::vector<uint32_t> sum = {
+      0xa9400801u, 0x8b020021u, 0xa9410c02u, 0x8b020021u, 0xf9401002u, 0x8b030020u,
+      0x8b020000u, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [](const std::vector<uint32_t>& words, const std::vector<uint32_t>& body,
+                uint32_t flags, bool conflict = false) {
+    hex_engine_scratch_reset();
+    hex_engine_user_ctx_reset();
+    hex_engine_callee_code_clear();
+    if (!body.empty()) {
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(body.size() * 4u));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), body.size() * 4u);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+      if (conflict) CHECK(hex_engine_callee_code_map(kVa + 0x404u, 0u, p, 1u) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(words.data(), words.size(), kVa, "f", 1, flags) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    const auto plain = run(wrapper, {}, flags);
+    CHECK(plain.find("f(uint64_t a1") != std::string::npos);
+    CHECK(run(wrapper, sum, flags).find("f(uint64_t* a1") != std::string::npos);
+    CHECK(run(wrapper, {0xb9400000u, ret}, flags).find("f(uint32_t* a1") != std::string::npos);
+    CHECK(run(wrapper, sum, flags, true) == plain);
+    for (const auto& invalid : std::vector<std::vector<uint32_t>>{
+             {0xf9400000u},                         // missing RET
+             {0x2a0003e0u, 0xf9400000u, ret},       // MOV W0,W0 truncates the base
+             {0xf9400001u, 0x8b000020u, ret},      // return includes the base
+             {0xf9400001u, 0xb9400000u, 0x8b010000u, ret}, // overlapping widths
+             {0xf9000000u, 0xf9400000u, ret}}) {   // store of the base itself
+      CHECK(run(wrapper, invalid, flags) == plain);
+    }
+    const std::vector<uint32_t> escape = {
+        0xa9bf7bfdu, 0xf9000020u, bl(2, 0x100), 0xa8c17bfdu, ret};
+    CHECK(run(escape, sum, flags) == run(escape, {}, flags));
+    const std::vector<uint32_t> truncate = {
+        0xa9bf7bfdu, 0x2a0003e0u, bl(2, 0x100), 0xa8c17bfdu, ret};
+    CHECK(run(truncate, sum, flags) == run(truncate, {}, flags));
+    CHECK(run(wrapper, sum, flags | HEX_EMIT_FLAG_SWIFT_ABI) == run(wrapper, {}, flags | HEX_EMIT_FLAG_SWIFT_ABI));
+  }
+  hex_engine_scratch_reset();
+}
+
 // REG-DISPLAY-CALLEE-X0: a singleton accessor initializes X0 on either
 // arm before an unmapped call/exit. The previous result must not feed it.
 static void test_overwritten_x0() {
@@ -529,6 +578,7 @@ int main() {
   test_missing_and_limits();
   test_callee_reads_resolve_unknown_arguments();
   test_forwarded_gp_inputs();
+  test_mapped_layout();
   test_overwritten_x0();
   test_accessor_contract();
   test_map_validation();

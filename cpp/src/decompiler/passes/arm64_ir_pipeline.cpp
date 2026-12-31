@@ -629,6 +629,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
         if (session_budget) *session_budget = budget_before;
         v2_res = {};
       }
+      v2_in.callee_code = use_reads ? callee_code : nullptr;
       v2_in.callee_reads = use_reads ? reads : nullptr;
       v2_in.callee_reads_count = use_reads ? reads_count : 0u;
       v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(

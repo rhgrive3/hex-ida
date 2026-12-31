@@ -9590,6 +9590,27 @@ function arm64DisplayText(file, sections, base, words) {
   return text;
 }
 
+// REG-SSA-MAPPED-LAYOUT (wasm-first-migration): a linked BL into a
+// five-load leaf needs bytes from the same immutable mapping as its caller.
+// Require agreement between the section used by readBinaryBytesAt and the
+// loader's file-backed RX range. The native engine decides the leaf's ABI.
+function arm64ElfDisplayText(file, base, words) {
+  if (!(file instanceof Uint8Array) || file.length < 64 || file.length > MAX_DISPLAY_ELF_BYTES ||
+      file[0] !== 0x7f) return null;
+  const header = new DataView(file.buffer, file.byteOffset, file.length);
+  const type = header.getUint16(16, true);
+  if ((type !== 2 && type !== 3) || header.getUint16(18, true) !== 183 ||
+      file[6] !== 1 || header.getUint32(20, true) !== 1) return null;
+  const elf = parseElf64SectionsAndSyms(file);
+  const text = elf?.secs.find(s => s.addr <= base && base < s.addr + s.size);
+  if (!text || text.type !== 1 || (text.flags & 7n) !== 6n) return null;
+  const start = text.addr, end = start + text.size;
+  if (end > (1n << 64n) || base + BigInt(words.length * 4) > end ||
+      elf.secs.some(s => s !== text && s.size && s.addr < end && s.addr + s.size > start)) return null;
+  if (!elfCallerImageMatches(words, base, file, text)) return null;
+  return { start, end, foff: text.offset };
+}
+
 // REG-CALLEE-DISPLAY-RANGES (wasm-first-migration): a CBZ beyond the
 // 64-word leaf probe left the X1 read on entry unverified. Supply one
 // 256-word chunk per target, then one batch requested by the native CFG
@@ -9798,17 +9819,21 @@ function snapshotElfProofWords(words) {
   }
 }
 
-function elfCallerImageMatches(words, baseAddr, fileBytes) {
+function elfCallerImageMatches(words, baseAddr, fileBytes, text = null) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length > MAX_DISPLAY_ELF_BYTES ||
       words.length === 0 || words.length > 4096 || baseAddr < 0n || (baseAddr & 3n) !== 0n) return false;
   const segs = parseElf64LoadSegments(fileBytes);
   if (!segs?.length) return false;
-  const end = baseAddr + BigInt(words.length * 4);
-  const matched = segs.filter(seg => seg.vaddr < end && baseAddr < seg.vaddr + seg.memsz);
+  // REG-SSA-MAPPED-LAYOUT: a second segment may alias only the callee.
+  // Check the entire borrowed section, even if the caller alone is unique.
+  const lo = text ? text.addr : baseAddr;
+  const end = text ? lo + text.size : baseAddr + BigInt(words.length * 4);
+  const matched = segs.filter(seg => seg.vaddr < end && lo < seg.vaddr + seg.memsz);
   const [seg] = matched;
-  if (matched.length !== 1 || (seg.flags & 7) !== 5 || baseAddr < seg.vaddr ||
+  if (matched.length !== 1 || (seg.flags & 7) !== 5 || lo < seg.vaddr ||
       end > seg.vaddr + seg.filesz || seg.filesz > seg.memsz ||
-      seg.offset + seg.filesz > BigInt(fileBytes.length)) return false;
+      seg.offset + seg.filesz > BigInt(fileBytes.length) ||
+      (text && text.offset !== seg.offset + lo - seg.vaddr)) return false;
   const start = Number(seg.offset + baseAddr - seg.vaddr);
   const view = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
   for (let index = 0; index < words.length; index++) {
@@ -10082,9 +10107,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       ? findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) : null;
     // Validate the linked caller after symbol and read callbacks, before
     // borrowing scratch for the caller and the additional callee chunks.
-    const displayText = autoWasm && globalDataDisplay === true && leafBodies.size
-      ? arm64DisplayText(fileBytes, sections, BigInt(baseAddr), words) : null;
-    if (displayText) {
+    const mapCallees = autoWasm && globalDataDisplay === true && leafBodies.size;
+    const displayText = mapCallees ? arm64DisplayText(fileBytes, sections, BigInt(baseAddr), words) : null;
+    const calleeText = displayText ?? (mapCallees ? arm64ElfDisplayText(fileBytes, BigInt(baseAddr), words) : null);
+    if (calleeText) {
       for (const op of ['hex_engine_callee_code_map', 'hex_engine_callee_code_clear']) {
         if (typeof ex[op] !== 'function') autoWasmRequired('decompile', op);
       }
@@ -10239,8 +10265,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
               new Uint8Array(ex.memory.buffer, bodyPtr, body.length).set(body);
               userCtxState.dirty = true;
               if (ex.hex_engine_user_ctx_infer_arm64_leaf(target, bodyPtr, body.length / 4) === HEX_OK) continue;
-              if (displayText && mappedBodies.length < 32 && target >= displayText.start &&
-                  target + BigInt(body.length) <= displayText.end) {
+              if (calleeText && mappedBodies.length < 32 && target >= calleeText.start &&
+                  target + BigInt(body.length) <= calleeText.end) {
                 mappedBodies.push(target);
               }
             }
@@ -10356,7 +10382,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       // REG-CALLEE-DISPLAY-MAP: bodyPtr is reused. Keep each borrowed
       // region live until decompile returns.
       if (mappedBodies.length) {
-        mapArm64DisplayCode(ex, fileBytes, displayText, mappedBodies, leafBodies, wordsPtr, count, BigInt(baseAddr));
+        mapArm64DisplayCode(ex, fileBytes, calleeText, mappedBodies, leafBodies, wordsPtr, count, BigInt(baseAddr));
       }
       // REG-MACHO-MIXED-CALL: local body prefixes and verified imports
       // belong to distinct targets. Keep both live through the native call.

@@ -72,6 +72,8 @@ struct SsaLayoutAnalysis {
   const SsaDataLayout* callees = nullptr;
   uint32_t callee_count = 0u;
   SsaDataLayout result{};
+  // Solved X0..X7 types for a single verified mapped leaf, if available.
+  const IrType* direct_gp_types = nullptr;
 };
 
 // ============================================================================
