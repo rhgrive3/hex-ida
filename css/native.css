@@ -441,8 +441,9 @@
   .ui-function-list .ui-function-list-row.ui-function-list-row { height: 100%; min-height: 0; padding: 0 10px; border: 0; border-radius: 7px; font: 400 13px var(--ui-mono); color: var(--nt-label); background: transparent; box-shadow: none; }
   .ui-function-list .ui-function-list-row.is-unnamed.is-unnamed { color: var(--nt-label-2); }
 
-  /* code: the title switches views, so the listing starts right below it */
-  .app.ui-code-route > :is(.toolbar, .addrbar) { position: absolute; top: 0; left: 0; width: 1px; height: 1px; min-height: 0; padding: 0; margin: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; visibility: hidden; }
+  /* code: the address bar's work is in the title menu and the line pane; the
+     アセンブリ/16進 row stands in css/screens/code.css (REG-PHONE-HEX-SWITCH) */
+  .app.ui-code-route > .addrbar { position: absolute; top: 0; left: 0; width: 1px; height: 1px; min-height: 0; padding: 0; margin: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; visibility: hidden; }
   .app > .colhead { grid-row: 5; } .app > .viewwrap { grid-row: 6; }
   .app > #instruction-detail:not([hidden]) { display: none; }
   .app > .statusbar { display: none; }

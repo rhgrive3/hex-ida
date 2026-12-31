@@ -111,6 +111,8 @@
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-virtual-row::after { inset-inline: 16px 0; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell]:not([data-cell="name"], [data-cell="address"]) { grid-row: 1 / span 2; }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell="name"] { line-height: 18px; }
+/* REG-PHONE-COUNT-CUT (tests/ui/phone-mode-switch.browser.mjs): the count of methods and fields was cut off at 393px. */
+@media (max-width: 743.98px) { .app .ui-screen[data-screen="explorer"][data-scope="classes"] .ui-index-row [data-cell="kind"].ui-list-row-subtitle { font-size: 12px; line-height: 16px; white-space: normal; } }
 .app .ui-screen[data-screen="explorer"][data-stacked] .ui-index-row [data-cell="address"] { grid-area: 2 / name; font-size: 11px; line-height: 14px; }
 /* REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): a function without a
    name is called after its address already. The guess takes the second line and

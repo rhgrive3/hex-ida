@@ -91,8 +91,9 @@
   /* One quiet line at the lower edge: how far, and what comes next. */
   .app .ui-screen[data-screen="investigate"] > .ui-screen-body > .ui-mission-card.ui-card.ui-card { position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; box-sizing: border-box; height: calc(45px + var(--nt-foot)); padding: 0 16px var(--nt-foot); background: var(--nt-bar); border-top: 1px solid var(--nt-line); }
   .app .ui-mission { display: flex; align-items: center; gap: 10px; height: 44px; }
-  .app .ui-mission > .ui-mission-analysis { min-width: 0; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .app .ui-mission > .ui-quickstart-heading { flex: none; font-weight: 400; }
+  @media (max-width: 359.98px) { .app .ui-mission { gap: 6px; } .app .ui-mission > * { letter-spacing: -.02em; } }
+  .app .ui-mission > .ui-mission-analysis { flex: none; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app .ui-mission > .ui-quickstart-heading { flex: 0 1 auto; min-width: 0; font-weight: 400; }
   .app .ui-mission > .ui-mission-steps { flex: none; display: block; border-radius: 0; background: none; }
   .app .ui-mission-step { display: none; }
   .app .ui-mission-step.is-next { display: flex; min-height: 44px; padding: 0; }
@@ -243,6 +244,9 @@
 .app :is(.rs-starters, .rs-uses) .ui-list-row-main > * { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app :is(.rs-starters, .rs-uses) .ui-list-row-title { font: 500 14px/1.5 var(--ui-mono); color: var(--nt-label); }
 .app :is(.rs-starters, .rs-uses) .ui-list-row-subtitle { font: 400 13px/1.5 var(--ui-sans); color: var(--nt-label-2); }
+/* REG-PHONE-COUNT-CUT (tests/ui/phone-mode-switch.browser.mjs): 「…」を使う、1 か所から
+   呼ばれる ended in 1 か所… at 393px. The count is the point of the line. */
+.app .rs-starters .ui-list-row-main > .ui-list-row-subtitle { white-space: normal; }
 .app .rs-starters .ui-list-row + .ui-list-row::after { content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 1px; background: var(--nt-hair); }
 
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {

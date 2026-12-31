@@ -241,9 +241,6 @@
   .product-ui-ready .ui-code-route .statusbar {
     display: none;
   }
-  .product-ui-ready .ui-code-route > .toolbar {
-    display: none !important;
-  }
   .product-ui-ready .ui-product-chrome {
     min-height: 34px;
     padding-block: 1px;
