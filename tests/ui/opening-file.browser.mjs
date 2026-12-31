@@ -138,6 +138,24 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
     assert.equal(await page.locator('.integrity-banner-body').getAttribute('open'), null);
   });
 
+  await check(`${name}: REG-CAVEAT-TOP: beside a screen the caveat stands above it and its details stay in the window`, async () => {
+    for (const route of ['/investigate', '/explorer/functions']) {
+      await page.evaluate((to) => window.__hexUi.router.navigate(to), route);
+      await page.locator('.app.ui-screen-route .ui-screen').first().waitFor();
+      await paint(page);
+      await page.locator('#integrity-banner summary').first().tap();
+      const place = await page.evaluate(() => {
+        const box = (s) => document.querySelector(s).getBoundingClientRect();
+        const line = box('#integrity-banner'), host = box('.ui-route-host'), more = box('.integrity-banner-detail');
+        return { line: [line.top, line.bottom], host: host.top, more: more.bottom, window: innerHeight };
+      });
+      await page.locator('#integrity-banner summary').first().press('Escape');
+      assert.ok(place.line[1] <= place.host + .5 && place.more <= place.window, `${route} ${JSON.stringify(place)}`);
+    }
+    await page.evaluate(() => window.__hexUi.router.navigate('/code'));
+    await paint(page);
+  });
+
   if (name !== 'phone') await check(`${name}: a short message leaves the last lines and the actions free`, async () => {
     const overlap = await page.evaluate(async () => {
       const { toast } = await import('/js/ui.js');
@@ -149,6 +167,21 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
       return { rows: hit(document.querySelector('#viewport').getBoundingClientRect()), actions: [...document.querySelectorAll('.nt-inspector .nt-ins-action')].filter((n) => hit(n.getBoundingClientRect())).length };
     });
     assert.deepEqual(overlap, { rows: false, actions: 0 });
+  });
+  if (name === 'phone') await check(`${name}: REG-HUD-LEAVES: the buttons above the analysis line settle, they do not jump`, async () => {
+    const feet = await page.evaluate(async () => {
+      const hud = document.querySelector('.auto-hud'), app = document.querySelector('.app'), was = hud.hidden;
+      const foot = () => parseFloat(getComputedStyle(app).paddingBottom);
+      hud.hidden = false;
+      const shown = foot();
+      hud.hidden = true;
+      const first = foot();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const last = foot();
+      hud.hidden = was;
+      return { shown, first, last };
+    });
+    assert.ok(feet.shown > 30 && feet.first > 30 && feet.last < 1, JSON.stringify(feet));
   });
   await check(`${name}: REG-ONE-TOAST: a new message takes the place of one that is still fading`, async () => {
     const texts = await page.evaluate(async () => {
