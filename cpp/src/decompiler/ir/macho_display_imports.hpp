@@ -725,7 +725,8 @@ class MachoDisplayImports {
   static bool allowed_weak_import(StringView name) {
     return name == "_swift_task_dealloc" ||
            name == "_swift_task_switch" ||
-           name == "_connectx";
+           name == "_connectx" ||
+           name == "__availability_version_check";
   }
 
   static Library provider(StringView name) {
@@ -737,7 +738,10 @@ class MachoDisplayImports {
     if (name == "_glDeleteFramebuffers" || name == "_glDeleteRenderbuffers") return OpenGLES;
     if (name == "_CVPixelBufferGetWidth" || name == "_CVPixelBufferGetHeight") return CoreVideo;
     if (name == "__Unwind_GetIP" || name == "_strerror_r" ||
-        name == "_CC_SHA1" || name == "_CC_SHA256") return System;
+        name == "_CC_SHA1" || name == "_CC_SHA256" ||
+        name == "_CCRandomGenerateBytes" || name == "__availability_version_check" ||
+        name == "_sched_yield" || name == "_reallocf" ||
+        name == "_strpbrk" || name == "_frexp") return System;
     if (name == "__ZNSt3__119__thread_local_dataEv") return Cxx;
     if (name == "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm") return Cxx;
     if (name == "__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi") return Cxx;
@@ -783,6 +787,7 @@ class MachoDisplayImports {
         name == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
         name == "_swift_isEscapingClosureAtFileLocation" ||
         name == "_swift_getAssociatedConformanceWitness" ||
+        name == "_swift_getTypeByMangledNameInContext" ||
         name == "_swift_unexpectedError" ||
         name == "_$ss6HasherV8_combineyys5UInt8VF" || name == "_$ss6HasherV8_combineyys6UInt64VF") return Swift;
     if (name == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||

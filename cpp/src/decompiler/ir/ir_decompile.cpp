@@ -2503,6 +2503,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const char* s = find_til_addr_sym(inp->til_syms, target, &len);
       if (s && is_known_noreturn_symbol(s, len)) return true;
     }
+    if (inp->callee_reads && inp->callee_reads_count > 0u) {
+      if (const auto* r = find_callee_reads(inp->callee_reads, inp->callee_reads_count, target)) {
+        if (r->proven_noreturn) return true;
+      }
+    }
     return false;
   };
   ssa_opts.is_noreturn_user = const_cast<IrV2Inputs*>(&in);

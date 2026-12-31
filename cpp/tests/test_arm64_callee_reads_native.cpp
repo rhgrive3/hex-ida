@@ -1729,6 +1729,88 @@ void test_wave14_soundness_and_fp_v0_passthrough() {
   }
 }
 
+
+static void test_wave15_noreturn_ssa_and_x8_callee_saved() {
+  // 1. Callee saves sret X8 in X19 across a BL to a helper that saves/restores X19.
+  {
+    const uint64_t kCallee = 0x100009400ULL;
+    const uint64_t kHelper = 0x100009480ULL;
+    auto bl_to = [](uint64_t pc, uint64_t dst) {
+      const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+      return 0x94000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+    };
+    // Callee: stp x19, x30, [sp, #-16]!; mov x19, x8; bl kHelper; str x0, [x19]; ldp x19, x30, [sp], #16; ret
+    const uint32_t callee_body[] = {
+        0xA9BF7BF3u,                            // stp x19, x30, [sp, #-16]!
+        0xAA0803F3u,                            // mov x19, x8
+        bl_to(kCallee + 0x08u, kHelper),        // bl kHelper
+        0xF9000260u,                            // str x0, [x19]
+        0xA8C17BF3u,                            // ldp x19, x30, [sp], #16
+        0xD65F03C0u,                            // ret
+    };
+    // Helper: saves/restores x19 (so x19 is in written, NOT clobbers), returns x0 + 1
+    const uint32_t helper_body[] = {
+        0xF81F0FF3u,                            // str x19, [sp, #-16]!
+        0xD2800033u,                            // mov x19, #1
+        0x8B130000u,                            // add x0, x0, x19
+        0xF84107F3u,                            // ldr x19, [sp], #16
+        0xD65F03C0u,                            // ret
+    };
+    const Arm64CodeRegion regions[] = {
+        {kCallee, callee_body, 6u},
+        {kHelper, helper_body, 5u},
+    };
+    const uint64_t query[1] = {kCallee};
+    Arm64CalleeReads reads[1]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    CHECK(analyze_arm64_callee_reads(arena, regions, 2u, query, 1u, reads, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(reads[0].proven_sret_x8);
+    CHECK(reads[0].proven_gp_argc == 1u);
+  }
+
+  // 2. Verified-noreturn callee followed by EH landing pad reading X0 in caller:
+  // ssa_opts.is_noreturn_target terminates the block at BL so X0 is not treated as returned.
+  {
+    const uint64_t kThrow = 0x100009600ULL;
+    const uint64_t kCaller = 0x100009700ULL;
+    auto bl_to = [](uint64_t pc, uint64_t dst) {
+      const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+      return 0x94000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+    };
+    // Throw helper: always traps (verified_noreturn, 0 args).
+    const uint32_t throw_body[] = {0xD4200020u};  // brk #1
+    // Caller: if (x0 == 0) { bl kThrow; /* adjacent block reads x0 */ mov x0, x0; ret; } return x0;
+    const uint32_t caller_body[] = {
+        0xA9BF7BFDu,                            // +00: stp x29, x30, [sp, #-16]!
+        0xB4000060u,                            // +04: cbz x0, +12 (+0x10)
+        0xA8C17BFDu,                            // +08: ldp x29, x30, [sp], #16
+        0xD65F03C0u,                            // +0c: ret
+        bl_to(kCaller + 0x10u, kThrow),         // +10: bl kThrow (verified_noreturn)
+        0x91000400u,                            // +14: add x0, x0, #1 (unreachable landing pad)
+        0xA8C17BFDu,                            // +18: ldp x29, x30, [sp], #16
+        0xD65F03C0u,                            // +1c: ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(throw_body)));
+    CHECK(p != nullptr);
+    std::memcpy(p, throw_body, sizeof(throw_body));
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kThrow), static_cast<uint32_t>(kThrow >> 32u), p, 1u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    const auto st = hex_engine_decompile_arm64(caller_body, 8u, kCaller, "f_nr", 4u, 0u);
+    CHECK(st == HEX_OK);
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    uctx.reset();
+    hex_engine_callee_code_clear();
+    CHECK(out.find("sub_100009600()") != std::string::npos);
+    CHECK(out.find("__builtin_unreachable()") != std::string::npos);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1754,6 +1836,7 @@ int main() {
   test_transitive_noreturn_bl_stops_fallthrough();
   test_wave13_chkstk_sret_noreturn_and_neg_off();
   test_wave14_soundness_and_fp_v0_passthrough();
+  test_wave15_noreturn_ssa_and_x8_callee_saved();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

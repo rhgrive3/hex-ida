@@ -1269,6 +1269,13 @@ bool resolve_known_library_call_proto(
         fixed("_malloc_size", RET_SIZE, PK_PTR),
         fixed("_dispatch_get_global_queue", RET_PTR, PK_LONG, PK_UINT64),
         fixed("_dispatch_queue_create", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_getTypeByMangledNameInContext", RET_PTR, PK_PTR, PK_SIZE, PK_PTR, PK_PTR),
+        fixed("__availability_version_check", RET_UINT, PK_UINT, PK_PTR),
+        fixed("_sched_yield", RET_INT),
+        fixed("_reallocf", RET_PTR, PK_PTR, PK_SIZE),
+        fixed("_strpbrk", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_frexp", RET_DOUBLE, PK_DOUBLE, PK_PTR),
+        fixed("_CCRandomGenerateBytes", RET_INT, PK_PTR, PK_SIZE),
     };
     const hex::StringView symbol(sym_name);
     for (const auto& entry : imports) {
@@ -1423,7 +1430,8 @@ bool resolve_known_library_call_proto(
        hex::StringView(sym_name) == "_CFNumberGetValue" ||
        hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5debugABvgZ" ||
        hex::StringView(sym_name) == "_$sSo13os_log_type_ta0A0E5errorABvgZ" ||
-       hex::StringView(sym_name) == "_swift_dynamicCast")) {
+       hex::StringView(sym_name) == "_swift_dynamicCast" ||
+       hex::StringView(sym_name) == "__availability_version_check")) {
     out->ret.bits = 8u;
     out->ret.bytes = 1u;
     const bool is_u8 = hex::StringView(sym_name) == "_CFNumberGetValue" ||

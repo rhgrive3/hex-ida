@@ -379,6 +379,9 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType ptr_size_args[] = {ptr, size};
   static constexpr CType ptr_cstr_args[] = {ptr, cstr};
   static constexpr CType ptr_ptr_args[] = {ptr, ptr};
+  static constexpr CType mangled_type_args[] = {cstr, size, cptr, cptr};
+  static constexpr CType avail_ver_args[] = {u32, cptr};
+  static constexpr CType frexp_args[] = {CType::f(64u), CType::ptr_to(i32)};
   if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
     name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
   // Forwarded-return validation sees the loader spelling. Expression
@@ -610,7 +613,12 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_strncmp", {i32, text, 3}}, {"_strncpy", {str, string_copy, 3}},
       {"_strchr", {str, open_lib, 2}}, {"___error", {CType::ptr_to(i32), nullptr, 0}},
       {"_malloc_size", {size, compare, 1}}, {"_memchr", {ptr, find_byte, 3}},
-      {"_realloc", {ptr, resize, 2}}, {"_munmap", {i32, resize, 2}},
+      {"_realloc", {ptr, resize, 2}}, {"_reallocf", {ptr, resize, 2}},
+      {"_munmap", {i32, resize, 2}}, {"_sched_yield", {i32, nullptr, 0}},
+      {"_strpbrk", {str, text, 2}}, {"_frexp", {CType::f(64u), frexp_args, 2}},
+      {"_CCRandomGenerateBytes", {i32, resize, 2}},
+      {"__availability_version_check", {CType::bool_t(), avail_ver_args, 2}},
+      {"_swift_getTypeByMangledNameInContext", {cptr, mangled_type_args, 4}},
       {"_time", {i64, &time_ptr, 1}}, {"_read", {i64, read_args, 3}},
       {"_close", {i32, &i32, 1}}, {"_rand", {i32, nullptr, 0}},
       {"_dispatch_get_global_queue", {ptr, queue_priority, 2}},

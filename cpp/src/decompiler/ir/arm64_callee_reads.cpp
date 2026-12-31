@@ -1136,7 +1136,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
           }
         }
         bw.apply_callee(s, c.nodes[n]);
-        s.x8_regs &= ~static_cast<uint32_t>((0x4007FFFFULL | c.nodes[n].clobbers | c.nodes[n].written) & 0x7FFFFFFFULL);
+        s.x8_regs &= ~static_cast<uint32_t>((0x4007FFFFULL | c.nodes[n].clobbers | (c.nodes[n].written & ~kCalleeSaved)) & 0x7FFFFFFFULL);
         if (c.nodes[n].sp_exit == kNoExit) {
           if (c.nodes[n].verified_noreturn) {
             bw.leaders[l].returns = true;
