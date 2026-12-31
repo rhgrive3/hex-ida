@@ -107,6 +107,25 @@ async function ordinaryUiBoundary(browser, origin) {
       const fresh = new AbortController();
       const ownNav = shell.querySelector('#places2');
       const source = installSourceList({ ...common, chrome: shell.querySelector('#chrome2'), nav: ownNav, signal: fresh.signal });
+      // REG-SOURCE-LIST-POINTER-LIFETIME (#10283): an expired pointer
+      // must report the failing control without starting a resize or a drag.
+      const { getFallbackCount } = await import('/js/core/wasm-telemetry.js');
+      const failedCapture = (node, control) => {
+        const reason = 'ui:' + control + ':set-pointer-capture-failed';
+        const before = getFallbackCount(reason);
+        node.setPointerCapture = () => { throw new DOMException('expired', 'NotFoundError'); };
+        node.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 23 }));
+        node.dispatchEvent(new PointerEvent('pointermove', { pointerId: 23, clientY: 55 }));
+        return getFallbackCount(reason) - before;
+      };
+      results.resizeFailure = failedCapture(source.side.querySelector('.nt-source-edge'), 'source-list');
+      results.resizing = root.classList.contains('nt-side-resizing');
+      const { openSourceListEditor } = await import('/js/ui/source-list-editor.js');
+      const { readSourceList } = await import('/js/ui/source-list-layout.js');
+      const editor = openSourceListEditor({ read: () => readSourceList(localStorage), change() {}, reset() {} });
+      results.dragFailure = failedCapture(editor.root.querySelector('.nt-edit-handle'), 'source-list-editor');
+      results.dragging = !!editor.root.querySelector('.is-moving');
+      editor.close();
       ownNav.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', pointerId: 18, isPrimary: true }));
       fresh.abort();
       source.destroy();
@@ -124,7 +143,10 @@ async function ordinaryUiBoundary(browser, origin) {
       results.members = [...document.querySelectorAll('.ui-folder-member-name')].map(row => row.textContent);
       return results;
     });
-    assert.deepEqual(actual, { list: ['valid B', 'valid A'], menuAfterDestroy: false, members: ['valid A', 'valid B'] });
+    assert.deepEqual(actual, {
+      list: ['valid B', 'valid A'], menuAfterDestroy: false, members: ['valid A', 'valid B'],
+      resizeFailure: 1, resizing: false, dragFailure: 1, dragging: false,
+    });
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 }

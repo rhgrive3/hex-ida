@@ -302,7 +302,11 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   edge.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || !wide.matches || stopResize || !side.offsetWidth) return;
     // REG-SOURCE-LIST-POINTER-LIFETIME (#10280): synthetic/lost pointers cannot own a resize.
-    try { edge.setPointerCapture(event.pointerId); } catch { return; }
+    try { edge.setPointerCapture(event.pointerId); }
+    catch {
+      recordFallback('ui:source-list:set-pointer-capture-failed', { isWasmTrap: false });
+      return;
+    }
     event.preventDefault();
     const start = side.offsetWidth - event.clientX;
     let frame = 0;

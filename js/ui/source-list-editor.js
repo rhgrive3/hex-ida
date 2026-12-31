@@ -97,7 +97,11 @@ export function openSourceListEditor({ read, change, reset }) {
         // and synthetic/expired pointer IDs cannot be captured.
         const height = own?.offsetHeight || 0;
         if (!height) return;
-        try { handle.setPointerCapture(event.pointerId); } catch { return; }
+        try { handle.setPointerCapture(event.pointerId); }
+        catch {
+          recordFallback('ui:source-list-editor:set-pointer-capture-failed', { isWasmTrap: false });
+          return;
+        }
         let to = from;
         const onMove = (next) => {
           if (next.pointerId !== event.pointerId) return;

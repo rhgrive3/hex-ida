@@ -697,13 +697,17 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
       const view = await open('function', { address:'4096', tab:'overview' });
       const confidence = view.root.querySelector('.ui-role-reasons')?.querySelector('span');
       assert.ok(confidence, view.root.textContent);
-      // PR #10283: the note always controls the confidence popover. Only a
-      // supplied classification record adds a paragraph that can describe it.
+      // PR #10283: UNKNOWN still describes the evidence and score, including
+      // when no base classification paragraph exists (no MutationObserver here).
       const note = view.root.querySelectorAll('.ui-note').find(node => node.querySelector('.ui-role-reasons'));
       const button = note.querySelector('.ui-note-button');
       const popover = note.querySelector('.ui-note-popover');
       assert.equal(button.getAttribute('aria-controls'), popover.id);
-      assert.equal(button.getAttribute('aria-describedby'), record ? popover.querySelector('p').id : null);
+      const reasons = popover.querySelector('.ui-role-reasons');
+      assert.ok(reasons.id);
+      assert.equal(reasons.querySelector('span'), confidence);
+      const descriptions = record ? [reasons, popover.querySelector('p')] : [reasons];
+      assert.equal(button.getAttribute('aria-describedby'), descriptions.map(node => node.id).join(' '));
       assert.equal(confidence.dataset.certainty, measured ? 'confirmed' : 'unknown');
       assert.ok(confidence.textContent.endsWith(measured ? record.confidence * 100 + '%' : unknown));
       view.dispose();

@@ -397,25 +397,31 @@ export function noteButton(words, { label = isJa() ? '補足' : 'About this', wa
   button.setAttribute('aria-expanded', 'false');
   const note = h('div', 'ui-note-popover');
   note.id = `ui-note-${++noteCount}`;
-  const paragraphs = [words].flat().filter(Boolean).map((text, index) => {
-    const paragraph = h('p', null, text);
-    paragraph.id = `${note.id}-text-${index}`;
-    return paragraph;
-  });
-  note.append(...paragraphs);
+  note.append(...[words].flat().filter(Boolean).map(text => h('p', null, text)));
   button.setAttribute('aria-controls', note.id);
+  // #10283: UNKNOWN prepends its evidence and score even when a base paragraph
+  // exists. Keep IDs stable when a region gains a control and drops out of the
+  // description (design-refresh.browser.mjs, issue-bainary-L5-evidence-tab.test.mjs).
+  let nextTextId = 0;
+  const controls = 'button, input, select, textarea, a[href], area[href], summary, [role], [tabindex], [contenteditable], [controls], iframe';
   const describe = () => {
-    // Some callers populate the otherwise-empty disclosure afterwards.
-    // Describe text, not the controls or other interactive regions.
     const text = [...note.children].filter(child =>
-      ['P', 'UL', 'OL'].includes(child.tagName) && !child.querySelector('button, input, select, textarea, a[href], [role="button"], [tabindex]'));
-    text.forEach((child, index) => { child.id = `${note.id}-text-${index}`; });
+      (['P', 'UL', 'OL'].includes(child.tagName) ||
+        (child.tagName === 'DIV' && child.classList?.contains('ui-role-reasons'))) &&
+      !child.matches?.(controls) && !child.querySelector(controls));
+    for (const child of text) if (!child.id) child.id = `${note.id}-text-${nextTextId++}`;
     if (text.length) button.setAttribute('aria-describedby', text.map(p => p.id).join(' '));
-    else button.removeAttribute('aria-describedby');
+    else button.removeAttribute?.('aria-describedby');
   };
   describe();
-  if (!paragraphs.length && typeof MutationObserver === 'function') {
-    new MutationObserver(describe).observe(note, { childList: true });
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(describe).observe(note, {
+      childList: true, subtree: true,
+      attributeFilter: ['class', 'href', 'role', 'tabindex', 'contenteditable', 'controls'],
+    });
+  } else {
+    // Callers finish assembling the disclosure immediately after noteButton returns.
+    queueMicrotask(describe);
   }
   const layer = typeof note.showPopover === 'function';
   if (layer) note.setAttribute('popover', 'auto'); else note.hidden = true;

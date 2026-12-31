@@ -116,6 +116,41 @@ if (!pw) {
           return value;
         });
         assert.equal(dynamicDescription, 'Late explanation');
+        // #10283: UNKNOWN prepends the reasons after note creation. A later
+        // interactive region must never become part of the description.
+        const roleDescriptions = await fixture.evaluate(async () => {
+          const { noteButton } = await import('/js/ui/primitives.js');
+          const wrap = noteButton('Base classification');
+          const button = wrap.querySelector('button'), pop = wrap.querySelector('.ui-note-popover');
+          const reasons = document.createElement('div');
+          reasons.className = 'ui-role-reasons';
+          reasons.textContent = 'Signature hint. ';
+          const score = document.createElement('span');
+          score.textContent = 'Confidence 0%';
+          reasons.append(score);
+          document.body.append(wrap);
+          const read = () => button.getAttribute('aria-describedby').split(' ').map(id => document.getElementById(id)?.textContent);
+          pop.prepend(reasons);
+          await Promise.resolve();
+          const withScore = read();
+          const action = document.createElement('button');
+          action.textContent = 'Apply';
+          reasons.append(action);
+          await Promise.resolve();
+          const withAction = read();
+          action.remove();
+          await Promise.resolve();
+          reasons.setAttribute('role', 'button');
+          await Promise.resolve();
+          const asButton = read();
+          wrap.remove();
+          return { withScore, withAction, asButton };
+        });
+        assert.deepEqual(roleDescriptions, {
+          withScore: ['Signature hint. Confidence 0%', 'Base classification'],
+          withAction: ['Base classification'],
+          asButton: ['Base classification'],
+        });
         await cdp.send('Accessibility.enable');
         const ax = await cdp.send('Accessibility.getFullAXTree');
         assert.equal(ax.nodes.find(x => x.name?.value === 'About this setting')?.description?.value, 'An explanatory note. Second explanation.');
