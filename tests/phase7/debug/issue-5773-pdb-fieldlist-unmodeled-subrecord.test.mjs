@@ -471,7 +471,12 @@ test('REG-PDB-CLASS-CHILDREN: a child backs a class only with the record it name
     const parsed = read(count, ...children);
     assert.equal(parsed.complete, true, label);
     assert.deepEqual(layouts(parsed).map((l) => l.name), ['C'], label);
-    for (const wrong of [count - 1, count + 1]) assert.deepEqual(layouts(read(wrong, ...children)), [], `${label} declared ${wrong}`);
+    for (const wrong of [count - 1, count + 1]) {
+      const refused = read(wrong, ...children);
+      assert.deepEqual(layouts(refused), [], `${label} declared ${wrong}`);
+      assert.equal(refused.complete, false, `${label} declared ${wrong}`);
+      assert.deepEqual([...refused.fieldListIssues], [['count-mismatch', 1]]);
+    }
   }
   for (const [label, count, child, kept = 1] of [
     ['base that is a pointer', 2, base(P)], ['base that is missing', 2, base(NONE)], ['base that is an int', 2, base(0x74)],
@@ -500,6 +505,65 @@ test('REG-PDB-CLASS-CHILDREN: a child backs a class only with the record it name
     assert.equal(parsed.complete, whole);
     assert.equal(layouts(parsed).length, whole ? 1 : 0);
   }
+});
+
+test('REG-PDB-CLASS-CHILDREN: overloads need the type of every method', () => {
+  const read = (...types) => parseTpiStream(stream(memberFunction, [...u16(0x1206), ...types.flatMap((type) => [3, 0, 0, 0, ...u32(type)])],
+    list(overloads('m', types.length, 0x1001), member('a', 0)), struct('C', types.length + 1, 0x1002)));
+  assert.equal(read(0x1000, 0x1000).complete, true);
+  for (const types of [[0x7777, 0x8888], [0x1000, 0x7777], [0x1001], [0x74]]) {
+    const parsed = read(...types);
+    assert.equal(parsed.complete, false);
+    assert.deepEqual(layouts(parsed), []);
+    assert.deepEqual([...parsed.fieldListIssues], [['unbacked-reference', 1]]);
+  }
+});
+
+test('REG-PDB-CLASS-CHILDREN: classes with many methods leave the other types where they were', () => {
+  // clang 18: 26 classes with 8000 methods each hid `struct Small` and `Wide`.
+  const methods = overloads('m', 3, 0x1001);
+  const records = [memberFunction, [...u16(0x1206), ...[0, 1, 2].flatMap(() => [3, 0, 0, 0, ...u32(0x1000)])],
+    list(methods, member('v', 0)), struct('Heavy', 4, 0x1002), struct('Heavier', 7, 0x1005),
+    list(methods, methods, member('v', 0)),
+    list(member('b', 4), member('c', 8)), list(member('a', 0), link(0x1006)), struct('Wide', 3, 0x1007),
+    list(member('y', 4)), list(methods, member('x', 0), link(0x1009)), struct('Split', 5, 0x100a),
+    list(member('t', 0)), struct('Tiny', 1, 0x100c)];
+  const names = (maxRecords) => {
+    const result = { parsed: { tpi: parseTpiStream(stream(...records)), maxRecords } };
+    const published = new PdbDebugInfoProvider().aggregates(result);
+    assert.ok(published.every((layout) => layout.members.every((m) => m.type.name === 'int')));
+    return published.map((layout) => layout.name);
+  };
+  // `Wide` costs 3 members and 2 records, `Split` 2 and 2: no method is copied.
+  assert.deepEqual(names(9), ['Heavy', 'Heavier', 'Wide', 'Split', 'Tiny']);
+  assert.deepEqual(names(8), ['Heavy', 'Heavier', 'Wide', 'Tiny']);
+  // One that does not fit leaves the room to the next.
+  assert.deepEqual(names(4), ['Heavy', 'Heavier', 'Split', 'Tiny']);
+});
+
+test('REG-PDB-CLASS-CHILDREN: the bases of a split class count as copies in either record', () => {
+  const parsed = parseTpiStream(stream(struct('B', 0, 0, 4), pointerTo(0x1000), list(base(0x1000, 4), vbase(0x1000, 0x1001), member('b', 8)),
+    list(base(0x1000), vbase(0x1000, 0x1001), member('a', 12), link(0x1002)), struct('Derived', 6, 0x1003)));
+  // 6 children and 2 records.
+  const published = (maxRecords) => new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed, maxRecords } });
+  assert.deepEqual(published(8).map((l) => [l.name, l.bases.map((b) => b.offset), l.virtualBases.length]), [['Derived', [0, 4], 2]]);
+  assert.deepEqual(published(7), []);
+});
+
+test('REG-PDB-CLASS-CHILDREN: the type budget goes to members, then statics, then split lists, then classes', () => {
+  const parsed = parseTpiStream(stream(struct('B', 0, 0, 4),
+    list(base(0x1000), member('d', 4)), struct('Class', 2, 0x1001), list(member('s2', 4)), list(member('s1', 0), link(0x1003)), struct('Split', 2, 0x1004),
+    list(statics('n'), member('c', 0)), struct('Counted', 2, 0x1006), list(member('p', 0)), struct('Plain', 1, 0x1008)));
+  const known = (maxTypeWork) => new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed, maxTypeWork } })
+    .filter(({ members }) => members.every((m) => m.type.name === 'int')).map(({ name }) => name).sort();
+  assert.deepEqual([1, 3, 5, 6].map(known), [['Plain'], ['Counted', 'Plain'], ['Counted', 'Plain', 'Split'], ['Class', 'Counted', 'Plain', 'Split']]);
+});
+
+test('REG-PDB-ENUM-BOOL: an enum over bool has the width of bool', () => {
+  const values = list(enumerate('No', 0), enumerate('Yes', 1));
+  const over = (type) => parseTpiStream(stream(values, padded([...u16(0x1507), ...u16(2), 0, 0, ...u32(type), ...u32(0x1000), ...text('E')])));
+  assert.deepEqual(describeTypeIndex(0x1001, over(0x30).types), { name: 'enum E', widthBits: 8, class: 'integer', complete: true });
+  assert.equal(describeTypeIndex(0x1001, over(0x40).types).complete, false);
 });
 
 test('REG-PDB-CLASS-CHILDREN: classes do not take the type budget of plain structures', () => {

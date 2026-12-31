@@ -574,7 +574,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   let fieldListsComplete = true;
   let enumFieldListsComplete = true;
   const continuations = new Map();
-  const references = [];
+  const unsettled = [];
 
   while (offset + 4 <= typeDataEnd && index - firstIndex < expectedCount) {
     const length = view.getUint16(offset, true);
@@ -683,12 +683,21 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       if (fieldList.malformedLink) countFieldListIssue(fieldListIssues, 'malformed');
       const linked = fieldList.next != null;
       if (linked) continuations.set(index, { target: fieldList.next, complete: fieldList.complete });
-      const { members, statics, enumerators, bases, virtualBases, vtablePointer, declared } = fieldList;
+      const { members, statics, enumerators, bases, virtualBases, vtablePointer, declared, references } = fieldList;
       types.set(index, {
         leaf, kind: 'field-list', members, statics, enumerators, bases, virtualBases, vtablePointer, declared,
+        direct: members.length + statics.length, inherited: bases.length + virtualBases.length,
         complete: fieldList.complete && !linked,
       });
-      for (const reference of fieldList.references) references.push({ list: index, reference });
+      // Compilers write a record before the ones that name it, so only what
+      // points forward has to wait. Keeping every reference of a 128 MB stream
+      // of LF_VFUNCTAB took 1.9 GB.
+      const later = references.filter((reference) => !referenceIsBacked(types, reference));
+      if (later.length) {
+        const last = firstIndex + expectedCount;
+        const hopeless = later.some((reference) => !(referenceTarget(reference) > index && referenceTarget(reference) < last));
+        unsettled.push({ list: index, references: hopeless ? null : later });
+      }
     } else if (leaf === LF_ARGLIST) {
       // Historical fixtures contain a leaf-only LF_ARGLIST. Preserve the
       // record boundary/stream walk, but never let that shape prove an exact
@@ -709,7 +718,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       types.set(index, { leaf, kind: 'arg-list', arguments: arguments_, complete: true });
     } else {
       unmodelled.add(leaf);
-      types.set(index, { leaf, kind: 'unmodelled', ...(leaf === LF_METHODLIST && { methods: countMethodList(view, body, end) }) });
+      types.set(index, { leaf, kind: 'unmodelled', ...(leaf === LF_METHODLIST && { methods: countMethodList(types, view, body, end) }) });
     }
     offset = end;
     index += 1;
@@ -717,8 +726,9 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   // REG-PDB-CLASS-CHILDREN: a base or method backs a whole class only when the
   // record it names is there and of that kind. PDB-CLASS (metadata-engine-bindings)
   // names `short` as a base and a method type the stream does not have.
-  for (const { list, reference } of references) {
-    if (referenceIsBacked(types, reference)) continue;
+  for (const { list, references } of unsettled) {
+    if (signal?.aborted) { fieldListsComplete = false; break; }
+    if (references?.every((reference) => referenceIsBacked(types, reference))) continue;
     const link = continuations.get(list);
     if (link) link.complete = false;
     types.get(list).complete = false;
@@ -748,12 +758,14 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     }
   }
 
-  // REG-PDB-LF-INDEX: a split type with another count is not published, so its
-  // stream is not whole either.
+  // REG-PDB-LF-INDEX: a type with another count is not published, so its stream
+  // is not whole either. `struct D : A { int b; }` declaring 3 is such a type.
+  // Lists of nothing but LF_MEMBER keep the older rule: only the type is refused.
   for (const record of types.values()) {
     if (record.kind !== 'aggregate' || record.forwardReference) continue;
     const fields = types.get(record.fieldList);
-    if (fields?.continuation && fields.complete && !completeAggregateFields(record, fields)) {
+    if (fields?.complete && (fields.continuation || fields.declared !== fields.members?.length)
+      && !completeAggregateFields(record, fields)) {
       countFieldListIssue(fieldListIssues, 'count-mismatch');
       fieldListsComplete = false;
     }
@@ -963,7 +975,7 @@ function parseClassChild(view, bytes, leaf, offset, end) {
       return at && {
         next: at.next, valid: exact(at), count: 1,
         base: { typeIndex, offset: at.value },
-        references: [{ expect: 'aggregate', typeIndex }],
+        references: [reference(EXPECT_AGGREGATE, typeIndex)],
       };
     }
     case LF_VBCLASS: case LF_IVBCLASS: {
@@ -973,19 +985,19 @@ function parseClassChild(view, bytes, leaf, offset, end) {
         next: tableIndex.next, valid: exact(pointerOffset) && exact(tableIndex), count: 1,
         virtualBase: { typeIndex, pointerOffset: pointerOffset.value, tableIndex: tableIndex.value, indirect: leaf === LF_IVBCLASS },
         references: [
-          { expect: 'aggregate', typeIndex },
-          { expect: 'pointer', typeIndex: view.getUint32(offset + 8, true) },
+          reference(EXPECT_AGGREGATE, typeIndex),
+          reference(EXPECT_POINTER, view.getUint32(offset + 8, true)),
         ],
       };
     }
     case LF_VFUNCTAB:
-      return { next: offset + 8, valid: second === 0, count: 1, vtablePointer: true, references: [{ expect: 'pointer', typeIndex }] };
+      return { next: offset + 8, valid: second === 0, count: 1, vtablePointer: true, references: [reference(EXPECT_POINTER, typeIndex)] };
     case LF_NESTTYPE: case LF_NESTTYPEEX:
-      return named(offset + 8, leaf === LF_NESTTYPEEX || second === 0, () => ({ references: [{ expect: 'any', typeIndex }] }));
+      return named(offset + 8, leaf === LF_NESTTYPEEX || second === 0, () => ({ references: [reference(EXPECT_ANY, typeIndex)] }));
     case LF_METHOD: // one name, `second` overloads
-      return named(offset + 8, second > 0, () => ({ count: second, references: [{ expect: 'method-list', typeIndex, count: second }] }));
+      return named(offset + 8, second > 0, () => ({ count: second, references: [reference(second, typeIndex)] }));
     case LF_ONEMETHOD:
-      return named(offset + (introducesVirtual(second) ? 12 : 8), true, () => ({ references: [{ expect: 'method', typeIndex }] }));
+      return named(offset + (introducesVirtual(second) ? 12 : 8), true, () => ({ references: [reference(EXPECT_METHOD, typeIndex)] }));
     default:
       return null;
   }
@@ -1003,25 +1015,39 @@ function fillerIsWhole(bytes, next, start, end) {
   return true;
 }
 
-/** Entries of an LF_METHODLIST: { u16 attributes, u16 zero, u32 type, [u32] }. */
-function countMethodList(view, body, end) {
+/**
+ * Entries of an LF_METHODLIST: { u16 attributes, u16 zero, u32 type, [u32] }.
+ * Null when one of them names no LF_MFUNCTION before the list.
+ */
+function countMethodList(types, view, body, end) {
   let count = 0;
   let offset = body;
-  while (offset + 8 <= end && view.getUint16(offset + 2, true) === 0) {
+  while (offset + 8 <= end && view.getUint16(offset + 2, true) === 0
+    && types.get(view.getUint32(offset + 4, true))?.leaf === LF_MFUNCTION) {
     offset += introducesVirtual(view.getUint16(offset, true)) ? 12 : 8;
     count += 1;
   }
   return offset === end ? count : null;
 }
 
-function referenceIsBacked(types, { expect, typeIndex, count }) {
+/** What a child names, in one number: an overload count (1..65535) or a kind. */
+const EXPECT_ANY = 0x10000;
+const EXPECT_AGGREGATE = 0x10001;
+const EXPECT_POINTER = 0x10002;
+const EXPECT_METHOD = 0x10003;
+const reference = (expect, typeIndex) => typeIndex * 0x20000 + expect;
+const referenceTarget = (value) => Math.floor(value / 0x20000);
+
+function referenceIsBacked(types, value) {
+  const typeIndex = referenceTarget(value);
+  const expect = value % 0x20000;
   const record = types.get(typeIndex);
   switch (expect) {
-    case 'aggregate': return record?.kind === 'aggregate';
-    case 'pointer': return record?.kind === 'pointer' || (typeIndex >= 0x0400 && typeIndex < 0x0800);
-    case 'method': return record?.leaf === LF_MFUNCTION;
-    case 'method-list': return record?.methods === count;
-    default: return record != null || (typeIndex > 0 && typeIndex < 0x1000);
+    case EXPECT_AGGREGATE: return record?.kind === 'aggregate';
+    case EXPECT_POINTER: return record?.kind === 'pointer' || (typeIndex >= 0x0400 && typeIndex < 0x0800);
+    case EXPECT_METHOD: return record?.leaf === LF_MFUNCTION;
+    case EXPECT_ANY: return record != null || (typeIndex > 0 && typeIndex < 0x1000);
+    default: return record?.methods === expect;
   }
 }
 
@@ -1068,6 +1094,8 @@ function linkFieldLists(types, continuations, issues, signal) {
           fieldList: target,
           records: 1 + (rest.continuation?.records ?? 0),
           declared: fieldListCount(rest, 'declared'),
+          direct: fieldListCount(rest, 'direct'),
+          inherited: fieldListCount(rest, 'inherited'),
           enumerators: fieldListCount(rest, 'enumerators'),
         };
         record.complete = complete && rest.complete;
@@ -1078,7 +1106,7 @@ function linkFieldLists(types, continuations, issues, signal) {
   return allComplete;
 }
 
-/** Declared elements or enumerators of a list, with those behind its LF_INDEX. */
+/** Children of a list, with those behind its LF_INDEX. */
 function fieldListCount(fields, key) {
   const own = key === 'enumerators' ? fields.enumerators.length : fields[key];
   return own + (fields.continuation?.[key] ?? 0);
@@ -1379,7 +1407,8 @@ function renderTypeIndex(index, types, depth, context) {
       // CodeView enumerations have an integral underlying machine type. Do not
       // launder a malformed/unknown target into authoritative enum width/class.
       const integralUnderlying = underlying.complete === true
-        && underlying.class === 'integer'
+        // REG-PDB-ENUM-BOOL: `enum class E : bool` has one byte.
+        && (underlying.class === 'integer' || underlying.class === 'boolean')
         && Number.isSafeInteger(underlying.widthBits)
         && underlying.widthBits > 0;
       const sourceName = record.name ? record.name : '<anonymous>';
@@ -1867,23 +1896,29 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
         hasVtablePointer: segments.some((segment) => segment.vtablePointer),
       };
     };
-    // REG-PDB-LF-INDEX: structures with nothing but members of one record come
-    // first, or one `Wide` of 4096 ints takes the type budget and `Small` after it
-    // gets three `unknown` types. Copies are limited too: 2000 types can share one
-    // chain of 20000 records.
-    const plain = ({ fields }) => !fields.continuation && fields.declared === fields.members.length;
-    for (const entry of whole) if (plain(entry)) entry.layout = describe(entry);
-    let copies = parsed.maxRecords ?? DEBUG_DEFAULT_BUDGET.maxRecords;
+    // REG-PDB-LF-INDEX: the kinds that could be read earlier come first, or one
+    // `Wide` of 4096 ints takes the type budget and `Small` after it gets three
+    // `unknown` types; so did 4200 small classes before `struct Late`. The copies
+    // of split types are limited too: 2000 types can share one chain of 20000
+    // records. One that does not fit costs only itself.
+    const passes = [[], [], [], []];
     for (const entry of whole) {
-      if (entry.layout) continue;
-      const rest = entry.fields.continuation;
-      if (rest) copies -= fieldListCount(entry.fields, 'declared') + 1 + rest.records;
-      if (copies < 0) {
-        renderContext.exhaust(SPLIT_FIELD_LIST_REASON);
-        break;
+      const { fields } = entry;
+      const direct = fieldListCount(fields, 'declared') === fieldListCount(fields, 'direct');
+      passes[!direct ? 3 : fields.continuation ? 2 : fields.statics.length ? 1 : 0].push(entry);
+    }
+    let copies = parsed.maxRecords ?? DEBUG_DEFAULT_BUDGET.maxRecords;
+    let skipped = false;
+    for (const entry of passes.flat()) {
+      const { fields } = entry;
+      if (fields.continuation) {
+        const cost = fieldListCount(fields, 'direct') + fieldListCount(fields, 'inherited') + 1 + fields.continuation.records;
+        if (cost > copies) { skipped = true; continue; }
+        copies -= cost;
       }
       entry.layout = describe(entry);
     }
+    if (skipped) renderContext.exhaust(SPLIT_FIELD_LIST_REASON);
     const out = whole.filter((entry) => entry.layout).map((entry) => entry.layout);
     return attachTypeRenderOutcome(out, result, renderContext);
   }
