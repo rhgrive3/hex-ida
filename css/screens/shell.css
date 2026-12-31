@@ -100,6 +100,7 @@
   }
   .app:is(.nt-side-open, .nt-side-closing) > .nt-source { display: flex; animation: nt-side-in .22s cubic-bezier(.2, .8, .2, 1); }
   .app.nt-side-closing > .nt-source { animation: nt-side-out .22s cubic-bezier(.4, 0, .6, 1) forwards; pointer-events: none; }
+  .nt-side-scrim, .app > .nt-source, .nt-source :is(.ui-virtual-list, .nt-source-row, button) { touch-action: pan-y; } /* sideways is ours: it closes the drawer */
   .nt-side-scrim { position: fixed; inset: 0; z-index: var(--ui-z-drawer-scrim); background: rgb(0 0 0 / .28); animation: nt-side-fade .22s; }
   .app.nt-side-closing > .nt-side-scrim { animation: nt-side-fade .22s reverse forwards; pointer-events: none; }
   .nt-source > .titlebar { display: flex; height: 60px; min-height: 0; padding: 8px 8px 0 18px; gap: 8px; border: 0; background: transparent; }

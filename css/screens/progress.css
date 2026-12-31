@@ -300,7 +300,6 @@ html:not(.is-landing) .loading[hidden] {
   .loading, html:not(.is-landing) .loading[hidden], .loading .loading-track, .loading .loading-track > i,
   .product-ui-ready .auto-hud .auto-hud-bar > i, .product-ui-ready .auto-hud .auto-hud-panel, .product-ui-ready .auto-hud[data-open="true"] .auto-hud-panel { transition: none; }
   .toast { animation: none; }
-  .product-ui-ready:not(.ui-keyboard-open, :has(.auto-hud:not([hidden]))) .app { transition: none; }
 }
 
 /* A finger needs 44px at the foot of the source list too. */

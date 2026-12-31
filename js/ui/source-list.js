@@ -339,6 +339,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     drawerTimer = 0;
     if (drawerOpen || !shell.classList.contains('nt-side-closing')) return;
     shell.classList.remove('nt-side-closing');
+    side.style.translate = '';
     scrim.hidden = true;
     document.dispatchEvent(new CustomEvent('hex:source-list')); // the functions leave after it has gone
   };
@@ -350,6 +351,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
     sideButton.setAttribute('aria-expanded', String(open));
     if (open) {
       clearTimeout(drawerTimer);
+      side.style.translate = '';
       scrim.hidden = false;
       document.dispatchEvent(new CustomEvent('hex:source-list')); // the function list joins
       syncBookmarks();
@@ -365,6 +367,34 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   sideButton.addEventListener('click', () => setDrawer(true), { signal });
   scrim.addEventListener('click', () => setDrawer(false), { signal });
+  // Pushed to the left it goes with the finger (REG-DRAWER-SWIPE). There is no
+  // swipe from the edge to open it: that one is the browser's own way back.
+  /** @type {{ id: number, x: number, y: number, at: number, by: number, held: boolean } | null} */
+  let push = null;
+  const letGo = (/** @type {PointerEvent} */ event) => {
+    if (!push || event.pointerId !== push.id) return;
+    const { by, held, at } = push;
+    push = null;
+    if (!held || !drawerOpen) return;
+    const quick = by < -30 && -by / Math.max(1, event.timeStamp - at) > .4; // px per ms
+    if (event.type === 'pointerup' && (quick || -by > side.offsetWidth / 3)) { setDrawer(false); return; }
+    side.style.translate = '';
+    if (!reduced?.matches) side.animate([{ translate: `${by}px` }, { translate: '0px' }], { duration: 180, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+  };
+  for (const node of [side, scrim]) {
+    node.addEventListener('pointerdown', (event) => {
+      if (drawerOpen && event.isPrimary && event.pointerType !== 'mouse') push = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, by: 0, held: false };
+    }, { signal });
+    node.addEventListener('pointermove', (event) => {
+      if (!push || event.pointerId !== push.id || !drawerOpen) return;
+      const by = event.clientX - push.x;
+      if (!push.held && (by > -10 || Math.abs(event.clientY - push.y) > -by)) return;
+      push.held = true;
+      push.by = Math.min(0, by);
+      side.style.translate = `${push.by}px`;
+    }, { signal });
+    for (const type of ['pointerup', 'pointercancel']) node.addEventListener(type, /** @type {EventListener} */ (letGo), { signal });
+  }
   side.addEventListener('click', (event) => {
     // Choosing something in the list closes it; its own controls do not.
     if (drawerOpen && /** @type {Element | null} */ (event.target)?.closest?.('.ui-nav-item, .ai-launcher, .ui-function-list-row, .nt-source-row, .titlebar button')) setDrawer(false, { focus: false });

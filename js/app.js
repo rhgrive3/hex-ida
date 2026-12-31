@@ -3199,12 +3199,27 @@ export class App {
           this._autoHudHideTimerKey = null;
           if (this._autoHudFinishedKey !== finishedKey || this.dom?.stAuto?.dataset?.open === 'true') return;
           this._autoHudHiddenKey = finishedKey;
-          if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
+          this._autoHudLeaves();
         }, model.done ? 2500 : 3500);
         this._autoHudHideTimer?.unref?.();
       }
     }
     return model;
+  }
+
+  // REG-HUD-LEAVES (tests/ui/opening-file.browser.mjs): the line went and what
+  // stood above it was 40px lower at once, under the thumb. Everything is laid
+  // out once, at its new place; only the picture of the foot slides there.
+  _autoHudLeaves() {
+    const hud = this.dom?.stAuto;
+    if (!hud) return;
+    const still = !hud.animate || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const foot = still ? [] : [...document.querySelectorAll('.app > .nt-inspector, .app > .ui-file-map, .ui-mission-card, .ui-explorer-search-row, .ui-index-foot, .ui-complete-note')].map((node) => ({ node, top: node.getBoundingClientRect().top }));
+    hud.hidden = true;
+    for (const { node, top } of foot) {
+      const by = top - node.getBoundingClientRect().top;
+      if (by < -1 && by > -80) node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+    }
   }
 
   _putAutoHudLine(line, count = '') {

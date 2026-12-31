@@ -10,6 +10,8 @@
  * blue, both at once. Expected: one mark, on the innermost row.
  * REG-DRAWER-CLOSE: the phone drawer slid in and vanished. Expected: it slides
  * out again, taking no taps meanwhile.
+ * REG-DRAWER-SWIPE: a push to the left did nothing. Expected: the drawer goes
+ * with the finger, closes when pushed far enough and otherwise comes back.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -312,6 +314,39 @@ for (const [engine, browser] of engines) {
       await page.waitForTimeout(500);
       assert.equal(await page.locator('.nt-source').isVisible(), true);
       assert.ok(await page.locator('.nt-source .ui-function-list-row').count() > 0, 'its functions are there');
+    });
+    if (engine === 'chromium') await check(`${engine} phone: REG-DRAWER-SWIPE: pushed to the left it follows the finger and closes; up and down it scrolls`, async () => {
+      const cdp = await page.context().newCDPSession(page);
+      const source = page.locator('.nt-source');
+      const left = () => source.evaluate((node) => Math.round(node.getBoundingClientRect().left));
+      const swipe = async (from, to, steps, pause) => {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: from[0], y: from[1] }] });
+        let seen = 0;
+        for (let i = 1; i <= steps; i++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: from[0] + (to[0] - from[0]) * i / steps, y: from[1] + (to[1] - from[1]) * i / steps }] });
+          await page.waitForTimeout(pause);
+          seen = Math.min(seen, await left());
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await page.waitForTimeout(400);
+        return seen;
+      };
+      const at = await page.evaluate(() => window.__hexUi.router.current?.path ?? location.hash);
+      const row = await page.locator('.nt-source .ui-function-list-row').first().boundingBox();
+      const y = row.y + row.height / 2;
+      if (!await source.isVisible()) await page.locator('.nt-side-button').click();
+      await page.waitForTimeout(300);
+      const short = await swipe([200, y], [150, y], 8, 30);
+      assert.ok(short < -30, `it follows: ${short}`);
+      assert.equal(await left(), 0, 'a short push comes back');
+      assert.equal(await swipe([200, y], [190, y - 90], 8, 20), 0, 'up and down is not a push');
+      const long = await swipe([240, y], [60, y], 10, 20);
+      assert.ok(long < -150, `it follows: ${long}`);
+      assert.equal(await source.isVisible(), false, 'a long push closes it');
+      assert.equal(await page.evaluate(() => window.__hexUi.router.current?.path ?? location.hash), at, 'and opens nothing on the way');
+      await page.locator('.nt-side-button').click();
+      await page.waitForTimeout(350);
+      assert.equal(await left(), 0, 'opened again it stands in its place');
     });
     await check(`${engine} phone: no page errors`, async () => assert.deepEqual(errors, []));
     await close();

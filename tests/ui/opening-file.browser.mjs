@@ -168,20 +168,26 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
     });
     assert.deepEqual(overlap, { rows: false, actions: 0 });
   });
-  if (name === 'phone') await check(`${name}: REG-HUD-LEAVES: the buttons above the analysis line settle, they do not jump`, async () => {
-    const feet = await page.evaluate(async () => {
-      const hud = document.querySelector('.auto-hud'), app = document.querySelector('.app'), was = hud.hidden;
-      const foot = () => parseFloat(getComputedStyle(app).paddingBottom);
-      hud.hidden = false;
-      const shown = foot();
-      hud.hidden = true;
-      const first = foot();
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      const last = foot();
-      hud.hidden = was;
-      return { shown, first, last };
-    });
-    assert.ok(feet.shown > 30 && feet.first > 30 && feet.last < 1, JSON.stringify(feet));
+  if (name === 'phone') await check(`${name}: REG-HUD-LEAVES: the foot slides to its new place, laid out once`, async () => {
+    for (const [route, foot] of [['/code', '.nt-inspector'], ['/investigate', '.ui-mission-card'], ['/explorer/functions', '.ui-explorer-search-row']]) {
+      await page.evaluate((to) => window.__hexUi.router.navigate(to), route);
+      await page.locator(foot).first().waitFor();
+      await paint(page);
+      const seen = await page.evaluate(async (selector) => {
+        const app = window.__app, hud = document.querySelector('.auto-hud'), node = document.querySelector(selector);
+        const top = () => node.getBoundingClientRect().top;
+        const room = () => parseFloat(getComputedStyle(document.querySelector('.app')).paddingBottom);
+        hud.hidden = false;
+        const before = top();
+        app._autoHudLeaves();
+        const first = top(), laid = room();
+        await Promise.all(node.getAnimations().map((move) => move.finished));
+        return { before, first, laid, last: top(), hidden: hud.hidden };
+      }, foot);
+      assert.ok(seen.hidden && Math.abs(seen.first - seen.before) < 2 && seen.last - seen.before > 30 && seen.laid < 1, `${route} ${JSON.stringify(seen)}`);
+    }
+    await page.evaluate(() => window.__hexUi.router.navigate('/code'));
+    await paint(page);
   });
   await check(`${name}: REG-ONE-TOAST: a new message takes the place of one that is still fading`, async () => {
     const texts = await page.evaluate(async () => {

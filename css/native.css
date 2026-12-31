@@ -453,10 +453,6 @@
   /* background work: one line above the actions */
   .product-ui-ready .auto-hud:not([hidden]) { inset: auto 0 0; height: calc(var(--nt-progress-height) + var(--ui-safe-bottom)); padding-bottom: var(--ui-safe-bottom); border: 0; border-top: 1px solid var(--nt-line); border-radius: 0; background: var(--nt-bar); box-shadow: none; }
   .product-ui-ready:has(.auto-hud:not([hidden])) .app { padding-bottom: calc(var(--nt-progress-height) + var(--ui-safe-bottom)); }
-  /* REG-HUD-LEAVES (tests/ui/opening-file.browser.mjs): the line went and the
-     buttons above it were 40px lower at once, under the thumb. They now settle.
-     Layout on purpose: the listing is to take the room that becomes free. */
-  .product-ui-ready:not(.ui-keyboard-open, :has(.auto-hud:not([hidden]))) .app { transition: padding-bottom 200ms cubic-bezier(.2, .8, .2, 1); }
 
   /* the other screens fill the window: no large titles, no floating cards */
   .app > .ui-route-host { grid-area: 2 / 1 / 10 / -1; padding: 0 0 calc(24px + var(--ui-safe-bottom)); background: var(--nt-window); }
