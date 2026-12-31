@@ -1501,3 +1501,88 @@ test('REG-OBJC-IMPORT-PASS: cancellation releases one scan and stale replies can
   await assert.rejects(old, { stale:true });
   other.release();
 });
+
+test('REG-SWIFT-POINTER-PASS: partial windows and individual words share one bounded traversal', async () => {
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const attempts = () => getFallbackCount('platform-worker:pointer_chains_incomplete');
+  const { bytes, data, words, base } = largeImage(false, true);
+  const client = await workerClient(new URL('../js/platform/worker.js?swift-pass', import.meta.url));
+  const address = base + BigInt(data);
+  const batch = { t:'resolvePointers', sliceIndex:0, swiftPass:17,
+    addresses:BigUint64Array.of(address, address+8n, address+0xc000n), raws:BigUint64Array.of(...words, words[1]) };
+  const one = { t:'resolvePointer', sliceIndex:0, swiftPass:17, address, raw:words[0] };
+  try {
+    await client.request({ t:'open', file:{ size:bytes.length,
+      read:async (offset, length) => bytes.subarray(Number(offset), Number(offset)+length) } });
+    const before = attempts();
+    const first = await client.request(batch);
+    assert.equal(first.complete, false);
+    assert.equal(first.partial, true);
+    assert.ok(first.reasons.includes('pointer-chains-incomplete'));
+    assert.deepEqual([...first.resolved], [1,0,0]);
+    assert.deepEqual(first.imports, [[1,'_target']]);
+    assert.equal(await client.request(one), base+0x1000n);
+    const bind = { ...one, address:address+8n, raw:words[1], importName:true };
+    assert.equal(await client.request(bind), '_target');
+    assert.equal(await client.request({ ...bind, raw:words[1]+1n }), null);
+    assert.equal(await client.request({ ...bind, address:address+0xc000n }), null);
+    const retry = await client.request(batch);
+    assert.deepEqual(retry, first);
+    assert.equal(attempts(), before+1, 'do not walk the same budget-cut chains per word');
+    const objc = { ...bind, swiftPass:undefined, importPass:99 };
+    assert.equal(await client.request(objc), '_target');
+    await client.request({ t:'releaseImportPass', importPass:17 });
+    assert.equal(await client.request(objc), '_target');
+    assert.equal(attempts(), before+1, 'ending Swift does not invalidate the active import scan');
+    assert.equal(await client.request({ ...one, swiftPass:18 }), base+0x1000n);
+    assert.equal(attempts(), before+2);
+    assert.equal(await client.request({ ...one, swiftPass:undefined }), base+0x1000n);
+    assert.equal(attempts(), before+3, 'unscoped calls must still retry');
+    await self.onmessage({ data:{ t:'cancel', epoch:1, requestId:123 } });
+    await self.onmessage({ data:{ t:'cancel', epoch:0 } });
+    assert.equal(await client.request({ ...one, swiftPass:18 }), base+0x1000n);
+    assert.equal(attempts(), before+3, 'unrelated cancellations leave the scope alive');
+    await self.onmessage({ data:{ t:'cancel', epoch:1 } });
+    assert.equal(await client.request({ ...one, swiftPass:18 }), base+0x1000n);
+    assert.equal(attempts(), before+4, 'a transport cancellation retires the scope even before a new open');
+  } finally { client.close(); }
+});
+
+test('REG-SWIFT-POINTER-PASS: cancel outstanding windows and reject stale individual words', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend(), messages = [];
+  t.after(() => backend.dispose());
+  let cancelled = 0;
+  backend._callTo = (route, operation, payload) => {
+    assert.equal(route, 'platform');
+    const task = Promise.withResolvers();
+    task.promise.cancel = () => { cancelled++; };
+    messages.push({ ...task, operation, ...payload });
+    if (operation === 'releaseImportPass') task.resolve(null);
+    return task.promise;
+  };
+  const controller = new AbortController();
+  const pass = backend.beginSwiftPointerPass(2, controller.signal);
+  const word = pass.importOne(1n, { address:2n });
+  messages[0].resolve('_name');
+  assert.equal(await word, '_name');
+  const pending = pass.resolveMany({ addresses:BigUint64Array.of(2n), raws:BigUint64Array.of(1n) });
+  controller.abort();
+  await assert.rejects(pending, { name:'AbortError' });
+  messages[1].resolve(null);
+  pass.release();
+  pass.release();
+  assert.equal(cancelled, 1);
+  assert.deepEqual(messages.map(m=>m.operation), ['resolvePointer','resolvePointers','releaseImportPass']);
+  assert.equal(messages[0].importName, true);
+  assert.equal(messages[1].sliceIndex, 2);
+  assert.equal(messages[0].swiftPass, messages[1].swiftPass);
+  assert.equal(messages[2].importPass, messages[1].swiftPass);
+  const other = backend.beginSwiftPointerPass(2);
+  const old = other.resolveOne(1n, { address:2n });
+  assert.notEqual(messages[3].swiftPass, messages[0].swiftPass);
+  backend.advanceEpoch();
+  messages[3].resolve(7n);
+  await assert.rejects(old, { stale:true, name:'AbortError' });
+  other.release();
+});

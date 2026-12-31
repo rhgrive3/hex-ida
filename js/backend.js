@@ -2707,27 +2707,50 @@ export class Backend {
   }
 
   // REG-OBJC-IMPORT-PASS (tests/macho-large-image-metadata.test.mjs):
-  // only callers sharing one cancellable model build may reuse a cut pass.
+  // reuse is scoped to active model builds for the same image and slice.
   beginPointerImportPass(sliceIndex, signal) {
+    return this._beginPointerPass(sliceIndex, signal, 'importPass');
+  }
+
+  beginSwiftPointerPass(sliceIndex, signal) {
+    return this._beginPointerPass(sliceIndex, signal, 'swiftPass');
+  }
+
+  _beginPointerPass(sliceIndex, signal, key) {
     const gen = this.gen, epoch = this.transportEpoch;
-    let importPass = null, closed = false;
+    let id = null, closed = false;
+    const request = async (operation, payload) => {
+      if (signal?.aborted || closed) throw cancelledRequestError('Pointer scan cancelled.');
+      if (gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
+      id ??= this.seq++;
+      const pending = this._callTo('platform', operation, { ...payload, sliceIndex, [key]:id });
+      const result = await awaitCancellableProducer(pending, signal);
+      if (closed || gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
+      return result;
+    };
+    const lookup = (raw, address) => request('resolvePointer', { raw, address, importName:true });
+    const release = () => {
+      if (closed) return;
+      closed = true;
+      if (id == null || this.disposed || epoch !== this.transportEpoch || this._opening) return;
+      this._callTo('platform', 'releaseImportPass', { importPass:id }, null, null, { trackLastRequest:false })
+        .catch(error => { if (!error?.stale) console.warn('[backend] pointer pass release failed:', error?.message); });
+    };
+    if (key === 'importPass') return { lookup, release };
+    // REG-SWIFT-POINTER-PASS: a stale transport must cancel the model.
+    // Otherwise the window fallback treats a file switch as a missing word.
+    const swiftRequest = async (operation, payload) => {
+      try { return await request(operation, payload); }
+      catch (error) {
+        if (error?.stale) throw Object.assign(cancelledRequestError(error.message), { stale:true });
+        throw error;
+      }
+    };
     return {
-      lookup: async (raw, address) => {
-        if (signal?.aborted || closed) throw cancelledRequestError('Import scan cancelled.');
-        if (gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
-        importPass ??= this.seq++;
-        const request = this._callTo('platform', 'resolvePointer', { raw, address, sliceIndex, importName:true, importPass });
-        const name = await awaitCancellableProducer(request, signal);
-        if (closed || gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
-        return name;
-      },
-      release: () => {
-        if (closed) return;
-        closed = true;
-        if (importPass == null || this.disposed || epoch !== this.transportEpoch || this._opening) return;
-        this._callTo('platform', 'releaseImportPass', { importPass }, null, null, { trackLastRequest:false })
-          .catch(error => { if (!error?.stale) console.warn('[backend] import pass release failed:', error?.message); });
-      },
+      resolveMany:({ addresses, raws }) => swiftRequest('resolvePointers', { addresses, raws }),
+      resolveOne:(raw, context) => swiftRequest('resolvePointer', { raw, address:context?.address ?? null }),
+      importOne:(raw, context) => swiftRequest('resolvePointer', { raw, address:context?.address ?? null, importName:true }),
+      release,
     };
   }
 
