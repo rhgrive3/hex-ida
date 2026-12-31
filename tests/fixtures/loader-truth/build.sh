@@ -24,6 +24,10 @@ gcc-13 -ffile-prefix-map=$PWD=. -fno-ident -fPIC -O2 -g -gz -gdwarf-5 -c opt.c -
 $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c nodes.cpp -o "$OUT/nodes.o"
 $CXX --target=i386-linux-gnu -O1 -g -gdwarf-5 -c mini.cpp -o "$OUT/i386-dw5.o"
 $CXX --target=aarch64-linux-gnu -fPIC -O1 -g -c members.cpp -o "$OUT/members.o"
+# One header, two compilers: clang writes the element count of an array, GCC the last index.
+M=$(mktemp -d); clang-18 -ffile-prefix-map=$PWD=. -fno-ident --target=x86_64-linux-gnu -fPIC -O1 -g -gdwarf-5 -DFIRST -c arrays.c -o "$M/a.o"
+gcc-13 -ffile-prefix-map=$PWD=. -fno-ident -fPIC -O1 -g -gdwarf-5 -c arrays.c -o "$M/b.o"
+ld.lld-18 -shared --build-id=none "$M/a.o" "$M/b.o" -o "$OUT/arrays.so"; rm -r "$M"
 # Unlinked objects: .eh_frame, constructor slots and thread variables still carry relocations.
 for t in riscv64-linux-gnu i386-linux-gnu; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done
 for t in arm64-apple-macos11 x86_64-apple-macos11; do $CXX --target=$t -O2 -c ctor.cpp -o "$OUT/ctor-${t%%-*}.o"; done

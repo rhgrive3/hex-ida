@@ -418,6 +418,12 @@ function dwarfFieldName(name) {
   return typeof name === 'string' && /^_vptr[$.]/.test(name) ? name.replace(/[$.]/g, '_') : name;
 }
 
+/** Elements in one array dimension: clang writes the count, GCC the last index. */
+function dwarfArrayCount(subrange) {
+  const upper = dwarfNumeric(dwarfAttr(subrange, DWARF_AT.upper_bound));
+  return dwarfNumeric(dwarfAttr(subrange, DWARF_AT.count)) ?? (upper != null ? upper + 1 : null);
+}
+
 function dwarfMemberOffset(die, isUnion) {
   const entry = die.attributes?.get(DWARF_AT.data_member_location);
   if (!entry || entry.value == null) return isUnion ? 0 : null;
@@ -539,7 +545,7 @@ export function extractDwarfStructTypesAndFunctions(parsed, knownShapes = new Ma
     if (type.tag === DWARF_TAG.base_type) return `${dwarfAttr(type, DWARF_AT.encoding)}/${dwarfAttr(type, DWARF_AT.byte_size)}`;
     if (type.tag === DWARF_TAG.typedef || type.tag === DWARF_TAG.const_type || type.tag === DWARF_TAG.volatile_type) return typeShape(type, depth + 1);
     if (typeof name === 'string') return scopedLayoutName(type, name, dies) ?? name;
-    const counts = (subrangesByParent.get(type.offset) || []).map((s) => dwarfAttr(s, DWARF_AT.count) ?? dwarfAttr(s, DWARF_AT.upper_bound) ?? '');
+    const counts = (subrangesByParent.get(type.offset) || []).map((s) => dwarfArrayCount(s) ?? '?');
     return `${type.tag}[${counts.join(',')}](${typeShape(type, depth + 1)})`;
   };
   const memberShape = (m) => [dwarfAttr(m, DWARF_AT.name), dwarfMemberOffset(m, true), dwarfAttr(m, DWARF_AT.bit_size) ?? '',
@@ -697,9 +703,7 @@ export function extractDwarfStructTypesAndFunctions(parsed, knownShapes = new Ma
       const ownDims = [];
       let dimsComplete = subranges.length > 0;
       for (const sr of subranges) {
-        const count = dwarfNumeric(dwarfAttr(sr, DWARF_AT.count));
-        const upper = dwarfNumeric(dwarfAttr(sr, DWARF_AT.upper_bound));
-        const dim = count != null ? count : (upper != null ? upper + 1 : null);
+        const dim = dwarfArrayCount(sr);
         if (dim == null || dim <= 0) { dimsComplete = false; break; }
         ownDims.push(dim);
       }

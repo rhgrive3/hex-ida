@@ -62,3 +62,11 @@ test('REG-DWARF-SAME-NAME layouts that differ only in member types or bases stay
   assert.equal(pointee('_ZN1a4leftEPNS_4LeafE').fields[0].inheritedFrom, 'Left');
   assert.equal(pointee('_ZN1b5rightEPNS_4LeafE').fields[0].inheritedFrom, 'Right');
 });
+
+test('REG-DWARF-ARRAY-COUNT an array counts the same however the compiler writes its length', async () => {
+  const { analysis, address } = await analyzedFixture('arrays.so');
+  const types = (symbol) => Object.values(analysis.functionDwarfTypes[String(address(symbol))].params).map((p) => p.structName);
+  const [first, second] = [types('first'), types('second')];
+  assert.deepEqual([first[0], second[0]], ['Buffer', 'Buffer']);
+  assert.notEqual(first[1], second[1], 'data[3] and data[4] are different layouts');
+});
