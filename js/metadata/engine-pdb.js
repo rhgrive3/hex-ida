@@ -3,6 +3,7 @@ import { parsePE } from '../binary/pe.js';
 import { mappedFileSpanForRva } from '../binary/pe-loader-core.js';
 import {
   parseMsf, createPdbByteBudget, parsePdbInfoStream, parseDbiHeader, parseTpiStream, guidString, describeTypeIndex, fieldListSegments,
+  completeAggregateFields,
 } from '../analysis/debug/pdb.js';
 
 // PDB-CLASS (tests/metadata-engine-bindings.test.mjs). An RSDS string or
@@ -53,8 +54,9 @@ export function pdbTypeLayouts(types, wanted) {
     if (layouts.has(name)) { layouts.set(name, null); continue; }
     const list = types.get(record.fieldList);
     const fields = [];
+    let whole = completeAggregateFields(record, list);
     for (const segment of fieldListSegments(types, list)) {
-      if (segment !== list && (continued -= segment.members.length + 1) < 0) break;
+      if (segment !== list && (continued -= segment.members.length + 1) < 0) { whole = false; break; }
       for (const member of segment.members) {
         if (segment === list && --remaining < 0) throw new Error('PDB field budget exceeded');
         const type = describeTypeIndex(member.typeIndex, types);
@@ -62,7 +64,8 @@ export function pdbTypeLayouts(types, wanted) {
         fields.push({ name: member.name, offset: member.offset, type: type.name, size });
       }
     }
-    layouts.set(name, { name, byteSize: record.sizeBytes, fields, source: 'PDB' });
+    // REG-PDB-PARTIAL: a structure cut off at 1255 of 4000 fields looked whole.
+    layouts.set(name, { name, byteSize: record.sizeBytes, fields, source: whole ? 'PDB' : 'PDB (partial)' });
   }
   return layouts;
 }

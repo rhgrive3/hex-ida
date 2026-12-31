@@ -193,20 +193,26 @@ test('REG-PDB-LF-INDEX the PDB button and the debug provider show a split struct
   const at = Buffer.from(broken.buffer).indexOf(Buffer.from('0414000000100000', 'hex'));
   broken[at + 4] = 1;
   assert.ok(provider.probe({ ...image, pdbBytes: broken }).diagnostics
-    .includes('LF_FIELDLIST continuations not linked: cycle (1)'));
+    .includes('LF_FIELDLIST evidence incomplete: cycle (1)'));
 });
 
 test('REG-PDB-LF-INDEX reading split structures never costs the layouts that were readable before', () => {
-  const list = (n, next) => ({ kind: 'field-list', members: Array.from({ length: n }, (_, i) => ({ name: 'm' + i, offset: 0, typeIndex: 0x74 })),
-    ...(next && { continuation: { fieldList: next } }) });
-  const struct = (name, fieldList) => ({ kind: 'aggregate', name, fieldList, sizeBytes: 4 });
-  const read = records => [...pdbTypeLayouts(new Map(records), new Set(['A', 'B', 'C'])).values()].map(l => l.fields.length);
+  const list = (n, next, behind) => ({ kind: 'field-list', complete: true, enumerators: [], declared: n,
+    members: Array.from({ length: n }, (_, i) => ({ name: 'm' + i, offset: 0, typeIndex: 0x74 })),
+    ...(next && { continuation: { fieldList: next, declared: behind, enumerators: 0 } }) });
+  const struct = (name, fieldList, memberCount) => ({ kind: 'aggregate', name, fieldList, memberCount, sizeBytes: 4 });
+  const layouts = records => [...pdbTypeLayouts(new Map(records), new Set(['A', 'B', 'C'])).values()];
+  const read = records => layouts(records).map(l => l.fields.length);
   // 99999 continued fields and their one record fit; B then falls back to its first record.
   const tail = n => [[1, list(n)], [2, list(3, 1)], [3, struct('A', 2)], [4, struct('B', 2)], [5, struct('C', 1)]];
   assert.deepEqual(read(tail(10)), [13, 13, 10]);
   assert.deepEqual(read(tail(99990).slice(0, 4)), [99993, 3]);
   assert.deepEqual(read(tail(99999).slice(0, 3)), [100002]);
   assert.deepEqual(read(tail(100000).slice(0, 3)), [3]);
+  // REG-PDB-PARTIAL: what was not read whole says so, and only that.
+  const split = n => [[1, list(n)], [2, list(3, 1, n)], [3, struct('A', 2, 3 + n)], [4, struct('B', 2, 3 + n)], [5, struct('C', 1, n + 1)]];
+  assert.deepEqual(layouts(split(50000)).map(l => [l.fields.length, l.source]), [[50003, 'PDB'], [3, 'PDB (partial)'], [50000, 'PDB (partial)']]);
+  assert.deepEqual(layouts(split(10)).map(l => l.source), ['PDB', 'PDB', 'PDB (partial)']);
   // The older limit, on the records the types name themselves, is unchanged.
   assert.deepEqual(read([[1, list(100000)], [2, struct('A', 1)]]), [100000]);
   assert.throws(() => read([[1, list(100001)], [2, struct('A', 1)]]), /PDB field budget exceeded/);

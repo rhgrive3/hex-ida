@@ -55,6 +55,18 @@ const LF_ENUMERATE = 0x1502;
 const LF_ARRAY = 0x1503;
 const LF_MEMBER = 0x150d;
 const LF_STMEMBER = 0x150e;
+/** Field-list children of a C++ class, and the records they name. */
+const LF_BCLASS = 0x1400;
+const LF_BINTERFACE = 0x151a;
+const LF_VBCLASS = 0x1401;
+const LF_IVBCLASS = 0x1402;
+const LF_VFUNCTAB = 0x1409;
+const LF_METHOD = 0x150f;
+const LF_NESTTYPE = 0x1510;
+const LF_ONEMETHOD = 0x1511;
+const LF_NESTTYPEEX = 0x1512;
+const LF_MFUNCTION = 0x1009;
+const LF_METHODLIST = 0x1206;
 
 /** CodeView LF_MODIFIER flags. These are independent bits, not an enum. */
 const MODIFIER_CONST = 0x0001;
@@ -76,6 +88,22 @@ const CVPSF_FUNCTION = 0x00000002;
  * else is reported as `unknown` rather than guessed.
  */
 const PRIMITIVE_TYPES = Object.freeze({
+  // cvinfo.h names T_SHORT, T_LONG, T_QUAD, T_BOOL08, ...: what clang and cl emit
+  // for `short`, `long`, `__int64` and `bool` (REG-PDB-CLASS-CHILDREN).
+  0x0008: { name: 'HRESULT', widthBits: 32, class: 'integer' },
+  0x0011: { name: 'short', widthBits: 16, class: 'integer' },
+  0x0012: { name: 'long', widthBits: 32, class: 'integer' },
+  0x0013: { name: '__int64', widthBits: 64, class: 'integer' },
+  0x0021: { name: 'unsigned short', widthBits: 16, class: 'integer' },
+  0x0022: { name: 'unsigned long', widthBits: 32, class: 'integer' },
+  0x0023: { name: 'unsigned __int64', widthBits: 64, class: 'integer' },
+  0x0030: { name: 'bool', widthBits: 8, class: 'boolean' },
+  0x0031: { name: '__bool16', widthBits: 16, class: 'boolean' },
+  0x0032: { name: '__bool32', widthBits: 32, class: 'boolean' },
+  0x0033: { name: '__bool64', widthBits: 64, class: 'boolean' },
+  0x007a: { name: 'char16_t', widthBits: 16, class: 'integer' },
+  0x007b: { name: 'char32_t', widthBits: 32, class: 'integer' },
+  0x007c: { name: 'char8_t', widthBits: 8, class: 'integer' },
   0x0003: { name: 'void', widthBits: 0, class: 'void' },
   0x0010: { name: 'char', widthBits: 8, class: 'integer' },
   0x0020: { name: 'unsigned char', widthBits: 8, class: 'integer' },
@@ -516,7 +544,7 @@ export function parseSymbolRecords(bytes, budget = DEBUG_DEFAULT_BUDGET) {
 function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   const types = new Map();
   const unmodelled = new Set();
-  // Why a field list could not be joined with the rest of it, by reason.
+  // Why a field list does not back a whole type, by reason.
   const fieldListIssues = new Map();
   if (!bytes || bytes.length < 56) return { types, unmodelled, fieldListIssues, complete: false, firstIndex: 0x1000 };
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -546,6 +574,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   let fieldListsComplete = true;
   let enumFieldListsComplete = true;
   const continuations = new Map();
+  const references = [];
 
   while (offset + 4 <= typeDataEnd && index - firstIndex < expectedCount) {
     const length = view.getUint16(offset, true);
@@ -654,10 +683,12 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       if (fieldList.malformedLink) countFieldListIssue(fieldListIssues, 'malformed');
       const linked = fieldList.next != null;
       if (linked) continuations.set(index, { target: fieldList.next, complete: fieldList.complete });
+      const { members, statics, enumerators, bases, virtualBases, vtablePointer, declared } = fieldList;
       types.set(index, {
-        leaf, kind: 'field-list', members: fieldList.members, statics: fieldList.statics,
-        enumerators: fieldList.enumerators, complete: fieldList.complete && !linked,
+        leaf, kind: 'field-list', members, statics, enumerators, bases, virtualBases, vtablePointer, declared,
+        complete: fieldList.complete && !linked,
       });
+      for (const reference of fieldList.references) references.push({ list: index, reference });
     } else if (leaf === LF_ARGLIST) {
       // Historical fixtures contain a leaf-only LF_ARGLIST. Preserve the
       // record boundary/stream walk, but never let that shape prove an exact
@@ -678,10 +709,21 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       types.set(index, { leaf, kind: 'arg-list', arguments: arguments_, complete: true });
     } else {
       unmodelled.add(leaf);
-      types.set(index, { leaf, kind: 'unmodelled' });
+      types.set(index, { leaf, kind: 'unmodelled', ...(leaf === LF_METHODLIST && { methods: countMethodList(view, body, end) }) });
     }
     offset = end;
     index += 1;
+  }
+  // REG-PDB-CLASS-CHILDREN: a base or method backs a whole class only when the
+  // record it names is there and of that kind. PDB-CLASS (metadata-engine-bindings)
+  // names `short` as a base and a method type the stream does not have.
+  for (const { list, reference } of references) {
+    if (referenceIsBacked(types, reference)) continue;
+    const link = continuations.get(list);
+    if (link) link.complete = false;
+    types.get(list).complete = false;
+    fieldListsComplete = false;
+    countFieldListIssue(fieldListIssues, 'unbacked-reference');
   }
   if (!linkFieldLists(types, continuations, fieldListIssues, signal)) fieldListsComplete = false;
 
@@ -697,9 +739,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     const fieldListMatches = noMembers || (
       fields?.kind === 'field-list'
       && fields.complete === true
-      && fieldListCount(fields, 'members') === 0
-      && fieldListCount(fields, 'statics') === 0
-      && fieldListCount(fields, 'enumerators') === record.memberCount
+      && fieldListCount(fields, 'declared') === 0
+      && countMatches(fieldListCount(fields, 'enumerators'), record.memberCount)
     );
     if (!fieldListMatches) {
       record.complete = false;
@@ -707,8 +748,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     }
   }
 
-  // REG-PDB-LF-INDEX: clang 18 writes the count of a 70000-member struct in 16
-  // bits, as 4464. Such a type is not published, so its stream is not whole.
+  // REG-PDB-LF-INDEX: a split type with another count is not published, so its
+  // stream is not whole either.
   for (const record of types.values()) {
     if (record.kind !== 'aggregate' || record.forwardReference) continue;
     const fields = types.get(record.fieldList);
@@ -794,16 +835,21 @@ function readNumeric(view, bytes, offset, end = bytes.length) {
 /**
  * Parses the field-list children whose shapes this provider can validate.
  * LF_MEMBER supplies aggregate layout facts, LF_STMEMBER a static member that
- * has no offset; LF_ENUMERATE supplies enum member authority. LF_INDEX names the
- * list that holds the rest (linkFieldLists). Any other valid subrecord —
- * LF_BCLASS, LF_NESTTYPE, LF_METHOD, ... — cannot be
- * skipped reliably here, so the list is incomplete instead of publishing a
- * partial child set as exact evidence (#5773/#4058).
+ * has no offset; LF_ENUMERATE supplies enum member authority. The other children
+ * of a class are counted and checked (parseClassChild). LF_INDEX names the list
+ * that holds the rest (linkFieldLists). A child of any other kind cannot be
+ * skipped reliably, so the list is incomplete instead of publishing a partial
+ * child set as exact evidence (#5773/#4058).
  */
 function parseFieldList(view, bytes, start, end, unmodelled) {
   const members = [];
   const statics = [];
   const enumerators = [];
+  const bases = [];
+  const virtualBases = [];
+  const references = [];
+  let vtablePointer = false;
+  let others = 0;
   let offset = start;
   let complete = true;
   let next = null;
@@ -844,26 +890,23 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       nameEntry = cstringWithNext(bytes, numeric.next, end);
       if (!nameEntry) { complete = false; break; }
       enumerators.push({ name: nameEntry.value, value: numeric.value, attributes });
-    } else if (leaf === LF_STMEMBER && (nameEntry = staticMemberName(bytes, offset, start, end))) {
-      statics.push({ name: nameEntry.value, typeIndex: view.getUint32(offset + 4, true) });
     } else {
-      // PDB-CLASS (tests/metadata-engine-bindings.test.mjs): USerialCom
-      // starts with LF_BCLASS, then methods before its LF_MEMBER entries.
-      // Keep the list incomplete for authority, only expose observed fields.
-      unmodelled.add(leaf);
-      complete = false;
-      if (offset + 8 > end) break;
-      if (leaf === 0x1400) { // LF_BCLASS
-        const base = readNumeric(view, bytes, offset + 8, end);
-        if (!base || base.value < 0) break;
-        nameEntry = { next: base.next };
-      } else if ([LF_STMEMBER, 0x150f, 0x1510, 0x1511].includes(leaf)) {
-        // LF_STMEMBER, LF_METHOD, LF_NESTTYPE, LF_ONEMETHOD.
-        const property = (view.getUint16(offset + 2, true) >> 2) & 7;
-        const introducing = leaf === 0x1511 && (property === 4 || property === 6);
-        nameEntry = cstringWithNext(bytes, offset + (introducing ? 12 : 8), end);
-        if (!nameEntry) break;
-      } else break;
+      const child = parseClassChild(view, bytes, leaf, offset, end);
+      nameEntry = child;
+      if (child?.valid && fillerIsWhole(bytes, child.next, start, end)) {
+        if (child.staticMember) statics.push(child.staticMember);
+        else others += child.count;
+        if (child.base) bases.push(child.base);
+        if (child.virtualBase) virtualBases.push(child.virtualBase);
+        if (child.vtablePointer) vtablePointer = true;
+        references.push(...child.references);
+      } else {
+        // PDB-CLASS (tests/metadata-engine-bindings.test.mjs): the members after
+        // such a child stay readable, but the list is not authoritative.
+        unmodelled.add(leaf);
+        complete = false;
+        if (!child) break;
+      }
     }
     // Records are padded to a 4-byte boundary with 0xf1..0xf3 filler.
     // A 0xf1..0xff byte at an already 4-byte aligned position is invalid (#HEX-381).
@@ -881,24 +924,105 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
     if (cursor <= offset) { complete = false; break; }
     offset = cursor;
   }
-  return { members, statics, enumerators, complete: complete && offset === end, next, malformedLink };
+  return {
+    members, statics, enumerators, bases, virtualBases, vtablePointer, references,
+    declared: members.length + statics.length + others,
+    complete: complete && offset === end, next, malformedLink,
+  };
+}
+
+/** CV_fldattr_t: only a method that introduces a vtable slot stores its offset. */
+function introducesVirtual(attributes) {
+  const property = (attributes >> 2) & 7;
+  return property === 4 || property === 6;
 }
 
 /**
- * REG-PDB-STATIC-MEMBER (issue-5773 test): LF_STMEMBER is { u16 leaf, u16
- * attributes, u32 type, name } and the name is filled up to 4 bytes. In #5773 a
- * record cut to `0e 15 00 00` before an LF_MEMBER reads as a static member "t"
- * of type 0x150d; the missing filler is what gives it away.
+ * REG-PDB-CLASS-CHILDREN (issue-5773 test): the children clang 18 and cvinfo.h
+ * define next to LF_MEMBER. `struct V1 { virtual void f(); int v; }` starts with
+ * LF_VFUNCTAB and `struct VB : virtual A` with LF_VBCLASS; both lost every
+ * member behind them. `count` is what the child adds to the declared elements.
+ *
+ * Returns null when the end of the child is unknown, and `valid: false` when it
+ * is known but a field contradicts the format.
  */
-function staticMemberName(bytes, offset, start, end) {
+function parseClassChild(view, bytes, leaf, offset, end) {
   if (offset + 8 > end) return null;
-  const name = cstringWithNext(bytes, offset + 8, end);
-  if (!name) return null;
-  const filler = -(name.next - start) & 3;
-  for (let i = 0; i < filler; i += 1) {
-    if (name.next + i >= end || bytes[name.next + i] !== 0xf0 + filler - i) return null;
+  const second = view.getUint16(offset + 2, true);
+  const typeIndex = view.getUint32(offset + 4, true);
+  const exact = (numeric) => Number.isSafeInteger(numeric.value) && numeric.value >= 0;
+  const named = (at, valid, rest) => {
+    const name = cstringWithNext(bytes, at, end);
+    return name && { next: name.next, valid, count: 1, references: [], ...rest(name.value) };
+  };
+  switch (leaf) {
+    case LF_STMEMBER:
+      return named(offset + 8, true, (name) => ({ staticMember: { name, typeIndex } }));
+    case LF_BCLASS: case LF_BINTERFACE: {
+      const at = readNumeric(view, bytes, offset + 8, end);
+      return at && {
+        next: at.next, valid: exact(at), count: 1,
+        base: { typeIndex, offset: at.value },
+        references: [{ expect: 'aggregate', typeIndex }],
+      };
+    }
+    case LF_VBCLASS: case LF_IVBCLASS: {
+      const pointerOffset = offset + 12 <= end ? readNumeric(view, bytes, offset + 12, end) : null;
+      const tableIndex = pointerOffset && readNumeric(view, bytes, pointerOffset.next, end);
+      return tableIndex && {
+        next: tableIndex.next, valid: exact(pointerOffset) && exact(tableIndex), count: 1,
+        virtualBase: { typeIndex, pointerOffset: pointerOffset.value, tableIndex: tableIndex.value, indirect: leaf === LF_IVBCLASS },
+        references: [
+          { expect: 'aggregate', typeIndex },
+          { expect: 'pointer', typeIndex: view.getUint32(offset + 8, true) },
+        ],
+      };
+    }
+    case LF_VFUNCTAB:
+      return { next: offset + 8, valid: second === 0, count: 1, vtablePointer: true, references: [{ expect: 'pointer', typeIndex }] };
+    case LF_NESTTYPE: case LF_NESTTYPEEX:
+      return named(offset + 8, leaf === LF_NESTTYPEEX || second === 0, () => ({ references: [{ expect: 'any', typeIndex }] }));
+    case LF_METHOD: // one name, `second` overloads
+      return named(offset + 8, second > 0, () => ({ count: second, references: [{ expect: 'method-list', typeIndex, count: second }] }));
+    case LF_ONEMETHOD:
+      return named(offset + (introducesVirtual(second) ? 12 : 8), true, () => ({ references: [{ expect: 'method', typeIndex }] }));
+    default:
+      return null;
   }
-  return name;
+}
+
+/**
+ * In #5773 a record cut to `0e 15 00 00` before an LF_MEMBER reads as a static
+ * member "t" of type 0x150d; the missing f3 f2 f1 filler gives it away.
+ */
+function fillerIsWhole(bytes, next, start, end) {
+  const filler = -(next - start) & 3;
+  for (let i = 0; i < filler; i += 1) {
+    if (next + i >= end || bytes[next + i] !== 0xf0 + filler - i) return false;
+  }
+  return true;
+}
+
+/** Entries of an LF_METHODLIST: { u16 attributes, u16 zero, u32 type, [u32] }. */
+function countMethodList(view, body, end) {
+  let count = 0;
+  let offset = body;
+  while (offset + 8 <= end && view.getUint16(offset + 2, true) === 0) {
+    offset += introducesVirtual(view.getUint16(offset, true)) ? 12 : 8;
+    count += 1;
+  }
+  return offset === end ? count : null;
+}
+
+function referenceIsBacked(types, { expect, typeIndex, count }) {
+  const record = types.get(typeIndex);
+  switch (expect) {
+    case 'aggregate': return record?.kind === 'aggregate';
+    case 'pointer': return record?.kind === 'pointer' || (typeIndex >= 0x0400 && typeIndex < 0x0800);
+    case 'method': return record?.leaf === LF_MFUNCTION;
+    case 'method-list': return record?.methods === count;
+    default: return record != null || (typeIndex > 0 && typeIndex < 0x1000);
+  }
 }
 
 function countFieldListIssue(issues, reason) {
@@ -943,8 +1067,7 @@ function linkFieldLists(types, continuations, issues, signal) {
         record.continuation = {
           fieldList: target,
           records: 1 + (rest.continuation?.records ?? 0),
-          members: fieldListCount(rest, 'members'),
-          statics: fieldListCount(rest, 'statics'),
+          declared: fieldListCount(rest, 'declared'),
           enumerators: fieldListCount(rest, 'enumerators'),
         };
         record.complete = complete && rest.complete;
@@ -955,9 +1078,18 @@ function linkFieldLists(types, continuations, issues, signal) {
   return allComplete;
 }
 
-/** Members, statics or enumerators of a list, with those behind its LF_INDEX. */
+/** Declared elements or enumerators of a list, with those behind its LF_INDEX. */
 function fieldListCount(fields, key) {
-  return fields[key].length + (fields.continuation?.[key] ?? 0);
+  const own = key === 'enumerators' ? fields.enumerators.length : fields[key];
+  return own + (fields.continuation?.[key] ?? 0);
+}
+
+/**
+ * REG-PDB-LF-INDEX: the declared count has 16 bits, so clang 18 writes 70000
+ * members as 4464. Only a count that cannot be written whole is compared so.
+ */
+function countMatches(count, declared) {
+  return count === declared || (count > 0xffff && (count & 0xffff) === declared);
 }
 
 /** The records of one field list in order; linkFieldLists admits no cycle. */
@@ -972,13 +1104,13 @@ export function* fieldListSegments(types, fields) {
 // #10044: a two-member aggregate with one parsed field is incomplete in
 // both the type descriptor and the layout publication path.
 // Regression: tests/phase7/debug/issue-6045-pdb-union-fieldlist.test.mjs.
-function completeAggregateFields(record, fields) {
+export function completeAggregateFields(record, fields) {
   return (record.memberCount === 0 && !record.fieldList) || (
     fields?.kind === 'field-list'
     && fields.complete === true
     && fieldListCount(fields, 'enumerators') === 0
     // struct Plain { static int count; int first; } declares 2, not 1.
-    && fieldListCount(fields, 'members') + fieldListCount(fields, 'statics') === record.memberCount
+    && countMatches(fieldListCount(fields, 'declared'), record.memberCount)
   );
 }
 
@@ -1570,7 +1702,7 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
       diagnostics.push(`unmodelled TPI leaf kinds: ${[...tpi.unmodelled].map((leaf) => `0x${leaf.toString(16)}`).slice(0, 8).join(', ')}`);
     }
     if (tpi.fieldListIssues.size) {
-      diagnostics.push(`LF_FIELDLIST continuations not linked: ${[...tpi.fieldListIssues].map(([reason, count]) => `${reason} (${count})`).join(', ')}`);
+      diagnostics.push(`LF_FIELDLIST evidence incomplete: ${[...tpi.fieldListIssues].map(([reason, count]) => `${reason} (${count})`).join(', ')}`);
     }
     if (!sectionHeaders.length) diagnostics.push('no section header stream: symbol addresses stay unresolved');
     if (!sectionHeaderStream.complete && sectionHeaderStream.trailingBytes > 0) {
@@ -1725,17 +1857,27 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
           name: member.name,
           type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
         }))),
+        // Parts of the object that are not members of its own.
+        bases: segments.flatMap((segment) => segment.bases.map(({ typeIndex, offset }) => ({
+          offset, type: renderTypeIndex(typeIndex, parsed.tpi.types, 0, renderContext),
+        }))),
+        virtualBases: segments.flatMap((segment) => segment.virtualBases.map(({ typeIndex, ...rest }) => ({
+          ...rest, type: renderTypeIndex(typeIndex, parsed.tpi.types, 0, renderContext),
+        }))),
+        hasVtablePointer: segments.some((segment) => segment.vtablePointer),
       };
     };
-    for (const entry of whole) if (!entry.fields.continuation) entry.layout = describe(entry);
-    // REG-PDB-LF-INDEX: split types come last, or one `Wide` of 4096 ints takes
-    // the type budget and `Small` after it gets three `unknown` types. Copies are
-    // limited too: 2000 types can share one chain of 20000 records.
+    // REG-PDB-LF-INDEX: structures with nothing but members of one record come
+    // first, or one `Wide` of 4096 ints takes the type budget and `Small` after it
+    // gets three `unknown` types. Copies are limited too: 2000 types can share one
+    // chain of 20000 records.
+    const plain = ({ fields }) => !fields.continuation && fields.declared === fields.members.length;
+    for (const entry of whole) if (plain(entry)) entry.layout = describe(entry);
     let copies = parsed.maxRecords ?? DEBUG_DEFAULT_BUDGET.maxRecords;
     for (const entry of whole) {
+      if (entry.layout) continue;
       const rest = entry.fields.continuation;
-      if (!rest) continue;
-      copies -= entry.record.memberCount + 1 + rest.records;
+      if (rest) copies -= fieldListCount(entry.fields, 'declared') + 1 + rest.records;
       if (copies < 0) {
         renderContext.exhaust(SPLIT_FIELD_LIST_REASON);
         break;

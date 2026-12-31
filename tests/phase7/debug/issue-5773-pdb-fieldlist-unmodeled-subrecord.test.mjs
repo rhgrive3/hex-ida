@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { gunzipSync } from 'node:zlib';
 
 import {
   describeTypeIndex, fieldListSegments, parseTpiStream, PdbDebugInfoProvider,
@@ -236,8 +237,8 @@ test('REG-PDB-LF-INDEX: a link that is not backed by a whole list stays incomple
     'not aligned': [[list(member('a', 0).slice(0, 12), [...u16(0x150d), 3, 0, ...u32(0x74), 4, 0, 0x62, 0x62, 0], link(0x1002)),
       struct('S', 3, 0x1000), tail], ['a', 'bb'], 'malformed'],
     'cut short': [[list(a, link(0x1002).slice(0, 6)), struct('S', 2, 0x1000), tail], ['a'], 'malformed'],
-    'incomplete tail': [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('z', 4), method('f'))], ['a', 'z'], null],
-    'unknown child before the link': [[list(a, method('f'), link(0x1002)), struct('S', 2, 0x1000), tail], ['a', 'z'], null],
+    'incomplete tail': [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('z', 4), method('f'))], ['a', 'z'], 'unbacked-reference'],
+    'unknown child before the link': [[list(a, method('f'), link(0x1002)), struct('S', 2, 0x1000), tail], ['a', 'z'], 'unbacked-reference'],
   };
   for (const [label, [records, shown, reason]] of Object.entries(cases)) {
     const parsed = parseTpiStream(stream(...records));
@@ -245,7 +246,7 @@ test('REG-PDB-LF-INDEX: a link that is not backed by a whole list stays incomple
     assert.equal(parsed.complete, false, label);
     assert.deepEqual(layouts(parsed), [], label);
     assert.deepEqual(names(parsed, 0x1000), shown, label);
-    assert.deepEqual([...parsed.fieldListIssues.keys()], reason ? [reason] : [], label);
+    assert.deepEqual([...parsed.fieldListIssues.keys()], [reason], label);
   }
 });
 
@@ -255,7 +256,6 @@ test('REG-PDB-LF-INDEX: the declared count is checked against the whole chain', 
     const parsed = parseTpiStream(stream(...lists, struct('S', count, 0x1001)));
     assert.equal(layouts(parsed).length, published, `struct ${count}`);
     assert.equal(describeTypeIndex(0x1002, parsed.types).complete, published === 1);
-    // clang 18 writes 70000 members as 4464 (16 bits): the stream is not whole.
     assert.equal(parsed.complete, published === 1);
     assert.deepEqual([...parsed.fieldListIssues], published ? [] : [['count-mismatch', 1]]);
   }
@@ -381,4 +381,130 @@ test('REG-PDB-STATIC-MEMBER: a record that is not whole proves nothing', () => {
     assert.deepEqual(parsed.types.get(0x1000).members[0], { name: 'a', typeIndex: 0x74, offset: 0 }, label);
     assert.deepEqual(layouts(parsed), [], label);
   }
+});
+
+test('REG-PDB-LF-INDEX: a count that needs more than 16 bits is compared by its low 16', () => {
+  // clang 18 declares 70000 members as 4464 and 65536 as 0.
+  const chain = (total, child) => {
+    const records = [];
+    for (let left = total; left > 0; left -= Math.min(left, 3000)) {
+      records.push(list(...Array.from({ length: Math.min(left, 3000) }, () => child), records.length ? link(0x1000 + records.length - 1) : []));
+    }
+    return records;
+  };
+  for (const [total, declared, whole] of [[70000, 4464, true], [65536, 0, true], [65535, 65535, true], [70000, 4465, false], [4464, 4463, false], [3001, 0, false]]) {
+    const records = chain(total, member('m', 0));
+    const parsed = parseTpiStream(stream(...records, struct('Huge', declared, 0x1000 + records.length - 1)));
+    assert.equal(parsed.complete, whole, `${total} as ${declared}`);
+    assert.deepEqual(layouts(parsed).map((l) => l.members.length), whole ? [total] : []);
+  }
+  const values = chain(65537, enumerate('A', 0));
+  assert.equal(parseTpiStream(stream(...values, enumeration('E', 1, 0x1000 + values.length - 1))).complete, true);
+});
+
+test('REG-PDB-CLASS-CHILDREN: classes with bases, vtables, methods and nested types are read whole', () => {
+  // TPI stream clang 18.1.3 and lld-link 18.1.3 write for
+  //   struct A { int a; };  struct Plain { int p; };
+  //   struct V1 { virtual void f(); virtual int g(int); int v; };
+  //   struct D1 : A, Plain { short s; void m(); void m(int); static int st; struct N { long q; } n; enum E { X, Y } e; typedef int TD; };
+  //   struct VB : virtual A { int b; virtual ~VB(); };
+  //   struct VI : VB { __int64 w; bool t; unsigned short us; };
+  //   struct Over : V1 { void f() override; float o; };
+  //   struct T { short a; unsigned short b; long c; unsigned long d; __int64 e; unsigned __int64 f; bool g; char16_t h; char32_t i;
+  //     signed char j; char k; wchar_t l; long double m; char8_t *n; };
+  const parsed = parseTpiStream(new Uint8Array(gunzipSync(Buffer.from('H4sIAAAAAAACA32U204UQRCGv+5ZluXg0jsw8RiUg0YwIRANHm4cCGC8QS8A9dIDIgrISU3QGC99Fh/Fp3HXB8BUde/s7OziJJut7v6ru6r+qn/g95y5'
+    + 'B+DgkYM/vdDH6WkJOD2N5IQrxv8qwZZvnJ4Efljavo05Zh4urG/MpSmNepl+LOv1fqwzDgYxsuPkrcGSoYyJxesSfS4KMUTO31QK//2YWJ48DrjjNpyh'
+    + 'HHDzRHHfCHI755JI8RU+U0uG6QmYtzTqsu51PpctGnXJo4S1lYCROF0hjyxmzBl5L3n8ksePdsUsKGQhTbnR9fzpzsvtPcWoleF+drz14MGq4lZTfbAe'
+    + 'E8U2kQo+R/4NLxinN7FUrNRhyHmvZfF6dmc5XWrlNRC4aHIg61qBg86zVt1jyrGcxcIJMOzghChmJGJQMY262OcclGjUhZuacnNENfB0dIzuV7XGe8qf'
+    + 'Ux42GUosIw52adRdgmJWgy2Y5WDLPWtLKJ8DOJu4VsVGCvxUieJmj8BLhC8D9nzOp5Tjqx2/r7wI/mIbvpO/pp82OQfBr2Ivt/l18pnxcma/bSz6/lzM'
+    + '5swgfkbnwwRur+Vm7mrOHi1wLuuJAucyTyZwOKbzYpD5Gs/Nl+OVztdk8Pm+sUhznq6HPXn3WiHeLAbMGbPw5PPmoXqIkfncLMQt66lC3DdC7xF6T2JN'
+    + 'NdaP1JJepp3XAXk3wtpbubm/8L93MVQxsQQalWECqFLxuoVlxuXXPp4OXbOdM5XV3uY1z7rZjC+vf7fD/b4HDXfcmRr82Nf6sca/EuoxGuphC5xKfYaR'
+    + '3L+oPYvwdaz2mOr8pyP+ep3swdq7OV5nC29J3PMFjmR9v0t+8yG/DlwX3cl4zt3RqoXfa9ZJuGnxYHjooLser2noa2nKrzCntaAHzdwtr2jOb4nXao+r'
+    + 'dr3J6iYaJfaE1vBtroZbap9oDd+p/RWYZNvrm+TFe7X3gSk+qH0ATLOj9gJS4121v5XhHnuaSxXsYk5D0lwu3XtixXf1ymEX/TtRH9Gz5TZdavf5B6Rn'
+    + 'DAYoCAAA', 'base64'))));
+  assert.equal(parsed.complete, true);
+  assert.equal(parsed.fieldListIssues.size, 0);
+  const of = new Map(layouts(parsed).map((l) => [l.name, l]));
+  const shown = (name) => of.get(name).members.map((m) => `${m.offset} ${m.type.name} ${m.name}`);
+  assert.deepEqual(shown('V1'), ['8 int v']);
+  assert.equal(of.get('V1').hasVtablePointer, true);
+  assert.deepEqual(shown('D1'), ['8 short s', '12 struct D1::N n', '16 enum D1::E e']);
+  assert.deepEqual(of.get('D1').bases.map((b) => [b.offset, b.type.name]), [[0, 'struct A'], [4, 'struct Plain']]);
+  assert.deepEqual(of.get('D1').staticMembers.map((m) => m.name), ['st']);
+  assert.equal(of.get('D1').hasVtablePointer, false);
+  assert.deepEqual(shown('VB'), ['16 int b']);
+  assert.deepEqual(of.get('VB').virtualBases.map(({ type, ...rest }) => [type.name, rest]), [['struct A', { pointerOffset: 8, tableIndex: 1, indirect: false }]]);
+  assert.deepEqual(shown('VI'), ['24 __int64 w', '32 bool t', '34 unsigned short us']);
+  assert.equal(of.get('VI').virtualBases[0].indirect, true);
+  assert.deepEqual(of.get('VI').bases.map((b) => b.type.name), ['struct VB']);
+  assert.deepEqual(shown('Over'), ['16 float o']);
+  assert.deepEqual(shown('T'), ['0 short a', '2 unsigned short b', '4 long c', '8 unsigned long d', '16 __int64 e', '24 unsigned __int64 f',
+    '32 bool g', '34 char16_t h', '36 char32_t i', '40 char j', '41 char k', '42 wchar_t l', '48 double m', '56 char8_t * n']);
+  assert.ok(of.get('T').members.every((m) => m.type.complete));
+});
+
+const base = (type, at = 0) => padded([...u16(0x1400), 3, 0, ...u32(type), ...u16(at)]);
+const vbase = (type, pointer, leaf = 0x1401) => padded([...u16(leaf), 3, 0, ...u32(type), ...u32(pointer), ...u16(8), ...u16(1)]);
+const vtable = (type, pad = 0) => [...u16(0x1409), ...u16(pad), ...u32(type)];
+const nested = (name, type, pad = 0) => padded([...u16(0x1510), ...u16(pad), ...u32(type), ...text(name)]);
+const overloads = (name, count, methods) => padded([...u16(0x150f), ...u16(count), ...u32(methods), ...text(name)]);
+const oneMethod = (name, type, attributes = 3) => padded([...u16(0x1511), ...u16(attributes), ...u32(type), ...(attributes & 16 ? u32(0) : []), ...text(name)]);
+const pointerTo = (type) => [...u16(0x1002), ...u32(type), ...u32(0x1000c)];
+const memberFunction = [...u16(0x1009), ...u32(3), ...u32(0x1000), ...u32(0), 0, 0, 0, 0, ...u32(0), ...u32(0)];
+
+test('REG-PDB-CLASS-CHILDREN: a child backs a class only with the record it names', () => {
+  const a = member('a', 16);
+  // 0x1000 list, 0x1001 the class, then the records the children may name.
+  const others = [struct('B', 0, 0, 4), pointerTo(0x1002), memberFunction,
+    [...u16(0x1206), 3, 0, 0, 0, ...u32(0x1004), 0x13, 0, 0, 0, ...u32(0x1004), ...u32(8)], [...u16(0x1206), 3, 0, 1, 0, ...u32(0x1004)],
+    [...u16(0x1206), 3, 0, 0, 0, ...u32(0x1004), ...u32(0)], [...u16(0x1206)]];
+  const B = 0x1002, P = 0x1003, M = 0x1004, L = 0x1005, BAD = 0x1006, LONG = 0x1007, EMPTY = 0x1008, NONE = 0x1009;
+  const minusOne = [0, 0x80, 0xff];
+  const read = (count, ...children) => parseTpiStream(stream(list(...children, a), struct('C', count, 0x1000), ...others));
+  for (const [label, count, ...children] of [
+    ['base', 2, base(B)], ['interface base', 2, [...u16(0x151a), ...base(B).slice(2)]],
+    ['virtual base', 2, vbase(B, P)], ['indirect virtual base', 2, vbase(B, 0x603, 0x1402)],
+    ['vtable', 2, vtable(P)], ['nested', 2, nested('N', B)], ['nested primitive', 2, nested('N', 0x74)],
+    ['nested with attributes', 2, [...u16(0x1512), 3, 0, ...nested('N', B).slice(4)]],
+    ['method', 2, oneMethod('m', M)], ['new virtual method', 2, oneMethod('m', M, 0x13)], ['new pure virtual method', 2, oneMethod('m', M, 0x1b)], ['two overloads', 3, overloads('m', 2, L)],
+  ]) {
+    const parsed = read(count, ...children);
+    assert.equal(parsed.complete, true, label);
+    assert.deepEqual(layouts(parsed).map((l) => l.name), ['C'], label);
+    for (const wrong of [count - 1, count + 1]) assert.deepEqual(layouts(read(wrong, ...children)), [], `${label} declared ${wrong}`);
+  }
+  for (const [label, count, child, kept = 1] of [
+    ['base that is a pointer', 2, base(P)], ['base that is missing', 2, base(NONE)], ['base that is an int', 2, base(0x74)],
+    ['virtual base without its pointer', 2, vbase(B, NONE)], ['virtual base of a method', 2, vbase(M, P)], ['vbptr that is an int', 2, vbase(B, 0x74)], ['vbptr of an unknown kind', 2, vbase(B, 0x803)],
+    ['vtable that is a class', 2, vtable(B)], ['vtable with padding set', 2, vtable(P, 1)],
+    ['nested type that is missing', 2, nested('N', NONE)], ['nested type zero', 2, nested('N', 0)], ['nested with padding set', 2, nested('N', B, 1)],
+    ['method that is a class', 2, oneMethod('m', B)], ['method that is a list', 2, oneMethod('m', L)],
+    ['one overload of two', 2, overloads('m', 1, L)], ['three overloads of two', 4, overloads('m', 3, L)], ['no overload', 1, overloads('m', 0, L)],
+    ['overloads that are a method', 2, overloads('m', 1, M)], ['overload list with padding set', 2, overloads('m', 1, BAD)],
+    ['overload list with a rest', 2, overloads('m', 1, LONG)], ['no overload in an empty list', 1, overloads('m', 0, EMPTY)],
+    ['base before the object', 2, padded([...base(B).slice(0, 8), ...minusOne])],
+    ['vbptr before the object', 2, padded([...vbase(B, P).slice(0, 12), ...minusOne, ...u16(1)])],
+    ['base without filler', 2, base(B).slice(0, 10)], ['base cut short', 2, base(B).slice(0, 8), 0],
+    ['virtual base cut short', 2, vbase(B, P).slice(0, 12), 0], ['a kind nobody knows', 2, [...u16(0x1530), 0, 0, ...u32(0)], 0],
+  ]) {
+    const parsed = read(count, child);
+    const fields = parsed.types.get(0x1000);
+    assert.equal(fields.complete, false, label);
+    assert.equal(parsed.complete, false, label);
+    assert.deepEqual(layouts(parsed), [], label);
+    if (kept) assert.deepEqual(fields.members.map((m) => m.name), ['a'], `${label}: the member behind it stays readable`);
+  }
+  // The same check holds behind a link, in either part.
+  for (const [head, tail, count, whole] of [[base(B), a, 2, true], [base(P), a, 2, false], [a, base(B), 2, true], [a, base(P), 2, false]]) {
+    const parsed = parseTpiStream(stream(list(head, link(0x1009)), struct('C', count, 0x1000), ...others, list(tail)));
+    assert.equal(parsed.complete, whole);
+    assert.equal(layouts(parsed).length, whole ? 1 : 0);
+  }
+});
+
+test('REG-PDB-CLASS-CHILDREN: classes do not take the type budget of plain structures', () => {
+  const parsed = parseTpiStream(stream(struct('B', 0, 0, 4), list(base(0x1000), member('a', 4)), struct('C', 2, 0x1001),
+    list(member('x', 0), member('y', 4)), struct('Small', 2, 0x1003)));
+  const published = new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed, maxTypeWork: 2 } });
+  assert.deepEqual(published.map(({ name, members }) => [name, members.map((m) => m.type.name)]), [['C', ['unknown']], ['Small', ['int', 'int']]]);
 });
