@@ -40,6 +40,7 @@ import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
+import { compactPseudoC } from './pseudocode-compact.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
@@ -4813,6 +4814,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           });
           const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
           active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
+          if (!reading.enabled && !styled.styleSkipped) active = compactPseudoC(active, findSignatureLineIndex(active));
         } catch {
           active = structuredRawLines;
         }
@@ -4924,7 +4926,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       syncFallbackPreludeUi(prelude);
       readingRows = reading.enabled ? createReadingRows(activeLines, i => lineStrings[i], prelude, sigIdx) : null;
 
-      const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
+      const highlightLines = goalCtx && activeText ? findGoalHighlightLines(lineStrings, { ...goalCtx, functionAddr: addr }) : [];
       const highlightSet = new Set(highlightLines);
       let firstGoalHighlight = null;
       const noteCache = new Map();

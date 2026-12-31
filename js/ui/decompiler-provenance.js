@@ -7,6 +7,7 @@ import { scanLineCodeState, objcSelectorOffsets } from '../decompiler/wasm-user-
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
+import { compactPseudoC } from './pseudocode-compact.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { tidyDeclinedLines } from '../decompiler/declined-tidy.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
@@ -158,7 +159,19 @@ export function appendHighlighted(row, content, opts = {}) {
   C_TOKEN.lastIndex = last;
   for (let match = C_TOKEN.exec(content); match; match = C_TOKEN.exec(content)) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
-    if (match.index > last) row.append(h('span', null, content.slice(last, match.index)));
+    if (match.index > last) {
+      const gap = content.slice(last, match.index);
+      // REG-C-DISPLAY-WRAP: Wrap already supplies the base indent and
+      // two spaces. Keep those characters selectable without painting twice.
+      if (indent && gap.includes('\n')) {
+        const parts = gap.split('\n');
+        row.append(parts[0]);
+        for (const part of parts.slice(1)) {
+          const width = Math.min(indent + 2, part.length - part.trimStart().length);
+          row.append('\n', h('span', 'ui-code-indent', part.slice(0, width)), part.slice(width));
+        }
+      } else row.append(h('span', null, gap));
+    }
     const group = match.slice(1).findIndex(value => value !== undefined);
     let cls = C_TOKEN_CLASS[group] || null;
     const tokenText = match[0];
@@ -1973,7 +1986,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       patchTitles.clear();
       selectedOrigIndices = null;
       looseRow = null;
-      const activeLines = cleanViewOn ? cleanLines : indexedRaw;
+      const activeLines = !cleanViewOn ? indexedRaw
+        : reading.enabled || options.idaStyle === false || styleSkipped ? cleanLines
+        : compactPseudoC(cleanLines, displaySignatureIndex(cleanLines, preludeLength(cleanLines)));
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
       // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of

@@ -281,3 +281,141 @@ test('REG-READER-KEYWORDS: the return warning stays a comment and grouped let is
     assert.ok(view.code.querySelectorAll('.tok-type').some(n => n.textContent === 'Pointer'));
   }, { hostViewMenu: true, text: ja => ja });
 });
+
+const cleanBody = (sig, body) => [
+  line(sig, 'sig'), line('{', 'ctrl'),
+  ...body.map(([indent, text], i) => ({ ...line(text, text ? 'stmt' : 'blank'), indent, _origIdx: i + 2, row: i + 20 })),
+  line('}', 'ctrl'),
+];
+const compact = async lines => (await import('../../js/ui/pseudocode-compact.js')).compactPseudoC(lines, 0);
+
+test('REG-C-DISPLAY-COPY: identical parameter copies disappear with their gap, signed views stay linked', async () => {
+  const lines = cleanBody('unsigned int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'int a1_i32 = a1;'], [1, ''],
+    [1, 'if ( a1_u32 == 0 )'], [2, 'return 0;'], [1, 'return a1_i32 / a1_u32; // a1_u32'],
+  ]);
+  const was = structuredClone(lines);
+  const result = await compact(lines);
+  assert.deepEqual(result.slice(2, -1).map(l => l.text), [
+    'int a1_i32 = a1;', '', 'if ( a1 == 0 )', 'return 0;', 'return a1_i32 / a1; // a1_u32',
+  ]);
+  assert.ok(result[4]._origIdxs.includes(2));
+  assert.deepEqual(result[4].source.rows, [23, 20]);
+  assert.deepEqual(lines, was);
+  const plain = cleanBody('unsigned int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, ''], [1, 'return a1_u32 + a1;'],
+  ]);
+  assert.equal((await compact(plain))[2].text, 'return a1 + a1;');
+  shown({ lines: plain }, view => {
+    assert.doesNotMatch(rowsOf(view).join('\n'), /a1_u32/);
+    assert.match(view.getCompilableText(), /unsigned int a1_u32 = a1;/);
+  }, { cleanView: true, idaStyle: true });
+  shown({ lines: plain }, view => assert.match(rowsOf(view).join('\n'), /a1_u32/));
+});
+
+test('REG-C-DISPLAY-COPY: retain conversions, writes, address escapes, comments, strings and shadowing', async () => {
+  for (const [type, extra] of [
+    ['int', ''], ['unsigned __int64', ''], ['volatile unsigned int', ''],
+    ...['a1 = 2;', '++a1;', 'a1_u32 += 1;', 'return (&a1) == p;', 'return f(&a1_u32);',
+      'if ( (a1)++ )', 'int a1 = 3;', 'return s.a1_u32;', 'return "a1_u32";', '#ifdef X',
+      '/*', 'return a1_u32 = 2;', 'return (a1) = 2;'].map(text => ['unsigned int', text]),
+  ]) {
+    const lines = cleanBody('int f(' + type + ' a1)', [
+      [1, 'unsigned int a1_u32 = a1;'], [1, extra], [1, 'return a1_u32;'],
+    ]);
+    assert.deepEqual(await compact(lines), lines, type + ' ' + extra);
+  }
+});
+
+test('REG-C-DISPLAY-EXIT: lift the final return or switch only after an unconditional exit', async () => {
+  const body = [[1, 'if ( a1 )'], [2, 'return 1;'], [1, 'else'], [2, 'switch ( a1 )'],
+    [2, '{'], [3, 'case 0:'], [4, 'return 0;'], [2, '}']];
+  const result = await compact(cleanBody('int f(int a1)', body));
+  assert.deepEqual(result.slice(2, -1).map(l => [l.indent, l.text]), [
+    ...body.slice(0, 2), [1, 'switch ( a1 )'], [1, '{'], [2, 'case 0:'], [3, 'return 0;'], [1, '}'],
+  ]);
+  assert.ok(result[4]._origIdxs.includes(4));
+  const braced = [[1, 'if ( a1 )'], [1, '{'], [2, 'v1 = f();'], [2, 'return v1;'], [1, '}']];
+  const tail = [[1, 'else'], [2, 'return 0; // default']];
+  const lifted = await compact(cleanBody('int f(int a1)', [...braced, ...tail]));
+  assert.deepEqual(lifted.slice(-2).map(l => [l.indent, l.text]), [[1, 'return 0; // default'], [0, '}']]);
+  for (const unsafe of [
+    [[1, 'if ( a1 )'], [2, 'f();'], ...tail],
+    [...braced.slice(0, 2), [2, 'if ( v1 )'], [3, 'return 1;'], [1, '}'], ...tail],
+    [[1, 'while ( a1 )'], ...body.map(([n, t]) => [n + 1, t])],
+    [...body.slice(0, 2), [1, 'else // keep'], ...body.slice(3)],
+  ]) {
+    const lines = cleanBody('int f(int a1)', unsafe);
+    assert.deepEqual(await compact(lines), lines);
+  }
+});
+
+test('REG-C-DISPLAY-WRAP: break conditional chains by arm, keeping casts, comments and one source row', async () => {
+  const expr = 'return a1 > 50 ? 0xFFFFFFFE : (a1 & 1) == 0 ? a1 << 1 : a1 + 1; // limit';
+  const short = 'return a1 ? 1 : 0;';
+  const literal = 'return check("what ? : now", a1) ? "hello : there" : "really ?";';
+  const rows = cleanBody('int f(int a1)', [[1, expr], [1, short], [1, literal],
+    [1, 'return ((a1 + 2));'], [1, 'return (a1 + 2) * 3;'], [1, 'return (unsigned int)a1;']]);
+  const result = await compact(rows);
+  assert.equal(result[2].text, 'return a1 > 50 ? 0xFFFFFFFE\n        : (a1 & 1) == 0 ? a1 << 1\n        : a1 + 1; // limit');
+  assert.equal(result[2]._origIdx, 2);
+  assert.equal(result.length, rows.length);
+  assert.deepEqual(result.slice(3, -1).map(l => l.text), [short, literal, 'return a1 + 2;', 'return (a1 + 2) * 3;', 'return (unsigned int)a1;']);
+});
+
+test('REG-C-DISPLAY-FALLTHROUGH: a conditional goto must not consume the next statement', async () => {
+  const jump = [[1, 'goto loc_10;'], [1, 'loc_10:'], [1, 'return (int)a1;']];
+  const rows = await compact(cleanBody('int f(int a1)', jump));
+  assert.deepEqual(rows.slice(2, -1).map(l => l.text), ['loc_10:', 'return a1;']);
+  const guarded = cleanBody('int f(int a1)', [[1, 'if ( a1 )'], ...jump]);
+  assert.ok((await compact(guarded)).some(l => l.text === 'goto loc_10;'));
+});
+
+test('REG-C-DISPLAY-WRAP: nested true arms, long calls and boolean tests keep all tokens in order', async () => {
+  const expressions = [
+    'return a1 >= 0 ? a1 > 100 ? 0xFFFFFFFE : (unsigned int)a1 << 1 : 0xFFFFFFFF;',
+    'return test_value(long_argument_name, another_long_argument, final_argument, last_argument);',
+    'if ( first_condition_is_true && second_condition_is_true && third_condition_is_also_true )',
+  ];
+  const rows = await compact(cleanBody('int f(int a1)', expressions.map(t => [1, t])));
+  for (const [i, expr] of expressions.entries()) {
+    assert.match(rows[i + 2].text, /\n/);
+    assert.equal(rows[i + 2].text.replace(/\n +/g, ' '), expr);
+  }
+});
+
+test('REG-C-DISPLAY-COPY: a declaration inside a nested scope must keep its own name', async () => {
+  const lines = cleanBody('unsigned int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'if ( a1_u32 )'], [1, '{'],
+    [2, 'int a1_u32 = 0;'], [2, 'return a1_u32;'], [1, '}'], [1, 'return a1_u32;'],
+  ]);
+  assert.deepEqual(await compact(lines), lines);
+});
+
+test('REG-C-DISPLAY-WRAP: an indirect call keeps the argument group together below the long pointer type', async () => {
+  const call = 'return ((unsigned __int64 (*)(unsigned int, unsigned __int64, void *))v1)((unsigned int)a2, a2, v1);';
+  const rows = await compact(cleanBody('int f(void)', [[1, call]]));
+  assert.equal(rows[2].text, call.replace('v1)(', 'v1)(\n        '));
+});
+
+test('REG-C-DISPLAY-COPY: keep user identifiers and casts on a loop variable shadowing a parameter', async () => {
+  const names = cleanBody('int f(unsigned int a1)', [
+    [1, 'unsigned int a1_u32 = a1;'], [1, 'return 金額a1_u32 + a1_u32;'],
+  ]);
+  assert.deepEqual(await compact(names), names);
+  const loop = cleanBody('int f(int a1)', [
+    [1, 'for ( unsigned int a1 = 0; a1 < 3; ++a1 )'], [2, 'return (int)a1;'],
+  ]);
+  assert.deepEqual(await compact(loop), loop);
+});
+
+test('REG-C-DISPLAY-WRAP: drop redundant condition brackets, preserve short choices and the wrap preference', async () => {
+  const nested = 'return a1 > 0 ? (unsigned int)(a2 > 0 ? a2 : 0) * a1 : 0;';
+  const simple = 'consume(first_argument, second_argument, third_argument, fourth_argument, last_argument);';
+  const rows = cleanBody('int f(int a1, int a2)', [
+    [1, 'if ( ((a1 < a2)) )'], [2, nested], [1, simple], [1, 'if ( (a1 & 1) == 0 )'],
+  ]);
+  assert.deepEqual((await compact(rows)).slice(2, -1).map(l => l.text), [
+    'if ( a1 < a2 )', nested, simple, 'if ( (a1 & 1) == 0 )',
+  ]);
+});
