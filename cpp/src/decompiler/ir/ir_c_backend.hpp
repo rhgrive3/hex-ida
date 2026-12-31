@@ -106,6 +106,7 @@ struct IrCBackendConfig {
   bool fold_global_addresses = false;
   bool display_objc_void_method = false;  // Verified v16@0:8 for this IMP.
   hex::Span<const uint8_t> display_elf{};
+  const CFuncSig* forwarded_signature = nullptr;  // Direct, register-preserving wrapper.
   bool forwards_library_gp = false;  // Every RET directly forwards a verified GP library result.
 };
 

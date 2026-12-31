@@ -1309,6 +1309,102 @@ static void test_r2_f5_ir_expr_simplify_regressions() {
 
 }  // namespace
 
+// REG-DEMANDED-GP: preserve all other users of the wide intermediate.
+static void test_demanded_gp_bits() {
+  for (uint8_t w : {32u, 64u}) {
+    IrBuilder b;
+    const auto x = b.param(reg_slot_gp(0));
+    const auto hi = b.konst(0xff00, w), lo = b.konst(255, w);
+    const auto wide = b.add(OP_OR, w, x, hi);
+    const auto result = b.add(OP_AND, w, wide, lo);
+    const auto flags = b.add(OP_FLAG_TST, w, wide, hi);
+    const auto observed = b.add(OP_AND, w, wide, hi);
+    const auto narrowed = b.add(OP_ZEXT, w, wide, kNoVal, kNoVal, 8);
+    // Bit 7 is known one at a, so setting bits 7..15 can only change 8..15.
+    const auto bit7 = b.add(OP_OR, w, x, b.konst(128, w));
+    const auto a = b.add(OP_XOR, w, bit7, b.konst(16, w));
+    const auto v = b.add(OP_OR, w, b.konst(0xff80, w), a);
+    const auto known = b.add(OP_AND, w, lo, v);
+    const auto mixed = b.add(OP_OR, 32, x, b.konst(0xff00, 32));
+    const auto wide_use = b.add(OP_AND, 64, mixed, b.konst(0xffffffff000000ffULL));
+    simplify_ir_expressions(b.insts, &b.count, 128, nullptr, 0, nullptr, nullptr, nullptr);
+    CHECK(b.insts[result].op == OP_AND && b.insts[result].src0 == x && b.insts[result].src1 == lo);
+    CHECK(b.insts[wide].op == OP_OR && b.insts[wide].src1 == hi);
+    CHECK(b.insts[flags].op == OP_FLAG_TST && b.insts[flags].src0 == wide);
+    CHECK(b.insts[observed].src0 == wide);
+    CHECK(b.insts[narrowed].op == OP_ZEXT && b.insts[narrowed].src0 == x);
+    CHECK(b.insts[known].op == OP_AND && b.insts[known].src1 == a);
+    CHECK(b.insts[wide_use].src0 == mixed);
+  }
+
+  // Check the actual matcher, both operand orders, W and X, valid and invalid
+  // extensions, plus the no-rewrite side of every mask test. Each admitted
+  // operation is bit-local: x=0 and x=~0 exercise both inputs at every bit.
+  for (uint8_t w : {32u, 64u})
+  for (IrOp producer : {OP_AND, OP_OR, OP_XOR, OP_ZEXT, OP_SEXT})
+  for (IrOp consumer : {OP_AND, OP_OR, OP_ZEXT})
+  for (unsigned order = 0; order < 4; ++order)
+  for (uint64_t m : {8ULL, 16ULL, 32ULL, 63ULL, 0xff00ULL, 0xff80ULL, 0xffffffffffffff00ULL})
+  for (uint64_t n : {8ULL, 16ULL, 32ULL, 64ULL, 255ULL, 0xff00ULL, 0xffffULL}) {
+    IrBuilder b;
+    const auto x = b.param(reg_slot_gp(0));
+    auto emit = [&](IrOp op, uint32_t arg, uint64_t k, bool swap) {
+      if (op == OP_ZEXT || op == OP_SEXT) return b.add(op, w, arg, kNoVal, kNoVal, k);
+      const auto c = b.konst(k, w);
+      return b.add(op, w, swap ? c : arg, swap ? arg : c);
+    };
+    const auto mid = emit(producer, x, m, order & 1);
+    const auto result = emit(consumer, mid, n, order & 2);
+    ExprSimplifyConfig cfg{};
+    cfg.enable_mba = false;
+    simplify_ir_expressions(b.insts, &b.count, 128, nullptr, 0, &cfg, nullptr, nullptr);
+    const auto valid = [](IrOp op, uint64_t k) {
+      return op != OP_SEXT && (op != OP_ZEXT || k == 8 || k == 16 || k == 32);
+    };
+    auto eval = [w](IrOp op, uint64_t v, uint64_t k) {
+      uint64_t result = op == OP_AND ? v & k : op == OP_OR ? v | k :
+                        op == OP_XOR ? v ^ k : v % (1ULL << k);
+      return w == 64 ? result : static_cast<uint32_t>(result);
+    };
+    bool omit = valid(producer, m) && valid(consumer, n);
+    if (omit) {
+      for (uint64_t v : {0ULL, ~0ULL}) {
+        omit &= eval(consumer, eval(producer, v, m), n) == eval(consumer, v, n);
+      }
+    }
+    const auto& out = b.insts[result];
+    const bool swap = consumer != OP_ZEXT && (order & 2);
+    CHECK(out.op == consumer && out.width == w);
+    CHECK((swap ? out.src1 : out.src0) == (omit ? x : mid));
+    CHECK(consumer == OP_ZEXT ? out.imm == n : b.insts[swap ? out.src0 : out.src1].imm == n);
+  }
+
+  // An exhausted analysis budget keeps the original use.
+  for (unsigned depth : {8u, 9u}) {
+    IrBuilder b;
+    auto x = b.param(reg_slot_gp(0));
+    for (unsigned i = 0; i < depth; ++i) x = b.add(OP_XOR, 64, x, b.konst(i + 1));
+    const auto wide = b.add(OP_OR, 64, x, b.konst(0xff00));
+    const auto result = b.add(OP_AND, 64, wide, b.konst(255));
+    ExprSimplifyConfig cfg{};
+    cfg.enable_mba = false;
+    simplify_ir_expressions(b.insts, &b.count, 128, nullptr, 0, &cfg, nullptr, nullptr);
+    CHECK(b.insts[result].src0 == (depth == 8 ? x : wide));
+  }
+
+  // A call, load, PHI, shift or division must terminate the analysis. Never
+  // assume such a result or a vector lane is a plain GP argument.
+  for (IrOp op : {OP_CALL, OP_LOAD, OP_PHI, OP_LSR, OP_UDIV, OP_PARAM}) {
+    IrBuilder b;
+    const auto x = b.add(op);
+    if (op == OP_PARAM) b.insts[x].reg_class = REG_CLASS_VEC;
+    const auto wide = b.add(OP_OR, 64, x, b.konst(0xff00));
+    const auto result = b.add(OP_AND, 64, wide, b.konst(255));
+    simplify_ir_expressions(b.insts, &b.count, 128, nullptr, 0, nullptr, nullptr, nullptr);
+    CHECK(b.insts[result].op == OP_AND && b.insts[result].src0 == wide);
+  }
+}
+
 static void test_width_sensitive_folds() {
   // PR #10194 IR-001. Enumerate the matcher widths and high-product tags.
   // The full input proof is in tools/validation/magic-division-proof.py.
@@ -1435,6 +1531,7 @@ static void test_objc_snapshot_and_delimiters() {
 
 int main() {
   test_objc_snapshot_and_delimiters();
+  test_demanded_gp_bits();
   test_width_sensitive_folds();
   test_nzcv_comparison_folding();
   test_pointer_and_array_recognition();

@@ -277,6 +277,12 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType copy[] = {ptr, cptr, size};
   static constexpr CType fill[] = {ptr, i32, size};
   static constexpr CType string_copy[] = {str, cstr, size};
+  static constexpr CType bounded_text[] = {cstr, size};
+  static constexpr CType bounded_format[] = {str, size, cstr};
+  static constexpr auto ctype_table = [](CType t) {
+    t.is_const = 1u;
+    return CType::ptr_to(CType::ptr_to(t));
+  };
   static constexpr CType object_slot[] = {CType::ptr_to(ptr), ptr};
   static constexpr CType weak_copy[] = {CType::ptr_to(ptr), CType::ptr_to(ptr)};
   static constexpr CType objects[] = {ptr, ptr, ptr};
@@ -375,7 +381,20 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
     name = "__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
   static constexpr CType assertion[] = {cstr, cstr, i32, cstr};
   static constexpr CType witness[] = {cptr, cptr, CType::custom("const void* const", 64u, 1u)};
-  static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
+  static constexpr struct { hex::StringView name; CFuncSig sig; bool elf_libc = false; } signatures[] = {
+      // REG-ELF-LIBC-SIGNATURES (test_known_c_library_declarations and
+      // arm64-signature-recovery.test.mjs). BL strdup returns char* in
+      // X0, not uint64_t. __ctype_b_loc returns a pointer to a table
+      // pointer. sprintf's fixed parameters do not describe the va-list.
+      {"strdup", {str, text, 1}, true}, {"strndup", {str, bounded_text, 2}, true},
+      {"strchr", {str, open_lib, 2}, true}, {"strrchr", {str, open_lib, 2}, true},
+      {"strstr", {str, text, 2}, true}, {"strcat", {str, string_copy, 2}, true},
+      {"stpcpy", {str, string_copy, 2}, true}, {"memchr", {ptr, find_byte, 3}, true},
+      {"sprintf", {i32, string_copy, 2, true}, true},
+      {"snprintf", {i32, bounded_format, 3, true}, true},
+      {"__ctype_b_loc", {ctype_table(CType::u(16u)), nullptr, 0}, true},
+      {"__ctype_tolower_loc", {ctype_table(i32), nullptr, 0}, true},
+      {"__ctype_toupper_loc", {ctype_table(i32), nullptr, 0}, true},
       {"malloc", {ptr, sizes, 1}}, {"calloc", {ptr, sizes, 2}},
       {"aligned_alloc", {ptr, sizes, 2}}, {"realloc", {ptr, resize, 2}},
       {"free", {CType::void_t(), resize, 1}},
@@ -609,6 +628,14 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   for (const auto& entry : signatures) {
     if (entry.name != name) continue;
     const auto& sig = entry.sig;
+    // REG-ELF-LIBC-SIGNATURES: a Darwin binding, a missing X0 result
+    // or a remapped fixed argument cannot certify this AAPCS64 import.
+    // A variadic tail may still be unknown. Preserve its loss flags.
+    if (entry.elf_libc &&
+        (site.abi.variant != hex::abi::Arm64AbiVariant::AAPCS64 ||
+         !site.target || site.abi.call_target != site.target || site.abi.ret.partial ||
+         site.abi.gp_ret_mask != 1u || site.abi.fp_ret_mask ||
+         (!sig.is_variadic && (site.abi.partial || site.partial)))) return nullptr;
     if (sig.is_variadic != site.is_variadic ||
         (sig.is_variadic ? site.fixed_param_count != sig.param_count || argc < sig.param_count
                          : argc != sig.param_count) ||
@@ -616,6 +643,9 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
     for (uint32_t i = 0; i < sig.param_count; ++i) {
       const auto& arg = site.abi.args[i];
       const auto& type = sig.param_types[i];
+      if (entry.elf_libc &&
+          (arg.reg_count != 1u || arg.regs[0].bank != hex::abi::RegBank::GP ||
+           arg.regs[0].index != i || arg.kind != hex::decomp::ir::CallArgBindingKind::REG)) return nullptr;
       // REG-SWIFT-SELF-IMPORT: an ordinary C void* would read X1 or X2.
       const bool context = sig.swift_context_last && i + 1u == sig.param_count;
       if (context && (arg.reg_count != 1u || arg.regs[0].bank != hex::abi::RegBank::GP ||
@@ -1998,6 +2028,14 @@ struct LoweringCtx {
     }
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
+      // REG-SSA-INDEXED-PARAM (test_indexed_param_layout): X1=1<<62
+      // in LDR S0,[X0,X1,LSL #2] reads X0. Recovering float* does not
+      // prove X1 in bounds. Keep the original wrapping byte expression.
+      if (types && types->indexed_gp_mask && pa.base_val < inst_count) {
+        const IrInst& base = insts[pa.base_val];
+        if (base.op == OP_PARAM && base.reg_class == REG_CLASS_GP && base.imm < 8u &&
+            (types->indexed_gp_mask & (1u << base.imm))) return original_byte_lvalue();
+      }
       // REG-IR-WINDEX: verify the actual address DAG. The pointer summary
       // alone cannot distinguish W extensions from byte or halfword ones.
       if (pa.index_unwrapped || (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.field_offset < 0)) {
@@ -7023,6 +7061,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       sanitized_types.reset();
       sanitized_types.value_count = tlim;
+      sanitized_types.indexed_gp_mask = input.types->indexed_gp_mask;
       sanitized_types.types = flat_types;
       sanitized_types.sources = flat_sources;
       effective_types = &sanitized_types;
@@ -7724,14 +7763,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   {
   hex::ArenaScope expr_scope(scratch_arena);
   uint8_t* expr_depth = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
-  uint16_t* expr_weight = hex::arena_alloc_zeroed<uint16_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+  // Both weights saturate at the cut, so they fit in the previous two bytes.
+  struct ExprWeight { uint8_t ssa, expanded; };
+  ExprWeight* expr_weight = hex::arena_alloc_zeroed<ExprWeight>(scratch_arena, inst_count > 0u ? inst_count : 1u);
   if (!expr_depth || !expr_weight) {
     res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
   static constexpr uint8_t kMaterializeDepth = 12u;
-  static constexpr uint16_t kMaterializeWeight = 48u;
+  static constexpr uint8_t kMaterializeWeight = 48u;
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     const bool flags_val = is_flags_value_op(ins);
@@ -7744,18 +7785,53 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         ins.block >= input.block_count) continue;
     uint8_t max_depth = 0u;
     uint32_t weight = 1u;
-    auto observe = [&](uint32_t raw_id) {
+    // REG-EXPANDED-OPERANDS (test_expanded_operand_budget): eleven
+    // immediate RORs printed 16,377 expression nodes. Nine nested SDIV
+    // divisors truncated the output. Charge occurrences in build_inst_rhs,
+    // including the zero and signed overflow tests, even for shared nodes.
+    const bool sdiv = ins.op == OP_SDIV;
+    const bool udiv = ins.op == OP_UDIV;
+    bool rotate = false;
+    if (ins.op == OP_ROR && (ins.width == 32u || ins.width == 64u)) {
+      const uint32_t count = follow_copies(input.insts, inst_count, ins.src1);
+      rotate = count < inst_count && input.insts[count].op == OP_CONST &&
+               (input.insts[count].imm & (ins.width - 1u)) != 0u;
+    }
+    // REG-EXPANDED-OPERANDS: split *before* duplication. A uint8_t
+    // local for ROR X would truncate the register. Require one reader
+    // in this block that explicitly recovers the same unsigned W/X
+    // bits, even for a signed SDIV temporary. No edge or load moves.
+    const auto can_split = [&](uint32_t v) {
+      const IrInst& src = input.insts[v];
+      if (ins.reg_class != REG_CLASS_GP || (ins.width != 32u && ins.width != 64u) ||
+          src.block != ins.block || src.reg_class != REG_CLASS_GP || src.width != ins.width ||
+          use_counts[v] != 1u || (src.op != OP_ROR && src.op != OP_SDIV && src.op != OP_UDIV))
+        return false;
+      const IrType t = effective_types ? effective_types->type_of(v) : IrType::unknown();
+      return t.is_unknown() || ((t.kind == TypeKind::UINT_N || t.kind == TypeKind::INT_N) &&
+                                t.bit_width == src.width && !t.ptr_depth && !t.is_const && !t.name_len);
+    };
+    // Fixed nodes include casts, literals and operators. ROR emits two
+    // literal shifts instead of the SSA count operand.
+    uint32_t expanded = rotate ? 7u : sdiv ? 15u : udiv ? 5u : 1u;
+    auto observe = [&](uint32_t raw_id, uint32_t occurrences = 1u) {
       if (raw_id == kNoVal) return;
       const uint32_t v = follow_copies(input.insts, inst_count, raw_id);
-      uint32_t w = 1u;
-      if (v < i && materialized[v] == 0u) {
-        if (expr_depth[v] > max_depth) max_depth = expr_depth[v];
-        if (expr_weight[v] != 0u) w = expr_weight[v];
+      ExprWeight w{1u, 1u};
+      if (v < i && !materialized[v] && expr_weight[v].ssa) {
+        if (occurrences > 1u && expanded + occurrences * expr_weight[v].expanded >= kMaterializeWeight &&
+            can_split(v)) {
+          materialized[v] = 1u;
+        } else {
+          w = expr_weight[v];
+          if (expr_depth[v] > max_depth) max_depth = expr_depth[v];
+        }
       }
-      weight = (weight + w > 4096u) ? 4096u : weight + w;
+      weight += w.ssa;
+      expanded += occurrences * w.expanded;
     };
-    observe(ins.src0);
-    observe(ins.src1);
+    observe(ins.src0, rotate || sdiv ? 2u : 1u);
+    observe(ins.src1, rotate ? 0u : sdiv ? 3u : udiv ? 2u : 1u);
     observe(ins.src2);
     if (select_cmps->get(i).op != CMP_NONE && select_cmps->get(i).is_const == 0u) {
       observe(select_cmps->get(i).lhs);
@@ -7766,10 +7842,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       observe(ptr_accesses->get(i).index_val);
     }
     if (magic_divs->get(i).matched != 0u && magic_divs->get(i).is_modulo != 0u) observe(magic_divs->get(i).dividend);
-    if (flags_val) weight = (weight * 6u > 4096u) ? 4096u : weight * 6u;
+    if (flags_val) weight *= 6u;
     expr_depth[i] = static_cast<uint8_t>(max_depth + 1u);
-    expr_weight[i] = static_cast<uint16_t>(weight);
-    if (expr_depth[i] >= kMaterializeDepth || expr_weight[i] >= kMaterializeWeight) materialized[i] = 1u;
+    if (expr_depth[i] >= kMaterializeDepth || weight >= kMaterializeWeight) {
+      materialized[i] = 1u;
+      continue;
+    }
+    expr_weight[i] = {static_cast<uint8_t>(weight),
+                      static_cast<uint8_t>(expanded < kMaterializeWeight ? expanded : kMaterializeWeight)};
   }
   }  // release temporary expression analysis arrays
 
@@ -10831,7 +10911,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (ve.inst_idx < inst_count && vec128_wide[ve.inst_idx] == 0u) {
       const CType base_ty = resolve_inst_ctype(builder, input.insts, inst_count, ve.inst_idx,
                                                effective_types, input.call_abi, false);
-      const CType upg_ty = upgrade_array_base_type(ve.inst_idx, base_ty);
+      CType upg_ty = upgrade_array_base_type(ve.inst_idx, base_ty);
+      // REG-ELF-LIBC-SIGNATURES: declare the exact pointer both where
+      // the wrapper receives it and where it passes it on to strdup.
+      const auto* sig = config.forwarded_signature;
+      const auto& arg = input.insts[ve.inst_idx];
+      if (sig && ve.kind == IR_VAR_PARAM && arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP &&
+          arg.imm < sig->param_count && sig->param_types[arg.imm].ptr_depth)
+        upg_ty = sig->param_types[arg.imm];
       if (upg_ty.kind != CTYPE_UNKNOWN) {
         if (!upgraded_var_types_map.set(scratch_arena, ve.inst_idx, upg_ty, &upgraded_oom)) upgraded_oom = true;
       }
@@ -14544,6 +14631,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // REG-DISPLAY-FOLD (corpus v1 #3181). Recompile text is not touched.
   if (config.display_abi_gaps)
     DisplayFolder(func_ast, builder, scratch_arena).run(name_table, input.insts, inst_count, message_uses);
+
+  if (!config.fold_global_addresses && config.display_abi_gaps && !config.display_elf.empty())
+    resolve_linked_storage(scratch_arena, &func_ast, input.insts, inst_count, &name_table, config.display_elf);
 
   // REG-ELF-DISPLAY-STRINGS: inserting a long printf format before
   // DisplayFolder's text budget creates four extra argument temporaries.

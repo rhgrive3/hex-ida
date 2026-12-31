@@ -1622,6 +1622,79 @@ static void test_unnamed_vec128_wide_decl_uses_u128() {
   CHECK(std::strstr(res.printed.text, "hex_vec128_t") == nullptr);
 }
 
+// REG-EXPANDED-OPERANDS: count occurrences, not distinct CExpr addresses.
+// A ternary may share its divisor between a guard and the actual division.
+static uint32_t expanded_nodes(const CExpr* e, uint32_t depth = 1u) {
+  if (!e) return 0u;
+  CHECK(depth <= 12u);
+  CHECK(!e->arg_count);
+  return 1u + expanded_nodes(e->lhs, depth + 1u) + expanded_nodes(e->rhs, depth + 1u) +
+         expanded_nodes(e->third, depth + 1u);
+}
+
+static void test_expanded_operand_budget() {
+  for (bool display : {false, true}) {
+    for (uint8_t width : {32u, 64u}) {
+      const auto run = [&](IrOp op, uint32_t steps, uint32_t shift, bool narrow) {
+        MiniIrBuilder b;
+        const uint64_t addr = 0xC000u;
+        const uint32_t x = b.param(reg_slot_gp(0u), width, addr);
+        const uint32_t rhs = op == OP_ROR ? b.konst(shift, width, addr)
+                                           : b.param(reg_slot_gp(1u), width, addr);
+        uint32_t cur = x;
+        IrType types[128]{};
+        TypeSource sources[128]{};
+        for (uint32_t i = 0u; i < steps; ++i) {
+          const bool rotate = op == OP_ROR;
+          cur = b.add(op, width, rotate ? cur : rhs, rotate ? rhs : cur, kNoVal, 0u, addr + i * 4u);
+          if (narrow) types[cur] = IrType::uint_n(8u);
+        }
+        IrTypeMap map{b.count, types, sources};
+        BlockTerm term{};
+        term.op = TERM_RET;
+        term.val = cur;
+        term.pc = addr + steps * 4u;
+        term.succ_true = term.succ_false = -1;
+        static uint8_t buf[1024u * 1024u];
+        hex::Arena arena;
+        arena.init_fixed(buf, sizeof(buf));
+        IrCBackendInput in{};
+        in.insts = b.insts; in.io_inst_count = &b.count; in.inst_cap = 128u;
+        in.block_terms = &term; in.block_count = 1u; in.block_addrs = &addr;
+        if (narrow) in.types = &map;
+        IrCBackendConfig cfg{};
+        cfg.display_abi_gaps = display;
+        cfg.ret_type = CType::u(width);
+        const auto res = run_ir_c_backend(arena, in, cfg);
+        CHECK(res.ok && !res.validate_failed() && !res.printed.truncated);
+        if (steps == 1u || narrow || shift == 0u) {
+          CHECK(res.func_ast.local_count == 0u);
+          return;
+        }
+        CHECK(res.func_ast.local_count > 0u && res.func_ast.local_count < steps);
+        CHECK(res.printed.text_len < 4096u);
+        const CStmt* body = res.func_ast.body;
+        CHECK(body && body->stmt_count > 1u);
+        for (uint32_t i = 0u; i < body->stmt_count; ++i) {
+          const CStmt* stmt = body->stmts[i];
+          CHECK(stmt->kind == CSTMT_ASSIGN || stmt->kind == CSTMT_RETURN);
+          CHECK(expanded_nodes(stmt->rhs ? stmt->rhs : stmt->expr) <= 48u);
+          if (stmt->kind == CSTMT_ASSIGN) {
+            CHECK(stmt->expr->type.width_bits == width && !stmt->expr->type.ptr_depth);
+            CHECK(stmt->expr->type.kind == CTYPE_UINT || stmt->expr->type.kind == CTYPE_INT);
+          }
+        }
+      };
+      for (IrOp op : {OP_ROR, OP_SDIV, OP_UDIV}) {
+        run(op, 1u, 5u, false);
+        run(op, 11u, 5u, false);
+      }
+      run(OP_ROR, 11u, 0u, false);
+      run(OP_ROR, 3u, 5u, true);  // A uint8_t temporary would lose word bits.
+    }
+  }
+}
+
 static void test_deep_ptr_access_chain_materializes() {
   MiniIrBuilder b;
   BlockTerm term{};
@@ -6375,6 +6448,7 @@ static void test_r15_role_s_frame_epilogue_stack_copy_gp2_ret() {
 }
 
 int main() {
+  test_expanded_operand_budget();
   test_user_named_base_w_index_zero_extends();
   test_half_scalar_parameter();
   test_tagged_mulh_fallback();

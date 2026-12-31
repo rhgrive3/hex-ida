@@ -14,6 +14,94 @@ static inline uint64_t mask_width(uint64_t v, uint8_t width) {
   return v;
 }
 
+// REG-DEMANDED-GP. See test_demanded_gp_bits in test_ir_expr_naming_native.cpp
+// and prove_demanded_bits in tools/validation/cast-expr-simplify-proof.py.
+// Each bit of a masked GP word is independent. Instantiate these transfers on
+// symbolic words in the proof, including the actual predicate for bypassing a use.
+template<class Word>
+struct MaskedWord {
+  IrOp op;
+  Word mask;
+
+  struct Known { Word zero, one; };
+
+  Known forward(Known input) const {
+    if (op == OP_AND) return {input.zero | ~mask, input.one & mask};
+    if (op == OP_OR) return {input.zero & ~mask, input.one | mask};
+    return {(input.zero & ~mask) | (input.one & mask),
+            (input.one & ~mask) | (input.zero & mask)};
+  }
+
+  Word demanded() const {
+    if (op == OP_AND) return mask;
+    if (op == OP_OR) return ~mask;
+    return ~Word(0);
+  }
+
+  // (x | 0xff00) & 255 needs only x & 255. With 0xff80 instead, bit
+  // 7 changes the result for x=0 unless we know it was already set.
+  auto redundant(Known input, Word demand) const {
+    Word changed = mask;
+    if (op == OP_AND) changed = ~mask & ~input.zero;
+    if (op == OP_OR) changed = mask & ~input.one;
+    return (changed & demand) == Word(0);
+  }
+};
+
+struct MaskedUse {
+  MaskedWord<uint64_t> word;
+  uint32_t input;
+};
+
+static bool read_masked_use(const IrInst* insts, uint32_t id, uint8_t width, MaskedUse& use) {
+  const IrInst& v = insts[id];
+  // REG-DEMANDED-GP: (W(x) | 0xff00) & 0xffffffff000000ff must still
+  // clear bit 32 of x. Never cross a width change or interpret a sign
+  // extension as an AND (sxtb(0x80) & 0xffff must give 0xff80).
+  if (v.dead || v.width != width || v.reg_class != REG_CLASS_GP ||
+      v.subop || v.src0 >= id || v.src2 != kNoVal || v.mem_token != kNoVal) return false;
+  if (v.op == OP_ZEXT) {
+    if (v.src1 != kNoVal || (v.imm != 8 && v.imm != 16 && v.imm != 32)) return false;
+    use = {{OP_AND, (1ULL << v.imm) - 1}, v.src0};
+    return true;
+  }
+  if ((v.op != OP_AND && v.op != OP_OR && v.op != OP_XOR) || v.src1 >= id) return false;
+  const bool left_const = insts[v.src0].op == OP_CONST;
+  const IrInst& c = insts[left_const ? v.src0 : v.src1];
+  if (c.dead || c.op != OP_CONST || c.reg_class != REG_CLASS_GP || c.width != width) return false;
+  use = {{v.op, c.imm}, left_const ? v.src1 : v.src0};
+  return true;
+}
+
+// Analyze the original SSA chain without changing its producers. A second
+// reader (e.g. TST #0xff00) may observe every bit the first one ignores.
+static uint32_t masked_input_plan(const IrInst* insts, uint32_t id) {
+  const IrInst& root = insts[id];
+  if (root.op != OP_AND && root.op != OP_OR && root.op != OP_ZEXT) return kNoVal;
+  const uint8_t width = root.width;
+  if (width != 32 && width != 64) return kNoVal;
+  MaskedUse outer, inner;
+  if (!read_masked_use(insts, id, width, outer) ||
+      !read_masked_use(insts, outer.input, width, inner)) return kNoVal;
+
+  // Keep cost bounded per use and require a pure chain down to a GP input.
+  // The architectural parameter can be X even when the user reads W.
+  MaskedUse chain[8];
+  uint32_t count = 0;
+  uint32_t next = inner.input;
+  while (insts[next].op != OP_PARAM) {
+    if (count == 8 || !read_masked_use(insts, next, width, chain[count])) return kNoVal;
+    next = chain[count++].input;
+  }
+  const IrInst& param = insts[next];
+  if (param.dead || param.reg_class != REG_CLASS_GP ||
+      (param.width != width && param.width != 64)) return kNoVal;
+  MaskedWord<uint64_t>::Known known{};
+  while (count) known = chain[--count].word.forward(known);
+  const uint64_t demand = mask_width(outer.word.demanded(), width);
+  return inner.word.redundant(known, demand) ? inner.input : kNoVal;
+}
+
 static inline int64_t sext_width(uint64_t v, uint8_t width) {
   if (width == 32u) {
     return static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v)));
@@ -2256,6 +2344,15 @@ void simplify_ir_expressions(
             changed = true;
             continue;
           }
+        }
+
+        if (const uint32_t input = masked_input_plan(insts, i); input != kNoVal) {
+          if (k0) ins.src1 = input;
+          else ins.src0 = input;
+          if (use_bits_ready) inc_use(input);
+          stats.algebraic_folds++;
+          changed = true;
+          continue;
         }
 
         // Standard algebraic identities (preserve narrow zero-extension if source is wider than w)

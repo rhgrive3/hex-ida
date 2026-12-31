@@ -1,5 +1,6 @@
 #include "ir_ssa_types.hpp"
 #include "ir_types_internal.hpp"
+#include "ir_sp_analysis.hpp"
 
 #include "../../abi/arm64_abi_classifier.hpp"
 #include "../../../include/hex_core/types.hpp"
@@ -1300,6 +1301,250 @@ inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) 
   return td;
 }
 
+// REG-SSA-INDEXED-PARAM (test_indexed_param_layout): for the O0
+// STR X0,[SP,#8] spill, prove every overlapping use sees all eight bytes.
+// An intervening STR W1,[SP,#12], an escaped stack address, or an unknown
+// writer prevents using the reload as evidence about the entry register.
+template <typename Enqueue>
+bool visit_spill_reloads(const SsaSolverCtx& ctx, uint32_t store_id, Enqueue enqueue) {
+  const SsaFunction& fn = *ctx.fn;
+  const IrInst& store = fn.insts[store_id];
+  if (store.block != 0u || store.mem_bytes != 8u || store.mem_flags ||
+      store.width != 64u || fn.num_call_snaps || fn.inst_overflow) return false;
+
+  hex::ArenaScope scope(*ctx.scratch_arena);
+  SpOffsetTable sp{};
+  if (!compute_sp_offsets(*ctx.scratch_arena, *ctx.scratch_arena, fn.insts, fn.num_insts,
+                          fn.phi_args, fn.num_phi_args, &sp, false) ||
+      !sp.has_offset(store.src0)) return false;
+  const int64_t slot = sp.offset_of(store.src0);
+  if (slot > -8 || slot % 8) return false;
+  bool found = false;
+  for (uint32_t i = 0; i < fn.num_insts; ++i) {
+    if (i == store_id || !ctx.valid_val(i)) continue;
+    const IrInst& ins = fn.insts[i];
+    if (ins.op != OP_MEM_STORE && ins.op != OP_MEM_LOAD && ins.op != OP_LOAD) {
+      if (ir_op_has_mem_token(ins.op) || ins.op == OP_NEON_INTRINSIC ||
+          ins.op == OP_PAC_INTRINSIC) return false;
+      continue;
+    }
+    if (ins.op == OP_MEM_STORE && sp.is_derived(ins.src1)) return false;
+    if (!sp.has_offset(ins.src0)) {
+      if (ins.op == OP_MEM_STORE || sp.is_derived(ins.src0)) return false;
+      continue;
+    }
+    const int64_t off = sp.offset_of(ins.src0);
+    int64_t end = 0;
+    if (!ins.mem_bytes || !detail::add_i64_checked(off, ins.mem_bytes, &end)) return false;
+    if (end <= slot || off >= slot + 8) continue;
+    if (ins.op != OP_MEM_LOAD || off != slot || ins.mem_bytes != 8u || ins.mem_flags ||
+        ins.reg_class != REG_CLASS_GP || ins.width != 64u ||
+        (ins.block == 0u ? ins.pc <= store.pc : !fn.dominates(0, ins.block)) ||
+        !enqueue(i)) return false;
+    found = true;
+  }
+  return found;
+}
+
+// REG-SSA-LAYOUT-LINK (test_linked_layout): compute passes a two-arm
+// PHI to sum. The backedge is an eight-byte load from that same PHI+40.
+// Matching the width or a different base alone would invent a self link.
+uint32_t linked_field_load(const SsaSolverCtx& ctx, uint32_t param, uint32_t phi_id) {
+  const SsaFunction& fn = *ctx.fn;
+  const IrInst& phi = fn.insts[phi_id];
+  if (phi.reg_class != REG_CLASS_GP || phi.width != 64u || phi.phi_cnt != 2u ||
+      !fn.phi_args || phi.phi_off > fn.num_phi_args || fn.num_phi_args - phi.phi_off < 2u)
+    return kNoVal;
+  const PhiArg* arms = fn.phi_args + phi.phi_off;
+  const uint32_t id = arms[0].val == param ? arms[1].val : arms[0].val;
+  if (!ctx.valid_val(id)) return kNoVal;
+  const IrInst& load = fn.insts[id];
+  if (load.op != OP_MEM_LOAD || load.mem_bytes != 8u || load.width != 64u ||
+      load.mem_flags || load.reg_class != REG_CLASS_GP) return kNoVal;
+  uint32_t base = kNoVal;
+  int64_t off = 0;
+  ctx.decompose_addr(load.src0, &base, &off);
+  return base == phi_id ? id : kNoVal;
+}
+
+// REG-SSA-LAYOUT-LINK: a symbol named sum or an indirect call is not
+// identity. Bind only the matching physical argument in a direct BL
+// snapshot and reject ambiguous targets, partial summaries and ABI changes.
+void import_direct_fields(const SsaFunction& fn, SsaLayoutAnalysis& layouts,
+                          uint32_t value, uint8_t gp) {
+  auto& out = layouts.result;
+  if (!layouts.callees || !fn.call_snaps || fn.is_swift_abi ||
+      out.abi == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) return;
+  for (uint32_t i = 0; i < fn.num_call_snaps; ++i) {
+    const auto& snap = fn.call_snaps[i];
+    if (snap.call_inst >= fn.num_insts) continue;
+    const IrInst& call = fn.insts[snap.call_inst];
+    if (call.dead || call.op != OP_CALL || !call.imm || call.imm == fn.base_addr) continue;
+    const SsaDataLayout* callee = nullptr;
+    for (uint32_t j = 0; j < layouts.callee_count; ++j) {
+      const auto& candidate = layouts.callees[j];
+      if (candidate.function != call.imm) continue;
+      if (callee) { callee = nullptr; break; }
+      callee = &candidate;
+    }
+    if (!callee || !callee->complete || callee->abi != out.abi ||
+        callee->count > SsaDataLayout::capacity) continue;
+    for (uint32_t j = 0; j < callee->count; ++j) {
+      auto field = callee->accesses[j];
+      if (field.function != call.imm || field.gp >= kImplicitParamRegs ||
+          snap.gp[field.gp] != value) continue;
+      field.gp = gp;
+      field.call_pc = call.pc;
+      out.append(field);
+    }
+  }
+}
+
+// REG-SSA-LOOP-INDEX (test_loop_index). STRB [X0,W1,UXTW] reads the
+// low word even on entry with X1=0x100000000. STRB [X0,X1] does not.
+// Match the actual extension and update width, never the inferred type.
+SsaLoopIndex loop_index(const SsaSolverCtx& ctx, uint32_t index, uint32_t use_block) {
+  const auto& fn = *ctx.fn;
+  const auto& loops = fn.loops;
+  if (!ctx.valid_val(index) || !loops.complete || fn.irreducible_cfg || fn.inst_overflow ||
+      ctx.has_any_call_snap || !loops.header_to_loop || !loops.node_innermost_loop ||
+      !loops.loop_latch_off || !loops.loop_latch_nodes || !fn.phi_args ||
+      !fn.cfg.dom_tin || !fn.cfg.dom_tout || use_block >= fn.num_blocks) return {};
+  using Extension = SsaLoopIndex::Extension;
+  Extension extension = Extension::None;
+  const IrInst& operand = fn.insts[index];
+  if (operand.width != 64u || operand.reg_class != REG_CLASS_GP ||
+      is_pointer_or_func(ctx.type_at(index))) return {};
+  if (operand.op == OP_SEXT || operand.op == OP_ZEXT) {
+    if (operand.imm != 32u || !ctx.valid_val(operand.src0)) return {};
+    extension = operand.op == OP_SEXT ? Extension::Sxtw : Extension::Uxtw;
+    index = operand.src0;
+  }
+  const IrInst& phi = fn.insts[index];
+  const uint32_t header = phi.block;
+  if (phi.op != OP_PHI || phi.reg_class != REG_CLASS_GP || !reg_slot_is_gp(phi.slot) ||
+      phi.width != 64u || is_pointer_or_func(ctx.type_at(index)) || header >= fn.num_blocks ||
+      phi.phi_cnt != 2u || phi.phi_off > fn.num_phi_args || fn.num_phi_args - phi.phi_off < 2u)
+    return {};
+
+  // REG-SSA-LOOP-INDEX: a second exit may bypass the update. Only
+  // the single latch arm establishes the recurrence. An ADD on the
+  // entering arm or a different PHI (e.g. the trip counter) cannot.
+  const int32_t loop = loops.header_to_loop[header];
+  if (loop < 0 || static_cast<uint32_t>(loop) >= loops.num_loops ||
+      loops.node_innermost_loop[use_block] != loop) return {};
+  const uint32_t first = loops.loop_latch_off[loop];
+  if (first >= loops.num_back_edges || loops.loop_latch_off[loop + 1] != first + 1u) return {};
+  const uint32_t latch = static_cast<uint32_t>(loops.loop_latch_nodes[first]);
+  const PhiArg* arms = fn.phi_args + phi.phi_off;
+  const bool second = arms[1].pred_blk == latch;
+  const auto& back = arms[second];
+  const auto& entry = arms[!second];
+  if (back.pred_blk != latch || entry.pred_blk >= fn.num_blocks ||
+      !fn.dominates(header, latch) || fn.dominates(header, entry.pred_blk) ||
+      !ctx.valid_val(entry.val) || !ctx.valid_val(back.val)) return {};
+  const IrInst& update = fn.insts[back.val];
+  if (update.block != latch || update.reg_class != REG_CLASS_GP ||
+      update.width != (extension == Extension::None ? 64u : 32u) ||
+      (update.op != OP_ADD && update.op != OP_SUB) || update.src0 != index ||
+      !ctx.valid_val(update.src1)) return {};
+  const IrInst& delta = fn.insts[update.src1];
+  if (delta.op != OP_CONST || delta.width != update.width || !delta.imm || delta.imm > INT32_MAX)
+    return {};
+  const auto step = static_cast<int32_t>(delta.imm);
+  return {header, index, entry.val, update.op == OP_SUB ? -step : step, update.width, extension};
+}
+
+// Follow only full-width byte-address formation. No change to the address
+// expression, memory order, loads, or sign/zero extension of the index.
+// REG-SSA-INDEXED-PARAM: in he-000-O2, X0-4 and X0 both feed a shifted
+// ADD, but only the ADD results are already in the pointer webs. Simply
+// following one ADD would miss e.g. a second use returning X0 | 1.
+template <typename Observe>
+bool visit_param_accesses(const SsaSolverCtx& ctx, uint32_t param, Observe observe,
+                          SsaLayoutAnalysis* layouts = nullptr) {
+  const SsaFunction& fn = *ctx.fn;
+  struct Address { uint32_t id; int32_t offset; uint32_t stride; uint32_t index; };
+  Address pending[32] = {{param, 0, 0u, kNoVal}};
+  uint32_t count = 1u;
+  auto push = [&](uint32_t id, int32_t off, uint32_t stride, uint32_t index = kNoVal) {
+    if (count == sizeof(pending) / sizeof(*pending)) return false;
+    pending[count++] = {id, off, stride, index};
+    return true;
+  };
+  bool spilled = false;
+  uint32_t link = kNoVal;
+  const uint8_t gp = static_cast<uint8_t>(fn.insts[param].imm);
+  for (uint32_t pos = 0; pos < count; ++pos) {
+    const auto [v, offset, stride, index] = pending[pos];
+    if (ctx.sources[v] > TypeSource::INFERRED || fn.ret_gp_x1 == v ||
+        ctx.use_off[v] == ctx.use_off[v + 1u]) return false;
+    if (ctx.value_in_call_snap(v)) {
+      if (!layouts) return false;
+      if (offset == 0 && !stride) import_direct_fields(fn, *layouts, v, gp);
+    }
+    for (uint32_t b = 0; fn.terms && b < fn.num_blocks; ++b) {
+      const BlockTerm& t = fn.terms[b];
+      if (t.val == v && !(t.op == TERM_RET && !fn.has_ret_val) &&
+          !(layouts && t.op == TERM_COND_ZERO && t.width == 64u)) return false;
+    }
+    for (uint32_t j = ctx.use_off[v]; j < ctx.use_off[v + 1u]; ++j) {
+      const uint32_t id = ctx.use_ids[j];
+      const IrInst& ins = fn.insts[id];
+      if (layouts && ins.op == OP_CALL) continue;
+      if (layouts && ins.op == OP_PHI && v == param && link == kNoVal) {
+        link = linked_field_load(ctx, param, id);
+        if (link == kNoVal || !push(id, 0, 0)) return false;
+        continue;
+      }
+      if (ins.op == OP_MEM_STORE && ins.src1 == v) {
+        if (v != param || spilled || ins.src0 == v ||
+            !visit_spill_reloads(ctx, id, [&](uint32_t reload) { return push(reload, 0, 0); }))
+          return false;
+        spilled = true;
+        continue;
+      }
+      if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_MEM_STORE) {
+        if (ins.src0 != v || !ins.mem_bytes || (ins.mem_flags & ~(IR_MEM_SIGNED | IR_MEM_FP_SIMD)))
+          return false;
+        SsaLayoutAccess field{fn.base_addr, ins.pc, 0, offset, gp, ins.mem_bytes,
+                              static_cast<uint8_t>(stride), ins.op == OP_MEM_STORE, id == link};
+        if (stride == 1u || (stride && layouts)) field.index = loop_index(ctx, index, ins.block);
+        // REG-SSA-LOOP-INDEX: X0+X1 alone may be arbitrary integer
+        // addition. Require a recurrence before recording an unscaled index.
+        if (stride == 1u && !field.index.step) return false;
+        if (!observe(id, field)) return false;
+        if (layouts) layouts->result.append(field);
+        continue;
+      }
+      if ((ins.op != OP_ADD && ins.op != OP_SUB) || ins.width != 64u ||
+          ins.reg_class != REG_CLASS_GP || ins.src0 != v || !ctx.valid_val(ins.src1)) return false;
+      int32_t next = offset;
+      uint32_t step = stride;
+      uint32_t next_index = index;
+      if (ctx.is_const(ins.src1)) {
+        const int64_t k = ctx.const_val[ins.src1];
+        if (ins.op == OP_SUB && k == INT64_MIN) return false;
+        if (!add_i32_checked(offset, ins.op == OP_SUB ? -k : k, &next)) return false;
+      } else if (ins.op == OP_ADD && !step && fn.insts[ins.src1].op != OP_SHL) {
+        next_index = ins.src1;
+        step = 1u;
+      } else {
+        const IrInst& scale = fn.insts[ins.src1];
+        if (ins.op != OP_ADD || step || scale.op != OP_SHL || scale.width != 64u ||
+            scale.reg_class != REG_CLASS_GP || !ctx.valid_val(scale.src0) ||
+            is_pointer_or_func(ctx.type_at(scale.src0)) || !ctx.is_const(scale.src1)) return false;
+        const int64_t shift = ctx.const_val[scale.src1];
+        if (shift < 1 || shift > 3) return false;
+        step = 1u << shift;
+        next_index = scale.src0;
+      }
+      if (!push(id, next, step, next_index)) return false;
+    }
+  }
+  return true;
+}
+
 const SsaCallRegSnapshot* find_call_snap(const SsaFunction& fn, uint32_t call_id) {
   for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
     if (fn.call_snaps[c].call_inst == call_id) return &fn.call_snaps[c];
@@ -1363,6 +1608,7 @@ HexStatus propagate_ssa_types(
     IrTypeMap* out_map,
     const TypePropConfig* config,
     TypePropStats* out_stats) {
+  if (env.layouts) env.layouts->result = {};
   if (out_map == nullptr) return HEX_ERR_INVALID_ARG;
   out_map->reset();
   if (out_stats != nullptr) {
@@ -2557,6 +2803,55 @@ HexStatus propagate_ssa_types(
         }
       };
 
+      // REG-SSA-INDEXED-PARAM (test_indexed_param_layout). Treat each
+      // terminal access as a witness about the base only when all paths
+      // agree. A byte offset of two or a stride of eight for LDR S does
+      // not prove a float array. Preserve stronger ABI and user constraints.
+      for (uint32_t v = 0u; v < value_count && !ctx.oom; ++v) {
+        const IrInst& param = fn.insts[v];
+        // In he-000-O1 the signed comparison on the index also propagated
+        // int64_t through ADD. Require exclusive address uses in either case.
+        const IrType& prior = ctx.type_at(v);
+        if (!ctx.valid_val(v) || param.op != OP_PARAM || param.block != 0u ||
+            param.reg_class != REG_CLASS_GP || param.width != 64u ||
+            param.imm >= kImplicitParamRegs || param.slot != reg_slot_gp(static_cast<uint8_t>(param.imm)) ||
+            (!prior.is_unknown() && !(is_scalar_int(prior) && prior.bit_width == 64u &&
+                                      !prior.name_len && prior.til_tid == TIL_TYPE_UNKNOWN))) continue;
+        uint8_t common = EK_NONE;
+        bool indexed = false;
+        bool keep_byte_address = false;
+        const bool ok = visit_param_accesses(ctx, v, [&](uint32_t id, const SsaLayoutAccess& field) {
+          const IrInst& access = fn.insts[id];
+          const uint8_t stride = field.stride;
+          // REG-SSA-LOOP-INDEX (test_loop_index): a step of two may skip
+          // fields. Keep the observation, but require unit steps for the
+          // new byte-base inference. For [X0,W1,UXTW/SXTW] leave the
+          // existing REG-IR-WINDEX proof in charge of the subscript.
+          if (stride == 1u && field.nominal_step_bytes() != 1 && field.nominal_step_bytes() != -1)
+            return false;
+          keep_byte_address |= stride != 1u || field.offset != 0 ||
+                               field.index.extension == SsaLoopIndex::Extension::None;
+          uint32_t base = kNoVal;
+          int64_t delta = 0;
+          ctx.decompose_addr(access.src0, &base, &delta);
+          const uint32_t root = uf_find(base);
+          const uint8_t ek = web_elem[root];
+          if (web_inelig[root] || ek == EK_NONE || elem_bytes(ek) != access.mem_bytes ||
+              (stride && stride != access.mem_bytes) || field.offset % access.mem_bytes ||
+              web_gcd[root] % access.mem_bytes) return false;
+          common = merge_elem(common, ek);
+          indexed |= stride != 0u;
+          return common != EK_NONE;
+        });
+        if (!ok || !indexed) continue;
+        const uint32_t tid = ctx.intern_type(ir_type_for_elem(common));
+        if (tid != kNoVal) {
+          ctx.type_ids[v] = tid;
+          sources[v] = TypeSource::INFERRED;
+          if (keep_byte_address) out_map->indexed_gp_mask |= static_cast<uint8_t>(1u << param.imm);
+        }
+      }
+
       for (uint32_t v = 0u; v < value_count && !ctx.oom; ++v) {
         if (!is_refinable_ptr(v)) continue;
         const uint32_t r = uf_find(v);
@@ -2582,6 +2877,23 @@ HexStatus propagate_ssa_types(
   if (ctx.oom) {
     out_map->reset();
     return HEX_ERR_OOM;
+  }
+
+  if (!budget_hit && env.layouts && !fn.inst_overflow) {
+    auto& out = env.layouts->result;
+    out.function = fn.base_addr;
+    out.abi = fallback_abi;
+    out.complete = !fn.is_swift_abi;
+    for (uint32_t v = 0; v < value_count; ++v) {
+      const IrInst& param = fn.insts[v];
+      if (!ctx.valid_val(v) || param.op != OP_PARAM || param.block != 0u ||
+          param.reg_class != REG_CLASS_GP || param.width != 64u ||
+          param.imm >= kImplicitParamRegs || param.slot != reg_slot_gp(static_cast<uint8_t>(param.imm)))
+        continue;
+      const uint32_t start = out.count;
+      if (!visit_param_accesses(ctx, v, [](uint32_t, const SsaLayoutAccess&) { return true; }, env.layouts))
+        out.count = start;
+    }
   }
 
   // Sync typed named values back into TypeEnv bindings.

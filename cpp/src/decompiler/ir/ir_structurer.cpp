@@ -823,24 +823,60 @@ class CfgStructurer {
   // while (1) { work(); if (done()) break; }, test done() exactly once
   // after work(). A continue would start evaluating done() on a path
   // that skipped it, and a preceding label could lose its statement.
+  const CStmt* trailing_break(const CStmt* body) const {
+    if (!opts_.compact_display || body->stmt_count < 2u || !stats_.num_if || !stats_.num_break)
+      return nullptr;
+    const CStmt* tail = body->stmts[body->stmt_count - 1u];
+    if (tail->kind != CSTMT_IF || !tail->cond || tail->else_body || !tail->comment.empty() ||
+        !tail->body || tail->body->kind != CSTMT_BLOCK || tail->body->stmt_count != 1u ||
+        !tail->body->stmts[0] || tail->body->stmts[0]->kind != CSTMT_BREAK ||
+        !tail->body->stmts[0]->comment.empty() ||
+        body->stmts[body->stmt_count - 2u]->kind == CSTMT_LABEL) return nullptr;
+    return tail;
+  }
+
+  CStmt* make_post_test(CStmt* body, CExpr* cond, uint64_t pc, uint32_t block) {
+    if (!body || !cond) return nullptr;
+    // REG-DOUBLE-LATCH (test_display_double_latch): do { work();
+    // if (stop()) break; } while (more()); must skip more() on stop().
+    // Only absorb the immediately preceding bare break. A PHI copy on
+    // either edge interrupts that shape. A straight-line prefix excludes
+    // other exits, labels and continues that would bypass the first test.
+    if (const CStmt* tail = trailing_break(body)) {
+      bool straight = true;
+      for (uint32_t i = 0u; i + 1u < body->stmt_count; ++i) {
+        const CStmtKind kind = body->stmts[i]->kind;
+        if (kind != CSTMT_EXPR && kind != CSTMT_ASSIGN) {
+          straight = false;
+          break;
+        }
+      }
+      if (straight) {
+        CExpr* first = negate_branch(tail->cond, tail->source_addr, tail->source_block);
+        if (!first) return nullptr;
+        cond = builder_.make_binary(CBIN_LOG_AND, first, cond, CType::bool_t(),
+                                    tail->source_addr, tail->source_block);
+        if (!cond) return nullptr;
+        --body->stmt_count;
+        --stats_.num_if;
+        --stats_.num_break;
+      }
+    }
+    ++stats_.num_do_while;
+    return builder_.make_do_while(body, cond, pc, block);
+  }
+
   CStmt* make_display_loop(CExpr* cond, CStmt* body, uint64_t pc, uint32_t block) {
     if (!cond || !body) return nullptr;
-    if (opts_.compact_display && cond->kind == CEXPR_CONST_INT && cond->int_val == 1u &&
-        body->stmt_count >= 2u) {
-      const CStmt* tail = body->stmts[body->stmt_count - 1u];
-      if (tail->kind == CSTMT_IF && tail->cond && !tail->else_body && tail->comment.empty() &&
-          tail->body && tail->body->kind == CSTMT_BLOCK && tail->body->stmt_count == 1u &&
-          tail->body->stmts[0] && tail->body->stmts[0]->kind == CSTMT_BREAK &&
-          tail->body->stmts[0]->comment.empty() &&
-          body->stmts[body->stmt_count - 2u]->kind != CSTMT_LABEL &&
-          stats_.num_if && stats_.num_break && !stmt_has_continue(body)) {
+    if (cond->kind == CEXPR_CONST_INT && cond->int_val == 1u) {
+      const CStmt* tail = trailing_break(body);
+      if (tail && !stmt_has_continue(body)) {
         CExpr* repeat = negate_branch(tail->cond, tail->source_addr, tail->source_block);
         if (!repeat) return nullptr;
         --body->stmt_count;
         --stats_.num_if;
         --stats_.num_break;
-        ++stats_.num_do_while;
-        return builder_.make_do_while(body, repeat, tail->source_addr, tail->source_block);
+        return make_post_test(body, repeat, tail->source_addr, tail->source_block);
       }
     }
     ++stats_.num_while;
@@ -925,9 +961,8 @@ class CfgStructurer {
                                             static_cast<uint32_t>(body_stmts.size()),
                                             hdr.addr,
                                             lp.header);
-      CStmt* dw = builder_.make_do_while(body_blk, cond, effective_term_addr(lat), lat.id);
+      CStmt* dw = make_post_test(body_blk, cond, effective_term_addr(lat), lat.id);
       if (!dw || !out.push_back(dw)) return false;
-      ++stats_.num_do_while;
       return true;
     }
 

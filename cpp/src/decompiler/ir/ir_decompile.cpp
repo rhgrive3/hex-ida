@@ -1942,6 +1942,113 @@ static CType forwarded_library_gp_type(const IrV2Inputs& in, const SsaFunction& 
   return returns == 0u ? common : CType::unknown();
 }
 
+// REG-ELF-LIBC-SIGNATURES (arm64-signature-recovery.test.mjs).
+// B strdup and STP/MOV/BL/LDP/RET forward the same const char* in X0.
+// Check both machine instructions and argument identities. MOV W0,W0,
+// pointer tagging or a second use of any argument preclude this proof.
+static const CFuncSig* forwarded_string_signature(const IrV2Inputs& in, const SsaFunction& fn,
+                                                   const SsaCallSite& site, hex::StringView name,
+                                                   const IrTypeMap& types, CType result) {
+  // test_verified_macho_imports supplies _strchr even to a default
+  // AAPCS64 session. Do not reinterpret Mach-O aliases as ELF wrappers.
+  if (name.empty() || name[0] == '_' ||
+      in.abi_variant != hex::abi::Arm64AbiVariant::AAPCS64 || in.swift_abi ||
+      !site.library_proto || site.is_variadic || site.partial || site.abi.partial ||
+      !result.equals(CType::ptr_to(CType::void_t())) ||
+      (in.user_ctx && (in.user_ctx->var_type_count || in.user_ctx->var_struct_count ||
+                       in.user_ctx->has_cxx_this_class()))) return nullptr;
+  const auto& call = fn.insts[site.call_inst_id];
+  if (call.imm != site.target || !site.target || site.target == in.base_addr) return nullptr;
+  const auto n = in.word_count;
+  if (call.op == OP_TAILCALL && !call.subop) {
+    if (n != 1u) return nullptr;
+  } else if (call.op == OP_CALL) {
+    if ((n != 4u && n != 5u) || in.words[0] != 0xa9bf7bfdu ||
+        (n == 5u && in.words[1] != 0x910003fdu) ||
+        in.words[n - 2u] != 0xa8c17bfdu || in.words[n - 1u] != 0xd65f03c0u) return nullptr;
+  } else return nullptr;
+  const auto* sig = library_signature(site, name, site.arg_count, result);
+  if (!sig || !sig->ret_type.equals(CType::custom("char", 8u, 1u)) ||
+      !sig->param_count || sig->param_count > 8u) return nullptr;
+  for (uint32_t i = 0u; i < sig->param_count; ++i) {
+    const auto id = site.arg_value_ids[i];
+    const auto& a = site.abi.args[i];
+    if (id >= fn.num_insts || types.source_of(id) >= TypeSource::TIL ||
+        a.reg_count != 1u || a.regs[0].bank != hex::abi::RegBank::GP || a.regs[0].index != i)
+      return nullptr;
+    const auto& param = fn.insts[id];
+    if (param.op != OP_PARAM || param.reg_class != REG_CLASS_GP || param.imm != i ||
+        param.width != 64u) return nullptr;
+  }
+  return sig;
+}
+
+// REG-ALLOCATOR-EXITS (test_mixed_tail_returns). A BL malloc, stores
+// through X0 and a later RET can coexist with B malloc on the empty path.
+// Unlike a scalar W0 result, the verified pointer fills X0. Require the
+// same SSA call at every local return and check its physical register too:
+// even MOV W0,W0 after the call would discard the high half of the pointer.
+static CType preserved_library_pointer(const IrV2Inputs& in, const SsaFunction& fn,
+                                        const SsaCallAbiTable& table,
+                                        const char* const* names, const uint32_t* lens) {
+  if (fn.num_blocks > 64u || fn.ret_abi_ambiguous || fn.ret_gp_x1 != kNoVal ||
+      fn.hfa_count || !fn.pred_off || !fn.pred_src) return CType::unknown();
+  uint32_t id = kNoVal;
+  uint64_t pending = 0u;
+  for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    const auto v = fn.terms[b].val;
+    if (v >= fn.num_insts || (id != kNoVal && id != v)) return CType::unknown();
+    id = v;
+    pending |= 1ULL << b;
+  }
+  if (id == kNoVal) return CType::unknown();
+  const auto& call = fn.insts[id];
+  if (call.dead || call.op != OP_CALL || call.width != 64u ||
+      call.reg_class != REG_CLASS_GP || !call.imm) return CType::unknown();
+  uint32_t i = 0u;
+  while (i < table.count && table.sites[i].call_inst_id != id) ++i;
+  if (i == table.count) return CType::unknown();
+  const auto& site = table.sites[i];
+  if (site.target != call.imm || !site.library_proto || !site.has_arg_proto() ||
+      site.is_variadic || site.partial || site.abi.partial || site.abi.ret.partial ||
+      site.abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 ||
+      site.abi.gp_ret_mask != 1u || site.abi.fp_ret_mask || site.ret_value_count != 1u ||
+      site.ret_value_ids[0] != id) return CType::unknown();
+  const CType type = forwarded_call_return_type(in, site, {names[i], lens[i]}, true);
+  if (!type.equals(CType::ptr_to(CType::void_t()))) return CType::unknown();
+
+  // Reverse reachability stops at the verified BL. Each block is scanned
+  // once even when an initialization loop has a back edge or several exits.
+  uint64_t visited = 0u;
+  bool found = false;
+  while (pending) {
+    const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(pending));
+    pending &= pending - 1u;
+    visited |= 1ULL << b;
+    const auto start = fn.blk_start[b], end = fn.blk_end[b];
+    if (start >= end || end > fn.word_count) return CType::unknown();
+    if (fn.terms[b].op == TERM_RET &&
+        (fn.dec[end - 1u].kind != DEC_RET || fn.dec[end - 1u].rn != 30u)) return CType::unknown();
+    for (uint32_t k = end; k > start; --k) {
+      const auto& d = fn.dec[k - 1u];
+      if (b == call.block && d.pc == call.pc && d.kind == DEC_BL && d.target_addr == site.target) {
+        found = true;
+        break;
+      }
+      if (dec_insn_may_write_gp_reg(d, 0u)) return CType::unknown();
+    }
+    if (b == call.block) continue;
+    if (b == 0u) return CType::unknown();
+    for (uint32_t p = fn.pred_off[b]; p < fn.pred_off[b + 1u]; ++p) {
+      const auto pred = static_cast<uint32_t>(fn.pred_src[p]);
+      if (pred >= fn.num_blocks) return CType::unknown();
+      if (fn.cfg.reachable_mask[pred]) pending |= (1ULL << pred) & ~visited;
+    }
+  }
+  return found ? type : CType::unknown();
+}
+
 static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
   switch (abi) {
     case hex::abi::Arm64AbiVariant::AAPCS64: return 128u;
@@ -3574,6 +3681,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       // type with each sibling exit before committing it to the wrapper.
       forwarded_gp = forwarded_library_gp_type(in, fn, table, local_returns,
                                                 callee_names, callee_name_lens);
+      if (!forwarded_gp.is_known() && has_reachable_tailcall && rw == 64u) {
+        forwarded_gp = preserved_library_pointer(in, fn, table, callee_names, callee_name_lens);
+      }
       if (!forwarded_gp.is_known() && !has_reachable_tailcall && rw == 64u) {
         CAstBuilder ret_builder(&scratch_arena);
         bool all_ptr = true;
@@ -3721,6 +3831,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   } else if (!explicit_return && !has_local_return &&
              !unproven_tail_return && inferred_tail_type.is_known()) {
     backend_cfg.ret_type = inferred_tail_type;
+  }
+  if (!explicit_return && !unproven_tail_return && table.count == 1u &&
+      (forwarded_gp.is_known() || inferred_tail_type.is_known())) {
+    backend_cfg.forwarded_signature = forwarded_string_signature(
+        in, fn, table.sites[0], {callee_names[0], callee_name_lens[0]}, types, backend_cfg.ret_type);
+    if (backend_cfg.forwarded_signature)
+      backend_cfg.ret_type = backend_cfg.forwarded_signature->ret_type;
   }
   // #10201 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; B
   // objc_msgSend$count has no local RET. Display the forwarded expression

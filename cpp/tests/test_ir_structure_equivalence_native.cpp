@@ -651,6 +651,40 @@ void test_boundaries() {
   }
 }
 
+// REG-DOUBLE-LATCH: the independent CFG and C AST interpreters above
+// compare every branch() and mark() event including repeated iterations.
+void test_display_double_latch() {
+  for (bool layout : {false, true}) {
+    for (bool compact : {false, true}) {
+      for (bool first : {false, true}) {
+        for (bool last : {false, true}) {
+          Fixture f;
+          const auto result = f.run({{first ? 1 : 2, first ? 2 : 1},
+                                     {last ? 0 : 2, last ? 2 : 0, false}, {-1}}, layout, compact);
+          const uint32_t remaining = compact ? 0u : layout ? 2u : 1u;
+          CHECK(result.num_if == remaining);
+          CHECK(result.num_break == remaining);
+          if (compact) {
+            CHECK(result.num_do_while == 1u);
+            CHECK(f.contains(result, " && "));
+          }
+        }
+      }
+    }
+    // Intervening work (including PHI edge copies) and separate exits
+    // must keep their own guards. An early continue skips both tests.
+    Fixture g;
+    const auto copy = g.run({{1, 2}, {0, 2}, {-1}}, layout, true);
+    CHECK(copy.num_if == 1u && !g.contains(copy, " && "));
+    Fixture h;
+    const auto exits = h.run({{1, 2}, {0, 3, false}, {-1}, {-1}}, layout, true);
+    CHECK(!h.contains(exits, " && "));
+    Fixture k;
+    const auto early = k.run({{0, 1}, {2, 3}, {0, 3, false}, {-1}}, layout, true);
+    CHECK(early.num_do_while == 0u);
+  }
+}
+
 void test_short_circuit() {
   {
     Fixture f;
@@ -875,6 +909,7 @@ void test_generated_graphs() {
 }  // namespace
 
 int main() {
+  test_display_double_latch();
   test_oracle_controls();
   test_trap_after_side_effect();
   test_boundaries();

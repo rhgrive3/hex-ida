@@ -25,7 +25,92 @@ class GlobalFolder {
     stmt(f_.body, 0u);
   }
 
+  // REG-ELF-BSS-OBJECT: rebase only a complete, single-object use set.
+  // In particular a bare page escape, e.g. he-008-O3's return unk_0,
+  // cannot be accounted for by any constant displacement on another path.
+  void linked_storage(ElfDisplayStrings& image) {
+    if (!image.valid()) return;
+    LinkedUses uses{};
+    linked_ = &uses;
+    run();
+    linked_ = nullptr;
+    if (uses.failed || !uses.count || !image.nobits_object(uses.addr, uses.width)) return;
+    for (unsigned i = 0; i < uses.count; ++i) {
+      auto& item = uses.items[i];
+      item.var = global(uses.addr, item.add->lhs);
+      uint64_t shown = 0;
+      if (!item.var || !parse(item.var->text, "unk_", 4u, &shown) || shown != uses.addr) return;
+    }
+    for (unsigned i = 0; i < uses.count; ++i) {
+      auto& item = uses.items[i];
+      if (item.add->kind == CEXPR_BINARY) replace_add(item.add, item.add->lhs, item.var);
+    }
+  }
+
  private:
+  struct LinkedUses {
+    struct Item { CExpr* add; CExpr* var; } items[64];
+    uint64_t addr = 0;
+    unsigned count = 0, width = 1;
+    bool failed = false;
+  };
+  LinkedUses* linked_ = nullptr;
+
+  // Shared with the production matcher exercised by cast-expr-simplify-proof.py.
+  bool add_address(const CExpr* base, const CExpr* k, uint64_t& addr) const {
+    uint64_t page = 0u;
+    // REG-GLOBAL-DISPLAY-SCALE: the C text must add bytes, so the base is
+    // `(uint64_t)page` or `(uint8_t*)page`. A `uint32_t*` base scales the
+    // constant and a negative one is a bias (Swift string objects use
+    // `address - 32`), not a location: both keep the expression.
+    if (base->kind != CEXPR_CAST || k->kind != CEXPR_CONST_INT || k->type.ptr_depth != 0u ||
+        k->int_val > 0x7fffffffULL || (!is_u64(base->type) && !is_byte_ptr(base->type)) ||
+        !address(base->lhs, &page) || page > UINT64_MAX - k->int_val) return false;
+    addr = page + k->int_val;
+    return true;
+  }
+
+  static void replace_add(CExpr* e, const CExpr* base, CExpr* var) {
+    e->kind = CEXPR_CAST;
+    e->op = 0u;
+    e->flags = base->flags;
+    e->type = base->type;
+    e->lhs = var;
+    e->rhs = nullptr;
+  }
+
+  // The live binding points to the actual VA, never a finite snapshot.
+  // Preserve a runtime scaled index (including its extension) verbatim.
+  // The object proves the base and the access width, not an index bound.
+  bool linked_use(CExpr* ptr, unsigned width, uint32_t depth) {
+    if (!ptr || ptr->kind != CEXPR_CAST || ptr->type.ptr_depth != 1u || linked_->count == 64u) return false;
+    CExpr* add = ptr->lhs;
+    if (!add || add->kind != CEXPR_BINARY || add->op != CBIN_ADD || !add->rhs) return false;
+    CExpr* scale = nullptr;
+    if (add->rhs->kind != CEXPR_CONST_INT) {
+      scale = add->rhs;
+      if (!width || !is_u64(add->type) || scale->kind != CEXPR_BINARY || scale->op != CBIN_SHL ||
+          !is_u64(scale->type) || !scale->rhs || scale->rhs->kind != CEXPR_CONST_INT ||
+          scale->rhs->int_val > 3u || (1u << scale->rhs->int_val) != width) return false;
+      add = add->lhs;
+      for (unsigned i = 0; i < 3u && add && add->kind == CEXPR_CAST && is_address(add->type); ++i)
+        add = add->lhs;
+    }
+    if (!add || add->kind != CEXPR_BINARY || add->op != CBIN_ADD || !add->lhs || !add->rhs) return false;
+    const auto* base = add->lhs;
+    const auto* k = add->rhs;
+    uint64_t addr = 0;
+    if (!add_address(base, k, addr) || !base->lhs->text.starts_with("unk_") ||
+        !is_u64(k->type) || !k->int_val || k->int_val >= 4096u ||
+        (addr & 4095u) != k->int_val) return false;
+    if (linked_->count && addr != linked_->addr) return false;
+    linked_->addr = addr;
+    if (width > linked_->width) linked_->width = width;
+    linked_->items[linked_->count++] = {add, nullptr};
+    expr(scale, depth + 1u);
+    return true;
+  }
+
   static bool parse(hex::StringView n, const char* prefix, uint32_t len, uint64_t* out) {
     if (n.size() <= len || n.size() > len + 16u) return false;
     for (uint32_t i = 0u; i < len; ++i)
@@ -52,9 +137,11 @@ class GlobalFolder {
       const IrCallSymbolEntry& c = names_->calls[i];
       if (hex::StringView(c.name, c.name_len) != e->text) continue;
       if (!is_global(c) || (found && c.target_addr != *out)) return false;
+      if (linked_ && (c.from_user_ctx || c.from_til)) return false;
       *out = c.target_addr;
       found = true;
     }
+    if (linked_ && !found) return false;
     if (!found && !parse(e->text, "unk_", 4u, out) && !parse(e->text, "g_", 2u, out)) return false;
     return !shadowed(e->text);
   }
@@ -189,34 +276,38 @@ class GlobalFolder {
   }
 
   void expr(CExpr* e, uint32_t depth) {
-    if (!e || depth > kMaxDepth || ++nodes_ > kMaxNodes) return;
+    if (!e) return;
+    if (depth > kMaxDepth || ++nodes_ > kMaxNodes) {
+      if (linked_) linked_->failed = true;
+      return;
+    }
+    if (linked_) {
+      if (linked_->failed) return;
+      if (e->kind == CEXPR_VAR && e->text.starts_with("unk_")) linked_->failed = true;
+      if (e->kind == CEXPR_DEREF && !e->type.ptr_depth &&
+          (e->type.kind == CTYPE_UINT || e->type.kind == CTYPE_INT || e->type.kind == CTYPE_FLOAT)) {
+        const unsigned bits = e->type.width_bits;
+        if ((bits == 8u || bits == 16u || bits == 32u || bits == 64u) &&
+            linked_use(e->lhs, bits / 8u, depth)) return;
+      }
+    }
     expr(e->lhs, depth + 1u);
     expr(e->rhs, depth + 1u);
     expr(e->third, depth + 1u);
     for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) expr(e->args[i], depth + 1u);
 
+    if (linked_) return;
     if (strings_) return display_strings(e);
 
     if (e->kind == CEXPR_BINARY && e->op == CBIN_ADD && e->lhs && e->rhs) {
       const bool swap = e->lhs->kind == CEXPR_CONST_INT;
       const CExpr* base = swap ? e->rhs : e->lhs;
       const CExpr* k = swap ? e->lhs : e->rhs;
-      uint64_t page = 0u;
-      // REG-GLOBAL-DISPLAY-SCALE: the C text must add bytes, so the base is
-      // `(uint64_t)page` or `(uint8_t*)page`. A `uint32_t*` base scales the
-      // constant and a negative one is a bias (Swift string objects use
-      // `address - 32`), not a location: both keep the expression.
-      if (base->kind != CEXPR_CAST || k->kind != CEXPR_CONST_INT || k->type.ptr_depth != 0u ||
-          k->int_val > 0x7fffffffULL || (!is_u64(base->type) && !is_byte_ptr(base->type)) ||
-          !address(base->lhs, &page) || page > UINT64_MAX - k->int_val) return;
-      CExpr* var = global(page + k->int_val, base);
+      uint64_t addr = 0;
+      if (!add_address(base, k, addr)) return;
+      CExpr* var = global(addr, base);
       if (!var) return;
-      e->kind = CEXPR_CAST;
-      e->op = 0u;
-      e->flags = base->flags;
-      e->type = base->type;
-      e->lhs = var;
-      e->rhs = nullptr;
+      replace_add(e, base, var);
       return;
     }
     // (T)(U)unk_X is (T)unk_X when T and U are 64-bit addresses: the inner
@@ -229,9 +320,13 @@ class GlobalFolder {
   }
 
   void stmt(CStmt* s, uint32_t depth) {
-    if (!s || depth > kMaxDepth || ++nodes_ > kMaxNodes) return;
+    if (!s) return;
+    if (depth > kMaxDepth || ++nodes_ > kMaxNodes) {
+      if (linked_) linked_->failed = true;
+      return;
+    }
     expr(s->cond, 0u);
-    expr(s->expr, 0u);
+    if (!linked_ || s->kind != CSTMT_RETURN || !linked_use(s->expr, 0u, 0u)) expr(s->expr, 0u);
     expr(s->rhs, 0u);
     if (strings_ && s->kind == CSTMT_ASSIGN && s->assign_op == CASSIGN_EQ &&
         s->expr && s->expr->kind == CEXPR_VAR && s->expr->type.ptr_depth == 1u)
@@ -256,6 +351,134 @@ class GlobalFolder {
 void fold_global_addresses(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
                            const IrNameTable* names) {
   if (func) GlobalFolder(arena, *func, insts, inst_count, names).run();
+}
+
+// REG-ELF-BSS-OBJECT: a dynamic loader can write an address absent from
+// the section tables. Require the ordinary AArch64 RELA ranges to map
+// to exactly the records we checked, and reject packed or partial tables.
+bool ElfDisplayStrings::checked_dynamic_relas(uint64_t off, uint64_t size) {
+  if (!size || !fits(off, size) || size % 16u || size > 65536u) return false;
+  uint64_t tags[24]{};
+  bool ended = false;
+  for (uint64_t at = off; at < off + size; at += 16u) {
+    const uint64_t tag = get(at);
+    if (!tag) { ended = true; break; }
+    if (tag == 17u || tag == 18u || tag == 19u || (tag >= 35u && tag <= 37u) ||
+        (tag >= 0x6000000fu && tag <= 0x60000012u) || tag == 0x6fffe000u) return false;
+    if (tag == 2u || tag == 7u || tag == 8u || tag == 9u || tag == 20u || tag == 23u) {
+      if (tags[tag]) return false;
+      tags[tag] = get(at + 8u);
+    }
+  }
+  const auto covered = [&](uint64_t addr, uint64_t n) {
+    if (!addr && !n) return true;
+    if (!addr || !n || n > UINT64_MAX - addr) return false;
+    uint64_t file_offset = 0;
+    bool found = false;
+    for (uint64_t i = 0; i < pc_; ++i) {
+      const uint64_t p = ph_ + 56u * i, va = get(p + 16u);
+      if (get(p, 4) != 1u || !overlaps(va, get(p + 40u), addr, addr + n)) continue;
+      const uint64_t start = get(p + 8u), bytes = get(p + 32u);
+      if (found || addr < va || !fits(start, bytes) || addr + n - va > bytes ||
+          bytes > get(p + 40u)) return false;
+      file_offset = start + (addr - va);
+      found = true;
+    }
+    if (!found) return false;
+    for (uint64_t i = 1; i < sc_; ++i) {
+      const uint64_t s = sh_ + 64u * i;
+      if (get(s + 4u, 4) == 4u && get(s + 16u) == addr && get(s + 24u) == file_offset &&
+          get(s + 32u) == n) return true;
+    }
+    return false;
+  };
+  return ended && (!tags[7] || tags[9] == 24u) && (!tags[23] || tags[20] == 7u) &&
+         covered(tags[7], tags[8]) && covered(tags[23], tags[2]);
+}
+
+// REG-ELF-BSS-OBJECT (test_ir_global_display_native, wasm-ir-v2-unk-globals):
+// he-022-O2 addresses 0x20060 via the 0x20000 PLT page. A page is neither
+// an object nor a bound. Require one complete sized local STT_OBJECT in
+// the zero-fill tail of one writable mapping, with no alias or relocation.
+bool ElfDisplayStrings::nobits_object(uint64_t lo, uint32_t width) {
+  if (!valid_ || ranges_ || !lo || !width || lo % width) return false;
+  uint64_t hi = 0, section = 0;
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    for (uint64_t i = 1; i < sc_; ++i) {
+      const uint64_t s = sh_ + 64u * i;
+      const uint32_t kind = static_cast<uint32_t>(get(s + 4u, 4));
+      const uint64_t off = get(s + 24u), size = get(s + 32u);
+      if (kind == 19u || kind == 0x60000001u || kind == 0x60000002u) return false; // packed
+      const uint64_t stride = record_size(kind);
+      if (!stride || !size) continue;
+      if (!fits(off, size) || get(s + 56u) != stride || size % stride ||
+          size / stride > remaining_) return false;
+      remaining_ -= size / stride;
+      if (kind == 4u || kind == 9u) {
+        if (pass) {
+          uint64_t span[] = {lo, hi - lo};
+          if (!filter_table(kind, file_.data() + off, size, span, 1u) || !span[1]) return false;
+        }
+        continue;
+      }
+      for (uint64_t p = off; p < off + size; p += stride) {
+        const uint64_t info = get(p + 4u, 1), index = get(p + 6u, 2);
+        if ((info & 15u) != 1u || !index) continue;
+        const uint64_t addr = get(p + 8u), n = get(p + 16u);
+        if (pass) {
+          if (overlaps(addr, n ? n : 1u, lo, hi) && (addr != lo || n != hi - lo)) return false;
+        } else if (addr == lo) {
+          if (hi || kind != 2u || info != 1u || index >= sc_ || n < width ||
+              n > 65536u || n > UINT64_MAX - lo) return false;
+          const uint64_t link = get(s + 40u, 4), name = get(p, 4);
+          if (!link || link >= sc_ || !name) return false;
+          const uint64_t str = sh_ + 64u * link, start = get(str + 24u), bytes = get(str + 32u);
+          if (get(str + 4u, 4) != 3u || !fits(start, bytes) || name >= bytes ||
+              !get(start + name, 1) || get(start + bytes - 1u, 1)) return false;
+          hi = lo + n;
+          section = sh_ + 64u * index;
+        }
+      }
+    }
+    if (!hi) return false;
+  }
+  for (uint64_t i = 1; i < sc_; ++i) {
+    const uint64_t s = sh_ + 64u * i, flags = get(s + 8u);
+    const uint64_t base = get(s + 16u), size = get(s + 32u);
+    if (s == section) {
+      if (get(s + 4u, 4) != 8u || flags != 3u || size > UINT64_MAX - base ||
+          lo < base || hi - base > size) return false;
+    } else if ((flags & 2u) && overlaps(base, size, lo, hi)) return false;
+  }
+  bool mapped = false, dynamic = false;
+  for (uint64_t i = 0; i < pc_; ++i) {
+    const uint64_t p = ph_ + i * 56u, type = get(p, 4);
+    const uint64_t va = get(p + 16u), memsz = get(p + 40u);
+    if (type == 2u) {
+      if (dynamic || !checked_dynamic_relas(get(p + 8u), get(p + 32u))) return false;
+      dynamic = true;
+    }
+    if (!overlaps(va, memsz, lo, hi)) continue;
+    if (type == 7u || type == 0x6474e552u) return false; // TLS template or GNU_RELRO
+    if (type != 1u) continue;
+    const uint64_t off = get(p + 8u), filesz = get(p + 32u), align = get(p + 48u);
+    if (mapped || get(p + 4u, 4) != 6u || !fits(off, filesz) || va > lo ||
+        memsz > UINT64_MAX - va || lo - va < filesz || hi - va > memsz ||
+        (align > 1u && ((align & (align - 1u)) || va % align != off % align))) return false;
+    mapped = true;
+  }
+  return mapped;
+}
+
+void resolve_linked_storage(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
+                            const IrNameTable* names, hex::Span<const uint8_t> image) {
+  for (uint32_t i = 0; func && names && i < names->call_count; ++i) {
+    const auto& c = names->calls[i];
+    if (c.inst_idx >= inst_count || insts[c.inst_idx].op != OP_ADDR_GLOBAL) continue;
+    ElfDisplayStrings elf(image);
+    GlobalFolder(arena, *func, insts, inst_count, names).linked_storage(elf);
+    break;
+  }
 }
 
 void display_elf_strings(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,

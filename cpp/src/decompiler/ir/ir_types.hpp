@@ -156,6 +156,9 @@ struct IrTypeMap {
   IrType** type_chunks = nullptr;
   uint32_t unique_count = 0u;
   uint32_t chunk_cap = 0u;
+  // X0-X7 whose only pointer evidence is scaled memory addressing.
+  // This establishes storage type but cannot justify a C array subscript.
+  uint8_t indexed_gp_mask = 0u;
 
   void reset() {
     value_count = 0u;
@@ -165,6 +168,7 @@ struct IrTypeMap {
     type_chunks = nullptr;
     unique_count = 0u;
     chunk_cap = 0u;
+    indexed_gp_mask = 0u;
   }
 
   IrType type_of(uint32_t ssa_value_id) const {

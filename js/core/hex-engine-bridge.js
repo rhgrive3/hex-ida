@@ -1762,6 +1762,8 @@ function parseElf64SectionsAndSyms(fileBytes) {
 // PLT0/thunk instruction structure, and O(1) .dynsym/.dynstr lookups for PLT
 // entries (never scans .symtab/.eh_frame or sorts symbols). Revalidates the
 // current byte view on every call so in-place patches are detected immediately.
+const ELF_GLIBC_IMPORT = /^(?:strdup|strndup|strchr|strrchr|strstr|strcat|stpcpy|memchr|sprintf|snprintf|__ctype_(?:b|tolower|toupper)_loc)$/;
+
 function verifiedElfPltImports(bytes) {
   const imports = new Map();
   if (!(bytes instanceof Uint8Array) || bytes.length < 64 ||
@@ -2108,6 +2110,38 @@ function verifiedElfPltImports(bytes) {
       return textDecoder.decode(bytes.subarray(start, end));
     };
 
+    // REG-ELF-LIBC-SIGNATURES (arm64-signature-recovery.test.mjs).
+    // Import metadata belongs to this byte view. A JUMP_SLOT for strdup
+    // from another DSO must not receive glibc's C prototype. Read only the
+    // single-provider, contiguous ELF64 Verneed/Vernaux layout. Missing
+    // versions, ambiguous providers and malformed chains yield no evidence.
+    const glibcVersion = () => {
+      const needed = singleton(1n), need = singleton(0x6ffffffen);
+      if (needed == null || need == null || singleton(0x6fffffffn) !== 1n ||
+          readDynStr(Number(needed)) !== 'libc.so.6') return null;
+      const header = mappedFileSpan(need, 16n);
+      if (!header || dv.getUint16(header.start, true) !== 1 ||
+          BigInt(dv.getUint32(header.start + 4, true)) !== needed ||
+          dv.getUint32(header.start + 8, true) !== 16 ||
+          dv.getUint32(header.start + 12, true) !== 0) return null;
+      const count = dv.getUint16(header.start + 2, true);
+      if (!count || count > 64 || !mappedFileSpan(need, BigInt(16 * (count + 1)))) return null;
+      let version = null;
+      const seen = new Set();
+      for (let i = 1; i <= count; ++i) {
+        const off = header.start + 16 * i;
+        const index = dv.getUint16(off + 6, true);
+        if (index < 2 || index >= 0x8000 || seen.has(index) ||
+            dv.getUint32(off + 12, true) !== (i === count ? 0 : 16)) return null;
+        seen.add(index);
+        if (readDynStr(dv.getUint32(off + 8, true)) === 'GLIBC_2.17') {
+          if (version !== null) return null;
+          version = index;
+        }
+      }
+      return version;
+    };
+    let glibcIndex;
     for (let i = 0; i < jumpEntries.length; i++) {
       const entry = jumpEntries[i];
       if (!Number.isSafeInteger(entry.symIndex) || entry.symIndex <= 0 || entry.symIndex >= maxSyms) continue;
@@ -2121,6 +2155,14 @@ function verifiedElfPltImports(bytes) {
       if (!rawName) continue;
       const name = rawName.split('@')[0];
       if (!name) continue;
+      if (ELF_GLIBC_IMPORT.test(name)) {
+        if (glibcIndex === undefined) glibcIndex = glibcVersion();
+        const versions = singleton(0x6ffffff0n);
+        if (glibcIndex == null || versions == null || rawName !== name ||
+            dv.getUint8(symPos + 4) !== 0x12) continue; // STB_GLOBAL | STT_FUNC
+        const slot = mappedFileSpan(versions + BigInt(entry.symIndex) * 2n, 2n);
+        if (!slot || dv.getUint16(slot.start, true) !== glibcIndex) continue;
+      }
       const thunkAddr = resolverAddr + AAELF64_PLT_RESOLVER_BYTES + AAELF64_PLT_THUNK_BYTES * BigInt(i);
       if (imports.has(thunkAddr) && imports.get(thunkAddr) !== name) imports.set(thunkAddr, null);
       else imports.set(thunkAddr, name);
@@ -9756,7 +9798,7 @@ function snapshotElfProofWords(words) {
   }
 }
 
-function elfPrintfCallImageMatches(words, baseAddr, fileBytes) {
+function elfCallerImageMatches(words, baseAddr, fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length > MAX_DISPLAY_ELF_BYTES ||
       words.length === 0 || words.length > 4096 || baseAddr < 0n || (baseAddr & 3n) !== 0n) return false;
   const segs = parseElf64LoadSegments(fileBytes);
@@ -9883,7 +9925,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
   // REG-MCP-ELF-PRINTF-TAIL: source identity and the actual instructions
   // passed to WASM must name the same canonical snapshot, even when an input
   // callback changes the caller's array while resolving a symbol.
-  const elfProofWords = !globalDataDisplay && allowLinkedStorageDisplay === true &&
+  const elfProofWords = !globalDataDisplay &&
     fileBytes instanceof Uint8Array && fileBytes.length >= 64 && fileBytes.length <= MAX_DISPLAY_ELF_BYTES &&
     fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46
     ? snapshotElfProofWords(words) : null;
@@ -10130,7 +10172,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
             const infer = registerDecompileTarget(ex, target, symBuf, () => {
               // REG-IR-LIBC-PROTOTYPES: only a matching PLT jump slot proves
               // the import. A user or stale symbol name alone cannot do that.
-              if (!/^(?:lgammaf_r|[jy][01]f|malloc|calloc|aligned_alloc|realloc|free|strlen|puts|printf|strcmp|strncmp|memcmp|memcpy|memmove|memset|strcpy|strncpy)$/.test(baseSym)) return false;
+              if (ELF_GLIBC_IMPORT.test(baseSym)) {
+                if (ilp32 || pointerSizeBytes === 4 || isSwiftAbiCall) return false;
+              } else if (!/^(?:lgammaf_r|[jy][01]f|malloc|calloc|aligned_alloc|realloc|free|strlen|puts|printf|strcmp|strncmp|memcmp|memcpy|memmove|memset|strcpy|strncpy)$/.test(baseSym)) return false;
               verifiedImports ??= verifiedElfPltImports(fileBytes);
               const verified = verifiedImports.get(target) === baseSym;
               if (verified && baseSym === 'printf') verifiedPrintfImport = true;
@@ -10295,14 +10339,15 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
       // mapping, object and relocation evidence. Older engines keep addresses.
       let imagePtr = 0;
-      // REG-MCP-ELF-PRINTF-TAIL: linked-storage display otherwise has no
-      // file bytes for the native immutable-format proof. Borrow the same
-      // small image only for a verified import and the exact file-backed
-      // caller; do not turn on global folding or change Raw/Recompile.
-      const linkedPrintfEvidence = !displayGlobals && elfProofWords &&
-        verifiedPrintfImport && !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall &&
-        elfPrintfCallImageMatches(elfProofWords, BigInt(baseAddr), fileBytes);
-      if ((displayGlobals || linkedPrintfEvidence) && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'
+      // REG-ELF-BSS-OBJECT (wasm-ir-v2-unk-globals): lend the same bounded
+      // image for native object validation only when the caller bytes match.
+      // Keep REG-MCP-ELF-PRINTF-TAIL's opt-in for verified printf imports.
+      const linkedPrintfEvidence = verifiedPrintfImport && allowLinkedStorageDisplay === true;
+      const linkedObjectEvidence = !verifiedPrintfImport && !userOverlayOpts?.objcMethod;
+      const linkedImageEvidence = !displayGlobals && elfProofWords &&
+        (linkedPrintfEvidence || linkedObjectEvidence) && !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall &&
+        elfCallerImageMatches(elfProofWords, BigInt(baseAddr), fileBytes);
+      if ((displayGlobals || linkedImageEvidence) && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'
           && fileBytes instanceof Uint8Array && fileBytes.length <= MAX_DISPLAY_ELF_BYTES
           && fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46) {
         imagePtr = allocEngineScratch(ex, fileBytes.length);

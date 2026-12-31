@@ -45,6 +45,8 @@ async function verifyBlReturns(dir, cPath) {
     for (const [name, ret, call] of [
       ['func_tail_passthru', 'int32_t', 'memcmp'],
       ['func_tail_strlen', 'uint64_t', 'strlen'],
+      ['func_duplicate', 'char*', 'strdup'],
+      ['func_find', 'char*', 'strchr'],
     ]) {
       const fn = page.value.find((f) => f.name === name);
       assert.ok(fn, `compiled function ${name} not found in ELF`);
@@ -61,6 +63,7 @@ async function verifyBlReturns(dir, cPath) {
   const exe = path.join(dir, 'roundtrip');
   execFileSync('aarch64-linux-gnu-gcc', ['-std=gnu11', '-O2', '-fno-builtin', '-static', '-x', 'c', '-', '-o', exe], {
     input: `
+#include <stdlib.h>
 #include <string.h>
 #define strlen test_length
 ${emitted.join('\n')}
@@ -68,6 +71,10 @@ ${emitted.join('\n')}
 __SIZE_TYPE__ test_length(const char *s) { return *s == 'a' ? UINT64_MAX : 0; }
 int main(void) {
   uintptr_t a = (uintptr_t)"a", b = (uintptr_t)"b";
+  char *copy = func_duplicate((const char *)a);
+  if (!copy || copy == (char *)a || *copy != 'a' || copy[1]) return 1;
+  free(copy);
+  if (func_find((const char *)a, 'a') != (char *)a || func_find((const char *)a, 'b') != NULL) return 2;
   return func_tail_passthru(a, b, 1) >= 0 || func_tail_passthru(b, a, 1) <= 0 ||
          func_tail_passthru(a, a, 1) != 0 || func_tail_strlen(a) != UINT64_MAX || func_tail_strlen(b) != 0;
 }
@@ -85,6 +92,9 @@ test('1. real ARM64 -O2 ELF: recovers parameter counts and non-void return types
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+
+char *func_duplicate(const char *s) { return strdup(s); }
+char *func_find(const char *s, int c) { return strchr(s, c); }
 
 char *func_strdup_upper(const char *s) {
   size_t n = strlen(s);
@@ -128,6 +138,10 @@ int func_tail_unknown(const char *s) {
     const page = await product.query.functions(snap, {}, { offset: 0, limit: 1000 });
     const expectations = [
       { name: 'func_strdup_upper', minParams: 1, maxParams: 1 },
+      { name: 'func_duplicate', minParams: 1, maxParams: 1, ret: 'char*', call: 'strdup',
+        declaration: 'extern char* strdup(const char*);' },
+      { name: 'func_find', minParams: 2, maxParams: 2, ret: 'char*', call: 'strchr',
+        declaration: 'extern char* strchr(const char*, int32_t);' },
       { name: 'func_skip_arg', minParams: 2, maxParams: 2 },
       { name: 'func_passthru', minParams: 3, maxParams: 3 },
       { name: 'func_tail_passthru', minParams: 3, maxParams: 3, ret: 'int32_t', call: 'memcmp' },
@@ -148,6 +162,10 @@ int func_tail_unknown(const char *s) {
       if (exp.call) {
         // #10090: verify the actual WASM return expression as well as its ABI.
         assert.equal(resp.value.wasmAccelerated, true);
+        if (exp.declaration) {
+          assert.ok(resp.value.pseudocode.includes(exp.declaration), resp.value.pseudocode);
+          assert.match(parsed.params[0], /^const char\s*\*\s*a1$/);
+        }
         assert.equal(parsed.retType, exp.ret);
         assert.match(resp.value.pseudocode, new RegExp(`\\breturn ${exp.call}\\(`));
         assert.equal(resp.value.lossReasons.includes('dropped-tail-call'), false);
@@ -172,6 +190,28 @@ int func_tail_unknown(const char *s) {
     await product.close();
   }
   await verifyBlReturns(dir, cPath);
+
+  // REG-ELF-LIBC-SIGNATURES: identical instructions, PLT, symbol names
+  // and version indices cannot establish the ABI of a different provider.
+  const foreign = fs.readFileSync(soPath);
+  const needed = foreign.indexOf('libc.so.6\0');
+  assert.ok(needed >= 0);
+  foreign.write('libx.so.6', needed);
+  const other = path.join(dir, 'other.so');
+  fs.writeFileSync(other, foreign);
+  const alternate = await openProduct(other);
+  try {
+    const snap = await alternate.query.snapshot();
+    const page = await alternate.query.functions(snap, {}, { offset: 0, limit: 1000 });
+    const fn = page.value.find((f) => f.name === 'func_duplicate');
+    const { value } = await alternate.query.decompile(await alternate.query.snapshot(), fn.address);
+    assert.equal(value.wasmAccelerated, true);
+    assert.match(value.pseudocode, /\bstrdup\(/);
+    assert.doesNotMatch(value.pseudocode, /extern char\* strdup\(/);
+    assert.ok(value.lossReasons.includes('dropped-tail-call'));
+  } finally {
+    await alternate.close();
+  }
 });
 
 test('#10090: a strlen name alone cannot prove a tail return', () => {
@@ -188,7 +228,7 @@ test('#10090: a strlen name alone cannot prove a tail return', () => {
 });
 
 test('#10186: user labels without call prototypes cannot establish tail returns', () => {
-  for (const name of ['strlen', 'j_strlen', 'memcmp', 'malloc', 'free', 'cabs']) {
+  for (const name of ['strlen', 'j_strlen', 'memcmp', 'malloc', 'free', 'cabs', 'strdup', 'strchr']) {
     const result = wasmDecompileArm64Function({
       words: [0x14000040], // b 0x1100
       baseAddr: 0x1000n,

@@ -205,7 +205,55 @@ static void check_display_literals() {
   assert(temp->rhs->kind == CEXPR_CAST && temp->rhs->lhs == ptr && temp->rhs->text == "\"attack at dawn\"");
 }
 
+// REG-ELF-BSS-OBJECT: reduced he-022-O2. ADRP references PLT storage,
+// not the local object out.1 which starts 16 bytes into the zero-fill tail.
+static void check_bss_object() {
+  uint8_t file[704]{};
+  const auto put = [&](size_t at, uint64_t value, unsigned n = 8u) {
+    for (unsigned i = 0; i < n; ++i) file[at + i] = static_cast<uint8_t>(value >> (i * 8u));
+  };
+  put(0, 0x010102464c457fULL); put(16, 3, 2); put(18, 183, 2); put(20, 1, 4);
+  put(32, 64); put(40, 176); put(52, 64, 2); put(54, 56, 2); put(56, 2, 2);
+  put(58, 64, 2); put(60, 5, 2); put(62, 1, 2);
+  put(64, 1, 4); put(68, 6, 4); put(80, 0x20000);
+  put(96, 0x50); put(104, 0x460); put(112, 4096);
+  put(244, 3, 4); put(264, 496); put(272, 32);
+  std::memcpy(file + 496, "\0.bss\0out.1\0", 12);
+  put(304, 1, 4); put(308, 8, 4); put(312, 3); put(320, 0x20050); put(336, 0x410);
+  put(372, 2, 4); put(392, 528); put(400, 72); put(408, 1, 4); put(424, 24);
+  put(552, 6, 4); put(556, 1, 1); put(558, 2, 2); put(560, 0x20060); put(568, 1024);
+  put(436, 4, 4); put(456, 600); put(464, 24); put(488, 24);
+  put(600, 0x20000); put(608, 1026);
+  uint32_t words[] = {0x90000108, 0x91018109, 0xb820d921, 0x91018100, 0xd65f03c0};
+  const auto run = [&] {
+    hex::Arena sa, oa;
+    sa.init_fixed(g_scratch, sizeof(g_scratch)); oa.init_fixed(g_out, sizeof(g_out));
+    hex::decompiler::DecompSession session{};
+    session.scratch = &sa; session.emit = &oa;
+    session.display_elf = {file, sizeof(file)};
+    session.emit_flags = HEX_EMIT_FLAG_SOLE_RENDERER;
+    assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(session, words, 5, 0x100, "f", 1) == HEX_OK);
+    return std::string(session.result.text, session.result.text_len);
+  };
+  const auto code = run();
+  assert(has(code, "(uint64_t)unk_20060 + ((uint64_t)a1 << 2)") &&
+         has(code, "return (void*)(uint64_t)unk_20060;") && lacks(code, "unk_20000"));
+  assert(run() == code);
+  const auto reject = [&] { const auto s = run(); assert(has(s, "unk_20000") && lacks(s, "unk_20060")); };
+  words[3] = 0xaa0803e0; reject(); // A page escape, e.g. he-008-O3.
+  words[3] = 0x91018100;
+  put(568, 3); reject(); // The first 4-byte store crosses the object.
+  put(568, 1024); put(600, 0x20058); reject(); // Potential two-word TLS descriptor.
+  put(600, 0x20000); put(120, 7, 4); put(136, 0x20060); put(160, 8); reject();
+  put(120, 2, 4); put(128, 624); put(152, 64); put(624, 36); reject(); // DT_RELR
+  put(624, 7); put(632, 0x8888); put(640, 8); put(648, 24); put(656, 9); put(664, 24);
+  reject(); // DT_RELA outside every mapping.
+  put(120, 0, 4); put(576, 6, 4); put(580, 1, 1); put(582, 2, 2); put(584, 0x20064); put(592, 8);
+  reject(); // Conflicting object in the middle of the first.
+}
+
 int main() {
+  check_bss_object();
   check_display_literals();
   // adrp x8, 0x1025D0000 ; ldr w0, [x8, #0x8e8] ; ret
   const uint32_t load[] = {0x90000088u, 0xb948e900u, 0xd65f03c0u};

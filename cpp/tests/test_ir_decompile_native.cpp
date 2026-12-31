@@ -929,6 +929,10 @@ static void test_import_tail_returns() {
       {"memcmp", verified, "int32_t wrapper(", "return memcmp(", false},
       {"strlen", verified, "uint64_t wrapper(", "return strlen(", false},
       {"malloc", verified, "void* wrapper(", "return malloc(", false},
+      {"strdup", verified, "char* wrapper(const char* a1)", "return strdup(", false},
+      {"strchr", verified, "char* wrapper(", "return strchr(", false, "char*"},
+      {"strdup", fallback, "void wrapper(", "strdup(", true},
+      {"strchr", no_entry, "void wrapper(", "strchr(", true},
       {"j0f", verified, "float wrapper(", "return j0f(", false},
       {"lgammaf_r", verified, "float wrapper(", "return lgammaf_r(", false},
       {"free", verified, "void wrapper(", "free(", false},
@@ -1623,6 +1627,12 @@ static void test_mixed_tail_returns() {
   const uint32_t widen[] = {0xb40000c3u, save, enc_bl(62), 0x93407c00u, restore, ret, 0x1400007au};
   const uint32_t three[] = {0xb40000a3u, save, enc_bl(62), restore, ret, 0xb4000044u, 0x1400007au, 0x140000b9u};
   const uint32_t discard[] = {0xb4000043u, 0x1400003fu, 0x1400007eu};
+  // REG-ALLOCATOR-EXITS: BL malloc; STR WZR,[X0]; CBNZ X0,restore;
+  // NOP; restore; RET, or B malloc. The local result survives the store.
+  const uint32_t init[] = {0xb4000103u, save, enc_bl(62), 0xb900001fu, 0xb5000040u,
+                           0xd503201fu, restore, ret, 0x14000078u};
+  // Changing X0 to a tagged pointer must keep the integer return carrier.
+  const uint32_t tag[] = {0xb40000c3u, save, enc_bl(62), 0xb2400000u, restore, ret, 0x1400007au};
   constexpr uint8_t inferred = 2u, verified = inferred | 4u;
   const struct {
     const uint32_t* words;
@@ -1637,6 +1647,11 @@ static void test_mixed_tail_returns() {
       {mixed, 6u, "memcmp", "strcmp", verified, verified, "int32_t wrapper(", false},
       {mixed, 6u, "strlen", "strlen", verified, verified, "uint64_t wrapper(", false},
       {mixed, 6u, "malloc", "malloc", verified, verified, "void* wrapper(", false},
+      {init, 9u, "malloc", "malloc", verified, verified, "void* wrapper(", false},
+      {init, 9u, "malloc", "strlen", verified, verified, "int64_t wrapper(", true},
+      {init, 9u, "malloc", "malloc", verified, inferred, "int64_t wrapper(", true},
+      {init, 9u, "malloc", "malloc", inferred, verified, "int64_t wrapper(", true},
+      {tag, 7u, "malloc", "malloc", verified, verified, "int64_t wrapper(", true},
       {mixed, 6u, "memcmp", "strlen", verified, verified, "int64_t wrapper(", true},
       {mixed, 6u, "memcmp", "strcmp", inferred, verified, "int64_t wrapper(", true},
       {mixed, 6u, "memcmp", "strcmp", verified, inferred, "int64_t wrapper(", true},
@@ -4357,6 +4372,21 @@ static void test_known_c_library_declarations() {
       {"puts", "extern int32_t puts(const char*);"},
       {"memcmp", "extern int32_t memcmp(const void*, const void*, __SIZE_TYPE__);"},
       {"memcpy", "extern void* memcpy(void*, const void*, __SIZE_TYPE__);"},
+      // REG-ELF-LIBC-SIGNATURES. Compare the real declarations against
+      // hosted C headers and the unverified same-name controls below.
+      {"strdup", "extern char* strdup(const char*);"},
+      {"strndup", "extern char* strndup(const char*, __SIZE_TYPE__);"},
+      {"strchr", "extern char* strchr(const char*, int32_t);"},
+      {"strrchr", "extern char* strrchr(const char*, int32_t);"},
+      {"strstr", "extern char* strstr(const char*, const char*);"},
+      {"strcat", "extern char* strcat(char*, const char*);"},
+      {"stpcpy", "extern char* stpcpy(char*, const char*);"},
+      {"memchr", "extern void* memchr(const void*, int32_t, __SIZE_TYPE__);"},
+      {"sprintf", "extern int32_t sprintf(char*, const char*, ...);"},
+      {"snprintf", "extern int32_t snprintf(char*, __SIZE_TYPE__, const char*, ...);"},
+      {"__ctype_b_loc", "extern const uint16_t** __ctype_b_loc(void);"},
+      {"__ctype_tolower_loc", "extern const int32_t** __ctype_tolower_loc(void);"},
+      {"__ctype_toupper_loc", "extern const int32_t** __ctype_toupper_loc(void);"},
   };
   for (auto& c : cases) {
     const uint32_t words[] = {0xA9BF7BFDu, enc_bl(16), 0xA8C17BFDu, enc_ret()};
@@ -4393,7 +4423,7 @@ static void test_known_c_library_declarations() {
         "clang -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -"}) {
       auto* pipe = popen(cmd, "w");
       CHECK(pipe != nullptr);
-      std::fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n", pipe);
+      std::fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <ctype.h>\n", pipe);
       const auto n = std::fwrite(res.text, 1u, res.text_len, pipe);
       const int status = pclose(pipe);
       CHECK(n == res.text_len && status == 0);

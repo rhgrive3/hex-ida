@@ -2113,6 +2113,14 @@ int main(void) {
   // W-register zero-ext across ir_expr_simplify, 32-bit scaled load wrap,
   // 64-bit diamond & rotating loop PHI width preservation, and magic-div Case E width guards.
   {
+    // REG-DEMANDED-GP: ORR W8,W0,#0xff00; AND W0,W8,#255; RET
+    // Only the low byte is observed. Preserve W conversion and execute both modes.
+    const uint32_t mask_w[] = {0x32181c08u, 0x12001d00u, 0xd65f03c0u};
+    const uint32_t mask_x[] = {0xb2781c08u, 0x92401d00u, 0xd65f03c0u};
+    const auto low_w = decompile(mask_w, "low_w", true, nullptr, nullptr, IrV2OutputIntent::Recompile);
+    const auto low_x = decompile(mask_x, "low_x");
+    assert(low_w.find("return (uint32_t)a1 & 255;") != std::string::npos);
+    assert(low_x.find("return a1 & 255;") != std::string::npos);
     static const uint32_t aud010_dblnot_words[]  = {0x2A2003E0u, 0x2A2003E0u, 0x8B010000u, 0xD65F03C0u};
     static const uint32_t aud010_mba_words[]     = {0x0A010008u, 0x0A210009u, 0x2A090100u, 0x8B020000u, 0xD65F03C0u};
     static const uint32_t aud010_csel_al_words[] = {0x7100001Fu, 0x1A82E020u, 0x8B030000u, 0xD65F03C0u};
@@ -2128,6 +2136,7 @@ int main(void) {
     {
       std::ofstream f(b2c);
       f << "#include <assert.h>\n#include <stdint.h>\n"
+        << low_w << "\n" << low_x << "\n"
         << decompile(aud010_dblnot_words, "aud010_dblnot") << "\n"
         << decompile(aud010_mba_words, "aud010_mba") << "\n"
         << decompile(aud010_csel_al_words, "aud010_csel_al") << "\n"
@@ -2136,6 +2145,7 @@ int main(void) {
         << decompile(aud015_add32_words, "aud015_add32") << "\n"
         << decompile(aud015_cmp32_words, "aud015_cmp32") << "\n"
         << "int main(void) {\n"
+        << "  assert(low_w(0x12345678000000ffULL) == 255u && low_x(0x8000ff80ULL) == 128);\n"
         << "  assert((uint64_t)aud010_dblnot(0x1234567800000005ULL, 1ULL) == 6ULL);\n"
         << "  assert((uint64_t)aud010_mba(0x1234567800000005ULL, 0xFFULL, 1ULL) == 6ULL);\n"
         << "  assert((uint64_t)aud010_csel_al(0ULL, 0x1122334455667788ULL, 0ULL, 1ULL) == 0x55667789ULL);\n"

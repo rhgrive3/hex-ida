@@ -16,6 +16,64 @@ namespace hex {
 namespace decompiler {
 namespace ir {
 
+// SSA ids are local to the originating function. On the latch edge add
+// step modulo 2^bits, then apply the recorded extension at the use. This
+// describes a recurrence, even when the loop body executes zero times.
+struct SsaLoopIndex {
+  enum class Extension : uint8_t { None, Uxtw, Sxtw };
+  uint32_t header = kNoVal;
+  uint32_t phi = kNoVal;
+  uint32_t initial = kNoVal;
+  int32_t step = 0;  // Zero means no proven recurrence.
+  uint8_t bits = 0;
+  Extension extension = Extension::None;
+};
+
+// Storage observations, not declarations. A fixed offset has stride 0.
+// Even adjacent identical observations do not establish array length,
+// object size or the absence of aliases. Distinct uses remain separate.
+struct SsaLayoutAccess {
+  uint64_t function;
+  uint64_t pc;
+  uint64_t call_pc;
+  int32_t offset;
+  uint8_t gp;
+  uint8_t bytes;
+  uint8_t stride;  // Byte scale per index unit, independent of access width.
+  bool write;
+  bool self_link;
+  SsaLoopIndex index{};
+
+  // Nominal change per backedge. W wrap or a sign transition can make
+  // successive addresses discontinuous. Never use this for bounds.
+  int64_t nominal_step_bytes() const {
+    return static_cast<int64_t>(index.step) * stride;
+  }
+};
+
+struct SsaDataLayout {
+  static constexpr uint32_t capacity = 32u;
+  uint64_t function;
+  hex::abi::Arm64AbiVariant abi;
+  bool complete;
+  uint32_t count;
+  SsaLayoutAccess accesses[capacity];
+
+  void append(const SsaLayoutAccess& access) {
+    if (count < capacity) accesses[count++] = access;
+    else complete = false;
+  }
+};
+
+// Pass via IrV2Inputs::type_env->layouts. Inputs must be immutable
+// summaries of distinct, verified function entries in the same image.
+// Only local observations are imported. No cross-session state is kept.
+struct SsaLayoutAnalysis {
+  const SsaDataLayout* callees = nullptr;
+  uint32_t callee_count = 0u;
+  SsaDataLayout result{};
+};
+
 // ============================================================================
 // W2b — Constraint-Based Type Propagation over the SSA IR (SsaFunction)
 // ============================================================================

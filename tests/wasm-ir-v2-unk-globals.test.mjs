@@ -5,6 +5,7 @@ import {
   irV2SignatureLeaksCalleeSavedInputs,
   materializeIrV2UnkGlobals,
   postprocessWasmGeneralC,
+  wasmDecompileArm64Function,
 } from '../js/core/hex-engine-bridge.js';
 
 function buildMinimalElf64({
@@ -660,4 +661,78 @@ test('linked static ELF preserves a proven read-only object passed to an externa
     assert.equal(refused.text,src);
   }
   assert.doesNotMatch(result({type:3}).text,/\[508\]/); // no widening outside static ET_EXEC
+});
+
+// REG-ELF-BSS-OBJECT: reduced he-022-O2. The page starts in the PLT slots,
+// .bss starts at +80, and the indexed store and return both refer to +96.
+test('a linked ADRP store and return share the same live NOBITS object', async (t) => {
+  const words = Uint32Array.of(0x90000108, 0x91018109, 0xb820d921, 0x91018100, 0xd65f03c0);
+  const {buf} = buildMinimalElf64({
+    payload: new Uint8Array(0x1050 - 176),
+    phdrs: [{flags:5, filesz:0x200, memsz:0x200},
+      {flags:6, vaddr:0x20000, offset:0x1000, filesz:0x50, memsz:0x460}],
+    shstrtab:'\0.shstrtab\0.bss\0.strtab\0.symtab\0.rela.dyn\0',
+    shdrs:[{}, {type:3, isShstr:true},
+      {name:'.bss', type:8, flags:3, addr:0x20050, offset:0x1050, size:0x410},
+      {name:'.strtab', type:3, offset:0x200, size:16},
+      {name:'.symtab', type:2, offset:0x210, size:72, entsize:24, link:3},
+      {name:'.rela.dyn', type:4, offset:0x180, size:24, entsize:24}],
+  });
+  buf.set(new Uint8Array(words.buffer), 0x100);
+  buf.set(new TextEncoder().encode('\0out.1\0'), 0x200);
+  const d = new DataView(buf.buffer);
+  d.setBigUint64(0x180, 0x20000n, true);
+  d.setBigUint64(0x188, 1027n, true);
+  d.setBigUint64(0x190, 0x7777n, true);
+  const object = 0x228;
+  d.setUint32(object, 1, true);
+  d.setUint8(object + 4, 1);
+  d.setUint16(object + 6, 2, true);
+  d.setBigUint64(object + 8, 0x20060n, true);
+  d.setBigUint64(object + 16, 1024n, true);
+  const run = fileBytes => wasmDecompileArm64Function({
+    fileBytes, words, baseAddr:0x100n, funcName:'store_value', autoWasm:true, engineOnly:true,
+  });
+  const out = run(buf);
+  assert.equal(out?.emitterId, 1);
+  assert.match(out.pseudocode, /__hex_live_20060\[\] __asm__\("unk_20060"\)/);
+  assert.doesNotMatch(out.pseudocode, /unk_20000|__hex_live_20000/);
+  assert.match(out.pseudocode, /\*\(uint32_t\*\).*unk_20060.*<< 2.*= a2;/);
+  assert.match(out.pseudocode, /return .*unk_20060;/);
+  assert.equal(run(buf).pseudocode, out.pseudocode);
+  const sh = Number(d.getBigUint64(40, true)) + 2 * 64;
+  for (const [reason, change] of [
+    ['different caller', b => { b[0x100] ^= 1; }],
+    ['no object', b => { b[object + 4] = 0; }],
+    ['crosses object', b => { new DataView(b.buffer).setBigUint64(object + 16, 3n, true); }],
+    ['crosses mapping', b => { new DataView(b.buffer).setBigUint64(160, 0x45fn, true); }],
+    ['overlapping symbol', b => { b.copyWithin(object + 24, object, object + 24); b[object + 32] += 4; }],
+    ['TLS', b => { b[sh + 9] |= 4; }],
+    ['read-only', b => { b[124] = 4; }],
+    ['not zero-fill', b => { b[sh + 4] = 1; }],
+    ['relocated tail', b => { new DataView(b.buffer).setBigUint64(0x180, 0x20458n, true); }],
+  ]) {
+    const bytes = buf.slice();
+    change(bytes);
+    assert.equal(run(bytes), null, reason);
+  }
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tmp = mkdtempSync(join(tmpdir(), 'hex-bss-'));
+  t.after(() => rmSync(tmp, {recursive:true, force:true}));
+  writeFileSync(join(tmp, 'write.c'), out.pseudocode);
+  writeFileSync(join(tmp, 'owner.c'), `#include <stdint.h>
+    extern void *store_value(int32_t, uint32_t);
+    uint32_t out[256] __asm__("unk_20060");
+    int main(void) {
+      if (out[0] || out[255] || store_value(255, 7) != out || out[255] != 7) return 1;
+      out[1] = 9;
+      return store_value(0, 12) != out || out[0] != 12 || out[1] != 9 || out[255] != 7;
+    }`);
+  const cc = spawnSync(process.env.CC || 'cc', ['-std=gnu11', '-O2', 'write.c', 'owner.c', '-o', 'check'],
+    {cwd:tmp, encoding:'utf8'});
+  assert.equal(cc.status, 0, cc.stderr);
+  assert.equal(spawnSync(join(tmp, 'check')).status, 0);
 });
