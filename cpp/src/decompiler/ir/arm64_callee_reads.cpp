@@ -1704,6 +1704,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       out[i].proven_noreturn = f.verified_noreturn;
       out[i].proven_gp_argc = argc;
       out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
+      out[i].proven_gp_passthrough_x0 = !x0_poisoned && f.x0_ret == 1u && argc >= 1u;
       out[i].proven_vec_argc = vec_argc;
       if (v0_scalar_ret && !out[i].proven_gp_returns_x0) {
         out[i].proven_vec_ret = (f.v0_ret_bits == 1u) ? 32u : 64u;

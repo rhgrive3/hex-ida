@@ -381,6 +381,11 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType ptr_ptr_args[] = {ptr, ptr};
   static constexpr CType mangled_type_args[] = {cstr, size, cptr, cptr};
   static constexpr CType avail_ver_args[] = {u32, cptr};
+  static constexpr CType vsnprintf_args[] = {str, size, cstr, ptr};
+  static constexpr CType ptr_char_args[] = {ptr, CType::i(8u)};
+  static constexpr CType f32_four[] = {CType::f(32u), CType::f(32u), CType::f(32u), CType::f(32u)};
+  static constexpr CType u32_ptr_args[] = {u32, ptr};
+  static constexpr CType u32_two[] = {u32, u32};
   static constexpr CType frexp_args[] = {CType::f(64u), CType::ptr_to(i32)};
   if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")
     name = "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
@@ -617,6 +622,18 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_munmap", {i32, resize, 2}}, {"_sched_yield", {i32, nullptr, 0}},
       {"_strpbrk", {str, text, 2}}, {"_frexp", {CType::f(64u), frexp_args, 2}},
       {"_CCRandomGenerateBytes", {i32, resize, 2}},
+      {"_puts", {i32, &cstr, 1}},
+      {"_vsnprintf", {i32, vsnprintf_args, 4}},
+      {"_pthread_cond_init", {i32, ptr_ptr_args, 2}},
+      {"_localtime", {ptr, &time_ptr, 1}},
+      {"__ZNSt13runtime_errorC1EPKc", {CType::void_t(), symbol, 2}},
+      {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", {CType::void_t(), ptr_char_args, 2}},
+      {"_glClearColor", {CType::void_t(), f32_four, 4}},
+      {"_glClear", {CType::void_t(), &u32, 1}},
+      {"_glGetIntegerv", {CType::void_t(), u32_ptr_args, 2}},
+      {"_glBindFramebuffer", {CType::void_t(), u32_two, 2}},
+      {"_glGetFloatv", {CType::void_t(), u32_ptr_args, 2}},
+      {"_glDisable", {CType::void_t(), &u32, 1}},
       {"__availability_version_check", {CType::bool_t(), avail_ver_args, 2}},
       {"_swift_getTypeByMangledNameInContext", {cptr, mangled_type_args, 4}},
       {"_time", {i64, &time_ptr, 1}}, {"_read", {i64, read_args, 3}},

@@ -651,11 +651,12 @@ static void test_callee_unread_tail_trimmed() {
   const std::vector<uint32_t> reads_x2 = {
       0xB4000081u, 0x38001402u, 0xF1000421u, 0x54FFFFC1u, ret};
   CHECK(run(reads_x2, false).find("sub_100400(7, 9, 11)") != std::string::npos);
-  // 3) Callee reads D0 after the branch: keep D0, trim X2 and X3.
+  // 3) Callee reads D0 after the branch (contiguous X0,X1,D0 + passthrough X0):
+  // keep D0, trim X2 and X3, and resolve via proven passthrough-X0 contract.
   const std::vector<uint32_t> reads_d0 = {
       0xB4000081u, 0xFD000000u, 0xF1000421u, 0x54FFFFC1u, ret};
-  CHECK(run(reads_d0).find("1.0") != std::string::npos);
-  CHECK(run(reads_d0).find("11") == std::string::npos);
+  CHECK(run(reads_d0, false).find("1.0") != std::string::npos);
+  CHECK(run(reads_d0, false).find("11") == std::string::npos);
   // 4) Callee reads [SP] (stack == true): keep all caller candidates.
   const std::vector<uint32_t> reads_sp = {
       0xB4000081u, 0x3800141Fu, 0xF1000421u, 0x54FFFFC1u, 0xF94003E8u, ret};
@@ -1811,6 +1812,88 @@ static void test_wave15_noreturn_ssa_and_x8_callee_saved() {
   }
 }
 
+static void test_wave16_passthrough_x0_and_true_ret_use() {
+  const uint64_t kCtor = 0x100009800ULL;
+  const uint64_t kZero = 0x100009900ULL;
+  const uint64_t kSret = 0x100009A00ULL;
+  const uint64_t kCaller = 0x100009B00ULL;
+  auto bl_to = [](uint64_t pc, uint64_t dst) {
+    const int64_t d = (static_cast<int64_t>(dst) - static_cast<int64_t>(pc)) / 4;
+    return 0x94000000u | (static_cast<uint32_t>(d) & 0x3FFFFFFu);
+  };
+
+  // 1. Passthrough X0 (e.g., C++ ctor returning this in X0 without writing X0):
+  // str x1, [x0]; ret -> proven_gp_passthrough_x0 == true, caller uses X0 -> resolved.
+  {
+    const uint32_t ctor_body[] = {
+        0xF9000001u,  // str x1, [x0]
+        0xD65F03C0u,  // ret
+    };
+    const uint32_t caller_body[] = {
+        0xA9BF7BFDu,                          // stp x29, x30, [sp, #-16]!
+        bl_to(kCaller + 0x04u, kCtor),        // bl kCtor
+        0x91002000u,                          // add x0, x0, #8 (uses returned X0)
+        0xA8C17BFDu,                          // ldp x29, x30, [sp], #16
+        0xD65F03C0u,                          // ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(ctor_body)));
+    CHECK(p != nullptr);
+    std::memcpy(p, ctor_body, sizeof(ctor_body));
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kCtor), static_cast<uint32_t>(kCtor >> 32u), p, 2u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    CHECK(hex_engine_decompile_arm64(caller_body, 5u, kCaller, "f_ctor", 6u, HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    const bool has_unknown = (hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u;
+    CHECK(!has_unknown);
+    uctx.reset();
+    hex_engine_callee_code_clear();
+  }
+
+  // 2. Subsequent 0-arg direct call must not falsely mark preceding sret X8 call's X0 as used:
+  // kSret writes [x8] and clobbers x0; kZero takes 0 args; caller calls kSret then kZero.
+  {
+    const uint32_t sret_body[] = {
+        0xF9000100u,  // str x0, [x8]
+        0xD2800020u,  // mov x0, #1
+        0xD65F03C0u,  // ret
+    };
+    const uint32_t zero_body[] = {
+        0xD2800040u,  // mov x0, #2
+        0xD65F03C0u,  // ret
+    };
+    const uint32_t caller_body[] = {
+        0xD10083FFu,                          // sub sp, sp, #32
+        0xA9017BFDu,                          // stp x29, x30, [sp, #16]
+        0x910003E8u,                          // mov x8, sp
+        bl_to(kCaller + 0x0Cu, kSret),        // bl kSret (sret x8, 1 gp arg)
+        bl_to(kCaller + 0x10u, kZero),        // bl kZero (0 gp args)
+        0xA9417BFDu,                          // ldp x29, x30, [sp, #16]
+        0x910083FFu,                          // add sp, sp, #32
+        0xD65F03C0u,                          // ret
+    };
+    CHECK(hex_engine_init() == HEX_OK);
+    hex_engine_scratch_reset();
+    hex_engine_callee_code_clear();
+    auto* p1 = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(sret_body)));
+    auto* p2 = static_cast<uint32_t*>(hex_engine_scratch_alloc(sizeof(zero_body)));
+    CHECK(p1 != nullptr && p2 != nullptr);
+    std::memcpy(p1, sret_body, sizeof(sret_body));
+    std::memcpy(p2, zero_body, sizeof(zero_body));
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kSret), static_cast<uint32_t>(kSret >> 32u), p1, 3u) == HEX_OK);
+    CHECK(hex_engine_callee_code_map(static_cast<uint32_t>(kZero), static_cast<uint32_t>(kZero >> 32u), p2, 2u) == HEX_OK);
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    CHECK(hex_engine_decompile_arm64(caller_body, 8u, kCaller, "f_sret_seq", 10u, HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    const bool has_unknown = (hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u;
+    CHECK(!has_unknown);
+    uctx.reset();
+    hex_engine_callee_code_clear();
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1837,6 +1920,7 @@ int main() {
   test_wave13_chkstk_sret_noreturn_and_neg_off();
   test_wave14_soundness_and_fp_v0_passthrough();
   test_wave15_noreturn_ssa_and_x8_callee_saved();
+  test_wave16_passthrough_x0_and_true_ret_use();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

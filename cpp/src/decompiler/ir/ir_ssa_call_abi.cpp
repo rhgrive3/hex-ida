@@ -2747,6 +2747,172 @@ bool stack_frame_may_depend_on_clobber(const SsaFunction& fn, uint32_t root,
   return incomplete;
 }
 
+// Determine the proven GP argument count of a direct OP_CALL/OP_TAILCALL when
+// available, so synthetic pre-ABI src0/src1/src2 slots (which SSA populates
+// unconditionally with X0/X1/X2) do not falsely mark a preceding void/sret call
+// result as used. Returns true and writes *out_gp_argc only when soundly proven.
+static bool proven_direct_call_gp_argc(const SsaFunction& fn, const IrInst& u,
+                                       const SsaCallProtoLookup* lookup,
+                                       const Arm64CalleeReads* callee_reads,
+                                       uint32_t callee_reads_count,
+                                       uint32_t* out_gp_argc) {
+  if ((u.op != OP_CALL && !(u.op == OP_TAILCALL && u.subop != 1u)) || u.imm == 0u) return false;
+  if (callee_reads && callee_reads_count > 0u) {
+    if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, u.imm)) {
+      if (r->proven_gp_contract || r->proven_sret_x8) {
+        *out_gp_argc = r->proven_gp_argc;
+        return true;
+      }
+      if (r->word_accessor) {
+        *out_gp_argc = 1u;
+        return true;
+      }
+    }
+  }
+  if (lookup && lookup->resolve) {
+    hex::abi::CallPrototype pr{};
+    const uint32_t uid = static_cast<uint32_t>(&u - fn.insts);
+    if (lookup->resolve(lookup->user, u.imm, uid, &pr) &&
+        pr.has_args && !pr.variadic && !pr.callee_inferred && pr.arg_count <= 8u) {
+      uint32_t gp_n = 0u;
+      bool ok = true;
+      for (uint32_t a = 0u; a < pr.arg_count; ++a) {
+        const auto& ad = pr.args[a];
+        if (!ad.type_name || !ad.type_name[0] || ad.is_aggregate == hex::abi::TriBool::TRUE_VAL ||
+            ad.is_hfa == hex::abi::TriBool::TRUE_VAL || ad.is_hva == hex::abi::TriBool::TRUE_VAL) {
+          ok = false;
+          break;
+        }
+        const hex::StringView tn(ad.type_name);
+        if (tn != "float" && tn != "double" && tn != "hex_vec128_t") ++gp_n;
+      }
+      if (ok) {
+        *out_gp_argc = gp_n;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Transitive live-use check for a call result (X0 = call_id, and optionally
+// V0 = extra_val). Follows OP_PHI transitively so dead SSA join PHIs do not
+// trigger false return-value uses, and ignores unused synthetic src0/src1/src2
+// slots on subsequent direct calls whose proven GP arity is smaller.
+static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch_arena,
+                                      uint32_t call_id, uint32_t extra_val,
+                                      const SsaCallProtoLookup* lookup,
+                                      const Arm64CalleeReads* callee_reads,
+                                      uint32_t callee_reads_count,
+                                      bool ignore_x0_term_ret,
+                                      bool allow_void_caller_term_ret) {
+  if (fn.num_insts == 0u) return false;
+  hex::ArenaScope scope(scratch_arena);
+  uint8_t* visited = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, fn.num_insts);
+  uint32_t* work = scratch_arena.alloc<uint32_t>(fn.num_insts);
+  if (!visited || !work) return true;  // Fail closed on OOM.
+
+  uint32_t head = 0u, tail = 0u;
+  auto push_val = [&](uint32_t v) {
+    if (v < fn.num_insts && !visited[v]) {
+      visited[v] = 1u;
+      work[tail++] = v;
+    }
+  };
+  push_val(call_id);
+  if (extra_val != kNoVal) push_val(extra_val);
+
+  while (head < tail) {
+    const uint32_t cur = work[head++];
+    for (uint32_t ui = 0u; ui < fn.num_insts; ++ui) {
+      const auto& u = fn.insts[ui];
+      if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
+      if (u.reg_class == REG_CLASS_MEM) {
+        if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
+            ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
+          if (u.src0 == cur) return true;
+          if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
+               u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) && u.src1 == cur) return true;
+          if (u.op == OP_ATOMIC_CAS && u.src2 == cur) return true;
+        }
+        continue;
+      }
+      if (u.op == OP_PHI) {
+        if (fn.phi_args && u.phi_off <= fn.num_phi_args &&
+            u.phi_cnt <= fn.num_phi_args - u.phi_off) {
+          if (extra_val == kNoVal && u.reg_class != REG_CLASS_GP) continue;
+          for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
+            if (fn.phi_args[u.phi_off + j].val == cur) {
+              push_val(ui);
+              break;
+            }
+          }
+        }
+        continue;
+      }
+      if (u.op == OP_CALL || u.op == OP_TAILCALL) {
+        if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
+            u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+          for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
+            if (fn.call_args[u.call_arg_off + j] == cur) return true;
+          }
+        }
+        if (u.src0 == cur || u.src1 == cur || u.src2 == cur) {
+          uint32_t gp_argc = 3u;
+          if (proven_direct_call_gp_argc(fn, u, lookup, callee_reads, callee_reads_count, &gp_argc)) {
+            if ((u.src0 == cur && gp_argc >= 1u) ||
+                (u.src1 == cur && gp_argc >= 2u) ||
+                (u.src2 == cur && gp_argc >= 3u)) {
+              return true;
+            }
+          } else {
+            return true;
+          }
+        }
+        continue;
+      }
+      if (u.src0 == cur || u.src1 == cur || u.src2 == cur) return true;
+      if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
+          u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
+        for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
+          if (fn.call_args[u.call_arg_off + j] == cur) return true;
+        }
+      }
+    }
+  }
+
+  for (uint32_t b = 0u; fn.terms && b < fn.num_blocks; ++b) {
+    if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+    const uint32_t tv = fn.terms[b].val;
+    if (tv >= fn.num_insts || !visited[tv]) continue;
+    if (fn.terms[b].op == TERM_RET) {
+      if (fn.ret_is_fp && tv == call_id) continue;
+      if (ignore_x0_term_ret && tv == call_id) continue;
+      if (allow_void_caller_term_ret && tv == call_id && callee_reads && callee_reads_count > 0u) {
+        bool all_void_rets = true;
+        for (uint32_t b2 = 0u; b2 < fn.num_blocks; ++b2) {
+          if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b2]) continue;
+          if (fn.terms[b2].op != TERM_RET) continue;
+          const uint32_t tv2 = fn.terms[b2].val;
+          if (tv2 == kNoVal) continue;
+          if (tv2 < fn.num_insts && fn.insts[tv2].op == OP_CALL && fn.insts[tv2].imm != 0u) {
+            const auto* r2 = find_callee_reads(callee_reads, callee_reads_count, fn.insts[tv2].imm);
+            if (r2 && r2->proven_gp_contract && !r2->proven_gp_returns_x0 &&
+                !r2->proven_gp_passthrough_x0 && r2->proven_vec_ret == 0u) {
+              continue;
+            }
+          }
+          all_void_rets = false;
+          break;
+        }
+        if (all_void_rets) continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
@@ -3229,47 +3395,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                    !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
           bool ret_used = false;
           if (ins.op == OP_CALL && !r->proven_gp_returns_x0) {
-            for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
-              const auto& u = fn.insts[ui];
-              if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
-              if (u.reg_class == REG_CLASS_MEM) {
-                if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
-                    ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
-                  if (u.src0 == i) ret_used = true;
-                  else if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
-                            u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) && u.src1 == i) ret_used = true;
-                  else if (u.op == OP_ATOMIC_CAS && u.src2 == i) ret_used = true;
-                }
-                continue;
-              }
-              if (u.op == OP_PHI) {
-                if (u.reg_class == REG_CLASS_GP && fn.phi_args && u.phi_off <= fn.num_phi_args &&
-                    u.phi_cnt <= fn.num_phi_args - u.phi_off) {
-                  for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
-                    if (fn.phi_args[u.phi_off + j].val == i) { ret_used = true; break; }
-                  }
-                }
-              } else {
-                if (u.src0 == i || u.src1 == i || u.src2 == i) ret_used = true;
-                else if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
-                         u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
-                  for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
-                    if (fn.call_args[u.call_arg_off + j] == i) { ret_used = true; break; }
-                  }
-                }
-              }
-            }
-            for (uint32_t b = 0u; fn.terms && b < fn.num_blocks && !ret_used; ++b) {
-              if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
-              if (fn.terms[b].val != i) continue;
-              if (fn.terms[b].op == TERM_RET && fn.ret_is_fp) continue;
-              ret_used = true;
-            }
+            const bool allow_void_ret = !r->proven_gp_passthrough_x0 && r->proven_vec_ret == 0u;
+            ret_used = is_call_result_truly_used(
+                fn, out_arena, i, kNoVal, lookup, callee_reads, callee_reads_count,
+                r->proven_vec_ret != 0u, allow_void_ret);
           }
+          const bool passthrough_x0_return =
+              ret_used && !r->proven_gp_returns_x0 && r->proven_gp_passthrough_x0 &&
+              r->proven_vec_ret == 0u;
           // Guard (REG-ARM64-GP-CONTRACT): if the proven contract does not
-          // define X0 and the caller reads X0 as a return value, fail closed
-          // instead of inventing a return value.
-          if (r->proven_gp_returns_x0 || !ret_used) {
+          // define or preserve entry X0 and the caller reads X0 as a return
+          // value, fail closed instead of inventing a return value.
+          if (r->proven_gp_returns_x0 || passthrough_x0_return || !ret_used) {
             word.type_name = "uint64_t";
             word.bits = 64u;
             word.alignment = word.bytes = 8u;
@@ -3300,7 +3437,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             proto.args = total_argc ? contract_args : nullptr;
             proto.arg_count = total_argc;
             proto.fixed_param_count = -1;
-            if (r->proven_gp_returns_x0) {
+            if (r->proven_gp_returns_x0 || passthrough_x0_return) {
               proto.ret = word;
             } else if (r->proven_vec_ret == 32u) {
               proto.ret.type_name = "float";
@@ -3346,51 +3483,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 break;
               }
             }
-            for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
-              const auto& u = fn.insts[ui];
-              if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
-              if (u.reg_class == REG_CLASS_MEM) {
-                if (u.op == OP_MEM_LOAD || u.op == OP_LOAD || u.op == OP_MEM_STORE ||
-                    ir_op_is_atomic(u.op) || u.op == OP_NEON_INTRINSIC) {
-                  if (u.src0 == i || (v0_clobber_id != kNoVal && u.src0 == v0_clobber_id)) ret_used = true;
-                  else if ((u.op == OP_MEM_STORE || u.op == OP_ATOMIC_STORE ||
-                            u.op == OP_ATOMIC_RMW || u.op == OP_ATOMIC_CAS) &&
-                           (u.src1 == i || (v0_clobber_id != kNoVal && u.src1 == v0_clobber_id))) ret_used = true;
-                  else if (u.op == OP_ATOMIC_CAS && u.src2 == i) ret_used = true;
-                }
-                continue;
-              }
-              if (u.op == OP_PHI) {
-                if (fn.phi_args && u.phi_off <= fn.num_phi_args &&
-                    u.phi_cnt <= fn.num_phi_args - u.phi_off) {
-                  for (uint32_t j = 0u; j < u.phi_cnt; ++j) {
-                    const uint32_t pv = fn.phi_args[u.phi_off + j].val;
-                    if (pv == i || (v0_clobber_id != kNoVal && pv == v0_clobber_id)) { ret_used = true; break; }
-                  }
-                }
-              } else {
-                if (u.src0 == i || u.src1 == i || u.src2 == i ||
-                    (v0_clobber_id != kNoVal && (u.src0 == v0_clobber_id || u.src1 == v0_clobber_id || u.src2 == v0_clobber_id))) {
-                  ret_used = true;
-                } else if (fn.call_args && u.call_arg_off <= fn.num_call_args &&
-                           u.call_arg_cnt <= fn.num_call_args - u.call_arg_off) {
-                  for (uint32_t j = 0u; j < u.call_arg_cnt; ++j) {
-                    const uint32_t av = fn.call_args[u.call_arg_off + j];
-                    if (av == i || (v0_clobber_id != kNoVal && av == v0_clobber_id)) { ret_used = true; break; }
-                  }
-                }
-              }
-            }
-            for (uint32_t b = 0u; fn.terms && b < fn.num_blocks && !ret_used; ++b) {
-              if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
-              const uint32_t tv = fn.terms[b].val;
-              if (tv == i) {
-                if (fn.terms[b].op == TERM_RET && fn.ret_is_fp) continue;
-                ret_used = true;
-              } else if (v0_clobber_id != kNoVal && tv == v0_clobber_id) {
-                ret_used = true;
-              }
-            }
+            ret_used = is_call_result_truly_used(
+                fn, out_arena, i, v0_clobber_id, lookup, callee_reads, callee_reads_count,
+                false, false);
             if (!ret_used) {
               word.type_name = "uint64_t";
               word.bits = 64u;

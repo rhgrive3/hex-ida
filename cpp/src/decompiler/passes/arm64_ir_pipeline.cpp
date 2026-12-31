@@ -760,6 +760,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
         r.proven_noreturn = false;
         r.proven_gp_argc = 0u;
         r.proven_gp_returns_x0 = false;
+        r.proven_gp_passthrough_x0 = false;
         r.proven_vec_argc = 0u;
         r.proven_vec_ret = 0u;
         for (auto& b : r.proven_vec_arg_bits) b = 0u;
@@ -935,7 +936,8 @@ bool resolve_known_library_call_proto(
   if (verified_import && (hex::StringView(sym_name) == "_bind" || hex::StringView(sym_name) == "_connect" ||
                           hex::StringView(sym_name) == "_setsockopt" || hex::StringView(sym_name) == "_inet_ntop" ||
                           hex::StringView(sym_name) == "_pthread_self" || hex::StringView(sym_name) == "_srand" ||
-                          hex::StringView(sym_name) == "_pthread_setspecific"))
+                          hex::StringView(sym_name) == "_pthread_setspecific" ||
+                          hex::StringView(sym_name) == "_vsnprintf"))
     ks = nullptr;
   // REG-DARWIN-NARROW-RESULT (test_verified_macho_imports): objc4
   // NSObject.mm returns BOOL for these helpers. ARM64 Darwin defines
@@ -1276,6 +1278,13 @@ bool resolve_known_library_call_proto(
         fixed("_strpbrk", RET_PTR, PK_PTR, PK_PTR),
         fixed("_frexp", RET_DOUBLE, PK_DOUBLE, PK_PTR),
         fixed("_CCRandomGenerateBytes", RET_INT, PK_PTR, PK_SIZE),
+        fixed("_vsnprintf", RET_INT, PK_PTR, PK_SIZE, PK_PTR, PK_PTR),
+        fixed("_glClearColor", RET_VOID, PK_FLOAT, PK_FLOAT, PK_FLOAT, PK_FLOAT),
+        fixed("_glClear", RET_VOID, PK_UINT),
+        fixed("_glGetIntegerv", RET_VOID, PK_UINT, PK_PTR),
+        fixed("_glBindFramebuffer", RET_VOID, PK_UINT, PK_UINT),
+        fixed("_glGetFloatv", RET_VOID, PK_UINT, PK_PTR),
+        fixed("_glDisable", RET_VOID, PK_UINT),
     };
     const hex::StringView symbol(sym_name);
     for (const auto& entry : imports) {

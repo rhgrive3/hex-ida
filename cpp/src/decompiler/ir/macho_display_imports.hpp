@@ -741,7 +741,14 @@ class MachoDisplayImports {
         name == "_CC_SHA1" || name == "_CC_SHA256" ||
         name == "_CCRandomGenerateBytes" || name == "__availability_version_check" ||
         name == "_sched_yield" || name == "_reallocf" ||
-        name == "_strpbrk" || name == "_frexp") return System;
+        name == "_strpbrk" || name == "_frexp" ||
+        name == "_puts" || name == "_vsnprintf" ||
+        name == "_pthread_cond_init" || name == "_localtime") return System;
+    if (name == "__ZNSt13runtime_errorC1EPKc" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc") return Cxx;
+    if (name == "_glClearColor" || name == "_glClear" ||
+        name == "_glGetIntegerv" || name == "_glBindFramebuffer" ||
+        name == "_glGetFloatv" || name == "_glDisable") return OpenGLES;
     if (name == "__ZNSt3__119__thread_local_dataEv") return Cxx;
     if (name == "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm") return Cxx;
     if (name == "__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi") return Cxx;

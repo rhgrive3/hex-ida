@@ -1183,9 +1183,9 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
               sym_buf, static_cast<uint32_t>(sym.size()));
           const bool ret_is_void = proto.ret.type_name && hex::StringView(proto.ret.type_name) == "void";
-          if (proto.variadic || proto.ret.indirect_result ||
+          if (proto.variadic ||
               (!proto.has_args && proto.arg_count > 0u) ||
-              (!proto.has_return && !is_nr && !ret_is_void) ||
+              (!proto.has_return && !is_nr && !ret_is_void && !proto.ret.indirect_result) ||
               proto.arg_count > 8u) continue;
           uint64_t rmask = 0u;
           uint32_t gp_i = 0u, fp_i = 0u;
@@ -1204,9 +1204,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
             }
           }
           if (!ok) continue;
+          if (proto.ret.indirect_result) rmask |= (1ULL << 8u);
           uint64_t wmask = 0u;
           uint8_t v0_bits = 0u;
-          if (!is_nr && proto.ret.type_name) {
+          if (!is_nr && !proto.ret.indirect_result && proto.ret.type_name) {
             const hex::StringView rn(proto.ret.type_name);
             if (rn == "float") { wmask = 1ULL << 32u; v0_bits = 1u; }
             else if (rn == "double") { wmask = 1ULL << 32u; v0_bits = 2u; }
