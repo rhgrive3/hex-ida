@@ -380,11 +380,61 @@ export function functionSizeLookup(app) {
   };
 }
 
-function currentFunctionIndex(index, app) {
+function sameStarts(index, app) {
   const symbols = app.symbols;
-  return index.gen === (symbols.gen ?? 0) && index.funcs === symbols.funcs
-    && index.length === symbols.funcs.length && index.ends === symbols.funcEnds
-    && sameRegions(index.regions, sizeRegions(app));
+  return index.funcs === symbols.funcs && index.length === symbols.funcs.length &&
+    index.ends === symbols.funcEnds && sameRegions(index.regions, sizeRegions(app));
+}
+
+// REG-DELTA-EXPLORER (tests/ux-search-xref-explorer-reliability.test.mjs):
+// renaming slot 42 used to refold the other 4,999 names. Patch only the
+// recorded slots if the function topology, ends and region bounds agree.
+// Query results can depend on a name that did not match previously.
+function refreshNames(index, symbols) {
+  if (index.word || !(symbols.addrs instanceof BigUint64Array)) return false;
+  const changes = symbols.nameChangesSince?.(index.gen);
+  if (!changes || changes.length + (index.edits?.size ?? 0) > MAX_REUSED_MATCHES) return false;
+  const { entries } = index;
+  const updates = [];
+  let slots;
+  for (const addr of changes) {
+    let lo = 0, hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (entries[mid].addr < addr) lo = mid + 1;
+      else hi = mid;
+    }
+    if (entries[lo]?.addr !== addr) continue;
+    let name = symbols.renames.get(addr.toString());
+    if (!name) {
+      // indexOf preserves the first alias even for out-of-order tables.
+      // Do not turn a burst of imported names into repeated linear scans.
+      if (!slots && changes.length > 8) {
+        if (symbols.addrs.length > 524288) return false;
+        slots = new Map(changes.map(a => [a, -1]));
+        for (let i = 0; i < symbols.addrs.length; i++) {
+          const key = symbols.addrs[i];
+          if (slots.get(key) === -1) slots.set(key, i);
+        }
+      }
+      const slot = slots ? slots.get(addr) : symbols.addrs.indexOf(addr);
+      name = slot < 0 ? null : symbols.names[slot] || null;
+    }
+    const nameLower = name ? name.toLowerCase() : null;
+    const demangledLower = foldedAlias(name);
+    for (let i = lo; entries[i]?.addr === addr; i++) {
+      if (updates.length + (index.edits?.size ?? 0) >= MAX_REUSED_MATCHES) return false;
+      updates.push({ i, name, nameLower, demangledLower });
+    }
+  }
+  index.edits ??= new Set();
+  for (const { i, name, nameLower, demangledLower } of updates) {
+    Object.assign(entries[i], { name, nameLower, demangledLower, syntheticName:!name });
+    index.edits.add(i);
+  }
+  index.gen = symbols.gen;
+  index.lastMatches = null;
+  return true;
 }
 
 function foldedAlias(name) {
@@ -443,7 +493,8 @@ async function getFunctionSearchIndex(app, signal, word) {
   const symbols = app.symbols;
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
-  if (cached && (!cached.word || word === cached.word) && currentFunctionIndex(cached, app)) return cached;
+  if (cached && (!cached.word || word === cached.word) && sameStarts(cached, app) &&
+      (cached.gen === gen || refreshNames(cached, symbols))) return cached;
 
   const funcs = symbols.funcs;
   const n = funcs.length;
@@ -739,6 +790,7 @@ export async function queryFunctionsFast(
   const word = q && !searchAddresses && q.length <= 256 && !/\s/.test(q) && !app.v6Workbench?.getSemanticNames?.() ? q : null;
   const index = await getFunctionSearchIndex(app, signal, word);
   if (signal?.aborted || app.symbols !== symbols) throw abortError();
+  const generation = index.gen;
   const indexed = index.entries;
   const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
   // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): "getCoinField"
@@ -751,7 +803,7 @@ export async function queryFunctionsFast(
   // A warm lookup still crosses awaits. Do not return the old file's
   // matches or combine them with the new generation's discovery status.
   const checkCurrent = () => {
-    if (signal?.aborted || app.symbols !== symbols || !currentFunctionIndex(index, app)
+    if (signal?.aborted || app.symbols !== symbols || generation !== (symbols.gen ?? 0) || !sameStarts(index, app)
         || (searchInferred && source !== app.v6Workbench?.getSemanticNames?.())) throw abortError();
   };
   checkCurrent();
@@ -795,6 +847,7 @@ export async function queryFunctionsFast(
       matched.push(entry);
     }
     if (signal?.aborted) throw abortError();
+    checkCurrent();
     if (remember) index.lastMatches = { q, inferred, hits:remember };
   }
 

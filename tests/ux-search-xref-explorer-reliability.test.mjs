@@ -446,3 +446,35 @@ test('REG-SPARSE-NAME-PAGE: match the first real label, preserve neighbouring st
   miss.symbols.gen++;
   assert.equal((await queryFunctionsFast(miss, 'absent')).items[0].addr, 16n);
 });
+
+test('REG-DELTA-EXPLORER: a single rename must not refold thousands of unrelated names', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const funcs = BigUint64Array.from({ length:5000 }, (_,i) => BigInt(i+1));
+  const symbols = new SymbolIndex({ funcs, addrs:funcs.subarray(0,4999), names:Array.from(funcs.subarray(0,4999), i => 'item' + i) });
+  let reads = 0;
+  symbols.names = new Proxy(symbols.names, { get(target, key) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+    return target[key];
+  } });
+  const app = { symbols };
+  const search = q => queryFunctionsFast(app, q);
+  await search('');
+  assert.ok(reads >= 4999);
+  assert.equal((await search('newTitle')).items.length, 0);
+  reads = 0;
+  symbols.rename(42n, 'newTitle');
+  assert.deepEqual((await search('newTitle')).items.map(r => r.addr), [42n]);
+  assert.ok(reads < 4, 'a rename must not reread all labels: ' + reads);
+  symbols.rename(42n, '');
+  assert.equal((await search('newTitle')).items.length, 0);
+  assert.equal((await search('item42')).items[0].addr, 42n);
+  assert.equal(symbols.addNames([{addr:5000n, name:'newTitle'}]), 1);
+  assert.equal((await search('newTitle')).items[0].addr, 5000n);
+  symbols.renameMany(Array.from({ length:50 }, (_,i) => [BigInt(i+1), 'Batch']));
+  assert.equal((await search('batch')).items.length, 50);
+  symbols.renameMany([], { replace:true });
+  assert.equal((await search('batch')).items.length, 0);
+  assert.equal((await search('item42')).items[0].addr, 42n);
+  const expected = await queryFunctionsFast({ symbols:{ ...symbols } }, 'newTitle');
+  assert.deepEqual((await search('newTitle')).items, expected.items);
+});
