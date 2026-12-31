@@ -59,7 +59,7 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
   // Keep the copy contract visible without concatenating glossary entries.
   const hint = h('div', 'ui-hint ui-reading-hint', text(
     '演算はC準拠。一部はC表記。標準コピーは元の疑似C。',
-    'C arithmetic. Some C syntax remains. Copy gives original C.',
+    'C arithmetic, some C syntax. Default copy uses original pseudo-C.',
   ));
   hint.hidden = !readingFiles.has(file);
   // Keep independent wrap choices for C and the longer annotated spelling.
