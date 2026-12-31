@@ -292,3 +292,35 @@ export function questionGateFor(app) {
   }
   return gate;
 }
+
+// REG-INDEX-PAINT-DELIVERY (tests/question-first.test.mjs): on bainary-test
+// accepting an engineBlock and preparing its successor occupied 55 ms of a
+// setPosterImage paint. An investigation can itself consume this scan. Wait
+// for the published frame only, never for the whole question to finish.
+const paints = new WeakMap();
+
+export function beginIndexPaint(app, operation) {
+  const paint = questionGateFor(app).run(operation);
+  paints.set(app, paint);
+  const clear = () => { if (paints.get(app) === paint) paints.delete(app); };
+  void paint.then(clear, clear);
+}
+
+export function deliverScanBlock(app, job, signal, canWait = () => true) {
+  if (!job) return job;
+  const backend = app.backend;
+  const epoch = backend?.gen;
+  const delivery = Promise.resolve(job).then(async result => {
+    const paint = paints.get(app);
+    // Bind only to the frame already requested at delivery. Typing again
+    // must not extend this wait indefinitely. Never hold a worker slot.
+    if (paint && canWait()) {
+      await waitForAppDependency(paint, signal);
+      if (signal?.aborted || backend !== app.backend || epoch !== backend?.gen) {
+        throw appProducerAbortError(null, 'Scan superseded during index paint');
+      }
+    }
+    return result;
+  });
+  return Object.assign(delivery, { cancel:() => job.cancel?.() });
+}

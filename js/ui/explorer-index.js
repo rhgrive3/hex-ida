@@ -4,7 +4,7 @@ import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { isGlobalDataSection } from '../linkage.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { questionGateFor } from '../analysis/producer-wait.js';
+import { beginIndexPaint } from '../analysis/producer-wait.js';
 import { prepareFunctionSearch, functionSearchCandidates } from './function-search-client.js';
 import { nextTurn } from '../core/steps.js';
 import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
@@ -23,7 +23,7 @@ const YIELD_EVERY = 4096;
 export function prioritizeIndexPaint(app, signal, doc) {
   const view = doc?.defaultView;
   if (!view?.requestAnimationFrame || !view.cancelAnimationFrame || signal.aborted || doc.hidden) return;
-  void questionGateFor(app).run(() => new Promise(resolve => {
+  beginIndexPaint(app, () => new Promise(resolve => {
     let frame;
     const release = () => {
       if (frame == null) return;
