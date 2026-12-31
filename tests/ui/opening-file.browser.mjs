@@ -194,12 +194,12 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
       const gaps = await page.evaluate(async (first) => {
         const { toast } = await import('/js/ui.js');
         const pane = document.querySelector('.nt-inspector'), hud = document.querySelector('.auto-hud');
-        document.querySelector('.toast')?.getAnimations().forEach((move) => move.finish());
+        document.querySelectorAll('.toast').forEach((node) => node.remove()); // a new one, not new words in the last
         hud.hidden = false;
         await new Promise((resolve) => setTimeout(resolve, 80));
         if (first) toast('before the line goes');
         window.__app._autoHudLeaves();
-        if (!first) toast('while the foot slides');
+        if (!first) { if (document.querySelector('.toast')) throw new Error('a message was there already'); toast('while the foot slides'); }
         const seen = [];
         for (const end = performance.now() + 600; performance.now() < end;) {
           seen.push(Math.round(pane.getBoundingClientRect().top - document.querySelector('.toast').getBoundingClientRect().bottom));
