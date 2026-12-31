@@ -1283,3 +1283,52 @@ test('native registry packages use a bounded download and a single offline insta
     assert.doesNotMatch(script,/allow-unauthenticated|trusted=yes/);
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
+
+// #10281: checkout and tool installation used 113 runner-seconds in
+// 52883847284. Never run project scripts until the independent setup exits.
+test('native setup overlaps checkout and publishes its environment only on success', () => {
+  const gate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  const job = gate.split('\n  registry-pr-fast:\n')[1].split('\n  cross-binary-dispatch:')[0];
+  assert.match(job, /id: native-start[\s\S]*?actions\/checkout@[\s\S]*?Assert exact target SHA[\s\S]*?id: native-tools[\s\S]*?npm ci/);
+  const script = id => job.split('id: ' + id + '\n')[1].split('        run: |\n')[1]
+    .split('\n      - ')[0].replace(/^          /gm, '');
+  const launch = script('native-start');
+  const join = script('native-tools');
+  assert.ok(join.includes('status'));
+  assert.match(job, /NATIVE_DIR: \$\{\{ steps\.native-start\.outputs\.dir \}\}/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native join-'));
+  try {
+    fs.writeFileSync(path.join(dir,'started'),'0');
+    fs.writeFileSync(path.join(dir,'log'),'pending');
+    const expired = spawnSync('bash',['-ec',join], {
+      env: { ...process.env, NATIVE_DIR: dir }, encoding:'utf8', timeout:5000,
+    });
+    assert.equal(expired.status,1);
+    assert.match(expired.stdout,/did not finish/);
+    for (const code of [0, 100]) {
+      const env = { ...process.env, RUNNER_TEMP: dir, GITHUB_OUTPUT: path.join(dir,'start'+code),
+        GITHUB_ENV: path.join(dir,'env'+code) };
+      const body = launch.slice(0,launch.indexOf('frozen_tools=(')) + [
+        'echo CLANG=example >> "$GITHUB_ENV"',
+        'echo source=example >> "$GITHUB_OUTPUT"',
+        'echo example-log',
+        '(exit ' + code + ')',
+        'echo completed',
+      ].join('\n') + '\n' + launch.slice(launch.lastIndexOf(') </dev/null'));
+      const start = spawnSync('bash', ['-ec',body], {env,encoding:'utf8',timeout:5000});
+      assert.equal(start.status,0,start.stderr);
+      env.NATIVE_DIR = fs.readFileSync(env.GITHUB_OUTPUT,'utf8').match(/^dir=(.+)$/m)[1];
+      env.GITHUB_OUTPUT = path.join(dir,'joined'+code);
+      const end = spawnSync('bash',['-ec',join], {env,encoding:'utf8',timeout:5000});
+      assert.equal(end.status,code,end.stderr);
+      assert.match(end.stdout,/example-log/);
+      if (!code) {
+        assert.equal(fs.readFileSync(env.GITHUB_ENV,'utf8'),'CLANG=example\n');
+        assert.equal(fs.readFileSync(env.GITHUB_OUTPUT,'utf8'),'source=example\n');
+      } else {
+        assert.equal(fs.existsSync(env.GITHUB_OUTPUT),false);
+        assert.equal(fs.existsSync(env.GITHUB_ENV),false);
+      }
+    }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});

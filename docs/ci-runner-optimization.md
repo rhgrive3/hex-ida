@@ -190,3 +190,32 @@ or stage the packages in time, use signed Noble indexes from Ubuntu's main
 and security archives. Install the staged packages once with downloads
 disabled. The existing eight-minute step limit, tool versions and cross-target
 smoke checks still apply. Never retry a failed package installation.
+
+### Overlapping independent work on #10281
+
+Run 52883847284 took 1,576 runner-seconds, including 35 s for the three
+checkouts, 11 s for Node setup and 78 s for the native toolchains. The
+host-only installation can start in a private temporary directory while
+checkout and Node setup run. Join before npm, with an eight-minute deadline
+from the start of setup. Publish compiler paths and the package source only
+after all probes and the cross-target smoke test succeed. The installation
+step now measures launch time and the join measures the remaining wait.
+
+The 332 s verifier in shard 1 started about 144 s into the pool. For a
+pr-fast LPT pool, move only its largest unit to the front if it requires
+more than half the average work per worker and would otherwise finish
+after that average given the preceding work. Preserve the relative order
+of all other units, batch membership, per-file limits, serial barrier and
+report order. Sorting every unit by duration previously caused timeouts.
+
+Replaying four recorded sets of file durations against the same four
+slots gives the following **estimates** for the first shard. Neither other
+shard changes order. Replay holds durations fixed and cannot model the
+effect of contention on individual tests.
+
+| Run | Previous order (s) | One unit first (s) |
+| --- | ---: | ---: |
+| 52876730527 | 501 | 458 |
+| 52880869066 | 527 | 488 |
+| 52882342578 | 577 | 538 |
+| 52883847284 | 505 | 463 |

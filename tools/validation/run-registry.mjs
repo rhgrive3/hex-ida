@@ -362,6 +362,26 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, na
   });
 }
 
+// REG-CI-LONG-TAIL (#10281, run-registry-lpt.test.mjs): in run
+// 52883847284 the verifier occupied one worker for 332 s but waited ~144 s
+// to start. Promote only the largest unit if it needs over half a worker's
+// share and the preceding work would push it past the pool's ideal finish.
+// Sorting all heavy jobs first previously caused concurrent corpus timeouts.
+export function planPool(units, jobs) {
+  if (jobs < 2 || units.length <= jobs) return units;
+  let largest = 0, total = 0, before = 0;
+  for (let i = 0; i < units.length; i++) {
+    if (units[i].weight > units[largest].weight) {
+      largest = i;
+      before = total;
+    }
+    total += units[i].weight;
+  }
+  const longest = units[largest].weight;
+  if (largest < jobs || longest <= total / jobs / 2 || before / jobs + longest <= total / jobs) return units;
+  return [units[largest], ...units.slice(0, largest), ...units.slice(largest + 1)];
+}
+
 async function mapPool(items, jobs, fn) {
   const results = new Array(items.length);
   let next = 0;
@@ -669,15 +689,14 @@ export async function runRegistry({
       flush();
     }
   }
-  // Units start in path order, as before. Starting the heaviest units first made
-  // the CPU-heavy corpus tests overlap at the start of a shard and pushed one past
-  // its own wall-clock budget; LPT is only used to balance shards.
-  const unitResults = await mapPool(units, jobs, async (unit) => {
+  const schedule = lane === 'pr-fast' && shardStrategy === 'lpt' && timings.ok && !dryRun
+    ? planPool(units, jobs) : units;
+  const unitResults = await mapPool(schedule, jobs, async (unit) => {
     if (unit.chunk) return runChunk(unit.indices.map((i) => parallelEntries[i]));
     return [await runOne(parallelEntries[unit.indices[0]])];
   });
   const parallelDetails = new Array(parallelEntries.length);
-  units.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
+  schedule.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
   const details = [
     ...parallelDetails,
     ...(await mapPool(serialEntries, 1, runOne)),

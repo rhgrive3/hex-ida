@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildTimingTable } from '../../tools/validation/build-registry-timings.mjs';
 import {
-  TIMINGS_SCHEMA, entryWeight, loadTimings, runRegistry, selectEntries,
+  TIMINGS_SCHEMA, entryWeight, loadTimings, planPool, runRegistry, selectEntries,
 } from '../../tools/validation/run-registry.mjs';
 
 // When this file itself runs under `node --test`, spawned `node --test` children
@@ -454,4 +454,38 @@ test('standalone node-test entries run once, retaining their own exit status', a
     assert.equal(run.batching.batchedPass, 2);
     assert.equal(run.batching.rerun, 0);
   }
+});
+
+// #10281, run 52883847284: the 332 s verifier started about 144 s into
+// the pool. Starting every corpus test together previously caused timeouts.
+test('REG-CI-LONG-TAIL advances only one dominant unit and keeps other chunks intact', () => {
+  const units = [20, 60, 10, 10, 10, 100, 10, 10, 10, 10, 10, 10].map((weight, i) =>
+    Object.freeze({ weight, indices: [i] }));
+  Object.freeze(units);
+  const planned = planPool(units, 4);
+  assert.deepEqual(planned, [units[5], ...units.slice(0, 5), ...units.slice(6)]);
+  assert.deepEqual(planPool(units, 1), units);
+  assert.deepEqual(planPool(planned, 4), planned);
+  const small = Array.from({ length: 100 }, (_, i) => ({ weight: i === 99 ? 2 : 1, indices: [i] }));
+  assert.deepEqual(planPool(small, 4), small);
+  assert.deepEqual(planPool([], 4), []);
+  assert.deepEqual(planPool([{ weight: 0 }, { weight: 0 }], 2), [{ weight: 0 }, { weight: 0 }]);
+});
+
+test('REG-CI-LONG-TAIL keeps a promoted failure on its own path before the serial barrier', async (t) => {
+  const root = writeFixtureRepo();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const timingsFile = path.join(root, 'timings.json');
+  const files = ['a', 'b', 'c', 'd', 'e'].map(name => 'tests/' + name + '.mjs');
+  const tests = files.map((path, i) => ({ path, runner: 'node-script', lane: 'pr-fast', serial: i === 4 }));
+  const durationsMs = Object.fromEntries(files.map((path, i) => [path, [10, 10, 10, 100, 500][i]]));
+  fs.writeFileSync(timingsFile, JSON.stringify({ schema: TIMINGS_SCHEMA, durationsMs }));
+  for (const file of files) fs.writeFileSync(path.join(root, file), file === files[3] ? 'process.exitCode = 2;' : '');
+  const completed = [];
+  const res = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 2, timingsFile,
+    registries: [{ tests }], onResult: detail => completed.push(detail.path) });
+  assert.deepEqual(res.details.map(d => d.path), files);
+  assert.deepEqual(res.details.map(d => d.status), ['passed', 'passed', 'passed', 'failed', 'passed']);
+  assert.equal(res.failed, 1);
+  assert.equal(completed.at(-1), files[4]);
 });
