@@ -23,8 +23,8 @@ export function needsTrain(paths) {
   return paths.length > 0 && paths.some(p => !allowed.has(p));
 }
 const trainArtifacts = ALL_GENERATED_ARTIFACT_PATHS.filter(p => p !== 'MANIFEST.json');
-export function sourceFingerprint(cwd = process.cwd()) {
-  const records = names(['ls-tree', '-r', '-z', '--full-tree', 'HEAD'], cwd);
+export function sourceFingerprint(cwd = process.cwd(), revision = 'HEAD') {
+  const records = names(['ls-tree', '-r', '-z', '--full-tree', revision], cwd);
   const source = records.filter(record => !allowed.has(record.slice(record.indexOf('\t') + 1)));
   return createHash('sha256').update(source.join('\0') + '\0').digest('hex');
 }

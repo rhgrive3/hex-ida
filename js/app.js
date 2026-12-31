@@ -21,9 +21,9 @@ if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
-import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
+import { alertDialog, toast, measuredBar, measuredFraction, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, groupedWarningTexts, plainWarningText } from './i18n.js';
+import { t, setLang, detectLang, lang, isJa, pick, groupedWarningTexts, plainWarningText, warningEffectText } from './i18n.js';
 import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
 import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
@@ -665,6 +665,8 @@ export class App {
       empty: $('empty'),
       loading: $('loading'),
       loadingText: $('loading-text'),
+      loadingStep: $('loading-step'),
+      loadingTrack: $('loading-track'),
       loadingMeta: $('loading-meta'),
       stLeft: $('st-left'),
       stRight: $('st-right'),
@@ -728,8 +730,9 @@ export class App {
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
-      onVariableBoundaryNotice: ({ direction, address, cause, status }) => toast(cause ? pick(`${direction === 'forward' ? '次' : '前'}の命令を読み込めませんでした（0x${address.toString(16)}、${status}）。`, `Could not read the ${direction === 'forward' ? 'next' : 'previous'} instruction at 0x${address.toString(16)} (${status})`)
-        : pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
+      onVariableBoundaryNotice: ({ direction, address, cause }) => toast(cause
+        ? pick(`0x${address.toString(16)} から${direction === 'forward' ? '後' : '前'}の命令を読み込めませんでした。`, `Could not read the instructions ${direction === 'forward' ? 'after' : 'before'} 0x${address.toString(16)}.`)
+        : pick('この上の命令は、区切りがずれて見えることがあります。', 'Instructions above this point may start at the wrong byte.')),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.slotCommentsFor = (start, end) => this._listingSlotComments(start, end);
@@ -1057,7 +1060,9 @@ export class App {
     this._resizeTimer = null;
     if (this._busyTimer) clearInterval(this._busyTimer);
     this._busyTimer = null;
+    this._releaseOpening?.();
     clearTimeout(this._autoHudHideTimer);
+    this._autoHudOutside?.abort();
     this._autoHudHideTimer = null;
     clearTimeout(this._autoHudPrepareTimer);
     this._autoHudPrepareTimer = null;
@@ -1203,21 +1208,30 @@ export class App {
     this.dom.app.classList.toggle('wide', wide);
   }
 
-  setBusy(on, text) {
-    /** @type {{ loading?: HTMLElement | null, loadingText?: HTMLElement | null, loadingMeta?: HTMLElement | null, app?: HTMLElement | null } | null} */
+  /** `progress` is { done, total } of counted work, or left out when nothing was counted. */
+  setBusy(on, text, progress = null) {
+    /** @type {{ loading?: HTMLElement | null, loadingText?: HTMLElement | null, loadingStep?: HTMLElement | null, loadingTrack?: HTMLElement | null, loadingMeta?: HTMLElement | null, app?: HTMLElement | null } | null} */
     const dom = this.dom || null;
+    // Opening a file covers the window; other work only gets a small plate.
+    if (on && dom?.loading?.dataset) dom.loading.dataset.kind = this.store?.get?.('fileLoading') ? 'open' : 'work';
     if (dom?.loading) dom.loading.hidden = !on;
     if (text && dom?.loadingText) dom.loadingText.textContent = text;
     dom?.app?.setAttribute?.('aria-busy', on ? 'true' : 'false');
     if (on) {
-      if (!this._busyStartedAt) this._busyStartedAt = Date.now();
+      if (!this._busyStartedAt) {
+        this._busyStartedAt = Date.now();
+        this._busyBar = null;
+        if (dom?.loadingStep) dom.loadingStep.textContent = '';
+      }
+      this._busyBar ||= measuredBar(dom?.loadingTrack);
+      this._busyBar.show('work', progress);
       // 長い読み込みでも「止まっていない」と分かるように、経過秒数を出す。
       if (!this._busyTimer && dom?.loadingMeta && typeof setInterval === 'function') {
         const tick = () => {
-          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000);
-          if (sec < 2) { dom.loadingMeta.textContent = ''; return; }
+          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000); // clock-ok: the seconds shown to the reader (UI only)
+          if (sec < 4) { dom.loadingMeta.textContent = ''; return; }
           const elapsed = t('status.elapsed', { s:sec });
-          dom.loadingMeta.textContent = sec >= 6 ? elapsed + ' · ' + t('status.slowHint') : elapsed;
+          dom.loadingMeta.textContent = sec >= 8 ? elapsed + pick('。', '. ') + t('status.slowHint') : elapsed;
         };
         tick();
         const timer = setInterval(tick, 1000);
@@ -1230,6 +1244,62 @@ export class App {
     this._busyTimer = null;
     this._busyStartedAt = 0;
     if (dom?.loadingMeta) dom.loadingMeta.textContent = '';
+  }
+
+  /**
+   * The step named under the file name, from Backend.open()'s reports. The
+   * worker starts on the structure while the file is still being read; the
+   * step with a counted size stays on screen until all its bytes are in.
+   */
+  _showOpenProgress(progress) {
+    const dom = this.dom || null;
+    this._busyBar ||= measuredBar(dom?.loadingTrack);
+    const reading = progress?.phase === 'read' && measuredFraction(progress);
+    if (progress?.phase !== 'read' && this._openPhase === 'read') return;
+    if (typeof reading === 'number' && reading < 1) {
+      this._openPhase = 'read';
+      this._busyBar.show('read', progress);
+      if (dom?.loadingStep) {
+        dom.loadingStep.textContent = pick(
+          `ファイルを読んでいます（${sizeText(progress.done)} / ${sizeText(progress.total)}）`,
+          `Reading the file (${sizeText(progress.done)} of ${sizeText(progress.total)})`,
+        );
+      }
+      return;
+    }
+    if (this._openPhase === 'structure') return;
+    this._openPhase = 'structure';
+    this._busyBar.show('structure');
+    if (dom?.loadingStep) dom.loadingStep.textContent = pick('ファイルの構造を調べています', 'Reading its structure');
+  }
+
+  /**
+   * REG-OPEN-ONE-CUT (tests/ui/opening-file.browser.mjs): the listing appeared
+   * at the first byte of the code with empty rows, then jumped to the first
+   * function up to 0.8 s later. Keep the opening screen until the first
+   * readable lines are there, for at most HOLD ms: a file whose symbols take
+   * longer must not keep the reader waiting.
+   * @param {() => boolean} ready
+   */
+  holdOpening(ready) {
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (!root?.classList || this.dom?.loading?.dataset?.kind !== 'open') return;
+    const HOLD = 2000;
+    this._releaseOpening?.();
+    const started = Date.now(); // clock-ok: limits how long the opening screen may cover the workbench (UI only)
+    const epoch = this.backend?.gen;
+    // Also called by dispose(): the class is on the page, which outlives the app.
+    const release = this._releaseOpening = () => {
+      clearInterval(this._openHoldTimer);
+      this._openHoldTimer = null;
+      this._releaseOpening = null;
+      root.classList.remove('is-landing');
+    };
+    root.classList.add('is-landing');
+    if (this.dom.loadingStep) this.dom.loadingStep.textContent = pick('関数を探しています', 'Finding functions');
+    this._openHoldTimer = setInterval(() => {
+      if (epoch !== this.backend?.gen || this.store?.get?.('fileLoading') || ready() || Date.now() - started > HOLD) release(); // clock-ok: UI only
+    }, 32);
   }
 
   _applySymbolRenames(entries, { replace = false } = {}) {
@@ -1305,8 +1375,8 @@ export class App {
     this._wasmDegradedNotified = true;
     this.store?.set?.({ engineDegraded: true });
     toast(pick(
-      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します（処理速度が低下する場合があります）。',
-      'WASM engine failed to initialize; running in JS compatibility mode',
+      '自動解析は使えません。ページを再読み込みしてください。',
+      'Automatic analysis is unavailable. Reload the page.',
     ));
   }
 
@@ -1403,10 +1473,25 @@ export class App {
         if (!label) others++;
         else if (!labels.includes(label)) labels.push(label);
       }
-      if (labels.length) {
-        summary.className = 'integrity-limits';
-        summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
-      } else summary.textContent = warnings.length === 1 ? detail.join(' / ') : `${bannerTitle} (${warnings.length})`;
+      // REG-CAVEAT-ONCE (tests/ui/opening-file.browser.mjs): one plain line with
+      // the state and what it means for the reader. "compact unwind … page 15"
+      // and the like is in the details, and no toast repeats it.
+      summary.className = 'integrity-limits';
+      const state = doc.createElement('span');
+      state.className = 'integrity-state';
+      state.textContent = labels.length
+        ? labels.join(pick('、', ', ')) + (others ? ` +${others}` : '')
+        : pick('読み取れなかった部分があります', 'Some parts could not be read') + (warnings.length > 1 ? pick(`（${warnings.length} か所）`, ` (${warnings.length})`) : '');
+      summary.append(state);
+      const effectText = truncated
+        ? pick('完全なファイルを開き直してください。', 'Open the complete file instead.')
+        : warnings.map(warningEffectText).find(Boolean);
+      if (effectText) {
+        const effect = doc.createElement('span');
+        effect.className = 'integrity-effect';
+        effect.textContent = effectText;
+        summary.append(effect);
+      }
       const explanation = doc.createElement('div');
       explanation.className = 'integrity-banner-detail';
       explanation.tabIndex = 0;
@@ -1428,6 +1513,25 @@ export class App {
         explanation.append(originals);
       }
       disclosure.append(summary, explanation);
+      // The details float over the page like any other note: a tap elsewhere or Escape closes them.
+      let outside = null;
+      disclosure.addEventListener('toggle', () => {
+        outside?.abort();
+        outside = null;
+        if (!disclosure.open || typeof doc.addEventListener !== 'function') return;
+        outside = new AbortController();
+        doc.addEventListener('pointerdown', (event) => {
+          if (!banner.contains(/** @type {Node} */ (event.target))) disclosure.open = false;
+        }, { capture: true, signal: outside.signal });
+      });
+      disclosure.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || !disclosure.open) return;
+        event.preventDefault();
+        event.stopPropagation();
+        disclosure.open = false;
+        summary.focus();
+      });
+      if (banner.dataset) banner.dataset.level = truncated ? 'damaged' : 'partial';
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'integrity-banner-close';
@@ -1571,40 +1675,27 @@ export class App {
 
   /*
    * Selecting a row only selects it: the address bar, 疑似C, 参照元 and
-   * 書き換え then act on it without a sheet in the way. The detail
-   * 「この 1 行の意味」 opens on a second click/tap on the selected row, on
-   * Enter, or from the row's menu. The first selection shows a one-time hint.
+   * 書き換え then act on it without a sheet in the way. The pane below the
+   * code explains the line and has 詳細 as a button; a second click/tap on
+   * the row, Enter and the row's menu open the same sheet. There is no hint
+   * about the second tap any more: it covered the pane it talked about.
    */
   onSelectRow(row) {
     this.store.set({ selectedRow: row });
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
-    // Switching to hex also selects a row. Save the one-time instruction
-    // hint for an actual instruction, leaving the final hex rows visible.
-    if (row != null && row >= 0 && this.viewer?.mode !== 'hex') this._maybeShowRowDetailHint();
   }
 
-  openRowDetail(row) {
+  openRowDetail(row, { now = false } = {}) {
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
     if (row == null || row < 0) return;
     // マウスのときは少しだけ待つ。ダブルクリック（分岐先へ移動）なら説明画面は出さない。
-    if (this.viewer?.lastPointerType === 'mouse') {
+    if (!now && this.viewer?.lastPointerType === 'mouse') {
       this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260); // clock-ok: waits out a double-click before opening the row detail (UI only)
       return;
     }
     showDetail(this, row);
-  }
-
-  _maybeShowRowDetailHint() {
-    if (this._rowDetailHintShown || this.prefs?.rowDetailHintSeen) return;
-    this._rowDetailHintShown = true;
-    if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.('rowDetailHintSeen'); }
-    const pointer = this.viewer?.lastPointerType;
-    const touch = pointer ? pointer !== 'mouse' : globalThis.matchMedia?.('(pointer: coarse)')?.matches;
-    toast(touch
-      ? pick('再タップで命令の詳細を表示', 'Tap the line again to see what it does')
-      : pick('もう一度クリックすると命令の詳細を表示します。', 'Click the line again (or press Enter) to see what it does'));
   }
 
   /* ── 範囲選択 ─────────────────────────────────────────────── */
@@ -2804,28 +2895,36 @@ export class App {
     icon.className = 'auto-hud-icon';
     icon.setAttribute('aria-hidden', 'true');
 
-    const main = document.createElement('div');
+    // The line itself opens the steps. Its place on screen is decided by CSS only.
+    const main = document.createElement('button');
+    main.type = 'button';
     main.className = 'auto-hud-main';
-
-    const kicker = document.createElement('span');
-    kicker.className = 'auto-hud-kicker';
-    kicker.textContent = pick('バックグラウンド', 'Background');
+    main.setAttribute('aria-expanded', 'false');
 
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';
     textEl.className = 'st-auto-text';
 
+    const count = document.createElement('span');
+    count.className = 'auto-hud-count';
+    main.append(textEl, count);
+
+    const panel = document.createElement('div');
+    panel.className = 'auto-hud-panel';
+    panel.id = 'st-auto-steps';
+    panel.setAttribute('aria-live', 'off'); // percentages are for the eye; the line announces the step
+    main.setAttribute('aria-controls', panel.id);
     const steps = document.createElement('ol');
     steps.className = 'auto-hud-steps';
-    steps.setAttribute('aria-hidden', 'true');
+    const note = document.createElement('p');
+    note.className = 'auto-hud-note';
+    panel.append(steps, note);
 
     const bar = document.createElement('div');
     bar.className = 'auto-hud-bar';
     bar.setAttribute('aria-hidden', 'true');
     const fill = document.createElement('i');
     bar.append(fill);
-
-    main.append(kicker, textEl, steps, bar);
 
     const cancelBtn = document.createElement('button');
     cancelBtn.id = 'st-auto-cancel';
@@ -2835,20 +2934,30 @@ export class App {
     cancelBtn.textContent = pick('停止', 'Stop');
     cancelBtn.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     cancelBtn.addEventListener?.('click', () => {
+      this._toggleAutoHudSteps(false);
       this.cancelBackgroundAutoAnalysis();
     });
 
-    wrap.append(icon, main, cancelBtn);
+    wrap.append(icon, main, cancelBtn, bar, panel);
     // REG-UI-AUTO-HUD-DISMISS: on a 390px phone the finished card
     // ("Auto-analysis done · Names 13 / 13") sat over the code listing for 5 s
     // with no way to dismiss it. A finished card now hides on tap.
     wrap.addEventListener?.('click', (event) => {
-      if (event?.target === cancelBtn || cancelBtn.contains?.(event?.target)) return;
-      this._dismissFinishedAutoHud();
+      if (event?.target === cancelBtn || cancelBtn.contains?.(event?.target) || panel.contains?.(event?.target)) return;
+      // Done or stopped: nothing left to look up. Unfinished parts stay readable.
+      if (/:(?:done|cancelled)$/.test(this._autoHudFinishedKey || '')) this._dismissFinishedAutoHud();
+      else this._toggleAutoHudSteps();
     });
     wrap.addEventListener?.('keydown', (event) => {
-      if (!this._autoHudFinishedKey) return;
       if (event?.metaKey || event?.ctrlKey || event?.altKey) return;
+      if (event?.key === 'Escape' && wrap.dataset?.open === 'true') {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this._toggleAutoHudSteps(false);
+        main.focus?.();
+        return;
+      }
+      if (!/:(?:done|cancelled)$/.test(this._autoHudFinishedKey || '')) return;
       if (event?.key === 'Enter' || event?.key === ' ' || event?.key === 'Escape') {
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -2868,55 +2977,114 @@ export class App {
     this.dom.stAutoCancel = cancelBtn;
     this.dom.stAutoSteps = steps;
     this.dom.stAutoFill = fill;
+    this.dom.stAutoMain = main;
+    this.dom.stAutoCount = count;
+    this.dom.stAutoNote = note;
     return wrap;
   }
 
-  /** 4 つの段階（名前・文字列・呼び出し・候補）の状態と、全体の進み具合（0〜1）。 */
+  /** Show or hide the steps above the background line. A tap elsewhere closes them. */
+  _toggleAutoHudSteps(open) {
+    const wrap = this.dom?.stAuto;
+    if (!wrap?.dataset) return;
+    const next = open ?? wrap.dataset.open !== 'true';
+    if (next === (wrap.dataset.open === 'true')) return;
+    wrap.dataset.open = String(next);
+    this.dom.stAutoMain?.setAttribute?.('aria-expanded', String(next));
+    this._autoHudOutside?.abort();
+    this._autoHudOutside = null;
+    // REG-HUD-STEPS-LEAVE (tests/ui/progress-measured.test.mjs): the 2.5 s of a
+    // finished line can end while its steps are open. Start them again on
+    // closing, or "解析が完了しました" stays over the page for good.
+    if (!next && !wrap.hidden && this._autoHudFinishedKey) this._renderAutoAnalysisStatus();
+    if (!next || typeof document?.addEventListener !== 'function') return;
+    this._autoHudOutside = new AbortController();
+    document.addEventListener('pointerdown', (event) => {
+      if (!wrap.contains(/** @type {Node} */ (event.target))) this._toggleAutoHudSteps(false);
+    }, { capture: true, signal: this._autoHudOutside.signal });
+  }
+
+  /**
+   * 4 つの段階（名前・文字列・呼び出し・候補）の状態と、全体の進み具合（0〜1）。
+   *
+   * REG-PROGRESS-MEASURED (tests/ui/progress-measured.test.mjs): finished steps
+   * plus the counted part of the running one. A step that reports no total adds
+   * nothing (it used to stand at 5%), and the names step reports how many
+   * functions have a name, which is a result and not how far the search is:
+   * a stripped file with 368 of 10,829 names is not "3% done".
+   */
   _autoAnalysisStageView(state) {
     const stages = state?.staged?.stages || {};
     const order = [
       ['names', pick('名前', 'Names')],
       ['strings', pick('文字列', 'Strings')],
       ['callgraph', pick('呼び出し', 'Calls')],
-      ['goals', pick('候補', 'Candidates')],
+      ['goals', pick('読み始める場所', 'Starting points')],
     ];
     let sum = 0;
     const items = order.map(([id, label]) => {
-      const st = String(stages[id]?.status || 'idle');
+      const stage = stages[id] || {};
+      const st = String(stage.status || 'idle');
       let part = 0;
+      let measured = null;
       if (st === 'running') {
-        const rawDone = Number(stages[id]?.completed ?? 0);
-        const done = Number.isFinite(rawDone) ? Math.max(0, rawDone) : 0;
-        const rawTotal = Number(stages[id]?.total ?? 0);
-        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
-        const ratio = total > 0 ? done / total : NaN;
-        part = Number.isFinite(ratio) ? Math.max(0.05, Math.min(0.95, ratio)) : 0.05;
+        measured = id === 'names' ? null : measuredFraction({ done: stage.completed, total: stage.total });
+        part = measured ?? 0;
       } else if (st === 'done' || st === 'complete' || st === 'completed' || st === 'skipped') {
         part = 1;
       }
       sum += part;
-      return { id, label, status: stages[id]?.partial ? 'partial' : st };
+      const amount = (value) => (Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value).toLocaleString() : '');
+      const found = id === 'names' && amount(stage.total)
+        ? `${amount(stage.completed) || 0} / ${amount(stage.total)}`
+        : amount(id === 'callgraph' ? stage.callCount : stage.count);
+      return { id, label, status: stage.partial ? 'partial' : st, measured, found };
     });
-    const rawFraction = sum / order.length;
-    return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
+    return { items, fraction: sum / order.length };
   }
 
-  _renderAutoHudSteps(items) {
+  _renderAutoHudSteps(items, model = null) {
     const steps = this.dom?.stAutoSteps;
     if (!steps || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
-    const nodes = items.map((item) => {
-      const li = document.createElement('li');
-      li.className = 'auto-hud-step';
-      if (li.dataset) li.dataset.status = item.status;
-      li.textContent = item.label;
-      return li;
+    // Four rows for the life of the element: progress events come many times a second.
+    if (steps.children?.length !== items.length && typeof steps.replaceChildren === 'function') {
+      steps.replaceChildren(...items.map(() => {
+        const li = document.createElement('li');
+        li.className = 'auto-hud-step';
+        li.append(document.createElement('span'), document.createElement('span'));
+        return li;
+      }));
+    }
+    const put = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+    items.forEach((item, index) => {
+      const li = steps.children?.[index];
+      if (!li) return;
+      if (li.dataset && li.dataset.status !== item.status) li.dataset.status = item.status;
+      const { found } = item;
+      const words = {
+        running: item.measured != null ? `${Math.floor(item.measured * 100)}%` : found ? pick(`${found} 件`, found) : pick('調べています', 'Working'),
+        partial: found ? pick(`${found} 件（途中まで）`, `${found} (partial)`) : pick('途中まで', 'Partial'),
+        skipped: pick('省略', 'Skipped'),
+        error: pick('できませんでした', 'Failed'),
+        aborted: pick('停止', 'Stopped'),
+        idle: pick('まだ', 'Not yet'),
+      }[item.status] ?? (found ? pick(`${found} 件`, found) : pick('済み', 'Done'));
+      put(li.children?.[0], item.label);
+      put(li.children?.[1], words);
     });
-    if (typeof steps.replaceChildren === 'function') steps.replaceChildren(...nodes);
+    put(this.dom.stAutoNote, model?.partial || model?.failed || model?.cancelled
+      ? pick('ここに出ないものも、ファイルの中にはあるかもしれません。', 'The file may still hold things that are not listed here.')
+      : pick('終わるのを待たずに、読んだり検索したりできます。', 'You can read and search while this runs.'));
   }
 
   _renderAutoAnalysisStatus(state = this.getAutoAnalysisState()) {
     const model = formatStagedAutoAnalysisStatus(state);
-    try { this.store?.set?.({ autoAnalysisStatus: model }); } catch { recordFallback('app:catch_L2156'); /* non-fatal */ }
+    // Several events a second repeat the same line; do not wake every subscriber.
+    const said = `${model.text}|${model.running}|${model.done}|${model.partial}|${model.failed}|${model.cancelled}|${model.activeStage}|${model.canCancel}`;
+    if (said !== this._autoStatusSaid || this.store?.get?.('autoAnalysisStatus') == null) {
+      this._autoStatusSaid = said;
+      try { this.store?.set?.({ autoAnalysisStatus: model }); } catch { recordFallback('app:catch_L2156'); /* non-fatal */ }
+    }
     const wrap = this._ensureAutoAnalysisStatusDom();
     if (!wrap) return model;
     const hasFile = Boolean(this.store?.get?.('fileInfo'));
@@ -2964,11 +3132,9 @@ export class App {
         }, PREPARE_WINDOW_MS - (Date.now() - this._autoHudOpenedAt) + 50);
         this._autoHudPrepareTimer?.unref?.();
       }
-      if (this.dom.stAutoText) {
-        this.dom.stAutoText.textContent = findingFunctions
-          ? pick('関数を探しています…', 'Finding functions…')
-          : pick('自動解析を準備しています…', 'Preparing auto-analysis…');
-      }
+      this._putAutoHudLine(findingFunctions
+        ? pick('関数を検索中', 'Finding functions')
+        : pick('解析を準備中', 'Preparing'));
       const canCancelPrepare = !findingFunctions && typeof this.v6Workbench?.cancelStagedAutoAnalysis === 'function';
       if (this.dom.stAutoCancel) {
         this.dom.stAutoCancel.hidden = !canCancelPrepare;
@@ -2977,8 +3143,8 @@ export class App {
           this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
         }
       }
-      if (this.dom.stAutoFill?.style) this.dom.stAutoFill.style.width = '';
-      this._renderAutoHudSteps(this._autoAnalysisStageView(state).items);
+      this._putAutoHudBar(null);
+      this._renderAutoHudSteps(this._autoAnalysisStageView(state).items, model);
       return model;
     }
     if (this._autoHudPrepareTimer) {
@@ -2987,13 +3153,14 @@ export class App {
     }
     if (!hasFile || !model.visible || (finishedKey && this._autoHudHiddenKey === finishedKey)) {
       wrap.hidden = true;
+      this._toggleAutoHudSteps(false);
       if (this.dom.stAutoText) this.dom.stAutoText.textContent = '';
       if (this.dom.stAutoCancel) this.dom.stAutoCancel.hidden = true;
       return model;
     }
     wrap.hidden = false;
     if (typeof wrap.setAttribute === 'function') {
-      if (finishedKey) {
+      if (model.done || model.cancelled) {
         wrap.setAttribute('title', pick('タップで閉じる', 'Tap to dismiss'));
         wrap.setAttribute('tabindex', '0');
       } else {
@@ -3005,10 +3172,10 @@ export class App {
       wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : (model.failed || model.partial ? 'incomplete' : 'idle')));
       wrap.dataset.stage = model.activeStage || '';
     }
-    if (this.dom.stAutoText) this.dom.stAutoText.textContent = model.text;
+    this._putAutoHudLine(model.label, model.step ? `${model.step}/${model.steps}` : '');
     if (this.dom.stAutoCancel) {
       this.dom.stAutoCancel.hidden = !model.canCancel;
-      this.dom.stAutoCancel.textContent = model.cancelLabel;
+      if (this.dom.stAutoCancel.textContent !== model.cancelLabel) this.dom.stAutoCancel.textContent = model.cancelLabel;
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
@@ -3016,10 +3183,8 @@ export class App {
     const nextFraction = Number.isFinite(view.fraction) ? Math.max(0, Math.min(1, view.fraction)) : 0;
     const fraction = Math.max(prevMax, model.done ? 1 : nextFraction);
     this._autoHudMaxFraction = fraction;
-    if (this.dom.stAutoFill?.style) {
-      this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
-    }
-    this._renderAutoHudSteps(view.items);
+    this._putAutoHudBar(fraction);
+    this._renderAutoHudSteps(view.items, model);
     // 終わったら少し見せてから、自動で引っ込める（同じ結果では二度と出さない）。
     if (finishedKey && typeof setTimeout === 'function') {
       if (this._autoHudHideTimer && this._autoHudHideTimerKey !== finishedKey) {
@@ -3032,14 +3197,43 @@ export class App {
         this._autoHudHideTimer = setTimeout(() => {
           this._autoHudHideTimer = null;
           this._autoHudHideTimerKey = null;
-          if (this._autoHudFinishedKey !== finishedKey) return;
+          if (this._autoHudFinishedKey !== finishedKey || this.dom?.stAuto?.dataset?.open === 'true') return;
           this._autoHudHiddenKey = finishedKey;
-          if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
+          this._autoHudLeaves();
         }, model.done ? 2500 : 3500);
         this._autoHudHideTimer?.unref?.();
       }
     }
     return model;
+  }
+
+  // REG-HUD-LEAVES (tests/ui/opening-file.browser.mjs): the line went and what
+  // stood above it was 40px lower at once, under the thumb. Everything is laid
+  // out once, at its new place; only the picture of the foot slides there.
+  _autoHudLeaves() {
+    const hud = this.dom?.stAuto;
+    if (!hud) return;
+    const still = !hud.animate || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const foot = still ? [] : [...document.querySelectorAll('.app > .nt-inspector, .app > .ui-file-map, .ui-mission-card, .ui-explorer-search-row, .ui-index-foot, .ui-complete-note')].map((node) => ({ node, top: node.getBoundingClientRect().top }));
+    hud.hidden = true;
+    for (const { node, top } of foot) {
+      const by = top - node.getBoundingClientRect().top;
+      if (by < -1 && by > -80) node.animate([{ translate: `0 ${by}px` }, { translate: '0 0' }], { duration: 200, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+    }
+  }
+
+  _putAutoHudLine(line, count = '') {
+    const { stAutoText, stAutoCount } = this.dom || {};
+    if (stAutoText && stAutoText.textContent !== line) stAutoText.textContent = line;
+    if (stAutoCount && stAutoCount.textContent !== count) stAutoCount.textContent = count;
+  }
+
+  /** Steps done plus the counted part of the running one; null draws no bar. */
+  _putAutoHudBar(fraction) {
+    const fill = this.dom?.stAutoFill;
+    if (!fill?.style) return;
+    const next = fraction == null ? '' : `scaleX(${Math.round(fraction * 1000) / 1000})`;
+    if (fill.style.transform !== next) fill.style.transform = next;
   }
 
   /** Hide a finished (done / stopped) auto-analysis card for good. */
@@ -3667,7 +3861,13 @@ export class App {
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        const libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        let libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        // Two halves of about 65 ms each on a 6 MB file, right after it was opened:
+        // let the page answer in between.
+        const { symbols } = this, generation = symbols?.gen;
+        await (await import('./core/steps.js')).nextTurn();
+        if (!isCurrent() || signal?.aborted) return null;
+        if (this.symbols !== symbols || symbols?.gen !== generation) libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
         const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({
@@ -3900,11 +4100,11 @@ export class App {
       const stages = this.getAutoAnalysisState()?.staged?.stages;
       const finished = !!stages && Object.values(stages).every(stage => stage.status === 'done');
       toast(finished
-        ? pick('前回の解析結果を復元しました', 'Restored the previous analysis results')
+        ? pick('前回の解析結果を開きました', 'Opened your previous results')
         : pick('前回の解析の続きから始めます', 'Continuing the previous analysis'));
     } else if (this._analysisRestore?.reason === 'version') {
-      toast(pick('アプリが更新されたので、解析をやり直します。名前やメモは残っています。',
-        'The app was updated, so the analysis runs again. Your names and notes are kept.'));
+      toast(pick('アプリの更新後なので解析し直します。名前とメモは残っています。',
+        'The app was updated, so this is analysed again. Names and notes are kept.'));
     }
   }
 
@@ -5035,10 +5235,15 @@ export class App {
       if (typeof document !== 'undefined') document.body?.classList?.add('is-file-loading');
       this.setBusy(true, t('status.reading', { name:file.name }));
       this.updateChrome();
-      try { info = await this.backend.open(file); }
+      this._openPhase = null;
+      try {
+        info = await this.backend.open(file, {
+          onProgress: (progress) => { if (openSeq === this._openSequence) this._showOpenProgress(progress); },
+        });
+      }
       catch (err) {
         if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
-        alertDialog(t('err.openTitle'), friendly(err.message), { signal });
+        alertDialog(t('err.openTitle'), openFailureText(err.message), { signal });
         return;
       }
       if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
@@ -5139,7 +5344,6 @@ export class App {
       if (!sampleOpen) this._announceAnalysisRestore(restored);
       return restored;
     }).catch(() => false);
-    if (info.warnings && info.warnings.length) toast(friendlyWarning(info.warnings[0]));
     const slice=this.currentSlice();
     if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'), { signal });
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -5236,7 +5440,7 @@ export class App {
       await pending;
     } catch (err) {
       if (signal.aborted || (!opened && stale())) return;
-      alertDialog(t('err.openTitle'), friendly(err && err.message), { signal });
+      alertDialog(t('err.openTitle'), openFailureText(err && err.message), { signal });
     }
   }
 
@@ -5525,10 +5729,8 @@ export class App {
           void this.persistAnalysisSession(['symbols']);
           if (added) {
             toast(pick(
-              model.count + ' 個のクラスから、関数名 ' + added + ' 件とフィールド名 ' +
-                this.fields.fieldCount + ' 件を復元しました。',
-              'Recovered ' + added + ' function names and ' + this.fields.fieldCount +
-                ' field names from ' + model.count + ' classes'));
+              `関数名が ${added.toLocaleString()} 件見つかりました。`,
+              `Found ${added.toLocaleString()} function names.`));
           }
         }
       } catch (error) {
@@ -6178,6 +6380,18 @@ function describeRange(regions) {
 }
 
 /** エンジンやブラウザのエラーを、人が次にどうすればいいか分かる文にする。 */
+/**
+ * What to do after a file did not open. A reason written for people is kept;
+ * a parser's own words go to the console only (REG-OPEN-FAILURE-COPY,
+ * tests/ui/progress-measured.test.mjs).
+ */
+export function openFailureText(message) {
+  const text = friendly(message);
+  if (text !== t('err.unknown') && text !== String(message || '')) return text;
+  if (message) console.error('[hex] open failed', message);
+  return t('err.openText');
+}
+
 function friendly(message) {
   const m = String(message || '');
   if (/capstone\.wasm|WebAssembly|wasm/i.test(m)) return t('err.engineWasm');

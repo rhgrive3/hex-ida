@@ -273,16 +273,22 @@ if (!pw) {
             sheet.append(view.root);
             view.code.style.cssText = 'height:auto;max-height:none;overflow:hidden';
             const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+            // REG-PRESS-STILL (function-press-sync.browser.mjs): a press
+            // scrolled the text away under the finger. It leaves the sheet
+            // still now; a line looked up from elsewhere is still brought in.
             rows[60].click();
+            const pressed = sheet.scrollTop;
+            view.lookupAddress(1060n);
             const legacy = sheet.scrollTop;
             sheet.classList.add('ui-workspace-content');
             sheet.scrollTop = 0;
-            rows[55].click();
-            return [legacy, sheet.scrollTop];
+            view.lookupAddress(1055n);
+            return [legacy, sheet.scrollTop, pressed];
           } finally { abort.abort(); sheet.remove(); }
         });
         assert.ok(positions[0] > 0);
         assert.equal(positions[1], 0);
+        assert.equal(positions[2], 0);
       });
       await review.evaluate(() => window.__app.openSample());
       await check('#10172: desktop recovery focuses a visible control inside the dialog', async () => {
@@ -568,7 +574,12 @@ if (!pw) {
         const advanced = page.locator('[data-screen="advanced"]');
         assert.ok(await advanced.getByText('変更点（.json）', { exact: true }).isVisible());
         assert.ok(await advanced.getByText('現在の変更点をファイルの内容で置き換えます。').isVisible());
-        assert.ok(await advanced.getByText('同じバイナリを開いている場合のみ復元できます。').isVisible());
+        // REG-ENTRY-POINTS (tests/ui/entry-points.test.mjs): importing a project is
+        // in the ⋯ menu only. That it needs the same file is said when it is
+        // another one, not as a standing line under the row.
+        assert.equal(await advanced.getByText('プロジェクトを読み込む').count(), 0);
+        const refused = await page.evaluate(async () => (await import('/js/project/errors.js')).formatProjectError({ code: 'HEX_PROJECT_BINARY_MISMATCH' }, 'ja'));
+        assert.match(refused, /バイナリ/);
       });
 
       await check(`${name}: REG-UI-CHROME-CONTEXT: address stays in the jump control`, async () => {
@@ -1261,9 +1272,12 @@ if (!pw) {
           const rgb = (color) => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
           const lum = (c) => { const f = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
           // Each text against what it stands on: the selected row and the pane have their own colours.
+          // REG-LISTING-DENSITY: the selected row used to be solid --nt-select with white text on it. It is
+          // a tint now, so that its syntax colours survive: measure the tint as painted over the page.
+          const tinted = (row) => { const pane = getComputedStyle(document.documentElement).getPropertyValue('--syntax-pane').trim(); ctx.fillStyle = pane; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = getComputedStyle(row).backgroundColor; ctx.fillRect(0, 0, 1, 1); return lum([...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)); };
           const token = (name) => lum(rgb(getComputedStyle(document.documentElement).getPropertyValue(name).trim()));
           return [...document.querySelectorAll('#rows .row .c-addr, ' + explained)].filter((n) => n.textContent.trim())
-            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? token('--nt-select') : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
+            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? tinted(n.closest('.row.sel')) : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
             .filter(([, ratio]) => ratio < 4.5);
         }, explained);
         assert.deepEqual(poor, [], JSON.stringify(poor.slice(0, 4)));
@@ -1349,17 +1363,26 @@ if (!pw) {
         await go('/explorer/functions');
         const bar = page.locator('.ui-explorer-filter-bar');
         const toggle = page.locator('.ui-filter-toggle');
-        if (await toggle.isVisible()) {
+        const folded = await toggle.isVisible();
+        if (folded) {
           assert.equal(await bar.isVisible(), false);
           await toggle.click();
           assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
         }
-        await bar.locator('select').waitFor();
-        assert.ok(await bar.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        // REG-INDEX-FOOT / REG-INDEX-COLUMNS (tests/ui/index-table.browser.mjs):
+        // on a wide window the bar is laid out by the row of controls itself and
+        // the column titles sort, so the list of orders is only there on a phone.
+        // The library switch stands with the counts under the list, and only
+        // when there is a library function to hide. The sample has none.
+        const controls = page.locator('.ui-explorer-controls');
+        assert.ok(await controls.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        assert.equal(await bar.locator('select').isVisible(), folded);
+        assert.equal(await page.locator('.nt-column[data-column="size"]').isVisible(), !folded || width >= 744);
         await bar.locator('.ui-saved-filter-chip').click();
-        assert.equal(await bar.locator('.ui-library-filter-chip').isVisible(), false);
+        assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
         await bar.locator('.ui-explorer-filter-chip').first().click();
-        assert.ok(await bar.locator('.ui-library-filter-chip').isVisible());
+        await page.locator('.ui-index-foot .ui-function-breakdown').waitFor();
+        assert.equal(await page.locator('.ui-library-filter-chip').count(), 0);
       });
 
       await check(`${name}: REG-UI-VERDICT: the function preserves the investigation verdict`, async () => {

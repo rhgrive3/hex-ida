@@ -133,6 +133,9 @@ const uiSrc=fs.readFileSync(new URL('../js/ui/product-base.js',import.meta.url),
 const registrySrc=fs.readFileSync(new URL('../js/ui/registry.js',import.meta.url),'utf8');
 const aiSrc=fs.readFileSync(new URL('../js/ai/ui/hex-context-legacy.js',import.meta.url),'utf8');
 assert.match(appSrc,/new ProductWorkspace\(this\)/);assert.match(appSrc,/workspace\?\.autosave\(\)/);assert.match(appSrc,/exportProjectFile/);assert.match(appSrc,/loadDiffBaseline/);
-assert.match(registrySrc,/id: 'diff', pattern: '\/diff'/);assert.match(uiSrc,/function renderDiff/);assert.match(uiSrc,/プロジェクトを書き出す/);assert.match(uiSrc,/importProjectFromProduct/);
+assert.match(registrySrc,/id: 'diff', pattern: '\/diff'/);assert.match(uiSrc,/function renderDiff/);
+// REG-ENTRY-POINTS (tests/ui/entry-points.test.mjs): the words stand once, with the command, and the menu takes them from there.
+assert.match(fs.readFileSync(new URL('../js/ai/interaction/omnibox.js',import.meta.url),'utf8'),/id: 'export'[^\n]*プロジェクトを書き出す/);assert.match(uiSrc,/case 'export':[^\n]*exportProjectFromProduct/);assert.match(uiSrc,/commandItem\('export'\)/);
+assert.match(uiSrc,/importProjectFromProduct/);
 assert.match(aiSrc,/getBinaryDiff/);assert.match(aiSrc,/app\.workspace\?\.project/);
 console.log('issues #547/#548 workspace product regressions: PASS');

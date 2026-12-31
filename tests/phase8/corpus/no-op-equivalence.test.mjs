@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 import { stableDigest } from '../../../js/core/identity/index.js';
 import { loadCorpus } from '../../../tools/validation/phase8/build-corpus.mjs';
-import { decompileEntry, observeCorpus } from '../../../tools/validation/phase8/decompile-corpus.mjs';
-import { MEASUREMENT_TIME_BUDGET_MS, loadFrozenBaseline, qualityVector, safetyCounters } from '../../../tools/validation/phase8/metrics.mjs';
+import { missingUses } from '../helpers/ir-fixtures.mjs';
+import { decompileEntry } from '../../../tools/validation/phase8/decompile-corpus.mjs';
+import { MEASUREMENT_TIME_BUDGET_MS, loadFrozenBaseline, observeCorpusRetaining, qualityVector, safetyCounters } from '../../../tools/validation/phase8/metrics.mjs';
 import { observeCorpusParallel } from '../../../tools/validation/phase8/parallel-metrics.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -25,12 +26,32 @@ const baseline = loadFrozenBaseline();
 // Start the two-worker run before the independent serial pass to keep the
 // original two full traversals. An odd corpus also exercises uneven slices.
 const options = { corpus, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS };
-const [parallel, observations] = await Promise.all([
+// #10281: the DCE premise check used to decompile these same 135 entries
+// again with the same index, frozen toolchain, deep profile and 20 s budget.
+// Read the IR from the serial pass only. The workers still run independently.
+const [parallel, { observations, outcomes }] = await Promise.all([
   observeCorpusParallel({ ...options, env: { HEX_PHASE8_METRIC_WORKERS: '2' }, includePublicationDigests: true }),
-  Promise.resolve().then(() => observeCorpus(options)),
+  Promise.resolve().then(() => observeCorpusRetaining(options)),
 ]);
 const byId = new Map(baseline.observations.map((observation) => [observation.id, observation]));
 const counters = safetyCounters(observations, baseline);
+
+test('the IR maintains complete use lists, which is what makes this pass sound', () => {
+  assert.deepEqual(outcomes.map(row => row.id), corpus.functions.map(entry => entry.id));
+  let checked = 0;
+  const undeclared = [];
+  for (const [index, entry] of corpus.functions.entries()) {
+    if (!observations[index].semantic) continue;
+    const ir = outcomes[index].result.ir;
+    assert.ok(ir, `no retained IR for ${entry.id}`);
+    checked += ir.values.length;
+    for (const id of missingUses(ir)) undeclared.push(`${entry.id}:value_${id}`);
+  }
+  // MIGRATED-FROM: tests/phase8/memory/dce.test.mjs:226
+  assert.ok(checked > 1000, `the premise check must actually cover the corpus (checked ${checked})`);
+  // MIGRATED-FROM: tests/phase8/memory/dce.test.mjs:227
+  assert.deepEqual(undeclared.slice(0, 5), [], 'a use the IR does not declare would make dead-code removal unsound');
+});
 
 test('the frozen baseline was captured against the frozen corpus', () => {
   assert.equal(baseline.corpusDigest, corpus.corpusDigest,

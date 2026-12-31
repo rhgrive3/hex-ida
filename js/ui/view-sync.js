@@ -70,3 +70,14 @@ export function highlightGraphNode(graphRoot, nodes, addr) {
   }
   return target;
 }
+
+/**
+ * Scroll one pane to `top`. A short way glides, so that the reader sees where
+ * the line went; a long way, or reduced motion, is shown at once.
+ */
+export function glideTo(scroller, top) {
+  const to = Math.max(0, Math.min(top, scroller.scrollHeight - scroller.clientHeight));
+  const still = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (still || typeof scroller.scrollTo !== 'function' || Math.abs(to - scroller.scrollTop) > scroller.clientHeight * 1.5) scroller.scrollTop = to;
+  else scroller.scrollTo({ top: to, behavior: 'smooth' });
+}

@@ -17,9 +17,15 @@ test('the mark of a goal line never paints over the selection', () => {
   }
 });
 
-test('a tapped line keeps the solid background that its white text needs', () => {
-  const css = read('css/native.css');
-  const phone = css.indexOf('.app .ui-pseudocode-line.selected { background: var(--nt-select); color: var(--nt-select-text); }');
-  assert.ok(phone > 0);
-  assert.match(css.slice(phone, phone + 600), /\.product-ui-ready \.app \.ui-pseudocode-line\.selected\[role="button"\]:hover \{ background: var\(--nt-select\); \}/);
+test('a tapped line keeps the background that its text needs, under the finger too', () => {
+  // The text keeps its own colours on every width, so the mark is a tint. The
+  // measured contrast of a tapped line: tests/ui/phone-mode-switch.browser.mjs.
+  const [, selector, body] = read('css/screens/function.css').match(/([^{}]*\.ui-asm-row\)\.selected\.selected,[^{}]*)\{([^}]*)\}/);
+  assert.match(selector, /\.app \.ui-pseudocode-line\.selected\[role="button"\]:hover\s*$/);
+  assert.match(body, /background: color-mix\(in srgb, var\(--nt-tint\) 16%, transparent\);/);
+  for (const file of ['css/native.css', 'css/components.css', 'css/theme.css', 'css/mobile.css', 'css/screens/function.css']) {
+    for (const [, rule, value] of read(file).matchAll(/([^{}]*\.ui-pseudocode-line[^{}]*\.selected[^{}]*)\{([^}]*)\}/g)) {
+      assert.doesNotMatch(value, /--nt-select\b|--nt-select-text/, `${file}: ${rule.trim()}`);
+    }
+  }
 });

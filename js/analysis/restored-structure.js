@@ -48,7 +48,7 @@ export async function rebuildReportStructure(app, { signal = null } = {}) {
   }, {
     program,
     symbols,
-    strings:context.strings,
+    strings:context.evidenceStrings ?? context.strings, // the list of the first run (REG-LONG-TEXT)
     cancelled:() => !!signal?.aborted,
     diagnose:(phase, error) => {
       if (error?.code === 'AUTO_WASM_REQUIRED') throw error;

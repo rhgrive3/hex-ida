@@ -376,6 +376,63 @@ export function uiButton(label, { cls = '', ariaLabel, pressed, onClick, icon = 
   return node;
 }
 
+let noteCount = 0;
+
+/**
+ * A note the reader can ask for: how a number was counted, what a view cannot
+ * prove. The words stay out of the page until the button is pressed, and are
+ * read out as the button's description. Something that changes what the reader
+ * should do next does not belong here: say it where the action is.
+ *
+ * @param {string | string[]} words one string for each paragraph
+ * @param {{ label?: string, warning?: boolean }} [options]
+ */
+export function noteButton(words, { label = isJa() ? '補足' : 'About this', warning = false } = {}) {
+  const wrap = h('span', 'ui-note');
+  const button = h('button', warning ? 'ui-note-button is-warning' : 'ui-note-button');
+  button.type = 'button';
+  button.append(lineIcon('info', { size: 17 }) || '');
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-expanded', 'false');
+  const note = h('div', 'ui-note-popover');
+  note.id = `ui-note-${++noteCount}`;
+  note.append(...[words].flat().filter(Boolean).map(text => h('p', null, text)));
+  button.setAttribute('aria-describedby', note.id);
+  const layer = typeof note.showPopover === 'function';
+  if (layer) note.setAttribute('popover', 'auto'); else note.hidden = true;
+  const place = () => {
+    const at = button.getBoundingClientRect();
+    const box = note.getBoundingClientRect();
+    const left = Math.max(12, Math.min(at.left + at.width / 2 - box.width / 2, innerWidth - box.width - 12));
+    const below = at.bottom + 4;
+    const top = below + box.height > innerHeight - 12 ? Math.max(12, at.top - box.height - 4) : below;
+    note.style.left = `${Math.round(left)}px`;
+    note.style.top = `${Math.round(top)}px`;
+  };
+  note.addEventListener('toggle', (event) => {
+    const open = /** @type {any} */ (event).newState === 'open';
+    button.setAttribute('aria-expanded', String(open));
+    if (open) place();
+  });
+  // The button must not close the note on pointerdown and open it again on click.
+  let wasOpen = false;
+  button.addEventListener('pointerdown', () => { wasOpen = button.getAttribute('aria-expanded') === 'true'; });
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!layer) {
+      note.hidden = !note.hidden;
+      button.setAttribute('aria-expanded', String(!note.hidden));
+      if (!note.hidden) place();
+      return;
+    }
+    if (wasOpen) { wasOpen = false; if (note.matches(':popover-open')) note.hidePopover(); return; }
+    note.togglePopover();
+  });
+  wrap.append(button, note);
+  return wrap;
+}
+
 export function screen(title, { subtitle, actions, id } = {}) {
   const root = h('section', 'ui-screen');
   if (id) root.dataset.screen = id;
@@ -771,7 +828,10 @@ export class VirtualList {
     this.root.scrollTop = next.maxVirtualRow > 0 ? (clampedRow / next.maxVirtualRow) * next.maxScroll : 0;
   }
 
-  setItems(items) {
+  /** `at` puts one row at an offset in the view instead of starting at the
+   * top, so the rows are built once.
+   * @param {any} items @param {{ index: number, offset: number } | null} [at] */
+  setItems(items, at = null) {
     this.items = Array.isArray(items) || validLazySource(items) ? items : [];
     const totalHeight = sourceLength(this.items) * this.rowHeight;
     const spacerHeight = Number.isFinite(totalHeight) ? Math.min(totalHeight, MAX_SPACER_HEIGHT) : MAX_SPACER_HEIGHT;
@@ -785,7 +845,8 @@ export class VirtualList {
     this._lastTranslateY = null;
     this._renderedAnchorRow = null;
     this._renderedAtBottom = false;
-    this.render(true);
+    if (at && at.index >= 0 && at.index < sourceLength(this.items)) this.placeRow(at.index, at.offset);
+    else this.render(true);
   }
 
   render(reset = false) {
@@ -809,6 +870,7 @@ export class VirtualList {
     const maxScroll = Math.max(0, spacerHeight - height);
     const rawScrollTop = Number(this.root.scrollTop);
     const scrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(maxScroll, rawScrollTop)) : 0;
+    this.renderedTop = scrollTop; // reading it back after the rows changed would force a layout
     let first;
     let translateY;
     let offsetInRow = 0;

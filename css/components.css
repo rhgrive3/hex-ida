@@ -55,7 +55,6 @@
 .product-ui-ready .ui-primary-action,
 .product-ui-ready .ui-secondary-action,
 .product-ui-ready .ui-icon-action,
-.product-ui-ready .ui-suggestion,
 .product-ui-ready .ui-tab,
 .product-ui-ready .ui-scope,
 .product-ui-ready .ui-list-row {
@@ -66,7 +65,6 @@
 .product-ui-ready .ui-primary-action,
 .product-ui-ready .ui-secondary-action,
 .product-ui-ready .ui-icon-action,
-.product-ui-ready .ui-suggestion,
 .product-ui-ready .ui-tab,
 .product-ui-ready .ui-scope {
   border: 1px solid var(--ui-border);
@@ -74,18 +72,11 @@
 }
 .product-ui-ready .ui-primary-action { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); font-weight: 700; }
 .product-ui-ready .ui-secondary-action,
-.product-ui-ready .ui-icon-action,
-.product-ui-ready .ui-suggestion { background: var(--ui-surface); color: var(--ui-text); }
+.product-ui-ready .ui-icon-action { background: var(--ui-surface); color: var(--ui-text); }
 .product-ui-ready .ui-icon-action { min-width: var(--ui-touch); padding-inline: 10px; }
 .product-ui-ready .ui-primary-action:active,
 .product-ui-ready .ui-secondary-action:active,
-.product-ui-ready .ui-icon-action:active,
-.product-ui-ready .ui-suggestion:active { transform: translateY(1px); }
-
-.product-ui-ready .ui-goal-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ui-space-2); }
-.product-ui-ready .ui-investigate-hero { padding: clamp(18px, 4vw, 34px); }
-.product-ui-ready .ui-goal-suggestions { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); margin-top: var(--ui-space-4); }
-.product-ui-ready .ui-suggestion { text-align: left; }
+.product-ui-ready .ui-icon-action:active { transform: translateY(1px); }
 
 .product-ui-ready .ui-section-heading {
   display: flex;
@@ -406,7 +397,6 @@
 .product-ui-ready .ui-runtime-result { margin-top: var(--ui-space-4); display: grid; gap: var(--ui-space-3); min-width: 0; }
 .product-ui-ready .ui-user-prototype { margin: 0; padding: 4px 12px; color: var(--ui-text-muted); font-size: var(--ui-font-sm); overflow-wrap: anywhere; }
 .product-ui-ready .ui-decompiler-provenance { display: grid; gap: var(--ui-space-3); min-width: 0; }
-.product-ui-ready .ui-help-answer { margin: 0; line-height: var(--ui-line); }
 .product-ui-ready .ui-glossary-short { display: block; margin-bottom: var(--ui-space-2); color: var(--ui-accent-strong); }
 
 /* Learning chapters: readable measure, clear rhythm. */
@@ -1030,15 +1020,6 @@
 .product-ui-ready .ui-entry-arrow { color: var(--ui-text-muted); }
 .product-ui-ready .ui-entry-step { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .product-ui-ready .ui-secondary-action.ui-entry-step.is-self { font-weight: 600; opacity: 1; color: var(--ui-accent-strong); background: var(--ui-accent-soft); border-color: transparent; }
-.product-ui-ready .ui-mission-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr)); }
-.product-ui-ready .ui-mission-step { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 44px; padding: 6px 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-surface); color: var(--ui-text-muted); font-size: var(--ui-font-sm); }
-.product-ui-ready .ui-mission-step .ui-mission-label { flex: 1 1 auto; min-width: 0; }
-.product-ui-ready .ui-mission-step > button { flex: none; min-height: 32px; padding: 4px 10px; font-size: var(--ui-font-xs); }
-.product-ui-ready .ui-mission-step.is-next { border-color: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-border)); background: var(--ui-accent-soft); color: var(--ui-text); font-weight: 600; }
-.product-ui-ready .ui-mission-step.is-done { background: transparent; border-style: dashed; }
-.product-ui-ready .ui-mission-mark { display: inline-flex; width: 22px; height: 22px; align-items: center; justify-content: center; border: 1px solid var(--ui-border); border-radius: 50%; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ui-text-muted); flex: none; }
-.product-ui-ready .ui-mission-step.is-next .ui-mission-mark { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); }
-.product-ui-ready .ui-mission-step.is-done .ui-mission-mark { border-color: color-mix(in srgb, var(--ui-confirmed) 50%, transparent); background: color-mix(in srgb, var(--ui-confirmed) 14%, var(--ui-surface)); color: var(--ui-confirmed); }
 
 /* Wave 5 Part A: Goal highlight gutter preservation & missing UI component styles */
 .product-ui-ready .ui-pseudocode-line.hex-goal-highlight {

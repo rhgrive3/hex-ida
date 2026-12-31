@@ -1706,7 +1706,8 @@ function captureNoteEditorScope(app) {
     && app.store?.get?.('sliceIndex') === sourceSlice;
 }
 
-export function showRename(app, addr) {
+/** `suggested` fills an empty name field, for example with an inferred name; nothing is saved before 決定. */
+export function showRename(app, addr, { suggested = '' } = {}) {
   const sourceCurrent = captureNoteEditorScope(app);
   const confirmationLifetime = new AbortController();
   const sheet = new Sheet(pick('名前を付ける', 'Rename'), { onClose: () => confirmationLifetime.abort() });
@@ -1730,6 +1731,7 @@ export function showRename(app, addr) {
   // keystroke away and typing still replaces it.
   const shownName = initialName || (cur ? readableName(cur) : '');
   const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), shownName);
+  if (suggested && !initialName) nameIn.value = suggested;
   sheet.body.append(field(nameIn, pick('決定', 'Save'), apply));
   sheet.body.append(el('div', 'hint', pick(
     '日本語の名前も使えます。空白や記号を含む名前は表示用ラベルです。疑似Cの関数名にも使う場合は、文字または _ で始め、空白や句読点を避けてください。',

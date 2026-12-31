@@ -64,6 +64,16 @@
   --ui-inspector: 360px;
 
   --ui-z-base: 0;
+  --ui-z-raised: 1;
+  --ui-z-pane-control: 2;
+  --ui-z-dock: 4;
+  --ui-z-background-work: 5;
+  --ui-z-file-state: 6;
+  --ui-z-chrome: 21;
+  --ui-z-chrome-control: 22;
+  --ui-z-drawer-scrim: 61;
+  --ui-z-drawer: 62;
+  --ui-z-opening: 2000;
   --ui-z-tab-control: 1;
   --ui-z-branch: 1;
   --ui-z-file-map: 4;
