@@ -1025,6 +1025,12 @@ export class VirtualList {
     }
     const count = Math.max(1, Math.ceil((height + offsetInRow) / this.rowHeight) + overscan * 2);
     const last = Math.min(length, first + count);
+    // REG-INDEX-PAINT-WINDOW (tests/audit-track-9.test.mjs): mounting
+    // .cxx_destruct already painted 32 rows. The first resize to 670px
+    // needs 28, so avoid a second layout just to grow the trailing buffer.
+    // Only the unscrolled top has no leading buffer to replenish.
+    if (scrollTop === 0 && this.first === 0 && this._lastTranslateY === 0 &&
+        this.last < last && this.last >= Math.ceil(height / this.rowHeight) + Math.ceil(overscan / 2)) return;
     if (first === this.first && last === this.last) {
       if (translateY !== this._lastTranslateY) {
         this._lastTranslateY = translateY;
