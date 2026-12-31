@@ -13,6 +13,7 @@
 import { SYM_STUB, SYM_POINTER } from '../symbols.js';
 import { RangeReader } from '../bytesource/range-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { writeRelocatedPointers } from '../binary/relocated-slots.js';
 
 export const MAX_CODE_BYTES = 32 * 1024 * 1024;
 export const MAX_SECTION_BYTES = 16 * 1024 * 1024;
@@ -320,6 +321,12 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
 
   const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
   const sliceInfo = slice?.info ?? null;
+  const relocatedSlots = sliceInfo?.relocatedSlots ?? null;
+  // What the loader knows about the words of a data section, for scanVtables().
+  const loaderSlots = {
+    ...(relocatedSlots ? { relocatedSlots } : {}),
+    ...(sliceInfo?.cxxRuntimeSlots ? { cxxRuntimeSlots:sliceInfo.cxxRuntimeSlots } : {}),
+  };
   const architecture = app?.store?.get?.('architecture')
     || slice?.capability?.architecture
     || sliceInfo?.architecture
@@ -444,7 +451,9 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       const sliceStart = toSafeNonNegInt(sliceOffsetBig);
       const sliceLen = toSafeNonNegInt(sliceSizeBig);
       if (sliceStart != null && sliceLen != null && sliceLen > 0) {
-        const sliceBytes = await readBlobSlice(file, sliceStart, sliceLen, signal, activeReader);
+        const fileBytes = await readBlobSlice(file, sliceStart, sliceLen, signal, activeReader);
+        // A reader may hand out its cached page; copy before correcting words.
+        const sliceBytes = relocatedSlots && fileBytes ? fileBytes.slice() : fileBytes;
         if (sliceBytes && sliceBytes.length > 0 && !signal?.aborted) {
           if (sliceBytes.length !== sliceLen) rawSections = null;
           const sections = [];
@@ -466,6 +475,10 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             }
 
             const vmAddr = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
+            if (relocatedSlots && r.exec !== true) {
+              writeRelocatedPointers(sliceBytes.subarray(relOff, relOff + byteLen), vmAddr, relocatedSlots,
+                fileBytes.subarray(relOff, relOff + byteLen));
+            }
             sections.push({
               segment: seg,
               segname: seg,
@@ -485,6 +498,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
                 name: displayName || sec,
                 bytes: sliceBytes.subarray(relOff, relOff + cappedLen),
                 va: vmAddr,
+                ...loaderSlots,
               });
               if (rawSections && r.write !== true && boundRegion(r)) rawSections.push(builtDataSections.at(-1));
             }
@@ -579,6 +593,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
         for (const item of loaded) {
           packed.set(item.chunk, item.packedOff);
           const len = item.chunk.length;
+          writeRelocatedPointers(packed.subarray(item.packedOff, item.packedOff + len), item.vmAddr, relocatedSlots);
           item.chunk = null;
           sections.push({
             segment: item.seg,
@@ -596,6 +611,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
               name: item.displayName || item.sec,
               bytes: packed.subarray(item.packedOff, item.packedOff + len),
               va: item.vmAddr,
+              ...loaderSlots,
             });
             if (item.raw) rawSections?.push(builtDataSections.at(-1));
           }

@@ -206,6 +206,7 @@ export class SymbolIndex {
       }
     }
     this.engineDwarfTypes = r.engineDwarfTypes instanceof Map ? r.engineDwarfTypes : this.dwarfTypes;
+    this.dwarfEnums = r.dwarfEnums instanceof Map ? r.dwarfEnums : new Map(Object.entries(r.dwarfEnums || {}));
     this.functionDwarfTypes = new Map();
     if (r.functionDwarfTypes instanceof Map) {
       for (const [k, info] of r.functionDwarfTypes.entries()) {

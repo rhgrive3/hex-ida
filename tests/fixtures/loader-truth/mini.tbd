@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+current-version: 1311
+exports:
+  - targets: [ arm64-macos, x86_64-macos ]
+    symbols: [ dyld_stub_binder, _ext_call, _ext_log, __ZdlPv, __ZdlPvm, __tlv_bootstrap, ___cxa_begin_catch, ___cxa_end_catch, ___gxx_personality_v0, __Unwind_Resume, __ZTVN10__cxxabiv117__class_type_infoE, __ZTVN10__cxxabiv120__si_class_type_infoE, __ZTVN10__cxxabiv121__vmi_class_type_infoE, __ZTIi, __ZSt9terminatev, ___cxa_atexit, ___dso_handle ]
+...

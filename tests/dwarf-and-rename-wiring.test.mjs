@@ -237,7 +237,7 @@ test('2. worker.js prefetchDwarfSections adds selected.fileOffset baseOffset for
   assert.ok(start >= 0, 'prefetchDwarfSections must exist');
   const body = workerSrc.slice(start, start + 1800);
   assert.match(body, /const\s+baseOffset\s*=\s*BigInt\(selected\?\.fileOffset\s*\?\?\s*0\);/);
-  assert.match(body, /readFileRange\(baseOffset\s*\+\s*BigInt\(sec\.fileOffset\),\s*size,\s*signal\)/);
+  assert.match(body, /readBoundedRange\(source,\s*baseOffset\s*\+\s*BigInt\(sec\.fileOffset\),\s*size,\s*signal\)/);
 
   // Verify offset arithmetic directly for FAT slice #2 (fileOffset = 0x4000) + section fileOffset = 0x200
   const selected = { fileOffset: 0x4000n };
