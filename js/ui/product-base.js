@@ -82,6 +82,7 @@ import { createLauncher } from '../ai/ui/launcher.js';
 import {
   createDecompilerProvenanceView, createReadingControls, createReadingRows, resetReadingMode, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
+  paintedStatement, trackPseudocodeIdentifiers,
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
 import { createAssemblyPane } from './assembly-pane.js';
@@ -4480,7 +4481,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (!q || !codeEl) return;
       const lines = codeEl.querySelectorAll('.ui-pseudocode-line');
       for (const line of lines) {
-        if ((line.textContent || '').toLowerCase().includes(q)) {
+        if ((line.textContent || '').toLowerCase().includes(q) || line.dataset.unwrapped?.toLowerCase().includes(q)) {
           line.classList.add('ui-find-match');
           matches.push(line);
         }
@@ -4803,6 +4804,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         };
       }
       let active = structuredRawLines;
+      trackPseudocodeIdentifiers(code, active);
       if (cleanViewOn && !styleDeclined(out.warnings)) {
         try {
           const cleaned = formatCleanViewLines(structuredRawLines, {
@@ -4819,6 +4821,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           });
           const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
           active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
+          trackPseudocodeIdentifiers(code, active);
           if (!styled.styleSkipped) active = compactPseudoC(active, findSignatureLineIndex(active),
             { wrapExpressions: !reading.enabled });
         } catch {
@@ -4984,7 +4987,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (plain) row.append(plain);
           plainFallbackPrelude.push({ row, lineText, hasTail });
         } else {
-          appendHighlighted(row, lineText, { ...calleeOpts, isSig, commentState, reader: readingRows, index, reading: reading.enabled && index >= prelude });
+          appendHighlighted(row, paintedStatement(row, lineObj, lineText), { ...calleeOpts, isSig, commentState, reader: readingRows, index, reading: reading.enabled && index >= prelude });
           if (notesOn && index >= prelude) {
             const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
             if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));

@@ -229,7 +229,7 @@ try {
     await input.fill(';');
     await openFunctionMenu(page);
     await menuItem(/JS風に読む|JS-style view/).click();
-    // REG-READING-LABELS: a JS-style rendering still copies the original C.
+    // REG-READING-LABELS: a JS-style rendering still copies the original pseudo-C.
     const shownMode = page.locator(phone ? '.nt-title-sub' : '#ui-function-panel-pseudocode-tab');
     const copy = phone ? page.locator('.nt-ins-actions [data-action="copy"]') : bar.locator(':scope > .ui-secondary-action').first();
     await page.waitForFunction(() => document.querySelector('.ui-reading-hint:not([hidden])'));
@@ -239,6 +239,16 @@ try {
     check(`${name}: reading mode is explained`, phone
       ? await page.locator('.nt-ins-note').isVisible() && (await page.locator('.nt-ins-note').innerText()).length > 20
       : await page.locator('.ui-reading-hint').isVisible());
+    // REG-READER-HINT-FIT: at 320px the third line of the English
+    // reader hint extended beyond the inspector's 44px box.
+    if (vpName === 'phone-en') {
+      const hint = page.locator('.nt-ins-note');
+      // #10287: “original C” incorrectly promises the program's source code.
+      check('English reader hint identifies the default copy as pseudo-C',
+        /default copy.*original pseudo-C/i.test(await hint.innerText()));
+      check('English reader hint fits at 320px',
+        await hint.evaluate(el => el.scrollHeight <= el.clientHeight + 1));
+    }
     check(`${name}: open find follows the new rows`, await page.locator('.ui-pseudocode-line.ui-find-active').count() === 1);
     await input.fill('memory.read');
     await openFunctionMenu(page);
