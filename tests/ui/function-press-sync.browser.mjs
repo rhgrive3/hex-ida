@@ -130,6 +130,29 @@ for (const [name, width, height, options] of [['iPad', 1180, 820, {}], ['desktop
       await handle.dispose();
     }
   });
+  if (name === 'desktop') await check('PR #10291: restore the focused target among rows sharing an address', async () => {
+    const result = await page.evaluate(async () => {
+      const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+      const instructions = [{ address: 4n, branchTarget: 0n }, { address: 4n, callTarget: 8n }];
+      const activated = [];
+      const pane = createAssemblyPane({
+        text: (_, en) => en, seed: { instructions, scrollTop: 0 },
+        load: async () => [{ address: 4n, branchTarget: 12n }, ...instructions],
+        nameAt: () => null, onSelect() {}, onOpenTarget(a) { activated.push(String(a)); }, onOpenCode() {}, onClose() {},
+      });
+      try {
+        pane.root.style.cssText = 'display:block;position:fixed;inset:0';
+        document.body.append(pane.root);
+        pane.showSeed();
+        pane.root.querySelectorAll('.asm-target')[1].focus({ preventScroll: true });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (pane.root.querySelectorAll('.asm-target').length !== 3) throw new Error('Seed was not replaced');
+        document.activeElement.click();
+        return activated;
+      } finally { pane.destroy(); pane.root.remove(); }
+    });
+    assert.deepEqual(result, ['8']);
+  });
   if (name === 'desktop') await check('REG-ASM-MARK: only changed rows are written, including after scrolling and replacement', async () => {
     const result = await page.evaluate(async () => {
       const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');

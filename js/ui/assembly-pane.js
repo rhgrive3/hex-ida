@@ -16,6 +16,10 @@ const TOKEN_RE = /(#?-?0x[0-9a-f]+|#-?\d+(?:\.\d+)?)|\b(?:([xwvqdshb]\d{1,2}|sp|
 
 function hex(address) { return address.toString(16).toUpperCase(); }
 
+function targetOf(instruction) {
+  return toBig(instruction?.callTarget) ?? toBig(instruction?.branchTarget);
+}
+
 /** Operands with registers and numbers marked, in one element. */
 function operandsNode(text) {
   const node = h('span', 'asm-ops');
@@ -117,7 +121,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     });
     const kind = mnemonicClass(mnemonic);
     row.append(h('span', 'asm-addr', hex(address)), h('span', 'asm-mn' + (kind ? ' ' + kind : ''), mnemonic));
-    const target = toBig(instruction.callTarget) ?? toBig(instruction.branchTarget);
+    const target = targetOf(instruction);
     if (target == null) {
       const node = operandsNode(operands);
       if (instruction.isCall === true) {
@@ -280,8 +284,10 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     // a focused seed must not drop keyboard ownership or move the viewport.
     const active = list && root.ownerDocument.activeElement;
     const restoreFocus = active && list.root.contains(active);
-    const focusedAddress = restoreFocus && active !== list.root ? keyboardAddress : null;
-    const focusedTarget = restoreFocus && active.matches('.asm-target');
+    const focusedAddress = restoreFocus && active !== list.root ? keyboardAddress?.toString() : null;
+    const focusedTarget = restoreFocus && active.matches('.asm-target')
+      ? targetOf(list.items[Number(active.closest('[data-virtual-index]')?.dataset.virtualIndex)])
+      : null;
     list?.dispose();
     keyboardRow = null; // Keep the keyboard address, release the detached row.
     const code = root.parentElement?.querySelector('.ui-pseudocode');
@@ -306,9 +312,22 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
       list.render();
     } else if (first != null) list.placeRow(first, first ? -inset : 0);
     if (restoreFocus) {
-      const row = focusedAddress == null ? null : list.window.querySelector(`.ui-asm-row[data-address="${focusedAddress}"]`);
-      const target = focusedTarget && row?.querySelector('.asm-target');
-      (target || row || list.root).focus({ preventScroll: true });
+      // PR #10291 (function-press-sync.browser.mjs): two rows at 4 can
+      // point to 0 and 8. Restore by destination even if the rows move.
+      let focus = null;
+      if (focusedAddress != null) {
+        for (const item of list.window.children) {
+          const row = item.firstElementChild;
+          if (row.dataset.address !== focusedAddress) continue;
+          focus ??= row;
+          if (focusedTarget == null) break;
+          if (targetOf(list.items[Number(item.dataset.virtualIndex)]) === focusedTarget) {
+            focus = row.querySelector('.asm-target') || row;
+            break;
+          }
+        }
+      }
+      (focus || list.root).focus({ preventScroll: true });
     }
   }
 

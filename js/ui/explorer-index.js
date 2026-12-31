@@ -681,27 +681,36 @@ function stringIndexState(rows, create) {
       for (let i = n; i < state.lower.length; i++) state.heapBytes -= state.lower[i].length * 2 + 64;
     }
     state.lower.length = state.raw.length = n;
-    state.revision++;
+    state.trims++;
   } else if (!state && create) {
-    state = { raw: [], lower: [], heapBytes: 0, revision: 0 };
+    state = { raw: [], lower: [], heapBytes: 0, revision: 0, trims: 0 };
     stringCache.set(rows, state);
   }
   return state;
 }
 
-function normalizedString(row, state, index) {
-  const text = row?.text;
-  const previous = state.raw[index];
-  const plain = typeof text === 'string';
+function sameStringText(raw, row, text) {
   // Lazy text objects can be shared between rows. Recheck their identity
   // together with the row, as in the original cache.
-  if (plain ? previous === text : typeof previous === 'object' && previous.row === row && previous.text === text) {
-    return state.lower[index];
+  return typeof text === 'string' ? raw === text : typeof raw === 'object' && raw.row === row && raw.text === text;
+}
+
+function stringTextDescriptor(row) {
+  for (let owner = row; owner != null; owner = Object.getPrototypeOf(owner)) {
+    const label = Object.getOwnPropertyDescriptor(owner, 'text');
+    if (label) return label;
   }
+  return undefined;
+}
+
+function normalizedString(row, state, index, text) {
+  if (sameStringText(state.raw[index], row, text)) return state.lower[index];
   const lower = String(text || '').toLowerCase();
   const old = state.lower[index];
+  // A concurrent search can refresh the shared cache before we publish.
+  if (old !== undefined && old !== lower) state.revision++;
   state.heapBytes += old === undefined ? lower.length * 2 + 64 : (lower.length - old.length) * 2;
-  state.raw[index] = plain ? text : { row, text };
+  state.raw[index] = typeof text === 'string' ? text : { row, text };
   state.lower[index] = lower;
   return lower;
 }
@@ -736,7 +745,9 @@ export async function queryStrings(rows, query, options = {}) {
   const out = [];
   let matched = 0;
   let scanned = 0;
+  let replayThrough = 0;
   let revision = state.revision;
+  let trims = state.trims;
   while (safeLimit > 0) {
     // Let aborts and continueStrings promise chains settle before publishing.
     // Even the last lazy label can queue an append across several microtasks.
@@ -744,21 +755,49 @@ export async function queryStrings(rows, query, options = {}) {
     else if (scanned >= state.lower.length) await yieldControl(signal);
     else await Promise.resolve();
     if (signal?.aborted) throw abortError();
-    // Restart after a trim, including one observed by a concurrent query.
     if (state.lower.length > sourceRows.length) stringIndexState(sourceRows, false);
-    if (revision !== state.revision) {
-      revision = state.revision;
+    if (trims === state.trims && (scanned >= sourceRows.length || out.length >= safeLimit)) {
+      // PR #10291 (explorer-query-regressions.mjs): a hit can become a
+      // miss while we yield. Inspect data properties without invoking lazy
+      // getters twice: a getter can itself queue another append.
+      for (let i = 0; i < scanned; i++) {
+        if (i && !(i & (YIELD_EVERY - 1))) {
+          // Allow input and painting during long validation passes.
+          await nextTurn();
+          if (signal?.aborted) throw abortError();
+          if (state.lower.length > sourceRows.length) stringIndexState(sourceRows, false);
+          if (trims !== state.trims) break;
+        }
+        const row = sourceRows[i];
+        const label = stringTextDescriptor(row);
+        if (label?.get) continue;
+        const text = label?.value;
+        if (!sameStringText(state.raw[i], row, text)) normalizedString(row, state, i, text);
+      }
+      if (trims === state.trims && revision === state.revision && (scanned >= sourceRows.length || out.length >= safeLimit)) break;
+    }
+    if (trims !== state.trims) {
+      // A shorter list may also have changed its surviving lazy labels.
+      // Restart from the source, even if another query observed the trim.
+      trims = state.trims;
+      replayThrough = out.length = matched = scanned = 0;
+    } else if (revision !== state.revision) {
+      // Replay cached labels in the same bounded batches after an edit.
+      replayThrough = Math.min(Math.max(scanned, replayThrough), state.lower.length);
       out.length = matched = scanned = 0;
     }
-    if (scanned >= sourceRows.length || out.length >= safeLimit) break;
     const end = Math.min(sourceRows.length, scanned + YIELD_EVERY);
     for (; scanned < end && out.length < safeLimit; scanned++) {
       if (signal?.aborted) throw abortError();
       const row = sourceRows[scanned];
-      if (!normalizedString(row, state, scanned).includes(q)) continue;
-      if (matched++ >= safeOffset) out.push(row);
+      const lower = scanned < replayThrough ? state.lower[scanned] : normalizedString(row, state, scanned, row?.text);
+      if (lower.includes(q) && matched++ >= safeOffset) out.push(scanned);
     }
+    revision = state.revision;
   }
+  if (signal?.aborted) throw abortError();
+  // A replacement can have identical text but different metadata.
+  for (let i = 0; i < out.length; i++) out[i] = sourceRows[out[i]];
   const hasMore = safeLimit > 0 && scanned < sourceRows.length;
   Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
     total:safeLimit === 0 || hasMore || sourceRows.complete === false ? null : matched,

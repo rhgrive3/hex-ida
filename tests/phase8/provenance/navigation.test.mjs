@@ -275,6 +275,7 @@ class Element {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.content = ''; this.children = nodes; }
   setAttribute(key, value) { this.attributes[key] = String(value); }
+  getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(name, fn) { (this.events[name] ??= []).push(fn); }
   async fire(name, event = {}) { for (const fn of this.events[name] ?? []) await fn({ preventDefault() {}, ...event }); }
   click() { return this.fire('click'); }
