@@ -1083,8 +1083,9 @@ export function detectLang() {
   const list = (nav?.languages && nav.languages.length)
     ? nav.languages : [nav?.language || 'en'];
   for (const l of list) {
-    if (/^ja/i.test(l)) return 'ja';
-    if (/^en/i.test(l)) return 'en';
+    // T9-P2-6: "jam" and "enm" are unrelated to the supported ja/en tags.
+    const supported = normalizeLang(l);
+    if (supported) return supported;
   }
   return 'en';
 }

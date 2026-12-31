@@ -762,6 +762,11 @@ test('[T9-P2-6] detectLang falls back to en for non-Japanese locales', () => {
 
     Object.defineProperty(globalThis, 'navigator', { value: { languages: ['en-US'], language: 'en-US' }, configurable: true });
     assert.equal(detectLang(), 'en');
+
+    for (const [languages, expected] of [[['jam', 'en-US'], 'en'], [['enm', 'ja-JP'], 'ja'], [['JA_jp'], 'ja']]) {
+      Object.defineProperty(globalThis, 'navigator', { value: { languages, language: languages[0] }, configurable: true });
+      assert.equal(detectLang(), expected, languages.join(','));
+    }
   } finally {
     if (prevNav === undefined) delete globalThis.navigator;
     else Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });

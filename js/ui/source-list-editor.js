@@ -167,7 +167,7 @@ export function openSourceListEditor({ read, change, reset }) {
   const switched = (key, id, on) => change({ [key]: read()[key].map((item) => (item.id === id ? { id, on } : item)) });
   const stored = (key) => (id) => read()[key].find((item) => item.id === id)?.on === true;
 
-  const draw = () => {
+  const draw = (focusReset = false) => {
     cancelDrags();
     const list = read();
     const map = h('ul', 'nt-edit-list');
@@ -178,8 +178,11 @@ export function openSourceListEditor({ read, change, reset }) {
     }));
     map.append(mapRow);
     const again = uiButton(pick('既定に戻す', 'Restore defaults'), { cls: 'ui-secondary-action nt-edit-reset', onClick: () => {
+      // REG-SOURCE-LIST-RESET (source-list.browser.mjs): Enter replaces the
+      // focused button. Keep keyboard focus without taking it from a pointer user.
+      const restoreFocus = again === document.activeElement;
       reset();
-      draw();
+      draw(restoreFocus);
       said.textContent = pick('既定に戻しました', 'Defaults restored');
     } });
     sheet.body.replaceChildren(
@@ -189,6 +192,7 @@ export function openSourceListEditor({ read, change, reset }) {
       groupTitle(pick('コード画面', 'Code')), map,
       again, said,
     );
+    if (focusReset) again.focus({ preventScroll: true });
   };
   draw();
   return sheet;

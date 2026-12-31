@@ -1013,21 +1013,30 @@ export async function showTypes(app, addr) {
       if (reasons.length) evidence.append(el('p', null, name + ' · ' + reasons.join(' / ')));
     };
     const localsShown = types.locals.slice(0, 60);
-    const marks = new Set([...types.args, types.ret, ...localsShown].map(v => confidenceMark(v.conf)));
+    // REG-TYPE-OVERRIDE (workbench-boundaries.browser.mjs): a replaced return
+    // type has no inferred confidence and must not supply evidence for other rows.
+    const overrides = new Map();
+    for (const a of types.args) overrides.set(a, app.notes.typeOf(addr, 'a' + a.index));
+    overrides.set(types.ret, app.notes.typeOf(addr, 'ret'));
+    for (const l of localsShown) overrides.set(l, app.notes.typeOf(addr, l.slot));
+    const marks = new Set();
+    for (const [value, custom] of overrides) {
+      if (!custom && value.source !== 'objc') marks.add(confidenceMark(value.conf));
+    }
     const declared = types.ret.source === 'objc';
-    const mark = v => v.source !== 'objc' && (declared || marks.size > 1) ? confidenceMark(v.conf) : '';
+    const mark = v => overrides.get(v) ? pick('自分で決めた型', 'Custom type')
+      : v.source !== 'objc' && (declared || marks.size > 1) ? confidenceMark(v.conf) : '';
 
     const args = list();
     args.append(groupRow(declared ? pick('引数（Objective-C の宣言）', 'Arguments (Objective-C declaration)') : pick('受け取っているもの（引数）', 'Arguments')));
     if (!types.args.length) args.append(tapRow(pick('命令から引数を特定できません', 'No arguments identified from the instructions'), { disabled: true, sub: pick('x0〜x7 を値の設定前に参照していません。', 'No reads of x0–x7 before assignment.') }));
     for (const a of types.args) {
-      const custom = app.notes.typeOf(addr, 'a' + a.index);
+      const custom = overrides.get(a);
       const name = a.name ?? 'a' + (a.index + 1);
-      if (!declared) explain(name, a.why);
+      if (!declared && !custom) explain(name, a.why);
       args.append(tapRow((custom || a.type) + '  ' + name, {
         mono: true,
-        sub: pick('レジスタ ', 'Register ') + a.reg + '  ·  ' + pick(typeJa(custom || a.type), custom || a.type) +
-          (custom ? pick('\n（自分で決めた型）', '\n(Custom type)') : ''),
+        sub: pick('レジスタ ', 'Register ') + a.reg + '  ·  ' + pick(typeJa(custom || a.type), custom || a.type),
         right: mark(a),
         onTap: event => pickType(app, addr, 'a' + a.index, custom || a.type, render, event.currentTarget, guardEdit),
       }));
@@ -1036,8 +1045,8 @@ export async function showTypes(app, addr) {
 
     const ret = list();
     ret.append(groupRow(declared ? pick('戻り値（Objective-C の宣言）', 'Return type (Objective-C declaration)') : pick('返しているもの（戻り値）', 'Return value')));
-    const rt = app.notes.typeOf(addr, 'ret') || types.ret.type;
-    explain(declared ? pick('メソッドの型', 'Method encoding') : pick('戻り値', 'Return value'), types.ret.why);
+    const rt = overrides.get(types.ret) || types.ret.type;
+    if (!overrides.get(types.ret)) explain(declared ? pick('メソッドの型', 'Method encoding') : pick('戻り値', 'Return value'), types.ret.why);
     ret.append(tapRow(rt, {
       mono: true,
       sub: pick(typeJa(rt) === rt ? '' : typeJa(rt), ''),
@@ -1050,9 +1059,9 @@ export async function showTypes(app, addr) {
     locals.append(groupRow(pick('スタック上の変数（ローカル変数）', 'Stack variables (locals)')));
     if (!types.locals.length) locals.append(tapRow(pick('ローカル変数は見つかりませんでした', 'No local variables found'), { disabled: true }));
     for (const l of localsShown) {
-      const custom = app.notes.typeOf(addr, l.slot);
+      const custom = overrides.get(l);
       const name = 'var_' + Math.abs(l.offset).toString(16).toUpperCase();
-      explain(name, l.why);
+      if (!custom) explain(name, l.why);
       locals.append(tapRow((custom || l.type) + '  ' + name, {
         mono: true,
         sub: l.slot + '  ·  ' + pick(typeJa(custom || l.type), custom || l.type),
@@ -1062,11 +1071,11 @@ export async function showTypes(app, addr) {
     }
     body.append(locals);
 
-    if (!declared && marks.size === 1) body.append(el('div', 'hint', pick('推定した型すべて · ', 'Confidence for all inferred types · ') + confidenceMark(types.ret.conf)));
+    if (!declared && marks.size === 1) body.append(el('div', 'hint', pick('推定した型すべて · ', 'Confidence for all inferred types · ') + [...marks][0]));
     if (evidence.childElementCount > 1) body.append(evidence);
     body.append(noteBox(declared
-      ? pick('引数と戻り値は Objective-C の宣言に基づきます。選択して変更できます。', 'Argument and return types come from Objective-C declarations. Select a type to change it.')
-      : pick('命令から推定した型です。選択して変更できます。', 'Types are inferred from instructions. Select a type to change it.')));
+      ? pick('自分で決めた型を除き、引数と戻り値は Objective-C の宣言に基づきます。選択して変更できます。', 'Unless customized, argument and return types come from Objective-C declarations. Select a type to change it.')
+      : pick('自分で決めた型を除き、命令から推定した型です。選択して変更できます。', 'Unless customized, types are inferred from instructions. Select a type to change it.')));
   };
 
   const body = el('div');

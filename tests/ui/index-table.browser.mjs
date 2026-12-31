@@ -194,6 +194,41 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
     await closeView();
   });
 
+  await check(`${name}: REG-INDEX-DRAG: only the owner can move or end a drag`, async () => {
+    await go('/explorer/functions', row);
+    await openView();
+    try {
+      const result = await page.evaluate(() => {
+        const rows = document.querySelector('.ui-view-panel .ui-column-rows');
+        const moving = rows.querySelector('[data-column-id="star"]');
+        const grip = moving.querySelector('.ui-column-grip');
+        const originalCapture = grip.setPointerCapture;
+        const order = () => [...rows.children].map(item => item.dataset.columnId).join(',');
+        const send = (type, pointerId, options = {}) => grip.dispatchEvent(new PointerEvent(type, { pointerId, pointerType: 'mouse', button: 0, bubbles: true, ...options }));
+        grip.setPointerCapture = () => {};
+        try {
+          const before = order();
+          const top = { clientY: rows.firstElementChild.getBoundingClientRect().top + 1 };
+          send('pointerdown', 7);
+          const started = moving.classList.contains('is-moving');
+          send('pointermove', 8, top);
+          send('lostpointercapture', 8);
+          const ignoredOther = moving.classList.contains('is-moving') && order() === before;
+          send('pointermove', 7, top);
+          const moved = order() !== before;
+          send('lostpointercapture', 7);
+          const ended = !moving.classList.contains('is-moving');
+          send('pointermove', 7, top);
+          return { started, ignoredOther, moved, ended, restored: order() === before };
+        } finally {
+          send('pointercancel', 7);
+          grip.setPointerCapture = originalCapture;
+        }
+      });
+      assert.deepEqual(result, { started: true, ignoredOther: true, moved: true, ended: true, restored: true });
+    } finally { await page.locator('.ui-view-reset').click(); await closeView(); }
+  });
+
   await check(`${name}: REG-INDEX-VIEW: unreadable data is reported and left alone`, async () => {
     await page.evaluate(() => localStorage.setItem('hexviewer.index-view.v1', '{"version":9}'));
     await go('/explorer/functions', row);
@@ -201,6 +236,15 @@ for (const [name, width, height, touch] of [['iPad', 1180, 820, true], ['iPad up
     await page.locator('.ui-view-panel').getByRole('radio', { name: 'ゆったり' }).click();
     assert.match(await page.locator('.ui-view-status').innerText(), /変更していません/);
     assert.equal(await page.evaluate(() => localStorage.getItem('hexviewer.index-view.v1')), '{"version":9}');
+    const columns = page.locator('.ui-view-panel .ui-column-row');
+    const order = () => columns.evaluateAll(nodes => nodes.map(node => node.dataset.columnId));
+    const before = await order();
+    await columns.nth(1).locator('.ui-column-grip').press('ArrowUp');
+    assert.deepEqual(await order(), before, 'a rejected move must roll back');
+    await page.evaluate(() => localStorage.removeItem('hexviewer.index-view.v1'));
+    await columns.first().getByRole('switch').click();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('hexviewer.index-view.v1')).view.columns.functions.order), before);
+    await page.evaluate(() => localStorage.setItem('hexviewer.index-view.v1', '{"version":9}'));
     await page.locator('.ui-view-reset').click();
     assert.equal(await page.evaluate(() => localStorage.getItem('hexviewer.index-view.v1.unreadable')), '{"version":9}');
     await closeView();
