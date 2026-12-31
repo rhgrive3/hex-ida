@@ -644,16 +644,19 @@ test('REG-PDB-ARRAY: bounds that the records do not prove are left open', () => 
   assert.deepEqual(type(array(0x3, 10)), ['void[]', false]);
   assert.deepEqual(type(array(0x1000, 8)), ['unknown', false]);
   assert.deepEqual(type(array(0x1001, 12), array(0x1000, 12)).at(1), false);
-  assert.deepEqual(type(array(0x1001, 12), array(0x74, 8)), ['int[]', false]);
+  assert.deepEqual(type(array(0x1001, 12), array(0x74, 8)), ['int[][2]', false]);
   const fields = list(member('a', 0)), other = list(member('b', 0));
   const F = declared('F');
+  const unique = (record, name) => padded([...record.slice(0, 5), record[5] | 2, ...record.slice(6, 20), ...text('F'), ...text(name)]);
+  assert.deepEqual(type(array(0x1001, 8), unique(F, 'X'), fields, unique(struct('F', 1, 0x1002, 4), 'X')), ['struct F[2]', true]);
   assert.deepEqual(type(array(0x1001, 8), F, fields, struct('F', 1, 0x1002, 4)), ['struct F[2]', true]);
   // cl marks a class of floats (0x0800); a property nobody knows leaves the size.
   const marked = (high) => { const record = struct('F', 1, 0x1002, 4); record[5] = high; return record; };
   assert.deepEqual(type(array(0x1001, 8), F, fields, marked(0x08)), ['struct F[2]', true]);
   assert.deepEqual(type(array(0x1001, 8), F, fields, marked(0x40)), ['struct F[2]', false]);
   for (const [label, ...rest] of [
-    ['no definition', F, fields], ['of another name', F, fields, struct('G', 1, 0x1002, 4)], ['a class of that name', F, fields, declared('F', 0x1504)],
+    ['no definition', F, fields], ['of another name', F, fields, struct('G', 1, 0x1002, 4)], ['a class of that name', F, fields, [...u16(0x1504), ...struct('F', 1, 0x1002, 4).slice(2)]],
+    ['another unique name', unique(F, 'X'), fields, unique(struct('F', 1, 0x1002, 4), 'Y')], ['a modifier of an unknown kind', [...u16(0x1001), ...u32(0x1004), 0x10, 0, 0xf2, 0xf1], fields, struct('F', 1, 0x1002, 4), F],
     ['a definition with a wrong count', F, fields, struct('F', 2, 0x1002, 4)], ['two that differ', F, fields, struct('F', 1, 0x1002, 4), other, struct('F', 1, 0x1004, 8)],
     ['unnamed', declared('<unnamed-tag>'), fields, struct('<unnamed-tag>', 1, 0x1002, 4)],
   ]) assert.equal(type(array(0x1001, 8), ...rest)[1], false, label);
@@ -664,11 +667,43 @@ test('REG-PDB-ARRAY: bounds that the records do not prove are left open', () => 
   const bitsOf = [...u16(0x1205), ...u32(0x1001), 3, 0, 0xf2, 0xf1];
   assert.deepEqual(type(array(0x1001, 8), E), ['enum E[2]', false]);
   assert.deepEqual(type(array(0x1001, 8), E, list(enumerate('A', 0)), enumeration('E', 1, 0x1002)), ['enum E[2]', true]);
+  assert.deepEqual(type(array(0x1001, 8), E, list(enumerate('A', 0)), enumeration('E', 2, 0x1002)), ['enum E[2]', false]);
+  // An incomplete definition is no declaration that another one could answer.
+  assert.deepEqual(type(array(0x1001, 8), struct('F', 2, 0x1002, 4), fields, struct('F', 1, 0x1002, 4)), ['struct F[2]', false]);
   assert.deepEqual(type(bitsOf, E), ['enum E : 3', false]);
   assert.deepEqual(type(bitsOf, E, list(enumerate('A', 0)), enumeration('E', 1, 0x1002)), ['enum E : 3', true]);
+  // int tail[][3], and nullptr_t x[2][3], whose element has no known size.
+  assert.deepEqual(type(array(0x1001, 0), array(0x74, 12)), ['int[][3]', false]);
+  assert.deepEqual(type(array(0x1001, 48), array(0x103, 24)), ['unknown[2][]', false]);
+  // typedef int Row[4]; volatile Row x[2]; const Row y;
+  const modifier = (underlying, bits) => [...u16(0x1001), ...u32(underlying), ...u16(bits), 0xf2, 0xf1];
+  assert.deepEqual(type(array(0x1001, 32), modifier(0x1002, 2), array(0x74, 16)), ['volatile int[2][4]', true]);
+  assert.deepEqual(type(modifier(0x1001, 1), array(0x74, 16)), ['const int[4]', true]);
+  assert.equal(type(array(0x1001, 32), modifier(0x1002, 0x10), array(0x74, 16))[1], false);
+  // clang 18: `ext_vector_type(3)` floats v[3] are 48 bytes of 12-byte records.
+  assert.deepEqual(type(array(0x1001, 48), array(0x40, 12)), ['float[4][3]', false]);
+  assert.deepEqual(type(array(0x1001, 24), array(0x40, 12)), ['float[2][3]', true]);
+  assert.deepEqual(type(array(0x1001, 96), array(0x674, 24)), ['int *[4][3]', true]);
   // 200 nested arrays end at the depth limit.
   const deep = Array.from({ length: 200 }, (_, i) => array(0x1001 + i, 4));
   assert.equal(type(...deep, array(0x74, 4))[1], false);
+  assert.equal(describeTypeIndex(0x1000, parseTpiStream(stream(...deep, array(0x74, 4))).types).sizeBytes, 4);
+});
+
+test('REG-PDB-ARRAY: arrays and bit-fields cost no more type budget than before', () => {
+  // Each member took 2 steps as `int[][][]` and 1 as an unknown bit-field.
+  const array = (element, size) => [...u16(0x1503), ...u32(element), ...u32(0x23), ...u16(size), 0, 0xf1];
+  const spent = (count, budget, ...records) => {
+    const parsed = parseTpiStream(stream(...records, list(...Array.from({ length: count }, (_, i) => member('m', 0, 0x1000 + i)), member('last', 0)),
+      struct('S', count + 1, 0x1000 + records.length, 4096)));
+    const [layout] = new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed, maxTypeWork: budget } });
+    return layout.members.map((m) => m.type.name);
+  };
+  const arrays = [array(0x1003, 24), array(0x1003, 48), array(0x1003, 72), array(0x1004, 24), array(0x74, 12)];
+  assert.deepEqual(spent(3, 7, ...arrays), ['int[1][2][3]', 'int[2][2][3]', 'int[3][2][3]', 'int']);
+  const enumOf = [...u16(0x1507), ...u16(0), 0x80, 0, ...u32(0x74), ...u32(0), ...text('E'), 0xf2, 0xf1];
+  const bits = (type, at) => [...u16(0x1205), ...u32(type), 1, at, 0xf2, 0xf1];
+  assert.deepEqual(spent(3, 4 + 1, bits(0x74, 0), bits(0x74, 1), bits(0x1003, 2), enumOf), ['int : 1', 'int : 1', 'enum E : 1', 'int']);
 });
 
 test('REG-PDB-ENUM-64: enumerators above 2^53 are kept exactly', () => {
@@ -711,6 +746,17 @@ test('REG-PDB-CLASS-CHILDREN: interfaces and the older children of cvinfo.h are 
     assert.equal(parsed.complete, false, label);
     assert.deepEqual(parsed.types.get(0x1003).members.map((m) => m.name), ['a'], label);
   }
+  assert.equal(parseTpiStream(stream(pointerTo(0x74), list(member('a', 0), vtableAt(0x1000, 4).slice(0, 8)))).types.get(0x1001).complete, false);
+  // A broken interface is passed over, as before: `Next` stays readable.
+  const next = [list(member('a', 0)), struct('Next', 1, 0x1001, 4)];
+  for (const broken of [interfaceOf('I', 0, 0, 8).slice(0, 10), interfaceOf('I', 0, 0, 0xffff), interfaceOf('I', 0, 0, 8).slice(0, 21)]) {
+    const parsed = parseTpiStream(stream(broken, ...next));
+    assert.deepEqual([[...parsed.unmodelled], layouts(parsed).map((l) => l.name)], [[0x1519], ['Next']]);
+  }
+  // At the end of the stream there are no bytes behind the cut either.
+  const cutAtEnd = (leaf) => parseTpiStream(stream([...u16(leaf), 1, 0, 0, 0]));
+  for (const leaf of [0x1504, 0x1505, 0x1506]) assert.equal(cutAtEnd(leaf).complete, false);
+  assert.deepEqual([...cutAtEnd(0x1519).unmodelled], [0x1519]);
   // Nothing says how long a child of another kind is.
   assert.equal(read(2, [...u16(0x1530), 0, 0, ...u32(0)]).complete, false);
 });

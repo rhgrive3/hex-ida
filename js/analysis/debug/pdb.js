@@ -549,6 +549,51 @@ export function parseSymbolRecords(bytes, budget = DEBUG_DEFAULT_BUDGET) {
   );
 }
 
+/**
+ * LF_STRUCTURE, LF_CLASS, LF_UNION and LF_INTERFACE; null when it is cut short.
+ * A broken LF_INTERFACE is skipped like a record of an unknown kind, as before
+ * REG-PDB-CLASS-CHILDREN, so the types behind it stay readable.
+ */
+function parseAggregate(view, bytes, leaf, body, end) {
+  if (body + (leaf === LF_UNION ? 10 : 18) > end) return null;
+  const count = view.getUint16(body, true);
+  const properties = view.getUint16(body + 2, true);
+  // LF_UNION carries MemberCount/Properties/FieldList/Size/Name just like
+  // LF_STRUCTURE/LF_CLASS (only Size sits at a different offset): dropping
+  // its FieldList index severed every union from its member layout (#6045).
+  const fieldList = view.getUint32(body + 4, true);
+  const sizeOffset = leaf === LF_UNION ? body + 8 : body + 16;
+  const numeric = readNumeric(view, bytes, sizeOffset, end);
+  if (!numeric || !Number.isSafeInteger(numeric.value) || numeric.value < 0) return null;
+  const { value: sizeBytes, next } = numeric;
+  // Type names are NUL-terminated: a record that ends without one is
+  // truncated, not a complete type with a shorter name (#5265).
+  const nameEntry = cstringWithNext(bytes, next, end);
+  if (!nameEntry) return null;
+  let uniqueName = null;
+  if ((properties & CLASS_OPTION_HAS_UNIQUE_NAME) !== 0) {
+    const uniqueNameEntry = cstringWithNext(bytes, nameEntry.next, end);
+    if (!uniqueNameEntry) return null;
+    uniqueName = uniqueNameEntry.value;
+  }
+  const knownProperties = (properties & ~(CLASS_OPTIONS_KNOWN_MASK | CLASS_OPTIONS_HFA)) === 0;
+  const keyword = leaf === LF_UNION ? 'union' : leaf === LF_CLASS ? 'class'
+    : leaf === LF_INTERFACE ? '__interface' : 'struct';
+  return {
+    leaf, kind: 'aggregate', keyword,
+    // Bit 7 of the property field marks a forward reference: it names the
+    // type but carries no layout, so it is not a complete fact.
+    forwardReference: (properties & CLASS_OPTION_FORWARD_REFERENCE) !== 0,
+    knownProperties,
+    properties,
+    memberCount: count,
+    fieldList,
+    sizeBytes,
+    name: nameEntry.value,
+    uniqueName,
+  };
+}
+
 /** Walks the TPI stream's leaf records. */
 function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   const types = new Map();
@@ -598,50 +643,19 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     // known-leaf record must fail closed instead of reading the next record's
     // bytes as its fields, or faulting past the stream end.
     const bodyEnd = {
-      [LF_STRUCTURE]: body + 18, [LF_CLASS]: body + 18, [LF_INTERFACE]: body + 18, [LF_UNION]: body + 10,
+      [LF_STRUCTURE]: body + 18, [LF_CLASS]: body + 18, [LF_UNION]: body + 10,
       [LF_POINTER]: body + 8, [LF_MODIFIER]: body + 6, [LF_PROCEDURE]: body + 12,
       [LF_ARRAY]: body + 8, [LF_ENUM]: body + 12,
     }[leaf] ?? end;
     if (bodyEnd > end) break;
 
-    if (leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION || leaf === LF_INTERFACE) {
-      const count = view.getUint16(body, true);
-      const properties = view.getUint16(body + 2, true);
-      // LF_UNION carries MemberCount/Properties/FieldList/Size/Name just like
-      // LF_STRUCTURE/LF_CLASS (only Size sits at a different offset): dropping
-      // its FieldList index severed every union from its member layout (#6045).
-      const fieldList = view.getUint32(body + 4, true);
-      const sizeOffset = leaf === LF_UNION ? body + 8 : body + 16;
-      const numeric = readNumeric(view, bytes, sizeOffset, end);
-      if (!numeric || !Number.isSafeInteger(numeric.value) || numeric.value < 0) break;
-      const { value: sizeBytes, next } = numeric;
-      // Type names are NUL-terminated: a record that ends without one is
-      // truncated, not a complete type with a shorter name (#5265).
-      const nameEntry = cstringWithNext(bytes, next, end);
-      if (!nameEntry) break;
-      let uniqueName = null;
-      if ((properties & CLASS_OPTION_HAS_UNIQUE_NAME) !== 0) {
-        const uniqueNameEntry = cstringWithNext(bytes, nameEntry.next, end);
-        if (!uniqueNameEntry) break;
-        uniqueName = uniqueNameEntry.value;
-      }
-      const knownProperties = (properties & ~(CLASS_OPTIONS_KNOWN_MASK | CLASS_OPTIONS_HFA)) === 0;
-      if (!knownProperties) unmodelled.add(leaf);
-      const keyword = leaf === LF_UNION ? 'union' : leaf === LF_CLASS ? 'class'
-        : leaf === LF_INTERFACE ? '__interface' : 'struct';
-      types.set(index, {
-        leaf, kind: 'aggregate', keyword,
-        // Bit 7 of the property field marks a forward reference: it names the
-        // type but carries no layout, so it is not a complete fact.
-        forwardReference: (properties & CLASS_OPTION_FORWARD_REFERENCE) !== 0,
-        knownProperties,
-        properties,
-        memberCount: count,
-        fieldList,
-        sizeBytes,
-        name: nameEntry.value,
-        uniqueName,
-      });
+    const aggregate = leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION || leaf === LF_INTERFACE
+      ? parseAggregate(view, bytes, leaf, body, end) : null;
+    if (aggregate) {
+      if (!aggregate.knownProperties) unmodelled.add(leaf);
+      types.set(index, aggregate);
+    } else if (leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION) {
+      break;
     } else if (leaf === LF_POINTER) {
       types.set(index, { leaf, kind: 'pointer', referent: view.getUint32(body, true), attributes: view.getUint32(body + 4, true) });
     } else if (leaf === LF_MODIFIER) {
@@ -816,7 +830,8 @@ export function parseTpiStream(bytes, budget = DEBUG_DEFAULT_BUDGET) {
  * 2^64 - 1, so its sign follows from the underlying type of the LF_ENUM.
  */
 function bigNumeric(value) {
-  return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? { value: Number(value) } : { value: null, exact: value };
+  return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT
+    ? { value: Number(value) } : { value: null, exact: value };
 }
 
 /**
@@ -922,7 +937,7 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       if (offset + 4 > end) { complete = false; break; }
       const attributes = view.getUint16(offset + 2, true);
       const numeric = readNumeric(view, bytes, offset + 4, end);
-      const value = numeric?.exact ?? numeric?.value;
+      const value = numeric && ('exact' in numeric ? numeric.exact : numeric.value);
       if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) { complete = false; break; }
       nameEntry = cstringWithNext(bytes, numeric.next, end);
       if (!nameEntry) { complete = false; break; }
@@ -1351,6 +1366,10 @@ function renderTypeIndex(index, types, depth, context) {
           complete: !isMalformed && !unsupportedMode && target.complete,
         });
     }
+    // Only the type of a member or a variable has an extent of its own. #4210: an
+    // array inside a signature stays `int[]`.
+    const array = depth === 0 ? arrayBehind(types, index, context) : null;
+    if (array) return finish(renderArray(array, types, context));
     if (record.kind === 'modifier') {
       const target = renderTypeIndex(record.underlying, types, depth + 1, context);
       if (context.exhaustedReason != null) return finish(unknownTypeDescriptor());
@@ -1429,10 +1448,8 @@ function renderTypeIndex(index, types, depth, context) {
           complete: returns.complete && argumentsComplete && canonicalProcedureAttributes,
         });
     }
-    // Only the type of a member or a variable has a storage unit and an extent of
-    // its own. #4210: an array inside a signature stays `int[]`.
+    // Only a member has a storage unit of its own.
     if (record.kind === 'bit-field' && depth === 0) return finish(renderBitField(record, types, context));
-    if (record.kind === 'array' && depth === 0) return finish(renderArray(record, types, context));
     if (record.kind === 'array') {
       const element = renderTypeIndex(record.elementType, types, depth + 1, context);
       if (context.exhaustedReason != null) return finish(unknownTypeDescriptor());
@@ -1474,8 +1491,12 @@ function renderTypeIndex(index, types, depth, context) {
  * its storage unit. A field that leaves the unit is refused.
  */
 function renderBitField({ underlying, bitSize, bitOffset }, types, context) {
+  // A plain unit costs no more than the unknown it replaces: 2100 bit-fields took
+  // the names of a structure behind them.
+  const { work } = context;
   const unit = renderTypeIndex(underlying, types, 1, context);
   if (context.exhaustedReason != null) return unknownTypeDescriptor();
+  if (underlying < 0x1000 || (types.get(underlying)?.kind === 'enum' && types.get(underlying).underlying < 0x1000)) context.work = work;
   if ((unit.class !== 'integer' && unit.class !== 'boolean') || !(bitSize > 0) || !(bitOffset + bitSize <= unit.widthBits)) {
     return unknownTypeDescriptor();
   }
@@ -1486,33 +1507,61 @@ function renderBitField({ underlying, bitSize, bitOffset }, types, context) {
   };
 }
 
+/** The array a type is, with the qualifiers of its LF_MODIFIER records, or null. */
+function arrayBehind(types, typeIndex, context) {
+  let record = types.get(typeIndex);
+  let prefix = '';
+  for (let depth = 0; record?.kind === 'modifier'; depth += 1) {
+    const { modifiers } = record;
+    if (depth >= context.maxDepth || !Number.isSafeInteger(modifiers) || (modifiers & ~MODIFIER_KNOWN_MASK) !== 0) return null;
+    prefix += `${modifiers & MODIFIER_CONST ? 'const ' : ''}${modifiers & MODIFIER_VOLATILE ? 'volatile ' : ''}${modifiers & MODIFIER_UNALIGNED ? 'unaligned ' : ''}`;
+    record = types.get(record.underlying);
+  }
+  return record?.kind === 'array' ? { record, prefix } : null;
+}
+
 /**
  * REG-PDB-ARRAY: LF_ARRAY has the size of the whole array, so `int x[10]` is 40
  * bytes of a 4-byte type. `Fwd x[4]` names the declaration of Fwd, whose size is
- * 0; the definition has it. An array of 0 bytes, such as `int tail[]`, or one
- * that is no multiple of its element keeps `[]` and is not exact.
+ * 0; the definition has it. A bound that does not follow stays `[]`, as in
+ * `int tail[][3]`, and the type is not exact.
+ *
+ * `typedef int Row[4]; const Row x[5];` has a modifier between its arrays. The
+ * outer bound is still the first one: `const int[5][4]`.
  */
-function renderArray(record, types, context) {
-  const dims = [];
+function renderArray({ record, prefix }, types, context) {
+  const open = { name: 'unknown', sizeBytes: record.sizeBytes, class: 'array', dims: [], complete: false };
   const count = (size, unit) => (size > 0 && unit > 0 && size % unit === 0 ? size / unit : null);
+  const dims = [];
+  let qualifiers = prefix;
+  let outer = null;
   let last = record;
-  for (let inner; (inner = types.get(last.elementType))?.kind === 'array'; last = inner) {
+  // Free of charge: the walk is as short as a type may be deep, and its cost took
+  // 277 names from a structure of 1300 members like `int m[N][2][3]`.
+  for (let inner; (inner = arrayBehind(types, last.elementType, context)); last = inner.record) {
     if (dims.length >= context.maxDepth) {
       context.addReason(TYPE_RENDER_DEPTH_REASON);
-      return unknownTypeDescriptor();
+      return open;
     }
-    if (!context.admitWork()) return unknownTypeDescriptor();
-    dims.push(count(last.sizeBytes, inner.sizeBytes));
+    dims.push(count(last.sizeBytes, inner.record.sizeBytes));
+    qualifiers += inner.prefix;
+    outer = last;
   }
   const element = renderTypeIndex(last.elementType, types, 1, context);
   if (context.exhaustedReason != null) return unknownTypeDescriptor();
   const definition = element.complete ? null : definitionOf(types, last.elementType, context);
   dims.push(count(last.sizeBytes, element.widthBits ? element.widthBits / 8 : definition?.sizeBytes ?? element.sizeBytes));
   const known = dims.every((dim) => dim != null);
-  const name = context.admitName([element.name, known ? dims.map((dim) => `[${dim}]`).join('') : '[]']);
+  // clang writes a vector as an array: three of 3 floats have 48 bytes, since each
+  // is padded to 16, which is also `float[4][3]`. The bounds are not proven then.
+  let padded = 1;
+  while (padded < last.sizeBytes) padded *= 2;
+  const vector = outer != null && padded !== last.sizeBytes && outer.sizeBytes % padded === 0
+    && ['integer', 'float', 'boolean'].includes(element.class);
+  const name = context.admitName([qualifiers, element.name, dims.map((dim) => `[${dim ?? ''}]`).join('')]);
   return name == null ? unknownTypeDescriptor() : {
-    name, sizeBytes: record.sizeBytes, class: 'array', dims: known ? dims : [], elementType: element.name,
-    complete: known && (element.complete || wholeDefinition(types, definition)),
+    name, sizeBytes: record.sizeBytes, class: 'array', dims: known ? dims : [], elementType: `${qualifiers}${element.name}`,
+    complete: known && !vector && (element.complete || wholeDefinition(types, definition)),
   };
 }
 
@@ -1521,8 +1570,8 @@ const definitionsByTypes = new WeakMap();
 
 /** What a declaration and its definition share. An unnamed type has nothing. */
 function definitionKey({ kind, keyword, uniqueName, name }) {
-  if (uniqueName) return `u${uniqueName}`;
-  return name && !/<unnamed|<anonymous|__unnamed/.test(name) ? `${kind} ${keyword} ${name}` : null;
+  if (uniqueName) return `${kind} ${uniqueName}`;
+  return name && !/<unnamed|<anonymous|__unnamed/.test(name) ? `${kind} ${keyword ?? ''}\0${name}` : null;
 }
 
 /**
@@ -1547,8 +1596,7 @@ function definitionOf(types, typeIndex, context) {
     }
     definitionsByTypes.set(types, definitions);
   }
-  const found = definitions.get(definitionKey(record));
-  return found?.kind === record.kind ? found : null;
+  return definitions.get(definitionKey(record)) ?? null;
 }
 
 function wholeDefinition(types, definition) {
