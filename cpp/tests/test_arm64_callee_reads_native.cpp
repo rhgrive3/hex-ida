@@ -1545,6 +1545,122 @@ void test_transitive_noreturn_bl_stops_fallthrough() {
   CHECK(!reads[1].stack);
 }
 
+
+static void test_wave13_chkstk_sret_noreturn_and_neg_off() {
+  auto enc_bl = [](uint64_t pc, uint64_t target) -> uint32_t {
+    const int64_t diff = static_cast<int64_t>(target - pc) / 4;
+    return 0x94000000u | (static_cast<uint32_t>(diff) & 0x03FFFFFFu);
+  };
+
+  // 1. ___chkstk_darwin BLR preserves X0..X8, X19..X30, V0..V31, SP and proves GP contract.
+  {
+    const uint64_t kCallee = 0x100005000ULL;
+    const uint32_t body[] = {
+        0xD10083FFu, // sub sp, sp, #32
+        0xA9017BFDu, // stp x29, x30, [sp, #16]
+        0x910043FDu, // add x29, sp, #16
+        0xD2800409u, // mov x9, #32
+        0xD2800010u, // mov x16, #0 (GOT pointer stand-in)
+        0xD63F0200u, // blr x16 (___chkstk_darwin)
+        0x8B010000u, // add x0, x0, x1
+        0xA9417BFDu, // ldp x29, x30, [sp, #16]
+        0x910083FFu, // add sp, sp, #32
+        0xD65F03C0u, // ret
+    };
+    const Arm64CodeRegion regions[] = {{kCallee, body, 10u}};
+    const uint64_t query[1] = {kCallee};
+    Arm64CalleeReads reads[1]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    auto& uctx = hex::decompiler::get_user_decompile_context();
+    uctx.reset();
+    const uint64_t chkstk_pcs[1] = {kCallee + 20u};
+    uctx.chkstk_blr_pcs = chkstk_pcs;
+    uctx.chkstk_blr_count = 1u;
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, query, 1u, reads,
+                                     nullptr, 0u, nullptr, nullptr, 0u) == HEX_OK);
+    uctx.reset();
+    CHECK(reads[0].proven_gp_contract);
+    CHECK(reads[0].proven_gp_argc == 2u);
+    CHECK(reads[0].proven_gp_returns_x0);
+    CHECK(!reads[0].stack);
+  }
+
+  // 2. Non-leaf X8 sret with mov x19, x8 + known call + noreturn assert + store to [x19],
+  //    plus proven_noreturn flag on a noreturn helper.
+  {
+    const uint64_t kCallee = 0x100006000ULL;
+    const uint64_t kMalloc = 0x100007000ULL;
+    const uint64_t kAbort  = 0x100007100ULL;
+    const uint64_t kNrWrap = 0x100006400ULL;
+    const uint32_t callee[] = {
+        0xA9BE7BFDu,               // stp x29, x30, [sp, #-32]!
+        0xF9000BF3u,               // str x19, [sp, #16]
+        0xAA0803F3u,               // mov x19, x8
+        0xB40000C0u,               // cbz x0, +24 (kCallee + 36 -> mov x0, x19; bl abort)
+        enc_bl(kCallee + 16u, kMalloc),
+        0xF9000260u,               // str x0, [x19]
+        0xF9400BF3u,               // ldr x19, [sp, #16]
+        0xA8C27BFDu,               // ldp x29, x30, [sp], #32
+        0xD65F03C0u,               // ret
+        0xAA1303E0u,               // mov x0, x19 (passing x8 alias to noreturn is allowed)
+        enc_bl(kCallee + 40u, kAbort),
+    };
+    const uint32_t nr_wrap[] = {
+        enc_bl(kNrWrap, kAbort),
+        0xD4200020u,               // brk #1
+    };
+    const Arm64CodeRegion regions[] = {
+        {kCallee, callee, 11u},
+        {kNrWrap, nr_wrap, 2u},
+    };
+    const Arm64KnownCallee known[] = {
+        {kMalloc, 1ULL, 1ULL, false},
+        {kAbort,  1ULL, 0ULL, true},
+    };
+    const uint64_t query[2] = {kCallee, kNrWrap};
+    Arm64CalleeReads reads[2]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    CHECK(analyze_arm64_callee_reads(arena, regions, 2u, query, 2u, reads,
+                                     nullptr, 0u, nullptr, known, 2u) == HEX_OK);
+    CHECK(reads[0].proven_sret_x8);
+    CHECK(!reads[0].proven_gp_contract);
+    CHECK(reads[0].proven_gp_argc == 1u);
+    CHECK(reads[1].proven_gp_contract);
+    CHECK(reads[1].proven_noreturn);
+    CHECK(reads[1].proven_gp_argc == 1u);
+  }
+
+  // 3. Negative-offset upper-bound join keeps stack==false without treating
+  //    inexact stack-pointer offset as a valid callee-save spill slot.
+  {
+    const uint64_t kCallee = 0x100008000ULL;
+    const uint32_t body[] = {
+        0xD10103FFu, // sub sp, sp, #64
+        0x910043E9u, // add x9, sp, #16   (off[9] = -48)
+        0xB4000040u, // cbz x0, +8
+        0x910083E9u, // add x9, sp, #32   (off[9] = -32)
+        0xF9400120u, // ldr x0, [x9]      (joined off[9] = -32, inexact; still < 0!)
+        0x910103FFu, // add sp, sp, #64
+        0xD65F03C0u, // ret
+    };
+    const Arm64CodeRegion regions[] = {{kCallee, body, 7u}};
+    const uint64_t query[1] = {kCallee};
+    Arm64CalleeReads reads[1]{};
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    arena.init_fixed(buf.data(), buf.size());
+    CHECK(analyze_arm64_callee_reads(arena, regions, 1u, query, 1u, reads, nullptr, 0u, nullptr) == HEX_OK);
+    CHECK(reads[0].proven_gp_contract);
+    CHECK(reads[0].proven_gp_argc == 1u);
+    CHECK(reads[0].proven_gp_returns_x0);
+    CHECK(!reads[0].stack);
+  }
+}
+
 int main() {
   test_register_reads();
   test_stack_reads();
@@ -1568,6 +1684,7 @@ int main() {
   test_post_index_writeback_and_named_noreturn();
   test_pac_hint_effects_and_bcond_tail_contract();
   test_transitive_noreturn_bl_stops_fallthrough();
+  test_wave13_chkstk_sret_noreturn_and_neg_off();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

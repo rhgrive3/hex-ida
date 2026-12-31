@@ -1,4 +1,5 @@
 #include "decompiler/ir/arm64_callee_reads.hpp"
+#include "decompiler/user_context.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -60,6 +61,8 @@ struct State {
   uint8_t x0_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_state = 1u;  // bitmask: 1=passthrough, 2=defined, 4=unknown/poisoned
   uint8_t v0_bits = 0u;   // bitmask: 1=32-bit, 2=64-bit, 4=128-bit
+  uint32_t x8_regs = 0u;  // MAY-hold incoming X8 (sret) pointer
+  uint32_t off_inexact = 0u;  // bit r: off[r] is a negative upper bound, not exact
   bool flags_defined = false;
 };
 
@@ -345,7 +348,38 @@ struct BodyWalk {
       changed = true;
     };
     join(t.in.sp, s.sp);
-    for (uint32_t r = 0u; r < 31u; ++r) join(t.in.off[r], s.off[r]);
+    for (uint32_t r = 0u; r < 31u; ++r) {
+      const int32_t a = t.in.off[r], b = s.off[r];
+      const uint32_t bit = 1u << r;
+      if (a == b) {
+        if ((s.off_inexact & bit) != 0u && (t.in.off_inexact & bit) == 0u) {
+          t.in.off_inexact |= bit;
+          changed = true;
+        }
+        continue;
+      }
+      if (a == kUnknownStack) continue;
+      // For non-FP GP regs, joining a local-frame pointer (< 0) with kNotStack
+      // or another local-frame pointer (< 0) soundly preserves the max negative
+      // upper bound (cannot reach entry stack >= 0) while marking it inexact
+      // so spill_or_reload never treats it as an exact save slot.
+      if (r != 29u && b != kUnknownStack) {
+        const bool a_neg = (a != kNotStack && a < 0);
+        const bool b_neg = (b != kNotStack && b < 0);
+        if ((a == kNotStack && b_neg) || (a_neg && b == kNotStack) || (a_neg && b_neg)) {
+          const int32_t merged = (a == kNotStack) ? b : (b == kNotStack) ? a : (a > b ? a : b);
+          if (merged != t.in.off[r] || (t.in.off_inexact & bit) == 0u) {
+            t.in.off[r] = merged;
+            t.in.off_inexact |= bit;
+            changed = true;
+          }
+          continue;
+        }
+      }
+      t.in.off[r] = kUnknownStack;
+      t.in.off_inexact |= bit;
+      changed = true;
+    }
     const uint8_t x0_joined = static_cast<uint8_t>(t.in.x0_state | s.x0_state);
     if (x0_joined != t.in.x0_state) {
       t.in.x0_state = x0_joined;
@@ -359,6 +393,11 @@ struct BodyWalk {
     const uint8_t v0b_joined = static_cast<uint8_t>(t.in.v0_bits | s.v0_bits);
     if (v0b_joined != t.in.v0_bits) {
       t.in.v0_bits = v0b_joined;
+      changed = true;
+    }
+    const uint32_t x8_joined = t.in.x8_regs | s.x8_regs;
+    if (x8_joined != t.in.x8_regs) {
+      t.in.x8_regs = x8_joined;
       changed = true;
     }
     const bool fd = t.in.flags_defined && s.flags_defined;
@@ -456,7 +495,7 @@ struct BodyWalk {
     s.flags_defined = false;
     for (uint32_t r = 0u; r < 31u; ++r) {
       const uint64_t b = 1ULL << r;
-      if ((k.written & b) != 0u) s.off[r] = kNotStack;
+      if (r < 19u || (k.written & b) != 0u) s.off[r] = kNotStack;
     }
   }
 
@@ -576,7 +615,8 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       }
       if (!fp && regs[k] == 31u) continue;
       // AAPCS64 preserves only D8-D15, so an 8-byte slot is complete.
-      const int32_t at = bytes == 8u
+      const bool rn_exact = (rn == 31u) || ((s.off_inexact & (1u << rn)) == 0u);
+      const int32_t at = (bytes == 8u && rn_exact)
           ? shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + 8 * static_cast<int64_t>(k)) : kNotStack;
       const uint64_t bit = bw.spill_or_reload(s, reg, at, load);
       if (load) restored |= bit ? 0u : 1ULL << reg;
@@ -610,12 +650,14 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
     if (s.off[r] == kUnknownStack || s.off[r] >= 0 || (r == 29u && !frame_record)) bw.stack_unbounded();
   };
   auto base_of = [&](uint32_t r) { return r == 31u ? s.sp : s.off[r]; };
-  auto set_reg = [&](uint32_t r, int32_t v, bool sp_form) {
+  auto set_reg = [&](uint32_t r, int32_t v, bool sp_form, bool inexact = false) {
     if (r == 31u) {
       if (sp_form) s.sp = v;
       return;
     }
     s.off[r] = v;
+    if (inexact && v != kNotStack) s.off_inexact |= (1u << r);
+    else s.off_inexact &= ~(1u << r);
     // A new address at or above the entry SP can be used by anything.
     if (v == kUnknownStack || (v != kNotStack && v >= 0)) {
       if (r != 29u) bw.stack_unbounded();
@@ -634,7 +676,8 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       const bool sets_flags = ((w >> 29u) & 1u) != 0u;
       int32_t v = shifted(base_of(rn), sub ? -imm : imm);
       if (!is64 && v != kNotStack) v = kUnknownStack;
-      set_reg(rd, v, !sets_flags);
+      const bool src_inex = (rn != 31u) && ((s.off_inexact & (1u << rn)) != 0u);
+      set_reg(rd, v, !sets_flags, src_inex);
       break;
     }
     case DEC_LOGIC_REG: {
@@ -643,7 +686,8 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       const bool mov = (w & 0xFFE0FFE0u) == 0xAA0003E0u;
       const int32_t m = rm == 31u ? kNotStack : s.off[rm];
       const int32_t n = rn == 31u ? kNotStack : s.off[rn];
-      set_reg(rd, mov ? m : (m != kNotStack || n != kNotStack) ? kUnknownStack : kNotStack, false);
+      const bool mov_inex = mov && rm != 31u && ((s.off_inexact & (1u << rm)) != 0u);
+      set_reg(rd, mov ? m : (m != kNotStack || n != kNotStack) ? kUnknownStack : kNotStack, false, mov_inex);
       break;
     }
     case DEC_LOGIC_IMM: {
@@ -959,6 +1003,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   init.x0_state = 1u;
   init.v0_state = 1u;
   init.v0_bits = 0u;
+  init.x8_regs = (1u << 8u);
   for (auto& o : init.off) o = kNotStack;
   bw.leaders[0].in = init;
   bw.leaders[0].reached = true;
@@ -987,11 +1032,15 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       if (is_return(d)) {
+        if ((s.x8_regs & 1u) != 0u) bw.x8_bad_use = true;
         bw.reads |= arm64_reg_effects(w, d).reads & ~s.written;
         bw.leave(s);
         break;
       }
       if (is_indirect_jump(d)) {
+        if (((kPassed | arm64_reg_effects(w, d).reads) & static_cast<uint64_t>(s.x8_regs)) != 0u) {
+          bw.x8_bad_use = true;
+        }
         // An import stub or an unresolved table: unknown code that follows
         // AAPCS64 can use every argument register and the stack.
         // `br x9` also reads X9 itself.
@@ -1000,8 +1049,22 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.leave(s);
         break;
       }
+      if (is_indirect_call(d) && hex::decompiler::get_user_decompile_context().is_chkstk_blr(pc)) {
+        // ___chkstk_darwin probes stack depth in X9 and preserves X0..X8, X19..X30, V0..V31, SP.
+        const uint64_t chk_reads = gp(9u) | arm64_reg_effects(w, d).reads;
+        if ((chk_reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
+        bw.reads |= chk_reads & ~s.written;
+        s.flags_defined = false;
+        s.off[10] = s.off[11] = s.off[16] = s.off[17] = kNotStack;
+        s.x8_regs &= ~((1u << 10u) | (1u << 11u) | (1u << 16u) | (1u << 17u));
+        continue;
+      }
       if (is_indirect_call(d) || d.kind == DEC_SVC) {
         bw.has_calls = true;
+        if (((kPassed | arm64_reg_effects(w, d).reads) & static_cast<uint64_t>(s.x8_regs)) != 0u) {
+          bw.x8_bad_use = true;
+        }
+        s.x8_regs &= ~0x4007FFFFu;
         // Do not assume that the callee clobbers X0-X17. Darwin TLV
         // accessors and __chkstk_darwin preserve the argument registers, and
         // the caller goes on reading its own arguments from them.
@@ -1010,8 +1073,11 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         continue;
       }
       if (d.kind == DEC_BL) {
+        bw.has_calls = true;
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
+          if (!k->noreturn && (k->reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
           bw.apply_known_callee(s, *k);
+          s.x8_regs &= ~0x4007FFFFu;
           if (k->noreturn) {
             bw.leaders[l].returns = true;
             break;
@@ -1021,7 +1087,16 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         const uint32_t n = node_for(c, d.target_addr);
         if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
         c.edges[c.edge_count++] = Edge{n, self};
+        const uint64_t x8_overlap = c.nodes[n].reads & static_cast<uint64_t>(s.x8_regs);
+        if (x8_overlap != 0u && c.nodes[n].sp_exit != kNoExit) {
+          if (x8_overlap == gp(8u) && c.nodes[n].x8_stored_to && !c.nodes[n].x8_bad_use) {
+            bw.x8_stored_to = true;
+          } else {
+            bw.x8_bad_use = true;
+          }
+        }
         bw.apply_callee(s, c.nodes[n]);
+        s.x8_regs &= ~static_cast<uint32_t>((0x4007FFFFULL | c.nodes[n].clobbers | c.nodes[n].written) & 0x7FFFFFFFULL);
         if (c.nodes[n].sp_exit == kNoExit) {
           bw.leaders[l].returns = true;
           break;
@@ -1031,7 +1106,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
         if (const Arm64KnownCallee* k = find_known(c, d.target_addr)) {
           bw.has_calls = true;
+          if ((k->reads & static_cast<uint64_t>(s.x8_regs)) != 0u) bw.x8_bad_use = true;
           bw.apply_known_callee(s, *k);
+          s.x8_regs &= ~0x4007FFFFu;
           if (k->noreturn) {
             bw.leaders[l].returns = true;
           } else {
@@ -1047,17 +1124,28 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         bw.uses_incoming_flags = true;
       }
       const Arm64RegEffects eff = arm64_reg_effects(w, d);
-      if ((eff.reads & gp(8u)) != 0u && (s.written & gp(8u)) == 0u) {
+      const uint32_t rd_x8 = w & 31u;
+      const uint32_t rm_x8 = (w >> 16u) & 31u;
+      const bool mov64_x8 =
+          d.kind == DEC_LOGIC_REG && (w & 0xFFE0FFE0u) == 0xAA0003E0u &&
+          rm_x8 < 31u && ((s.x8_regs >> rm_x8) & 1u) != 0u;
+      if ((eff.reads & static_cast<uint64_t>(s.x8_regs)) != 0u) {
         const bool is_gp_store = ((w >> 26u) & 1u) == 0u;
+        const uint32_t rt2_x8 = (w >> 10u) & 31u;
         const bool pure_x8_store_base =
             (d.kind == DEC_MEM_STORE || d.kind == DEC_STP) &&
-            d.rn == 8u && d.addr_mode != ADDR_REG_OFFSET &&
-            (eff.writes & gp(8u)) == 0u &&
-            (!is_gp_store || (d.rd != 8u && (d.kind != DEC_STP || d.rm != 8u)));
+            d.rn < 31u && ((s.x8_regs >> d.rn) & 1u) != 0u &&
+            d.addr_mode != ADDR_REG_OFFSET &&
+            (eff.writes & gp(d.rn)) == 0u &&
+            (!is_gp_store ||
+             ((rd_x8 >= 31u || ((s.x8_regs >> rd_x8) & 1u) == 0u) &&
+              (d.kind != DEC_STP || rt2_x8 >= 31u || ((s.x8_regs >> rt2_x8) & 1u) == 0u)));
         if (pure_x8_store_base) bw.x8_stored_to = true;
-        else bw.x8_bad_use = true;
+        else if (!mov64_x8) bw.x8_bad_use = true;
       }
       step(bw, s, w, d);
+      s.x8_regs &= ~static_cast<uint32_t>(eff.may_write & 0x7FFFFFFFULL);
+      if (mov64_x8 && rd_x8 < 31u) s.x8_regs |= (1u << rd_x8);
       if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) s.flags_defined = true;
       if ((eff.writes & 1ULL) != 0u) s.x0_state = 2u;
       else if ((eff.may_write & 1ULL) != 0u) s.x0_state = 4u;
@@ -1558,6 +1646,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       uint8_t vec_argc = 0u;
       for (uint32_t m = vec_mask; m != 0u; m >>= 1u) ++vec_argc;
       out[i].proven_gp_contract = true;
+      out[i].proven_noreturn = (f.sp_exit == kNoExit && f.x0_ret == 0u);
       out[i].proven_gp_argc = argc;
       out[i].proven_gp_returns_x0 = (f.x0_ret == 2u) || (f.x0_ret == 3u && !x0_poisoned);
       out[i].proven_vec_argc = vec_argc;
@@ -1568,9 +1657,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         const uint8_t code = static_cast<uint8_t>((f.vec_arg_widths >> (k * 2u)) & 3u);
         out[i].proven_vec_arg_bits[k] = (code == 1u) ? 32u : (code == 2u) ? 64u : 128u;
       }
-    } else if (!out[i].stack && !f.has_calls && !f.uses_incoming_flags &&
+    } else if (!out[i].stack && !f.uses_incoming_flags &&
                f.clobbers == 0u && f.sp_exit == 0 && !out[i].never_reads_gp(8u) &&
-               f.x8_stored_to && !f.x8_bad_use && f.x0_ret == 1u &&
+               f.x8_stored_to && !f.x8_bad_use && !x0_poisoned && !v0_poisoned &&
                contiguous_gp && contiguous_vec) {
       uint8_t argc = 0u;
       for (uint32_t m = gp_mask; m != 0u; m >>= 1u) ++argc;

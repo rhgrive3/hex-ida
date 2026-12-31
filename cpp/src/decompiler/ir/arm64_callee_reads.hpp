@@ -36,7 +36,8 @@ struct Arm64CalleeReads {
   // regs and SP preserved, and consistent return definition across all
   // reachable conforming RETs.
   bool proven_gp_contract = false;
-  bool proven_sret_x8 = false;       // Display-only pure leaf X8 indirect-result contract.
+  bool proven_sret_x8 = false;
+  bool proven_noreturn = false;       // Display-only pure leaf X8 indirect-result contract.
   uint8_t proven_gp_argc = 0u;
   bool proven_gp_returns_x0 = false;
   uint8_t proven_vec_argc = 0u;

@@ -753,6 +753,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       auto clear_pgc = [](hex::decompiler::ir::Arm64CalleeReads& r) {
         r.proven_gp_contract = false;
         r.proven_sret_x8 = false;
+        r.proven_noreturn = false;
         r.proven_gp_argc = 0u;
         r.proven_gp_returns_x0 = false;
         r.proven_vec_argc = 0u;
@@ -774,15 +775,31 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       };
 
       constexpr uint32_t kMaxPerTargetRetries = 16u;
+      uint32_t sret_pgc_count = 0u;
       uint32_t vec_pgc_count = 0u;
       uint32_t pgc_count = 0u;
       for (uint32_t ri = 0u; ri < reads_count; ++ri) {
-        if (!reads[ri].proven_gp_contract) continue;
+        if (!reads[ri].proven_gp_contract && !reads[ri].proven_sret_x8) continue;
         ++pgc_count;
+        if (reads[ri].proven_sret_x8) ++sret_pgc_count;
         if (reads[ri].proven_vec_argc > 0u || reads[ri].proven_vec_ret > 0u) ++vec_pgc_count;
       }
 
-      // First try dropping one FP/vector contract at a time (if bounded) so
+      // First try dropping proven_sret_x8 contracts so unrelated proven_gp_contract
+      // targets survive if an indirect-return X8 contract triggers HEX_ERR_UNSUPPORTED.
+      if (v2_st == HEX_ERR_UNSUPPORTED && sret_pgc_count > 0u && sret_pgc_count < pgc_count) {
+        reset_attempt();
+        auto* no_sret_reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
+        if (no_sret_reads) {
+          for (uint32_t ri = 0u; ri < reads_count; ++ri) {
+            no_sret_reads[ri] = reads[ri];
+            if (no_sret_reads[ri].proven_sret_x8) clear_pgc(no_sret_reads[ri]);
+          }
+          retry_with(no_sret_reads);
+        }
+      }
+
+      // Next try dropping one FP/vector contract at a time (if bounded) so
       // unrelated sibling FP/vector and GP contracts remain intact.
       if (v2_st == HEX_ERR_UNSUPPORTED && vec_pgc_count > 1u && vec_pgc_count <= kMaxPerTargetRetries) {
         for (uint32_t drop_i = 0u; drop_i < reads_count && v2_st == HEX_ERR_UNSUPPORTED; ++drop_i) {
@@ -817,7 +834,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       // sibling targets keep their proven contracts.
       if (v2_st == HEX_ERR_UNSUPPORTED && pgc_count > 1u && pgc_count <= kMaxPerTargetRetries) {
         for (uint32_t drop_i = 0u; drop_i < reads_count && v2_st == HEX_ERR_UNSUPPORTED; ++drop_i) {
-          if (!reads[drop_i].proven_gp_contract) continue;
+          if (!reads[drop_i].proven_gp_contract && !reads[drop_i].proven_sret_x8) continue;
           reset_attempt();
           auto* one_drop = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(reads_count);
           if (!one_drop) break;
@@ -1137,6 +1154,36 @@ bool resolve_known_library_call_proto(
         fixed("___cxa_atexit", RET_INT, PK_PTR, PK_PTR, PK_PTR),
         fixed("__Unwind_Resume", RET_VOID, PK_PTR),
         fixed("__ZSt9terminatev", RET_VOID),
+        fixed("___dynamic_cast", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_LONG),
+        fixed("___cxa_demangle", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_digittoint", RET_INT, PK_INT),
+        fixed("___maskrune", RET_INT, PK_INT, PK_UINT64),
+        fixed("__ZNSt3__16thread20hardware_concurrencyEv", RET_UINT),
+        fixed("__ZNSt11logic_errorC2EPKc", RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt13runtime_errorC1EPKc", RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", RET_VOID, PK_PTR, PK_CHAR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc", RET_PTR, PK_PTR, PK_SIZE, PK_CHAR),
+        fixed("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", RET_PTR, PK_PTR, PK_PTR),
+        fixed("__ZNSt3__112__next_primeEm", RET_SIZE, PK_SIZE),
+        fixed("__ZNSt3__16chrono12system_clock3nowEv", RET_LONG),
+        fixed("__ZnwmSt11align_val_t", RET_PTR, PK_SIZE, PK_SIZE),
+        fixed("_sel_registerName", RET_PTR, PK_PTR),
+        fixed("_sel_getName", RET_PTR, PK_PTR),
+        fixed("_sel_isEqual", RET_INT, PK_PTR, PK_PTR),
+        fixed("_objc_lookUpClass", RET_PTR, PK_PTR),
+        fixed("_pthread_threadid_np", RET_INT, PK_PTR, PK_PTR),
+        fixed("_method_getName", RET_PTR, PK_PTR),
+        fixed("_method_getImplementation", RET_PTR, PK_PTR),
+        fixed("_method_getTypeEncoding", RET_PTR, PK_PTR),
+        fixed("_method_exchangeImplementations", RET_VOID, PK_PTR, PK_PTR),
+        fixed("_class_addMethod", RET_INT, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_class_replaceMethod", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_class_copyMethodList", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_CFStringHasPrefix", RET_INT, PK_PTR, PK_PTR),
+        fixed("_CFStringGetCharacterAtIndex", RET_UINT, PK_PTR, PK_LONG),
+        fixed("_CFStringGetCString", RET_INT, PK_PTR, PK_PTR, PK_LONG, PK_UINT),
+        fixed("_CFStringCreateWithSubstring", RET_PTR, PK_PTR, PK_PTR, PK_LONG, PK_LONG),
+        fixed("_swift_getDynamicType", RET_PTR, PK_PTR, PK_PTR, PK_INT),
         fixed("__Znwm", RET_PTR, PK_SIZE),
         fixed("__Znam", RET_PTR, PK_SIZE),
         fixed("__ZdlPv", RET_VOID, PK_PTR),

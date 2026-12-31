@@ -833,13 +833,14 @@ static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uin
 // Collect a single direct __stubs target from mapped __text callees so
 // MachoImports loads Fixups/Stubs/Got even when the caller itself only
 // calls __text functions (text-only callers).
-static uint32_t macho_first_callee_stub_row(const uint8_t* header, uint32_t file_size,
-                                            MachoImports::Row* out_row) {
+static uint32_t macho_callee_stub_rows(const uint8_t* header, uint32_t file_size,
+                                       MachoImports::Row* out_rows, uint32_t cap) {
   const auto& code = g_default_decomp_session.callee_code;
   const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
-  if (!code.count || !out_row || !live_display_input(header, head)) return 0;
+  if (!code.count || !out_rows || !cap || !live_display_input(header, head)) return 0u;
   MachoImports checker;
-  for (uint32_t ri = 0u; ri < code.count; ++ri) {
+  uint32_t out_n = 0u;
+  for (uint32_t ri = 0u; ri < code.count && out_n < cap; ++ri) {
     const auto& reg = code.regions[ri];
     if (!reg.words || !reg.count || (reg.va & 3) ||
         (reinterpret_cast<uintptr_t>(reg.words) & 3) ||
@@ -850,12 +851,15 @@ static uint32_t macho_first_callee_stub_row(const uint8_t* header, uint32_t file
     if (!tn) continue;
     MachoImports::Row tmp[kMachoTargets]{};
     const uint32_t sn = checker.direct_stubs(header, file_size, targets, tn, tmp);
-    if (sn) {
-      *out_row = tmp[0];
-      return 1u;
+    for (uint32_t si = 0u; si < sn && out_n < cap; ++si) {
+      bool dup = false;
+      for (uint32_t oi = 0u; oi < out_n; ++oi) {
+        if (out_rows[oi].target == tmp[si].target) { dup = true; break; }
+      }
+      if (!dup) out_rows[out_n++] = tmp[si];
     }
   }
-  return 0u;
+  return out_n;
 }
 
 HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
@@ -868,9 +872,10 @@ uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, 
   auto n = macho_display_targets(words, count, base, header, file_size, rows);
   auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
   if (!size) {
-    MachoImports::Row callee_row{};
-    if (macho_first_callee_stub_row(header, file_size, &callee_row))
-      size = MachoImports().run(header, file_size, &callee_row, 1u, plan, nullptr, 0);
+    MachoImports::Row callee_rows[kMachoTargets]{};
+    const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
+    if (cn)
+      size = MachoImports().run(header, file_size, callee_rows, cn, plan, nullptr, 0);
   }
   if (!size) {
     size = MachoImports().run_got_only(header, file_size, plan, nullptr, 0, {words, count, base});
@@ -911,9 +916,10 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
   if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base},
                    direct_protos, MachoImports::max_direct_dispatch_sites, &direct_proto_count)) {
-    MachoImports::Row callee_row{};
-    if (!macho_first_callee_stub_row(header, file_size, &callee_row) ||
-        !imports.run(header, file_size, &callee_row, 1u, plan, payload, payload_size, nullptr, {words, count, base})) {
+    MachoImports::Row callee_rows[kMachoTargets]{};
+    const uint32_t cn = macho_callee_stub_rows(header, file_size, callee_rows, kMachoTargets);
+    if (!cn ||
+        !imports.run(header, file_size, callee_rows, cn, plan, payload, payload_size, nullptr, {words, count, base})) {
       if (!imports.run_got_only(header, file_size, plan, payload, payload_size, {words, count, base}))
         return emit();
     }
@@ -1111,8 +1117,17 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
     // A rejected refinement must leave the original partial display intact.
     // An unconfigured session defaults to AAPCS64. The verified libSystem
     // call requires Darwin stack varargs only during this Mach-O emission.
-    uint64_t chkstk_pcs[64]{};
-    const uint32_t chkstk_count = imports.collect_got_chkstk_blr({words, count, base}, chkstk_pcs, 64u);
+    uint64_t chkstk_pcs[256]{};
+    uint32_t chkstk_count = imports.collect_got_chkstk_blr({words, count, base}, chkstk_pcs, 256u);
+    {
+      const auto& cc = g_default_decomp_session.callee_code;
+      for (uint32_t ri = 0u; ri < cc.count && chkstk_count < 256u; ++ri) {
+        const auto& reg = cc.regions[ri];
+        if (!reg.words || !reg.count) continue;
+        chkstk_count += imports.collect_got_chkstk_blr(
+            {reg.words, reg.count, reg.va}, chkstk_pcs + chkstk_count, 256u - chkstk_count);
+      }
+    }
     const uint64_t* prev_chkstk_pcs = ctx.chkstk_blr_pcs;
     const uint32_t prev_chkstk_count = ctx.chkstk_blr_count;
     if (chkstk_count) {

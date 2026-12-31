@@ -3207,7 +3207,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (resolved) {
         if (ins.op == OP_CALL) s.word_accessor = proto.word_accessor && proto.callee_inferred;
         s.proven_leaf = proto.proven_leaf && proto.callee_inferred;
-      } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
+      }
+      const bool upgrade_inferred = resolved && proto.callee_inferred && !s.word_accessor && !s.proven_leaf;
+      if ((!resolved || upgrade_inferred) &&
+          callee_reads && callee_reads_count > 0u)
+      if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target)) {
         if (r->word_accessor) {
           word.type_name = "uint64_t";
           word.bits = 64u;
@@ -3224,7 +3228,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                    static_cast<uint32_t>(r->proven_gp_argc) + static_cast<uint32_t>(r->proven_vec_argc) <= 16u &&
                    !(r->proven_gp_returns_x0 && r->proven_vec_ret != 0u)) {
           bool ret_used = false;
-          if (ins.op == OP_CALL && !r->proven_gp_returns_x0) {
+          if (ins.op == OP_CALL && !r->proven_gp_returns_x0 && !r->proven_noreturn) {
             for (uint32_t ui = 0u; ui < fn.num_insts && !ret_used; ++ui) {
               const auto& u = fn.insts[ui];
               if (u.dead != 0u || u.op == OP_CALL_CLOBBER) continue;
