@@ -1532,6 +1532,7 @@ export class CodeViewer {
     }
     const rowCount=Math.max(0,Number(endRow-startRow));
     this._ensurePool(rowCount);
+    this._turnPool(startRow,rowCount);
     const frameArch = this.architectureId();
     const frameIsVarAsm = this.isVariableAsm();
     this._compactSlots = canvasWidth < 640;
@@ -1641,6 +1642,30 @@ export class CodeViewer {
       container.appendChild(el);this.pool.push(el);
     }
     if (container !== this.rowsEl) this.rowsEl.appendChild(container);
+  }
+
+  /**
+   * REG-SCROLL-ROWS (tests/ui/scroll-rows.browser.mjs): element i always showed
+   * row i of the window, so one step of one row rewrote all of them: 30 rows of
+   * six cells to bring in one. A row that stays keeps its element; those that
+   * left go to the other end, in the document too, so the order that is read
+   * and copied stays the order on the screen. _paintBase compares every field,
+   * so a wrong guess here costs time and never shows a wrong row.
+   */
+  _turnPool(startRow,count) {
+    const { pool } = this, shown = pool[0]?._row;
+    if (shown == null || shown < 0) return;
+    const by = Number(toRowBig(startRow) - toRowBig(shown));
+    if (!by || Math.abs(by) >= count || Math.abs(by) >= pool.length || typeof pool[0].after !== 'function') return;
+    if (by > 0) {
+      const left = pool.splice(0, by);
+      pool[pool.length - 1].after(...left);
+      pool.push(...left);
+    } else {
+      const left = pool.splice(by);
+      pool[0].before(...left);
+      pool.unshift(...left);
+    }
   }
 
   _paintVariableRow(el,row,top,jumpEntry=false) {

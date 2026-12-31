@@ -3846,7 +3846,13 @@ export class App {
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        const libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        let libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        // Two halves of about 65 ms each on a 6 MB file, right after it was opened:
+        // let the page answer in between.
+        const { symbols } = this, generation = symbols?.gen;
+        await (await import('./core/steps.js')).nextTurn();
+        if (!isCurrent() || signal?.aborted) return null;
+        if (this.symbols !== symbols || symbols?.gen !== generation) libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
         const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({

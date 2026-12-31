@@ -669,7 +669,6 @@
 .product-ui-ready .ui-screen .ui-card :is(.ui-list, .ui-card) { background: transparent; border: 0; }
 .product-ui-ready .ui-screen .ui-card-title { font-weight: 650; }
 .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
-.ui-overview-grid:not(:has(> .ui-facts)) > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 .ui-role-disclosure > summary, .ui-reason-more > summary { cursor: pointer; padding-block: 12px; color: var(--ui-accent-strong); }
 /* The counts of a function read as one strip of figures, not as a form. */
 .product-ui-ready .ui-screen .ui-overview-grid > .ui-facts { grid-column: 1 / -1; padding: 12px 4px 4px; background: none; }
@@ -708,7 +707,7 @@
 /* On a phone the mark stood alone on a line above a long note with a button. */
 @media (max-width: 743.98px) {
   .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) { display: grid; grid-template-columns: 7px minmax(0, 1fr); justify-items: start; }
-  .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) > * { grid-column: 2; }
+  .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) > :is(button, a, p, div, span, details, ul) { grid-column: 2; }
   .app .ui-screen[data-screen="function"] .ui-related-none .ui-secondary-action { margin: 4px 16px 0; }
 }
 .product-ui-ready .ui-function-list-row.is-unnamed:not([aria-current]),
@@ -793,8 +792,6 @@
   .product-ui-ready .sheet.sheet-form { width: min(480px,92vw); }
   .product-ui-ready .sheet.sheet-debugger { width: min(1120px,95vw); }
   .product-ui-ready .debug-state { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
-  .ui-overview-grid:has(.ui-role-disclosure) > :first-child { grid-column: 1 / -1; }
-  .ui-overview-grid:has(.ui-role-disclosure) > :last-child { grid-column: auto; }
 }
 @media (min-width: 760px) {
   .product-ui-ready .ui-explorer-content:has(.ui-function-pages) > .ui-hint[role="status"] { float: left; line-height: 38px; margin: 0; }

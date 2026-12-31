@@ -7546,7 +7546,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       : text(`${lbl} をブックマークに追加`, `Bookmark: ${lbl}`));
     const title = text(`${lbl}（B）`, `${lbl} (B)`);
     if (star.title !== title) star.title = title;
-    star.hidden = false;
+    if (star.hidden) star.hidden = false;
   };
   const onStarClick = () => {
     if (curAddr == null) return;

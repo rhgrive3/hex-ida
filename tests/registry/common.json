@@ -19760,6 +19760,14 @@
       ]
     },
     {
+      "path": "tests/ui/scroll-rows.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/phone-mode-switch.browser.mjs",
       "runner": "node-script",
       "lane": "browser",

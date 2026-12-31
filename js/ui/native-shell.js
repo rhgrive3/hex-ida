@@ -308,10 +308,14 @@ export function installNativeShell(app, ui) {
   /* The title names what is open; on a phone it also opens the other views. */
   const titleHasMenu = () => !wide.matches && (shell.dataset.at === 'code' || shell.dataset.at === 'function');
   const syncTitleRole = () => {
-    for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
-      if (titleHasMenu()) title.setAttribute(key, value); else title.removeAttribute(key);
+    // REG-SCROLL-ROWS: this runs for every line that scrolls past. Writing an
+    // attribute again, even with the value it has, makes the browser match
+    // every :has() rule of the page once more.
+    const hasMenu = titleHasMenu();
+    for (const [key, value] of [['role', hasMenu && 'button'], ['tabindex', hasMenu && '0'], ['aria-haspopup', hasMenu && 'menu'], ['aria-hidden', wide.matches && 'true']]) {
+      if (title.getAttribute(key) === (value || null)) continue;
+      if (value) title.setAttribute(key, value); else title.removeAttribute(key);
     }
-    if (wide.matches) title.setAttribute('aria-hidden', 'true'); else title.removeAttribute('aria-hidden');
   };
   const openTitleMenu = () => {
     const at = shell.dataset.at;
@@ -443,8 +447,9 @@ export function installNativeShell(app, ui) {
   };
   const sync = () => {
     const wrap = wrapControl();
-    wrapButton.hidden = !wrap;
-    if (wrap) wrapButton.setAttribute('aria-pressed', wrap.getAttribute('aria-pressed') || 'false');
+    if (wrapButton.hidden !== !wrap) wrapButton.hidden = !wrap;
+    const pressed = wrap?.getAttribute('aria-pressed') || 'false';
+    if (wrap && wrapButton.getAttribute('aria-pressed') !== pressed) wrapButton.setAttribute('aria-pressed', pressed);
     const screen = one('.ui-route-host:not([hidden]) > .ui-screen');
     if (screen) {
       const heading = screen.querySelector('.ui-screen-title');
@@ -453,7 +458,8 @@ export function installNativeShell(app, ui) {
       set(sub, screen.getAttribute('data-screen') === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
         : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]:not([data-result-count])')?.textContent || totalOf(screen) : totalOf(screen)) : one('#tb-name')?.textContent || ''));
-      shell.dataset.at = screen.getAttribute('data-screen') || '';
+      const at = screen.getAttribute('data-screen') || '';
+      if (shell.dataset.at !== at) shell.dataset.at = at;
       if (shell.dataset.at === 'function') {
         const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();
         if (!wide.matches && tab) set(sub, tab);
@@ -468,8 +474,7 @@ export function installNativeShell(app, ui) {
       const mode = one('#mode-switch .seg[aria-selected="true"]')?.textContent.trim() || '';
       set(sub, !wide.matches && hasFile ? mode : '');
       const cameBack = shell.dataset.at !== 'code';
-      shell.dataset.at = 'code';
-      if (cameBack) showSelected();
+      if (cameBack) { shell.dataset.at = 'code'; showSelected(); }
     }
     syncTitleRole();
   };

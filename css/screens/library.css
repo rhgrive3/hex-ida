@@ -75,7 +75,7 @@
 
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row:hover { background: var(--nt-fill); }
 .app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row:is(:focus-visible, :active:not(:has(button:active))) { background: var(--nt-select); outline: 0; }
-.app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row:is(:focus-visible, :active:not(:has(button:active))) :is([data-cell], [data-cell] *, .ui-list-row-title, .ui-list-row-subtitle) { color: var(--nt-select-text); }
+.app .ui-screen[data-screen="explorer"] .ui-virtual-row > .ui-list-row:is(:focus-visible, :active:not(:has(button:active))) :is([data-cell], .ui-fn-symbol, .ui-inferred-name, .ui-row-memo, .ui-list-row-title, .ui-list-row-subtitle) { color: var(--nt-select-text); }
 
 /* the controls of a row are cells too */
 .app .ui-screen[data-screen="explorer"] .ui-index-row button:is([data-cell], .ui-row-note-btn) {

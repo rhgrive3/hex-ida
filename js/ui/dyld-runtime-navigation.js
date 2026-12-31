@@ -130,7 +130,8 @@ export function installDyldRuntimeNavigation(app) {
       lastFile = file;
       lastSlide = 0n;
     }
-    button.hidden = !isDyldCache(app);
+    const hidden = !isDyldCache(app);
+    if (button.hidden !== hidden) button.hidden = hidden; // asked for every line that scrolls past
   };
   const unsubscribe = app.store.subscribe(sync);
   sync();

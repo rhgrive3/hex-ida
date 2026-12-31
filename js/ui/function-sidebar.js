@@ -132,7 +132,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     const changed = next !== current;
     if (changed && current === landing) landing = null;
     current = next;
-    if (next == null) delete root.dataset.current; else root.dataset.current = 'true'; // css/screens/shell.css
+    if (next == null) delete root.dataset.current; else if (!root.dataset.current) root.dataset.current = 'true'; // css/screens/shell.css
     // Called for every scroll frame of the listing: do nothing for the same function.
     if (!list || !changed) return;
     for (const row of list.window.querySelectorAll('.ui-function-list-row')) {

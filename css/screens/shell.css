@@ -166,7 +166,7 @@ html.product-ui-ready, html.product-ui-ready body { background: var(--nt-window)
 .ui-keyboard-open .nt-source-body:has(.ui-function-filter:focus) { overflow: hidden; }
 .app .nt-source-body:has(.ui-function-filter:focus) > .ui-bottom-nav { overflow-y: auto; }
 .ui-keyboard-open .app .nt-source-body:has(.ui-function-filter:focus) > .ui-bottom-nav { flex: 0 100 auto; min-height: 48px; }
-.ui-keyboard-open .app .nt-source-body:has(.ui-function-filter:focus) > .ui-bottom-nav > * { flex-shrink: 0; }
+.ui-keyboard-open .app .nt-source-body > .ui-bottom-nav > :is(.ui-nav-item, .ai-launcher) { flex-shrink: 0; }
 .ui-keyboard-open .nt-source-body:has(.ui-function-filter:focus) > .nt-source-functions { flex: 1 1 320px; }
 .ui-keyboard-open .nt-source-body:has(.ui-function-filter:focus) > .nt-source-section,
 .ui-keyboard-open .nt-source:has(.ui-function-filter:focus) > .nt-source-foot { display: none; }

@@ -348,14 +348,18 @@
 .product-ui-ready .ui-function-list-libraries { min-height: 28px; padding: 0 4px; border: 0; background: transparent; color: var(--ui-accent-strong); font-size: inherit; font-weight: 600; cursor: pointer; }
 
 .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-body:has(.ui-asm-pane, .ui-asm-strip) { container: hex-code / inline-size; }
+/* REG-SCROLL-ROWS (tests/ui/scroll-rows.browser.mjs): a rule that ends in
+   `:has(…) > *` or `:has(…) > :last-child` makes the browser style the whole
+   page again whenever a listing row changes: 5 ms for every row that scrolls
+   in. Name the children instead. */
 @container hex-code (min-width: 840px) {
+  .product-ui-ready .ui-workspace-content > :is(.ui-decompiler-provenance, .ui-code-status) { grid-column: 1; min-width: 0; }
   .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 44px;
     column-gap: var(--ui-space-2);
     align-items: start;
   }
-  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > * { grid-column: 1; min-width: 0; }
   .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > .goal-candidate-summary { grid-column: 1 / -1; }
   .product-ui-ready .ui-workspace-content > .ui-asm-strip {
     grid-column: 2;
@@ -383,7 +387,6 @@
     column-gap: var(--ui-space-2);
     align-items: start;
   }
-  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > * { grid-column: 1; min-width: 0; }
   .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > .goal-candidate-summary { grid-column: 1 / -1; }
   /* A line brought into view stops below the pinned toolbar. */
   .product-ui-ready .ui-pseudocode-line { scroll-margin: 76px 0 24px; }
