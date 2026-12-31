@@ -9602,11 +9602,16 @@ function arm64ElfDisplayText(file, base, words) {
   if ((type !== 2 && type !== 3) || header.getUint16(18, true) !== 183 ||
       file[6] !== 1 || header.getUint32(20, true) !== 1) return null;
   const elf = parseElf64SectionsAndSyms(file);
-  const text = elf?.secs.find(s => s.addr <= base && base < s.addr + s.size);
+  // REG-ELF-PIE-SYMTAB (wasm-first-migration): GCC linked a PIE with
+  // .text at 0x680 and a 0x8e8-byte .symtab at zero. Only SHF_ALLOC
+  // can give a zero-based section runtime storage. Keep nonzero aliases
+  // conservative because readBinaryBytesAt also considers those sections.
+  const mapped = s => s.addr !== 0n || (s.flags & 2n) !== 0n;
+  const text = elf?.secs.find(s => mapped(s) && s.addr <= base && base < s.addr + s.size);
   if (!text || text.type !== 1 || (text.flags & 7n) !== 6n) return null;
   const start = text.addr, end = start + text.size;
   if (end > (1n << 64n) || base + BigInt(words.length * 4) > end ||
-      elf.secs.some(s => s !== text && s.size && s.addr < end && s.addr + s.size > start)) return null;
+      elf.secs.some(s => s !== text && mapped(s) && s.size && s.addr < end && s.addr + s.size > start)) return null;
   if (!elfCallerImageMatches(words, base, file, text)) return null;
   return { start, end, foff: text.offset };
 }

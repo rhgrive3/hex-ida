@@ -1311,8 +1311,8 @@ test('REG-SSA-MAPPED-LAYOUT: linked ELF forwards the storage type of an unnamed 
   code.set(words, 64);
   code.set([0xa9400801, 0x8b020021, 0xa9410c02, 0x8b020021, 0xf9401002, 0x8b030020,
     0x8b020000, 0xd65f03c0], 128);
-  const run = () => wasmDecompileArm64Function({
-    words, baseAddr: base, funcName: 'wrapper', fileBytes: file.slice(),
+  const run = (baseAddr = base) => wasmDecompileArm64Function({
+    words, baseAddr, funcName: 'wrapper', fileBytes: file.slice(),
     autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
   }).pseudocode;
   assert.match(run(), /wrapper\(uint64_t\* a1/);
@@ -1347,6 +1347,17 @@ test('REG-SSA-MAPPED-LAYOUT: linked ELF forwards the storage type of an unnamed 
   assert.match(run(), /wrapper\(uint64_t\* a1/);
   code[135] = 0xd503201f; // no RET
   unproven();
+  code[135] = 0xd65f03c0;
+  // REG-ELF-PIE-SYMTAB: a large non-loaded table at sh_addr 0 is
+  // not a runtime alias of the low text addresses in a linked PIE.
+  header.setBigUint64(80, 0n, true);
+  header.setBigUint64(848, 256n, true);
+  header.setUint16(60, 3, true);
+  code[225] = 3; // SHT_STRTAB
+  header.setBigUint64(928, 640n, true);
+  assert.match(run(256n), /wrapper\(uint64_t\* a1/);
+  code[226] = 2; // SHF_ALLOC makes the overlap real
+  assert.doesNotMatch(run(256n), /wrapper\(uint64_t\* a1/);
 });
 
 test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forwarded X1 proof', () => {
