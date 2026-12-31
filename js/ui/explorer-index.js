@@ -31,7 +31,7 @@ export function prioritizeIndexPaint(app, signal, doc) {
       clearTimeout(timer);
       signal.removeEventListener('abort', release);
       doc.removeEventListener('visibilitychange', release);
-      resolve();
+      resolve(undefined);
     };
     // clock-ok: release scheduling priority if the browser suspends frames.
     const timer = setTimeout(release, 250);
