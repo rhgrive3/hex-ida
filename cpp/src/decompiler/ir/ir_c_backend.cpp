@@ -2028,14 +2028,6 @@ struct LoweringCtx {
     }
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
-      // REG-SSA-INDEXED-PARAM (test_indexed_param_layout): X1=1<<62
-      // in LDR S0,[X0,X1,LSL #2] reads X0. Recovering float* does not
-      // prove X1 in bounds. Keep the original wrapping byte expression.
-      if (types && types->indexed_gp_mask && pa.base_val < inst_count) {
-        const IrInst& base = insts[pa.base_val];
-        if (base.op == OP_PARAM && base.reg_class == REG_CLASS_GP && base.imm < 8u &&
-            (types->indexed_gp_mask & (1u << base.imm))) return original_byte_lvalue();
-      }
       // REG-IR-WINDEX: verify the actual address DAG. The pointer summary
       // alone cannot distinguish W extensions from byte or halfword ones.
       if (pa.index_unwrapped || (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.field_offset < 0)) {
@@ -2079,6 +2071,19 @@ struct LoweringCtx {
           idx = required_cast(plan == kSxtwIndex ? CType::i(32u) : CType::u(32u), raw, pc, blk);
         }
         return builder->make_index(base, idx, elem_ty, pc, blk);
+      }
+      // REG-SSA-INDEXED-PARAM (test_indexed_param_layout): X1=1<<62
+      // in LDR S0,[X0,X1,LSL #2] reads X0. Recovering float* does not
+      // prove X1 in bounds. Keep the original wrapping byte expression.
+      // Let REG-IR-WINDEX above handle UXTW/SXTW. A full-width PHI
+      // whose every reaching definition writes W is also bounded to
+      // UINT32_MAX before scaling (PR #10061, test_pr10061_review_regressions).
+      if (types && types->indexed_gp_mask && pa.base_val < inst_count) {
+        const IrInst& base = insts[pa.base_val];
+        if (base.op == OP_PARAM && base.reg_class == REG_CLASS_GP && base.imm < 8u &&
+            (types->indexed_gp_mask & (1u << base.imm)) &&
+            !(pa.kind == PTR_EXPR_ARRAY_INDEX && pa.scale == mem_bytes && pa.field_offset == 0 &&
+              index_reg_w_zero_extended(pa.index_val))) return original_byte_lvalue();
       }
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         uint32_t base_id = pa.base_val;

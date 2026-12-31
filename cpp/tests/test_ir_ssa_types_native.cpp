@@ -2314,6 +2314,22 @@ void test_indexed_param_layout() {
     assert(strstr(result.text, "(uint64_t)a1 + (a2 << 2)") != nullptr);
     assert(strstr(result.text, "a1[") == nullptr);
     ++g_checks;
+
+    // One recovered pointer, two independent index domains. The SXTW
+    // access can use a signed subscript. The full X1 access must still
+    // wrap to zero displacement for X1 = 1<<61 (REG-SSA-INDEXED-PARAM).
+    const uint32_t mixed_indices[] = {
+        0xf861d802u,  // ldr x2,[x0,w1,sxtw #3]
+        0xf8617803u,  // ldr x3,[x0,x1,lsl #3]
+        enc_add_x_reg(0, 2, 3), enc_ret(),
+    };
+    in.words = mixed_indices;
+    in.word_count = 4;
+    assert(sir::decompile_arm64_ir_v2(render.result, render.ssa_arena, in, &result) == HEX_OK);
+    assert(strstr(result.text, "uint64_t* a1") != nullptr);
+    assert(strstr(result.text, "a1[(int32_t)a2]") != nullptr);
+    assert(strstr(result.text, "(uint64_t)a1 + ((uint64_t)a2 << 3)") != nullptr);
+    ++g_checks;
   }
 }
 
