@@ -1431,3 +1431,73 @@ test('reserved native-style point never acknowledges a failed ordinary comment p
   assert.equal((await a.loadStore(id)).entries.comments.get('1'),'explicit retry');
   notes.dispose();await a.close();
 });
+
+// REG-COMMENT-SCOPED-RECEIPT (#10285): a staged signature from #10282
+// must not turn the committed comment into a failed comment receipt.
+test('a comment can commit independently of an unsaved workbench signature',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  const {ProductWorkspace}=await import('../js/workspace.js');
+  const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+  const id='scoped-comment', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+  const workspace=Object.assign(Object.create(ProductWorkspace.prototype),{
+    app:{notes},isBoundForReset:()=>true,autosave:()=>true,
+  });
+  await notes.hydrateFromIdb();
+  notes.types.set('0x10','int sig(void)');
+  notes.markTypeEdited('0x10');
+  notes.setComment(7n,'local comment');
+  const confirmed=workspace.confirmEditSave({commentAddr:7n});
+  const wrongKey=notes.confirmPrimarySave({commentAddr:8n});
+  assert.equal(await confirmed,'saved');
+  assert.equal(await wrongKey,false);
+  assert.equal(await notes.confirmPrimarySave(),false);
+  assert.equal(notes.dirty,true);
+  const loaded=await idb.loadStore(id);
+  assert.equal(loaded.entries.comments.get('7'),'local comment');
+  assert.equal(loaded.entries.types.size,0);
+  assert.equal(await notes.saveAsync(),true);
+  assert.equal((await idb.loadStore(id)).entries.types.get('0x10'),'int sig(void)');
+  notes.dispose();await idb.close();
+});
+
+// REG-COMMENT-CLEAR-EPOCH (#10285): an old row's receipt must not
+// reinstall its revision or consume a post-clear draft's clear ticket.
+for(const mode of ['point','snapshot'])for(const timing of ['during','after']){
+  test('older '+mode+' receipt cannot invalidate a comment edited '+timing+' clear',async()=>{
+    const {NoteStore}=await import('../js/names.js');
+    const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+    const id='clear-epoch', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+    await notes.hydrateFromIdb();
+    notes.setComment(1n,'before',{save:mode==='point'});
+    if(mode==='snapshot')notes.save();
+    const older=notes.confirmPrimarySave({commentAddr:1n});
+    const clearing=notes.clear({durable:true});
+    if(timing==='during')notes.setComment(1n,'after');
+    assert.equal(await clearing,true);
+    if(timing==='after')notes.setComment(1n,'after');
+    assert.equal(await older,false);
+    await notes.flush();
+    assert.equal(notes.lastSaveError,null);
+    assert.equal((await idb.loadStore(id)).entries.comments.get('1'),'after');
+    notes.dispose();await idb.close();
+  });
+}
+
+test('comment confirmation rejects a same-key successor but ignores other queued writes',async()=>{
+  const {NoteStore}=await import('../js/names.js');
+  for(const next of [1n,2n]){
+    const {factory}=createMockIndexedDB(), idb=new NotesIdbBackend({indexedDB:factory});
+    const id='receipt-key', notes=new NoteStore(id,[],{idb,storage:null,enableSync:false});
+    await notes.hydrateFromIdb();
+    notes.setComment(1n,'first');
+    const captured=notes.confirmPrimarySave({commentAddr:1n});
+    const global=notes.confirmPrimarySave();
+    notes.setComment(next,'second');
+    assert.equal(await captured,next===2n);
+    assert.equal(await global,false);
+    await notes.flush();
+    assert.equal(notes.comment(1n),next===1n?'second':'first');
+    assert.equal(await notes.confirmPrimarySave(),true);
+    notes.dispose();await idb.close();
+  }
+});

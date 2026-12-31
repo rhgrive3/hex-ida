@@ -736,7 +736,7 @@ for (const mode of ['standalone','rename-note','delete']) {
 // Ordinary comment history may be accepted in memory before the primary
 // IndexedDB transaction completes. Undo/Redo must move only upon receipt.
 for (const direction of ['undo','redo']) {
-  for (const scenario of ['committed','quota','peer-conflict','scope-switch','known-stale','cancel-draft','retry-after-quota']) {
+  for (const scenario of ['committed','pending-signature','queued-comment','already-applied','quota','peer-conflict','scope-switch','known-stale','cancel-draft','retry-after-quota']) {
     it('REG-COMMENT-UNDO-RECEIPT ' + direction + ' ' + scenario, async () => {
       const { App } = await import('../js/app.js');
       env=installMiniDom();
@@ -747,6 +747,7 @@ for (const direction of ['undo','redo']) {
           tombstones:new Map(),meta:{revision,generation:'memo',structs:[]},commentRevisions:new Map([['1',revision]])}),
         putDelta(_id,_kind,_key,value){
           writes++;
+          if(_key==='2')return Promise.resolve({revision:++revision,commentFenceRevision:0});
           return new Promise((resolve,reject)=>{finish=ok=>{
             if(ok==='quota')reject(Object.assign(new Error('quota'),{name:'QuotaExceededError'}));
             else if(ok==='peer'){durable='peer text';revision++;resolve({revision,commentFenceRevision:0,commentConflict:true});}
@@ -771,6 +772,17 @@ for (const direction of ['undo','redo']) {
           assert.equal(notes.comment(addr),expected);
           assert.equal(notes.confirmedComment(addr),target);
         }
+        if(scenario==='pending-signature'){
+          notes.types.set('0x10','int sig(void)');
+          notes.markTypeEdited('0x10');
+        }
+        if(scenario==='already-applied'){
+          durable=target;revision++;await notes.hydrateFromIdb();
+          assert.equal(await app[direction+'Edit'](),true);
+          assert.equal(writes,0,'a committed replay must not write its target twice');
+          assert.deepEqual(from,[]);assert.deepEqual(to,[entry]);
+          return;
+        }
         if(scenario==='known-stale'){
           durable='known peer';revision++;await notes.hydrateFromIdb();
           assert.equal(app[direction+'Edit'](),false);
@@ -790,13 +802,18 @@ for (const direction of ['undo','redo']) {
           other=new NoteStore('replacement',[],{memoryOnly:true});
           other.setComment(addr,'replacement memo');app.notes=other;app.backend.gen++;
         }
+        if(scenario==='queued-comment')notes.setComment(2n,'unrelated edit');
         finish(scenario==='quota'||scenario==='retry-after-quota'?'quota':scenario==='peer-conflict'?'peer':'committed');
         const ok=await receipt;
         if(scenario==='scope-switch'){
           assert.equal(ok,false);
           assert.equal(other.comment(addr),'replacement memo');
           assert.deepEqual(app._undoStack,[]);assert.deepEqual(app._redoStack,[]);
-        }else if(scenario==='committed'||scenario==='cancel-draft'){
+        }else if(scenario==='committed'||scenario==='cancel-draft'||scenario==='pending-signature'||scenario==='queued-comment'){
+          if(scenario==='pending-signature'){
+            assert.equal(notes.dirty,true);
+            assert.equal(await notes.confirmPrimarySave(),false,'the unrelated signature still needs its own save');
+          }
           assert.equal(ok,true);assert.equal(durable,target);
           assert.deepEqual(from,[]);assert.deepEqual(to,[entry]);
         }else{
@@ -819,3 +836,33 @@ for (const direction of ['undo','redo']) {
     });
   }
 }
+
+// REG-COMMENT-SCOPED-RECEIPT (#10285): a second key may invalidate
+// workspace confirmation without invalidating the first edit's history.
+it('confirmed peer overwrite earns history despite another queued comment',async()=>{
+  env=installMiniDom();
+  let revision=1;
+  const idb={
+    loadStore:async()=>({found:true,entries:{comments:new Map([['1','peer']])},
+      meta:{revision,structs:[]},commentRevisions:new Map([['1',revision]])}),
+    putDelta:async()=>({revision:++revision,commentFenceRevision:0}),
+  };
+  const notes=new NoteStore('queued-peer-retry',[],{idb,storage:null,enableSync:false});
+  const undo=[];
+  const app={notes,backend:{gen:1},recordUndo:entry=>undo.push(entry),
+    workspace:{confirmEditSave:async()=> 'failed'}};
+  try{
+    await notes.hydrateFromIdb();
+    notes.setComment(1n,'draft',{save:false});
+    notes.lastSaveError={code:'NOTES_COMMENT_CONFLICT'};
+    showComment(app,1n);
+    const child=env.overlays.querySelector('.sheet');
+    child.querySelectorAll('button').find(b=>b.textContent==='保存').click();
+    assert.equal(undo.length,0);
+    notes.setComment(2n,'independent');
+    await notes.flush();
+    assert.equal(notes.confirmedComment(1n),'draft');
+    assert.deepEqual(undo,[{type:'comment',addr:1n,before:'peer',after:'draft'}]);
+    assert.match(child.textContent,/保存できていません/);
+  }finally{notes.dispose();}
+});

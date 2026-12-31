@@ -656,9 +656,11 @@ export function applyWorkspaceProject(app, project, options = {}){
     rollback();
     throw error;
   }
-  if (app.symbols) {
+  // #10285 (tests/workspace-resilience.test.mjs): for a missing primary,
+  // labels listening for this event need the names from the completed seed.
+  const announceSymbols = () => {
     try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { recordFallback('workspace:catch_L600'); }
-  }
+  };
   if(atomicNotes&&notes.canRestoreNotesFromMirror){
     const guard=()=>app.notes===notes&&automaticGuard();
     // REG-NOTES-MIRROR-SEED: only a truly missing primary can be seeded,
@@ -668,10 +670,12 @@ export function applyWorkspaceProject(app, project, options = {}){
       if(guard()&&app.symbols){
         syncSymbolRenames(notes.nameEntries().map(entry=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));
         app.viewer?.setSymbols?.(app.symbols);app.syncSymbolsStore?.();
+        announceSymbols();
       }
       return true;
     });
   }
+  if (app.symbols) announceSymbols();
   return true;
 }
 
@@ -829,12 +833,12 @@ export class ProductWorkspace{
     const liveHash=resolvePrimaryHash(this.app?.backend);
     return Boolean(liveHash && this.identity && identityKey(binaryIdentity(this.app,liveHash))===identityKey(this.identity));
   }
-  async confirmEditSave(){
+  async confirmEditSave({commentAddr = null} = {}){
     if(this._isEphemeral())return 'tab-only';
     const revision=this.bindingRevision, sequence=this.bindSequence, notes=this.app?.notes, noteRevision=notes?._revCounter;
     const current=()=>revision===this.bindingRevision&&sequence===this.bindSequence&&this.app?.notes===notes&&this.isBoundForReset();
     if(!current())return 'failed';
-    const primary=typeof notes?.confirmPrimarySave==='function'?await notes.confirmPrimarySave():true;
+    const primary=typeof notes?.confirmPrimarySave==='function'?await notes.confirmPrimarySave({commentAddr}):true;
     if(!current())return 'stale';
     if(!primary||!this.autosave({immediate:true}))return 'failed';
     const saved=this.idb?.saveProject ? await this.flushAutosave() : true;
@@ -842,11 +846,49 @@ export class ProductWorkspace{
     return saved && noteRevision===notes?._revCounter && !notes?.lastSaveError &&
       !this.app?._hasPendingFallbackError?.() ? 'saved' : 'failed';
   }
-  persistReset(){
-    if(!this.isBoundForReset() || !this.autosave({immediate:true}))return false;
-    if(!this.idb?.saveProject)return true;
+  /** @param {boolean|Promise<boolean>} [primary] */
+  persistReset(primary=true){
+    if(!primary || !this.isBoundForReset() || this._isEphemeral())return false;
     const key=this._localKey(this.identity);
-    const receipt=this.flushAutosave();
+    let receipt;
+    if(typeof primary!=='boolean'){
+      // REG-RESET-PRIMARY-MIRROR (#10285, tests/fe-sweep-r1-track-02.test.mjs):
+      // capture A now, before rebinding or new edits. Queue publication behind
+      // A's clear receipt. A failed clear must leave its previous mirror intact.
+      this._cancelAutosaveTimer();
+      const binding=this.bindingRevision, notes=this.app.notes, revision=notes._revCounter;
+      const storage=this.storage, queued=typeof this.idb?.saveProject==='function';
+      let project, serialized;
+      try{
+        project=snapshotWorkspace(this.app,this.identity,{automaticNotes:true});
+        serialized=serializeHexProject(project,{compact:true});
+      }catch(error){
+        this.lastAutosaveError=error;
+        this.onAutosaveError?.(error);
+        return false;
+      }
+      const publish=async()=>{
+        if(await primary!==true)return false;
+        if(binding===this.bindingRevision && notes===this.app.notes && revision===notes._revCounter)
+          this.app.project=this.project=project;
+        if(queued)return this._writeIdbPayload(key,serialized,binding);
+        if(!storage)return false;
+        try{
+          storage.setItem(key,serialized);
+          if(binding===this.bindingRevision){this.lastAutosaveError=null;this.onAutosaveSuccess?.();}
+          return true;
+        }catch(error){
+          if(binding===this.bindingRevision){this.lastAutosaveError=error;this.onAutosaveError?.(error);}
+          return false;
+        }
+      };
+      this._autosavePromise=this._autosavePromise.then(publish,publish);
+      receipt=this.flushAutosave();
+    }else{
+      if(!this.autosave({immediate:true}))return false;
+      if(!this.idb?.saveProject)return true;
+      receipt=this.flushAutosave();
+    }
     this._pendingResetWrites.set(key,receipt);
     const release=()=>{if(this._pendingResetWrites.get(key)===receipt)this._pendingResetWrites.delete(key);};
     receipt.then(release,release);

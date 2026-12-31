@@ -1709,7 +1709,7 @@ function captureNoteEditorScope(app) {
 // REG-COMMENT-SAVE-RECEIPT: setComment() may have only queued a durable write.
 // Confirm the captured workspace before reporting success, without letting
 // a late receipt close or update a different editor.
-function confirmCommentReceipt(app, sheet, sourceCurrent, feedback, unlock, complete, onConfirmed = null, confirmsPriorEdit = null) {
+function confirmCommentReceipt(app, sheet, commentAddr, sourceCurrent, feedback, unlock, complete, onConfirmed = null, confirmsPriorEdit = null) {
   const settle = (receipt, primarySaved = false) => {
     unlock();
     const current = sourceCurrent();
@@ -1747,7 +1747,7 @@ function confirmCommentReceipt(app, sheet, sourceCurrent, feedback, unlock, comp
   let primaryReceipt = null;
   if (confirmsPriorEdit && typeof notes.confirmPrimarySave === 'function') {
     try {
-      primaryReceipt = Promise.resolve(notes.confirmPrimarySave()).catch(() => {
+      primaryReceipt = Promise.resolve(notes.confirmPrimarySave({commentAddr})).catch(() => {
         recordFallback('tools-base:comment-confirm-primary'); return false;
       });
     } catch { recordFallback('tools-base:comment-confirm-primary'); }
@@ -1755,8 +1755,8 @@ function confirmCommentReceipt(app, sheet, sourceCurrent, feedback, unlock, comp
   void (async () => {
     let receipt;
     try {
-      if (app.workspace?.confirmEditSave) receipt = await app.workspace.confirmEditSave();
-      else receipt = await (primaryReceipt || notes.confirmPrimarySave?.()) ? 'saved' : 'failed';
+      if (app.workspace?.confirmEditSave) receipt = await app.workspace.confirmEditSave({commentAddr});
+      else receipt = await (primaryReceipt || notes.confirmPrimarySave?.({commentAddr})) ? 'saved' : 'failed';
     }
     catch { recordFallback('tools-base:comment-confirm-save'); receipt = 'failed'; }
     settle(receipt, primaryReceipt ? await primaryReceipt : false);
@@ -1850,7 +1850,7 @@ export function showRename(app, addr, { suggested = '' } = {}) {
     initialComment = nextComment;
     savingRename = true;
     nameIn.disabled = memo.disabled = true;
-    confirmCommentReceipt(app, sheet, () => sourceCurrent() && (app.notes.comment(addr) || '') === nextComment, feedback, () => {
+    confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === nextComment, feedback, () => {
       savingRename = false;
       nameIn.disabled = memo.disabled = false;
     }, receipt => notifyCommentReceipt(app, nextComment, receipt), () => {
@@ -1996,7 +1996,7 @@ export function showComment(app, addr) {
     }
     saving = true;
     memo.disabled = true;
-    confirmCommentReceipt(app, sheet, () => sourceCurrent() && (app.notes.comment(addr) || '') === after, feedback, () => {
+    confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === after, feedback, () => {
       saving = false;
       memo.disabled = false;
     }, receipt => {

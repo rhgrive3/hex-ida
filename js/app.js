@@ -4228,6 +4228,10 @@ export class App {
       const currentValue = () => notes.comment(addr) || '';
       const confirmedValue = () => typeof notes.confirmedComment === 'function' ? notes.confirmedComment(addr) || '' : currentValue();
       const before = currentValue(), canonical = confirmedValue();
+      // REG-COMMENT-UNDO-RECEIPT (#10285, tests/fe-sweep-r3-track-04.test.mjs):
+      // a replay already committed before an unrelated edit interrupted its
+      // confirmation. Move history without submitting the same write twice.
+      if (before === value && canonical === value) return true;
       // REG-COMMENT-UNDO-RECEIPT: an older local draft must not overwrite an
       // unrelated peer value. A failed replay can be retried only if its
       // primary predecessor is still the expected text. Undo can also cancel
@@ -4259,7 +4263,7 @@ export class App {
         // The setter accepted the live draft, not necessarily its IDB write.
         // Capture the exact primary receipt before any other user edit.
         let receipt;
-        try { receipt = notes.confirmPrimarySave?.(); }
+        try { receipt = notes.confirmPrimarySave?.({commentAddr:addr}); }
         catch { recordFallback('app:comment-undo-confirm-primary'); return publish(false); }
         return Promise.resolve(receipt).then(ok => publish(ok === true, true), () => {
           recordFallback('app:comment-undo-confirm-primary'); return publish(false, true);
@@ -5233,7 +5237,7 @@ export class App {
       this.updateChrome?.();
       // Ordinary note/bookmark listeners suppress autosave while applying a
       // delta. Capture the cleared full project before another file can bind.
-      if (mirror) mirrorReceipt = mirror.persistReset();
+      if (mirror) mirrorReceipt = mirror.persistReset(noteReceipt);
       // Edits made after the cleared snapshot are legitimate. Do not drop
       // their scheduled delta just because the reset receipt is still pending.
       reset.blockWrites = false;
@@ -5253,6 +5257,22 @@ export class App {
   }
 
   /* ── ファイルを開く ───────────────────────────────────────── */
+
+  _confirmCommentDiscard(signal) {
+    return new Promise((resolve) => {
+      const cancel = () => resolve(false);
+      signal.addEventListener('abort', cancel, { once: true });
+      alertDialog(pick('未保存のコメントがあります', 'Unsaved comments'), pick(
+        'コメントを保存できませんでした。現在のファイルに戻って保存をやり直すか、未保存の変更を破棄して次のファイルを開いてください。',
+        'Comments could not be saved. Stay and retry saving, or discard unsaved comment changes and open the next file.',
+      ), {
+        signal, focusCancel: true,
+        cancelLabel: pick('現在のファイルに戻る', 'Stay on this file'),
+        confirmLabel: pick('破棄して開く', 'Discard and open'),
+        onConfirm: () => resolve(true), onCancel: cancel,
+      });
+    });
+  }
 
   async openFile(file, opts) {
     if (!file || this._lifecycleController?.signal?.aborted) return;
@@ -5274,6 +5294,19 @@ export class App {
     }
     const fileSize = Number(file.size);
     if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
+    // Automatic mirrors only contain committed comments. Before replacing
+    // the backend, let pending writes settle and protect any failed drafts.
+    const outgoing = this.notes;
+    if (outgoing?.commentDraftRevision != null) {
+      try { await outgoing.flush(); }
+      catch { recordFallback('app:open-comment-flush'); }
+      if (signal.aborted || outgoing !== this.notes) return;
+      const draftRevision = outgoing.commentDraftRevision;
+      if (draftRevision != null) {
+        if (!await this._confirmCommentDiscard(signal)) return;
+        if (signal.aborted || outgoing !== this.notes || draftRevision !== outgoing.commentDraftRevision) return;
+      }
+    }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });

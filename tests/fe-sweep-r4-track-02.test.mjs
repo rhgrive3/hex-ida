@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { NoteStore } from '../js/names.js';
 import { App } from '../js/app.js';
 import { applyWorkspaceProject } from '../js/workspace.js';
 import { setLang, t } from '../js/i18n.js';
@@ -290,4 +291,41 @@ test('R4-T2-05: applyWorkspaceProject and onAutoNamedBatch call syncSymbolsStore
 
   assert.equal(accepted.length, 1);
   assert.equal(batchSyncCalls, 1, 'onAutoNamedBatch must call this.syncSymbolsStore() when names are added');
+});
+
+test('openFile protects failed comment drafts until an explicit, current discard', async (t) => {
+  for (const decision of ['stay', 'discard', 'edited', 'aborted', 'saved']) {
+    await t.test(decision, async () => {
+      const notes = new NoteStore('outgoing', [], { enableSync: false, idb: {
+        async putDelta() {
+          if (decision !== 'saved') throw new Error('storage full');
+          return { revision: 1 };
+        },
+      } });
+      notes.setComment(1n, 'local edit');
+      let prompts = 0, opens = 0, captures = 0;
+      const app = {
+        notes, flushDeltaSave() {}, persistAnalysisSession() {},
+        workspace: { autosave() { captures++; } },
+        _confirmCommentDiscard() {
+          prompts++;
+          assert.equal(notes.comment(1n), 'local edit');
+          assert.equal(notes.persistenceEntries('comments').size, 0);
+          if (decision === 'edited') notes.setComment(1n, 'later edit', { save: false });
+          if (decision === 'aborted') app._fileErrorController.abort();
+          return decision !== 'stay';
+        },
+        store: { set() {} }, _clearV6AutoDeferTimer() {}, setBusy() {}, updateChrome() {},
+        backend: { async open() { opens++; throw Object.assign(new Error('stop after open'), { stale: true }); } },
+      };
+      await App.prototype.openFile.call(app, { name: 'next.bin', size: 64 });
+      const allowed = decision === 'discard' || decision === 'saved';
+      assert.equal(prompts, decision === 'saved' ? 0 : 1);
+      assert.equal(opens, allowed ? 1 : 0);
+      assert.equal(captures, opens);
+      assert.equal(notes.comment(1n), decision === 'edited' ? 'later edit' : 'local edit');
+      assert.equal(notes.commentDraftRevision == null, decision === 'saved');
+      notes.dispose();
+    });
+  }
 });

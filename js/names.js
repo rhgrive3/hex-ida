@@ -341,6 +341,8 @@ export class NoteStore {
     this._mirrorSeedFailed = false;
     this._mirrorSaveError = null;
     this._commentRevisions = new Map();
+    this._commentReceipts = new WeakMap();
+    this._commentClearEpoch = 0;
     this._commentFenceRevision = 0;
     this._commentViewRevision = 0;
     this._commentCanonical = new Map();
@@ -547,13 +549,21 @@ export class NoteStore {
 
   // A later mirror receipt does not acknowledge a failed or queued primary
   // edit. Await exactly the captured writer queue and reject newer edits.
-  async confirmPrimarySave() {
+  async confirmPrimarySave({commentAddr = null} = {}) {
     if (!this._useIdb) return !this.lastSaveError && this.lastMutationSaved !== false;
-    const receipt = this._idbQueue, rev = this._revCounter;
+    const edit = commentAddr == null ? null : this._localDirty.get('comments:' + key(commentAddr));
+    const receipt = this._commentReceipts.get(edit) ?? this._idbQueue;
+    const rev = this._revCounter, epoch = this._commentClearEpoch;
     const result = await receipt;
-    return !this._disposed && receipt === this._idbQueue && rev === this._revCounter
-      && result !== false && this._idbPendingWrites === 0 && this._localDirty.size === 0
-      && this.lastMutationSaved && !this.lastSaveError;
+    if (this._disposed || result === false || epoch !== this._commentClearEpoch) return false;
+    // REG-COMMENT-SCOPED-RECEIPT (#10285, tests/notes-idb.test.mjs and
+    // fe-sweep-r3-track-04.test.mjs): only a successor on this row can
+    // invalidate its receipt. Another write can still block store-wide success.
+    if (edit) return Number.isSafeInteger(edit.committedRevision)
+      && this._commentRevisions.get(edit.key) === edit.committedRevision
+      && !this._localDirty.has('comments:' + edit.key) && this.confirmedComment(commentAddr) === edit.value;
+    return receipt === this._idbQueue && rev === this._revCounter && this._idbPendingWrites === 0
+      && this._localDirty.size === 0 && this.lastMutationSaved && !this.lastSaveError;
   }
 
   // Current live drafts are deliberately separate from primary durability.
@@ -639,7 +649,11 @@ export class NoteStore {
           }
           this.dirty = this._localDirty.size > 0;
           this.lastMutationSaved = !this.dirty;
-          if (!this.dirty) {
+          // REG-POINT-RECOVERY (#10285, tests/names-multitab-sync.test.mjs):
+          // a successful later write clears a transient point failure. Dirty
+          // rows still block whole-store confirmation, and an uncommitted
+          // comment must keep its failure visible for a deliberate retry.
+          if (!this.dirty || !this._commentCanonical.size) {
             this.lastSaveError = null;
             this.onSaveSuccess?.();
           }
@@ -1518,6 +1532,7 @@ export class NoteStore {
       this.lastMutationSaved = kind!=='comments' && !this._idbSnapshot.error;
       this.dirty = !this.lastMutationSaved || this._localDirty.size > Number(this._localDirty.has(dirtyKey));
       const commentBasis=meta?.commentBasis;
+      const commentEpoch=this._commentClearEpoch;
       const submittedEdit=commentBasis?this._localDirty.get(dirtyKey):null;
       // At an idle editor, reserve the real native write transaction now.
       // If another backend operation/wrapper prevents it, preserve the old
@@ -1544,7 +1559,10 @@ export class NoteStore {
           return this._idb.putDelta(this.id,kind,String(recordKey),value,{generation,rev,updatedAt,commentBasis:witness});
         },
         (result) => {
-          if(result?.commentSuperseded)return;
+          // REG-COMMENT-CLEAR-EPOCH (#10285, tests/notes-idb.test.mjs):
+          // an earlier write must never reinstall a cleared row's revision
+          // or adopt the new draft and erase its pending clear ticket.
+          if(result?.commentSuperseded || (commentBasis && commentEpoch!==this._commentClearEpoch))return;
           const cur = this._localDirty.get(dirtyKey);
           if(commentBasis&&Number.isSafeInteger(result?.revision)){
             if(submittedEdit?.rev===rev)submittedEdit.committedRevision=result.revision;
@@ -1583,8 +1601,14 @@ export class NoteStore {
             updatedAt,
           });
           this._writePing(rev, idbRev);
+          // REG-COMMENT-COMMIT-CAPTURE (#10285, tests/hexdb-session-persistence.test.mjs):
+          // slow writes may outlive both automatic backups of the old value.
+          if(commentBasis && submittedEdit?.committedRevision===result?.revision && Number.isSafeInteger(result?.revision)
+              && this._commentRevisions.get(String(recordKey))===result.revision)
+            this._notifyChange('comment',{key:String(recordKey),value,committed:true});
         },
       );
+      if(submittedEdit)this._commentReceipts.set(submittedEdit,receipt);
       if(commentBasis)void receipt.then(saved=>{if(!saved&&!this._disposed)void this.hydrateFromIdb({migrate:false});});
       return true;
     }
@@ -1714,6 +1738,7 @@ export class NoteStore {
       // TypeStore edits nested members in place. Freeze this request's data,
       // but let earlier commits on this same snapshot update its diff base.
       const basis = this._idbSnapshot;
+      const commentEpoch=this._commentClearEpoch;
       const commentViewRevision=this._commentViewRevision;
       const commentRevisions=new Map(this._commentRevisions);
       try {
@@ -1759,6 +1784,8 @@ export class NoteStore {
           );
         },
         (result) => {
+          // REG-COMMENT-CLEAR-EPOCH: a queued full save can predate clear too.
+          if (commentEpoch !== this._commentClearEpoch) return;
           if (replace && Number.isFinite(result?.revision)) {
             basis.revision = result.revision;
             this._commentRevisions.clear();
@@ -1771,10 +1798,12 @@ export class NoteStore {
           if(Number.isSafeInteger(result?.commentFenceRevision))
             this._commentFenceRevision=Math.max(this._commentFenceRevision,result.commentFenceRevision);
           basis.structs = snapshot.structs;
+          let commentsCommitted=false;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
             if(meta.kind==='comments'&&Number.isSafeInteger(result?.revision)){
               meta.committedRevision=result.revision;
+              commentsCommitted=true;
               const newer=(this._commentRevisions.get(meta.key)||0)>result.revision||this._commentFenceRevision>result.revision;
               if(cur?.rev===meta.rev){
                 if(newer){
@@ -1797,6 +1826,8 @@ export class NoteStore {
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
           this._broadcastSync({ op: 'save', replace, generation, rev, idbRev });
           this._writePing(rev, idbRev);
+          // REG-COMMENT-COMMIT-CAPTURE: one backup refresh for the entire batch.
+          if(commentsCommitted)this._notifyChange('comment',{committed:true});
         },
         basis,
       );
@@ -1974,6 +2005,14 @@ export class NoteStore {
     return ok;
   }
 
+  // A discard decision applies only to the drafts the user saw.
+  get commentDraftRevision() {
+    for (const edit of this._localDirty.values()) {
+      if (edit.kind === 'comments') return this._revCounter;
+    }
+    return null;
+  }
+
   commentCount() { return this.comments.size; }
 
   /* ── 変数と型 ─────────────────────────────────────────── */
@@ -2084,6 +2123,7 @@ export class NoteStore {
     // REG-NOTES-STRUCT-SYNC: TypeStore.add retains this array across clear.
     this.structs.length = 0;
     this._localDirty.clear();
+    this._commentClearEpoch++;
     this._commentRevisions.clear();
     this._commentCanonical.clear();
     this.dirty = true;

@@ -170,6 +170,16 @@ class MockNotesIdb {
     };
     return { revision: rec.meta.revision };
   }
+  // #10285: model the atomic seed contract. The in-memory replaceStore
+  // below updates all rows synchronously before yielding its receipt.
+  async seedIfMissing(storeId, snapshot, {guard = () => true} = {}) {
+    if (this.stores.has(storeId)) {
+      return {seeded:false, primaryPresent:true, revision:this.stores.get(storeId).meta?.revision};
+    }
+    if (!guard()) return {seeded:false, primaryPresent:false, revision:0};
+    const {revision} = await this.replaceStore(storeId, snapshot, {replace:true});
+    return {seeded:true, primaryPresent:true, revision};
+  }
   async replaceStore(storeId, snapshot, { replace = false } = {}) {
     this.replaceStoreCalls.push({ storeId, snapshot, replace });
     if (this.failNext) {
@@ -698,6 +708,10 @@ test('real NotesIdbBackend + NoteStore integration: 2-tab IDB OCC merge, replace
   assert.equal(errorsA.at(-1)?.code, 'QUOTA_EXCEEDED');
   assert.equal(tabA.lastSaveError, null, 'subsequent successful queued write must clear lastSaveError');
   assert.ok(successesA > successesBefore, 'onSaveSuccess must fire after recovery write succeeds');
+  assert.equal(tabA.dirty, true, 'the earlier failed key still needs its own save');
+  assert.equal(await tabA.confirmPrimarySave(), false);
+  assert.equal(await tabA.saveAsync(), true);
+  assert.equal((await idb.loadStore('real-idb-file')).entries.names.get('24576'), 'fails_first');
 
   tabA.dispose();
   tabB.dispose();
