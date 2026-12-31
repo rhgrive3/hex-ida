@@ -7,7 +7,7 @@ import { engineTypes, unityRegistration, unityLayout } from '../js/metadata/engi
 import { parseMetadataAuto, parseMetadataAutoAsync } from '../js/il2cpp.js';
 import { gunzipSync } from 'node:zlib';
 import { parseTpiStream, PdbDebugInfoProvider } from '../js/analysis/debug/pdb.js';
-import { enginePdbLayouts, peCodeView } from '../js/metadata/engine-pdb.js';
+import { enginePdbLayouts, pdbTypeLayouts, peCodeView } from '../js/metadata/engine-pdb.js';
 
 import { analysisFromBinaryImage, extractDwarfStructTypesAndFunctions } from '../js/platform/analysis-result.js';
 import { mergeMachOAnalysisResults } from '../js/macho-analysis-merge.js';
@@ -194,6 +194,23 @@ test('REG-PDB-LF-INDEX the PDB button and the debug provider show a split struct
   broken[at + 4] = 1;
   assert.ok(provider.probe({ ...image, pdbBytes: broken }).diagnostics
     .includes('LF_FIELDLIST continuations not linked: cycle (1)'));
+});
+
+test('REG-PDB-LF-INDEX reading split structures never costs the layouts that were readable before', () => {
+  const list = (n, next) => ({ kind: 'field-list', members: Array.from({ length: n }, (_, i) => ({ name: 'm' + i, offset: 0, typeIndex: 0x74 })),
+    ...(next && { continuation: { fieldList: next } }) });
+  const struct = (name, fieldList) => ({ kind: 'aggregate', name, fieldList, sizeBytes: 4 });
+  const read = records => [...pdbTypeLayouts(new Map(records), new Set(['A', 'B', 'C'])).values()].map(l => l.fields.length);
+  // 99999 continued fields and their one record fit; B then falls back to its first record.
+  const tail = n => [[1, list(n)], [2, list(3, 1)], [3, struct('A', 2)], [4, struct('B', 2)], [5, struct('C', 1)]];
+  assert.deepEqual(read(tail(10)), [13, 13, 10]);
+  assert.deepEqual(read(tail(99990).slice(0, 4)), [99993, 3]);
+  assert.deepEqual(read(tail(99999).slice(0, 3)), [100002]);
+  assert.deepEqual(read(tail(100000).slice(0, 3)), [3]);
+  // The older limit, on the records the types name themselves, is unchanged.
+  assert.deepEqual(read([[1, list(100000)], [2, struct('A', 1)]]), [100000]);
+  assert.throws(() => read([[1, list(100001)], [2, struct('A', 1)]]), /PDB field budget exceeded/);
+  assert.deepEqual(read([[1, { kind: 'procedure' }], [2, struct('A', 1)], [3, struct('B', 9)]]), [0, 0]);
 });
 
 import { inferCocos2d, cocosVirtualTargets } from '../js/metadata/cocos2d.js';

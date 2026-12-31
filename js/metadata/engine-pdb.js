@@ -36,9 +36,16 @@ export function enginePdbLayouts(binary, pdb, wanted) {
       parseDbiHeader(msf.streams[3].read())?.age !== info.age) throw new Error('PDB GUID/age mismatch');
   const stream = msf.streams[2].read();
   if (!stream?.length) throw new Error('PDB type stream unavailable');
-  const { types } = parseTpiStream(stream);
+  return pdbTypeLayouts(parseTpiStream(stream).types, wanted);
+}
+
+export function pdbTypeLayouts(types, wanted) {
   const layouts = new Map();
   let remaining = 100000;
+  // REG-PDB-LF-INDEX: 28 split structs of 4000 members ran into the limit above
+  // and lost every layout. Past this one a type shows its first record, as
+  // before; each further record costs one, since it may hold methods only.
+  let continued = 100000;
   for (const record of types.values()) {
     if (record.kind !== 'aggregate' || record.forwardReference || !record.sizeBytes) continue;
     const name = record.name;
@@ -47,10 +54,9 @@ export function enginePdbLayouts(binary, pdb, wanted) {
     const list = types.get(record.fieldList);
     const fields = [];
     for (const segment of fieldListSegments(types, list)) {
-      // A continuation costs one field too: one holding methods only has none.
-      if (segment !== list && --remaining < 0) throw new Error('PDB field budget exceeded');
+      if (segment !== list && (continued -= segment.members.length + 1) < 0) break;
       for (const member of segment.members) {
-        if (--remaining < 0) throw new Error('PDB field budget exceeded');
+        if (segment === list && --remaining < 0) throw new Error('PDB field budget exceeded');
         const type = describeTypeIndex(member.typeIndex, types);
         const size = type.widthBits && type.widthBits % 8 === 0 ? type.widthBits / 8 : type.sizeBytes;
         fields.push({ name: member.name, offset: member.offset, type: type.name, size });

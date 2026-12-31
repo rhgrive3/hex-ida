@@ -225,6 +225,7 @@ test('REG-PDB-LF-INDEX: a link that is not backed by a whole list stays incomple
     cycle: [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('b', 4), link(0x1000))], ['a'], 'cycle'],
     'before a cycle': [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('b', 4), link(0x1002))], ['a', 'b'], 'cycle'],
     'past the end': [[list(a, link(0x1002)), struct('S', 2, 0x1000)], ['a'], 'missing'],
+    'index zero': [[list(a, link(0)), struct('S', 1, 0x1000)], ['a'], 'missing'],
     'primitive index': [[list(a, link(0x74)), struct('S', 2, 0x1000)], ['a'], 'missing'],
     'largest index': [[list(a, link(0xffffffff)), struct('S', 2, 0x1000)], ['a'], 'missing'],
     'another record kind': [[list(a, link(0x1001)), struct('S', 2, 0x1000)], ['a'], 'not-a-field-list'],
@@ -235,7 +236,6 @@ test('REG-PDB-LF-INDEX: a link that is not backed by a whole list stays incomple
     'not aligned': [[list(member('a', 0).slice(0, 12), [...u16(0x150d), 3, 0, ...u32(0x74), 4, 0, 0x62, 0x62, 0], link(0x1002)),
       struct('S', 3, 0x1000), tail], ['a', 'bb'], 'malformed'],
     'cut short': [[list(a, link(0x1002).slice(0, 6)), struct('S', 2, 0x1000), tail], ['a'], 'malformed'],
-    'no member of its own': [[list(link(0x1002)), struct('S', 1, 0x1000), tail], [], 'malformed'],
     'incomplete tail': [[list(a, link(0x1002)), struct('S', 2, 0x1000), list(member('z', 4), method('f'))], ['a', 'z'], null],
     'unknown child before the link': [[list(a, method('f'), link(0x1002)), struct('S', 2, 0x1000), tail], ['a', 'z'], null],
   };
@@ -255,11 +255,14 @@ test('REG-PDB-LF-INDEX: the declared count is checked against the whole chain', 
     const parsed = parseTpiStream(stream(...lists, struct('S', count, 0x1001)));
     assert.equal(layouts(parsed).length, published, `struct ${count}`);
     assert.equal(describeTypeIndex(0x1002, parsed.types).complete, published === 1);
+    // clang 18 writes 70000 members as 4464 (16 bits): the stream is not whole.
+    assert.equal(parsed.complete, published === 1);
+    assert.deepEqual([...parsed.fieldListIssues], published ? [] : [['count-mismatch', 1]]);
   }
-  const values = [list(enumerate('B', 1), enumerate('C', 2)), list(enumerate('A', 0), link(0x1000))];
-  for (const [count, complete] of [[1, false], [3, true], [4, false]]) {
-    const parsed = parseTpiStream(stream(...values, enumeration('E', count, 0x1001)));
-    assert.equal(parsed.types.get(0x1002).complete, complete, `enum ${count}`);
+  const values = [list(enumerate('C', 2)), list(enumerate('B', 1), link(0x1000)), list(enumerate('A', 0), link(0x1001))];
+  for (const [count, complete] of [[1, false], [2, false], [3, true], [4, false]]) {
+    const parsed = parseTpiStream(stream(...values, enumeration('E', count, 0x1002)));
+    assert.equal(parsed.types.get(0x1003).complete, complete, `enum ${count}`);
     assert.equal(parsed.complete, complete);
   }
   // A member behind the link must not pass for an enumerator, nor the reverse.
@@ -285,7 +288,27 @@ test('REG-PDB-LF-INDEX: the record budget admits an exact fit and nothing beyond
   assert.equal(layouts(parseTpiStream(forward, { maxRecords: 3 })).length, 1);
 });
 
-test('REG-PDB-LF-INDEX: long shared chains need no recursion and are not expanded once types run out', () => {
+test('REG-PDB-LF-INDEX: a first record that holds only the link is valid', () => {
+  // clang 18 writes this for `struct LongF { int <65260 characters>; int last; }`.
+  const parsed = parseTpiStream(stream(list(member('long', 0), member('last', 4)), list(link(0x1000)), struct('LongF', 2, 0x1001)));
+  assert.equal(parsed.complete, true);
+  assert.deepEqual(layouts(parsed)[0].members.map((m) => m.name), ['long', 'last']);
+});
+
+test('REG-PDB-LF-INDEX: a split type does not use up the type budget of the others', () => {
+  // `Wide` with 4096 ints before `Small` turned the types of Small into `unknown`.
+  const parsed = parseTpiStream(stream(
+    list(member('c', 8)), list(member('a', 0), member('b', 4), link(0x1000)), struct('Wide', 3, 0x1001),
+    list(member('x', 0), member('y', 4)), struct('Small', 2, 0x1003)));
+  const published = new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed, maxTypeWork: 3 } });
+  assert.deepEqual(published.map(({ name, members }) => [name, members.map((m) => [m.name, m.offset, m.type.name])]), [
+    ['Wide', [['a', 0, 'int'], ['b', 4, 'unknown'], ['c', 8, 'unknown']]],
+    ['Small', [['x', 0, 'int'], ['y', 4, 'int']]],
+  ]);
+  assert.equal(published.status.stopReason, 'budget-exhausted');
+});
+
+test('REG-PDB-LF-INDEX: long shared chains need no recursion and are copied a bounded number of times', () => {
   const depth = 20000;
   const lists = Array.from({ length: depth }, (_, i) => (i ? list(member('m', 0), link(0x1000 + i - 1)) : list(member('m', 0))));
   const owners = Array.from({ length: 2000 }, (_, i) => struct('S', depth - i, 0x1000 + depth - 1 - i));
@@ -293,8 +316,18 @@ test('REG-PDB-LF-INDEX: long shared chains need no recursion and are not expande
   assert.equal(parsed.complete, true);
   const published = layouts(parsed);
   assert.equal(published[0].members.length, depth);
-  assert.equal(published.length, 1, 'the type budget ended inside the first chain');
+  // 200000 records may be copied; each copy costs its members and its records.
+  assert.equal(published.length, 5);
   assert.equal(published.status.stopReason, 'budget-exhausted');
+  assert.ok(published.typeRender.reasons.includes('split-field-list-budget'));
+  // Links without members cost the same: 2000 owners must not walk 20000 each.
+  const empty = Array.from({ length: depth }, (_, i) => list(...(i ? [link(0x1000 + i - 1)] : [])));
+  const none = Array.from({ length: 2000 }, () => struct('N', 0, 0x1000 + depth - 1));
+  assert.equal(layouts(parseTpiStream(stream(...empty, ...none))).length, 10);
+  const two = parseTpiStream(stream(list(member('b', 4)), list(member('a', 0), link(0x1000)), struct('S', 2, 0x1001)));
+  for (const [maxRecords, count] of [[3, 0], [4, 1]]) {
+    assert.equal(new PdbDebugInfoProvider().aggregates({ parsed: { tpi: two, maxRecords } }).length, count, `budget ${maxRecords}`);
+  }
   // The same chain closed into one cycle.
   const closed = parseTpiStream(stream(list(member('m', 0), link(0x1000 + depth - 1)), ...lists.slice(1)));
   assert.deepEqual([...closed.fieldListIssues], [['cycle', depth]]);
@@ -321,11 +354,11 @@ test('REG-PDB-STATIC-MEMBER: the clang layout keeps static and instance members 
 });
 
 test('REG-PDB-STATIC-MEMBER: statics are counted across a split list, and never as anything else', () => {
-  const parts = [list(member('b', 4), statics('t')), list(statics('s'), member('a', 0), link(0x1000))];
+  const parts = [list(statics('t')), list(member('b', 4), link(0x1000)), list(statics('s'), member('a', 0), link(0x1001))];
   for (const [count, published] of [[2, 0], [3, 0], [4, 1], [5, 0]]) {
-    assert.equal(layouts(parseTpiStream(stream(...parts, struct('S', count, 0x1001)))).length, published, `declared ${count}`);
+    assert.equal(layouts(parseTpiStream(stream(...parts, struct('S', count, 0x1002)))).length, published, `declared ${count}`);
   }
-  const [whole] = layouts(parseTpiStream(stream(...parts, struct('S', 4, 0x1001))));
+  const [whole] = layouts(parseTpiStream(stream(...parts, struct('S', 4, 0x1002))));
   assert.deepEqual([whole.members.map((m) => m.name), whole.staticMembers.map((m) => m.name)], [['a', 'b'], ['s', 't']]);
   const only = parseTpiStream(stream(list(statics('z')), struct('OnlyStatic', 1, 0x1000, 1)));
   assert.deepEqual(layouts(only).map(({ members, staticMembers }) => [members.length, staticMembers.length]), [[0, 1]]);
@@ -340,6 +373,7 @@ test('REG-PDB-STATIC-MEMBER: a record that is not whole proves nothing', () => {
   for (const [label, child] of [
     ['no name', s.slice(0, 8)], ['name not ended', [...s.slice(0, 8), 0x73]],
     ['no filler', [...u16(0x150e), 3, 0, ...u32(0x74), 0x73, 0]],
+    ['wrong filler', [...u16(0x150e), 3, 0, ...u32(0x74), 0x73, 0, 0xf1, 0xf2]],
   ]) {
     const parsed = parseTpiStream(stream(list(member('a', 0), child, label === 'no filler' ? member('b', 4) : []), struct('S', 2, 0x1000)));
     assert.equal(parsed.types.get(0x1000).complete, false, label);

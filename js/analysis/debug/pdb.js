@@ -652,10 +652,11 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
       const fieldList = parseFieldList(view, bytes, body, end, unmodelled);
       if (!fieldList.complete) fieldListsComplete = false;
       if (fieldList.malformedLink) countFieldListIssue(fieldListIssues, 'malformed');
-      if (fieldList.next != null) continuations.set(index, fieldList.next);
+      const linked = fieldList.next != null;
+      if (linked) continuations.set(index, { target: fieldList.next, complete: fieldList.complete });
       types.set(index, {
         leaf, kind: 'field-list', members: fieldList.members, statics: fieldList.statics,
-        enumerators: fieldList.enumerators, complete: fieldList.complete,
+        enumerators: fieldList.enumerators, complete: fieldList.complete && !linked,
       });
     } else if (leaf === LF_ARGLIST) {
       // Historical fixtures contain a leaf-only LF_ARGLIST. Preserve the
@@ -703,6 +704,17 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
     if (!fieldListMatches) {
       record.complete = false;
       enumFieldListsComplete = false;
+    }
+  }
+
+  // REG-PDB-LF-INDEX: clang 18 writes the count of a 70000-member struct in 16
+  // bits, as 4464. Such a type is not published, so its stream is not whole.
+  for (const record of types.values()) {
+    if (record.kind !== 'aggregate' || record.forwardReference) continue;
+    const fields = types.get(record.fieldList);
+    if (fields?.continuation && fields.complete && !completeAggregateFields(record, fields)) {
+      countFieldListIssue(fieldListIssues, 'count-mismatch');
+      fieldListsComplete = false;
     }
   }
 
@@ -801,11 +813,9 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
     let nameEntry = null;
     if (leaf === LF_INDEX) {
       // REG-PDB-LF-INDEX (issue-5773 test): { u16 leaf, u16 zero, u32 index }
-      // ends the list on a 4-byte boundary. A list with nothing before the
-      // link is refused as well: 0x1000 -> 0x1001 -> ... of empty lists would
-      // make a walk longer than the member count that is checked.
-      if (offset + 8 !== end || ((offset - start) & 3) !== 0 || offset === start
-        || view.getUint16(offset + 2, true) !== 0) {
+      // ends the list on a 4-byte boundary. It may be the only child: clang 18
+      // does that when the first member name nearly fills a record.
+      if (offset + 8 !== end || ((offset - start) & 3) !== 0 || view.getUint16(offset + 2, true) !== 0) {
         malformedLink = true;
         complete = false;
         break;
@@ -896,24 +906,20 @@ function countFieldListIssue(issues, reason) {
 }
 
 /**
- * REG-PDB-LF-INDEX: joins every list with the one its LF_INDEX names. Struct
- * Wide (4000 members, clang 18) has 1255 of them in the first record; the rest
- * were lost. Each record keeps its own members, `continuation` names the next
- * record and holds the counts behind it, so a shared tail is neither copied nor
- * visited twice. A list is complete only when everything behind it is.
+ * REG-PDB-LF-INDEX: joins every list with the one its LF_INDEX names. A clang 18
+ * struct of 4000 members with 40-character names has 1255 of them in the first
+ * record; the rest were lost. Each record keeps its own members, `continuation`
+ * names the next record and holds the counts behind it, so a shared tail is
+ * neither copied nor visited twice.
  *
- * Runs after the stream walk (a link may point either way) and without
- * recursion: a 64 MiB stream can chain more records than the stack holds.
- * Returns false when a list stays incomplete.
+ * A linked list arrives here as incomplete and becomes complete only when
+ * everything behind it is. Runs after the stream walk (a link may point either
+ * way) and without recursion: a stream can chain more records than the stack
+ * holds. Returns false when a list stays incomplete or the caller cancelled.
  */
 function linkFieldLists(types, continuations, issues, signal) {
   const settled = new Set();
   let allComplete = true;
-  const refuse = (record, reason) => {
-    record.complete = false;
-    allComplete = false;
-    countFieldListIssue(issues, reason);
-  };
   for (const start of continuations.keys()) {
     const path = [];
     const position = new Map();
@@ -921,31 +927,29 @@ function linkFieldLists(types, continuations, issues, signal) {
     while (continuations.has(index) && !settled.has(index) && !position.has(index)) {
       position.set(index, path.length);
       path.push(index);
-      index = continuations.get(index);
+      index = continuations.get(index).target;
     }
     // Every list on a cycle keeps only its own members, whichever came first.
     const cycleStart = position.get(index) ?? path.length;
     for (let i = path.length - 1; i >= 0; i -= 1) {
-      const record = types.get(path[i]);
+      if (signal?.aborted) return false;
       settled.add(path[i]);
-      const target = continuations.get(path[i]);
+      const record = types.get(path[i]);
+      const { target, complete } = continuations.get(path[i]);
       const rest = types.get(target);
-      if (signal?.aborted) refuse(record, 'cancelled');
-      else if (i >= cycleStart) refuse(record, 'cycle');
-      else if (!rest) refuse(record, 'missing');
-      else if (rest.kind !== 'field-list') refuse(record, 'not-a-field-list');
+      const issue = i >= cycleStart ? 'cycle' : !rest ? 'missing' : rest.kind !== 'field-list' ? 'not-a-field-list' : null;
+      if (issue) countFieldListIssue(issues, issue);
       else {
         record.continuation = {
           fieldList: target,
+          records: 1 + (rest.continuation?.records ?? 0),
           members: fieldListCount(rest, 'members'),
           statics: fieldListCount(rest, 'statics'),
           enumerators: fieldListCount(rest, 'enumerators'),
         };
-        if (!rest.complete) {
-          record.complete = false;
-          allComplete = false;
-        }
+        record.complete = complete && rest.complete;
       }
+      if (!record.complete) allComplete = false;
     }
   }
   return allComplete;
@@ -982,6 +986,7 @@ const TYPE_RENDER_CYCLE_REASON = 'type-render-cycle';
 const TYPE_RENDER_DEPTH_REASON = 'type-render-depth-limit';
 const TYPE_RENDER_WORK_REASON = 'type-render-work-budget';
 const TYPE_RENDER_OUTPUT_REASON = 'type-render-output-budget';
+const SPLIT_FIELD_LIST_REASON = 'split-field-list-budget';
 
 function unknownTypeDescriptor() {
   return { name: 'unknown', complete: false };
@@ -1602,6 +1607,7 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
         tpi,
         sectionHeaders,
         imageBase,
+        maxRecords: resolvedBudget.maxRecords,
         maxDepth: resolvedBudget.maxDepth,
         maxTypeWork: resolvedBudget.maxTypeWork,
         maxTypeOutputChars: resolvedBudget.maxTypeOutputChars,
@@ -1697,16 +1703,15 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
       maxTypeWork: parsed.maxTypeWork ?? DEBUG_DEFAULT_BUDGET.maxTypeWork,
       maxTypeOutputChars: parsed.maxTypeOutputChars ?? DEBUG_DEFAULT_BUDGET.maxTypeOutputChars,
     });
-    const out = [];
+    const whole = [];
     for (const [index, record] of parsed.tpi.types) {
       if (record.kind !== 'aggregate' || record.forwardReference || !record.fieldList) continue;
       const fields = parsed.tpi.types.get(record.fieldList);
-      if (!completeAggregateFields(record, fields)) continue;
-      // REG-PDB-LF-INDEX: 2000 types on one 20000-part chain would copy it 2000
-      // times. Past the type budget every member is `unknown`, so stop there.
-      if (fields.continuation && renderContext.exhaustedReason != null) continue;
+      if (completeAggregateFields(record, fields)) whole.push({ index, record, fields, layout: null });
+    }
+    const describe = ({ index, record, fields }) => {
       const segments = [...fieldListSegments(parsed.tpi.types, fields)];
-      out.push({
+      return {
         typeIndex: index,
         name: record.name,
         sizeBytes: record.sizeBytes,
@@ -1720,8 +1725,24 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
           name: member.name,
           type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
         }))),
-      });
+      };
+    };
+    for (const entry of whole) if (!entry.fields.continuation) entry.layout = describe(entry);
+    // REG-PDB-LF-INDEX: split types come last, or one `Wide` of 4096 ints takes
+    // the type budget and `Small` after it gets three `unknown` types. Copies are
+    // limited too: 2000 types can share one chain of 20000 records.
+    let copies = parsed.maxRecords ?? DEBUG_DEFAULT_BUDGET.maxRecords;
+    for (const entry of whole) {
+      const rest = entry.fields.continuation;
+      if (!rest) continue;
+      copies -= entry.record.memberCount + 1 + rest.records;
+      if (copies < 0) {
+        renderContext.exhaust(SPLIT_FIELD_LIST_REASON);
+        break;
+      }
+      entry.layout = describe(entry);
     }
+    const out = whole.filter((entry) => entry.layout).map((entry) => entry.layout);
     return attachTypeRenderOutcome(out, result, renderContext);
   }
 }
