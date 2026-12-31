@@ -112,6 +112,50 @@ await check('no rule makes the browser style the whole page for one changed row'
   assert.deepEqual(wide, []);
 });
 
+await check('REG-HEX-CELL-TEXT: recycled words update digits and ASCII in the original text nodes', async () => {
+  await page.evaluate(() => {
+    const { viewer } = window.__app;
+    viewer.vp.style.maxHeight = '120px'; // The sample has only 16 visual lines of hex.
+    viewer.setMode('hex');
+    viewer.goToRow(0, 'top');
+  });
+  await page.waitForFunction(() => window.__app.viewer.pool.every((el) =>
+    el.style.display === 'none' || el._s.childElementCount === 4));
+  const result = await page.evaluate(async () => {
+    const { viewer } = window.__app;
+    const shown = () => viewer.pool.filter((el) => el.style.display !== 'none');
+    const cells = (el) => [...el._h.children, ...el._s.children];
+    const before = new Map(shown().map((el) => [el, cells(el).map((cell) => [cell.firstChild, cell.textContent])]));
+    viewer.vp.scrollTop = 24 * viewer.rowH;
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    let digits = 0, letters = 0, replaced = 0;
+    for (const el of shown()) {
+      const hex = viewer.rowData(el._row).bytes;
+      const ascii = hex.split(' ').map((pair) => {
+        const byte = parseInt(pair, 16);
+        return byte >= 32 && byte <= 126 ? String.fromCharCode(byte) : '.';
+      }).join('');
+      if (el._h.textContent !== hex || el._s.textContent !== ascii) throw new Error('stale word at ' + el._addr);
+      if (!before.has(el)) continue;
+      cells(el).forEach((cell, i) => {
+        const [text, value] = before.get(el)[i];
+        if (cell.textContent !== value) { if (i < 4) digits++; else letters++; }
+        if (cell.firstChild !== text) replaced++;
+      });
+    }
+    // A split " XX" must become "XX" when joined, with no trailing text.
+    const word = shown()[0];
+    word._h.children[1].firstChild.splitText(1);
+    viewer.setHexJoined(true);
+    await new Promise((done) => requestAnimationFrame(done));
+    const joined = word._h.textContent === viewer.rowData(word._row).bytes.replaceAll(' ', '');
+    return { digits, letters, replaced, joined };
+  });
+  assert.ok(result.digits > 0 && result.letters > 0, JSON.stringify(result));
+  assert.equal(result.replaced, 0, JSON.stringify(result));
+  assert.ok(result.joined, 'stale digits after joining a split byte');
+});
+
 await browser.close();
 server.close();
 if (failures) { console.error(`${failures} failed`); process.exit(1); }

@@ -79,11 +79,11 @@ function installMockDom() {
       return null;
     }
     querySelectorAll(sel) {
-      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const classes = sel.startsWith('.') ? sel.slice(1).split('.') : null;
       const out = [];
       const walk = (n) => {
         for (const c of n.children || []) {
-          if (cls && (c.classList.contains(cls) || c.className.split(/\s+/).includes(cls))) out.push(c);
+          if (classes?.every(cls => c.classList.contains(cls) || c.className.split(/\s+/).includes(cls))) out.push(c);
           walk(c);
         }
       };
@@ -367,6 +367,108 @@ function delayedColorQuery(mapped, count = 164) {
   lines[1]._origIdxs = [1, count - 2];
   return colorSelectionQuery(mapped, lines);
 }
+
+test('REG-PSEUDO-PAINT: only changed rows are written after a delayed group arrives', async () => {
+  const dom = installMockDom();
+  try {
+    for (const mapped of [false, true]) {
+      const view = createDecompilerProvenanceView(delayedColorQuery(mapped, 400), {
+        cleanView: false, idaStyle: false, lineNotes: false, functionComment: 'note',
+        currentSnapshot: () => ({ snapshotId: 'page' }),
+      });
+      try {
+        view.root._isDocRoot = true;
+        const key = async row => {
+          for (const fn of row.events.keydown) await fn({ key: 'Enter', preventDefault() {} });
+        };
+        // The function comment precedes the first mapped row.
+        const initial = view.code.querySelectorAll('.ui-pseudocode-line');
+        assert.ok(initial.every(row => row.getAttribute('aria-current') === null));
+        await key(initial[1]);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const [note, ...rows] = view.code.querySelectorAll('.ui-pseudocode-line');
+        assert.equal(rows.length, 400);
+        assert.equal(rows[398].getAttribute('aria-current'), null, 'unselected late row stays untouched');
+        assert.deepEqual(view.selectedAddresses(), [11n, 410n]);
+        let classes = 0, aria = 0, scans = 0;
+        const query = view.code.querySelectorAll.bind(view.code);
+        view.code.querySelectorAll = sel => { scans++; return query(sel); };
+        for (const row of [note, ...rows]) {
+          const set = row.setAttribute.bind(row);
+          row.setAttribute = (name, value) => {
+            if (name === 'aria-current') aria++;
+            set(name, value);
+          };
+          for (const method of ['add', 'remove', 'toggle']) {
+            const change = row.classList[method];
+            row.classList[method] = (...args) => {
+              if (args[0] === 'selected') classes++;
+              return change(...args);
+            };
+          }
+        }
+        const expect = (writes, ...selected) => {
+          assert.deepEqual({ classes, aria, scans }, { classes: writes, aria: writes, scans: 0 });
+          classes = aria = 0;
+          for (const row of [note, ...rows]) {
+            assert.equal(row.classList.contains('selected'), selected.includes(row));
+            assert.equal(row.getAttribute('aria-current') === 'true', selected.includes(row));
+          }
+        };
+        await key(rows[0]);
+        expect(0, rows[0], rows[399]);
+        view.lookupAddress(11n);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(1, rows[0]);
+        assert.equal(rows[399].getAttribute('aria-current'), 'false');
+        await key(rows[1]);
+        expect(3, rows[1], rows[398]);
+        note.closest = sel => sel === '.ui-pseudocode-line' ? note : null;
+        for (const fn of view.code.events.click) fn({ target: note });
+        expect(3, note);
+        assert.deepEqual(view.selectedAddresses(), []);
+        await key(rows[2]);
+        expect(2, rows[2]);
+        assert.equal(note.getAttribute('aria-current'), 'false');
+        view.lookupAddress('invalid', { from: 'assembly' });
+        expect(1);
+      } finally {
+        view.destroy();
+      }
+    }
+  } finally { dom.restore(); }
+});
+
+test('REG-PSEUDO-PAINT: clear a restored workspace row even if a late group member is selected', async () => {
+  const dom = installMockDom();
+  try {
+    const view = createDecompilerProvenanceView(delayedColorQuery(false), { cleanView: false, idaStyle: false });
+    try {
+      const rows = () => view.code.querySelectorAll('.ui-pseudocode-line');
+      const key = i => rows()[i].events.keydown[0]({ key: 'Enter', preventDefault() {} });
+      const selected = () => rows().flatMap((row, i) => {
+        const on = row.classList.contains('selected');
+        assert.equal(row.getAttribute('aria-current') === 'true', on);
+        return on ? [i] : [];
+      });
+      // product-base.js applyPseudoState restores a single row directly.
+      const restore = () => {
+        for (const [i, row] of rows().entries()) {
+          row.classList.toggle('selected', i === 3);
+          row.setAttribute('aria-current', String(i === 3));
+        }
+      };
+      restore();
+      key(0);
+      assert.deepEqual(selected(), [0]);
+      restore();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.deepEqual(selected(), [3, 163]);
+      key(2);
+      assert.deepEqual(selected(), [2]);
+    } finally { view.destroy(); }
+  } finally { dom.restore(); }
+});
 
 test('delayed rows follow the latest keyboard selection, not the first group shown', async () => {
   const dom = installMockDom();

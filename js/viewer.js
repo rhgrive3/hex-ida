@@ -35,6 +35,16 @@ const BRANCH_STEP = 32;
 const VARIABLE_BLOCK_BITS = 12n; // 4 KiB of code: more than twice BRANCH_REACH instructions
 
 const BIGINT_STR_RE = /^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[+-]?\d+)$/;
+
+// REG-HEX-CELL-TEXT (tests/ui/scroll-rows.browser.mjs): scrolling six lines
+// replaced 80 text nodes inside recycled spans. Reuse only a single text
+// node: joining a split " XX" would otherwise leave the second "XX" behind.
+function paintByteText(cell, value) {
+  const text = cell.firstChild;
+  if (text?.nodeType !== 3 || text.nextSibling) cell.textContent = value;
+  else if (text.data !== value) text.data = value;
+}
+
 // REG-HEX-WORDS (design-refresh.browser): 16 bytes share a visual line,
 // while a click, patch, search hit or selection still names one 4-byte word.
 // Do not coalesce worker requests or lose the last partial word.
@@ -61,8 +71,8 @@ function paintByteCells(el, bytes, hex, ascii, joined) {
     const letter = el._s.children[i];
     if (digit.className !== 'byte-' + kind) digit.className = letter.className = 'byte-' + kind;
     const pair = (i && !joined ? ' ' : '') + hex.slice(pos, pos + 2);
-    if (digit.textContent !== pair) digit.textContent = pair;
-    if (letter.textContent !== ascii[i]) letter.textContent = ascii[i];
+    paintByteText(digit, pair);
+    paintByteText(letter, ascii[i]);
   }
 }
 

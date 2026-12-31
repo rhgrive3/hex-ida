@@ -1083,6 +1083,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let activeOrigIndices = null;
   // A later render chunk can contain more rows for an already selected origin.
   let selectedOrigIndices = null;
+  let selectionPainted = false;
   let ensureRenderedThrough = null;
   /** The pressed row when it stands for no original line (a brace, a note). */
   let looseRow = null;
@@ -1225,33 +1226,50 @@ export function createDecompilerProvenanceView(query, options = {}) {
     toolbarAddr.append(chip);
     toolbarAddr.hidden = false;
   };
-  /** Mark the rows of these original lines, plus one row that has none. */
+  // REG-PSEUDO-PAINT (tests/ui/decompiler-provenance-initial-jump.test.mjs):
+  // selecting [0, 399] before row 399 arrives must later clear both rows.
+  // Resolve both selections against the current groups, including split and
+  // merged lines, without keeping a second index of rendered nodes.
+  const selectionRows = (active, loose) => {
+    const result = new Set();
+    if (loose) result.add(loose);
+    if (active) for (const oi of active) {
+      for (const row of rowsByOrig.get(oi) ?? EMPTY) result.add(row);
+    }
+    return result;
+  };
+  const markSelected = (row, on) => {
+    row.classList.toggle('selected', on);
+    row.setAttribute('aria-current', String(on));
+  };
   const paintSelection = (active, loose = null) => {
-    if (looseRow && looseRow !== loose) {
-      looseRow.classList.remove('selected');
-      looseRow.setAttribute('aria-current', 'false');
-    }
-    looseRow = loose;
+    const previous = selectionRows(selectedOrigIndices, looseRow);
+    const next = selectionRows(active, loose);
     selectedOrigIndices = active;
-    const selectedRows = new Set(loose ? [loose] : []);
-    if (active) for (const [origKey, group] of rowsByOrig) {
-      if (active.has(origKey)) {
-        for (const row of group) selectedRows.add(row);
+    looseRow = loose;
+    // applyPseudoState in product-base.js can replace the whole selection
+    // with one restored row. A late chunk may still carry the old selection,
+    // so check for restoration if even one expected mark is missing.
+    let checkRestored = !previous.size;
+    for (const row of previous) {
+      if (!row.classList.contains('selected')) checkRestored = true;
+      else if (!next.has(row)) markSelected(row, false);
+    }
+    if (checkRestored) {
+      for (const row of code.querySelectorAll?.('.ui-pseudocode-line.selected') ?? EMPTY) {
+        if (!next.has(row)) markSelected(row, false);
       }
     }
-    const seenRows = new Set();
-    for (const group of rowsByOrig.values()) {
-      for (const row of group) {
-        if (seenRows.has(row)) continue;
-        seenRows.add(row);
-        const on = selectedRows.has(row);
-        row.classList.toggle('selected', on);
-        row.setAttribute('aria-current', on ? 'true' : 'false');
+    // REG-PSEUDO-PAINT: the first selection gives mapped rows an explicit
+    // current state. Keep that work off the initial render of an idle view.
+    if (!selectionPainted) {
+      selectionPainted = true;
+      for (const group of rowsByOrig.values()) for (const row of group) {
+        if (!next.has(row) && row.getAttribute('aria-current') == null) row.setAttribute('aria-current', 'false');
       }
     }
-    if (loose) {
-      loose.classList.add('selected');
-      loose.setAttribute('aria-current', 'true');
+    for (const row of next) {
+      if (!row.classList.contains('selected')) markSelected(row, true);
     }
   };
   /** The words in the fixed bar; `certainty` is confirmed, inferred, none or unknown. */
@@ -2000,6 +2018,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rowsByOrig.clear();
       patchTitles.clear();
       selectedOrigIndices = null;
+      selectionPainted = false;
       looseRow = null;
       const activeLines = !cleanViewOn ? indexedRaw
         : options.idaStyle === false || styleSkipped ? cleanLines
@@ -2243,10 +2262,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
               if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs, null, { reveal: false }); }
             });
           }
-          if (selectedOrigIndices?.size && mergedOrigIdxs.some(oi => selectedOrigIndices.has(oi))) {
-            row.classList.add('selected');
-            row.setAttribute('aria-current', 'true');
-          }
+          if (selectedOrigIndices?.size && mergedOrigIdxs.some(oi => selectedOrigIndices.has(oi))) markSelected(row, true);
           for (const oi of mergedOrigIdxs) {
             let group = rowsByOrig.get(oi);
             if (!group) { group = []; rowsByOrig.set(oi, group); }

@@ -7,8 +7,7 @@
  * repeats the function list for the pointer only, like the scroll scrubber,
  * so it is hidden from assistive technology.
  *
- * The cost depends on the width of the band, not on the size of the file: one
- * lookup per device pixel.
+ * At most one lookup per device pixel, even for a very large file.
  */
 import { pick } from '../i18n.js';
 import { uiRoot } from '../ui-root.js';
@@ -20,14 +19,16 @@ const LIGHT = { named: ['#6f86ee', '#93a5f5'], unnamed: ['#d3dbec', '#e1e7f3'], 
 
 /** @param {ArrayLike<bigint>} starts sorted @param {bigint} address */
 export function floorIndex(starts, address) {
-  let lo = 0;
-  let hi = starts.length - 1;
-  let best = -1;
+  return floorBetween(starts, address, 0, starts.length - 1);
+}
+
+function floorBetween(starts, address, lo, hi) {
   while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    if (starts[mid] <= address) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    const mid = lo + ((hi - lo) >>> 1);
+    if (starts[mid] <= address) lo = mid + 1;
+    else hi = mid - 1;
   }
-  return best;
+  return hi;
 }
 
 // The setting of the app wins over the system.
@@ -44,15 +45,34 @@ function isDark(root) {
  * @returns {Int32Array}
  */
 export function mapColumns({ starts, from, size, width }) {
-  const columns = new Int32Array(Math.max(0, width)).fill(-1);
-  if (size <= 0n) return columns;
-  const first = floorIndex(starts, from - 1n) + 1;
-  for (let x = 0; x < columns.length; x++) {
-    const index = floorIndex(starts, from + (size * BigInt(x)) / BigInt(columns.length));
-    // A start before this region belongs to another section.
-    if (index >= first) columns[x] = index;
-  }
+  const columns = new Int32Array(Math.max(0, width));
+  fillColumns(columns, starts, from, size);
   return columns;
+}
+
+/** @param {Int32Array} columns @param {ArrayLike<bigint>} starts @param {bigint} from @param {bigint} size */
+function fillColumns(columns, starts, from, size) {
+  if (!columns.length || size <= 0n) {
+    columns.fill(-1);
+    return;
+  }
+  const first = floorIndex(starts, from - 1n) + 1;
+  const width = BigInt(columns.length);
+  // REG-MAP-RANGES (tests/ui/file-map.test.mjs): sampled bytes never decrease,
+  // so the middle column bounds both halves. A floor before the region (e.g.
+  // 0x10 for a region at 0x100) must stay a gap even across a whole run.
+  function fill(left, right, low, high) {
+    if (low === high) {
+      columns.fill(low < first ? -1 : low, left, right);
+      return;
+    }
+    const x = left + ((right - left) >>> 1);
+    const index = floorBetween(starts, from + size * BigInt(x) / width, low + 1, high);
+    columns[x] = index < first ? -1 : index;
+    if (left < x) fill(left, x, low, index);
+    if (x + 1 < right) fill(x + 1, right, index, high);
+  }
+  fill(0, columns.length, first - 1, starts.length - 1);
 }
 
 /**
@@ -74,7 +94,12 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const hint = locationTitle ? locationTitle + '\n' + description : description;
     if (root.title !== hint) root.title = hint;
   };
-  const clearLocation = () => { locationTitle = ''; delete root.dataset.location; updateTitle(); };
+  const clearLocation = () => {
+    if (!locationTitle) return;
+    locationTitle = '';
+    delete root.dataset.location;
+    updateTitle();
+  };
   updateTitle();
   document.addEventListener('hex:language-changed', updateTitle);
   const canvas = document.createElement('canvas');
@@ -87,11 +112,33 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
   let shownStarts = null;
   let timer = 0;
   let lit = null;
+  let painted = false;
   let destroyed = false;
 
+  // REG-MAP-RELEASE (tests/ui/file-map.test.mjs): a hidden map or missing
+  // region must neither retain the previous file's starts nor accept its hits.
+  // Keep the scalar address until reset so scrolling in the same function
+  // does not keep scheduling layout reads while CSS hides the map.
+  function releaseMap() {
+    columns = null;
+    shownStarts = null;
+    clearLocation();
+  }
+
+  function clearMap() {
+    releaseMap();
+    // A hidden track can still have pixels, but resetting an unopened file
+    // should never create a canvas context just to clear it.
+    if (painted) {
+      canvas.getContext?.('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+      painted = false;
+    }
+  }
+
   const functionAtPointer = (event) => {
+    if (!columns?.length || !shownStarts || starts() !== shownStarts) return null;
     const box = canvas.getBoundingClientRect(); // the root has a margin for the finger
-    if (!columns?.length || !shownStarts || starts() !== shownStarts || !box.width) return null;
+    if (!box.width) return null;
     const x = Math.min(columns.length - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * columns.length)));
     return columns[x] >= 0 ? shownStarts[columns[x]] : null;
   };
@@ -100,16 +147,21 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     clearTimeout(timer);
     timer = 0;
     // CSS decides where there is room for it; nothing is computed elsewhere.
-    if (destroyed || !root.offsetWidth) return;
-    const context = canvas.getContext?.('2d');
-    const area = region();
-    const list = starts();
-    if (!context || !area || area.vmAddr == null || !list?.length) {
-      columns = null;
-      clearLocation();
-      if (context) context.clearRect(0, 0, canvas.width, canvas.height);
+    if (destroyed || root.hidden) return;
+    if (!root.offsetWidth) {
+      releaseMap();
+      // REG-MAP-RELEASE: the first draw can already be CSS-hidden.
+      lit = currentFunction();
       return;
     }
+    const area = region();
+    const list = starts();
+    if (!area || area.vmAddr == null || !list?.length) {
+      clearMap();
+      return;
+    }
+    const context = canvas.getContext?.('2d');
+    if (!context) return releaseMap();
     const scale = Math.min(2, globalThis.devicePixelRatio || 1);
     const width = Math.round(canvas.clientWidth * scale);
     const height = Math.round(canvas.clientHeight * scale);
@@ -117,7 +169,10 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     if (canvas.height !== height) canvas.height = height;
     const from = BigInt(area.vmAddr);
     const size = BigInt(area.size);
-    columns = mapColumns({ starts: list, from, size, width });
+    // REG-MAP-REDRAW (tests/ui/file-map.test.mjs): starts can change in
+    // place (50 -> 60), so reuse only the storage and overwrite every pixel.
+    if (columns?.length !== width) columns = new Int32Array(width);
+    fillColumns(columns, list, from, size);
     shownStarts = list;
     const current = currentFunction();
     lit = current;
@@ -131,6 +186,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     };
     context.fillStyle = COLORS.gap;
     context.fillRect(0, 0, width, height);
+    painted = true;
     let currentX = -1;
     let currentWidth = 0;
     let hasVisibleColumn = false;
@@ -148,7 +204,10 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       }
       x = end;
     }
-    if (!hasVisibleColumn) clearLocation();
+    if (!hasVisibleColumn) {
+      shownStarts = null;
+      clearLocation();
+    }
     const xOf = (address) => (address >= from && address < from + size ? Number(((address - from) * BigInt(width)) / size) : -1);
     if (current != null && currentX < 0) currentX = xOf(current);
     if (currentX >= 0) {
@@ -176,12 +235,17 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
 
   root.addEventListener('pointermove', (event) => {
     const start = functionAtPointer(event);
-    locationTitle = start == null ? '' : `${nameAt(start) || ''}\n0x${start.toString(16).toUpperCase()}`.trim();
-    updateTitle();
-    if (locationTitle) {
+    if (start == null) return clearLocation();
+    const position = event.offsetX + 'px';
+    // REG-MAP-POINTER (tests/ui/file-map.test.mjs): moving over one function
+    // can change only the position, and a rename can change only the text.
+    const title = `${nameAt(start) || ''}\n0x${start.toString(16).toUpperCase()}`.trim();
+    if (title !== locationTitle) {
+      locationTitle = title;
+      updateTitle();
       root.dataset.location = locationTitle.replace('\n', '  ');
-      root.style.setProperty('--map-x', event.offsetX + 'px');
-    } else delete root.dataset.location;
+    }
+    if (root.style.getPropertyValue('--map-x') !== position) root.style.setProperty('--map-x', position);
   });
   root.addEventListener('pointerleave', clearLocation);
   root.addEventListener('click', (event) => {
@@ -196,22 +260,25 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     draw,
     invalidate,
     resetFile() {
-      if (shownStarts) canvas.getContext?.('2d')?.clearRect(0, 0, canvas.width, canvas.height);
-      columns = null;
-      shownStarts = null;
       lit = null;
-      clearLocation();
+      clearMap();
       invalidate();
     },
     setVisible(visible) {
       if (root.hidden === !visible) return;
       root.hidden = !visible;
       if (visible) draw();
+      else {
+        clearTimeout(timer);
+        timer = 0;
+        releaseMap();
+      }
     },
     markCurrent() { if (!root.hidden && currentFunction() !== lit) invalidate(); },
     destroy() {
       destroyed = true;
       clearTimeout(timer);
+      releaseMap();
       observer?.disconnect();
       theme?.disconnect();
       scheme?.removeEventListener?.('change', invalidate);
