@@ -3714,7 +3714,12 @@ struct LoweringCtx {
         }
         if (is_stack || b.reg_count <= 1u) {
           const uint32_t val_id = site->arg_value_ids[a];
-          if (val_id == kNoVal || val_id >= inst_count) {
+          if ((val_id == kNoVal || val_id >= inst_count) &&
+              site->proven_sparse_gp_mask != 0u && !is_stack && b.reg_count == 1u &&
+              b.regs[0].bank == hex::abi::RegBank::GP && b.regs[0].index < 8u &&
+              ((site->proven_sparse_gp_mask >> b.regs[0].index) & 1u) == 0u) {
+            arg_buf[argc++] = builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block);
+          } else if (val_id == kNoVal || val_id >= inst_count) {
             arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
             saw_partial = true;

@@ -206,6 +206,7 @@ struct SsaCallSite {
   bool callee_unread_x8;        // No indirect result pointer.
   bool callee_unread_vec;       // V0..V7 are never read.
   bool callee_unread_stack;     // No stack arguments.
+  uint8_t proven_sparse_gp_mask; // Non-zero when proven_sparse_gp_contract supplies 0ULL for gap slots.
 };
 
 struct SsaCallBridgeOverrides {

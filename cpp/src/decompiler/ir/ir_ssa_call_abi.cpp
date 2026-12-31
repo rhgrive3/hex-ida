@@ -3400,8 +3400,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           // without triggering undeclared_ref_count validation failure).
           const SsaCallRegSnapshot* gp_snap =
               scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
-          bool has_clobbered_arg = r->proven_sparse_gp_contract && (!gp_snap || (r->proven_gp_mask & 1u) == 0u);
-          if (!has_clobbered_arg && r->proven_sparse_gp_contract) {
+          const bool is_bare_tail_thunk =
+              (fn.num_blocks == 1u && ins.op == OP_TAILCALL && ins.subop == 0u &&
+               gp_snap && r->proven_sparse_gp_contract);
+          bool has_clobbered_arg = r->proven_sparse_gp_contract && (!gp_snap || r->proven_gp_mask == 0u);
+          if (!has_clobbered_arg && r->proven_sparse_gp_contract && !is_bare_tail_thunk) {
             for (uint32_t ci = 0u; ci < fn.num_insts && !has_clobbered_arg; ++ci) {
               const IrInst& cins = fn.insts[ci];
               if (cins.dead || (cins.op != OP_CALL && cins.op != OP_TAILCALL) || cins.imm != s.target) continue;
@@ -3409,10 +3412,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                   scratch.call_snap_by_inst ? scratch.call_snap_by_inst[ci] : find_snapshot(fn, ci);
               if (!csnap) { has_clobbered_arg = true; break; }
               for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
-                const uint32_t av = csnap->gp[a];
                 const bool is_gap = ((r->proven_gp_mask >> a) & 1u) == 0u;
-                if (av == kNoVal || av >= fn.num_insts || fn.insts[av].op == OP_CALL_CLOBBER ||
-                    (is_gap && (fn.insts[av].op == OP_PARAM || fn.insts[av].op == OP_PHI))) {
+                if (is_gap) continue;
+                const uint32_t av = csnap->gp[a];
+                if (av == kNoVal || av >= fn.num_insts ||
+                    fn.insts[av].op == OP_CALL_CLOBBER) {
                   has_clobbered_arg = true;
                   break;
                 }
@@ -3421,9 +3425,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
           if (gp_snap) {
             for (uint8_t a = 0u; a < r->proven_gp_argc; ++a) {
+              if (r->proven_sparse_gp_contract && ((r->proven_gp_mask >> a) & 1u) == 0u) continue;
               const uint32_t av = gp_snap->gp[a];
-              if (r->proven_sparse_gp_contract &&
-                  (av == kNoVal || av >= fn.num_insts || fn.insts[av].op == OP_CALL_CLOBBER)) {
+              if (r->proven_sparse_gp_contract && !is_bare_tail_thunk &&
+                  (av == kNoVal || av >= fn.num_insts ||
+                   fn.insts[av].op == OP_CALL_CLOBBER)) {
                 has_clobbered_arg = true;
                 break;
               }
@@ -3571,6 +3577,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               proto.ret.alignment = proto.ret.bytes = 0u;
             }
             s.proven_gp_contract = true;
+            if (r->proven_sparse_gp_contract) s.proven_sparse_gp_mask = r->proven_gp_mask;
           }
         } else if (!is_self_call &&
                    (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) &&
@@ -4212,6 +4219,21 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (!reg_kind || b.reg_count == 0u) {
         partial = true;
         continue;
+      }
+      const bool sparse_gp_gap =
+          s.proven_sparse_gp_mask != 0u && b.reg_count == 1u &&
+          b.regs[0].bank == hex::abi::RegBank::GP && b.regs[0].index < 8u &&
+          ((s.proven_sparse_gp_mask >> b.regs[0].index) & 1u) == 0u;
+      if (sparse_gp_gap) {
+        const uint32_t v = snapshot_value(snap, b.regs[0]);
+        if (v == kNoVal || v >= fn.num_insts ||
+            fn.insts[v].op == OP_CALL_CLOBBER ||
+            fn.insts[v].op == OP_PARAM || fn.insts[v].op == OP_PHI) {
+          s.arg_piece_value_ids[a][0] = kNoVal;
+          s.arg_value_ids[a] = kNoVal;
+          s.abi.args[a].ir_value_id = kNoVal;
+          continue;
+        }
       }
       bool all = true;
       for (uint32_t p = 0u; p < b.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {

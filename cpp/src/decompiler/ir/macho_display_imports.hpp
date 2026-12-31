@@ -230,7 +230,8 @@ class MachoDisplayImports {
     const bool want_nslog = (nslog && !nslog_dup && cfstrings_.size != 0 && literals_.size != 0);
     if (has_selector) {
       added = selectors(rows, count, caller, bytes + total, length - total, payload_limit - total, extra,
-                        (has_direct_objc || want_nslog) ? &sel_consumed : nullptr);
+                        (has_direct_objc || want_nslog) ? &sel_consumed : nullptr,
+                        want_nslog && !has_direct_objc && caller.count <= 256u);
       if (extra && added) return added;
     } else if (format && !duplicate && !has_direct_objc && !want_nslog) {
       added = printf_inputs(*format, caller, bytes + total, length - total, payload_limit - total, extra);
@@ -886,12 +887,15 @@ class MachoDisplayImports {
         name == "_malloc_size" || name == "_memchr" || name == "_realloc" ||
         name == "_munmap" || name == "_time" || name == "_read" || name == "_close" ||
         name == "_rand" || name == "_dispatch_get_global_queue" || name == "_dispatch_queue_create" ||
-        name == "___memset_chk" || name == "_gmtime_r" || name == "_send" || name == "_inet_pton")
+        name == "___memset_chk" || name == "_gmtime_r" || name == "_send" || name == "_inet_pton" ||
+        name == "_pthread_threadid_np")
       return System;
     // REG-MACHO-FIXED-ABI (test_verified_macho_imports): a guard belongs
     // to libc++ but Darwin's ___cxa_atexit is bound to libSystem.
     if (replaceable_operator(name) || name == "___cxa_guard_acquire" || name == "___cxa_guard_release" ||
-        name == "___cxa_guard_abort" || name == "___dynamic_cast") return Cxx;
+        name == "___cxa_guard_abort" || name == "___dynamic_cast" ||
+        name == "__ZNSt3__112__next_primeEm" ||
+        name == "__ZNSt3__16chrono12system_clock3nowEv") return Cxx;
     if (name == "_alGetError" || name == "_alSourceStop" || name == "_alSourcei" ||
         name == "_alGetSourcei") return OpenAL;
     if (name == "_objc_autoreleasePoolPop" || name == "_objc_autoreleasePoolPush" ||
@@ -1783,9 +1787,30 @@ class MachoDisplayImports {
       for (uint32_t j = 0; j < cats_.size / 8; ++j) listed |= addr == category[j];
       if (!listed) return false;
     }
+    const auto cls = local(obj+32);
+    const uint32_t meta_page = page(meta, segment, data);
+    const bool meta_ready = p.at(meta_page, meta - meta_page + 40) != nullptr;
+    uint32_t metaclass = 0;
+    bool cls_queued = false;
+    bool meta_cls_queued = false;
+    if (p.num - p.start < batch) {
+      if (!record(ro_, cls, 72)) return false;
+      cls_queued = true;
+      if (meta_ready && p.num - p.start < batch) {
+        metaclass = local(meta+32);
+        if (!record(ro_, metaclass, 72)) return false;
+        meta_cls_queued = true;
+      }
+    }
     if (!p.ready()) return false;
-    const auto cls = local(obj+32), metaclass = local(meta+32);
-    if (!record(ro_, cls, 72) || !record(ro_, metaclass, 72) || !p.ready()) return false;
+    if (!cls_queued || !meta_cls_queued) {
+      if (!cls_queued && !record(ro_, cls, 72)) return false;
+      if (!meta_cls_queued) {
+        metaclass = local(meta+32);
+        if (!record(ro_, metaclass, 72)) return false;
+      }
+      if (!p.ready()) return false;
+    }
     const uint32_t cf = u32(p.at(cls)), mf = u32(p.at(metaclass));
     constexpr uint32_t kSafeRoFlags = 0x194u;
     if ((cf & ~kSafeRoFlags) != 0 || mf != (cf | 1u)) return false;
@@ -1837,14 +1862,6 @@ class MachoDisplayImports {
         if ((w & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(w), 1)) return false;
         const auto len = methods_.offset + methods_.size - uint32_t(w);
         const uint32_t fetch = len < 96 ? len : 96;
-        if (p.num - p.start >= batch) {
-          if (!p.ready()) return false;
-          for (uint32_t j = 0; j < other_count; ++j) {
-            const auto other = text(p.at(other_off[j], other_len[j]), other_len[j]);
-            if (other.empty() || other == selector) return false;
-          }
-        }
-        if (!p.add(uint32_t(w), fetch)) return false;
         other_off[other_count] = uint32_t(w);
         other_len[other_count] = fetch;
         ++other_count;
@@ -1858,6 +1875,36 @@ class MachoDisplayImports {
     if (!type) return false;
     const auto tlen = types_.offset + types_.size - type;
     const uint32_t tfetch = tlen < 64u ? tlen : 64u;
+    // Sort and coalesce nearby __objc_methname spans so classes with >32
+    // methods resolve in a single selector-range round-trip.
+    struct Span { uint32_t off; uint32_t end; };
+    Span spans[kMaxLocalMethods]{};
+    uint32_t span_count = 0;
+    for (uint32_t i = 0; i < other_count; ++i) {
+      Span s{other_off[i], other_off[i] + other_len[i]};
+      uint32_t pos = span_count;
+      while (pos > 0 && spans[pos - 1].off > s.off) {
+        spans[pos] = spans[pos - 1];
+        --pos;
+      }
+      spans[pos] = s;
+      ++span_count;
+    }
+    uint32_t merged_count = 0;
+    for (uint32_t i = 0; i < span_count; ++i) {
+      if (merged_count > 0 &&
+          spans[i].off <= spans[merged_count - 1].end + 8192u &&
+          spans[i].end - spans[merged_count - 1].off <= 32768u) {
+        if (spans[i].end > spans[merged_count - 1].end) spans[merged_count - 1].end = spans[i].end;
+      } else {
+        spans[merged_count++] = spans[i];
+      }
+    }
+    for (uint32_t i = 0; i < merged_count; ++i) {
+      if (p.num - p.start >= batch && !p.ready()) return false;
+      if (!p.add(spans[i].off, spans[i].end - spans[i].off)) return false;
+    }
+    if (p.num - p.start >= batch && !p.ready()) return false;
     if (!p.add(type, tfetch) || !p.ready()) return false;
     for (uint32_t i = 0; i < other_count; ++i) {
       const auto other = text(p.at(other_off[i], other_len[i]), other_len[i]);
@@ -3192,6 +3239,13 @@ class MachoDisplayImports {
       if (out_consumed) *out_consumed = size + pages.used;
       return extra ? pages.request : (out_consumed ? size + pages.used : length);
     }
+    if (!requested && length >= size && c.count <= 256u) {
+      bool words_ok = true;
+      for (uint32_t j = 0; j < c.count; ++j) {
+        if (u32(bytes + j * 4) != c.words[j]) { words_ok = false; break; }
+      }
+      if (words_ok) requested = true;
+    }
     if (out_consumed && requested) *out_consumed = size;
     return requested && !extra ? size : 0;
   }
@@ -3201,7 +3255,8 @@ class MachoDisplayImports {
   // Require two independent chains. Never use the selector as a prototype.
   // Request page-aligned selrefs + 20 bytes per stub, then bounded strings.
   uint32_t selectors(Row* rows, uint32_t count, Caller caller, const uint8_t* bytes, uint32_t length,
-                     uint32_t limit, Range* extra, uint32_t* out_consumed = nullptr) const {
+                     uint32_t limit, Range* extra, uint32_t* out_consumed = nullptr,
+                     bool prefetch_classes = false) const {
     Chain info{};
     if (!refs_.size || !chain(ref_index_, ref_segment_, info)) return 0;
     const uint32_t off = uint32_t(ref_va_ - ref_segment_);
@@ -3245,7 +3300,31 @@ class MachoDisplayImports {
       names += plan[i+1].size;
     }
     if (names > limit - total) return 0;
-    if (length < total + names) return request_batch(plan, count, length - total, extra);
+    if (length < total + names) {
+      uint32_t plan_count = count;
+      if (prefetch_classes && count <= batch - 2u && classes_.size && classes_.size <= 65536u &&
+          class_segment_ == ref_segment_ && caller.words && caller.count && caller.count <= 256u &&
+          caller.base >= code_start_ && fits(caller.base, 4u * caller.count, code_end_)) {
+        const uint32_t coff = uint32_t(class_va_ - class_segment_);
+        const uint32_t cskip = coff % info.page_size;
+        const uint32_t ccode = 4u * caller.count;
+        const uint32_t csize = ccode + cskip + classes_.size;
+        if (names + csize <= limit - total) {
+          bool any_cls_ref = false;
+          for (uint32_t i = 0; i < count && !any_cls_ref; ++i) {
+            if (!rows[i].strong_objc || !plan[i + 1].size) continue;
+            const uint64_t cslot = class_receiver(caller, rows[i].target, 2u, 0u);
+            if (cslot >= class_va_ && cslot - class_va_ < classes_.size) any_cls_ref = true;
+          }
+          if (any_cls_ref) {
+            plan[count + 1] = {uint32_t(caller.base - image_), ccode};
+            plan[count + 2] = {classes_.offset - cskip, cskip + classes_.size};
+            plan_count = count + 2u;
+          }
+        }
+      }
+      return request_batch(plan, plan_count, length - total, extra);
+    }
     for (uint32_t i = 0; i < count; ++i) {
       if (!plan[i+1].size) continue;
       const auto sel = text(bytes + total, plan[i+1].size);

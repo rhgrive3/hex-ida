@@ -1053,6 +1053,13 @@ bool decode_vreg_only_fallback(uint32_t w, Arm64RegEffects* out) {
     out->writes = out->may_write = vec(rd);
     return true;
   }
+  // Crypto SHA512 3-register (SHA512H: op=0, SHA512SU1: op=1, SHA512H2: op=2, RAX1: op=3).
+  if ((w & 0xffe0f000u) == 0xce608000u) {
+    const uint32_t opc = (w >> 10u) & 3u;
+    out->reads = vec(rn) | vec(rm) | (opc < 3u ? vec(rd) : 0ULL);
+    out->writes = out->may_write = vec(rd);
+    return true;
+  }
   return false;
 }
 
@@ -1065,8 +1072,48 @@ static bool add_edge_unique(Ctx& c, uint32_t callee, uint32_t caller) {
   return true;
 }
 
+// Closed Swift 5+ Value Witness Table destroy thunk:
+//   (value: x0) -> value (x0); calls VWT[0x08](x0, static_metadata) -> void.
+static bool is_closed_swift_vwt_destroy_thunk(const Ctx& c, uint64_t entry) {
+  uint32_t w[13]{};
+  for (uint32_t i = 0u; i < 13u; ++i) {
+    if (!fetch(c, entry + 4u * i, &w[i])) return false;
+  }
+  if (w[0] != 0xa9be4ff4u || w[1] != 0xa9017bfdu || w[2] != 0x910043fdu ||
+      w[3] != 0xaa0003f3u) return false;
+  if ((w[4] & 0x9f00001fu) != 0x90000001u) return false; // adrp x1, ...
+  if ((w[5] & 0xffc003ffu) != 0x91000021u) return false; // add  x1, x1, #imm
+  return w[6] == 0xf85f8028u &&  // ldur x8, [x1, #-8]
+         w[7] == 0xf9400508u &&  // ldr  x8, [x8, #8]  (destroy)
+         w[8] == 0xd63f0100u &&  // blr  x8
+         w[9] == 0xaa1303e0u &&  // mov  x0, x19
+         w[10] == 0xa9417bfdu && // ldp  x29, x30, [sp, #16]
+         w[11] == 0xa8c24ff4u && // ldp  x20, x19, [sp], #32
+         w[12] == 0xd65f03c0u;   // ret
+}
+
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
+  if (is_closed_swift_vwt_destroy_thunk(c, entry)) {
+    result->reads = gp(30u) | gp(0u);
+    result->entry_gp_inputs = 1u;
+    result->written = gp(0u) | gp(1u) | gp(8u);
+    result->clobbers = 0u;
+    result->sp_exit = 0;
+    result->stack_hi = 0;
+    result->abi_stack = false;
+    result->x0_ret = 1u;
+    result->x1_ret = 1u;
+    result->v0_ret = 1u;
+    result->v0_ret_bits = 0u;
+    result->vec_arg_widths = 0u;
+    result->uses_incoming_flags = false;
+    result->has_calls = true;
+    result->x8_stored_to = false;
+    result->x8_bad_use = false;
+    result->verified_noreturn = false;
+    return true;
+  }
   hex::ArenaScope scope(*c.scratch);
   BodyWalk bw{c, nullptr, 0u, nullptr, nullptr};
   bw.leaders = c.scratch->alloc<Leader>(kMaxLeaders);

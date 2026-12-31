@@ -247,6 +247,19 @@ static bool same_decl_type(const CType& a, const CType& b) {
   return normalize_decl_type(a).equals(normalize_decl_type(b));
 }
 
+static bool same_func_sig_params(const CFuncSig* a, const CFuncSig* b) {
+  if (!a || !b) return false;
+  if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
+      a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout ||
+      a->swift_context_last != b->swift_context_last ||
+      a->bridge_gp_results != b->bridge_gp_results) return false;
+  for (uint32_t i = 0u; i < a->param_count; ++i) {
+    if (!a->param_types || !b->param_types) return false;
+    if (!same_decl_type(a->param_types[i], b->param_types[i])) return false;
+  }
+  return true;
+}
+
 static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
   if (a == b) return true;
   if (!a || !b) return false;
@@ -582,12 +595,40 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
         set.sigs[i] = nullptr;
         return;
       }
+      // Optional-proto void vs non-void GP sites (e.g. BL discarding X0 vs
+      // tailcall B or pointer view): widen to DirectX0Widened (or keep shared
+      // optional prototype when parameter types match) instead of conflicting.
+      if (!sig_requires_proto(set.sigs[i]) && !sig_requires_proto(call_sig)) {
+        const bool prev_is_void =
+            set.ret_types[i].kind == CTYPE_VOID && set.ret_types[i].ptr_depth == 0u;
+        const bool cur_is_void = site.kind == CTYPE_VOID && site.ptr_depth == 0u;
+        if (prev_is_void != cur_is_void) {
+          const CType keep = prev_is_void ? site : set.ret_types[i];
+          const bool same_arity =
+              !set.sigs[i] || !call_sig ||
+              (set.sigs[i]->param_count == call_sig->param_count &&
+               set.sigs[i]->is_variadic == call_sig->is_variadic);
+          if (same_arity && is_x0_castable_ret(keep) && !is_scalar_bool(keep)) {
+            if (set.sigs[i] && call_sig && same_func_sig_params(set.sigs[i], call_sig)) {
+              set.ret_types[i] = keep;
+              set.sigs[i] = prev_is_void ? call_sig : set.sigs[i];
+            } else {
+              set.state[i] = CallExternState::DirectX0Widened;
+              set.ret_types[i] = CType::unknown();
+              set.sigs[i] = nullptr;
+            }
+            return;
+          }
+        }
+      }
       set.state[i] = CallExternState::Conflict;
       set.sigs[i] = nullptr;
       return;
     }
     case CallExternState::DirectX0Widened:
-      if (is_scalar_bool(site) || !is_x0_castable_ret(site) || sig_requires_proto(call_sig)) {
+      if (is_scalar_bool(site) ||
+          (!is_x0_castable_ret(site) && !(site.kind == CTYPE_VOID && site.ptr_depth == 0u)) ||
+          sig_requires_proto(call_sig)) {
         set.state[i] = CallExternState::Conflict;
         set.sigs[i] = nullptr;
       }

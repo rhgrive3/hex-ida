@@ -1206,7 +1206,39 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           hex::abi::CallPrototype proto{};
           hex::abi::TypeDesc arg_buf[8]{};
           if (!hex::decompiler::passes::resolve_known_library_call_proto(
-                  sym_buf, &proto, arg_buf, 8u, true)) continue;
+                  sym_buf, &proto, arg_buf, 8u, true)) {
+            const hex_known_sigs::KnownSig* ks =
+                hex_known_sigs::lookup(sym_buf, static_cast<uint32_t>(sym.size()));
+            if (!ks || (ks->flags & 1u) != 0u || (ks->flags & 2u) == 0u ||
+                ks->ret == hex_known_sigs::RET_NONE || ks->param_count > 8u) continue;
+            uint64_t rmask = 0u;
+            uint32_t gp_i = 0u, fp_i = 0u;
+            bool ok = true;
+            for (uint32_t a = 0u; a < ks->param_count; ++a) {
+              const uint8_t pk = ks->params[a];
+              if (pk == hex_known_sigs::PK_NONE) { ok = false; break; }
+              if (pk == hex_known_sigs::PK_DOUBLE || pk == hex_known_sigs::PK_FLOAT) {
+                if (fp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << (32u + fp_i++);
+              } else {
+                if (gp_i >= 8u) { ok = false; break; }
+                rmask |= 1ULL << gp_i++;
+              }
+            }
+            if (!ok) continue;
+            const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
+                sym_buf, static_cast<uint32_t>(sym.size()));
+            uint64_t wmask = 0u;
+            uint8_t v0_bits = 0u;
+            if (!is_nr) {
+              if (ks->ret == hex_known_sigs::RET_FLOAT) { wmask = 1ULL << 32u; v0_bits = 1u; }
+              else if (ks->ret == hex_known_sigs::RET_DOUBLE) { wmask = 1ULL << 32u; v0_bits = 2u; }
+              else if (ks->ret != hex_known_sigs::RET_VOID) { wmask = 1ULL; }
+            }
+            extra_known[extra_known_count++] =
+                hex::decompiler::ir::Arm64KnownCallee{t, rmask, wmask, is_nr, v0_bits};
+            continue;
+          }
           const bool is_nr = hex::decompiler::ir::is_known_noreturn_symbol(
               sym_buf, static_cast<uint32_t>(sym.size()));
           const bool ret_is_void = proto.ret.type_name && hex::StringView(proto.ret.type_name) == "void";
