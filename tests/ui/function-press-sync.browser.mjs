@@ -102,6 +102,123 @@ const answer = (page) => page.locator('.ui-code-status > [role="status"]').textC
 for (const [name, width, height, options] of [['iPad', 1180, 820, {}], ['desktop', 1440, 900, { touch: false, theme: 'dark' }]]) {
   const { page, errors, close } = await open(width, height, options);
   await page.locator(ROW).first().waitFor();
+  if (name === 'desktop') await check('REG-ASM-RELEASE: replacing a focused seed releases its instructions and old row', async () => {
+    const handle = await page.evaluateHandle(async () => {
+      const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+      const instructions = Array.from({ length: 5000 }, (_, i) => ({ address: BigInt(i * 4), mnemonic: 'nop' }));
+      const pane = createAssemblyPane({
+        text: (_, en) => en, seed: { instructions, scrollTop: 0 },
+        load: async () => [{ address: 0n, mnemonic: 'ret' }],
+        nameAt: () => null, onSelect() {}, onOpenTarget() {}, onOpenCode() {}, onClose() {},
+      });
+      pane.root.style.cssText = 'display:block;position:fixed;inset:0';
+      document.body.append(pane.root);
+      pane.showSeed();
+      const row = pane.root.querySelector('.ui-asm-row');
+      row.focus({ preventScroll: true });
+      if (document.activeElement !== row) throw new Error('Seed row did not take focus');
+      return { pane, rows: new WeakRef(instructions), row: new WeakRef(row) };
+    });
+    try {
+      await page.waitForFunction(({ pane }) => pane.seed()?.instructions.length === 1, handle);
+      assert.equal(await handle.evaluate(({ pane }) =>
+        document.activeElement === pane.root.querySelector('.ui-asm-row[data-address="0"]')), true);
+      await page.requestGC();
+      assert.deepEqual(await handle.evaluate(({ rows, row }) => [!!rows.deref(), !!row.deref()]), [false, false]);
+    } finally {
+      await handle.evaluate(({ pane }) => { pane.destroy(); pane.root.remove(); });
+      await handle.dispose();
+    }
+  });
+  if (name === 'desktop') await check('PR #10291: restore the focused target among rows sharing an address', async () => {
+    const result = await page.evaluate(async () => {
+      const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+      const instructions = [{ address: 4n, branchTarget: 0n }, { address: 4n, callTarget: 8n }];
+      const activated = [];
+      const pane = createAssemblyPane({
+        text: (_, en) => en, seed: { instructions, scrollTop: 0 },
+        load: async () => [{ address: 4n, branchTarget: 12n }, ...instructions],
+        nameAt: () => null, onSelect() {}, onOpenTarget(a) { activated.push(String(a)); }, onOpenCode() {}, onClose() {},
+      });
+      try {
+        pane.root.style.cssText = 'display:block;position:fixed;inset:0';
+        document.body.append(pane.root);
+        pane.showSeed();
+        pane.root.querySelectorAll('.asm-target')[1].focus({ preventScroll: true });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (pane.root.querySelectorAll('.asm-target').length !== 3) throw new Error('Seed was not replaced');
+        document.activeElement.click();
+        return activated;
+      } finally { pane.destroy(); pane.root.remove(); }
+    });
+    assert.deepEqual(result, ['8']);
+  });
+  if (name === 'desktop') await check('REG-ASM-MARK: only changed rows are written, including after scrolling and replacement', async () => {
+    const result = await page.evaluate(async () => {
+      const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+      const instructions = Array.from({ length: 50_000 }, (_, i) => ({ address: BigInt(i * 4), mnemonic: 'nop' }));
+      // Count transient index entries on the seed itself, without intercepting other arrays.
+      let pairs = 0;
+      instructions.map = function (...args) {
+        const mapped = Array.prototype.map.apply(this, args);
+        if (Array.isArray(mapped[0])) pairs += mapped.length;
+        return mapped;
+      };
+      let note = 'first';
+      const targets = [];
+      const pane = createAssemblyPane({
+        text: (_, en) => en, seed: { instructions, scrollTop: 0 },
+        load: async () => [{ address: '0x4', branchTarget: 8n }, { address: 4n, branchTarget: 0n }, { address: 8n }],
+        commentAt: a => a === 0n ? note : '', nameAt: () => null,
+        onSelect(a) { targets.push('local ' + a); }, onOpenTarget(a) { targets.push('external ' + a); },
+        onOpenCode() {}, onClose() {},
+      });
+      const old = document.querySelector('.ui-asm-pane');
+      old.replaceWith(pane.root);
+      const observer = new MutationObserver(() => {});
+      try {
+        pane.mark([0n, 4n]);
+        pane.showSeed();
+        const view = pane.root.querySelector('.ui-virtual-list');
+        const detail = pane.root.querySelector('.ui-asm-comment');
+        const selected = () => [...pane.root.querySelectorAll('.ui-asm-row.selected[aria-current="true"]')].map(row => row.dataset.address);
+        const initial = selected();
+        observer.observe(pane.root, { subtree: true, attributes: true, childList: true });
+        pane.mark(['bad', '0x0', 4, 4n]);
+        const repeated = observer.takeRecords().length;
+        note = 'edited';
+        pane.mark([0n, 4n]);
+        const edited = detail.textContent;
+        pane.mark([4n, 0n]);
+        const reordered = detail.hidden && !detail.textContent;
+        observer.takeRecords();
+        pane.mark([4n, 8n]);
+        const writes = observer.takeRecords().filter(r => r.attributeName === 'aria-current').length;
+        const changed = selected();
+        observer.disconnect();
+        pane.mark([100000n]);
+        pane.mark([100000n], { reveal: true });
+        const distant = selected();
+        pane.mark([0n, 4n], { reveal: true });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const replaced = !view.isConnected && detail.hidden;
+        const restored = selected();
+        pane.mark([]);
+        const cleared = selected();
+        for (const link of pane.root.querySelectorAll('.asm-target')) link.click();
+        return { pairs, repeated, writes, initial, edited, reordered, changed, distant, replaced, restored, cleared, targets };
+      } finally {
+        observer.disconnect();
+        pane.root.replaceWith(old);
+        pane.destroy();
+      }
+    });
+    assert.deepEqual(result, {
+      pairs: 0, repeated: 0, writes: 2, initial: ['0', '4'], edited: 'edited', reordered: true,
+      changed: ['4', '8'], distant: ['100000'], replaced: true, restored: ['4', '4'], cleared: [],
+      targets: ['local 8', 'external 0'],
+    }, JSON.stringify(result));
+  });
   await check(`${name}: REG-PRESS-STILL: 24 pressed lines of C stay where they are, and the assembly shows their instruction`, async () => {
     for (const top of [0, 700, 2100, 3300, 5200, 99999]) {
       await scrollTo(page, CODE, top);
@@ -187,6 +304,9 @@ for (const [name, width, height, options] of [['iPad', 1180, 820, {}], ['desktop
       const other = document.querySelector('.ui-pseudocode-line.is-sig');
       window.getSelection().selectAllChildren(other);
       n.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true }));
+      // REG-STEADY-CODE: an unfinished touch arms the 500 ms long-press
+      // menu, which swallows the next test's click on slower machines.
+      n.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true }));
       n.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       window.getSelection().removeAllRanges();
     });
@@ -212,6 +332,7 @@ for (const [name, width, height, options] of [['iPad', 1180, 820, {}], ['desktop
     const [index, x, y, before] = seen.rows[8];
     await page.mouse.click(x, y);
     await settled(page);
+    assert.ok(await page.locator(LINE).nth(index).evaluate(row => row.classList.contains('selected')));
     const words = await answer(page);
     const asm = await page.locator(ASM).evaluate(n => n.scrollTop);
     await page.evaluate(() => {

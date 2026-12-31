@@ -126,7 +126,9 @@ export function bindIndexColumns(root, scope, viewOf) {
  */
 export function indexRow(row, cells) {
   row.classList.add('ui-index-row');
-  for (const [id, cell] of Object.entries(cells)) if (cell) /** @type {HTMLElement} */ (cell).dataset.cell = id;
+  // REG-INDEX-CELL-MAPS (tests/ui/index-view.test.mjs): using dataset just
+  // to name five cells retains five extra DOMStringMaps per virtual row.
+  for (const [id, cell] of Object.entries(cells)) if (cell) cell.setAttribute('data-cell', id);
   return row;
 }
 

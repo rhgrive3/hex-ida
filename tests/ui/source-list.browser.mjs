@@ -147,12 +147,60 @@ async function ordinaryUiBoundary(browser, origin) {
       list: ['valid B', 'valid A'], menuAfterDestroy: false, members: ['valid A', 'valid B'],
       resizeFailure: 1, resizing: false, dragFailure: 1, dragging: false,
     });
+
+    const refresh = await page.evaluate(async () => {
+      const { installSourceList } = await import('/js/ui/source-list.js');
+      const { readSourceList, saveSourceList } = await import('/js/ui/source-list-layout.js');
+      const { places } = readSourceList(localStorage);
+      places.find(place => place.id === 'settings').on = true;
+      saveSourceList(localStorage, { places });
+      const shell = document.querySelector('#shell');
+      const chrome = document.createElement('div'), nav = document.createElement('nav');
+      shell.replaceChildren(chrome, nav);
+      const router = { current: { route: { id: 'settings' } } };
+      const controller = new AbortController();
+      const source = installSourceList({
+        app: {}, ui: { router, actions: { register() {} } }, chrome, nav, shell,
+        wide: matchMedia('(min-width: 700px)'), signal: controller.signal, root: document.documentElement,
+      });
+      // REG-SOURCE-LIST-REFRESH: a repeated route should leave the sidebar alone.
+      const results = {};
+      router.current = { route: { id: 'explorer' }, params: { scope: 'strings' } };
+      source.sync();
+      const scopes = source.side.querySelector('.nt-source-scopes');
+      const selected = () => [...scopes.querySelectorAll('[aria-current="page"]')].map(row => row.dataset.scope);
+      results.initial = selected();
+      const observer = new MutationObserver(() => {});
+      observer.observe(source.side, { subtree: true, childList: true, attributes: true });
+      for (let i = 0; i < 100; i++) source.sync();
+      results.refreshWrites = observer.takeRecords().length;
+      router.current.params.scope = 'data';
+      document.dispatchEvent(new CustomEvent('hex:route-shown'));
+      results.changed = observer.takeRecords().map(({ target, attributeName }) => [target.dataset.scope, attributeName]);
+      observer.disconnect();
+      results.selected = selected();
+      results.settings = nav.querySelector('[data-place="settings"]').getAttribute('aria-current');
+      const { setLang } = await import('/js/i18n.js');
+      setLang('en');
+      document.dispatchEvent(new CustomEvent('hex:language-changed'));
+      results.translated = scopes.querySelector('[aria-current="page"]')?.textContent;
+      router.current.params.scope = 'unknown';
+      source.sync();
+      results.fallback = selected();
+      controller.abort();
+      source.destroy();
+      return results;
+    });
+    assert.deepEqual(refresh, {
+      initial: ['strings'], refreshWrites: 0, changed: [['strings', 'aria-current'], ['data', 'aria-current']],
+      selected: ['data'], settings: 'false', translated: 'Data', fallback: ['functions'],
+    });
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 }
 
 for (const [engine, browser] of engines) {
-  await check(`${engine}: REG-SOURCE-LIST-MALFORMED-ROWS and POINTER-LIFETIME`, () => ordinaryUiBoundary(browser, `http://127.0.0.1:${server.address().port}`));
+  await check(`${engine}: REG-SOURCE-LIST-MALFORMED-ROWS, REFRESH and POINTER-LIFETIME`, () => ordinaryUiBoundary(browser, `http://127.0.0.1:${server.address().port}`));
   for (const [name, w, h] of /** @type {const} */ ([['landscape', 1180, 820], ['portrait', 820, 1180]])) {
     const { page, errors, close } = await open(browser, w, h);
     const toggle = page.locator('.nt-side-toggle');
@@ -191,6 +239,10 @@ for (const [engine, browser] of engines) {
       assert.deepEqual(await page.locator('.nt-source').evaluate((node) => [node.hidden, node.inert]), [true, true]);
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
       await page.reload();
+      // REG-CODE-EMPTY-RESTORE: a history entry for /code can be restored
+      // before the sample is reopened. No modal should block the menu.
+      await page.waitForFunction(() => window.__hexUi?.router?._pendingRestore === false);
+      assert.equal(await page.locator('#overlays .dialog').count(), 0);
       await sample(page);
       assert.equal(await contentLeft(page), 0);
       assert.equal(await page.locator('.nt-source').isVisible(), false);
@@ -353,6 +405,7 @@ for (const [engine, browser] of engines) {
       await page.locator('.nt-side-toggle').click();
       assert.equal(await page.evaluate(() => document.documentElement.classList.contains('nt-side-moving')), false);
       assert.equal(await contentLeft(page), 0);
+      assert.equal(await page.locator('#app').evaluate(node => getComputedStyle(node).transitionProperty), 'none');
     });
     await check(`${engine}: a store that cannot be read is said so and kept`, async () => {
       await page.evaluate((key) => localStorage.setItem(key, '{"version":9}'), KEY);

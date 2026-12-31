@@ -1126,7 +1126,7 @@ async function largeList() {
     const t = window.__big = { rows: all(150_000, 16), all, current: null };
     const app = { prefs: {}, symbols: { get funcs() { return t.rows; } } };
     t.sidebar = createFunctionSidebar({
-      app, text: (ja) => ja, labelOf: (item) => item.name, currentFunction: () => t.current, open: () => {}, isBusy: () => false,
+      app, text: (ja) => ja, labelOf: (item) => item.name, currentFunction: () => t.current, open: address => { t.opened = address; }, isBusy: () => false,
       mount: (root) => { root.id = 'big-list'; root.style.cssText = 'position:fixed;inset:0 auto 0 0;width:232px;height:900px;z-index:9999;display:flex;flex-direction:column'; document.body.append(root); },
       query: async (q) => t.rows.filter((row) => row.name.includes(q)),
     });
@@ -1226,6 +1226,68 @@ async function largeList() {
     const fits = await list.locator('.ui-fn-class, .ui-fn-selector').evaluateAll(nodes =>
       nodes.map(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
     assert.deepEqual(fits, [true, true, true, true]);
+    await list.locator('.ui-fn-selector').nth(1).evaluate(node => node.click());
+    assert.equal(await page.evaluate(() => window.__big.opened), 4100n, 'nested selector opens its own function');
+  });
+  await check('REG-SIDEBAR-WORK: moving the selection and refreshing measure only the needed rows', async () => {
+    const seen = await list.evaluate(async root => {
+      const t = window.__big, input = root.querySelector('input');
+      const refresh = async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await new Promise(requestAnimationFrame);
+      };
+      const marked = () => [...root.querySelectorAll('[aria-current="true"]')].map(row => row.dataset.address);
+      let reads = 0;
+      const rows = t.all(10_800, 16);
+      t.rows = rows.map(({ addr, name }) => ({ name, get addr() { reads++; return addr; } }));
+      input.value = '';
+      t.current = rows[9000].addr;
+      await refresh();
+      const scroller = root.querySelector('.ui-virtual-list');
+      const before = scroller.scrollTop;
+      let removals = 0, measurements = 0;
+      for (const row of root.querySelectorAll('.ui-function-list-row')) {
+        const remove = row.removeAttribute.bind(row);
+        row.removeAttribute = key => { if (key === 'aria-current') removals++; remove(key); };
+        const wrapper = row.parentElement, rect = wrapper.getBoundingClientRect.bind(wrapper);
+        wrapper.getBoundingClientRect = () => { measurements++; return rect(); };
+      }
+      reads = 0;
+      t.current = rows[9001].addr;
+      t.sidebar.markCurrent();
+      const result = { reads, removals, selected: marked(), expected: String(t.current), stayed: before === scroller.scrollTop };
+      // A refresh can clear the selection even when no markCurrent call preceded it.
+      t.current = null;
+      await refresh();
+      result.measurements = measurements;
+      result.cleared = marked();
+      result.anchored = before > 0 && Math.abs(scroller.scrollTop - before) <= 1;
+      // A missing address is not the next address (the anchor fallback).
+      const top = scroller.scrollTop;
+      t.current = rows[1].addr - 1n;
+      t.sidebar.markCurrent();
+      result.missing = scroller.scrollTop === top && !marked().length;
+      // Until the cleared input publishes, the displayed results are still ranked.
+      t.rows.reverse();
+      input.value = 'sub_';
+      await refresh();
+      input.value = '';
+      t.current = rows[10].addr;
+      t.sidebar.markCurrent();
+      result.ranked = marked();
+      result.rankedExpected = String(t.current);
+      t.current = null;
+      t.rows = [];
+      await refresh();
+      result.empty = !root.hasAttribute('data-current') && !root.querySelector('.ui-virtual-list');
+      return result;
+    });
+    assert.deepEqual(seen.selected, [seen.expected]);
+    assert.ok(seen.stayed && seen.anchored && seen.missing, JSON.stringify(seen));
+    assert.deepEqual(seen.ranked, [seen.rankedExpected]);
+    assert.ok(seen.reads <= 32 && seen.removals === 1 && seen.measurements <= 2, JSON.stringify(seen));
+    assert.deepEqual(seen.cleared, []);
+    assert.equal(seen.empty, true);
   });
   await close();
 }
@@ -1322,7 +1384,8 @@ async function inspector() {
       assert.equal(await page.locator('#addr-cur').textContent(), expected);
       await page.keyboard.press(';');
       const note = page.locator('#overlays .sheet-form:not(.parked)');
-      const target = (await note.locator('.hint').textContent()).split('\n')[0];
+      // #10285 added a separate status hint for pending saves.
+      const target = (await note.locator('.hint:not([role="status"])').textContent()).split('\n')[0];
       await note.locator('.sheet-done').click();
       await note.waitFor({ state: 'detached' });
       assert.equal(target, expected);

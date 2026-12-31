@@ -801,3 +801,66 @@ test('P1-5: the graph zoom bar sticks to the visible corner instead of scrolling
   assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('flow'\), instructions: true \}\)/g) || []).length, 2);
   assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('calls'\) \}\)/g) || []).length, 1);
 });
+
+test('REG-GRAPH-EDGE-DOM: direct calls allocate only the paths they display and still highlight', () => {
+  withGraphDom((flush) => {
+    const create = document.createElementNS;
+    let paths = 0;
+    document.createElementNS = (ns, tag) => {
+      if (tag === 'path') paths++;
+      return create(ns, tag);
+    };
+    const nodes = Array.from({ length: 101 }, (_, id) => ({ id, kind: id ? '' : 'entry', title: 'f' + id }));
+    const edges = nodes.slice(1).map(({ id }) => ({ from: 0, to: id, kind: 'call' }));
+    edges.push({ from: 1, to: 0, kind: 'back' });
+    const wrap = renderGraph(nodes, edges);
+    flush();
+    const [svg] = wrap.children;
+    const groups = svg.children.filter(g => g.getAttribute('class') === 'g-edge-group');
+    assert.equal(groups.length, edges.length);
+    for (const group of groups) {
+      const [hit, ...paint] = group.children;
+      const path = paint.at(-1);
+      const back = path.getAttribute('class') === 'g-edge back';
+      assert.equal(paint.length, back ? 2 : 1);
+      svg.dispatch('pointerover', { target: hit });
+      assert.equal(+path.style.strokeWidth, back ? 4.1 : 3.2);
+      if (back) assert.equal(+paint[0].style.strokeWidth, 9.4);
+      svg.dispatch('pointerout', { target: hit });
+      assert.equal(+path.style.strokeWidth, back ? 2.5 : 1.6);
+      if (back) assert.equal(+paint[0].style.strokeWidth, 7);
+    }
+    const markerPaths = svg.children[0].children.length;
+    assert.equal(paths, markerPaths + groups.reduce((sum, g) => sum + g.children.length, 0));
+    wrap.dispose();
+  });
+});
+
+test('REG-GRAPH-VIEWPORT-DOM: pan and zoom write only changed overview coordinates', () => {
+  withGraphDom((flush) => {
+    const wrap = renderGraph(bigNodes, bigEdges, { viewKey: 'viewport-writes', instructions: true });
+    flush();
+    const [, bar] = wrap.children;
+    const rect = bar.children.find(c => c.getAttribute('class') === 'graph-overview').children[1];
+    const writes = [];
+    const set = rect.setAttribute.bind(rect);
+    rect.setAttribute = (name, value) => { writes.push(name); set(name, value); };
+    const y = +rect.getAttribute('y');
+    for (let i = 0; i < 100; i++) {
+      wrap.scrollTop += 1;
+      wrap.dispatch('scroll');
+    }
+    assert.ok(+rect.getAttribute('y') > y);
+    assert.equal(writes.length, 100);
+    assert.ok(writes.every(key => key === 'y'));
+    writes.length = 0;
+    const h = +rect.getAttribute('height');
+    bar.children[2].dispatch('click');
+    assert.ok(+rect.getAttribute('height') < h);
+    assert.equal(new Set(writes).size, writes.length, 'zoom draws the final position once');
+    writes.length = 0;
+    wrap.dispatch('scroll');
+    assert.deepEqual(writes, [], 'the scroll event after zoom has the same position');
+    wrap.dispose();
+  });
+});

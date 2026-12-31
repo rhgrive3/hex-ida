@@ -16,6 +16,10 @@ const TOKEN_RE = /(#?-?0x[0-9a-f]+|#-?\d+(?:\.\d+)?)|\b(?:([xwvqdshb]\d{1,2}|sp|
 
 function hex(address) { return address.toString(16).toUpperCase(); }
 
+function targetOf(instruction) {
+  return toBig(instruction?.callTarget) ?? toBig(instruction?.branchTarget);
+}
+
 /** Operands with registers and numbers marked, in one element. */
 function operandsNode(text) {
   const node = h('span', 'asm-ops');
@@ -85,8 +89,9 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
   let rowHeight = 24;
   let inset = 0;
   let instructions = [];
-  /** @type {Map<string, number>} */
-  let indexByAddress = new Map();
+  const seeded = !!seed;
+  /** @type {Map<bigint, number>} */
+  const indexByAddress = new Map();
   let marked = new Set();
   let primary = null;
   let keyboardAddress = null;
@@ -94,8 +99,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
   let started = false;
   let destroyed = false;
 
-  const paint = (row) => {
-    const on = marked.has(row.dataset.address);
+  const paint = (row, on) => {
     row.classList.toggle('selected', on);
     row.setAttribute('aria-current', on ? 'true' : 'false');
   };
@@ -117,7 +121,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     });
     const kind = mnemonicClass(mnemonic);
     row.append(h('span', 'asm-addr', hex(address)), h('span', 'asm-mn' + (kind ? ' ' + kind : ''), mnemonic));
-    const target = toBig(instruction.callTarget) ?? toBig(instruction.branchTarget);
+    const target = targetOf(instruction);
     if (target == null) {
       const node = operandsNode(operands);
       if (instruction.isCall === true) {
@@ -127,7 +131,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
       row.append(node);
     } else {
       const name = nameAt(target);
-      const local = indexByAddress.has(target.toString());
+      const local = indexByAddress.has(target);
       // "x0, #0x4AC": keep what precedes the target, link the target itself.
       const cut = operands.lastIndexOf(',') + 1;
       const node = operandsNode(operands.slice(0, cut));
@@ -165,7 +169,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
       event.preventDefault();
       focusIndex(index + (event.key === 'ArrowDown' ? 1 : -1));
     });
-    paint(row);
+    paint(row, marked.has(row.dataset.address));
     return row;
   };
 
@@ -200,15 +204,39 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
   function mark(addresses, { reveal: wanted = false, at = null } = {}) {
     // G-03: hexadecimal and BigInt inputs refer to the same rendered address;
     // skip unparseable entries rather than throwing. See tests/ui/accessibility.mjs.
-    const parsed = addresses.map(toBig).filter(address => address != null);
-    marked = new Set(parsed.map(String));
-    primary = parsed[0] ?? null;
+    const previous = marked;
+    marked = new Set();
+    primary = null;
+    let added = false;
+    for (const value of addresses) {
+      const address = toBig(value);
+      if (address == null) continue;
+      primary ??= address;
+      const key = address.toString();
+      marked.add(key);
+      if (!previous.has(key)) added = true;
+    }
     if (!list) return;
-    for (const row of list.window.querySelectorAll('.ui-asm-row')) paint(row);
-    const index = primary == null ? undefined : indexByAddress.get(primary.toString());
+    // REG-ASM-MARK (tests/ui/function-press-sync.browser.mjs): [0,4] → [4,8]
+    // changes only 0 and 8. Newly mounted rows already read marked in rowFor.
+    if (added || previous.size !== marked.size) {
+      for (const item of list.window.children) {
+        const row = item.firstElementChild;
+        const key = row.dataset.address;
+        const on = marked.has(key);
+        if (on !== previous.has(key)) paint(row, on);
+      }
+    }
+    // The same addresses can have a new primary, an edited note or a new scroll position.
+    updatePrimary(wanted, at);
+  }
+
+  function updatePrimary(wanted, at) {
+    const index = primary == null ? undefined : indexByAddress.get(primary);
     const note = index === undefined || primary == null ? '' : commentAt?.(primary) || '';
-    detail.textContent = note;
-    detail.hidden = !note;
+    if (detail.textContent !== note) detail.textContent = note;
+    const hidden = !note;
+    if (detail.hidden !== hidden) detail.hidden = hidden;
     if (wanted && index !== undefined) reveal(index, at);
   }
 
@@ -219,6 +247,9 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     if (destroyed) return;
     const next = (loaded || []).filter((instruction) => toBig(instruction?.address) != null);
     if (!next.length && seed) return;
+    // REG-ASM-RELEASE (tests/ui/function-press-sync.browser.mjs): after
+    // replacement, showSeed must not keep the old instruction array alive.
+    seed = null;
     instructions = next;
     if (!instructions.length) {
       const message = h('p', 'ui-hint', unknownResult(text) + ' · ' + text('命令を表示できません', 'Could not show instructions'));
@@ -230,8 +261,14 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     mountList();
   };
   const buildIndex = () => {
-    indexByAddress = new Map(instructions.map((instruction, at) => [BigInt(instruction.address).toString(), at]));
-    const widest = Math.max(...[instructions[0], instructions[instructions.length - 1]].map(i => hex(BigInt(i.address)).length));
+    indexByAddress.clear();
+    for (let at = 0; at < instructions.length; at++) {
+      indexByAddress.set(BigInt(instructions[at].address), at);
+    }
+    const widest = Math.max(
+      hex(BigInt(instructions[0].address)).length,
+      hex(BigInt(instructions[instructions.length - 1].address)).length,
+    );
     root.style.setProperty('--asm-addr', `${widest}ch`);
   };
 
@@ -243,7 +280,16 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     const anchor = list && [...list.window.children].find(row => row.getBoundingClientRect().bottom > top);
     const first = anchor ? Number(anchor.dataset.virtualIndex) : null;
     const before = { rowHeight, scrollTop: list?.root.scrollTop ?? 0 };
+    // REG-ASM-RELEASE (tests/ui/function-press-sync.browser.mjs): replacing
+    // a focused seed must not drop keyboard ownership or move the viewport.
+    const active = list && root.ownerDocument.activeElement;
+    const restoreFocus = active && list.root.contains(active);
+    const focusedAddress = restoreFocus && active !== list.root ? keyboardAddress?.toString() : null;
+    const focusedTarget = restoreFocus && active.matches('.asm-target')
+      ? targetOf(list.items[Number(active.closest('[data-virtual-index]')?.dataset.virtualIndex)])
+      : null;
     list?.dispose();
+    keyboardRow = null; // Keep the keyboard address, release the detached row.
     const code = root.parentElement?.querySelector('.ui-pseudocode');
     const style = code ? getComputedStyle(code) : null;
     const line = code?.querySelector('.ui-pseudocode-line');
@@ -260,11 +306,29 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     list.root.style.paddingTop = `${inset}px`;
     list.window.style.marginTop = `${inset}px`;
     body.replaceChildren(list.root);
-    mark([...marked], { reveal: first == null && !seed });
+    updatePrimary(first == null && !seeded, null);
     if (first != null && before.rowHeight === rowHeight) {
       list.root.scrollTop = before.scrollTop;
       list.render();
     } else if (first != null) list.placeRow(first, first ? -inset : 0);
+    if (restoreFocus) {
+      // PR #10291 (function-press-sync.browser.mjs): two rows at 4 can
+      // point to 0 and 8. Restore by destination even if the rows move.
+      let focus = null;
+      if (focusedAddress != null) {
+        for (const item of list.window.children) {
+          const row = item.firstElementChild;
+          if (row.dataset.address !== focusedAddress) continue;
+          focus ??= row;
+          if (focusedTarget == null) break;
+          if (targetOf(list.items[Number(item.dataset.virtualIndex)]) === focusedTarget) {
+            focus = row.querySelector('.asm-target') || row;
+            break;
+          }
+        }
+      }
+      (focus || list.root).focus({ preventScroll: true });
+    }
   }
 
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
@@ -290,6 +354,16 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     mark,
     showSeed,
     seed: () => (list ? { instructions, scrollTop: list.root.scrollTop } : null),
-    destroy() { destroyed = true; observer?.disconnect(); list?.dispose(); list = null; },
+    destroy() {
+      destroyed = true;
+      observer?.disconnect();
+      list?.dispose();
+      list = null;
+      keyboardRow = null;
+      seed = null;
+      instructions = [];
+      indexByAddress.clear();
+      marked.clear();
+    },
   };
 }

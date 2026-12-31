@@ -154,11 +154,18 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   /** Rebuild a section only when what it says changed. */
   const draw = (id, key, build) => {
     const node = sectionNodes[id];
-    node.hidden = key == null;
+    const hidden = key == null;
+    if (node.hidden !== hidden) node.hidden = hidden;
     if (drawn.get(id) === key) return;
     drawn.set(id, key);
-    node.replaceChildren(...(key == null ? [] : [heading(id), ...build()]));
+    node.replaceChildren(...(hidden ? [] : [heading(id), ...build()]));
     node.setAttribute('aria-label', node.firstElementChild?.textContent || '');
+  };
+  // REG-SOURCE-LIST-REFRESH (tests/ui/source-list.browser.mjs): writing the
+  // same attribute still notifies observers. A scope switch changes two rows.
+  const markCurrent = (button, active) => {
+    const value = active ? 'page' : 'false';
+    if (button.getAttribute('aria-current') !== value) button.setAttribute('aria-current', value);
   };
   const scopesShown = () => wide.matches && list.open && isOn('scopes');
   const syncScopes = () => {
@@ -172,11 +179,11 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
       button.dataset.scope = scope.id;
       return button;
     }));
-    if (!inside) return;
+    if (!inside || !listedHere) return;
     const known = EXPLORER_SCOPES.some((scope) => scope.id === current.params?.scope);
     for (const button of /** @type {NodeListOf<HTMLElement>} */ (sectionNodes.scopes.querySelectorAll('[data-scope]'))) {
       const active = button.dataset.scope === (known ? current.params.scope : 'functions');
-      button.setAttribute('aria-current', active ? 'page' : 'false');
+      markCurrent(button, active);
     }
   };
   const syncBookmarks = () => {
@@ -213,7 +220,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
   };
   const syncPlaces = () => {
     const path = router.current?.route?.id;
-    for (const [id, button] of extra) button.setAttribute('aria-current', id === path ? 'page' : 'false');
+    for (const [id, button] of extra) markCurrent(button, id === path);
   };
   const sync = () => {
     if (signal.aborted) return;

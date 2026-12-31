@@ -10,7 +10,7 @@ import test from 'node:test';
 import {
   INDEX_VIEW_KEY, INDEX_COLUMN_IDS, defaultIndexView, parseIndexView, readIndexView, saveIndexView, saveScopeColumns, resetIndexView, scopeColumns,
 } from '../../js/ui/index-view.js';
-import { fitColumns } from '../../js/ui/index-columns.js';
+import { fitColumns, indexRow } from '../../js/ui/index-columns.js';
 import { BookmarkStore } from '../../js/cache/delta-session.js';
 
 const storage = (entries = {}) => {
@@ -59,6 +59,20 @@ test('a view that is not valid is refused and nothing is written', () => {
   assert.throws(() => saveScopeColumns('functions', { order: ['address', 'address', 'size', 'calls', 'star'], hidden: [] }, store), /invalid/);
   assert.equal(store.map.size, 0);
   assert.throws(() => saveIndexView({ memo: false }, null), /storage/);
+});
+
+test('REG-INDEX-CELL-MAPS: naming virtual row cells does not materialize a dataset per cell', () => {
+  let datasetReads = 0;
+  const cell = () => ({
+    get dataset() { datasetReads++; return {}; },
+    setAttribute(key, value) { this[key] = value; },
+  });
+  const row = { classList: new Set() };
+  const cells = { name: cell(), address: cell(), size: null, calls: cell(), pseudocode: cell(), star: cell() };
+  assert.equal(indexRow(row, cells), row);
+  assert.equal(datasetReads, 0);
+  assert.ok(row.classList.has('ui-index-row'));
+  for (const [name, node] of Object.entries(cells)) if (node) assert.equal(node['data-cell'], name);
 });
 
 test('columns leave in a fixed order when the window gets narrow', () => {
