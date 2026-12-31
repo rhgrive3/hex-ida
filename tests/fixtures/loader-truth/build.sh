@@ -11,6 +11,7 @@ so aarch64-linux-android a64-bti.so -O2 -mbranch-protection=standard -Wl,-z,forc
 so aarch64_be-linux-gnu a64be.so -O2 -Wl,-s
 so armv7a-linux-gnueabihf arm.so -O2 -Wl,-s
 so i386-linux-gnu i386.so -O2 -Wl,-s
+$CXX --target=i386-linux-gnu -fPIC -shared -nostdlib -fuse-ld=lld-18 -Wl,--build-id=none -O2 -fvisibility=hidden hook.cpp -Wl,-s -o "$OUT/i386-hook.so"
 so x86_64-linux-gnu x64.so -O2 -Wl,-s
 so x86_64-linux-gnu x64-ibt.so -O2 -fcf-protection=full -Wl,-s
 so riscv64-linux-gnu rv64.so -O2 -march=rv64gc -mabi=lp64d -Wl,-s

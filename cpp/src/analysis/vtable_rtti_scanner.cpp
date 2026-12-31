@@ -635,7 +635,7 @@ struct LoaderScan {
 bool scan_loader_tables(uint32_t* p, uint32_t bytes, uint32_t slot_count,
                         uint32_t typeinfo_count, uint32_t imported_count) {
   const uint32_t len = p[0], width = p[1], flags = p[2], cap = p[3];
-  if ((width != 4u && width != 8u) || flags > 3u || len < width) return false;
+  if ((width != 4u && width != 8u) || flags > 7u || len < width) return false;
   const uint64_t columns = static_cast<uint64_t>(slot_count) + typeinfo_count + imported_count;
   const uint64_t facts = kLoaderHeaderWords * 4u + 8ULL * columns;
   const uint64_t data = facts + ((static_cast<uint64_t>(slot_count) + 7u) & ~7ULL);
@@ -650,7 +650,8 @@ bool scan_loader_tables(uint32_t* p, uint32_t bytes, uint32_t slot_count,
   if (!slots.ascending() || !scan.typeinfos.ascending() || !scan.imported.ascending()) return false;
 
   if ((flags & 1u) != 0u) {
-    // The loader relocated these words, so only they can point to a typeinfo.
+    // The C++ runtime is linked in. Only relocated words can point to a
+    // typeinfo, and the host looked up whether that is [relocated, relocated name].
     for (uint32_t i = 0u; i < slot_count; ++i) {
       const uint64_t place = slots.rows[i] - scan.va;
       if (slots.rows[i] < scan.va || place > len - width) return false;
@@ -658,9 +659,7 @@ bool scan_loader_tables(uint32_t* p, uint32_t bytes, uint32_t slot_count,
       if (at < width || at % width != 0u) continue;
       const uint64_t typeinfo = scan.word(at);
       if (typeinfo == 0ULL || typeinfo % width != 0ULL || scan.code(typeinfo)) continue;
-      // Without imports the C++ runtime is linked in. The host looked up
-      // whether the object is [relocated word, relocated name].
-      if (typeinfo_count != 0u ? !scan.typeinfos.has(typeinfo) : base[facts + i] == 0u) continue;
+      if (base[facts + i] == 0u) continue;
       if (slots.has(slots.rows[i] - width)) continue;
       if (!scan.read(at, typeinfo, false)) break;
     }
@@ -668,10 +667,13 @@ bool scan_loader_tables(uint32_t* p, uint32_t bytes, uint32_t slot_count,
     for (uint32_t at = width; at <= len - width; at += width) {
       const uint64_t raw = scan.word(at);
       if (raw == 0ULL) continue;
+      // REG-LOADER-VTABLES-REL: a REL relative word needs no correction, so it
+      // has no slot. The column only rules tables out here.
       const uint64_t direct = scan.decode(raw, false);
       bool more = true;
-      if (scan.typeinfos.has(direct)) more = scan.read(at, direct, false);
-      else if (width == 8u) {
+      if (scan.typeinfos.has(direct)) {
+        if (!slots.has(scan.va + at - width)) more = scan.read(at, direct, false);
+      } else if (width == 8u && (flags & 4u) == 0u) {
         const uint64_t chained = scan.decode(raw, true);
         if (scan.typeinfos.has(chained)) more = scan.read(at, chained, true);
       }

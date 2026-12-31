@@ -817,7 +817,9 @@ async function prefetchDwarfSections(selected, signal) {
       let bytes = sec.bytes instanceof Uint8Array ? sec.bytes : null;
       if (!bytes) {
         if (!source || sec.fileOffset == null) continue;
-        bytes = await readFileRange(baseOffset + BigInt(sec.fileOffset), size, signal);
+        // REG-DWARF-LARGE-SECTION (tests/loader-dwarf-sections.test.mjs): one
+        // section above a single read used to discard all debug information.
+        bytes = await readBoundedRange(source, baseOffset + BigInt(sec.fileOffset), size, signal);
       }
       rows.push({ name:sec.name, segment:sec.segment ?? null, index:sec.index, flags:sec.flags, bytes });
     }
@@ -833,7 +835,7 @@ async function prefetchGoFunctions(selected, signal) {
   if (!source) return null;
   const baseOffset = BigInt(selected?.fileOffset ?? 0);
   try {
-    return await readGoFunctions(selected, (offset, size) => readFileRange(baseOffset + offset, size, signal));
+    return await readGoFunctions(selected, (offset, size) => readBoundedRange(source, baseOffset + offset, size, signal));
   } catch (err) {
     if (signal?.aborted) throw err;
     console.warn('[hex-worker] Go function table skipped:', err?.message || err);
@@ -856,7 +858,7 @@ async function attachDebugFile(msg, signal) {
     const accepted = await openDebugCompanion(selected, companion, (offset, length) => readBoundedRange(input, offset, length, signal));
     if (!accepted.matched) return accepted;
     const list = debugCompanions.get(selected) || [];
-    list.push(accepted);
+    list.push({ ...accepted, id:msg.debugFileId ?? null });
     debugCompanions.set(selected, list);
     return { matched:true, identity:accepted.identity, split:accepted.split };
   } finally { input.clear?.(); }
@@ -873,7 +875,9 @@ async function analyzeImage(msg, signal) {
   const dwarfSections = await prefetchDwarfSections(selected, signal);
   if (signal.aborted) throw new Error('Analysis cancelled');
   const goFunctions = await prefetchGoFunctions(selected, signal);
-  return analysisFromBinaryImage(selected, { dwarfSections, goFunctions, companions:debugCompanions.get(selected) || [] });
+  // Only the files this request was keyed with, not one attached meanwhile.
+  const companions = (debugCompanions.get(selected) || []).filter((c) => c.id === null || msg.debugFiles?.includes(c.id));
+  return analysisFromBinaryImage(selected, { dwarfSections, goFunctions, companions });
 }
 
 function genericFunctionSeeds(autoWasm=false) {

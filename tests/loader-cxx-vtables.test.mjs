@@ -18,6 +18,10 @@ for (const name of ['a64-bti.so', 'arm.so', 'i386.so', 'x64.so', 'rv64.so', 'm64
   });
 }
 
+test('REG-LOADER-VTABLES-REL one corrected pointer does not hide the relative words', async () => {
+  assert.deepEqual(await slotsOf('i386-hook.so'), { One:[0] });
+});
+
 test('an abstract class with zero destructor slots is a class', async () => {
   assert.deepEqual(await slotsOf('x64-gcc-abstract.so'), { Task:[], Timer:[0], Alarm:[0, 1, 2, 3] });
 });

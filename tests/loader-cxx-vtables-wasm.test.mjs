@@ -25,7 +25,8 @@ function section(width, count, mode) {
     if (width === 8 && mode === 'chained' && kind < 6 && random(2)) words[i] = (words[i] - IMAGE) & 0xfffffffffn;
     if (width === 8 && mode === 'chained' && random(4) === 0) words[i] |= BigInt(random(4096)) << 51n;
     if (random(20) === 0) bodyless.push(VA + BigInt(i * width));
-    if (kind < 6 || random(9) === 0) slots.push(i);
+    // As in a REL library, some pointers have no correction record.
+    if (kind < 6 ? random(4) : random(9) === 0) slots.push(i);
   }
   const bytes = new Uint8Array(count * width + random(width)), view = new DataView(bytes.buffer);
   words.forEach((word, i) => { if (width === 8) view.setBigUint64(i * 8, word, true); else view.setUint32(i * 4, Number(word & 0xffffffffn), true); });

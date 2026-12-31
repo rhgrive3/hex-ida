@@ -41,7 +41,8 @@ export function loaderVtablesWasm(bytes, va, options, autoWasm) {
   const { textLo, textHi, width, imageBase, maxOut, relocatedSlots:slots, cxxRuntimeSlots:runtime } = options;
   const tables = [];
   const typeinfos = runtime?.typeinfos ?? EMPTY;
-  if (slots ? !slots.littleEndian : !typeinfos.length || va % BigInt(width) !== 0n) return { tables, truncated:false };
+  const linkedIn = !!slots && !typeinfos.length;
+  if (slots && !slots.littleEndian || !linkedIn && (!typeinfos.length || va % BigInt(width) !== 0n)) return { tables, truncated:false };
   let truncated = false;
   for (let start = 0, wanted = CHUNK_BYTES; start + 3 * width <= bytes.length && tables.length < maxOut;) {
     const length = Math.min(wanted, bytes.length - start), end = start + length;
@@ -55,12 +56,12 @@ export function loaderVtablesWasm(bytes, va, options, autoWasm) {
     const data = facts + align8(places.length), out = data + align8(length), size = out + RECORD_BYTES * cap;
     const page = run(autoWasm, size, (scan, buffer, ptr) => {
       const head = new Uint32Array(buffer, ptr, 16), wide = new BigUint64Array(buffer, ptr, facts / 8);
-      head.set([length, width, Number(!!slots) | (last ? 2 : 0), cap]);
+      head.set([length, width, Number(linkedIn) | (last ? 2 : 0) | (slots ? 4 : 0), cap]);
       wide.set([base, textLo, textHi, imageBase], 2);
       wide.set(places, 8);
       wide.set(typeinfos, 8 + places.length);
       wide.set(imported, 8 + places.length + typeinfos.length);
-      if (places.length && !typeinfos.length) lookUpNames(new Uint8Array(buffer, ptr + facts, places.length), places, bytes, va, slots, width);
+      if (linkedIn && places.length) lookUpNames(new Uint8Array(buffer, ptr + facts, places.length), places, bytes, va, slots, width);
       new Uint8Array(buffer, ptr + data, length).set(bytes.subarray(start, end));
       if (scan(ptr, size, 0, places.length, typeinfos.length, imported.length) !== 0) return null;
       const count = head[12], resume = head[13];

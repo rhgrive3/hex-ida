@@ -19745,6 +19745,11 @@
       "path": "tests/loader-cxx-vtables-wasm.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/loader-debug-file-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

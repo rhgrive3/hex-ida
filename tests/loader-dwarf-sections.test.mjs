@@ -65,8 +65,8 @@ for (const version of [4, 5]) {
   });
 }
 
-async function session(name, run) {
-  const client = await workerClient(new URL(`../js/platform/worker.js?dwarf-${name}`, import.meta.url));
+async function session(name, run, tag = name) {
+  const client = await workerClient(new URL(`../js/platform/worker.js?dwarf-${tag}`, import.meta.url));
   try {
     await client.request({ t:'open', file:fileOf(loaderTruth(name)) });
     return await run(client);
@@ -85,6 +85,28 @@ for (const version of [4, 5]) {
     assert.equal(analysis.dwarfGlobals.size, 3);
   }));
 }
+
+test('REG-DWARF-LARGE-SECTION a section above one read still leaves the others usable', async () => {
+  const { bytes, image, analysis } = await analyzedFixture('a64-dw5.so');
+  const section = image.sections.find((s) => s.name === '.debug_str'), size = Number(section.fileSize);
+  const large = new Uint8Array(bytes.length + 9 * 1024 * 1024), view = new DataView(large.buffer);
+  large.set(bytes);
+  large.set(bytes.subarray(Number(section.fileOffset), Number(section.fileOffset) + size), bytes.length);
+  const header = Number(view.getBigUint64(0x28, true)) + 64 * section.index;
+  view.setBigUint64(header + 24, BigInt(bytes.length), true);
+  view.setBigUint64(header + 32, 9n * 1024n * 1024n, true);
+  const client = await workerClient(new URL('../js/platform/worker.js?dwarf-large', import.meta.url));
+  try {
+    await client.request({ t:'open', file:fileOf(large) });
+    assert.deepEqual(signatures(await client.request({ t:'analyze' })), signatures(analysis));
+  } finally { client.close(); }
+});
+
+test('REG-DEBUG-FILE-IDENTITY a request uses only the debug files it names', () => session('split5.so', async (client) => {
+  await client.request({ t:'attachDebugFile', debugFileId:'one', file:fileOf(loaderTruth('split5.dwo')) });
+  assert.deepEqual((await client.request({ t:'analyze' })).funcPrototypes, {});
+  assert.ok(signatures(await client.request({ t:'analyze', debugFiles:['one'] })).length > 5);
+}, 'named'));
 
 test('a stripped library takes names, extents and types from its debug file only', () => session('full.stripped', async (client) => {
   const before = await client.request({ t:'analyze' });

@@ -67,7 +67,8 @@ export function loaderVtables(bytes, va, options) {
     });
   };
 
-  if (slots) {
+  // Without imports the C++ runtime is linked in: [relocated word, relocated name].
+  if (slots && !typeinfos.size) {
     const { addresses } = slots;
     const [first, last] = relocatedSlotRange(slots, va, va + BigInt(bytes.length - width));
     for (let i = first; i < last && out.length < maxOut; i += 1) {
@@ -75,9 +76,7 @@ export function loaderVtables(bytes, va, options) {
       if (at < width || at % width !== 0) continue;
       const typeinfo = wordAt(at);
       if (typeinfo === 0n || typeinfo % step !== 0n || isCode(typeinfo)) continue;
-      // Without imports the C++ runtime is linked in: [relocated word, relocated name].
-      if (typeinfos.size ? !typeinfos.has(typeinfo)
-        : !relocatedPointerAt(slots, typeinfo + step) || !relocatedPointerAt(slots, typeinfo)) continue;
+      if (!relocatedPointerAt(slots, typeinfo + step) || !relocatedPointerAt(slots, typeinfo)) continue;
       if (relocatedPointerAt(slots, addresses[i] - step) === null) read(at, typeinfo, 0);
     }
     return out;
@@ -92,8 +91,11 @@ export function loaderVtables(bytes, va, options) {
     const low = view.getUint32(at, true);
     if (low === 0 || !lowHalves.has(low)) continue;
     const raw = wordAt(at);
+    // REG-LOADER-VTABLES-REL: a REL relative word needs no correction, so it
+    // has no slot. The columns only rule tables out here.
+    if (slots && relocatedPointerAt(slots, va + BigInt(at) - step) !== null) continue;
     if (typeinfos.has(decode[0](raw))) read(at, decode[0](raw), 0);
-    else if (width === 8 && typeinfos.has(decode[1](raw))) read(at, decode[1](raw), 1);
+    else if (width === 8 && !slots && typeinfos.has(decode[1](raw))) read(at, decode[1](raw), 1);
   }
   return out;
 }
