@@ -28,7 +28,7 @@ import {
 } from './provider.js';
 
 export const PDB_PROVIDER_ID = 'phase7.debug.pdb';
-export const PDB_PROVIDER_VERSION = '1.1.0';
+export const PDB_PROVIDER_VERSION = '1.2.0';
 
 const MSF_MAGIC = 'Microsoft C/C++ MSF 7.00\r\n\u001aDS\0\0\0';
 const MSF_BLOCK_SIZES = Object.freeze([512, 1024, 2048, 4096]);
@@ -46,13 +46,33 @@ const LF_POINTER = 0x1002;
 const LF_PROCEDURE = 0x1008;
 const LF_ARGLIST = 0x1201;
 const LF_FIELDLIST = 0x1203;
+const LF_INDEX = 0x1404;
 const LF_STRUCTURE = 0x1505;
 const LF_CLASS = 0x1504;
 const LF_UNION = 0x1506;
+const LF_INTERFACE = 0x1519;
+const LF_BITFIELD = 0x1205;
 const LF_ENUM = 0x1507;
 const LF_ENUMERATE = 0x1502;
 const LF_ARRAY = 0x1503;
 const LF_MEMBER = 0x150d;
+const LF_STMEMBER = 0x150e;
+/** Field-list children of a C++ class, and the records they name. */
+const LF_BCLASS = 0x1400;
+const LF_BINTERFACE = 0x151a;
+const LF_VBCLASS = 0x1401;
+const LF_IVBCLASS = 0x1402;
+const LF_VFUNCTAB = 0x1409;
+const LF_METHOD = 0x150f;
+const LF_NESTTYPE = 0x1510;
+const LF_ONEMETHOD = 0x1511;
+const LF_NESTTYPEEX = 0x1512;
+const LF_FRIENDCLS = 0x140a;
+const LF_FRIENDFCN = 0x150c;
+const LF_VFUNCOFF = 0x140c;
+const LF_MEMBERMODIFY = 0x1513;
+const LF_MFUNCTION = 0x1009;
+const LF_METHODLIST = 0x1206;
 
 /** CodeView LF_MODIFIER flags. These are independent bits, not an enum. */
 const MODIFIER_CONST = 0x0001;
@@ -61,10 +81,15 @@ const MODIFIER_UNALIGNED = 0x0004;
 const MODIFIER_KNOWN_MASK = MODIFIER_CONST | MODIFIER_VOLATILE | MODIFIER_UNALIGNED;
 
 /** CodeView ClassOptions used by tag records, including LF_ENUM. */
+const CLASS_OPTION_NESTED = 0x0008;
 const CLASS_OPTION_FORWARD_REFERENCE = 0x0080;
+const CLASS_OPTION_SCOPED = 0x0100;
 const CLASS_OPTION_HAS_UNIQUE_NAME = 0x0200;
 // LLVM's current ClassOptions set: all other bits are semantically unknown here.
 const CLASS_OPTIONS_KNOWN_MASK = 0x27ff;
+// The `hfa` bits of CV_prop_t in cvinfo.h: cl sets them on a class of floats such
+// as `TMatrix<float>` (REG-PDB-ARRAY). They say nothing about an enum.
+const CLASS_OPTIONS_HFA = 0x1800;
 
 /** CV_PUBSYMFLAGS: bit 1 marks a function. */
 const CVPSF_FUNCTION = 0x00000002;
@@ -74,6 +99,22 @@ const CVPSF_FUNCTION = 0x00000002;
  * else is reported as `unknown` rather than guessed.
  */
 const PRIMITIVE_TYPES = Object.freeze({
+  // cvinfo.h names T_SHORT, T_LONG, T_QUAD, T_BOOL08, ...: what clang and cl emit
+  // for `short`, `long`, `__int64` and `bool` (REG-PDB-CLASS-CHILDREN).
+  0x0008: { name: 'HRESULT', widthBits: 32, class: 'integer' },
+  0x0011: { name: 'short', widthBits: 16, class: 'integer' },
+  0x0012: { name: 'long', widthBits: 32, class: 'integer' },
+  0x0013: { name: '__int64', widthBits: 64, class: 'integer' },
+  0x0021: { name: 'unsigned short', widthBits: 16, class: 'integer' },
+  0x0022: { name: 'unsigned long', widthBits: 32, class: 'integer' },
+  0x0023: { name: 'unsigned __int64', widthBits: 64, class: 'integer' },
+  0x0030: { name: 'bool', widthBits: 8, class: 'boolean' },
+  0x0031: { name: '__bool16', widthBits: 16, class: 'boolean' },
+  0x0032: { name: '__bool32', widthBits: 32, class: 'boolean' },
+  0x0033: { name: '__bool64', widthBits: 64, class: 'boolean' },
+  0x007a: { name: 'char16_t', widthBits: 16, class: 'integer' },
+  0x007b: { name: 'char32_t', widthBits: 32, class: 'integer' },
+  0x007c: { name: 'char8_t', widthBits: 8, class: 'integer' },
   0x0003: { name: 'void', widthBits: 0, class: 'void' },
   0x0010: { name: 'char', widthBits: 8, class: 'integer' },
   0x0020: { name: 'unsigned char', widthBits: 8, class: 'integer' },
@@ -510,18 +551,65 @@ export function parseSymbolRecords(bytes, budget = DEBUG_DEFAULT_BUDGET) {
   );
 }
 
+/**
+ * LF_STRUCTURE, LF_CLASS, LF_UNION and LF_INTERFACE; null when it is cut short.
+ * A broken LF_INTERFACE is skipped like a record of an unknown kind, as before
+ * REG-PDB-CLASS-CHILDREN, so the types behind it stay readable.
+ */
+function parseAggregate(view, bytes, leaf, body, end) {
+  if (body + (leaf === LF_UNION ? 10 : 18) > end) return null;
+  const count = view.getUint16(body, true);
+  const properties = view.getUint16(body + 2, true);
+  // LF_UNION carries MemberCount/Properties/FieldList/Size/Name just like
+  // LF_STRUCTURE/LF_CLASS (only Size sits at a different offset): dropping
+  // its FieldList index severed every union from its member layout (#6045).
+  const fieldList = view.getUint32(body + 4, true);
+  const sizeOffset = leaf === LF_UNION ? body + 8 : body + 16;
+  const numeric = readNumeric(view, bytes, sizeOffset, end);
+  if (!numeric || !Number.isSafeInteger(numeric.value) || numeric.value < 0) return null;
+  const { value: sizeBytes, next } = numeric;
+  // Type names are NUL-terminated: a record that ends without one is
+  // truncated, not a complete type with a shorter name (#5265).
+  const nameEntry = cstringWithNext(bytes, next, end);
+  if (!nameEntry) return null;
+  let uniqueName = null;
+  if ((properties & CLASS_OPTION_HAS_UNIQUE_NAME) !== 0) {
+    const uniqueNameEntry = cstringWithNext(bytes, nameEntry.next, end);
+    if (!uniqueNameEntry) return null;
+    uniqueName = uniqueNameEntry.value;
+  }
+  const knownProperties = (properties & ~(CLASS_OPTIONS_KNOWN_MASK | CLASS_OPTIONS_HFA)) === 0;
+  const keyword = leaf === LF_UNION ? 'union' : leaf === LF_CLASS ? 'class'
+    : leaf === LF_INTERFACE ? '__interface' : 'struct';
+  return {
+    leaf, kind: 'aggregate', keyword,
+    // Bit 7 of the property field marks a forward reference: it names the
+    // type but carries no layout, so it is not a complete fact.
+    forwardReference: (properties & CLASS_OPTION_FORWARD_REFERENCE) !== 0,
+    knownProperties,
+    properties,
+    memberCount: count,
+    fieldList,
+    sizeBytes,
+    name: nameEntry.value,
+    uniqueName,
+  };
+}
+
 /** Walks the TPI stream's leaf records. */
-function parseTpiStreamWithBudget(bytes, recordBudget, context) {
+function parseTpiStreamWithBudget(bytes, recordBudget, context, signal = null) {
   const types = new Map();
   const unmodelled = new Set();
-  if (!bytes || bytes.length < 56) return { types, unmodelled, complete: false, firstIndex: 0x1000 };
+  // Why a field list does not back a whole type, by reason.
+  const fieldListIssues = new Map();
+  if (!bytes || bytes.length < 56) return { types, unmodelled, fieldListIssues, complete: false, firstIndex: 0x1000 };
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const headerSize = view.getUint32(4, true);
   const firstIndex = view.getUint32(8, true);
   const lastIndex = view.getUint32(12, true);
   const typeRecordBytes = view.getUint32(16, true);
   if (headerSize < 56 || headerSize > bytes.length || firstIndex < 0x1000) {
-    return { types, unmodelled, complete: false, firstIndex };
+    return { types, unmodelled, fieldListIssues, complete: false, firstIndex };
   }
   // The header owns the record range: record data starts at HeaderSize and
   // covers exactly TypeRecordBytes bytes, and the declared index window
@@ -531,16 +619,18 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
   const typeDataStart = headerSize;
   const typeDataEnd = typeDataStart + typeRecordBytes;
   if (typeRecordBytes > bytes.length - typeDataStart) {
-    return { types, unmodelled, complete: false, firstIndex };
+    return { types, unmodelled, fieldListIssues, complete: false, firstIndex };
   }
   const expectedCount = lastIndex >= firstIndex ? lastIndex - firstIndex : -1;
   if (expectedCount < 0) {
-    return { types, unmodelled, complete: false, firstIndex };
+    return { types, unmodelled, fieldListIssues, complete: false, firstIndex };
   }
   let offset = typeDataStart;
   let index = firstIndex;
   let fieldListsComplete = true;
   let enumFieldListsComplete = true;
+  const continuations = new Map();
+  const unsettled = [];
 
   while (offset + 4 <= typeDataEnd && index - firstIndex < expectedCount) {
     const length = view.getUint16(offset, true);
@@ -561,43 +651,13 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
     }[leaf] ?? end;
     if (bodyEnd > end) break;
 
-    if (leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION) {
-      const count = view.getUint16(body, true);
-      const properties = view.getUint16(body + 2, true);
-      // LF_UNION carries MemberCount/Properties/FieldList/Size/Name just like
-      // LF_STRUCTURE/LF_CLASS (only Size sits at a different offset): dropping
-      // its FieldList index severed every union from its member layout (#6045).
-      const fieldList = view.getUint32(body + 4, true);
-      const sizeOffset = leaf === LF_UNION ? body + 8 : body + 16;
-      const numeric = readNumeric(view, bytes, sizeOffset, end);
-      if (!numeric || !Number.isSafeInteger(numeric.value) || numeric.value < 0) break;
-      const { value: sizeBytes, next } = numeric;
-      // Type names are NUL-terminated: a record that ends without one is
-      // truncated, not a complete type with a shorter name (#5265).
-      const nameEntry = cstringWithNext(bytes, next, end);
-      if (!nameEntry) break;
-      let uniqueName = null;
-      if ((properties & CLASS_OPTION_HAS_UNIQUE_NAME) !== 0) {
-        const uniqueNameEntry = cstringWithNext(bytes, nameEntry.next, end);
-        if (!uniqueNameEntry) break;
-        uniqueName = uniqueNameEntry.value;
-      }
-      const knownProperties = (properties & ~CLASS_OPTIONS_KNOWN_MASK) === 0;
-      if (!knownProperties) unmodelled.add(leaf);
-      const keyword = leaf === LF_UNION ? 'union' : leaf === LF_CLASS ? 'class' : 'struct';
-      types.set(index, {
-        leaf, kind: 'aggregate', keyword,
-        // Bit 7 of the property field marks a forward reference: it names the
-        // type but carries no layout, so it is not a complete fact.
-        forwardReference: (properties & CLASS_OPTION_FORWARD_REFERENCE) !== 0,
-        knownProperties,
-        properties,
-        memberCount: count,
-        fieldList,
-        sizeBytes,
-        name: nameEntry.value,
-        uniqueName,
-      });
+    const aggregate = leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION || leaf === LF_INTERFACE
+      ? parseAggregate(view, bytes, leaf, body, end) : null;
+    if (aggregate) {
+      if (!aggregate.knownProperties) unmodelled.add(leaf);
+      types.set(index, aggregate);
+    } else if (leaf === LF_STRUCTURE || leaf === LF_CLASS || leaf === LF_UNION) {
+      break;
     } else if (leaf === LF_POINTER) {
       types.set(index, { leaf, kind: 'pointer', referent: view.getUint32(body, true), attributes: view.getUint32(body + 4, true) });
     } else if (leaf === LF_MODIFIER) {
@@ -618,6 +678,11 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
       if (!nameEntry) break;
       const { value: sizeBytes } = numeric;
       types.set(index, { leaf, kind: 'array', elementType: view.getUint32(body, true), sizeBytes, name: nameEntry.value });
+    } else if (leaf === LF_BITFIELD && end >= body + 6) {
+      types.set(index, {
+        leaf, kind: 'bit-field', underlying: view.getUint32(body, true),
+        bitSize: view.getUint8(body + 4), bitOffset: view.getUint8(body + 5),
+      });
     } else if (leaf === LF_ENUM) {
       // LF_ENUM is a TagRecord: NumEnumerators, Properties, UnderlyingType,
       // FieldListType, Name, and (when HasUniqueName is set) UniqueName.
@@ -646,9 +711,24 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
     } else if (leaf === LF_FIELDLIST) {
       const fieldList = parseFieldList(view, bytes, body, end, unmodelled);
       if (!fieldList.complete) fieldListsComplete = false;
+      if (fieldList.malformedLink) countFieldListIssue(fieldListIssues, 'malformed');
+      const linked = fieldList.next != null;
+      if (linked) continuations.set(index, { target: fieldList.next, complete: fieldList.complete });
+      const { members, statics, enumerators, bases, virtualBases, vtablePointer, declared, references } = fieldList;
       types.set(index, {
-        leaf, kind: 'field-list', members: fieldList.members, enumerators: fieldList.enumerators, complete: fieldList.complete,
+        leaf, kind: 'field-list', members, statics, enumerators, bases, virtualBases, vtablePointer, declared,
+        direct: members.length + statics.length, inherited: bases.length + virtualBases.length,
+        complete: fieldList.complete && !linked,
       });
+      // Compilers write a record before the ones that name it, so only what
+      // points forward has to wait. Keeping every reference of a 128 MB stream
+      // of LF_VFUNCTAB took 1.9 GB.
+      const later = references.filter((reference) => !referenceIsBacked(types, reference));
+      if (later.length) {
+        const last = firstIndex + expectedCount;
+        const hopeless = later.some((reference) => !(referenceTarget(reference) > index && referenceTarget(reference) < last));
+        unsettled.push({ list: index, references: hopeless ? null : later });
+      }
     } else if (leaf === LF_ARGLIST) {
       // Historical fixtures contain a leaf-only LF_ARGLIST. Preserve the
       // record boundary/stream walk, but never let that shape prove an exact
@@ -669,11 +749,25 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
       types.set(index, { leaf, kind: 'arg-list', arguments: arguments_, complete: true });
     } else {
       unmodelled.add(leaf);
-      types.set(index, { leaf, kind: 'unmodelled' });
+      types.set(index, { leaf, kind: 'unmodelled', ...(leaf === LF_METHODLIST && { methods: countMethodList(types, view, body, end) }) });
     }
     offset = end;
     index += 1;
   }
+  // REG-PDB-CLASS-CHILDREN: a base or method backs a whole class only when the
+  // record it names is there and of that kind. PDB-CLASS (metadata-engine-bindings)
+  // names `short` as a base and a method type the stream does not have.
+  for (const { list, references } of unsettled) {
+    if (signal?.aborted) { fieldListsComplete = false; break; }
+    if (references?.every((reference) => referenceIsBacked(types, reference))) continue;
+    const link = continuations.get(list);
+    if (link) link.complete = false;
+    types.get(list).complete = false;
+    fieldListsComplete = false;
+    countFieldListIssue(fieldListIssues, 'unbacked-reference');
+  }
+  if (!linkFieldLists(types, continuations, fieldListIssues, signal)) fieldListsComplete = false;
+
   // LF_ENUM completeness also depends on the referenced LF_FIELDLIST: a
   // non-forward enum is not authoritative unless the reference resolves to a
   // complete enum-only field list whose LF_ENUMERATE count agrees with
@@ -686,14 +780,32 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
     const fieldListMatches = noMembers || (
       fields?.kind === 'field-list'
       && fields.complete === true
-      && fields.members.length === 0
-      && fields.enumerators.length === record.memberCount
+      && fieldListCount(fields, 'declared') === 0
+      && countMatches(fieldListCount(fields, 'enumerators'), record.memberCount)
     );
     if (!fieldListMatches) {
       record.complete = false;
       enumFieldListsComplete = false;
     }
   }
+
+  // REG-PDB-LF-INDEX: a type with another count is not published, so its stream
+  // is not whole either. `struct D : A { int b; }` declaring 3 is such a type.
+  // Lists of nothing but LF_MEMBER keep the older rule: only the type is refused.
+  for (const record of types.values()) {
+    if (record.kind !== 'aggregate' || record.forwardReference) continue;
+    const fields = types.get(record.fieldList);
+    if (fields?.complete && (fields.continuation || fields.declared !== fields.members?.length)
+      && !completeAggregateFields(record, fields)) {
+      countFieldListIssue(fieldListIssues, 'count-mismatch');
+      fieldListsComplete = false;
+    }
+  }
+
+  // REG-PDB-FORWARD-EXTENT (#10294): an unread suffix can hold a second
+  // definition of F. Only a complete record walk can prove uniqueness.
+  const scanned = offset === typeDataEnd && index - firstIndex === expectedCount;
+  if (!scanned) definitionsByTypes.set(types, null);
 
   // An incomplete field-list child (unsupported subrecord) fails the stream
   // closed (#5773). Complete also only when the declared record extent was
@@ -703,8 +815,8 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
   return {
     types,
     unmodelled,
-    complete: fieldListsComplete && enumFieldListsComplete
-      && expectedCount >= 0 && offset >= typeDataEnd && index - firstIndex === expectedCount,
+    fieldListIssues,
+    complete: scanned && fieldListsComplete && enumFieldListsComplete,
     firstIndex,
   };
 }
@@ -716,6 +828,16 @@ export function parseTpiStream(bytes, budget = DEBUG_DEFAULT_BUDGET) {
     createPdbRecordBudget(maxRecords),
     'TPI stream',
   );
+}
+
+/**
+ * REG-PDB-ENUM-64: a value a JS number cannot hold exactly is kept as a BigInt.
+ * It is the number in the record: clang 18 writes `-1` of an `__int64` enum as
+ * 2^64 - 1, so its sign follows from the underlying type of the LF_ENUM.
+ */
+function bigNumeric(value) {
+  return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT
+    ? { value: Number(value) } : { value: null, exact: value };
 }
 
 /**
@@ -752,11 +874,11 @@ function readNumeric(view, bytes, offset, end = bytes.length) {
     case 0x8006: return { value: view.getFloat64(offset + 2, true), next: offset + 10 };
     case 0x8009: {
       const quad = view.getBigInt64(offset + 2, true);
-      return { value: quad >= MIN_SAFE_BIGINT && quad <= MAX_SAFE_BIGINT ? Number(quad) : null, next: offset + 10 };
+      return { ...bigNumeric(quad), next: offset + 10 };
     }
     case 0x800a: {
       const uquad = view.getBigUint64(offset + 2, true);
-      return { value: uquad <= MAX_SAFE_BIGINT ? Number(uquad) : null, next: offset + 10 };
+      return { ...bigNumeric(uquad), next: offset + 10 };
     }
     // REAL80/REAL128/REAL48 have no exact JS number: consume the payload so
     // the record stays in sync, but report no value.
@@ -769,19 +891,42 @@ function readNumeric(view, bytes, offset, end = bytes.length) {
 
 /**
  * Parses the field-list children whose shapes this provider can validate.
- * LF_MEMBER supplies aggregate layout facts; LF_ENUMERATE supplies enum member
- * authority. Any other valid subrecord — LF_STMEMBER, LF_BCLASS, LF_METHOD,
- * LF_INDEX, ... — cannot be skipped reliably here, so the list is incomplete
- * instead of publishing a partial child set as exact evidence (#5773/#4058).
+ * LF_MEMBER supplies aggregate layout facts, LF_STMEMBER a static member that
+ * has no offset; LF_ENUMERATE supplies enum member authority. The other children
+ * of a class are counted and checked (parseClassChild). LF_INDEX names the list
+ * that holds the rest (linkFieldLists). A child of any other kind cannot be
+ * skipped reliably, so the list is incomplete instead of publishing a partial
+ * child set as exact evidence (#5773/#4058).
  */
 function parseFieldList(view, bytes, start, end, unmodelled) {
   const members = [];
+  const statics = [];
   const enumerators = [];
+  const bases = [];
+  const virtualBases = [];
+  const references = [];
+  let vtablePointer = false;
+  let others = 0;
   let offset = start;
   let complete = true;
+  let next = null;
+  let malformedLink = false;
   while (offset + 2 <= end) {
     const leaf = view.getUint16(offset, true);
     let nameEntry = null;
+    if (leaf === LF_INDEX) {
+      // REG-PDB-LF-INDEX (issue-5773 test): { u16 leaf, u16 zero, u32 index }
+      // ends the list on a 4-byte boundary. It may be the only child: clang 18
+      // does that when the first member name nearly fills a record.
+      if (offset + 8 !== end || ((offset - start) & 3) !== 0 || view.getUint16(offset + 2, true) !== 0) {
+        malformedLink = true;
+        complete = false;
+        break;
+      }
+      next = view.getUint32(offset + 4, true);
+      offset = end;
+      break;
+    }
     if (leaf === LF_MEMBER) {
       if (offset + 8 > end) { complete = false; break; }
       const typeIndex = view.getUint32(offset + 4, true);
@@ -798,28 +943,28 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       if (offset + 4 > end) { complete = false; break; }
       const attributes = view.getUint16(offset + 2, true);
       const numeric = readNumeric(view, bytes, offset + 4, end);
-      if (!numeric || !Number.isSafeInteger(numeric.value)) { complete = false; break; }
+      const value = numeric && ('exact' in numeric ? numeric.exact : numeric.value);
+      if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) { complete = false; break; }
       nameEntry = cstringWithNext(bytes, numeric.next, end);
       if (!nameEntry) { complete = false; break; }
-      enumerators.push({ name: nameEntry.value, value: numeric.value, attributes });
+      enumerators.push({ name: nameEntry.value, value, attributes });
     } else {
-      // PDB-CLASS (tests/metadata-engine-bindings.test.mjs): USerialCom
-      // starts with LF_BCLASS, then methods before its LF_MEMBER entries.
-      // Keep the list incomplete for authority, only expose observed fields.
-      unmodelled.add(leaf);
-      complete = false;
-      if (offset + 8 > end) break;
-      if (leaf === 0x1400) { // LF_BCLASS
-        const base = readNumeric(view, bytes, offset + 8, end);
-        if (!base || base.value < 0) break;
-        nameEntry = { next: base.next };
-      } else if ([0x150e, 0x150f, 0x1510, 0x1511].includes(leaf)) {
-        // LF_STMEMBER, LF_METHOD, LF_NESTTYPE, LF_ONEMETHOD.
-        const property = (view.getUint16(offset + 2, true) >> 2) & 7;
-        const introducing = leaf === 0x1511 && (property === 4 || property === 6);
-        nameEntry = cstringWithNext(bytes, offset + (introducing ? 12 : 8), end);
-        if (!nameEntry) break;
-      } else break;
+      const child = parseClassChild(view, bytes, leaf, offset, end);
+      nameEntry = child;
+      if (child?.valid && fillerIsWhole(bytes, child.next, start, end)) {
+        if (child.staticMember) statics.push(child.staticMember);
+        else others += child.count;
+        if (child.base) bases.push(child.base);
+        if (child.virtualBase) virtualBases.push(child.virtualBase);
+        if (child.vtablePointer) vtablePointer = true;
+        references.push(...child.references);
+      } else {
+        // PDB-CLASS (tests/metadata-engine-bindings.test.mjs): the members after
+        // such a child stay readable, but the list is not authoritative.
+        unmodelled.add(leaf);
+        complete = false;
+        if (!child) break;
+      }
     }
     // Records are padded to a 4-byte boundary with 0xf1..0xf3 filler.
     // A 0xf1..0xff byte at an already 4-byte aligned position is invalid (#HEX-381).
@@ -837,18 +982,220 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
     if (cursor <= offset) { complete = false; break; }
     offset = cursor;
   }
-  return { members, enumerators, complete: complete && offset === end };
+  return {
+    members, statics, enumerators, bases, virtualBases, vtablePointer, references,
+    declared: members.length + statics.length + others,
+    complete: complete && offset === end, next, malformedLink,
+  };
+}
+
+/** CV_fldattr_t: only a method that introduces a vtable slot stores its offset. */
+function introducesVirtual(attributes) {
+  const property = (attributes >> 2) & 7;
+  return property === 4 || property === 6;
+}
+
+/**
+ * REG-PDB-CLASS-CHILDREN (issue-5773 test): the children clang 18 and cvinfo.h
+ * define next to LF_MEMBER. `struct V1 { virtual void f(); int v; }` starts with
+ * LF_VFUNCTAB and `struct VB : virtual A` with LF_VBCLASS; both lost every
+ * member behind them. `count` is what the child adds to the declared elements.
+ *
+ * Returns null when the end of the child is unknown, and `valid: false` when it
+ * is known but a field contradicts the format.
+ */
+function parseClassChild(view, bytes, leaf, offset, end) {
+  if (offset + 8 > end) return null;
+  const second = view.getUint16(offset + 2, true);
+  const typeIndex = view.getUint32(offset + 4, true);
+  const exact = (numeric) => Number.isSafeInteger(numeric.value) && numeric.value >= 0;
+  const named = (at, valid, rest) => {
+    const name = cstringWithNext(bytes, at, end);
+    return name && { next: name.next, valid, count: 1, references: [], ...rest(name.value) };
+  };
+  switch (leaf) {
+    case LF_STMEMBER:
+      return named(offset + 8, true, (name) => ({ staticMember: { name, typeIndex } }));
+    case LF_BCLASS: case LF_BINTERFACE: {
+      const at = readNumeric(view, bytes, offset + 8, end);
+      return at && {
+        next: at.next, valid: exact(at), count: 1,
+        base: { typeIndex, offset: at.value },
+        references: [reference(EXPECT_AGGREGATE, typeIndex)],
+      };
+    }
+    case LF_VBCLASS: case LF_IVBCLASS: {
+      const pointerOffset = offset + 12 <= end ? readNumeric(view, bytes, offset + 12, end) : null;
+      const tableIndex = pointerOffset && readNumeric(view, bytes, pointerOffset.next, end);
+      return tableIndex && {
+        next: tableIndex.next, valid: exact(pointerOffset) && exact(tableIndex), count: 1,
+        virtualBase: { typeIndex, pointerOffset: pointerOffset.value, tableIndex: tableIndex.value, indirect: leaf === LF_IVBCLASS },
+        references: [
+          reference(EXPECT_AGGREGATE, typeIndex),
+          reference(EXPECT_POINTER, view.getUint32(offset + 8, true)),
+        ],
+      };
+    }
+    case LF_VFUNCTAB:
+      return { next: offset + 8, valid: second === 0, count: 1, vtablePointer: true, references: [reference(EXPECT_POINTER, typeIndex)] };
+    case LF_VFUNCOFF: // a vtable pointer at another offset, which follows as an i32
+      return offset + 12 <= end ? {
+        next: offset + 12, valid: second === 0 && view.getInt32(offset + 8, true) >= 0, count: 1,
+        vtablePointer: true, references: [reference(EXPECT_POINTER, typeIndex)],
+      } : null;
+    case LF_FRIENDCLS:
+      return { next: offset + 8, valid: second === 0, count: 1, references: [reference(EXPECT_ANY, typeIndex)] };
+    case LF_FRIENDFCN:
+      return named(offset + 8, second === 0, () => ({ references: [reference(EXPECT_ANY, typeIndex)] }));
+    case LF_MEMBERMODIFY: // new access for a member of a base
+      return named(offset + 8, true, () => ({ references: [reference(EXPECT_AGGREGATE, typeIndex)] }));
+    case LF_NESTTYPE: case LF_NESTTYPEEX:
+      return named(offset + 8, leaf === LF_NESTTYPEEX || second === 0, () => ({ references: [reference(EXPECT_ANY, typeIndex)] }));
+    case LF_METHOD: // one name, `second` overloads
+      return named(offset + 8, second > 0, () => ({ count: second, references: [reference(second, typeIndex)] }));
+    case LF_ONEMETHOD:
+      return named(offset + (introducesVirtual(second) ? 12 : 8), true, () => ({ references: [reference(EXPECT_METHOD, typeIndex)] }));
+    default:
+      return null;
+  }
+}
+
+/**
+ * In #5773 a record cut to `0e 15 00 00` before an LF_MEMBER reads as a static
+ * member "t" of type 0x150d; the missing f3 f2 f1 filler gives it away.
+ */
+function fillerIsWhole(bytes, next, start, end) {
+  const filler = -(next - start) & 3;
+  for (let i = 0; i < filler; i += 1) {
+    if (next + i >= end || bytes[next + i] !== 0xf0 + filler - i) return false;
+  }
+  return true;
+}
+
+/**
+ * Entries of an LF_METHODLIST: { u16 attributes, u16 zero, u32 type, [u32] }.
+ * Null when one of them names no LF_MFUNCTION before the list.
+ */
+function countMethodList(types, view, body, end) {
+  let count = 0;
+  let offset = body;
+  while (offset + 8 <= end && view.getUint16(offset + 2, true) === 0
+    && types.get(view.getUint32(offset + 4, true))?.leaf === LF_MFUNCTION) {
+    offset += introducesVirtual(view.getUint16(offset, true)) ? 12 : 8;
+    count += 1;
+  }
+  return offset === end ? count : null;
+}
+
+/** What a child names, in one number: an overload count (1..65535) or a kind. */
+const EXPECT_ANY = 0x10000;
+const EXPECT_AGGREGATE = 0x10001;
+const EXPECT_POINTER = 0x10002;
+const EXPECT_METHOD = 0x10003;
+const reference = (expect, typeIndex) => typeIndex * 0x20000 + expect;
+const referenceTarget = (value) => Math.floor(value / 0x20000);
+
+function referenceIsBacked(types, value) {
+  const typeIndex = referenceTarget(value);
+  const expect = value % 0x20000;
+  const record = types.get(typeIndex);
+  switch (expect) {
+    case EXPECT_AGGREGATE: return record?.kind === 'aggregate';
+    case EXPECT_POINTER: return record?.kind === 'pointer' || (typeIndex >= 0x0400 && typeIndex < 0x0800);
+    case EXPECT_METHOD: return record?.leaf === LF_MFUNCTION;
+    case EXPECT_ANY: return record != null || (typeIndex > 0 && typeIndex < 0x1000);
+    default: return record?.methods === expect;
+  }
+}
+
+function countFieldListIssue(issues, reason) {
+  issues.set(reason, (issues.get(reason) ?? 0) + 1);
+}
+
+/**
+ * REG-PDB-LF-INDEX: joins every list with the one its LF_INDEX names. A clang 18
+ * struct of 4000 members with 40-character names has 1255 of them in the first
+ * record; the rest were lost. Each record keeps its own members, `continuation`
+ * names the next record and holds the counts behind it, so a shared tail is
+ * neither copied nor visited twice.
+ *
+ * A linked list arrives here as incomplete and becomes complete only when
+ * everything behind it is. Runs after the stream walk (a link may point either
+ * way) and without recursion: a stream can chain more records than the stack
+ * holds. Returns false when a list stays incomplete or the caller cancelled.
+ */
+function linkFieldLists(types, continuations, issues, signal) {
+  const settled = new Set();
+  let allComplete = true;
+  for (const start of continuations.keys()) {
+    const path = [];
+    const position = new Map();
+    let index = start;
+    while (continuations.has(index) && !settled.has(index) && !position.has(index)) {
+      position.set(index, path.length);
+      path.push(index);
+      index = continuations.get(index).target;
+    }
+    // Every list on a cycle keeps only its own members, whichever came first.
+    const cycleStart = position.get(index) ?? path.length;
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      if (signal?.aborted) return false;
+      settled.add(path[i]);
+      const record = types.get(path[i]);
+      const { target, complete } = continuations.get(path[i]);
+      const rest = types.get(target);
+      const issue = i >= cycleStart ? 'cycle' : !rest ? 'missing' : rest.kind !== 'field-list' ? 'not-a-field-list' : null;
+      if (issue) countFieldListIssue(issues, issue);
+      else {
+        record.continuation = {
+          fieldList: target,
+          records: 1 + (rest.continuation?.records ?? 0),
+          declared: fieldListCount(rest, 'declared'),
+          direct: fieldListCount(rest, 'direct'),
+          inherited: fieldListCount(rest, 'inherited'),
+          enumerators: fieldListCount(rest, 'enumerators'),
+        };
+        record.complete = complete && rest.complete;
+      }
+      if (!record.complete) allComplete = false;
+    }
+  }
+  return allComplete;
+}
+
+/** Children of a list, with those behind its LF_INDEX. */
+function fieldListCount(fields, key) {
+  const own = key === 'enumerators' ? fields.enumerators.length : fields[key];
+  return own + (fields.continuation?.[key] ?? 0);
+}
+
+/**
+ * REG-PDB-LF-INDEX: the declared count has 16 bits, so clang 18 writes 70000
+ * members as 4464. Only a count that cannot be written whole is compared so.
+ */
+function countMatches(count, declared) {
+  return count === declared || (count > 0xffff && (count & 0xffff) === declared);
+}
+
+/** The records of one field list in order; linkFieldLists admits no cycle. */
+export function* fieldListSegments(types, fields) {
+  let segment = fields?.kind === 'field-list' ? fields : null;
+  while (segment) {
+    yield segment;
+    segment = segment.continuation ? types.get(segment.continuation.fieldList) : null;
+  }
 }
 
 // #10044: a two-member aggregate with one parsed field is incomplete in
 // both the type descriptor and the layout publication path.
 // Regression: tests/phase7/debug/issue-6045-pdb-union-fieldlist.test.mjs.
-function completeAggregateFields(record, fields) {
+export function completeAggregateFields(record, fields) {
   return (record.memberCount === 0 && !record.fieldList) || (
     fields?.kind === 'field-list'
     && fields.complete === true
-    && fields.enumerators.length === 0
-    && fields.members.length === record.memberCount
+    && fieldListCount(fields, 'enumerators') === 0
+    // struct Plain { static int count; int first; } declares 2, not 1.
+    && countMatches(fieldListCount(fields, 'declared'), record.memberCount)
   );
 }
 
@@ -856,6 +1203,7 @@ const TYPE_RENDER_CYCLE_REASON = 'type-render-cycle';
 const TYPE_RENDER_DEPTH_REASON = 'type-render-depth-limit';
 const TYPE_RENDER_WORK_REASON = 'type-render-work-budget';
 const TYPE_RENDER_OUTPUT_REASON = 'type-render-output-budget';
+const SPLIT_FIELD_LIST_REASON = 'split-field-list-budget';
 
 function unknownTypeDescriptor() {
   return { name: 'unknown', complete: false };
@@ -978,14 +1326,16 @@ function renderTypeIndex(index, types, depth, context) {
       const sourceName = record.name ? record.name : '<anonymous>';
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName([keyword, ' ', sourceName]);
+      const declared = definitionOf(types, record);
       const fields = record.fieldList ? types?.get(record.fieldList) : null;
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
-          sizeBytes: record.sizeBytes,
+          sizeBytes: declared?.definition.sizeBytes ?? record.sizeBytes,
           isAggregate: true,
-          complete: !record.forwardReference && record.knownProperties !== false && completeAggregateFields(record, fields) && record.sizeBytes != null,
+          complete: declared ? declared.proven
+            : !record.forwardReference && record.knownProperties !== false && completeAggregateFields(record, fields) && record.sizeBytes != null,
         });
     }
     if (record.kind === 'pointer') {
@@ -1024,6 +1374,10 @@ function renderTypeIndex(index, types, depth, context) {
           complete: !isMalformed && !unsupportedMode && target.complete,
         });
     }
+    // Only the type of a member or a variable has an extent of its own. #4210: an
+    // array inside a signature stays `int[]`.
+    const array = depth === 0 ? arrayBehind(types, index, context) : null;
+    if (array) return finish(renderArray(array, types, context));
     if (record.kind === 'modifier') {
       const target = renderTypeIndex(record.underlying, types, depth + 1, context);
       if (context.exhaustedReason != null) return finish(unknownTypeDescriptor());
@@ -1102,6 +1456,8 @@ function renderTypeIndex(index, types, depth, context) {
           complete: returns.complete && argumentsComplete && canonicalProcedureAttributes,
         });
     }
+    // Only a member has a storage unit of its own.
+    if (record.kind === 'bit-field' && depth === 0) return finish(renderBitField(record, types, context));
     if (record.kind === 'array') {
       const element = renderTypeIndex(record.elementType, types, depth + 1, context);
       if (context.exhaustedReason != null) return finish(unknownTypeDescriptor());
@@ -1116,25 +1472,334 @@ function renderTypeIndex(index, types, depth, context) {
       // CodeView enumerations have an integral underlying machine type. Do not
       // launder a malformed/unknown target into authoritative enum width/class.
       const integralUnderlying = underlying.complete === true
-        && underlying.class === 'integer'
+        // REG-PDB-ENUM-BOOL: `enum class E : bool` has one byte.
+        && (underlying.class === 'integer' || underlying.class === 'boolean')
         && Number.isSafeInteger(underlying.widthBits)
         && underlying.widthBits > 0;
       const sourceName = record.name ? record.name : '<anonymous>';
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName(['enum ', sourceName]);
+      const declared = definitionOf(types, record);
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
           widthBits: integralUnderlying ? underlying.widthBits : undefined,
           class: integralUnderlying ? 'integer' : undefined,
-          complete: record.complete === true && integralUnderlying,
+          complete: integralUnderlying && (declared
+            ? declared.definition.underlying === record.underlying && declared.proven
+            : record.complete === true),
         });
     }
     return finish(unknownTypeDescriptor());
   } finally {
     context.active.delete(activeKey);
   }
+}
+
+/** The declared type of a bit-field, or null when it cannot have bits. */
+function bitFieldUnit({ underlying }, types, context) {
+  // A plain unit costs no more than the unknown it replaces: 2100 bit-fields took
+  // the names of a structure behind them.
+  const { work } = context;
+  const unit = renderTypeIndex(underlying, types, 1, context);
+  if (context.exhaustedReason != null) return null;
+  if (underlying < 0x1000 || (types.get(underlying)?.kind === 'enum' && types.get(underlying).underlying < 0x1000)) context.work = work;
+  return (unit.class === 'integer' || unit.class === 'boolean') && unit.widthBits > 0 ? unit : null;
+}
+
+function describeBitField({ bitSize, bitOffset }, unit, context) {
+  const name = context.admitName([unit.name, ` : ${bitSize}`]);
+  return name == null ? unknownTypeDescriptor()
+    : { name, sizeBytes: unit.widthBits / 8, class: 'bit-field', bitOffset, bitSize, complete: unit.complete };
+}
+
+/**
+ * REG-PDB-BIT-FIELD: `unsigned b : 5;` at bit 3 was an `unknown` at the offset of
+ * its storage unit. A field that leaves the unit is refused: on its own the record
+ * cannot be told from a broken one. placeBitFields() has the structure to ask.
+ */
+function renderBitField(record, types, context) {
+  const unit = bitFieldUnit(record, types, context);
+  return unit && record.bitSize > 0 && record.bitOffset + record.bitSize <= unit.widthBits
+    ? describeBitField(record, unit, context) : unknownTypeDescriptor();
+}
+
+/** LF_BITFIELD has one byte for the position and one for the width. */
+const BIT_FIELD_RANGE = 256;
+const MAX_BIT_CANDIDATES = 8;
+
+/**
+ * REG-PDB-BIT-POSITION: where the bit-fields of a structure are. `shown` has the
+ * rendered `type` of each of `members`, and one with bits gets
+ *
+ *   bits: { startBit, bitSize, firstByte, byteLength, unitBits }
+ *
+ * counted from the start of the structure. `unitBits` is the width of the declared
+ * type, which says nothing about the bytes the field occupies: with
+ * -mno-ms-bitfields clang packs `unsigned a:28, b:7;` without regard to it and
+ * writes b as bit 28 of an unsigned at offset 0. Such a field is accepted when it
+ * ends inside the structure.
+ *
+ * Position and width are stored modulo 256. Six packed 60-bit fields have the sixth
+ * at bit 300, and the record says 44: every position that fits is a candidate. A
+ * member cannot reach the next one if they are in order. If they are not, there is a
+ * union without a name, a field behind bit 255 or a broken record, and any place up
+ * to the end of the structure may be meant. A field inside its unit is still exact
+ * then, as cl writes them: `bits` alone says that the position is not proven.
+ *
+ * Even members in order may be the arms of a union without a name: `union { struct {
+ * u64 a:20, :64, :64, :64, :64; unsigned b:20; }; struct { u64 :64; int z; }; }` has b
+ * at bit 276 and is written as bit 20, before z. `startBit` is then what the order
+ * says, with the reason `member-order`, and a field outside its unit is not exact.
+ */
+export function placeBitFields(types, record, members, shown, renderContext = null) {
+  if (!members.some((member) => types.get(member.typeIndex)?.kind === 'bit-field')) return;
+  const context = renderContext ?? createTypeRenderContext();
+  const sizeBits = record.sizeBytes * 8;
+  if (!Number.isSafeInteger(sizeBits)) return;
+  const fields = [];
+  let packed = false;
+  let broken = false;
+  for (const [index, member] of members.entries()) {
+    const field = types.get(member.typeIndex);
+    if (field?.kind !== 'bit-field') continue;
+    const { type: rendered } = shown[index];
+    const inUnit = rendered.class === 'bit-field';
+    const { work } = context; // paid when the member was rendered
+    const unit = inUnit ? null : bitFieldUnit(field, types, context);
+    // Without the type of one field the layout of the others is not known either.
+    if (context.exhaustedReason != null) return;
+    context.work = work;
+    const start = member.offset * 8 + field.bitOffset;
+    if ((!inUnit && !unit) || !(field.bitSize > 0) || start + field.bitSize > sizeBits) { broken = true; continue; }
+    const type = unit ? describeBitField(field, unit, context) : rendered;
+    if (context.exhaustedReason != null) return;
+    if (unit) packed = true;
+    fields.push({ index, type, inUnit, start, bitSize: field.bitSize });
+  }
+  const { conflict, bounds } = spanMembers(record, members, shown, fields, broken, sizeBits);
+  const inOrder = !conflict && record.keyword !== 'union';
+  for (const [at, { index, type, inUnit, start, bitSize }] of fields.entries()) {
+    const member = shown[index];
+    const room = bounds[at] - start - bitSize;
+    const positions = (bits) => 1 + Math.max(0, Math.floor(bits / BIT_FIELD_RANGE));
+    const count = positions(room);
+    const possible = positions(sizeBits - start - bitSize);
+    const unitBits = type.sizeBytes * 8;
+    if (count === 1) {
+      const firstByte = Math.floor(start / 8);
+      member.bits = { startBit: start, bitSize, firstByte, byteLength: Math.floor((start + bitSize - 1) / 8) - firstByte + 1, unitBits };
+    } else member.bits = { startBit: null, bitSize, unitBits };
+    if (possible > 1) {
+      // Those the order allows if they are several, else all that fit the structure.
+      const listed = count > 1 ? count : possible;
+      member.bits.candidates = Array.from({ length: Math.min(listed, MAX_BIT_CANDIDATES) }, (_, k) => start + k * BIT_FIELD_RANGE);
+      member.bits.candidateCount = listed;
+    }
+    const reason = count > 1 ? 'position-modulo-256' : conflict && !inUnit ? 'conflict' : possible > 1 ? 'member-order' : null;
+    if (reason) member.bits.reason = reason;
+    const open = reason === 'member-order' ? !inUnit : reason && (packed || inOrder);
+    member.type = open ? { ...type, complete: false } : type;
+  }
+}
+
+/**
+ * How far each bit-field could reach: to the next member of a structure in order,
+ * to the end of any other. A union has no order to break.
+ */
+function spanMembers(record, members, shown, fields, broken, sizeBits) {
+  const union = record.keyword === 'union';
+  const starts = new Map(fields.map((field) => [field.index, field]));
+  let end = 0;
+  let conflict = broken;
+  for (const [index, { offset }] of members.entries()) {
+    const field = starts.get(index);
+    const { type } = shown[index];
+    const start = field?.start ?? offset * 8;
+    if (!union && start < end) { conflict = true; break; }
+    end = start + (field?.bitSize ?? type.widthBits ?? (type.sizeBytes ?? 0) * 8);
+  }
+  const bounds = [];
+  let next = sizeBits; // the first offset behind the one being looked at
+  let from = null;
+  for (let index = members.length - 1, at = fields.length - 1; !union && !conflict && index >= 0; index -= 1) {
+    const { offset } = members[index];
+    if (from != null && offset < from) next = Math.min(from * 8, sizeBits);
+    from = offset;
+    if (at >= 0 && fields[at].index === index) { bounds[at] = next; at -= 1; }
+  }
+  return { conflict, bounds: bounds.length ? bounds : fields.map(() => sizeBits) };
+}
+
+/** The array a type is, with the qualifiers of its LF_MODIFIER records, or null. */
+function arrayBehind(types, typeIndex, context, depth = 0) {
+  let record = types.get(typeIndex);
+  let prefix = '';
+  for (; record?.kind === 'modifier'; depth += 1) {
+    const { modifiers } = record;
+    if (depth >= context.maxDepth || !Number.isSafeInteger(modifiers) || (modifiers & ~MODIFIER_KNOWN_MASK) !== 0) return null;
+    prefix += `${modifiers & MODIFIER_CONST ? 'const ' : ''}${modifiers & MODIFIER_VOLATILE ? 'volatile ' : ''}${modifiers & MODIFIER_UNALIGNED ? 'unaligned ' : ''}`;
+    record = types.get(record.underlying);
+  }
+  return record?.kind === 'array' ? { record, prefix, depth } : null;
+}
+
+/**
+ * REG-PDB-ARRAY: LF_ARRAY has the size of the whole array, so `int x[10]` is 40
+ * bytes of a 4-byte type. A bound that does not follow stays `[]`, as in
+ * `int tail[][3]`, and the type is not exact.
+ *
+ * `typedef int Row[4]; const Row x[5];` has a modifier between its arrays. The
+ * outer bound is still the first one: `const int[5][4]`.
+ */
+function renderArray({ record, prefix, depth }, types, context) {
+  const open = { name: 'unknown', sizeBytes: record.sizeBytes, class: 'array', dims: [], complete: false };
+  const count = (size, unit) => (size > 0 && unit > 0 && size % unit === 0 ? size / unit : null);
+  const dims = [];
+  let qualifiers = prefix;
+  let outer = null;
+  let last = record;
+  // Free of charge: the walk is as short as a type may be deep, and its cost took
+  // 277 names from a structure of 1300 members like `int m[N][2][3]`.
+  // REG-PDB-ARRAY-DEPTH (#10294): int[2][3] needs two edges to int.
+  // Charge each array and intervening modifier against the same depth.
+  for (;;) {
+    if (depth >= context.maxDepth) {
+      context.addReason(TYPE_RENDER_DEPTH_REASON);
+      return open;
+    }
+    const inner = arrayBehind(types, last.elementType, context, depth + 1);
+    if (!inner) break;
+    depth = inner.depth;
+    dims.push(count(last.sizeBytes, inner.record.sizeBytes));
+    qualifiers += inner.prefix;
+    outer = last;
+    last = inner.record;
+  }
+  const element = renderTypeIndex(last.elementType, types, depth + 1, context);
+  if (context.exhaustedReason != null) return unknownTypeDescriptor();
+  dims.push(count(last.sizeBytes, element.widthBits ? element.widthBits / 8 : element.sizeBytes));
+  const known = dims.every((dim) => dim != null);
+  // REG-PDB-VECTOR: clang writes a vector as an array. Three of 3 floats have 48
+  // bytes, since each is padded to 16, and so has `float[4][3]`: both are the same
+  // record, which one structure of each shares after the linker. Nothing in it, nor
+  // the compilers a PDB lists, says which it was (docs/ENGINE_METADATA.md).
+  let padded = 1;
+  while (padded < last.sizeBytes) padded *= 2;
+  const vectorLength = dims.at(-1);
+  const vector = outer != null && vectorLength != null && padded !== last.sizeBytes && outer.sizeBytes > 0
+    && outer.sizeBytes % padded === 0 && ['integer', 'float', 'boolean'].includes(element.class);
+  const ambiguity = vector && dims.slice(0, -2).every((dim) => dim != null) ? {
+    reason: 'padded-vector',
+    candidates: [...(known ? [{ dims }] : []),
+      { dims: [...dims.slice(0, -2), outer.sizeBytes / padded], vectorLength, vectorBytes: padded }],
+  } : null;
+  const name = context.admitName([qualifiers, element.name, dims.map((dim) => `[${dim ?? ''}]`).join('')]);
+  return name == null ? unknownTypeDescriptor() : {
+    name, sizeBytes: record.sizeBytes, class: 'array', dims: known ? dims : [], elementType: `${qualifiers}${element.name}`,
+    complete: known && !vector && element.complete, ...(ambiguity && { ambiguity }),
+  };
+}
+
+/** Definitions of one type table; null when several share the name. */
+const definitionsByTypes = new WeakMap();
+
+function indexDefinitions(types) {
+  const unique = new Map();
+  const named = new Map();
+  for (const type of types.values()) {
+    if ((type.kind !== 'aggregate' && type.kind !== 'enum') || isDeclaration(type)) continue;
+    if (type.uniqueName) unique.set(type.uniqueName, unique.has(type.uniqueName) ? null : type);
+    if (type.name) named.set(type.name, named.has(type.name) ? null : type);
+  }
+  return { unique, named, declared: new Map() };
+}
+
+const isDeclaration = (type) => type.forwardReference === true || ((type.properties ?? 0) & CLASS_OPTION_FORWARD_REFERENCE) !== 0;
+
+/**
+ * REG-PDB-FORWARD: the one definition a declaration may stand for and whether that
+ * is proven, or null. Kept for each declaration, since a name may have 64 KB. A
+ * member, pointer or parameter names the declaration `struct Node;`, which has no
+ * size, even when the PDB has the definition. A PDB may hold several types of one
+ * name, as the MSVC sample does for `<unnamed-tag>`: none of them is used then.
+ */
+function definitionOf(types, record) {
+  if (!types || !isDeclaration(record)) return null;
+  if (!definitionsByTypes.has(types)) definitionsByTypes.set(types, indexDefinitions(types));
+  const definitions = definitionsByTypes.get(types);
+  if (!definitions) return null;
+  const { unique, named, declared } = definitions;
+  if (!declared.has(record)) {
+    const definition = findDefinition(record, unique, named);
+    declared.set(record, definition && { definition, proven: provenDefinition(types, record, definition) });
+  }
+  return declared.get(record);
+}
+
+function findDefinition(record, unique, named) {
+  const found = record.uniqueName ? unique.get(record.uniqueName)
+    : /<unnamed|<anonymous|__unnamed/.test(record.name) ? null : named.get(record.name);
+  if (!found || found.kind !== record.kind || found.name !== record.name) return null;
+  // `class Node;` may declare a struct, but never a union.
+  const same = record.uniqueName ? (found.keyword === 'union') === (record.keyword === 'union')
+    : !found.uniqueName && found.keyword === record.keyword;
+  return same ? found : null;
+}
+
+// Names two files may use for different types. clang 18 writes the same
+// `.?AUL@?1??f@@YAHXZ@` for a local type of two static functions f, `<lambda_0>`
+// for the first lambda of each file, `?A0x9B872663` for an unnamed namespace in two
+// files called v.cpp, `<unnamed-type-v>` for the type of a static v and `$1?tbl@@`
+// for a template over a static tbl. cl adds a hash of the file to a local name.
+const FILE_LOCAL_NAME = /<unnamed-|<lambda_(?![0-9a-f]{32}>)|@\?(?:\d|[A-P]+@)\?|\?A(?:0x|@@)|\$(?:[1EFGHIJ]\?|M)/;
+const FILE_HASH = /`[0-9a-f]{8}$/;
+// `struct Outer { struct { int a; } v; }` is no local type: a class has one v.
+const UNNAMED_MEMBER_TYPE = /^\.?\?A(?:W4|[TUV])<unnamed-(?:type|enum)-(?!\$S)[^>]*>/;
+
+/**
+ * The same for the `_ZTS` names of MinGW: `_ZTS3$_0`, `_ZTSZL1fvE1L`,
+ * `_ZTSN12_GLOBAL__N_11HE`. `_ZTS4Zone` has its Z in an identifier, so those are
+ * stepped over. What this does not know, such as an expression, counts as local.
+ */
+function isFileLocalItanium(name) {
+  const known = /L[a-z]n?\d+E|[STA][0-9A-Z]*_/y; // literals, substitutions, bounds
+  const length = /\d+/y;
+  for (let at = 4; at < name.length;) {
+    known.lastIndex = length.lastIndex = at;
+    if (known.test(name)) { at = known.lastIndex; continue; }
+    const digits = length.exec(name)?.[0];
+    if (digits) {
+      const end = length.lastIndex + Number(digits);
+      const identifier = name.slice(length.lastIndex, end);
+      if (end > name.length || !/^[A-Za-z_]\w*$/.test(identifier) || identifier.startsWith('_GLOBAL__N_')) return true;
+      at = end;
+    } else if (/[$ZXL]|U[lt]|D[TtvBOF]/y.test(name.slice(at, at + 2))) return true;
+    else at += 1;
+  }
+  return false;
+}
+
+function isFileLocal({ uniqueName, properties = 0 }) {
+  if (uniqueName.startsWith('_ZTS')) return (properties & CLASS_OPTION_SCOPED) !== 0 || isFileLocalItanium(uniqueName);
+  const name = properties & CLASS_OPTION_NESTED ? uniqueName.replace(UNNAMED_MEMBER_TYPE, '') : uniqueName;
+  return !FILE_HASH.test(name) && ((properties & CLASS_OPTION_SCOPED) !== 0 || FILE_LOCAL_NAME.test(name));
+}
+
+/**
+ * A definition that is whole, and is that of the declaration by the unique name the
+ * compiler wrote for this purpose. clang writes none in C, where two files may each
+ * have their own `struct Node`, one of them only declared: that size is shown, but
+ * the type is not exact. A declaration with a size or members contradicts itself.
+ */
+function provenDefinition(types, declaration, definition) {
+  const { uniqueName, properties = 0 } = declaration;
+  if (!uniqueName || isFileLocal(declaration)) return false;
+  if (declaration.memberCount || declaration.fieldList || declaration.sizeBytes) return false;
+  if (definition.kind === 'enum') return (properties & ~CLASS_OPTIONS_KNOWN_MASK) === 0 && definition.complete === true;
+  return declaration.knownProperties !== false && definition.knownProperties !== false && definition.sizeBytes != null
+      && completeAggregateFields(definition, types.get(definition.fieldList));
 }
 
 /** Renders a TPI type index as a nominal name plus machine facts. */
@@ -1404,7 +2069,14 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
         status: status('partial', 'cancelled'),
       });
     }
-    const tpi = parseTpiStreamWithBudget(msf.streams[2]?.read(), recordBudget, 'TPI stream');
+    const tpi = parseTpiStreamWithBudget(msf.streams[2]?.read(), recordBudget, 'TPI stream', signal);
+    if (signal?.aborted) {
+      return createDebugProviderResult({
+        ecosystem: 'pdb',
+        identity: { verdict: 'unsupported', providerId: this.id, providerVersion: this.version, method: 'cancelled' },
+        status: status('partial', 'cancelled'),
+      });
+    }
     const sectionHeaderStream = parseSectionHeaderStream(findSectionHeaderStream(msf, dbi, dbiBytes));
     const sectionHeaders = sectionHeaderStream.headers;
     const imageBase = canonicalImageBase(image?.imageBase);
@@ -1430,6 +2102,9 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
     }
     if (tpi.unmodelled.size) {
       diagnostics.push(`unmodelled TPI leaf kinds: ${[...tpi.unmodelled].map((leaf) => `0x${leaf.toString(16)}`).slice(0, 8).join(', ')}`);
+    }
+    if (tpi.fieldListIssues.size) {
+      diagnostics.push(`LF_FIELDLIST evidence incomplete: ${[...tpi.fieldListIssues].map(([reason, count]) => `${reason} (${count})`).join(', ')}`);
     }
     if (!sectionHeaders.length) diagnostics.push('no section header stream: symbol addresses stay unresolved');
     if (!sectionHeaderStream.complete && sectionHeaderStream.trailingBytes > 0) {
@@ -1466,6 +2141,7 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
         tpi,
         sectionHeaders,
         imageBase,
+        maxRecords: resolvedBudget.maxRecords,
         maxDepth: resolvedBudget.maxDepth,
         maxTypeWork: resolvedBudget.maxTypeWork,
         maxTypeOutputChars: resolvedBudget.maxTypeOutputChars,
@@ -1561,22 +2237,74 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
       maxTypeWork: parsed.maxTypeWork ?? DEBUG_DEFAULT_BUDGET.maxTypeWork,
       maxTypeOutputChars: parsed.maxTypeOutputChars ?? DEBUG_DEFAULT_BUDGET.maxTypeOutputChars,
     });
-    const out = [];
+    const whole = [];
     for (const [index, record] of parsed.tpi.types) {
       if (record.kind !== 'aggregate' || record.forwardReference || !record.fieldList) continue;
       const fields = parsed.tpi.types.get(record.fieldList);
-      if (!completeAggregateFields(record, fields)) continue;
-      out.push({
+      if (completeAggregateFields(record, fields)) whole.push({ index, record, fields, layout: null });
+    }
+    const describe = ({ index, record, fields }) => {
+      const segments = [...fieldListSegments(parsed.tpi.types, fields)];
+      const listed = segments.flatMap((segment) => segment.members);
+      const members = listed.map((member) => ({
+        name: member.name,
+        offset: member.offset,
+        type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
+      }));
+      placeBitFields(parsed.tpi.types, record, listed, members, renderContext);
+      return {
         typeIndex: index,
         name: record.name,
         sizeBytes: record.sizeBytes,
-        members: fields.members.map((member) => ({
+        members,
+        // Not part of the object: they have a type but no offset.
+        staticMembers: segments.flatMap((segment) => segment.statics.map((member) => ({
           name: member.name,
-          offset: member.offset,
           type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
-        })),
-      });
+        }))),
+        // Parts of the object that are not members of its own.
+        bases: segments.flatMap((segment) => segment.bases.map(({ typeIndex, offset }) => ({
+          offset, type: renderTypeIndex(typeIndex, parsed.tpi.types, 0, renderContext),
+        }))),
+        virtualBases: segments.flatMap((segment) => segment.virtualBases.map(({ typeIndex, ...rest }) => ({
+          ...rest, type: renderTypeIndex(typeIndex, parsed.tpi.types, 0, renderContext),
+        }))),
+        hasVtablePointer: segments.some((segment) => segment.vtablePointer),
+      };
+    };
+    // REG-PDB-LF-INDEX: the kinds that could be read earlier come first, or one
+    // `Wide` of 4096 ints takes the type budget and `Small` after it gets three
+    // `unknown` types; so did 4200 small classes before `struct Late`. The copies
+    // of split types are limited too: 2000 types can share one chain of 20000
+    // records. One that does not fit costs only itself.
+    const passes = [[], [], [], []];
+    for (const entry of whole) {
+      const { fields } = entry;
+      const direct = fieldListCount(fields, 'declared') === fieldListCount(fields, 'direct');
+      passes[!direct ? 3 : fields.continuation ? 2 : fields.statics.length ? 1 : 0].push(entry);
     }
+    let copies = parsed.maxRecords ?? DEBUG_DEFAULT_BUDGET.maxRecords;
+    // REG-PDB-SHARED-COPIES (#10294): a single unsplit field list can
+    // back thousands of classes. Its first layout is bounded by the input;
+    // charge subsequent copies even after the type renderer runs out of work.
+    const copied = new Set();
+    const skipped = new Set();
+    for (const entry of passes.flat()) {
+      const { fields } = entry;
+      if (fields.continuation || copied.has(fields)) {
+        const cost = fieldListCount(fields, 'direct') + fieldListCount(fields, 'inherited') + 1 + (fields.continuation?.records ?? 0);
+        if (cost > copies) {
+          skipped.add(fields.continuation ? SPLIT_FIELD_LIST_REASON : 'shared-field-list-budget');
+          continue;
+        }
+        copies -= cost;
+      } else {
+        copied.add(fields);
+      }
+      entry.layout = describe(entry);
+    }
+    for (const reason of skipped) renderContext.exhaust(reason);
+    const out = whole.filter((entry) => entry.layout).map((entry) => entry.layout);
     return attachTypeRenderOutcome(out, result, renderContext);
   }
 }
