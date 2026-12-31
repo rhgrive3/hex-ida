@@ -319,7 +319,7 @@ function hasDeclaredExtent(symbols, addr, index) {
 // a miss on bainary-test used to fetch 153,492 effective ends. The indexed
 // path leaves size undefined until needed. Null means no effective end.
 // Preserve original slots for ends and full sorted positions for gaps.
-function sizeResolver(entries, regions, symbols, followingStart = null, allowEstimate = true) {
+function sizeResolver(entries, regions, symbols, followingStart = null, allowEstimate = true, sparseStarts = null) {
   const regionEndAt = regionEndLookup(regions);
   const estimate = gapEstimator(regions, regionEndAt);
   const hasFnEnd = typeof symbols?._functionEnd === 'function';
@@ -334,11 +334,19 @@ function sizeResolver(entries, regions, symbols, followingStart = null, allowEst
     }
     if (row.size != null) {
       row.size = boundedFunctionSize(addr, row.size, regions, regionEndAt);
-    } else if (allowEstimate && !hasDeclaredExtent(symbols, addr, i)) {
+    } else if (allowEstimate && !hasDeclaredExtent(symbols, addr, sparseStarts ? sourceIndex : i)) {
       // Addresses can restart at the next rank on a page of text results.
-      if (next <= i || entries[next - 1].addr !== addr) next = i + 1;
-      while (next < entries.length && entries[next].addr === addr) next++;
-      const gap = estimate(addr, entries[next]?.addr ?? followingStart);
+      let following;
+      if (sparseStarts) {
+        if (next <= sourceIndex || sparseStarts[next - 1] !== addr) next = sourceIndex + 1;
+        while (next < sparseStarts.length && sparseStarts[next] === addr) next++;
+        following = sparseStarts[next];
+      } else {
+        if (next <= i || entries[next - 1].addr !== addr) next = i + 1;
+        while (next < entries.length && entries[next].addr === addr) next++;
+        following = entries[next]?.addr ?? followingStart;
+      }
+      const gap = estimate(addr, following);
       if (gap != null) row.estimatedSize = gap;
     }
     if ('sortSizeNum' in row) row.sortSizeNum = sizeNumOf(row.size ?? row.estimatedSize);
@@ -379,11 +387,63 @@ function currentFunctionIndex(index, app) {
     && sameRegions(index.regions, sizeRegions(app));
 }
 
-async function getFunctionSearchIndex(app, signal) {
+function foldedAlias(name) {
+  if (name && (name.startsWith('_Z') || name.startsWith('__Z') || name.startsWith('_$s') || name.startsWith('$s') || name.startsWith('_R'))) {
+    try {
+      const dm = demangleSymbol(name);
+      if (dm && dm !== name) return String(dm).toLowerCase();
+    } catch { recordFallback('explorer-index:demangle'); }
+  }
+  return '';
+}
+
+// REG-SPARSE-NAME-PAGE (tests/ux-search-xref-explorer-reliability.test.mjs):
+// A first text miss on bainary-test built 153,492 rows. A single word that
+// cannot occur in an address or generated label only needs the name table.
+// Keep the original function slots for bounds, aliases and duplicate starts.
+// Unsorted/custom transports and broad matches use the general index.
+async function sparseNamePage(symbols, q, signal) {
+  const { funcs, addrs, names } = symbols;
+  if (!(funcs instanceof BigUint64Array) || !(addrs instanceof BigUint64Array) ||
+      !Array.isArray(names) || names.length !== addrs.length || symbols.renames?.size) return null;
+  const labels = [];
+  for (let i = 0; i < names.length; i++) {
+    if (i && i % YIELD_EVERY === 0) await yieldFunctionTurn(signal);
+    const name = names[i];
+    if (!name) continue;
+    if (typeof name !== 'string') return null;
+    const nameLower = name.toLowerCase();
+    const demangledLower = foldedAlias(name);
+    if (!nameLower.includes(q) && !demangledLower.includes(q)) continue;
+    if (labels.length === MAX_REUSED_MATCHES) return null;
+    labels.push({ i, name, nameLower, demangledLower });
+  }
+  if (!labels.length) return [];
+  if (await hasOutOfOrderLabel(addrs, 0, signal)) return null;
+  const entries = [];
+  let j = 0, previous = null;
+  for (let i = 0; i < funcs.length; i++) {
+    if (i && i % YIELD_EVERY === 0) await yieldFunctionTurn(signal);
+    const addr = funcs[i];
+    if (previous != null && addr < previous) return null;
+    previous = addr;
+    while (j < labels.length && addrs[labels[j].i] < addr) j++;
+    if (j >= labels.length) continue;
+    const label = labels[j];
+    if (addr !== addrs[label.i] || (label.i && addrs[label.i - 1] === addr)) continue;
+    if (entries.length === MAX_REUSED_MATCHES) return null;
+    entries.push({ addr, name:label.name, nameLower:label.nameLower, demangledLower:label.demangledLower,
+      syntheticName:false, hexLower:null, sourceIndex:i, position:entries.length,
+      size:undefined, estimatedSize:null, sortSizeNum:-1 });
+  }
+  return entries;
+}
+
+async function getFunctionSearchIndex(app, signal, word) {
   const symbols = app.symbols;
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
-  if (cached && currentFunctionIndex(cached, app)) return cached;
+  if (cached && (!cached.word || word === cached.word) && currentFunctionIndex(cached, app)) return cached;
 
   const funcs = symbols.funcs;
   const n = funcs.length;
@@ -396,6 +456,16 @@ async function getFunctionSearchIndex(app, signal) {
   const ends = symbols.funcEnds;
   const changed = () => (symbols.gen ?? 0) !== gen || symbols.funcs !== funcs || funcs.length !== n || symbols.funcEnds !== ends;
 
+  if (word && !cached && n >= 32768) {
+    const sparse = await sparseNamePage(symbols, word, signal);
+    if (signal?.aborted || app.symbols !== symbols) throw abortError();
+    if (changed()) return getFunctionSearchIndex(app, signal);
+    if (sparse && !app.v6Workbench?.getSemanticNames?.()) {
+      const index = { gen, entries:sparse, regions:sizeRegions(app), funcs, length:n, ends, word, lastMatches:null };
+      if (!functionSearchCache.has(symbols)) functionSearchCache.set(symbols, index);
+      return index;
+    }
+  }
   const entries = [];
   let symIdx = 0;
   let previousAddr = null;
@@ -439,13 +509,7 @@ async function getFunctionSearchIndex(app, signal) {
     }
     if (!name && namesByAddr) name = namesByAddr.get(addr) || null;
     const syntheticName = !name;
-    let demangledLower = '';
-    if (name && (name.startsWith('_Z') || name.startsWith('__Z') || name.startsWith('_$s') || name.startsWith('$s') || name.startsWith('_R'))) {
-      try {
-        const dm = demangleSymbol(name);
-        if (dm && dm !== name) demangledLower = String(dm).toLowerCase();
-      } catch {}
-    }
+    const demangledLower = foldedAlias(name);
     entries.push({
       addr,
       name,
@@ -669,7 +733,11 @@ export async function queryFunctionsFast(
     };
   }
 
-  const index = await getFunctionSearchIndex(app, signal);
+  // A generated sub_ label or hexadecimal address cannot contain a dot
+  // or other non-label character. Inferred names still need matching.
+  const searchAddresses = hexQuery != null || !/[^0-9a-fsu_\s-]/.test(q);
+  const word = q && !searchAddresses && q.length <= 256 && !/\s/.test(q) && !app.v6Workbench?.getSemanticNames?.() ? q : null;
+  const index = await getFunctionSearchIndex(app, signal, word);
   if (signal?.aborted || app.symbols !== symbols) throw abortError();
   const indexed = index.entries;
   const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
@@ -678,6 +746,7 @@ export async function queryFunctionsFast(
   // sub_ label cannot match one, and a narrowed list is answered already.
   const searchInferred = q && hexQuery == null && entries === indexed;
   const source = searchInferred ? app.v6Workbench?.getSemanticNames?.() : null;
+  if (index.word && source) throw abortError();
   const inferred = searchInferred ? await inferredSearchNames(app, entries, yieldFunctionTurn, signal) : null;
   // A warm lookup still crosses awaits. Do not return the old file's
   // matches or combine them with the new generation's discovery status.
@@ -686,9 +755,6 @@ export async function queryFunctionsFast(
         || (searchInferred && source !== app.v6Workbench?.getSemanticNames?.())) throw abortError();
   };
   checkCurrent();
-  // A generated sub_ label or hexadecimal address cannot contain a dot
-  // or other non-label character. Inferred names still need matching.
-  const searchAddresses = hexQuery != null || !/[^0-9a-fsu_\s-]/.test(q);
   const reusable = q && q.length <= 256 && entries === indexed;
   const previous = reusable && index.lastMatches;
   if (previous && previous.inferred !== inferred) index.lastMatches = null;
@@ -738,7 +804,7 @@ export async function queryFunctionsFast(
   const beforePage = rankBySize || sort === 'name';
   if (!beforePage) sortMatchedEntries(matched, ordering);
   const visible = beforePage ? matched : matched.slice(start, start + count);
-  const resolveSize = sizeResolver(indexed, index.regions, symbols);
+  const resolveSize = sizeResolver(indexed, index.regions, symbols, null, true, index.word ? index.funcs : null);
   for (let i = 0; i < visible.length; i++) {
     if (i && i % YIELD_EVERY === 0) {
       await yieldFunctionTurn(signal);

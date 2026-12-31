@@ -425,3 +425,24 @@ test('REG-COLD-FUNCTION-QUERY: deferred size ranking stops on cancellation or a 
     assert.equal(next.items[0].addr, cancel ? 1n : 5000n);
   }
 });
+
+test('REG-SPARSE-NAME-PAGE: match the first real label, preserve neighbouring starts and fall back for other queries', async () => {
+  const funcs = BigUint64Array.from({ length:40000 }, (_, i) => BigInt(i + 1) * 16n);
+  const symbols = { gen:1, funcs, addrs:BigUint64Array.of(16n,16n,32n,48n,55n,80n),
+    names:['one', 'shadow', 'Example', 'an example', 'example', '_ZN4Base3fooEi'] };
+  const app = { symbols };
+  const search = (q, extra) => queryFunctionsFast(app, q, extra);
+  const page = await search('example', { offset:0, limit:1 });
+  assert.equal(page.total, 2);
+  assert.deepEqual(page.items, [{ addr:32n, name:'Example', size:null, estimatedSize:16n }]);
+  assert.deepEqual((await search('example', { excludeSet:[32n] })).items.map(r => r.addr), [48n]);
+  assert.equal((await search('shadow')).total, 0);
+  assert.equal((await search('base::foo')).total, 1);
+  assert.equal((await search('')).total, 40000);
+  assert.equal((await search('sub_10')).items[0].addr, 16n);
+  const miss = { symbols:{ ...symbols } };
+  assert.equal((await queryFunctionsFast(miss, 'absent')).total, 0);
+  miss.symbols.names[0] = 'absent';
+  miss.symbols.gen++;
+  assert.equal((await queryFunctionsFast(miss, 'absent')).items[0].addr, 16n);
+});
