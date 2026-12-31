@@ -1,5 +1,5 @@
 import { NAV_ACTIONS, NAV_KEYS, navActionKeys, readNavBindings, changeNavBinding, saveNavigationBinding } from './navigation-keys.js';
-import { alertDialog } from '../ui.js';
+import { alertDialog, reportAppearanceSave } from '../ui.js';
 import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch, noteButton,
 } from './primitives.js';
@@ -7,7 +7,8 @@ import { icon } from './icons.js';
 import { rowGroup, controlRow, actionRow, rowWords } from './setting-rows.js';
 import { pick, lang } from '../i18n.js';
 import { plainInstructionStyleHint } from '../viewer/architecture-presentation.js';
-import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
+import { CHAPTERS, codeLines, loadProgress, chapterById } from '../learn.js';
+import { persistLessonProgress } from './lesson-progress.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
 import { appVersionText } from './app-version.js';
@@ -175,14 +176,14 @@ function renderSettings(app, router) {
         ['system', pick('自動', 'Auto'), pick('端末に合わせる', 'Follow system')],
         ['light', pick('ライト', 'Light')],
         ['dark', pick('ダーク', 'Dark')],
-      ], app.store.get('theme') || app.prefs.theme || 'system', (key) => { app.setTheme(key); render(); }),
+      ], app.store.get('theme') || app.prefs.theme || 'system', (key) => { reportAppearanceSave(app.setTheme(key)); render(); }),
       settingRow(pick('文字サイズ', 'Text size'), 'text-size', [
         ['s', 'S'], ['m', 'M'], ['l', 'L'], ['xl', 'XL'],
-      ], app.prefs.textSize || 'm', (key) => { app.setTextSize(key); render(); }),
+      ], app.prefs.textSize || 'm', (key) => { reportAppearanceSave(app.setTextSize(key)); render(); }),
       settingRow(pick('言語', 'Language'), 'language', [
         ['ja', '日本語'], ['en', 'English'],
       ], app.prefs?.lang || lang() || 'ja', (key) => {
-        app.setLanguage(key);
+        reportAppearanceSave(app.setLanguage(key));
         router.navigate('/settings?lang=' + key, { replace: true });
       }),
     ]));
@@ -455,7 +456,7 @@ function renderChapter(app, router, chapter) {
     onClick: () => {
       const next = loadProgress();
       if (next[chapter.id]) delete next[chapter.id]; else next[chapter.id] = true;
-      saveProgress(next);
+      if (!persistLessonProgress(next)) return;
       router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id) + '&v=' + Date.now(), { replace: true });
     },
   }));
@@ -479,8 +480,8 @@ function renderChapter(app, router, chapter) {
   if (index < CHAPTERS.length - 1) nav.append(uiButton(pick('次の章 →', 'Next →'), {
     cls: 'ui-primary-action',
     onClick: () => {
-      const next = loadProgress(); next[chapter.id] = true; saveProgress(next);
-      router.navigate('/learn?chapter=' + encodeURIComponent(CHAPTERS[index + 1].id));
+      const next = loadProgress(); next[chapter.id] = true;
+      persistLessonProgress(next, () => router.navigate('/learn?chapter=' + encodeURIComponent(CHAPTERS[index + 1].id)));
     },
   }));
   text.append(nav);
@@ -589,7 +590,9 @@ function renderLearn(app, router, route) {
   }
   progressActions.append(uiButton(pick('用語集を開く', 'Open glossary'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn?mode=glossary') }));
   if (done) progressActions.append(uiButton(pick('進捗をリセット', 'Reset progress'), {
-    cls: 'ui-secondary-action ui-reset-progress', onClick: () => { saveProgress({}); router.navigate('/learn?reset=' + Date.now(), { replace: true }); },
+    cls: 'ui-secondary-action ui-reset-progress', onClick: () => {
+      if (persistLessonProgress({})) router.navigate('/learn?reset=' + Date.now(), { replace: true });
+    },
   }));
   progressCard.body.append(progressActions);
   const side = pane('nt-list-pane');

@@ -407,3 +407,41 @@ test('REG-AUTO-RETRY: discard a failed zero-region scan on reopen, keep a partia
   assert.equal(app.program.graphCompleteness.callsComplete, false);
   assert.equal(app.program.graphCompleteness.refsComplete, false);
 });
+
+test('REG-PATCH-RESTORE: checkpoint stamps follow effective bytes across delta application', async () => {
+  const {PatchSet} = await import('../js/patch.js');
+  const {artifactSourceGeneration} = await import('../js/program.js');
+  const {bindCheckpointSource} = await import('../js/cache/analysis-resume.js');
+  const source = sourceApp();
+  source.patches = new PatchSet();
+  source.patches.add(4n,[0],[1]);
+  source.stringIndex = [];
+  for (const index of [source.stringIndex,source.program]) {
+    Object.defineProperty(index,'__hexSourceGeneration',{value:artifactSourceGeneration(source)});
+  }
+  const snapshot = structuredClone(captureAppAnalysisState(source));
+  const app = targetApp();
+  app.patches = new PatchSet();
+  assert.equal(applyAppAnalysisState(app,snapshot),true);
+  const indexes = [app.stringIndex,app.program];
+  for (const index of indexes) assert.notEqual(index.__hexSourceGeneration,artifactSourceGeneration(app));
+  app.patches.add(4n,[0],[1]);
+  for (const index of indexes) {
+    bindCheckpointSource(app,index);
+    assert.equal(index.__hexSourceGeneration,artifactSourceGeneration(app));
+  }
+  app.patches.clear();
+  app.patches.add(4n,[0],[1]);
+  for (const index of indexes) assert.equal(index.__hexSourceGeneration,artifactSourceGeneration(app));
+  app.patches.add(4n,[0],[2]);
+  for (const index of indexes) {
+    bindCheckpointSource(app,index);
+    assert.notEqual(index.__hexSourceGeneration,artifactSourceGeneration(app));
+  }
+  app.backend = {gen:2};
+  app.patches.add(4n,[0],[1]);
+  for (const index of indexes) {
+    bindCheckpointSource(app,index);
+    assert.notEqual(index.__hexSourceGeneration,artifactSourceGeneration(app));
+  }
+});

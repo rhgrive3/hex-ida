@@ -667,3 +667,45 @@ it('REG-DEEP-CONDITION: fail closed on truncated deep summaries, excessive RTTI 
     ex.hex_engine_scratch_reset();
   }
 });
+
+it('REG-PAC-SCAN: classify authenticated returns and distinguish PAC hints from NOP', async () => {
+  const { isRet } = await import('../js/analysis/arm64-insn-bits.js');
+  await import('../js/words.js');
+  const W = globalThis.Words;
+  for (const w of [0x5500201f, 0x553fffff, 0xd65f0bf0, 0xd65f0ff0]) {
+    assert.equal(isRet(w), true);
+    assert.equal(classifyTinyFunction({ bytes: arm64Bytes([w]), size: 4, arch: 'arm64e' }).kind, 'ret-only');
+  }
+  assert.equal(isRet(0x5500201e), false);
+  for (const w of [0xd503233f, 0xd50323bf, 0xd50320ff, 0xd503211f]) {
+    assert.equal(W.isNop(w), false);
+    assert.equal(W.classifyWord(w), W.KIND.SYS);
+  }
+  assert.equal(W.isNop(0xd503201f), true);
+});
+
+it('REG-PAC-REGS: authenticated pointers replace the original value and read the modifier', async () => {
+  const { decodeRegUsage, classifyInsn, INSN_CLASS } = await import('../js/analysis/arm64-insn-bits.js');
+  for (const [word, read, write] of [
+    [0xdac10020, 3, 1], [0xdac11020, 3, 1], [0xdac123e0, 1, 1], [0xdac143e0, 1, 1],
+    [0xd503211f, 3 << 16, 1 << 17], [0xd50320ff, 1 << 30, 1 << 30], [0x9ac23020, 6, 1],
+  ]) {
+    const usage = decodeRegUsage(word);
+    assert.equal(usage.gpRead, read, word.toString(16));
+    assert.equal(usage.gpWrite, write, word.toString(16));
+    assert.equal(classifyInsn(word), INSN_CLASS.CRYPTO_SYS);
+  }
+  assert.equal(decodeRegUsage(0xd503201f).gpWrite, 0);
+});
+
+it('REG-PAC-LINK: authenticated calls write LR and returns consume LR and the explicit register', async () => {
+  const { decodeRegUsage } = await import('../js/analysis/arm64-insn-bits.js');
+  for (const [word, read, write] of [
+    [0xd65f0bf0, 0x40010000, 0], [0xd65f0ff0, 0x40010000, 0],
+    [0xd65f0bff, 0x40000000, 0], [0x5500201f, 0x40000000, 0],
+    [0xd73f092a, 0x600, 0x40000000], [0xd63f093f, 0x200, 0x40000000],
+  ]) {
+    const usage = decodeRegUsage(word);
+    assert.deepEqual([usage.gpRead, usage.gpWrite], [read, write], word.toString(16));
+  }
+});

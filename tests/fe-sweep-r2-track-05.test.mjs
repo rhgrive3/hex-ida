@@ -469,6 +469,22 @@ test('R2-T5-09: file.js showStructure handles numeric slice.offset and missing c
   assert.doesNotThrow(() => showStructure(app));
 }));
 
+test('File Structure describes signature metadata without claiming verification', () => withMockDom(({ overlays, collectAll }) => {
+  const slice = { offset: 0, info: { formatId: 'macho', ncmds: 1, sizeofcmds: 16,
+    flags: 0, cpu: 'ARM64', magic: 'Mach-O', filetypeName: 'sample',
+    commands: [{ name: 'LC_CODE_SIGNATURE' }] } };
+  const app = { store: makeStore({ fileInfo: { name: 'sample', formatId: 'macho' } }), currentSlice: () => slice };
+  for (const [lang, expected] of [['en', /does not verify the signature/i], ['ja', /署名はここでは検証しません/]]) {
+    setLang(lang);
+    overlays.replaceChildren();
+    showStructure(app);
+    const text = collectAll(overlays).map(node => node.textContent).join(' ');
+    assert.match(text, /LC_CODE_SIGNATURE/);
+    assert.match(text, expected);
+    assert.doesNotMatch(text, /proof the file was not tampered/i);
+  }
+}));
+
 test('R2-T5-10: globals.js localizes sheet title and unnamed-global note in English', () => withMockDom(({ overlays, collectAll }) => {
   setLang('en');
   const app = {

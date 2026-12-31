@@ -35,6 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     # Run 51131410300 completed queries but timed out bundling the database.
     timeout-minutes: 60
+    # Main and schedule always run full queries. No PR workflow consumes
+    # overlay databases (~1.9 GB each, four unused entries on 2026-12-30).
+    env:
+      CODEQL_ACTION_OVERLAY_ANALYSIS: 'false'
     permissions:
       actions: read
       contents: read

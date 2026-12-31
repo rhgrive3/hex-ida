@@ -266,9 +266,9 @@ export function showGraphicsLeads(app) {
   const current = () => !signal.aborted && app.store.get('file') === file && app.backend?.gen === epoch && app.sliceIndex === slice;
   const host = el('div', 'graphics-leads');
   host.setAttribute('aria-live', 'polite');
-  sheet.body.append(shortNote(pick('名前や文字列が一致しただけの候補です。', 'These are name and string matches only.'), [
-    pick('その働きをするとは限りません。コードを開いて確かめてください。', 'They do not prove what the code does, so open the code to check.'),
-    pick('名前が残っていない処理は出ません。', 'Code without names is not listed.')]), host);
+  sheet.body.append(shortNote(pick('関数名・外部 API 名・文字列を手がかりにした候補です。', 'These leads come from function names, imported API names and strings.'), [
+    pick('描画処理かどうかは未確認です。コードを開いて確かめてください。', 'Their graphics role is unverified, so open the code to check.'),
+    pick('名前のない関数も参照元として表示されます。', 'Unnamed functions can appear as callers or references.')]), host);
   const open = address => {
     if (!current()) return;
     sheet.close();

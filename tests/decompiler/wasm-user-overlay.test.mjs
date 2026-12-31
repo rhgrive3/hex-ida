@@ -1162,3 +1162,42 @@ test('#10212 selector keywords and generated variable suffixes have separate bin
   assert.equal(render('objc'), 'id -[Bag update:](id a3, id a3_1)\n{\n    return [a3 a3_1:a3_1];\n}');
   assert.equal(render('c'), 'id -[Bag update:](id a3, id a3_1)\n{\n    return objc_msgSend(a3, "a3_1:", a3_1);\n}');
 });
+
+test('REG-OVERLAY-NOTES: scope separators and reserved tokens cannot turn a rename into syntax', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const bad of ['return', 'delete', '_Atomic', '1bad', 'bad:name', 'bad::', 'bad:::name', 'bad::1name', '-[Game\nsetScore:]']) {
+    const notes = { names:new Map([[0x1000n, bad], [0x2000n, 'Game::apply']]), vars:new Map([['a1', bad]]) };
+    const out = applyWasmUserOverlay(makeSampleWasmResult(), { addr:0x1000n, notes });
+    assert.match(out.pseudocode, /int64_t sub_1000\(int64_t a1,/, bad);
+    assert.match(out.pseudocode, /Game::apply\(a1,/);
+    const wire = nativeOverlayOptions({ autoWasm:true, notes }, 0x1000n).notes;
+    assert.deepEqual([...wire.names], [[0x2000n, 'Game::apply']]);
+    assert.equal(wire.vars.size, 0);
+  }
+});
+
+test('REG-OVERLAY-NOTES: a trailing line splice in a note must leave the following call executable', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const tail of ['\\', '??/']) {
+    const raw = 'one\r\ntwo\u2028three */ ' + tail;
+    const notes = { comments:new Map([[0x1004n, raw]]) };
+    const out = applyWasmUserOverlay(makeSampleWasmResult(), { addr:0x1000n, notes });
+    const comment = out.pseudocode.split('\n')[3].split('// ')[1];
+    assert.match(comment, /^one two three \*\//);
+    assert.doesNotMatch(comment, /(?:\\|\?\?\/)\s*$/);
+    assert.equal(nativeOverlayOptions({ autoWasm:true, notes }, 0x1000n).notes.comments.get(0x1004n), comment);
+    assert.equal(notes.comments.get(0x1004n), raw);
+    assert.equal(out.pseudocode.split('\n')[4], '    sub_2000(a1, a2, 0xa1);');
+  }
+});
+
+test('REG-PRIMARY-ALIAS: validate every qualified and selector component in both overlays', async () => {
+  const { nativeOverlayOptions } = await import('../../js/decompiler/wasm-user-overlay.js');
+  for (const alias of ['Box<>bad', 'Box<return>', 'Game::~return', '-[Game setScore::]', '-[Game a:2bad:]', 'Game::Box<int>::get', 'Game::~Game', '-[Game setScore:forPlayer:]']) {
+    const notes = { names:new Map([[0x1000n, alias]]) };
+    const valid = ['Game::Box<int>::get', 'Game::~Game', '-[Game setScore:forPlayer:]'].includes(alias);
+    const out = applyWasmUserOverlay(makeSampleWasmResult(), { addr:0x1000n, notes });
+    assert.equal(out.pseudocode.includes('sub_1000('), !valid, alias);
+    assert.equal(nativeOverlayOptions({ autoWasm:true, notes }, 0x1000n).notes.names.has(0x1000n), valid, alias);
+  }
+});

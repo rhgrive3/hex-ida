@@ -309,12 +309,20 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
     // REG-HUD-LEAVES: on a phone the finished analysis line goes after 2 s and the list gets its 40px, one more
     // row. Both readings are taken without it, or the same place reads as another text.
     await page.waitForFunction(() => document.querySelector('.auto-hud')?.hidden !== false);
-    const before = await page.locator('.ui-virtual-list').innerText();
-    const scroll = await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop);
+    // #10275: Chromium phone-large can observe the old virtual list
+    // before /code replaces it. Snapshot both values in the same frame.
+    const { before, scroll } = await page.locator('.ui-virtual-list').evaluate(node => ({
+      before: node.innerText, scroll: node.scrollTop,
+    }));
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));
+    await page.locator('.ui-explorer-pagination').waitFor({state:'detached'});
     await page.goBack();
     await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2' && document.querySelector('.ui-search-field')?.value === 'needle');
     await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
+    await page.waitForFunction(({before,scroll}) => {
+      const list = document.querySelector('.ui-virtual-list');
+      return list?.innerText === before && Math.abs(list.scrollTop - scroll) <= 1;
+    }, {before,scroll}, {timeout:5000});
     check(`${prefix}: query, page and virtual scroll survive browser back`, before === await page.locator('.ui-virtual-list').innerText() && Math.abs(scroll - await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop)) <= 1);
     await page.getByRole('spinbutton', {name:'ページ番号', exact:true}).fill('4');
     // REG-INDEX-FOOT: 「移動」 is gone, the number field itself goes to its page.
@@ -759,9 +767,16 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
         if (screenshots) await shot(page, browserName, viewportName, `function-${tab}`);
       }
 
-      await page.locator('[data-screen="function"] [role="tab"][aria-selected="true"]').focus();
+      // #10275: phone WebKit took more than 100 ms to render the new
+      // panel. The old focused tab must not satisfy the replacement check.
+      const selected = page.locator('[data-screen="function"] [role="tab"][aria-selected="true"]');
+      const previousTab = await selected.innerText();
+      await selected.focus();
       await page.keyboard.press('ArrowLeft');
-      await page.waitForTimeout(100);
+      await page.waitForFunction(previous => {
+        const tab = document.querySelector('[data-screen="function"] [role="tab"][aria-selected="true"]');
+        return tab && tab.innerText !== previous && tab === document.activeElement;
+      }, previousTab, {timeout:5000});
       check(`${browserName}/${viewportName}: keyboard tab navigation retains focus on the replacement tab`, await page.evaluate(() => document.activeElement?.matches('[data-screen="function"] [role="tab"][aria-selected="true"]')));
 
       if (screenshots) await captureValueFlowAudit(page, browserName, viewportName, fn);

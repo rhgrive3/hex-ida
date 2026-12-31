@@ -250,3 +250,16 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
   const classes = new Map([['RootVC',{methods:Array(13),classMethods:Array(2)}],['Other',{methods:Array(1)}]]);
   assert.deepEqual(classItems({fields:{classes}},'').map(c=>c.methods),[15,1]);
 }
+
+// #10273: __data can inherit the enclosing segment's execute flag.
+{
+  const regions = [{ vmAddr:0n, size:1024n, exec:true }, { section:'__data', vmAddr:512n, size:200n, exec:true }];
+  const source = { store:{ get:k => k === 'regions' ? regions : null },
+    symbols:{funcs:[8n, 512n], funcEnds:[12n, 712n]} };
+  for (const sort of ['size','size-asc','priority']) {
+    const ranked = await queryFunctionsFast(source,'',{sort});
+    assert.deepEqual(ranked.items.map(x => x.addr),[8n]);
+    assert.equal(ranked.excludedCount,0,'data is not a hidden library');
+  }
+  assert.equal((await queryFunctionsFast(source,'')).items.length,2);
+}

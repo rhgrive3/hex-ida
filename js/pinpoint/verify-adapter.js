@@ -328,6 +328,17 @@ function extractBytesFromInstructions(instructions, maxFuncBytes) {
   return { bytes, inferredArch };
 }
 
+// REG-PIN-BACKEND (pinpoint-architecture-contracts.test.mjs): a null
+// read at 0x1000 may abort the signal. Never start fallback analysis or
+// inspect an outlined branch after that cancellation.
+function checkCancelled(context) {
+  if (context.signal?.aborted || context.isCancelled?.()) {
+    throw Object.assign(new Error('Pinpoint verification aborted'), {
+      name: 'AbortError', reason: context.signal?.reason,
+    });
+  }
+}
+
 async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helperTable = null, thunkCache = null) {
   const explicitBytes = fn?.bytes;
   if (explicitBytes instanceof Uint8Array) {
@@ -362,8 +373,9 @@ async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helper
   let startVa = va;
   let inferredArch = null;
 
+  checkCancelled(ctx);
   if (typeof ctx.readBytes === 'function') {
-    const res = await ctx.readBytes(va, len);
+    const res = await ctx.readBytes(va, len, { signal: ctx.signal });
     if (res instanceof Uint8Array) bytes = res;
     else if (res && res.bytes instanceof Uint8Array) bytes = res.bytes;
   } else if (ctx.bytes instanceof Uint8Array && ctx.baseVa != null) {
@@ -375,12 +387,13 @@ async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helper
       }
     }
   } else if (ctx.backend && typeof ctx.backend.readAt === 'function') {
-    const res = await ctx.backend.readAt(va, len);
+    const res = await ctx.backend.readAt(va, len, { signal: ctx.signal });
     if (res && res.found && res.bytes instanceof Uint8Array) {
       bytes = res.bytes;
     }
   }
 
+  checkCancelled(ctx);
   if ((!bytes || bytes.length === 0) && typeof ctx.analyze === 'function') {
     let analyzed = null;
     try {
@@ -388,11 +401,12 @@ async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helper
         ? ctx.program.functionRange(va)
         : null;
       const endVa = toBigIntOrNull(range?.end);
-      analyzed = await ctx.analyze(va, endVa ?? undefined);
+      analyzed = await ctx.analyze(va, endVa ?? undefined, { signal: ctx.signal });
     } catch (err) {
-      if (ctx.autoWasm || err?.code === 'AUTO_WASM_REQUIRED') throw err;
+      if (err?.name === 'AbortError' || ctx.autoWasm || err?.code === 'AUTO_WASM_REQUIRED') throw err;
       analyzed = null;
     }
+    checkCancelled(ctx);
     if (ctx.autoWasm && analyzed?.rawBytes instanceof Uint8Array && analyzed.rawBytes.length) {
       bytes = analyzed.rawBytes.subarray(0, maxFuncBytes);
       startVa = toBigIntOrNull(analyzed.startAddress ?? analyzed.instructions?.[0]?.address) ?? va;
@@ -408,6 +422,7 @@ async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helper
   }
 
   const archHint = resolveArch(fn, ctx, inferredArch);
+  checkCancelled(ctx);
   if (
     bytes
     && bytes.length >= 4
@@ -439,6 +454,7 @@ function isArm64UncondTerminator(word) {
 }
 
 async function fetchArm64ThunkWords(targetVa, ctx, thunkCache) {
+  checkCancelled(ctx);
   if (thunkCache && thunkCache.has(targetVa)) {
     return thunkCache.get(targetVa);
   }
@@ -450,11 +466,12 @@ async function fetchArm64ThunkWords(targetVa, ctx, thunkCache) {
         ? ctx.program.functionRange(targetVa)
         : null;
       const endVa = toBigIntOrNull(range?.end);
-      analyzed = await ctx.analyze(targetVa, endVa ?? undefined);
+      analyzed = await ctx.analyze(targetVa, endVa ?? undefined, { signal: ctx.signal });
     } catch (err) {
-      if (ctx.autoWasm || err?.code === 'AUTO_WASM_REQUIRED') throw err;
+      if (err?.name === 'AbortError' || ctx.autoWasm || err?.code === 'AUTO_WASM_REQUIRED') throw err;
       analyzed = null;
     }
+    checkCancelled(ctx);
     const insns = analyzed?.instructions;
     if (ctx.autoWasm && Array.isArray(insns) && insns.length > 0) {
       // Include one lookahead word. The verifier determines the endpoint
@@ -616,6 +633,7 @@ function resolveCallConv(item, ctx, arch) {
 export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
   const list = Array.isArray(candidates) ? candidates : [];
   const context = ctx || {};
+  checkCancelled(context);
   const maxFuncBytes = Number.isFinite(context.maxFuncBytes) && context.maxFuncBytes > 0
     ? Math.floor(context.maxFuncBytes)
     : DEFAULT_MAX_FUNC_BYTES;
@@ -668,6 +686,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
         helperTable,
         thunkCache,
       );
+      checkCancelled(context);
       const funcVa = resolved.startVa ?? rawVa ?? 0n;
       const bytes = resolved.bytes;
       const arch = resolveArch(fn, context, resolved.inferredArch);
@@ -693,6 +712,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
     }
   }
 
+  checkCancelled(context);
   const batch = verifyFieldAccessBatch(tasks, helperTable, ivarOffsetTable, {
     engine: context.engine,
     wasmExports: context.wasmExports,

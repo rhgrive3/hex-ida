@@ -197,6 +197,13 @@
       return;
     }
 
+    // REG-PAC-PROVENANCE (scan-parallel-equivalence.test.mjs):
+    // PACIA1716 inside a loop invalidates the previous X17 page.
+    if (kind === K.SYS) {
+      const dest = Words.pauthDestination(word);
+      if (dest < 31) unknown(dest);
+      return;
+    }
     const rel = Words.pcRelTarget(word, pc);
     if (rel) { if (rel.reg !== 31) write(rel.reg, rel.value); return; }
 
@@ -566,6 +573,10 @@
               for (let reg = 0; reg <= 18; reg++) { values[reg] = null; lastWrite[reg] = byteOff; }
               values[30] = null;
               lastWrite[30] = byteOff;
+            } else if (kind === K.SYS) {
+              // REG-PAC-PROVENANCE: the loop prepass must record X17 as
+              // written by PACIA1716 before a backward B.cond.
+              noteLoopProvenanceState(word, kind, byteOff, lastWrite, values, Words, writesLowReg);
             } else if ((word & 0x1f000000) === 0x10000000) {
               const rel = Words.pcRelTarget(word, regionVm + BigInt(byteOff));
               if (rel) {
@@ -1022,6 +1033,13 @@
             continue;
           }
 
+          // REG-PAC-PROVENANCE (scan-parallel-equivalence.test.mjs):
+          // ADRP X17; PACIA1716; LDR [X17,#8] cannot reference 0x5008.
+          if (kind === K.SYS) {
+            const dest = Words.pauthDestination(w);
+            if (dest < 31) provenance.kill(dest);
+            continue;
+          }
           if (Words.writesFpDestination(w, kind)) continue;
           if (writesLowReg[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
         }

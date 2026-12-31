@@ -1,4 +1,4 @@
-import { Sheet, el, button, list, groupRow, tapRow } from "../../ui.js";
+import { Sheet, el, button, list, groupRow, tapRow, reportAppearanceSave } from "../../ui.js";
 import { t, lang } from "../../i18n.js";
 import { plainInstructionStyleHint } from "../../viewer/architecture-presentation.js";
 import { showWelcome } from "../../panels-base.js";
@@ -43,7 +43,7 @@ export function showSettings(app) {
     ]) {
       ul.append(tapRow(label, {
         right: app.store.get("theme") === key ? "✓" : "",
-        onTap: () => { app.setTheme(key); render(); },
+        onTap: () => { reportAppearanceSave(app.setTheme(key)); render(); },
       }));
     }
     const sizes = [["s", t("settings.size.s")], ["m", t("settings.size.m")],
@@ -52,7 +52,7 @@ export function showSettings(app) {
     sizeRow.append(el("span", "k", t("settings.textSize")));
     const sizeChips = el("div", "chips inline");
     for (const [key, label] of sizes) {
-      const c = button(label, "chip", () => { app.setTextSize(key); render(); });
+      const c = button(label, "chip", () => { reportAppearanceSave(app.setTextSize(key)); render(); });
       c.setAttribute("aria-pressed", String((app.prefs.textSize || "m") === key));
       sizeChips.append(c);
     }
@@ -75,7 +75,7 @@ export function showSettings(app) {
     for (const [key, label] of [["ja", t("settings.lang.ja")], ["en", t("settings.lang.en")]]) {
       ul.append(tapRow(label, {
         right: lang() === key ? "✓" : "",
-        onTap: () => { app.setLanguage(key); render(); },
+        onTap: () => { reportAppearanceSave(app.setLanguage(key)); render(); },
       }));
     }
 

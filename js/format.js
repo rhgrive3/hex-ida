@@ -17,6 +17,15 @@ export function addrText(v, pad = 8) {
   return (n < 0n ? '-' : '') + s;
 }
 
+// #10273: never present neighbouring NUL-separated or malformed strings
+// as one quotation. Preserve the stored evidence and only change its display.
+export function evidenceExcerpt(value, max, word = '') {
+  const parts = String(value ?? '').split(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]+/u).filter(s => s.trim());
+  const key = String(word ?? '').trim().toLowerCase();
+  const part = (key && parts.find(s => s.toLowerCase().includes(key))) || parts[0] || '';
+  return clipAround(part, max, word);
+}
+
 /** REG-MATCH-VISIBLE (tests/ui/investigation-candidate-presentation.test.mjs):
  * `Function::LF::LayerEventCard141::visit…clearUpperLevel…` was cut at 36
  * characters for a question about the level, so the row showed an unrelated
@@ -221,4 +230,52 @@ export function mnemonicClass(mn) {
   if (ARM64_CONDITIONAL_BRANCH.test(m)) return 'flow';
   if (m.charCodeAt(0) === 106 /* j */ && /^j(?:mp|[a-z]{1,4})$/.test(m)) return 'flow';
   return '';
+}
+
+/** Common ARM64 and x86-64 mnemonics that are also plausible on their own. */
+const MNEMONICS = new Set([
+  // ARM64
+  'ret', 'retaa', 'retab', 'nop', 'bl', 'blr', 'br', 'b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'svc', 'brk', 'udf',
+  'mov', 'movz', 'movk', 'movn', 'ldr', 'ldrb', 'ldrh', 'ldrsw', 'ldur', 'ldp', 'str', 'strb', 'strh', 'stur', 'stp',
+  'adrp', 'adr', 'add', 'adds', 'sub', 'subs', 'cmp', 'cmn', 'tst', 'and', 'ands', 'orr', 'eor', 'lsl', 'lsr', 'asr',
+  'mul', 'madd', 'msub', 'sdiv', 'udiv', 'csel', 'cset', 'csinc', 'ubfx', 'sbfx', 'bfi', 'paciasp', 'autiasp', 'bti',
+  // x86-64
+  'call', 'jmp', 'je', 'jne', 'jz', 'jnz', 'push', 'pop', 'lea', 'xor', 'test', 'syscall', 'int3', 'leave', 'endbr64',
+]);
+
+export function isCommonMnemonic(lowercase) {
+  return MNEMONICS.has(lowercase);
+}
+
+// #10273 (audit-9993-search-continuation): accept both "bl name" in
+// the listing and "bl 0x1234 ; name" in a copied result. Bare labels are
+// for instruction search only. Keep addresses, registers and flow mnemonics
+// on the ordinary decoder path, including when the symbol index is absent.
+export function instructionLabelQuery(text) {
+  const q = String(text ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const prefix = /^(bl|b) /.exec(q);
+  let label = prefix ? q.slice(prefix[0].length) : q;
+  const annotation = /^(?:#?0x([0-9a-f]{1,16}) *)?; */.exec(label);
+  if (annotation) label = label.slice(annotation[0].length);
+  // #10273 (audit-9993-search-continuation): a copied demangled result
+  // carries both spellings after any optional numeric target.
+  const parts = label.split(';');
+  if (parts.length > 2 || parts.some(part => !part.trim() || /[\x00-\x1f]/.test(part))) return null;
+  label = parts[0].trim();
+  const rawLabel = parts[1]?.trim();
+  if (!annotation && !prefix) {
+    // Standalone instructions should not rebuild the index or match
+    // unrelated names such as "address" when searching for "add".
+    if (isCommonMnemonic(label) || FLOW.has(label) || ARM64_CONDITIONAL_BRANCH.test(label)) return null;
+    if (/^(?:[xwqvsdhb]\d+|[xw]zr|sp|fp|lr|pc|s\d+_.*)$/i.test(label)) return null;
+    if (!/^[-+]\[/.test(label) && !/^[\p{L}_$][\p{L}\p{N}_$.:@]*$/u.test(label)) return null;
+  } else if (!annotation && !/^(?:[\p{L}_$]|[-+]\[)/u.test(label)) return null;
+  return {
+    mnemonic:prefix?.[1] ?? null, label, rawLabel,
+    target:annotation?.[1] ? BigInt('0x' + annotation[1]) : null,
+    // #10273 (audit-9993-search-continuation): fragments of system
+    // registers such as tpidr_el0 are also decoded operands.
+    includeDecoder:!prefix && !annotation && !rawLabel &&
+      (/^[a-z][a-z0-9.]*$/.test(label) || /^[a-z0-9]*_(?:e(?:l[0-3]?)?)?$/.test(label)),
+  };
 }

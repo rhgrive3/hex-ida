@@ -9,6 +9,14 @@ import {
 const MAX_PROJECT_MIB = Math.round(MAX_PROJECT_BYTES / (1024 * 1024));
 
 const MESSAGES = {
+  DELTA_FALLBACK_CONFLICT: {
+    ja: '別の保存済みセッションが優先されるため、現在の編集の保存を確認できませんでした。作業を失わないよう、プロジェクトファイルに書き出してから保存済みセッションを確認してください。',
+    en: 'Another saved session takes precedence, so the current edits could not be confirmed as saved. Export your project before reopening the saved session.',
+  },
+  DELTA_FALLBACK_UNVERIFIED: {
+    ja: '別の保存先の状態を確認できなかったため、現在の編集の保存を保証できません。作業を失わないよう、プロジェクトファイルに書き出してください。',
+    en: 'Could not confirm all saved copies of the session. Export your project to protect your current edits.',
+  },
   HEX_PROJECT_TOO_LARGE: {
     ja: `プロジェクトデータが上限（${MAX_PROJECT_MIB} MiB）を超えています。不要なデータを減らしてから保存・読み込みしてください。`,
     en: `Project data exceeds the ${MAX_PROJECT_MIB} MiB safety limit. Reduce the data size and try again.`,

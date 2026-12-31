@@ -26,6 +26,8 @@ on:
       # (startup_failure on every workflow_run via deleted BuildFailed workflow).
       - C\+\+ Native Tests
       - Test registry
+      # #10274: run 52820230345 finished last but admission stayed pending.
+      - Pinned CI Toolchain Image
       - Sandbox security
       - Invariant Gates
       - Agent loop resilience

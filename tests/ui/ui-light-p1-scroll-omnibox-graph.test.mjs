@@ -590,7 +590,7 @@ test('REG-UI-GRAPH-AUTOFIT: a tall Flow never rounds to an invisible SVG or zero
   });
 });
 
-test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, until manually zoomed', () => {
+test('REG-UI-GRAPH-AUTOFIT: Calls and Flow open readably, then 全体 fits below 20% until manually zoomed', () => {
   withGraphDom((flush) => {
     const previous = globalThis.ResizeObserver;
     let resize;
@@ -625,9 +625,11 @@ test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, u
           assert.ok(wrap.classList.contains('graph-fits-y'));
           return scale;
         };
+        assert.equal(+svg.getAttribute('width'), w, kind + ' opens at 100% when the labels would be unreadable');
+        tools.children[3].dispatch('click');
         assert.ok(checkFit() < 0.2, kind + ' exercises the old zoom floor');
-        if (kind === 'flow') {
-          const read = tools.children.find(b => /Read the entry block|先頭ブロック/.test(b.getAttribute?.('aria-label') || ''));
+        {
+          const read = tools.children.find(b => /Read the entry block|先頭ブロック|Read the current function|現在の関数/.test(b.getAttribute?.('aria-label') || ''));
           assert.ok(read, 'a named control opens a legible view without guessing the percentage shortcut');
           read.dispatch('click');
           assert.equal(+svg.getAttribute('width'), w);
@@ -666,6 +668,73 @@ test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, u
         checkFit();
         wrap.dispose();
       }
+    } finally { globalThis.ResizeObserver = previous; }
+  });
+});
+
+test('REG-UI-FLOW-OPEN-READABLE: Flow opens on its entry block at a legible size and keeps the view it was left in', () => {
+  withGraphDom((flush) => {
+    const previous = globalThis.ResizeObserver;
+    let resize;
+    globalThis.ResizeObserver = class { constructor(callback) { resize = callback; } observe() {} disconnect() {} };
+    try {
+      const open = (viewKey, width, height, nodes = bigNodes, edges = bigEdges) => {
+        const wrap = renderGraph(nodes, edges, { viewKey, instructions: true });
+        wrap.closest = selector => selector === '.ui-graph-shell' ? {} : null;
+        const [svg, tools] = wrap.children;
+        tools.offsetHeight = 38;
+        wrap.clientWidth = width;
+        wrap.clientHeight = height;
+        flush();
+        const [, , w, h] = svg.getAttribute('viewBox').split(' ').map(Number);
+        const box = svg.children.find(c => c.getAttribute?.('data-node-id') === '0').children[0];
+        const entry = { x: +box.getAttribute('x'), y: +box.getAttribute('y'), w: +box.getAttribute('width') };
+        const atEntry = () => {
+          assert.equal(+svg.getAttribute('width'), w, 'full size');
+          assert.equal(tools.children[1].textContent, '100%');
+          assert.ok(wrap.scrollLeft <= entry.x, 'the start of the entry text is visible');
+          if (entry.w <= wrap.clientWidth) assert.ok(wrap.scrollLeft + wrap.clientWidth >= entry.x + entry.w);
+          assert.ok(wrap.scrollTop <= entry.y && entry.y - wrap.scrollTop < 40, 'the entry block is at the top');
+        };
+        return { wrap, svg, tools, w, h, atEntry };
+      };
+      for (const [width, height] of [[320, 330], [768, 700], [1100, 800]]) {
+        const { wrap, atEntry } = open('flow:readable:1', width, height);
+        atEntry();
+        wrap.dispatch('scroll'); // the event of the placement itself
+        wrap.clientWidth = width + 60;
+        resize();
+        atEntry();
+        wrap.dispose();
+      }
+      // A block wider than the panel starts at its left edge.
+      const narrow = open('flow:readable:2', 120, 330);
+      narrow.atEntry();
+      narrow.wrap.dispose();
+      // 全体 is kept when the function is shown again, and follows the panel.
+      const whole = open('flow:readable:3', 320, 330);
+      whole.tools.children[3].dispatch('click');
+      whole.wrap.dispose();
+      const again = open('flow:readable:3', 390, 420);
+      assert.equal(+again.svg.getAttribute('width'), Math.round(again.w * Math.min((390 - 24) / again.w, (420 - 38 - 24) / again.h)));
+      again.wrap.dispose();
+      // A pan is kept, also through a resize.
+      const panned = open('flow:readable:4', 320, 330);
+      panned.wrap.scrollTop += 200;
+      const top = panned.wrap.scrollTop;
+      panned.wrap.dispatch('scroll');
+      panned.wrap.clientWidth = 390;
+      resize();
+      assert.equal(panned.wrap.scrollTop, top);
+      panned.wrap.dispose();
+      const back = open('flow:readable:4', 390, 330);
+      assert.equal(back.wrap.scrollTop, top);
+      back.wrap.dispose();
+      // A Flow that is readable as a whole shows all of it.
+      const small = open('flow:readable:5', 900, 700, [{ id: 0, title: '0x1000', kind: 'entry', lines: ['ret'] }], []);
+      assert.equal(+small.svg.getAttribute('width'), small.w);
+      assert.ok(small.wrap.classList.contains('graph-fits-y'));
+      small.wrap.dispose();
     } finally { globalThis.ResizeObserver = previous; }
   });
 });

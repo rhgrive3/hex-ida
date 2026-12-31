@@ -56,6 +56,16 @@ try {
     const at = `${width}x${height} ${lang}`;
 
     await show(page, 0, 13546, ['truncated-input:11851/80488']);
+    const groups = page.locator('.ui-workspace-content .ui-code-chunk');
+    assert.ok(await groups.count() > 1, at + ': offscreen rows have independent layout');
+    const last = groups.last().locator('.ui-pseudocode-line').last();
+    assert.equal(await last.getAttribute('data-display-line'), '13546');
+    await last.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const row = document.querySelector('.ui-code-chunk:last-child .ui-pseudocode-line:last-child');
+      return row?.innerText.trim() === '}' && row.getBoundingClientRect().top < innerHeight;
+    });
+    await page.locator('.ui-cut-code-note').scrollIntoViewIfNeeded();
     const note = page.locator('.ui-cut-code-note');
     assert.ok(await note.isVisible(), `${at}: the cut is said without a tap`);
     assert.match(await note.innerText(), lang === 'ja' ? /先頭の 11,851 命令だけ.*全 80,488 命令/ : /first 11,851 of 80,488 instructions/);
@@ -70,6 +80,14 @@ try {
     await show(page, 1, 40, []);
     assert.equal(await note.count(), 0);
     assert.equal(await page.locator('.ui-pseudocode.many-lines').count(), 0);
+    await show(page, 2, 40, ['truncated-input:1/4']);
+    const next = await page.evaluate(() => {
+      const app = window.__app;
+      return (app.symbols.functionList(app.codeRegion(), 50)[2].addr + 4n).toString();
+    });
+    await note.getByRole('button').click();
+    await page.waitForFunction(n => window.__hexUi.router.current?.path === '/code/' + n
+      && window.__app.store.get('displayMode') === 'asm', next);
     assert.deepEqual(errors, []);
     await page.close();
     console.log('PASS', at);

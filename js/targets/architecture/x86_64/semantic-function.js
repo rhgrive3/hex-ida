@@ -29,19 +29,23 @@ function revalidationAbortError(reason) {
   return error;
 }
 
-function rejectDecoderRevalidation(error) {
+// REG-WORKER-DETACH (tests/audit-9993-backend.test.mjs): a crash
+// with two pending revalidations must release both signals and handlers.
+// Memory pressure can retire only an idle worker.
+function retireDecoderRevalidation(error = null) {
+  const worker = decoderRevalidationWorker;
+  decoderRevalidationWorker = null;
   decoderRevalidationGeneration += 1;
+  worker.onmessage = worker.onerror = worker.onmessageerror = null;
   for (const pending of decoderRevalidationPending.values()) pending.reject(error);
   decoderRevalidationPending.clear();
-  try { decoderRevalidationWorker?.terminate?.(); } catch { /* best effort */ }
-  decoderRevalidationWorker = null;
+  try { worker.terminate?.(); }
+  catch (failure) { console.warn('[x86] decoder termination failed', failure); }
 }
 
 export function releaseDecoderRevalidationWorker() {
   if (!decoderRevalidationWorker || decoderRevalidationPending.size > 0) return false;
-  decoderRevalidationGeneration += 1;
-  try { decoderRevalidationWorker.terminate?.(); } catch { /* best effort */ }
-  decoderRevalidationWorker = null;
+  retireDecoderRevalidation();
   return true;
 }
 
@@ -88,7 +92,7 @@ function decoderWorker() {
   };
   const failed = (event) => {
     if (decoderRevalidationWorker !== worker) return;
-    rejectDecoderRevalidation(
+    retireDecoderRevalidation(
       event?.error instanceof Error ? event.error : new Error(event?.message || 'x86-semantic-function-decoder-revalidation-worker-failed'),
     );
   };

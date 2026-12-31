@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadRegistries, loadTimings, selectEntries } from '../../tools/validation/run-registry.mjs';
+import { entryWeight, loadRegistries, loadTimings, selectEntries } from '../../tools/validation/run-registry.mjs';
 
 const identity = (e) => `${e.registry}::${e.owner}::${e.lane}::${e.runner}::${e.path}`;
 
@@ -45,4 +45,22 @@ test('pr-full consolidated 1/1 shard matches unsharded pr-full exactly', () => {
   const unsharded = selectEntries({ lane: 'pr-full' }).map(identity);
   const singleShard = selectEntries({ lane: 'pr-full', shard: '1/1' }).map(identity);
   assert.deepEqual(singleShard, unsharded);
+});
+
+// REG-CI-CORPUS: run 52820230466 ran the same 25 commands in shards 2 and 3.
+// G-REGISTERED verifies the real imports. The serial host checks the final
+// report and propagates failures from both execution modes.
+test('the Phase 3 corpus group owns all five checks and their scheduling cost once', () => {
+  const entries = new Map(selectEntries({ lane: 'pr-fast' }).map(e => [e.path, e]));
+  const timings = loadTimings();
+  const host = entries.get('tests/semantic-v2/current-corpus-group.mjs');
+  assert.equal(host.runner, 'node-script');
+  assert.equal(host.serial, true);
+  assert.equal(host.suiteHost, undefined);
+  assert.ok(entryWeight(host, timings) > 0);
+  for (const name of ['current-corpus', 'final-evidence', 'memory', 'release-report', 'zz-current-corpus-gate']) {
+    const child = entries.get('tests/semantic-v2/integration-' + name + '.test.mjs');
+    assert.equal(child.suiteHost, host.path);
+    assert.equal(entryWeight(child, timings), 0);
+  }
 });

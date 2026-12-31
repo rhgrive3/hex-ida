@@ -862,3 +862,196 @@ test('#10214: clearing the navigation search drops late instruction matches', as
   assert.doesNotMatch(body.textContent, /mov old/);
   assert.equal(field.querySelector('button').textContent, t('btn.find'));
 });
+
+test('REG-SEARCH-SUBMIT-DRAFT: All submits its current input; manual tab changes restore drafts', async () => {
+  const {body} = installFakeDom();
+  const region = {id:'sample', name:'sample', exec:false, size:6n, vmAddr:0n};
+  const state = {currentRegion:region, regions:[region], fileInfo:{name:'sample'}};
+  const submitted = [];
+  const app = {backend:{gen:1}, store:{get:k=>state[k], set:p=>Object.assign(state,p)},
+    analysisQueries:{snapshot:async()=>({}), search:async(_s,q)=>{
+      submitted.push([...q.hex.bytes]); return {value:[], completeness:'complete', page:{next:null}};
+    }}};
+  const previous = lang();
+  setLang('en');
+  try {
+    showSearch(app);
+    const input = body.querySelector('input');
+    const chip = label => body.querySelectorAll('button').find(row=>row.textContent===label).click();
+    const enter = async value => {
+      input.value = value;
+      input.dispatchEvent({type:'input'});
+      input.dispatchEvent({type:'keydown',key:'Enter'});
+      await new Promise(resolve=>setImmediate(resolve));
+    };
+    await enter('11 22');
+    assert.equal(input.value, '11 22');
+    await enter('33 44');
+    chip('All');
+    await enter('55 66');
+    assert.equal(input.value, '55 66');
+    assert.deepEqual(submitted, [[17,34],[51,68],[85,102]]);
+    chip('All'); input.value = 'title'; chip(t('search.kind.hex'));
+    assert.equal(input.value, '55 66');
+    chip('All'); assert.equal(input.value, 'title');
+  } finally { closeAllSheets(); setLang(previous); }
+});
+
+test('REG-SEARCH-ROW-KIND: a symbol-list row alone does not establish a function', () => {
+  const previous = lang();
+  setLang('en');
+  try {
+    const labels = ['fixturePaint','fixtureTitle','fixturePointer','fixtureLegacy'];
+    const app = {symbols:{functionList:()=>[{name:labels[0],addr:1n}],
+      symbolList:()=>labels.map((name,i)=>({name, addr:BigInt(i+1),kind:i===2?2:0}))},
+      functions:[{name:labels[3],addr:4n}]};
+    const rows = unifiedSearch(app, 'fixture').items;
+    assert.equal(rows.length, 4);
+    assert.deepEqual(labels.map(name=>rows.find(r=>r.name===name).badge), ['Function','Symbol','Symbol','Function']);
+  } finally { setLang(previous); }
+});
+
+test('REG-SIDEBAR-ENTER-OWNER: editing during a pending Enter never navigates the earlier reply', async () => {
+  const {body} = installFakeDom();
+  const {createFunctionSidebar} = await import('../js/ui/function-sidebar.js');
+  const oldObserver = globalThis.ResizeObserver;
+  let observeAside;
+  globalThis.ResizeObserver = class {
+    constructor(fn) { this.fn=fn; } observe(node) { if (node.tagName==='ASIDE') observeAside=()=>{node.offsetWidth=250;this.fn();}; }
+    disconnect() {}
+  };
+  const pending = [], opens = [];
+  const sidebar = createFunctionSidebar({app:{prefs:{}}, text:(_,en)=>en,
+    query:q=> q ? new Promise(resolve=>pending.push({q,resolve})) : Promise.resolve([]),
+    labelOf:item=>item.name,currentFunction:()=>null,open:addr=>opens.push(addr),
+    isBusy:()=>false,mount:root=>body.append(root)});
+  const flush = () => new Promise(resolve=>setImmediate(resolve));
+  try {
+    sidebar.setVisible(true); observeAside(); await flush();
+    const input = sidebar.root.querySelector('input');
+    const results = sidebar.root.querySelector('.ui-function-list-body');
+    const type = v => {input.value=v;input.dispatchEvent({type:'input'});};
+    const enter = () => input.dispatchEvent({type:'keydown',key:'Enter',preventDefault(){}});
+    type('Apple'); enter(); type('Berry');
+    pending[0].resolve([{name:'Apple',addr:1n}]); await flush();
+    assert.notEqual(results.dataset.query,'Berry'); assert.deepEqual(opens,[]);
+    enter(); pending[1].resolve([{name:'Berry',addr:2n}]); await flush();
+    assert.equal(results.dataset.query,'Berry'); assert.deepEqual(opens,[2n]);
+    // Superseding Enter with the same text must not reuse the previous visible row.
+    enter(); enter(); pending[2].resolve([{name:'ignored',addr:3n}]); await flush();
+    assert.deepEqual(opens,[2n]);
+    pending[3].resolve([{name:'Berry',addr:4n}]); await flush();
+    assert.deepEqual(opens,[2n,4n]);
+  } finally {sidebar.destroy(); if(oldObserver) globalThis.ResizeObserver=oldObserver; else delete globalThis.ResizeObserver;}
+});
+
+test('#10273: number rows identify an indexed owner without guessing through unknown bounds', async () => {
+  const { numericResultOwner } = await import('../js/ui/panels/search.js');
+  const symbols = {functionAt:() => ({start:10n, end:14n}), nameAt:() => 'drawTable'};
+  assert.match(numericResultOwner({symbols}, {addr:12n}), /drawTable/);
+  assert.equal(numericResultOwner({symbols}, {addr:14n}), '');
+  symbols.functionAt = () => ({start:10n, end:null});
+  assert.equal(numericResultOwner({symbols}, {addr:12n}), '');
+  assert.match(numericResultOwner({symbols}, {addr:10n}), /drawTable/);
+});
+
+test('#10273: named BL text uses the displayed index, keeps scope, pagination and incomplete coverage', async () => {
+  const {createAppAnalysisQueryAdapter} = await import('../js/analysis/query/app-adapter.js');
+  const {ProgramIndex} = await import('../js/program.js');
+  const region = {id:'code', exec:true, vmAddr:0x1000n, size:24n};
+  const store = {get:k=>({regions:[region],architecture:'arm64'})[k]};
+  const symbols = {nameAt:addr => addr===0x3000n ? '_objc_msgSend' : '_other'};
+  const program = new ProgramIndex({
+    callFrom:BigUint64Array.of(0xffcn,0x1000n,0x1004n,0x1008n,0x100cn,0x1010n,0x1018n),
+    callTo:BigUint64Array.of(0x3000n,0x3000n,0x3000n,0x3000n,0x3000n,0x3004n,0x3000n),
+    callKind:Uint8Array.of(0,0,1,2,0,0,0),
+  }, symbols, region);
+  let rawCalls=0;
+  const app={symbols, store,ensureProgram:async()=>program,
+    backend:{gen:1,binaryId:'test-10273',search:async()=>{rawCalls++;return {results:[]};}}};
+  const adapter=createAppAnalysisQueryAdapter(app);
+  const query={kind:'asm',query:'bl _objc_msgSend',regionId:'code'};
+  const first=await adapter.search({},query,{limit:1});
+  assert.deepEqual(first.value.map(r=>[r.addr,r.byteOff,r.text]),[[0x1000n,0,'bl _objc_msgSend']]);
+  assert.equal(first.page.next,1);
+  assert.equal(first.status.completeness,'complete');
+  const last=await adapter.search({}, {...query,query:'BL   _OBJC_MSGSEND'}, {offset:1,limit:1});
+  assert.deepEqual(last.value.map(r=>r.addr),[0x100cn]);
+  assert.equal(last.page.next,null);
+  assert.equal(rawCalls,0);
+  const {installDemandDrivenAnalysis}=await import('../js/analysis/demand-driven-runtime.js');
+  installDemandDrivenAnalysis(app);
+  const api=app.analysisQueries;
+  const hit=await api.search(await api.snapshot(),{...query,from:4});
+  assert.deepEqual(hit.value.map(r=>r.addr),[0x100cn]);
+  assert.equal(rawCalls,0);
+  program.callsCapped=true;
+  assert.equal((await adapter.search({},query)).status.completeness,'partial');
+  await assert.rejects(adapter.search({},query,{}, {signal:AbortSignal.abort()}),{name:'AbortError'});
+  await adapter.search({}, {...query,query:'bl #0x3000'});
+  assert.equal(rawCalls,1);
+});
+
+test('#10273: instruction text matches bare labels, annotations and display names before the cap', async () => {
+  const {installDemandDrivenAnalysis} = await import('../js/analysis/demand-driven-runtime.js');
+  const {ProgramIndex} = await import('../js/program.js');
+  const region = {id:'__text', exec:true, vmAddr:0x1000n, size:4096n};
+  const store = {get:k=>({regions:[region],architecture:'arm64'})[k]};
+  const names = new Map([[0x3000n,'_other_call'], [0x3004n,'_objc_msgSend'],
+    [0x3008n,'_ZN3Foo6renderEv'], [0x300cn,'-[Panel setTitle:]']]);
+  const symbols = {nameAt:addr => names.get(addr)};
+  const count = 1007;
+  const program = new ProgramIndex({
+    callFrom:BigUint64Array.from({length:count},(_,i)=>0x1000n+4n*BigInt(i)),
+    callTo:BigUint64Array.from([...Array(1001).fill(0x3000n),0x3004n,0x3004n,0x3004n,0x3008n,0x300cn,0x3004n]),
+    callKind:Uint8Array.from([...Array(1001).fill(0),0,2,0,0,0,1]),
+  },symbols,region);
+  const decoder = [];
+  const app = {symbols,store,ensureProgram:async()=>program,
+    backend:{gen:1,binaryId:'label-test',search:async q=>{decoder.push(q.query);return {results:[]};}}};
+  installDemandDrivenAnalysis(app);
+  const api=app.analysisQueries;
+  const search=async(query,from=0,page={limit:1000})=>api.search(await api.snapshot(),
+    {kind:'asm',query,regionId:region.id,from},page);
+  const rows=async (...args)=>(await search(...args)).value.map(r=>r.row);
+  for (const q of ['_objc_msgSend','objc_msgSend','OBJC_MSGsend','; _objc_msgSend','0x3004 ; _objc_msgSend']) {
+    assert.deepEqual(await rows(q), [1001,1003,1006],q);
+  }
+  for (const q of ['bl _objc_msgSend','BL  objc_msgSend','bl 0x3004 ; _objc_msgSend']) {
+    assert.deepEqual(await rows(q),[1001,1003],q);
+  }
+  assert.deepEqual(await rows('bl 0x3008 ; _objc_msgSend'),[]);
+  assert.deepEqual(await rows('b _objc_msgSend'),[1006]);
+  assert.deepEqual(await rows('objc_msgSend',4*1002,{limit:1,offset:1}),[1006]);
+  assert.deepEqual(await rows('Foo::render'),[1004]);
+  assert.deepEqual(await rows('_ZN3Foo6renderEv'),[1004]);
+  const copied = (await search('_ZN3Foo6renderEv')).value[0].text;
+  assert.equal(copied,'bl Foo::render ; _ZN3Foo6renderEv');
+  assert.deepEqual(await rows(copied),[1004]);
+  assert.deepEqual(await rows(copied.replace('bl ', 'bl 0x3008 ; ')),[1004]);
+  assert.deepEqual(await rows(copied.replace('bl ', 'bl 0x3004 ; ')),[]);
+  assert.deepEqual(await rows(copied.replace('Foo::render','Other')),[]);
+  assert.deepEqual(await rows(copied + 'Wrong'),[]);
+  assert.deepEqual(await rows('bl -[Panel setTitle:]'),[1005]);
+  assert.deepEqual(await rows('setTitle:'),[1005]);
+  const capped = await search('_other_call');
+  assert.equal(capped.value.length,1000);
+  assert.equal(capped.completeness,'truncated');
+  assert.deepEqual(decoder,[]);
+  names.set(0x3004n, 'renamed_label');
+  assert.deepEqual(await rows('renamed_label'),[1001,1003,1006]);
+  assert.deepEqual(await rows('objc_msgSend'),[]);
+  const plain = ['bl','ret','bl #0x3004','x0','add','nop','add w8,w8,#1'];
+  for (const q of plain) await search(q);
+  assert.deepEqual(decoder,plain);
+  names.set(0x3004n, '_build');
+  app.backend.search=async()=>({results:[
+    {addr:0x1004n,row:1,text:'ldr w0, [x1]'},
+    {addr:0x1fa4n,row:1001,text:'bl 0x3004 ; _build'},
+  ]});
+  assert.deepEqual(await rows('ld'), [1,1001,1003,1006], 'keep raw matches and deduplicate annotated sites');
+  assert.deepEqual(await rows('ld',0,{offset:1,limit:2}),[1001,1003]);
+  assert.deepEqual(await rows('ld',4008),[1003,1006]);
+  app.backend.search=async()=>({results:[{addr:0x1000n,row:0,text:'mrs x0, tpidr_el0'}]});
+  for (const q of ['tpidr_el0','_el0','idr_el','tpidr_']) assert.deepEqual(await rows(q),[0],q);
+});

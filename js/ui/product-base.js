@@ -26,6 +26,7 @@ import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
 import { createScreenRestore } from './screen-restore.js';
+import { MAX_BOOKMARK_NOTE_UNITS } from '../cache/delta-session.js';
 import { menu, copyText, toast, closeTopSheet, closeAllSheets, openSheetTag, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
@@ -42,7 +43,7 @@ import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
-import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
+import { globalSlotLabels, loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, cfgInstructionText, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { MAX_CHARS, MAX_LINES, textUnits } from '../graph-routing.js';
@@ -89,7 +90,7 @@ import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { inferredForRow, inferredText, isUnnamed } from './inferred-name.js';
+import { inferredNameAt, inferredForRow, inferredText, isUnnamed } from './inferred-name.js';
 import { mountInferredLabel } from './inferred-label.js';
 
 
@@ -322,6 +323,12 @@ function addressText(value) {
     try { return addrHex(big); } catch { recordFallback('product-base:catch_L283'); }
   }
   return String(value || '—');
+}
+
+/** sub_10044CE34 already is the address; say what the engine read there instead. */
+function callSubtitle(app, addr) {
+  const inferred = isUnnamed(functionName(app, addr)) ? inferredNameAt(app, addr) : null;
+  return inferred ? inferredText(inferred.name) : addressText(addr);
 }
 
 function functionName(app, addr) {
@@ -611,15 +618,28 @@ export function editBookmarkNote(app, addr, name) {
   input.type = 'text';
   input.value = String(existing?.note || '');
   input.placeholder = text('メモを入力…', 'Enter note…');
+  const warning = el('div', 'hint warn bookmark-note-warning');
+  warning.setAttribute('role', 'alert');
   const save = () => {
+    const note = input.value.trim();
+    // REG-BOOKMARK-NOTE-LIMIT: keep the original input editable on overflow.
+    if (note.length > MAX_BOOKMARK_NOTE_UNITS) {
+      warning.textContent = text(
+        `メモが長すぎます（${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16単位）。短くしてから保存してください。`,
+        `Note too long (${note.length} / ${MAX_BOOKMARK_NOTE_UNITS} UTF-16 units). Shorten it before saving.`);
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
     if (!app.bookmarks?.has?.(addr)) app.bookmarks?.toggle?.(addr, { name });
-    app.bookmarks?.setNote?.(addr, { note: input.value.trim(), name });
+    app.bookmarks?.setNote?.(addr, { note, name });
     notifyMission();
     sheet.close();
     toast(text('ブックマークメモを保存しました。', 'Bookmark note saved.'));
   };
+  input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(text('保存', 'Save'), 'chip', save));
-  sheet.body.append(field);
+  sheet.body.append(field, warning);
   input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); });
   setTimeout(() => input.focus(), 50);
 }
@@ -800,18 +820,33 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
         `"${nextName}" is already used in this function. Choose another name.`));
       return;
     }
+    // REG-SAME-VAR (tests/ui/ipad-comfort.test.mjs): saving latest as
+    // Undo restores initial must record initial, not the sheet's old fixed.
+    if (nameIn.disabled) return;
+    const pending = app.pendingVarReplay?.(funcBig, varKey);
+    if (pending) {
+      const notes = app.notes;
+      nameIn.disabled = true;
+      void pending.then(() => {
+        if (!sheet.root.isConnected || notes !== app.notes) return;
+        nameIn.disabled = false;
+        apply();
+      });
+      return;
+    }
+    const before = app.notes?.varName?.(funcBig, varKey) || '';
     const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
     if (ok === false) {
       toast(text('変数名を保存できませんでした。', 'Could not save the variable name.'));
       return;
     }
     app._pseudocodeCache?.delete?.('0x' + funcBig.toString(16));
-    if (nextName !== initialCustom) {
+    if (nextName !== before) {
       app.recordUndo?.({
         type: 'var',
         addr: funcBig,
         varKey,
-        before: initialCustom,
+        before,
         after: nextName,
         gen,
         sliceIndex,
@@ -2502,6 +2537,7 @@ export function classesIncomplete(app) {
 
 const EMPTY_DATA_LIST = Object.freeze([]);
 const DATA_GLOBAL_LIMIT = 400;
+const DATA_REFERENCE_LIMIT = 10000;
 let cachedDataRef = null;
 let cachedDataEntities = null;
 
@@ -2537,8 +2573,12 @@ function getDataEntities(app) {
 
   if (app.symbols) {
     try {
-      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: DATA_GLOBAL_LIMIT });
-      if (globals.length >= DATA_GLOBAL_LIMIT) Object.defineProperty(items, 'atLeast', { value: true });
+      const globals = findGlobals(app.symbols, app.program || null, regions, {
+        limit: DATA_GLOBAL_LIMIT, referenceLimit: DATA_REFERENCE_LIMIT,
+      });
+      if (globals.length >= DATA_REFERENCE_LIMIT || (globals.length === DATA_GLOBAL_LIMIT && globals.every(g => g.named))) {
+        Object.defineProperty(items, 'atLeast', { value: true });
+      }
       for (const g of globals) {
         if (!g) continue;
         const name = g.readable || (g.addr != null ? addressText(g.addr) : 'global');
@@ -2638,7 +2678,7 @@ let cachedNamedGlobalEntities = null;
 function getNamedGlobalEntities(app) {
   const regions = app?.store?.get?.('regions') || EMPTY_DATA_LIST;
   const symbols = app?.symbols || null;
-  if (!symbols) return [];
+  if (!symbols) return new Map();
   const symbolsGen = symbols.gen ?? null;
   const renameSize = symbols.renames instanceof Map
     ? symbols.renames.size
@@ -2664,7 +2704,7 @@ function getNamedGlobalEntities(app) {
   ) {
     return cachedNamedGlobalEntities;
   }
-  const items = [];
+  const items = new Map();
   try {
     const label = text('グローバル変数', 'Global Variable');
     const globals = findGlobals(symbols, null, regions, {
@@ -2675,7 +2715,7 @@ function getNamedGlobalEntities(app) {
     for (const g of globals) {
       if (g.named === false || g.addr == null) continue;
       const name = String(g.readable || addressText(g.addr));
-      items.push({
+      items.set(String(g.addr), {
         name,
         normalizedName: (name + ' ' + (g.region || '')).toLowerCase(),
         kind: 'global',
@@ -2694,18 +2734,23 @@ function getNamedGlobalEntities(app) {
 export function dataItems(app, query) {
   const q = String(query || '').trim().toLowerCase();
   const all = getDataEntities(app);
-  if (!q) return all;
+  // #10273: the 400-row reference-count preview is not the named
+  // symbol index. Merge the cached tail for the unfiltered list too.
   const list = [];
   if (all.atLeast) Object.defineProperty(list, 'atLeast', { value: true });
   const seenGlobalAddrs = new Set();
-  for (const item of all) {
+  const namedGlobals = getNamedGlobalEntities(app);
+  // #10273 (reg-elf-data-globals): a reference past the 400-name
+  // preview can still have a symbol. Keep the count and filter by its name.
+  for (const row of all) {
+    const named = row.named === false && namedGlobals.get(String(row.addr));
+    const item = named ? { ...row, named: true, name: named.name, normalizedName: named.normalizedName } : row;
     if (item.normalizedName.includes(q)) {
       list.push(item);
       if (item.kind === 'global' && item.addr != null) seenGlobalAddrs.add(String(item.addr));
     }
   }
-  const namedGlobals = getNamedGlobalEntities(app);
-  for (const item of namedGlobals) {
+  for (const item of namedGlobals.values()) {
     if (!item.normalizedName.includes(q)) continue;
     const key = String(item.addr);
     if (seenGlobalAddrs.has(key)) continue;
@@ -3545,6 +3590,40 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'data') {
       const items = dataItems(app, q);
+      // #10273: reuse the initial-value sheet's labels for visible rows.
+      // Virtual rows are replaced on scroll. Never publish an old file's
+      // value or apply it to a row that was recycled during the read.
+      const labels = new Map();
+      let queued = new Map();
+      let loading = false;
+      const file = app.backend?.file ?? app.store.get('file');
+      const slice = app.store.get('sliceIndex');
+      const valid = () => current() && file === (app.backend?.file ?? app.store.get('file')) && slice === app.store.get('sliceIndex');
+      const paintLabel = (node, item, value) => {
+        if (value == null) return;
+        node.textContent = item.name + ' → ' + value;
+        node.title = text('ファイル上の初期値　', 'Initial value in file · ') + value;
+      };
+      const flushLabels = async () => {
+        if (loading || !valid()) return;
+        loading = true;
+        try {
+          while (queued.size && valid()) {
+            const batch = [...queued.entries()].filter(([node]) => node.isConnected).slice(0, 300);
+            if (!batch.length) { queued.clear(); break; }
+            for (const [node] of batch) queued.delete(node);
+            const values = await globalSlotLabels(app, batch.map(([, item]) => item), signal);
+            if (!valid()) return;
+            for (const [node, item] of batch) {
+              const value = values.get(item.addr);
+              labels.set(item.addr, value);
+              if (node.isConnected) paintLabel(node, item, value);
+            }
+          }
+        } catch (error) {
+          if (valid()) recordFallback('explorer:initial-values', error);
+        } finally { loading = false; }
+      };
       showRows(items, (item) => {
         const ref = item.refCount ? Number(item.refCount).toLocaleString() : '';
         const row = addressRow(listRow({
@@ -3556,6 +3635,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
         }));
         if (item.kind === 'global') {
           row.classList.add('ui-data-global');
+          const title = row.querySelector('.ui-list-row-title');
+          if (file && title && item.addr != null) {
+            if (labels.has(item.addr)) paintLabel(title, item, labels.get(item.addr));
+            else {
+              queued.set(title, item);
+              if (queued.size === 1 && !loading) queueMicrotask(flushLabels);
+            }
+          }
           const refs = row.querySelector('.ui-row-xrefs');
           if (refs) {
             refs.title = item.meta;
@@ -3824,6 +3911,27 @@ export async function loadX86Assembly(analysisQueries, addr, signal) {
   return null;
 }
 
+/** The texts this function's own instructions refer to, each once, in code order. */
+export function stringsUsedIn(app, range, limit = 512) {
+  const index = app.stringIndex;
+  if (!Array.isArray(index) || !index.length || range?.start == null) return [];
+  const wanted = new Map();
+  for (const ref of app.program?.refsFrom?.(range.start, range.end, limit) || []) {
+    // REG-OVERVIEW-STRINGS-OPEN-END (tests/ui/overview-facts.test.mjs): in a
+    // file without symbols a function has no known end, and this card never
+    // appeared. As with callees, a reference belongs to the function it is in.
+    if (range.end == null && app.program.functionStartOf?.(ref.site) !== range.start) break;
+    if (ref.target != null && !wanted.has(ref.target)) wanted.set(ref.target, { site:ref.site, text:null });
+  }
+  if (!wanted.size) return [];
+  for (const item of index) {
+    const hit = item?.text && item.addr != null ? wanted.get(BigInt(item.addr)) : null;
+    if (hit && hit.text == null) hit.text = item.text;
+  }
+  const seen = new Set();
+  return [...wanted.values()].filter(({ text: value }) => value?.trim() && !seen.has(value) && seen.add(value));
+}
+
 function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const rawAddrParam = route.params?.address;
   let addr = safeNonNegativeBigInt(rawAddrParam);
@@ -3979,6 +4087,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
     const copyReading = readingItems()[1];
     if (copyReading) viewItems.push(copyReading);
+    if (pseudoView) viewItems.push({ label:text('参照文字列', 'Referenced strings'), action:showFunctionStrings });
     menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4, e.currentTarget);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -4249,6 +4358,21 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const btn = uiButton(text('参照元', 'Xrefs'), { icon: 'callers', cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
     btn.title = text('この関数の参照元（呼び出し元）を見る（X）', 'Show what calls this function (X)');
     return btn;
+  };
+  // #10273 (overview-facts): C++ output can omit literals. Show the
+  // overview's existing references on demand, separate from generated code.
+  const showFunctionStrings = () => {
+    const sheet = new Sheet(text('参照文字列', 'Referenced strings'));
+    const rows = stringsUsedIn(app, app.program?.functionRange?.(addr));
+    sheet.body.append(h('p', 'ui-hint', rows.length
+      ? text('索引にある先頭512件の参照から表示しています。', 'From the first 512 indexed references.')
+      : text('先頭512件の参照で確認できた文字列はありません。', 'No indexed strings found in the first 512 references.')));
+    for (const row of rows) {
+      const line = h('p', 'mono');
+      line.style.overflowWrap = 'anywhere';
+      line.append(h('span', 'ui-hint', addressText(row.site) + '  '), visibleStringText(row.text).text);
+      sheet.body.append(line);
+    }
   };
   const onPseudocodeContextMenu = (event) => {
     const pseudoEl = event.target?.closest?.('.ui-pseudocode');
@@ -4571,10 +4695,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const applyGoalLineHighlight = (lineEl, lineIndex) => {
     lineEl.classList.add('hex-goal-highlight');
     lineEl.setAttribute('data-line-index', String(lineIndex));
-    if (lineEl.style) {
-      lineEl.style.borderLeftColor = 'var(--accent, #f59e0b)';
-      lineEl.style.background = 'rgba(245, 158, 11, 0.14)';
-    }
+    // The colours are in components.css: an inline background also covered the
+    // background of the selected line and left white text on pale orange.
   };
 
   const buildGoalBanner = (summary, highlightLines, jumpToFirst, preludeLength = 0) => {
@@ -4934,6 +5056,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       notesToggle,
       findBtn,
       functionXrefsButton(),
+      uiButton(text('参照文字列', 'Referenced strings'), { cls: 'ui-secondary-action', onClick: showFunctionStrings }),
       hlBadge,
     );
     fallbackToolbarToggle = uiButton('', {
@@ -5441,7 +5564,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
         const savedProto = savedPrototypeNotice(app, addr);
-        const cut = cutCodeNote(res.value?.warnings);
+        const cut = cutCodeNote(res.value?.warnings, app, currentArch, addr, next => {
+          if (!localSignal.aborted) router.navigate('/code/' + next.toString() + '?mode=asm');
+        });
         code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
         content.classList.add('ui-code-split');
         content.dataset.asm = 'closed';
@@ -6099,7 +6224,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (target == null) continue;
           list.append(listRow({
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
-            subtitle: addressText(target),
+            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
@@ -6128,7 +6253,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (target == null) continue;
           list.append(listRow({
             title: functionName(app, target),
-            subtitle: addressText(target),
+            subtitle: callSubtitle(app, target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
           }));
@@ -6445,7 +6570,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     io.body.append(custom, help, ioRun, ioHost);
     root.append(io.root, c.root);
 
-    const capability = card(text('実機のデバッガ', 'Live Debugger'), { subtitle: text('外部の Hex bridge に接続したときだけ使えます。', 'Needs an external Hex bridge.') });
+    // #10273: showDebugger opens the local emulator, with no bridge.
+    const capability = card(text('ブラウザ内デバッガ', 'Browser debugger'), {
+      subtitle: text('ARM64 エミュレータで関数をステップ実行します。', 'Step through the function in the browser’s ARM64 emulator.'),
+    });
     capability.body.append(uiButton(text('デバッガを開く', 'Open advanced debugger'), { cls: 'ui-secondary-action', onClick: () => showDebugger(app, addr) }));
     root.append(capability.root);
     content.replaceChildren(root);
@@ -6682,7 +6810,8 @@ function downloadBlob(blob,name) {
 }
 async function exportProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
-  try { const blob=await app.exportProjectFile(); downloadBlob(blob,(app.store.get('fileInfo')?.name||'analysis')+'.hexproj'); toast(text('プロジェクトを書き出しました。','Project exported.')); }
+  const name=(app.store.get('fileInfo')?.name||'analysis')+'.hexproj';
+  try { const blob=await app.exportProjectFile(); downloadBlob(blob,name); toast(text('プロジェクトを書き出しました。','Project exported.')); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportReportFromProduct(app, format) {
@@ -7154,7 +7283,7 @@ const styleDeclined = warnings => Array.isArray(warnings) && warnings.some(w => 
  * toolbar that holds decompileNotice(). The C of YWP 0x100E91048 covers 11,851
  * of 80,488 instructions there and looked like the whole function.
  */
-function cutCodeNote(warnings) {
+function cutCodeNote(warnings, app, arch, addr, open) {
   const cut = (Array.isArray(warnings) ? warnings : []).map((w) => /^truncated-input:(\d+)\/(\d+)$/.exec(String(w))).find(Boolean);
   if (!cut) return null;
   const [shown, all] = [cut[1], cut[2]].map((n) => Number(n).toLocaleString('en-US'));
@@ -7162,6 +7291,20 @@ function cutCodeNote(warnings) {
     `先頭の ${shown} 命令だけの疑似Cです（全 ${all} 命令）。続きはアセンブリで確認してください。`,
     `Pseudo-C of the first ${shown} of ${all} instructions. Read the rest in Assembly.`));
   note.setAttribute('role', 'note');
+  // #10273: the function assembly tab is also a bounded model. Open
+  // the file listing at the first omitted word, only for fixed-width code
+  // with a valid count and four mapped bytes in the same executable region.
+  const count = Number(cut[1]), total = Number(cut[2]);
+  if ((arch === 'arm64' || arch === 'aarch64') && Number.isSafeInteger(total)
+      && Number.isSafeInteger(count) && count > 0 && count < total) {
+    const start = BigInt(addr);
+    const next = start + BigInt(count) * 4n;
+    const region = fileBackedRegionForAddress(app.store.get('regions') || [], start);
+    if (start % 4n === 0n && region?.exec && regionHasFileBackedBytesAt(region, next + 3n)) {
+      note.classList.remove('is-line');
+      note.append(button(text('続きの命令を開く', 'Open remaining instructions'), 'chip', () => open(next)));
+    }
+  }
   return note;
 }
 
@@ -8118,6 +8261,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const glyph = uiIcon('investigate', { size: 20 });
   if (glyph) form.append(glyph);
   form.append(input, hint, keys, go, results);
+  // REG-SEARCH-ICON (tests/ui/search-icon.test.mjs): on a phone the field is a
+  // 40px button that hides its overflow. Focusing the text scrolled it by 32px,
+  // and the magnifier stayed out of sight until a reload.
+  const showGlyph = () => { if (!form.contains(document.activeElement) && form.scrollLeft) form.scrollLeft = 0; };
+  form.addEventListener('scroll', showGlyph, { passive: true });
+  form.addEventListener('focusout', () => setTimeout(showGlyph, 0));
 
   let dropdownItems = [];
   let dropdownQuery = '';

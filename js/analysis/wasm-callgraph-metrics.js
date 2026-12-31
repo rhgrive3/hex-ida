@@ -10,7 +10,9 @@ import { tryEnsureWasmMemoryCapacity, WASM_MAX_MEMORY_BYTES } from '../core/wasm
 
 const SCRATCH_BUDGET_BYTES = 1_500_000; // stay inside 1.5 MiB (1,572,864 B) static WASM scratch arena; route larger graphs to memory.grow
 const DEFAULT_MAX_DYNAMIC_WASM_BYTES = WASM_MAX_MEMORY_BYTES;
-const HARD_MAX_DYNAMIC_WASM_BYTES = 128 * 1024 * 1024;
+// REG-WASM-OWNER (tests/wasm-memory-ceiling.test.mjs): reject a
+// 128 MiB override before attempting growth past the 80 MiB linker cap.
+const HARD_MAX_DYNAMIC_WASM_BYTES = WASM_MAX_MEMORY_BYTES;
 const WASM_PAGE_BYTES = 65536;
 const WASM32_MAX_ADDR = 0xFFFF0000;
 const EXT_BASE_BY_MEMORY = new WeakMap();

@@ -2,6 +2,7 @@ import { getCanonicalCounts } from './canonical-counts.js';
 import { discoveryIncompleteReason } from '../symbols.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
+import { isGlobalDataSection } from '../linkage.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
@@ -180,6 +181,23 @@ async function hasOutOfOrderLabel(addrs, from, signal) {
 // REG-EXPLORER-SIZE (tests/ui/explorer-query-regressions.mjs): bainary-test
 // has starts but no recorded ends. The gap is a UI hint only. Never supply
 // it to function ownership, or infer it from the filtered or sorted page.
+// #10273 (explorer-query-regressions): a data section can share an
+// executable segment. Its symbols stay searchable but cannot win a size rank.
+function dataSectionAt(app) {
+  const ranges = [];
+  for (const r of app?.store?.get?.('regions') || []) {
+    if (!isMappedRegion(r)) continue;
+    const section = r.section ?? r.name;
+    if (!isGlobalDataSection(section) && !/(?:^|,)__(?:cstring|got|objc_(?:classrefs|selrefs|superrefs))$/.test(section)
+        && !(r.exec === false && r.section)) continue;
+    const start = toBigAddr(r.vmAddr), size = toBigAddr(r.declaredSize ?? r.size);
+    if (start != null && size > 0n) ranges.push({ start, end:start + size });
+  }
+  if (!ranges.length) return null;
+  ranges.sort((a,b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+  return regionEndLookup(ranges);
+}
+
 function sizeRegions(app) {
   const raw = app?.store?.get?.('regions');
   const stored = Array.isArray(raw) && raw.length > 0;
@@ -542,6 +560,7 @@ export async function queryFunctionsFast(
   const normExclude = normalizeAddrSet(excludeSet);
   // REG-FILTER-LIBRARY-MATCHES (ux-search-xref-explorer-reliability):
   // a library match still contributes to the hidden count, never to a page.
+  const dataEnd = sort === 'size' || sort === 'size-asc' || sort === 'priority' ? dataSectionAt(app) : null;
   const excluded = normExclude || excludeMatch
     ? addr => normExclude?.has(addr) || excludeMatch?.(addr)
     : null;
@@ -570,6 +589,7 @@ export async function queryFunctionsFast(
       const hexLower = addr.toString(16);
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
+      if (dataEnd?.(addr) != null) continue;
       if (excluded?.(addr)) { excludedCount++; continue; }
       matched.push({ ...row, addr, name, nameLower, hexLower, sortSizeNum: sortSizeOf(row), rank });
     }
@@ -602,7 +622,7 @@ export async function queryFunctionsFast(
     ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
   let matched;
   let excludedCount = 0;
-  if (!q && !normFilter && !excluded) {
+  if (!q && !normFilter && !excluded && !dataEnd) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
     matched = [];
@@ -623,6 +643,7 @@ export async function queryFunctionsFast(
         }
         if (rank < 0) continue;
       }
+      if (dataEnd?.(entry.addr) != null) continue;
       if (excluded?.(entry.addr)) { excludedCount++; continue; }
       matched.push(q ? { ...entry, rank, byInferred } : entry);
     }

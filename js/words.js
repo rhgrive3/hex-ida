@@ -116,18 +116,20 @@
            masked(w, 0xfffffbe0) === 0xd65f0be0;
   }
 
+  // REG-PAC-PROVENANCE (scan-parallel-equivalence.test.mjs): PACIA1716
+  // replaces X17 despite an encoded Rd of 31. Match the native destination
+  // decoder including implicit LR, writes to XZR and 32 for no PAC write.
+  function pauthDestination(w) {
+    if (masked(w, 0xffffff3f) === 0xd503211f) return 17;
+    if (masked(w, 0xffffff1f) === 0xd503231f || w === 0xd50320ff) return 30;
+    if (masked(w, 0xffffe000) === 0xdac10000 || masked(w, 0xffffe3e0) === 0xdac123e0 ||
+        masked(w, 0xfffffbe0) === 0xdac143e0 || masked(w, 0xfffffbff) === 0xdac1a3fe ||
+        masked(w, 0xffe0fc00) === 0x9ac03000) return w & 31;
+    return 32;
+  }
+
   function isPacWord(w) {
-    // 1-source PAC/AUT/XPAC/PACIASPPC/PACIBSPPC
-    if (masked(w, 0xffffe000) === 0xdac10000) return true;
-    if (masked(w, 0xffffe3e0) === 0xdac123e0) return true;
-    if (masked(w, 0xfffffbe0) === 0xdac143e0) return true;
-    if (masked(w, 0xfffffbff) === 0xdac1a3fe) return true;
-    // 2-source PACGA
-    if (masked(w, 0xffe0fc00) === 0x9ac03000) return true;
-    // HINT-space PAC/AUT/XPACLRI/PACM
-    if (masked(w, 0xffffff1f) === 0xd503231f) return true;
-    if (masked(w, 0xffffff3f) === 0xd503211f) return true;
-    if (w === 0xd50320ff || w === 0xd50324ff) return true;
+    if (pauthDestination(w) < 32 || w === 0xd50324ff) return true;
     // Authenticated branches & returns
     if (masked(w, 0xfffffbff) === 0xd65f0bff) return true;
     if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
@@ -635,26 +637,6 @@ acquire, release,
     if (sf !== ((w >>> 22) & 1)) return false;
     return sf !== 0 || ((w >>> 10) & 0x3f) < 32;
   }
-  function isPacWord(w) {
-    if (masked(w, 0xffffe000) === 0xdac10000) return true;
-    if (masked(w, 0xffffe3e0) === 0xdac123e0) return true;
-    if (masked(w, 0xfffffbe0) === 0xdac143e0) return true;
-    if (masked(w, 0xfffffbff) === 0xdac1a3fe) return true;
-    if (masked(w, 0xffe0fc00) === 0x9ac03000) return true;
-    if (masked(w, 0xffffff1f) === 0xd503231f) return true;
-    if (masked(w, 0xffffff3f) === 0xd503211f) return true;
-    if (w === 0xd50320ff || w === 0xd50324ff) return true;
-    if (masked(w, 0xfffffbe0) === 0xd65f0be0) return true;
-    if (masked(w, 0xffc0001f) === 0x5500001f) return true;
-    if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
-    if (masked(w, 0xfffff81f) === 0xd61f081f) return true;
-    if (masked(w, 0xfffff81f) === 0xd63f081f) return true;
-    if (masked(w, 0xfffff800) === 0xd71f0800) return true;
-    if (masked(w, 0xfffff800) === 0xd73f0800) return true;
-    if (masked(w, 0xff200400) === 0xf8200400) return true;
-    return false;
-  }
-
   /** cmp / cmn / tst — 「比較して、そのあと分岐する」形。 */
   function isCompare(w) {
     if (isAddSubImm(w) && ((w >>> 29) & 1) === 1 && rd(w) === 31) return true;      // cmp/cmn imm
@@ -720,13 +702,10 @@ acquire, release,
     return false;
   }
 
+  // REG-PAC-SCAN (tiny-func-classifier.test.mjs): PACIASP and
+  // XPACLRI are SYS even though encoded as HINT. BTI remains padding.
   function isNop(w) {
-    if (w === 0xd503201f) return true;                       // nop
-    if (masked(w, 0xffffff3f) === 0xd503241f) return true;   // bti
-    if (masked(w, 0xfffff01f) === 0xd503201f) return true;   // hint 全般
-    if (w === 0xd503233f || w === 0xd503237f) return true;   // paciasp / pacibsp
-    if (w === 0xd50323bf || w === 0xd50323ff) return true;   // autiasp / autibsp
-    return false;
+    return masked(w, 0xfffff01f) === 0xd503201f && !isPacWord(w);
   }
 
   /** brk / udf — 「ここには来ないはず」の印（udf #0 = 0x00000000 を含む）。 */
@@ -798,7 +777,7 @@ acquire, release,
         if (isBitfield(w)) return KIND.SHIFT;
         return KIND.OTHER;
       case 10:
-        if (isNop(w)) return KIND.NOP;
+        if (masked(w, 0xfffff01f) === 0xd503201f) return isPacWord(w) ? KIND.SYS : KIND.NOP;
         if (masked(w, 0xffe0001f) === 0xd4200000) return KIND.TRAP;
         if (isRet(w)) return KIND.RET;
         if (isCallImm(w)) return KIND.CALL;
@@ -1171,7 +1150,7 @@ acquire, release,
     memoryAccess, compareImmediate, isPrefetchImmediate, isPrefetchUnscaled, isPrefetchRegister, isPrefetchLiteral,
     isCallImm, isBranchImm, isCondBranch, isIndirectCall, isRet, isBr,
     isCompare, isMultiply, isDivide, isShiftOp, isFpMulDiv, isFpAddSub, isFpCondSelect, isSimd, isMoveWide,
-    isNop, writesFpDestination,
+    isNop, writesFpDestination, pauthDestination,
     isStpToSp, isSubSp, looksLikePrologue, looksLikeEnd,
     classifyWord, decodeWord, classifyWordsBatch, decodeWordsBatch,
     setWasmBridge, initWasmBridge, isExplicitWasmMode,

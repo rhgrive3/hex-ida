@@ -1,8 +1,8 @@
 import { capturePanelBinary } from './binary-snapshot.js';
 import { prettyName } from '../../rtti.js';
-import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
+import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, serverDecisionNote, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
-import { addrHex, clipAround } from '../../format.js';
+import { addrHex, clipAround, evidenceExcerpt } from '../../format.js';
 import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
@@ -14,7 +14,7 @@ import { proofText, reasonText as candidateReason, valueForm } from '../../narra
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
-import { answerInstruction, findingCodeSite } from '../finding-site.js';
+import { answerInstruction, candidateInstruction, findingCodeSite } from '../finding-site.js';
 import { claimConclusion, claimEvidence, siteRole } from '../result-evidence.js';
 import { codePlate, evidenceView, saveButton, toolButton } from '../result-view.js';
 import { patchStart } from '../value-producer.js';
@@ -87,7 +87,7 @@ export function formatCandidateReason(reason) {
   if (typeof reason === 'string') return reasonLabel(reason);
   const code = String(reason.code || '');
   const d = (reason.detail && typeof reason.detail === 'object') ? reason.detail : {};
-  const strText = clipDetail(d.text ?? d.string ?? reason.text ?? reason.string ?? '', 36, d.term);
+  const strText = evidenceExcerpt(d.text ?? d.string ?? reason.text ?? reason.string ?? '', 36, d.term);
   const symName = clipDetail(prettyName(d.name ?? reason.name ?? ''), 36, d.term);
   const fieldName = clipDetail(d.field ?? reason.field ?? '');
   const callerName = clipDetail(prettyName(d.fromName ?? d.caller ?? reason.caller ?? (code === 'caller-name' && symName ? symName : null) ?? safeAddrHex(d.from)));
@@ -736,6 +736,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     candidates = [listed, ...candidates.filter(candidate => candidate !== listed)];
   }
   let leadEntry = null;
+  const ranks = new Map();
   const entries = candidates.map(candidate => {
     // REG-ANSWER-LABEL (tests/ui/investigation-candidate-presentation.test.mjs):
     // a name-only lead may now be the direct answer. Use its resolved
@@ -745,6 +746,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const group = matches ? 'main' : candidateGroup(candidate, explicitLabel);
     const rank = groups.main.length + 1;
     const leads = isLead(candidate);
+    if (group === 'main' && address != null && !ranks.has(address.toString())) ranks.set(address.toString(), rank);
     const tag = matches ? verdictLabel(answer.verdict)
       : candidate.structuralOnly ? pick('構造候補', 'Structural lead')
       : group !== 'main' ? pick('未確認', 'Unverified') : '';
@@ -769,7 +771,8 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const row = shared => candidateRow({
       rank:(tag && !matches) || shared ? '' : `#${rank}`, tag:shared ? '' : tag, name, why:shared ? '' : why, meta,
       tie:shared || candidate.structuralOnly ? null : tieOf(candidate),
-      onTap:() => open(candidate.addr, candidate, 'pseudocode'),
+      onTap:() => open(candidate.addr, candidate, 'pseudocode', (leads ? lead.at : null)
+        ?? candidateInstruction(candidate, { ownerStart:at => editedFunction(app.symbols, at)?.start ?? null })),
     });
     const entry = {
       why,
@@ -884,7 +887,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   }
   if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
-    return;
+    return ranks;
   }
   const field = el('div', 'field');
   const input = el('input');
@@ -906,6 +909,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   });
   field.append(input);
   host.append(field, results);
+  return ranks;
 }
 
 // #9993: a continuation belongs to this sheet and binary, even after an await.
@@ -980,6 +984,8 @@ export function showCandidates(app, goal, previousCount = null) {
   const { initialGen, isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   const sheet = new Sheet(goalLabel(goal), { onClose:() => controller.abort('candidate-sheet-closed') });
+  const caution = serverDecisionNote(goal);
+  if (caution) sheet.body.append(el('p', 'hint cand-caution', caution));
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
   const host = el('div'); sheet.body.append(host);
   const actions = scanActions(app, host, sheet, controller.signal, isCurrentBinary, count => {
@@ -1012,7 +1018,8 @@ export function showCandidates(app, goal, previousCount = null) {
       reason.code === 'countdown' || (reason.code === 'state-key' && reason.detail?.writes)) ? supportedCandidates[0] : null;
     const shown = measured && navigableAddress(pin.top?.addr) !== navigableAddress(measured.addr)
       ? { kind:'function', verdict:pin.verdict, top:{ ...measured, kind:'function' } } : pin;
-    recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
+    const recordEvidence = (ranks = null) => recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin, ranks });
+    recordEvidence();
     const findCandidateByAddr = (targetAddr) => {
       const target = navigableAddress(targetAddr);
       return target == null ? null : functionCandidates.find((c) => navigableAddress(c.addr) === target) || null;
@@ -1053,6 +1060,7 @@ export function showCandidates(app, goal, previousCount = null) {
       return { top, directAddress, strongest, answerField, isLocation, jumpAddress };
     };
     const { top, directAddress, strongest, answerField, isLocation, jumpAddress } = resolveAnswer(shown);
+    let leadInstruction = null;
     const hasAnswer = answerField || jumpAddress != null;
     if (hasAnswer) {
       const answer = el('section', 'answer-summary rs-detail');
@@ -1091,6 +1099,7 @@ export function showCandidates(app, goal, previousCount = null) {
         // answer of battlecats. The reasons name the instruction.
         const code = fieldSite ? { address:fieldSite.address, recorded:fieldSite.address !== target }
           : answerInstruction(top, BigInt(jumpAddress), { ownerStart });
+        if (code?.recorded) leadInstruction = code.address;
         const facts = [];
         const writeAddress = navigableAddress(site?.firstStore) ?? null;
         if (writeAddress != null) facts.push([writeAddress, pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)]);
@@ -1196,7 +1205,7 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     const unsettled = shown?.verdict !== VERDICT.CONFIRMED && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED);
-    appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
+    const ranks = appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
       about:[
         // The list ranks functions, so a field is never its first row.
@@ -1205,13 +1214,15 @@ export function showCandidates(app, goal, previousCount = null) {
         ...(unsettled ? [staticEvidence(functionCandidates, hasAnswer ? top : null)] : []),
       ],
       lead:jumpAddress != null ? {
-        address:jumpAddress, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
+        address:jumpAddress, at:leadInstruction, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
         reasons:Array.isArray(top.reasons) ? top.reasons : [],
       } : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
         && shown.kind !== 'field' && top.kind !== 'field'
         ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,
     });
+    // REG-EVIDENCE-RANK (tests/ui/evidence-rank.test.mjs): the evidence tab called row #1 "rank #3".
+    recordEvidence(ranks);
     // How the scan was sampled qualifies the list; it is not the answer to lead with.
     appendLeadSampling(host, result);
   }).catch((error) => {
@@ -1251,7 +1262,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     showOverview(app, options, count);
   }, true);
 
-  investigationServiceFor(app).overview({
+  // REG-RESULTS-AFTER-EDIT (tests/claude-review-agent-b.test.mjs): saving an edit
+  // moves the snapshot while the new analysis runs. The file is the same, so
+  // ask again here, as a question does, instead of "the analysis changed".
+  let reruns = 0;
+  const run = () => investigationServiceFor(app).overview({
     completeScan:true,
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
@@ -1383,8 +1398,13 @@ export function showOverview(app, options = {}, previousCount = null) {
         : pick('該当する結果はありません', 'No matches')));
     }
   }).catch((error) => {
+    if (error?.stale && reruns < 2 && !controller.signal.aborted && sheet.root.isConnected && isCurrentBinary()) {
+      reruns++;
+      return run();
+    }
     progress.done();
     actions.failed(error);
   });
+  void run();
   return sheet;
 }

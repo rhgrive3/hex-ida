@@ -74,7 +74,12 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
   head.append(openBtn, closeBtn);
   const body = h('div', 'ui-asm-body');
   body.append(h('p', 'ui-hint', text('読み込み中…', 'Loading…')));
-  root.append(head, body);
+  // #10273: keep fixed virtual row heights while exposing a selected
+  // annotation in full, including on touch devices without hover.
+  const detail = h('div', 'ui-asm-comment mono');
+  detail.hidden = true;
+  detail.setAttribute('aria-live', 'polite');
+  root.append(head, body, detail);
 
   let list = null;
   let rowHeight = 24;
@@ -141,6 +146,7 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     const comment = commentAt?.(address);
     if (comment) row.lastElementChild.append(h('span', 'asm-cmt', '  ; ' + comment));
     row.title = `0x${hex(address)}  ${mnemonic} ${operands}`.trim();
+    if (comment) row.title += '\n' + comment;
     if (isPatched?.(address)) {
       row.classList.add('patched');
       row.title = text('書き換え済み', 'Patched') + ' · ' + row.title;
@@ -200,6 +206,9 @@ export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, s
     if (!list) return;
     for (const row of list.window.querySelectorAll('.ui-asm-row')) paint(row);
     const index = primary == null ? undefined : indexByAddress.get(primary.toString());
+    const note = index === undefined || primary == null ? '' : commentAt?.(primary) || '';
+    detail.textContent = note;
+    detail.hidden = !note;
     if (wanted && index !== undefined) reveal(index, at);
   }
 

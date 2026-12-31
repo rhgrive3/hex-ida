@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 
 import { analyzeFunction } from '../../js/analyze.js';
 import { CHUNK_ROWS } from '../../js/backend.js';
+import { wasmDecompileArm64Function, arm64DecompileLimit } from '../../js/core/hex-engine-bridge.js';
 import { decompile } from '../../js/decompile.js';
 import { entryIsNotCode } from '../../js/analysis/function-end-proof.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
@@ -84,6 +85,17 @@ test('REG-LARGE-FUNCTION-WORDS: words that are not the model of this address are
   assert.equal(out.wholeFunction, undefined);
   assert.ok(out.warnings.includes('truncated-input'));
   assert.ok(branches(out) <= 1500);
+});
+
+test('#10273: oversized requests stop before symbol lookup or binary reads', () => {
+  const words = new Uint32Array(32769).fill(0xd503201f);
+  words[0] = 0x94010000;
+  let lookups = 0;
+  const result = wasmDecompileArm64Function({ ...options, words, baseAddr:BASE,
+    symbolFor() { ++lookups; return null; }, readBytes() { ++lookups; return null; } });
+  assert.equal(result, null);
+  assert.equal(arm64DecompileLimit(), 'size');
+  assert.equal(lookups, 0);
 });
 
 test('REG-LARGE-FUNCTION-PREFIX: a function above the limit gives the longest accepted prefix and says so', async () => {

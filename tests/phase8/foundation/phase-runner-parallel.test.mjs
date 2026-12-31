@@ -94,6 +94,7 @@ test('REG-PHASE-PROOF-DEADLINE: deadline-bound proof files run once, serially, a
     ['phase9', [
       'browser/hardening-cases.test.mjs', 'browser/review-cases.test.mjs',
       'egraph/c4-05-acceptance.test.mjs', 'egraph/family-width-matrix.test.mjs',
+      'egraph/target-input-binding.test.mjs', 'verify/edge-feasibility.test.mjs',
       'memory/expression-input-hardening.test.mjs', 'taint/performance.test.mjs',
       'taint/proof-async-review.test.mjs', 'taint/proof-binding.test.mjs',
       'taint/proof-consumer.test.mjs', 'taint/proof-context.test.mjs',
@@ -113,6 +114,15 @@ test('REG-PHASE-PROOF-DEADLINE: deadline-bound proof files run once, serially, a
     }), /status 7/);
     const files = calls.flat().filter(arg => arg.endsWith('.test.mjs'));
     assert.deepEqual(files.sort(), discoverPhaseTests(root).sort());
+    // #10278: putting an entire directory in the serial batch would
+    // satisfy the file inventory but lose the parallel work in Phase 9.
+    if (phase === 'phase9') {
+      for (const group of ['egraph', 'verify']) {
+        const prefix = path.join(root, group) + path.sep;
+        assert.ok(calls.some(args => args.includes('--test-concurrency=3') &&
+          args.some(file => file.startsWith(prefix))), group);
+      }
+    }
     for (const proof of proofs) {
       const file = path.join(root, proof);
       assert.ok(calls.some(args => args.includes(file) && args.includes('--test-concurrency=1')), file);

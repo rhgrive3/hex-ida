@@ -421,6 +421,10 @@
 .product-ui-ready .ui-asm-head > .ui-icon-action { min-width: 40px; min-height: 40px; padding: 0; border-color: transparent; background: transparent; color: var(--ui-text-muted); }
 .product-ui-ready .ui-asm-head > .ui-icon-action:hover { background: var(--ui-surface-2); color: var(--ui-text); }
 .ui-asm-body { flex: 1 1 0; min-height: 0; }
+.ui-asm-comment:not([hidden]) {
+  flex: none; max-height: 30%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  padding: 8px 12px; border-top: 1px solid var(--ui-border); user-select: text; -webkit-user-select: text;
+}
 .ui-asm-body > .ui-hint { padding: var(--ui-space-3); color: inherit; }
 .product-ui-ready .ui-asm-body > .ui-virtual-list { height: 100%; min-height: 0; max-height: none; border: 0; border-radius: 0; background: transparent; }
 .product-ui-ready .ui-asm-pane .ui-virtual-row,

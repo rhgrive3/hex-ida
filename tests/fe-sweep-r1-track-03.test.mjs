@@ -835,6 +835,23 @@ test('REG-STRINGS-OPEN: empty first regions go on by themselves, and a failed re
   });
 });
 
+test('REG-STRINGS-EMPTY: a partial scan with no hits cannot rule out a match', async () => {
+  for (const lang of ['en', 'ja']) await withFakeEnv(async ({ doc }) => {
+    doc.documentElement.setAttribute('lang', lang);
+    const { host, view } = openStrings(doc, Array(5).fill(MiB), async ({ maxBytes }) =>
+      ({ complete:true, scannedBytes:maxBytes, results:[] }));
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      const empty = host.querySelector('.ui-empty-state');
+      assert.doesNotMatch(empty.textContent, /Nothing found|見つかりません/);
+      assert.match(empty.textContent, /No matches in the regions checked|確認できた範囲/);
+      button.click();
+      await waitFor(() => /completely scanned|完全走査済み/.test(host.textContent), 'scan did not end');
+      assert.match(host.textContent, /Nothing found|見つかりません/);
+    } finally { view.dispose(); }
+  });
+});
+
 test('REG-STRINGS-DRAIN: a zero-hit search advances inside a single region after its automatic budget', async () => {
   await withFakeEnv(async ({ doc }) => {
     const reads = [];
@@ -1089,4 +1106,85 @@ test('[T3-08] an unreferenced mapped string opens its exact address, including z
     await openDataOrXrefTarget({}, router, safeNonNegativeBigInt('-1'), { region });
     assert.equal(paths.length, 1);
   }
+});
+
+test('REG-CLAIM-PREFIX: a complete report over the display limit needs a known count and no rerun', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    doc.documentElement.setAttribute('lang', 'en');
+    const root = doc.createElement('div'), host = doc.createElement('main');
+    root.id = 'app';
+    host.id = 'ui-route-host';
+    root.append(host);
+    doc.body.append(root);
+    const snapshot = createAnalysisSnapshot({binaryId:'large-report', analysisEpoch:1});
+    const findings = Array.from({length:5001}, (_, i) => ({claimId:'row-' + i, title:'Match ' + i, verdict:'confirmed'}));
+    const app = {store:{get:key => key === 'fileInfo' ? {name:'fixture'} : null},
+      autoReport:{report:{findings}}, analysisQueries:{snapshot:async () => snapshot}};
+    const router = { onRoute() {}, navigate() {} };
+    wrapHardenedRoutes(app, {router});
+    const view = router.onRoute({ route:{id:'results'}, params:{} });
+    try {
+      await waitFor(() => host.querySelector('.ui-result-count'), 'no findings');
+      assert.equal(host.textContent.includes('Showing 5,000 of 5,001'), true);
+      assert.equal(/Total: Unknown|Run again/.test(host.textContent), false);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-CONTINUE-PREFIX: repeated and absent first cursors keep the mounted virtual list and retry', async () => {
+  const {renderCanonicalStrings} = await import('../js/ui/product-hardened.js');
+  await withFakeEnv(async ({doc}) => {
+    let calls = 0;
+    const queries = {snapshot:async () => ({}), async strings() {
+      calls++;
+      const done = calls === 4;
+      return {value:[{text:calls === 1 ? 'verified' : done ? 'finished' : 'replacement'}],
+        completeness:done ? 'complete' : 'partial', page:{offset:0,limit:200,returned:1,total:null,next:null},
+        status:{canContinue:!done, scannedRegions:done ? 2 : 1, totalRegions:2,
+          cursor:calls === 3 ? null : {regionIndex:0,byteOffset:1,acceptedInRegion:1}}};
+    }};
+    const app = {store:{get:key => key === 'fileInfo' ? {} : null}};
+    const view = renderCanonicalStrings(app,{navigate() {}},{query:new URLSearchParams()}, {}, queries);
+    doc.body.append(view.root);
+    try {
+      const button = () => waitFor(() => view.root.querySelector('.ui-status-action'), 'missing retry action');
+      let retry = await button();
+      const list = view.root.querySelector('.ui-virtual-list');
+      for (let i=0; i<2; i++) {
+        retry.click();
+        retry = await button();
+        assert.equal(view.root.querySelector('.ui-virtual-list'),list);
+        assert.match(view.root.textContent,/verified/);
+        assert.doesNotMatch(view.root.textContent,/replacement/);
+      }
+      retry.click();
+      await waitFor(() => view.root.textContent.includes('finished'), 'terminal page did not replace verified list');
+      assert.equal(calls,4);
+      assert.equal(list.isConnected,false);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-EMPTY-RESET: the complete empty view explains why Continue discarded verified rows', async () => {
+  const {renderCanonicalStrings} = await import('../js/ui/product-hardened.js');
+  await withFakeEnv(async ({doc}) => {
+    let calls = 0;
+    const queries = {snapshot:async () => ({}), async strings() {
+      const done = ++calls > 1;
+      return {value:done ? [] : [{text:'verified'}],completeness:done ? 'complete' : 'partial',
+        page:{offset:0,limit:200,returned:done ? 0 : 1,total:done ? 0 : null,next:null},
+        status:{canContinue:!done,epochReset:done,scannedRegions:done ? 2 : 1,totalRegions:2,cursor:{regionIndex:1}}};
+    }};
+    const view = renderCanonicalStrings({store:{get:key => key === 'fileInfo' ? {} : null}},
+      {navigate() {}},{query:new URLSearchParams()}, {}, queries);
+    doc.body.append(view.root);
+    try {
+      const retry = await waitFor(() => view.root.querySelector('.ui-status-action'),'missing Continue');
+      assert.match(view.root.textContent,/verified/);
+      retry.click();
+      await waitFor(() => /Nothing found|見つかりません/.test(view.root.textContent),'missing empty state');
+      assert.doesNotMatch(view.root.textContent,/verified/);
+      assert.match(view.root.textContent,/previous scan cursor was discarded|前回の走査位置を破棄/);
+    } finally { view.dispose(); }
+  });
 });

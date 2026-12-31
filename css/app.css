@@ -1436,6 +1436,9 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .cl.note .cl-text { padding-left: 2px; opacity: .85; }
 
 .hint.warn { color: var(--danger); }
+/* Keep bookmark validation below the input row, including at phone widths. */
+.bookmark-note-warning { overflow-wrap: anywhere; }
+.bookmark-note-warning:empty { padding-block: 0; }
 
 /* 図（CFG / コールグラフ） */
 .graphwrap {

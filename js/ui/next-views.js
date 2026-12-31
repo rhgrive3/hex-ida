@@ -49,7 +49,7 @@ export const FUNCTION_VIEWS = Object.freeze([
     hintJa: '判定の裏付け', hintEn: 'Support for each claim',
   },
   {
-    id: 'assembly', route: '/code/:address', legacy: 'code',
+    id: 'assembly', route: '/code/:address?mode=asm', legacy: 'code',
     ja: 'アセンブリ', en: 'Assembly',
     hintJa: '命令列', hintEn: 'Instruction listing',
   },

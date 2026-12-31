@@ -665,7 +665,7 @@ function hasSupportedBigIntEncoding(raw) {
   return true;
 }
 
-export function serializeHexProject(project, { compact = false } = {}) {
+export function serializeHexProject(project, { compact = false, compactIfNeeded = false } = {}) {
   const normalized = {
     ...validateHexProject(project),
     [BIGINT_ENCODING_FIELD]: BIGINT_ENCODING_VERSION,
@@ -673,10 +673,16 @@ export function serializeHexProject(project, { compact = false } = {}) {
   const replacer = (_key, value) => (
     typeof value === 'bigint' ? { [BIGINT_TAG]: value.toString(16) } : escapeBigIntTag(value)
   );
-  const text = compact
+  let text = compact
     ? JSON.stringify(normalized, replacer)
     : JSON.stringify(normalized, replacer, 2);
-  assertProjectSize(encodedByteLength(text));
+  let bytes = encodedByteLength(text);
+  // REG-EXPORT-BYTES: indentation is optional; the actual exported UTF-8 bytes remain bounded.
+  if (!compact && compactIfNeeded && bytes > MAX_PROJECT_BYTES) {
+    text = JSON.stringify(normalized, replacer);
+    bytes = encodedByteLength(text);
+  }
+  assertProjectSize(bytes);
   return text;
 }
 
@@ -727,7 +733,7 @@ export function parseHexProject(input) {
 }
 
 export function tryParseHexProject(input) { try { return { ok: true, project: parseHexProject(input) }; } catch (error) { return { ok: false, error: error?.message || String(error), code: error?.code || 'HEX_PROJECT_INVALID' }; } }
-export function exportHexProject(project, name = 'analysis.hexproj') { const text = serializeHexProject(project); if (typeof File !== 'undefined') return new File([text], name, { type: HEX_PROJECT_MIME }); if (typeof Blob !== 'undefined') return new Blob([text], { type: HEX_PROJECT_MIME }); return new TextEncoder().encode(text); }
+export function exportHexProject(project, name = 'analysis.hexproj') { const text = serializeHexProject(project, { compactIfNeeded: true }); if (typeof File !== 'undefined') return new File([text], name, { type: HEX_PROJECT_MIME }); if (typeof Blob !== 'undefined') return new Blob([text], { type: HEX_PROJECT_MIME }); return new TextEncoder().encode(text); }
 export async function importHexProject(input) {
   if (typeof Blob !== 'undefined' && input instanceof Blob) {
     assertProjectSize(input.size);

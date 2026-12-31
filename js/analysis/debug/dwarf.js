@@ -386,9 +386,11 @@ function decodedUtf16CodeUnits(bytes, start, end) {
 function decodeSectionString(bytes, offset, byteBudget = null, decodedBudget = null) {
   if (!bytes || offset < 0 || offset >= bytes.length) return null;
   let end = offset;
+  let ascii = true;
   while (end < bytes.length) {
     byteBudget?.charge(1);
     if (bytes[end] === 0) break;
+    if (bytes[end] >= 0x80) ascii = false;
     end += 1;
   }
   if (end === bytes.length) return null;
@@ -396,7 +398,7 @@ function decodeSectionString(bytes, offset, byteBudget = null, decodedBudget = n
   if (decodedBudget) {
     // Count the exact retained UTF-16 footprint with bounded transient chunks,
     // reserve it, and only then allow the one full TextDecoder allocation.
-    const codeUnits = decodedUtf16CodeUnits(bytes, offset, end);
+    const codeUnits = ascii ? end - offset : decodedUtf16CodeUnits(bytes, offset, end);
     decodedBudget.charge(codeUnits * DECODED_STRING_BYTES_PER_CHAR);
   }
   return new TextDecoder('utf8').decode(bytes.subarray(offset, end));
@@ -1221,8 +1223,13 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // publish a DIE from an ambiguous abbreviation table as complete
       // evidence (#5728).
       let dieComplete = !duplicateCode && !invalidChildByte && tagSupported;
+      // #8733 (tests/phase7/debug/issue-8733-dwarf-strp-alias-budget.test.mjs):
+      // A direct string offset is resolved in readForm. Avoid allocating a
+      // second iterator and key/value pairs for each already-resolved DIE.
+      let deferred = false;
       try {
-        for (const spec of declaration.attributes) {
+        for (let i = 0; i < declaration.attributes.length; i++) {
+          const spec = declaration.attributes[i];
           // The declaration parse was bounded once per abbreviation table; this
           // is the bound on applying it. Zero-byte forms create the same
           // retained per-DIE state as a wide form, so they are charged too.
@@ -1236,6 +1243,8 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           }
           // strx forms need the unit's str_offsets base, which may appear in this
           // very DIE, so they are resolved after the whole attribute list is read.
+          deferred ||= STRX_FORM_SET.has(resolvedForm) || ADDRX_FORM_SET.has(resolvedForm)
+            || (spec.attribute === DW_AT.location && resolvedForm === DW_FORM.exprloc);
           attributes.set(spec.attribute, { form: resolvedForm, value: read.value });
         }
       } catch (error) {
@@ -1278,7 +1287,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
         }
       }
       try {
-        for (const [attribute, entry] of attributes) {
+        if (deferred) for (const [attribute, entry] of attributes) {
           // Deferred index resolution is per-DIE work too: charging it keeps a
           // small-byte form from moving the same amplification sideways (#8752).
           if (STRX_FORM_SET.has(entry.form) || ADDRX_FORM_SET.has(entry.form)) attributeBudget.charge(1);

@@ -47,7 +47,7 @@ import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
-import { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { examplePluginSource, isLegacyBundledExample, isPreviousBundledExample, isPrefixBundledExample, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { layoutButton } from './ui/panels/engine-layouts.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
@@ -3413,7 +3413,8 @@ function showScriptHelp() {
   const entry = (code, ja, en) => code.padEnd(34) + pick(ja, en);
   const groups = [
     [pick('調べる', 'Analyze'), [
-      entry('await hex.functions()', '関数の一覧', 'List functions'),
+      entry('await hex.functions(100)', '関数の一覧（最大4096件）。complete で部分結果か確認', 'List up to 4096 functions. Check complete for partial results.'),
+      entry("await hex.functions({limit:30, sort:'size'})", ' サイズ順。estimatedSize は推定値', ' By size. estimatedSize is approximate.'),
       entry('await hex.name(addr)', '名前を引く', 'Look up a name'),
       entry('await hex.disasm(addr, 20)', '逆アセンブル', 'Disassemble instructions'),
       entry('await hex.decompile(addr)', '逆コンパイル', 'Decompile a function'),
@@ -3470,13 +3471,15 @@ export function showPlugins(app) {
     for (const p of app.plugins.plugins) {
       const legacyExample = isLegacyBundledExample(p);
       const previousExample = isPreviousBundledExample(p);
+      const prefixExample = isPrefixBundledExample(p);
       const pluginRow = tapRow(p.name, {
         sub: [p.description, t('plugins.origin', { origin: p.origin }),
-          legacyExample ? t('plugins.legacyExampleNotice') : previousExample && t('plugins.previousExampleNotice')].filter(Boolean).join('\n'),
+          prefixExample ? pick('旧版は先頭256件だけを比較します。メニューから最新版を確認できます。', 'This older sample compares only the first 256 rows. Preview the update from the menu.')
+            : legacyExample ? t('plugins.legacyExampleNotice') : previousExample && t('plugins.previousExampleNotice')].filter(Boolean).join('\n'),
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
-            ...(legacyExample || previousExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
+            ...(legacyExample || previousExample || prefixExample ? [{ label: t('plugins.previewCurrentExample'), action: showExample }] : []),
             { label: t('plugins.run'), action: () => runPlugin(p) },
             { label: t('plugins.view'), action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
             { label: t('plugins.remove'), action: () => { app.plugins.remove(p.id); render(); toast(t('plugins.removed')); } },

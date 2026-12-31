@@ -160,6 +160,10 @@ test('query shapes', () => {
   assert.equal(looksLikeHexBytes('dead'), false);
   assert.equal(asmQueryShape('ret'), 'weak');
   assert.equal(asmQueryShape('bl 0x1234'), 'strong');
+  assert.equal(unifiedCodeSearchKind('bl _objc_msgSend'), 'asm-strong');
+  assert.equal(unifiedCodeSearchKind('b Foo::render'), 'asm-strong');
+  assert.equal(unifiedCodeSearchKind('bl -[Panel setTitle:]'), 'asm-strong');
+  assert.equal(unifiedCodeSearchKind('objc_msgSend'), null, 'keep plain names in All');
   assert.equal(asmQueryShape('ldr w8, [x0, #0x20]'), 'strong');
   assert.equal(asmQueryShape('b.eq 0x10'), 'strong');
   assert.equal(asmQueryShape('BC.EQ 0x10'), 'strong');
@@ -175,7 +179,8 @@ test('query shapes', () => {
 
 test('search sheet: 「すべて」 runs byte and instruction searches; バイト検索 opens on 16進バイト', () => {
   const src = read('js/ui/panels/search.js');
-  assert.match(src, /if \(codeKind === 'hex' \|\| codeKind === 'asm-strong'\) \{ setKind\(codeKind === 'hex' \? 'hex' : 'asm'\); return run\(\); \}/);
+  // Submitting from All must carry the typed query into the selected tab.
+  assert.match(src, /if \(codeKind === 'hex' \|\| codeKind === 'asm-strong'\) \{ setKind\(codeKind === 'hex' \? 'hex' : 'asm', \{carryInput:true\}\); return run\(\); \}/);
   assert.match(src, /export function showSearch\(app, opts = \{\}\)/);
   const pb = read('js/ui/product-base.js');
   assert.match(pb, /showSearchPanel\(app, \{ kind: 'hex' \}\)/);

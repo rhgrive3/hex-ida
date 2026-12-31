@@ -112,3 +112,40 @@ test('route views preserve their state and restore content before the saved scro
   wrapRouteView({}, host).restoreState(null);
   assert.equal(host.scrollTop, 0);
 });
+
+test('REG-ROUTER-FORWARD-RELOAD: back → reload → forward; a new branch and a file change drop the old future', () => {
+  const env = installHistory(null);
+  try {
+    const entries = [];
+    let pos = -1, router;
+    const apply = ({ state, url }) => {
+      env.store.state = state;
+      window.location.href = url;
+      window.location.hash = new URL(url).hash;
+    };
+    const history = globalThis.history;
+    history.replaceState = (state, _, url) => { pos = Math.max(0, pos); apply(entries[pos] = { state, url }); };
+    history.pushState = (state, _, url) => { entries.splice(++pos); apply(entries[pos] = { state, url }); };
+    const move = delta => {
+      if (!entries[pos + delta]) return;
+      pos += delta; apply(entries[pos]); router.onPop();
+    };
+    history.back = () => move(-1); history.forward = () => move(1);
+    const make = () => new ProductRouter(['/code','/results','/explorer','/settings'].map(pattern => ({ pattern })), { defaultPath:'/code' });
+    const reload = () => { router.stop(); router = make(); router.start(); };
+    router = make(); router.start(); router.resetFileHistory('/code');
+    router.navigate('/results'); router.navigate('/explorer');
+    assert.equal(router.back(), true); assert.equal(router.current.fullPath, '/results');
+    reload();
+    assert.equal(router.canForward(), true);
+    assert.equal(router.forward(), true); assert.equal(router.current.fullPath, '/explorer');
+    assert.equal(router.canForward(), false);
+    router.back(); router.back();
+    router.navigate('/settings');
+    reload(); assert.equal(router.canForward(), false);
+    router.back(); reload();
+    assert.equal(router.forward(), true); assert.equal(router.current.fullPath, '/settings');
+    router.back(); router.resetFileHistory('/code'); reload();
+    assert.equal(router.canForward(), false);
+  } finally { env.restore(); }
+});
