@@ -457,36 +457,34 @@ async function sparseNamePage(symbols, q, signal) {
   const { funcs, addrs, names } = symbols;
   if (!(funcs instanceof BigUint64Array) || !(addrs instanceof BigUint64Array) ||
       !Array.isArray(names) || names.length !== addrs.length || symbols.renames?.size) return null;
-  const labels = [];
-  for (let i = 0; i < names.length; i++) {
+  // Only demangle actual function labels. The 1,604 mangled data labels
+  // of bainary-test are expensive and cannot appear in this list. Merge
+  // ordered starts with their first label before doing any text work.
+  const entries = [];
+  let j = 0;
+  for (let i = 0; i < funcs.length; i++) {
     if (i && i % YIELD_EVERY === 0) await yieldFunctionTurn(signal);
-    const name = names[i];
+    const addr = funcs[i];
+    if (i && addr < funcs[i - 1]) return null;
+    while (j < addrs.length && addrs[j] < addr) {
+      j++;
+      if (j % YIELD_EVERY === 0) await yieldFunctionTurn(signal);
+      if (j < addrs.length && addrs[j] < addrs[j - 1]) return null;
+    }
+    if (j === addrs.length || addr !== addrs[j]) continue;
+    const name = names[j];
     if (!name) continue;
     if (typeof name !== 'string') return null;
     const nameLower = name.toLowerCase();
     const demangledLower = foldedAlias(name);
     if (!nameLower.includes(q) && !demangledLower.includes(q)) continue;
-    if (labels.length === MAX_REUSED_MATCHES) return null;
-    labels.push({ i, name, nameLower, demangledLower });
-  }
-  if (!labels.length) return [];
-  if (await hasOutOfOrderLabel(addrs, 0, signal)) return null;
-  const entries = [];
-  let j = 0, previous = null;
-  for (let i = 0; i < funcs.length; i++) {
-    if (i && i % YIELD_EVERY === 0) await yieldFunctionTurn(signal);
-    const addr = funcs[i];
-    if (previous != null && addr < previous) return null;
-    previous = addr;
-    while (j < labels.length && addrs[labels[j].i] < addr) j++;
-    if (j >= labels.length) continue;
-    const label = labels[j];
-    if (addr !== addrs[label.i] || (label.i && addrs[label.i - 1] === addr)) continue;
     if (entries.length === MAX_REUSED_MATCHES) return null;
-    entries.push({ addr, name:label.name, nameLower:label.nameLower, demangledLower:label.demangledLower,
+    entries.push({ addr, name, nameLower, demangledLower,
       syntheticName:false, hexLower:null, sourceIndex:i, position:entries.length,
       size:undefined, estimatedSize:null, sortSizeNum:-1 });
   }
+  // An out-of-order label at the end may belong to an earlier function.
+  if (j + 1 < addrs.length && await hasOutOfOrderLabel(addrs, j, signal)) return null;
   return entries;
 }
 
@@ -865,8 +863,8 @@ export async function queryFunctionsFast(
           const dmRank = matchRank(entry.demangledLower, entry.hexLower ?? '', q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
         }
-        if (rank < 0 && inferred?.[i]) {
-          const inferredRank = matchRank(inferred[i], '', q, null);
+        if (rank < 0 && inferred?.[entry.position]) {
+          const inferredRank = matchRank(inferred[entry.position], '', q, null);
           // After every match on a real name: 0-3 become 4-7.
           if (inferredRank >= 0) { rank = inferredRank + 4; byInferred = true; }
         }

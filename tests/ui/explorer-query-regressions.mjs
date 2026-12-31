@@ -496,6 +496,16 @@ for (const inherited of [false, true]) {
     assert.deepEqual(await matches('Poster'), [9n, 32768n], 'recheck old hits and merge edited rows');
     assert.deepEqual(await matches('removed'), [3n], 'a formerly absent word can be found');
     assert.equal(launches, 1, 'two renames reuse one completed build');
+    // REG-INFERRED-CANDIDATE-POSITION: the worker narrowed 32,768 rows
+    // to three. The inferred name still belongs to the original slot.
+    const cards = new Map([[19000n, { nameEn:'getCoinField', confidence:'high' }]]);
+    view.v6Workbench = {getSemanticNames:() => cards, getSemanticName:addr => cards.get(addr)};
+    assert.deepEqual(await matches('coinfield'), [19000n]);
+    cards.set(19000n, { nameEn:'getPoster', confidence:'high' });
+    const updated = new Map(cards);
+    view.v6Workbench = {getSemanticNames:() => updated, getSemanticName:addr => updated.get(addr)};
+    assert.deepEqual(await matches('coinfield'), [], 'old suggestions do not survive a new analysis');
+    assert.deepEqual(await matches('poster'), [9n, 32768n, 19000n], 'real hits rank before suggestions');
   } finally {
     String.prototype.includes = includes;
     if (previous === undefined) delete globalThis.Worker;

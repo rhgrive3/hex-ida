@@ -478,3 +478,23 @@ test('REG-DELTA-EXPLORER: a single rename must not refold thousands of unrelated
   const expected = await queryFunctionsFast({ symbols:{ ...symbols } }, 'newTitle');
   assert.deepEqual((await search('newTitle')).items, expected.items);
 });
+
+test('REG-SPARSE-NAME-PAGE: spare the 1,604 non-function names, compare full-width slots and keep duplicate starts', async () => {
+  const start = 0x200000ffffffffn;
+  const funcs = BigUint64Array.from({ length:32768 }, (_,i) => start + BigInt(Math.max(0,i-1)));
+  const names = ['hidden', 'sample', 'a sample', '_ZN4Base3fooEi'];
+  let touched = 0;
+  Object.defineProperty(names, 0, { get() { touched++; return '_ZN4Data3fooEi'; } });
+  const app = { symbols:{funcs, names, addrs:BigUint64Array.of(1n,start,start+1n,start+2n)} };
+  const page = await queryFunctionsFast(app, 'sample');
+  assert.deepEqual(page.items.map(r => [r.addr,r.estimatedSize]), [[start,1n],[start,1n],[start+1n,1n]]);
+  assert.equal(touched, 0, 'an unrelated non-function label must not be folded');
+  const other = { symbols:{...app.symbols} };
+  assert.deepEqual((await queryFunctionsFast(other, 'base::foo')).items.map(r=>r.addr), [start+2n]);
+  const unordered = { symbols:{ funcs, names:['above','late label'], addrs:BigUint64Array.of(start+99999n,start) } };
+  assert.deepEqual((await queryFunctionsFast(unordered,'late')).items.map(r=>r.addr), [start,start]);
+  const controller = new AbortController();
+  const pending = queryFunctionsFast({ symbols:{...app.symbols} }, 'absent', { signal:controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name:'AbortError' });
+});
