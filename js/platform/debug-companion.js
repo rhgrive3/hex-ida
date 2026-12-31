@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Separate debug files: `.debug` (build id or debuglink CRC), dSYM (UUID) and
  * split DWARF `.dwo`/`.dwp` (dwo id). A file whose identity does not match the

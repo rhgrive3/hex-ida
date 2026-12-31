@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Function names and addresses from the runtime table every Go program keeps.
  *
