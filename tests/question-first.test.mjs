@@ -95,3 +95,65 @@ test('REG-QUESTION-FIRST: the service holds the gate for a question, not for bac
     assert.equal(idle, true);
   }
 });
+
+test('REG-INDEX-PAINT: the overview waits for a visible search result without blocking other apps', async () => {
+  const { prioritizeIndexPaint } = await import('../js/ui/explorer-index.js');
+  const app = {}, service = new InvestigationService(app);
+  const doc = new EventTarget();
+  const frames = new Map();
+  let serial = 0;
+  doc.defaultView = {
+    requestAnimationFrame(callback) { frames.set(++serial, callback); return serial; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  const paint = () => {
+    const batch = [...frames.values()];
+    frames.clear();
+    for (const callback of batch) callback();
+  };
+  const signal = new AbortController().signal;
+  prioritizeIndexPaint(app, signal, doc);
+  let idle = false;
+  const waiting = service.questionsIdle().then(() => { idle = true; });
+  await new InvestigationService({}).questionsIdle();
+  await turns(2);
+  assert.equal(idle, false);
+  paint();
+  await turns(2);
+  assert.equal(idle, false, 'no expensive step inside the first paint');
+  paint();
+  await waiting;
+  assert.equal(frames.size, 0);
+
+  const controller = new AbortController();
+  prioritizeIndexPaint(app, controller.signal, doc);
+  prioritizeIndexPaint(app, signal, doc);
+  controller.abort();
+  assert.equal(frames.size, 1);
+  const stopped = new AbortController();
+  const cancelled = service.questionsIdle(stopped.signal);
+  stopped.abort();
+  await cancelled;
+  assert.equal(frames.size, 1);
+  doc.hidden = true;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  await service.questionsIdle();
+  prioritizeIndexPaint(app, signal, doc);
+  assert.equal(frames.size, 0);
+  doc.hidden = false;
+  prioritizeIndexPaint(app, controller.signal, doc);
+  assert.equal(frames.size, 0);
+});
+
+test('REG-INDEX-PAINT: a suspended animation frame cannot strand background analysis', async t => {
+  const { prioritizeIndexPaint } = await import('../js/ui/explorer-index.js');
+  const app = {}, service = new InvestigationService(app);
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const doc = new EventTarget();
+  let cancelled = null;
+  doc.defaultView = { requestAnimationFrame:() => 42, cancelAnimationFrame:id => { cancelled = id; } };
+  prioritizeIndexPaint(app, new AbortController().signal, doc);
+  t.mock.timers.tick(250);
+  await service.questionsIdle();
+  assert.equal(cancelled, 42);
+});

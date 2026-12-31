@@ -4,6 +4,7 @@ import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { isGlobalDataSection } from '../linkage.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { questionGateFor } from '../analysis/producer-wait.js';
 import { nextTurn } from '../core/steps.js';
 import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
@@ -13,6 +14,36 @@ const functionSearchCache = new WeakMap();
 // and pagination. Rebuilding the index also drops its previous matches.
 const MAX_REUSED_MATCHES = 4096;
 const YIELD_EVERY = 4096;
+
+// REG-INDEX-PAINT (tests/question-first.test.mjs): setPosterImage and
+// .cxx_destruct could sit in the DOM behind another long overview step.
+// Reserve one paint only after publishing the rows. Never pause a producer
+// while the query is waiting for data from it.
+export function prioritizeIndexPaint(app, signal, doc) {
+  const view = doc?.defaultView;
+  if (!view?.requestAnimationFrame || !view.cancelAnimationFrame || signal.aborted || doc.hidden) return;
+  void questionGateFor(app).run(() => new Promise(resolve => {
+    let frame;
+    const release = () => {
+      if (frame == null) return;
+      view.cancelAnimationFrame(frame);
+      frame = null;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', release);
+      doc.removeEventListener('visibilitychange', release);
+      resolve();
+    };
+    // clock-ok: release scheduling priority if the browser suspends frames.
+    const timer = setTimeout(release, 250);
+    signal.addEventListener('abort', release, { once:true });
+    doc.addEventListener('visibilitychange', release);
+    frame = view.requestAnimationFrame(() => {
+      // A frame callback runs before paint. Resume on the following turn
+      // so the overview cannot consume the rendering opportunity itself.
+      frame = view.requestAnimationFrame(() => { void nextTurn().then(release); });
+    });
+  }));
+}
 
 function abortError() {
   const error = new Error('Explorer query aborted');

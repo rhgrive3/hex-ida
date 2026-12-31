@@ -3439,6 +3439,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
             : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null));
+        if (q) explorerIndex.prioritizeIndexPaint(app, signal, content.ownerDocument);
         if (words && library?.total) {
           if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
           else if (hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));

@@ -24,7 +24,7 @@ import { searchInvestigationStrings } from './investigation-string-search.js';
 import { packetRows, sharedEvidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
-import { QuestionGate } from './producer-wait.js';
+import { questionGateFor } from './producer-wait.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { takeRegionFieldRows } from '../backend.js';
 
@@ -638,10 +638,11 @@ function typedRankedCandidates(ranked, context) {
 }
 
 export class InvestigationService {
-  #questions = new QuestionGate();
+  #questions;
 
   constructor(app) {
     this.app = app;
+    this.#questions = questionGateFor(app);
     this.shared = new Map();
     this.pinCache = new Map();
     // #5284: request-identity side cache for pinCache. One identity entry per

@@ -279,3 +279,16 @@ export class QuestionGate {
     }
   }
 }
+
+// REG-INDEX-PAINT (tests/question-first.test.mjs): share the existing
+// overview gate with the visible index without loading the analysis service
+// from the UI. Other open applications must remain independent.
+const questionGates = new WeakMap();
+export function questionGateFor(app) {
+  let gate = questionGates.get(app);
+  if (!gate) {
+    gate = new QuestionGate();
+    questionGates.set(app, gate);
+  }
+  return gate;
+}
