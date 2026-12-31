@@ -64,6 +64,7 @@ PROBE_CPP = r'''
 #include "decompiler/ir/c_printer.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_ssa_sccp.hpp"
 #include "decompiler/ir/ir_global_display.hpp"
 
 using namespace hex::decompiler::ir;
@@ -214,13 +215,64 @@ static void probe_cast_collapse() {
 // Symbolically execute MaskedWord, including its admission predicate.
 struct Symbol {
   std::string s;
-  Symbol(int n) : s("(_ bv" + std::to_string(n) + " 64)") {}
+  Symbol(uint64_t n) : s("(_ bv" + std::to_string(n) + " 64)") {}
   Symbol(std::string t) : s(t) {}
   Symbol operator~() const { return Symbol("(bvnot " + s + ")"); }
   Symbol operator&(Symbol b) const { return Symbol("(bvand " + s + " " + b.s + ")"); }
   Symbol operator|(Symbol b) const { return Symbol("(bvor " + s + " " + b.s + ")"); }
+  std::string operator!=(Symbol b) const { return "(distinct " + s + " " + b.s + ")"; }
   std::string operator==(Symbol b) const { return "(= " + s + " " + b.s + ")"; }
 };
+
+// REG-SCCP-EDGE. Lift a real diamond. Replay the production worklist with
+// both possible predicate outcomes and distinct operands. An unknown test
+// must join equal values but must preserve a conflicting PHI.
+static void probe_sccp() {
+  static uint8_t scratch[1024 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(scratch, sizeof(scratch));
+  const uint32_t code[] = {0xd2800028, 0xd2800c60, 0xb4000048, 0xd2800540, 0xd65f03c0};
+  SsaFunction f{};
+  if (build_arm64_ssa(arena, code, 5, 0x1000, nullptr, &f) != HEX_OK || f.num_blocks != 3) abort();
+  uint32_t* facts = arena.alloc<uint32_t>(f.num_insts);
+  auto& term = f.terms[0];
+  const auto test = term.val;
+  auto& phi = f.insts[f.terms[2].val];
+  const auto saved = phi;
+  if (!facts || phi.op != OP_PHI || phi.phi_cnt != 2) abort();
+  // The optional plan cannot leave a partially rewritten PHI on exhaustion.
+  hex::Arena tiny;
+  uint8_t short_buffer[24];
+  tiny.init_fixed(short_buffer, sizeof(short_buffer));
+  if (sccp::propagate(tiny, f, facts) || tiny.used() || phi.op != OP_PHI) abort();
+  auto& other = f.insts[f.phi_args[phi.phi_off + 1].val];
+  if (other.op != OP_CONST || other.imm != 42 || f.insts[test].op != OP_CONST) abort();
+  auto run = [&](uint64_t x, bool known, bool equal) {
+    phi = saved;
+    term.val = known ? test : kNoVal;
+    f.insts[test].imm = x;
+    other.imm = equal ? 99 : 42;
+    if (!sccp::propagate(arena, f, facts)) {
+      if (phi.op != OP_PHI) abort();
+      return -1;
+    }
+    if (phi.op != OP_CONST || phi.width != 64 || phi.phi_cnt || (phi.imm != 99 && phi.imm != 42)) abort();
+    return phi.imm == 99 ? 1 : 0;
+  };
+  for (unsigned w : {32u, 64u})
+  for (int bit = -1; bit < int(w); ++bit)
+  for (unsigned cond : {0u, 1u}) {
+    term.width = w;
+    term.op = bit < 0 ? TERM_COND_ZERO : TERM_COND_BIT;
+    term.bit_pos = bit < 0 ? 0 : bit;
+    term.cond = cond;
+    const int zero = run(0, true, false);
+    const int nonzero = run(1ULL << term.bit_pos, true, false);
+    if (run(0, false, true) != 1 || run(0, false, false) != -1) abort();
+    auto decision = sccp::takes_branch(term, Symbol("x"));
+    printf("SCCP %u %d %u %d %d | %s\n", w, bit, cond, zero, nonzero, decision.c_str());
+  }
+}
 
 // INSERT_MASKED_WORD
 
@@ -606,6 +658,7 @@ int main() {
   probe_adds();
   probe_ccmp_cset();
   probe_cast_collapse();
+  probe_sccp();
   probe_demanded_bits();
   probe_shift_sext();
   probe_neg_offset();
@@ -667,6 +720,9 @@ def run_production_probe() -> tuple[
     prod_sources = [
         ROOT / "cpp/src/decompiler/ir/c_printer.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_expr_simplify.cpp",
+        ROOT / "cpp/src/decompiler/ir/ir_ssa.cpp",
+        ROOT / "cpp/src/decompiler/ir/arm64_decode.cpp",
+        ROOT / "cpp/src/cfg/loop_engine.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_c_backend.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_frame_display.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_global_display.cpp",
@@ -711,6 +767,7 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    prove_sccp([line for line in run.stdout.splitlines() if line.startswith("SCCP ")])
     prove_demanded_bits([line for line in run.stdout.splitlines() if line.startswith("BITS ")])
     prove_global_fold([line for line in run.stdout.splitlines() if line.startswith("GLOBAL ")])
     prove_zero_tests([line for line in run.stdout.splitlines() if line.startswith("ZERO ")])
@@ -736,6 +793,35 @@ def run_production_probe() -> tuple[
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
     return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_sccp(lines):
+    """REG-SCCP-EDGE. Check production branch and selected arm against ARM64."""
+    expected = {(w, bit, c) for w in (32, 64) for bit in range(-1, w) for c in (0, 1)}
+    checks = []
+    for line in lines:
+        fields, predicate = line.split(" | ")
+        w, bit, cond, zero, nonzero = map(int, fields.split()[1:])
+        expected.remove((w, bit, cond))
+        if (zero, nonzero) != (1 - cond, cond):
+            raise AssertionError(f"Incorrect production PHI arm: {fields}")
+        # Derive the reference independently by extracting the tested field.
+        # The joined arm labels stand for arbitrary X-register contents.
+        hi, lo = (w - 1, 0) if bit < 0 else (bit, bit)
+        equality = "distinct" if cond else "="
+        reference = f"({equality} ((_ extract {hi} {lo}) x) (_ bv0 {hi - lo + 1}))"
+        checks.append((fields, f"""
+(declare-const x (_ BitVec 64))
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(assert (distinct (ite {predicate} a b) (ite {reference} a b)))
+"""))
+    if expected:
+        raise AssertionError("Missing SCCP arm witnesses")
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"{label}: {verdict}")
+    print(f"SCCP: {len(checks) * 4} native joins, {len(checks)} whole-domain UNSAT")
 
 
 def prove_demanded_bits(lines):

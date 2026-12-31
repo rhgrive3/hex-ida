@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_ssa_sccp.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -10890,6 +10891,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
       sn.sp = resolve(sn.sp);
     }
+
+    // Use the DCE work buffer for the conditional constant plan. DCE then
+    // sees the reduced use graph, including unchanged effect and branch roots.
+    if (sccp::propagate(arena, fn, work)) changed = true;
 
     // 3. Side-effect-aware Dead-Code Elimination
     hex::mem_set(live, 0, ni);

@@ -1002,7 +1002,109 @@ static void test_jump_entry_extension() {
   check(ldr_x, 0x8b0b014au, -1);  // unshifted INT64_MIN is outside the function
 }
 
+// REG-SCCP-EDGE. A reachable predecessor can have an infeasible edge to a
+// join. Check the actual lift, optimizer and result IDs, including both arms.
+static void test_conditional_phi_constants() {
+  auto result = [](const uint32_t* code, uint32_t size) {
+    const SsaFunction f = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 code, size);
+    const auto& ret = f.terms[f.num_blocks - 1];
+    assert(ret.op == TERM_RET && ret.val < f.num_insts && !f.insts[ret.val].dead);
+    return f.insts[ret.val];
+  };
+  // mov x8,1; mov x0,99; cbz x8,join; mov x0,42; join: ret
+  // Block 0 executes but its edge directly to the join does not.
+  uint32_t diamond[] = {enc_movz(true, 8, 1), enc_movz(true, 0, 99), enc_cbz(true, 8, 2),
+                        enc_movz(true, 0, 42), enc_ret()};
+  auto v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 42 && v.width == 64 && v.phi_cnt == 0);
+  diamond[2] = enc_cbnz(true, 8, 2);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 99);
+
+  // W and X tests of 1<<32 have opposite outcomes.
+  diamond[0] = enc_movz(true, 8, 1, 2);
+  diamond[2] = enc_cbz(false, 8, 2);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 99);
+  diamond[2] = enc_cbz(true, 8, 2);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 42);
+  diamond[2] = enc_cbz(true, 1, 2);
+  assert(result(diamond, 5).op == OP_PHI);  // unknown condition, conflicting values
+  diamond[3] = enc_movz(true, 0, 99);
+  v = result(diamond, 5);
+  assert(v.op == OP_CONST && v.imm == 99);  // same value, distinct definitions
+  diamond[3] = enc_movz(false, 0, 99);
+  assert(result(diamond, 5).op == OP_PHI);  // no W/X join conversion
+  diamond[3] = enc_ldr_uoff_x(0, 2, 0);
+  assert(result(diamond, 5).op == OP_PHI);  // unknown load
+
+  // A third predecessor contributes another 7, while only the edge carrying
+  // 99 is infeasible. A conflict on the last live arm must invalidate the join.
+  uint32_t multi[] = {enc_movz(true, 0, 7), enc_cbz(true, 1, 5), enc_movz(true, 8, 1),
+                      enc_movz(true, 0, 99), enc_cbz(true, 8, 2), enc_movz(true, 0, 7), enc_ret()};
+  v = result(multi, 7);
+  assert(v.op == OP_CONST && v.imm == 7);
+  multi[5] = enc_movz(true, 0, 8);
+  assert(result(multi, 7).op == OP_PHI);
+
+  // Missing or contradictory proof must leave the conflicting PHI alone.
+  diamond[2] = enc_cbz(true, 8, 2);
+  diamond[3] = enc_movz(true, 0, 42);
+  for (unsigned fault = 0; fault < 6; ++fault) {
+    hex::Arena arena;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction f{};
+    if (build_arm64_ssa(arena, diamond, 5, kBase, nullptr, &f) != HEX_OK) std::abort();
+    auto& branch = f.terms[0];
+    auto& phi = f.insts[f.terms[2].val];
+    assert(phi.op == OP_PHI && phi.phi_cnt == 2);
+    auto* arms = f.phi_args + phi.phi_off;
+    switch (fault) {
+      case 0: branch.width = 16; break;
+      case 1: branch.cond = 2; break;
+      case 2: branch.op = TERM_COND_BIT; branch.bit_pos = 64; break;
+      case 3: branch.succ_true = branch.succ_false; break;
+      case 4: arms[0].pred_blk = arms[1].pred_blk; break;
+      case 5: {
+        const uint32_t tmp = arms[0].val;
+        arms[0].val = arms[1].val;
+        arms[1].val = tmp;
+        break;
+      }
+    }
+    if (optimize_arm64_ssa(arena, f) != HEX_OK) std::abort();
+    assert(phi.op == OP_PHI && !phi.dead);
+  }
+
+  // Two diamonds. Only the executable 0 path of the first PHI can reach the
+  // second branch; its value is consumed through a W add before bit testing.
+  const uint32_t nested[] = {
+      enc_movz(false, 8, 0), enc_cbz(false, 8, 3), enc_movz(false, 9, 7), enc_b(2),
+      enc_movz(false, 9, 0), enc_add_imm(false, false, 10, 9, 1),
+      enc_movz(false, 0, 42), 0x3700004au, // tbnz w10, #0, +2
+      enc_movz(false, 0, 99), enc_ret(),
+  };
+  v = result(nested, 10);
+  assert(v.op == OP_CONST && v.imm == 42 && v.width == 32);
+
+  // Keep the adjacent MOVZ shortcut out of the second run: the first join
+  // must be resolved by executable edges before the arithmetic fold.
+  uint32_t separated[11] = {nested[0], enc_nop()};
+  std::memcpy(separated + 2, nested + 1, 9 * sizeof(uint32_t));
+  v = result(separated, 11);
+  assert(v.op == OP_CONST && v.imm == 42 && v.width == 32);
+
+  // The first loop entry is constant, but its backedge changes the value.
+  const uint32_t loop[] = {enc_movz(true, 0, 2), enc_sub_imm(true, false, 0, 0, 1),
+                           enc_cbnz(true, 0, -1), enc_ret()};
+  assert(result(loop, 4).op == OP_SUB);
+  ++g_checks;
+}
+
 int main() {
+  test_conditional_phi_constants();
   test_jump_entry_extension();
   test_rescued_instruction_ssa();
   test_straightline_alu_and_opt();

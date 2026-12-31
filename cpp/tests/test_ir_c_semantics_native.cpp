@@ -2113,6 +2113,13 @@ int main(void) {
   // W-register zero-ext across ir_expr_simplify, 32-bit scaled load wrap,
   // 64-bit diamond & rotating loop PHI width preservation, and magic-div Case E width guards.
   {
+    // REG-SCCP-EDGE: a live predecessor has an infeasible edge to the join.
+    // In the control, both values must remain selectable at run time.
+    const uint32_t known_edge[] = {0xd2800028, 0xd2800c60, 0xb4000048, 0xd2800540, 0xd65f03c0};
+    const uint32_t both_edges[] = {0xb4000060, 0xd2800540, 0x14000002, 0xd2800c60, 0xd65f03c0};
+    const auto known_c = decompile(known_edge, "known_edge", true, nullptr, nullptr, IrV2OutputIntent::Recompile);
+    const auto both_c = decompile(both_edges, "both_edges", true, nullptr, nullptr, IrV2OutputIntent::Recompile);
+    assert(known_c.find("return 42;") != std::string::npos && known_c.find("99") == std::string::npos);
     // REG-DEMANDED-GP: ORR W8,W0,#0xff00; AND W0,W8,#255; RET
     // Only the low byte is observed. Preserve W conversion and execute both modes.
     const uint32_t mask_w[] = {0x32181c08u, 0x12001d00u, 0xd65f03c0u};
@@ -2136,6 +2143,7 @@ int main(void) {
     {
       std::ofstream f(b2c);
       f << "#include <assert.h>\n#include <stdint.h>\n"
+        << known_c << "\n" << both_c << "\n"
         << low_w << "\n" << low_x << "\n"
         << decompile(aud010_dblnot_words, "aud010_dblnot") << "\n"
         << decompile(aud010_mba_words, "aud010_mba") << "\n"
@@ -2145,6 +2153,7 @@ int main(void) {
         << decompile(aud015_add32_words, "aud015_add32") << "\n"
         << decompile(aud015_cmp32_words, "aud015_cmp32") << "\n"
         << "int main(void) {\n"
+        << "  assert(known_edge() == 42 && both_edges(0) == 99 && both_edges(1ULL << 32) == 42);\n"
         << "  assert(low_w(0x12345678000000ffULL) == 255u && low_x(0x8000ff80ULL) == 128);\n"
         << "  assert((uint64_t)aud010_dblnot(0x1234567800000005ULL, 1ULL) == 6ULL);\n"
         << "  assert((uint64_t)aud010_mba(0x1234567800000005ULL, 0xFFULL, 1ULL) == 6ULL);\n"
