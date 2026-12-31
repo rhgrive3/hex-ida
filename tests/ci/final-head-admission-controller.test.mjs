@@ -1060,7 +1060,7 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
   const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   const edits = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
   const fast = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
-  const [metadata, base] = edits.split('\n  metadata:\n')[1].split('\n  base:\n');
+  const [metadata, base] = edits.split('\n  metadata:\n')[1].split('      # Keep checking the base');
   // REG-PR-FAST-SUITE: #10283's edited event shadowed the successful
   // source suite. Separate triggers prevent even a skipped fast on edits.
   assert.match(text, /^    types: \[opened, synchronize, reopened, ready_for_review\]$/m);
@@ -1069,10 +1069,21 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
   assert.match(fast, /if: github\.event_name == 'workflow_dispatch'\n[^]*?run: node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
   assert.match(edits, /^    types: \[opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited\]$/m);
   assert.doesNotMatch(edits, /^    (?:paths|branches)|name: fast|run-registry|actions: write|cancel-in-progress: true/m);
-  assert.match(base, /^    name: PR base checks$/m);
-  assert.match(base, /if: \$\{\{ contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
-  assert.match(base, /Assert exact target SHA/);
-  assert.match(base, /npm ci/);
+  // REG-PR-EDIT-CHECKOUT: only one runner and one checkout per event.
+  assert.deepEqual(edits.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  metadata:']);
+  assert.match(metadata, /PR_EDIT: \$\{\{ contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
+  const checkouts = metadata.split('      - uses: actions/checkout@').slice(1);
+  assert.equal(checkouts.length, 2);
+  assert.match(checkouts[0], /if: env\.PR_EDIT != 'true'[\s\S]*sparse-checkout:/);
+  assert.match(checkouts[1], /if: env\.PR_EDIT == 'true'[\s\S]*filter: blob:none/);
+  for (const step of checkouts) {
+    assert.match(step, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+    assert.match(step, /fetch-depth: 0/);
+    assert.match(step, /persist-credentials: false/);
+  }
+  assert.equal(edits.split('uses: actions/setup-node@').length, 2);
+  assert.match(base, /npm ci[^]*?!cancelled\(\) && env\.PR_EDIT == 'true' && steps\.setup\.outcome == 'success'/);
+  assert.match(base, /WO-2 quality gates[^]*?!cancelled\(\) && steps\.dependencies\.outcome == 'success'/);
   for (const name of ['Syntax and source', 'Core identity', 'Final-head admission']) {
     const step = fast.split('      - name: ').find(s => s.startsWith(name));
     assert.ok(step, name);
@@ -1080,7 +1091,8 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
     assert.ok(!edits.includes('      - name: ' + name));
   }
   assert.match(metadata, /^    name: PR metadata$/m);
-  assert.doesNotMatch(metadata, /^    (?:if|needs):|^        if:/m);
+  assert.doesNotMatch(metadata, /^    (?:if|needs):/m);
+  assert.doesNotMatch(metadata.split('      - name: Assert exact target SHA')[1], /^        if:/m);
   assert.match(metadata, /Assert exact target SHA/);
   assert.doesNotMatch(metadata, /npm ci|GH_TOKEN/);
   for (const file of ['docs/ledger/phases.json', 'tools/validation/phase-path-rules.json',
@@ -1093,6 +1105,7 @@ test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', 
   // REG-PR-METADATA-RECOVERY (#10281): correcting a bad phase declaration
   // must replace the original metadata failure, never a failed source check.
   const lineages = proven([lineageRun(1, 101), lineageRun(4, 201, 987), lineageRun(2, 202, 987)]);
+  // Also cover checks emitted by the earlier two-job workflow.
   for (const [code, initial, edited, expected, baseResult = 'success'] of [
     ['failure', 'success', 'success', 'failure'],
     ['success', 'success', 'failure', 'failure'],
@@ -1119,7 +1132,7 @@ test('metadata retains live WO-2 commands while source events own its unit suite
   const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   const source = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
   const live = fs.readFileSync(new URL('../../.github/workflows/pr-metadata.yml', import.meta.url), 'utf8');
-  const baseCommands = job => job.split('      - name: WO-2 quality gates (G-REGISTERED,')[1]
+  const baseCommands = job => job.split('      - name: WO-2 quality gates (G-REGISTERED,')[1].split('        env:')[1]
     .split('      # REG-CI-WO2-SELFTESTS')[0].trim();
   assert.equal(baseCommands(live), baseCommands(source), 'source and edit base gates must stay identical');
   const steps = source.split('      - name: ');

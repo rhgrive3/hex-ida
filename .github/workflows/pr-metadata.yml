@@ -22,8 +22,14 @@ jobs:
     name: PR metadata
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PR_EDIT: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     steps:
+      # REG-PR-EDIT-CHECKOUT (#10282, final-head-admission-controller):
+      # on #10283 a single body edit checked out the same SHA on two
+      # runners. Edits need the full tree, other events only the ledger.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.PR_EDIT != 'true'
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -36,31 +42,8 @@ jobs:
             /tools/validation/phase-order.mjs
             /tools/validation/generated-output-policy.mjs
           persist-credentials: false
-      - name: Assert exact target SHA
-        env:
-          TARGET_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-      - name: WO-2 quality gates (G-ORDER, G-GENERATED)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          PR_TITLE: ${{ github.event.pull_request.title || '' }}
-          PR_BODY: ${{ github.event.pull_request.body || '' }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: |
-          node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"
-          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
-
-  base:
-    name: PR base checks
-    if: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.PR_EDIT == 'true'
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -71,11 +54,26 @@ jobs:
           TARGET_SHA: ${{ github.event.pull_request.head.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: setup
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ env.PR_EDIT == 'true' && 'npm' || '' }}
+      - name: WO-2 quality gates (G-ORDER, G-GENERATED)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"
+          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
+      # Keep checking the base even when the declaration itself is invalid.
       - run: npm ci --no-audit --no-fund
+        id: dependencies
+        if: ${{ !cancelled() && env.PR_EDIT == 'true' && steps.setup.outcome == 'success' }}
       - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-EVIDENCE, G-SILENT)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}

@@ -115,11 +115,12 @@ rebuild vary, so one observation cannot establish a sustained improvement.
 - In #10281 a bot body edit started another 142-second fast job while
   the source job was running. Every PR event publishes a separate
   `PR metadata` verdict for G-ORDER and G-GENERATED. Both run against an
-  exact checkout of the two scripts and their two data files with full
-  Git history and no npm install. A corrected phase or label can replace
+  exact checkout with full Git history. Source events need only two
+  scripts and two data files, with no npm install. A corrected phase or label can replace
   its own initial failure on the same SHA. Label and edit events still
-  run the remaining live WO-2 gates as `PR base checks`. Neither verdict
-  can replace the required `fast` source checks or their five WO-2 unit
+  run the remaining live WO-2 gates on the same runner, sharing a single
+  full checkout and Node setup even if the declaration fails. Neither
+  verdict can replace the required `fast` source checks or their five WO-2 unit
   suites. Any failure blocks final-head admission. On #10283 GitHub
   reported `fast` missing after a second run of the same workflow on a
   body edit. Keep both initial and corrected declarations in the separate
