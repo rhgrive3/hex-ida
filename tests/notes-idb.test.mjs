@@ -967,6 +967,41 @@ test('a local delta after a remote clear does not authorize stale rows on save',
   assert.deepEqual([...((await remote.loadStore(id)).entries.comments.values())], ['local']);
 });
 
+// REG-NOTES-EXPLICIT-TYPE (#10282): imports use raw keys (no ":field"
+// suffix). A delta receipt after another tab cleared the store must
+// neither drop a subsequent edit nor bring back untouched signatures.
+test('explicit workbench signatures and deletions survive a remote clear and later delta', async () => {
+  const { NoteStore } = await import('../js/names.js');
+  const { factory } = createMockIndexedDB();
+  const backend = () => new NotesIdbBackend({indexedDB:factory});
+  const remote = backend(), id = 'clear-signatures';
+  await remote.putDelta(id, 'types', '0x10', 'retired');
+  await remote.putDelta(id, 'types', '0x20', 'before');
+  const notes = new NoteStore(id, [], {idb:backend(), enableSync:false, storage:null});
+  await notes.hydrateFromIdb();
+  await remote.clearStore(id);
+  await remote.putDelta(id, 'types', '0x40', 'remote');
+  assert.equal(notes.setComment('1234', 'local'), true);
+  await notes.flush();
+  assert.equal(notes.types.get('0x10'), 'retired');
+  for (const [key, signature] of [['0x20', 'changed'], ['0x30', 'imported']]) {
+    notes.types.set(key, signature);
+    notes.markTypeEdited(key);
+  }
+  assert.equal(await notes.saveAsync(), true);
+  const loaded = await remote.loadStore(id);
+  assert.deepEqual([...loaded.entries.types].sort(), [['0x20','changed'], ['0x30','imported'], ['0x40','remote']]);
+  assert.deepEqual([...loaded.entries.comments.values()], ['local']);
+  notes.types.delete('0x30');
+  notes.markTypeEdited('0x30');
+  assert.equal(notes.dirty, true);
+  assert.equal(await notes.saveAsync(), true);
+  assert.deepEqual([...(await remote.loadStore(id)).entries.types].sort(), [['0x20','changed'], ['0x40','remote']]);
+  await remote.clearStore(id);
+  assert.equal(await notes.saveAsync(), true);
+  assert.equal((await remote.loadStore(id)).entries.types.size, 0);
+});
+
 // REG-NOTES-CLEAR-STRUCTS (#10282): conflicting changes must reject the
 // whole save before even explicit note edits reach the database.
 test('a conflicting structure after clear rejects the save without partial edits', async () => {

@@ -1342,9 +1342,11 @@ export class NoteStore {
       const generation = this._snapshotGeneration || nextNoteGeneration();
       this._snapshotGeneration = generation;
       this._snapshotState = SNAPSHOT_VALID;
-      this.dirty = Boolean(this._idbSnapshot.error);
-      this.lastMutationSaved = !this.dirty;
+      // REG-NOTES-EXPLICIT-TYPE (#10282, differentiation-integration):
+      // a queued name delta cannot acknowledge an unsaved signature.
       const dirtyKey = `${kind}:${recordKey}`;
+      this.lastMutationSaved = !this._idbSnapshot.error;
+      this.dirty = !this.lastMutationSaved || this._localDirty.size > Number(this._localDirty.has(dirtyKey));
       this._queueIdbWrite(
         () => this._idb.putDelta(this.id, kind, String(recordKey), value, { generation, rev, updatedAt }),
         (result) => {
@@ -1400,7 +1402,7 @@ export class NoteStore {
       this._deltaTotalBytes += bytes - previousBytes;
       const cur = this._localDirty.get(dirtyKey);
       if (cur && cur.rev === rev) this._localDirty.delete(dirtyKey);
-      this.dirty = false;
+      this.dirty = this._localDirty.size > 0;
       if (!this._cleanupPending) this.lastSaveError = null;
       this.lastMutationSaved = true;
       this.onSaveSuccess?.();
@@ -1761,14 +1763,22 @@ export class NoteStore {
 
   typeOf(func, k) { return this.types.get(key(func) + ':' + k) || null; }
 
+  // REG-NOTES-EXPLICIT-TYPE (#10282, tests/notes-idb.test.mjs):
+  // workbench signatures use raw keys, unlike a function's field type.
+  // Track only committed edits, never rows copied from an old snapshot.
+  markTypeEdited(recordKey) {
+    const meta = this._markLocalDirty('types', recordKey, this.types.get(recordKey) ?? null);
+    this.dirty = true;
+    return meta;
+  }
+
   setType(func, k, type, { save = true } = {}) {
     const kk = key(func) + ':' + k;
     if (!key(func)) return this._saveFailure('INVALID_KEY');
     const clean = (type || '').toString().slice(0, MAX_TYPE_LENGTH).trim();
     if (clean) this.types.set(kk, clean);
     else this.types.delete(kk);
-    const meta = this._markLocalDirty('types', kk, clean || null);
-    this.dirty = true;
+    const meta = this.markTypeEdited(kk);
     if (this._transactionDepth > 0 || !save) {
       this._notifyChange('type', { key: kk, value: clean || null });
       return true;
