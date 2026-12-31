@@ -1571,6 +1571,99 @@ test('comment confirmation rejects a same-key successor but ignores other queued
   }
 });
 
+// #10290: the first edit can also precede the very first delta load.
+for (const withBackup of [true, false]) {
+  test('a point edit between attach and the first delta load survives, backup=' + withBackup, async () => {
+    const { App } = await import('../js/app.js');
+    const db = new NotesIdbBackend({ indexedDB:createMockIndexedDB().factory });
+    const file = Object.assign(new Blob(['test']), { name:'attach.bin' });
+    const info = { name:file.name, size:4, slices:[] };
+    const state = { file, fileInfo:info, sliceIndex:0 };
+    const app = Object.assign(Object.create(App.prototype), {
+      backend:{gen:1, ensureBinaryId:async ()=>'bin_sha256_' + '2'.repeat(64)},
+      store:{get:k=>state[k],set:patch=>Object.assign(state,patch)}, notesIdb:db,
+      _currentDeltaKey:()=> 'key', _isEphemeralMode:()=>false, updateChrome(){},
+      scheduleDeltaSave(){}, _clearSaveError(){}, _reportRestoreError:assert.fail,
+      deltaSession:{load:async()=>withBackup ? {delta:{comments:{7:'original'}}} : null},
+    });
+    const notes = await app.attachNotes(file,info,0,1);
+    try {
+      assert.equal(notes.setName('42','new'),true);
+      await notes.flush();
+      assert.equal((await db.loadStore(notes.id)).found,false);
+      await app.restoreDeltaSession();
+      assert.equal(app._isDeltaReady(),true);
+      const primary = await db.loadStore(notes.id);
+      assert.equal(primary.entries.names.get('42'),'new');
+      assert.equal(primary.entries.comments.get('7'),withBackup ? 'original' : undefined);
+      assert.equal(notes.canCaptureNotesMirror,true);
+    } finally { notes.dispose(); await db.close(); }
+  });
+}
+
+// #10290: a point write between a failed mirror seed and its retry must
+// not become the only durable record in a previously empty primary.
+for (const scenario of ['delta', 'project', 'initial-read', 'offline', 'peer', 'peer-clear', 'clear', 'legacy']) {
+  test('point save during mirror recovery: ' + scenario, async () => {
+    const [{ NoteStore }, { App }] = await Promise.all([import('../js/names.js'), import('../js/app.js')]);
+    const { factory } = createMockIndexedDB(), db = new NotesIdbBackend({ indexedDB: factory });
+    const id = 'pending-point-' + scenario, info = {};
+    const structs = [{ name: 'Original', members: [] }];
+    const legacy = { v: 2, comments: { 7: 'localStorage' }, structs };
+    const storage = scenario === 'legacy' ? { length: 0, getItem: key => key === 'hex.notes.' + id ? JSON.stringify(legacy) : null } : null;
+    const notes = new NoteStore(id, [], { idb: db, storage, enableSync: false });
+    const seed = db.seedIfMissing.bind(db), load = db.loadStore.bind(db);
+    const app = Object.assign(Object.create(App.prototype), {
+      backend: { gen: 1 }, store: { get: k => k === 'fileInfo' ? info : 0, set() {} }, notes,
+      _currentDeltaKey: () => id, _isEphemeralMode: () => false,
+      deltaSession: { load: async () => ({ savedCount: 1, delta: { comments: { 7: 'delta' }, structs } }) },
+      _applyDeltaRecord() {}, _reportRestoreError() {}, _captureDeltaRecord: () => ({}), scheduleDeltaSave() {},
+    });
+    try {
+      db.seedIfMissing = async () => { throw new Error('temporary failure'); };
+      if (scenario === 'initial-read') db.loadStore = async () => { throw new Error('temporary read failure'); };
+      await notes.hydrateFromIdb();
+      if (scenario === 'project') await notes.restoreNotesFromMirror({ comments: [['7', 'project']], structs }, { project: true });
+      assert.equal(await app.restoreDeltaSession(), null);
+      const put = db.putDelta.bind(db);
+      if (scenario === 'offline') db.putDelta = async () => { throw new Error('still offline'); };
+      assert.equal(notes.setName('42', 'renamed'), true);
+      await notes.flush();
+      db.putDelta = put;
+      assert.equal((await load(id)).found, false, 'a point receipt cannot establish this unknown primary');
+      assert.equal(await notes.confirmPrimarySave(), false);
+      assert.equal(notes.canCaptureNotesMirror, false);
+      assert.equal(notes.nameOf('42'), 'renamed');
+      if (scenario === 'delta') {
+        notes.setComment('43', 'pending memo');
+        notes.setName('42', 'newer');
+        await notes.flush();
+        assert.equal((await load(id)).found, false);
+      }
+      db.loadStore = load;
+      db.seedIfMissing = seed;
+      if (scenario === 'peer') await db.putDelta(id, 'comments', '7', 'peer');
+      if (scenario === 'clear') assert.equal(await notes.clear({ durable: true }), true);
+      if (scenario === 'peer-clear') await db.clearStore(id);
+      assert.ok(await app.restoreDeltaSession());
+      await notes.flush();
+      const primary = await load(id);
+      const cleared = scenario === 'clear' || scenario === 'peer-clear';
+      assert.equal(primary.entries.names.get('42'), cleared ? undefined : scenario === 'delta' ? 'newer' : 'renamed');
+      const text = ({ legacy: 'localStorage', project: 'project', peer: 'peer' })[scenario] || 'delta';
+      assert.equal(primary.entries.comments.get('7'), cleared ? undefined : text);
+      assert.equal(notes.comment('7'), cleared ? null : text);
+      assert.deepEqual(primary.meta.structs, cleared || scenario === 'peer' ? [] : structs);
+      assert.deepEqual(notes.structs, primary.meta.structs);
+      if (scenario === 'delta') assert.equal(notes.confirmedComment('43'), 'pending memo');
+      if (scenario !== 'peer-clear') {
+        assert.equal(notes.canCaptureNotesMirror, true);
+        assert.equal(await notes.confirmPrimarySave(), true);
+      }
+    } finally { notes.dispose(); await db.close(); }
+  });
+}
+
 test('failed full read plus successful single memo save cannot replace the complete mirror', async () => {
   const {NoteStore} = await import('../js/names.js');
   const {factory} = createMockIndexedDB();

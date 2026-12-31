@@ -584,6 +584,14 @@ it('ordinary label history records the accepted name and rejects overlong labels
   } finally { notes.dispose(); }
 });
 
+// #10290: under load the test's 20ms timer can expire before the receipt
+// microtasks even register Sheet.close()'s zero-delay cleanup. Wait for the
+// receipt first, then queue behind the cleanup on the same timer queue.
+async function finishCommentReceipt() {
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
 // Direct comment actions use the same confirmed workspace receipt as the
 // ordinary rename action. A queued edit is visible, not durable yet.
 for (const mode of ['standalone', 'rename-note', 'delete']) {
@@ -622,7 +630,7 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
         if (scenario === 'remote-saved') notes.setComment(addr, 'other edit');
         receipts[0](scenario === 'failed-retry' ? 'failed' : scenario === 'receipt-stale' ? 'stale' : 'saved');
         // Sheet.close() completes its existing transition on a timer.
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await finishCommentReceipt();
         if (scenario === 'parked-saved') {
           assert.equal(parent.root.isConnected, true);
           assert.equal(parent.root.classList.contains('parked'), false);
@@ -648,7 +656,7 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
             assert.equal(undo.length, 2);
             assert.deepEqual(undo[1], { type: 'comment', addr, before: 'other edit', after: expected || '' });
             receipts[1]('saved');
-            await new Promise(resolve => setTimeout(resolve, 20));
+            await finishCommentReceipt();
             assert.equal(child.isConnected, mode === 'rename-note');
           }
         } else if (scenario === 'failed-retry') {
@@ -659,7 +667,7 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
           assert.equal(receipts.length, 2);
           assert.equal(undo.length, 1, 'retry does not create a duplicate history entry');
           receipts[1]('saved');
-          await new Promise(resolve => setTimeout(resolve, 20));
+          await finishCommentReceipt();
           assert.equal(child.isConnected, mode === 'rename-note');
         } else {
           assert.equal(child.isConnected, mode === 'rename-note');
@@ -708,7 +716,7 @@ for (const mode of ['standalone','rename-note','delete']) {
         assert.equal(primaryReceipts.length,1,'capture exactly this retry primary receipt');
         primaryReceipts[0](primaryCommitted);
         receipts[1]('failed');
-        await new Promise(resolve=>setTimeout(resolve,20));
+        await finishCommentReceipt();
         assert.equal(undo.length,primaryCommitted?2:1,'primary commit earns history even when mirror fails');
         assert.match(child.textContent,/保存できていません/,'mirror failure must not claim whole-workspace success');
         let currentChild=child;
@@ -730,7 +738,7 @@ for (const mode of ['standalone','rename-note','delete']) {
         canonical=finalText;
         if(failure==='primary') primaryReceipts[1](true);
         receipts[2]('saved');
-        await new Promise(resolve=>setTimeout(resolve,20));
+        await finishCommentReceipt();
         assert.deepEqual(undo,[{type:'comment',addr,before:'original',after},{type:'comment',addr,before:'peer committed',after},
           ...(changed?[{type:'comment',addr,before:after,after:finalText}]:[])]);
         assert.equal(currentChild.isConnected,mode==='rename-note');

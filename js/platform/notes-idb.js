@@ -453,8 +453,8 @@ export class NotesIdbBackend {
   // REG-NOTES-MIRROR-SEED (tests/notes-idb.test.mjs): a prior missing
   // read is only a hint. A peer's first write or clear must win if it
   // commits before this transaction; never replace an existing primary.
-  /** @param {string} storeId @param {{[key:string]:any}} snapshot @param {{guard?:()=>boolean}} [options] */
-  seedIfMissing(storeId, snapshot = {}, { guard = () => true } = {}) {
+  /** @param {string} storeId @param {{[key:string]:any}} snapshot @param {{guard?:()=>boolean, pending?:Map<string,any>}} [options] */
+  seedIfMissing(storeId, snapshot = {}, { guard = () => true, pending } = {}) {
     const id = normalizeStoreId(storeId);
     const rows = new Map();
     const ts = Date.now();
@@ -469,6 +469,12 @@ export class NotesIdbBackend {
       const parsed = parseCompositeKey(compKey);
       if (!parsed || !parsed.key) continue;
       rows.set(compKey, { storeId:id, ...parsed, value:null, deleted:true, rev:1, updatedAt:ts });
+    }
+    // #10290 (notes-idb.test.mjs): commit the user's queued edits in the
+    // same insert-only transaction as the mirror, including any deletions.
+    for (const [key, edit] of pending || []) {
+      rows.set(key, { storeId:id, kind:edit.kind, key:edit.key, value:edit.value,
+        deleted:edit.deleted, rev:1, updatedAt:edit.updatedAt });
     }
     const meta = { storeId:id, revision:1, generation:snapshot?.generation || '',
       structs:Array.isArray(snapshot?.structs) ? snapshot.structs : [],
@@ -529,10 +535,10 @@ export class NotesIdbBackend {
    * @param {'names'|'comments'|'vars'|'types'} kind
    * @param {string} key
    * @param {string|null|undefined} value
-   * @param {{ generation?: string, rev?: number, updatedAt?: number, commentBasis?: {entryRevision:number,fenceRevision:number}, reserveEditFence?:boolean }} [options]
-   * @returns {Promise<{ revision: number, commentConflict?:boolean, commentFenceRevision?:number }>}
+   * @param {{ generation?: string, rev?: number, updatedAt?: number, commentBasis?: {entryRevision:number,fenceRevision:number}, reserveEditFence?:boolean, recovering?:boolean }} [options]
+   * @returns {Promise<{ revision: number, commentConflict?:boolean, commentFenceRevision?:number, pendingSeed?:boolean }>}
    */
-  putDelta(storeId, kind, key, value, { generation, rev, updatedAt, commentBasis, reserveEditFence = false } = {}) {
+  putDelta(storeId, kind, key, value, { generation, rev, updatedAt, commentBasis, reserveEditFence = false, recovering = false } = {}) {
     const id = normalizeStoreId(storeId);
     const validKind = normalizeKind(kind);
     const entryKey = String(key);
@@ -547,7 +553,8 @@ export class NotesIdbBackend {
 
         let nextRevision = 0, fenceRevision = 0, conflict = false, cause;
         let existingMeta, row, metaReady=false;
-        const checkRow=validKind==='comments'&&Boolean(commentBasis);
+        let pendingSeed=false;
+        const checkRow=recovering || (validKind==='comments' && Boolean(commentBasis));
         let rowReady=!checkRow;
         const fail=error=>{
           if(cause)return;
@@ -559,7 +566,14 @@ export class NotesIdbBackend {
           try{
             const currentRev=Number.isFinite(existingMeta?.revision)?existingMeta.revision:0;
             fenceRevision=commentFence(existingMeta);
-            if(checkRow){
+            // #10290 (notes-idb.test.mjs): do not establish a partial
+            // primary while a backup is pending. On peer creation only a
+            // disjoint new key may be added; never undo a clear or deletion.
+            if (recovering && (!existingMeta || row || fenceRevision)) {
+              pendingSeed = true;
+              return;
+            }
+            if(commentBasis){
               // An idle native transaction reserved at this edit action may
               // establish a new key's fence. Never relax the row CAS.
               const witness=reserved&&reserveEditFence&&commentBasis.entryRevision===0&&!row
@@ -600,6 +614,7 @@ export class NotesIdbBackend {
         }catch(error){fail(error);}
         const failure=await completion;
         if(cause||failure)throw cause||failure;
+        if (pendingSeed) return { revision:0, pendingSeed:true };
         return { revision:nextRevision, ...(validKind==='comments'?{commentFenceRevision:fenceRevision}:{}),
           ...(conflict?{commentConflict:true}:{}) };
       } catch (err) {

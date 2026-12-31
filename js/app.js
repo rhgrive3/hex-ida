@@ -41,6 +41,7 @@ import { artifactSourceGeneration, sourceObjectId, ProgramIndex, mergeProgramSca
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, typeBeforeEdit, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
+import { validatePatchEntries } from './project/index.js';
 import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
@@ -60,6 +61,7 @@ import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, bi
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
+  MAX_BOOKMARKS,
   DeltaSessionStore,
   VALID_EXPLORER_FILTERS,
   VALID_EXPLORER_SORTS,
@@ -4990,12 +4992,16 @@ export class App {
         if (notes.needsMirrorSeedRecovery || (!notes.canRestoreNotesFromMirror && !notes.hasAuthoritativeNoteSnapshot)) {
           // #10290 (tests/notes-idb.test.mjs): retry localStorage migration
           // before considering a delta missing the user's legacy structures.
+          if (notes.hasPendingPointWrites) {
+            await notes.flush();
+            if (!guard()) return null;
+          }
           const loaded = await notes.hydrateFromIdb({ guard });
           if (!guard()) return null;
           if (loaded.error) throw loaded.error;
         }
         if (notes.canRestoreNotesFromMirror) {
-          if (!saved && !notes.hasPendingProjectMirror) {
+          if (!saved && !notes.hasPendingProjectMirror && !notes.hasPendingPointWrites) {
             retryNotes = false;
             return null;
           }
@@ -5006,7 +5012,7 @@ export class App {
           throw new Error('Memo backup restoration is pending.');
         }
       }
-      retryNotes = false;
+      retryNotes = !!recovery && !!saved;
       if (!saved) return null;
       const opened = this._analysisRestore?.epoch === epoch && this._analysisRestore.sliceIndex === sliceIndex;
       const stagedAutoAnalysis = stagedCacheForProgram(
@@ -5015,6 +5021,8 @@ export class App {
         ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       let restoreNavigation = true;
       if (recovery) {
+        const { mergePendingEdits } = await import('./cache/delta-replacement.js');
+        if (!current() || this._isDeltaReady()) return null;
         // Restore untouched fields from the backup, while preserving changes
         // made in this tab since the failure. IDB owns the note maps.
         const live = this._captureDeltaRecord({ automaticNotes:true });
@@ -5022,14 +5030,23 @@ export class App {
         for (const group of ['delta', 'resume']) {
           for (const [field, value] of Object.entries(live[group] || {})) {
             if (group === 'delta' && ['names','comments','vars','types','structs'].includes(field)) continue;
-            if (stableStringify(value) === recovery.before[group][field]) continue;
-            record[group][field] = value;
+            const before = recovery.before[group][field];
+            if (stableStringify(value) === before) continue;
+            record[group][field] = group === 'delta'
+              ? mergePendingEdits(field, before == null ? undefined : JSON.parse(before), value, record.delta[field])
+              : value;
             if (group === 'resume' && ['lastAddress','lastRegionId','history','historyIndex'].includes(field))
               restoreNavigation = false;
           }
         }
+        // The regular restore skips overlapping patches and trims bookmarks.
+        // Reject a lossy merge before mutating the live view or reopening saves.
+        validatePatchEntries(record.delta.patches);
+        if (record.delta.bookmarks?.length > MAX_BOOKMARKS) throw new Error('Too many bookmarks to restore.');
+        record.savedCount = countDeltaItems(record.delta);
       }
       this._applyDeltaRecord(record, { restoreNavigation, mergeExisting: true, automaticNotes: true });
+      retryNotes = false;
       if (opened && this._analysisRestore.restored) {
         const checked = stagedCacheForProgram(stagedAutoAnalysis, this.program, this);
         if (checked !== stagedAutoAnalysis) record = { ...record, resume:{ ...record.resume, stagedAutoAnalysis:checked } };
@@ -5552,6 +5569,9 @@ export class App {
       notes=new NoteStore(id, ephemeralMode ? [] : [legacyV3,legacyV2,legacyNoteKeyForSlice(file,info,sliceIndex)],{
         memoryOnly: ephemeralMode,
         idb: this.notesIdb,
+        // #10290 (notes-idb.test.mjs): a rename immediately after attachment
+        // cannot turn an empty primary into a one-row substitute for a backup.
+        awaitingDelta: () => !this.sampleOpen && !this._isDeltaReady() && !!this._currentDeltaKey(),
         onSaveError: (err) => this._reportSaveError(err),
         onSaveSuccess: () => this._clearSaveError(),
       });
