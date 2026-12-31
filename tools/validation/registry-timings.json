@@ -3911,7 +3911,6 @@
     "tests/phase8/loops/loop-goto-structuring-campaign.test.mjs": 728,
     "tests/phase8/memory/c2-acceptance.test.mjs": 1986,
     "tests/phase8/memory/c2-byte-forwarding-matrix.test.mjs": 2119,
-    "tests/phase8/memory/dce.test.mjs": 109181,
     "tests/phase8/memory/gvn.test.mjs": 293,
     "tests/phase8/memory/issue-4697-gvn-semantic-attributes.test.mjs": 378,
     "tests/phase8/memory/issue-5484-gvn-facts-readonly-snapshot.test.mjs": 227,

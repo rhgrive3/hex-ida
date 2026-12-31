@@ -219,3 +219,21 @@ effect of contention on individual tests.
 | 52880869066 | 527 | 488 |
 | 52882342578 | 577 | 538 |
 | 52883847284 | 505 | 463 |
+
+### Sharing the Phase 8 serial observation on #10281
+
+The DCE premise test decompiled all 135 functions a second time to read
+their IR. It used the same indices, frozen toolchain, deep profile,
+deterministic transforms and 20,000 ms allowance as the serial corpus test.
+Use the existing retaining observer for that serial pass and check each
+semantic function's use lists there. Compare the retained IDs with the
+entire frozen inventory before reading the IR. The two-worker comparison,
+verifier, repeatability and production-mode runs are still independent.
+The DCE unit file also checks that omitting each kind of use is detected.
+
+The previous DCE file took 79–140 s in five runs, or roughly 20–35
+runner-seconds at four-way concurrency. This is the old cost, not a
+measured saving. Remove its obsolete timing so LPT uses the standard
+fallback until it has a new sample. The new split puts Wrangler's embed
+build on the same shard as both userscript readers. Run serial readers
+before build writers and preserve path order in the summary.

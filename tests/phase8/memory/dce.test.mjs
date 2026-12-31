@@ -3,9 +3,7 @@ import test from 'node:test';
 
 import { runPassTransaction, seedAnalysisState } from '../../../js/decompiler/phase8/transaction.js';
 import { DCE_PASS, observableEffectReason, runDcePass } from '../../../js/decompiler/phase8/dce.js';
-import { loadCorpus } from '../../../tools/validation/phase8/build-corpus.mjs';
-import { decompileEntry } from '../../../tools/validation/phase8/decompile-corpus.mjs';
-import { fixture } from '../helpers/ir-fixtures.mjs';
+import { fixture, missingUses } from '../helpers/ir-fixtures.mjs';
 
 /**
  * "The result is unused" and "running the operation is unobservable" are two
@@ -187,42 +185,24 @@ test('cancellation publishes no facts at all', () => {
   assert.equal(state.version('deadCode'), 0);
 });
 
-test('the IR maintains complete use lists, which is what makes this pass sound', () => {
-  // DCE decides liveness from `value.uses`. If the IR ever stops maintaining
-  // that list completely, the pass does not fail — it silently starts calling
-  // live values dead. So the premise is checked directly, against an
-  // independently reconstructed use map, over the whole frozen corpus.
-  const corpus = loadCorpus();
-  let checked = 0;
-  const undeclared = [];
-  corpus.functions.forEach((entry, index) => {
-    const result = decompileEntry(entry, { index }).result;
-    if (!result?.semantic) return;
-    const observed = new Map();
-    const note = (valueId, instruction) => {
-      if (valueId == null) return;
-      if (!observed.has(valueId)) observed.set(valueId, new Set());
-      observed.get(valueId).add(instruction);
-    };
-    const scan = (instruction) => {
-      for (const argument of instruction.args ?? []) note(argument?.value?.id, instruction);
-      for (const incoming of instruction.incoming ?? []) note(incoming?.value?.id, instruction);
-      if (instruction.conditionValue?.id != null) note(instruction.conditionValue.id, instruction);
-      for (const valueId of instruction.returnValueIds ?? []) note(valueId, instruction);
-    };
-    for (const block of result.ir.blocks ?? []) {
-      for (const instruction of block.insts ?? []) scan(instruction);
-      for (const phi of block.phis ?? []) scan(phi);
-    }
-    for (const instruction of result.ir.instructions ?? []) scan(instruction);
-    for (const value of result.ir.values) {
-      checked += 1;
-      const declared = new Set(value.uses ?? []);
-      for (const use of observed.get(value.id) ?? []) {
-        if (!declared.has(use)) undeclared.push(`${entry.id}:value_${value.id}`);
-      }
-    }
-  });
-  assert.ok(checked > 1000, `the premise check must actually cover the corpus (checked ${checked})`);
-  assert.deepEqual(undeclared.slice(0, 5), [], 'a use the IR does not declare would make dead-code removal unsound');
+// #10281: the independent use scan must still catch a missing edge even
+// when its input is the serial corpus run's retained IR.
+test('the use-list check detects an omitted argument, phi, condition or return use', () => {
+  const consumers = [
+    { args: [{ value: { id: 1 } }] },
+    { incoming: [{ value: { id: 1 } }] },
+    { conditionValue: { id: 1 } },
+    { returnValueIds: [1] },
+  ];
+  const value = { id: 1, uses: consumers };
+  const ir = {
+    values: [value],
+    blocks: [{ insts: [consumers[0], consumers[2]], phis: [consumers[1]] }],
+    instructions: [consumers[0], consumers[3]],
+  };
+  assert.deepEqual(missingUses(ir), []);
+  for (const omitted of consumers) {
+    value.uses = consumers.filter(instruction => instruction !== omitted);
+    assert.deepEqual(missingUses(ir), [1]);
+  }
 });

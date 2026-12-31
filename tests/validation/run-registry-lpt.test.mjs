@@ -489,3 +489,28 @@ test('REG-CI-LONG-TAIL keeps a promoted failure on its own path before the seria
   assert.equal(res.failed, 1);
   assert.equal(completed.at(-1), files[4]);
 });
+
+// #10281: once DCE stops running a duplicate corpus, LPT puts the
+// userscript host and Wrangler's embed build on the same shard.
+test('both serial userscript readers see the staged build before another test replaces it', async t => {
+  const root = writeFixtureRepo();
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  fs.mkdirSync(path.join(root, '.runtime-build'));
+  const secrets = '.runtime-build/runtime-secrets.js';
+  fs.writeFileSync(path.join(root, secrets), 'staged');
+  fs.writeFileSync(path.join(root, '.runtime-build/standard-runtime.metafile.json'), '{}');
+  const names = ['a-reader', 'b-builder', 'c-reader'];
+  const tests = names.map((name, index) => {
+    const file = 'tests/' + name + '.mjs';
+    const source = index === 1
+      ? `fs.writeFileSync('${secrets}', 'replaced');`
+      : `assert.equal(fs.readFileSync('${secrets}', 'utf8'), 'staged');`;
+    fs.writeFileSync(path.join(root, file), "import fs from 'node:fs'; import assert from 'node:assert/strict'; " + source);
+    return { path:file, runner:'node-script', lane:'pr-fast', serial:true,
+      needs:index === 1 ? [] : ['userscript-build'] };
+  });
+  const run = await runRegistry({ repoRoot:root, lane:'pr-fast', registries:[{ tests }], jobs:4 });
+  assert.deepEqual(run.details.map(d => d.path), tests.map(e => e.path));
+  assert.equal(run.passed, 3);
+  assert.equal(fs.readFileSync(path.join(root, secrets), 'utf8'), 'replaced');
+});

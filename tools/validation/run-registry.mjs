@@ -697,10 +697,17 @@ export async function runRegistry({
   });
   const parallelDetails = new Array(parallelEntries.length);
   schedule.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
-  const details = [
-    ...parallelDetails,
-    ...(await mapPool(serialEntries, 1, runOne)),
-  ];
+  // #10281 (run-registry-lpt): Wrangler replaces the staged userscript
+  // build. Run both readers before any serial builder, even when LPT
+  // assigns userscript-embed-route ahead of userscript-host on one shard.
+  // Keep the original order in the report and within each group.
+  const serialOrder = serialEntries.map((entry, index) => ({
+    entry, index, reader: Array.isArray(entry.needs) && entry.needs.includes('userscript-build'),
+  }));
+  if (lane === 'pr-fast') serialOrder.sort((a, b) => Number(b.reader) - Number(a.reader));
+  const serialDetails = new Array(serialEntries.length);
+  for (const { entry, index } of serialOrder) serialDetails[index] = await runOne(entry);
+  const details = [...parallelDetails, ...serialDetails];
 
   for (const d of details) {
     if (d.status === 'passed' || d.status === 'dry-run') results.passed += 1;
