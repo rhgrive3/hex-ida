@@ -167,7 +167,7 @@ void sdk_class_methods() {
           put(0xc060, 0x00f80001);
           link(0x80f8, 0x2420, 0x8100);
           text(0x2420, is("other") ? "another" : sel);
-          if (is("unterminated")) std::memset(f + 0x2420, 'a', 96);
+          if (is("unterminated")) std::memset(f + 0x2420, 'a', 160);
         }
         for (unsigned e : {0x2508u, 0x2514u}) {
           put(e, (is("wrong-ref") ? 0x8108u : alias && e == 0x2514u ? 0x80f8u : 0x8100u) - e);

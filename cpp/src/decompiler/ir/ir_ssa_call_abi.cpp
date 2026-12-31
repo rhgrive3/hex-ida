@@ -2901,6 +2901,14 @@ static bool is_call_result_truly_used(const SsaFunction& fn, hex::Arena& scratch
                 !r2->proven_gp_passthrough_x0 && r2->proven_vec_ret == 0u) {
               continue;
             }
+            if (lookup && lookup->resolve) {
+              hex::abi::CallPrototype lp{};
+              if (lookup->resolve(lookup->user, fn.insts[tv2].imm, tv2, &lp) && lp.has_return &&
+                  lp.ret.type_name && hex::StringView(lp.ret.type_name) == "void" &&
+                  lp.ret.bits == 0u && lp.ret.bytes == 0u) {
+                continue;
+              }
+            }
           }
           all_void_rets = false;
           break;
@@ -2970,7 +2978,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead) {
-      if (ins.op == OP_TAILCALL) has_any_tailcall = true;
+      if (ins.op == OP_TAILCALL) {
+        const auto* tr = (ins.subop == 0u && ins.imm != 0ULL && callee_reads && callee_reads_count > 0u)
+                             ? find_callee_reads(callee_reads, callee_reads_count, ins.imm)
+                             : nullptr;
+        const bool tail_no_stack =
+            tr && !tr->stack &&
+            (tr->proven_gp_contract || tr->proven_sparse_gp_contract || tr->word_accessor);
+        if (!tail_no_stack) has_any_tailcall = true;
+      }
       if (ins.op == OP_CALL && fn.base_addr != 0ULL && ins.imm == fn.base_addr) {
         has_any_self_call = true;
       }

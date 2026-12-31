@@ -1861,7 +1861,7 @@ class MachoDisplayImports {
         const auto w = u64(selectors + slot - first_ref);
         if ((w & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(w), 1)) return false;
         const auto len = methods_.offset + methods_.size - uint32_t(w);
-        const uint32_t fetch = len < 96 ? len : 96;
+        const uint32_t fetch = len < 256 ? len : 256;
         other_off[other_count] = uint32_t(w);
         other_len[other_count] = fetch;
         ++other_count;

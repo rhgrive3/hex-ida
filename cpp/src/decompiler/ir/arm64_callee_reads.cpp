@@ -48,6 +48,7 @@ struct Node {
   bool x8_stored_to = false;
   bool x8_bad_use = false;
   bool verified_noreturn = false;
+  bool saw_noreturn_exit = false;
 };
 
 struct Edge {
@@ -479,6 +480,15 @@ struct BodyWalk {
     s.v0_bits = n.v0_ret_bits;
     if (n.uses_incoming_flags) uses_incoming_flags = true;
     s.flags_defined = false;
+    if (n.verified_noreturn) {
+      if (n.stack_hi == kUnbounded) {
+        stack_unbounded();
+      } else if (n.stack_hi > 0) {
+        touch(s.sp, 0, static_cast<uint32_t>(n.stack_hi));
+        stored(s.sp, static_cast<uint32_t>(n.stack_hi), kManyOwners);
+      }
+      return;
+    }
     if (n.abi_stack) unknown_callee(s);
     if (n.stack_hi == kUnbounded) {
       stack_unbounded();
@@ -768,7 +778,11 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       const bool post = d.addr_mode == ADDR_POST_INDEX;
       const bool pre = d.addr_mode == ADDR_PRE_INDEX;
       if (d.addr_mode == ADDR_REG_OFFSET) {
-        if (base != kNotStack) bw.stack_unbounded();
+        const bool local_obj_base =
+            rn != 31u && rn != 29u &&
+            base != kNotStack && base != kUnknownStack && base < 0;
+        const bool non_stack_idx = (rm == 31u) || (s.off[rm] == kNotStack);
+        if (base != kNotStack && !(local_obj_base && non_stack_idx)) bw.stack_unbounded();
         if (rm != 31u && s.off[rm] != kNotStack) bw.stack_unbounded();
       } else {
         bw.touch(base, post ? 0 : d.imm_s, bytes);
@@ -1399,6 +1413,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
     }
   }
   result->verified_noreturn = v_nr;
+  result->saw_noreturn_exit = bw.saw_noreturn_exit;
   return true;
 }
 
@@ -1727,6 +1742,17 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
         }
         return e;
       }
+      // ARMv8-A Advanced SIMD table lookup (TBL / TBX).
+      // Encoding: 0 Q 001110 000 Rm 0 len[1:0] op 00 Rn Rd
+      if ((w & 0xBFE08C00u) == 0x0E000000u) {
+        const uint32_t nreg = ((w >> 13u) & 3u) + 1u;
+        const bool is_tbx = ((w >> 12u) & 1u) != 0u;
+        uint64_t tbl = 0u;
+        for (uint32_t k = 0u; k < nreg; ++k) tbl |= vec((rn + k) & 31u);
+        e.reads = tbl | vec(rm) | (is_tbx ? vec(rd) : 0ULL);
+        e.writes = vec(rd);
+        return e;
+      }
       // Structure loads/stores, table lookups, by-element forms and anything
       // added later: every register that an encoding field can name, as the
       // first of a list of four where lists exist. Halfword by-element forms
@@ -1871,7 +1897,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
         next.has_calls == cur.has_calls &&
         next.x8_stored_to == cur.x8_stored_to &&
         next.x8_bad_use == cur.x8_bad_use &&
-        next.verified_noreturn == cur.verified_noreturn) continue;
+        next.verified_noreturn == cur.verified_noreturn &&
+        next.saw_noreturn_exit == cur.saw_noreturn_exit) continue;
     cur.reads = next.reads;
     cur.written = next.written;
     cur.clobbers = next.clobbers;
@@ -1888,8 +1915,141 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     cur.x8_stored_to = next.x8_stored_to;
     cur.x8_bad_use = next.x8_bad_use;
     cur.verified_noreturn = next.verified_noreturn;
+    cur.saw_noreturn_exit = cur.saw_noreturn_exit || next.saw_noreturn_exit;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
+  }
+  if (converged && c.node_count > 0u) {
+    // Closed mutually-recursive noreturn SCC proof: if a set S of nodes has no
+    // return path, no indirect/unmapped/poisoned exit, and every outgoing call
+    // edge stays in S or hits a verified_noreturn node (with >=1 noreturn exit),
+    // then no execution starting in S can ever return.
+    bool* in_nr_set = hex::arena_alloc_zeroed<bool>(scratch, c.node_count);
+    if (in_nr_set) {
+      bool any_cand = false;
+      for (uint32_t i = 0u; i < c.node_count; ++i) {
+        const Node& nd = c.nodes[i];
+        if (!nd.verified_noreturn && nd.sp_exit == kNoExit && nd.x0_ret == 0u &&
+            !nd.abi_stack && !nd.uses_incoming_flags && !nd.x8_bad_use &&
+            nd.reads != kAll) {
+          in_nr_set[i] = true;
+          any_cand = true;
+        }
+      }
+      if (any_cand) {
+        for (bool pruned = true; pruned;) {
+          pruned = false;
+          for (uint32_t k = 0u; k < c.edge_count; ++k) {
+            const Edge& e = c.edges[k];
+            if (e.caller < c.node_count && e.callee < c.node_count &&
+                in_nr_set[e.caller] && !in_nr_set[e.callee] &&
+                !c.nodes[e.callee].verified_noreturn) {
+              in_nr_set[e.caller] = false;
+              pruned = true;
+            }
+          }
+        }
+        // Require reachability to a proven noreturn exit (saw_noreturn_exit or edge to verified_noreturn).
+        bool* reaches_nr = hex::arena_alloc_zeroed<bool>(scratch, c.node_count);
+        if (reaches_nr) {
+          for (uint32_t i = 0u; i < c.node_count; ++i) {
+            if (in_nr_set[i] && c.nodes[i].saw_noreturn_exit) reaches_nr[i] = true;
+          }
+          for (bool grew = true; grew;) {
+            grew = false;
+            for (uint32_t k = 0u; k < c.edge_count; ++k) {
+              const Edge& e = c.edges[k];
+              if (e.caller < c.node_count && e.callee < c.node_count &&
+                  in_nr_set[e.caller] && !reaches_nr[e.caller] &&
+                  (reaches_nr[e.callee] || c.nodes[e.callee].verified_noreturn)) {
+                reaches_nr[e.caller] = true;
+                grew = true;
+              }
+            }
+          }
+          bool promoted = false;
+          for (uint32_t i = 0u; i < c.node_count; ++i) {
+            if (in_nr_set[i] && reaches_nr[i]) {
+              c.nodes[i].verified_noreturn = true;
+              promoted = true;
+              for (uint32_t k = 0u; k < c.edge_count; ++k) {
+                if (c.edges[k].callee == i) enqueue(c, c.edges[k].caller);
+              }
+            }
+          }
+          // Re-run worklist for any callers of the newly promoted noreturn SCC.
+          while (promoted && c.head != c.tail) {
+            const uint32_t n = c.queue[c.head];
+            c.head = (c.head + 1u) % (kMaxNodes + 1u);
+            c.nodes[n].queued = false;
+            Node next{};
+            if (!analyze_body(c, n, &next)) {
+              if (c.steps >= kMaxTotalSteps) {
+                converged = false;
+                aborted_node = n;
+                break;
+              }
+              next.reads = kAll;
+              next.written = 0u;
+              next.clobbers = kCalleeSaved;
+              next.sp_exit = kUnknownStack;
+              next.stack_hi = kUnbounded;
+              next.abi_stack = true;
+              next.x0_ret = 4u;
+              next.x1_ret = 4u;
+              next.v0_ret = 4u;
+              next.v0_ret_bits = 0u;
+              next.uses_incoming_flags = true;
+              next.x8_bad_use = true;
+              next.verified_noreturn = false;
+            }
+            Node& cur = c.nodes[n];
+            if (cur.verified_noreturn) next.verified_noreturn = true;
+            next.reads |= cur.reads;
+            next.clobbers |= cur.clobbers;
+            next.x0_ret |= cur.x0_ret;
+            next.x1_ret |= cur.x1_ret;
+            next.v0_ret |= cur.v0_ret;
+            next.v0_ret_bits |= cur.v0_ret_bits;
+            next.vec_arg_widths = merge_vec_widths(cur.vec_arg_widths, next.vec_arg_widths);
+            next.uses_incoming_flags = next.uses_incoming_flags || cur.uses_incoming_flags;
+            next.has_calls = next.has_calls || cur.has_calls;
+            next.x8_stored_to = next.x8_stored_to || cur.x8_stored_to;
+            next.x8_bad_use = next.x8_bad_use || cur.x8_bad_use;
+            if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
+            next.abi_stack = next.abi_stack || cur.abi_stack;
+            if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
+            if (next.reads == cur.reads && next.written == cur.written && next.clobbers == cur.clobbers &&
+                next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack &&
+                next.x0_ret == cur.x0_ret && next.x1_ret == cur.x1_ret && next.v0_ret == cur.v0_ret && next.v0_ret_bits == cur.v0_ret_bits &&
+                next.vec_arg_widths == cur.vec_arg_widths &&
+                next.uses_incoming_flags == cur.uses_incoming_flags &&
+                next.has_calls == cur.has_calls &&
+                next.x8_stored_to == cur.x8_stored_to &&
+                next.x8_bad_use == cur.x8_bad_use &&
+                next.verified_noreturn == cur.verified_noreturn) continue;
+            cur.reads = next.reads;
+            cur.written = next.written;
+            cur.clobbers = next.clobbers;
+            cur.sp_exit = next.sp_exit;
+            cur.stack_hi = next.stack_hi;
+            cur.abi_stack = next.abi_stack;
+            cur.x0_ret = next.x0_ret;
+            cur.x1_ret = next.x1_ret;
+            cur.v0_ret = next.v0_ret;
+            cur.v0_ret_bits = next.v0_ret_bits;
+            cur.vec_arg_widths = next.vec_arg_widths;
+            cur.uses_incoming_flags = next.uses_incoming_flags;
+            cur.has_calls = next.has_calls;
+            cur.x8_stored_to = next.x8_stored_to;
+            cur.x8_bad_use = next.x8_bad_use;
+            cur.verified_noreturn = next.verified_noreturn;
+            for (uint32_t k = 0u; k < c.edge_count; ++k)
+              if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
+          }
+        }
+      }
+    }
   }
   if (missing_count) *missing_count = c.missing_count;
   bool* tainted = nullptr;

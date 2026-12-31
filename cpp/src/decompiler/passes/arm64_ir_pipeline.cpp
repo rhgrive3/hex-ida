@@ -695,13 +695,63 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               if (known[ki].target == ne.addr) { dup = true; break; }
             }
             if (dup) continue;
-            if (!hex::decompiler::ir::is_known_noreturn_symbol(ne.name, ne.name_len)) continue;
+            const bool is_nr =
+                hex::decompiler::ir::is_known_noreturn_symbol(ne.name, ne.name_len);
             const LibraryName norm = normalize_library_name(ne.name);
             const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(norm);
-            if (!ks || (ks->flags & 1u) != 0u || (ks->flags & 2u) == 0u ||
-                ks->ret != hex_known_sigs::RET_VOID || ks->param_count > 8u) {
+            if (!ks) {
+              hex::abi::CallPrototype lp{};
+              hex::abi::TypeDesc arg_buf[8]{};
+              if (resolve_known_library_call_proto(ne.name, &lp, arg_buf, 8u, true) &&
+                  lp.has_args && lp.has_return && lp.fixed_param_count < 0 &&
+                  lp.arg_count <= 8u && !lp.variadic) {
+                uint64_t rmask = 0u;
+                uint32_t gp_i = 0u, fp_i = 0u;
+                bool ok = true;
+                for (uint32_t a = 0u; a < lp.arg_count; ++a) {
+                  const auto& at = lp.args[a];
+                  if (!at.type_name || !at.type_name[0] ||
+                      at.swift_role != hex::abi::SwiftParamRole::NONE) { ok = false; break; }
+                  const hex::StringView tn(at.type_name);
+                  if (tn == "double" || tn == "float" ||
+                      at.is_vector == hex::abi::TriBool::TRUE_VAL) {
+                    if (fp_i >= 8u) { ok = false; break; }
+                    rmask |= 1ULL << (32u + fp_i++);
+                  } else {
+                    if (gp_i >= 8u) { ok = false; break; }
+                    rmask |= 1ULL << gp_i++;
+                  }
+                }
+                if (ok) {
+                  uint64_t wmask = 0u;
+                  uint8_t v0_bits = 0u;
+                  if (!is_nr && !lp.ret.indirect_result && lp.ret.type_name) {
+                    const hex::StringView rn(lp.ret.type_name);
+                    if (rn == "float") {
+                      wmask = 1ULL << 32u;
+                      v0_bits = 1u;
+                    } else if (rn == "double") {
+                      wmask = 1ULL << 32u;
+                      v0_bits = 2u;
+                    } else if (lp.ret.is_hfa == hex::abi::TriBool::TRUE_VAL &&
+                               lp.ret.member_count >= 1u && lp.ret.member_count <= 4u) {
+                      wmask = ((1ULL << lp.ret.member_count) - 1ULL) << 32u;
+                    } else if (rn != "void") {
+                      wmask = 1ULL;
+                    }
+                  }
+                  known[known_count++] =
+                      hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits};
+                }
+              }
               continue;
             }
+            if ((ks->flags & 1u) != 0u || (ks->flags & 2u) == 0u ||
+                (ks->flags & 4u) != 0u || ks->ret == hex_known_sigs::RET_NONE ||
+                ks->param_count > 8u) {
+              continue;
+            }
+            if (is_nr && ks->ret != hex_known_sigs::RET_VOID) continue;
             uint64_t rmask = 0u;
             uint32_t gp_i = 0u, fp_i = 0u;
             bool ok = true;
@@ -717,7 +767,21 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
               }
             }
             if (!ok) continue;
-            known[known_count++] = hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, 0u, true};
+            uint64_t wmask = 0u;
+            uint8_t v0_bits = 0u;
+            if (!is_nr && ks->ret != hex_known_sigs::RET_VOID) {
+              if (ks->ret == hex_known_sigs::RET_FLOAT) {
+                wmask = 1ULL << 32u;
+                v0_bits = 1u;
+              } else if (ks->ret == hex_known_sigs::RET_DOUBLE) {
+                wmask = 1ULL << 32u;
+                v0_bits = 2u;
+              } else {
+                wmask = 1ULL;
+              }
+            }
+            known[known_count++] =
+                hex::decompiler::ir::Arm64KnownCallee{ne.addr, rmask, wmask, is_nr, v0_bits};
           }
         }
       }
