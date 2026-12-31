@@ -81,7 +81,9 @@ const MODIFIER_UNALIGNED = 0x0004;
 const MODIFIER_KNOWN_MASK = MODIFIER_CONST | MODIFIER_VOLATILE | MODIFIER_UNALIGNED;
 
 /** CodeView ClassOptions used by tag records, including LF_ENUM. */
+const CLASS_OPTION_NESTED = 0x0008;
 const CLASS_OPTION_FORWARD_REFERENCE = 0x0080;
+const CLASS_OPTION_SCOPED = 0x0100;
 const CLASS_OPTION_HAS_UNIQUE_NAME = 0x0200;
 // LLVM's current ClassOptions set: all other bits are semantically unknown here.
 const CLASS_OPTIONS_KNOWN_MASK = 0x27ff;
@@ -1320,14 +1322,16 @@ function renderTypeIndex(index, types, depth, context) {
       const sourceName = record.name ? record.name : '<anonymous>';
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName([keyword, ' ', sourceName]);
+      const declared = definitionOf(types, record);
       const fields = record.fieldList ? types?.get(record.fieldList) : null;
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
-          sizeBytes: record.sizeBytes,
+          sizeBytes: declared?.definition.sizeBytes ?? record.sizeBytes,
           isAggregate: true,
-          complete: !record.forwardReference && record.knownProperties !== false && completeAggregateFields(record, fields) && record.sizeBytes != null,
+          complete: declared ? declared.proven
+            : !record.forwardReference && record.knownProperties !== false && completeAggregateFields(record, fields) && record.sizeBytes != null,
         });
     }
     if (record.kind === 'pointer') {
@@ -1471,13 +1475,16 @@ function renderTypeIndex(index, types, depth, context) {
       const sourceName = record.name ? record.name : '<anonymous>';
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName(['enum ', sourceName]);
+      const declared = definitionOf(types, record);
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
           widthBits: integralUnderlying ? underlying.widthBits : undefined,
           class: integralUnderlying ? 'integer' : undefined,
-          complete: record.complete === true && integralUnderlying,
+          complete: integralUnderlying && (declared
+            ? declared.definition.underlying === record.underlying && declared.proven
+            : record.complete === true),
         });
     }
     return finish(unknownTypeDescriptor());
@@ -1486,25 +1493,139 @@ function renderTypeIndex(index, types, depth, context) {
   }
 }
 
-/**
- * REG-PDB-BIT-FIELD: `unsigned b : 5;` at bit 3 was an `unknown` at the offset of
- * its storage unit. A field that leaves the unit is refused.
- */
-function renderBitField({ underlying, bitSize, bitOffset }, types, context) {
+/** The declared type of a bit-field, or null when it cannot have bits. */
+function bitFieldUnit({ underlying }, types, context) {
   // A plain unit costs no more than the unknown it replaces: 2100 bit-fields took
   // the names of a structure behind them.
   const { work } = context;
   const unit = renderTypeIndex(underlying, types, 1, context);
-  if (context.exhaustedReason != null) return unknownTypeDescriptor();
+  if (context.exhaustedReason != null) return null;
   if (underlying < 0x1000 || (types.get(underlying)?.kind === 'enum' && types.get(underlying).underlying < 0x1000)) context.work = work;
-  if ((unit.class !== 'integer' && unit.class !== 'boolean') || !(bitSize > 0) || !(bitOffset + bitSize <= unit.widthBits)) {
-    return unknownTypeDescriptor();
-  }
+  return (unit.class === 'integer' || unit.class === 'boolean') && unit.widthBits > 0 ? unit : null;
+}
+
+function describeBitField({ bitSize, bitOffset }, unit, context) {
   const name = context.admitName([unit.name, ` : ${bitSize}`]);
-  return name == null ? unknownTypeDescriptor() : {
-    name, sizeBytes: unit.widthBits / 8, class: 'bit-field', bitOffset, bitSize,
-    complete: unit.complete || wholeDefinition(types, definitionOf(types, underlying, context)),
-  };
+  return name == null ? unknownTypeDescriptor()
+    : { name, sizeBytes: unit.widthBits / 8, class: 'bit-field', bitOffset, bitSize, complete: unit.complete };
+}
+
+/**
+ * REG-PDB-BIT-FIELD: `unsigned b : 5;` at bit 3 was an `unknown` at the offset of
+ * its storage unit. A field that leaves the unit is refused: on its own the record
+ * cannot be told from a broken one. placeBitFields() has the structure to ask.
+ */
+function renderBitField(record, types, context) {
+  const unit = bitFieldUnit(record, types, context);
+  return unit && record.bitSize > 0 && record.bitOffset + record.bitSize <= unit.widthBits
+    ? describeBitField(record, unit, context) : unknownTypeDescriptor();
+}
+
+/** LF_BITFIELD has one byte for the position and one for the width. */
+const BIT_FIELD_RANGE = 256;
+const MAX_BIT_CANDIDATES = 8;
+
+/**
+ * REG-PDB-BIT-POSITION: where the bit-fields of a structure are. `shown` has the
+ * rendered `type` of each of `members`, and one with bits gets
+ *
+ *   bits: { startBit, bitSize, firstByte, byteLength, unitBits }
+ *
+ * counted from the start of the structure. `unitBits` is the width of the declared
+ * type, which says nothing about the bytes the field occupies: with
+ * -mno-ms-bitfields clang packs `unsigned a:28, b:7;` without regard to it and
+ * writes b as bit 28 of an unsigned at offset 0. Such a field is accepted when it
+ * ends inside the structure.
+ *
+ * Position and width are stored modulo 256. Six packed 60-bit fields have the sixth
+ * at bit 300, and the record says 44: every position that fits is a candidate. A
+ * member cannot reach the next one if they are in order. If they are not, there is a
+ * union without a name, a field behind bit 255 or a broken record, and any place up
+ * to the end of the structure may be meant. A field inside its unit is still exact
+ * then, as cl writes them: `bits` alone says that the position is not proven.
+ *
+ * Even members in order may be the arms of a union without a name: `union { struct {
+ * u64 a:20, :64, :64, :64, :64; unsigned b:20; }; struct { u64 :64; int z; }; }` has b
+ * at bit 276 and is written as bit 20, before z. `startBit` is then what the order
+ * says, with the reason `member-order`, and a field outside its unit is not exact.
+ */
+export function placeBitFields(types, record, members, shown, renderContext = null) {
+  if (!members.some((member) => types.get(member.typeIndex)?.kind === 'bit-field')) return;
+  const context = renderContext ?? createTypeRenderContext();
+  const sizeBits = record.sizeBytes * 8;
+  if (!Number.isSafeInteger(sizeBits)) return;
+  const fields = [];
+  let packed = false;
+  let broken = false;
+  for (const [index, member] of members.entries()) {
+    const field = types.get(member.typeIndex);
+    if (field?.kind !== 'bit-field') continue;
+    const { type: rendered } = shown[index];
+    const inUnit = rendered.class === 'bit-field';
+    const { work } = context; // paid when the member was rendered
+    const unit = inUnit ? null : bitFieldUnit(field, types, context);
+    // Without the type of one field the layout of the others is not known either.
+    if (context.exhaustedReason != null) return;
+    context.work = work;
+    const start = member.offset * 8 + field.bitOffset;
+    if ((!inUnit && !unit) || !(field.bitSize > 0) || start + field.bitSize > sizeBits) { broken = true; continue; }
+    const type = unit ? describeBitField(field, unit, context) : rendered;
+    if (context.exhaustedReason != null) return;
+    if (unit) packed = true;
+    fields.push({ index, type, inUnit, start, bitSize: field.bitSize });
+  }
+  const { conflict, bounds } = spanMembers(record, members, shown, fields, broken, sizeBits);
+  const inOrder = !conflict && record.keyword !== 'union';
+  for (const [at, { index, type, inUnit, start, bitSize }] of fields.entries()) {
+    const member = shown[index];
+    const room = bounds[at] - start - bitSize;
+    const positions = (bits) => 1 + Math.max(0, Math.floor(bits / BIT_FIELD_RANGE));
+    const count = positions(room);
+    const possible = positions(sizeBits - start - bitSize);
+    const unitBits = type.sizeBytes * 8;
+    if (count === 1) {
+      const firstByte = Math.floor(start / 8);
+      member.bits = { startBit: start, bitSize, firstByte, byteLength: Math.floor((start + bitSize - 1) / 8) - firstByte + 1, unitBits };
+    } else member.bits = { startBit: null, bitSize, unitBits };
+    if (possible > 1) {
+      // Those the order allows if they are several, else all that fit the structure.
+      const listed = count > 1 ? count : possible;
+      member.bits.candidates = Array.from({ length: Math.min(listed, MAX_BIT_CANDIDATES) }, (_, k) => start + k * BIT_FIELD_RANGE);
+      member.bits.candidateCount = listed;
+    }
+    const reason = count > 1 ? 'position-modulo-256' : conflict && !inUnit ? 'conflict' : possible > 1 ? 'member-order' : null;
+    if (reason) member.bits.reason = reason;
+    const open = reason === 'member-order' ? !inUnit : reason && (packed || inOrder);
+    member.type = open ? { ...type, complete: false } : type;
+  }
+}
+
+/**
+ * How far each bit-field could reach: to the next member of a structure in order,
+ * to the end of any other. A union has no order to break.
+ */
+function spanMembers(record, members, shown, fields, broken, sizeBits) {
+  const union = record.keyword === 'union';
+  const starts = new Map(fields.map((field) => [field.index, field]));
+  let end = 0;
+  let conflict = broken;
+  for (const [index, { offset }] of members.entries()) {
+    const field = starts.get(index);
+    const { type } = shown[index];
+    const start = field?.start ?? offset * 8;
+    if (!union && start < end) { conflict = true; break; }
+    end = start + (field?.bitSize ?? type.widthBits ?? (type.sizeBytes ?? 0) * 8);
+  }
+  const bounds = [];
+  let next = sizeBits; // the first offset behind the one being looked at
+  let from = null;
+  for (let index = members.length - 1, at = fields.length - 1; !union && !conflict && index >= 0; index -= 1) {
+    const { offset } = members[index];
+    if (from != null && offset < from) next = Math.min(from * 8, sizeBits);
+    from = offset;
+    if (at >= 0 && fields[at].index === index) { bounds[at] = next; at -= 1; }
+  }
+  return { conflict, bounds: bounds.length ? bounds : fields.map(() => sizeBits) };
 }
 
 /** The array a type is, with the qualifiers of its LF_MODIFIER records, or null. */
@@ -1522,8 +1643,7 @@ function arrayBehind(types, typeIndex, context) {
 
 /**
  * REG-PDB-ARRAY: LF_ARRAY has the size of the whole array, so `int x[10]` is 40
- * bytes of a 4-byte type. `Fwd x[4]` names the declaration of Fwd, whose size is
- * 0; the definition has it. A bound that does not follow stays `[]`, as in
+ * bytes of a 4-byte type. A bound that does not follow stays `[]`, as in
  * `int tail[][3]`, and the type is not exact.
  *
  * `typedef int Row[4]; const Row x[5];` has a modifier between its arrays. The
@@ -1549,60 +1669,125 @@ function renderArray({ record, prefix }, types, context) {
   }
   const element = renderTypeIndex(last.elementType, types, 1, context);
   if (context.exhaustedReason != null) return unknownTypeDescriptor();
-  const definition = element.complete ? null : definitionOf(types, last.elementType, context);
-  dims.push(count(last.sizeBytes, element.widthBits ? element.widthBits / 8 : definition?.sizeBytes ?? element.sizeBytes));
+  dims.push(count(last.sizeBytes, element.widthBits ? element.widthBits / 8 : element.sizeBytes));
   const known = dims.every((dim) => dim != null);
-  // clang writes a vector as an array: three of 3 floats have 48 bytes, since each
-  // is padded to 16, which is also `float[4][3]`. The bounds are not proven then.
+  // REG-PDB-VECTOR: clang writes a vector as an array. Three of 3 floats have 48
+  // bytes, since each is padded to 16, and so has `float[4][3]`: both are the same
+  // record, which one structure of each shares after the linker. Nothing in it, nor
+  // the compilers a PDB lists, says which it was (docs/ENGINE_METADATA.md).
   let padded = 1;
   while (padded < last.sizeBytes) padded *= 2;
-  const vector = outer != null && padded !== last.sizeBytes && outer.sizeBytes % padded === 0
-    && ['integer', 'float', 'boolean'].includes(element.class);
+  const vectorLength = dims.at(-1);
+  const vector = outer != null && vectorLength != null && padded !== last.sizeBytes && outer.sizeBytes > 0
+    && outer.sizeBytes % padded === 0 && ['integer', 'float', 'boolean'].includes(element.class);
+  const ambiguity = vector && dims.slice(0, -2).every((dim) => dim != null) ? {
+    reason: 'padded-vector',
+    candidates: [...(known ? [{ dims }] : []),
+      { dims: [...dims.slice(0, -2), outer.sizeBytes / padded], vectorLength, vectorBytes: padded }],
+  } : null;
   const name = context.admitName([qualifiers, element.name, dims.map((dim) => `[${dim ?? ''}]`).join('')]);
   return name == null ? unknownTypeDescriptor() : {
     name, sizeBytes: record.sizeBytes, class: 'array', dims: known ? dims : [], elementType: `${qualifiers}${element.name}`,
-    complete: known && !vector && (element.complete || wholeDefinition(types, definition)),
+    complete: known && !vector && element.complete, ...(ambiguity && { ambiguity }),
   };
 }
 
-/** Definitions by name, for one type table; null when two of them differ. */
+/** Definitions of one type table; null when several share the name. */
 const definitionsByTypes = new WeakMap();
 
-/** What a declaration and its definition share. An unnamed type has nothing. */
-function definitionKey({ kind, keyword, uniqueName, name }) {
-  if (uniqueName) return `${kind} ${uniqueName}`;
-  return name && !/<unnamed|<anonymous|__unnamed/.test(name) ? `${kind} ${keyword ?? ''}\0${name}` : null;
+function indexDefinitions(types) {
+  const unique = new Map();
+  const named = new Map();
+  for (const type of types.values()) {
+    if ((type.kind !== 'aggregate' && type.kind !== 'enum') || isDeclaration(type)) continue;
+    if (type.uniqueName) unique.set(type.uniqueName, unique.has(type.uniqueName) ? null : type);
+    if (type.name) named.set(type.name, named.has(type.name) ? null : type);
+  }
+  return { unique, named, declared: new Map() };
+}
+
+const isDeclaration = (type) => type.forwardReference === true || ((type.properties ?? 0) & CLASS_OPTION_FORWARD_REFERENCE) !== 0;
+
+/**
+ * REG-PDB-FORWARD: the one definition a declaration may stand for and whether that
+ * is proven, or null. Kept for each declaration, since a name may have 64 KB. A
+ * member, pointer or parameter names the declaration `struct Node;`, which has no
+ * size, even when the PDB has the definition. A PDB may hold several types of one
+ * name, as the MSVC sample does for `<unnamed-tag>`: none of them is used then.
+ */
+function definitionOf(types, record) {
+  if (!types || !isDeclaration(record)) return null;
+  if (!definitionsByTypes.has(types)) definitionsByTypes.set(types, indexDefinitions(types));
+  const { unique, named, declared } = definitionsByTypes.get(types);
+  if (!declared.has(record)) {
+    const definition = findDefinition(record, unique, named);
+    declared.set(record, definition && { definition, proven: provenDefinition(types, record, definition) });
+  }
+  return declared.get(record);
+}
+
+function findDefinition(record, unique, named) {
+  const found = record.uniqueName ? unique.get(record.uniqueName)
+    : /<unnamed|<anonymous|__unnamed/.test(record.name) ? null : named.get(record.name);
+  if (!found || found.kind !== record.kind || found.name !== record.name) return null;
+  // `class Node;` may declare a struct, but never a union.
+  const same = record.uniqueName ? (found.keyword === 'union') === (record.keyword === 'union')
+    : !found.uniqueName && found.keyword === record.keyword;
+  return same ? found : null;
+}
+
+// Names two files may use for different types. clang 18 writes the same
+// `.?AUL@?1??f@@YAHXZ@` for a local type of two static functions f, `<lambda_0>`
+// for the first lambda of each file, `?A0x9B872663` for an unnamed namespace in two
+// files called v.cpp, `<unnamed-type-v>` for the type of a static v and `$1?tbl@@`
+// for a template over a static tbl. cl adds a hash of the file to a local name.
+const FILE_LOCAL_NAME = /<unnamed-|<lambda_(?![0-9a-f]{32}>)|@\?(?:\d|[A-P]+@)\?|\?A(?:0x|@@)|\$(?:[1EFGHIJ]\?|M)/;
+const FILE_HASH = /`[0-9a-f]{8}$/;
+// `struct Outer { struct { int a; } v; }` is no local type: a class has one v.
+const UNNAMED_MEMBER_TYPE = /^\.?\?A(?:W4|[TUV])<unnamed-(?:type|enum)-(?!\$S)[^>]*>/;
+
+/**
+ * The same for the `_ZTS` names of MinGW: `_ZTS3$_0`, `_ZTSZL1fvE1L`,
+ * `_ZTSN12_GLOBAL__N_11HE`. `_ZTS4Zone` has its Z in an identifier, so those are
+ * stepped over. What this does not know, such as an expression, counts as local.
+ */
+function isFileLocalItanium(name) {
+  const known = /L[a-z]n?\d+E|[STA][0-9A-Z]*_/y; // literals, substitutions, bounds
+  const length = /\d+/y;
+  for (let at = 4; at < name.length;) {
+    known.lastIndex = length.lastIndex = at;
+    if (known.test(name)) { at = known.lastIndex; continue; }
+    const digits = length.exec(name)?.[0];
+    if (digits) {
+      const end = length.lastIndex + Number(digits);
+      const identifier = name.slice(length.lastIndex, end);
+      if (end > name.length || !/^[A-Za-z_]\w*$/.test(identifier) || identifier.startsWith('_GLOBAL__N_')) return true;
+      at = end;
+    } else if (/[$ZXL]|U[lt]|D[TtvBOF]/y.test(name.slice(at, at + 2))) return true;
+    else at += 1;
+  }
+  return false;
+}
+
+function isFileLocal({ uniqueName, properties = 0 }) {
+  if (uniqueName.startsWith('_ZTS')) return (properties & CLASS_OPTION_SCOPED) !== 0 || isFileLocalItanium(uniqueName);
+  const name = properties & CLASS_OPTION_NESTED ? uniqueName.replace(UNNAMED_MEMBER_TYPE, '') : uniqueName;
+  return !FILE_HASH.test(name) && ((properties & CLASS_OPTION_SCOPED) !== 0 || FILE_LOCAL_NAME.test(name));
 }
 
 /**
- * The one definition behind a forward reference, through modifiers. A PDB may
- * hold two types of one name, as the MSVC sample does: neither is used then.
+ * A definition that is whole, and is that of the declaration by the unique name the
+ * compiler wrote for this purpose. clang writes none in C, where two files may each
+ * have their own `struct Node`, one of them only declared: that size is shown, but
+ * the type is not exact. A declaration with a size or members contradicts itself.
  */
-function definitionOf(types, typeIndex, context) {
-  let record = types.get(typeIndex);
-  for (let depth = 0; record?.kind === 'modifier'; depth += 1) {
-    if (depth >= context.maxDepth || !Number.isSafeInteger(record.modifiers) || (record.modifiers & ~MODIFIER_KNOWN_MASK) !== 0) return null;
-    record = types.get(record.underlying);
-  }
-  const declares = (type) => ((type.properties ?? 0) & CLASS_OPTION_FORWARD_REFERENCE) !== 0;
-  if (!record || (record.kind !== 'aggregate' && record.kind !== 'enum') || !declares(record)) return null;
-  let definitions = definitionsByTypes.get(types);
-  if (!definitions) {
-    definitions = new Map();
-    for (const type of types.values()) {
-      if ((type.kind !== 'aggregate' && type.kind !== 'enum') || declares(type)) continue;
-      const key = definitionKey(type);
-      if (key) definitions.set(key, definitions.has(key) ? null : type);
-    }
-    definitionsByTypes.set(types, definitions);
-  }
-  return definitions.get(definitionKey(record)) ?? null;
-}
-
-function wholeDefinition(types, definition) {
-  if (!definition) return false;
-  return definition.kind === 'enum' ? definition.complete === true
-    : definition.knownProperties !== false && completeAggregateFields(definition, types.get(definition.fieldList));
+function provenDefinition(types, declaration, definition) {
+  const { uniqueName, properties = 0 } = declaration;
+  if (!uniqueName || isFileLocal(declaration)) return false;
+  if (declaration.memberCount || declaration.fieldList || declaration.sizeBytes) return false;
+  if (definition.kind === 'enum') return (properties & ~CLASS_OPTIONS_KNOWN_MASK) === 0 && definition.complete === true;
+  return declaration.knownProperties !== false && definition.knownProperties !== false && definition.sizeBytes != null
+      && completeAggregateFields(definition, types.get(definition.fieldList));
 }
 
 /** Renders a TPI type index as a nominal name plus machine facts. */
@@ -2048,15 +2233,18 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
     }
     const describe = ({ index, record, fields }) => {
       const segments = [...fieldListSegments(parsed.tpi.types, fields)];
+      const listed = segments.flatMap((segment) => segment.members);
+      const members = listed.map((member) => ({
+        name: member.name,
+        offset: member.offset,
+        type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
+      }));
+      placeBitFields(parsed.tpi.types, record, listed, members, renderContext);
       return {
         typeIndex: index,
         name: record.name,
         sizeBytes: record.sizeBytes,
-        members: segments.flatMap((segment) => segment.members.map((member) => ({
-          name: member.name,
-          offset: member.offset,
-          type: renderTypeIndex(member.typeIndex, parsed.tpi.types, 0, renderContext),
-        }))),
+        members,
         // Not part of the object: they have a type but no offset.
         staticMembers: segments.flatMap((segment) => segment.statics.map((member) => ({
           name: member.name,
