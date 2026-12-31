@@ -18,6 +18,7 @@
 
 import { isPseudocodeVarName } from './decompiler/ida-style-lines.js';
 import { asByteSource } from './binary/source.js';
+import { mergeConcurrentStructs } from './platform/notes-idb.js';
 import { hashByteSource, sha256TreeByteSource } from './platform/hash.js';
 import {
   MAX_PROJECT_BYTES,
@@ -337,7 +338,7 @@ export class NoteStore {
     this._confirmedMissingPrimary = false;
     this._authoritativeNotes = false;
     this._restoringMirror = false;
-    this._deferredSnapshot = false;
+    this._deferredSnapshot = 0;
     this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
     this._mirrorSeedFailed = false;
@@ -509,7 +510,7 @@ export class NoteStore {
     for (const edit of this._localDirty.values()) if (edit.pendingSeed) return true;
     return false;
   }
-  get hasPendingMirrorEdits() { return this.hasPendingPointWrites || (this._deferredSnapshot && !this._authoritativeNotes); }
+  get hasPendingMirrorEdits() { return this.hasPendingPointWrites || (this._deferredSnapshot > 0 && !this._authoritativeNotes); }
   get _waitingForInitialMirror() {
     return this._useIdb && !this._authoritativeNotes && !this._commentClearTicket
       && (this._restoringMirror || this.needsMirrorSeedRecovery || this._awaitingDelta?.());
@@ -551,7 +552,8 @@ export class NoteStore {
       // copy of comment 7. Add edits held for this seed without replacing it.
       const pending = new Map(this._localDirty);
       const beforeSeed = this._idbQueue;
-      const localStructs = this._deferredSnapshot ? copyStructs(this.structs) : undefined;
+      const deferred = this._deferredSnapshot;
+      const localStructs = deferred ? copyStructs(this.structs) : undefined;
       result = await this._idb.seedIfMissing(this.id, snapshot, {
         guard:current, pending, localStructs, baseStructs:this._idbSnapshot.structs,
       });
@@ -559,13 +561,13 @@ export class NoteStore {
       if ((result.seeded || (result.empty && current())) && (pending.size || localStructs)) {
         // Only a matching local basis may be refreshed by the complete read.
         if (localStructs) this._idbSnapshot.structs = localStructs;
-        this._deferredSnapshot = false;
+        if (this._deferredSnapshot === deferred) this._deferredSnapshot = 0;
         for (const [key, edit] of pending) {
           if (this._localDirty.get(key) !== edit) continue;
           this._localDirty.delete(key);
           if (edit.kind === 'comments') this._commentCanonical.delete(edit.key);
         }
-        this.dirty = this._localDirty.size > 0 || !!this._idbSnapshot.error;
+        this.dirty = !!this._deferredSnapshot || this._localDirty.size > 0 || !!this._idbSnapshot.error;
         this.lastMutationSaved = !this.dirty;
         // Supersede the deferred point's false receipt, never a later write.
         if (this._idbQueue === beforeSeed && !this.dirty) this._idbQueue = Promise.resolve(true);
@@ -700,7 +702,7 @@ export class NoteStore {
             this.lastSaveError = this._idbSnapshot.error;
             return true;
           }
-          this.dirty = this._localDirty.size > 0;
+          this.dirty = !!this._deferredSnapshot || this._localDirty.size > 0;
           this.lastMutationSaved = !this.dirty;
           // REG-POINT-RECOVERY (#10285, tests/names-multitab-sync.test.mjs):
           // a successful later write clears a transient point failure. Dirty
@@ -849,8 +851,20 @@ export class NoteStore {
       // can mean an unrelated signature. Compare nested members against
       // their own base, including a deletion that leaves the list empty.
       if (!this._idbSnapshot.error && Array.isArray(loaded.meta?.structs)
-          && JSON.stringify(this.structs) === JSON.stringify(this._idbSnapshot.structs)) {
-        const incoming = copyStructs(loaded.meta.structs);
+          && (this._deferredSnapshot || JSON.stringify(this.structs) === JSON.stringify(this._idbSnapshot.structs))) {
+        // #10290: if the insert won the race, keep both Original from
+        // storage and Later from the editor. The latter still needs a save.
+        let incoming;
+        try {
+          incoming = copyStructs(this._deferredSnapshot
+            ? mergeConcurrentStructs(this._idbSnapshot.structs, this.structs, loaded.meta.structs, !!loaded.meta.cleared)
+            : loaded.meta.structs);
+        } catch (error) {
+          this._mirrorRefreshRequired = true;
+          this._mirrorSaveError = this.lastSaveError = normalizeSaveError(error);
+          this.onSaveError?.(this.lastSaveError);
+          return {found:true, migrated:false, error:this.lastSaveError};
+        }
         // TypeStore retains this array while an editor is open.
         this.structs.length = 0;
         for (const row of incoming) this.structs.push(row);
@@ -1807,6 +1821,7 @@ export class NoteStore {
       this._commentViewRevision=result.revision;
       this._updateIdbRevision(result.revision);
       this._idbSnapshot = { revision: result.revision, structs: copyStructs(snapshot.structs) };
+      this._deferredSnapshot = 0;
       request.committed = request.publish(true);
       const next = ++this._revCounter;
       this._broadcastSync({ op:'save', replace:true, generation, rev:next, idbRev:result.revision });
@@ -1830,7 +1845,9 @@ export class NoteStore {
       // not create a partial primary that hides memo 7. A peer may already
       // own the same row, so never bulk-write a held edit past its fence.
       if (!replace && (this.hasPendingPointWrites || this._waitingForInitialMirror)) {
-        this._deferredSnapshot = true;
+        // #10290 (notes-idb.test.mjs): a later in-place structure edit
+        // invalidates an outstanding seed just like a point edit does.
+        this._deferredSnapshot = ++this._revCounter;
         this.dirty = true;
         this.lastMutationSaved = false;
         return false;
@@ -1901,6 +1918,7 @@ export class NoteStore {
           if(Number.isSafeInteger(result?.commentFenceRevision))
             this._commentFenceRevision=Math.max(this._commentFenceRevision,result.commentFenceRevision);
           basis.structs = snapshot.structs;
+          if (this._deferredSnapshot <= rev) this._deferredSnapshot = 0;
           let commentsCommitted=false;
           for (const [k, meta] of dirtySnapshot) {
             const cur = this._localDirty.get(k);
@@ -2282,6 +2300,7 @@ export class NoteStore {
               this._mirrorRefreshRequired=false;
               this._mirrorSeedFailed=false;
               this._pendingProjectMirror=null;
+              this._deferredSnapshot=0;
               this._mirrorSaveError=null;
               this._hydrateSeq++;
             }

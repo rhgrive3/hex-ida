@@ -105,7 +105,7 @@ function clearRevision(meta) {
 // REG-NOTES-CLEAR-STRUCTS (#10282, tests/notes-idb.test.mjs): structures
 // have no per-key localDirty records. Replay only edits since the last local
 // snapshot, rejecting ambiguous legacy names or concurrent edits before I/O.
-function mergeConcurrentStructs(base, local, remote, remotelyCleared) {
+export function mergeConcurrentStructs(base, local, remote, remotelyCleared) {
   if (!Array.isArray(local)) return remote;
   if (!Array.isArray(base)) return remotelyCleared ? remote : local;
   // REG-NOTES-STRUCT-SYNC (#10282, tests/notes-idb.test.mjs): an

@@ -1716,6 +1716,51 @@ test('a full save of a new structure cannot impersonate a legacy migration', asy
   } finally { notes.dispose(); await db.close(); }
 });
 
+// #10290: saving a structure edits the shared array in place. A seed
+// snapshot taken before that edit cannot acknowledge it, even if it commits.
+for (const timing of ['before insert', 'after insert']) {
+  test('a newer structure edit stays dirty across a pending seed ' + timing, async () => {
+    const {NoteStore} = await import('../js/names.js');
+    const db = new NotesIdbBackend({indexedDB:createMockIndexedDB().factory});
+    const id = 'structure-race', notes = new NoteStore(id,[],{idb:db,storage:null,enableSync:false});
+    const seed = db.seedIfMissing.bind(db);
+    const backup = {comments:{7:'backup'},structs:[{name:'Original'}]};
+    try {
+      await notes.hydrateFromIdb();
+      db.seedIfMissing = async()=>{throw new Error('offline');};
+      assert.equal((await notes.restoreNotesFromMirror(backup)).refreshed,false);
+      notes.structs.push({name:'First'});
+      assert.equal(notes.save(),false);
+      await notes.hydrateFromIdb();
+      const edit = () => {
+        notes.structs.push({name:'Later'});
+        assert.equal(notes.save(),false);
+      };
+      db.seedIfMissing = async (...args) => {
+        if (timing === 'before insert') edit();
+        const result = await seed(...args);
+        if (timing === 'after insert') edit();
+        return result;
+      };
+      await notes.restoreNotesFromMirror(backup);
+      assert.equal(notes.dirty,true);
+      assert.equal(await notes.confirmPrimarySave(),false);
+      db.seedIfMissing = seed;
+      if (timing === 'before insert') {
+        assert.equal((await db.loadStore(id)).found,false);
+        assert.equal((await notes.restoreNotesFromMirror(backup)).refreshed,true);
+      } else {
+        assert.equal(await notes.saveAsync(),true);
+        await notes.hydrateFromIdb();
+      }
+      const stored = await db.loadStore(id);
+      assert.equal(stored.entries.comments.get('7'),'backup');
+      assert.deepEqual(stored.meta.structs.map(s=>s.name),['Original','First','Later']);
+      assert.deepEqual(notes.structs,stored.meta.structs);
+    } finally { notes.dispose(); await db.close(); }
+  });
+}
+
 test('failed full read plus successful single memo save cannot replace the complete mirror', async () => {
   const {NoteStore} = await import('../js/names.js');
   const {factory} = createMockIndexedDB();
