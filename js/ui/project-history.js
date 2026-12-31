@@ -85,6 +85,8 @@ export function openProjectHistory(app, t) {
     el('p','muted',t('このブラウザ・同じファイル専用。表示設定は変更せず、元ファイルと解析キャッシュは複製しません。32世代／重複を除く64 MiBまで。','Local to this browser and file. Keeps current display settings; does not copy the file or analysis caches. Up to 32 snapshots / 64 MiB of unique data.')));
   body.append(el('p','muted',t('名前やメモなどのプロジェクト編集を保存します。型の固定状態は含まれません。','Snapshots include project edits such as names and notes, but not type pinning.')));
   const name = el('input','mono');
+  let nameRevision = 0;
+  name.addEventListener('input', () => { nameRevision++; });
   name.maxLength = 80; name.placeholder = t('例：名前を変更する前','e.g. Before renaming');
   name.setAttribute('aria-label', t('保存世代の名前', 'Snapshot name'));
   const list = el('div','ui-list');
@@ -112,12 +114,16 @@ export function openProjectHistory(app, t) {
     }
   };
   const save = button(t('現在の状態を保存','Save current state'),'chip strong', () => run(async guard => {
-    const label = name.value.trim();
+    const submittedRevision = nameRevision, submittedName = name.value;
+    const label = submittedName.trim();
     if (!label) { status.textContent = t('保存世代の名前を入力してください。','Enter a snapshot name.'); name.focus(); return; }
     assertSnapshotScope();
     const packed = await packVersion(serializeVersionProject(ws.snapshot()));
     guard(); const rows = await saveVersion(db,ctx.owner,label,packed,guard);
-    ctx.guard(); name.value=''; drawVersions(rows); status.textContent=t('保存しました。','Saved.');
+    ctx.guard();
+    // REG-SNAPSHOT-NAME-DRAFT: an edit during saving belongs to the next snapshot.
+    if (nameRevision === submittedRevision && name.value === submittedName) name.value = '';
+    drawVersions(rows); status.textContent=t('保存しました。','Saved.');
   }));
   save.disabled=true;
   body.append(name,save,list,el('h3','',t('このセッションの編集履歴','Session edit history')));

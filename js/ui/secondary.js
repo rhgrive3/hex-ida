@@ -192,7 +192,7 @@ function renderSettings(app, router) {
     explain.type = 'button';
     explain.setAttribute('aria-pressed', String(!!app.prefs.explain));
     explain.append(rowWords(pick('命令の解説を表示', 'Explain each instruction'), app.prefs.explain ? styleHint : ''), h('span', 'ui-switch'));
-    explain.addEventListener('click', () => { app.setExplain(!app.prefs.explain); render(); });
+    explain.addEventListener('click', () => { reportAppearanceSave(app.setExplain(!app.prefs.explain)); render(); });
     s.body.append(rowGroup(pick('コード', 'Code'), [
       codePreview(app, !!styleHint),
       explain,
@@ -200,11 +200,11 @@ function renderSettings(app, router) {
         ['ja', pick('文章', 'Plain')],
         ['pseudo', pick('疑似C', 'Pseudocode')],
         ['both', pick('両方', 'Both')],
-      ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }),
+      ], app.prefs.noteStyle || 'ja', (key) => { reportAppearanceSave(app.setNoteStyle(key)); render(); }),
       settingRow(pick('16進の区切り', 'Hex spacing'), 'hex-spacing', [
         ['spaced', 'F6 57 BD', pick('1バイトずつ空ける', 'Space-separated bytes')],
         ['joined', 'F657BD', pick('続けて表示', 'Joined bytes')],
-      ], app.store.get('hexJoined') ? 'joined' : 'spaced', (key) => { app.setHexJoined(key === 'joined'); render(); }),
+      ], app.store.get('hexJoined') ? 'joined' : 'spaced', (key) => { reportAppearanceSave(app.setHexJoined(key === 'joined')); render(); }),
     ]));
 
     // The press that closes the panel must not open it again.
@@ -354,8 +354,8 @@ function runTryAction(app, router, action) {
     case 'sections': router.navigate('/explorer/sections'); break;
     case 'struct': router.navigate('/explorer/data'); break;
     case 'explain':
-      app.setExplain(true);
-      toast(pick('命令の解説をオンにしました。', 'Instruction explanations are now on.'));
+      if (app.setExplain(true) === false) reportAppearanceSave(false);
+      else toast(pick('命令の解説をオンにしました。', 'Instruction explanations are now on.'));
       router.navigate('/code');
       break;
     default: break;

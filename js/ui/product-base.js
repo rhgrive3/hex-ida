@@ -9747,6 +9747,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       // REG-NARROW-TOOLS: a menu over the inspector owns the first Escape.
       if (event.defaultPrevented) return;
       if (closeMenu()) { event.preventDefault(); return; }
+      // A confirmation owns Escape even before its deferred focus runs.
+      // Its document key handler will dismiss it; never close the sheet behind it.
+      if (overlaysRoot()?.querySelector?.('.dialog')) return;
       if (closeTopSheet()) {
         event.preventDefault();
         scheduleFocusRestore();

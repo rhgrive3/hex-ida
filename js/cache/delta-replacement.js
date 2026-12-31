@@ -17,19 +17,42 @@ const itemKey = {
   shiftedPtrs: item => [item.fnVa ?? item.funcVa, item.varKey],
 };
 
-function items(field, value) {
+function items(field, value, recovery = false) {
   if (field === 'customAbis' || field === 'stackSlotOverrides' || field === 'shiftedPtrs') {
     value = canonicalRecoveryCollection(field, value);
   }
   if (!Array.isArray(value)) return new Map(Object.entries(value || {}));
   const result = new Map();
+  const occurrences = new Map();
   for (const [index, item] of value.entries()) {
     const key = item && itemKey[field]?.(item);
     const id = key == null ? null : stableStringify(key);
     // Keep unnamed and repeated items in the count instead of collapsing them.
-    result.set(id == null || result.has(id) ? '#' + index : id, item);
+    if (recovery && (id == null || result.has(id))) {
+      // Unnamed annotations in two independent snapshots may share an index.
+      const content = stableStringify(item);
+      const occurrence = occurrences.get(content) || 0;
+      occurrences.set(content, occurrence + 1);
+      result.set('#' + occurrence + ':' + content, item);
+    } else {
+      result.set(id == null || result.has(id) ? '#' + index : id, item);
+    }
   }
   return result;
+}
+
+// #10290 (ui-resilience-errors-and-locks): replay only edits made while
+// waiting for the primary. An empty initial view is not a deletion of the
+// entire backup. Reuse the same keys as the explicit import preview.
+export function mergePendingEdits(field, baseline, live, saved) {
+  const before = items(field, baseline, true);
+  const after = items(field, live, true);
+  const merged = items(field, saved, true);
+  for (const key of before.keys()) if (!after.has(key)) merged.delete(key);
+  for (const [key, item] of after) {
+    if (!before.has(key) || stableStringify(before.get(key)) !== stableStringify(item)) merged.set(key, item);
+  }
+  return Array.isArray(live) ? Array.from(merged.values()) : Object.fromEntries(merged);
 }
 
 export function deltaReplacementSummary(current, incoming) {

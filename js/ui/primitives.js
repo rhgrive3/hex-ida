@@ -494,7 +494,21 @@ export function noteButton(words, { label = isJa() ? '補足' : 'About this', wa
     // Product keyboard shortcuts listen on document in capture phase. A
     // note above a sheet must consume Escape before closing that sheet.
     window.addEventListener('keydown', event => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // A background note must not consume a foreground dialog's Escape.
+      const layerSelector = 'dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], .sheet:not(.parked), .dialog, .hex-modal:not([data-open="false"]), .menu';
+      const inactiveSelector = '[hidden], [inert], [aria-hidden="true"], .sheet.parked, [data-open="false"]';
+      const activeLayer = event.composedPath().find(el => el instanceof Element && el.matches(layerSelector));
+      if (wrap.closest(inactiveSelector) ||
+          (activeLayer instanceof Element && !activeLayer.contains(wrap))) return;
+      // Sheets/alerts can mount synchronously and move focus on the next frame.
+      // Use the live overlay order too, not just the stale key target.
+      const visibleLayers = [...document.querySelectorAll(layerSelector)].filter(el =>
+        !el.closest(inactiveSelector) && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      const topLayer = visibleLayers.findLast(el => el.matches('.menu')) ??
+        visibleLayers.findLast(el => el.matches('dialog[open], .dialog, [role="alertdialog"]')) ??
+        visibleLayers.at(-1);
+      if (topLayer && !topLayer.contains(wrap)) return;
       let top = openNotes.length - 1;
       while (top >= 0 && !openNotes[top].isOpen()) top--;
       if (openNotes[top] !== owner) return;

@@ -119,8 +119,28 @@ async function verifyNamedHistory(browser, url, pinChecks = false) {
       assert.equal(await sheet().getByRole('button',{name:'Restore',exact:true}).count(),0);
       await p.evaluate(()=>{delete window.__app.v6.pinnedMasks.__snapshotTest;});
     }
+    const nameBox = sheet().getByRole('textbox',{name:'Snapshot name'});
+    if (!pinChecks) {
+      // REG-SNAPSHOT-NAME-DRAFT: pause one save so the user can start a new name.
+      await p.evaluate(() => {
+        const proto = SubtleCrypto.prototype, original = proto.digest;
+        proto.digest = function(...args) {
+          proto.digest = original;
+          return new Promise(resolve => { window.__releaseSnapshotSave = resolve; })
+            .then(() => original.apply(this, args));
+        };
+      });
+    }
     await sheet().getByRole('button',{name:'Save current state'}).click();
-    await sheet().getByText('Saved.',{exact:true}).waitFor();await close();
+    if (!pinChecks) {
+      await p.waitForFunction(() => !!window.__releaseSnapshotSave);
+      try { await nameBox.fill('Next draft'); }
+      finally { await p.evaluate(() => { window.__releaseSnapshotSave(); delete window.__releaseSnapshotSave; }); }
+    }
+    await sheet().getByText('Saved.',{exact:true}).waitFor();
+    assert.equal(await nameBox.inputValue(), pinChecks ? '' : 'Next draft', 'saving clears only the submitted draft');
+    await sheet().getByText('Before edit',{exact:true}).waitFor();
+    await close();
     await edit('second');await edit('third');await show();
     if(pinChecks){
       // Reproduce a new pin appearing after the sheet's checks but before import
@@ -461,27 +481,47 @@ async function run() {
 
     // REG-IMPORT-HISTORY: editing A to B to C and reloading A must never
     // allow the old B/C to be replayed by either keyboard shortcut.
-    const history = await page.evaluate(async () => {
+    const historyFile = await page.evaluateHandle(() => window.__app.exportProjectFile());
+    // REG-COMMENT-UNDO-RECEIPT (#10285): edit through the real memo form and
+    // wait for the primary save before applying history. The old synchronous
+    // setters bypassed the editor's confirmation and replayed unconfirmed text.
+    for (const after of ['B', 'C']) {
+      await page.evaluate(async () => {
+        const { showComment } = await import('/js/tools-base.js');
+        showComment(window.__app, window.__app.symbols.funcs[0]);
+      });
+      const editor = page.locator('.sheet:not(.parked).sheet-form');
+      await editor.locator('textarea').fill(after);
+      await editor.getByRole('button', { name:'Save', exact:true }).click();
+      await editor.waitFor({state:'detached'});
+      await page.waitForFunction(after => {
+        const app=window.__app, addr=app.symbols.funcs[0];
+        return app.notes.comment(addr)===after && app.notes.confirmedComment(addr)===after;
+      }, after);
+    }
+    const history = await page.evaluate(async file => {
       const app = window.__app;
       const addr = app.symbols.funcs[0];
-      const file = await app.exportProjectFile();
-      const edit = (after) => {
-        const before = app.notes.comment(addr);
-        app.notes.setComment(addr, after);
-        app.recordUndo({ type: 'comment', addr, before, after });
-      };
-      edit('B');
-      edit('C');
-      app.undoEdit();
       const state = () => [app.notes.comment(addr), app.canUndoEdit(), app.canRedoEdit()];
+      const prepared = state();
+      const undone = await app.undoEdit();
+      const afterUndo = state();
+      const redone = await app.redoEdit();
+      const afterRedo = state();
+      const undoneAgain = await app.undoEdit();
+      const beforeImport = state();
       const badDelta = await app.importDeltaJson('{broken');
       let rejected = false;
       try { await app.importProjectFile(new Blob(['{broken'])); } catch { rejected = true; }
       const failed = state();
       await app.importProjectFile(file);
-      return { rejected, bad: badDelta.ok, failed, restored: state(), undo: app.undoEdit(), redo: app.redoEdit() };
-    });
+      return { prepared, undone, afterUndo, redone, afterRedo, undoneAgain, beforeImport,
+        rejected, bad: badDelta.ok, failed, restored: state(), undo: await app.undoEdit(), redo: await app.redoEdit() };
+    }, historyFile);
+    await historyFile.dispose();
     assert.deepEqual(history, {
+      prepared: ['C', true, false], undone: true, afterUndo: ['B', true, true],
+      redone: true, afterRedo: ['C', true, false], undoneAgain: true, beforeImport: ['B', true, true],
       rejected: true, bad: false, failed: ['B', true, true],
       restored: ['saved', false, false], undo: false, redo: false,
     });

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { t, setLang } from '../js/i18n.js';
 import { formatProjectError } from '../js/project/errors.js';
+import { PatchSet } from '../js/patch.js';
+import { BookmarkStore } from '../js/cache/delta-session.js';
 import { App } from '../js/app.js';
 import { NoteStore } from '../js/names.js';
 import { isTruncatedWithoutFunctions } from '../js/ui/product-base.js';
@@ -524,4 +526,146 @@ test('product-base.js capture-phase shortcut guards fileLoading and tools-base.j
   assert.ok(applyCalls.length >= 2, `expected _applySymbolRenames in both notes import and clear-all, got ${applyCalls.length}`);
   const emptyGuards = toolsBaseSrc.match(/app\.symbols\s*&&\s*app\.symbols\s*!==\s*EMPTY_INDEX/g) || [];
   assert.ok(emptyGuards.length >= 2, `expected EMPTY_INDEX guard in both fallback paths, got ${emptyGuards.length}`);
+});
+
+test('attached notes resume a failed delta restore once and keep intervening edits', async () => {
+  const file = Object.assign(new Blob(['test']), { name:'recovery.bin' });
+  const info = { name:file.name, size:4, slices:[] };
+  const store = makeMockStore({ file, fileInfo:info, sliceIndex:0, currentAddress:1n });
+  let offline = true, loads = 0, saves = 0;
+  const restored = Promise.withResolvers();
+  const applied = [], saved = [], errors = [];
+  const app = Object.assign(Object.create(App.prototype), {
+    store, backend:{gen:1,ensureBinaryId:async ()=>'bin_sha256_' + '1'.repeat(64)},
+    notesIdb:{async loadStore() {
+      if (offline) throw new Error('temporarily offline');
+      return {found:true, meta:{revision:1}, entries:{comments:new Map([['7','primary']])}};
+    }},
+    _currentDeltaKey:()=> 'recovery', _isEphemeralMode:()=>false,
+    _reportSaveError(){}, _clearSaveError(){}, _reportRestoreError:e=>errors.push(e),
+    deltaSession:{
+      async load() {
+        loads++;
+        return {savedCount:1,delta:{comments:{7:'stale'},bookmarks:[],projectAnnotations:['prior']},
+          resume:{lastAddress:2n,explorerSort:'name'}};
+      },
+      async save(key, record) { saved.push(record); return true; },
+    },
+    scheduleDeltaSave() { if (this._isDeltaReady()) saves++; },
+    _applyDeltaRecord(record, options) { applied.push({record,options}); restored.resolve(); },
+  });
+  const notes = await app.attachNotes(file,info,0,1);
+  try {
+    assert.ok(notes);
+    assert.equal(await app.restoreDeltaSession(),null);
+    assert.ok(errors.length);
+    assert.equal(await app.flushDeltaSave(),false);
+    assert.equal(saved.length,0);
+    store.set({currentAddress:9n});
+    app.projectAnnotations = ['new edit'];
+    offline=false;
+    await notes.hydrateFromIdb();
+    await restored.promise;
+    assert.equal(app._isDeltaReady(),true);
+    assert.equal(applied.length,1);
+    assert.equal(applied[0].options.restoreNavigation,false);
+    assert.deepEqual(applied[0].record.delta.projectAnnotations,['prior','new edit']);
+    assert.equal(applied[0].record.resume.explorerSort,'name');
+    assert.equal(notes.comment(7n),'primary');
+    assert.equal(saves,1);
+    assert.equal(await app.flushDeltaSave(),true);
+    assert.equal(saved[0].resume.lastAddress,9n);
+    assert.equal(saved[0].delta.comments['7'],'primary');
+    const previous=loads;
+    await notes.hydrateFromIdb();
+    assert.equal(loads,previous);
+    assert.equal(applied.length,1);
+  } finally { notes?.dispose(); }
+});
+
+test('pending restore replays individual edits and does not save a lossy patch merge', async () => {
+  const store = makeMockStore({fileInfo:{name:'edits.bin',size:256},sliceIndex:0});
+  const notes = {requiresAtomicMirrorSeed:true, needsMirrorSeedRecovery:true,
+    async hydrateFromIdb() { return {error:new Error('offline')}; }};
+  const patches = new PatchSet(), bookmarks = new BookmarkStore();
+  const saved = [], errors = [];
+  const backup = {
+    patches:[{offset:16n,before:[0,0],after:[1,1]},{offset:48n,before:[0],after:[3]}],
+    bookmarks:[{addr:16n},{addr:48n}],
+    projectAnnotations:[{id:'prior'},{id:'edited',value:'old'},{id:'deleted'}],
+    displayHints:{saved:'yes',deleted:'yes'},
+  };
+  const hints = {deleted:'yes'};
+  const app = Object.assign(Object.create(App.prototype), {
+    store,notes,patches,bookmarks,backend:{gen:1},_currentDeltaKey:()=> 'key',_isEphemeralMode:()=>false,
+    projectAnnotations:[{id:'edited',value:'old'},{id:'deleted'}],
+    v6:{exportV2DeltaFields:()=>({displayHints:{...hints}}),
+      importV2DeltaFields(delta) { Object.assign(hints,delta.displayHints); }},
+    _reportRestoreError:e=>errors.push(e),scheduleDeltaSave(){},updateChrome(){},
+    deltaSession:{async load(){return {delta:backup};},async save(key,record){saved.push(record);return true;}},
+  });
+  patches.add(48n,[0],[3]);
+  bookmarks.toggle(48n);
+  assert.equal(await app.restoreDeltaSession(),null);
+  assert.match(errors[0].message,/offline/);
+  patches.clear();
+  patches.add(32n,[0],[2]);
+  patches.add(17n,[0],[7]);
+  bookmarks.toggle(48n);
+  bookmarks.toggle(32n);
+  app.projectAnnotations[0].value = 'updated';
+  app.projectAnnotations.splice(1,1,{id:'new'});
+  delete hints.deleted;
+  hints.live = 'yes';
+  Object.assign(notes,{needsMirrorSeedRecovery:false,hasAuthoritativeNoteSnapshot:true});
+  assert.equal(await app.restoreDeltaSession(),null);
+  assert.match(errors[1].message,/overlaps/);
+  assert.deepEqual(patches.list().map(p=>p.offset),[17n,32n]);
+  assert.equal(await app.flushDeltaSave(),false);
+  assert.equal(saved.length,0);
+  patches.remove(17n);
+  assert.ok(await app.restoreDeltaSession());
+  assert.equal(await app.flushDeltaSave(),true);
+  const {delta} = saved[0];
+  assert.deepEqual(delta.patches.map(p=>[p.offset,p.after]),[[16n,[1,1]],[32n,[2]]]);
+  assert.deepEqual(delta.bookmarks.map(b=>b.addr),[16n,32n]);
+  assert.deepEqual(delta.projectAnnotations,[{id:'prior'},{id:'edited',value:'updated'},{id:'new'}]);
+  assert.deepEqual(delta.displayHints,{saved:'yes',live:'yes'});
+});
+
+test('pending recovery on a later edit is coalesced and fenced by file and slice', async (t) => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const info = {}, notes = {requiresAtomicMirrorSeed:true, needsMirrorSeedRecovery:true,
+    async hydrateFromIdb() { return {error:new Error('offline')}; }};
+  const store=makeMockStore({fileInfo:info,sliceIndex:0});
+  let loads=0;
+  const app=Object.assign(Object.create(App.prototype), {
+    notes,store,backend:{gen:1},_currentDeltaKey:()=> 'key',_isEphemeralMode:()=>false,
+    deltaSession:{async load(){ loads++; return {delta:{},savedCount:0}; }},
+    _reportRestoreError(){},_applyDeltaRecord(){},
+  });
+  await app.restoreDeltaSession();
+  assert.equal(loads,1);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(app.scheduleDeltaSave(),false);
+  store.set({sliceIndex:1});
+  t.mock.timers.tick(400);
+  assert.equal(loads,1);
+  store.set({sliceIndex:0});
+  notes.needsMirrorSeedRecovery=false;
+  notes.hasAuthoritativeNoteSnapshot=true;
+  // A blocked write still permits a read of the surviving fallback.
+  app.deltaSession.isSaveBlocked = () => true;
+  app.scheduleDeltaSave();
+  app.scheduleDeltaSave();
+  t.mock.timers.tick(400);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(loads,2);
+  assert.equal(app._isDeltaReady(),true);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(app._deltaSaveTimer,null);
+  assert.equal(await app.flushDeltaSave(),false);
+  app._resetDeltaReadiness();
+  assert.equal(app._pendingDeltaRecovery,null);
+  assert.equal(app._deltaSaveTimer,null);
 });

@@ -140,7 +140,8 @@ export function codePlate(app, site, { name, onOpen, title = '' }) {
     waiting.style.setProperty('--lines', String(wantedRows(app, site).length));
     plate.append(waiting);
     void found.then((lines) => {
-      if (!waiting.isConnected) return;
+      // REG-RESULT-PREVIEW-MOUNT: a detached plate can still own its placeholder.
+      if (waiting.parentNode !== plate) return;
       if (lines) waiting.replaceWith(codeLines(lines, target)); else waiting.remove();
     });
   }
