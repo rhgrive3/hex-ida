@@ -13,10 +13,14 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, noteButton, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
+import { indexColumns, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
+import { readIndexView, applyIndexDensity, scopeColumns, INDEX_VIEW_EVENT } from './index-view.js';
+import { filterSegments, indexViewButton, indexFoot, indexPager } from './index-controls.js';
+import { rowGroup, actionRow } from './setting-rows.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
@@ -46,7 +50,7 @@ import { MAX_CHARS, MAX_LINES, textUnits } from '../graph-routing.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
 import {
-  classifyOmnibox, intentLabel,
+  COMMANDS, classifyOmnibox, intentLabel,
 } from '../ai/interaction/omnibox.js';
 import {
   buildOmniboxCandidatesSync, buildOmniboxCandidates, dispatchOmniboxItem,
@@ -80,13 +84,14 @@ import {
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
 import { createAssemblyPane } from './assembly-pane.js';
+import { codeFrame, createCodeSplit } from './code-split.js';
 import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
-import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
 import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
-import { workspaceInferredName, inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
+import { inferredNameAt, inferredForRow, inferredText, isUnnamed } from './inferred-name.js';
+import { mountInferredLabel } from './inferred-label.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -226,7 +231,7 @@ export function parseNoteEventAddr(ev) {
 let _productPanelsPromise = null;
 let _classTreePanelPromise = null;
 function productPanels() { return _productPanelsPromise ||= import('../panels.js'); }
-const graphicsLeadsTitle = () => text('3D 関連の候補', '3D leads');
+const graphicsLeadsTitle = () => commandLabel('graphics');
 const showGraphicsLeads = (app) => import('./panels/graphics-leads.js').then((panel) => panel.showGraphicsLeads(app));
 function lazyProductPanel(name) {
   return (...args) => productPanels().then((module) => {
@@ -492,9 +497,9 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
       try {
         toast(text(
           label
-            ? `「${String(label).slice(0, 32)}」はファイル実体を持たないデータ領域のため、参照元を確認してください。`
-            : 'ファイル実体を持たないデータ領域のため、参照元を確認してください。',
-          'This data region has no file bytes; showing references instead.',
+            ? `「${String(label).slice(0, 32)}」は実行時に使われる領域です。使っている場所を表示します。`
+            : 'ここは実行時に使われる領域です。使っている場所を表示します。',
+          'This area exists only while the app runs. Showing where it is used.',
         ));
       } catch { recordFallback('product-base:catch_L429'); }
     }
@@ -503,8 +508,8 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
   if (typeof document !== 'undefined') {
     try {
       toast(text(
-        label ? `「${String(label).slice(0, 32)}」への参照元（Xref）が見つからないため、データのアドレスを開きます。` : '参照元（Xref）が見つからないため、データのアドレスを開きます。',
-        'No code references found; opening data address.',
+        '使っている場所が見つからないので、データの場所を開きました。',
+        'No code uses it. Opened the data itself.',
       ));
     } catch { recordFallback('product-base:catch_L429'); }
   }
@@ -792,7 +797,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
   nameIn.placeholder = varKey;
   const apply = () => {
     if (gen != null && app.backend?.gen != null && app.backend.gen !== gen) {
-      toast(text('解析世代が変わったため変更を中断しました。', 'Analysis generation changed; rename cancelled.'));
+      toast(text('別のファイルに変わったため、名前は変えていません。', 'The file changed, so nothing was renamed.'));
       sheet.close();
       return;
     }
@@ -832,7 +837,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
     const before = app.notes?.varName?.(funcBig, varKey) || '';
     const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
     if (ok === false) {
-      toast(text('変数名の保存に失敗しました。', 'Failed to save variable name.'));
+      toast(text('変数名を保存できませんでした。', 'Could not save the variable name.'));
       return;
     }
     app._pseudocodeCache?.delete?.('0x' + funcBig.toString(16));
@@ -899,15 +904,25 @@ function shouldUseTypeRedo(app) {
  */
 export function functionActionMenuItems(app, addr, { assistant = null, anchor = null, viewItems = [] } = {}) {
   const name = () => functionName(app, addr);
+  const glyph = (id) => menuIcon(COMMANDS.find((command) => command.id === id)?.icon);
   return [
     ...(assistant ? [askAiMenuItem(assistant, functionAiItems(assistant, { address: addr, name: name() }), anchor)] : []),
-    { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
-    { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
-    { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, name()) },
-    { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する（Shift+Y）', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
+    { icon: glyph('rename'), label: commandLabel('rename'), action: () => showRename(app, addr) },
+    { icon: glyph('comment'), label: commandLabel('comment'), action: () => showComment(app, addr) },
+    { icon: glyph('bookmark-note'), label: commandLabel('bookmark-note'), action: () => editBookmarkNote(app, addr, name()) },
+    ...(app.v6?.openTypeEditPopover ? [{ icon: glyph('type'), label: commandLabel('type') + text('（Y）', ' (Y)'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: addr })) }] : []),
+    { icon: glyph('patch'), label: commandLabel('patch'), action: () => requireFile(app, () => showPatches(app, addr)) },
+    ...(app.v6?.openManualRecoveryPopover ? [{ icon: glyph('recover'), label: commandLabel('recover') + text('（Shift+Y）', ' (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
     ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
   ];
+}
+
+function toggleBookmark(app, address) {
+  const name = bookmarkLabel(app, address);
+  app.bookmarks?.toggle?.(address, { name });
+  toast(app.bookmarks?.has?.(address)
+    ? text(`「${name}」をブックマークしました。`, `Bookmarked "${name}".`)
+    : text(`「${name}」のブックマークを解除しました。`, `Removed bookmark "${name}".`));
 }
 
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
@@ -1010,7 +1025,7 @@ function isFileLoading(app) {
 
 function guardFileLoading(app) {
   if (!isFileLoading(app)) return false;
-  toast(text('ファイルを読み込み中です。完了してから操作してください。', 'Loading file. Please wait until it finishes.'));
+  toast(text('ファイルを開き終わるまでお待ちください。', 'Wait until the file is open.'));
   return true;
 }
 
@@ -1031,7 +1046,7 @@ export function isTruncatedWithoutFunctions(app) {
 function guardGoalAction(app) {
   if (guardFileLoading(app)) return false;
   if (isTruncatedWithoutFunctions(app)) {
-    toast(text('ファイルが途中で切れているため、コードや関数を解析できません。完全なファイルを開き直してください。', 'This file is truncated, so code and functions cannot be analyzed. Please re-open the complete file.'));
+    toast(text('ファイルが途中で切れています。完全なファイルを開き直してください。', 'This file is cut off. Open the complete file instead.'));
     return false;
   }
   return true;
@@ -1461,8 +1476,13 @@ function installViewportBridge() {
   let bootSyncFrame = 0;
   const sync = () => {
     if (disposed || typeof window === 'undefined') return;
-    const height = viewport ? viewport.height : window.innerHeight;
-    const offset = viewport ? viewport.offsetTop : 0;
+    // REG-KEYBOARD-PINCH (tests/ui/keyboard-blank.browser.mjs): pinched to 2x
+    // an iPad window of 820px reports a height of 410px and no keyboard at all,
+    // and the page was laid out as if one covered its lower half. The scale is
+    // taken out; where a zoomed page is panned to stays with the reader.
+    const scale = viewport?.scale > 0 ? viewport.scale : 1;
+    const height = viewport ? viewport.height * scale : window.innerHeight;
+    const offset = viewport && scale === 1 ? viewport.offsetTop : 0;
     const keyboard = Math.max(0, window.innerHeight - height - offset);
     if (height !== lastHeight) {
       lastHeight = height;
@@ -1472,7 +1492,10 @@ function installViewportBridge() {
       lastKeyboard = keyboard;
       root.style.setProperty('--ui-keyboard-inset', keyboard + 'px');
     }
-    const open = keyboard > 120;
+    // REG-KEYBOARD-PAN (same test): Safari pans the page up by offsetTop to
+    // show the field. That much less is hidden at the foot, but the keyboard
+    // is as open as before: panned by 300px of 380px it still counts.
+    const open = window.innerHeight - height > 120;
     if (open !== lastOpen) {
       lastOpen = open;
       root.classList.toggle('ui-keyboard-open', open);
@@ -1600,14 +1623,15 @@ function runInvestigation(app, query) {
       const goal = compiled?.goal;
       if (!goal) {
         const missing = Array.isArray(compiled?.missing) && compiled.missing.length ? ' ' + compiled.missing.join(' / ') : '';
-        toast(text('質問を解析できませんでした。対象や動作をもう少し具体的に書いてください。', 'Could not compile that question. Describe the target or action more specifically.') + missing);
+        toast(text('何を調べるか、もう少し具体的に書いてください。', 'Say a little more about what to look for.') + missing);
         return null;
       }
       const res = showCandidates(app, { ...goal, query: compiled });
       notifyMission();
       return res;
     } catch (error) {
-      toast(text('質問の解析に失敗しました。', 'Question compilation failed.') + ' ' + String(error?.message || error));
+      toast(text('質問を読み取れませんでした。言い方を変えてもう一度お試しください。', 'Could not read that question. Try other words.'));
+      console.error('[hex] question', error);
       return null;
     }
   });
@@ -1627,7 +1651,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('調べたい処理やキーワード', 'Operation or keyword');
+  input.placeholder = text('例: 敵を倒したときの報酬', 'For example: the reward for a kill');
   input.setAttribute('aria-label', text('調査対象', 'Search target'));
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
@@ -1651,7 +1675,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     rememberQuery(submission, app);
     runInvestigation(app, submission);
   });
-  hero.body.append(form);
+  hero.body.append(h('h2', 'rs-ask', text('何を調べますか？', 'What do you want to find?')), form);
   const selectPreset = (preset) => {
     setInvestigationInput(preset.query, preset);
     rememberQuery(preset, app);
@@ -1667,7 +1691,21 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     presetLabels.set(preset.id, preset.label || preset.query);
     suggestions.append(goalPresetButton(preset, 'ui-suggestion', () => selectPreset(preset)));
   }
+  // REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): 13 purposes
+  // leave one over in 2, 3 and 4 columns. In the three groups they belong to,
+  // each column is a plate of its own and all of them end on one line.
   const commonGoals = h('div', 'ui-goal-suggestions ui-purpose-presets');
+  const purposes = new Map();
+  for (const group of PURPOSE_GROUPS) {
+    const section = h('section', 'ui-purpose-section');
+    const heading = h('h3', 'ui-purpose-group', text(...group.label));
+    const plate = h('div', 'rs-group');
+    heading.id = `purpose-${group.id}`;
+    section.setAttribute('aria-labelledby', heading.id);
+    section.append(heading, plate);
+    purposes.set(group.id, plate);
+    commonGoals.append(section);
+  }
   for (const preset of [
     { id: 'hp', label: text('HP・体力', 'HP / health'), query: text('HPを書き換える処理', 'where HP is written') },
     { id: 'attack', label: text('攻撃力', 'Attack power'), query: text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
@@ -1685,14 +1723,9 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   ]) {
     presetLabels.set(preset.id, preset.label || preset.query);
     const chip = goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset));
-    chip.dataset.group = PURPOSE_GROUPS.find((group) => group.ids.includes(preset.id))?.id || 'other';
-    commonGoals.append(chip);
-  }
-  // Shown where the purposes stand in one column (a phone).
-  for (const group of PURPOSE_GROUPS) {
-    const heading = h('h3', 'ui-purpose-group', text(...group.label));
-    heading.dataset.group = group.id;
-    commonGoals.append(heading);
+    const own = PURPOSE_GROUPS.find((group) => group.ids.includes(preset.id));
+    chip.dataset.group = own?.id || 'other';
+    purposes.get(chip.dataset.group).append(chip);
   }
   // The examples belong to the empty field: a phone shows them while it is in
   // use, and a moment longer so that a tap on one still lands.
@@ -1704,7 +1737,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   });
   hero.root.addEventListener('focusout', () => { clearTimeout(leaving); leaving = setTimeout(() => hero.root.classList.remove('is-asking'), 250); }); // clock-ok: lets a tap land (UI only)
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
-  hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
+  hero.body.append(suggestions, commonGoals);
 let disposed = false;
 if (!app.store?.get?.('fileInfo')) {
   s.body.append(noFileState(app));
@@ -1778,17 +1811,31 @@ if (app.store?.get?.('fileInfo')) {
 }
 
   if (app.store?.get?.('fileInfo')) {
-    const overview = uiButton(text('ファイル全体を解析', 'Analyse the whole file'), {
-      cls: 'ui-primary-action ui-investigate-all', icon: 'results',
-      onClick: () => requireFile(app, () => app.openOverview({
-        onReport: () => { if (!disposed) router.navigate('/results'); },
-      })),
-    });
-    // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
-    // analysis that produces them, not among the twelve purposes.
-    const leads = uiButton(graphicsLeadsTitle(), { cls: 'ui-primary-action ui-investigate-all ui-investigate-3d', icon: 'goal-item',
-      onClick: () => requireFile(app, () => showGraphicsLeads(app)) });
-    suggestions.after(overview, leads);
+    // The name is what the button does; the line under it is what one gets.
+    const scan = (id, label, gives, glyph, cls, onClick) => {
+      const button = uiButton('', { cls: `ui-investigate-all ${cls}`.trim(), icon: glyph, ariaLabel: label, onClick });
+      const words = h('span', 'rs-scan-words');
+      const line = h('span', 'rs-scan-gives', gives);
+      line.id = id;
+      words.append(h('strong', null, label), line);
+      button.querySelector('span')?.remove();
+      button.append(words, h('span', 'ui-chevron', '›'));
+      button.setAttribute('aria-describedby', id);
+      return button;
+    };
+    const scans = h('div', 'rs-group rs-scans');
+    scans.append(
+      scan('scan-all-gives', text('ファイル全体を解析', 'Analyse the whole file'),
+        text('主な目的をまとめて探し、結果に並べます', 'Looks for the main goals at once and lists them in Results'), 'results', '',
+        () => requireFile(app, () => app.openOverview({
+          onReport: () => { if (!disposed) router.navigate('/results'); },
+        }))),
+      // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
+      // analysis that produces them, not among the twelve purposes.
+      scan('scan-3d-gives', graphicsLeadsTitle(), text('立体の描画に関係する場所を探します', 'Looks for the places that draw in 3D'), 'goal-item', 'ui-investigate-3d',
+        () => requireFile(app, () => showGraphicsLeads(app))),
+    );
+    suggestions.after(scans);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -1801,21 +1848,24 @@ if (app.store?.get?.('fileInfo')) {
   }
   const recent = recentQueries(app);
   if (recent.length) {
-    s.body.append(sectionTitle(text('最近の調査', 'Recent investigations')));
-    const list = h('div', 'ui-list');
+    const past = h('section', 'rs-recent');
+    const list = h('div', 'ui-list rs-group');
+    past.append(h('h2', 'rs-recent-title', text('最近の調査', 'Recent investigations')), list);
     for (const item of recent) {
       const kindLabel = item.id
         ? (presetLabels.get(item.id) ? `${text('プリセット', 'Preset')}: ${presetLabels.get(item.id)}` : text('プリセット', 'Preset'))
         : text('自由入力', 'Free text');
       const row = listRow({
         title: item.query,
-        meta: kindLabel,
+        meta: item.id ? presetLabels.get(item.id) || '' : '',
         onClick: () => { setInvestigationInput(item.query, item.id ? item : null); runInvestigation(app, item); },
       });
       row.setAttribute('aria-label', `${item.query} (${kindLabel})`);
       list.append(row);
     }
-    s.body.append(list);
+    // A question asked before is nearer than the guide to the first one.
+    if (missionSection) s.body.insertBefore(past, s.body.lastElementChild);
+    else s.body.append(past);
   }
   return { root: s.root, focus: () => input.focus(), dispose: () => { disposed = true; missionSection?._cleanupMission?.(); } };
 }
@@ -2053,7 +2103,8 @@ export function explorerSectionRow(app, router, item) {
 }
 
 export function sectionIndexRow(item, onSelect) {
-  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: onSelect });
+  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: (item.size ?? 0).toLocaleString() + ' bytes', onClick: onSelect });
+  indexRow(row, { name: row.querySelector('.ui-list-row-title'), address: row.querySelector('.ui-list-row-subtitle'), size: row.querySelector('.ui-list-row-meta') });
   if (item.region.zerofill && item.region.declaredSize != null) {
     const meta = row.querySelector('.ui-list-row-meta');
     const file = text('ファイル', 'File') + ': ' + item.size + ' B';
@@ -2822,6 +2873,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     id: 'explorer',
   });
   s.root.dataset.scope = scope;
+  let view = readIndexView();
+  applyIndexDensity(view);
   if (!app.store?.get?.('fileInfo')) {
     s.body.append(noFileState(app));
     return { root: s.root };
@@ -2844,45 +2897,31 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const resumedFilter = app.uiResume?.explorerFilter;
   const initialFilter = restored?.filterMode
     ?? (restored?.savedOnly ? 'saved' : null)
+    ?? (VALID_EXPLORER_FILTERS.has(route.query.get('filter')) ? route.query.get('filter') : null)
+    ?? (view.openFilter !== 'last' ? view.openFilter : null)
     ?? (VALID_EXPLORER_FILTERS.has(resumedFilter) ? resumedFilter : 'all');
   let filterMode = scope === 'functions' && VALID_EXPLORER_FILTERS.has(initialFilter) ? initialFilter : 'all';
   const resumedSort = app.uiResume?.explorerSort;
-  const initialSort = restored?.sortMode ?? (VALID_EXPLORER_SORTS.has(resumedSort) ? resumedSort : 'address');
+  const initialSort = restored?.sortMode ?? (view.openSort !== 'last' ? view.openSort : null) ?? (VALID_EXPLORER_SORTS.has(resumedSort) ? resumedSort : 'address');
   let sortMode = VALID_EXPLORER_SORTS.has(initialSort) ? initialSort : 'address';
-  let allChip = null;
-  let savedChip = null;
-  let editedChip = null;
-  let libraryChip = null;
   let hideLibrary = app.uiResume?.explorerHideLibrary !== false;
   let sortSelect = null;
   const searchRow = h('div', 'ui-explorer-search-row');
   searchRow.append(search);
+  const columns = bindIndexColumns(s.root, scope, () => view);
+  let segments = null;
+  let filterToggle = null;
   const syncFilterChips = () => {
-    if (allChip) {
-      allChip.textContent = text('すべて', 'All');
-      allChip.setAttribute('aria-pressed', String(filterMode === 'all'));
-    }
-    if (savedChip) {
-      const count = bookmarkListOf(app).length;
-      savedChip.textContent = count ? text(`保存済み（${count}）`, `Saved (${count})`) : text('保存済み', 'Saved');
-      savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
-    }
-    if (editedChip) {
-      const count = collectEditedFunctions(app).size;
-      editedChip.textContent = count ? text(`編集済み（${count}）`, `Edited (${count})`) : text('編集済み', 'Edited');
-      editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
-    }
-    if (libraryChip) {
-      const libraryFilterApplicable = filterMode === 'all';
-      libraryChip.textContent = text('ライブラリを隠す', 'Hide libraries');
-      libraryChip.setAttribute('aria-pressed', String(hideLibrary));
-      libraryChip.hidden = !libraryFilterApplicable;
-      libraryChip.disabled = !libraryFilterApplicable;
-    }
+    if (!segments) return;
+    segments.set('all', text('すべて', 'All'), 0, filterMode === 'all');
+    segments.set('saved', text('保存済み', 'Saved'), bookmarkListOf(app).length, filterMode === 'saved');
+    segments.set('edited', text('編集済み', 'Edited'), collectEditedFunctions(app).size, filterMode === 'edited');
+    // On a phone the filter is folded away: its button says that one is on.
+    filterToggle?.classList.toggle('is-on', filterMode !== 'all');
   };
   let folders = null;
   const setHideLibrary = (next) => {
-    if (filterMode !== 'all') return;
+    if (hideLibrary === Boolean(next)) return;
     hideLibrary = Boolean(next);
     queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
@@ -2900,6 +2939,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     syncFilterChips();
     void update();
   };
+  const setSort = (next) => {
+    if (!VALID_EXPLORER_SORTS.has(next)) return;
+    sortMode = next;
+    if (sortSelect) sortSelect.value = next;
+    queryOffset = 0; pageLimit = pageSize;
+    pendingVirtualState = null;
+    app.setUiResume?.({ explorerSort: sortMode });
+    void update();
+  };
+  if (scope !== 'functions') searchRow.append(indexViewButton(app, scope));
   controls.append(tabRail(scopes), searchRow);
   let classTreeBar = null;
   let syncClassTreeAction = null;
@@ -2921,7 +2970,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   if (scope === 'functions') {
     const filterBar = h('div', 'ui-explorer-filter-bar');
     filterBar.id = 'ui-function-filters';
-    const toggle = uiButton(text('絞り込み', 'Filters'), {
+    const toggle = filterToggle = uiButton(text('絞り込み', 'Filters'), {
       cls: 'ui-secondary-action ui-filter-toggle',
       onClick: () => toggle.setAttribute('aria-expanded', String(controls.classList.toggle('is-expanded'))),
     });
@@ -2929,26 +2978,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
     toggle.setAttribute('aria-expanded', String(!!restored?.expanded));
     controls.classList.toggle('is-expanded', !!restored?.expanded);
     searchRow.append(toggle);
-    allChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip',
-      pressed: filterMode === 'all',
-      onClick: () => setFilterMode('all'),
-    });
-    savedChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip ui-saved-filter-chip',
-      pressed: filterMode === 'saved',
-      onClick: () => setFilterMode(filterMode === 'saved' ? 'all' : 'saved'),
-    });
-    editedChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip ui-edited-filter-chip',
-      pressed: filterMode === 'edited',
-      onClick: () => setFilterMode(filterMode === 'edited' ? 'all' : 'edited'),
-    });
-    libraryChip = uiButton('', {
-      cls: 'ui-secondary-action ui-explorer-filter-chip ui-library-filter-chip',
-      pressed: hideLibrary,
-      onClick: () => setHideLibrary(!hideLibrary),
-    });
+    // REG-UI-EXPLORER-FILTERS (tests/ui/design-refresh.browser.mjs): five
+    // buttons looked alike, but only three of them exclude each other. Those
+    // three are one control; the library switch stands beside its count.
+    segments = filterSegments(text('表示する関数', 'Functions to list'), [
+      { id: 'all', cls: '', onSelect: () => setFilterMode('all') },
+      { id: 'saved', cls: 'ui-saved-filter-chip', onSelect: () => setFilterMode('saved') },
+      { id: 'edited', cls: 'ui-edited-filter-chip', onSelect: () => setFilterMode('edited') },
+    ]);
     sortSelect = h('select', 'ui-explorer-sort');
     sortSelect.setAttribute('aria-label', text('並び順', 'Sort functions'));
     for (const [val, lbl] of [
@@ -2963,17 +3000,11 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (val === sortMode) opt.selected = true;
       sortSelect.append(opt);
     }
-    sortSelect.addEventListener('change', () => {
-      const next = sortSelect.value;
-      if (!VALID_EXPLORER_SORTS.has(next)) return;
-      sortMode = next;
-      queryOffset = 0; pageLimit = pageSize;
-      pendingVirtualState = null;
-      app.setUiResume?.({ explorerSort: sortMode });
-      void update();
-    });
+    sortSelect.addEventListener('change', () => setSort(sortSelect.value));
     syncFilterChips();
-    filterBar.append(allChip, savedChip, editedChip, libraryChip, sortSelect);
+    filterBar.append(segments.root, sortSelect, indexViewButton(app, scope, {
+      library: () => hideLibrary, setLibrary: setHideLibrary, sort: () => sortMode, setSort,
+    }));
     controls.append(filterBar);
     folders = createBookmarkFoldersBar(app, () => { queryOffset = 0; pageLimit = pageSize; pendingVirtualState = null; void update(); });
     folders.root.hidden = filterMode !== 'saved';
@@ -2995,12 +3026,19 @@ function renderExplorer(app, router, route, routeContext = {}) {
 
   const showRows = (items, renderRow, emptyText, emptyAction = null) => {
     // The reader may keep scrolling the old page while Load more is pending.
-    if (pendingVirtualState && virtual) pendingVirtualState = virtual.getState();
+    if (pendingVirtualState && virtual) {
+      pendingVirtualState = virtual.getState();
+      // Another row height (「表示」): stay at the same row.
+      pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * indexRowHeight() / virtual.rowHeight);
+    }
     virtual?.dispose(); virtual = null;
     content.replaceChildren();
     const page = items?.queryPage;
+    let foot = null;
+    let more = null;
     if (page) {
-      const status = h('p', 'ui-hint');
+      foot = indexFoot();
+      const status = h('p', 'ui-hint ui-index-range');
       status.setAttribute('role', 'status');
       const start = items.length ? page.offset + 1 : 0;
       const end = page.offset + items.length;
@@ -3018,43 +3056,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
       content.append(status);
       if (continuation || page.offset > 0) {
-        const pager = h('form', 'ui-explorer-pagination');
-        pager.setAttribute('aria-label', text('索引のページ移動', 'Explorer pagination'));
-        const go = (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); };
-        const previous = uiButton(text('前のページ', 'Previous page'), { cls:'ui-secondary-action', onClick:() => go(Math.max(0, page.offset - pageSize)) });
-        previous.disabled = page.offset === 0;
-        const next = uiButton(text('次のページ', 'Next page'), { cls:'ui-secondary-action', onClick:() => go(Math.min(page.next, page.offset + pageSize)) });
-        next.disabled = !continuation;
-        const number = h('input', 'ui-explorer-page');
-        number.type = 'number'; number.min = '1'; number.step = '1';
-        number.setAttribute('aria-label', text('ページ番号', 'Page number'));
-        number.value = String(Math.floor(page.offset / pageSize) + 1);
-        if (total != null) number.max = String(Math.max(1, Math.ceil(total / pageSize)));
-        const jump = uiButton(text('移動', 'Go'), { cls:'ui-secondary-action' });
-        jump.type = 'submit';
-        pager.append(previous, next, number, jump);
-        pager.addEventListener('submit', (event) => {
-          event.preventDefault();
-          if (!number.reportValidity()) return;
-          const offset = (Number(number.value) - 1) * pageSize;
-          if (Number.isSafeInteger(offset) && offset >= 0) go(offset);
+        foot.root.append(indexPager({ page, size: pageSize, go: (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); } }));
+      }
+      if (scope === 'functions' && continuation) {
+        more = uiButton(text('続きを読み込む', 'Load more'), {
+          cls:'ui-secondary-action ui-explorer-more',
+          onClick:() => {
+            pendingVirtualState = virtual?.getState();
+            pageLimit = items.length + pageSize;
+            more.disabled = true;
+            void update();
+          },
         });
-        if (scope === 'functions') {
-          pager.classList.add('ui-function-pages');
-          if (continuation) {
-            const more = uiButton(text('続きを読み込む', 'Load more'), {
-              cls:'ui-secondary-action ui-explorer-more',
-              onClick:() => {
-                pendingVirtualState = virtual?.getState();
-                pageLimit = items.length + pageSize;
-                more.disabled = true;
-                void update();
-              },
-            });
-            status.append(more);
-          }
-        }
-        content.append(pager);
       }
     }
     const partialReason = items?.truncationReason || items?.status?.reason || null;
@@ -3123,49 +3136,27 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
       note.setAttribute('role', 'status');
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
-      content.append(note);
+      (foot ? foot.words : content).append(note);
     }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
-    if (scope === 'functions') {
-      // Column titles sort the table, like any list with columns.
-      const columns = h('div', 'nt-columns');
-      for (const [key, label] of [['name', text('名前', 'Name')], ['address', text('アドレス', 'Address')], ['size', text('大きさ', 'Size')]]) {
-        const selected = sortMode === key || (key === 'size' && sortMode === 'size-asc');
-        const next = key === 'size' && sortMode === 'size' ? 'size-asc' : key;
-        const column = uiButton(label, { cls: 'nt-column', pressed: selected, onClick: () => { sortSelect.value = next; sortSelect.dispatchEvent(new Event('change')); } });
-        if (key === 'size' && selected) {
-          column.dataset.direction = sortMode === 'size' ? 'descending' : 'ascending';
-          column.setAttribute('aria-description', sortMode === 'size'
-            ? text('降順。押すと昇順', 'Descending. Press for ascending') : text('昇順。押すと降順', 'Ascending. Press for descending'));
-        }
-        column.dataset.column = key;
-        columns.append(column);
-      }
-      // Where the menu of orders has no room, its fourth order stands here.
-      const priority = uiButton(text('優先度', 'Rank'), { cls: 'nt-column', pressed: sortMode === 'priority', ariaLabel: text('優先度順', 'Sort by priority'), onClick: () => { sortSelect.value = 'priority'; sortSelect.dispatchEvent(new Event('change')); } });
-      priority.dataset.column = 'priority';
-      columns.append(priority);
-      content.append(columns);
-    } else {
-      const columns = indexColumns(scope);
-      if (columns) content.append(columns);
-    }
-    content.append(virtual.root);
-    const more = content.querySelector('.ui-explorer-more');
+    // Column titles sort the table of functions; the others have one order.
+    content.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}), virtual.root);
     if (more) {
-      content.append(more);
       // Continue scrolling without replacing the first page. Keep page jumps for
       // distant addresses and stop automatically growing very large queries.
       const list = virtual.root;
       if (queryOffset === 0 && items.length < 2000) {
         more.classList.add('is-auto'); // the list goes on by itself
+        content.append(more);
         list.addEventListener('scroll', () => {
           if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
               list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
         }, { passive: true });
-      }
+      } else foot.root.insertBefore(more, foot.words.nextSibling);
     }
+    if (foot) content.append(foot.root);
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
+    return foot?.words ?? null;
   };
 
   const showSearching = () => {
@@ -3227,14 +3218,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
         badge.setAttribute('aria-label', text('編集済み', 'Edited'));
         return badge;
       };
-      const buildFnSubtitle = (addrBig, bm = null) => {
+      /** What the reader wrote about it: the bookmark note, else the comment. */
+      const memoOf = (addrBig, bm = null) => {
         const keyStr = addrBig.toString();
-        const bmEntry = bm || bookmarkMap.get(keyStr);
-        const bmNote = previewClip(bmEntry?.note);
-        const editEntry = editedMap.get(keyStr);
-        const cmt = previewClip(editEntry?.comment || app.notes?.comment?.(addrBig));
-        const preview = bmNote || cmt;
-        return [addressText(addrBig), preview].filter(Boolean).join(' · ');
+        return previewClip((bm || bookmarkMap.get(keyStr))?.note)
+          || previewClip(editedMap.get(keyStr)?.comment || app.notes?.comment?.(addrBig));
+      };
+      const program = app.program;
+      const callsOf = (addrBig) => {
+        if (typeof program?.callCountOf !== 'function') return '—';
+        try { return program.callCountOf(addrBig).toLocaleString() + (program.callsCapped ? '+' : ''); } catch { return '—'; }
       };
       const lookupSize = explorerIndex.functionSizeLookup(app);
       const fnSizeOf = (addrBig) => {
@@ -3249,7 +3242,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
       };
 
       const makeFnRowAction = (rowAddr, rowName, onToggled) => {
-        const isSaved = !!app.bookmarks?.has?.(rowAddr);
         const star = makeStarButton(app, rowAddr, rowName, {
           cls: 'ui-icon-action ui-star-btn ui-row-star',
           stopPropagation: true,
@@ -3271,18 +3263,70 @@ function renderExplorer(app, router, route, routeContext = {}) {
           open.title = label;
           wrap.append(open);
         }
-        if (!isSaved) { wrap.append(star); return wrap; }
-        const noteBtn = uiButton(text('メモ', 'Edit note'), {
-          cls: 'ui-secondary-action ui-row-note-btn',
-          ariaLabel: text('ブックマークメモを編集', 'Edit bookmark note'),
-          onClick: (event) => {
-            event.stopPropagation();
-            editBookmarkNote(app, rowAddr, rowName);
-          },
-        });
-        noteBtn.title = text('ブックマークメモを編集', 'Edit bookmark note');
-        wrap.append(noteBtn, star);
+        wrap.append(star);
         return wrap;
+      };
+
+      /**
+       * One function: the same cells whether it is listed as a function, a
+       * bookmark or an edit.
+       * @param {any} item @param {{ title?: string, onToggled?: () => void, bookmark?: any, remark?: string }} options
+       */
+      const functionRow = (item, { title = prettyName(item.name) || item.name, onToggled = syncFilterChips, bookmark = null, remark = '' } = {}) => {
+        const itemAddr = safeBigInt(item.addr);
+        if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
+        const meta = sizeLabel(item);
+        const row = listRow({
+          title,
+          subtitle: addressText(itemAddr),
+          meta,
+          badge: makeEditedBadge(itemAddr.toString()),
+          action: makeFnRowAction(itemAddr, item.name, onToggled),
+          onClick: () => openAddressTarget(app, router, itemAddr),
+        });
+        row.classList.add('ui-index-function');
+        const inferred = view.inferred ? inferredForRow(app, item) : null;
+        const memo = memoOf(itemAddr, bookmark);
+        const tags = Array.isArray(bookmark?.tags) ? bookmark.tags.join(', ') : String(bookmark?.tag || '');
+        const remarks = [view.memo && memo, tags, remark].filter(Boolean);
+        const name = row.querySelector('.ui-list-row-title');
+        if (inferred || remarks.length || bookmark) name?.replaceChildren(h('span', 'ui-fn-symbol', title));
+        if (inferred) {
+          row.classList.add('has-inferred');
+          name?.append(h('span', 'ui-inferred-name', inferredText(inferred)));
+        }
+        if (bookmark) {
+          // In the list of bookmarks the note is also where it is written.
+          const note = uiButton(remarks.join(' · ') || text('メモ…', 'Note…'), {
+            cls: remarks.length ? 'ui-row-note-btn ui-row-memo' : 'ui-row-note-btn is-empty',
+            ariaLabel: [text('ブックマークメモを編集', 'Edit bookmark note'), memo].filter(Boolean).join(': '),
+            onClick: (event) => { event.stopPropagation(); editBookmarkNote(app, itemAddr, item.name); },
+          });
+          note.title = text('ブックマークメモを編集', 'Edit bookmark note');
+          name?.append(note);
+        } else if (remarks.length) name?.append(h('span', 'ui-row-memo', remarks.join(' · ')));
+        row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta, ...remarks].filter(Boolean).join(' · ');
+        if (isUnnamed(item.name)) row.classList.add('is-unnamed');
+        // REG-EXPLORER-SIZE: the desktop size column and bar must use the
+        // same bounded gap as the sort, including when a region ends first.
+        const span = item.size ?? item.estimatedSize;
+        const main = row.querySelector('.ui-list-row-main');
+        let size = null;
+        if (span != null && Number.isFinite(Number(span)) && span > 0) {
+          const estimated = item.size == null;
+          const bar = h('span', estimated ? 'ui-fn-size is-gap' : 'ui-fn-size');
+          bar.title = (estimated ? text('推定サイズ ', 'Estimated size: ') : '') + span + ' B';
+          bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
+          size = h('span', 'nt-size mono', (estimated ? '~' : '') + span.toLocaleString() + ' B');
+          main?.append(bar, size);
+        } else if (sortMode === 'size' || sortMode === 'size-asc') {
+          size = h('span', 'nt-size', text('サイズ未確定', 'Size unknown'));
+          main?.append(size);
+        }
+        const calls = h('span', 'nt-calls', callsOf(itemAddr));
+        main?.append(calls);
+        return indexRow(row, { name, address: row.querySelector('.ui-list-row-subtitle'), size, calls,
+          pseudocode: row.querySelector('.ui-row-pseudocode'), star: row.querySelector('.ui-row-star') });
       };
 
       if (filterMode === 'saved') {
@@ -3308,21 +3352,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return { ...bm, addr: bAddr, name: liveName, ...fnSizeOf(bAddr) };
         });
         sortFunctionItems(saved, sortMode, app, editedMap);
-        showRows(saved, (bm) => {
-          const bAddr = safeBigInt(bm.addr);
-          if (bAddr == null) return listRow({ title: String(bm?.name || '—'), subtitle: '' });
-          const bName = bm.name || bookmarkLabel(app, bAddr);
-          const action = makeFnRowAction(bAddr, bName, () => { syncFilterChips(); if (filterMode === 'saved') void update(); });
-          const tags = Array.isArray(bm?.tags) ? bm.tags.join(', ') : String(bm?.tag || '');
-          return listRow({
-            title: bName,
-            subtitle: buildFnSubtitle(bAddr, bm),
-            meta: tags || sizeLabel(bm),
-            badge: makeEditedBadge(bAddr.toString()),
-            action,
-            onClick: () => openAddressTarget(app, router, bAddr),
-          });
-        }, text('ブックマークした関数はありません。', 'No bookmarked functions.'));
+        showRows(saved, (bm) => functionRow(bm, {
+          title: bm.name || bookmarkLabel(app, safeBigInt(bm.addr)),
+          bookmark: bm,
+          onToggled: () => { syncFilterChips(); if (filterMode === 'saved') void update(); },
+        }), folders.filtered() ? text('このフォルダに一致する関数はありません。', 'No function in this folder matches.')
+          : text('一覧の ☆ を押すとここに入ります。', 'Press ☆ in a list to keep a function here.'));
         return;
       }
 
@@ -3340,20 +3375,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
           editedRows.push({ addr: eAddr, name: eName, ...fnSizeOf(eAddr) });
         }
         sortFunctionItems(editedRows, sortMode, app, editedMap);
-        showRows(editedRows, (item) => {
-          const itemAddr = safeBigInt(item.addr);
-          if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
-          const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
-          // Show C++/Swift/Rust names demangled, as a disassembler list does.
-          return listRow({
-            title: prettyName(item.name) || item.name,
-            subtitle: buildFnSubtitle(itemAddr),
-            meta: sizeLabel(item),
-            badge: makeEditedBadge(itemAddr.toString()),
-            action,
-            onClick: () => openAddressTarget(app, router, itemAddr),
-          });
-        }, text('編集済みの関数はありません。名前の変更・メモ・型設定・パッチを行うとここに表示されます。', 'No edited functions yet. Rename, comment, type, or patch a function to see it here.'));
+        showRows(editedRows, (item) => functionRow(item),
+          text('名前・メモ・型・パッチを変えた関数がここに入ります。', 'Functions you rename, comment, type or patch are listed here.'));
         return;
       }
 
@@ -3389,65 +3412,22 @@ function renderExplorer(app, router, route, routeContext = {}) {
           }
           return;
         }
-        showRows(items, (item) => {
-          const itemAddr = safeBigInt(item.addr);
-          if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
-          const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
-          // Show C++/Swift/Rust names demangled, as a disassembler list does.
-          const title = prettyName(item.name) || item.name;
-          const meta = sizeLabel(item);
-          const row = listRow({
-            title,
-            subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta,
-            badge: makeEditedBadge(itemAddr.toString()),
-            action,
-            onClick: () => openAddressTarget(app, router, itemAddr),
-          });
-          row.classList.add('ui-index-function');
-          const inferred = inferredForRow(app, item);
-          if (inferred) {
-            row.classList.add('has-inferred');
-            row.querySelector('.ui-list-row-title')?.replaceChildren(h('span', 'ui-fn-symbol', title), h('span', 'ui-inferred-name', inferredText(inferred)));
-          }
-          row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta].filter(Boolean).join(' · ');
-          if (isUnnamed(item.name)) row.classList.add('is-unnamed');
-          // REG-EXPLORER-SIZE: the desktop size column and bar must use the
-          // same bounded gap as the sort, including when a region ends first.
-          const span = item.size ?? item.estimatedSize;
-          if (span != null && Number.isFinite(Number(span)) && span > 0) {
-            const estimated = item.size == null;
-            const bar = h('span', estimated ? 'ui-fn-size is-gap' : 'ui-fn-size');
-            bar.title = (estimated ? text('推定サイズ ', 'Estimated size: ') : '') + span + ' B';
-            bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
-            const label = (estimated ? '~' : '') + span.toLocaleString() + ' B';
-            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', label));
-          } else if (sortMode === 'size' || sortMode === 'size-asc') {
-            row.querySelector('.ui-list-row-main')?.append(h('span', 'nt-size', text('サイズ未確定', 'Size unknown')));
-          }
-          return row;
-        }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
+        const words = showRows(items, (item) => functionRow(item, { remark: item?.addr == null ? '' : libraryLabel(BigInt(item.addr)) }),
+          hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
             : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null));
-        if (library?.ownerMetadataIncomplete) {
-          content.prepend(h('p', 'ui-partial-note', text(
-            '所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。',
-            'Library counts are provisional because class ownership is not yet available.',
-          )));
-        }
-        if (!q && library?.total) {
-          content.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
-        }
-        if (q && hiddenCount && items?.length) {
-          const note = h('p', 'ui-hint ui-library-hidden-note');
-          note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
-          const label = content.querySelector('[role="status"]')?.dataset.countState;
-          if (label) note.append(`(${label}) `);
-          note.append(uiButton(text('表示', 'Show'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) }));
-          const status = content.querySelector('[role="status"]');
-          if (status) status.after(note); else content.prepend(note);
+        if (words && library?.total) {
+          if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
+          else if (hiddenCount) words.append(h('p', 'ui-library-hidden-note', text(`ライブラリの ${hiddenCount.toLocaleString()} 件を非表示`, `${hiddenCount.toLocaleString()} library matches hidden`)));
+          // The split into own and library code needs the owner of each class.
+          if (library.ownerMetadataIncomplete) words.append(noteButton(
+            text('所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。', 'Library counts are provisional because class ownership is not yet available.'),
+            { label: text('内訳は暫定です', 'Provisional counts'), warning: true }));
+          if (library.folded?.size && (!q || hiddenCount || !hideLibrary)) words.append(uiButton(
+            hideLibrary ? text('ライブラリも表示', 'Show libraries') : text('ライブラリを隠す', 'Hide libraries'),
+            { cls: 'ui-link-action ui-library-filter-chip', onClick: () => setHideLibrary(!hideLibrary) }));
         }
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('検索できませんでした', 'Search failed'), String(err?.message || err))); }
@@ -3464,15 +3444,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       let big;
       try { big = BigInt(rawAddr); } catch { return null; }
       const wrap = h('span', 'ui-row-actions');
-      const xrefBtn = uiButton(refLabel || text('参照元', 'Xrefs'), {
-        cls: 'ui-secondary-action ui-row-xrefs',
-        ariaLabel: [text('参照元を見る', 'Show cross-references'), refLabel].filter(Boolean).join(' '),
-        onClick: (event) => {
-          event.stopPropagation();
-          requireFile(app, () => showXrefs(app, big));
-        },
-      });
-      xrefBtn.title = text('参照元を見る', 'Show cross-references');
+      const xrefBtn = refsButton(refLabel, () => requireFile(app, () => showXrefs(app, big)));
       const star = makeStarButton(app, big, label || bookmarkLabel(app, big), {
         cls: 'ui-icon-action ui-star-btn ui-row-star',
         stopPropagation: true,
@@ -3494,18 +3466,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
       };
       showRows(items, (item) => {
         if (item.kind === 'dylib') {
-          return namedPath(listRow({
+          return namedPath(addressRow(listRow({
             title:item.name,
             subtitle:text(`${item.count} シンボル ›`, `${item.count} symbols ›`),
             onClick:() => router.navigate('/explorer/external?library=' + encodeURIComponent(item.name)),
-          }), item.name);
+          })), item.name);
         }
-        const row = listRow({
+        const row = addressRow(listRow({
           title:item.name,
           subtitle:item.addr != null ? addressText(item.addr) : text('アドレス不明', 'No address'),
           action:item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
           onClick:item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label:item.name }); } : null,
-        });
+        }));
         row.title = item.name + ' · ' + item.meta;
         return row;
       }, library && !q
@@ -3523,10 +3495,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       }
       // REG-IMPORT-LIMIT-LABEL: descriptor rows are not capped here; the
       // supplementary symbol-index pass is bounded and may have missed rows.
-      if (external.indexMayBeLimited) content.prepend(h('p', 'ui-sub ui-import-limit', text(
-        '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
-        'The supplemental import index reached a limit. Some imports may be missing.',
-      )));
+      if (external.indexMayBeLimited) {
+        const limit = h('p', 'ui-import-limit', text('一部のみ表示', 'Partial list'));
+        limit.append(noteButton(text(
+          '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
+          'The supplemental import index reached a limit. Some imports may be missing.',
+        ), { warning: true }));
+        content.append(limit);
+      }
       return;
     }
     if (scope === 'strings') {
@@ -3558,15 +3534,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const fileOff = unmapped ? unmappedStringFileOffset(item) : null;
           const sectionName = item.region?.section || item.region?.name || '';
           const subtitle = unmapped
-            ? [sectionName, fileOff != null ? text(`ファイル内 +0x${fileOff.toString(16).toUpperCase()}`, `file +0x${fileOff.toString(16).toUpperCase()}`) : text('未マップ', 'not mapped')].filter(Boolean).join(' · ')
+            ? [fileOff != null ? text(`ファイル内 +0x${fileOff.toString(16).toUpperCase()}`, `file +0x${fileOff.toString(16).toUpperCase()}`) : text('未マップ', 'not mapped')].filter(Boolean).join(' · ')
             : addressText(item.addr);
           const shown = visibleStringText(item.text);
-          return listRow({
+          return addressRow(listRow({
             title: shown.text,
+            meta: sectionName,
             subtitle: shown.suspicious ? [subtitle, text('文字化けの可能性', 'May not be text')].filter(Boolean).join(' · ') : subtitle,
             action: unmapped ? null : makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
             onClick: unmapped ? null : () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
-          });
+          }));
         }, emptyMsg);
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
@@ -3586,11 +3563,15 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
       if (reading || classesIncomplete(app)) items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
-      showRows(items, (item) => listRow({
-        title: item.name,
-        subtitle: item.meta,
-        onClick: () => requireFile(app, () => showClass(app, item.name, item.kind)),
-      }), text('クラス情報がありません。', 'No class information is available.'));
+      showRows(items, (item) => {
+        const row = listRow({
+          title: item.name,
+          subtitle: item.meta,
+          onClick: () => requireFile(app, () => showClass(app, item.name, item.kind)),
+        });
+        row.title = [item.name, item.meta].filter(Boolean).join(' · ');
+        return indexRow(row, { name: row.querySelector('.ui-list-row-title'), kind: row.querySelector('.ui-list-row-subtitle') });
+      }, text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
@@ -3600,10 +3581,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
         // The tree is built by the whole-app analysis. Say so, and offer it.
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
-          h('span', 'ui-hint', text(
-            'クラスツリー（名前空間・クラスごとの関数一覧）は、バイナリ全体の解析完了後に生成されます。',
-            'The class tree (functions grouped by namespace and class) is built by the whole-app analysis.',
-          )),
+          h('span', null, text('クラスツリーは全体の解析後に使えます', 'The class tree needs the whole-app analysis')),
+          noteButton(text('名前空間・クラスごとに関数をまとめた一覧です。', 'It groups the functions by namespace and class.')),
           uiButton(text('全体を解析する', 'Analyse the app'), { cls: 'ui-secondary-action', onClick: () => app.openOverview() }),
         );
         content.prepend(entry);
@@ -3647,14 +3626,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
         } finally { loading = false; }
       };
       showRows(items, (item) => {
-        const ref = item.refCount ? text('参照 ', 'Refs ') + item.refCount : '';
-        const row = listRow({
+        const ref = item.refCount ? Number(item.refCount).toLocaleString() : '';
+        const row = addressRow(listRow({
           title: item.name, mono: true,
           subtitle: item.addr != null ? addressText(item.addr) : '',
           meta: item.kind === 'global' ? '' : item.meta,
           action: item.addr != null ? makeAddrRowAction(item.addr, item.name || bookmarkLabel(app, item.addr), ref) : null,
           onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : () => requireFile(app, () => showGlobals(app)),
-        });
+        }));
         if (item.kind === 'global') {
           row.classList.add('ui-data-global');
           const title = row.querySelector('.ui-list-row-title');
@@ -3671,12 +3650,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             refs.setAttribute('aria-label', text('参照元を見る', 'Show cross-references') + ' · ' + item.meta);
           }
           const region = h('span', 'ui-data-region', item.region || '—');
-          if (refs) {
-            const caption = h('span', 'ui-xrefs-text', refs.textContent);
-            const short = item.refCount ? h('span', 'ui-xrefs-count', item.refCount) : uiIcon('callers', { size: 18 });
-            if (short) refs.replaceChildren(caption, short);
-          }
           region.title = item.region || '';
+          region.dataset.cell = 'section';
           row.querySelector('.ui-list-row-main').append(region);
         }
         return row;
@@ -3736,6 +3711,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     void update();
   };
   document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
+  // The rows are drawn again on the same place: 100 rows down stays 100 rows down.
+  const onViewChanged = (event) => {
+    if (disposed) return;
+    view = /** @type {any} */ (event).detail || readIndexView();
+    columns.apply();
+    if (!virtual) return;
+    pendingVirtualState = virtual.getState();
+    void update();
+  };
+  document.addEventListener(INDEX_VIEW_EVENT, onViewChanged);
   const unsubIndex = scope === 'functions' || scope === 'classes' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external' || scope === 'strings';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
@@ -3749,7 +3734,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       void update();
       return;
     }
-    if ((scope === 'data' || scope === 'external') && 'programReady' in patch) {
+    if ((scope === 'data' || scope === 'external' || (scope === 'functions' && !scopeColumns(view, scope).hidden.includes('calls'))) && 'programReady' in patch) {
       void update();
       return;
     }
@@ -3773,6 +3758,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
       document.removeEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
       document.removeEventListener('hex:auto-analysis-stage', onAutoAnalysisStage);
       document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
+      document.removeEventListener(INDEX_VIEW_EVENT, onViewChanged);
+      columns.dispose();
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       unsubIndex?.();
@@ -4114,21 +4101,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
-  const inferredNote = h('p', 'ui-hint ui-inferred-note');
-  const syncInferredNote = () => {
-    const inferred = workspaceInferredName(app, addr);
-    inferredNote.hidden = !inferred;
-    if (!inferred) {
-      inferredNote.replaceChildren();
-      inferredNote.removeAttribute('title');
-      return;
-    }
-    inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
-    inferredNote.title = inferredGrounds(inferred).join('\n');
-  };
-  syncInferredNote();
-  s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
     if (next === 'pseudocode' && next === tab) {
       const items = readingItems();
@@ -4150,6 +4122,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     router.navigate(functionTabPath(addr, next), { replace: true });
   }, { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
+  // A late suggestion may label an unnamed entry, but not compete with a file or user name.
+  const inferredLabel = mountInferredLabel(app, s, addr);
   // REG-READING-LABELS (pseudocode-layout.browser.mjs): the phone title
   // mirrors this tab. Keep its route and the original C clipboard unchanged.
   const labelReadingMode = (enabled, copyButton) => {
@@ -4168,7 +4142,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     label.textContent = enabled ? text('Cをコピー', 'Copy C') : text('コピー', 'Copy');
   };
   const content = tabPanel(tabbar, 'ui-workspace-content');
-  content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
+  if (tab !== 'pseudocode') content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
   s.body.append(content);
   let disposed = false;
   let pendingPseudoState = routeContext?.restoredState || null;
@@ -4224,7 +4198,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   const isPatched = address => overlapsPatch(address, 4n);
   if (showPatchStatus) syncPatchStatus();
+  let activeSplit = null;
   const disposeProvenanceView = () => {
+    activeSplit?.destroy();
+    activeSplit = null;
     fallbackReader?.reading.destroy();
     fallbackReader = null;
     activeAssemblyPane?.destroy();
@@ -4256,7 +4233,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
     lastSyncedName = liveName;
-    syncInferredNote();
+    inferredLabel.sync();
     if (s.heading) {
       s.heading.textContent = liveName;
       s.heading.title = app.symbols?.nameAt?.(addr) || liveName;
@@ -4316,7 +4293,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
-  document.addEventListener('hex:wasm-analysis-updated', syncInferredNote);
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
@@ -5095,6 +5071,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
       initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
     const savedProto = savedPrototypeNotice(app, addr);
+    content.classList.remove('ui-code-split');
     content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, ...(savedProto ? [savedProto] : []), foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
@@ -5117,13 +5094,24 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const cacheEpoch = app.backend?.uiSuspended ? null : app.backend?.cacheEpoch;
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
-    disposeProvenanceView();
+    /* REG-STEADY-CODE (tests/ui/function-press-sync.browser.mjs): a rename, a
+       note or a finished analysis pass draws the code again. The screen went
+       blank, then came back at line 1 with nothing selected. The view that is
+       there stays, dimmed after a moment, until the next one can take its
+       place at the same line. */
+    const previous = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
+    if (!previous) disposeProvenanceView();
+    const put = (...nodes) => {
+      disposeProvenanceView();
+      content.classList.remove('ui-code-split');
+      content.replaceChildren(...nodes);
+    };
     if (!viewCurrent() || routeSignal.aborted) return;
 
     if (!app.analysisQueries) {
       const map = rowMapper();
       if (!map.supported) {
-        content.replaceChildren(unsupportedPseudocodeState());
+        put(unsupportedPseudocodeState());
         return;
       }
     }
@@ -5166,7 +5154,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         cleanup();
         localController.abort('user-cancelled');
         if (viewCurrent() && !routeSignal.aborted) {
-          content.replaceChildren(emptyState(
+          put(emptyState(
             text('逆コンパイルをキャンセルしました', 'Decompilation cancelled'),
             text('解析を中断しました。必要なときに再試行できます。', 'Analysis was stopped. You can retry whenever you are ready.'),
             uiButton(text('再試行', 'Retry'), {
@@ -5174,7 +5162,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               onClick: () => {
                 void renderPseudocodeTab().catch((retryErr) => {
                   if (viewCurrent() && !routeSignal.aborted) {
-                    content.replaceChildren(errorState(text('表示できませんでした', 'Could not render this view'), String(retryErr && retryErr.message || retryErr)));
+                    put(errorState(text('表示できませんでした', 'Could not render this view'), String(retryErr && retryErr.message || retryErr)));
                   }
                 });
               },
@@ -5184,7 +5172,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     loadingEl.append(cancelBtn);
-    content.replaceChildren(loadingEl);
+    if (previous) content.setAttribute('aria-busy', 'true');
+    else {
+      content.replaceChildren(...codeFrame(loadingEl, { assembly: app.prefs?.sideAssembly !== false }));
+      content.classList.add('ui-code-split');
+      content.dataset.asm = app.prefs?.sideAssembly !== false ? 'open' : 'closed';
+    }
 
     const renderUnavailablePseudocode = (reason) => {
       const actions = h('div', 'ui-actions');
@@ -5202,7 +5195,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         'このアドレスの関数情報を取得できませんでした。アセンブリ表示または関数一覧から確認できます。',
         'Function information could not be resolved at this address. You can inspect it in Assembly or pick a function from Explorer.',
       );
-      content.replaceChildren(emptyState(
+      put(emptyState(
         text('このアドレスの疑似Cを表示できません', 'Pseudocode is unavailable at this address'),
         body,
         actions,
@@ -5219,13 +5212,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
       if (elapsedSec >= 2 && labelEl) {
         labelEl.textContent = text(`${activeLoadingBase}（${elapsedSec} 秒）`, `${activeLoadingBase} (${elapsedSec}s)`);
+        const answer = previous && activeSplit?.bar.querySelector('[role="status"]');
+        if (answer) answer.textContent = labelEl.textContent;
       }
     }, 500);
 
     try {
       const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
       if (requiresAssemblyView(currentArch)) {
-        content.replaceChildren(unsupportedPseudocodeState());
+        put(unsupportedPseudocodeState());
         return;
       }
       if (app.store?.get?.('symbolsReady') === false && app.analysisBaseSymbolsReady) {
@@ -5280,7 +5275,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
           if (reason.startsWith('function-analysis-unsupported-architecture:') || (!reason && !rowMapper().supported)) {
-            content.replaceChildren(unsupportedPseudocodeState());
+            put(unsupportedPseudocodeState());
             return;
           }
           renderUnavailablePseudocode(reason);
@@ -5351,12 +5346,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;
-        const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
+        const assemblyStrip = uiButton('', { cls: 'ui-asm-strip', icon: 'side-pane', iconOnly: true, ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
         assemblyStrip.title = assemblyStrip.getAttribute('aria-label');
-        const assemblySide = () => assemblyPane?.root || assemblyStrip;
+        const split = createCodeSplit({
+          content, text, width: app.prefs?.sideAssemblyWidth ?? null,
+          onWidth: (px) => { if (app.prefs) { app.prefs.sideAssemblyWidth = px; app.saveSettings?.('sideAssemblyWidth'); } },
+        });
         // `class NSString` for an instruction that loads that class reference.
         let slotComments = new Map();
-        const makeAssemblyPane = () => createAssemblyPane({
+        const makeAssemblyPane = (seed = null) => createAssemblyPane({
+          seed,
           isPatched: isInstructionPatched,
           text,
           load: async () => {
@@ -5371,10 +5370,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           nameAt: instructionNameAt,
           commentAt: (a) => [slotComments.get(String(a)), app.notes?.comment?.(a)].filter(Boolean).join(' · '),
-          onSelect: (a) => {
+          onSelect: (a, at) => {
             askedFromAssembly = a;
             setSyncAddress(app, addr, a);
-            provenanceViewRef?.lookupAddress?.(a, { scroll: 'nearest' });
+            if (!provenanceViewRef?.lookupAddress?.(a, { scroll: 'nearest', from: 'assembly', at })) askedFromAssembly = null;
           },
           onOpenTarget: (a) => { openAddressTarget(app, router, a, { preferTab: 'pseudocode' }); },
           onOpenCode: (a) => {
@@ -5383,26 +5382,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           onClose: () => { setAssemblyShown(false); assemblyStrip.focus?.(); },
         });
-        const setAssemblyShown = (shown, { remember = true } = {}) => {
+        const setAssemblyShown = (shown, { remember = true, seed = null } = {}) => {
           if (shown === !!assemblyPane) return;
           if (shown) {
-            assemblyPane = activeAssemblyPane = makeAssemblyPane();
-            const selected = provenanceViewRef?.selectedAddress?.();
-            if (selected != null) assemblyPane.mark([selected]);
-            if (assemblyStrip.isConnected) assemblyStrip.replaceWith(assemblyPane.root);
+            assemblyStrip.remove();
+            assemblyPane = activeAssemblyPane = makeAssemblyPane(seed);
+            assemblyPane.mark(provenanceViewRef?.selectedAddresses() ?? []);
+            split.open(assemblyPane.root, { animate: remember });
           } else {
-            assemblyPane.root.replaceWith(assemblyStrip);
-            assemblyPane.destroy();
+            const leaving = assemblyPane;
             assemblyPane = activeAssemblyPane = null;
+            split.close(() => leaving.destroy());
+            content.append(assemblyStrip);
           }
           if (remember && app.prefs) { app.prefs.sideAssembly = shown; app.saveSettings?.('sideAssembly'); }
         };
+        const pressedLineTop = () => provenanceViewRef?.code.querySelector('.ui-pseudocode-line.selected')?.getBoundingClientRect().top ?? null;
         const onLineSelected = (selected, addresses = [selected]) => {
           const asked = askedFromAssembly;
           askedFromAssembly = null;
           setSyncAddress(app, addr, asked ?? selected);
           if (!assemblyPane) return;
-          if (asked == null) { assemblyPane.mark(addresses, { reveal: true }); return; }
+          if (asked == null) { assemblyPane.mark(addresses, { reveal: true, at: pressedLineTop() }); return; }
           assemblyPane.mark([asked, ...addresses.filter((a) => a !== asked)]);
           // Selecting the line focuses it; keep the arrow keys in the pane the reader is in.
           const from = document.activeElement;
@@ -5465,8 +5466,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }
           return { indices, apply: applyGoalLineHighlight };
         } : undefined;
+        // Taken now, not when the work began: the reader may have moved since.
+        const place = previous?.root.isConnected ? previous.takePlace() : null;
+        const assemblySeed = place ? activeAssemblyPane?.seed() : null;
         disposeProvenanceView();
-        setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
+        activeSplit = split;
         const provenanceView = createDecompilerProvenanceView(res, {
           dwarf: dwarfDisplayOptions(app, addr),
           isPatched: patchRanges.length ? isInstructionPatched : null,
@@ -5504,8 +5508,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           engineOnly: engineRequired(app),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
-          initialAddr,
+          initialAddr: place ? null : initialAddr,
+          statusHost: split.bar,
           onSelectAddress:onLineSelected,
+          onSelectNothing: () => { assemblyPane?.mark([]); },
           // Nothing in the pseudo-C stands for this instruction: show it in the
           // assembly beside it instead of lighting up an unrelated line.
           onUnmappedAddress:(a) => {
@@ -5513,11 +5519,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             askedFromAssembly = null;
             setSyncAddress(app, addr, a);
             assemblyPane?.mark([a], { reveal: !fromPane });
-            // The pane lists this function only; code behind its last `ret` is in the full listing.
-            toast(text(`${addressText(a)} の命令は、この疑似Cには出ていません。`, `The instruction at ${addressText(a)} does not appear in this pseudocode.`), fromPane ? {} : {
-              action: { label: text('命令を見る', 'Show it'), onClick: () => router.navigate(functionTabPath(a, 'assembly')) },
-              duration: 8000,
-            });
+            // The bar below the code says so, with a way to the full listing.
           },
           onBookmarkAddress:(targetAddr) => {
             if (targetAddr == null) return;
@@ -5567,8 +5569,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (!localSignal.aborted) router.navigate('/code/' + next.toString() + '?mode=asm');
         });
         code.before(findBar.root, ...(savedProto ? [savedProto] : []), ...(cut ? [cut] : []));
+        content.classList.add('ui-code-split');
+        content.dataset.asm = 'closed';
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
-        content.append(assemblySide());
+        content.append(split.bar);
+        if (app.prefs?.sideAssembly !== false) setAssemblyShown(true, { remember: false, seed: assemblySeed });
+        else content.append(assemblyStrip);
         // The screen's own style pass can decline where the worker's did not.
         const skipped = provenanceViewRef?.styleSkipped?.();
         const notice = decompileNotice(skipped && !styleDeclined(res.value?.warnings)
@@ -5581,7 +5587,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           else if (innerToolbar) innerToolbar.after(notice);
           else provenanceView.root.prepend(notice);
         }
-        if (pendingPseudoState) applyPseudoState(pendingPseudoState);
+        if (place) {
+          assemblyPane?.showSeed();
+          provenanceView.putPlace(place);
+          assemblyPane?.mark(provenanceView.selectedAddresses());
+        } else if (pendingPseudoState) applyPseudoState(pendingPseudoState);
         return;
       }
 
@@ -5591,7 +5601,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const res = await app.analyzeFunctionAt(addr, { signal: localSignal });
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-      if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
+      if (!res || !res.model) { put(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
       let imageOptions = {};
       try {
         const { imageDecompilerOptionsForApp } = await import('../analysis/query/app-adapter.js');
@@ -5618,7 +5628,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const rejected = err.message === 'この関数は疑似Cに正しく直せませんでした（decompile:wasm_rejected）。アセンブリで確認してください。'
           && ((err.domain === 'decompile' && err.operation === 'wasm_rejected')
             || (err.domain == null && err.operation == null));
-        content.replaceChildren(emptyState(
+        put(emptyState(
           text('WASMで疑似Cを生成できませんでした', 'WASM could not generate pseudocode'),
           rejected ? text('疑似Cに正しく変換できなかったため、表示を止めました。', 'Pseudocode was withheld because it could not be converted correctly.') : '', assembly,
         ));
@@ -5631,6 +5641,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       throw err;
     } finally {
       cleanup();
+      // A later pass owns the dimming when this one was replaced by it.
+      if (!activeDecompileCleanup) content.removeAttribute('aria-busy');
     }
   };
 
@@ -5682,12 +5694,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     content.replaceChildren(mode);
   };
 
+  /** Repeats a read that the background index overtook, a few times. */
+  const currentRead = async (signal, read) => {
+    for (let attempt = 1; ; attempt++) {
+      try { return await read(); } catch (error) {
+        const stale = error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'analysis-snapshot-stale';
+        if (!stale || attempt >= 6 || signal.aborted) throw error;
+        await new Promise(resolve => setTimeout(resolve, 60 * attempt)); // clock-ok: let the publication settle
+      }
+    }
+  };
+
   const renderFlowTab = async () => {
     const tabSignal = tabRenderScope.spawn('render-flow');
     if (app.analysisQueries) {
       try {
-        const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
-        const res = await app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        // REG-FLOW-STALE (tests/ui/function-overview.browser.mjs): opening the
+        // flow of sub_61F2C while its file was still being indexed ended on
+        // "Snapshot became stale during query". Read it again, as pseudo-C does.
+        const res = await currentRead(tabSignal, async () => {
+          const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
+          return app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        });
         if (!viewCurrent() || tabSignal.aborted) return;
         const canonical = res.completeness !== 'unsupported' && !!res.value;
         if (!canonical && !rowMapper().supported) {
@@ -5857,7 +5885,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.replaceChildren(emptyState(text('このアーキテクチャのCFG表示は未対応です', 'CFG view is unavailable for this architecture'), text('このファイルの命令の長さが固定ではないため、図を正しく描けません。表示を止めています。', 'This view is disabled rather than assuming fixed four-byte instruction rows.')));
       return;
     }
-    const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+    const res = await currentRead(tabSignal, () => app.analyzeFunctionAt(addr, { signal: tabSignal }));
     if (!viewCurrent() || tabSignal.aborted) return;
     if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
     renderFlow(res);
@@ -6249,7 +6277,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const legend = graphLegend('call');
       const graphWrap = renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') });
       try {
-        shell.append(listsGrid, origin.root, callsActions, graphWrap, legend);
+        const side = h('div', 'ui-call-side');
+        side.append(listsGrid, origin.root);
+        shell.append(side, callsActions, graphWrap, legend);
         if (previewHint) shell.prepend(previewHint);
         // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): even the DOM
         // swap can fail. Keep the previous wrappers tracked until it commits.
@@ -6411,10 +6441,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     custom.maxLength = 384;
     custom.placeholder = '0x22, -3';
     custom.setAttribute('aria-label', text('試す整数引数', 'Integer arguments to test'));
-    const help = h('p', null, text(
-      '1行につき整数を最大4個、最大4行。10進数または0x付き16進数を指定できます。空欄なら既定値、単発の観測は先頭行を使います。',
-      'Up to four integer arguments per line and four lines. Enter decimal or 0x hexadecimal. Leave blank for defaults. Local observation uses the first line.',
-    ));
+    const help = h('p', 'ui-runtime-help', text('1行に最大4個、4行まで', 'Up to four per line, four lines'));
+    help.append(noteButton(text(
+      '10進数か、0x を付けた16進数で書きます。空欄なら既定値を使います。「実行記録」は1行目の値で動かします。',
+      'Write decimal numbers, or hexadecimal with 0x. Leave blank for defaults. The execution trace uses the first line.',
+    ), { label:text('入力の書き方', 'How to write the inputs') }));
     const readArguments = host => {
       const inputs = parseRuntimeInputs(custom.value);
       if (inputs === null) host.replaceChildren(errorState(
@@ -6593,6 +6624,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     } catch (err) {
       if (viewCurrent() && !routeSignal.aborted) {
+        content.classList.remove('ui-code-split');
         if (isBinaryUnboundError(err) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
         else content.replaceChildren(errorState(text('表示できませんでした', 'Could not render this view'), String(err && err.message || err)));
       }
@@ -6641,7 +6673,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
-      document.removeEventListener('hex:wasm-analysis-updated', syncInferredNote);
+      inferredLabel.dispose();
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
@@ -6797,7 +6829,7 @@ async function importProjectFromProduct(app) {
 }
 async function exportDeltaFromProduct(app) {
   if (guardFileLoading(app)) return;
-  if (typeof app.exportDeltaJson !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session export is unavailable.')); return; }
+  if (typeof app.exportDeltaJson !== 'function') { toast(text('このファイルでは変更を書き出せません。', 'Changes cannot be exported for this file.')); return; }
   try {
     const data = await app.exportDeltaJson();
     const filename = (data && typeof data === 'object' && typeof data.filename === 'string' && data.filename)
@@ -6806,7 +6838,7 @@ async function exportDeltaFromProduct(app) {
     const body = data instanceof Blob ? data : (data && typeof data === 'object' && typeof data.json === 'string' ? data.json : (typeof data === 'string' ? data : JSON.stringify(data, null, 2)));
     const blob = body instanceof Blob ? body : new Blob([body], { type: 'application/json' });
     downloadBlob(blob, filename);
-    toast(text('差分を書き出しました。', 'Delta exported.'));
+    toast(text('変更を書き出しました。', 'Changes exported.'));
   } catch (error) {
     toast(formatProjectError(error, i18nLang()));
   }
@@ -6909,19 +6941,18 @@ async function importDeltaFromProduct(app, router = null) {
 }
 async function resetDeltaFromProduct(app) {
   if (guardFileLoading(app)) return false;
-  if (typeof app.resetDeltaSession !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session reset is unavailable.')); return false; }
+  if (typeof app.resetDeltaSession !== 'function') { toast(text('このファイルでは変更をリセットできません。', 'Changes cannot be reset for this file.')); return false; }
   const targetInfo = app.store.get('fileInfo'), targetNotes = app.notes;
   const targetEpoch = app.backend?.gen, targetSlice = app.store.get('sliceIndex');
   const targetWorkspace = app.workspace;
   const targetRevision = targetWorkspace?.bindingRevision, targetSequence = targetWorkspace?.bindSequence;
   const confirmed = await confirmActionDialog(
-    text('差分セッションをリセットしますか？', 'Reset delta session?'),
-    text('このバイナリに自動保存されたブックマーク・名前・メモ・パッチの差分を削除します。この操作は元に戻せません。', 'This permanently deletes auto-saved bookmarks, renames, comments, and patch deltas for this binary. This cannot be undone.'),
+    text('変更をリセットしますか？', 'Reset your changes?'),
+    text('このファイルのブックマーク・名前・メモ・書き換えを削除します。元には戻せません。', 'This deletes the bookmarks, names, comments and patches for this file. It cannot be undone.'),
     text('リセット', 'Reset'),
     text('キャンセル', 'Cancel'),
   );
   if (!confirmed) {
-    toast(text('リセットをキャンセルしました。', 'Reset cancelled.'));
     return false;
   }
   try {
@@ -6932,11 +6963,11 @@ async function resetDeltaFromProduct(app) {
       throw new Error('HEX_WORKSPACE_STALE');
     }
     if (!await app.resetDeltaSession()) {
-      toast(text('差分セッションをリセットできませんでした。現在の編集内容は保持されています。',
-        'Could not reset the delta session. Your current edits were kept.'));
+      toast(text('リセットできませんでした。変更はそのまま残っています。',
+        'Could not reset. Your changes are still here.'));
       return false;
     }
-    toast(text('差分セッションをリセットしました。', 'Delta session reset.'));
+    toast(text('変更をリセットしました。', 'Changes reset.'));
     return true;
   } catch (error) {
     toast(formatProjectError(error, i18nLang()));
@@ -7180,35 +7211,31 @@ function renderAdvanced(app, router) {
     return { root: s.root };
   }
   const file = (action) => () => requireFile(app, action);
+  const cocos = cocosEntry(app);
+  // Names come from the one command list; the project itself (snapshots, .hexproj, reports) is in the ⋯ menu.
   const groups = [
-    [text('ファイル', 'File'), [
-      { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
-      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
-      { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
-      { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
-      ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
-      { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
-      { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
+    [text('ファイルを見る', 'Look into the file'), [
+      ['info', commandLabel('file-info'), text('形式、CPU、署名、識別子', 'Format, CPU, signature, identifiers'), () => showFileInfo(app)],
+      ['sections', commandLabel('sections'), text('範囲と権限', 'Ranges and permissions'), () => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })],
+      ['structure', commandLabel('structure'), text('ヘッダーとバイト列', 'Headers and bytes'), () => showStructure(app)],
+      ['diff', commandLabel('diff'), text('変わった関数を並べる', 'List the functions that changed'), () => window.__hexUi?.router?.navigate('/diff')],
     ]],
-    [text('プロジェクト（.hexproj）', 'Project (.hexproj)'), [
-      { icon: 'history', title: text('保存世代と編集履歴', 'Snapshots & edit history'), onClick: file(() => projectHistoryFromProduct(app, router)) },
-      { icon: 'export', title: text('プロジェクトを書き出す', 'Export project'), onClick: file(() => exportProjectFromProduct(app)) },
-      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
+    [text('ツール', 'Tools'), [
+      ['tools', commandLabel('tools'), text('パッチ、スクリプト、プラグイン', 'Patching, scripting, plugins'), () => showTools(app)],
+      ['goal-item', graphicsLeadsTitle(), text('深度、ボーン、表示判定、カメラ、照準', 'Depth, bones, visibility, camera, aim'), () => showGraphicsLeads(app)],
+      cocos && ['sample', cocos.title, cocos.subtitle, cocos.open],
     ]],
     [text('変更点（.json）', 'Changes (.json)'), [
-      { icon: 'export', title: text('変更点を書き出す', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
+      ['export', commandLabel('changes-export'), text('このファイルへの変更だけ', 'Only the changes to this file'), () => exportDeltaFromProduct(app)],
+      ['import', commandLabel('changes-import'), text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), () => importDeltaFromProduct(app)],
     ]],
   ];
   for (const [title, rows] of groups) {
-    const list = h('div', 'ui-list');
-    for (const row of rows) list.append(listRow(row));
-    s.body.append(sectionTitle(title), list);
+    s.body.append(rowGroup(title, rows.filter(Boolean).map(([glyph, label, hint, open]) => actionRow(label, file(open), { glyph, hint, opens: true }))));
   }
-  const reset = uiButton(text('自動保存した変更を削除', 'Clear auto-saved changes'), {
-    cls: 'ui-secondary-action ui-reset-file', icon: 'reset', onClick: file(() => resetDeltaFromProduct(app)),
-  });
-  s.body.append(reset);
+  s.body.append(rowGroup('', [
+    actionRow(commandLabel('changes-reset'), file(() => resetDeltaFromProduct(app)), { glyph: 'trash', destructive: true, cls: 'ui-reset-file' }),
+  ]));
   return { root: s.root };
 }
 
@@ -7390,6 +7417,13 @@ export function pickLandingFunction(app, { sample = false } = {}) {
  */
 const menuIcon = (name) => uiIcon(name, { size: 18, cls: 'menu-icon' });
 
+/** One action has one name, in every menu and in the command search. */
+function commandLabel(id) {
+  const command = COMMANDS.find((item) => item.id === id);
+  if (!command) throw new Error('unknown command: ' + id);
+  return text(command.ja, command.en);
+}
+
 function byteRegionForJump(app, addr) {
   const current = app.store.get('currentRegion');
   return regionHasFileBackedBytesAt(current, addr) ? current
@@ -7428,7 +7462,7 @@ function dockLauncherOnTouch(nav) {
     // REG-DEVICE-LAUNCHER (tests/ui/pseudocode-layout.browser.mjs): once
     // the native shell owns the sidebar, its own breakpoint places the
     // launcher. A mouse resize through 899px otherwise covers Functions.
-    if (nav.parentNode === document.getElementById('app')) return;
+    if (nav.closest?.('.nt-source')) return;
     if (mq.matches) {
       if (launcherEl.parentNode !== nav) nav.append(launcherEl);
       launcherEl.classList.add('is-docked');
@@ -7480,7 +7514,9 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
   actionable(regionLabel, text('区画を切り替える', 'Switch section'), (event) => requireFile(app, () => {
     const regions = (app.store.get('regions') || []).filter((r) => r.size > 0n);
     const current = app.store.get('currentRegion');
-    const r = event.currentTarget.getBoundingClientRect();
+    // Asked for by name on another screen, the label itself is not shown.
+    const own = event.currentTarget.getBoundingClientRect();
+    const r = own.width > 1 ? own : { left: innerWidth / 2, width: 0, bottom: 60 };
     const items = [...regions].sort((a, b) => Number(!!b.exec) - Number(!!a.exec)).slice(0, 40).map((region) => ({
       literalLabel: true,
       label: (current?.id === region.id ? '✓ ' : '') + region.name + (region.exec ? '' : text('（データ）', ' (data)')),
@@ -7511,7 +7547,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       : text(`${lbl} をブックマークに追加`, `Bookmark: ${lbl}`));
     const title = text(`${lbl}（B）`, `${lbl} (B)`);
     if (star.title !== title) star.title = title;
-    star.hidden = false;
+    if (star.hidden) star.hidden = false;
   };
   const onStarClick = () => {
     if (curAddr == null) return;
@@ -7600,7 +7636,16 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
     requireFile(app, () => {
       if (action === 'xrefs') showXrefs(app, address);
       else if (action === 'patch') inlinePatchAddress(app, address);
-      else if (action.startsWith('view:')) {
+      else if (action === 'comment') showComment(app, address);
+      else if (action === 'detail') {
+        const row = app.viewer.rowOfAddress(address);
+        if (row != null) app.openRowDetail(row, { now: true });
+      } else if (action === 'goto') {
+        // REG-ARM64-ADRP-MEM-NAME: .bss has no bytes to show, only its users.
+        const place = fileBackedRegionForAddress(app.store.get('regions') || [], address);
+        if (place) app.goToAddress(address, { announce: true });
+        else showXrefs(app, address);
+      } else if (action.startsWith('view:')) {
         const start = app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null;
         if (start == null) openPseudocode(null, address);
         else router.navigate(functionTabPath(BigInt(start), action.slice(5)));
@@ -7675,7 +7720,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       const entries = [addrXrefs, patchHere, patchList, search]
         .filter(button => !button.hidden && !button.disabled)
         .map(button => ({ label:button.textContent, action:() => button.click() }));
-      if (cur) entries.unshift({ label:text('ジャンプ', 'Jump') + ' · ' + cur.textContent, action:() => cur.click() });
+      if (cur) entries.unshift({ label: commandLabel('jump') + '…', action:() => cur.click() });
       if (regionLabel?.textContent) entries.push({
         label:text('区画を切り替える', 'Switch section') + ' · ' + regionLabel.textContent,
         action:() => regionLabel.click(),
@@ -8299,6 +8344,14 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     if (reveal) activeRow?.scrollIntoView?.({ block: 'nearest' });
   };
 
+  const withTarget = (target, act) => {
+    if (target != null) act(BigInt(target));
+    else toast(text('対象のアドレスが見つかりません。', 'No target address selected.'));
+  };
+  const openFunctionTab = (target, tab) => {
+    if (target != null) router.navigate(functionTabPath(target, tab));
+    else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
+  };
   const runCommand = (intent) => {
     const cmdId = intent.command || (/^(class-?tree|tree|クラスツリー|ツリー)$/i.test(String(intent.value || '').trim()) ? 'classtree' : null);
     switch (cmdId) {
@@ -8311,6 +8364,31 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'learn': router.navigate('/learn'); return true;
       case 'advanced': router.navigate('/advanced'); return true;
       case 'search': requireFile(app, () => showSearchPanel(app)); return true;
+      case 'bytes': requireFile(app, () => showSearchPanel(app, { kind: 'hex' })); return true;
+      case 'section': requireFile(app, () => document.getElementById('addr-region')?.click()); return true;
+      case 'undo': actions.run('edit.undo'); return true;
+      case 'redo': actions.run('edit.redo'); return true;
+      case 'comment': requireFile(app, () => withTarget(commandLineTarget(app, router.current), (target) => showComment(app, target))); return true;
+      case 'bookmark': requireFile(app, () => withTarget(router.current?.route?.id === 'code'
+        ? commandLineTarget(app, router.current) : commandFunctionTarget(app, router.current), (target) => toggleBookmark(app, target))); return true;
+      case 'bookmark-note': requireFile(app, () => withTarget(commandFunctionTarget(app, router.current) ?? currentAddress(app), (target) => editBookmarkNote(app, target, bookmarkLabel(app, target)))); return true;
+      case 'overview': case 'flow': case 'calls': case 'evidence': case 'run':
+        requireFile(app, () => openFunctionTab(commandFunctionTarget(app, router.current), cmdId === 'run' ? 'runtime' : cmdId));
+        return true;
+      case 'report-html': requireFile(app, () => exportReportFromProduct(app, 'html')); return true;
+      case 'report-md': requireFile(app, () => exportReportFromProduct(app, 'md')); return true;
+      case 'changes-export': requireFile(app, () => exportDeltaFromProduct(app)); return true;
+      case 'changes-import': requireFile(app, () => importDeltaFromProduct(app)); return true;
+      case 'changes-reset': requireFile(app, () => resetDeltaFromProduct(app)); return true;
+      case 'history': requireFile(app, () => projectHistoryFromProduct(app, router)); return true;
+      case 'sidebar': if (actions.has('sidebar.toggle')) actions.run('sidebar.toggle'); return true;
+      case 'sidebar-edit': if (actions.has('sidebar.edit')) actions.run('sidebar.edit'); return true;
+      case 'diagnostics': actions.run('app.diagnostics'); return true;
+      case 'file-info': requireFile(app, () => showFileInfo(app)); return true;
+      case 'sections': requireFile(app, () => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })); return true;
+      case 'structure': requireFile(app, () => showStructure(app)); return true;
+      case 'graphics': requireFile(app, () => showGraphicsLeads(app)); return true;
+      case 'tools': requireFile(app, () => showTools(app)); return true;
       case 'jump': requireFile(app, () => showJump(app)); return true;
       case 'patch': requireFile(app, () => showPatches(app)); return true;
       case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
@@ -8320,17 +8398,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'slice': requireFile(app, () => app.v6?.openSlicePanel?.({ va: commandLineTarget(app, router.current) })); return true;
       case 'recover': requireFile(app, () => app.v6?.openManualRecoveryPopover?.({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })); return true;
       case 'diff': router.navigate('/diff'); return true;
-      case 'pseudocode': requireFile(app, () => {
-        const target = commandFunctionTarget(app, router.current);
-        if (target != null) router.navigate('/function/' + BigInt(target).toString() + '/pseudocode');
-        else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
-      }); return true;
+      case 'pseudocode': requireFile(app, () => openFunctionTab(commandFunctionTarget(app, router.current), 'pseudocode')); return true;
       case 'investigate': router.navigate('/investigate'); return true;
       case 'ai': getAssistant()?.open(); return true;
       case 'agent': getAssistant()?.open({ mode: 'agent' }); return true;
       case 'bookmarks':
         app.setUiResume?.({ explorerFilter: 'saved' });
-        router.navigate('/explorer/functions', { forcePush: true });
+        // REG-BOOKMARKS-FILTER: the route itself asks for them, so that
+        // 「開いたときの表示」 set to "all" cannot take their place.
+        router.navigate('/explorer/functions?filter=saved', { forcePush: true });
         return true;
       case 'open': {
         openFilePicker();
@@ -8419,7 +8495,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
 
   const renderDropdown = (items, { autoSelectFirst = false, query = '' } = {}) => {
-    dropdownItems = items.slice(0, 10);
+    // `>` alone is the whole list of actions; it scrolls.
+    dropdownItems = items.length && items.every((item) => item.kind === 'command') ? items.slice() : items.slice(0, 10);
     dropdownQuery = query;
     activeIndex = -1;
     // Measure where the list goes only when it opens (and on resize/scroll,
@@ -8442,12 +8519,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       li.setAttribute('aria-selected', 'false');
       const left = h('span', 'ui-command-result-main');
       if (item.kind === 'command') {
-        const key = ({
-          jump:'forward', search:'investigate', interop:'exchange', xrefs:'callers',
-          recover:'reset', pseudocode:'code', functions:'explorer', agent:'assistant',
-          ai:'assistant', rename:'patch', slice:'tree', strings:'report', bookmarks:'bookmark',
-        })[item.command] || item.command;
-        const glyph = uiIcon(key) || uiIcon('advanced');
+        const glyph = uiIcon(COMMANDS.find((command) => command.id === item.command)?.icon || 'tree');
         if (glyph) left.append(glyph);
       } else if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       const symbol = ['function', 'external', 'data'].includes(item.kind);
@@ -8721,6 +8793,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   });
   host.append(form);
   actions.register('command.focus', () => { input.focus(); input.select(); });
+  actions.register('command.run', (id) => runCommand({ kind: 'command', command: id, value: id }));
   const refreshLanguage = () => {
     setPlaceholder();
     input.setAttribute('aria-label', text('検索と移動', 'Search and navigate'));
@@ -8869,7 +8942,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     currentFunction: shownFunction,
     open: openListedFunction,
     isBusy: () => app.store?.get?.('symbolsReady') === false || app.store?.get?.('fileLoading') === true || Boolean(app.functionsBusy),
-    mount: (root) => routeHost.before(root),
+    mount: (root) => {
+      const section = appRoot.querySelector('.nt-source-functions'); // js/ui/source-list.js
+      if (section) section.append(root); else routeHost.before(root);
+    },
   });
   const fileMap = createFileMap({
     starts: () => app.symbols?.funcs || null,
@@ -8884,7 +8960,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     const id = router?.current?.route?.id;
     const visible = !!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function');
     // On a phone the list slides in with the navigation, from any screen.
-    const slidIn = document.getElementById('app')?.classList.contains('nt-side-open') === true;
+    // It stays until the drawer has slid out again.
+    const drawer = document.getElementById('app')?.classList;
+    const slidIn = drawer?.contains('nt-side-open') === true || drawer?.contains('nt-side-closing') === true;
     functionSidebar.setVisible(visible || (slidIn && !!app.store?.get?.('fileInfo')), slidIn);
     fileMap.setVisible(visible);
     fileMap.markCurrent();
@@ -9075,11 +9153,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     icon: 'undo', iconOnly: true,
     cls: 'ui-chrome-undo',
     ariaLabel: text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)'),
-    onClick: () => {
-      if (typeof app.undoEdit === 'function') app.undoEdit();
-      else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
-      syncUndoRedoButtons();
-    },
+    onClick: () => actions.run('edit.undo'),
   });
   undoBtn.title = text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)');
   undoBtn.setAttribute('data-action', 'undo');
@@ -9087,11 +9161,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     icon: 'redo', iconOnly: true,
     cls: 'ui-chrome-redo',
     ariaLabel: text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)'),
-    onClick: () => {
-      if (typeof app.redoEdit === 'function') app.redoEdit();
-      else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
-      syncUndoRedoButtons();
-    },
+    onClick: () => actions.run('edit.redo'),
   });
   redoBtn.title = text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)');
   redoBtn.setAttribute('data-action', 'redo');
@@ -9105,6 +9175,16 @@ export function installProductUI(app, { beforeStart } = {}) {
     undoBtn.disabled = !canUndo;
     redoBtn.disabled = !canRedo;
   };
+  actions.register('edit.undo', () => {
+    if (typeof app.undoEdit === 'function') app.undoEdit();
+    else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
+    syncUndoRedoButtons();
+  });
+  actions.register('edit.redo', () => {
+    if (typeof app.redoEdit === 'function') app.redoEdit();
+    else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
+    syncUndoRedoButtons();
+  });
   syncUndoRedoButtons();
   const onUndoStateChanged = () => syncUndoRedoButtons();
   document.addEventListener('hex:undo-state-changed', onUndoStateChanged);
@@ -9319,7 +9399,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     syncNavButtons();
     if (deltaDismissed) { clearDeltaDismissTimer(); deltaStrip.hidden = true; return; }
     if (count <= 0) { clearDeltaDismissTimer(); deltaStrip.hidden = true; return; }
-    deltaText.textContent = text(`復元しました（変更${count}件）`, `Restored previous session (${count} changes)`);
+    deltaText.textContent = text(`変更 ${count} 件を復元`, `Restored ${count} changes`);
     deltaStrip.hidden = false;
     scheduleDeltaAutoDismiss();
   };
@@ -9355,6 +9435,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();
       syncFunctionSidebar();
+      document.dispatchEvent(new CustomEvent('hex:route-shown'));
       screenRestore?.save();
       // The saved session names the route too: a new tab has no screen note.
       if (screenRestore) app.scheduleDeltaSave?.();
@@ -9552,44 +9633,43 @@ export function installProductUI(app, { beforeStart } = {}) {
     };
   }
   commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
+  actions.register('app.diagnostics', () => {
+    const current = router.current;
+    void import('./app-diagnostics.js').then(({ showDiagnostics }) => {
+      if (chrome.isConnected && current === router.current) showDiagnostics(app, routeHost);
+    }).catch(() => toast(text('エラー一覧を開けませんでした。', 'Could not open the diagnostics list.')));
+  });
+  /*
+   * The menu of the window: the file as a whole, and the app. What belongs to
+   * the open function is in the ⋯ beside its name, what belongs to a line in
+   * the menu of that line (docs/ui-information-architecture.md). Every entry
+   * is a command, so the command search finds it under the same name.
+   */
+  const commandItem = (id) => ({
+    icon: menuIcon(COMMANDS.find((command) => command.id === id)?.icon), label: commandLabel(id), action: () => actions.run('command.run', id),
+  });
   const more = uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
-    let hasVirtualTree = false;
-    try { hasVirtualTree = Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { hasVirtualTree = false; }
     /* File actions need a file: without one they are left out, so the menu is
        only what works now (settings, learning, help). */
     const hasFile = !!app.store.get('fileInfo');
+    // The toolbar shows Undo and Redo where there is room for them. Elsewhere
+    // they stand first here, once there is something to undo.
+    const editing = hasFile && !undoBtn.offsetWidth && !(undoBtn.disabled && redoBtn.disabled);
     menu([
-      ...(hasFile ? [
-        ...(globalThis.matchMedia?.('(max-width: 1279px)')?.matches ? [
-          { header: text('編集', 'Edit'), section: true },
-          { label: text('バイト検索', 'Find bytes'), action: () => showSearchPanel(app, { kind: 'hex' }) },
-          { label: undoBtn.title, disabled: undoBtn.disabled, action: () => undoBtn.click() },
-          { label: redoBtn.title, disabled: redoBtn.disabled, action: () => redoBtn.click() },
-        ] : []),
-        { header: text('解析', 'Analysis'), section: true },
-        ...(hasVirtualTree ? [{ icon: menuIcon('tree'), label: text('クラスツリー', 'Class tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
-        ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
-        { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
-        { header: text('保存と共有', 'Save and share'), section: true },
-        { icon: menuIcon('history'), label: text('保存世代と編集履歴', 'Snapshots & edit history'), action: () => requireFile(app, () => projectHistoryFromProduct(app, router)) },
-        { icon: menuIcon('export'), label: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
-        { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す（HTML）', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す（Markdown）', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
-        ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('エクスポート / インポート', 'Export / Import'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
-        { header: text('アプリ', 'App'), section: true },
+      ...(editing ? [
+        { ...commandItem('undo'), disabled: undoBtn.disabled },
+        { ...commandItem('redo'), disabled: redoBtn.disabled },
       ] : []),
-      { icon: menuIcon('report'), label: text('エラー・警告一覧', 'Errors and warnings'), action: () => {
-        const current = router.current;
-        void import('./app-diagnostics.js').then(({ showDiagnostics }) => {
-          if (chrome.isConnected && current === router.current) showDiagnostics(app, routeHost);
-        }).catch(() => toast(text('エラー一覧を開けませんでした。', 'Could not open the diagnostics list.')));
-      } },
-      { icon: menuIcon('settings'), label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
-      { icon: menuIcon('learn'), label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
-      { icon: menuIcon('help'), label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
-      { icon: menuIcon('advanced'), label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
+      { header: text('ファイル', 'File'), section: true },
+      commandItem('open'),
+      ...(hasFile ? [
+        commandItem('import'), commandItem('export'), commandItem('report-html'), commandItem('report-md'),
+        ...(app.v6 ? [commandItem('interop')] : []),
+        commandItem('history'), commandItem('diff'),
+      ] : [commandItem('sample')]),
+      { header: text('アプリ', 'App'), section: true },
+      commandItem('sidebar-edit'), commandItem('settings'), commandItem('advanced'), commandItem('diagnostics'), commandItem('learn'), commandItem('help'),
     ], r.left + r.width / 2, r.bottom + 4);
   } });
   chrome.append(saveErrorBadge, more);
@@ -9884,12 +9964,7 @@ export function installProductUI(app, { beforeStart } = {}) {
           toast(text('対象のアドレスが見つかりません。', 'No target address selected.'));
           return;
         }
-        const name = bookmarkLabel(app, targetAddr);
-        app.bookmarks?.toggle?.(targetAddr, { name });
-        const saved = !!app.bookmarks?.has?.(targetAddr);
-        toast(saved
-          ? text(`「${name}」をブックマークしました。`, `Bookmarked "${name}".`)
-          : text(`「${name}」のブックマークを解除しました。`, `Removed bookmark "${name}".`));
+        toggleBookmark(app, targetAddr);
       });
     }
   };
@@ -9900,6 +9975,10 @@ export function installProductUI(app, { beforeStart } = {}) {
   document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
+  document.querySelector('#empty .empty-privacy')?.append(noteButton([
+    text('ファイルは外部に送信しません。', 'The file is never uploaded.'),
+    text('AI に質問したときだけ、答えるのに必要な部分の情報を送信します。', 'Only when you ask the AI, the details needed for the answer are sent.'),
+  ], { label: text('プライバシーについて', 'About privacy') }));
   const restore = createScreenRestore(app, router, {
     routeHost, noteHost:deltaStrip, text,
     resolvePath:resolveRestoredRoutePath,
@@ -9987,6 +10066,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
     };
     tryLandOnFirstFunction();
+    // Uncover the workbench when it shows its first lines, not its empty rows.
+    app.holdOpening?.(() => router.current?.route?.id !== 'code'
+      || (!pendingLanding && !document.querySelector('#rows .row.pending')));
     syncLandingCard();
     assistant?.refresh();
     /* On a phone or a narrow split the panel covers the code it is about to

@@ -121,7 +121,9 @@ function writePackedVersion(db, owner, label, packed, guard) {
         store.put({ projectKey:key(owner,'part',hash), payload });
         continue;
       }
-      if (!outstanding.delete(hash)) continue;
+      // REG-NAMED-UNREAD (#10282): a part can disappear before any read
+      // records the damage. A manifest reference alone is not proof of reuse.
+      outstanding.delete(hash);
       const projectKey = key(owner, 'part', hash);
       // REG-NAMED-SAVE-REPAIR (notes-idb.test.mjs): a manifest reference
       // survives missing or damaged part bytes. Reuse only the exact payload

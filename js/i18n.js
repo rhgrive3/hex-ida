@@ -165,10 +165,10 @@ const STRINGS = {
 
     /* ── 空の画面 ── */
     'empty.title': 'バイナリ解析',
-    'empty.text': '解析はブラウザ内（ローカル）で行い、バイナリ本体は外部に送信しません。AI に質問したときだけ、回答に必要な解析情報を送信します。',
+    'empty.text': 'ファイルはこの端末の中だけで解析します',
     'empty.raw': '生バイナリ',
     'empty.pseudo': '疑似C（ARM64）',
-    'empty.drop': 'ファイルをここにドロップして開きます。',
+    'empty.drop': 'ここにドロップしても開けます',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -181,10 +181,10 @@ const STRINGS = {
     /* ── 状態表示 ── */
     'status.rows': '{n} 行',
     'status.loading': '読み込み中…',
-    'status.reading': '{name} を読み込み中…',
+    'status.reading': '{name} を開いています',
     'status.analyzing': '解析中…',
     'status.elapsed': '{s} 秒経過',
-    'status.slowHint': '大きなファイルは読み込みに時間がかかる場合があります。',
+    'status.slowHint': '大きなファイルは時間がかかります。',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'データ',
     'status.saveFailed': '自動保存に失敗',
@@ -452,9 +452,10 @@ const STRINGS = {
     'glossary.related': '関連',
 
     /* ── エラー・お知らせ ── */
-    'err.openTitle': 'このファイルを開けませんでした。ファイル形式や破損の有無を確認して再試行してください。',
-    'err.emptyTitle': '中身が空です',
-    'err.emptyText': 'ファイルが空（0 バイト）のため解析できません。別のファイルを選択してください。',
+    'err.openTitle': 'ファイルを開けませんでした',
+    'err.openText': 'ファイルが壊れているか、途中で切れている可能性があります。元のファイルを入手し直して、もう一度開いてください。',
+    'err.emptyTitle': 'ファイルの中身が空です',
+    'err.emptyText': '別のファイルを選んでください。',
     'err.engineTitle': '解析エンジンが停止しました',
     'err.engineWasm':
       '逆アセンブルエンジンを読み込めませんでした。\n\ncapstone.js と capstone.wasm を index.html と同じ場所に配置し、http(s) 経由で開いてください（file:// では動作しません）。',
@@ -467,7 +468,7 @@ const STRINGS = {
     'err.disasmTitle': '逆アセンブル不可',
     'err.arm64Only':
       '{arch} は逆アセンブルに非対応です（対応アーキテクチャは ARM64 / AArch64 のみ）。「16進」タブでバイト列を確認できます。',
-    'err.notArm64': '{arch} は ARM64 ではないため、逆アセンブルせずバイト列のみ表示しています。',
+    'err.notArm64': '{arch} の命令は表示できません。バイト列を表示しています。',
     'err.nothingTitle': '表示するものがありません',
     'err.nothingText':
       '{name} にはファイル上のデータがありません{zero}。',
@@ -693,7 +694,7 @@ const STRINGS = {
     'btn.clear': 'Clear',
 
     'empty.title': 'Binary analysis',
-    'empty.text': 'Files are cached on this device and never uploaded.',
+    'empty.text': 'Files are analysed on this device only',
     'empty.raw': 'Raw binary',
     'empty.pseudo': 'Pseudo-C (ARM64)',
     'empty.drop': 'You can also drop a file here',
@@ -707,10 +708,10 @@ const STRINGS = {
 
     'status.rows': '{n} rows',
     'status.loading': 'Loading…',
-    'status.reading': 'Reading {name}…',
+    'status.reading': 'Opening {name}',
     'status.analyzing': 'Analysing…',
     'status.elapsed': '{s}s elapsed',
-    'status.slowHint': 'Large files take a little longer',
+    'status.slowHint': 'Large files take longer.',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'data',
     'status.saveFailed': 'Autosave failed',
@@ -965,9 +966,10 @@ const STRINGS = {
     'glossary.none': 'Nothing matched.',
     'glossary.related': 'Related',
 
-    'err.openTitle': 'Could not open this file',
-    'err.emptyTitle': 'Empty file',
-    'err.emptyText': 'This file contains no data.',
+    'err.openTitle': 'Could not open the file',
+    'err.openText': 'It may be damaged or incomplete. Get the original file again and open that copy.',
+    'err.emptyTitle': 'The file is empty',
+    'err.emptyText': 'Choose another file.',
     'err.engineTitle': 'Analysis engine stopped',
     'err.engineWasm':
       'The disassembler engine could not be loaded.\n\n' +
@@ -982,7 +984,7 @@ const STRINGS = {
     'err.arm64Only':
       '{arch} cannot be disassembled here. This viewer decodes ARM64 (AArch64) only; ' +
       'the Hex tab still shows the bytes.',
-    'err.notArm64': '{arch} is not ARM64 — showing bytes only.',
+    'err.notArm64': 'Instructions for {arch} cannot be shown. Showing bytes.',
     'err.nothingTitle': 'Nothing to show',
     'err.nothingText': '{name} has no bytes in the file{zero}.',
     'err.zerofill': ' (it is zero-filled at load time)',
@@ -1169,6 +1171,17 @@ export function plainWarningText(message, summary = false) {
   if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
   if (summary) return '';
   return translateKnownWarning(m);
+}
+
+/** What a known warning changes for the reader, in one short sentence.
+ * @param {unknown} message
+ */
+export function warningEffectText(message) {
+  const m = String(message || '');
+  if (/^compact unwind: /.test(m)) return pick('一覧に漏れがあり得ます。', 'Some functions may be missing from the list.');
+  if (/^chained-fixups: chained import table is incomplete/.test(m)) return pick('名前のない外部関数があります。', 'Some external functions have no name.');
+  if (plainWarningText(m, true) === pick('ポインタ補正は一部のみ', 'Partial fixups')) return pick('参照に漏れがあり得ます。', 'Some references may lead nowhere.');
+  return '';
 }
 
 /**

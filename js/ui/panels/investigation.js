@@ -9,12 +9,14 @@ import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { closureName } from '../../analysis/cxx/auto-rtti-wasm.js';
 import { pick } from '../../i18n.js';
-import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
+import { noteButton, reasonText, statusNotice, statusCodeDetails, uiButton } from '../primitives.js';
 import { proofText, reasonText as candidateReason, valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
-import { answerInstruction, candidateInstruction } from '../finding-site.js';
+import { answerInstruction, candidateInstruction, findingCodeSite } from '../finding-site.js';
+import { claimConclusion, claimEvidence, siteRole } from '../result-evidence.js';
+import { codePlate, evidenceView, saveButton, toolButton } from '../result-view.js';
 import { patchStart } from '../value-producer.js';
 import { editedFunction } from '../patch-hazards.js';
 import { leaveSheet } from '../kept-sheet.js';
@@ -435,6 +437,17 @@ export function investigationNoticeCoverage(result, { discoveryDone = false } = 
   return reasons.length ? [{ lane: null, reasons }] : [];
 }
 
+// REG-GOAL-STATE (tests/ui/results-screens.browser.mjs): three sentences of
+// scan bookkeeping stood above the answer. One line says that something is
+// missing; what exactly is one tap away.
+function shortNotice(notice, words) {
+  const folded = notice.querySelector('details'), message = notice.querySelector('p');
+  if (!folded || !message) return;
+  notice.classList.add('rs-scan-state');
+  notice.replaceChildren(...[el('span', 'rs-scan-line', words), notice.querySelector('.ui-status-action'), folded].filter(Boolean));
+  folded.append(message);
+}
+
 export function appendCompleteness(body, result, { onContinue = null, app = null, previousCount = null } = {}) {
   if (result?.completeness?.complete) return null;
   const strings = result?.context?.strings;
@@ -482,6 +495,9 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   });
   const details = typedLanes.length ? statusCodeDetails(rawReasons) : null;
   if (details) notice.append(details);
+  shortNotice(notice, canContinueStrings
+    ? pick('文字列はまだ全部調べていません。', 'Not all text has been checked yet.')
+    : pick('調べられなかった部分があります。', 'Some parts could not be checked.'));
   body.append(notice);
   return notice;
 }
@@ -492,6 +508,7 @@ export function appendLeadSampling(body, result) {
   const sampling = result?.leadSampling ?? result?.ranked?.leadSampling ?? null;
   if (!sampling?.capped) return null;
   const notice = statusNotice([sampling.reason || 'increase-shapes-capped']);
+  shortNotice(notice, pick('形だけの候補は一部です。', 'Form-only leads are a sample.'));
   body.append(notice);
   return notice;
 }
@@ -695,15 +712,17 @@ function maskedValue({ offset, key, size, reversed, callers }, open) {
     }));
   }
   const more = callers.length - 8;
+  const head = el('h4', 'rs-label', pick('値が変わる場所（推定）', 'Where the value changes (inferred)'));
+  head.append(noteButton(pick('増減の向きは、呼び出し元が渡す量からの推定です。', 'Whether it rises or falls is inferred from the amount each caller passes.')));
   return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)}を XOR すると元の数値になる（どの数値かは推定）`,
     `Encrypted value: ${at(offset, 1)} XOR ${at(key, 2)} gives the number (which one is inferred)`)),
-  ...(callers.length ? [el('div', 'hint', pick('増減の向きは、呼び出し元が渡す量からの推定です。', 'Whether it rises or falls is inferred from the amount each caller passes.')), rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
+  ...(callers.length ? [head, rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
 }
 
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null, lead = null } = {}) {
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null, lead = null, about = [] } = {}) {
   const groups = { main:[], names:[], structure:[], references:[], callees:[], form:[] };
   // REG-HEADLINE-FIRST (tests/ui/investigation-candidate-presentation.test.mjs):
   // the headline is chosen after reading instructions, the list by score before
@@ -800,7 +819,6 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   // REG-GOAL-COUNTS: 40 ranked names yield one preview and 39 folded
   // rows. The pre-cutoff total is for all groups, excluding extra leads.
   const count = el('div', 'hint inv-candidate-count');
-  const notes = [];
   const folded = new Map();
   const totals = [];
   if (ranked && Number.isSafeInteger(ranked.total) && ranked.total >= 0) {
@@ -816,7 +834,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     }
     if (ranked.notes?.includes('query-terms-capped')) totals.push(pick('長い質問のため主な語だけで検索', 'Only the main words of this long question were used'));
     const stored = storedValueNote(ranked.notes, ranked.coverageGaps?.storedValues);
-    if (stored) notes.push([storedValueNote(ranked.notes), stored]);
+    about = [...about, stored, ...supportingGapNotes(ranked.coverageGaps)].filter(Boolean);
   }
   let filtered = null;
   const updateCount = () => {
@@ -825,14 +843,14 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     shown = filtered ?? shown;
     const rest = filtered == null ? entries.length - shown : 0;
     count.textContent = [pick(`${shown} 件表示 / 一覧 ${entries.length} 件`, `${shown} shown / ${entries.length} listed`),
-      ...(rest > 0 ? [pick(`残り ${rest} 件は一覧の下に折りたたみ`, `${rest} folded below the list`)] : []), ...totals].join(' · ');
+      ...(rest > 0 ? [pick(`残り ${rest} 件は一覧の下に折りたたみ`, `${rest} folded below the list`)] : [])].join(' · ');
   };
   if (visible.length) original.append(rows(visible));
   // REG-HEADLINE-RANK (tests/ui/investigation-candidate-presentation.test.mjs):
   // for HP in battlecats the card named sub_100062184 and #1 was sub_1002215B4.
   if (leadEntry && groups.main.length) {
-    original.prepend(el('div', 'hint cand-order', pick('先頭は上の候補の関数です。#1 からは、手がかりの点数の順に並べた別の関数です。',
-      'First comes the function of the candidate above. From #1 on are other functions, by the score of their clues.')));
+    original.prepend(el('div', 'hint cand-order', pick('#1 からは、手がかりの多い順に並べた別の関数です。',
+      'From #1 on are other functions, by the score of their clues.')));
   }
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
@@ -860,13 +878,12 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   }
   if (ranked) {
     updateCount();
-    host.append(count);
-    for (const [short, full] of notes) {
-      if (short === full) { host.append(el('div', 'hint cand-note', full)); continue; }
-      const details = el('details', 'cand-note');
-      details.append(el('summary', null, short), el('div', 'hint', full));
-      host.append(details);
-    }
+    // How the list was made belongs to the list, not above its rows.
+    const line = el('div', 'rs-list-count');
+    line.append(count);
+    const words = [...(totals.length ? [totals.join(' · ')] : []), ...about];
+    if (words.length) line.append(noteButton(words, { label:pick('一覧の作り方', 'How this list was made') }));
+    host.append(line);
   }
   if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
@@ -990,7 +1007,6 @@ export function showCandidates(app, goal, previousCount = null) {
     const candidates = result.ranked?.candidates || [];
     const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
     const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
-    appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     const pin = result.pin;
     // REG-HEADLINE-MEASURED (tests/ui/investigation-candidate-presentation.test.mjs):
     // "ambiguous" means that several answers were equally strong. For コイン in
@@ -1046,12 +1062,8 @@ export function showCandidates(app, goal, previousCount = null) {
     const { top, directAddress, strongest, answerField, isLocation, jumpAddress } = resolveAnswer(shown);
     let leadInstruction = null;
     const hasAnswer = answerField || jumpAddress != null;
-    if ((hasAnswer || functionCandidates.length) && shown?.verdict !== VERDICT.CONFIRMED
-        && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED)) {
-      host.append(el('div', 'hint', staticEvidence(functionCandidates, hasAnswer ? top : null)));
-    }
     if (hasAnswer) {
-      const answer = el('section', 'answer-summary');
+      const answer = el('section', 'answer-summary rs-detail');
       // REG-CANDIDATE-CONFIDENCE (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
       // A likely or ambiguous match is an investigation lead, not a finding.
       const confirmed = shown.verdict === VERDICT.CONFIRMED;
@@ -1063,69 +1075,85 @@ export function showCandidates(app, goal, previousCount = null) {
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
-      const hintParts = [verdictLabel(shown.verdict), strongestReason || locationProof(top)].filter(Boolean);
-      answer.append(el('div', 'hint', hintParts.join(' · ')));
+
+      const ownerStart = address => editedFunction(app.symbols, address)?.start ?? null;
+      // Only a site recorded with the field itself; a ranked function is not one.
+      const claim = { source:{ goal, top }, address:null, verdict:shown.verdict };
+      const fieldSite = answerField ? findingCodeSite(claim, { ownerStart }) : null;
+      const target = fieldSite?.functionStart ?? jumpAddress;
+      const conclusion = fieldSite ? claimConclusion(claim, { goal:goalLabel(goal), subject:title,
+        role:siteRole(claim, fieldSite), functionName:functionLabel(app, target) }) : '';
+      const line = el('div', 'hint', [verdictLabel(shown.verdict), conclusion || strongestReason || locationProof(top)].filter(Boolean).join(pick('：', ': ')));
+      line.setAttribute('data-verdict', String(shown.verdict));
+      answer.append(line);
       if (!confirmed && !answerField && onlyFormBehind(top)) {
-        answer.append(el('div', 'hint cand-caution', pick('質問との結び付きは見つかっていません。値の扱い方の形だけで選んだ候補です。',
-          'Nothing found ties this to the question. It was chosen only by how it handles a value.')));
+        const caution = el('div', 'hint cand-caution', pick('質問との結び付きは見つかっていません。', 'Nothing found ties this to the question.'));
+        caution.append(noteButton(pick('値の扱い方の形だけで選んだ候補です。', 'It was chosen only by how it handles a value.')));
+        answer.append(caution);
       }
-      // The list ranks functions, so a field is never its first row.
-      if (answerField && functionCandidates.length) {
-        answer.append(el('div', 'hint', pick('下の一覧は関数の候補です。このフィールドとは別に並べているので、#1 と一致するとは限りません。',
-          'The list below ranks functions apart from this field, so its #1 need not be about the field.')));
+      if (target != null) {
+        // REG-SAVED-VALUE-ANSWER: the write itself, not only its function.
+        const site = isLocation ? (top.sites || []).find(row => navigableAddress(row?.addr) === jumpAddress) : null;
+        // REG-ANSWER-PATCH-SITE (tests/answer-patch-site.test.mjs): Patch
+        // opened at the function start, `sub sp, sp, #0x10` for the money
+        // answer of battlecats. The reasons name the instruction.
+        const code = fieldSite ? { address:fieldSite.address, recorded:fieldSite.address !== target }
+          : answerInstruction(top, BigInt(jumpAddress), { ownerStart });
+        if (code?.recorded) leadInstruction = code.address;
+        const facts = [];
+        const writeAddress = navigableAddress(site?.firstStore) ?? null;
+        if (writeAddress != null) facts.push([writeAddress, pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)]);
+        // REG-MEMBER-MASKED: a call that gets the value stored is a place to read, not one to patch.
+        const storeCall = navigableAddress(site?.storeCall) ?? null;
+        if (storeCall != null) facts.push([storeCall, pick('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + safeAddrHex(storeCall)]);
+        if (!isLocation && code?.recorded) {
+          facts.push([code.address, pick('値を扱う命令: ', 'Instruction that handles the value: ') + safeAddrHex(code.address)]);
+        }
+        if (isLocation) {
+          facts.push([null, pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')']);
+        }
+        // The instruction of the first fact is shown as code, as on the page of a finding.
+        const owner = code?.recorded ? ownerStart(code.address) : null;
+        for (const [address, words] of facts) {
+          answer.append(address != null && address === code?.address && owner != null
+            ? codePlate(app, { address, functionStart:owner }, { name:functionLabel(app, owner), title:words,
+              onOpen:() => openAddress(app, sheet, address, isCurrentBinary) })
+            : el('div', 'hint rs-fact', words));
+        }
+        const quick = el('div', 'inv-actions-row');
+        quick.classList.add('rs-actions');
+        quick.append(uiButton(pick('コードを開く', 'Open code'), { cls:'ui-primary-action',
+          onClick:() => openCandidateFunction(target, null, 'pseudocode', code?.address) }));
+        const tools = el('div', 'rs-tools');
+        tools.append(
+          toolButton(pick('アセンブリ', 'Assembly'), 'code', () => openAddress(app, sheet, code?.address ?? target, isCurrentBinary)),
+          toolButton(pick('書き換える', 'Patch'), 'patch', async () => {
+            const place = BigInt(code?.address ?? target);
+            const start = code?.recorded ? await patchStart(app, place, code.argument) : { address:place };
+            if (!isCurrentBinary()) return;
+            openAddress(app, sheet, start.address, isCurrentBinary);
+            showPatchEditor(app, start.address, null, { valueSite:place, argument:code?.argument });
+          }),
+          toolButton(pick('呼び出し', 'Calls'), 'callers', () => openCandidateFunction(target, null, 'calls')),
+          saveButton(app, target, functionLabel(app, target)),
+        );
+        quick.append(tools);
+        answer.append(quick);
+        if (isLocation && top.masked) answer.append(...maskedValue(top.masked, (addr, at) => openCandidateFunction(addr, null, 'pseudocode', at)));
+      }
+      const evidence = claimEvidence(claim);
+      if (evidence.length > 1) {
+        const why = el('details', 'rs-answer-why');
+        why.append(el('summary', null, pick(`理由を見る（${evidence.length} 件）`, `Why (${evidence.length})`)),
+          evidenceView(evidence, address => openAddress(app, sheet, address, isCurrentBinary)));
+        answer.append(why);
       }
       if (answerField) {
         const fieldRow = list();
         fieldRow.append(tapRow(pick('このフィールドを使う場所', 'Where this field is used'), {
-          sub:fieldLabel(answerField), right:'›', onTap:() => showField(app, answerField.className, answerField.field),
+          right:'›', onTap:() => showField(app, answerField.className, answerField.field),
         }));
         answer.append(fieldRow);
-      }
-      if (jumpAddress != null) {
-        // REG-SAVED-VALUE-ANSWER: the write itself, not only its function.
-        const site = isLocation ? (top.sites || []).find(row => navigableAddress(row?.addr) === jumpAddress) : null;
-        const writeAddress = navigableAddress(site?.firstStore) ?? null;
-        if (writeAddress != null) {
-          answer.append(el('div', 'hint', pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)));
-        }
-        // REG-MEMBER-MASKED: a call that gets the value stored is a place to read, not one to patch.
-        const storeCall = navigableAddress(site?.storeCall) ?? null;
-        if (storeCall != null) {
-          answer.append(el('div', 'hint', pick('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + safeAddrHex(storeCall)));
-        }
-        // REG-ANSWER-PATCH-SITE (tests/answer-patch-site.test.mjs): Patch
-        // opened at the function start, `sub sp, sp, #0x10` for the money
-        // answer of battlecats. The reasons name the instruction.
-        const code = answerInstruction(top, BigInt(jumpAddress), { ownerStart:address => editedFunction(app.symbols, address)?.start ?? null });
-        if (code?.recorded) leadInstruction = code.address;
-        if (!isLocation && code?.recorded) {
-          answer.append(el('div', 'hint', pick('値を扱う命令: ', 'Instruction that handles the value: ') + safeAddrHex(code.address)));
-        }
-        if (isLocation) {
-          answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
-        }
-        if (isLocation && top.masked) answer.append(...maskedValue(top.masked, (addr, at) => openCandidateFunction(addr, null, 'pseudocode', at)));
-        const quick = el('div', 'inv-actions-row');
-        const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
-        pseudoBtn.type = 'button';
-        pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode', code?.address));
-        const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
-        asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, code?.address ?? jumpAddress, isCurrentBinary));
-        const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
-        patchBtn.type = 'button';
-        patchBtn.addEventListener('click', async () => {
-          const site = BigInt(code?.address ?? jumpAddress);
-          const start = code?.recorded ? await patchStart(app, site, code.argument) : { address:site };
-          if (!isCurrentBinary()) return;
-          openAddress(app, sheet, start.address, isCurrentBinary);
-          showPatchEditor(app, start.address, null, { valueSite:site, argument:code?.argument });
-        });
-        const callsBtn = el('button', 'btn sm', pick('呼び出し', 'Calls'));
-        callsBtn.type = 'button';
-        callsBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'calls'));
-        quick.append(pseudoBtn, asmBtn, patchBtn, callsBtn);
-        answer.append(quick);
       }
       if (shown !== pin) {
         const other = resolveAnswer(pin);
@@ -1143,6 +1171,8 @@ export function showCandidates(app, goal, previousCount = null) {
       }
       host.append(answer);
     }
+    // What is missing qualifies the answer and the list, so it stands between them.
+    appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
 
     appendJevAlternativeAction(app, goal, pin, host, controller.signal, {
       rankedCandidates: supportedCandidates,
@@ -1162,18 +1192,27 @@ export function showCandidates(app, goal, previousCount = null) {
         host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象名を指定してください。`,
           `No text matched “${term}” in the scanned data. Try the name of the object.`)));
       } else if (answerField || jumpAddress == null) {
-        host.append(para(answerField
+        const none = para(answerField
           ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
-          : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
+          : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.'));
+        if (answerField && shown?.verdict !== VERDICT.CONFIRMED) none.append(noteButton(staticEvidence([], top)));
+        host.append(none);
       }
       const stored = storedValueNote(result.ranked?.notes, result.ranked?.coverageGaps?.storedValues);
-      if (stored) host.append(el('p', 'hint', stored));
+      for (const line of [stored, ...supportingGapNotes(result.ranked?.coverageGaps)]) if (line) host.append(el('p', 'hint', line));
       appendLeadSampling(host, result);
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
+    const unsettled = shown?.verdict !== VERDICT.CONFIRMED && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED);
     const ranks = appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
+      about:[
+        // The list ranks functions, so a field is never its first row.
+        ...(answerField ? [pick('この一覧は関数の候補です。上のフィールドとは別に並べているので、#1 と一致するとは限りません。',
+          'This list ranks functions apart from the field above, so its #1 need not be about the field.')] : []),
+        ...(unsettled ? [staticEvidence(functionCandidates, hasAnswer ? top : null)] : []),
+      ],
       lead:jumpAddress != null ? {
         address:jumpAddress, at:leadInstruction, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
         reasons:Array.isArray(top.reasons) ? top.reasons : [],

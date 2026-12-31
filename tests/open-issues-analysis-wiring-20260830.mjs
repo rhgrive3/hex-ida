@@ -39,7 +39,7 @@ assert.match(reportBody, /renderInitial\(\);[\s\S]*?return app\.ensureProgram\(\
 assert(reportBody.includes('relationship enrichment is optional'));
 
 const backend = src('js/backend.js');
-const openStart = backend.indexOf('  async open(file)');
+const openStart = backend.indexOf('  async open(file');
 const openEnd = backend.indexOf('  probe()', openStart);
 const openBody = backend.slice(openStart, openEnd);
 assert(openStart >= 0 && openEnd > openStart);

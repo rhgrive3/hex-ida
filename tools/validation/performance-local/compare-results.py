@@ -7,15 +7,32 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 import statistics
 import sys
+import tempfile
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def publish_comparison(destination, chunks):
+    """REG-COMPARE-PUBLISH (#10282): never expose a partially written report."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination.parent,
+                                         prefix=f'.{destination.name}.{os.getpid()}.', delete=False)
+    staging = Path(output.name)
+    try:
+        with output:
+            output.writelines(chunks)
+            output.write('\n')
+        staging.replace(destination)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def main():
@@ -214,8 +231,8 @@ def main():
         'limitations': ['Synthetic micro workloads are not browser/UI frame-time measurements.',
                         'Equality is established for recorded outputs, not a proof for every possible input.',
                         'This comparison does not establish the status of the full test suite or build.']}
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, allow_nan=False)
+    publish_comparison(destination, encoder.iterencode(result))
     print(f"PASS: {canonical_count} observations, {len(records)} full captures, {present} present fields; "
           f"{len(micro)} micro output hashes across four reports.")
     print(f"Canonical reduction: {result['canonical']['reductionPercent']:.3f}%; output: {destination}")

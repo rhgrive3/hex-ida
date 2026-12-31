@@ -304,3 +304,33 @@ export class IrFixture {
 }
 
 export function fixture(name) { return new IrFixture(name); }
+
+// #10281: rebuild the consumer map without relying on the use lists
+// under test. The same instruction may appear in a block and the flat list.
+export function missingUses(ir) {
+  const undeclared = [];
+  const observed = new Map();
+  const note = (valueId, instruction) => {
+    if (valueId == null) return;
+    if (!observed.has(valueId)) observed.set(valueId, new Set());
+    observed.get(valueId).add(instruction);
+  };
+  const scan = (instruction) => {
+    for (const argument of instruction.args ?? []) note(argument?.value?.id, instruction);
+    for (const incoming of instruction.incoming ?? []) note(incoming?.value?.id, instruction);
+    if (instruction.conditionValue?.id != null) note(instruction.conditionValue.id, instruction);
+    for (const valueId of instruction.returnValueIds ?? []) note(valueId, instruction);
+  };
+  for (const block of ir.blocks ?? []) {
+    for (const instruction of block.insts ?? []) scan(instruction);
+    for (const phi of block.phis ?? []) scan(phi);
+  }
+  for (const instruction of ir.instructions ?? []) scan(instruction);
+  for (const value of ir.values) {
+    const declared = new Set(value.uses ?? []);
+    for (const use of observed.get(value.id) ?? []) {
+      if (!declared.has(use)) undeclared.push(value.id);
+    }
+  }
+  return undeclared;
+}

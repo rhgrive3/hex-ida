@@ -366,7 +366,9 @@ export function installAssistant(app, ui) {
       get dev() { return extensionHost.dev; },
       open: (options) => openPanel(options),
       close,
-      collapse: () => { if (window.innerWidth < DOCK_MIN_WIDTH) close(); },
+      // Asks for the width only when there is something to close: on opening a
+      // file that question alone laid out the whole page (30 ms).
+      collapse: () => { if (open && window.innerWidth < DOCK_MIN_WIDTH) close(); },
       toggle: () => (open ? close() : openPanel()),
       isOpen: () => open,
       ask,

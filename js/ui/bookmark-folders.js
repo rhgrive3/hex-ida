@@ -1,6 +1,7 @@
 // @ts-check
-import { el, button, Sheet, toast } from '../ui.js';
+import { el, button, menu, Sheet, toast, alertDialog } from '../ui.js';
 import { pick } from '../i18n.js';
+import { icon } from './icons.js';
 import { folderName, MAX_FOLDER_UNITS } from '../cache/bookmark-folders.js';
 
 function option(label, value) {
@@ -8,99 +9,175 @@ function option(label, value) {
   node.value = value;
   return node;
 }
-function labeled(name, input) {
-  const label = el('label', 'field', name);
-  label.append(input);
-  return label;
-}
 
-// Source of truth is the user's (at most 500) bookmarks, not a second folder DB.
+const foldersOf = rows => [...new Set(rows.map(row => row.folder).filter(Boolean))].sort();
+
+/**
+ * Which folder of bookmarks is listed, and one menu for the folders. The source
+ * of truth is the bookmarks (at most 500), not a second folder database: a
+ * folder exists while a bookmark is in it.
+ */
 export function createBookmarkFoldersBar(app, changed) {
   const root = el('div', 'ui-bookmark-folders');
-  const select = el('select', 'ui-explorer-sort');
+  const select = el('select', 'ui-folder-select');
   select.setAttribute('aria-label', pick('フォルダで絞り込み', 'Filter by folder'));
   const matches = item => !select.value || (item.folder || '') === select.value.slice(1);
   const store = app.bookmarks;
   const currentFile = () => app.store?.get?.('fileInfo');
-  const menu = action => {
+  const current = () => select.value.slice(1);
+
+  /** A dialog of an earlier file must never change the bookmarks of this one. */
+  const sameFile = () => {
     const file = currentFile(), gen = app.backend?.gen;
-    const folder = select.value.slice(1);
-    const rename = action === 'rename', dissolve = action === 'dissolve';
-    const title = rename ? pick('フォルダ名を変更', 'Rename folder')
-      : dissolve ? pick('フォルダを削除', 'Remove folder') : pick('ブックマークを移動', 'Move bookmark');
-    const sheet = new Sheet(title);
-    const rows = store.list();
-    const item = el('select');
-    const dest = el('input');
-    const message = el('div', 'hint warn');
-    message.setAttribute('role', 'alert');
-    const existing = [...new Set(rows.map(row => row.folder).filter(Boolean))].sort();
-    if (!rename && !dissolve) {
-      for (const row of rows.filter(matches)) {
-        const address = '0x' + BigInt(row.addr).toString(16);
-        item.append(option([row.name, address].filter(Boolean).join(' · '), String(row.addr)));
-      }
-      sheet.body.append(labeled(pick('ブックマーク', 'Bookmark'), item));
-    }
-    if (dissolve) {
-      sheet.body.append(el('p', '', pick(
-        '「' + folder + '」を削除して、中のブックマークをすべて未分類に移します。メモは残ります。',
-        'Remove “' + folder + '” and move its bookmarks to Unfiled? Their notes are kept.')));
-    } else {
-      const existingSelect = el('select');
-      existingSelect.append(option(pick('既存のフォルダを選ぶ…', 'Choose an existing folder…'), ''));
-      for (const name of existing) existingSelect.append(option(name, name));
-      existingSelect.addEventListener('change', () => { dest.value = existingSelect.value; });
-      dest.value = rename ? folder : '';
-      if (!rename && existing.length) sheet.body.append(labeled(pick('既存の移動先', 'Existing destination'), existingSelect));
-      sheet.body.append(labeled(rename ? pick('新しい名前', 'New name')
-        : pick('移動先（新規作成可、空欄は未分類）', 'Destination (new name allowed; blank for Unfiled)'), dest));
-      sheet.body.append(el('p', 'hint', pick('空になったフォルダは一覧から消えます。', 'Empty folders disappear from the list.')));
-    }
-    const apply = button(title, 'chip', () => {
-      // A stale sheet must never move marks in a newly opened file.
-      if (app.bookmarks !== store || file !== currentFile() || gen !== app.backend?.gen) {
-        message.textContent = pick('ファイルが変わりました。開き直してください。', 'The file changed. Reopen this dialog.');
-        return;
-      }
-      const target = dissolve ? '' : folderName(dest.value);
-      if (target === null || (rename && !target)) {
-        message.textContent = pick('空白や不可視文字だけの名前・制御文字を避け、' + MAX_FOLDER_UNITS + ' UTF-16単位以内の名前を入力してください。',
-          'Use a visible name of up to ' + MAX_FOLDER_UNITS + ' UTF-16 units without control characters.');
-        return;
-      }
-      const ok = rename || dissolve ? store.renameFolder(folder, target) > 0
-        : item.value !== '' && store.moveToFolder(item.value, target);
-      if (!ok) {
-        message.textContent = pick('変更できません。同名フォルダや対象の変更を確認してください。', 'No change: check for an existing name or a changed bookmark.');
-        return;
-      }
-      refresh(store.list());
-      // Synchronous store subscribers may already have refreshed the bar.
-      if (rename || dissolve) { select.value = target ? ':' + target : ':'; changed(); }
-      sheet.close();
-      toast(pick('フォルダを更新しました。', 'Bookmark folders updated.'));
-    });
-    sheet.body.append(message, apply);
+    return () => app.bookmarks === store && file === currentFile() && gen === app.backend?.gen;
   };
-  const move = button(pick('ブックマークを移動', 'Move bookmark'), 'ui-secondary-action', () => menu('move'));
-  const rename = button(pick('フォルダ名を変更', 'Rename folder'), 'ui-secondary-action', () => menu('rename'));
-  const dissolve = button(pick('フォルダを削除', 'Remove folder'), 'ui-secondary-action', () => menu('dissolve'));
-  root.append(select, move, rename, dissolve);
+  const stale = () => pick('ファイルが変わりました。開き直してください。', 'The file changed. Reopen this dialog.');
+  const badName = () => pick(`見える文字を含む ${MAX_FOLDER_UNITS} 文字以内の名前にしてください。`, `Use a visible name of up to ${MAX_FOLDER_UNITS} characters.`);
+  const finish = (folder) => {
+    refresh(store.list());
+    // Subscribers of the store may already have refreshed the bar.
+    if (folder != null) { select.value = folder ? ':' + folder : ''; changed(); }
+  };
+
+  const nameField = (value = '') => {
+    const input = el('input', 'ui-input');
+    input.type = 'text';
+    input.value = value;
+    input.maxLength = MAX_FOLDER_UNITS;
+    input.placeholder = pick('フォルダ名', 'Folder name');
+    input.setAttribute('aria-label', input.placeholder);
+    return input;
+  };
+  /** A sheet with a message line and one action; `run` returns words to stay open. */
+  const dialog = (title, action, run) => {
+    const isCurrent = sameFile();
+    const sheet = new Sheet(title);
+    sheet.body.classList.add('ui-folder-sheet');
+    const message = el('p', 'hint warn ui-folder-message');
+    message.setAttribute('role', 'alert');
+    const apply = button(action, 'btn-primary', () => {
+      const problem = isCurrent() ? run() : stale();
+      message.textContent = problem || '';
+      if (!problem) sheet.close();
+    });
+    const close = () => sheet.body.append(message, apply);
+    const submitOn = input => input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); apply.click(); }
+    });
+    return { sheet, apply, close, submitOn };
+  };
+
+  const rename = () => {
+    const folder = current();
+    const input = nameField(folder);
+    const { sheet, close, submitOn } = dialog(pick('フォルダ名を変更', 'Rename folder'), pick('変更', 'Rename'), () => {
+      const target = folderName(input.value);
+      if (!target) return badName();
+      if (target === folder) return '';
+      if (!(store.renameFolder(folder, target) > 0)) return pick('同じ名前のフォルダがあります。', 'A folder with that name exists.');
+      finish(target);
+      return '';
+    });
+    submitOn(input);
+    sheet.body.append(input);
+    close();
+    setTimeout(() => input.select(), 50);
+  };
+
+  /** @param {boolean} fresh ask for the name of a new folder instead of a choice */
+  const move = (fresh) => {
+    const rows = store.list();
+    const listed = rows.filter(matches);
+    const names = foldersOf(rows).filter(name => name !== current());
+    const chosen = new Set();
+    const input = nameField();
+    const target = el('select', 'ui-input');
+    target.setAttribute('aria-label', pick('移動先', 'Destination'));
+    for (const name of names) target.append(option(name, ':' + name));
+    // REG-UNFILE-FROM-ALL: "all folders" has no name either. Only the list of
+    // the unfiled ones has nothing to gain from this choice.
+    if (select.value !== ':' || !names.length) target.append(option(pick('未分類', 'Unfiled'), ':'));
+    const { sheet, apply, close, submitOn } = dialog(
+      fresh ? pick('新しいフォルダ', 'New folder') : pick('フォルダへ移動', 'Move to folder'), '', () => {
+        const folder = fresh ? folderName(input.value) : target.value.slice(1);
+        if (folder === null || (fresh && !folder)) return badName();
+        if (!chosen.size) return pick('ブックマークを選んでください。', 'Choose at least one bookmark.');
+        if (!store.moveAllToFolder([...chosen], folder)) return pick('ブックマークが変わりました。開き直してください。', 'The bookmarks changed. Reopen this dialog.');
+        finish(folder || null);
+        toast(folder ? pick(`「${folder}」に入れました。`, `Moved to “${folder}”.`) : pick('未分類に戻しました。', 'Moved to Unfiled.'));
+        return '';
+      });
+    const label = () => {
+      apply.textContent = chosen.size
+        ? (fresh ? pick(`${chosen.size} 件を入れて作成`, `Create with ${chosen.size}`) : pick(`${chosen.size} 件を移動`, `Move ${chosen.size}`))
+        : (fresh ? pick('作成', 'Create') : pick('移動', 'Move'));
+      apply.disabled = !chosen.size;
+    };
+    submitOn(input);
+    const list = el('div', 'ui-folder-members');
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', pick('入れるブックマーク', 'Bookmarks to move'));
+    for (const row of listed) {
+      const member = el('label', 'ui-folder-member');
+      const box = el('input');
+      box.type = 'checkbox';
+      const key = String(row.addr);
+      box.addEventListener('change', () => { if (box.checked) chosen.add(key); else chosen.delete(key); label(); });
+      const address = '0x' + BigInt(row.addr).toString(16).toUpperCase();
+      member.append(box, el('span', 'ui-folder-member-name', row.name || address), el('span', 'ui-folder-member-addr', address));
+      list.append(member);
+    }
+    label();
+    sheet.body.append(fresh ? input : target, el('h4', 'ui-folder-heading', pick('入れるブックマーク', 'Bookmarks to move')), list);
+    close();
+    if (fresh) setTimeout(() => input.focus(), 50);
+  };
+
+  const dissolve = () => {
+    const folder = current();
+    const isCurrent = sameFile();
+    const count = store.list().filter(matches).length;
+    alertDialog(pick(`「${folder}」を削除`, `Delete “${folder}”`),
+      pick(`中の ${count} 件は未分類に戻ります。ブックマークとメモは消えません。`, `Its ${count} bookmarks become unfiled. The bookmarks and notes stay.`), {
+        confirmLabel: pick('フォルダを削除', 'Delete folder'),
+        onConfirm: () => {
+          if (!isCurrent()) { toast(stale()); return; }
+          if (store.renameFolder(folder, '') > 0) finish('');
+        },
+      });
+  };
+
+  const organise = button('', 'ui-secondary-action ui-folder-menu', () => {
+    const box = organise.getBoundingClientRect();
+    const named = !!current(), any = store.list().some(matches);
+    menu([
+      { label: pick('新しいフォルダ…', 'New folder…'), icon: icon('folder', { size: 18 }), disabled: !any, action: () => move(true) },
+      { label: pick('フォルダへ移動…', 'Move to folder…'), icon: icon('forward', { size: 18 }), disabled: !any || !(named || foldersOf(store.list()).length), action: () => move(false) },
+      ...(named ? ['-',
+        { label: pick('名前を変更…', 'Rename…'), icon: icon('type', { size: 18 }), action: rename },
+        { label: pick('フォルダを削除…', 'Delete folder…'), icon: icon('trash', { size: 18 }), action: dissolve }] : []),
+    ], box.left + box.width / 2, box.bottom - 4, organise);
+  });
+  organise.append(icon('more', { size: 18 }) || '…');
+  organise.setAttribute('aria-label', pick('フォルダの整理', 'Organise folders'));
+  organise.setAttribute('aria-haspopup', 'menu');
+  organise.title = pick('フォルダの整理', 'Organise folders');
+  root.append(select, organise);
   select.addEventListener('change', changed);
   let previous;
   const refresh = rows => {
-    const names = [...new Set(rows.map(row => row.folder).filter(Boolean))].sort();
+    const names = foldersOf(rows);
     const key = JSON.stringify(names);
     if (key !== previous) {
       previous = key;
       const old = select.value;
       select.replaceChildren(option(pick('すべてのフォルダ', 'All folders'), ''),
-        option(pick('未分類', 'Unfiled'), ':'), ...names.map(name => option(name, ':' + name)));
-      if (old === ':' || (old && names.includes(old.slice(1)))) select.value = old;
+        ...(names.length ? [option(pick('未分類', 'Unfiled'), ':')] : []), ...names.map(name => option(name, ':' + name)));
+      if ((old === ':' && names.length) || (old && names.includes(old.slice(1)))) select.value = old;
     }
-    move.disabled = !rows.some(matches);
-    rename.hidden = dissolve.hidden = !select.value.slice(1);
+    // One folder of everything is not a choice.
+    select.hidden = !names.length;
+    organise.hidden = !rows.length;
   };
-  return { root, matches, refresh };
+  return { root, matches, refresh, filtered: () => select.value !== '' };
 }

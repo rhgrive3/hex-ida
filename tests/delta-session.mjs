@@ -1342,3 +1342,28 @@ for (const times of [[12, 11], [11, 11], [11, 12]]) {
   assert.equal((await fresh.load(rows[0].deltaKey))?.delta.comments['1'], rows[0].deltaKey);
   assert.equal(await fresh.load(rows[0].deltaKey === 'a' ? 'b' : 'a'), null);
 }
+
+// REG-RECENTS-ABORT (#10282): failure to prune must reject the entire
+// IndexedDB write. Do not discard a fallback copy after an aborted write.
+{
+  const localStorage = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({indexedDB:null, localStorage, maxRecents:1});
+  localStorage.setItem(store._lsKey('old'), 'still needed');
+  const failure = new Error('could not prune');
+  const req = {result:[{deltaKey:'new'}, {deltaKey:'old'}]};
+  const deleted = [];
+  const tx = {
+    objectStore(name) {
+      return {put() {}, getAll() { return req; }, delete(key) { deleted.push([name, key]); }};
+    },
+    abort() { this.abortedAgain = true; },
+  };
+  const pending = store._saveIndexedDB({transaction:() => tx}, 'new', {}, {deltaKey:'new'});
+  req.onsuccess();
+  assert.deepEqual(deleted, [['sessions','old'], ['recents','old']]);
+  tx.error = failure;
+  tx.onabort();
+  await assert.rejects(pending, error => error === failure);
+  assert.equal(tx.abortedAgain, undefined, 'the request failure is already terminal');
+  assert.equal(localStorage.getItem(store._lsKey('old')), 'still needed');
+}

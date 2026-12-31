@@ -6036,11 +6036,13 @@
     {
       "path": "tests/issues-unlinked-batch-20260901.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
       "path": "tests/issues-unlinked-batch2-20260902.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -12682,6 +12684,7 @@
     {
       "path": "tests/phase6/abi/issue-6001-vectorcall-variadic-unsupported.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -18592,6 +18595,7 @@
     {
       "path": "tests/semantic-v2/x86-evex-43-independent-audit.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19553,6 +19557,7 @@
     {
       "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19669,6 +19674,7 @@
     {
       "path": "tests/audit-t03-security.test.mjs",
       "runner": "node-test",
+      "batch": false,
       "lane": "pr-fast"
     },
     {
@@ -19685,6 +19691,140 @@
       "path": "tests/audit-track-07-managed-sandbox.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/entry-points.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/index-table.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/index-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/keyboard-blank.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/opening-file.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/progress-measured.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/result-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/results-screens.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/source-list-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/source-list.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/guide-screens.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/scroll-rows.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/phone-mode-switch.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/touch-plates.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/function-overview.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/function-press-sync.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/branch-lanes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/line-inspector.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/listing-density.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     }
   ]
 }

@@ -120,6 +120,27 @@ try {
     assert.match(ok.stdout,/micro output hashes across four reports/);
     assert.equal(JSON.parse(fs.readFileSync(report('comparison.json'),'utf8')).micro[0].samplesPerVariant,14);
   }
+  // REG-COMPARE-PUBLISH (#10282): a partial write must leave the previous
+  // report intact and remove any staging file, even on a full filesystem.
+  const interrupted = spawnSync('python3', ['-c', `
+import pathlib, runpy, sys, tempfile
+publish = runpy.run_path(sys.argv[1])['publish_comparison']
+with tempfile.TemporaryDirectory() as folder:
+    out = pathlib.Path(folder) / 'comparison.json'
+    out.write_text('previous')
+    def fail():
+        yield 'partial'
+        raise OSError('disk full')
+    try:
+        publish(out, fail())
+    except OSError as exc:
+        assert str(exc) == 'disk full'
+    else:
+        raise AssertionError('write error was lost')
+    assert out.read_text() == 'previous'
+    assert list(out.parent.iterdir()) == [out]
+`, path.join(root,'tools/validation/performance-local/compare-results.py')], {encoding:'utf8', timeout:15000});
+  assert.equal(interrupted.status, 0, interrupted.stderr);
   // REG-PERF-CAPTURE-COVERAGE: two identically incomplete variants are still invalid.
   const invalidCaptures = {
     'duplicate': /duplicate canonical case/, 'drift': /case set changed/,

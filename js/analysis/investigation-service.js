@@ -21,7 +21,7 @@ import { collectInvestigationRtti } from './investigation-rtti.js';
 import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
-import { sharedEvidenceStrings } from './evidence-strings.js';
+import { packetRows, sharedEvidenceStrings } from './evidence-strings.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { nextTurn, paceSteps } from '../core/steps.js';
 import { QuestionGate } from './producer-wait.js';
@@ -1414,7 +1414,7 @@ export class InvestigationService {
       snapshot,
       snapshotId:snapshot.snapshotId,
       strings,
-      evidenceStrings:usedStrings,
+      evidenceStrings:options.autoWasm === true ? packetRows(usedStrings) : usedStrings,
       program:binding.program,
       shapes:binding.shapes,
       cryptoScan,
@@ -1521,7 +1521,7 @@ export class InvestigationService {
     }
     progress(options, { phase:'goals', done:0, all:1 });
     /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
-     *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
+     *   semanticCandidates?:any[], leadSampling?:object, coverageGaps?:object, matchedStringsComplete?:boolean}} */
     let ranked;
     // The later steps of an automatic request match names against this copy.
     let pinGoal = goal, engine = null;
@@ -1556,6 +1556,7 @@ export class InvestigationService {
       ranked.notes.push('state-keys-partial');
       ranked.coverageGaps = { storedValues:storedValueGaps(stateSources, stateCuts) };
     }
+    if (context.evidenceStrings?.leftOut > 0) ranked.coverageGaps = { ...ranked.coverageGaps, longTexts:context.evidenceStrings.leftOut };
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, true, automatic);
@@ -1843,6 +1844,7 @@ export class InvestigationService {
     }
     const tables = context.metadata?.swift?.coverage?.witnessTablesSkipped;
     if (tables > 0) coverageGaps.swiftWitnessTables = tables;
+    if (context.evidenceStrings?.leftOut > 0) coverageGaps.longTexts = context.evidenceStrings.leftOut;
     if (Object.keys(coverageGaps).length) report.coverageGaps = coverageGaps;
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {

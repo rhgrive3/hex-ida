@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileGoal } from '../js/goalc.js';
-import { evidenceStrings, placeReferences, poolLengths, textsAt, words } from '../js/analysis/evidence-strings.js';
+import { evidenceStrings, packetRows, placeReferences, poolLengths, textsAt, words } from '../js/analysis/evidence-strings.js';
 import { placeReferencesWasm, poolLengthsWasm, textsAtWasm, wordsWasm } from '../js/analysis/evidence-strings-wasm.js';
 import { InvestigationService } from '../js/analysis/investigation-service.js';
 import { extractCandidateReasons } from '../js/analysis/pinpoint-evidence-store.js';
@@ -341,6 +341,48 @@ test('REG-EVIDENCE-STRINGS: a question cites the texts of the program in both mo
       assert.equal(context.strings, rows, 'the list of strings is the index');
     } finally { delete globalThis.HEX_ENGINE; }
   }
+});
+
+// REG-LONG-TEXT: ripgrep keeps the texts of Rust in one run of 84,082 characters.
+// That row alone ended every automatic analysis with AUTO_WASM_REQUIRED.
+test('REG-LONG-TEXT: a run too long for one engine row does not stop an automatic question', async () => {
+  const s = new Section(), own = s.put(floats(1), 'coin total\0'), run = s.put('internal error: '.repeat(4200) + '\0');
+  s.use(own + 4n);
+  for (let i = 0; i < 15; ++i) s.code.push(op.nop);
+  s.use(run);
+  for (let i = 0; i < 15; ++i) s.code.push(op.nop);
+  const { rows, scan, read, code, region } = s.build();
+  assert.equal(rows.at(-1).text.length, 67200);
+  const text = { id:'text', segment:'__TEXT', section:'__text', vmAddr:TEXT, size:BigInt(code.length), exec:true, fileOffset:0n };
+  const start = a => (a < TEXT ? null : a >= TEXT + 64n ? TEXT + 64n : TEXT), regions = [text, region];
+  const symbols = { funcs:BigUint64Array.of(TEXT, TEXT + 64n), functionCount:2, gen:1, nameAt:() => null, functionStartAt:start,
+    functionAt:a => (start(a) == null ? null : { start:start(a), end:start(a) + 64n }), functionRange:a => ({ start:start(a), end:start(a) + 64n }) };
+  const program = new ProgramIndex({ ...scan, regions:[text] }, symbols, text), blob = new Blob([code]);
+  const service = new InvestigationService({
+    backend:{ gen:1, file:{ size:blob.size, slice:(a, b) => blob.slice(a, b) }, readAt:read }, symbols, fields:null, program,
+    ensureShapes:async () => null, imageBase:TEXT, codeRegion:() => text,
+    store:{ get:key => ({ regions, sliceIndex:0, architecture:'arm64' })[key] ?? null },
+    analysisQueries:{ snapshot:async () => ({ snapshotId:'synthetic' }), binaryInfo:async () => ({}) },
+  });
+  service.buildProgram = async () => program;
+  service.collectStrings = async () => rows;
+  const { ranked, context } = await service.investigate(compileGoal('コイン').goal, { autoWasm:true, budget:{ pinpoint:2 } });
+  assert.ok(ranked.candidates.some(c => c.addr === TEXT && JSON.stringify(c.strings ?? c.reasons, (_, v) => (typeof v === 'bigint' ? String(v) : v)).includes('coin total')));
+  assert.equal(context.strings, rows, 'the index itself keeps the run');
+  assert.equal(ranked.coverageGaps.longTexts, 1);
+});
+
+test('REG-LONG-TEXT: only rows over the limit are left out, once, with the state of the index', () => {
+  const rows = Object.assign([{ text:'a'.repeat(65535) }, { text:'b'.repeat(65536) }, { text:'c' }, { addr:1n }], { complete:true, scannedRegions:2 });
+  const kept = packetRows(rows);
+  assert.deepEqual([kept.map(row => row.text?.[0]), kept.leftOut, kept.complete, kept.scannedRegions], [['a', 'c', undefined], 1, true, 2]);
+  assert.equal(packetRows(rows), kept);
+  assert.equal(rows.length, 4);
+  rows.push({ text:'d' });
+  assert.equal(packetRows(rows).length, 4);
+  const short = [{ text:'x' }];
+  assert.equal(packetRows(short), short);
+  assert.equal(packetRows(null), null);
 });
 
 test('REG-EVIDENCE-CUT: a shortened text says so and starts at a word', () => {

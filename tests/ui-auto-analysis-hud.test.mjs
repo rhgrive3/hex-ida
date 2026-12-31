@@ -66,12 +66,17 @@ test('auto-analysis card mounts on <body> (not the hidden status bar) and shows 
     assert.ok(app.dom.stAuto.classList.contains('auto-hud'));
     assert.equal(app.dom.stAuto.hidden, false);
     assert.equal(app.dom.stAuto.dataset.state, 'running');
-    assert.equal(app.dom.stAutoText.textContent, '名前 50 / 100（増加中）');
+    // REG-HUD-ONE-LINE: the line was cut off in the sidebar. It now names the
+    // step; the counts are in the steps a press opens.
+    assert.equal(app.dom.stAutoText.textContent, '名前を確認中');
+    assert.equal(app.dom.stAutoCount.textContent, '1/4');
+    assert.equal(app.dom.stAutoSteps.children[0].children[1].textContent, '50 / 100 件');
     assert.equal(app.dom.stAutoCancel.hidden, false, 'Stop must be offered while running');
     assert.equal(app.dom.stAutoSteps.children.length, 4);
     assert.deepEqual(app.dom.stAutoSteps.children.map((li) => li.dataset.status), ['running', 'idle', 'idle', 'idle']);
-    // names half done → 0.5 of 1 stage out of 4 → 13%
-    assert.equal(app.dom.stAutoFill.style.width, '13%');
+    // REG-PROGRESS-MEASURED: 50 of 100 functions have a name. That is a result,
+    // not how much of the search is done, so it no longer moves the bar (was 13%).
+    assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0)');
   });
 });
 
@@ -82,7 +87,7 @@ test('auto-analysis card shows a preparing state while functions are still being
     app._renderAutoAnalysisStatus(staged('idle'));
     assert.equal(app.dom.stAuto.hidden, false, 'no silent gap before staged analysis starts');
     assert.equal(app.dom.stAuto.dataset.stage, 'prepare');
-    assert.equal(app.dom.stAutoText.textContent, '関数を探しています…');
+    assert.equal(app.dom.stAutoText.textContent, '関数を検索中'); // REG-HUD-ONE-LINE: short enough for the sidebar
     assert.equal(app.dom.stAutoCancel.hidden, true);
     clearTimeout(app._autoHudPrepareTimer);
   });
@@ -111,7 +116,7 @@ test('finished auto-analysis is shown, then hidden for good for the same result'
     app._renderAutoAnalysisStatus(done);
     assert.equal(app.dom.stAuto.hidden, false);
     assert.equal(app.dom.stAuto.dataset.state, 'done');
-    assert.equal(app.dom.stAutoFill.style.width, '100%');
+    assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(1)');
     assert.ok(app._autoHudHideTimer, 'a hide timer must be armed');
     // Simulate the timer firing, then a later re-render of the same result.
     clearTimeout(app._autoHudHideTimer);
@@ -147,25 +152,25 @@ test('auto-analysis card progress never moves backwards when totals arrive or co
   setLang('ja');
   withDocument(() => {
     const app = makeApp({ fileInfo: { name: 'x' }, symbolsReady: true });
-    // Stage starts with total=0 (unknown total) → must start low (0.05/4 = 1%), not jump ahead and drop back.
+    // REG-PROGRESS-MEASURED: an unknown total shows nothing. It used to show 1% (0.05/4) that nobody measured.
     app._renderAutoAnalysisStatus(staged('running', {
       names: { status: 'running', completed: 0, total: 0 },
     }, 'names'));
-    assert.equal(app.dom.stAutoFill.style.width, '1%');
+    assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0)');
 
     // Progress advances to 50%.
     app._renderAutoAnalysisStatus(staged('running', {
       names: { status: 'done', completed: 10, total: 10 },
       strings: { status: 'running', completed: 50, total: 100 },
     }, 'strings'));
-    assert.equal(app.dom.stAutoFill.style.width, '38%');
+    assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.375)');
 
     // A later update with a larger total or earlier stage count must never pull the bar backwards.
     app._renderAutoAnalysisStatus(staged('running', {
       names: { status: 'done', completed: 10, total: 10 },
       strings: { status: 'running', completed: 10, total: 200 },
     }, 'strings'));
-    assert.equal(app.dom.stAutoFill.style.width, '38%');
+    assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0.375)');
 
     // A new generation resets the monotonic high-water mark cleanly.
     const nextGen = staged('running', {
@@ -173,7 +178,7 @@ test('auto-analysis card progress never moves backwards when totals arrive or co
     }, 'names');
     nextGen.generation = 2;
     app._renderAutoAnalysisStatus(nextGen);
-    assert.equal(app.dom.stAutoFill.style.width, '1%');
+    assert.equal(app.dom.stAutoFill.style.transform, 'scaleX(0)');
   });
 });
 

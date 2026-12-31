@@ -21,6 +21,7 @@
  * falls back to the round-robin split (`rr`) with a warning; the split only ever
  * decides which shard runs a test, never whether it runs.
  *
+ * Set batch: false for node-test scripts without a file-level test:summary.
  * Batching: eligible `node-test` entries (no knownFailing, not serial, needs met)
  * with a small expected duration run as chunks of one
  * `node --test --test-concurrency=1 <files...>` (every file still gets its own
@@ -196,7 +197,32 @@ export function entryWeight(entry, timings) {
  * (ties by lowest shard index). Returns the 0-based shard of every entry.
  */
 export function lptAssign(entries, total, timings) {
-  const order = entries.map((entry, i) => ({ i, path: entry.path, weight: entryWeight(entry, timings) }));
+  // REG-CI-SETUP-WEIGHT (#10281, ci-sharding-optimization): the runner
+  // spends 8+19 s restoring/provisioning browsers and 21 s on a private
+  // build before its parallel pool starts. Keep setup out of test budgets.
+  const order = [];
+  let userscript;
+  entries.forEach((entry, i) => {
+    const item = { i, path: entry.path, weight: entryWeight(entry, timings) };
+    if (entry.lane === 'pr-fast' && !entry.suiteHost) {
+      if (entry.path === 'tests/machine-effects/x86-long64-closure-matrix.test.mjs') {
+        item.weight += 27000 * SERIAL_WEIGHT_FACTOR;
+      }
+      // REG-CI-USERSCRIPT-AFFINITY (#10278): schedule all serial readers
+      // together, retaining every weight and paying for just one build.
+      if (entry.serial && entry.needs?.includes('userscript-build')) {
+        if (userscript) {
+          userscript.weight += item.weight;
+          userscript.readers.push(i);
+          return;
+        }
+        userscript = item;
+        userscript.readers = [];
+        userscript.weight += 21000 * SERIAL_WEIGHT_FACTOR;
+      }
+    }
+    order.push(item);
+  });
   order.sort((a, b) => (b.weight - a.weight) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) || (a.i - b.i));
   const loads = new Array(total).fill(0);
   const assigned = new Array(entries.length);
@@ -205,6 +231,7 @@ export function lptAssign(entries, total, timings) {
     for (let s = 1; s < total; s += 1) if (loads[s] < loads[best]) best = s;
     loads[best] += item.weight;
     assigned[item.i] = best;
+    if (item.readers) for (const i of item.readers) assigned[i] = best;
   }
   return assigned;
 }
@@ -356,6 +383,26 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, na
       resolve({ code, signal, timedOut, durationMs: Date.now() - started, tail });
     });
   });
+}
+
+// REG-CI-LONG-TAIL (#10281, run-registry-lpt.test.mjs): in run
+// 52883847284 the verifier occupied one worker for 332 s but waited ~144 s
+// to start. Promote only the largest unit if it needs over half a worker's
+// share and the preceding work would push it past the pool's ideal finish.
+// Sorting all heavy jobs first previously caused concurrent corpus timeouts.
+export function planPool(units, jobs) {
+  if (jobs < 2 || units.length <= jobs) return units;
+  let largest = 0, total = 0, before = 0;
+  for (let i = 0; i < units.length; i++) {
+    if (units[i].weight > units[largest].weight) {
+      largest = i;
+      before = total;
+    }
+    total += units[i].weight;
+  }
+  const longest = units[largest].weight;
+  if (largest < jobs || longest <= total / jobs / 2 || before / jobs + longest <= total / jobs) return units;
+  return [units[largest], ...units.slice(0, largest), ...units.slice(largest + 1)];
 }
 
 async function mapPool(items, jobs, fn) {
@@ -641,7 +688,11 @@ export async function runRegistry({
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
-    if (!batch || dryRun || childEnv.NODE_TEST_CONTEXT !== undefined || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
+    // #10281: top-level assertions and re-exec wrappers may emit no Node
+    // file summary. Run those once through the authoritative path.
+    if (!batch || e.batch === false || dryRun || childEnv.NODE_TEST_CONTEXT !== undefined
+        || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
+
         || e.nodeFlags !== undefined || e.args !== undefined
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
@@ -676,19 +727,25 @@ export async function runRegistry({
       flush();
     }
   }
-  // Units start in path order, as before. Starting the heaviest units first made
-  // the CPU-heavy corpus tests overlap at the start of a shard and pushed one past
-  // its own wall-clock budget; LPT is only used to balance shards.
-  const unitResults = await mapPool(units, jobs, async (unit) => {
+  const schedule = lane === 'pr-fast' && shardStrategy === 'lpt' && timings.ok && !dryRun
+    ? planPool(units, jobs) : units;
+  const unitResults = await mapPool(schedule, jobs, async (unit) => {
     if (unit.chunk) return runChunk(unit.indices.map((i) => parallelEntries[i]));
     return [await runOne(parallelEntries[unit.indices[0]])];
   });
   const parallelDetails = new Array(parallelEntries.length);
-  units.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
-  const details = [
-    ...parallelDetails,
-    ...(await mapPool(serialEntries, 1, runOne)),
-  ];
+  schedule.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
+  // #10281 (run-registry-lpt): Wrangler replaces the staged userscript
+  // build. Run both readers before any serial builder, even when LPT
+  // assigns userscript-embed-route ahead of userscript-host on one shard.
+  // Keep the original order in the report and within each group.
+  const serialOrder = serialEntries.map((entry, index) => ({
+    entry, index, reader: Array.isArray(entry.needs) && entry.needs.includes('userscript-build'),
+  }));
+  if (lane === 'pr-fast') serialOrder.sort((a, b) => Number(b.reader) - Number(a.reader));
+  const serialDetails = new Array(serialEntries.length);
+  for (const { entry, index } of serialOrder) serialDetails[index] = await runOne(entry);
+  const details = [...parallelDetails, ...serialDetails];
 
   for (const d of details) {
     if (d.status === 'passed' || d.status === 'dry-run') results.passed += 1;

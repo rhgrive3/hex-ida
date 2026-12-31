@@ -173,11 +173,15 @@ async function findings() {
     await check(`${name}: REG-RESULT-SECTIONS: folded leads are named on the first screen and open from there`, async () => {
       await go(page, '/results?sections');
       const results = page.locator('[data-screen="results"]');
-      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり（参照元不明） 1' });
+      // Three findings leave room for the headings of the folded parts, so the
+      // heading itself is the way there. Its label used to say "(参照元不明)"
+      // after 参照元が未確認 and broke into two lines beside its count.
+      const section = results.locator('details.auto-secondary');
+      const jump = section.locator('summary').filter({ hasText: '参照元が未確認の手がかり 1' });
       await jump.waitFor();
       const box = await jump.boundingBox();
       assert.ok(box.y >= 0 && box.y + box.height <= height, JSON.stringify(box));
-      const section = results.locator('details.auto-secondary');
+      assert.equal(await results.locator('.ui-result-jump').count(), 0);
       assert.equal(await section.evaluate((el) => el.open), false);
       await jump.click();
       const row = section.locator('button.ui-list-row');
@@ -185,6 +189,27 @@ async function findings() {
       assert.equal(await row.count(), 1);
       const at = await row.boundingBox();
       assert.ok(at.y >= 0 && at.y + at.height <= height, JSON.stringify(at));
+      // Enough findings to push those headings out of the window: name them above.
+      await page.evaluate(() => {
+        const app = window.__app, report = app.autoReport.report;
+        window.__savedReport = app.autoReport;
+        const [one] = report.pinned;
+        const pinned = Array.from({ length: 16 }, (_, i) => ({ ...one, top: { ...one.top, key: `${one.top.key}#${i}` } }));
+        app.autoReport = { ...app.autoReport, report: { ...report, goals: [], confirmed: [], pinned } };
+      });
+      try {
+        await go(page, '/results?many');
+        const above = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり 1' });
+        await above.waitFor();
+        assert.equal(await results.locator('.ui-findings .ui-list-row').count(), 16);
+        const button = await above.boundingBox();
+        assert.ok(button.y >= 0 && button.y + button.height <= height, JSON.stringify(button));
+        await above.click();
+        await row.waitFor();
+        await page.waitForFunction((bottom) => { const r = document.querySelector('details.auto-secondary button.ui-list-row')?.getBoundingClientRect(); return r && r.top >= 0 && r.bottom <= bottom; }, height);
+      } finally {
+        await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+      }
       // Without a supported finding the candidates are the result.
       await page.evaluate(() => {
         const app = window.__app;
@@ -424,7 +449,8 @@ async function columns() {
   await check('desktop: REG-WORKBENCH-COLUMNS: both columns can be put away, and that is remembered', async () => {
     await list.getByRole('button', { name: '関数一覧を隠す' }).click();
     await pane.getByRole('button', { name: 'アセンブリを隠す' }).click();
-    assert.equal(await pane.count(), 0);
+    // The pane slides out (js/ui/code-split.js), then leaves the document.
+    await pane.waitFor({ state: 'detached' });
     assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('ui-asm-strip')), 'focus stays where the pane was');
     await load(page);
     await pseudocode(page, '_apply_damage');
@@ -471,7 +497,7 @@ async function narrower() {
     // A tablet has the sidebar of a desktop window; the assembly column needs more room.
     ['tablet', 820, 1180, {}, { list: true, pane: false }],
     ['small desktop', 1100, 800, {}, { list: true, pane: true }],
-    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44 }],
+    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44, code: 24 }],
   ]) {
     const { page, errors, close } = await open(width, height, options);
     if (name === 'phone') await check('phone: #10182 keeps the jump and its full address in view', async () => {
@@ -504,7 +530,12 @@ async function narrower() {
           return values.every(height => height > 0) && values;
         }, rows);
         const values = await heights.jsonValue();
-        for (const [index, row] of rows.entries()) assert.ok(values[index] >= wants.row, row);
+        // REG-ASM-BASELINE (function-press-sync.browser.mjs): 44px rows of
+        // assembly stood beside 24px lines of C, so the two could not be read
+        // across. A row is a line of code now; the list keeps its 44px.
+        const line = await page.locator('.ui-pseudocode-line').filter({ hasText: 'return' }).first().evaluate(n => n.getBoundingClientRect().height);
+        for (const [index, least] of [wants.code, wants.row].entries()) assert.ok(values[index] >= least, rows[index]);
+        assert.ok(Math.abs(values[0] - line) <= 1, `row ${values[0]} beside line ${line}`);
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
@@ -1131,6 +1162,49 @@ async function largeList() {
     assert.match(seen.foot, /190,000/);
     assert.equal(seen.after, seen.before);
   });
+  // REG-SIDEBAR-GROW: a large file first lists its 54 named functions and two
+  // seconds later all 10,461. At the top of the list nothing was held: the
+  // open function went from the first row to row 5,000, out of view.
+  await check('desktop: REG-SIDEBAR-GROW: the list grows around the function that is open, or the row the reader scrolled to', async () => {
+    const seen = await page.evaluate(async () => {
+      const t = window.__big; const root = document.querySelector('#big-list'); const body = root.querySelector('.ui-function-list-body');
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const every = (step) => t.all(Math.ceil(10_800 / step), 16 * step);
+      const show = async (rows) => {
+        t.rows = rows; t.sidebar.invalidate();
+        for (let i = 0; i < 400 && !root.querySelector('.ui-function-list-foot').textContent.startsWith(rows.length.toLocaleString() + ' '); i++) await pause(20);
+      };
+      const at = (address) => {
+        const row = root.querySelector(`[data-address="${address}"]`); const box = body.querySelector('.ui-virtual-list').getBoundingClientRect();
+        return row && row.getBoundingClientRect().bottom > box.top && row.getBoundingClientRect().top < box.bottom ? Math.round(row.getBoundingClientRect().top - box.top) : null;
+      };
+      t.sidebar.reset(); t.current = null;
+      const named = every(200);
+      t.current = named[20].addr; t.sidebar.setLanding(t.current);
+      await show(named);
+      const scroller = () => body.querySelector('.ui-virtual-list');
+      const out = { top: scroller().scrollTop, open: [at(t.current)] };
+      root.querySelector(`[data-address="${t.current}"]`).focus({ preventScroll: true });
+      for (const step of [20, 1]) { await show(every(step)); out.open.push(at(t.current)); }
+      out.focus = document.activeElement.dataset?.address === t.current.toString();
+      // Scrolled a little: the open function is still in view, and what the
+      // reader put at the top counts.
+      await show(every(20));
+      scroller().scrollTop += 137; await pause(60);
+      const box = scroller().getBoundingClientRect();
+      const first = [...root.querySelectorAll('.ui-function-list-row')].find((row) => row.getBoundingClientRect().bottom > box.top + 1).dataset.address;
+      out.openInView = at(t.current) != null;
+      out.first = [at(first)];
+      for (const step of [4, 1]) { await show(every(step)); out.first.push(at(first)); }
+      return out;
+    });
+    assert.equal(seen.top, 0);
+    assert.ok(seen.open[0] > 0);
+    assert.deepEqual(seen.open, [seen.open[0], seen.open[0], seen.open[0]], 'the open function stays where it is');
+    assert.equal(seen.focus, true, 'the focus stays on its function');
+    assert.equal(seen.openInView, true);
+    assert.deepEqual(seen.first, [seen.first[0], seen.first[0], seen.first[0]], 'the first row the reader sees stays');
+  });
   await check('desktop: REG-SIDEBAR-OBJC-NAMES: methods of one class can be told apart', async () => {
     const shown = await page.evaluate(async () => {
       const t = window.__big; const root = document.querySelector('#big-list'); const input = root.querySelector('input');
@@ -1528,7 +1602,7 @@ async function readingScreens() {
     });
     await check(`${name}: REG-OVERVIEW-WALL: the overview fits, and no unnamed row repeats its address`, async () => {
       await go(page, `/function/${fn}/overview`);
-      await page.locator('.ui-overview-grid').waitFor();
+      await page.locator('.ui-overview').waitFor();
       const seen = await page.evaluate(() => ({ overflow:document.documentElement.scrollWidth - innerWidth,
         repeated:[...document.querySelectorAll('.ui-related .is-unnamed .ui-list-row-subtitle')].filter(n => /^0x/i.test(n.textContent)).length }));
       assert.ok(seen.overflow <= 1 && seen.repeated === 0, JSON.stringify(seen));

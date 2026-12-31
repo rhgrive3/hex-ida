@@ -876,3 +876,29 @@ test('REG-NOTES-BULK-CLEAR: a stale metadata commit cannot rewind revision and l
   assert.equal((await b.loadStore(id)).entries.comments.size,0);
   await Promise.all([a.close(),b.close()]);
 });
+
+// REG-NAMED-UNREAD (#10282): storage damage need not have been discovered
+// by an earlier read. A new generation must never inherit that damage.
+test('a named save verifies shared rows before reuse even without a prior read', async () => {
+  const {packVersion, saveVersion, readVersion} = await import('../js/project/named-versions.js');
+  const {factory, stats} = createMockIndexedDB();
+  const backend = new NotesIdbBackend({indexedDB:factory});
+  const db = await backend.open(), guard = () => {}, owner = 'unread';
+  const text = JSON.stringify({format:'hexproj', binary:{hash:'unread',embedded:false}, user:{names:['desk'], comments:['right']}});
+  const packed = await packVersion(text);
+  const [first] = await saveVersion(db, owner, 'one', packed, guard);
+  const part = value => JSON.stringify(['hex.named-versions.v1', owner, 'part',
+    [...packed.unique].find(([, payload]) => payload === JSON.stringify([value]))[0]]);
+  await backend.saveProject(part('right'), '["wrong"]');
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(NOTES_STORE_PROJECTS, 'readwrite');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+    tx.objectStore(NOTES_STORE_PROJECTS).delete(part('desk'));
+  });
+  const before = stats.puts;
+  const [second] = await saveVersion(db, owner, 'two', packed, guard);
+  for (const row of [second, first]) assert.equal(await readVersion(db, owner, row.id, guard), text);
+  assert.equal(stats.puts - before, 3, 'write just two repairs and the manifest');
+  await backend.close();
+});

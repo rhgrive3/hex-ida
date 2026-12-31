@@ -2,8 +2,8 @@
 /*
  * The map of the code: every function of the open file on one thin band.
  *
- * Bright blocks have a name, dim ones do not, the lit one is on screen and an
- * amber tick is a bookmark. Pressing the band opens the function there. It
+ * It reads like the track of a scroll bar: the blue part is the function on
+ * screen, the paler stretches have no names, an amber tick is a bookmark. Pressing the band opens the function there. It
  * repeats the function list for the pointer only, like the scroll scrubber,
  * so it is hidden from assistive technology.
  *
@@ -90,7 +90,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
   let destroyed = false;
 
   const functionAtPointer = (event) => {
-    const box = root.getBoundingClientRect();
+    const box = canvas.getBoundingClientRect(); // the root has a margin for the finger
     if (!columns?.length || !shownStarts || starts() !== shownStarts || !box.width) return null;
     const x = Math.min(columns.length - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * columns.length)));
     return columns[x] >= 0 ? shownStarts[columns[x]] : null;
@@ -111,8 +111,8 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       return;
     }
     const scale = Math.min(2, globalThis.devicePixelRatio || 1);
-    const width = Math.round(root.clientWidth * scale);
-    const height = Math.round(root.clientHeight * scale);
+    const width = Math.round(canvas.clientWidth * scale);
+    const height = Math.round(canvas.clientHeight * scale);
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
     const from = BigInt(area.vmAddr);
@@ -152,20 +152,15 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const xOf = (address) => (address >= from && address < from + size ? Number(((address - from) * BigInt(width)) / size) : -1);
     if (current != null && currentX < 0) currentX = xOf(current);
     if (currentX >= 0) {
-      // Too narrow to see in a large file: at least three points wide.
-      const shown = Math.max(currentWidth, Math.round(3 * scale));
+      // Too narrow to see in a large file: at least eight points wide.
+      const shown = Math.max(currentWidth, Math.round(8 * scale));
       context.fillStyle = COLORS.current;
-      // In a small file one function can be a third of the band: underline it
-      // there instead of flooding the band with the marker colour.
-      const top = shown > 40 * scale ? height - Math.round(5 * scale) : 0;
-      context.fillRect(Math.min(currentX, width - shown), top, shown, height - top);
-      context.fillStyle = base === DARK ? '#fff' : '#14213d';
-      context.fillRect(currentX, 0, Math.max(1, Math.round(scale)), height);
+      context.fillRect(Math.min(currentX, width - shown), 0, shown, height);
     }
     context.fillStyle = COLORS.mark;
     for (const address of bookmarks()) {
       const x = xOf(address);
-      if (x >= 0) context.fillRect(x, 0, Math.max(1, Math.round(2 * scale)), Math.ceil(height / 2));
+      if (x >= 0) context.fillRect(x, 0, Math.max(1, Math.round(2 * scale)), height);
     }
   }
 

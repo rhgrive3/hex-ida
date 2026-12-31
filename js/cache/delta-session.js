@@ -868,6 +868,21 @@ export class BookmarkStore {
     return true;
   }
 
+  /** Moves several bookmarks at once. Returns how many are in the folder now. */
+  moveAllToFolder(addrs, raw) {
+    const folder = folderName(raw);
+    if (folder === null) return 0;
+    const members = addrs.map(addr => this.items.get(toAddressDecimalString(addr))).filter(Boolean);
+    const moved = members.filter(item => (item.folder || '') !== folder);
+    for (const item of moved) {
+      if (folder) item.folder = folder;
+      else delete item.folder;
+    }
+    // One autosave and one redraw, as for renameFolder.
+    if (moved.length) this._notify({ type: 'folders', addrs: moved.map(item => item.addr) });
+    return members.length;
+  }
+
   renameFolder(from, to) {
     const source = folderName(from), dest = folderName(to);
     if (!source || dest === null || source === dest) return 0;
@@ -1269,13 +1284,15 @@ export class DeltaSessionStore {
           prunedKeys.push(row.deltaKey);
         }
       };
-      await done;
     } catch (error) {
-      // A synchronous request-setup failure must not commit earlier puts.
-      try { tx.abort(); } catch { /* already settled */ }
-      await done.catch(() => {});
+      // Only synchronous request setup can leave earlier puts pending.
+      // An asynchronous abort is already terminal (REG-RECENTS-ABORT, #10282).
+      try { tx.abort(); }
+      catch (abortError) { this._noteStorageFailure('IDB_ABORT_FAILED'); }
+      await Promise.allSettled([done]);
       throw error;
     }
+    await done;
 
     const dropLocalStorageKeys = (keys) => {
       if (!this.localStorage || !keys.length) return;
