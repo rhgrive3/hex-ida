@@ -10,6 +10,9 @@ const SUFFIX = '(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?';
 const ATOM = `(?:${ID}|(?:0[xX][\\da-fA-F]+|\\d+)${SUFFIX})`;
 const INTEGER = '(?:u?int(?:8|16|32|64|128)(?:_t)?|(?:unsigned |signed )?(?:int|short|__int(?:8|16|32|64|128)))';
 const TYPE = `(?:${INTEGER}|float|double|char|bool|void|size_t|uintptr_t|intptr_t)`;
+// REG-READER-SCOPE (#10286, pseudocode-light-view.test.mjs): int(*p)
+// declares a pointer. Neither that nor sizeof *p reads memory at runtime.
+const NON_VALUE = new RegExp(`^(?:${TYPE}|_[A-Z]*WORD|_BYTE|signed|unsigned|long|_Bool|sizeof|_Alignof|alignof|typeof|decltype|noexcept|typeid|__(?:typeof|alignof)(?:__)?)$`);
 const NAMED = new RegExp(`^(${TYPE})(?:\\s*(\\*)\\s*|\\s+)(${ID})$`);
 const CAST_ATOM = new RegExp(`^\\((${INTEGER})\\)\\s*(${ATOM})$`);
 const PTR = `(?:const )?${TYPE}\\s*\\*`;
@@ -92,9 +95,9 @@ function argument(expr) {
 // notation, in source order. Keep every grouping, operator and suffix.
 // Reject the whole expression on a call, subscript, update or comma.
 function arithmetic(expr) {
-  // Pointer<int>(input) can be a real template call. It must not become
-  // two comparisons or allow a preceding cast to bind only to Pointer.
-  if (/\+\+|--|\w\s*<[^<>]*>\s*\(/.test(expr)) return null;
+  // REG-READER-SCOPE: Box<Wrap<int>>(x) is not a comparison and shift.
+  // In (int)(T)*p, T could be a typedef, so the cast's extent is unclear.
+  if (/\+\+|--|\w\s*<(?![<=]).*>\s*\(|\(\s*[A-Za-z_]\w*\s*\)\s*[*+&-]/.test(expr)) return null;
   const choices = [0];
   let result = '', pending = '', needValue = true;
   for (let pos = 0; pos < expr.length;) {
@@ -110,6 +113,7 @@ function arithmetic(expr) {
         continue;
       }
       if (atom) {
+        if (NON_VALUE.test(atom)) return null;
         result += pending ? `${pending}(${atom})` : atom;
         needValue = false;
       } else if (op === '(') {
@@ -142,7 +146,7 @@ function simpleCall(expr) {
   const call = CALL.exec(expr);
   // sizeof((uint8_t)x,y) and return(x,y) contain a comma expression,
   // not two arguments. Require an adjacent call parenthesis as in the printer.
-  if (!call || /^(?:if|while|switch|return|sizeof|_Alignof|typeof)$/.test(call[1])) return null;
+  if (!call || NON_VALUE.test(call[1]) || /^(?:if|while|switch|return)$/.test(call[1])) return null;
   const read = access(call[2].trim());
   if (read) return `${call[1]}(${read})`;
   const args = [];

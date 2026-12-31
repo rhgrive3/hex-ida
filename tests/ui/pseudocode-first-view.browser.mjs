@@ -293,6 +293,28 @@ async function exercise(width, height, lang, theme) {
     assert.ok(await bodyWarning.isVisible(), 'finding a folded declaration preserves the warning');
   }
 
+  // REG-C-WRAP-FIND (#10286): a search input cannot contain the visual
+  // break before the colon. Search the complete source statement as well.
+  if (width === 390) {
+    await page.evaluate(() => {
+      const app = window.__app;
+      const addr = app.symbols.functionList(app.codeRegion(), 50)[3].addr;
+      const lines = [
+        { kind: 'sig', indent: 0, text: 'unsigned int multi_return(unsigned int a1, unsigned int a2)' },
+        { kind: 'ctrl', indent: 0, text: '{' },
+        { kind: 'stmt', indent: 1, text: 'return a1 > 50 ? 0xFFFFFFFE : (a1 & 1) == 0 ? a1 << 1 : a2 + 1;' },
+        { kind: 'ctrl', indent: 0, text: '}' },
+      ];
+      app.analysisQueries = Object.create(app.analysisQueries, { decompile: { value: async () => ({ value: { lines } }) } });
+      window.__hexUi.router.navigate('/function/' + addr + '/pseudocode');
+    });
+    await code.locator('.is-sig').filter({ hasText: 'multi_return' }).waitFor();
+    assert.match(await code.textContent(), /0xFFFFFFFE\n +:/);
+    await page.keyboard.press('Control+f');
+    await page.locator('.ui-pseudocode-find-input').fill('0xFFFFFFFE :');
+    assert.equal(await page.locator('.ui-pseudocode-find-count').textContent(), '1/1');
+    assert.equal(await code.locator('.ui-find-active').count(), 1);
+  }
   await page.close();
   console.log('PASS', width, height, lang, theme);
 }

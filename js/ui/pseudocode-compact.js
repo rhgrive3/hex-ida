@@ -3,7 +3,7 @@
 // viewer has the final spellings, row links and indentation. Never feed this
 // projection to analysis, the compiler or an engine retry.
 import { mergeSourceObjects } from '../decompiler/ida-style-lines.js';
-import { stripOuterParens } from '../decompiler/ida-style-lex.js';
+import { matchParen, stripOuterParens } from '../decompiler/ida-style-lex.js';
 
 /** @param {any} row @param {any} hidden */
 function link(row, hidden) {
@@ -35,12 +35,27 @@ function foldCopies(body, params) {
       const code = codeOf(text);
       if (!uses.test(code)) continue;
       const value = /^(?:return |if \( |(?:unsigned int|int) a\d+_[iu]32 = |void \*v\d+ = |__hex_jumpout\()(.+?)(?:;| \))$/.exec(code);
-      if (!value || /\+\+|--|[.;{}]|->|(?<![=!<>])=(?!=)|[<>]{2}=|(?<!&)&(?!&| \d)/.test(value[1])) return;
+      if (!value || /\+\+|--|[.;{}]|->|(?<![=!<>])=(?!=)|[<>]{2}=/.test(value[1])) return;
+      // REG-C-DISPLAY-NAMES (#10286): the selector in [obj a1_u32:a1_u32]
+      // and the tag in sizeof(struct a1_u32) are not the local. Admit only
+      // simple subscripts. Keep address-taking and GNU label addresses too.
+      const expr = value[1];
+      if (/@|::|\b(?:struct|union|enum)\b/.test(expr)
+          || /[\[\]]/.test(expr.replace(/\[\w+\]/g, ''))
+          || expr.replace(/\w\s+&&\s+| & (?=\d)/g, '').includes('&')) return;
       const next = code.replace(token, arg);
       if (next !== code) replacements.set(i, next + text.slice(code.length));
     }
     if (!replacements.size) return;
-    for (const [i, text] of replacements) body[i] = link({ ...body[i], text }, body[0]);
+    // REG-C-DISPLAY-SOURCES (#10286): each original row belongs to one
+    // displayed row. Sharing the copy's index between the comparison and
+    // the later return also shared the comparison's patch and selection.
+    let firstUse = true;
+    for (const [i, text] of replacements) {
+      const use = { ...body[i], text };
+      body[i] = firstUse ? link(use, body[0]) : use;
+      firstUse = false;
+    }
     body.shift();
     if (body[0]?.kind === 'blank' && !body[0].note) body.shift();
   }
@@ -65,7 +80,10 @@ function liftTail(body) {
     if (start < 1 || body[start].text !== '{' || body[start].indent !== 1) return;
     start--;
   } else if (body[e - 1].indent !== 2 || !isReturn(body[e - 1].text)) return;
-  if (body[start].indent !== 1 || !/^if \( .+ \)$/.test(body[start].text)) return;
+  // REG-C-DISPLAY-OWNER (#10286): in "if ( a1 ) if ( a2 )" the else
+  // belongs to the second if. Only accept one complete outer condition.
+  const header = body[start].text;
+  if (body[start].indent !== 1 || !header.startsWith('if ( ') || matchParen(header, 3) !== header.length - 1) return;
   let prev = start;
   while (prev && !body[prev - 1].text) prev--;
   if (!isBoundary(body, prev)) return;
@@ -180,10 +198,14 @@ export function compactPseudoC(rows, sig, { wrapExpressions = true } = {}) {
       if (cast && flat && params.includes(cast[1] + ' ' + cast[2])) expr = cast[2];
       next = 'return ' + expr + ';';
     }
-    // REG-READER-CLEAN-ROWS: keep the same compact body when switching
-    // modes. The JS projector needs one complete C statement per input row.
-    if (wrapExpressions) next = wrap(next, row.indent);
-    if (next !== code) body[i] = { ...row, text: next + row.text.slice(code.length) };
+    // REG-C-WRAP-NOTES (#10286): notes and goal matching need the complete
+    // statement. Keep visual line breaks separate from the logical text.
+    const wrapped = wrapExpressions ? wrap(next, row.indent) : next;
+    if (next !== code || wrapped !== next) {
+      const suffix = row.text.slice(code.length);
+      body[i] = { ...row, text: next + suffix };
+      if (wrapped !== next) body[i].wrappedText = wrapped + suffix;
+    }
   }
   return [...rows.slice(0, sig + 2), ...body, ...rows.slice(end)];
 }

@@ -1162,3 +1162,17 @@ test('REG-OBJC-FRAME-FOLD folds the generated frame through argument saves while
     }
   } finally { restore(); }
 });
+
+test('REG-READER-SCOPE: keep unevaluated operands and nested templates intact', async () => {
+  const { readingLine } = await import('../../js/decompiler/reading-view.js');
+  for (const source of [
+    'return (uint64_t)sizeof *p + 1;', 'x = (int)sizeof -n;',
+    'return (int)Box<Wrap<int>>(x);', 'return (int)Box<Wrap<int> >(x);',
+    'return (int)Box<Wrap<Inner<int>>>(x);',
+    'return decltype(*p);', 'return noexcept(*p);', 'return __alignof__(*p);',
+    'return (uint64_t)(double)*p;', 'return (uint64_t)(float)-a;',
+    'return (uint32_t)( int )*p;', 'return (int)(my_type)*p;', 'return (int)(_DWORD)&x;',
+    'int(*p);', 'uint32_t(*p);', '_QWORD(*p);',
+  ]) assert.equal(readingLine(source), source, source);
+  assert.equal(readingLine('return (uint32_t)x << 2 >> 1;'), 'return uint32(x) << 2 >> 1;');
+});

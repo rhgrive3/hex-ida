@@ -239,6 +239,10 @@ try {
     check(`${name}: reading mode is explained`, phone
       ? await page.locator('.nt-ins-note').isVisible() && (await page.locator('.nt-ins-note').innerText()).length > 20
       : await page.locator('.ui-reading-hint').isVisible());
+    // REG-READER-HINT-FIT: at 320px the third line of the English
+    // reader hint extended beyond the inspector's 44px box.
+    if (vpName === 'phone-en') check('English reader hint fits at 320px',
+      await page.locator('.nt-ins-note').evaluate(el => el.scrollHeight <= el.clientHeight + 1));
     check(`${name}: open find follows the new rows`, await page.locator('.ui-pseudocode-line.ui-find-active').count() === 1);
     await input.fill('memory.read');
     await openFunctionMenu(page);
