@@ -67,6 +67,13 @@ const MAX_PROJECTION_BIGINT = 1n << 1024n;
 const MIN_PROJECTION_BIGINT = -MAX_PROJECTION_BIGINT;
 
 export function ownDataEntries(value, maxEntries = 40000) {
+  return readOwnData(value, maxEntries, null);
+}
+
+// REG-PROJECTION-KEYS (proof-projection-origin.test.mjs). The public helper
+// returns tuples. Observers keep keys and values directly, sharing one snapshot
+// between traversal, immutable certification and both live validators.
+function readOwnData(value, maxEntries, check) {
   if (!value || typeof value !== 'object') throw new TypeError('noncanonical-data-object');
   const array = Array.isArray(value), prototype = Object.getPrototypeOf(value);
   if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
@@ -77,32 +84,35 @@ export function ownDataEntries(value, maxEntries = 40000) {
   const keys = Reflect.ownKeys(value);
   const keyCount = keys.length;
   if (keyCount > maxEntries + (array ? 1 : 0)) throw new TypeError('data-entry-budget-exceeded');
-  const entries = [];
-  if (array) {
-    for (let i = 0; i < keyCount; i += 1) {
-      const key = keys[i];
-      if (key === 'length') continue;
-      if (typeof key !== 'string') throw new TypeError('symbol-keyed-data');
-      const idx = entries.length;
-      const fastOk = idx < arrLen && (idx < 10 ? (key.length === 1 && key.charCodeAt(0) === 0x30 + idx) : key === String(idx));
+  const entries = new Array(keyCount);
+  let count = 0;
+  for (let i = 0; i < keyCount; i += 1) {
+    // REG-PROJECTION-SCAN: cancellation during a 4096-item root used to
+    // copy the entire array before polling again at its first child.
+    if (check && i !== 0 && (i & 255) === 0) check();
+    const key = keys[i];
+    if (array && key === 'length') continue;
+    if (typeof key !== 'string') throw new TypeError('symbol-keyed-data');
+    if (array) {
+      const fastOk = count < arrLen && (count < 10 ? (key.length === 1 && key.charCodeAt(0) === 0x30 + count) : key === String(count));
       if (!fastOk && (!ARRAY_INDEX_RE.test(key) || Number(key) >= arrLen)) throw new TypeError('noncanonical-data-array');
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (!descriptor || !Object.hasOwn(descriptor, 'value')) throw new TypeError('accessor-data');
-      if (!descriptor.enumerable) throw new TypeError('non-enumerable-data');
-      entries.push([key, descriptor.value]);
     }
-    if (entries.length !== arrLen) throw new TypeError('sparse-data-array');
-  } else {
-    for (let i = 0; i < keyCount; i += 1) {
-      const key = keys[i];
-      if (typeof key !== 'string') throw new TypeError('symbol-keyed-data');
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (!descriptor || !Object.hasOwn(descriptor, 'value')) throw new TypeError('accessor-data');
-      if (!descriptor.enumerable) throw new TypeError('non-enumerable-data');
-      entries.push([key, descriptor.value]);
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !Object.hasOwn(descriptor, 'value')) throw new TypeError('accessor-data');
+    if (!descriptor.enumerable) throw new TypeError('non-enumerable-data');
+    if (check) {
+      keys[count] = key; // A proxy may enumerate 'length' before array elements.
+      entries[count] = descriptor.value;
+    } else {
+      entries[count] = [key, descriptor.value];
     }
+    count++;
   }
-  return entries;
+  if (array && count !== arrLen) throw new TypeError('sparse-data-array');
+  entries.length = count;
+  if (!check) return entries;
+  keys.length = count;
+  return { entryKeys:keys, entryValues:entries };
 }
 
 export const PROJECTION_LIMITS = Object.freeze({nodes:10000,edges:100000,depth:96,expandedUnits:2000000,string:65536});
@@ -257,17 +267,16 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
     dataCertification.nodes += 1;
     if (dataCertification.nodes > DATA_CERTIFICATION_LIMITS.nodes) throw new TypeError('projection-data-certification-budget');
     eligibilityNodes++;
-    const entries = ownDataEntries(value, DATA_CERTIFICATION_LIMITS.edges - dataCertification.edges);
-    dataCertification.edges += entries.length;
+    const { entryKeys, entryValues } = readOwnData(value, DATA_CERTIFICATION_LIMITS.edges - dataCertification.edges, check);
+    dataCertification.edges += entryKeys.length;
     if (dataCertification.edges > DATA_CERTIFICATION_LIMITS.edges) throw new TypeError('projection-data-certification-budget');
-    eligibilityEdges += entries.length;
+    eligibilityEdges += entryKeys.length;
     const seenActive = active ?? new WeakSet();
     seenActive.add(value);
     let height = 1;
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (entry[0] === 'uses') continue;
-      const childHeight = eligible(entry[1], seenActive, depth + 1);
+    for (let i = 0; i < entryKeys.length; i += 1) {
+      if (entryKeys[i] === 'uses') continue;
+      const childHeight = eligible(entryValues[i], seenActive, depth + 1);
       if (childHeight == null) { height = null; break; }
       if (childHeight + 1 > height) height = childHeight + 1;
     }
@@ -320,11 +329,13 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
     // Cycles remain ordinary live observations, even if some members are frozen.
     seen.set(value, 1);
     const ownFrozen = Object.isFrozen(value);
-    const entries = ownDataEntries(value,PROJECTION_LIMITS.edges-edges);
-    edges += entries.length;
-    records.push({value,prototype:Object.getPrototypeOf(value),entries,ownFrozen,arrayLength:Array.isArray(value)?value.length:null});
+    const { entryKeys, entryValues } = readOwnData(value, PROJECTION_LIMITS.edges - edges, check);
+    edges += entryKeys.length;
+    records.push({ value, prototype:Object.getPrototypeOf(value), entryKeys, entryValues, ownFrozen,
+      arrayLength:Array.isArray(value) ? value.length : null });
     let cost = 1, height = 1, stable = immutable != null && Object.isFrozen(value);
-    for (const [key,child] of entries) {
+    for (let i = 0; i < entryKeys.length; i++) {
+      const key = entryKeys[i], child = entryValues[i];
       if (key.length > PROJECTION_LIMITS.string) throw new TypeError('projection-key-budget');
       // `uses` is the reverse SSA index, not execution semantics. Keep its
       // field identity bound without recursively pulling unrelated users into
@@ -342,8 +353,11 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
     if (stable) {
       immutable.set(value, height);
       if (normalizationGuards) {
-        const guards = entries.filter(([key, child]) => key !== 'uses' && child !== null && typeof child === 'object')
-          .map(([, child]) => normalizationGuards.get(child));
+        const guards = [];
+        for (let i = 0; i < entryKeys.length; i++) {
+          const child = entryValues[i];
+          if (entryKeys[i] !== 'uses' && child !== null && typeof child === 'object') guards.push(normalizationGuards.get(child));
+        }
         const current = normalizationGuard(isReusableOriginSet(value) ? [value] : [], guards);
         normalizationGuards.set(value, current);
         dataGuards.push(current);
@@ -381,9 +395,9 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
       }
       if (certifyData(value, depth) != null) return 1;
       const ownFrozen = Object.isFrozen(value);
-      const entries = ownDataEntries(value, PROJECTION_LIMITS.edges - edges);
-      edges += entries.length;
-      records.push({ value, depth, prototype:Object.getPrototypeOf(value), entries, ownFrozen,
+      const { entryKeys, entryValues } = readOwnData(value, PROJECTION_LIMITS.edges - edges, check);
+      edges += entryKeys.length;
+      records.push({ value, depth, prototype:Object.getPrototypeOf(value), entryKeys, entryValues, ownFrozen,
         arrayLength:Array.isArray(value) ? value.length : null });
       return 1;
     };
@@ -393,8 +407,9 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
     };
     for (const root of roots) charge(enqueue(root, 1));
     for (let index = 0; index < records.length; index++) {
-      const { entries, depth } = records[index];
-      for (const [key, child] of entries) {
+      const { entryKeys, entryValues, depth } = records[index];
+      for (let i = 0; i < entryKeys.length; i++) {
+        const key = entryKeys[i], child = entryValues[i];
         if (key.length > PROJECTION_LIMITS.string) throw new TypeError('projection-key-budget');
         charge(key.length + 1 + (key === 'uses' ? 1 : enqueue(child, depth + 1)));
       }
@@ -406,7 +421,9 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
       check();
       if (!Object.isFrozen(record.value)) continue;
       record.pending = 0; record.height = 1;
-      for (const [key, child] of record.entries) if (key !== 'uses' && child !== null && typeof child === 'object') {
+      for (let i = 0; i < record.entryKeys.length; i++) {
+        const child = record.entryValues[i];
+        if (record.entryKeys[i] === 'uses' || child === null || typeof child !== 'object') continue;
         const height = immutable.get(child);
         if (height != null) record.height = Math.max(record.height, height + 1);
         else {
@@ -438,21 +455,8 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
   const mutableRecords = [];
   for (let i = 0; i < records.length; i += 1) {
     const rec = records[i];
-    if (rec.ownFrozen) {
-      frozenRecords.push(rec);
-    } else {
-      const ents = rec.entries;
-      const len = ents.length;
-      const entryKeys = new Array(len);
-      const entryValues = new Array(len);
-      for (let j = 0; j < len; j += 1) {
-        entryKeys[j] = ents[j][0];
-        entryValues[j] = ents[j][1];
-      }
-      rec.entryKeys = entryKeys;
-      rec.entryValues = entryValues;
-      mutableRecords.push(rec);
-    }
+    if (rec.ownFrozen) frozenRecords.push(rec);
+    else mutableRecords.push(rec);
   }
   const memoId = {};
   function matches(writes = null) {
@@ -520,7 +524,7 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
             || (afterPresent === false && own('after') !== undefined)) return false;
         byKey.get(key).push({ before:own('before'), after:own('after'), beforePresent, afterPresent });
       }
-      for (const {value,prototype,entries,arrayLength,ownFrozen} of records) {
+      for (const {value,prototype,entryKeys,entryValues,arrayLength,ownFrozen} of records) {
         // Frozen own data/prototype cannot change. Descendants still have
         // their own records, including mutable children and cyclic graphs.
         // Capture this fact BEFORE reading fields: freezing a changed object
@@ -550,10 +554,16 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
         }
         const keys=Reflect.ownKeys(value);
         if (arrayLength != null && keys.length !== currentLength + 1) return false;
-        if (arrayLength == null ? keys.length !== entries.length || changed.has(value) : currentLength > arrayLength) {
+        // REG-PROJECTION-KEYS: a range update usually preserves every key.
+        // A deletion plus an unrelated addition can preserve the count too,
+        // so compare identities before skipping the added-property check.
+        const checkAdded = arrayLength == null
+          ? keys.length !== entryKeys.length || (changed.has(value) && keys.some((key, i) => key !== entryKeys[i]))
+          : currentLength > arrayLength;
+        if (checkAdded) {
           // Only an explicitly described absent-to-own-data write can account
           // for a new field. This remains pure matching, never writer admission.
-          const originalKeys = new Set(entries.map(([key]) => key));
+          const originalKeys = new Set(entryKeys);
           for (const key of keys) if (!originalKeys.has(key)) {
             if (arrayLength != null && key === 'length') continue;
             if (arrayLength != null && (typeof key !== 'string' || !ARRAY_INDEX_RE.test(key)
@@ -570,7 +580,8 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
                 || !Object.is(descriptor.value, expected)) return false;
           }
         }
-        for(const [key,previous] of entries) {
+        for (let j = 0; j < entryKeys.length; j += 1) {
+          const key = entryKeys[j], previous = entryValues[j];
           const descriptor=Object.getOwnPropertyDescriptor(value,key);
           if (descriptor && (!Object.hasOwn(descriptor,'value') || !descriptor.enumerable)) return false;
           if (!descriptor || !Object.is(descriptor.value,previous)) {
