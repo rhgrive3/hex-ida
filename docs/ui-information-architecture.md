@@ -330,8 +330,8 @@ JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 ### Phone
 
 - the sidebar is a drawer that slides in and out; choosing something closes it;
-- 44px minimum touch target for controls; a line of code is 30px and touches its
-  neighbours (REG-LISTING-DENSITY);
+- 44px minimum touch target for controls; a line of the assembly listing is 30px at the
+  standard text size (S 28, L 34, XL 38) and touches its neighbours (REG-LISTING-DENSITY);
 - address + assembly prioritized in ASM viewer, with the selected instruction
   and explanation repeated in a wrapping pane below fixed-height rows,
 - paging arrows for overflowing tab lists, outside the tablist focus group,
@@ -372,7 +372,8 @@ decide, not the viewport width, so a docked assistant takes its column first:
 - Selecting a pseudo-C line marks its instructions and the reverse.
 - Either column can be put away; the choice is remembered.
 - A column that is not displayed is not built. Rows of lists are dense with a
-  mouse and 44px with a finger; lines of code are 30px with a finger.
+  mouse and 44px with a finger; lines of the assembly listing are
+  30px with a finger at the standard text size.
 
 The frame around the workbench is the same dark ink (`--hex-ink*`) in both
 themes; whatever is inside reads the ordinary tokens.
