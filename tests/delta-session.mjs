@@ -1310,3 +1310,35 @@ console.log('delta-session tests: PASS');
   }
   assert.equal((await new DeltaSessionStore({indexedDB,localStorage}).load(key)).delta.comments['1'],'memo');
 }
+
+// REG-RECENTS-KEEP-SAVED: a clock correction or equal-millisecond writes at
+// capacity must not erase the ordinary note for which save() just returned true.
+for (const indexed of [false, true]) {
+  for (const times of [[10, 20, 5], [10, 20, 10], [10, 20, 30]]) {
+    const options = { indexedDB: indexed ? createMockIndexedDB() : null,
+      localStorage: createMemoryLocalStorage(), maxRecents: 2 };
+    const store = new DeltaSessionStore(options);
+    for (const [i, key] of ['a', 'b', 'z'].entries()) {
+      assert.equal(await store.save(key, {updatedAt: times[i], delta: {comments: {'1': key}}}), true);
+    }
+    const reopen = new DeltaSessionStore(options);
+    assert.equal((await reopen.load('z'))?.delta.comments['1'], 'z');
+    assert.equal((await reopen.load('b'))?.delta.comments['1'], 'b');
+    assert.equal(await reopen.load('a'), null);
+    assert.deepEqual((await reopen.listRecent()).map(r => r.deltaKey).sort(), ['b', 'z']);
+  }
+}
+
+// Separate store instances do not share their save queues. At least one
+// recent must survive two concurrent saves; the cap is never an empty slot.
+for (const times of [[12, 11], [11, 11], [11, 12]]) {
+  const options = { indexedDB: createMockIndexedDB(), localStorage: createMemoryLocalStorage(), maxRecents: 1 };
+  const [a, b] = [new DeltaSessionStore(options), new DeltaSessionStore(options)];
+  const save = (s, key, time) => s.save(key, {updatedAt: time, delta: {comments: {'1': key}}});
+  assert.deepEqual(await Promise.all([save(a, 'a', times[0]), save(b, 'b', times[1])]), [true, true]);
+  const fresh = new DeltaSessionStore(options);
+  const rows = await fresh.listRecent();
+  assert.equal(rows.length, 1);
+  assert.equal((await fresh.load(rows[0].deltaKey))?.delta.comments['1'], rows[0].deltaKey);
+  assert.equal(await fresh.load(rows[0].deltaKey === 'a' ? 'b' : 'a'), null);
+}

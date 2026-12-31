@@ -1246,9 +1246,36 @@ export class DeltaSessionStore {
     const tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
     const sessions = tx.objectStore(SESSIONS_STORE);
     const recents = tx.objectStore(RECENTS_STORE);
-    sessions.put({ deltaKey, ...storageRecord });
-    recents.put(recentEntry);
-    await txDone(tx);
+    const done = txDone(tx);
+    const prunedKeys = [];
+    // REG-RECENTS-KEEP-SAVED (tests/delta-session.mjs): selecting victims
+    // after commit lets two tabs remove each other's just-saved notes. Use a
+    // single IDB transaction for the new row, the index and its evictions.
+    try {
+      sessions.put({ deltaKey, ...storageRecord });
+      recents.put(recentEntry);
+      const req = recents.getAll();
+      req.onsuccess = () => {
+        const rows = req.result;
+        if (rows.length <= this.maxRecents) return;
+        // A clock rollback or equal timestamps do not make this save a victim.
+        const others = rows.filter(row => row.deltaKey !== deltaKey).sort(
+          (a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0),
+        );
+        for (const row of others.slice(this.maxRecents - 1)) {
+          if (!row?.deltaKey) continue;
+          if (!this.isSaveBlocked(row.deltaKey)) sessions.delete(row.deltaKey);
+          recents.delete(row.deltaKey);
+          prunedKeys.push(row.deltaKey);
+        }
+      };
+      await done;
+    } catch (error) {
+      // A synchronous request-setup failure must not commit earlier puts.
+      try { tx.abort(); } catch { /* already settled */ }
+      await done.catch(() => {});
+      throw error;
+    }
 
     const dropLocalStorageKeys = (keys) => {
       if (!this.localStorage || !keys.length) return;
@@ -1264,35 +1291,7 @@ export class DeltaSessionStore {
         }
       } catch { this._noteStorageFailure('LOCAL_CLEANUP_FAILED'); }
     };
-    dropLocalStorageKeys([deltaKey]);
-
-    // Enforce maxRecents cap (25) by pruning oldest entries.
-    try {
-      const readTx = db.transaction([RECENTS_STORE], 'readonly');
-      const readDone = txDone(readTx);
-      const allRecents = await idbRequest(readTx.objectStore(RECENTS_STORE).getAll());
-      await readDone;
-      if (Array.isArray(allRecents) && allRecents.length > this.maxRecents) {
-        const sorted = allRecents.slice().sort(
-          (a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0),
-        );
-        const victims = sorted.slice(this.maxRecents);
-        const prunedKeys = [];
-        const pruneTx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
-        const sStore = pruneTx.objectStore(SESSIONS_STORE);
-        const rStore = pruneTx.objectStore(RECENTS_STORE);
-        for (const v of victims) {
-          if (v?.deltaKey) {
-            // Bound the recent list without discarding a rejected session.
-            if (!this.isSaveBlocked(v.deltaKey)) sStore.delete(v.deltaKey);
-            rStore.delete(v.deltaKey);
-            prunedKeys.push(v.deltaKey);
-          }
-        }
-        await txDone(pruneTx);
-        dropLocalStorageKeys(prunedKeys);
-      }
-    } catch { this._noteStorageFailure('IDB_PRUNE_FAILED'); }
+    dropLocalStorageKeys([deltaKey, ...prunedKeys]);
 
     this.lastError = null;
     return true;

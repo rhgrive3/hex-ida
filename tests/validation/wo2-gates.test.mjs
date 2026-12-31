@@ -1826,3 +1826,30 @@ function checkMacroCredits(cases) {
     assert.equal(credits.get(sources[i]) ?? 0, Number(expected), replacement);
   }
 }
+
+test('REG-REGISTRY-NEEDS: malformed prerequisites cannot turn into a passing or skipped test', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-needs-contract-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'tests/registry'), { recursive: true });
+  const declared = [undefined, [], ['node'], ['fixtures:large'], ['playwrigth'], 'clang', null, false,
+    ['fixtures:large', 'misspelled'], [3]];
+  const entries = declared.map((needs, i) => {
+    const name = 'tests/entry-' + i + '.test.mjs';
+    fs.writeFileSync(path.join(root, name), "import { writeFileSync } from 'node:fs'; writeFileSync('ran-" + i + "', 'yes');");
+    return { path: name, runner: 'node-script', lane: 'pr-fast', needs };
+  });
+  fs.writeFileSync(path.join(root, 'tests/registry/check.json'), JSON.stringify({ tests: entries }));
+  const inventory = checkTestRegistry({ repoRoot: root });
+  assert.equal(inventory.ok, false);
+  assert.equal(inventory.invalidEntries.length, 6);
+  for (const entry of entries.slice(4)) {
+    assert.ok(inventory.invalidEntries.some(error => error.includes(entry.path) && error.includes('needs')));
+  }
+  {
+    const result = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 2 });
+    assert.equal(result.failed, 6);
+    assert.equal(result.passed, 3);
+    assert.equal(result.skipped, 1);
+    for (let i = 0; i < entries.length; i++) assert.equal(fs.existsSync(path.join(root, 'ran-' + i)), i < 3);
+  }
+});

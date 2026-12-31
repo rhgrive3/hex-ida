@@ -8,7 +8,7 @@
  * run, including for failing, hanging, XPASS, expired and early-exit files.
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -145,6 +145,65 @@ test('buildTimingTable keeps only positive finite durations and the larger obser
     null,
   ], ['1']);
   assert.deepEqual(table, { schema: TIMINGS_SCHEMA, generatedFrom: ['1'], durationsMs: { a: 9 } });
+});
+
+test('REG-TIMINGS-PUBLISH: preserve previous weights on absent evidence or failed write', (t) => {
+  const dir = tmpDir('hex-timing-publish');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'table.json');
+  const input = path.join(dir, 'run.json');
+  const prior = JSON.stringify({ schema: TIMINGS_SCHEMA, generatedFrom: [], durationsMs: { old: 42 } });
+  fs.writeFileSync(out, prior);
+  const run = (...extra) => spawnSync(process.execPath, [
+    ...extra, path.join(ROOT, 'tools/validation/build-registry-timings.mjs'),
+    '--out', out, input,
+  ], { encoding: 'utf8' });
+  fs.writeFileSync(input, '{"details":[]}');
+  assert.notEqual(run().status, 0);
+  assert.equal(fs.readFileSync(out, 'utf8'), prior);
+
+  fs.writeFileSync(input, '{"details":[{"path":"tiny","durationMs":0.2}]}');
+  const preload = path.join(dir, 'partial.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const write = fs.writeFileSync;',
+    "fs.writeFileSync = (file, text, opts) => { write(file, text.slice(0, 8), opts); throw new Error('injected short write'); };",
+  ].join('\n'));
+  const partial = run('--import', preload);
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /injected short write/);
+  assert.equal(fs.readFileSync(out, 'utf8'), prior);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['partial.mjs', 'run.json', 'table.json']);
+  const ok = run();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(loadTimings(ROOT, out).durations, new Map([['tiny', 1]]));
+});
+
+test('REG-TIMINGS-PUBLISH: preserve shared permissions; refuse split hardlinks', { skip: process.platform === 'win32' }, (t) => {
+  const dir = tmpDir('hex-timing-mode');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'table.json');
+  const input = path.join(dir, 'run.json');
+  fs.writeFileSync(input, '{"details":[{"path":"valid","durationMs":3}]}');
+  const cli = () => spawnSync(process.execPath, [
+    '--import', 'data:text/javascript,process.umask(0o077)',
+    path.join(ROOT, 'tools/validation/build-registry-timings.mjs'), '--out', out, input,
+  ], { encoding: 'utf8' });
+  assert.equal(cli().status, 0);
+  assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+  fs.chmodSync(out, 0o664);
+  assert.equal(cli().status, 0);
+  assert.equal(fs.statSync(out).mode & 0o777, 0o664);
+  const alias = path.join(dir, 'other.json');
+  fs.linkSync(out, alias);
+  const before = fs.readFileSync(out);
+  fs.writeFileSync(input, '{"details":[{"path":"different","durationMs":2}]}');
+  const blocked = cli();
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /hard-linked/);
+  assert.deepEqual(fs.readFileSync(out), before);
+  assert.deepEqual(fs.readFileSync(alias), before);
+  assert.equal(fs.statSync(out).ino, fs.statSync(alias).ino);
 });
 
 test('CLI: --shard-strategy rr/lpt list the same lane, a bogus strategy fails', () => {
@@ -433,4 +492,81 @@ test('native timeout permits the compiler owner to clean up before hard kill', {
   assert.equal(res.details[0].status, 'failed');
   assert.match(res.details[0].reason, /^timeout/);
   assert.equal(fs.readFileSync(path.join(root, 'cleaned'), 'utf8'), 'yes');
+});
+
+
+test('REG-CLI-CANCEL: an interrupted registry reaps running work and never starts the next file', {
+  skip: process.platform === 'win32', timeout: 30000,
+}, async t => {
+  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    const root = tmpDir('registry-interrupt');
+    const cli = path.join(root, 'tools/validation/run-registry.mjs');
+    fs.mkdirSync(path.dirname(cli), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'tools/validation/run-registry.mjs'), cli);
+    fs.mkdirSync(path.join(root, 'tests/registry'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tests/registry/a.json'), JSON.stringify({ owner: 'FIX', tests: [
+      nt('a.mjs', { runner: 'node-script' }), nt('z.mjs', { runner: 'node-script' }),
+    ] }));
+    fs.writeFileSync(path.join(root, 'tests/a.mjs'), `
+      import fs from 'node:fs';
+      fs.writeFileSync('ready', String(process.pid));
+      setInterval(() => {}, 250);
+      setTimeout(() => process.exit(0), 10000);
+    `);
+    fs.writeFileSync(path.join(root, 'tests/z.mjs'), "import fs from 'node:fs'; fs.writeFileSync('queued', 'started');");
+    const proc = spawn(process.execPath, [cli, '--lane', 'pr-fast', '--jobs', '1', '--no-batch'], { cwd: root, stdio:'ignore' });
+    const exit = new Promise((resolve, reject) => {
+      proc.once('error', reject);
+      proc.once('close', (code, sig) => resolve({code, sig}));
+    });
+    let pid = null;
+    try {
+      const ready = path.join(root, 'ready');
+      const end = Date.now() + 6000;
+      while (!fs.existsSync(ready) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+      pid = Number(fs.readFileSync(ready, 'utf8'));
+      assert.ok(Number.isInteger(pid) && pid > 0, 'fixture child has started');
+      assert.ok(proc.kill(signal));
+      assert.deepEqual(await exit, { code: expectedCode, sig: null });
+      assert.equal(await waitDead(pid), true, 'the interrupted child must not outlive its registry');
+      assert.equal(fs.existsSync(path.join(root, 'queued')), false, 'no queued test may start after interrupt');
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+      if (pid > 0 && alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* raced with exit */ } }
+      await exit;
+      fs.rmSync(root, { recursive:true, force:true });
+    }
+  }
+});
+
+
+test('REG-CLI-CANCEL: cancellation inside a batch does not count unstarted retries', {
+  skip: process.platform === 'win32', timeout: 20000,
+}, async t => {
+  const root = tmpDir('registry-batch-interrupt');
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  fs.mkdirSync(path.join(root, 'tests'));
+  const ready = path.join(root, 'ready');
+  fs.writeFileSync(path.join(root, 'tests/a.test.mjs'), `
+    import fs from 'node:fs';
+    import test from 'node:test';
+    test('ordinary wait', async () => {
+      fs.writeFileSync('ready', 'yes');
+      await new Promise(resolve => setTimeout(resolve, 9000));
+    });
+  `);
+  fs.writeFileSync(path.join(root, 'tests/b.test.mjs'), 'import test from "node:test"; test("ordinary arithmetic", () => {});');
+  const ctrl = new AbortController();
+  const result = runRegistry({ repoRoot: root, jobs: 1, timeoutMs: 12000, batch: true,
+    batchChunkFiles: 2, cancellation: ctrl.signal,
+    registries: [{ owner: 'FIX', file: 'r', tests: [nt('a.test.mjs'), nt('b.test.mjs')] }] });
+  try {
+    const end = Date.now() + 7000;
+    while (!fs.existsSync(ready) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(ready), 'a batch test must be running');
+  } finally { ctrl.abort(); }
+  const r = await result;
+  assert.deepEqual(r.batching, { chunks: 1, batchedPass: 0, rerun: 0 });
+  assert.equal(r.passed, 0);
+  assert.equal(r.failed, 2);
 });

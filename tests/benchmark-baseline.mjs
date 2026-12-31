@@ -126,4 +126,50 @@ try {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// REG-WORKSPACE-BENCH-REVISION: check the same boundaries as the ordinary
+// workspace snapshot benchmark with real Git and a harmless text fixture.
+{
+  const { observeWorkspaceRevision: observe, measuredWorkspaceRevision: measured } =
+    await import('../tools/benchmark/workspace-revision.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-bench-identity-'));
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid.test',
+      '-c','commit.gpgsign=false', ...args], {cwd:dir, encoding:'utf8'});
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  try {
+    assert.equal(observe(dir).head, null);
+    git('init', '-q');
+    fs.writeFileSync(path.join(dir,'fixture.txt'), 'one');
+    git('add','fixture.txt');
+    git('commit','-qm','one');
+    const clean = observe(dir), first = git('rev-parse','HEAD');
+    assert.equal(measured(clean, clean), first);
+    fs.writeFileSync(path.join(dir,'fixture.txt'), 'two');
+    const dirty = observe(dir);
+    assert.deepEqual(dirty, {head:first, clean:false});
+    assert.equal(measured(clean, dirty), null);
+    assert.equal(measured(dirty, clean), null);
+    git('add','fixture.txt');
+    assert.equal(observe(dir).clean, false);
+    git('commit','-qm','two');
+    const next = observe(dir);
+    assert.equal(next.clean, true);
+    assert.equal(measured(clean, next), null);
+    for (const flag of ['assume-unchanged','skip-worktree']) {
+      git('update-index','--'+flag,'fixture.txt');
+      fs.writeFileSync(path.join(dir,'fixture.txt'),'masked edit');
+      assert.equal(observe(dir).clean, false);
+      fs.writeFileSync(path.join(dir,'fixture.txt'),'two');
+      git('update-index','--no-'+flag,'fixture.txt');
+    }
+    fs.writeFileSync(path.join(dir,'untracked.txt'), 'three');
+    assert.equal(observe(dir).clean, false);
+    const sub = path.join(dir,'sub');
+    fs.mkdirSync(sub);
+    assert.equal(observe(sub).head, null, 'do not attribute an archive to its outer repo');
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+}
+
 console.log('benchmark baseline schema/regression policy: PASS');

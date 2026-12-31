@@ -9,6 +9,7 @@ const MAX_VERSIONS = 32;
 const MAX_UNIQUE_BYTES = 4 * MAX_PROJECT_BYTES;
 const key = (owner, kind, id = '') => JSON.stringify(['hex.named-versions.v1', owner, kind, id]);
 const fail = code => Object.assign(new Error(code), { code });
+const versionPacks = new WeakMap();
 const sections = new Set(['user', 'analysis', 'navigation', 'findings']);
 
 async function digest(bytes) {
@@ -42,7 +43,16 @@ export async function packVersion(text) {
     refs.push({ path, hash, bytes: bytes.length });
     unique.set(hash, payload);
   }
-  return { refs, unique, manifestDigest:await digest(encoder.encode(JSON.stringify(refs))) };
+  const manifestDigest = await digest(encoder.encode(JSON.stringify(refs)));
+  // Inspection must not grant write access to the inputs of a later IDB
+  // transaction. In particular, never repair a shared part from a mutable Map.
+  const packed = Object.freeze({
+    get refs() { return structuredClone(refs); },
+    get unique() { return new Map(unique); },
+    manifestDigest
+  });
+  versionPacks.set(packed, { refs, unique, manifestDigest });
+  return packed;
 }
 
 export function unpackVersion(refs, parts) {
@@ -75,7 +85,7 @@ function namedTransaction(db, owner, mode, guard, run) {
     get.onsuccess = () => {
       try {
         guard();
-        run(store, get.result?.versions || [], value => { result = value; }, abort);
+        run(store, get.result?.versions || [], value => { result = value; }, abort, get.result?.repairHashes || []);
       } catch (err) { abort(err); }
     };
   });
@@ -83,20 +93,69 @@ function namedTransaction(db, owner, mode, guard, run) {
 export const listVersions = (db, owner, guard) => namedTransaction(db, owner, 'readonly', guard,
   (_store, rows, done) => done(heads(rows)));
 
-export function saveVersion(db, owner, name, packed, guard) {
+export function saveVersion(db, owner, name, handle, guard) {
   const label = String(name || '').trim();
   if (!label || label.length > 80) throw fail('HEX_VERSION_NAME');
+  const packed = versionPacks.get(handle);
+  if (packed) return writePackedVersion(db, owner, label, packed, guard);
+  // Structured clones of a valid pack are legitimate inputs too. Only this
+  // compatibility path has to re-hash public data before relying on it.
+  const expected = handle?.manifestDigest;
+  if (!Array.isArray(handle?.refs) || !(handle?.unique instanceof Map) || !expected)
+    throw fail('HEX_VERSION_INVALID');
+  return packVersion(unpackVersion(handle.refs, handle.unique)).then(verified => {
+    if (verified.manifestDigest !== expected) throw fail('HEX_VERSION_INVALID');
+    return writePackedVersion(db, owner, label, versionPacks.get(verified), guard);
+  });
+}
+
+function writePackedVersion(db, owner, label, packed, guard) {
   const id = crypto.randomUUID(), at = Date.now(); // clock-ok: user-visible save timestamp only.
-  return namedTransaction(db, owner, 'readwrite', guard, (store, rows, done) => {
+  return namedTransaction(db, owner, 'readwrite', guard, (store, rows, done, abort, repairHashes) => {
     if (rows.length >= MAX_VERSIONS) throw fail('HEX_VERSION_FULL');
     const prior = refsByHash(rows), next = [{ id, name: label, at, refs:packed.refs, manifestDigest:packed.manifestDigest }, ...rows];
     if ([...refsByHash(next).values()].reduce((sum, n) => sum + n, 0) > MAX_UNIQUE_BYTES) throw fail('HEX_VERSION_FULL');
+    const outstanding = new Set(repairHashes);
     for (const [hash, payload] of packed.unique) {
-      if (!prior.has(hash)) store.put({projectKey:key(owner,'part',hash), payload});
+      if (!prior.has(hash)) {
+        store.put({ projectKey:key(owner,'part',hash), payload });
+        continue;
+      }
+      if (!outstanding.delete(hash)) continue;
+      const projectKey = key(owner, 'part', hash);
+      // REG-NAMED-SAVE-REPAIR (notes-idb.test.mjs): a manifest reference
+      // survives missing or damaged part bytes. Reuse only the exact payload
+      // packVersion just hashed. Repair in this same transaction so both
+      // generations remain readable, or the whole save is rolled back.
+      const req = store.get(projectKey);
+      req.onsuccess = () => {
+        try {
+          guard();
+          if (req.result?.payload !== payload) store.put({ projectKey, payload });
+        } catch (err) { abort(err); }
+      };
     }
-    store.put({projectKey:key(owner,'manifest'), versions:next});
+    store.put({projectKey:key(owner,'manifest'), versions:next, ...(outstanding.size ? {repairHashes:[...outstanding]} : {})});
     done(heads(next));
   });
+}
+
+// Mark only a part whose actual payload failed verification, not every part
+// mentioned by the snapshot. Reread live references in this transaction: a
+// deleted generation must not reappear, and another tab's marks must survive.
+async function markDamagedParts(db, owner, hashes, guard) {
+  try {
+    await namedTransaction(db, owner, 'readwrite', guard, (store, rows, done, _abort, repairHashes) => {
+      const live = refsByHash(rows), pending = new Set(repairHashes);
+      for (const hash of hashes) if (live.has(hash)) pending.add(hash);
+      if (pending.size !== repairHashes.length)
+        store.put({projectKey:key(owner,'manifest'),versions:rows,repairHashes:[...pending]});
+      done();
+    });
+  } catch (cause) {
+    if (cause?.code === 'HEX_WORKSPACE_STALE') throw cause;
+    throw Object.assign(fail('HEX_VERSION_REPAIR_MARK_FAILED'), {cause});
+  }
 }
 
 export async function readVersion(db, owner, id, guard) {
@@ -112,8 +171,8 @@ export async function readVersion(db, owner, id, guard) {
       const req = store.get(key(owner, 'part', hash));
       req.onsuccess = () => {
         try {
-          if (typeof req.result?.payload !== 'string' || req.result.payload.length>hashes.get(hash)) throw fail('HEX_VERSION_INCOMPLETE');
-          parts.set(hash, req.result.payload);
+          const value = req.result?.payload;
+          parts.set(hash, typeof value === 'string' && value.length <= hashes.get(hash) ? value : null);
           if (parts.size === hashes.size) done({refs:row.refs,parts,manifestDigest:row.manifestDigest});
         } catch (err) { abort(err); }
       };
@@ -122,9 +181,15 @@ export async function readVersion(db, owner, id, guard) {
   // WebCrypto is asynchronous: verify outside the completed IDB transaction.
   if (await digest(encoder.encode(JSON.stringify(refs)))!==manifestDigest) throw fail('HEX_VERSION_INCOMPLETE');
   const sizes=new Map(refs.map(r=>[r.hash,r.bytes]));
+  const damaged = [];
   for (const [hash,payload] of parts) {
+    if (payload === null) { damaged.push(hash); continue; }
     const bytes=encoder.encode(payload);
-    if(bytes.length!==sizes.get(hash) || await digest(bytes)!==hash)throw fail('HEX_VERSION_INCOMPLETE');
+    if(bytes.length!==sizes.get(hash) || await digest(bytes)!==hash) damaged.push(hash);
+  }
+  if (damaged.length) {
+    await markDamagedParts(db, owner, damaged, guard);
+    throw fail('HEX_VERSION_INCOMPLETE');
   }
   guard();
   const raw=unpackVersion(refs,parts);
@@ -133,12 +198,13 @@ export async function readVersion(db, owner, id, guard) {
 }
 
 export function deleteVersion(db, owner, id, guard) {
-  return namedTransaction(db, owner, 'readwrite', guard, (store, rows, done) => {
+  return namedTransaction(db, owner, 'readwrite', guard, (store, rows, done, _abort, repairHashes) => {
     const next = rows.filter(row => row.id !== id);
     if (next.length === rows.length) throw fail('HEX_VERSION_MISSING');
     const live = refsByHash(next);
     for (const hash of refsByHash(rows).keys()) if (!live.has(hash)) store.delete(key(owner, 'part', hash));
-    if (next.length) store.put({projectKey:key(owner,'manifest'), versions:next});
+    const remaining = repairHashes.filter(hash => live.has(hash));
+    if (next.length) store.put({projectKey:key(owner,'manifest'), versions:next, ...(remaining.length ? {repairHashes:remaining} : {})});
     else store.delete(key(owner,'manifest'));
     done(heads(next));
   });

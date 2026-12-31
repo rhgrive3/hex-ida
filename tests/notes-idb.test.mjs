@@ -178,6 +178,15 @@ function createMockIndexedDB({ failQuotaOnPut = false, failErrorOnOpen = null, f
                 const idxKeyPath = def.indexes.get(indexName);
                 if (!idxKeyPath) throw new Error(`Index not found: ${indexName}`);
                 return {
+                  getAllKeys(query) {
+                    const req = new MockRequest();
+                    enqueueOp(() => ({
+                      req,
+                      result: [...def.records.values()].filter(rec => query === undefined || rec[idxKeyPath] === query)
+                        .map(rec => Array.isArray(def.keyPath) ? def.keyPath.map(k => rec[k]) : rec[def.keyPath]),
+                    }));
+                    return req;
+                  },
                   getAll(query) {
                     const req = new MockRequest();
                     enqueueOp(() => {
@@ -675,4 +684,195 @@ test('a damaged but parseable snapshot part cannot silently restore the wrong ed
   const key=JSON.stringify(['hex.named-versions.v1','toy','part',hash]);
   await backend.saveProject(key,'["wrong"]');
   await assert.rejects(readVersion(db,'toy',row.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+});
+
+test('REG-NOTES-CLEAR-ATOMIC: failed metadata write preserves ordinary notes and prior generation', async () => {
+  const { factory, stats } = createMockIndexedDB();
+  const backend = new NotesIdbBackend({indexedDB: factory});
+  for (const [k, text] of [['1', 'first'], ['2', 'second'], ['3', 'third']]) {
+    await backend.putDelta('note-book', 'comments', k, text, {generation:'before'});
+  }
+  await backend.putDelta('other-book', 'comments', '1', 'unrelated');
+  const before = await backend.loadStore('note-book');
+  stats.failQuotaOnPut = true;
+  await assert.rejects(backend.clearStore('note-book', {generation:'after', chunkSize:1}), {code:'QUOTA_EXCEEDED'});
+  stats.failQuotaOnPut = false;
+  const after = await backend.loadStore('note-book');
+  assert.deepEqual(after.entries.comments, before.entries.comments);
+  assert.deepEqual(after.meta, before.meta);
+  const done = await backend.clearStore('note-book', {generation:'after', chunkSize:1});
+  const final = await backend.loadStore('note-book');
+  assert.equal(final.entries.comments.size, 0);
+  assert.equal(final.meta.generation, 'after');
+  assert.equal(final.meta.revision, done.revision);
+  assert.equal((await backend.loadStore('other-book')).entries.comments.get('1'), 'unrelated');
+  await backend.close();
+});
+
+test('named save repairs missing and same-length damaged shared notes without rewriting healthy parts', async () => {
+  const {packVersion,saveVersion,readVersion,listVersions}=await import('../js/project/named-versions.js');
+  const {factory,stats}=createMockIndexedDB(); const backend=new NotesIdbBackend({indexedDB:factory});
+  const db=await backend.open(),guard=()=>{},owner='notes';
+  const text=JSON.stringify({format:'hexproj',binary:{hash:'notes',embedded:false},user:{comments:['right'],names:['desk']}});
+  const packed=await packVersion(text), [first]=await saveVersion(db,owner,'one',packed,guard);
+  const partKey=value=>JSON.stringify(['hex.named-versions.v1',owner,'part',[...packed.unique].find(([,p])=>p===JSON.stringify([value]))[0]]);
+  await backend.saveProject(partKey('right'),'["wrong"]');
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(NOTES_STORE_PROJECTS,'readwrite');
+    tx.oncomplete=resolve; tx.onabort=()=>reject(tx.error);
+    tx.objectStore(NOTES_STORE_PROJECTS).delete(partKey('desk'));
+  });
+  await assert.rejects(readVersion(db,owner,first.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+  const before=await listVersions(db,owner,guard); stats.failPutAfter=stats.puts+1;
+  await assert.rejects(saveVersion(db,owner,'quota',packed,guard),'failed repair must not publish');
+  stats.failPutAfter=Infinity;
+  assert.deepEqual(await listVersions(db,owner,guard),before);
+  const puts=stats.puts,[second]=await saveVersion(db,owner,'two',packed,guard);
+  assert.equal(stats.puts-puts,3,'two damaged parts and the new manifest only');
+  for(const row of [first,second]) assert.equal(await readVersion(db,owner,row.id,guard),text);
+});
+
+test('mutation of a named pack inspection cannot poison a committed shared part', async () => {
+  const {packVersion,saveVersion,readVersion}=await import('../js/project/named-versions.js');
+  const {factory}=createMockIndexedDB(), db=await new NotesIdbBackend({indexedDB:factory}).open(),guard=()=>{};
+  const text=JSON.stringify({format:'hexproj',binary:{hash:'toy',embedded:false},user:{comments:['right']}});
+  const a=await packVersion(text),[old]=await saveVersion(db,'toy','old',a,guard);
+  const b=await packVersion(text),pending=saveVersion(db,'toy','new',b,guard);
+  const [hash]=[...b.unique].find(([,payload])=>payload==='["right"]');
+  b.unique.set(hash,'["wrong"]'); b.refs.find(ref=>ref.hash===hash).path[1]='wrong';
+  const [recent]=await pending;
+  for(const v of [old,recent])assert.equal(await readVersion(db,'toy',v.id,guard),text);
+  const portable=structuredClone(b),[third]=await saveVersion(db,'toy','from clone',portable,guard);
+  assert.equal(await readVersion(db,'toy',third.id,guard),text);
+  portable.unique.set(hash,'["wrong"]');
+  await assert.rejects(saveVersion(db,'toy','fake',portable,guard),{code:'HEX_VERSION_INVALID'});
+});
+
+test('recorded damage survives reopen, unrelated saves, deletion and failed repair',async()=>{
+  const {packVersion,saveVersion,readVersion,deleteVersion}=await import('../js/project/named-versions.js');
+  const {factory,stats}=createMockIndexedDB(),start=()=>new NotesIdbBackend({indexedDB:factory}),owner='prefs',guard=()=>{};
+  const fixture=value=>JSON.stringify({format:'hexproj',binary:{hash:'sample',embedded:false},user:{comments:[value]}});
+  const p=await packVersion(fixture('one')),q=await packVersion(fixture('two')),b=start(),db=await b.open();
+  const [old]=await saveVersion(db,owner,'old',p,guard),[other]=await saveVersion(db,owner,'same',p,guard);
+  const [hash]=[...p.unique].find(([,v])=>v==='["one"]');
+  const key=JSON.stringify(['hex.named-versions.v1',owner,'part',hash]);
+  await b.saveProject(key,'["bad"]');
+  stats.failQuotaOnPut=true;
+  await assert.rejects(readVersion(db,owner,old.id,guard),{code:'HEX_VERSION_REPAIR_MARK_FAILED'});
+  stats.failQuotaOnPut=false;
+  await assert.rejects(readVersion(db,owner,old.id,guard),{code:'HEX_VERSION_INCOMPLETE'});
+  await b.close(); const reopened=await start().open();
+  const [independent]=await saveVersion(reopened,owner,'other',q,guard);
+  assert.equal(await readVersion(reopened,owner,independent.id,guard),fixture('two'));
+  await deleteVersion(reopened,owner,old.id,guard);
+  stats.failQuotaOnPut=true;
+  await assert.rejects(saveVersion(reopened,owner,'no room',p,guard));
+  stats.failQuotaOnPut=false;
+  const [latest]=await saveVersion(reopened,owner,'repair',structuredClone(p),guard);
+  for(const v of [other,latest])assert.equal(await readVersion(reopened,owner,v.id,guard),fixture('one'));
+});
+
+test('a delayed ordinary note snapshot cannot revive pre-clear text after another writer edits', async () => {
+  const { factory } = createMockIndexedDB();
+  const client = () => new NotesIdbBackend({ indexedDB: factory });
+  const a = client(), b = client();
+  for (const chunkSize of [1, 128]) {
+    const id = 'notes-' + chunkSize;
+    // No clear has happened in this document, even if no base was known.
+    await a.replaceStore(id, { baseRevision:-1, entries:{ comments:{ initial:'before clear' } } }, { chunkSize });
+    assert.equal((await a.loadStore(id)).entries.comments.get('initial'), 'before clear');
+    const { revision: before } = await a.putDelta(id, 'comments', 'old', 'discarded');
+    const { revision: clear } = await b.clearStore(id);
+    await b.putDelta(id, 'comments', 'new', 'fresh');
+    const stale = { entries: { comments: { old: 'discarded', extra: 'also stale' } }, baseRevision: before };
+    await a.replaceStore(id, stale, { chunkSize });
+    let saved = await client().loadStore(id);
+    assert.deepEqual([...saved.entries.comments], [['new', 'fresh']]);
+    assert.equal(saved.meta.cleared, false);
+    // An explicit user edit survives, but the rest of its old snapshot does not.
+    await a.replaceStore(id, { ...stale, localDirty: { 'comments:old': { value: 'recreated on purpose' } } }, { chunkSize });
+    saved = await client().loadStore(id);
+    assert.deepEqual(Object.fromEntries(saved.entries.comments), { new: 'fresh', old: 'recreated on purpose' });
+    // A snapshot starting exactly at the clear revision is not pre-clear.
+    await a.replaceStore(id, { entries:{ comments:{ added:'after clear' } }, baseRevision:clear }, { chunkSize });
+    assert.equal((await a.loadStore(id)).entries.comments.get('added'), 'after clear');
+  }
+});
+
+// Pause a backend after the selected transaction really committed, before it
+// can schedule another one. Use two independent connections, not two tasks
+// waiting for the same single-writer queue.
+async function pauseCommittedBatch(backend) {
+  const db = await backend.open(), original = db.transaction;
+  let arrived, release;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const resumed = new Promise(resolve => { release = resolve; });
+  db.transaction = function(stores, mode) {
+    const tx = original.call(this, stores, mode);
+    if (mode === 'readwrite' && stores.includes(NOTES_STORE_ENTRIES)) {
+      db.transaction = original;
+      let callback;
+      Object.defineProperty(tx, 'oncomplete', {
+        set(fn) { callback = fn; },
+        get() { return event => { arrived(); resumed.then(() => callback.call(tx, event)); }; },
+      });
+    }
+    return tx;
+  };
+  return { paused, release };
+}
+
+test('REG-NOTES-BULK-CLEAR: a retired save never publishes over clear or deletes a newer staged save', async () => {
+  for (const replace of [false, true]) {
+    const {factory} = createMockIndexedDB();
+    const client = () => new NotesIdbBackend({indexedDB:factory});
+    const a = client(), b = client(), id = 'published-text';
+    const {revision:base} = await a.putDelta(id, 'comments', 'kept', 'original');
+    const stale = {baseRevision:base, comments:{a:'a', b:'b', c:'c'}};
+    const blockOld = await pauseCommittedBatch(a);
+    const writeOld = a.replaceStore(id, stale, {replace,chunkSize:1});
+    await blockOld.paused;
+    const clear = await b.clearStore(id);
+    const blockNew = await pauseCommittedBatch(b);
+    const writeNew = b.replaceStore(id, {baseRevision:clear.revision, comments:{kept:'fresh', b:'new b'}}, {chunkSize:1});
+    await blockNew.paused;
+    const noStale = assert.rejects(writeOld, /notes-snapshot-cleared/);
+    blockOld.release();
+    try { await noStale; } finally { blockNew.release(); }
+    const fresh = await writeNew;
+    const read = async () => {
+      const reopened = client();
+      try { return await reopened.loadStore(id); } finally { await reopened.close(); }
+    };
+    let result = await read();
+    assert.deepEqual(Object.fromEntries(result.entries.comments), {kept:'fresh', b:'new b'});
+    assert.equal(result.meta.revision, fresh.revision);
+    assert.equal(result.meta.lastClearRevision, clear.revision);
+    await a.replaceStore(id, stale, {chunkSize:1}); // ordinary retry, not a new intent
+    result = await read();
+    assert.deepEqual(Object.fromEntries(result.entries.comments), {kept:'fresh', b:'new b'});
+    await a.replaceStore(id, {...stale, localDirty:{'comments:a':{value:'explicit fresh change'}}}, {chunkSize:1});
+    assert.deepEqual(Object.fromEntries((await read()).entries.comments), {kept:'fresh', b:'new b', a:'explicit fresh change'});
+    await Promise.all([a.close(),b.close()]);
+  }
+});
+
+test('REG-NOTES-BULK-CLEAR: a stale metadata commit cannot rewind revision and let an old snapshot equal a later clear', async () => {
+  const {factory} = createMockIndexedDB();
+  const a = new NotesIdbBackend({indexedDB:factory}), b = new NotesIdbBackend({indexedDB:factory}), id = 'revision-monotonicity';
+  const {revision:base} = await a.putDelta(id, 'comments', 'a', 'original');
+  const barrier = await pauseCommittedBatch(a);
+  const pending = a.replaceStore(id, {baseRevision:base, comments:{x:'x',y:'y'}}, {chunkSize:1});
+  await barrier.paused;
+  await b.putDelta(id, 'comments', 'first', 'one');
+  await b.putDelta(id, 'comments', 'second', 'two');
+  const seen = await b.loadStore(id);
+  const rejected = assert.rejects(pending, /notes-snapshot-changed/);
+  barrier.release();
+  await rejected;
+  const cleared = await b.clearStore(id);
+  assert.ok(cleared.revision > seen.meta.revision);
+  await a.replaceStore(id,{baseRevision:seen.meta.revision,comments:seen.entries.comments},{chunkSize:1});
+  assert.equal((await b.loadStore(id)).entries.comments.size,0);
+  await Promise.all([a.close(),b.close()]);
 });

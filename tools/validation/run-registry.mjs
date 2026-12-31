@@ -58,8 +58,24 @@ export function loadRegistries(repoRoot = DEFAULT_ROOT) {
 
 export const ALLOWED_NODE_FLAGS = Object.freeze(['--experimental-vm-modules']);
 
+// REG-REGISTRY-NEEDS: 'playwrigth' and a bare 'clang' used to silently run the
+// test with no prerequisite checks. Validate the complete list before probing
+// anything: a missing first tool must not mask an invalid later prerequisite.
+const SUPPORTED_NEEDS = new Set(['node', 'fixtures:large', 'clang', 'playwright', 'wasm-build',
+  'userscript-build', 'independent-verify-toolchain']);
+export function validateNeeds(needs) {
+  if (needs === undefined) return null;
+  if (!Array.isArray(needs)) return 'needs must be an array';
+  for (const need of needs) {
+    if (!SUPPORTED_NEEDS.has(need)) return 'unsupported needs entry: ' + JSON.stringify(need);
+  }
+  return null;
+}
+
 let clangAvailable = null;
 export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
+  const invalid = validateNeeds(needs);
+  if (invalid) throw new TypeError(invalid);
   for (const need of needs) {
     if (need === 'fixtures:large') {
       if (!fs.existsSync(path.join(repoRoot, 'tests/.real-fixtures/battlecats'))) {
@@ -285,12 +301,16 @@ function appendTail(buf, chunk) {
  * leftovers. `onStdout(chunk)` may return a number to re-arm the kill timer
  * (batched chunks use it to give every file its own budget).
  */
-function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, native = false }) {
+function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, native = false, cancellation = null }) {
   return new Promise((resolve) => {
     const started = Date.now();
     let out = Buffer.alloc(0);
     let timedOut = false;
     let child;
+    if (cancellation?.aborted) {
+      resolve({ code: null, signal: null, timedOut: false, durationMs: 0, tail: '' });
+      return;
+    }
     try {
       child = spawn(cmd, args, { cwd, env: env || process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (err) {
@@ -305,8 +325,8 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, na
         try { child.kill('SIGKILL'); } catch { /* already gone */ }
       }
     };
-    const arm = (ms) => setTimeout(() => {
-      timedOut = true;
+    const terminate = () => {
+      clearTimeout(timer);
       // Native compilers own their linker groups. Let the runner stop them
       // and clean its workspace before enforcing the outer hard deadline.
       if (native && process.platform !== 'win32' && child.kill('SIGTERM')) {
@@ -314,11 +334,13 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, na
       } else {
         kill();
       }
-    }, ms);
+    };
+    const arm = (ms) => setTimeout(() => { timedOut = true; terminate(); }, ms);
     let timer = arm(timeoutMs);
+    cancellation?.addEventListener('abort', terminate, { once: true });
     child.stdout.on('data', (c) => {
       out = appendTail(out, c);
-      if (onStdout && !timedOut) {
+      if (onStdout && !timedOut && !cancellation?.aborted) {
         const rearm = onStdout(c);
         if (typeof rearm === 'number' && rearm > 0) { clearTimeout(timer); timer = arm(rearm); }
       }
@@ -326,6 +348,7 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, na
     child.stderr.on('data', (c) => { out = appendTail(out, c); });
     child.on('error', (err) => { out = appendTail(out, Buffer.from(`\n${err.message}\n`)); });
     child.on('close', (code, signal) => {
+      cancellation?.removeEventListener('abort', terminate);
       clearTimeout(timer);
       // Reap any grandchildren the test left behind (servers, workers).
       if (process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* none left */ } }
@@ -446,6 +469,7 @@ export async function runRegistry({
   onWarning = null,
   batch = process.env.HEX_REGISTRY_BATCH !== '0',
   batchChunkFiles = null,
+  cancellation = null,
 } = {}) {
   const started = Date.now();
   const timings = loadTimings(repoRoot, timingsFile);
@@ -470,11 +494,13 @@ export async function runRegistry({
     return full;
   };
 
+  const cancelled = () => ({ status: 'failed', reason: 'registry run cancelled' });
   // The unbatched path: exactly what every entry went through before batching.
   const runOne = async (entry) => {
+    if (cancellation?.aborted) return finish(entry, cancelled());
     let needCheck;
     try {
-      needCheck = checkNeeds(entry.needs || [], repoRoot);
+      needCheck = checkNeeds(entry.needs, repoRoot);
     } catch (error) {
       return finish(entry, { status: 'failed', reason: String(error) });
     }
@@ -494,6 +520,10 @@ export async function runRegistry({
         : { status: 'skipped', reason: needCheck.reason };
     } else if (dryRun) {
       detail = { status: 'dry-run' };
+    } else if (entry.runner === 'node-test' && childEnv.NODE_TEST_CONTEXT !== undefined) {
+      // REG-NESTED-TEST: Node exits 0 without running any files for a recursive
+      // --test invocation. Do not bypass its guard or attribute a pass to it.
+      detail = { status: 'failed', reason: 'NODE_TEST_CONTEXT: nested node --test cannot execute test files' };
     } else {
       let command;
       try {
@@ -524,10 +554,11 @@ export async function runRegistry({
         const proc = await runProcess(command.cmd, command.args, {
           cwd,
           timeoutMs: budgetOf(entry),
+          cancellation,
           native: entry.runner === 'cpp-native',
           env: childEnv,
         });
-        detail = { ...classifyResult(entry, proc, now), durationMs: proc.durationMs };
+        detail = { ...(cancellation?.aborted ? cancelled() : classifyResult(entry, proc, now)), durationMs: proc.durationMs };
       }
     }
     return finish(entry, detail);
@@ -552,9 +583,11 @@ export async function runRegistry({
       // next one. Files run one at a time, so a hang is killed after its own
       // budget, exactly like the unbatched timer.
       timeoutMs: budget,
+      cancellation,
       env: childEnv,
       onStdout: (c) => (parser.feed(c) ? budget : undefined),
     });
+    if (cancellation?.aborted) return chunk.map(() => null);
     const verdicts = chunk.map(() => null);
     const clean = chunk.map((entry) => {
       for (const [file, e] of byFile) {
@@ -581,11 +614,14 @@ export async function runRegistry({
   };
 
   const runChunk = async (chunk) => {
+    if (cancellation?.aborted) return chunk.map(entry => finish(entry, cancelled()));
     batching.chunks += 1;
     const verdicts = uselessChunks >= 2 ? chunk.map(() => null) : await runChunkBatched(chunk);
     const out = [];
     for (let i = 0; i < chunk.length; i += 1) {
-      if (verdicts[i]) {
+      if (cancellation?.aborted) {
+        out.push(finish(chunk[i], cancelled()));
+      } else if (verdicts[i]) {
         batching.batchedPass += 1;
         out.push(finish(chunk[i], verdicts[i]));
       } else {
@@ -605,12 +641,12 @@ export async function runRegistry({
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
-    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
+    if (!batch || dryRun || childEnv.NODE_TEST_CONTEXT !== undefined || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
         || e.nodeFlags !== undefined || e.args !== undefined
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
     // Let runOne report preflight errors without aborting the whole registry.
-    try { return checkNeeds(e.needs || [], repoRoot).ok; } catch { return false; }
+    try { return checkNeeds(e.needs, repoRoot).ok; } catch { return false; }
   };
   const units = []; // { indices, weight }
   const candidates = [];
@@ -723,7 +759,15 @@ if (isMain) {
 
   let done = 0;
   let lastProgress = Date.now();
+  // REG-CLI-CANCEL: detached test groups do not receive signals sent to this
+  // runner. Stop queued work and reap owned groups before reporting exit.
+  const cancellation = new AbortController();
+  const onInt = () => cancellation.abort('SIGINT');
+  const onTerm = () => cancellation.abort('SIGTERM');
+  process.on('SIGINT', onInt);
+  process.on('SIGTERM', onTerm);
   const res = await runRegistry({
+    cancellation: cancellation.signal,
     registries, lane, owner, shard, dryRun, jobs, timeoutMs, shardStrategy, onWarning, batch,
     onResult: () => {
       done += 1;
@@ -735,6 +779,12 @@ if (isMain) {
     },
   });
 
+  process.removeListener('SIGINT', onInt);
+  process.removeListener('SIGTERM', onTerm);
+  if (cancellation.signal.aborted) {
+    console.error('[run-registry] cancelled: ' + cancellation.signal.reason);
+    process.exit(cancellation.signal.reason === 'SIGINT' ? 130 : 143);
+  }
   requireSelection(res.selected);
   for (const d of res.details) {
     if (d.status === 'failed') {

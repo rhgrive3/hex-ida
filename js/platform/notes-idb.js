@@ -96,6 +96,39 @@ function txDone(tx) {
   });
 }
 
+// Unlike the current cleared flag, this fence survives subsequent edits.
+function clearRevision(meta) {
+  return Number.isFinite(meta?.lastClearRevision) ? meta.lastClearRevision
+    : (meta?.cleared === true && Number.isFinite(meta.revision) ? meta.revision : 0);
+}
+
+// REG-NOTES-BULK-CLEAR (tests/notes-idb.test.mjs): clear may commit
+// between two bulk batches. Check its durable watermark in the SAME
+// transaction as every subsequent put/delete/publication, including the last
+// metadata write. A losing task owns no post-clear rows and does no cleanup.
+async function writeBulkBatch(db, id, plannedMeta, withEntries, apply) {
+  const stores = withEntries ? [NOTES_STORE_META, NOTES_STORE_ENTRIES] : [NOTES_STORE_META];
+  const tx = db.transaction(stores, 'readwrite');
+  const done = txDone(tx);
+  let conflict = null, cause;
+  const schedule = () => {
+    const meta = tx.objectStore(NOTES_STORE_META);
+    const req = meta.get(id);
+    req.onsuccess = () => {
+      const actual = req.result;
+      if (clearRevision(actual) !== clearRevision(plannedMeta)) { conflict = 'notes-snapshot-cleared'; return; }
+      // Never put an older metadata revision. Otherwise a later clear can
+      // reuse the same revision as a snapshot taken before that clear.
+      if ((actual?.revision ?? 0) !== (plannedMeta?.revision ?? 0)) { conflict = 'notes-snapshot-changed'; return; }
+      try { apply(withEntries ? tx.objectStore(NOTES_STORE_ENTRIES) : meta); }
+      catch (error) { cause = error; tx.abort(); }
+    };
+  };
+  try { schedule(); } catch (error) { cause = error; tx.abort(); }
+  try { await done; } catch (err) { throw cause || err; }
+  if (conflict) throw new Error(conflict);
+}
+
 function normalizeChunkSize(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_CHUNK_SIZE;
@@ -383,6 +416,7 @@ export class NotesIdbBackend {
                 revision: nextRevision,
                 generation: generation ?? existingMeta?.generation ?? '',
                 structs: Array.isArray(existingMeta?.structs) ? existingMeta.structs : [],
+                lastClearRevision: clearRevision(existingMeta),
                 cleared: false,
                 updatedAt: ts,
                 migratedFromLocalStorage: Boolean(existingMeta?.migratedFromLocalStorage),
@@ -509,6 +543,7 @@ export class NotesIdbBackend {
             structs: Array.isArray(snapshot?.structs)
               ? snapshot.structs
               : (Array.isArray(existingMeta?.structs) ? existingMeta.structs : []),
+            lastClearRevision: snapshot?.cleared ? nextRevision : clearRevision(existingMeta),
             cleared: Boolean(snapshot?.cleared),
             updatedAt: ts,
             migratedFromLocalStorage: snapshot?.migratedFromLocalStorage != null
@@ -542,29 +577,23 @@ export class NotesIdbBackend {
             return { revision: nextRevision };
           }
 
-          // Write replacement records in chunks first so existing data stays intact
-          // if a QuotaExceededError aborts mid-write.
+          const expectedClear = clearRevision(existingMeta);
+          if (Number.isFinite(snapshot?.baseRevision) && expectedClear > 0 && expectedClear > snapshot.baseRevision) {
+            throw new Error('notes-snapshot-cleared');
+          }
           for (let i = 0; i < toWrite.length; i += batchSize) {
-            const slice = toWrite.slice(i, i + batchSize);
-            const putTx = db.transaction([NOTES_STORE_ENTRIES], 'readwrite');
-            const store = putTx.objectStore(NOTES_STORE_ENTRIES);
-            for (const rec of slice) store.put(rec);
-            await txDone(putTx);
+            await writeBulkBatch(db, id, existingMeta, true, store => {
+              const end = Math.min(toWrite.length, i + batchSize);
+              for (let j = i; j < end; j++) store.put(toWrite[j]);
+            });
           }
-
-          // Delete stale records in chunks only after replacement writes succeed.
           for (let i = 0; i < staleKeys.length; i += batchSize) {
-            const slice = staleKeys.slice(i, i + batchSize);
-            const delTx = db.transaction([NOTES_STORE_ENTRIES], 'readwrite');
-            const store = delTx.objectStore(NOTES_STORE_ENTRIES);
-            for (const keyTuple of slice) store.delete(keyTuple);
-            await txDone(delTx);
+            await writeBulkBatch(db, id, existingMeta, true, store => {
+              const end = Math.min(staleKeys.length, i + batchSize);
+              for (let j = i; j < end; j++) store.delete(staleKeys[j]);
+            });
           }
-
-          // Commit metadata after all entry chunks succeed.
-          const metaTx = db.transaction([NOTES_STORE_META], 'readwrite');
-          metaTx.objectStore(NOTES_STORE_META).put(nextMeta);
-          await txDone(metaTx);
+          await writeBulkBatch(db, id, existingMeta, false, meta => meta.put(nextMeta));
 
           return { revision: nextRevision };
         }
@@ -581,7 +610,8 @@ export class NotesIdbBackend {
             ? snapshot.baseRevision
             : (Number.isFinite(snapshot?.revision) ? snapshot.revision : currentRev);
           const nextRevision = Math.max(currentRev + 1, requestedRev);
-          const remotelyCleared = existingMeta?.cleared === true && currentRev > baseRev;
+          const priorClear = clearRevision(existingMeta);
+          const remotelyCleared = priorClear > 0 && priorClear > baseRev;
 
           const existingByComp = new Map();
           for (const row of Array.isArray(existingRows) ? existingRows : []) {
@@ -672,7 +702,7 @@ export class NotesIdbBackend {
           const hasLiveWrite = recordsToPut.some((rec) => !rec.deleted);
           const nextCleared = snapshot?.cleared === true
             ? true
-            : (remotelyCleared && !hasLiveWrite);
+            : (remotelyCleared && existingMeta?.cleared === true && !hasLiveWrite);
 
           const nextMeta = {
             storeId: id,
@@ -683,6 +713,7 @@ export class NotesIdbBackend {
               : (Array.isArray(snapshot?.structs)
                 ? snapshot.structs
                 : (Array.isArray(existingMeta?.structs) ? existingMeta.structs : [])),
+            lastClearRevision: snapshot?.cleared === true ? nextRevision : priorClear,
             cleared: nextCleared,
             updatedAt: ts,
             migratedFromLocalStorage: snapshot?.migratedFromLocalStorage != null
@@ -723,16 +754,12 @@ export class NotesIdbBackend {
 
         const { nextRevision, recordsToPut, nextMeta } = buildMergedRecords(existingMeta, existingRows);
         for (let i = 0; i < recordsToPut.length; i += batchSize) {
-          const slice = recordsToPut.slice(i, i + batchSize);
-          const putTx = db.transaction([NOTES_STORE_ENTRIES], 'readwrite');
-          const store = putTx.objectStore(NOTES_STORE_ENTRIES);
-          for (const rec of slice) store.put(rec);
-          await txDone(putTx);
+          await writeBulkBatch(db, id, existingMeta, true, store => {
+            const end = Math.min(recordsToPut.length, i + batchSize);
+            for (let j = i; j < end; j++) store.put(recordsToPut[j]);
+          });
         }
-
-        const metaTx = db.transaction([NOTES_STORE_META], 'readwrite');
-        metaTx.objectStore(NOTES_STORE_META).put(nextMeta);
-        await txDone(metaTx);
+        await writeBulkBatch(db, id, existingMeta, false, meta => meta.put(nextMeta));
 
         return { revision: nextRevision };
       } catch (err) {
@@ -755,46 +782,46 @@ export class NotesIdbBackend {
     return this._enqueueWrite(async () => {
       const db = await this.open();
       try {
-        const readTx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readonly');
-        const readDone = txDone(readTx);
-        const [existingMeta, existingRows] = await Promise.all([
-          requestToPromise(readTx.objectStore(NOTES_STORE_META).get(id)),
-          requestToPromise(readTx.objectStore(NOTES_STORE_ENTRIES).index(NOTES_INDEX_BY_STORE).getAll(id)),
-        ]);
-        await readDone;
-
-        const currentRev = Number.isFinite(existingMeta?.revision) ? existingMeta.revision : 0;
-        const requestedRev = Number.isFinite(rev) ? rev : 0;
-        const nextRevision = Math.max(currentRev + 1, requestedRev);
-        const ts = Number.isFinite(updatedAt) ? updatedAt : Date.now();
-
-        const keys = [];
-        for (const row of Array.isArray(existingRows) ? existingRows : []) {
-          if (row && typeof row.kind === 'string' && typeof row.key === 'string') {
-            keys.push([id, row.kind, row.key]);
+        // REG-NOTES-CLEAR-ATOMIC (notes-idb.test.mjs): if the metadata put
+        // fails, the old note rows and revision must survive together. Keep
+        // all batches in one transaction; enumerate keys, not note bodies.
+        const tx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readwrite');
+        const done = txDone(tx);
+        let nextRevision, cause;
+        const schedule = fn => {
+          try { fn(); } catch (err) {
+            cause = err;
+            tx.abort();
           }
-        }
-
-        for (let i = 0; i < keys.length; i += batchSize) {
-          const slice = keys.slice(i, i + batchSize);
-          const delTx = db.transaction([NOTES_STORE_ENTRIES], 'readwrite');
-          const store = delTx.objectStore(NOTES_STORE_ENTRIES);
-          for (const keyTuple of slice) store.delete(keyTuple);
-          await txDone(delTx);
-        }
-
-        const metaTx = db.transaction([NOTES_STORE_META], 'readwrite');
-        metaTx.objectStore(NOTES_STORE_META).put({
-          storeId: id,
-          revision: nextRevision,
-          generation: generation ?? existingMeta?.generation ?? '',
-          structs: [],
-          cleared: true,
-          updatedAt: ts,
-          migratedFromLocalStorage: Boolean(existingMeta?.migratedFromLocalStorage),
+        };
+        schedule(() => {
+          const entries = tx.objectStore(NOTES_STORE_ENTRIES);
+          const meta = tx.objectStore(NOTES_STORE_META);
+          const get = meta.get(id);
+          get.onsuccess = () => schedule(() => {
+            const old = get.result;
+            nextRevision = Math.max((Number.isFinite(old?.revision) ? old.revision : 0) + 1,
+              Number.isFinite(rev) ? rev : 0);
+            const keys = entries.index(NOTES_INDEX_BY_STORE).getAllKeys(id);
+            keys.onsuccess = () => {
+              let pos = 0;
+              const batch = () => schedule(() => {
+                const end = Math.min(pos + batchSize, keys.result.length);
+                let last;
+                while (pos < end) last = entries.delete(keys.result[pos++]);
+                if (pos < keys.result.length) {
+                  last.onsuccess = batch;
+                } else {
+                  meta.put({ storeId:id, revision:nextRevision, generation:generation ?? old?.generation ?? '',
+                    structs:[], cleared:true, lastClearRevision:nextRevision, updatedAt:Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+                    migratedFromLocalStorage:Boolean(old?.migratedFromLocalStorage) });
+                }
+              });
+              batch();
+            };
+          });
         });
-        await txDone(metaTx);
-
+        try { await done; } catch (err) { throw cause || err; }
         return { revision: nextRevision };
       } catch (err) {
         throw normalizeNotesIdbError(err, 'Failed to clear store in IndexedDB');
