@@ -235,7 +235,8 @@ const BACKEND_ANALYSIS_ARTIFACT_VERSIONS = Object.freeze({
   // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
   // v1 cached incomplete symbol truth for isolated Mach-O function-start failures.
   // PR #10239: v2 persisted null symbol truth for partial ELF and COFF tables.
-  producer:'hex-current-backend-analysis-v3',
+  // PR #10279: v3 results lack C++, Go, PLT and compressed or split DWARF facts.
+  producer:'hex-current-backend-analysis-v4',
   loader:'hex-current-loader-orchestration-v1',
   architectureSemantic:'hex-current-semantic-oracle-v1',
   abiSemantic:'hex-current-abi-oracle-v1',
@@ -1414,9 +1415,21 @@ export class Backend {
 
   _analyzeCurrent(sliceIndex, options = {}) {
     if (this.formatId !== 'macho') {
-      return awaitCancellableProducer(this._callTo('platform', 'analyze', { sliceIndex }), options.signal);
+      return awaitCancellableProducer(this._callTo('platform', 'analyze', this._platformAnalyzeParams(sliceIndex, options)), options.signal);
     }
     return this._analyzeCurrentMachO(sliceIndex, options);
+  }
+
+  // REG-DEBUG-FILE-IDENTITY (tests/loader-debug-file-cache.test.mjs): a result
+  // is keyed by the debug files it was made with, and made with only those.
+  _attachedDebugFiles() {
+    const held = this._debugFiles;
+    return held && held.transport === this.transportEpoch && held.file === this.file ? held.ids : [];
+  }
+
+  _platformAnalyzeParams(sliceIndex, options) {
+    const debugFiles = options.debugFiles ?? this._attachedDebugFiles();
+    return debugFiles.length ? { sliceIndex, debugFiles } : { sliceIndex };
   }
 
   async _analyzeCurrentMachO(sliceIndex, options = {}) {
@@ -1431,7 +1444,7 @@ export class Backend {
     let platformReq = null;
     let normalizedOutcome = null;
     if (wantNormalized) {
-      platformReq = this._callTo('platform', 'analyze', { sliceIndex });
+      platformReq = this._callTo('platform', 'analyze', this._platformAnalyzeParams(sliceIndex, options));
       normalizedOutcome = awaitCancellableProducer(platformReq, options.signal).then(
         (value) => ({ ok: true, value }),
         (error) => ({ ok: false, error }),
@@ -1473,6 +1486,7 @@ export class Backend {
   }
 
   _analysisArtifactDescriptor(sliceIndex, options = {}) {
+    const debugFiles = options.debugFiles ?? this._attachedDebugFiles();
     const capability = this.formatId === 'macho'
       ? (this.legacyInfo?.slices?.[sliceIndex]?.capability || this.platformInfo?.slices?.[sliceIndex]?.capability || this.platformInfo?.capability)
       : (this.platformInfo?.slices?.[sliceIndex]?.capability || this.platformInfo?.capability);
@@ -1487,7 +1501,8 @@ export class Backend {
       architectureSemanticVersion:options.architectureSemanticVersion ?? BACKEND_ANALYSIS_ARTIFACT_VERSIONS.architectureSemantic,
       abiSemanticVersion:options.abiSemanticVersion ?? BACKEND_ANALYSIS_ARTIFACT_VERSIONS.abiSemantic,
       semanticSchemaVersion:options.semanticSchemaVersion ?? BACKEND_ANALYSIS_ARTIFACT_VERSIONS.semanticSchema,
-      config:{ sliceIndex:Number(sliceIndex), formatId:this.formatId, architecture, ...(options.config || {}) },
+      config:{ sliceIndex:Number(sliceIndex), formatId:this.formatId, architecture,
+        ...(debugFiles.length ? { debugFiles:debugFiles.join(',') } : {}), ...(options.config || {}) },
       originRefs:[`binary:${String(options.binaryId || '')}`],
     });
   }
@@ -1712,6 +1727,7 @@ export class Backend {
 
   async _analyzeArtifact(sliceIndex, options = {}) {
     if (!Object.hasOwn(options, 'completeness')) throw new TypeError('analysis-artifact-completeness-required');
+    options = { ...options, debugFiles:options.debugFiles ?? this._attachedDebugFiles() };
     const uiEpoch = this.gen, transportEpoch = this.transportEpoch, file = this.file;
     const isCurrent = () => uiEpoch === this.gen && transportEpoch === this.transportEpoch && file === this.file;
     const descriptor = this._analysisArtifactDescriptor(sliceIndex, options);
@@ -2635,6 +2651,22 @@ export class Backend {
     if (this.formatId !== 'macho' || !this.platformInfo?.normalizedDyldTruth ||
         !this.legacyInfo?.slices?.[sliceIndex]?.info?.isArm64) return null;
     return awaitCancellableProducer(this._callTo('platform', 'dataReferencesTo', { target, sliceIndex, limit }), signal);
+  }
+
+  /**
+   * Offers a separate debug file (.debug, dSYM, .dwo, .dwp) for the open image.
+   * Answers `{ matched, identity | reason }`; analyze again after a match.
+   */
+  attachDebugFile(file, sliceIndex = null) {
+    const transport = this.transportEpoch, opened = this.file;
+    const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('-');
+    const request = this._callTo('platform', 'attachDebugFile', { file, sliceIndex, debugFileId:id });
+    return carryCancellation(request.then((answer) => {
+      if (answer?.matched && transport === this.transportEpoch && opened === this.file) {
+        this._debugFiles = { transport, file:opened, ids:[...this._attachedDebugFiles(), id] };
+      }
+      return answer;
+    }), request);
   }
 
   /** Name of the imported symbol a pointer is bound to, or null. */

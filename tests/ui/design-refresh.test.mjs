@@ -207,7 +207,11 @@ test('REG-UI-SPLIT-CAPTURE: invalid, competing and lost pointers cannot leave a 
     const split = createCodeSplit({ content, text: (_ja, en) => en, onWidth: width => saved.push(width) });
     const divider = split.divider, resizing = () => content.classList.contains('is-resizing');
     split.open(pane);
+    const { getFallbackCount } = await import('../../js/core/wasm-telemetry.js');
+    const captureFailure = 'ui:code-split:set-pointer-capture-failed';
+    const beforeCapture = getFallbackCount(captureFailure);
     assert.doesNotThrow(() => divider.fire('pointerdown', 8));
+    assert.equal(getFallbackCount(captureFailure), beforeCapture + 1);
     assert.equal(resizing(), false);
     pane.width = 0;
     divider.fire('pointerdown', 9);
@@ -239,7 +243,6 @@ test('REG-UI-SPLIT-CAPTURE: invalid, competing and lost pointers cannot leave a 
     // A browser can lose the pointer between hasPointerCapture and release.
     // Even if release throws, the drag has already ended and diagnostics
     // retain the specific fallback rather than silently swallowing the error.
-    const { getFallbackCount } = await import('../../js/core/wasm-telemetry.js');
     const key = 'ui:code-split:release-pointer-capture-failed';
     const beforeFailure = getFallbackCount(key);
     divider.fire('pointerdown', 9);

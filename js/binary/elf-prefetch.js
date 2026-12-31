@@ -409,6 +409,9 @@ async function collectELFRanges(source, prefix, options, preloadedChunks) {
     if (s.name === '.eh_frame_hdr' || s.name === '.gnu_debuglink' || s.name === '.comment') {
       matched = true;
     }
+    // Read once by attachELFPltStubs; without this each source-backed open
+    // would restart the parse to fetch it.
+    if (/^\.i?plt(?:\.(?:sec|got|bnd))?$/.test(s.name || '')) matched = true;
     if (matched) {
       addRange(s.offset, s.size, 2, `section-${s.name || s.index}`);
     } else if (!hasEhFrameHdr && s.name === '.eh_frame' && s.size > 0n) {

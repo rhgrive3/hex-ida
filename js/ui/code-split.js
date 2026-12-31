@@ -64,7 +64,13 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
     const width = pane.getBoundingClientRect().width;
     if (!Number.isFinite(width) || width <= 0) return;
     const pointerId = event.pointerId;
-    try { divider.setPointerCapture(pointerId); } catch { return; }
+    try { divider.setPointerCapture(pointerId); }
+    catch {
+      // #10283: an inactive pointer must leave the panes idle and report
+      // the failed capture (tests/ui/design-refresh.test.mjs).
+      recordFallback('ui:code-split:set-pointer-capture-failed', { isWasmTrap: false });
+      return;
+    }
     event.preventDefault();
     // The divider itself does not move under the finger, only the pane's edge.
     const start = { x: event.clientX, width: Math.round(width) };

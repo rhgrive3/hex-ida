@@ -1923,6 +1923,11 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
     if (depth > 256) { markPartial('depth budget exceeded', 'budgetExceeded'); return; }
     if (!Number.isSafeInteger(nodeOff) || nodeOff < 0 || base + nodeOff >= end) { markPartial('child node offset is outside trie'); return; }
     if (active.has(nodeOff)) { markPartial(`cycle detected at node 0x${nodeOff.toString(16)}`, 'cycleDetected'); return; }
+    // REG-MACHO-TRIE-FANOUT (tests/loader-macho-export-trie.test.mjs): one bad
+    // byte in a 300-byte trie made its nodes reach each other by millions of
+    // paths, and a 50 KB library took 3 seconds to open. A node is at least two
+    // bytes, so a real trie never has more nodes than bytes.
+    if (status.nodes >= dc.size) { if (!status.fanoutExceeded) markPartial('more nodes than bytes', 'fanoutExceeded'); return; }
     if(!budget.take({records:1,objects:1,operations:1,estimatedHeapBytes:48},'export-trie-node')){markPartial('shared metadata node budget exceeded','budgetExceeded');return;} status.nodes++;
     active.add(nodeOff);
     try {

@@ -1,3 +1,4 @@
+import { uuidHex } from './debug-identity.js';
 import { ByteView } from './reader.js';
 import { readBoundedRange } from './source.js';
 import { trackSourceOperations } from './source-reader.js';
@@ -295,6 +296,7 @@ const LC_REEXPORT_DYLIB = 0x8000001f;
 const LC_LAZY_LOAD_DYLIB = 0x20;
 const LC_LOAD_UPWARD_DYLIB = 0x80000023;
 const LC_SEGMENT_64 = 0x19;
+const LC_UUID = 0x1b;
 const LC_CODE_SIGNATURE = 0x1d;
 const LC_DYLD_INFO = 0x22;
 const LC_DYLD_INFO_ONLY = 0x80000022;
@@ -521,6 +523,9 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
       else if (DYLIB_COMMANDS.has(cmd) || cmd === LC_ID_DYLIB) {
         if (cmdsize < 24) throw new Error(`invalid dylib command size ${cmdsize}`);
         parseDylib(r, p, cmdsize, image, cmd === LC_ID_DYLIB);
+      }
+      else if (cmd === LC_UUID) {
+        if (cmdsize >= 24) image.metadata.uuid = uuidHex(r.slice(p + 8, 16));
       }
       else if (cmd === LC_MAIN) {
         requireExactCommandSize(cmdsize, 24, 'LC_MAIN');
@@ -2215,6 +2220,20 @@ function selectFatSlice(bytes, kind, preferredArch, opts = {}) {
   const chosen = indexed || want || selectDefaultFatSlice(all);
   return chosen ? { ...chosen, all } : null;
 }
+// Sorted image-relative LC_FUNCTION_STARTS, or empty when that table is absent
+// or partial: an incomplete list must not cut a real function extent short.
+function foldedFunctionStarts(image, imageBase) {
+  if (image.metadata?.functionStarts?.complete !== true) return new Uint32Array(0);
+  const offsets = new Uint32Array(image.functions.length);
+  let count = 0;
+  for (const seed of image.functions) {
+    if (seed?.source !== 'function_starts') continue;
+    const offset = seed.address - imageBase;
+    if (offset >= 0n && offset <= 0xffffffffn) offsets[count++] = Number(offset);
+  }
+  return offsets.subarray(0, count).sort();
+}
+
 export function parseCompactUnwind(r, image, metadataBudget = null) {
   const sec = image.sections.find((s) => s.name === '__unwind_info' || s.name === '__TEXT,__unwind_info');
   if (!sec) return;
@@ -2299,7 +2318,9 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     const functionOffset = r.u32(e);
     const pageOff = r.u32(e + 4);
     const lsdaOff = r.u32(e + 8);
-    if (i > 0 && functionOffset <= indexes[i - 1].functionOffset) {
+    // REG-LLD-UNWIND-TAIL: the sentinel alone may equal its owner (below).
+    if (i > 0 && (functionOffset < indexes[i - 1].functionOffset
+      || (functionOffset === indexes[i - 1].functionOffset && i !== indexCount - 1))) {
       fail('index-order-invalid', 'first-level function offsets must be strictly increasing');
       return;
     }
@@ -2339,6 +2360,7 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
   let candEnds = new Uint32Array(candCap);
   let candEncodings = new Uint32Array(candCap);
   let candCount = 0;
+  let openTailOffset = null;
   const ensureCandCap = (extra) => {
     const needed = candCount + extra;
     if (needed <= candCap) return;
@@ -2455,6 +2477,17 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     for (let k = 0; k < count; k++) {
       const idx = pageBaseIdx + k;
       const functionOffset = candStarts[idx];
+      // REG-LLD-UNWIND-TAIL (tests/loader-macho-unwind-tail.test.mjs): ld64.lld
+      // gives a last function without unwind data a zero length, so main at
+      // 0x14b8 equals the sentinel 0x14b8. Expected: 26 real entries survive
+      // and main keeps its start. Only that final entry has no known extent;
+      // any earlier entry at the boundary is still malformed.
+      if (functionOffset === upper && i === indexCount - 2 && k === count - 1
+        && (k === 0 || functionOffset > candStarts[idx - 1])) {
+        openTailOffset = functionOffset;
+        count = k;
+        break;
+      }
       if (functionOffset < lower || functionOffset >= upper) {
         fail('entry-out-of-range', `function offset 0x${functionOffset.toString(16)} escapes [0x${lower.toString(16)},0x${upper.toString(16)})`, true);
         return;
@@ -2636,6 +2669,9 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
   const unwindEntries = image.unwindEntries;
   const functions = image.functions;
   let lastPrimaryStart = 0n;
+  const foldStarts = foldedFunctionStarts(image, imageBase);
+  if (foldStarts.length && !take({ operations:foldStarts.length, estimatedHeapBytes:foldStarts.length*96 }, 'folded-ranges')) return;
+  let nextStart = 0;
   for (let i = 0; i < candCount; i++) {
     const startOff = candStarts[i];
     const endOff = candEnds[i];
@@ -2646,14 +2682,28 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     const lsda = lsdaByFuncOffset.get(startOff);
     if (ownerIdx < 0) {
       lastPrimaryStart = start;
-      unwindEntries.push({
-        start,
-        end,
-        sizeBytes,
-        primary: true,
-        source: 'compact-unwind',
-        ...(lsda !== undefined ? { lsda } : {}),
-      });
+      // REG-UNWIND-FOLDED-RANGE (tests/loader-macho-unwind-tail.test.mjs):
+      // linkers fold neighbours that share one encoding, so a single entry
+      // 0xa88..0xdb0 covered 13 functions. Expected: _sum_nodes ends at 0xb14.
+      // LC_FUNCTION_STARTS proves the inner starts; without it the entry is
+      // published unchanged.
+      while (nextStart < foldStarts.length && foldStarts[nextStart] <= startOff) nextStart++;
+      const firstInner = nextStart;
+      while (nextStart < foldStarts.length && foldStarts[nextStart] < endOff) nextStart++;
+      const pieces = nextStart - firstInner + 1;
+      for (let k = 0; k < pieces; k++) {
+        const pieceStart = k === 0 ? startOff : foldStarts[firstInner + k - 1];
+        const pieceEnd = k === pieces - 1 ? endOff : foldStarts[firstInner + k];
+        unwindEntries.push({
+          start: k === 0 ? start : imageBase + BigInt(pieceStart),
+          end: k === pieces - 1 ? end : imageBase + BigInt(pieceEnd),
+          sizeBytes: pieceEnd - pieceStart,
+          primary: true,
+          source: 'compact-unwind',
+          ...(pieces > 1 ? { folded: true } : {}),
+          ...(k === 0 && lsda !== undefined ? { lsda } : {}),
+        });
+      }
       functions.push(functionSeed(start, UNWIND_SEED_OPTS));
     } else {
       unwindEntries.push({
@@ -2665,6 +2715,15 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
         source: 'compact-unwind',
         ...(lsda !== undefined ? { lsda } : {}),
       });
+    }
+  }
+  // The open tail is exact start evidence only; it never claims a range.
+  if (openTailOffset != null) {
+    const start = imageBase + BigInt(openTailOffset);
+    if ((alignment <= 1n || start % alignment === 0n) && hasContiguousFileBackedInstruction(image, start)
+      && image.isInstructionAllowed(start)) {
+      functions.push(functionSeed(start, UNWIND_SEED_OPTS));
+      status.openTailStart = start;
     }
   }
   status.recovered = candCount;
@@ -2798,6 +2857,26 @@ function parseInterposingSections(r, image, bits, metadataBudget) {
   }
 }
 
+// REG-MACHO-OBJECT-CONSTRUCTORS (tests/loader-object-files.test.mjs): the
+// constructor slots of a `.o` hold zero plus a relocation until it is linked,
+// so its static initializer was reported as unresolved and stayed unnamed.
+function objectPointerTargets(image) {
+  if (image.metadata?.filetype !== 1) return null;
+  const targets = new Map();
+  for (const relocation of image.relocations) {
+    // ARM64_RELOC_UNSIGNED, X86_64_RELOC_UNSIGNED and GENERIC_RELOC_VANILLA.
+    if (relocation.type !== 0 || relocation.pcrel || !relocation.extern) continue;
+    targets.set(relocation.address, targets.has(relocation.address) ? null : relocation.symbol);
+  }
+  const definitions = new Map();
+  for (const symbol of image.symbols) {
+    if (symbol.imported || typeof symbol.address !== 'bigint') continue;
+    definitions.set(symbol.name, definitions.has(symbol.name) ? null : symbol.address);
+  }
+  for (const [slot, name] of targets) targets.set(slot, definitions.get(name) ?? null);
+  return targets;
+}
+
 function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
   const lifecycleSections = image.sections.filter((section) => {
     const type = section.flags & 0xff;
@@ -2817,6 +2896,7 @@ function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
   const instructionBytes = unit;
   const recoveredInitializers = new Set();
   const recoveredTerminators = new Set();
+  const objectTargets = objectPointerTargets(image);
 
   for (const sec of lifecycleSections) {
     const isTerminator = (sec.flags & 0xff) === S_MOD_TERM_FUNC_POINTERS;
@@ -2859,7 +2939,8 @@ function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
       const raw = ptrSize === 8 ? r.u64(slotFileOff) : BigInt(r.u32(slotFileOff));
 
       // Resolve under Mach-O pointer/rebase/chained-fixup authority.
-      const resolved = resolveMachOPointer(image, raw, { address: slotVa });
+      const definition = objectTargets?.get(slotVa);
+      const resolved = definition != null ? definition + raw : resolveMachOPointer(image, raw, { address: slotVa });
 
       let isValid = false;
       const target = resolved;

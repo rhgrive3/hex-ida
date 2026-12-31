@@ -216,6 +216,7 @@ export function toggleIndexView(app, anchor, options = {}) {
     root.addEventListener('toggle', event => { if (/** @type {any} */ (event).newState === 'closed') close(); });
   } else {
     root.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+    // clock-ok: defer the outside listener until the opening pointer event has finished.
     outsideTimer = setTimeout(() => {
       if (open?.root === root) document.addEventListener('pointerdown', outside);
     });
