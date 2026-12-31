@@ -2004,6 +2004,14 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
   return items;
 }
 
+// REG-REPEAT-FUNCTION-QUERY (tests/library-code.test.mjs): setPosterImage
+// has only three hits among 39,211 folded addresses on TsumTsum. The index
+// already owns exact decimal keys. Avoid rebuilding a BigInt set per search.
+export function libraryQueryFilter(query, folded) {
+  if (!folded?.size) return {};
+  return query ? { excludeMatch: addr => folded.has(addr.toString()) } : { excludeSet: folded };
+}
+
 async function matchingFunctionItems(app, query, options = {}) {
   const q = String(query || '').trim();
   const sortMode = VALID_EXPLORER_SORTS.has(options?.sort) ? options.sort : 'address';
@@ -3387,8 +3395,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
         let library = null;
         try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
         if (!current()) return;
-        const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
-        const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, excludeSet });
+        const filter = libraryQueryFilter(q, hideLibrary ? library?.folded : null);
+        const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, ...filter });
         if (!current()) return;
         // Never open an earlier query if the user typed while the index yielded.
         if (submitted === q && search.value.trim() === q && items.length === 1
@@ -8947,7 +8955,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       }
       let library = null;
       try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
-      return matchingFunctionItems(app, q, { signal, limit, excludeSet: !showLibraries && library?.folded?.size ? library.folded : null });
+      return matchingFunctionItems(app, q, { signal, limit, ...libraryQueryFilter(q, showLibraries ? null : library?.folded) });
     },
     labelOf: (item) => prettyName(item.name) || item.name,
     currentFunction: shownFunction,
