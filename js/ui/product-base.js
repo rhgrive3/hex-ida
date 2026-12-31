@@ -16,7 +16,7 @@ import {
   tabs, loadingLabel, noteButton, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
-import { indexRowHeight } from './dense-rows.js';
+import { indexRowHeight, indexHeightBeforeSearch } from './dense-rows.js';
 import { indexColumns, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
 import { readIndexView, applyIndexDensity, scopeColumns, INDEX_VIEW_EVENT } from './index-view.js';
 import { filterSegments, indexViewButton, indexFoot, indexPager } from './index-controls.js';
@@ -3034,11 +3034,11 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const routeSignal = routeContext.signal || fallbackRouteController.signal;
   const queryScope = createChildTaskScope(routeSignal);
 
-  const showRows = (items, renderRow, emptyText, emptyAction = null) => {
+  const showRows = (items, renderRow, emptyText, emptyAction = null, measureHeight = indexRowHeight) => {
     // REG-INDEX-INPUT-TURN: read the density before replacing any rows.
     // Reading computed style between the count and the list forces style
     // calculation on a partially populated result.
-    const rowHeight = items?.length || pendingVirtualState ? indexRowHeight() : 0;
+    const rowHeight = items?.length || pendingVirtualState ? measureHeight() : 0;
     const output = document.createDocumentFragment();
     // The reader may keep scrolling the old page while Load more is pending.
     if (pendingVirtualState && virtual) {
@@ -3396,6 +3396,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
 
+      const measureHeight = q && virtual && !pendingVirtualState
+        ? indexHeightBeforeSearch(content.ownerDocument?.defaultView)
+        : indexRowHeight;
       showSearching();
       try {
         let library = null;
@@ -3438,7 +3441,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
-            : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null));
+            : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null), measureHeight);
         if (q) explorerIndex.prioritizeIndexPaint(app, signal, content.ownerDocument);
         if (words && library?.total) {
           if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));

@@ -160,3 +160,24 @@ test('REG-INDEX-INPUT-TURN: complete function names skip typing delay without lo
   t.mock.timers.tick(80);
   assert.equal(calls.length, 5);
 });
+
+test('REG-INDEX-INPUT-DENSITY: read before replacing the list, expire across frames', async () => {
+  const { indexHeightBeforeSearch } = await import('../../js/ui/dense-rows.js');
+  const frames = [];
+  const view = { requestAnimationFrame(fn) { frames.push(fn); } };
+  let height = 24;
+  const reads = [];
+  const measure = () => { reads.push(height); return height; };
+  const first = indexHeightBeforeSearch(view, measure);
+  assert.deepEqual(reads, [24], 'read before showing the loading state');
+  await Promise.resolve();
+  assert.equal(first(), 24);
+  assert.deepEqual(reads, [24], 'no computed style read on the dirty tree');
+  frames.shift()();
+  height = 44;
+  assert.equal(first(), 44, 'an asynchronous response must respect a changed viewport');
+  const hidden = indexHeightBeforeSearch({ ...view, document: { hidden: true } }, measure);
+  assert.equal(frames.length, 0);
+  height = 46;
+  assert.equal(hidden(), 46);
+});
