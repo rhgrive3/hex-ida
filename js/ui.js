@@ -878,7 +878,7 @@ export function measuredBar(track) {
 
 /* ── Toast ──────────────────────────────────────────────────── */
 
-let toastEl = null, toastTimer = 0;
+let toastEl = null, leavingToast = null, toastTimer = 0;
 
 /** Fade the message out where the browser can animate; it is gone either way. */
 function leave(node) {
@@ -892,6 +892,10 @@ function leave(node) {
 /** One message at a time. A new one replaces the words of the one on screen. */
 export function toast(text, { action = null, duration = null } = {}) {
   if (toastEl && toastEl.isConnected === false) toastEl = null;
+  // REG-ONE-TOAST (tests/ui/project-settings-import.browser.mjs): "notice 19" was
+  // still fading when 「初期化できませんでした」 came, and both were read out.
+  leavingToast?.remove?.();
+  leavingToast = null;
   if (!toastEl) {
     toastEl = el('div', 'toast');
     toastEl.setAttribute('role', 'status');
@@ -913,7 +917,7 @@ export function toast(text, { action = null, duration = null } = {}) {
   clearTimeout(toastTimer);
   // Time to read it: 1.9 s covers a few words, a full sentence needs longer.
   const reading = Math.min(5000, Math.max(1900, 900 + String(text ?? '').length * 70));
-  toastTimer = setTimeout(() => { if (toastEl) { leave(toastEl); toastEl = null; } }, duration ?? (action ? 5000 : reading));
+  toastTimer = setTimeout(() => { if (toastEl) { leave(toastEl); leavingToast = toastEl; toastEl = null; } }, duration ?? (action ? 5000 : reading));
 }
 
 /** Appearance changes may still be useful in the current tab when browser storage is full. */

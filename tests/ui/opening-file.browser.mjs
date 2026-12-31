@@ -150,6 +150,16 @@ for (const [name, width, height] of [['iPad', 1180, 820], ['iPad upright', 820, 
     });
     assert.deepEqual(overlap, { rows: false, actions: 0 });
   });
+  await check(`${name}: REG-ONE-TOAST: a new message takes the place of one that is still fading`, async () => {
+    const texts = await page.evaluate(async () => {
+      const { toast } = await import('/js/ui.js');
+      toast('ひとつめ', { duration: 1 });
+      while (!document.querySelector('.toast.is-leaving')) await new Promise((resolve) => setTimeout(resolve));
+      toast('ふたつめ');
+      return [...document.querySelectorAll('.toast')].map((node) => node.textContent);
+    });
+    assert.deepEqual(texts, ['ふたつめ']);
+  });
   await context.close();
 }
 
