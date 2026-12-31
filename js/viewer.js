@@ -14,7 +14,7 @@ import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
-import { instructionCategory, instructionNote, variableInstructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
+import { BRANCH_REACH, UP_LANE, layoutBranches, directJumpKind, instructionCategory, instructionNote, instructionTarget, variableInstructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
 import { VariableInstructionIndex, VARIABLE_DECODE_PAGE_BYTES, isUnmappedDecode } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
@@ -26,6 +26,13 @@ const OPS_TOK_RE = /(#?-?0x[0-9a-f]+|#-?\d+)|\b([xw](?:30|[12]\d|\d)|[vqds](?:3[
 const TARGET_MN_RE = /^(?:b|bl|b\.[a-z0-9]+|cbz|cbnz|tbz|tbnz|adrp|adr|callq?|jmpq?|j[a-z0-9]+|jal|loop(?:e|ne)?)$/i;
 const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
+// The arrows beside the code, in px from the left edge of the listing. The
+// text starts right of GUTTER; css/screens/code.css pads the rows to match.
+const GUTTER = 40;
+const laneX = lane => GUTTER - 10.5 - lane * 4;
+/** Arrows are redrawn once per this many rows of scrolling, not per frame. */
+const BRANCH_STEP = 32;
+const VARIABLE_BLOCK_BITS = 12n; // 4 KiB of code: more than twice BRANCH_REACH instructions
 
 const BIGINT_STR_RE = /^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[+-]?\d+)$/;
 // REG-HEX-WORDS (design-refresh.browser): 16 bytes share a visual line,
@@ -110,6 +117,12 @@ function findVariableRow(rows, target) {
     }
   }
   return -1;
+}
+
+/** Whether a visible branch goes to this row. */
+function isJumpEntry(blocks, local) {
+  for (const block of blocks || []) if (block.layout.targets.has(local - block.at)) return true;
+  return false;
 }
 
 export class CodeViewer {
@@ -610,6 +623,7 @@ export class CodeViewer {
   }
   clearBlockOverlay() { this.setBlockOverlay(null, null, null); }
   clearBranchTargets() {
+    this._branchEpoch = (this._branchEpoch || 0) + 1; // a patch can add or remove a jump
     this._regionBranchTargets = this.region ? new Set() : null;
     this._regionBranchTargetsRegion = this.region || null;
     this._regionBranchTargetsGen = this.backend?.gen ?? null;
@@ -870,7 +884,7 @@ export class CodeViewer {
       this._ctx = {
         gen: sym.gen,
         lang: lang(),
-        symbolFor: (addr) => sym.nameAt(addr),
+        symbolFor: (addr) => { const name = sym.nameAt(addr); return name ? prettyName(name) : name; },
         isBranchTarget: (addr) => this._isBranchTarget(addr),
         isRelocatableObject,
         relocationFor: relocMap
@@ -1341,7 +1355,8 @@ export class CodeViewer {
     this._ctx = this._scrollTimeline = this._slotComments = null;
     this._noteEpoch = (this._noteEpoch || 0) + 1;
     this.branches?.remove();
-    this.branches = null;
+    this.branches = this._drawnBranches = this._variableBlocks = null;
+    this._branchBlocks = [];
     for (const el of this.pool) el.remove();
     this.pool.length = 0;
     if (!this.disposed && !this.backend?.uiSuspended) this.invalidate();
@@ -1484,7 +1499,7 @@ export class CodeViewer {
 
     if(!this.region||!this.totalRows){
       if (this.rowsEl.style.clipPath) this.rowsEl.style.clipPath = '';
-      if(this.branches) this._drawBranches(0, null);
+      if(this.branches) this._drawBranches(0, 0);
       this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
         const skeletonCount=Math.max(1,Math.min(24,visible));
@@ -1517,11 +1532,13 @@ export class CodeViewer {
     }
     const rowCount=Math.max(0,Number(endRow-startRow));
     this._ensurePool(rowCount);
+    this._turnPool(startRow,rowCount);
     const frameArch = this.architectureId();
     const frameIsVarAsm = this.isVariableAsm();
     this._compactSlots = canvasWidth < 640;
     this._frameArch = frameArch;
     this._frameIsVarAsm = frameIsVarAsm;
+    this._branchBlocks = showBranches ? this._collectBranchBlocks(startRow, endRow, frameArch, frameIsVarAsm) : [];
     try {
       if(frameIsVarAsm) this._renderVariable(startRow,endRow);
       else this._renderFixed(startRow,endRow);
@@ -1529,7 +1546,7 @@ export class CodeViewer {
       this._frameArch = null;
       this._frameIsVarAsm = null;
     }
-    this._drawBranches(showBranches ? rowCount : 0, frameArch);
+    this._drawBranches(firstLocal, showBranches ? rowCount : 0);
     if (this.instructionDetail) {
       const selected = this.selectedRow;
       const inWindow = this.mode === 'asm' && selected >= startRow && selected < endRow;
@@ -1569,7 +1586,7 @@ export class CodeViewer {
   }
 
   _renderVariable(startRow,endRow) {
-    for(let r=startRow,i=0;r<endRow;r++,i++) this._paintVariableRow(this.pool[i],r,(r-this.baseRow)*this.rowH);
+    for(let r=startRow,i=0;r<endRow;r++,i++) this._paintVariableRow(this.pool[i],r,(r-this.baseRow)*this.rowH,isJumpEntry(this._branchBlocks,r-this.baseRow));
     if(endRow >= this.totalRows - Math.max(2, OVERSCAN) && this.variableRows.length) this._requestVariableForward();
   }
 
@@ -1603,7 +1620,7 @@ export class CodeViewer {
       const col = words === 1 ? 0 : big ? Number(r % BigInt(words)) : r % words;
       if (el._col !== col && el.dataset) { el._col = col; el.dataset.col = String(col); }
       const local = big ? Number(r - globalBase) : r - this.baseRow;
-      this._paintFixedRow(el,r,entry,asmEntry,(local - col) * this.rowH);
+      this._paintFixedRow(el,r,entry,asmEntry,(local - col) * this.rowH,isJumpEntry(this._branchBlocks,local));
     }
     for(let c=Math.max(0,firstChunk-margin);c<=Math.min(maxChunk,lastChunk+margin);c++){if(c>=firstChunk&&c<=lastChunk)continue;this.backend.request(this.region.id,c,wantAsm,{priority:'prefetch'});}
   }
@@ -1627,20 +1644,44 @@ export class CodeViewer {
     if (container !== this.rowsEl) this.rowsEl.appendChild(container);
   }
 
-  _paintVariableRow(el,row,top) {
-    const entry=this.variableRows[row]||null, marker=!entry?this.variableError:null;
-    this._paintBase(el,row,top,entry?.address??marker?.address??null,entry?.bytes??marker?.bytes??null,entry?.mnemonic??(marker?'???':''),entry?.opStr??marker?.error??'',null);
+  /**
+   * REG-SCROLL-ROWS (tests/ui/scroll-rows.browser.mjs): element i always showed
+   * row i of the window, so one step of one row rewrote all of them: 30 rows of
+   * six cells to bring in one. A row that stays keeps its element; those that
+   * left go to the other end, in the document too, so the order that is read
+   * and copied stays the order on the screen. _paintBase compares every field,
+   * so a wrong guess here costs time and never shows a wrong row.
+   */
+  _turnPool(startRow,count) {
+    const { pool } = this, shown = pool[0]?._row;
+    if (shown == null || shown < 0) return;
+    const by = Number(toRowBig(startRow) - toRowBig(shown));
+    if (!by || Math.abs(by) >= count || Math.abs(by) >= pool.length || typeof pool[0].after !== 'function') return;
+    if (by > 0) {
+      const left = pool.splice(0, by);
+      pool[pool.length - 1].after(...left);
+      pool.push(...left);
+    } else {
+      const left = pool.splice(by);
+      pool[0].before(...left);
+      pool.unshift(...left);
+    }
   }
 
-  _paintFixedRow(el,row,entry,asmEntry,top) {
+  _paintVariableRow(el,row,top,jumpEntry=false) {
+    const entry=this.variableRows[row]||null, marker=!entry?this.variableError:null;
+    this._paintBase(el,row,top,entry?.address??marker?.address??null,entry?.bytes??marker?.bytes??null,entry?.mnemonic??(marker?'???':''),entry?.opStr??marker?.error??'',null,jumpEntry);
+  }
+
+  _paintFixedRow(el,row,entry,asmEntry,top,jumpEntry=false) {
     const width = this._fixedWidth();
     const { idx } = this._rowChunk(row),off=idx*width,avail=entry?.bytes?Math.min(width,entry.bytes.length-off):0;
     const bytes=avail>0?entry.bytes.subarray(off,off+avail):null;
     let mn='',ops='';if(this.mode==='asm'){if(asmEntry?.mn){mn=asmEntry.mn[idx]||'';ops=asmEntry.ops[idx]||'';}else if(entry?.error){mn='???';ops=entry.error;}else mn='…';}
-    this._paintBase(el,row,top,this.rowAddress(row),bytes,mn,ops,{idx,asmEntry});
+    this._paintBase(el,row,top,this.rowAddress(row),bytes,mn,ops,{idx,asmEntry},jumpEntry);
   }
 
-  _paintBase(el,row,top,address,bytes,mn,ops,fixedCtx) {
+  _paintBase(el,row,top,address,bytes,mn,ops,fixedCtx,jumpEntry=false) {
     const patch=address!=null&&this.patchFor?this.patchFor(address):null;
     let patchWas='';
     if(patch){if(this.mode==='asm'&&mn&&mn!=='…'&&mn!=='???')patchWas=(lang()==='ja'?'// 元: ':'// was: ')+(mn+(ops?' '+ops:''));if(patch.bytes)bytes=patch.bytes;if(this.mode==='asm'){mn=patch.mn;ops=patch.ops;}fixedCtx=null;}
@@ -1664,7 +1705,7 @@ export class CodeViewer {
     // still receives the complete note and any annotation written by the user.
     const compact = slot && !comment && this._compactSlots ? slot.slice(slot.indexOf(' ') + 1) : null;
     const userComment=(annotation?'// '+annotation:'')+(patchWas?(comment?'  ':'')+patchWas:'');
-    const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';
+    const inlineFn=!this._notesLayout&&this.mode==='asm'&&isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';
     if(this._notesLayout&&this.mode==='asm'){
       const fnName=isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';if(el._fn!==fnName){el._f.textContent=fnName?fnName:'';el._fn=fnName;}
       const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?blkName:'';el._sblkName=blkName;}
@@ -1679,7 +1720,7 @@ export class CodeViewer {
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}
       if(el._note!==userComment||el._compact!==compact){el._nt.nodeValue=compact||userComment;el._note=userComment;}
     }else if(el._note!==''||el._fn!==''||el._sblkName!==''){el._nt.nodeValue='';el._note='';el._f.textContent='';el._fn='';el._bt.textContent='';el._sblkName='';}
-    let cls='row';if(this.mode==='asm'){const k=mnemonicClass(mn);if(k)cls+=' '+k;if(!mn||mn==='…')cls+=' pending';const cg=instructionCategory(arch,mn);if(cg)cls+=' cat-'+cg;if(isFnStart)cls+=' fnstart';if(blk)cls+=' sblk sblk-'+blk.pos+' sblk-lv-'+blk.level;}else if(!bytes?.length)cls+=' pending';
+    let cls='row';if(this.mode==='asm'){const k=mnemonicClass(mn);if(k)cls+=' '+k;if(!mn||mn==='…')cls+=' pending';const cg=instructionCategory(arch,mn);if(cg)cls+=' cat-'+cg;if(isFnStart)cls+=' fnstart';if(jumpEntry)cls+=' jump-entry';if(blk)cls+=' sblk sblk-'+blk.pos+' sblk-lv-'+blk.level;}else if(!bytes?.length)cls+=' pending';
     if(patch)cls+=' patched'+(patch.first?' patched-first':'');
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
     if((userComment||inlineFn)&&this.mode==='asm')cls+=' has-comment';
@@ -1694,17 +1735,106 @@ export class CodeViewer {
     if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(sameRow(this._selLo,this._selHi))cls+=' sel-one';else{if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
   }
 
-  // REG-CODE-BRANCH: draw only decoded direct jumps between displayed
-  // instructions. An offscreen target gets a short continuation at the edge.
-  // The path coordinates use the same virtual offsets as the row pool.
-  _drawBranches(count, arch) {
+  /*
+   * REG-BRANCH-LANES (tests/ui/branch-lanes.test.mjs): the arrows are worked
+   * out per block of decoded code and kept with it, never from the rows on
+   * screen. layoutBranches() in architecture-presentation.js decides the lane.
+   */
+  _branchLayout(asm, chunk, arch) {
+    const epoch = this._branchEpoch || 0;
+    const gen = this.symbols?.gen;
+    const had = asm._branchLayout;
+    if (had && had.viewer === this && had.epoch === epoch && had.gen === gen && had.arch === arch) return had.layout;
+    const width = this.fixedInstructionSize();
+    const start = this.region.vmAddr + BigInt(chunk) * BigInt(CHUNK_ROWS) * BigInt(width);
+    const jumps = [];
+    for (let i = 0; i < asm.mn.length; i++) {
+      const address = start + BigInt(i * width);
+      const patch = this.patchFor?.(address);
+      const jump = this._jumpOf(arch, address, patch ? patch.mn : asm.mn[i], patch ? patch.ops : asm.ops[i]);
+      if (!jump) continue;
+      const bytes = Number(jump.to - address);
+      jumps.push({ from: i, to: jump.leaves || bytes % width ? null : i + bytes / width, down: bytes > 0, always: jump.always });
+    }
+    const layout = layoutBranches(jumps, CHUNK_ROWS);
+    asm._branchLayout = { viewer: this, epoch, gen, arch, layout };
+    return layout;
+  }
+  _jumpOf(arch, address, mn, ops) {
+    const kind = mn ? directJumpKind(arch, mn) : '';
+    if (!kind) return null;
+    const token = String(ops || '').split(',').pop().trim();
+    if (!HEX_TARGET_RE.test(token)) return null;
+    const to = BigInt(token.replace(/^#/, ''));
+    if (to === address) return null;
+    const here = this.symbols?.functionStartAt?.(address) ?? null;
+    const there = this.symbols?.isFunctionStart?.(to) ? to : this.symbols?.functionStartAt?.(to) ?? null;
+    const inside = to >= this.region.vmAddr && to < this.region.vmAddr + this.region.size;
+    return { to, always: kind === 'always', leaves: !inside || (there != null && there !== here) };
+  }
+  /** Variable-width code has no numbered chunks: blocks are 4 KiB of addresses. */
+  _variableBranchBlocks(arch) {
+    const rows = this.variableRows, epoch = this._branchEpoch || 0, gen = this.symbols?.gen;
+    const had = this._variableBlocks;
+    if (had && had.rows === rows && had.epoch === epoch && had.gen === gen) return had.blocks;
+    const blocks = [];
+    let block = null, id = null;
+    const close = (end) => {
+      if (block) blocks.push({ at: block.at, layout: layoutBranches(block.jumps, end - block.at) });
+    };
+    for (let i = 0; i < rows.length; i++) {
+      const entry = rows[i];
+      const next = (entry.address - this.region.vmAddr) >> VARIABLE_BLOCK_BITS;
+      if (next !== id) { close(i); block = { at: i, jumps: [] }; id = next; }
+      const jump = this._jumpOf(arch, entry.address, entry.mnemonic, entry.opStr);
+      if (!jump) continue;
+      const row = jump.leaves ? -1 : findVariableRow(rows, jump.to);
+      const exact = row >= 0 && rows[row].address === jump.to;
+      block.jumps.push({ from: i - block.at, to: exact ? row - block.at : null, down: jump.to > entry.address, always: jump.always });
+    }
+    close(rows.length);
+    this._variableBlocks = { rows, epoch, gen, blocks };
+    return blocks;
+  }
+  /** The blocks whose jumps can reach the rows on screen, counted in window rows. */
+  _collectBranchBlocks(startRow, endRow, arch, variable) {
+    if (!this.wantAsm() || startRow >= endRow || !directJumpKind(arch, arch === 'x86_64' ? 'jmp' : 'b')) return [];
+    if (variable) {
+      const from = startRow - this.baseRow - BRANCH_REACH, to = endRow - this.baseRow + BRANCH_REACH;
+      const all = this._variableBranchBlocks(arch);
+      return all.map(({ at, layout }) => ({ at: at - this.baseRow, layout }))
+        .filter((block, i) => block.at <= to && (all[i + 1] ? all[i + 1].at - this.baseRow : Infinity) > from);
+    }
+    if (typeof this.backend?.peek !== 'function') return [];
+    const base = typeof startRow === 'bigint' ? this.pageRow + BigInt(this.baseRow) : this.baseRow;
+    const blocks = [];
+    for (let c = Math.max(0, this._chunkOf(startRow) - 1), last = this._chunkOf(this._rowPlus(endRow, -1)) + 1; c <= last; c++) {
+      const asm = this.backend.peek(this.region.id, c, true);
+      if (!asm?.mn || !asm.ops) continue;
+      const at = typeof base === 'bigint' ? Number(BigInt(c) * BigInt(CHUNK_ROWS) - base) : c * CHUNK_ROWS - base;
+      blocks.push({ at, layout: this._branchLayout(asm, c, arch) });
+    }
+    return blocks;
+  }
+  // REG-CODE-BRANCH: the arrows use the same virtual offsets as the row pool.
+  // Drawn for whole steps of rows, so an ordinary scroll frame changes nothing.
+  _drawBranches(firstLocal, count) {
     if (!count || !this.rowsEl.ownerDocument) {
-      if (this.branches && this.branches.style.display !== 'none') {
-        this.branches.style.display = 'none';
-        for (const row of this.pool) row._a.classList.remove('jump-entry');
-      }
+      if (this.branches && this.branches.style.display !== 'none') this.branches.style.display = 'none';
+      this._drawnBranches = null;
       return;
     }
+    const blocks = this._branchBlocks || [];
+    const from = Math.floor(firstLocal / BRANCH_STEP) * BRANCH_STEP;
+    const to = Math.ceil((firstLocal + count) / BRANCH_STEP) * BRANCH_STEP;
+    const chosen = this.selectedRow < 0 ? -1
+      : Number(toRowBig(this.selectedRow) - toRowBig(this.pageRow) - BigInt(this.baseRow));
+    const drawn = this._drawnBranches;
+    if (drawn && drawn.from === from && drawn.to === to && drawn.rowH === this.rowH && drawn.rows === this.windowRows && drawn.chosen === chosen
+      && drawn.blocks.length === blocks.length
+      && blocks.every((block, i) => block.at === drawn.blocks[i].at && block.layout === drawn.blocks[i].layout)) return;
+    this._drawnBranches = { from, to, rowH: this.rowH, rows: this.windowRows, chosen, blocks };
+
     const doc = this.rowsEl.ownerDocument;
     const svg = tag => doc.createElementNS('http://www.w3.org/2000/svg', tag);
     if (!this.branches) {
@@ -1713,48 +1843,98 @@ export class CodeViewer {
       this.branches.setAttribute('aria-hidden', 'true');
       this.rowsEl.appendChild(this.branches);
     }
-    const layer = this.branches;
-    const first = this.pool[0]?._top || 0;
-    const height = count * this.rowH;
-    const lanes = [];
-    const paths = ['', '', '', ''];
-    const targets = new Set();
-    for (let i = 0; i < count; i++) {
-      const el = this.pool[i];
-      if (!el._mn || !isImmediateBranchInstruction(arch, el._mn) || /^bl$/i.test(el._mn)) continue;
-      const token = el._ops?.split(',').pop()?.trim();
-      if (!token || !HEX_TARGET_RE.test(token)) continue;
-      const dest = this.rowOfAddress(BigInt(token.replace(/^#/, '')));
-      if (dest == null || sameRow(dest, el._row)) continue;
-      const delta = Number(toRowBig(dest) - toRowBig(el._row));
-      const j = i + delta;
-      if (j >= 0 && j < count) targets.add(j);
-      const y = i * this.rowH + this.rowH / 2;
-      const end = Math.min(height, Math.max(0, y + delta * this.rowH));
-      const low = Math.min(y, end), high = Math.max(y, end);
-      let lane = lanes.findIndex(ranges => ranges.every(([a,b]) => b < low || a > high));
-      if (lane === -1) { lane = Math.min(4, lanes.length); lanes[lane] ||= []; }
-      lanes[lane].push([low, high]);
-      const x = 31 - lane * 6, dir = Math.sign(delta);
-      const active = sameRow(this.selectedRow, dest) || sameRow(this.selectedRow, el._row);
-      // Like IDA: a jump that always happens is solid, a conditional one dashed.
-      const index = active ? 3 : dir < 0 ? 2 : /^(?:b|jmpq?)$/i.test(el._mn) ? 0 : 1;
-      paths[index] += 'M43 ' + y + 'H' + (x+3) + 'q-3 0 -3 ' + 3*dir + 'V' + (end-3*dir);
-      if (j >= 0 && j < count) {
-        paths[index] += 'q0 ' + 3*dir + ' 3 ' + 3*dir + 'H41';
-        // The head stays solid when its line is dashed.
-        paths[index === 1 ? 0 : index] += 'M38 ' + (end-4) + 'l4 4 -4 4';
-      } else paths[index] += 'V' + end;
+    // One path each: always taken, taken on a condition, the selected line's.
+    const paths = ['', '', ''];
+    const rowH = this.rowH;
+    const y = row => (Math.max(-.5, Math.min(this.windowRows - .5, row)) - from) * rowH + Math.floor(rowH / 2) + .5;
+    const join = (path, x, row, end) => {
+      const dir = Math.sign(end - row);
+      paths[path] += `M${GUTTER} ${y(row)}H${x + 3}q-3 0 -3 ${3 * dir}V${y(end) - 3 * dir}`;
+    };
+    const arrive = (path, x, row, dir) => {
+      paths[path] += `M${x} ${y(row) - 3 * dir}q0 ${3 * dir} 3 ${3 * dir}H${GUTTER - 1}`;
+      // The head stays solid where its line is dashed.
+      paths[path === 1 ? 0 : path] += `M${GUTTER - 4} ${y(row) - 3}l3 3-3 3`;
+    };
+    const stub = (path, row, down) => {
+      const dir = down ? 1 : -1, x = GUTTER - 4.5; // between the first lane and the text
+      paths[path] += `M${x} ${y(row) - 5 * dir}v${10 * dir}M${x - 3} ${y(row) + 2 * dir}l3 ${3 * dir} 3 ${-3 * dir}`;
+    };
+    for (const { at, layout } of blocks) {
+      for (const line of layout.lines) {
+        if (at + line.high < from || at + line.low > to) continue;
+        const x = laneX(line.lane), end = at + line.to;
+        // Like IDA: a jump that always happens is solid, a conditional one dashed.
+        // REG-BRANCH-CONDITION (tests/ui/branch-lanes.test.mjs): the b.ne at the
+        // end of a loop was solid because it jumps up, and a b.eq because a b
+        // to the same place shares its lane. Each start says it for itself.
+        const styleOf = always => always ? 0 : 1;
+        const whole = chosen === end;
+        let any = whole;
+        for (const source of line.from) {
+          const on = whole || chosen === at + source;
+          any ||= on;
+          join(on ? 2 : styleOf(line.sure.has(source)), x, at + source, end);
+        }
+        arrive(any ? 2 : styleOf(line.always), x, end, line.down ? 1 : -1);
+      }
+      for (const jump of layout.stubs) {
+        const row = at + jump.from;
+        if (row < from || row > to) continue;
+        const on = chosen === row;
+        stub(on ? 2 : 0, row, jump.down);
+        if (on && jump.to != null && Math.abs(jump.to - jump.from) <= BRANCH_REACH) {
+          // No lane was free. The selected one may still show its way, outside the others.
+          join(2, laneX(UP_LANE + 1), row, at + jump.to);
+          arrive(2, laneX(UP_LANE + 1), at + jump.to, jump.down ? 1 : -1);
+        }
+      }
     }
-    for (let i = 0; i < count; i++) this.pool[i]._a.classList.toggle('jump-entry', targets.has(i));
+    const layer = this.branches;
     layer.style.display = '';
-    layer.style.top = first + 'px';
-    layer.style.height = height + 'px';
+    layer.style.top = from * rowH + 'px';
+    layer.style.height = Math.min(to, this.windowRows) * rowH - from * rowH + 'px';
     paths.forEach((d, i) => {
       let path = layer.children[i];
       if (!path) { path = svg('path'); layer.appendChild(path); }
       if (d !== path.getAttribute('d')) path.setAttribute('d', d);
+      // Dashes that fit a row a whole number of times: two starts on one line
+      // then fall on each other instead of filling each other's gaps.
+      const dash = i === 1 ? `${rowH / (2 * Math.max(1, Math.round(rowH / 6)))}` : '';
+      if (path.style.strokeDasharray !== dash) path.style.strokeDasharray = dash;
     });
+  }
+
+  /** The lines that jump to this one, nearest first; for the selected line only. */
+  jumpsInto(row) {
+    const target = toRowBig(row);
+    const out = [];
+    const local = Number(target - toRowBig(this.pageRow) - BigInt(this.baseRow));
+    for (const { at, layout } of this._branchBlocks || []) {
+      if (!layout.targets.has(local - at)) continue;
+      for (const line of layout.lines) if (at + line.to === local) for (const from of line.from) out.push(at + from - local);
+      for (const jump of layout.stubs) if (jump.to != null && at + jump.to === local && layout.targets.has(jump.to)) out.push(at + jump.from - local);
+    }
+    return [...new Set(out)].sort((a, b) => Math.abs(a) - Math.abs(b) || a - b)
+      .map(delta => this.rowAddress(this._rowPlus(row, delta))).filter(address => address != null);
+  }
+
+  /**
+   * What the pane below the code says about one line: its meaning in words and
+   * the address it names. The words do not depend on the 解説 column being on.
+   */
+  lineFacts(row) {
+    const data = this.rowData(row);
+    if (!data?.mnemonic || data.address == null) return null;
+    const arch = this.architectureId();
+    if (this.isVariableAsm()) {
+      return { ...data, note: variableInstructionNote(arch, data.decoded),
+        target: instructionTarget(arch, { mnemonic: data.mnemonic, operands: data.operands, address: data.address }) };
+    }
+    const before = toRowBig(row) > 0n ? this.rowData(this._rowPlus(row, -1)) : null;
+    const previous = before?.mnemonic ? { mnemonic: before.mnemonic, operands: before.operands || '', address: before.address } : null;
+    const facts = { mnemonic: data.mnemonic, operands: data.operands || '', address: data.address, previous, context: this._explainCtx() };
+    return { ...data, note: instructionNote(arch, { ...facts, style: this.noteStyle }), target: instructionTarget(arch, facts) };
   }
 
   _targetLabel(address, name, called) {

@@ -1,7 +1,7 @@
 // @ts-check
 // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): the engine had five 3D
 // classifiers, and no screen showed what they found or whether they had run.
-import { Sheet, el, list, tapRow, noteBox, para, button, disclosure } from '../../ui.js';
+import { Sheet, el, list, tapRow, para, button, disclosure } from '../../ui.js';
 import { pick } from '../../i18n.js';
 import { addrHex } from '../../format.js';
 import { prettyName } from '../../rtti.js';
@@ -9,6 +9,7 @@ import { regionContainingAddress } from '../../binary/region-lookup.js';
 import { libraryInfoAt, isFoldable } from '../../analysis/library-code.js';
 import { GRAPHICS_GROUPS, knownGraphics, runGraphics } from '../../analysis/auto-graphics-report.js';
 import { COVERAGE_LABELS } from '../auto-report-view.js';
+import { noteButton } from '../primitives.js';
 
 const PAGE = 20;
 
@@ -138,10 +139,18 @@ export function graphicsEvidence(hit, place = 'other') {
 export const graphicsCount = group => group.limited
   ? pick(`${group.total} 件以上`, `${group.total}+`) : pick(`${group.total} 件`, String(group.total));
 
-function gapText(gaps) {
+/** One short sentence; the rest of the caveat is behind the button after it. */
+function shortNote(words, more) {
+  const line = el('p', 'rs-foot graphics-note', words);
+  line.append(noteButton(more));
+  return line;
+}
+
+function gapNote(gaps) {
   const names = gaps.map(gap => Object.hasOwn(COVERAGE_LABELS, gap) ? pick(...COVERAGE_LABELS[gap]) : '').filter(Boolean);
-  return pick(`調べた範囲は一部です。${names.length ? `未完了: ${names.join('、')}。` : ''}ほかにも候補があるかもしれません。`,
-    `Partial scan.${names.length ? ` Incomplete: ${names.join(', ')}.` : ''} There may be more leads.`);
+  return shortNote(pick('調べた範囲は一部です。', 'Partial scan.'), [
+    pick('ほかにも候補があるかもしれません。', 'There may be more leads.'),
+    names.length ? pick(`未完了: ${names.join('、')}`, `Incomplete: ${names.join(', ')}`) : '']);
 }
 
 /** @type {Record<string, [string, string]>} */
@@ -217,7 +226,7 @@ function appendLeads(body, app, matches, open) {
 export function renderGraphics(host, app, { groups, gaps }, open) {
   host.replaceChildren();
   const total = GRAPHICS_GROUPS.reduce((sum, { field }) => sum + groups[field].total, 0);
-  if (gaps.length) host.append(noteBox(gapText(gaps)));
+  if (gaps.length) host.append(gapNote(gaps));
   if (!total) {
     // openmw is a 3D game and has no match: absence of a name is not absence of 3D.
     host.append(para((gaps.length ? pick('調べた範囲では見つかりませんでした。', 'Nothing found in the scanned part.')
@@ -240,6 +249,7 @@ export function renderGraphics(host, app, { groups, gaps }, open) {
       },
     });
     section.dataset.group = field;
+    if (!group.total) section.classList.add('is-empty');
     opened ||= group.total > 0;
     host.append(section);
   }
@@ -256,9 +266,9 @@ export function showGraphicsLeads(app) {
   const current = () => !signal.aborted && app.store.get('file') === file && app.backend?.gen === epoch && app.sliceIndex === slice;
   const host = el('div', 'graphics-leads');
   host.setAttribute('aria-live', 'polite');
-  sheet.body.append(noteBox(pick(
-    '関数名・外部 API 名・文字列を手がかりにした候補です。名前のない関数も参照元として表示されます。描画処理かどうかは未確認です。',
-    'These leads come from function names, imported API names and strings. Unnamed functions can appear as callers or references. Their graphics role is unverified.')), host);
+  sheet.body.append(shortNote(pick('関数名・外部 API 名・文字列を手がかりにした候補です。', 'These leads come from function names, imported API names and strings.'), [
+    pick('描画処理かどうかは未確認です。コードを開いて確かめてください。', 'Their graphics role is unverified, so open the code to check.'),
+    pick('名前のない関数も参照元として表示されます。', 'Unnamed functions can appear as callers or references.')]), host);
   const open = address => {
     if (!current()) return;
     sheet.close();

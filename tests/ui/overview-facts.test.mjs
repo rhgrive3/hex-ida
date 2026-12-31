@@ -56,6 +56,6 @@ test('pressable lines of pseudo-C keep the height of the other lines on touch sc
 // call; its overview was an empty page. A phone listed 4 of 12 texts for good.
 test('an overview without relations says so, and the remaining texts can be opened', () => {
   const source = fs.readFileSync(new URL('../../js/ui/product-hardened.js', import.meta.url), 'utf8');
-  assert.match(source, /if \(!grid\.querySelector\('\.ui-related'\)\) \{[\s\S]{0,600}functionTabPath\(address, 'pseudocode'\)/);
+  assert.match(source, /if \(!strings\.length && !callers\.length && !callees\.length\) section\(' ui-related-none'[\s\S]{0,600}functionTabPath\(address, 'pseudocode'\)/);
   assert.match(source, /const rows = strings\.slice\(most\)\.map\(stringRow\);\s*more\.replaceWith\(\.\.\.rows\);/);
 });

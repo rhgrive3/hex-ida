@@ -202,6 +202,47 @@ const show = (encoding, bytes) => new TextDecoder(encoding, { ignoreBOM:true }).
 const STATE = ['complete', 'canContinue', 'truncated', 'truncationReason', 'scannedBytes', 'scannedRegions', 'totalRegions', 'cursor',
   'estimatedHeapBytes', 'epochReset', 'unscannedRegions', 'budgetProfile', 'queryCoverage', '__hexAutoWasm', '__hexEpoch'];
 
+function copyState(from, to) {
+  for (const key of STATE) {
+    const property = Object.getOwnPropertyDescriptor(from, key);
+    if (property) Object.defineProperty(to, key, property);
+  }
+}
+
+// A row of the engine's text packets carries its length in 16 bits.
+const ROW_UNITS = 65535;
+/** @type {WeakMap<object, { count:number, value:readonly any[] }>} */
+const fitting = new WeakMap();
+/**
+ * The rows that fit in one row of an engine packet, for the automatic analysis.
+ *
+ * REG-LONG-TEXT (tests/evidence-strings.test.mjs): a program linked from Rust
+ * keeps its texts in one run without end marks, 84,082 characters in ripgrep.
+ * That one row stopped the whole analysis with AUTO_WASM_REQUIRED
+ * (auto_rank_text:invalid_result). The texts that the code uses are rows of
+ * their own by now (REG-EVIDENCE-STRINGS); the rest of the run is not a label.
+ * `leftOut` says how many rows are missing, for the report. The list is made
+ * once: the state indices are kept by its identity.
+ *
+ * @template {readonly any[]} Rows
+ * @param {Rows} rows
+ * @returns {Rows & { leftOut?:number }}
+ */
+export function packetRows(rows) {
+  if (!Array.isArray(rows)) return rows;
+  const before = fitting.get(rows);
+  if (before?.count === rows.length) return /** @type {any} */ (before.value);
+  /** @type {any} */
+  let value = rows.filter(row => !(typeof row?.text === 'string' && row.text.length > ROW_UNITS));
+  if (value.length === rows.length) value = rows;
+  else {
+    copyState(rows, value);
+    Object.defineProperty(value, 'leftOut', { value:rows.length - value.length });
+  }
+  fitting.set(rows, { count:rows.length, value });
+  return value;
+}
+
 /** @type {WeakMap<object, { rows:readonly any[], count:number, value:readonly any[] }>} */
 const known = new WeakMap();
 
@@ -400,10 +441,7 @@ export async function evidenceStrings({ rows, program, read, automatic = false, 
   if (out.size) {
     value = [];
     rows.forEach((row, i) => { const own = out.get(i); if (own) value.push(...own); else value.push(row); });
-    for (const key of STATE) {
-      const property = Object.getOwnPropertyDescriptor(rows, key);
-      if (property) Object.defineProperty(value, key, property);
-    }
+    copyState(rows, value);
   }
   if (!missed) known.set(program, { rows, count, value });
   return value;

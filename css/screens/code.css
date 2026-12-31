@@ -1,0 +1,277 @@
+/* ══ the assembly and hex listing, and the selected line ══════════════════
+   One vertical edge: the arrows stand in the first 40px, addresses begin
+   right of them. Everything to the right is a column that never moves. */
+
+/* ── assembly ─────────────────────────────────────────────────────────── */
+.app .mode-asm .rows > .row,
+:root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row {
+  --hex-w: 11ch; --mn-w: 6.5ch;
+  left: 0; right: 0; width: auto; padding: 0 20px 0 40px; column-gap: 14px;
+  grid-template: var(--row-h) / var(--addr-w) var(--hex-w) var(--mn-w) minmax(24ch, 2fr) minmax(0, 3fr);
+  line-height: var(--row-h); letter-spacing: 0; border: 0;
+}
+.app .mode-asm .rows > .row > span { grid-row: 1; }
+.app .mode-asm .rows > .row > :is(.c-addr, .c-hex) { color: var(--syntax-muted); }
+.app .mode-asm .rows > .row .c-hex { display: block; font-size: .93em; }
+.app .mode-asm .rows > .row .c-mn { font-weight: 500; }
+.app .mode-asm .rows > .row .c-ops { display: block; text-overflow: ellipsis; }
+.app .mode-asm .rows > .row.jump-entry .c-addr { color: var(--nt-label); }
+/* The last column: whose code this is, what was written about the line, and
+   with 説明 on, what the line does. */
+.app .mode-asm .rows > .row .c-note.c-note {
+  display: block; grid-area: 1 / 5; margin: 0; padding: 0; border: 0; background: none;
+  font: 400 13px/var(--row-h) var(--ui-sans); color: var(--nt-label-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.app .mode-asm .rows > .row.has-comment .c-note { color: var(--ui-confirmed); }
+.app .mode-asm .rows > .row .c-note :is(.fnname, .sblkname):not(:empty) {
+  display: inline; margin: 0 .8em 0 0; padding: 0; border: 0; background: none; font: inherit; font-weight: 600; color: var(--nt-label);
+}
+.app .mode-asm .rows > .row .c-note .sblkname:not(:empty) { font-weight: 500; }
+.app .mode-asm .rows > .row.fnstart { box-shadow: inset 0 1px 0 color-mix(in srgb, var(--nt-label) 20%, transparent); }
+.app .mode-asm .rows > .row.fnstart .c-addr { color: var(--nt-label); font-weight: 600; }
+
+/* The selected line is tinted, not painted over: its colours are what one
+   reads it by. The bar at the edge says the same without colour vision. */
+.app .mode-asm .rows > .row.sel { background: color-mix(in srgb, var(--nt-tint) 13%, transparent); }
+.app .mode-asm .rows > .row.sel > :is(.c-addr, .c-hex, .c-note) { color: var(--nt-label); }
+.app .mode-asm .rows > .row.sel::after {
+  content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; height: auto; padding: 0;
+  background: var(--nt-tint); pointer-events: none;
+}
+.app .mode-asm .rows > .row.bookmarked .c-addr::before { right: auto; left: -4px; margin: 0; }
+.app .mode-asm .rows > .row.hit:not(.sel) { background: color-mix(in srgb, var(--nt-tint) 7%, transparent); }
+.app .mode-asm .rows > .row.patched:not(.sel) { background: color-mix(in srgb, var(--ui-warning) 13%, transparent); }
+.rows .tok-target, .rows [class*="target"] { text-decoration-thickness: 1px; }
+
+@container code-canvas (max-width: 799px) {
+  .app .mode-asm .rows > .row,
+  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--mn-w) 24ch minmax(0, 1fr); }
+  .app .mode-asm .rows > .row .c-hex { display: none; }
+  .app .mode-asm .rows > .row .c-note.c-note { grid-column: 4; }
+  /* Without explanations there is room for the bytes instead. */
+  :root:not(.with-notes) .app .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(22ch, 1fr) fit-content(16ch); }
+  :root:not(.with-notes) .app .mode-asm .rows > .row .c-hex { display: block; }
+  :root:not(.with-notes) .app .mode-asm .rows > .row .c-note.c-note { grid-column: 5; }
+  :root:not(.with-notes) .app .mode-asm .rows > .row:not(.has-comment) .c-note .fnname.fnname { margin: 0; }
+}
+@container code-canvas (max-width: 579px) {
+  .app .mode-asm .rows > .row,
+  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row,
+  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row {
+    padding: 0 12px 0 36px; column-gap: 8px; --mn-w: 5ch;
+    grid-template-columns: var(--addr-w) var(--mn-w) minmax(0, 1fr);
+  }
+  .app .mode-asm .rows > .row .c-hex, :root:not(.with-notes) .app .mode-asm .rows > .row .c-hex { display: none; }
+  .app .mode-asm .rows > .row .c-note.c-note { display: none; }
+  /* What someone wrote about a line is worth more than the end of it. */
+  :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row.has-comment { grid-template-columns: var(--addr-w) var(--mn-w) fit-content(60%) minmax(0, 1fr); }
+  .app .mode-asm .rows > .row.has-comment .c-note.c-note { display: block; grid-column: 4; font-size: 12px; }
+}
+
+/* ── the arrows of the jumps ──────────────────────────────────────────────
+   Quiet, and in one grey. Only the jumps of the selected line are blue. */
+.app .branch-gutter {
+  display: block; position: absolute; left: 0; width: 46px; overflow: visible; pointer-events: none;
+  fill: none; stroke: color-mix(in srgb, var(--nt-label) 34%, transparent); stroke-width: 1; stroke-linecap: round; stroke-linejoin: round;
+}
+.app .branch-gutter path { stroke: inherit; stroke-width: inherit; }
+.app .branch-gutter path:nth-child(2) { stroke-dasharray: 3 3; }
+.app .branch-gutter path:nth-child(3) { stroke: var(--nt-tint); stroke-width: 1.75; }
+
+/* ── the path above the code ──────────────────────────────────────────────
+   What the pane below the code offers for a line is not repeated here; bytes
+   have no such pane, so there the buttons stay. */
+.app:not(:has(.viewport.mode-hex)) > .addrbar > :is(.addr-pseudo, .addr-xrefs, .addr-patch) { display: none; }
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app > .addrbar.addrbar { padding: 0 14px; }
+  .app > .addrbar > :is(.addr-region, .addr-cur, .addr-star, .addr-search, .addr-more) { flex: none; }
+  .app > .addrbar > .addr-fn:not([hidden]) { display: block; flex: 0 1 auto; min-width: 0; line-height: var(--crumb-h, 22px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .app > .addrbar > .addr-star { margin-right: auto; }
+  .app > .addrbar > .addr-pseudo { margin-left: 0; }
+  .app > .addrbar > .addr-more { margin-right: -10px; }
+}
+
+@media (min-width: 1000px) and (any-pointer: coarse), (min-width: 744px) and (min-height: 500px) and (any-pointer: coarse) {
+  .app > .addrbar { --crumb-h: 44px; }
+  /* REG-TOUCH-PLATE: 44px to touch, painted as high as the switch beside it. */
+  .app .addr-modes #btn-explain { height: 44px; border: 0 solid transparent; border-block-width: var(--plate-y); border-radius: 8px / 13px; background-clip: padding-box; }
+}
+
+/* ── hex ──────────────────────────────────────────────────────────────────
+   Address, bytes, text: one block in the middle of the page. */
+.product-ui-ready .app[data-words] :is(.mode-hex-head, .mode-hex .rows) {
+  --origin: 12ch; --word: 13ch; --middle: 2ch; --cell: 1.25ch; --block: 90.5ch;
+  --ascii: calc(var(--origin) + 4 * var(--word) + 5ch);
+  --edge: max(16px, (100% - var(--block)) / 2);
+  font-size: var(--code-size);
+}
+.product-ui-ready .app[data-words="2"] :is(.mode-hex-head, .mode-hex .rows) {
+  --origin: 11.5ch; --word: 12.6ch; --middle: 0ch; --cell: 1ch; --block: 45.7ch;
+  --ascii: calc(var(--origin) + 2 * var(--word) + 1ch);
+  --edge: max(0px, (100% - var(--block)) / 2);
+  font-size: min(var(--code-size), 3.4vw);
+}
+.product-ui-ready .app[data-words] .mode-hex-head { height: 30px; box-shadow: inset 0 -1px var(--nt-hair); }
+.product-ui-ready .app[data-words] .mode-hex-head, .product-ui-ready .app[data-words] .mode-hex-head > span { line-height: 30px; }
+.product-ui-ready .app[data-words] :is(.mode-hex-head, .mode-hex .row) .c-addr { left: var(--edge); width: auto; justify-content: start; color: var(--syntax-muted); }
+.product-ui-ready .app[data-words] .mode-hex .row .c-hex { left: calc(var(--edge) + var(--origin) + var(--col) * var(--word) + var(--gap)); }
+.product-ui-ready .app[data-words] :is(.mode-hex-head, .mode-hex .row) .c-ascii { left: calc(var(--edge) + var(--ascii) + var(--col) * 4 * var(--cell)); }
+.mode-hex-head .c-hex::before { left: calc(var(--edge) + var(--origin)); }
+.mode-hex-head .c-hex::after { left: calc(var(--edge) + var(--origin) + var(--word)); }
+.app[data-words="4"] .mode-hex-head::before { left: calc(var(--edge) + var(--origin) + var(--word) * 2 + var(--middle)); }
+.app[data-words="4"] .mode-hex-head::after { left: calc(var(--edge) + var(--origin) + var(--word) * 3 + var(--middle)); }
+/* Three things to tell apart: nothing (00), readable text, everything else. */
+
+.mode-hex .rows span[class^="byte-"] { color: var(--syntax-fg); }
+.mode-hex .rows span.byte-zero, .mode-hex .rows .c-ascii > :is(.byte-raw, .byte-ctrl, .byte-ff) { color: color-mix(in srgb, var(--nt-label) 42%, var(--nt-window)); }
+.mode-hex .rows span.byte-text { color: var(--syntax-reg); }
+.product-ui-ready .mode-hex .row.sel :is(.c-hex, .c-ascii) { background: color-mix(in srgb, var(--nt-tint) 20%, transparent); box-shadow: none; }
+.product-ui-ready .mode-hex .row.sel .c-hex { box-shadow: inset 0 0 0 1px var(--nt-tint); }
+.mode-hex .rows .row.sel span[class^="byte-"] { color: var(--nt-label); }
+
+/* ── the selected line, explained below the code ──────────────────────────
+   REG-INSPECTOR-LAYOUT (tests/ui/line-inspector.browser.mjs): always the same
+   height, so choosing a line does not move the code under the finger. */
+.nt-inspector { container: line-inspector / inline-size; background: var(--nt-window); border-top: 1px solid var(--nt-line); overflow: hidden; }
+.nt-ins-code { min-width: 0; font: 400 15px/1.4 var(--ui-mono); color: var(--syntax-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nt-ins-code b { font-weight: 700; }
+.nt-ins-note { min-width: 0; margin: 0; font-size: 13px; line-height: 20px; color: var(--nt-label); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.nt-ins-comment { color: var(--ui-confirmed); margin-right: .8em; }
+.nt-inspector .nt-ins-facts { display: flex; flex-wrap: wrap; column-gap: 20px; min-width: 0; height: 44px; margin: 0; overflow: hidden; }
+.nt-ins-fact { display: flex; align-items: center; gap: 4px; height: 44px; max-width: 100%; white-space: nowrap; }
+.nt-inspector .nt-ins-facts dt { flex: none; font-size: 12px; color: var(--nt-label-2); }
+.nt-inspector .nt-ins-facts dd { display: flex; align-items: center; min-width: 0; margin: 0; font-size: 12px; color: var(--nt-label-2); }
+.nt-ins-value, .nt-ins-link { min-width: 0; height: 44px; padding: 0 4px; border: 0; background: transparent; color: var(--nt-label); font: 400 13px var(--ui-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nt-ins-value:active { opacity: .55; }
+.nt-ins-value.is-jump, .nt-ins-link { color: var(--nt-tint); }
+.nt-ins-links { display: flex; align-items: center; }
+.nt-ins-actions { display: flex; }
+.nt-ins-action { border: 0; background: transparent; color: var(--nt-label); white-space: nowrap; }
+.nt-ins-action[hidden] { display: none; }
+.nt-inspector.is-empty .nt-ins-note { color: var(--nt-label-2); }
+
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app { --nt-dock: 132px; }
+  html.ai-docked .app { --nt-dock: 168px; }
+  .nt-inspector { grid-area: 8 / 2 / 9 / 3; height: var(--nt-dock); }
+  .app.ui-code-route:not(:has(#empty:not([hidden]))) .nt-inspector { display: block; }
+  .nt-ins-body { display: grid; height: 100%; grid-template: 44px minmax(0, 1fr) 44px / minmax(0, 1fr) auto; column-gap: 20px; padding: 0 20px; }
+  .nt-ins-code { grid-area: 1 / 1; align-self: center; }
+  .nt-ins-actions { grid-area: 1 / 2; align-self: center; gap: 6px; }
+  .nt-ins-note { grid-area: 2 / 1 / 3 / -1; align-self: center; }
+  .nt-inspector .nt-ins-facts { grid-area: 3 / 1 / 4 / -1; }
+  .nt-ins-action {
+    height: 44px; min-width: 44px; padding: 0 11px; border: 0 solid transparent; border-block-width: 6px; border-radius: 7px / 13px;
+    background: var(--nt-fill); background-clip: padding-box; font: 400 13px var(--ui-sans);
+  }
+  .nt-ins-action .ui-icon { display: none; }
+  .nt-inspector.is-empty :is(.nt-ins-facts, .nt-ins-actions, .nt-ins-code) { display: none; }
+  .nt-inspector.is-empty .nt-ins-note { grid-row: 1 / -1; }
+  @container line-inspector (max-width: 759px) {
+    .nt-ins-body { grid-template: 36px minmax(0, 1fr) 44px 48px / minmax(0, 1fr); }
+    .nt-ins-code, .nt-inspector .nt-ins-facts, .nt-ins-note { grid-column: 1; }
+    .nt-inspector .nt-ins-facts { grid-row: 3; }
+    .nt-ins-actions { grid-area: 4 / 1; align-self: start; } .nt-ins-action { flex: 1 1 auto; }
+  }
+}
+@media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) { .app { --nt-dock: 172px; } }
+@media (min-width: 1000px) and (pointer: fine) {
+  .app { --nt-dock: 104px; }
+  .nt-ins-body { grid-template-rows: 36px minmax(0, 1fr) 26px; }
+  .nt-inspector .nt-ins-facts, .nt-ins-fact, .nt-ins-value { height: 26px; }
+  .nt-ins-action { height: 28px; min-width: 0; border-block-width: 0; border-radius: 6px; }
+  .nt-ins-action:hover { background-color: var(--nt-fill-2); }
+  .nt-ins-value:hover { text-decoration: underline; }
+}
+
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .nt-inspector { grid-area: 8 / 1 / 9 / -1; display: none; padding-bottom: var(--ui-safe-bottom); background: var(--nt-bar); }
+  .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { display: block; }
+  .nt-ins-body { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .nt-ins-code { padding: 10px 16px 0; }
+  .nt-ins-note { margin: 4px 16px 0; font-size: 14px; line-height: 21px; }
+  .nt-inspector:not(.is-function) .nt-ins-note { height: 42px; }
+  .nt-inspector .nt-ins-facts { padding: 0 16px; column-gap: 16px; }
+  .nt-inspector.is-function .nt-ins-facts:empty { height: 6px; }
+  .nt-inspector.is-function .nt-ins-facts dt { display: none; }
+  /* REG-DEVICE-LABELS (tests/ui/pseudocode-layout.browser.mjs): allow
+     four full action names at 320px without covering instruction links. */
+  .nt-ins-actions { flex-wrap: wrap; padding: 0 6px; border-top: 1px solid var(--nt-hair); }
+  .nt-ins-action { display: grid; place-items: center; align-content: center; gap: 2px; flex: 1 1 max-content; min-width: 44px; min-height: 44px; padding: 0 4px; border-radius: 6px; color: var(--nt-label-2); }
+  .nt-ins-action > span { font: 500 11px/1.2 var(--ui-sans); white-space: normal; overflow-wrap: anywhere; } .nt-ins-action .ui-icon { width: 19px; height: 19px; }
+  .nt-ins-action:active { background: var(--nt-fill-2); }
+  .nt-inspector.is-empty:not(.is-function) :is(.nt-ins-code, .nt-ins-facts) { display: none; }
+  .nt-inspector.is-empty:not(.is-function) .nt-ins-note { height: 40px; line-height: 40px; margin-top: 0; font-size: 13px; }
+  .nt-inspector.is-empty:not(.is-function) .nt-ins-action:not([data-action="pseudo"]) { opacity: .35; pointer-events: none; }
+  .nt-inspector.is-empty .nt-ins-note:empty { display: none; }
+}
+/* REG-PHONE-HEX-SWITCH (tests/ui/phone-mode-switch.browser.mjs): on a phone the
+   アセンブリ/16進 switch was a clipped 1px box at the top edge, and only the menu
+   under the title led to the bytes. It is a row of tabs, as on the function and
+   index screens. */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .product-ui-ready .app.ui-code-route > .toolbar.toolbar {
+    grid-area: 2 / 1 / 3 / -1; position: static; display: flex; align-items: center; gap: 0; width: auto; height: 48px; min-height: 48px; margin: 0;
+    padding: 0 4px; border: 0; border-bottom: 1px solid var(--nt-line); border-radius: 0; background: var(--nt-window); overflow: hidden;
+  }
+  .app.ui-code-route:has(#empty:not([hidden])) > .toolbar.toolbar, .app:not(.ui-code-route) > .toolbar.toolbar { display: none; }
+  .app.ui-code-route > .toolbar > :not(#mode-switch, #btn-explain, .offscreen) { display: none; }
+  .app.ui-code-route > .toolbar > #mode-switch { flex: none; height: 48px; padding: 0; gap: 0; border-radius: 0; background: transparent; }
+  .app.ui-code-route > .toolbar :is(.seg, #btn-explain) {
+    flex: none; min-width: 0; min-height: 0; height: 44px; margin: 0; padding: 0 12px; border: 0 solid transparent; border-block-width: 7px; border-radius: 7px / 14px;
+    background: transparent; background-clip: padding-box; box-shadow: none; color: var(--nt-label-2); font: 400 13px var(--ui-sans);
+  }
+  .app.ui-code-route > .toolbar :is(.seg[aria-selected="true"], #btn-explain[aria-pressed="true"]) { background-color: var(--nt-fill-2); color: var(--nt-label); font-weight: 500; box-shadow: none; }
+  .app.ui-code-route > .toolbar > #btn-explain { margin-left: auto; }
+  /* below 580px the listing has no column for the explanations */
+  @media (max-width: 579.98px) { .app.ui-code-route > .toolbar > #btn-explain { display: none; } }
+}
+/* On its side a phone has 390px for everything: one line. */
+@media (min-width: 520px) and (max-width: 999.98px) and (max-height: 499.98px) {
+  /* the rail that stood here is gone; its 66px stayed empty */
+  .app.ui-code-route > .viewwrap.viewwrap { margin-right: var(--ui-safe-right, 0px); }
+  .product-ui-ready .app.ui-code-route > .toolbar.toolbar { grid-row: 1; align-self: start; justify-self: end; z-index: var(--ui-z-chrome); height: calc(var(--nt-bar-h) - 1px); min-height: 0; margin-right: 88px; padding: 0; border: 0; background: transparent; }
+  /* the open search field takes the whole bar */
+  .app:has(.ui-command-center:focus-within) > .toolbar.toolbar { visibility: hidden; }
+  .nt-ins-body { grid-template: auto / auto minmax(0, 1fr) auto; align-items: center; }
+  .nt-ins-code { display: none; } .nt-ins-actions { grid-area: 1 / 1; border: 0; flex-wrap: nowrap; } .nt-ins-action { flex: none; min-width: 52px; }
+  .nt-ins-note.nt-ins-note, .nt-inspector:not(.is-function) .nt-ins-note { grid-area: 1 / 2; display: block; height: auto; margin: 0; padding: 0 8px; font-size: 13px; line-height: 1.4; white-space: nowrap; text-overflow: ellipsis; }
+  .nt-inspector .nt-ins-facts { grid-area: 1 / 3; padding: 0 12px 0 0; } .nt-inspector:not(.is-function) .nt-ins-fact:not(:nth-child(2)) { display: none; }
+}
+
+/* ── everything about one line (詳細) ─────────────────────────────────── */
+.sheet .detail { display: grid; gap: 24px; padding: 4px 0 24px; }
+.sheet .detail :is(.blk, .det-more) { margin: 0; padding: 0; border: 0; box-shadow: none; }
+.sheet .detail .list { margin: 0; }
+.sheet .det-head { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; background: none; }
+.sheet .det-insn { margin: 0; padding: 0; border: 0; background: none; font: 400 20px/1.35 var(--ui-mono); color: var(--nt-label); white-space: normal; overflow-wrap: anywhere; }
+.sheet .det-insn b { color: inherit; font-weight: 700; }
+.sheet .det-title { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.6; color: var(--nt-label); }
+.sheet .det-summary { margin: 0; font-size: 14px; line-height: 1.65; color: var(--nt-label); }
+.sheet .det-pseudo { font-size: 14px; line-height: 1.5; color: var(--syntax-reg); overflow-wrap: anywhere; }
+.sheet .det-at { display: flex; flex-wrap: wrap; gap: 0 12px; font-size: 13px; line-height: 1.5; color: var(--nt-label-2); }
+.sheet .det-at .det-fn { min-width: 0; font: 400 13px/1.5 var(--ui-sans); color: inherit; overflow-wrap: anywhere; }
+.sheet .detail .blk > :first-child { margin: 0 0 6px; padding: 0; font-size: 13px; font-weight: 600; color: var(--nt-label-2); }
+.sheet .detail .list > li.tappable > div > span:first-child { font-weight: 400; }
+.sheet .detail .det-string { margin: 0; padding: 10px 12px; border: 0; border-radius: 8px; background: var(--nt-cell); color: var(--syntax-str); font: 400 14px/1.5 var(--ui-mono); overflow-wrap: anywhere; }
+.sheet .det-target .tappable > div > span:first-child { font-family: var(--ui-mono); color: var(--nt-tint); }
+.sheet .det-copies { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.sheet .det-copies button { flex: 1 1 auto; }
+.sheet .det-more > summary { display: flex; align-items: center; min-height: 44px; border-top: 1px solid var(--nt-hair); font-size: 15px; color: var(--nt-label); cursor: pointer; list-style: none; }
+.sheet .det-more > summary::-webkit-details-marker { display: none; }
+.sheet .det-more > summary::after { content: ""; width: 7px; height: 7px; margin: 0 6px 0 auto; border: solid var(--nt-label-3); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.sheet .det-more[open] > summary::after { transform: rotate(45deg) translate(-2px, -2px); }
+.sheet .det-more > :not(summary) { margin-block: 0 14px; }
+.sheet .detail .det-more + .det-more { margin-top: -24px; }
+
+/* REG-RESTORE-NOTICE-ACTIONS (#10223, tests/ui/workbench-boundaries.browser.mjs):
+   where the buttons of a line have a row of their own (upright, or beside the
+   docked assistant), the restore notice stands above that row, not beside it. */
+@media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
+  html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: 12px; bottom: 98px; width: auto; max-width: none; }
+  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast.toast { left: calc(var(--nt-side) + (100% - var(--nt-side)) * 2 / 3); max-width: 380px; }
+}
+@media (min-width: 1000px) {
+  html.ai-docked.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip.ui-delta-strip:not([hidden]) { left: calc(var(--nt-side) + 12px); right: calc(var(--ai-panel-width) + 12px); bottom: 98px; width: auto; }
+}

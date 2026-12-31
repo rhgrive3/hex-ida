@@ -120,7 +120,7 @@ async function buildFixedText(app, region, sel, what, wantAsm) {
         const asm=asmText(mn,ops,true); out.push(addrHex(address)+'  '+asm.padEnd(34)+(note?'  ; '+note:''));
       } else { const cells=[addrHex(app.viewer.rowAddress(row)),hex]; if(wantAsm)cells.push(asmText(mn,ops)); out.push(cells.join('\t')); }
     }
-    if(last>first){const done=Math.round(((c-first+1)/(last-first+1))*100);app.setBusy(true,t('sel.copyingPct',{ n:sel.count.toLocaleString(),pct:done }));}
+    if(last>first){app.setBusy(true,t('sel.copying',{ n:sel.count.toLocaleString() }),{ done:c-first+1, total:last-first+1 });}
   }
   return out.join('\n');
 }

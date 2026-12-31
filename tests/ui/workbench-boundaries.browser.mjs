@@ -88,7 +88,10 @@ async function listing(page) {
       const rows = [...el.querySelectorAll('#rows > .row')].map(row => row.getBoundingClientRect())
         .filter(r => r.height && r.top < bounds.bottom && r.bottom > bounds.top);
       const last = rows.filter(r => r.bottom <= bounds.bottom).at(-1);
-      const x = bounds.left + bounds.width / 2;
+      // REG-LISTING-DENSITY: the middle of the row is an operand now. In row 29 that is the
+      // link loc_1000004C4, which rightly jumps away; the mnemonic only selects its line.
+      const mnemonic = el.querySelector('#rows > .row .c-mn').getBoundingClientRect();
+      const x = mnemonic.left + 8;
       const rowAt = y => document.elementFromPoint(x, y)?.closest('#rows > .row');
       const row = rowAt(last.bottom - 1);
       const peek = Array.from({ length: Math.floor(bounds.bottom - last.bottom) },
@@ -448,7 +451,9 @@ async function explorerSizes(page) {
   for (const scope of ['functions', 'strings']) {
     await page.evaluate(scope => window.__hexUi.router.navigate('/explorer/' + scope + '?q=example'), scope);
     assert.equal(await page.locator('.ui-search-field').inputValue(), 'example');
-    await page.locator('#ui-explorer-panel-data-tab').click();
+    // REG-SOURCE-LIST-ONE-SELECTION (tests/ui/source-list.browser.mjs): with the
+    // sidebar shown the categories stand there, and the tabs are not repeated.
+    await page.locator('.nt-source [data-scope="data"]').click();
     assert.equal(await page.locator('.ui-search-field').inputValue(), '');
   }
   await page.evaluate(() => {
@@ -692,10 +697,11 @@ try {
       window.__hexUi.assistant.close();
       window.__hexUi.router.navigate('/code/' + main);
     }, main);
-    // #10239 REG-IPAD-BUDGET (css/ux.css) uses 44px rows at 507px and
-    // 678px. Waiting for the former 24px size prevented the anchor checks
-    // below from running. Check both the rendered and virtual row height.
-    const narrowHeight = 44;
+    // REG-LISTING-DENSITY (css/ux.css) uses 30px rows at 507px and 678px;
+    // #10239 had made them 44px, which left an iPad 13 instructions on
+    // screen. Waiting for another size would keep the anchor checks below
+    // from running. Check both the rendered and virtual row height.
+    const narrowHeight = 30;
     const changeWidth = async (width, expectedHeight) => {
       await page.setViewportSize({width, height:494});
       await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
@@ -703,7 +709,7 @@ try {
       // and schedules the pool repaint on rAF. Wait for resize debounce and
       // frame paint before reading the painted row's bounding rect (which can
       // still be display:none / height 0 immediately after narrowing->widening
-      // from a scrolled-to-end 44px viewport).
+      // from a scrolled-to-end 30px viewport).
       await settle(page);
       await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
       assert.equal(await page.locator('#viewport .row').first().evaluate(row => row.getBoundingClientRect().height), expectedHeight);
@@ -742,24 +748,34 @@ try {
     assert.equal(actualNearEnd, expectedNearEnd);
     await changeWidth(1366, 22);
 
-    // #10239: 44px touch rows fit fewer lines than 22px desktop rows.
-    // The wide view's last top row still fits on narrowing. In the reverse
-    // direction the last touch row must clamp at the desktop scroll limit.
+    // #10239: 30px touch rows fit fewer lines than 22px desktop rows. In both
+    // directions the row on top stays, up to the scroll limit of the new height.
     const scrollToEnd = () => page.evaluate(() => {
       const v = window.__app.viewer;
       v.goToRow(v.totalRows - 1, 'top');
     });
     await scrollToEnd();
-    const wideEnd = await position();
+    const wideEnd = await page.evaluate(() => { const v = window.__app.viewer; return [Number(v.topRow()), v.vp.scrollTop % v.rowH]; });
+    const wideSelection = (await position())[2];
     await changeWidth(678, narrowHeight);
-    assert.deepEqual(await position(), wideEnd);
+    // REG-LISTING-DENSITY: at 30px a line (44px before) the narrow page is 2px
+    // too short to keep that row on top. As above, only the physical limit of
+    // the new height may move it.
+    const [actualEnd, expectedEnd] = await page.evaluate(([row, inset]) => {
+      const v = window.__app.viewer;
+      return [v.vp.scrollTop, Math.min(row * v.rowH + inset, v.vp.scrollHeight - v.vp.clientHeight)];
+    }, wideEnd);
+    assert.equal(actualEnd, expectedEnd);
+    assert.equal((await position())[2], wideSelection);
     await scrollToEnd();
+    const narrowEnd = await page.evaluate(() => { const v = window.__app.viewer; return [Number(v.topRow()), v.vp.scrollTop % v.rowH]; });
     const selectedAtEnd = (await position())[2];
     await changeWidth(1366, 22);
-    assert.equal(await page.evaluate(() => {
-      const { vp } = window.__app.viewer;
-      return Math.abs(vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 1;
-    }), true);
+    const [actualWide, expectedWide] = await page.evaluate(([row, inset]) => {
+      const v = window.__app.viewer;
+      return [v.vp.scrollTop, Math.min(row * v.rowH + Math.min(inset, v.rowH - 1), v.vp.scrollHeight - v.vp.clientHeight)];
+    }, narrowEnd);
+    assert.ok(Math.abs(actualWide - expectedWide) <= 1, JSON.stringify([actualWide, expectedWide]));
     assert.equal((await position())[2],selectedAtEnd);
   });
   await samplePage(browser, server, 'ja-JP', 820, 1180, async page => {

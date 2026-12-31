@@ -1,6 +1,13 @@
 /*
  * REG-INFERRED-NAMES, in a real browser on the sample file. The names arrive
  * after the screens are drawn, as they do from the automatic analysis.
+ *
+ * REG-INFERRED-HEAD: the function screens had three forms of the name, a
+ * paragraph over the pseudo-C (.ui-inferred-note), a row and a disclosure in
+ * the overview (.ui-inferred-fact, .ui-inferred-grounds), and nothing in the
+ * other views. It is one label in the head on every view, whose ⓘ holds the
+ * grounds. What each check protects is unchanged: named as inferred, with its
+ * reason, never the title, once, and not under the code.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,7 +21,7 @@ const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; chars
 let failures = 0;
 async function check(name, run) {
   try { await run(); console.log(`ok    ${name}`); }
-  catch (error) { failures++; console.log(`FAIL  ${name} — ${String(error.message).split('\n').slice(0, 3).join(' ')}`); }
+  catch (error) { failures++; console.log(`FAIL  ${name} — ${String(error.message).split('\n').slice(0, 14).join(' ')}`); }
 }
 const server = http.createServer((req, res) => {
   const file = path.resolve(ROOT, decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html');
@@ -74,10 +81,10 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     await go(page, `/function/${namedTarget.addr}/overview`);
     await page.locator('.ui-workspace-content').waitFor();
     await page.waitForTimeout(200);
-    assert.equal(await page.locator('.ui-inferred-fact').count(), 0);
+    assert.equal(await page.locator('.ui-inferred-label').count(), 0);
     await go(page, `/function/${namedTarget.addr}/pseudocode`);
     await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
-    assert.equal(await page.locator('.ui-inferred-note').isVisible(), false);
+    assert.equal(await page.locator('.ui-inferred-label').count(), 0);
   });
   // Positive control: unnamed function (sub_<hex>) displays inferred name in all views.
   const target = await infer(page, { unnamed: true });
@@ -120,25 +127,45 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
       return { below:name.top >= symbol.bottom - 2 || name.left >= symbol.right, clear:at.left >= symbol.right - 1, fits:name.bottom <= all.bottom + 1 }; });
     assert.deepEqual(apart, { below:true, clear:true, fits:true });
   });
+  const label = page.locator('.ui-inferred-label');
   await check(`${width}: the overview shows the name as inferred, with the reason`, async () => {
     await go(page, `/function/${target.addr}/overview`);
-    await page.locator('.ui-inferred-fact').getByText(NAME).waitFor();
-    await page.locator('.ui-inferred-grounds summary').click();
-    assert.match(await page.locator('.ui-inferred-grounds').innerText(), /確からしさ 中\n+所属クラス: Coin::Abstruct/);
+    await label.getByText(NAME).first().waitFor();
+    assert.match(await label.locator('.ui-note-button').innerText(), new RegExp(`^推定\\s+${NAME}$`));
+    await label.locator('.ui-note-button').click();
+    assert.match(await label.locator('.ui-inferred-grounds').innerText(), /確からしさ 中\n+所属クラス: Coin::Abstruct/);
+    assert.equal(await label.locator('.ui-inferred-whole').innerText(), NAME);
     assert.doesNotMatch(await page.locator('.ui-screen-title').first().textContent(), /getCoinField/, 'the title stays the symbol');
-    // A second analysis replaces the row instead of adding one.
+    // A second analysis neither adds a label nor closes the note being read.
     await infer(page, { unnamed: true });
-    assert.equal(await page.locator('.ui-inferred-fact').count(), 1);
+    assert.equal(await label.count(), 1);
+    assert.ok(await label.locator('.ui-inferred-grounds').isVisible());
+    await page.keyboard.press('Escape');
   });
-  await check(`${width}: the pseudo-C view names it above the code, not under it`, async () => {
-    await go(page, `/function/${target.addr}/pseudocode`);
-    await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
-    const note = page.locator('.ui-inferred-note');
-    assert.equal((await note.innerText()).trim(), '推定名 ' + NAME);
-    const gap = await page.evaluate(() => document.querySelector('.ui-pseudocode').getBoundingClientRect().top
-      - document.querySelector('.ui-inferred-note').getBoundingClientRect().bottom);
-    assert.ok(gap >= -1, `the code covers ${-gap}px of the line`);
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  for (const tab of ['pseudocode', 'flow', 'calls', 'evidence', 'runtime']) await check(`${width}: ${tab} has the same label in the head, above the content`, async () => {
+    await go(page, `/function/${target.addr}/${tab}`);
+    if (tab === 'pseudocode') await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+    await label.waitFor();
+    assert.equal(await label.count(), 1);
+    const at = await page.evaluate(() => {
+      const box = s => document.querySelector(s).getBoundingClientRect();
+      const name = box('.ui-inferred-label'), content = box('.ui-workspace-content'), tabs = box('.ui-workspace-head .ui-tab-rail');
+      return { above:name.bottom <= content.top + 1, apart:name.top >= tabs.bottom - 1 || name.left >= tabs.right - 1, inside:name.left >= 0 && name.right <= innerWidth,
+        page:document.documentElement.scrollWidth <= innerWidth };
+    });
+    assert.deepEqual(at, { above:true, apart:true, inside:true, page:true });
+  });
+  await check(`${width}: 「この名前を使う」 opens the editor with the name, and saves it only when asked`, async () => {
+    await label.locator('.ui-note-button').click();
+    await label.locator('.ui-inferred-use').click();
+    const field = page.locator('#overlays .sheet:not(.parked) input').first();
+    await field.waitFor();
+    assert.equal(await field.inputValue(), NAME);
+    assert.equal(await page.evaluate(a => window.__app.notes.nameOf(BigInt(a)) || '', target.addr), '', 'nothing is saved yet');
+    await page.locator('#overlays .sheet:not(.parked)').getByRole('button', { name:'決定' }).click();
+    await label.waitFor({ state:'detached' });
+    assert.equal(await page.locator('.ui-screen-title').first().textContent(), NAME);
+    await page.evaluate(a => { const app = window.__app, at = BigInt(a); app.notes.setName(at, ''); app.symbols.rename(at, ''); document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail:{ addr:at } })); }, target.addr);
   });
   if (width > 900) await check(`${width}: the list beside the code finds it on two lines`, async () => {
     await page.locator('.ui-function-filter').fill('getCoinField');

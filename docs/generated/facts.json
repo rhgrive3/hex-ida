@@ -9,11 +9,11 @@
     "maxMemoryPages": 1280
   },
   "testRegistry": {
-    "totalRegistered": 5258,
+    "totalRegistered": 5277,
     "unregisteredBaseline": 0,
     "knownFailing": 0,
     "byOwner": {
-      "COMMON": 3908,
+      "COMMON": 3927,
       "independent-verify": 1,
       "WO-1": 311,
       "WO-2": 214,

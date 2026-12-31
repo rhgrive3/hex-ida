@@ -238,79 +238,11 @@
   .product-ui-ready .ui-virtual-row .ui-icon-action { min-width: 32px; min-height: 32px; padding: 0 6px; }
 }
 
-/* ── numbers and steps: one plate, divided ─────────────────────────────── */
-.product-ui-ready .auto-index .ui-card-body { gap: 1px; overflow: hidden; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-border); }
-.product-ui-ready .auto-index .ui-card-body > .ui-list-row { gap: 4px; border-radius: 0; background: var(--ui-surface); }
-.product-ui-ready .auto-index .ui-list-row-meta { font: 500 1.625rem/1.2 var(--ui-mono, monospace); letter-spacing: -.04em; }
-.product-ui-ready .ui-mission-steps { gap: 1px; overflow: hidden; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-border); grid-template-columns: repeat(6, minmax(0, 1fr)); }
-.product-ui-ready :is(.ui-mission-step, .ui-mission-step.is-done, .ui-mission-step.is-next) { border: 0; border-radius: 0; background: var(--ui-surface); }
-.product-ui-ready .ui-mission-step.is-next { box-shadow: inset 0 -2px 0 var(--ui-accent); font-weight: 700; }
-@media (max-width: 899px) { .product-ui-ready .ui-mission-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 599px) { .product-ui-ready .ui-mission-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-
 /* ── assistant ─────────────────────────────────────────────────────────── */
 .ai-panel .ai-seg { border-radius: 0; font-weight: 600; }
 .ai-panel .ai-seg.active { background: var(--control-fill); color: var(--ui-text); box-shadow: inset 0 -2px 0 var(--ui-accent); }
 .ai-panel .ai-send { border-color: var(--hex-solid); border-radius: var(--ui-radius-sm); background: var(--hex-solid); color: var(--hex-solid-text); }
 .ai-panel .ai-input { border-radius: var(--ui-radius-sm); }
-
-/* Investigation search and presets */
-.product-ui-ready .ui-investigate-hero { border: 0; padding: 0; background: transparent; }
-.product-ui-ready .ui-investigate-hero .ui-goal-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 6px 6px 16px;
-  border: 1px solid color-mix(in srgb, var(--ui-accent) 46%, var(--ui-border));
-  border-radius: var(--ui-radius-lg);
-  background: var(--ui-surface);
-  color: var(--ui-text-muted);
-}
-.product-ui-ready .ui-investigate-hero .ui-goal-form:focus-within { border-color: var(--ui-accent); outline: 2px solid var(--ui-accent); outline-offset: -2px; }
-.product-ui-ready .ui-investigate-hero .ui-command-input { flex: 1; min-width: 0; width: auto; min-height: 44px; padding: 0; border: 0; background: transparent; }
-.product-ui-ready .ui-investigate-hero .ui-command-input:focus-visible { outline: 0; box-shadow: none; }
-.product-ui-ready .ui-investigate-hero .ui-goal-form > .ui-primary-action { flex: none; width: auto; min-height: 44px; padding-inline: 20px; }
-.product-ui-ready .ui-goal-suggestions {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1px;
-  overflow: hidden;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-sm);
-  background: var(--ui-border);
-}
-.product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.product-ui-ready .ui-suggestion {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: var(--ui-touch);
-  padding: 8px 14px;
-  border: 0;
-  border-radius: 0;
-  background: var(--ui-surface);
-  color: var(--ui-text);
-  font-size: var(--ui-font-sm);
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-.product-ui-ready .ui-suggestion::after { content: ""; flex: none; width: 14px; height: 14px; background: var(--ui-text-muted); opacity: 0; -webkit-mask: var(--hex-arrow) center / contain no-repeat; mask: var(--hex-arrow) center / contain no-repeat; transform: translateX(-4px); transition: transform 140ms ease, opacity 140ms ease; }
-.product-ui-ready .ui-suggestion:focus-visible { outline-offset: -3px; }
-@media (hover: hover) {
-  .product-ui-ready .ui-suggestion:hover:not(:disabled) { background: var(--ui-surface-2); }
-  .product-ui-ready .ui-suggestion:is(:hover, :focus-visible):not(:disabled)::after { background: var(--ui-accent); opacity: 1; transform: none; }
-}
-@media (max-width: 899px) {
-  .product-ui-ready .ui-goal-suggestions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-@media (max-width: 599px) {
-  .product-ui-ready .ui-goal-suggestions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions { grid-template-columns: 1fr; }
-
-}
-/* What is not a whole row of cells must not show the lines as a grey slab. */
-.product-ui-ready .ui-goal-suggestions:not(.ui-investigate-hero *) > .ui-suggestion:last-child { grid-column-end: -1; }
 
 /* File picker. On short screens the actions take precedence over the artwork. */
 .empty {
@@ -443,11 +375,6 @@
 }
 
 /* The goal list and entity filters keep their labels aligned at every width. */
-.product-ui-ready .ui-investigate-hero > .ui-card-body { margin-top: 0; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-chip { justify-content: flex-start; min-height: 54px; gap: 12px; }
-.product-ui-ready .ui-purpose-chip > svg { flex: none; color: var(--ui-accent); }
-.product-ui-ready .ui-purpose-chip::after { margin-left: auto; }
-.product-ui-ready .ui-investigate-hero .ui-suggestion:hover { background: var(--ui-accent-soft); }
 .product-ui-ready .ui-explorer-filter-chip[aria-pressed="true"],
 .product-ui-ready .ui-segment-option[aria-checked="true"] {
   color: var(--ui-accent-strong);
@@ -462,58 +389,9 @@
 }
 .product-ui-ready .ui-function-list-head .ui-function-filter { font-size: .8125rem; }
 
-/* File counts stay secondary to findings, before and after analysis. */
-.product-ui-ready .auto-index .ui-card-title { font-family: var(--ui-mono); overflow-wrap: anywhere; }
-.product-ui-ready .auto-index .ui-card-subtitle { margin-top: 4px; font-size: var(--ui-font-sm); }
-.product-ui-ready .auto-index .ui-card-body > .ui-list-row { min-height: 40px; padding: 8px 12px; }
-.product-ui-ready .auto-index .ui-list-row-meta { color: var(--ui-text); font-family: var(--ui-mono); max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.product-ui-ready .auto-index .ui-list-row-title { color: var(--ui-text-muted); }
-.product-ui-ready .ui-finding-row .ui-chevron { display: none; }
 .product-ui-ready .ui-screen[data-screen="diff"] .ui-state-title { font-family: var(--ui-mono); max-width: 100%; overflow-wrap: anywhere; }
 
-/* These examples populate the search field. */
-.product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions {
-  margin-top: 10px;
-  display: flex;
-  flex-wrap: wrap;
-  width: fit-content;
-  max-width: 100%;
-  border: 0;
-  background: transparent;
-  gap: 8px;
-}
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip) {
-  flex: 1 0 auto;
-  padding-inline: 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-md);
-  background: var(--ui-surface);
-  color: var(--ui-accent-strong);
-  justify-content: flex-start;
-}
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip)::after { display: none; }
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip):hover { background: var(--ui-accent-soft); }
-.product-ui-ready .ui-mission-card { padding-inline: 0; border: 0; border-block: 1px solid var(--ui-border); border-radius: 0; background: transparent; }
-.product-ui-ready .ui-mission-card .ui-mission-steps { gap: 4px; border: 0; background: transparent; }
-.product-ui-ready .ui-mission-step button {
-  flex: 0 1 auto; min-width: 0; max-width: calc(100% - 30px); padding-inline: 6px;
-  min-height: 44px; line-height: 1.4; white-space: normal;
-}
-.product-ui-ready .ui-mission-card .ui-mission-step { background: transparent; padding: 4px; box-shadow: none; }
-.product-ui-ready .ui-mission-card .ui-mission-mark { flex: none; width: 22px; height: 22px; border: 1px solid var(--control-line); border-radius: 50%; background: transparent; color: var(--ui-text-muted); }
-.product-ui-ready .ui-mission-card .is-next .ui-mission-mark { color: var(--ui-accent); border: 2px solid currentColor; background: var(--ui-surface); }
-.product-ui-ready .ui-mission-card .is-done .ui-mission-mark { background: var(--ui-confirmed); color: var(--ui-surface); border-color: var(--ui-confirmed); }
-.product-ui-ready .ui-investigate-all { color: var(--ui-accent-strong); }
-.product-ui-ready .ui-screen[data-screen="investigate"] .ui-section-heading { margin-top: 18px; }
-.product-ui-ready .ui-screen[data-screen="investigate"] .ui-mission-card { margin-top: 24px; }
-
 .product-ui-ready .ui-code-toolbar > .ui-quick-wrap { display: none; }
-.product-ui-ready .ui-finding-detail > .evidence-badge { float: right; margin-left: 8px; }
-.product-ui-ready .ui-finding-detail > .ui-card-subtitle { clear: both; font: 14px/1.6 var(--ui-mono); overflow-wrap: anywhere; }
-.product-ui-ready .ui-finding-detail .ui-actions { margin-block: 16px 24px; }
-.product-ui-ready .ui-finding-detail .ui-reason-list { gap: 12px; }
-.product-ui-ready .ui-finding-detail .ui-reason-list > li::before { width: 5px; height: 5px; border-radius: 50%; }
-.product-ui-ready .ui-screen[data-screen="finding"] .ui-screen-head > button { flex: none; }
 
 /* PR #10172. Legacy sheets and the four workbench inspectors share the
    same gutters, controls and selection states as routed screens. */
@@ -791,7 +669,6 @@
 .product-ui-ready .ui-screen .ui-card :is(.ui-list, .ui-card) { background: transparent; border: 0; }
 .product-ui-ready .ui-screen .ui-card-title { font-weight: 650; }
 .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
-.ui-overview-grid:not(:has(> .ui-facts)) > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 .ui-role-disclosure > summary, .ui-reason-more > summary { cursor: pointer; padding-block: 12px; color: var(--ui-accent-strong); }
 /* The counts of a function read as one strip of figures, not as a form. */
 .product-ui-ready .ui-screen .ui-overview-grid > .ui-facts { grid-column: 1 / -1; padding: 12px 4px 4px; background: none; }
@@ -830,7 +707,7 @@
 /* On a phone the mark stood alone on a line above a long note with a button. */
 @media (max-width: 743.98px) {
   .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) { display: grid; grid-template-columns: 7px minmax(0, 1fr); justify-items: start; }
-  .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) > * { grid-column: 2; }
+  .product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note:not(.is-line):has(> :is(button, .ui-status-message)) > :is(button, a, p, div, span, details, ul) { grid-column: 2; }
   .app .ui-screen[data-screen="function"] .ui-related-none .ui-secondary-action { margin: 4px 16px 0; }
 }
 .product-ui-ready .ui-function-list-row.is-unnamed:not([aria-current]),
@@ -896,86 +773,7 @@
   .product-ui-ready .ui-code-route .addrbar .addr-fn { max-width: none; }
 }
 
-/* Findings are read across one line of evidence, then down by goal. */
 .ui-result-count { margin-inline-start: .35em; color: var(--ui-accent-strong); font-variant-numeric: tabular-nums; }
-.product-ui-ready .ui-screen .ui-findings { display: grid; gap: 1px; border: 0; background: var(--ui-border); }
-.product-ui-ready .ui-findings .ui-list-row { padding: 20px; }
-.product-ui-ready .ui-findings .ui-finding-row { padding-inline-end: 14px; border-radius: 0; }
-.product-ui-ready .ui-findings .ui-list-row { border-radius: 0; }
-.product-ui-ready .ui-findings .ui-list-row-title, .product-ui-ready .ui-finding-detail > .ui-card-title {
-  font-size: clamp(18px,1.5vw,22px); font-weight: 650; letter-spacing: -.025em;
-}
-.product-ui-ready .ui-findings .ui-list-row-subtitle, .ui-finding-clue { display: block; font-size: var(--ui-font-sm); color: var(--ui-text-muted); overflow-wrap: anywhere; }
-.product-ui-ready .ui-findings .evidence-badge, .product-ui-ready .ui-finding-detail > .evidence-badge {
-  border: 0; padding: 0; gap: 6px; background: none;
-}
-.ui-findings .evidence-badge::before, .ui-finding-detail > .evidence-badge::before {
-  content: ''; display: inline-block; width: 7px; height: 7px; background: currentColor; border-radius: 50%;
-}
-.ui-finding-excerpt { display: grid; gap: 4px; margin-top: 8px; padding: 12px 14px; background: var(--syntax-pane); border-radius: 5px; color: var(--syntax-fg); min-width: 0; }
-.ui-finding-insn { display: grid; grid-template-columns: 13ch 6ch minmax(0, 1fr); gap: 1ch; font: 13px/1.4 var(--ui-mono); overflow-wrap: anywhere; }
-.ui-finding-insn .asm-addr { color: var(--syntax-muted); }
-.ui-finding-insn .asm-mn { color: var(--syntax-op); }
-.ui-finding-insn .asm-reg { color: var(--syntax-reg); }
-.ui-finding-insn .asm-num { color: var(--syntax-num); }
-.ui-finding-insn:last-child .asm-addr { color: var(--ui-accent-strong); font-weight: 650; }
-.product-ui-ready .ui-findings .ui-finding-code { padding: 0 12px; margin: 0; background: transparent; color: var(--ui-accent-strong); border: 0; }
-@media (min-width: 980px) {
-  .product-ui-ready .ui-findings .ui-list-row-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); column-gap: 24px; align-items: center; }
-  .product-ui-ready .ui-findings .ui-list-row-title { align-self: end; }
-  .product-ui-ready .ui-findings .ui-list-row-subtitle { grid-area: 2 / 1; align-self: start; }
-  .ui-findings :is(.ui-finding-excerpt,.ui-finding-clue) { grid-area: 1 / 2 / 3 / 3; margin: 0; }
-  /* Every row ends its evidence at the same place, whatever its verdict says. */
-  .product-ui-ready .ui-findings .ui-list-row-tail { flex: 0 0 108px; justify-content: flex-start; }
-  .ui-findings .ui-finding-clue { align-self: center; padding: 14px; background: var(--syntax-pane); border-radius: 5px; color: var(--syntax-fg); font-family: var(--ui-mono); }
-}
-@media (max-width: 700px) {
-  .product-ui-ready .ui-findings .ui-list-row { position: relative; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px; padding: 14px; }
-  .product-ui-ready .ui-findings .ui-list-row-main { display: contents; }
-  .product-ui-ready .ui-findings .ui-list-row-tail { grid-area: 1 / 2; }
-  .product-ui-ready .ui-findings :is(.ui-finding-excerpt,.ui-finding-clue,.ui-list-row-subtitle) { grid-column: 1 / -1; }
-  .product-ui-ready .ui-findings .ui-finding-row { padding-inline-end: 2px; }
-  .product-ui-ready .ui-findings .ui-finding-code { width: 44px; height: 44px; padding: 0; }
-  .ui-finding-excerpt { padding: 8px; }
-  .ui-finding-insn { grid-template-columns: 5ch minmax(0,1fr); font-size: 12px; }
-  .ui-finding-insn .asm-addr { display: none; }
-}
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-card { background: none; padding: 16px 0; border: 0; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-card-title { display: inline; font-size: 16px; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-card-subtitle { display: inline; margin-left: 1em; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-card-body { display: flex; flex-wrap: wrap; gap: 16px clamp(28px, 5vw, 64px); margin-top: 14px; overflow: visible; background: transparent; border: 0; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-list-row { min-height: 0; flex-direction: column-reverse; align-items: flex-start; width: auto; padding: 0; gap: 2px; background: none; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-list-row-meta { font: 600 clamp(20px, 2vw, 28px)/1.25 var(--ui-mono); letter-spacing: -.03em; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-index .ui-list-row-title { font-size: 12px; font-weight: 500; }
-/* The empty page starts at the same left edge as every other page. */
-.product-ui-ready .ui-screen[data-screen="results"] .ui-empty-state { justify-items: start; align-items: flex-start; text-align: start; padding: 8px 0 16px; border: 0; background: none; }
-.product-ui-ready .ui-screen[data-screen="results"] .ui-empty-state .ui-actions { justify-content: flex-start; margin-top: 12px; }
-.product-ui-ready .ui-screen[data-screen="results"] .auto-secondary { border: 0; background: none; }
-.ui-result-jump { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 0 10px; }
-@media (max-width: 743.98px) { .app .ui-screen[data-screen="results"] .ui-result-jump { padding-inline: 16px; } }
-.ui-stack:has(> .nt-split) > :is(.ui-result-jump, .ui-partial-note) { padding: 8px 16px; }
-.product-ui-ready .ui-finding-detail .ui-reason-list { padding-left: 1.3em; display: grid; gap: 10px; }
-.product-ui-ready .ui-finding-detail .ui-reason-list li { font-size: 15px; line-height: 1.7; }
-@media (prefers-reduced-motion: no-preference) {
-  .ui-findings > * { animation: finding-in .2s ease-out var(--delay,0ms) both; }
-  @keyframes finding-in { from { opacity: 0; transform: translateY(5px); } }
-}
-
-.product-ui-ready .ui-investigate-hero .ui-goal-form { min-height: 68px; padding: 8px 10px 8px 18px; }
-.product-ui-ready .ui-investigate-hero .ui-command-input { font-size: clamp(16px,1.5vw,22px); }
-.product-ui-ready .ui-investigate-hero .ui-investigate-all { margin-block: 16px 22px; min-height: 46px; color: var(--hex-solid-text); padding-inline: 20px; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-presets { background: none; gap: 0 20px; border: 0; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-chip { background: none; border-bottom: 1px solid var(--ui-border); padding-inline: 5px; }
-.product-ui-ready .ui-investigate-hero .ui-purpose-chip:nth-child(-n+4) { color: var(--ui-accent-strong); font-size: 1.05rem; font-weight: 650; }
-.product-ui-ready .ui-mission-card .ui-mission-steps { background: transparent; gap: 0; }
-.product-ui-ready .ui-mission-card .ui-mission-step { background: none; }
-.product-ui-ready .ui-mission-step.is-next button { background: none; border: 0; color: var(--ui-accent-strong); text-decoration: underline; text-underline-offset: 4px; }
-@media (max-width: 599px) {
-  .product-ui-ready .ui-investigate-hero .ui-goal-form { min-height: 52px; padding: 4px 6px 4px 12px; }
-  .product-ui-ready .ui-investigate-hero .ui-investigate-all { margin: 12px 0; }
-  .product-ui-ready .ui-investigate-hero .ui-purpose-presets { column-gap: 10px; }
-  .product-ui-ready .ui-investigate-hero .ui-purpose-chip { gap: 6px; min-height: 46px; }
-}
 
 /* Dialog geometry follows the task. Keep the code visible beside inspectors. */
 .product-ui-ready .sheet .sheet-title { text-align: left; }
@@ -994,8 +792,6 @@
   .product-ui-ready .sheet.sheet-form { width: min(480px,92vw); }
   .product-ui-ready .sheet.sheet-debugger { width: min(1120px,95vw); }
   .product-ui-ready .debug-state { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
-  .ui-overview-grid:has(.ui-role-disclosure) > :first-child { grid-column: 1 / -1; }
-  .ui-overview-grid:has(.ui-role-disclosure) > :last-child { grid-column: auto; }
 }
 @media (min-width: 760px) {
   .product-ui-ready .ui-explorer-content:has(.ui-function-pages) > .ui-hint[role="status"] { float: left; line-height: 38px; margin: 0; }

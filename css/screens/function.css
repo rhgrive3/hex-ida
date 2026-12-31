@@ -1,0 +1,326 @@
+/* the function workspace: pseudo-C beside assembly, flow, calls */
+
+/* ── the views of a function ─────────────────────────────────────────────
+   One quiet row on every screen: words, and a plate behind the open one. */
+.app .ui-workspace-head > .ui-tab-rail { background: transparent; border-radius: 0; }
+.app .ui-workspace-head .ui-tab { border: 0 solid transparent; border-radius: 7px; background: transparent; background-clip: padding-box; box-shadow: none; color: var(--nt-label-2); font-weight: 400; }
+.app .ui-workspace-head .ui-tab.active { background-color: var(--nt-fill-2); color: var(--nt-label); font-weight: 500; box-shadow: none; }
+@media (hover: hover) { .app .ui-workspace-head .ui-tab:not(.active):hover { color: var(--nt-label); } }
+@media (any-pointer: coarse), (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-workspace-head .ui-tab { height: 44px; border-block-width: 7px; border-radius: 7px / 14px; }
+  .app .ui-workspace-head > .ui-tab-rail { height: 48px; }
+}
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-screen[data-screen="function"] > .ui-workspace-head.ui-workspace-head { padding: 0 4px; gap: 0; border-bottom: 1px solid var(--nt-hair); }
+  .app .ui-workspace-head .ui-tab { padding-inline: 10px; }
+  /* The words of the guide took the room of three views. */
+  .app .ui-workspace-head .ui-sample-guide { width: 44px; padding: 0; justify-content: center; background: transparent; }
+  .app .ui-workspace-head .ui-sample-guide > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .app .ui-workspace-head .ui-sample-guide > .ui-icon { display: block; width: 20px; height: 20px; }
+}
+
+/* ── the inferred name ────────────────────────────────────────────────────
+   js/ui/inferred-label.js. A remark in the head, after the views: on a line
+   of its own where the views need the whole row. */
+.app .ui-inferred-label { order: 3; flex: 1 0 calc(100% + 24px); display: flex; min-width: 0; height: 36px; margin-inline: -12px; border-top: 1px solid var(--nt-hair); }
+.app .ui-inferred-label > .ui-note-button {
+  display: flex; align-items: center; gap: 6px; align-self: center; flex: 0 1 auto; width: auto; min-width: 0; height: auto; min-height: 36px;
+  padding: 0 12px 0 20px; border-radius: 0; color: var(--nt-label-2); font: 400 13px/1.3 var(--ui-sans);
+}
+.app .ui-inferred-label > .ui-note-button:is(:hover, [aria-expanded="true"]) { color: var(--nt-label); }
+.ui-inferred-state { flex: none; font-size: 11px; color: var(--nt-label-2); }
+.ui-inferred-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12px/1.3 var(--ui-mono); }
+.ui-inferred-label .ui-icon { flex: none; width: 16px; height: 16px; color: var(--nt-label-3); }
+.app .ui-screen > .ui-workspace-head.ui-workspace-head.has-inferred { flex-wrap: wrap; height: auto; }
+.app .ui-workspace-head.has-inferred > .ui-tab-rail.ui-tab-rail { flex: 1 1 0; }
+.ui-note-popover > .ui-inferred-whole { font: 500 13px/1.5 var(--ui-mono); }
+.ui-inferred-grounds { display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.5; color: var(--nt-label-2); }
+.app .ui-note-popover > .ui-inferred-use { width: 100%; margin-top: 12px; justify-content: center; }
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-screen > .ui-workspace-head.has-inferred > .ui-inferred-label { margin-inline: -4px; flex-basis: calc(100% + 8px); }
+  .app .ui-inferred-label > .ui-note-button { padding-left: 16px; }
+}
+@container hex-shell (min-width: 1000px) {
+  .app .ui-inferred-label { order: 1; flex: 0 1 auto; max-width: calc(100% - 590px); height: 100%; margin: 0; border: 0; }
+  .app .ui-screen > .ui-workspace-head.ui-workspace-head.has-inferred { flex-wrap: nowrap; }
+  .app .ui-inferred-label > .ui-note-button { padding: 0 8px; }
+}
+
+/* ── pseudo-C beside assembly ─────────────────────────────────────────────
+   js/ui/code-split.js puts the parts into .ui-code-split. The window gives
+   its height down through real boxes; each pane scrolls by itself, and the
+   line that answers a press keeps its place below both.
+   REG-CODE-FOOT (tests/ui/function-press-sync.browser.mjs): the panes were
+   `100dvh - 100px` high, whatever stood above and below them, so the last
+   line of the page went under the function map. */
+.ui-code-split {
+  --code-bar: 36px;
+  --code-foot: 34px;
+  --code-pad: 10px;
+  --asm-w: clamp(240px, var(--asm-width, 34cqw), 100cqw - 380px);
+}
+@media (any-pointer: coarse) { .ui-code-split { --code-bar: 44px; --code-foot: 44px; } }
+
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  /* Row 7 of the window is the function map: the panes end above it. */
+  .app > .ui-route-host:has(.ui-code-split, .ui-workspace-content > .ui-graph-shell) { grid-row: 4 / 7; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .app .ui-route-host > .ui-screen[data-screen="function"]:has(.ui-code-split, .ui-workspace-content > .ui-graph-shell) { flex: 1 1 0; display: flex; flex-direction: column; width: 100%; min-height: 0; }
+  .app .ui-screen > .ui-screen-body:has(> .ui-code-split) { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; padding: 0; gap: 0; container: hex-code / inline-size; }
+  .app .ui-workspace-content.ui-code-split {
+    flex: 1 1 0; display: grid; min-height: 0; margin: 0; padding: 0; gap: 0; align-items: stretch;
+    grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) 0px 0px;
+    overflow: hidden; background: var(--syntax-pane);
+  }
+  .ui-code-split > :is(.ui-decompiler-provenance, .ui-code-frame) { grid-area: 2 / 1; display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 0; }
+  .ui-code-split > .goal-candidate-summary { grid-area: 1 / 1 / 2 / -1; min-width: 0; }
+  .ui-code-split > :is(.ui-code-status, .ui-code-frame-status) { grid-area: 3 / 1 / 4 / -1; }
+  .ui-code-split > .ui-decompiler-provenance > * { flex: none; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-pseudocode.ui-pseudocode { flex: 1 1 0; min-height: 0; max-height: none; margin: 0; padding: var(--code-pad) 12px 24px; overflow: auto; overscroll-behavior: contain; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-code-toolbar { position: static; z-index: auto; height: var(--code-bar); min-height: 0; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-code-toolbar :is(.ui-secondary-action, .ui-prelude-fold-bar, summary) { font-size: 13px; }
+}
+.ui-code-split > :is(.ui-asm-pane, .ui-asm-strip, .ui-pane-divider, .ui-code-frame-asm) { display: none; }
+
+@container hex-code (min-width: 780px) {
+  /* The column itself moves: both texts keep their place beside the line. With a
+     transform the pseudocode would lie under the assembly until the end. */
+  .app .ui-workspace-content.ui-code-split { transition: grid-template-columns 220ms cubic-bezier(.2, .8, .2, 1); }
+  .app .ui-workspace-content.ui-code-split[data-asm="open"] { grid-template-columns: minmax(0, 1fr) 1px var(--asm-w); }
+  .app .ui-workspace-content.ui-code-split.is-resizing { transition: none; cursor: col-resize; user-select: none; -webkit-user-select: none; }
+
+  .app .ui-code-split > :is(.ui-asm-pane, .ui-code-frame-asm) {
+    grid-area: 2 / 3; position: static; display: flex; flex-direction: column;
+    width: var(--asm-w); height: auto; min-height: 0; border: 0; background: var(--syntax-pane); color: var(--syntax-fg); overflow: hidden;
+    transition: opacity 160ms ease;
+  }
+  .ui-code-split[data-asm="closed"] > .ui-asm-pane { opacity: 0; }
+
+  /* The line is one pixel, the place to take hold of it is not. */
+  .ui-code-split > .ui-pane-divider { grid-area: 2 / 2; position: relative; z-index: var(--ui-z-pane-control); display: block; background: var(--nt-line); cursor: col-resize; touch-action: none; outline: 0; }
+  .ui-pane-divider::before { content: ""; position: absolute; inset: 0 -7px; }
+  .ui-pane-divider::after { content: ""; position: absolute; top: 50%; left: -2px; width: 5px; height: 36px; margin-top: -18px; border-radius: 3px; background: var(--nt-rest); opacity: 0; transition: opacity 160ms ease; }
+  .ui-pane-divider:is(:hover, :focus-visible)::after, .is-resizing > .ui-pane-divider::after { opacity: 1; }
+  .ui-pane-divider:focus-visible::after, .is-resizing > .ui-pane-divider::after { background: var(--nt-tint); }
+
+  /* Closed, the button that brings the pane back stands where its close button stood. */
+  .app .ui-code-split > .ui-asm-strip {
+    grid-area: 2 / 1; place-self: start end; z-index: var(--ui-z-raised); display: grid; place-items: center;
+    width: 44px; min-width: 0; height: calc(var(--code-bar) - 1px); min-height: 0; margin: 0; padding: 0;
+    border: 0; border-radius: 0; background: var(--syntax-pane); color: var(--nt-label-2); writing-mode: horizontal-tb;
+  }
+  .app .ui-code-split > .ui-asm-strip:hover { background: var(--syntax-pane); color: var(--nt-tint); }
+  .ui-code-split:has(> .ui-asm-strip) > .ui-decompiler-provenance > .ui-code-toolbar { padding-right: 44px; }
+}
+@media (any-pointer: coarse) { .ui-pane-divider::before { inset: 0 -11px; } .ui-pane-divider::after { opacity: 1; } }
+
+/* the assembly: one line for one line of the code beside it */
+.app .ui-asm-pane > .ui-asm-head { flex: none; gap: 0; height: var(--code-bar); min-height: 0; padding: 0 0 0 12px; border: 0; border-bottom: 1px solid var(--nt-hair); background: transparent; font-size: 13px; }
+.ui-asm-head > strong { flex: 1 1 auto; font-weight: 500; color: var(--nt-label-2); }
+.app .ui-asm-head > .ui-icon-action { flex: none; display: grid; place-items: center; width: 36px; min-width: 0; height: calc(var(--code-bar) - 1px); min-height: 0; padding: 0; border: 0; background: transparent; color: var(--nt-label-2); }
+.app .ui-asm-head > .ui-icon-action:last-child { width: 44px; }
+.app .ui-asm-head > .ui-icon-action:hover, .app .ui-asm-head > .ui-icon-action[aria-pressed="true"] { background: transparent; color: var(--nt-tint); }
+.ui-asm-head .ui-icon { width: 18px; height: 18px; }
+.app .ui-asm-body > .ui-virtual-list { padding-bottom: 24px; overscroll-behavior: contain; }
+.app .ui-asm-pane .ui-asm-row {
+  display: grid; grid-template-columns: var(--asm-addr, 9ch) minmax(4.5ch, max-content) minmax(0, 1fr); column-gap: 1.5ch; align-items: center;
+  padding: 0 12px 0 10px; border-left: 2px solid transparent; font-size: max(12px, var(--code-size)); box-shadow: none;
+}
+.app .ui-asm-row .asm-mn { min-width: 5ch; color: var(--syntax-op); }
+.app .ui-asm-row .asm-addr { color: var(--syntax-muted); }
+.app .ui-asm-row .asm-ops { overflow: hidden; text-overflow: ellipsis; }
+.app .ui-asm-row .asm-cmt { color: var(--syntax-muted); }
+.app .ui-asm-row .asm-target { display: inline; min-width: 0 !important; min-height: 0 !important; vertical-align: baseline; }
+.app .ui-asm-pane .ui-asm-row:hover { background: var(--nt-fill); }
+
+/* The same mark on both sides, for the line pressed and the line that answers.
+ * REG-GOAL-LINE-SELECTED: after a tap the finger still counts as :hover, so that
+ * state is named too. The text keeps its colours, on a phone as well: the mark
+ * must stay a tint and never become the solid blue meant for white text. */
+.app :is(.ui-pseudocode-line, .ui-asm-row).selected.selected,
+.app .ui-pseudocode-line.selected[role="button"]:hover { background: color-mix(in srgb, var(--nt-tint) 16%, transparent); border-left-color: var(--nt-tint); }
+.app .ui-asm-row.selected:not(.patched) { box-shadow: none; }
+@media (hover: hover) { .app .ui-pseudocode-line:not(.selected):hover { background: var(--nt-fill); } }
+.ui-pseudocode-line { cursor: default; }
+
+/* The folded declarations read as a line of the code, not as a box in it. */
+.app .ui-pseudocode .ui-decl-fold {
+  display: block; width: 100%; min-height: 28px; padding: 0 0 0 calc(3.4em + 2px); border: 0; border-radius: 0; background: transparent;
+  color: var(--nt-label-2); font: 400 13px/1.4 var(--ui-sans); text-align: left;
+}
+.app .ui-pseudocode .ui-decl-fold:hover { background: var(--nt-fill); }
+
+/* ── the line that answers a press ──────────────────────────────────────── */
+.ui-code-status, .ui-code-frame-status { box-sizing: border-box; height: var(--code-foot); border-top: 1px solid var(--nt-hair); background: var(--syntax-pane); }
+.ui-code-status { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 8px 0 20px; }
+.app .ui-code-status > [role="status"] { flex: 1 1 0; min-width: 0; margin: 0; padding: 0; overflow: hidden; color: var(--nt-label-2); font-size: 13px; line-height: 1.3; white-space: nowrap; text-overflow: ellipsis; }
+.app .ui-code-status > .ui-toolbar-addr:not([hidden]) { flex: none; display: inline-flex; }
+.app .ui-code-status .ui-toolbar-addr-chip {
+  gap: 5px; min-height: 28px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; box-shadow: none; animation: none;
+  color: var(--nt-tint); font: 400 13px var(--ui-mono); letter-spacing: 0;
+}
+.app .ui-code-status .ui-toolbar-addr-chip > :not(.ui-toolbar-addr-dot) { display: inline; }
+.app .ui-code-status .ui-toolbar-addr-dot { display: none; }
+.app .ui-code-status .ui-toolbar-addr-arrow { font: 400 15px/1 var(--ui-sans); opacity: 1; }
+.app .ui-code-status .ui-toolbar-addr-more { padding: 0; background: transparent; color: var(--nt-label-2); font: 400 12px var(--ui-sans); }
+.app .ui-code-status .ui-tok-nav:not([hidden]) { flex: none; display: inline-flex; gap: 0; padding: 0; border: 0; background: transparent; }
+.app .ui-code-status .ui-tok-nav > .ui-hint { margin: 0; padding: 0 4px; font-size: 12px; }
+.app .ui-code-status .ui-tok-nav button { min-width: 28px; padding: 0 6px; border: 0; background: transparent; color: var(--nt-label); font-size: 13px; box-shadow: none; }
+.ui-note-popover > .ui-provenance-details:not(:empty) { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 8px; padding: 0; border: 0; background: transparent; }
+.app .ui-note-popover .ui-provenance-details > button { padding: 0; border: 0; background: transparent; color: var(--nt-tint); font: 400 13px var(--ui-mono); }
+.ui-note-popover > .ui-provenance-history:not(:empty) { max-height: 40dvh; margin-top: 8px; overflow: auto; }
+
+/* ── what a function is ───────────────────────────────────────────────────
+   One page read from the top: what it does, its measures, where it comes
+   from, then what it uses and who calls it. Hairlines, no boxes. */
+.app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-overview { box-sizing: border-box; width: 100%; max-width: 1040px; margin: 0; padding: 20px 20px 32px; color: var(--nt-label); }
+.ui-overview :is(h2, h3, p, dl, dd) { margin: 0; }
+.ui-overview-about { max-width: 68ch; }
+.ui-overview-headline-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ui-overview .ui-note-button { margin: -8px; }
+.ui-overview-headline { min-width: 0; font: 600 17px/1.4 var(--ui-sans); overflow-wrap: anywhere; }
+.ui-overview-about > p { margin-top: 4px; font-size: 15px; line-height: 1.6; color: var(--nt-label-2); overflow-wrap: anywhere; }
+.ui-overview-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 12px 16px; margin-block: 16px !important; padding-block: 12px; border-block: 1px solid var(--nt-hair); }
+.ui-overview-facts dt { font-size: 11px; line-height: 1.4; color: var(--nt-label-2); }
+.ui-overview-facts dd { font: 400 15px/1.5 var(--ui-sans); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ui-overview-facts dd.mono { font: 400 13px/22px var(--ui-mono); }
+.ui-overview dd[data-certainty="unknown"] { color: var(--nt-label-2); }
+.ui-overview-line { display: grid; grid-template-columns: 112px minmax(0, 1fr); column-gap: 16px; align-items: start; padding-block: 4px; }
+.ui-overview-line > h3 { font: 400 13px/28px var(--ui-sans); color: var(--nt-label-2); }
+.ui-overview-value { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-width: 0; min-height: 28px; font-size: 13px; line-height: 1.5; }
+.ui-overview-value > code { overflow-wrap: anywhere; font: 400 12px/1.6 var(--ui-mono); }
+.app .ui-overview .ui-role-summary { width: auto; min-height: 0; margin: 0; padding: 0; gap: 8px; border: 0; background: transparent; }
+.app .ui-overview .ui-role-summary .ui-list-row-title { font: 400 13px/1.5 var(--ui-sans); }
+.app .ui-overview .evidence-badge { min-height: 0; padding: 0; border: 0; font-size: 13px; color: var(--nt-label); white-space: normal; text-align: left; }
+.app .ui-overview .ui-role-summary .evidence-badge { font-size: 11px; color: var(--nt-label-2); }
+.app .ui-overview .ui-role-reasons { flex: 1 0 100%; display: block; margin: 0; padding: 0; font-size: 12px; line-height: 1.6; color: var(--nt-label-2); }
+.ui-role-reasons > span { margin-left: 8px; white-space: nowrap; }
+.app .ui-note-popover > .ui-role-reasons { padding: 0; font-size: 13px; }
+.ui-note-popover > .ui-role-reasons + p { margin-top: 8px; }
+.ui-overview :is(.ui-overview-wait, .ui-overview-more) { font-size: 13px; line-height: 1.5; color: var(--nt-label-2); }
+.ui-overview-system { flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 0 8px; }
+
+.ui-overview-relations { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 20px 32px; align-items: start; margin-top: 20px; }
+.ui-overview-relations > .ui-related-strings { grid-column: 1 / -1; }
+.ui-overview .ui-related { min-width: 0; }
+.ui-related-head { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.ui-related-head > h3 { font: 600 13px/1.4 var(--ui-sans); }
+.app .ui-related-head > .ui-overview-all, .app .ui-overview-value > .ui-overview-all { min-height: 0; margin-left: auto; padding: 0 8px; border: 0; background: transparent; color: var(--nt-tint); font: 400 13px var(--ui-sans); }
+.app .ui-screen[data-screen="function"] .ui-related .ui-list-row {
+  position: relative; display: flex; align-items: center; width: calc(100% + 16px); min-height: max(28px, var(--index-row-h)); margin: 0 -8px; padding: 4px 8px;
+  border: 0; border-radius: 6px; background: transparent; text-align: left;
+}
+.app .ui-related .ui-list-row + .ui-list-row::before { content: ""; position: absolute; top: 0; left: 8px; right: 8px; height: 1px; background: var(--nt-hair); }
+@media (hover: hover) { .app .ui-screen[data-screen="function"] .ui-related .ui-list-row:hover { background: var(--nt-fill); } }
+.app .ui-related .ui-list-row .ui-list-row-main { flex: 1 1 auto; display: flex; flex-flow: row nowrap; align-items: baseline; gap: 12px; min-width: 0; }
+.app .ui-related .ui-list-row .ui-list-row-title { flex: 0 1 auto; min-width: 0; overflow: hidden; font: 400 13px/1.5 var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
+.app .ui-related .ui-list-row .ui-list-row-subtitle { flex: 1 1 0; min-width: 0; overflow: hidden; font: 400 12px/1.5 var(--ui-mono); color: var(--nt-label-2); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.app .ui-related .ui-list-row:not(.is-unnamed) .ui-list-row-subtitle { flex: 0 0 auto; margin-left: auto; }
+.app .ui-related .ui-list-row .ui-chevron { color: var(--nt-label-3); }
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-overview { padding: 16px 16px 24px; }
+  .ui-overview-line { grid-template-columns: 80px minmax(0, 1fr); column-gap: 12px; }
+}
+
+/* ── flow and calls ───────────────────────────────────────────────────────
+   The drawing has the window; what is said about it stands in one line
+   under it, and the lists of a call graph stand beside it. */
+.app .ui-graph-shell { gap: 0; margin: 0; padding: 0; }
+.app .ui-graph-shell .graphwrap { margin: 0; border: 0; border-radius: 0; background: var(--nt-pane); }
+.app .ui-graph-shell > .graph-legend { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; min-height: 36px; margin: 0; padding: 4px 20px; border: 0; border-top: 1px solid var(--nt-hair); background: transparent; color: var(--nt-label-2); font-size: 12px; }
+/* Dragging and pinching a drawing needs no words; − and + stand on it. */
+.ui-graph-shell > .graph-legend > span:not([class]) { display: none; }
+.app .ui-graph-shell > .ui-graph-text { flex: none; margin: 0; padding: 0; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: transparent; }
+.app .ui-graph-shell > .ui-graph-text > summary { min-height: 44px; padding: 0 20px; font: 400 13px/44px var(--ui-sans); color: var(--nt-label); }
+.app .ui-graph-text > .ui-list { margin: 0; padding: 0 12px 12px; border: 0; background: transparent; box-shadow: none; }
+.app .ui-graph-text .ui-list-row { min-height: 44px; padding: 4px 8px; }
+
+.app .ui-calls > .ui-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0; padding: 0 12px; min-height: 48px; }
+.app .ui-calls .ui-segmented { display: flex; gap: 0; height: auto; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.app .ui-calls .ui-segmented > .ui-seg.ui-seg {
+  min-height: 30px; padding: 0 12px; border: 0 solid transparent; border-radius: 7px; background: transparent; background-clip: padding-box; box-shadow: none; color: var(--nt-label-2); font: 400 13px var(--ui-sans);
+}
+.app .ui-calls .ui-segmented > .ui-seg.is-active { background-color: var(--nt-fill-2); color: var(--nt-label); font-weight: 500; }
+.app .ui-calls > .ui-actions > .ui-secondary-action { padding: 0 8px; border-color: transparent; background: transparent; box-shadow: none; color: var(--nt-tint); font: 400 13px var(--ui-sans); }
+@media (any-pointer: coarse) { .app .ui-calls .ui-segmented > .ui-seg.ui-seg { height: 44px; border-block-width: 7px; border-radius: 7px / 14px; } }
+.app .ui-calls .ui-call-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px 32px; margin: 0; padding: 12px 20px 8px; }
+.app .ui-screen[data-screen="function"] .ui-calls .ui-call-summary > .ui-card { padding: 0; }
+.app .ui-screen[data-screen="function"] .ui-calls .ui-card-title { padding: 8px 0 4px; font: 600 13px/1.4 var(--ui-sans); }
+.app .ui-screen[data-screen="function"] .ui-calls .ui-card > .ui-card-body.ui-card-body, :root .app .ui-screen[data-screen="function"] .ui-calls .ui-call-summary .ui-list.ui-list { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; overflow: visible; }
+.app .ui-screen[data-screen="function"] .ui-calls .ui-card-body > p { padding-inline: 0 !important; }
+.app .ui-calls .ui-call-summary .ui-list-row { position: relative; display: flex; align-items: center; gap: 8px; width: calc(100% + 16px); min-height: max(28px, var(--index-row-h)); margin: 0 -8px; padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; text-align: left; }
+.app .ui-calls .ui-call-summary .ui-list-row + .ui-list-row::before { content: ""; position: absolute; top: 0; left: 8px; right: 8px; height: 1px; background: var(--nt-hair); }
+@media (hover: hover) { .app .ui-calls .ui-call-summary .ui-list-row:hover { background: var(--nt-fill); } }
+.app .ui-calls .ui-call-summary .ui-list-row-main { flex: 1 1 auto; display: flex; flex-flow: row nowrap; align-items: baseline; gap: 8px; min-width: 0; }
+.app .ui-calls .ui-call-summary .ui-list-row-title { flex: 1 1 auto; min-width: 0; overflow: hidden; font: 400 13px/1.5 var(--ui-mono); text-overflow: ellipsis; white-space: nowrap; }
+.app .ui-calls .ui-call-summary .ui-list-row-subtitle { flex: none; font: 400 12px/1.5 var(--ui-mono); color: var(--nt-label-2); }
+.app .ui-calls .ui-call-paths { margin: 0; padding: 0 20px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.app .ui-calls .ui-call-paths > summary { min-height: 44px; padding: 0; font: 400 13px/44px var(--ui-sans); color: var(--nt-label); }
+.app .ui-calls > .ui-hint { margin: 0; padding: 8px 20px; border-bottom: 1px solid var(--nt-hair); font-size: 12px; color: var(--nt-label-2); }
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app .ui-screen > .ui-screen-body:has(> .ui-workspace-content > .ui-graph-shell) { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; padding: 0; gap: 0; }
+  .app .ui-workspace-content:has(> .ui-graph-shell) { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; margin: 0; padding: 0; gap: 0; }
+  .app .ui-workspace-content > .ui-graph-shell { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; }
+  .app .ui-graph-shell > .ui-graph-host { flex: 1 1 0; display: flex; min-height: 0; }
+  .app .ui-graph-shell:not(.ui-calls) .graphwrap { flex: 1 1 0; width: 100%; height: auto; min-height: 0; max-height: none; }
+  .app .ui-graph-text[open] { max-height: 45%; overflow: auto; }
+  .app .ui-workspace-content > .ui-graph-shell.ui-calls { overflow: auto; }
+  .app .ui-graph-shell.ui-calls > .graphwrap { flex: 1 0 400px; height: auto; min-height: 0; max-height: none; }
+  .app .ui-calls > .ui-actions { border-top: 1px solid var(--nt-hair); }
+}
+@container hex-shell (min-width: 1000px) {
+  .app .ui-workspace-content > .ui-graph-shell.ui-calls { display: grid; grid-template: auto auto minmax(0, 1fr) auto / minmax(240px, 300px) minmax(0, 1fr); gap: 0; overflow: hidden; }
+  .app .ui-calls > .ui-hint { grid-area: 1 / 1 / 2 / -1; }
+  .ui-calls > .ui-call-side { grid-area: 2 / 1 / 5 / 2; min-height: 0; overflow: auto; border-right: 1px solid var(--nt-hair); }
+  .app .ui-calls .ui-call-summary { grid-template-columns: minmax(0, 1fr); }
+  .app .ui-calls > .ui-actions { grid-area: 2 / 2; border-top: 0; border-bottom: 1px solid var(--nt-hair); }
+  .app .ui-graph-shell.ui-calls > .graphwrap { grid-area: 3 / 2; }
+  .app .ui-calls > .graph-legend { grid-area: 4 / 2; }
+}
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-calls .ui-call-summary { padding: 8px 16px; }
+  .app .ui-calls .ui-call-paths { padding-inline: 16px; }
+  .app .ui-graph-shell > .graph-legend { padding-inline: 16px; }
+  .app .ui-graph-shell > .ui-graph-text > summary { padding-inline: 16px; }
+}
+
+/* ── running it ─────────────────────────────────────────────────────────── */
+.app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-runtime-grid.ui-runtime-grid { padding-inline: 20px; }
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-runtime-grid.ui-runtime-grid { padding: 8px 16px 24px; }
+  .app .ui-screen[data-screen="function"] .ui-runtime-grid > .ui-card > :is(.ui-card-title, .ui-card-subtitle, .ui-card-body) { padding-inline: 0; }
+  .app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-title { color: var(--nt-label); }
+}
+.app .ui-runtime-args { box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--nt-rest); border-radius: 6px; background: var(--nt-window); font: 400 15px/1.5 var(--ui-mono); }
+.app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-body > .ui-runtime-help { display: flex; align-items: center; margin: 0; padding: 0; color: var(--nt-label-2); font-size: 12px; }
+
+/* ── opening a function ─────────────────────────────────────────────────── */
+.ui-code-frame-bar { flex: none; box-sizing: border-box; height: var(--code-bar); border-bottom: 1px solid var(--nt-hair); }
+.app .ui-code-frame > .ui-loading-state { justify-content: flex-start; align-items: center; min-height: 0; margin: 0; padding: 12px 20px; border: 0; background: transparent; text-align: left; }
+/* Most functions are there in less time than it takes to read the words. */
+.app .ui-workspace-content > .ui-loading-state, .app .ui-code-frame > .ui-loading-state, .ui-asm-body > .ui-hint { animation: ui-late-in 160ms ease 280ms both; }
+@keyframes ui-late-in { from { opacity: 0; } }
+.ui-code-split > .ui-decompiler-provenance, .ui-code-split > .ui-asm-pane { transition: opacity 160ms ease; }
+.ui-code-split[aria-busy="true"] > :is(.ui-decompiler-provenance, .ui-asm-pane) { opacity: .5; transition-delay: 150ms; }
+.app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note:not(.ui-cut-code-note) { display: none; }
+
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  /* The row above the actions says it here (js/ui/native-shell.js); the
+     occurrence buttons float over the end of the code. */
+  .ui-code-status { position: sticky; bottom: 8px; height: 0; padding: 0; border: 0; z-index: var(--ui-z-pane-control); }
+  .app .ui-code-status > :not(.ui-tok-nav) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); pointer-events: none; }
+  .app .ui-code-status .ui-tok-nav:not([hidden]) { position: absolute; right: 8px; bottom: 0; padding: 0 4px; border: 1px solid var(--nt-hair); border-radius: 10px; background: var(--nt-bar); }
+  .ui-code-frame-bar, .ui-code-frame-status { display: none; }
+  .app .ui-pseudocode .ui-decl-fold { padding-left: 34px; }
+  .app .ui-code-split > .ui-decompiler-provenance:has(.ui-decompile-notice) > .ui-partial-note:not(.ui-cut-code-note) { display: block; }
+  .app .ui-code-split > .ui-decompiler-provenance > .ui-pseudocode.ui-pseudocode { margin-top: 0; padding-bottom: 56px; }
+  .app .ui-code-split > .ui-decompiler-provenance { gap: 0; }
+  /* The parts stand inside .nt-ins-body (code.css): one row that answers, 44px whatever it says, one row of actions. */
+  .app .is-function > .nt-ins-body { grid-template: auto auto / minmax(0, 1fr) auto; }
+  .is-function .nt-ins-code { display: none; }
+  .app .nt-inspector.is-function .nt-ins-note:not(:empty) { grid-area: 1 / 1; box-sizing: border-box; margin: 0; display: flex; align-items: center; height: 44px; max-height: none; padding: 0 8px 0 16px; overflow: hidden; color: var(--nt-label-2); font-size: 13px; line-height: 1.35; }
+  .nt-inspector.is-function .nt-ins-facts { grid-area: 1 / 2; align-self: center; }
+  .is-function .nt-ins-actions { grid-area: 2 / 1 / 3 / -1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app .ui-workspace-content.ui-code-split, .app .ui-code-split > *, .ui-pane-divider::after { transition: none; animation: none; }
+}

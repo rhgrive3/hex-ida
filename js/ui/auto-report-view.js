@@ -92,9 +92,9 @@ export function savedPlace(top) {
 
 export function reportSections(t) {
   return [
-    ['candidates', t('未確認の候補（判定不明）', 'Unverified candidates · Verdict: Unknown')],
+    ['candidates', t('未確認の候補', 'Unverified candidates')],
     ['references', t('参照のある手がかり', 'Referenced leads')],
-    ['secondary', t('参照元が未確認の手がかり（参照元不明）', 'Leads without known references · Source: Unknown')],
+    ['secondary', t('参照元が未確認の手がかり', 'Leads without known references')],
   ];
 }
 
@@ -146,6 +146,9 @@ export function supportingGapNotes(gaps) {
   if (gaps?.swiftWitnessTables > 0) out.push(pick(
     `Swiftのプロトコル実装表${gaps.swiftWitnessTables.toLocaleString()}個は、項目との対応を確定できないため読み取っていません。`,
     `${gaps.swiftWitnessTables.toLocaleString()} Swift protocol implementation tables were not read, because their entries cannot be matched exactly.`));
+  if (gaps?.longTexts > 0) out.push(pick(
+    `1つで65,535文字を超える文字列${gaps.longTexts.toLocaleString()}個は、目的の手がかりとして調べていません。`,
+    `${gaps.longTexts.toLocaleString()} string${gaps.longTexts === 1 ? '' : 's'} longer than 65,535 characters ${gaps.longTexts === 1 ? 'was' : 'were'} not searched for clues.`));
   return out;
 }
 
