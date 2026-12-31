@@ -235,6 +235,20 @@ test('REG-UI-SPLIT-CAPTURE: invalid, competing and lost pointers cannot leave a 
     split.destroy();
     assert.equal(divider.capture, null);
     assert.equal(resizing(), false);
+
+    // A browser can lose the pointer between hasPointerCapture and release.
+    // Even if release throws, the drag has already ended and diagnostics
+    // retain the specific fallback rather than silently swallowing the error.
+    const { getFallbackCount } = await import('../../js/core/wasm-telemetry.js');
+    const key = 'ui:code-split:release-pointer-capture-failed';
+    const beforeFailure = getFallbackCount(key);
+    divider.fire('pointerdown', 9);
+    assert.equal(resizing(), true);
+    divider.releasePointerCapture = () => { throw new DOMException('pointer expired', 'NotFoundError'); };
+    assert.doesNotThrow(() => split.destroy());
+    assert.equal(resizing(), false);
+    assert.equal(divider.listeners.pointermove.size, 0);
+    assert.equal(getFallbackCount(key), beforeFailure + 1);
   } finally {
     if (original) Object.defineProperty(globalThis, 'document', original);
     else delete globalThis.document;

@@ -11,6 +11,7 @@
  *  - narrow windows: the same column is a drawer over the content
  */
 import { pick } from '../i18n.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { toBigIntAddress } from '../core/address.js';
 import { menu } from '../ui.js';
 import { attachTouchLongPress, h, uiButton } from './primitives.js';
@@ -325,7 +326,7 @@ export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, r
       edge.removeEventListener('lostpointercapture', end);
       root.classList.remove('nt-side-resizing');
       stopResize = null;
-      try { if (edge.hasPointerCapture(event.pointerId)) edge.releasePointerCapture(event.pointerId); } catch { /* the pointer is already gone */ }
+      try { if (edge.hasPointerCapture(event.pointerId)) edge.releasePointerCapture(event.pointerId); } catch { recordFallback('ui:source-list:release-pointer-capture-failed', { isWasmTrap: false }); }
     };
     edge.addEventListener('pointermove', move);
     edge.addEventListener('pointerup', end);

@@ -5,6 +5,7 @@
  * confirm and nothing to lose by closing.
  */
 import { pick } from '../i18n.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { Sheet, menu } from '../ui.js';
 import { h, uiButton } from './primitives.js';
 import { icon } from './icons.js';
@@ -123,7 +124,7 @@ export function openSourceListEditor({ read, change, reset }) {
           handle.removeEventListener('lostpointercapture', onEnd);
           pendingDrags.delete(cancel);
           activeDrag = null;
-          try { if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId); } catch { /* the pointer is already gone */ }
+          try { if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId); } catch { recordFallback('ui:source-list-editor:release-pointer-capture-failed', { isWasmTrap: false }); }
           items.classList.remove('is-moving');
           own.classList.remove('is-held');
           for (const row of rows) row.style.transform = '';

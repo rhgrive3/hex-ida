@@ -6,6 +6,7 @@
  * except the width the reader drags.
  */
 import { h } from './primitives.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
 const NARROWEST = 240;
 /** Kept for the code when the divider is dragged; css/screens/function.css has the same figure. */
@@ -85,7 +86,7 @@ export function createCodeSplit({ content, text, width = null, onWidth }) {
       content.classList.remove('is-resizing');
       try {
         if (divider.hasPointerCapture(pointerId)) divider.releasePointerCapture(pointerId);
-      } catch { /* The pointer may already have gone away. */ }
+      } catch { recordFallback('ui:code-split:release-pointer-capture-failed', { isWasmTrap: false }); }
       if (moved) onWidth?.(chosen);
     };
     const onEnd = (end) => { if (end.pointerId === pointerId) finish(); };
