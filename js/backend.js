@@ -2706,6 +2706,31 @@ export class Backend {
     }), request);
   }
 
+  // REG-OBJC-IMPORT-PASS (tests/macho-large-image-metadata.test.mjs):
+  // only callers sharing one cancellable model build may reuse a cut pass.
+  beginPointerImportPass(sliceIndex, signal) {
+    const gen = this.gen, epoch = this.transportEpoch;
+    let importPass = null, closed = false;
+    return {
+      lookup: async (raw, address) => {
+        if (signal?.aborted || closed) throw cancelledRequestError('Import scan cancelled.');
+        if (gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
+        importPass ??= this.seq++;
+        const request = this._callTo('platform', 'resolvePointer', { raw, address, sliceIndex, importName:true, importPass });
+        const name = await awaitCancellableProducer(request, signal);
+        if (closed || gen !== this.gen || epoch !== this.transportEpoch) throw new StaleRequestError();
+        return name;
+      },
+      release: () => {
+        if (closed) return;
+        closed = true;
+        if (importPass == null || this.disposed || epoch !== this.transportEpoch || this._opening) return;
+        this._callTo('platform', 'releaseImportPass', { importPass }, null, null, { trackLastRequest:false })
+          .catch(error => { if (!error?.stale) console.warn('[backend] import pass release failed:', error?.message); });
+      },
+    };
+  }
+
   /** Name of the imported symbol a pointer is bound to, or null. */
   resolvePointerImport(raw, context = {}) {
     return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null, importName: true });

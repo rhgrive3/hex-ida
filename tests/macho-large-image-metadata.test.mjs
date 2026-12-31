@@ -45,15 +45,15 @@ test('REG-MACHO-LARGE-IMAGE: a million function and unwind rows leave room for t
 });
 
 /** Exhaust the shared budget with function starts or dense rebases before the final bind. */
-function largeImage(dense = false) {
+function largeImage(dense = false, reverseStarts = false) {
   // __DATA has the 64 KiB read window of its own.
-  const count = dense ? 430_000 : MACHO_METADATA_LIMITS.records + 100;
+  const count = reverseStarts ? 2 : dense ? 430_000 : MACHO_METADATA_LIMITS.records + 100;
   const chainPage = 0x4000, pages = dense ? 270 : 4;
   const page = pages * chainPage, base = 0x100000000n;
   const alignment = dense ? chainPage : page;
   const text = Math.ceil((0x1000 + count * 4) / alignment) * alignment, data = text, link = data + page;
   const starts = link, fixups = link + Math.ceil(count / 8) * 8 + 8;
-  const payload = dense ? 0x300 : 0x80, size = fixups + payload;
+  const payload = reverseStarts ? 0x2200 : dense ? 0x300 : 0x80, size = fixups + payload;
   const bytes = new Uint8Array(size), view = new DataView(bytes.buffer), ascii = new TextEncoder();
   const u32 = (at, ...values) => values.forEach((v, i) => view.setUint32(at + i * 4, v, true));
   const u64 = (at, ...values) => values.forEach((v, i) => view.setBigUint64(at + i * 8, BigInt(v), true));
@@ -75,7 +75,7 @@ function largeImage(dense = false) {
   u32(at + 32, 0xc, 56, 24, 0, 0, 0); bytes.set(ascii.encode('/usr/lib/libSystem.B.dylib'), at + 56);
   view.setUint16(starts, 0x2080, true); // the first function is at 0x1000
   bytes.fill(4, starts + 2, starts + 1 + count);
-  const chains = dense ? 0x1c : 0x20, imports = dense ? 0x280 : 0x60;
+  const chains = dense ? 0x1c : 0x20, imports = reverseStarts ? 0x2100 : dense ? 0x280 : 0x60;
   u32(fixups, 0, chains, imports, imports + 4, 1, 1, 0);
   u32(fixups + chains, 3, 0, 16, 0);
   const seg = fixups + chains + 16;
@@ -95,6 +95,19 @@ function largeImage(dense = false) {
     return { bytes, base, late, bind };
   }
   for (let i = 1; i < pages; ++i) view.setUint16(seg + 22 + i * 2, 0xffff, true);
+  if (reverseStarts) {
+    // Two pages with reverse-ordered starts exceed both operation budgets
+    // by shifting the site table. Keep a valid bind in the first page.
+    const pool = seg + 22;
+    u32(seg, 22 + (pages + 4096) * 2);
+    for (let i = 0; i < 2; i++) {
+      const first = pages + i * 2048;
+      view.setUint16(pool + (i + 1) * 2, 0x8000 | first, true);
+      for (let j = 0; j < 2048; j++) {
+        view.setUint16(pool + (first + j) * 2, j === 2047 ? 0x8000 : (2047 - j) * 8, true);
+      }
+    }
+  }
   const words = [base + 0x1000n | 2n << 51n, 1n << 63n];
   u64(data, ...words);
   return { bytes, data, page, words, base };
@@ -1416,4 +1429,75 @@ test('REG-COMMITTED-REMAP: a truncated ELF cannot strand a pending Mach-O regist
     backend.dispose();
     await Promise.all([legacy.terminate(),platform.terminate()]);
   }
+});
+
+test('REG-OBJC-IMPORT-PASS: share a cut pointer pass only within one import scan', async () => {
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const attempts = () => getFallbackCount('platform-worker:pointer_chains_incomplete');
+  const { bytes, data, words, base } = largeImage(false, true);
+  const client = await workerClient(new URL('../js/platform/worker.js?import-pass', import.meta.url));
+  const open = () => client.request({ t:'open', file:{ size:bytes.length,
+    read:async (offset, length) => bytes.subarray(Number(offset), Number(offset) + length) } });
+  const bind = { t:'resolvePointer', importName:true, address:base + BigInt(data + 8), raw:words[1], sliceIndex:0, importPass:7 };
+  try {
+    await open();
+    const before = attempts();
+    assert.equal(await client.request(bind), '_target');
+    assert.equal(attempts(), before + 1);
+    assert.equal(await client.request({ ...bind, raw:bind.raw + 1n }), null);
+    assert.equal(await client.request({ ...bind, address:bind.address + 0xc000n }), null);
+    assert.equal(await client.request(bind), '_target');
+    assert.equal(attempts(), before + 1, 'stale or missing words must not restart this pass');
+    await client.request({ t:'releaseImportPass', importPass:9 });
+    assert.equal(await client.request(bind), '_target');
+    assert.equal(attempts(), before + 1);
+    await client.request({ t:'releaseImportPass', importPass:7 });
+    assert.equal(await client.request(bind), '_target');
+    assert.equal(attempts(), before + 2);
+    assert.equal(await client.request({ ...bind, importPass:8 }), '_target');
+    assert.equal(attempts(), before + 3);
+    assert.equal(await client.request({ ...bind, importPass:undefined }), '_target');
+    assert.equal(attempts(), before + 4);
+    await open();
+    assert.equal(await client.request({ ...bind, importPass:8 }), '_target');
+    assert.equal(attempts(), before + 5);
+  } finally { client.close(); }
+});
+
+test('REG-OBJC-IMPORT-PASS: cancellation releases one scan and stale replies cannot cross a file switch', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  t.after(() => backend.dispose());
+  const messages = [];
+  let cancelled = 0;
+  backend._callTo = (worker, operation, payload) => {
+    assert.equal(worker, 'platform');
+    const task = Promise.withResolvers();
+    messages.push({ operation, ...payload, ...task });
+    if (operation === 'releaseImportPass') task.resolve(null);
+    task.promise.cancel = () => { cancelled++; };
+    return task.promise;
+  };
+  const controller = new AbortController();
+  const pass = backend.beginPointerImportPass(0, controller.signal);
+  const first = pass.lookup(1n, 2n);
+  messages[0].resolve('_target');
+  assert.equal(await first, '_target');
+  const pending = pass.lookup(3n, 4n);
+  controller.abort();
+  await assert.rejects(pending, { name:'AbortError' });
+  assert.equal(cancelled, 1);
+  messages[1].resolve('_late');
+  pass.release();
+  pass.release();
+  await assert.rejects(pass.lookup(1n, 2n), { name:'AbortError' });
+  assert.deepEqual(messages.map(m => m.operation), ['resolvePointer','resolvePointer','releaseImportPass']);
+  assert.deepEqual(messages.map(m => m.importPass), Array(3).fill(messages[0].importPass));
+  const other = backend.beginPointerImportPass(0);
+  const old = other.lookup(1n, 2n);
+  assert.notEqual(messages[3].importPass, messages[0].importPass);
+  backend.advanceEpoch();
+  messages[3].resolve('_stale');
+  await assert.rejects(old, { stale:true });
+  other.release();
 });

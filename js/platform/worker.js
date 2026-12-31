@@ -251,6 +251,7 @@ self.onmessage = async (event) => {
     // before epoch 3 opens 0x33, retire the epoch 2 snapshot. A late
     // rollback for 2 must never restore 0x11 over the standalone file.
     if (stagedOpen) settleStagedOpen(stagedOpen.confirmed);
+    importPasses.delete(image);
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();
@@ -378,6 +379,9 @@ async function handle(msg, signal, owner) {
     case 'strings': return scanStrings(msg, signal);
     case 'search': return runSearch(msg, signal);
     case 'readAt': return readAtAddress(msg, signal);
+    case 'releaseImportPass':
+      if (importPasses.get(image)?.id === msg.importPass) importPasses.delete(image);
+      return null;
     case 'resolvePointer': return resolvePointer(msg, signal);
     case 'resolvePointers': return resolvePointers(msg, signal);
     case 'dataReferencesTo': {
@@ -400,7 +404,7 @@ async function handle(msg, signal, owner) {
     case 'sha256':
     case 'digest': return sha256File(msg, signal);
     case 'memoryStats': return memoryStats();
-    case 'cleanupMemory': source?.clear?.(); releaseDecoderRevalidationWorker(); return memoryStats();
+    case 'cleanupMemory': importPasses.delete(image); source?.clear?.(); releaseDecoderRevalidationWorker(); return memoryStats();
     case 'probe': return { ok: true, capability: descriptor?.capability || null };
     default: throw new Error(`Unknown platform request: ${msg.t}`);
   }
@@ -690,6 +694,31 @@ function elfPointerSlots(owner) {
   return slots;
 }
 
+// REG-OBJC-IMPORT-PASS (tests/macho-large-image-metadata.test.mjs):
+// bainary-test reaches the operations limit before 0x102802b58. The next
+// import in that scan still needs an exact word/site lookup, not a new
+// traversal of the same chains. Keep at most one pass per primary image.
+// Independent lookups and later scans must still retry (REG-MACHO-RETRY).
+const importPasses = new WeakMap();
+async function importPointerImage(opened, msg, signal) {
+  const id = msg.importPass;
+  if (msg.importName !== true || !Number.isSafeInteger(id) || id <= 0 || opened !== image
+      || !machOPointersCut(opened)) return completePointerImage(opened, msg.sliceIndex, signal);
+  const pass = importPasses.get(opened);
+  if (pass?.id === id && pass.sliceIndex === msg.sliceIndex && pass.selected) return pass;
+  const scan = { id, sliceIndex:msg.sliceIndex, selected:null };
+  importPasses.set(opened, scan);
+  const result = await completePointerImage(opened, msg.sliceIndex, signal);
+  // Share only deterministic operation cutoffs. Never memoize an I/O
+  // failure, cancellation, or a result from a superseded open.
+  if (result.failure === 'pointer-chains-incomplete' && !signal.aborted && opened === image
+      && result.selected.metadata?.machoMetadata?.reasons?.some(reason =>
+        reason === 'budget:chained-pointer:operations' || reason === 'budget:chained-site-insertion:operations')) {
+    scan.selected = result.selected;
+  }
+  return result;
+}
+
 async function resolvePointer(msg, signal) {
   if (!image) return null;
   let raw, address = null;
@@ -703,7 +732,7 @@ async function resolvePointer(msg, signal) {
   }
   const opened = await pointerImageForSlice(msg.sliceIndex, signal);
   if (!opened) { recordFallback('platform-worker:pointer_image_unavailable'); return null; }
-  const { selected } = await completePointerImage(opened, msg.sliceIndex, signal);
+  const { selected } = await importPointerImage(opened, msg, signal);
   if (selected.format === 'elf' && address != null) {
     const slots = elfPointerSlots(selected);
     if (msg.importName === true) return slots.imports.get(address) ?? null;
