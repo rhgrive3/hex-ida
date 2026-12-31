@@ -826,6 +826,7 @@ export class V6Workbench {
           const notes = this.app?.notes;
           if (savedType !== afterType && typeof notes?.markTypeEdited === 'function') {
             notes.markTypeEdited(notesKey);
+            notes.saveTypeEdits?.(); // REG-TYPE-PRIMARY-SAVE
           } else if (typeof notes?._revCounter === 'number') notes._revCounter += 1;
           this._emitTypeChanged(pendingEvent);
           this._notifyUndoStateChanged();
@@ -898,6 +899,9 @@ export class V6Workbench {
             this._emitWorkbenchEvent('hex:symbol-renamed', { bulk: true });
             if (anyTypeUpdated) {
               this._emitTypeChanged({ addr: null, action: 'commit', updatedKeys: updatedTypeKeys, bulk: true });
+              // REG-TYPE-PRIMARY-SAVE: imported signatures were lost on reload
+              // too. A failed write is reported by the note store itself.
+              void this.app?.workspace?.confirmEditSave?.()?.catch?.(() => recordFallback('v6-workbench-bridge:import-save'));
             }
           }
         }
@@ -2273,6 +2277,7 @@ export class V6Workbench {
         notes.markTypeEdited(key);
         marked = true;
       }
+      if (marked) notes.saveTypeEdits?.(); // REG-TYPE-PRIMARY-SAVE
     }
     if (!marked && typeof notes._revCounter === 'number') notes._revCounter += 1;
   }
