@@ -72,6 +72,39 @@ for (const [name, width, height] of [['phone', 393, 852], ['small phone', 320, 5
     assert.ok(bar.top >= title.bottom || bar.left >= title.right, JSON.stringify([bar, title]));
   });
 
+  if (height < 500) await check(`${name}: the switch takes no height of the listing`, async () => {
+    const top = () => page.locator('.viewwrap').evaluate((node) => node.getBoundingClientRect().top);
+    const shown = await top();
+    await page.evaluate(() => { document.querySelector('.app > .toolbar').style.setProperty('display', 'none', 'important'); });
+    assert.equal(await top(), shown);
+    await page.evaluate(() => { document.querySelector('.app > .toolbar').style.removeProperty('display'); });
+  });
+
+  // REG-GOAL-LINE-SELECTED: the finger that chose a line still counts as :hover.
+  await check(`${name}: the text of a tapped line stays readable`, async () => {
+    const address = await page.evaluate(() => { const app = window.__app; return app.symbols.functionList(app.codeRegion(), 50)[0].addr.toString(); });
+    await go(`/function/${address}/pseudocode`, '.ui-pseudocode-line[role="button"]');
+    const line = page.locator('.ui-pseudocode-line[role="button"]').last();
+    await line.tap();
+    await line.hover();
+    await page.locator('.ui-pseudocode-line.selected').first().waitFor();
+    const worst = await page.locator('.ui-pseudocode-line.selected').first().evaluate((node) => {
+      const pixel = (...layers) => {
+        const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+        const paint = canvas.getContext('2d');
+        for (const layer of layers) { paint.fillStyle = layer; paint.fillRect(0, 0, 1, 1); }
+        return [...paint.getImageData(0, 0, 1, 1).data].slice(0, 3).map((v) => v / 255).map((v) => (v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4));
+      };
+      const light = ([r, g, b]) => .2126 * r + .7152 * g + .0722 * b;
+      const under = []; for (let at = node; at; at = at.parentElement) under.unshift(getComputedStyle(at).backgroundColor);
+      const back = light(pixel('#fff', ...under));
+      return Math.min(...[node, ...node.querySelectorAll('*')].filter((part) => [...part.childNodes].some((text) => text.nodeType === 3 && text.data.trim())).map((part) => {
+        const text = light(pixel(getComputedStyle(part).color)); return (Math.max(text, back) + .05) / (Math.min(text, back) + .05);
+      }));
+    });
+    assert.ok(worst >= 3, `contrast ${worst.toFixed(2)}`);
+  });
+
   if (width < 744 && height > 500) await check(`${name}: counts are read to their end`, async () => {
     const cut = (selector) => page.locator(selector).evaluateAll((nodes) => nodes.filter((node) => node.checkVisibility() && (node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1)).map((node) => node.textContent));
     await page.waitForFunction(() => window.__app.store.get('programReady') === true, null, { timeout: 30000 });

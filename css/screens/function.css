@@ -82,6 +82,8 @@
 .ui-code-split > :is(.ui-asm-pane, .ui-asm-strip, .ui-pane-divider, .ui-code-frame-asm) { display: none; }
 
 @container hex-code (min-width: 780px) {
+  /* The column itself moves: both texts keep their place beside the line. With a
+     transform the pseudocode would lie under the assembly until the end. */
   .app .ui-workspace-content.ui-code-split { transition: grid-template-columns 220ms cubic-bezier(.2, .8, .2, 1); }
   .app .ui-workspace-content.ui-code-split[data-asm="open"] { grid-template-columns: minmax(0, 1fr) 1px var(--asm-w); }
   .app .ui-workspace-content.ui-code-split.is-resizing { transition: none; cursor: col-resize; user-select: none; -webkit-user-select: none; }
@@ -94,7 +96,7 @@
   .ui-code-split[data-asm="closed"] > .ui-asm-pane { opacity: 0; }
 
   /* The line is one pixel, the place to take hold of it is not. */
-  .ui-code-split > .ui-pane-divider { grid-area: 2 / 2; position: relative; z-index: 2; display: block; background: var(--nt-line); cursor: col-resize; touch-action: none; outline: 0; }
+  .ui-code-split > .ui-pane-divider { grid-area: 2 / 2; position: relative; z-index: var(--ui-z-pane-control); display: block; background: var(--nt-line); cursor: col-resize; touch-action: none; outline: 0; }
   .ui-pane-divider::before { content: ""; position: absolute; inset: 0 -7px; }
   .ui-pane-divider::after { content: ""; position: absolute; top: 50%; left: -2px; width: 5px; height: 36px; margin-top: -18px; border-radius: 3px; background: var(--nt-rest); opacity: 0; transition: opacity 160ms ease; }
   .ui-pane-divider:is(:hover, :focus-visible)::after, .is-resizing > .ui-pane-divider::after { opacity: 1; }
@@ -102,7 +104,7 @@
 
   /* Closed, the button that brings the pane back stands where its close button stood. */
   .app .ui-code-split > .ui-asm-strip {
-    grid-area: 2 / 1; place-self: start end; z-index: 1; display: grid; place-items: center;
+    grid-area: 2 / 1; place-self: start end; z-index: var(--ui-z-raised); display: grid; place-items: center;
     width: 44px; min-width: 0; height: calc(var(--code-bar) - 1px); min-height: 0; margin: 0; padding: 0;
     border: 0; border-radius: 0; background: var(--syntax-pane); color: var(--nt-label-2); writing-mode: horizontal-tb;
   }
@@ -130,7 +132,10 @@
 .app .ui-asm-row .asm-target { display: inline; min-width: 0 !important; min-height: 0 !important; vertical-align: baseline; }
 .app .ui-asm-pane .ui-asm-row:hover { background: var(--nt-fill); }
 
-/* The same mark on both sides, for the line pressed and the line that answers. */
+/* The same mark on both sides, for the line pressed and the line that answers.
+ * REG-GOAL-LINE-SELECTED: after a tap the finger still counts as :hover, so that
+ * state is named too. The text keeps its colours, on a phone as well: the mark
+ * must stay a tint and never become the solid blue meant for white text. */
 .app :is(.ui-pseudocode-line, .ui-asm-row).selected.selected,
 .app .ui-pseudocode-line.selected[role="button"]:hover { background: color-mix(in srgb, var(--nt-tint) 16%, transparent); border-left-color: var(--nt-tint); }
 .app .ui-asm-row.selected:not(.patched) { box-shadow: none; }
@@ -301,7 +306,7 @@
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   /* The row above the actions says it here (js/ui/native-shell.js); the
      occurrence buttons float over the end of the code. */
-  .ui-code-status { position: sticky; bottom: 8px; height: 0; padding: 0; border: 0; z-index: 2; }
+  .ui-code-status { position: sticky; bottom: 8px; height: 0; padding: 0; border: 0; z-index: var(--ui-z-pane-control); }
   .app .ui-code-status > :not(.ui-tok-nav) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); pointer-events: none; }
   .app .ui-code-status .ui-tok-nav:not([hidden]) { position: absolute; right: 8px; bottom: 0; padding: 0 4px; border: 1px solid var(--nt-hair); border-radius: 10px; background: var(--nt-bar); }
   .ui-code-frame-bar, .ui-code-frame-status { display: none; }

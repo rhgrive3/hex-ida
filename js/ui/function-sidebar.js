@@ -181,6 +181,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     const scrolled = list.root.scrollTop;
     if (Math.abs(scrolled - placedTop) > 1) { readerMoved = scrolled > 0; placedTop = scrolled; }
     const height = list.root.clientHeight;
+    if (!height) return null; // laid out nowhere, so no row is in view
     const top = list.root.getBoundingClientRect().top;
     const shown = [...list.window.querySelectorAll('[data-virtual-index]')].map((node) => ({
       index: Number(node.dataset.virtualIndex), top: node.getBoundingClientRect().top - top,

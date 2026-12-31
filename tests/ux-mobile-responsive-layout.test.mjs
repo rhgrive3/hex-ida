@@ -43,5 +43,11 @@ test('A1-b [5]: floating .ai-launcher clears statusbar and reduces right-edge ov
 });
 
 test('A1-b [6]: short-height landscape (max-height: 320px) collapses secondary bars to preserve #viewport height', () => {
-  assert.match(mobileCss, /@media\s*\(max-width:\s*899px\)\s*and\s*\(orientation:\s*landscape\)\s*and\s*\(max-height:\s*320px\)[\s\S]*?\.product-ui-ready\s+\.titlebar,\s*\s*\.product-ui-ready\s+\.ui-code-route\s+\.colhead,\s*\.product-ui-ready\s+\.ui-code-route\s+\.statusbar\s*\{\s*display:\s*none;[\s\S]*?\.product-ui-ready\s+\.ui-code-route\s*>\s*\.toolbar\s*\{\s*display:\s*none\s*!important;/);
+  assert.match(mobileCss, /@media\s*\(max-width:\s*899px\)\s*and\s*\(orientation:\s*landscape\)\s*and\s*\(max-height:\s*320px\)[\s\S]*?\.product-ui-ready\s+\.titlebar,\s*\s*\.product-ui-ready\s+\.ui-code-route\s+\.colhead,\s*\.product-ui-ready\s+\.ui-code-route\s+\.statusbar\s*\{\s*display:\s*none;/);
+  // REG-PHONE-HEX-SWITCH: hiding the toolbar here left no way to the bytes. It
+  // stands in the title row now and takes no height of the listing: measured in
+  // tests/ui/phone-mode-switch.browser.mjs.
+  assert.doesNotMatch(mobileCss, /\.ui-code-route\s*>\s*\.toolbar\s*\{\s*display:\s*none/);
+  const codeCss = fs.readFileSync(new URL('../css/screens/code.css', import.meta.url), 'utf8');
+  assert.match(codeCss, /\.product-ui-ready \.app\.ui-code-route > \.toolbar\.toolbar \{ grid-row: 1; align-self: start;/);
 });

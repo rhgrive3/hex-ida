@@ -1521,7 +1521,7 @@ export class InvestigationService {
     }
     progress(options, { phase:'goals', done:0, all:1 });
     /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
-     *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
+     *   semanticCandidates?:any[], leadSampling?:object, coverageGaps?:object, matchedStringsComplete?:boolean}} */
     let ranked;
     // The later steps of an automatic request match names against this copy.
     let pinGoal = goal, engine = null;

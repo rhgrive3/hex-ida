@@ -100,3 +100,20 @@ test('REG-SOURCE-LIST-ALTGR: ⌃⌘S and Ctrl+Alt+S hide the sidebar, AltGr+S ty
     assert.equal(isSourceListShortcut(key(other)), false, JSON.stringify(other));
   }
 });
+
+test('REG-SOURCE-LIST-NO-STORAGE: a browser that blocks storage still gets the column', async () => {
+  const { storageOf } = await import('../../js/ui/source-list.js');
+  const own = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  try {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new DOMException('blocked', 'SecurityError'); } });
+    const storage = storageOf();
+    assert.deepEqual(readSourceList(storage), defaultSourceList());
+    assert.throws(() => saveSourceList(storage, { width: 300 }), /storage-unavailable/, 'nobody is told that it was kept');
+    resetSourceList(storage);
+    const kept = { getItem: () => null, setItem() {}, removeItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: kept });
+    assert.equal(storageOf(), kept);
+  } finally {
+    if (own) Object.defineProperty(globalThis, 'localStorage', own); else delete globalThis.localStorage;
+  }
+});

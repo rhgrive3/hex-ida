@@ -119,6 +119,12 @@ function findVariableRow(rows, target) {
   return -1;
 }
 
+/** Whether a visible branch goes to this row. */
+function isJumpEntry(blocks, local) {
+  for (const block of blocks || []) if (block.layout.targets.has(local - block.at)) return true;
+  return false;
+}
+
 export class CodeViewer {
   constructor(opts) {
     this.vp = opts.viewport;
@@ -1579,7 +1585,7 @@ export class CodeViewer {
   }
 
   _renderVariable(startRow,endRow) {
-    for(let r=startRow,i=0;r<endRow;r++,i++) this._paintVariableRow(this.pool[i],r,(r-this.baseRow)*this.rowH,this._isJumpEntry(r-this.baseRow));
+    for(let r=startRow,i=0;r<endRow;r++,i++) this._paintVariableRow(this.pool[i],r,(r-this.baseRow)*this.rowH,isJumpEntry(this._branchBlocks,r-this.baseRow));
     if(endRow >= this.totalRows - Math.max(2, OVERSCAN) && this.variableRows.length) this._requestVariableForward();
   }
 
@@ -1613,7 +1619,7 @@ export class CodeViewer {
       const col = words === 1 ? 0 : big ? Number(r % BigInt(words)) : r % words;
       if (el._col !== col && el.dataset) { el._col = col; el.dataset.col = String(col); }
       const local = big ? Number(r - globalBase) : r - this.baseRow;
-      this._paintFixedRow(el,r,entry,asmEntry,(local - col) * this.rowH,this._isJumpEntry(local));
+      this._paintFixedRow(el,r,entry,asmEntry,(local - col) * this.rowH,isJumpEntry(this._branchBlocks,local));
     }
     for(let c=Math.max(0,firstChunk-margin);c<=Math.min(maxChunk,lastChunk+margin);c++){if(c>=firstChunk&&c<=lastChunk)continue;this.backend.request(this.region.id,c,wantAsm,{priority:'prefetch'});}
   }
@@ -1785,11 +1791,6 @@ export class CodeViewer {
     }
     return blocks;
   }
-  _isJumpEntry(local) {
-    for (const block of this._branchBlocks || []) if (block.layout.targets.has(local - block.at)) return true;
-    return false;
-  }
-
   // REG-CODE-BRANCH: the arrows use the same virtual offsets as the row pool.
   // Drawn for whole steps of rows, so an ordinary scroll frame changes nothing.
   _drawBranches(firstLocal, count) {

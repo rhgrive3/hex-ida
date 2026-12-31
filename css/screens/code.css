@@ -231,7 +231,7 @@
 @media (min-width: 520px) and (max-width: 999.98px) and (max-height: 499.98px) {
   /* the rail that stood here is gone; its 66px stayed empty */
   .app.ui-code-route > .viewwrap.viewwrap { margin-right: var(--ui-safe-right, 0px); }
-  .product-ui-ready .app.ui-code-route > .toolbar.toolbar { grid-row: 1; align-self: start; justify-self: end; z-index: 21; height: calc(var(--nt-bar-h) - 1px); min-height: 0; margin-right: 88px; padding: 0; border: 0; background: transparent; }
+  .product-ui-ready .app.ui-code-route > .toolbar.toolbar { grid-row: 1; align-self: start; justify-self: end; z-index: var(--ui-z-chrome); height: calc(var(--nt-bar-h) - 1px); min-height: 0; margin-right: 88px; padding: 0; border: 0; background: transparent; }
   /* the open search field takes the whole bar */
   .app:has(.ui-command-center:focus-within) > .toolbar.toolbar { visibility: hidden; }
   .nt-ins-body { grid-template: auto / auto minmax(0, 1fr) auto; align-items: center; }

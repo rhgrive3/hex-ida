@@ -22,6 +22,17 @@ import {
 
 /** As long as the transition in css/screens/shell.css. */
 const MOVE_MS = 220;
+/**
+ * REG-SOURCE-LIST-NO-STORAGE (tests/ui/source-list-layout.test.mjs): a browser that blocks
+ * storage throws on the property itself, before any call. The column then
+ * works with its first arrangement for this visit.
+ * @returns {Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>}
+ */
+export function storageOf() {
+  try { if (globalThis.localStorage) return globalThis.localStorage; } catch { /* as if there were none */ }
+  const none = () => { throw new Error('storage-unavailable'); };
+  return { getItem:() => null, setItem:none, removeItem:() => {} };
+}
 /** Rows a short section shows; the rest is one tap away. */
 const ROWS = 5;
 const RECENT_LIMIT = 8;
@@ -43,7 +54,7 @@ export function isSourceListShortcut(event) {
  */
 export function installSourceList({ app, ui, shell, chrome, nav, wide, signal, root }) {
   const { router, actions } = ui;
-  const storage = globalThis.localStorage;
+  const storage = storageOf();
   /** @type {import('./source-list-layout.js').SourceList} */
   let list = defaultSourceList();
   let unreadable = false;
