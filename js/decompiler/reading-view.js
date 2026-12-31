@@ -12,7 +12,8 @@ const INTEGER = '(?:u?int(?:8|16|32|64|128)(?:_t)?|(?:unsigned |signed )?(?:int|
 const TYPE = `(?:${INTEGER}|float|double|char|bool|void|size_t|uintptr_t|intptr_t)`;
 // REG-READER-SCOPE (#10286, pseudocode-light-view.test.mjs): int(*p)
 // declares a pointer. Neither that nor sizeof *p reads memory at runtime.
-const NON_VALUE = new RegExp(`^(?:${TYPE}|_[A-Z]*WORD|_BYTE|signed|unsigned|long|_Bool|sizeof|_Alignof|alignof|typeof|decltype|noexcept|typeid|__(?:typeof|alignof)(?:__)?)$`);
+// Keep declaration-only aliases out of calls, without extending the cast grammar.
+const NON_VALUE = new RegExp(`^(?:${TYPE}|ssize_t|ptrdiff_t|va_list|FILE|_[A-Z]*WORD|[DQ]?WORD|_?BYTE|_?BOOL|_UNKNOWN|PVOID|LPVOID|HANDLE|signed|unsigned|long|_Bool|sizeof|_Alignof|alignof|typeof|decltype|noexcept|typeid|__(?:typeof|alignof)(?:__)?)$`);
 const NAMED = new RegExp(`^(${TYPE})(?:\\s*(\\*)\\s*|\\s+)(${ID})$`);
 const CAST_ATOM = new RegExp(`^\\((${INTEGER})\\)\\s*(${ATOM})$`);
 const PTR = `(?:const )?${TYPE}\\s*\\*`;

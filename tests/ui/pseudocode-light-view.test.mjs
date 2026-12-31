@@ -1173,6 +1173,8 @@ test('REG-READER-SCOPE: keep unevaluated operands and nested templates intact', 
     'return (uint64_t)(double)*p;', 'return (uint64_t)(float)-a;',
     'return (uint32_t)( int )*p;', 'return (int)(my_type)*p;', 'return (int)(_DWORD)&x;',
     'int(*p);', 'uint32_t(*p);', '_QWORD(*p);',
+    'ssize_t(*p);', 'ptrdiff_t(*p);', 'va_list(*p);', 'FILE(*p);',
+    'DWORD(*p);', 'BYTE(*p);', 'BOOL(*p);', 'HANDLE(*p);',
   ]) assert.equal(readingLine(source), source, source);
   assert.equal(readingLine('return (uint32_t)x << 2 >> 1;'), 'return uint32(x) << 2 >> 1;');
 });
