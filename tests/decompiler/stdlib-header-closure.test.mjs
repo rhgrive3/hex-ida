@@ -212,3 +212,43 @@ test('buildCTranslationUnit hoists and deduplicates stdlib headers across functi
   compileSyntaxOnly(unit.source, 'TU standalone');
   compileSyntaxOnly(HARNESS_STDLIB_PREAMBLE + unit.source, 'TU with harness headers');
 });
+
+test('REG-TU-JUMP-HEADER: calls and IR records share setjmp.h without redeclaring its macro', () => {
+  const signature = 'int recover(jmp_buf env, int failed)';
+  const pseudocode = [signature, '{', '    if (setjmp(env)) return 1;',
+    '    if (failed) longjmp(env, 1);', '    return 0;', '}'].join('\n');
+  for (const instructions of [[], [{ op: 'call', target: 0x8000n, name: 'setjmp' },
+    { op: 'call', target: 0x9000n, name: 'longjmp' }]]) {
+    const unit = buildCTranslationUnit([{address:0x100n, name:'recover', signature, pseudocode, ir:{instructions}}]);
+    assert.equal(unit.source.split('#include <setjmp.h>').length - 1, 1);
+    assert.doesNotMatch(unit.source, /(?:setjmp|longjmp)\(__HEX_ANY_ARGS\)/);
+    assert.match(unit.source, /if \(setjmp\(env\)\) return 1;/);
+    assert.match(unit.source, /if \(failed\) longjmp\(env, 1\);/);
+    assert.equal(unit.functions[0].syntaxOnly, false);
+    compileSyntaxOnly(unit.source, 'setjmp macro and longjmp function');
+  }
+});
+
+test('REG-TU-ALIGNAS: alignment specifiers in global preludes never become fallback functions', () => {
+  const signature = 'int probe(void)';
+  const pseudocode = ['#include <stdint.h>', '_Alignas(16) static const uint8_t unk_2000[2] = { 1, 2 };',
+    signature, '{', '    return alignment_helper(1);', '}'].join('\n');
+  const unit = buildCTranslationUnit([{ address:0x200n, name:'probe', signature, pseudocode }]);
+  assert.doesNotMatch(unit.source, /_Alignas\(__HEX_ANY_ARGS\)|unresolved-callee _Alignas\b/);
+  assert.match(unit.source, /alignment_helper\(__HEX_ANY_ARGS\)/);
+  assert.match(unit.source, /unresolved-callee alignment_helper\b/);
+  compileSyntaxOnly(unit.source, 'alignment specifier with unrelated unknown call');
+});
+
+test('REG-TU-JUMP-HEADER: jmp_buf alone needs a header and cannot be returned by value', () => {
+  const emit = (signature) => buildCTranslationUnit([{
+    address: 0x300n, name: 'inspect_env', signature,
+    pseudocode: [signature, '{', '    return env != 0;', '}'].join('\n'),
+  }]);
+  const unit = emit('int inspect_env(jmp_buf env)');
+  assert.equal(unit.functions[0].syntaxOnly, false);
+  assert.match(unit.source, /#include <setjmp\.h>/);
+  assert.match(unit.source, /return env != 0;/);
+  compileSyntaxOnly(unit.source, 'jmp_buf parameter without a library call');
+  assert.equal(emit('jmp_buf inspect_env(jmp_buf env)').functions[0].syntaxOnly, true);
+});

@@ -91,7 +91,9 @@ const KEYWORDS = new Set([
   'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
   // Language constructs that appear as `name(` in emitted text but are never
   // declarable identifiers; a fallback prototype for them would not parse.
-  '_Bool', '_Complex', '_Static_assert', '_Alignof', 'alignof', 'asm', '__asm', '__asm__',
+  // REG-TU-ALIGNAS (stdlib-header-closure.test.mjs): _Alignas(16) on a
+  // global buffer is a declaration specifier, never an unresolved callee.
+  '_Alignas', '_Bool', '_Complex', '_Static_assert', '_Alignof', 'alignof', 'asm', '__asm', '__asm__',
   'true', 'false', 'NULL',
 ]);
 const PSEUDO_INTRINSIC = /^(?:phi|bit_extract|bit_insert|sext|zext|trunc|__arm64_[A-Za-z0-9_]*|__a64_[A-Za-z0-9_]*)$/;
@@ -168,6 +170,7 @@ function headersForText(text, headers) {
   if (/\b(?:NULL|size_t|ptrdiff_t)\b/.test(source)) headers.add('<stddef.h>');
   if (/\b(?:bool|true|false)\b/.test(source)) headers.add('<stdbool.h>');
   if (/\b(?:NAN|INFINITY)\b/.test(source)) headers.add('<math.h>');
+  if (/\bjmp_buf\b/.test(source)) headers.add('<setjmp.h>');
 }
 
 const MAY_ALIAS_TYPEDEFS = Object.freeze(new Map([
@@ -945,7 +948,11 @@ function safeSignatureDeclaration(signature, knownStructNames = null) {
     const value = group.trim();
     if (!value || /^void$/i.test(value)) continue;
     const parameter = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(value);
-    if (!parameter || !normalizedType(parameter[1].trim(), knownStructNames)) return null;
+    // REG-TU-JUMP-HEADER (stdlib-header-closure.test.mjs): recover(jmp_buf env)
+    // is valid, but jmp_buf is an array type and cannot be a return type.
+    if (!parameter) return null;
+    const paramType = parameter[1].trim();
+    if (paramType !== 'jmp_buf' && !normalizedType(paramType, knownStructNames)) return null;
   }
   return `${prefix}(${text.slice(open + 1, close)});`;
 }
