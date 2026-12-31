@@ -1801,6 +1801,8 @@ function memoEditorGuard(notes, addr) {
         'The memo changed in another editor. Your draft is still here. Save again to replace the newer memo.');
       return false;
     },
+    // #10290: even a rejected local write changes the live draft. Observe
+    // it immediately, never adopt another editor's text on receipt settlement.
     wrote() { observed = notes.comment(addr) || ''; },
   };
 }
@@ -1861,8 +1863,9 @@ export function showRename(app, addr, { suggested = '' } = {}) {
     const nextComment = cleanComment(memo.value);
     if (!memoGuard.accepts(nextComment, feedback)) return;
     const history = planCommentHistory(app, addr, nextComment, pendingMemoHistory);
-    if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    const saved = app.notes.setComment(addr, memo.value);
     memoGuard.wrote();
+    if (!saved) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     pendingMemoHistory = history.deferred;
     if (!history.deferred && nextComment !== history.prior) {
       app.recordUndo?.({ type: 'comment', addr, before: history.prior, after: nextComment });
@@ -1873,7 +1876,6 @@ export function showRename(app, addr, { suggested = '' } = {}) {
     confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === nextComment, feedback, () => {
       savingRename = false;
       nameIn.disabled = memo.disabled = false;
-      memoGuard.wrote(); // settle reports an intervening edit before a retry
     }, receipt => notifyCommentReceipt(app, nextComment, receipt), () => {
       recordConfirmedCommentHistory(app, pendingMemoHistory);
       pendingMemoHistory = null;
@@ -2014,8 +2016,9 @@ export function showComment(app, addr) {
     const after = cleanComment(value);
     if (!memoGuard.accepts(after, feedback)) return;
     const history = planCommentHistory(app, addr, after, pendingMemoHistory);
-    if (!app.notes.setComment(addr, value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    const saved = app.notes.setComment(addr, value);
     memoGuard.wrote();
+    if (!saved) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     memo.value = value;
     pendingMemoHistory = history.deferred;
     if (!history.deferred && after !== history.prior) {
@@ -2026,7 +2029,6 @@ export function showComment(app, addr) {
     confirmCommentReceipt(app, sheet, addr, () => sourceCurrent() && (app.notes.comment(addr) || '') === after, feedback, () => {
       saving = false;
       memo.disabled = false;
-      memoGuard.wrote(); // settle reports an intervening edit before a retry
     }, receipt => {
       sheet.close();
       notifyCommentReceipt(app, after, receipt, pick('保存しました', 'Comment saved'));

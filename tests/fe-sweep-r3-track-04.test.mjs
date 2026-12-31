@@ -636,7 +636,13 @@ for (const mode of ['standalone', 'rename-note', 'delete']) {
           assert.equal(child.isConnected, true);
           assert.match(child.textContent, /この画面では保存結果を確認できません/);
           if (scenario === 'remote-saved') {
-            action.click(); // the reader explicitly retries after the warning
+            // An unconfirmed receipt alone does not authorize replacing a newer edit.
+            action.click();
+            assert.match(child.textContent, /他の編集/);
+            assert.equal(notes.comment(addr), 'other edit');
+            assert.equal(receipts.length, 1);
+            assert.equal(undo.length, 1);
+            action.click(); // explicitly retry after the conflict warning
             assert.equal(receipts.length, 2);
             assert.equal(notes.comment(addr), expected);
             assert.equal(undo.length, 2);
@@ -890,6 +896,26 @@ for (const mode of ['standalone','delete','rename-note','rename-both']) {
       button.click();
       assert.equal(notes.comment(addr)||'',mode==='delete'?'':'my pending edit');
       assert.equal(history.find(e=>e.type==='comment')?.before,'other saved edit');
+    } finally { notes.dispose(); }
+  });
+}
+
+for (const mode of ['standalone', 'rename-note']) {
+  it('retrying a rejected local save does not mistake the live draft for a peer edit: ' + mode, () => {
+    env = installMiniDom();
+    const addr = 7n, notes = new NoteStore('failed-local', [], {storage:null,enableSync:false});
+    const app = {notes, backend:{gen:1}, symbols:{nameAt:()=>null, rename(){}}, viewer:{setSymbols(){}}};
+    try {
+      if (mode === 'rename-note') showRename(app, addr); else showComment(app, addr);
+      const sheet = env.overlays.querySelector('.sheet'), memo = sheet.querySelector('textarea');
+      const button = sheet.querySelectorAll('button').find(b=>b.textContent === (mode==='rename-note'?'メモを保存':'保存'));
+      for (const draft of ['draft one','draft two']) {
+        memo.value = draft;
+        button.click();
+        assert.equal(notes.comment(addr),draft);
+        assert.ok(notes.lastSaveError);
+        assert.doesNotMatch(sheet.textContent,/他の編集/);
+      }
     } finally { notes.dispose(); }
   });
 }
