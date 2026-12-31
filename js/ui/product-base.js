@@ -4814,7 +4814,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           });
           const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
           active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
-          if (!reading.enabled && !styled.styleSkipped) active = compactPseudoC(active, findSignatureLineIndex(active));
+          if (!styled.styleSkipped) active = compactPseudoC(active, findSignatureLineIndex(active),
+            { wrapExpressions: !reading.enabled });
         } catch {
           active = structuredRawLines;
         }

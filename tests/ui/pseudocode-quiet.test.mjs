@@ -419,3 +419,47 @@ test('REG-C-DISPLAY-WRAP: drop redundant condition brackets, preserve short choi
     'if ( a1 < a2 )', nested, simple, 'if ( (a1 & 1) == 0 )',
   ]);
 });
+
+test('REG-READER-POINTER-LINK: generated pointer types in casts are not variables or callees', async () => {
+  const restore = installFakeDom();
+  try {
+    const { appendHighlighted } = await import('../../js/ui/decompiler-provenance.js');
+    const row = new FakeElement('span');
+    const calls = [];
+    const options = { reading: true, resolveCallee: name => { calls.push(name); return 1000n; }, onOpenCallee() {} };
+    for (const [source, output] of [
+      ['void *v = (void *)completed;', 'let v: Pointer<void> = Pointer<void>(completed);'],
+      ['printf((const char *)label, 21);', 'printf(Pointer<const char>(label), 21);'],
+      ['int result = Pointer<4;', 'let result: int32 = Pointer<4;'],
+      ['int x = Pointer<int>(input);', 'let x: int32 = Pointer<int>(input);'],
+      ['int y = Pointer(4);', 'let y: int32 = Pointer(4);'],
+    ]) appendHighlighted(row, source, { ...options, reader: { line: () => output } });
+    assert.equal(row.querySelectorAll('.tok-type').filter(n => n.textContent === 'Pointer').length, 3);
+    assert.deepEqual(row.querySelectorAll('[data-tok]').map(el => el.getAttribute('data-tok')),
+      ['v', 'completed', 'printf', 'label', 'result', 'Pointer', 'x', 'Pointer', 'input', 'y', 'Pointer']);
+    assert.deepEqual(calls, ['printf', 'Pointer']);
+  } finally { restore(); }
+});
+
+test('REG-READER-CLEAN-ROWS: switching to JS keeps the same compact body and the original C clipboard', () => {
+  // CodeFuse ARM64 multi_return. The styled signature has already narrowed
+  // the parameter to unsigned int. The original C still takes a uint64_t.
+  const lines = cleanBody('uint32_t multi_return(uint64_t a1)', [
+    [1, 'uint32_t a1_u32 = a1;'], [1, ''],
+    [1, 'if ( ((a1 >> 31) & 1) != 0 )'], [2, 'return 0xFFFFFFFF; // -1 as int32_t'],
+    [1, 'return a1_u32 > 50 ? 0xFFFFFFFE : (a1_u32 & 1) == 0 ? a1 << 1 : a1 + 1;'],
+  ]);
+  shown({ lines }, view => {
+    const clean = rowsOf(view);
+    assert.doesNotMatch(clean.join('\n'), /a1_u32/);
+    const toggle = () => view.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    toggle();
+    assert.equal(rowsOf(view).length, clean.length);
+    assert.doesNotMatch(view.getReadingText(), /a1_u32/);
+    assert.match(view.getReadingText(), /function multi_return\(a1: uint32\)/);
+    assert.equal(view.code.textContent, view.getReadingText());
+    assert.match(view.getCompilableText(), /uint32_t a1_u32 = a1;/);
+    toggle();
+    assert.deepEqual(rowsOf(view), clean);
+  }, { cleanView: true, idaStyle: true, hostViewMenu: true, text: ja => ja });
+});

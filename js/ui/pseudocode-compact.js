@@ -1,7 +1,7 @@
 // @ts-check
-// Last step in the C viewer, after type rendering and user names. Only the
+// Compact the displayed body after type rendering and user names. Only the
 // viewer has the final spellings, row links and indentation. Never feed this
-// projection to analysis, the compiler, the JS reader or an engine retry.
+// projection to analysis, the compiler or an engine retry.
 import { mergeSourceObjects } from '../decompiler/ida-style-lines.js';
 import { stripOuterParens } from '../decompiler/ida-style-lex.js';
 
@@ -140,7 +140,7 @@ function wrap(code, indent) {
 }
 
 /** @param {any[]} rows @param {number} sig */
-export function compactPseudoC(rows, sig) {
+export function compactPseudoC(rows, sig, { wrapExpressions = true } = {}) {
   if (sig < 0 || rows[sig + 1]?.text !== '{' || rows.length - sig > 512) return rows;
   let end = rows.length - 1;
   while (end > sig && rows[end]?.kind === 'blank') end--;
@@ -180,7 +180,9 @@ export function compactPseudoC(rows, sig) {
       if (cast && flat && params.includes(cast[1] + ' ' + cast[2])) expr = cast[2];
       next = 'return ' + expr + ';';
     }
-    next = wrap(next, row.indent);
+    // REG-READER-CLEAN-ROWS: keep the same compact body when switching
+    // modes. The JS projector needs one complete C statement per input row.
+    if (wrapExpressions) next = wrap(next, row.indent);
     if (next !== code) body[i] = { ...row, text: next + row.text.slice(code.length) };
   }
   return [...rows.slice(0, sig + 2), ...body, ...rows.slice(end)];

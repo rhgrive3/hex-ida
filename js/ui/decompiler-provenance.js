@@ -120,6 +120,7 @@ export function appendHighlighted(row, content, opts = {}) {
   let memoryAt = -1;
   let keywordAt = -1;
   let typeEnd = -1;
+  let pointerCasts = false;
   if (opts?.reading && !commentState?.inBlockComment) {
     content = opts.reader ? opts.reader.line(original, opts.index, isSig) : readingLine(original, isSig);
     if (content !== original) {
@@ -129,6 +130,10 @@ export function appendHighlighted(row, content, opts = {}) {
       // inside initializers. The address grammar never consumes a member
       // access, so only a newly introduced memory. denotes a helper.
       if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
+      // REG-READER-POINTER-LINK (pseudocode-quiet.test.mjs): in
+      // printf(Pointer<const char>(label), 21), only printf and label
+      // navigate. A source Pointer<4 or Pointer<int>(input) still names a symbol.
+      pointerCasts = content.includes('Pointer<') && !original.includes('Pointer<');
       if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
       // REG-READER-KEYWORDS (pseudocode-quiet.test.mjs): keep the warning
       // before "function" a comment, and never link "let (x, y, z)" as a call.
@@ -177,7 +182,8 @@ export function appendHighlighted(row, content, opts = {}) {
     const tokenText = match[0];
     if (match.index === keywordAt) cls = 'tok-kw';
     if ((memoryAt >= 0 && (match.index === memoryAt || match.index === memoryAt + 'memory.'.length)) ||
-        (match.index < typeEnd && tokenText === 'Pointer' && content[match.index + 7] === '<')) cls = 'tok-type';
+        (tokenText === 'Pointer' && content[match.index + 7] === '<' &&
+          (match.index < typeEnd || pointerCasts))) cls = 'tok-type';
     if (cls === 'tok-cmt' && typeof onOpenAddress === 'function') {
       const addrMatch = CMT_ADDR_RE.exec(tokenText);
       if (addrMatch) {
@@ -1987,8 +1993,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       selectedOrigIndices = null;
       looseRow = null;
       const activeLines = !cleanViewOn ? indexedRaw
-        : reading.enabled || options.idaStyle === false || styleSkipped ? cleanLines
-        : compactPseudoC(cleanLines, displaySignatureIndex(cleanLines, preludeLength(cleanLines)));
+        : options.idaStyle === false || styleSkipped ? cleanLines
+        : compactPseudoC(cleanLines, displaySignatureIndex(cleanLines, preludeLength(cleanLines)),
+          { wrapExpressions: !reading.enabled });
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
       // REG-LONG-LINE-NUMBER (tests/ui/large-function-view.browser.mjs): the C of
