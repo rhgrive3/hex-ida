@@ -240,8 +240,9 @@ function sessionMatchesAnyHash(sessionBinaryId, primaryHash, legacyHash) {
   return false;
 }
 
-export function snapshotWorkspace(app, identity){
+export function snapshotWorkspace(app, identity, { automaticNotes=false }={}){
   const notes=app.notes;
+  const entries=(key)=>(automaticNotes?notes?.persistenceEntries?.(key):null)??notes?.[key]??[];
   const navigation=app.navigation;
   const bookmarks=(app.bookmarks?.list?.()||[]).slice(-500);
   const currentProjectId = app?.project?.id || app?.currentProject?.id || app?.workspace?.project?.id || app?.activeProject?.id || app?.workspace?.projectId || null;
@@ -270,10 +271,10 @@ export function snapshotWorkspace(app, identity){
   const project=createHexProject({
     id: currentProjectId,
     binary:serializableBinary,
-    userNames:noteEntries(notes?.names),
-    comments:noteEntries(notes?.comments),
-    types:[...((notes?.types)||[])].map(([key,value])=>({key,value})),
-    vars:[...((notes?.vars)||[])].map(([key,value])=>({key,value})),
+    userNames:noteEntries(entries('names')),
+    comments:noteEntries(entries('comments')),
+    types:[...entries('types')].map(([key,value])=>({key,value})),
+    vars:[...entries('vars')].map(([key,value])=>({key,value})),
     structs:Array.isArray(notes?.structs)?notes.structs:[],
     bookmarks:bookmarks.slice(-500),
     patches:patchEntries(app.patches),
@@ -295,8 +296,12 @@ export function snapshotWorkspace(app, identity){
   return project;
 }
 
-export function applyWorkspaceProject(app, project, { restoreLanguage = true } = {}){
+/** @param {{restoreLanguage?:boolean,automaticNotes?:boolean,automaticGuard?:()=>boolean}} [options] */
+export function applyWorkspaceProject(app, project, options = {}){
+  const { restoreLanguage = true, automaticNotes = false, automaticGuard = () => true } = options;
   const notes=app.notes;
+  const atomicNotes=automaticNotes&&notes?.requiresAtomicMirrorSeed===true;
+  const preserveNotes=automaticNotes&&(atomicNotes||notes?.canRestoreNotesFromMirror===false);
   if(!notes||!notes.id)throw new Error('notes-unavailable');
   // Keep all navigation validation ahead of the first persistent mutation.
   // Import callers already parse projects, but this exported apply boundary is
@@ -477,34 +482,36 @@ export function applyWorkspaceProject(app, project, { restoreLanguage = true } =
   const rollback=()=>{
     app.project=previous.project;
     if(app.workspace)app.workspace.project=previous.workspaceProject;
-    if(typeof notes.replaceAll==='function'){
-      try{
-        notes.replaceAll({
-          names:previous.names,
-          comments:previous.comments,
-          types:previous.types,
-          vars:previous.vars,
-          structs:previous.structs,
-        },{replaceVars,save:false});
-        // REG-VAR-ROLLBACK (tests/workspace-resilience.test.mjs): after a
-        // failed save, the trusted snapshot must retain even "4096:a1" →
-        // "delete", which a new import correctly rejects.
-        if(replaceVars)restoreMaps(notes.vars, previous.vars);
-      }catch{
+    if(!preserveNotes){
+      if(typeof notes.replaceAll==='function'){
+        try{
+          notes.replaceAll({
+            names:previous.names,
+            comments:previous.comments,
+            types:previous.types,
+            vars:previous.vars,
+            structs:previous.structs,
+          },{replaceVars,save:false});
+          // REG-VAR-ROLLBACK (tests/workspace-resilience.test.mjs): after a
+          // failed save, the trusted snapshot must retain even "4096:a1" →
+          // "delete", which a new import correctly rejects.
+          if(replaceVars)restoreMaps(notes.vars, previous.vars);
+        }catch{
+          restoreMaps(notes.names, previous.names);
+          restoreMaps(notes.comments, previous.comments);
+          restoreMaps(notes.types, previous.types);
+          if(replaceVars)restoreMaps(notes.vars, previous.vars);
+          notes.structs=previous.structs;
+        }
+      }else{
         restoreMaps(notes.names, previous.names);
         restoreMaps(notes.comments, previous.comments);
         restoreMaps(notes.types, previous.types);
         if(replaceVars)restoreMaps(notes.vars, previous.vars);
         notes.structs=previous.structs;
       }
-    }else{
-      restoreMaps(notes.names, previous.names);
-      restoreMaps(notes.comments, previous.comments);
-      restoreMaps(notes.types, previous.types);
-      if(replaceVars)restoreMaps(notes.vars, previous.vars);
-      notes.structs=previous.structs;
+      notes.dirty=previous.dirty;
     }
-    notes.dirty=previous.dirty;
     if(app.patches?.clear){ app.patches.clear(); for(const p of previous.patches)restorePatch(app.patches,p); }
     if(app.symbols){
       const restoreTarget=previous.symbolRenames!==null?previous.symbolRenames:previous.names;
@@ -537,26 +544,28 @@ export function applyWorkspaceProject(app, project, { restoreLanguage = true } =
       }
     }
     // Re-persist the restored note state so durable storage matches memory.
-    try{ notes.save({ replace: true }); }catch { recordFallback('workspace:catch_L485'); }
+    try{ if(!preserveNotes)notes.save({ replace: true }); }catch { recordFallback('workspace:catch_L485'); }
   };
 
   try {
-    if(typeof notes.replaceAll==='function'){
-      notes.replaceAll({
-        names:stagedNames,
-        comments:stagedComments,
-        types:stagedTypes,
-        vars:stagedVars,
-        structs:stagedStructs,
-      },{replaceVars,save:false});
-    }else{
-      notes.names.clear();notes.comments.clear();notes.types.clear();if(replaceVars)notes.vars.clear();
-      for(const [address,value] of stagedNames)notes.names.set(address,value);
-      for(const [address,value] of stagedComments)notes.comments.set(address,value);
-      for(const [key,value] of stagedTypes)notes.types.set(key,value);
-      if(replaceVars)for(const [key,value] of stagedVars)notes.vars.set(key,value);
-      notes.structs=stagedStructs;
-      notes.dirty=true;
+    if(!preserveNotes){
+      if(typeof notes.replaceAll==='function'){
+        notes.replaceAll({
+          names:stagedNames,
+          comments:stagedComments,
+          types:stagedTypes,
+          vars:stagedVars,
+          structs:stagedStructs,
+        },{replaceVars,save:false});
+      }else{
+        notes.names.clear();notes.comments.clear();notes.types.clear();if(replaceVars)notes.vars.clear();
+        for(const [address,value] of stagedNames)notes.names.set(address,value);
+        for(const [address,value] of stagedComments)notes.comments.set(address,value);
+        for(const [key,value] of stagedTypes)notes.types.set(key,value);
+        if(replaceVars)for(const [key,value] of stagedVars)notes.vars.set(key,value);
+        notes.structs=stagedStructs;
+        notes.dirty=true;
+      }
     }
     app.patches.clear();
     for(const p of stagedPatches)restorePatch(app.patches,p);
@@ -641,7 +650,7 @@ export function applyWorkspaceProject(app, project, { restoreLanguage = true } =
     if (app.workspace) app.workspace.project = project;
     // Commit durability before applying side-effecting UI/localStorage settings (#8961):
     // if notes.save fails, rollback restores memory cleanly without leaking prefs/DOM side effects.
-    if(!notes.save({ replace: true }))throw new Error(notes.lastSaveError?.code||'notes-save-failed');
+    if(!preserveNotes&&!notes.save({ replace: true }))throw new Error(notes.lastSaveError?.code||'notes-save-failed');
     applyWorkspaceAnalysisSettings(app,project.analysis?.settings,restoreLanguage);
   } catch (error) {
     rollback();
@@ -649,6 +658,19 @@ export function applyWorkspaceProject(app, project, { restoreLanguage = true } =
   }
   if (app.symbols) {
     try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { recordFallback('workspace:catch_L600'); }
+  }
+  if(atomicNotes&&notes.canRestoreNotesFromMirror){
+    const guard=()=>app.notes===notes&&automaticGuard();
+    // REG-NOTES-MIRROR-SEED: only a truly missing primary can be seeded,
+    // and all note rows must commit before the old mirror becomes visible.
+    return notes.restoreNotesFromMirror({names:stagedNames,comments:stagedComments,
+      types:stagedTypes,vars:replaceVars?stagedVars:notes.vars,structs:stagedStructs},{guard}).then(()=>{
+      if(guard()&&app.symbols){
+        syncSymbolRenames(notes.nameEntries().map(entry=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));
+        app.viewer?.setSymbols?.(app.symbols);app.syncSymbolsStore?.();
+      }
+      return true;
+    });
   }
   return true;
 }
@@ -782,8 +804,12 @@ export class ProductWorkspace{
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
     this.project=null;
-    if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch(error){ recordFallback('workspace:catch_L717'); this.onRestoreError?.(error); }}}
-    if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
+    if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{
+      await applyWorkspaceProject(this.app,saved,{automaticNotes:true,automaticGuard:()=>!isSuperseded()});
+      if(isSuperseded())return null;
+      this.project=saved;this.app.project=saved;
+    }catch(error){ recordFallback('workspace:catch_L717'); this.onRestoreError?.(error); }}}
+    if(!this.project)this.project=snapshotWorkspace(this.app,this.identity,{automaticNotes:true});
     this.app.project=this.project;
     return this.project;
   }
@@ -805,11 +831,16 @@ export class ProductWorkspace{
   }
   async confirmEditSave(){
     if(this._isEphemeral())return 'tab-only';
-    const revision=this.bindingRevision, sequence=this.bindSequence;
-    if(!this.isBoundForReset() || !this.autosave({immediate:true}))return 'failed';
+    const revision=this.bindingRevision, sequence=this.bindSequence, notes=this.app?.notes, noteRevision=notes?._revCounter;
+    const current=()=>revision===this.bindingRevision&&sequence===this.bindSequence&&this.app?.notes===notes&&this.isBoundForReset();
+    if(!current())return 'failed';
+    const primary=typeof notes?.confirmPrimarySave==='function'?await notes.confirmPrimarySave():true;
+    if(!current())return 'stale';
+    if(!primary||!this.autosave({immediate:true}))return 'failed';
     const saved=this.idb?.saveProject ? await this.flushAutosave() : true;
-    if(revision!==this.bindingRevision || sequence!==this.bindSequence || !this.isBoundForReset())return 'stale';
-    return saved && !this.app?._hasPendingFallbackError?.() ? 'saved' : 'failed';
+    if(!current())return 'stale';
+    return saved && noteRevision===notes?._revCounter && !notes?.lastSaveError &&
+      !this.app?._hasPendingFallbackError?.() ? 'saved' : 'failed';
   }
   persistReset(){
     if(!this.isBoundForReset() || !this.autosave({immediate:true}))return false;
@@ -821,7 +852,16 @@ export class ProductWorkspace{
     receipt.then(release,release);
     return receipt;
   }
-  snapshot(){if(!this.identity)return null;this.project=snapshotWorkspace(this.app,this.identity);this.app.project=this.project;return this.project;}
+  snapshot(options){if(!this.identity)return null;this.project=snapshotWorkspace(this.app,this.identity,options);this.app.project=this.project;return this.project;}
+  _snapshotForAutosave(){
+    const notes=this.app?.notes;
+    if(notes?.canCaptureNotesMirror===false||(notes?.canRestoreNotesFromMirror===false&&!notes.hasAuthoritativeNoteSnapshot)){
+      const error=new Error('Notes are not ready; the previous automatic backup was kept.');
+      error.code='NOTES_MIRROR_NOT_READY';
+      throw error;
+    }
+    return this.snapshot({automaticNotes:true});
+  }
   _isEphemeral(){return Boolean(this.app?._isEphemeralMode?.());}
   async _writeIdbPayload(key,serialized,bindingRevision=this.bindingRevision){
     if(this._isEphemeral())return false;
@@ -850,7 +890,7 @@ export class ProductWorkspace{
     let key;
     let serialized;
     try{
-      const project=this.snapshot();
+      const project=this._snapshotForAutosave();
       if(!project)return false;
       key=this._localKey(this.identity);
       serialized=serializeHexProject(project,{compact:true});
@@ -873,7 +913,7 @@ export class ProductWorkspace{
         let key;
         let serialized;
         try{
-          const project=this.snapshot();
+          const project=this._snapshotForAutosave();
           if(!project)return false;
           key=this._localKey(this.identity);
           serialized=serializeHexProject(project,{compact:true});
@@ -899,7 +939,7 @@ export class ProductWorkspace{
     }
     if(!this.storage)return false;
     try{
-      const project=this.snapshot();
+      const project=this._snapshotForAutosave();
       if(!project)return false;
       this.storage.setItem(this._localKey(this.identity),serializeHexProject(project,{compact:true}));
       this.lastAutosaveError=null;

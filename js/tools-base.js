@@ -1706,6 +1706,88 @@ function captureNoteEditorScope(app) {
     && app.store?.get?.('sliceIndex') === sourceSlice;
 }
 
+// REG-COMMENT-SAVE-RECEIPT: setComment() may have only queued a durable write.
+// Confirm the captured workspace before reporting success, without letting
+// a late receipt close or update a different editor.
+function confirmCommentReceipt(app, sheet, sourceCurrent, feedback, unlock, complete, onConfirmed = null, confirmsPriorEdit = null) {
+  const settle = (receipt, primarySaved = false) => {
+    unlock();
+    const current = sourceCurrent();
+    // Primary history and the whole-workspace save indicator have different
+    // receipts. The mirror can fail after the actual primary text commits.
+    if (current && (receipt === 'saved' || (receipt !== 'stale' && primarySaved && confirmsPriorEdit?.()))) onConfirmed?.();
+    if (!sheet.root.isConnected) return;
+    if (!current || receipt === 'stale') {
+      feedback.textContent = pick('この画面では保存結果を確認できません。', 'The save result could not be confirmed in this view.');
+      return;
+    }
+    if (receipt !== 'saved' && receipt !== 'tab-only') {
+      feedback.textContent = app.notes.lastSaveError?.code === 'NOTES_COMMENT_CONFLICT'
+        ? pick('別の場所でメモが変更されました。入力中のメモは保存できていません。再度「保存」を押すと確定済みのメモを上書きします。',
+          'Another editor changed this comment. Your draft has not been saved. Press Save again to replace the confirmed comment.')
+        : pick('メモはこの画面には反映されていますが、保存できていません。', 'The comment is applied here but has not been saved.');
+      return;
+    }
+    const message = receipt === 'tab-only'
+      ? pick('メモを反映しました（このタブのみ）', 'Comment applied in this tab only')
+      : pick('保存しました', 'Saved');
+    feedback.textContent = message;
+    // A parked child can still be reopened from its parent. Never close the
+    // parent, or pop a status toast over an unrelated visible screen.
+    if (!sheet.root.classList.contains('parked')) complete(receipt);
+  };
+  const notes = app.notes;
+  if (!app.workspace?.confirmEditSave && notes.memoryOnly) {
+    settle('tab-only');
+    return;
+  }
+  feedback.textContent = pick('保存中…', 'Saving…');
+  // Capture the very same writer queue now, before another edit can change
+  // its generation. This is a read of the receipt, not an extra save.
+  let primaryReceipt = null;
+  if (confirmsPriorEdit && typeof notes.confirmPrimarySave === 'function') {
+    try {
+      primaryReceipt = Promise.resolve(notes.confirmPrimarySave()).catch(() => {
+        recordFallback('tools-base:comment-confirm-primary'); return false;
+      });
+    } catch { recordFallback('tools-base:comment-confirm-primary'); }
+  }
+  void (async () => {
+    let receipt;
+    try {
+      if (app.workspace?.confirmEditSave) receipt = await app.workspace.confirmEditSave();
+      else receipt = await (primaryReceipt || notes.confirmPrimarySave?.()) ? 'saved' : 'failed';
+    }
+    catch { recordFallback('tools-base:comment-confirm-save'); receipt = 'failed'; }
+    settle(receipt, primaryReceipt ? await primaryReceipt : false);
+  })();
+}
+
+// A conflict may preserve the local draft while primary storage contains the
+// peer's text. An explicit retry then replaces the canonical peer value;
+// record that history only after confirmation, not when the retry is queued.
+function planCommentHistory(app, addr, after, pending) {
+  const prior = app.notes.comment(addr) || '';
+  const canonical = typeof app.notes.confirmedComment === 'function'
+    ? app.notes.confirmedComment(addr) || '' : prior;
+  const conflict = app.notes.lastSaveError?.code === 'NOTES_COMMENT_CONFLICT' && canonical !== prior;
+  // A primary write might have succeeded while a mirror receipt failed.
+  // Carry the same deferred entry through a subsequent receipt-only retry.
+  const deferred = conflict ? { type:'comment', addr, before:canonical, after }
+    : pending && pending.after === after && prior === after && canonical === after ? pending : null;
+  return { prior, deferred };
+}
+
+function recordConfirmedCommentHistory(app, entry) {
+  if (entry && entry.before !== entry.after) app.recordUndo?.(entry);
+}
+
+function notifyCommentReceipt(app, after, receipt, savedMessage = undefined) {
+  if (receipt === 'tab-only') toast(pick('メモを反映しました（このタブのみ）', 'Comment applied in this tab only'));
+  else if (after) commentSaved(app, savedMessage);
+  else toast(pick('メモを削除しました', 'Comment deleted'));
+}
+
 /** `suggested` fills an empty name field, for example with an inferred name; nothing is saved before 決定. */
 export function showRename(app, addr, { suggested = '' } = {}) {
   const sourceCurrent = captureNoteEditorScope(app);
@@ -1755,21 +1837,31 @@ export function showRename(app, addr, { suggested = '' } = {}) {
 
   const memo = textArea(initialComment, 4);
   sheet.body.append(heading(pick('メモ（覚えておきたいこと）', 'Comment')), memo);
+  let pendingMemoHistory = null;
   sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
-    if (!currentEditor()) return;
+    if (savingRename || !currentEditor()) return;
     const nextComment = cleanComment(memo.value);
+    const history = planCommentHistory(app, addr, nextComment, pendingMemoHistory);
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
-    if (nextComment !== initialComment) {
-      app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
-      initialComment = nextComment;
+    pendingMemoHistory = history.deferred;
+    if (!history.deferred && nextComment !== history.prior) {
+      app.recordUndo?.({ type: 'comment', addr, before: history.prior, after: nextComment });
     }
-    if (nextComment) commentSaved(app);
-    else toast(pick('メモを削除しました', 'Comment deleted'));
+    initialComment = nextComment;
+    savingRename = true;
+    nameIn.disabled = memo.disabled = true;
+    confirmCommentReceipt(app, sheet, () => sourceCurrent() && (app.notes.comment(addr) || '') === nextComment, feedback, () => {
+      savingRename = false;
+      nameIn.disabled = memo.disabled = false;
+    }, receipt => notifyCommentReceipt(app, nextComment, receipt), () => {
+      recordConfirmedCommentHistory(app, pendingMemoHistory);
+      pendingMemoHistory = null;
+    }, pendingMemoHistory ? () => (app.notes.confirmedComment(addr) || '') === nextComment : null);
   }));
 
   if (initialName) {
     sheet.body.append(button(pick('付けた名前を消す', 'Remove custom name'), 'tb-btn danger', () => {
-      if (!currentEditor()) return;
+      if (savingRename || !currentEditor()) return;
       const saved = app.notes.setName(addr, '');
       app.symbols.rename(addr, '');
       if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -1878,8 +1970,9 @@ export function showRename(app, addr, { suggested = '' } = {}) {
 export function showComment(app, addr) {
   const sourceCurrent = captureNoteEditorScope(app);
   const guardEdit = () => {
+    if (!sheet.root.isConnected || sheet.root.classList.contains('parked')) return false;
     if (sourceCurrent()) return true;
-    toast(pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.'));
+    feedback.textContent = pick('編集対象が変わりました。変更は保存していません。', 'The active document changed. No edits were saved.');
     return false;
   };
   const sheet = new Sheet(pick('メモ', 'Comment'));
@@ -1887,17 +1980,34 @@ export function showComment(app, addr) {
   const before = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
-  const save = () => {
-    if (!guardEdit()) return;
-    const after = cleanComment(memo.value);
-    if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
-    if (after !== before) {
-      app.recordUndo?.({ type: 'comment', addr, before, after });
+  const feedback = el('div', 'hint');
+  feedback.setAttribute('role', 'status');
+  let saving = false;
+  let pendingMemoHistory = null;
+  const saveValue = (value) => {
+    if (saving || !guardEdit()) return;
+    const after = cleanComment(value);
+    const history = planCommentHistory(app, addr, after, pendingMemoHistory);
+    if (!app.notes.setComment(addr, value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    memo.value = value;
+    pendingMemoHistory = history.deferred;
+    if (!history.deferred && after !== history.prior) {
+      app.recordUndo?.({ type: 'comment', addr, before: history.prior, after });
     }
-    sheet.close();
-    if (after) commentSaved(app, pick('保存しました', 'Comment saved'));
-    else toast(pick('メモを削除しました', 'Comment deleted'));
+    saving = true;
+    memo.disabled = true;
+    confirmCommentReceipt(app, sheet, () => sourceCurrent() && (app.notes.comment(addr) || '') === after, feedback, () => {
+      saving = false;
+      memo.disabled = false;
+    }, receipt => {
+      sheet.close();
+      notifyCommentReceipt(app, after, receipt, pick('保存しました', 'Comment saved'));
+    }, () => {
+      recordConfirmedCommentHistory(app, pendingMemoHistory);
+      pendingMemoHistory = null;
+    }, pendingMemoHistory ? () => (app.notes.confirmedComment(addr) || '') === after : null);
   };
+  const save = () => saveValue(memo.value);
   memo.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -1907,15 +2017,9 @@ export function showComment(app, addr) {
   sheet.body.append(memo);
   const actions = field(null, pick('保存', 'Save'), save);
   if (before) {
-    actions.append(button(pick('削除', 'Delete'), 'chip danger', () => {
-      if (!guardEdit()) return;
-      if (!app.notes.setComment(addr, '')) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
-      app.recordUndo?.({ type: 'comment', addr, before, after: '' });
-      sheet.close();
-      toast(pick('メモを削除しました', 'Comment deleted'));
-    }));
+    actions.append(button(pick('削除', 'Delete'), 'chip danger', () => saveValue('')));
   }
-  sheet.body.append(actions);
+  sheet.body.append(actions, feedback);
   setTimeout(() => { memo.focus(); memo.select?.(); }, 50) // clock-ok: UI focus timer;
 }
 

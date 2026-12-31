@@ -139,6 +139,18 @@ function mergeConcurrentStructs(base, local, remote, remotelyCleared) {
   return merged;
 }
 
+// A full replacement may physically remove a key. Keep its revision
+// separately from the clear fence so an older absent-key edit cannot ABA.
+function commentFence(meta) {
+  return Math.max(clearRevision(meta), Number.isSafeInteger(meta?.lastNoteReplacementRevision) ? meta.lastNoteReplacementRevision : 0);
+}
+function sameCommentWitness(meta, row, basis) {
+  if (!basis) return true;
+  return Number.isSafeInteger(basis.entryRevision) && Number.isSafeInteger(basis.fenceRevision)
+    && (Number.isSafeInteger(row?.rev) ? row.rev : 0) === basis.entryRevision
+    && commentFence(meta) === basis.fenceRevision;
+}
+
 // REG-NOTES-BULK-CLEAR (tests/notes-idb.test.mjs): clear may commit
 // between two bulk batches. Check its durable watermark in the SAME
 // transaction as every subsequent put/delete/publication, including the last
@@ -237,6 +249,8 @@ export class NotesIdbBackend {
     this._db = null;
     this._openPromise = null;
     this._writeQueue = Promise.resolve();
+    this._writePending = 0;
+    this._commentFenceReads = new Map();
     this._closed = false;
   }
 
@@ -339,9 +353,20 @@ export class NotesIdbBackend {
    * Serialize all mutating operations through a single-writer Promise chain.
    * A failure in one write does not poison subsequent queued writes.
    */
-  _enqueueWrite(fn) {
-    const run = this._writeQueue.then(fn, fn);
-    this._writeQueue = run.then(() => undefined, () => undefined);
+  _enqueueWrite(fn, { reserve = false } = {}) {
+    // Only an idle already-open ordinary point writer may reserve a native
+    // transaction at the edit action. Other operations retain FIFO order.
+    const immediate=reserve&&this._writePending===0&&Boolean(this._db);
+    this._writePending++;
+    let run;
+    if(immediate){
+      try{run=Promise.resolve(fn(true));}catch(error){run=Promise.reject(error);}
+    }else{
+      const start=()=>fn(false);
+      run=this._writeQueue.then(start,start);
+    }
+    const finish=()=>{this._writePending--;};
+    this._writeQueue=run.then(finish,finish);
     return run;
   }
 
@@ -349,7 +374,7 @@ export class NotesIdbBackend {
    * Load all entries, tombstones, and metadata for a given storeId.
    *
    * @param {string} storeId
-   * @returns {Promise<{ found: boolean, entries: { names: Map, comments: Map, vars: Map, types: Map }, tombstones: Map<string, { rev: number, updatedAt: number }>, meta: object | null }>}
+   * @returns {Promise<{ found: boolean, entries: { names: Map, comments: Map, vars: Map, types: Map }, tombstones: Map<string, { rev: number, updatedAt: number }>, commentRevisions: Map<string,number>, meta: object | null }>}
    */
   async loadStore(storeId) {
     const id = normalizeStoreId(storeId);
@@ -374,10 +399,12 @@ export class NotesIdbBackend {
         types: new Map(),
       };
       const tombstones = new Map();
+      const commentRevisions = new Map();
       const list = Array.isArray(rows) ? rows : [];
 
       for (const row of list) {
         if (!row || !VALID_KINDS.has(row.kind) || typeof row.key !== 'string') continue;
+        if (row.kind === 'comments') commentRevisions.set(row.key, Number.isSafeInteger(row.rev) ? row.rev : 0);
         if (row.deleted) {
           tombstones.set(makeCompositeKey(row.kind, row.key), {
             rev: Number.isFinite(row.rev) ? row.rev : 0,
@@ -393,11 +420,100 @@ export class NotesIdbBackend {
         found,
         entries,
         tombstones,
+        commentRevisions,
         meta: meta || null,
       };
     } catch (err) {
       throw normalizeNotesIdbError(err, 'Failed to load store from IndexedDB');
     }
+  }
+
+  // Reserve a real metadata read at a genuinely new comment's edit
+  // action, not when a queued write later drains. An already-observed
+  // absent key may be created after a preceding clear, but a later clear
+  // must not resurrect an older unsubmitted draft.
+  captureCommentFence(storeId) {
+    if (!this._db) return null;
+    // Synchronous burst edits may conservatively share an earlier action-time
+    // fence in this same turn; never refresh it at writer-queue drain.
+    const previous=this._commentFenceReads.get(storeId);
+    if(previous)return previous;
+    try {
+      const tx=this._db.transaction([NOTES_STORE_META],'readonly');
+      const done=txDone(tx);
+      const witness={revision:null,ready:null};
+      this._commentFenceReads.set(storeId,witness);
+      queueMicrotask(()=>{if(this._commentFenceReads.get(storeId)===witness)this._commentFenceReads.delete(storeId);});
+      witness.ready=Promise.all([requestToPromise(tx.objectStore(NOTES_STORE_META).get(storeId)),done])
+        .then(([meta])=>{witness.revision=commentFence(meta);},error=>{recordFallback('notes-idb:comment-fence-unavailable',error);});
+      return witness;
+    } catch(error) { recordFallback('notes-idb:comment-fence-unavailable',error); return null; }
+  }
+
+  // REG-NOTES-MIRROR-SEED (tests/notes-idb.test.mjs): a prior missing
+  // read is only a hint. A peer's first write or clear must win if it
+  // commits before this transaction; never replace an existing primary.
+  /** @param {string} storeId @param {{[key:string]:any}} snapshot @param {{guard?:()=>boolean}} [options] */
+  seedIfMissing(storeId, snapshot = {}, { guard = () => true } = {}) {
+    const id = normalizeStoreId(storeId);
+    const rows = new Map();
+    const ts = Date.now();
+    for (const kind of VALID_KINDS) {
+      for (const [key, value] of toEntriesList(snapshot?.[kind])) {
+        if (value == null || !String(key)) continue;
+        rows.set(makeCompositeKey(kind, key), { storeId:id, kind, key:String(key),
+          value:String(value), deleted:false, rev:1, updatedAt:ts });
+      }
+    }
+    for (const [compKey] of toRecordMap(snapshot?.tombstones)) {
+      const parsed = parseCompositeKey(compKey);
+      if (!parsed || !parsed.key) continue;
+      rows.set(compKey, { storeId:id, ...parsed, value:null, deleted:true, rev:1, updatedAt:ts });
+    }
+    const meta = { storeId:id, revision:1, generation:snapshot?.generation || '',
+      structs:Array.isArray(snapshot?.structs) ? snapshot.structs : [],
+      cleared:false, lastClearRevision:0, lastNoteReplacementRevision:0, updatedAt:ts,
+      migratedFromLocalStorage:Boolean(snapshot?.migratedFromLocalStorage) };
+    return this._enqueueWrite(async () => {
+      const db = await this.open();
+      const tx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readwrite');
+      const done = txDone(tx);
+      try {
+        const metas = tx.objectStore(NOTES_STORE_META);
+        const entries = tx.objectStore(NOTES_STORE_ENTRIES);
+        const existing = await requestToPromise(metas.get(id));
+        // Count orphan rows too. Some supported test adapters expose getAll
+        // rather than count; both checks belong to this exact transaction.
+        const index = entries.index(NOTES_INDEX_BY_STORE);
+        const count = existing ? 0 : (typeof index.count === 'function'
+          ? await requestToPromise(index.count(id))
+          : (await requestToPromise(index.getAll(id))).length);
+        if (existing || count) {
+          await done;
+          return { seeded:false, primaryPresent:true, revision:existing?.revision ?? null };
+        }
+        if (!guard() || (!rows.size && !meta.structs.length)) {
+          await done;
+          return { seeded:false, primaryPresent:false, revision:0 };
+        }
+        // Do not publish metadata or any prefix unless every row commits.
+        for (const row of rows.values()) entries.put(row);
+        metas.put(meta);
+        await done;
+        return { seeded:true, primaryPresent:true, revision:1 };
+      } catch (error) {
+        try { tx.abort(); } catch { recordFallback('notes-idb:seed-abort-failed'); }
+        await Promise.allSettled([done]);
+        throw normalizeNotesIdbError(error, 'Failed to seed missing notes');
+      }
+    });
+  }
+
+  // Returning null means the caller must keep the original action-time
+  // witness path; a delayed/wrapped backend cannot pretend it reserved now.
+  tryReserveCommentDelta(storeId,key,value,options) {
+    if(!this._db||this._writePending||this.putDelta!==NotesIdbBackend.prototype.putDelta)return null;
+    return this.putDelta(storeId,'comments',key,value,{...options,reserveEditFence:true});
   }
 
   /**
@@ -409,69 +525,83 @@ export class NotesIdbBackend {
    * @param {'names'|'comments'|'vars'|'types'} kind
    * @param {string} key
    * @param {string|null|undefined} value
-   * @param {{ generation?: string, rev?: number, updatedAt?: number }} [options]
-   * @returns {Promise<{ revision: number }>}
+   * @param {{ generation?: string, rev?: number, updatedAt?: number, commentBasis?: {entryRevision:number,fenceRevision:number}, reserveEditFence?:boolean }} [options]
+   * @returns {Promise<{ revision: number, commentConflict?:boolean, commentFenceRevision?:number }>}
    */
-  putDelta(storeId, kind, key, value, { generation, rev, updatedAt } = {}) {
+  putDelta(storeId, kind, key, value, { generation, rev, updatedAt, commentBasis, reserveEditFence = false } = {}) {
     const id = normalizeStoreId(storeId);
     const validKind = normalizeKind(kind);
     const entryKey = String(key);
 
-    return this._enqueueWrite(async () => {
-      const db = await this.open();
+    return this._enqueueWrite(async reserved => {
+      const db = this._db || await this.open();
       try {
         const tx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readwrite');
         const done = txDone(tx);
         const metaStore = tx.objectStore(NOTES_STORE_META);
         const entryStore = tx.objectStore(NOTES_STORE_ENTRIES);
 
-        let nextRevision = 0;
-        await new Promise((resolve, reject) => {
-          const getReq = metaStore.get(id);
-          getReq.onerror = () => reject(getReq.error || new Error('IndexedDB meta get failed'));
-          getReq.onsuccess = () => {
-            try {
-              const existingMeta = getReq.result;
-              const currentRev = Number.isFinite(existingMeta?.revision) ? existingMeta.revision : 0;
-              const requestedRev = Number.isFinite(rev) ? rev : 0;
-              nextRevision = Math.max(currentRev + 1, requestedRev);
-              const ts = Number.isFinite(updatedAt) ? updatedAt : Date.now();
-              const deleted = value == null;
-
-              entryStore.put({
-                storeId: id,
-                kind: validKind,
-                key: entryKey,
-                value: deleted ? null : String(value),
-                deleted,
-                updatedAt: ts,
-                rev: nextRevision,
-              });
-
-              metaStore.put({
-                storeId: id,
-                revision: nextRevision,
-                generation: generation ?? existingMeta?.generation ?? '',
-                structs: Array.isArray(existingMeta?.structs) ? existingMeta.structs : [],
-                lastClearRevision: clearRevision(existingMeta),
-                cleared: false,
-                updatedAt: ts,
-                migratedFromLocalStorage: Boolean(existingMeta?.migratedFromLocalStorage),
-              });
-              resolve(undefined);
-            } catch (putErr) {
-              try { tx.abort(); } catch { recordFallback('notes-idb:catch_L391'); }
-              reject(putErr);
+        let nextRevision = 0, fenceRevision = 0, conflict = false, cause;
+        let existingMeta, row, metaReady=false;
+        const checkRow=validKind==='comments'&&Boolean(commentBasis);
+        let rowReady=!checkRow;
+        const fail=error=>{
+          if(cause)return;
+          cause=error;
+          try { tx.abort(); } catch { recordFallback('notes-idb:point-abort-failed'); }
+        };
+        const writeWhenReady=()=>{
+          if(!metaReady||!rowReady||cause)return;
+          try{
+            const currentRev=Number.isFinite(existingMeta?.revision)?existingMeta.revision:0;
+            fenceRevision=commentFence(existingMeta);
+            if(checkRow){
+              // An idle native transaction reserved at this edit action may
+              // establish a new key's fence. Never relax the row CAS.
+              const witness=reserved&&reserveEditFence&&commentBasis.entryRevision===0&&!row
+                ?{...commentBasis,fenceRevision}:commentBasis;
+              if(!sameCommentWitness(existingMeta,row,witness)){
+                conflict=true;nextRevision=currentRev;return;
+              }
             }
-          };
-        });
-
-        await done;
-        return { revision: nextRevision };
+            nextRevision=Math.max(currentRev+1,Number.isFinite(rev)?rev:0);
+            const ts=Number.isFinite(updatedAt)?updatedAt:Date.now();
+            const deleted=value==null;
+            entryStore.put({storeId:id,kind:validKind,key:entryKey,
+              value:deleted?null:String(value),deleted,updatedAt:ts,rev:nextRevision});
+            metaStore.put({
+              storeId:id,revision:nextRevision,
+              generation:generation??existingMeta?.generation??'',
+              structs:Array.isArray(existingMeta?.structs)?existingMeta.structs:[],
+              lastClearRevision:clearRevision(existingMeta),
+              lastNoteReplacementRevision:existingMeta?.lastNoteReplacementRevision??0,
+              cleared:false,updatedAt:ts,
+              migratedFromLocalStorage:Boolean(existingMeta?.migratedFromLocalStorage),
+            });
+          }catch(error){fail(error);}
+        };
+        // REG-MEMO-CAS-RECEIPT: both reads are issued together; enqueue
+        // the writes during the LAST successful request's active callback.
+        // Do not let a Promise.all continuation outlive a short transaction.
+        const completion=done.then(()=>null,error=>error);
+        try{
+          const metaReq=metaStore.get(id);
+          metaReq.onsuccess=()=>{existingMeta=metaReq.result;metaReady=true;writeWhenReady();};
+          metaReq.onerror=()=>fail(metaReq.error||new Error('IndexedDB meta get failed'));
+          if(checkRow){
+            const rowReq=entryStore.get([id,validKind,entryKey]);
+            rowReq.onsuccess=()=>{row=rowReq.result;rowReady=true;writeWhenReady();};
+            rowReq.onerror=()=>fail(rowReq.error||new Error('IndexedDB comment get failed'));
+          }
+        }catch(error){fail(error);}
+        const failure=await completion;
+        if(cause||failure)throw cause||failure;
+        return { revision:nextRevision, ...(validKind==='comments'?{commentFenceRevision:fenceRevision}:{}),
+          ...(conflict?{commentConflict:true}:{}) };
       } catch (err) {
         throw normalizeNotesIdbError(err, 'Failed to write delta to IndexedDB');
       }
-    });
+    }, {reserve:reserveEditFence&&validKind==='comments'});
   }
 
   /**
@@ -488,6 +618,7 @@ export class NotesIdbBackend {
    * @param {{
    *   v?: number, generation?: string, revision?: number, rev?: number, updatedAt?: number,
    *   baseRevision?: number, snapshotRevision?: number, baseStructs?: object[], structs?: object[],
+   *   commentViewRevision?:number, commentRevisions?:Map<string,number>,
    *   entries?: object, names?: object, comments?: object, vars?: object, types?: object,
    *   tombstones?: object, localDirty?: object, cleared?: boolean, migratedFromLocalStorage?: boolean
    * }} snapshot
@@ -586,6 +717,7 @@ export class NotesIdbBackend {
               ? snapshot.structs
               : (Array.isArray(existingMeta?.structs) ? existingMeta.structs : []),
             lastClearRevision: snapshot?.cleared ? nextRevision : clearRevision(existingMeta),
+            lastNoteReplacementRevision: nextRevision,
             cleared: Boolean(snapshot?.cleared),
             updatedAt: ts,
             migratedFromLocalStorage: snapshot?.migratedFromLocalStorage != null
@@ -616,7 +748,7 @@ export class NotesIdbBackend {
               throw error;
             }
             await done;
-            return { revision: nextRevision };
+            return { revision: nextRevision, commentFenceRevision:nextRevision, commentKeys:toWrite.filter(row=>row.kind==='comments').map(row=>row.key) };
           }
 
           const expectedClear = clearRevision(existingMeta);
@@ -637,7 +769,7 @@ export class NotesIdbBackend {
           }
           await writeBulkBatch(db, id, existingMeta, false, meta => meta.put(nextMeta));
 
-          return { revision: nextRevision };
+          return { revision: nextRevision, commentFenceRevision:nextRevision, commentKeys:toWrite.filter(row=>row.kind==='comments').map(row=>row.key) };
         }
 
         // OCC merge path (`replace === false`):
@@ -664,6 +796,8 @@ export class NotesIdbBackend {
             existingByComp.set(makeCompositeKey(row.kind, row.key), row);
           }
 
+          const commentViewRevision = Number.isSafeInteger(snapshot?.commentViewRevision) ? snapshot.commentViewRevision : Math.min(baseRev,snapshotRev);
+          const commentRevisions = snapshot?.commentRevisions instanceof Map ? snapshot.commentRevisions : null;
           const recordsToPut = [];
           const handled = new Set();
 
@@ -694,6 +828,12 @@ export class NotesIdbBackend {
               const existingRev = Number.isFinite(existing?.rev) ? existing.rev : 0;
               const tombRev = Number.isFinite(tomb?.rev) ? tomb.rev : 0;
               const tombTs = Number.isFinite(tomb?.updatedAt) ? tomb.updatedAt : ts;
+              if (parsed.kind==='comments') {
+                const visibleBase=Math.max(commentViewRevision,commentRevisions?.get(parsed.key)??0);
+                if ((existing&&existingRev>visibleBase)||(commentFence(existingMeta)>0&&commentFence(existingMeta)>visibleBase)) {
+                  handled.add(compKey);continue;
+                }
+              }
               // Keep newer remote live entry if remote rev > baseRev and remote is strictly newer.
               if (existing && !existing.deleted && existingRev > baseRev && existingRev > tombRev && (existing.updatedAt ?? 0) > tombTs) {
                 handled.add(compKey);
@@ -715,10 +855,14 @@ export class NotesIdbBackend {
             for (const [compKey, item] of incomingLive.entries()) {
               if (handled.has(compKey)) continue;
               const existing = existingByComp.get(compKey);
+              // A point receipt on another key is not an observation of this
+              // passive comment. Also forbid restoring rows removed by a
+              // later full replacement, even if that key is absent now.
+              const visibleBase = item.kind==='comments' ? Math.max(commentViewRevision, commentRevisions?.get(item.key) ?? 0) : baseRev;
+              if (item.kind==='comments' && commentFence(existingMeta)>0 && commentFence(existingMeta)>visibleBase) continue;
               if (existing) {
                 const existingRev = Number.isFinite(existing.rev) ? existing.rev : 0;
-                // Another tab updated or deleted this key after our baseRevision: keep remote.
-                if (existingRev > baseRev) {
+                if (existingRev > visibleBase) {
                   handled.add(compKey);
                   continue;
                 }
@@ -749,6 +893,11 @@ export class NotesIdbBackend {
           // base. Only an existing metadata row can represent a deletion.
           const baseStructs = existingMeta ? snapshot?.baseStructs : undefined;
           const structs = mergeConcurrentStructs(baseStructs, snapshot?.structs, remoteStructs, remotelyCleared);
+          for (const [compKey, dirty] of localDirty.entries()) {
+            if (!compKey.startsWith('comments:') || !dirty?.commentBasis) continue;
+            if (!sameCommentWitness(existingMeta, existingByComp.get(compKey), dirty.commentBasis))
+              return { nextRevision:currentRev, recordsToPut:[], nextMeta:existingMeta, commentConflict:true };
+          }
           const hasLiveWrite = structs.length > 0 || recordsToPut.some((rec) => !rec.deleted);
           const nextCleared = snapshot?.cleared === true
             ? true
@@ -760,6 +909,7 @@ export class NotesIdbBackend {
             generation: snapshot?.generation ?? existingMeta?.generation ?? '',
             structs,
             lastClearRevision: snapshot?.cleared === true ? nextRevision : priorClear,
+            lastNoteReplacementRevision: existingMeta?.lastNoteReplacementRevision ?? 0,
             cleared: nextCleared,
             updatedAt: ts,
             migratedFromLocalStorage: snapshot?.migratedFromLocalStorage != null
@@ -767,7 +917,7 @@ export class NotesIdbBackend {
               : Boolean(existingMeta?.migratedFromLocalStorage),
           };
 
-          return { nextRevision, recordsToPut, nextMeta };
+          return { nextRevision, recordsToPut, nextMeta, commentConflict:false };
         };
 
         // Fast path: when total incoming items fit inside a single chunk, perform
@@ -782,11 +932,12 @@ export class NotesIdbBackend {
             requestToPromise(metaStore.get(id)),
             requestToPromise(entryStore.index(NOTES_INDEX_BY_STORE).getAll(id)),
           ]);
-          const { nextRevision, recordsToPut, nextMeta } = buildMergedRecords(existingMeta, existingRows);
+          const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
+          if (commentConflict) { await done; return { revision:nextRevision, commentConflict:true }; }
           for (const rec of recordsToPut) entryStore.put(rec);
           metaStore.put(nextMeta);
           await done;
-          return { revision: nextRevision };
+          return { revision: nextRevision, commentFenceRevision:commentFence(nextMeta), commentKeys:recordsToPut.filter(row=>row.kind==='comments').map(row=>row.key) };
         }
 
         // Chunked path for large snapshots (> batchSize).
@@ -798,7 +949,8 @@ export class NotesIdbBackend {
         ]);
         await readDone;
 
-        const { nextRevision, recordsToPut, nextMeta } = buildMergedRecords(existingMeta, existingRows);
+        const { nextRevision, recordsToPut, nextMeta, commentConflict } = buildMergedRecords(existingMeta, existingRows);
+        if (commentConflict) return { revision:nextRevision, commentConflict:true };
         for (let i = 0; i < recordsToPut.length; i += batchSize) {
           await writeBulkBatch(db, id, existingMeta, true, store => {
             const end = Math.min(recordsToPut.length, i + batchSize);
@@ -807,7 +959,7 @@ export class NotesIdbBackend {
         }
         await writeBulkBatch(db, id, existingMeta, false, meta => meta.put(nextMeta));
 
-        return { revision: nextRevision };
+        return { revision: nextRevision, commentFenceRevision:commentFence(nextMeta), commentKeys:recordsToPut.filter(row=>row.kind==='comments').map(row=>row.key) };
       } catch (err) {
         throw normalizeNotesIdbError(err, 'Failed to replace store in IndexedDB');
       }
@@ -859,7 +1011,7 @@ export class NotesIdbBackend {
                   last.onsuccess = batch;
                 } else {
                   meta.put({ storeId:id, revision:nextRevision, generation:generation ?? old?.generation ?? '',
-                    structs:[], cleared:true, lastClearRevision:nextRevision, updatedAt:Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+                    structs:[], cleared:true, lastClearRevision:nextRevision, lastNoteReplacementRevision:nextRevision, updatedAt:Number.isFinite(updatedAt) ? updatedAt : Date.now(),
                     migratedFromLocalStorage:Boolean(old?.migratedFromLocalStorage) });
                 }
               });
