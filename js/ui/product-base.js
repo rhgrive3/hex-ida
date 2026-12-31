@@ -17,7 +17,7 @@ import {
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight, indexHeightBeforeSearch } from './dense-rows.js';
-import { indexColumns, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
+import { indexColumns, functionWindow, bindIndexColumns, indexRow, addressRow, refsButton } from './index-columns.js';
 import { readIndexView, applyIndexDensity, scopeColumns, INDEX_VIEW_EVENT } from './index-view.js';
 import { filterSegments, indexViewButton, indexFoot, indexPager } from './index-controls.js';
 import { rowGroup, actionRow } from './setting-rows.js';
@@ -3034,7 +3034,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const routeSignal = routeContext.signal || fallbackRouteController.signal;
   const queryScope = createChildTaskScope(routeSignal);
 
-  const showRows = (items, renderRow, emptyText, emptyAction = null, measureHeight = indexRowHeight) => {
+  const showRows = (items, renderRow, emptyText, emptyAction = null, measureHeight = indexRowHeight, word = null) => {
     // REG-INDEX-INPUT-TURN: read the density before replacing any rows.
     // Reading computed style between the count and the list forces style
     // calculation on a partially populated result.
@@ -3046,7 +3046,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // Another row height (「表示」): stay at the same row.
       pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * rowHeight / virtual.rowHeight);
     }
-    virtual?.dispose(); virtual = null;
+    const retain = word && !pendingVirtualState && virtual?.root.hidden &&
+      virtual.functionWindow?.refresh(items, renderRow, rowHeight);
+    if (!retain) { virtual?.dispose(); virtual = null; }
     const page = items?.queryPage;
     let foot = null;
     let more = null;
@@ -3153,9 +3155,19 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
       (foot ? foot.words : output).append(note);
     }
-    virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (!retain) virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     // Column titles sort the table of functions; the others have one order.
-    output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}), virtual.root);
+    output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}));
+    if (retain) {
+      // The rows stay mounted. Publish fresh counts, controls and status
+      // even if only the number of hidden library matches has changed.
+      content.firstElementChild.replaceWith(output);
+      virtual.root.hidden = false;
+      content.append(foot.root);
+      return foot.words;
+    }
+    if (word) virtual.functionWindow = functionWindow(app, word, virtual);
+    output.append(virtual.root);
     if (more) {
       // Continue scrolling without replacing the first page. Keep page jumps for
       // distant addresses and stop automatically growing very large queries.
@@ -3175,8 +3187,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     return foot?.words ?? null;
   };
 
-  const showSearching = () => {
-    if (!pendingVirtualState || !virtual) {
+  const showSearching = word => {
+    if (pendingVirtualState && virtual) return;
+    if (virtual?.functionWindow?.available(virtual, word)) {
+      // Never leave old rows visible or interactive during an async query.
+      const list = virtual.root;
+      list.hidden = true;
+      while (list.previousSibling) list.previousSibling.remove();
+      while (list.nextSibling) list.nextSibling.remove();
+      list.before(loadingState(text('索引を検索しています…', 'Searching index…')));
+    } else {
       virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('索引を検索しています…', 'Searching index…')));
     }
@@ -3399,7 +3419,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const measureHeight = q && virtual && !pendingVirtualState
         ? indexHeightBeforeSearch(content.ownerDocument?.defaultView)
         : indexRowHeight;
-      showSearching();
+      showSearching(q);
       try {
         let library = null;
         try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
@@ -3441,7 +3461,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
-            : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null), measureHeight);
+            : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null), measureHeight, q);
         if (q) explorerIndex.prioritizeIndexPaint(app, signal, content.ownerDocument);
         if (words && library?.total) {
           if (!q) words.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));

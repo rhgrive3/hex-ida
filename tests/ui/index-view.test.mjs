@@ -181,3 +181,57 @@ test('REG-INDEX-INPUT-DENSITY: read before replacing the list, expire across fra
   height = 46;
   assert.equal(hidden(), 46);
 });
+
+test('REG-FUNCTION-WINDOW: a repeated 142-hit query can retain its visible rows only with identical actions and cells', async () => {
+  const { functionWindow } = await import('../../js/ui/index-columns.js');
+  const values = { file:{}, sliceIndex:0 };
+  const app = { symbols:{}, store:{ get:key => values[key] } };
+  const page = () => Object.assign(Array.from({ length:142 }, (_, i) => ({ addr:BigInt(i), name:'raw' + i })), {
+    queryPage:{ offset:0, next:null },
+  });
+  const row = (item, index) => ({ title:'same display', memo:'', style:{}, index });
+  const list = {
+    items:page(), renderRow:row, rowHeight:24, first:0, last:32, renderedTop:0,
+    root:{ scrollTop:0, dataset:{}, contains:() => false },
+    window:{ children:Array.from({ length:32 }, (_, i) => ({
+      firstElementChild:{ isEqualNode:n => n.index === i && !n.memo && n.style.height === '100%' },
+    })) },
+  };
+  const q = '.cxx_destruct';
+  const snapshot = functionWindow(app, q, list);
+  assert.ok(snapshot);
+  assert.equal(snapshot.available(list, q), true);
+  assert.equal(snapshot.available(list, 'other'), false);
+  list.root.scrollTop = 10;
+  assert.equal(snapshot.available(list, q), false);
+  list.root.scrollTop = 0;
+  list.root.dataset.activeVirtualIndex = '1';
+  assert.equal(snapshot.available(list, q), false);
+  delete list.root.dataset.activeVirtualIndex;
+  values.sliceIndex++;
+  assert.equal(snapshot.available(list, q), false);
+  values.sliceIndex--;
+  const original = values.file;
+  values.file = {};
+  assert.equal(snapshot.refresh(page(), row, 24), false, 'file changed during query');
+  values.file = original;
+  const renamed = page();
+  renamed[1].name = 'same pretty name, different bookmark action';
+  assert.equal(snapshot.refresh(renamed, row, 24), false);
+  const moved = page();
+  moved[0].addr = 9n;
+  assert.equal(snapshot.refresh(moved, row, 24), false);
+  const more = page();
+  more.queryPage.next = 142;
+  assert.equal(snapshot.refresh(more, row, 24), false);
+  assert.equal(functionWindow(app, q, { ...list, items:more }), null, 'old scroll handler owns its page');
+  assert.equal(snapshot.refresh(page(), row, 44), false);
+  assert.equal(snapshot.refresh(page(), (x,i) => ({ ...row(x,i), memo:i === 31 ? 'edited' : '' }), 24), false);
+  assert.equal(list.renderRow, row, 'failure leaves the original renderer in place');
+  const latest = page();
+  latest[141].name = 'offscreen edit';
+  const render = (x,i) => row(x,i);
+  assert.equal(snapshot.refresh(latest, render, 24), true);
+  assert.equal(list.items, latest);
+  assert.equal(list.renderRow, render, 'scrolling uses the new renderer');
+});
