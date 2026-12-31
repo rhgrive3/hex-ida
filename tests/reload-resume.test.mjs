@@ -363,3 +363,107 @@ test('REG-BOOKMARK-NOTE-LIMIT: keep overlong input intact and allow a corrected 
   await new Promise(resolve => setTimeout(resolve, 0)); // Sheet.close disposes its parked chain next task.
   assert.equal(overlay.querySelector('input'), null);
 });
+
+// REG-BOOKMARK-NOTE-SAVE-FEEDBACK: BookmarkStore changes in-memory state and
+// notifies the autosave observer; it does not return a durable save receipt.
+test('REG-BOOKMARK-NOTE-SAVE-FEEDBACK: no saved toast before autosave is confirmed', async () => {
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {setLang,lang}=await import('../js/i18n.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const previousLang=lang(),overlay=document.getElementById('overlays');
+  const results=[];
+  try {
+    for(const locale of ['ja','en']) for(const ephemeral of [false,true]){
+      setLang(locale);
+      const addr=17n;
+      let observerCalls=0, previousSaved='prior', pendingNote;
+      const bookmarks=new BookmarkStore({onChange:event=>{
+        observerCalls++;
+        if(!ephemeral)pendingNote=event.item?.note;
+      }});
+      bookmarks.setNote(addr,{note:previousSaved});
+      observerCalls=0;pendingNote=undefined;
+      editBookmarkNote({bookmarks,_isEphemeralMode:()=>ephemeral},addr,'example');
+      const input=overlay.querySelector('input'),save=overlay.querySelector('.chip');
+      input.value='edited';
+      save.click();
+      assert.equal(bookmarks.get(addr).note,'edited');
+      assert.equal(observerCalls,1);
+      assert.equal(previousSaved,'prior','no durable receipt');
+      assert.equal(pendingNote,ephemeral?undefined:'edited');
+      const toast=overlay.querySelector('.toast').textContent;
+      results.push({locale,ephemeral,toast});
+      await new Promise(resolve=>setTimeout(resolve,0));
+    }
+    for(const {locale,ephemeral,toast} of results) {
+      const expected=locale==='ja'
+        ? (ephemeral?'ブックマークメモをこのタブ内だけで更新しました。端末には保存されません。':'ブックマークメモを更新しました。自動保存はまだ確認できていません。')
+        : (ephemeral?'Bookmark note updated in this tab only. It will not be saved to this device.':'Bookmark note updated. Automatic save has not yet been confirmed.');
+      assert.equal(toast,expected,`${locale} ephemeral=${ephemeral}`);
+    }
+  } finally {closeAllSheets();setLang(previousLang);}
+});
+
+test('REG-BOOKMARK-NOTE-SAVE-FEEDBACK: keep the draft on failed in-memory update and allow retry', async () => {
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays'),addr=17n;
+  const bookmarks=new BookmarkStore();
+  bookmarks.setNote(addr,{note:'prior'});
+  const write=bookmarks.setNote.bind(bookmarks);
+  let attempts=0;
+  bookmarks.setNote=(...args)=>{attempts++;return attempts===1?null:write(...args);};
+  try {
+    editBookmarkNote({bookmarks},addr,'example');
+    const input=overlay.querySelector('input'),save=overlay.querySelector('.chip');
+    input.value='edited';
+    save.click();
+    assert.equal(bookmarks.get(addr).note,'prior');
+    assert.equal(overlay.querySelector('input'),input);
+    assert.equal(input.value,'edited');
+    assert.match(overlay.querySelector('.bookmark-note-warning').textContent,/更新できません|Could not update/);
+    save.click();
+    assert.equal(attempts,2);
+    assert.equal(bookmarks.get(addr).note,'edited');
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.equal(overlay.querySelector('input'),null);
+  } finally{closeAllSheets();}
+});
+
+test('REG-BOOKMARK-NOTE-SAVE-FEEDBACK: rejected new note does not evict an existing bookmark at capacity', async () => {
+  const {editBookmarkNote}=await import('../js/ui/product-base.js');
+  const {BookmarkStore}=await import('../js/cache/delta-session.js');
+  const {closeAllSheets}=await import('../js/ui.js');
+  const overlay=document.getElementById('overlays'),addr=17n,oldAddr=19n;
+  const changes=[];
+  const bookmarks=new BookmarkStore({maxEntries:1,onChange:event=>changes.push(event)});
+  bookmarks.setNote(oldAddr,{note:'keep until a successful new note',name:'existing'});
+  changes.length=0;
+  const write=bookmarks.setNote.bind(bookmarks);
+  let attempts=0;
+  bookmarks.setNote=(...args)=>{attempts++;return attempts===1?null:write(...args);};
+  try {
+    editBookmarkNote({bookmarks},addr,'new');
+    const input=overlay.querySelector('input'),save=overlay.querySelector('.chip');
+    input.value='new note';
+    save.click();
+    assert.equal(bookmarks.count,1);
+    assert.equal(bookmarks.get(oldAddr)?.note,'keep until a successful new note');
+    assert.equal(bookmarks.has(addr),false);
+    assert.equal(changes.length,0,'no autosave observer on rejected write');
+    assert.equal(overlay.querySelector('input'),input);
+    assert.equal(input.value,'new note');
+    save.click();
+    assert.equal(attempts,2);
+    assert.equal(bookmarks.get(addr)?.note,'new note');
+    assert.equal(bookmarks.get(addr)?.name,'new');
+    assert.equal(bookmarks.count,1);
+    assert.equal(bookmarks.has(oldAddr),false,'successful add retains the existing capacity policy');
+    assert.equal(changes.length,1,'new note publishes a single completed update');
+    assert.equal(changes[0].item.note,'new note');
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.equal(overlay.querySelector('input'),null);
+  } finally{closeAllSheets();}
+});

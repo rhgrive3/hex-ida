@@ -633,11 +633,26 @@ export function editBookmarkNote(app, addr, name) {
       input.focus();
       return;
     }
-    if (!app.bookmarks?.has?.(addr)) app.bookmarks?.toggle?.(addr, { name });
-    app.bookmarks?.setNote?.(addr, { note, name });
+    // REG-BOOKMARK-NOTE-SAVE-FEEDBACK: setNote updates the in-memory
+    // bookmark and schedules autosave; it has no durable storage receipt.
+    let updated = false;
+    if (typeof app.bookmarks?.setNote === 'function') {
+      // setNote also creates an absent bookmark. A preliminary toggle could
+      // publish an empty entry (and evict another at capacity) before failure.
+      const result = app.bookmarks.setNote(addr, { note, name });
+      updated = result !== null && app.bookmarks.get?.(addr)?.note === note;
+    }
+    if (!updated) {
+      warning.textContent = text('ブックマークメモを更新できませんでした。入力したメモを残しています。もう一度お試しください。',
+        'Could not update the bookmark note. Your draft is still here. Try again.');
+      input.focus();
+      return;
+    }
     notifyMission();
     sheet.close();
-    toast(text('ブックマークメモを保存しました。', 'Bookmark note saved.'));
+    toast(app._isEphemeralMode?.()
+      ? text('ブックマークメモをこのタブ内だけで更新しました。端末には保存されません。', 'Bookmark note updated in this tab only. It will not be saved to this device.')
+      : text('ブックマークメモを更新しました。自動保存はまだ確認できていません。', 'Bookmark note updated. Automatic save has not yet been confirmed.'));
   };
   input.addEventListener('input', () => { warning.textContent = ''; input.removeAttribute('aria-invalid'); });
   field.append(input, button(text('保存', 'Save'), 'chip', save));

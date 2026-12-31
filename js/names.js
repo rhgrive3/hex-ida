@@ -337,6 +337,7 @@ export class NoteStore {
     this._confirmedMissingPrimary = false;
     this._authoritativeNotes = false;
     this._restoringMirror = false;
+    this._ownSeedReceipt = null;
     this._deferredSnapshot = 0;
     this._fullNoteReadFailed = false;
     this._mirrorRefreshRequired = false;
@@ -438,6 +439,7 @@ export class NoteStore {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._ownSeedReceipt = null;
     if (this._windowObj && this._onStorage && typeof this._windowObj.removeEventListener === 'function') {
       try { this._windowObj.removeEventListener('storage', this._onStorage); } catch { recordFallback('names:catch_L394'); /* ignore */ }
     }
@@ -541,6 +543,7 @@ export class NoteStore {
     if (!this.canRestoreNotesFromMirror) return { seeded:false, refreshed:false };
     if (!migration && this.hasPendingProjectMirror) snapshot = this._pendingProjectMirror;
     const revision = this._revCounter;
+    const epoch = this._commentClearEpoch;
     const current = () => !this._disposed && revision === this._revCounter && guard();
     this._restoringMirror = true;
     this._confirmedMissingPrimary = false;
@@ -558,6 +561,13 @@ export class NoteStore {
         guard:current, pending, localStructs, baseStructs:this._idbSnapshot.structs,
       });
       if (this._disposed || !guard()) return { ...result, detached:true, refreshed:false };
+      if (result.seeded && Number.isSafeInteger(result.revision) && result.revision > 0 &&
+          epoch === this._commentClearEpoch) {
+        // REG-NOTES-OWN-SEED-SUCCESSOR: record only local names/memos
+        // inserted by this seed, not a peer's winning primary or backup-only rows.
+        this._ownSeedReceipt = { revision: result.revision, epoch, guard,
+          rows: new Map([...pending].filter(([, edit]) => edit.kind === 'names' || edit.kind === 'comments')) };
+      }
       if ((result.seeded || (result.empty && current())) && (pending.size || localStructs)) {
         // Only a matching local basis may be refreshed by the complete read.
         if (localStructs) this._idbSnapshot.structs = localStructs;
@@ -872,6 +882,32 @@ export class NoteStore {
       }
       if (typeof loaded.meta?.generation === 'string' && loaded.meta.generation) {
         this._snapshotGeneration = loaded.meta.generation;
+      }
+      // REG-NOTES-OWN-SEED-SUCCESSOR (tests/notes-idb.test.mjs):
+      // a newer local draft remains dirty until a complete read sees the
+      // exact receipt and predecessor row from our own committed seed.
+      // Never rebase a held edit over a peer's changed primary or a clear.
+      const seed = this._ownSeedReceipt;
+      this._ownSeedReceipt = null;
+      if (seed && seed.guard() && seed.epoch === this._commentClearEpoch &&
+          seed.revision === loadedRev && !this._commentFenceRevision && !loaded.meta?.cleared) {
+        for (const [dirtyKey, edit] of this._localDirty) {
+          const prior = seed.rows.get(dirtyKey);
+          if (!prior || (!edit.pendingSeed && edit.kind !== 'comments')) continue;
+          if (prior.deleted ? tombstones.get(dirtyKey)?.rev !== seed.revision
+            : loaded.entries?.[prior.kind]?.get?.(prior.key) !== prior.value) continue;
+          if (edit.kind === 'comments' && this._commentRevisions.get(edit.key) !== seed.revision) continue;
+          if (edit.pendingSeed && edit.kind === 'names') {
+            edit.ownSeedWitness = { entryRevision: seed.revision, fenceRevision: this._commentFenceRevision };
+          }
+          edit.pendingSeed = false;
+          if (edit.kind === 'comments' && edit.commentBasis) {
+            edit.commentBasis.entryRevision = seed.revision;
+            edit.commentBasis.fenceRevision = this._commentFenceRevision;
+            edit.commentBasis.clearTicket = null;
+            edit.commentBasis.witness = null;
+          }
+        }
       }
       // If another tab created the primary, only retry disjoint point edits.
       // putDelta checks the row and clear fence again in its own transaction.
@@ -2265,6 +2301,7 @@ export class NoteStore {
     this.structs.length = 0;
     this._localDirty.clear();
     this._commentClearEpoch++;
+    this._ownSeedReceipt = null;
     this._commentRevisions.clear();
     this._commentCanonical.clear();
     this.dirty = true;

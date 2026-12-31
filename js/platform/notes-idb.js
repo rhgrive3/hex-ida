@@ -393,11 +393,13 @@ export class NotesIdbBackend {
       const entryStore = tx.objectStore(NOTES_STORE_ENTRIES);
       const byStore = entryStore.index(NOTES_INDEX_BY_STORE);
 
+      // REG-PROJECT-IDB-ERROR (tests/notes-idb.test.mjs): a failed request
+      // may also reject the transaction receipt, which must be observed.
       const [meta, rows] = await Promise.all([
         requestToPromise(metaStore.get(id)),
         requestToPromise(byStore.getAll(id)),
+        done,
       ]);
-      await done;
 
       const entries = {
         names: new Map(),
@@ -923,8 +925,14 @@ export class NotesIdbBackend {
           const baseStructs = existingMeta ? snapshot?.baseStructs : undefined;
           const structs = mergeConcurrentStructs(baseStructs, snapshot?.structs, remoteStructs, remotelyCleared);
           for (const [compKey, dirty] of localDirty.entries()) {
-            if (!compKey.startsWith('comments:') || !dirty?.commentBasis) continue;
-            if (!sameCommentWitness(existingMeta, existingByComp.get(compKey), dirty.commentBasis))
+            // REG-NOTES-OWN-SEED-SUCCESSOR (tests/notes-idb.test.mjs):
+            // a local name released from initial seed recovery must not
+            // overwrite a peer's row if the complete read went stale.
+            // Ordinary explicitly edited names keep their caller-wins policy.
+            const basis = compKey.startsWith('comments:') ? dirty?.commentBasis
+              : compKey.startsWith('names:') ? dirty?.ownSeedWitness : null;
+            if (!basis) continue;
+            if (!sameCommentWitness(existingMeta, existingByComp.get(compKey), basis))
               return { nextRevision:currentRev, recordsToPut:[], nextMeta:existingMeta, commentConflict:true };
           }
           const hasLiveWrite = structs.length > 0 || recordsToPut.some((rec) => !rec.deleted);
@@ -1076,7 +1084,7 @@ export class NotesIdbBackend {
         const tx = db.transaction([NOTES_STORE_PROJECTS], 'readwrite');
         const done = txDone(tx);
         const store = tx.objectStore(NOTES_STORE_PROJECTS);
-        await new Promise((resolve, reject) => {
+        const write = new Promise((resolve, reject) => {
           const getReq = store.get(projectKey);
           getReq.onerror = () => reject(getReq.error || new Error('IndexedDB project get failed'));
           getReq.onsuccess = () => {
@@ -1097,7 +1105,9 @@ export class NotesIdbBackend {
             }
           };
         });
-        await done;
+        // REG-PROJECT-IDB-ERROR (tests/notes-idb.test.mjs): a failed
+        // request also aborts the transaction. Observe both promises.
+        await Promise.all([write, done]);
       } catch (err) {
         throw normalizeNotesIdbError(err, 'Failed to save project to IndexedDB');
       }
@@ -1116,8 +1126,10 @@ export class NotesIdbBackend {
     try {
       const tx = db.transaction([NOTES_STORE_PROJECTS], 'readonly');
       const done = txDone(tx);
-      const row = await requestToPromise(tx.objectStore(NOTES_STORE_PROJECTS).get(projectKey));
-      await done;
+      const [row] = await Promise.all([
+        requestToPromise(tx.objectStore(NOTES_STORE_PROJECTS).get(projectKey)),
+        done,
+      ]);
       if (!row || typeof row.payload !== 'string') return null;
       return {
         payload: row.payload,
@@ -1144,16 +1156,21 @@ export class NotesIdbBackend {
    * @returns {Promise<void>}
    */
   async close() {
-    if (this._closed && !this._db) return;
-    this._closed = true;
-    await this.flush();
-    if (this._openPromise) {
-      try { await this._openPromise; } catch { recordFallback('notes-idb:catch_L868'); }
-    }
-    if (this._db) {
-      try { this._db.close(); } catch { recordFallback('notes-idb:catch_L871'); }
-      this._db = null;
-    }
-    this._openPromise = null;
+    if (this._closed && !this._db && !this._openPromise && !this._writePending) return;
+    // REG-PROJECT-CLOSE-PENDING (tests/notes-idb.test.mjs): a save can be
+    // awaiting its first open; only cancel a lone open. Queue the close
+    // behind admitted writes and ahead of any subsequent writers.
+    if (!this._writePending) this._closed = true;
+    return this._enqueueWrite(async () => {
+      this._closed = true;
+      if (this._openPromise) {
+        try { await this._openPromise; } catch { recordFallback('notes-idb:catch_L868'); }
+      }
+      if (this._db) {
+        try { this._db.close(); } catch { recordFallback('notes-idb:catch_L871'); }
+        this._db = null;
+      }
+      this._openPromise = null;
+    });
   }
 }
