@@ -115,3 +115,15 @@ test('the only match on an inferred name is the Enter default', async () => {
     matchingFunctionItems:async () => [{ name:'sub_1000', addr:0x1000n, inferred:'getCoinField_Abstruct_v11' }], queryStrings:async () => ({ items:[] }) });
   assert.equal(items[0].addr, 0x1000n);
 });
+
+test('REG-REPEAT-FUNCTION-QUERY: replacing inferred names during a warm search cancels the old page', async () => {
+  const app = appWith(CARDS, true);
+  app.getAutoAnalysisState = () => ({ staged:{ status:'done' } });
+  assert.equal((await queryFunctionsFast(app,'addCoin')).total, 1);
+  const pending = queryFunctionsFast(app,'addCoin');
+  queueMicrotask(() => app.v6Workbench.ingestWasmAnalysis({
+    semanticNames:{ byFunction:new Map([[0x4000n, card('saveMedal')]]) },
+  }));
+  await assert.rejects(pending, { name:'AbortError' });
+  assert.equal((await queryFunctionsFast(app,'addCoin')).total, 0);
+});

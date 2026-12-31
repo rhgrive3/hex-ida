@@ -8,6 +8,10 @@ import { nextTurn } from '../core/steps.js';
 import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
+// REG-REPEAT-FUNCTION-QUERY (tests/ux-search-xref-explorer-reliability.test.mjs):
+// keep one small text match list per index, before filters, ranking order
+// and pagination. Rebuilding the index also drops its previous matches.
+const MAX_REUSED_MATCHES = 4096;
 const YIELD_EVERY = 4096;
 
 function abortError() {
@@ -321,12 +325,18 @@ export function functionSizeLookup(app) {
   };
 }
 
+function currentFunctionIndex(index, app) {
+  const symbols = app.symbols;
+  return index.gen === (symbols.gen ?? 0) && index.funcs === symbols.funcs
+    && index.length === symbols.funcs.length && index.ends === symbols.funcEnds
+    && sameRegions(index.regions, sizeRegions(app));
+}
+
 async function getFunctionSearchIndex(app, signal) {
   const symbols = app.symbols;
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
-  if (cached && cached.gen === gen && cached.funcs === symbols.funcs && cached.length === symbols.funcs.length &&
-      cached.ends === symbols.funcEnds && sameRegions(cached.regions, sizeRegions(app))) return cached.entries;
+  if (cached && currentFunctionIndex(cached, app)) return cached;
 
   const funcs = symbols.funcs;
   const n = funcs.length;
@@ -416,8 +426,9 @@ async function getFunctionSearchIndex(app, signal) {
   if (namesByAddr) entries.sort(compareAddrBig);
   const regions = sizeRegions(app);
   estimateFunctionSizes(entries, regions, symbols);
-  functionSearchCache.set(symbols, { gen, entries, regions, funcs, length:n, ends });
-  return entries;
+  const index = { gen, entries, regions, funcs, length:n, ends, lastMatches:null };
+  functionSearchCache.set(symbols, index);
+  return index;
 }
 
 function normalizeAddrMap(map) {
@@ -613,26 +624,40 @@ export async function queryFunctionsFast(
     };
   }
 
-  const indexed = await getFunctionSearchIndex(app, signal);
-  if (signal?.aborted) throw abortError();
+  const index = await getFunctionSearchIndex(app, signal);
+  if (signal?.aborted || app.symbols !== symbols) throw abortError();
+  const indexed = index.entries;
   const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
   // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): "getCoinField"
   // found nothing although the engine had inferred that name. An address or a
   // sub_ label cannot match one, and a narrowed list is answered already.
-  const inferred = q && hexQuery == null && entries === indexed
-    ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
+  const searchInferred = q && hexQuery == null && entries === indexed;
+  const source = searchInferred ? app.v6Workbench?.getSemanticNames?.() : null;
+  const inferred = searchInferred ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
+  // A warm lookup still crosses awaits. Do not return the old file's
+  // matches or combine them with the new generation's discovery status.
+  if (signal?.aborted || app.symbols !== symbols || !currentFunctionIndex(index, app)
+      || (searchInferred && source !== app.v6Workbench?.getSemanticNames?.())) throw abortError();
+  const reusable = q && q.length <= 256 && entries === indexed;
+  const previous = reusable && index.lastMatches;
+  if (previous && previous.inferred !== inferred) index.lastMatches = null;
+  const hits = previous && previous.q === q && previous.inferred === inferred ? previous.hits : null;
   let matched;
   let excludedCount = 0;
   if (!q && !normFilter && !excluded && !dataEnd) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
+    // setPosterImage only matches three of 153,492 entries. Recheck the
+    // current library predicate even on a hit, including hidden totals.
+    const candidates = hits ?? entries;
+    let remember = reusable && !hits && !normFilter ? [] : null;
     matched = [];
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
+    for (let i = 0; i < candidates.length; i++) {
+      let entry = candidates[i];
       if (normFilter && !normFilter.has(entry.addr)) continue;
-      let rank = 0, byInferred = false;
-      if (q) {
-        rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
+      if (q && !hits) {
+        let rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
+        let byInferred = false;
         if (entry.demangledLower) {
           const dmRank = matchRank(entry.demangledLower, entry.hexLower, q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
@@ -643,11 +668,16 @@ export async function queryFunctionsFast(
           if (inferredRank >= 0) { rank = inferredRank + 4; byInferred = true; }
         }
         if (rank < 0) continue;
+        entry = { ...entry, rank, byInferred };
+        if (remember?.length === MAX_REUSED_MATCHES) remember = null;
+        remember?.push(entry);
       }
       if (dataEnd?.(entry.addr) != null) continue;
       if (excluded?.(entry.addr)) { excludedCount++; continue; }
-      matched.push(q ? { ...entry, rank, byInferred } : entry);
+      matched.push(entry);
     }
+    if (signal?.aborted) throw abortError();
+    if (remember) index.lastMatches = { q, inferred, hits:remember };
   }
 
   sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });

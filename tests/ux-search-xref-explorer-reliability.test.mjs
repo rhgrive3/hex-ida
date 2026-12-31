@@ -293,3 +293,67 @@ test('REG-FILTER-LIBRARY-MATCHES: classify only matches, before counts and pagin
   assert.equal(result.excludedCount,1);
   assert.deepEqual(result.items.map(x=>x.addr),[30n]);
 });
+
+test('REG-REPEAT-FUNCTION-QUERY: reuse text matches, never the filtered page or discovery state', async () => {
+  let checks = 0;
+  // Count real text comparisons without relying on wall-clock timings.
+  class Label extends String {
+    toLowerCase() { return this; }
+    includes(word) { checks++; return super.includes(word); }
+  }
+  const funcs = [1n, 2n, 3n, 4n];
+  const symbols = { funcs, addrs:funcs, gen:1, names:['hit', 'a hit', 'hit b', new Label('unrelated')] };
+  const app = { symbols, functionsBusy:true };
+  const query = opts => queryFunctionsFast(app, ' Hit ', opts);
+  const first = await query({ limit:1, excludeSet:new Set([1n]) });
+  assert.equal(first.complete, false);
+  assert.equal(first.excludedCount, 1);
+  assert.deepEqual(first.items.map(x=>x.addr), [3n]);
+  first.items[0].name = 'changed by caller';
+  app.functionsBusy = false;
+  const before = checks;
+  assert.ok(before > 0);
+  const again = await query({ sort:'priority', savedSet:new Set([2n]), excludeMatch:addr=>addr===1n });
+  assert.deepEqual(again.items.map(x=>[x.addr,x.name]), [[2n,'a hit'], [3n,'hit b']]);
+  assert.equal(again.complete, true);
+  assert.equal(again.excludedCount, 1);
+  assert.deepEqual((await query({ offset:1, limit:1 })).items.map(x=>x.addr),[3n]);
+  assert.deepEqual((await query({ filterSet:new Set([1n]) })).items.map(x=>x.addr),[1n]);
+  assert.equal(checks, before, 'the second page and filter changes must not rescan unrelated labels');
+  symbols.names[0] = 'other';
+  symbols.gen++;
+  assert.deepEqual((await query()).items.map(x=>x.addr),[3n,2n]);
+  assert.ok(checks > before);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(query({ signal:controller.signal }), { name:'AbortError' });
+  app.functionsBusy = true;
+  assert.equal((await queryFunctionsFast(app, 'missing')).total, null);
+  app.functionsBusy = false;
+  assert.equal((await queryFunctionsFast(app, 'missing')).total, 0);
+  app.symbols = { funcs:[5n], gen:2, addrs:[5n], names:['missing'] };
+  assert.equal((await queryFunctionsFast(app, 'missing')).items[0].addr, 5n);
+});
+
+test('REG-REPEAT-FUNCTION-QUERY: a warm hit cannot escape an index switch or cancellation', async () => {
+  const app = { symbols:{ funcs:[1n], addrs:[1n], names:['hit'] } };
+  await queryFunctionsFast(app, 'hit');
+  const old = queryFunctionsFast(app, 'hit');
+  app.symbols = { funcs:[2n], addrs:[2n], names:['hit'] };
+  await assert.rejects(old, { name:'AbortError' });
+  assert.deepEqual((await queryFunctionsFast(app,'hit')).items.map(x=>x.addr), [2n]);
+  const controller = new AbortController();
+  await assert.rejects(queryFunctionsFast(app, 'hit', {
+    signal:controller.signal, excludeMatch:() => { controller.abort(); return false; },
+  }), { name:'AbortError' });
+});
+
+test('REG-REPEAT-FUNCTION-QUERY: a broad match must not truncate results at the retention limit', async () => {
+  const funcs = Array.from({ length:4100 }, (_,i)=>BigInt(i+1));
+  const app = { symbols:{ funcs, addrs:funcs, names:funcs.map(i=>'hit '+i) } };
+  for (let i=0; i<2; i++) {
+    const page = await queryFunctionsFast(app,'hit',{offset:4096});
+    assert.equal(page.total, 4100);
+    assert.deepEqual(page.items.map(x=>x.addr), funcs.slice(4096));
+  }
+});
