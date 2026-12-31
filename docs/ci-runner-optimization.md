@@ -112,3 +112,12 @@ rebuild vary, so one observation cannot establish a sustained improvement.
   and test process, and the private build remains on one runner.
 - Each registry runner keeps Node 22 module bytecode under its temporary
   directory. No cache archive or test verdict crosses job boundaries.
+- In #10281 a bot body edit started another 142-second fast job while
+  the source job was running. Label and edit events now publish a separate
+  `PR metadata` verdict. They retain checkout, SHA verification, installation
+  and all WO-2 checks. Only code events and ready-for-review still perform
+  the nine preceding source checks. A metadata success cannot replace the
+  required `fast` verdict. Either failure blocks final-head admission.
+- The first pr-full job on #10281 spent 34 seconds provisioning Binaryen
+  without building WASM. Only the local build requires it. Keep the frozen
+  LLVM checks on every path, and treat untracked native inputs as a cache miss.

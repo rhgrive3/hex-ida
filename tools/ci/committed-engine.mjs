@@ -26,6 +26,9 @@ export function verifiedEngine(cwd, base) {
       '.github/workflows/toolchain-image.yml', ':(exclude)wasm/hex_engine.wasm'];
     git('diff','--quiet',source,'HEAD','--',...inputs);
     git('diff','--quiet','HEAD','--',...inputs);
+    // #10281 (ci-hardening-and-workflows): diff omits new headers,
+    // including ignored files, that the local build could include.
+    if (git('ls-files','--others','-z','--',...inputs)) return false;
     // Legacy C targets have no train blob IDs. Build if any are present.
     if (readdirSync(join(cwd, 'wasm')).some(p => p.endsWith('.c'))) return false;
     for (const file of ['wasm/hex_engine.wasm','js/core/hex-engine-wasm.js']) {

@@ -1053,3 +1053,30 @@ test('cross-binary-dispatch evaluates always() && needs.fast.result == success s
     /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/,
   );
 });
+
+// REG-PR-METADATA-COST: the body edit on #10281 launched another 142s
+// fast job. A metadata verdict must never replace a failed source check.
+test('PR metadata rechecks WO-2 without replacing the exact-head fast verdict', () => {
+  const text = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const fast = text.split('\n  fast:\n')[1].split('\n  registry-wasm:\n')[0];
+  const scope = `contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action)`;
+  assert.ok(fast.includes(scope + " && 'PR metadata' || 'fast'"));
+  assert.ok(fast.includes('FAST_METADATA: ${{ ' + scope + ' }}'));
+  const steps = fast.split('      - name: ');
+  for (const name of ['Syntax and source', 'Core identity', 'Final-head admission']) {
+    const step = steps.find(s => s.startsWith(name));
+    assert.ok(step.includes("if: env.FAST_METADATA != 'true'"));
+  }
+  const gates = steps.find(s => s.startsWith('WO-2 quality gates'));
+  assert.doesNotMatch(gates, /if: env.FAST_METADATA/);
+  assert.match(gates, /phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  const lineages = proven([lineageRun(1, 101), lineageRun(2, 102)]);
+  for (const [code, metadata, expected] of [
+    ['failure','success','failure'], ['success','failure','failure'], ['success','success','success'],
+  ]) {
+    const checkRuns = [exactCheck('fast', {suite:1, conclusion:code}),
+      exactCheck('PR metadata', {suite:2, conclusion:metadata}),
+      check('Run C++20 native unit tests', {suite:3})];
+    assert.equal(evaluate({checkRuns, workflowLineages:lineages}).state, expected);
+  }
+});

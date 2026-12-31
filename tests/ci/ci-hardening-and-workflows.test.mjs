@@ -1118,6 +1118,10 @@ test('pr-full uses the merged engine only for unchanged inputs and both verified
       assert.equal(verifiedEngine(root,base), false, p);
       git('reset','--hard',base);
     }
+    // #10281: a new, untracked header can affect a local compiler invocation.
+    write('cpp/local.h', 'untracked');
+    assert.equal(verifiedEngine(root,base), false, 'untracked compiler input');
+    fs.unlinkSync(path.join(root, 'cpp/local.h'));
     write('cpp/engine.cpp', 'main ahead of its published engine');
     const stale = commit();
     assert.equal(verifiedEngine(root,stale), false, 'inherited change on main');
@@ -1160,4 +1164,15 @@ test('registry processes use a job-local Node compile cache', () => {
     assert.match(step, /run: node tools\/validation\/run-registry\.mjs --lane/);
     assert.equal(yaml.match(/registry-bytecode/g)?.length, 1);
   }
+});
+
+// REG-PR-BINARYEN: #10281 spent 34s installing just binaryen even after
+// the merged engine had made a local build unnecessary.
+test('pr-full requires wasm-opt for the local build and always checks LLVM', () => {
+  const action = fs.readFileSync(new URL('../../.github/actions/registry-full/action.yml', import.meta.url),'utf8');
+  const build = action.split('- name: Build current WASM for pr-full')[1].match(/if: (.+)/)[1];
+  assert.ok(action.includes('NEEDS_BUILD: ${{ ' + build + ' }}'));
+  assert.match(action, /id: committed-wasm[\s\S]+?Install the frozen native proof toolchain/);
+  assert.ok(action.includes('if frozen_present && { [[ "$NEEDS_BUILD" == false ]] || command -v wasm-opt >/dev/null; }; then'));
+  assert.match(action, /install .*binaryen[\s\S]+?for tool in "\$\{frozen_tools\[@\]\}"/);
 });

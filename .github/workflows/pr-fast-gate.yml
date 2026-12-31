@@ -29,6 +29,12 @@ concurrency:
 
 jobs:
   fast:
+    # REG-PR-METADATA-COST (#10281, final-head-admission-controller):
+    # an edit must recheck the base and phase declarations, but a metadata
+    # success cannot supersede a failed or missing required source check.
+    name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'PR metadata' || 'fast' }}
+    env:
+      FAST_METADATA: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -48,23 +54,32 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - name: Syntax and source contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run lint
       - name: Module boundary contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run module-boundaries:test
       - name: Evidence writer contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run evidence-writers:test
       - name: CodeFuse functionality lane contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run codefuse:functionality:test
       - name: Core identity and evidence contracts
+        if: env.FAST_METADATA != 'true'
         run: npm run core:test
       - name: Check offline release receipts
+        if: env.FAST_METADATA != 'true'
         run: python3 tools/validation/test_release_receipt.py
       - name: CI development-mode contract
+        if: env.FAST_METADATA != 'true'
         run: node tests/ci-development-mode.mjs
       - name: MachineEffects prerequisite contract
+        if: env.FAST_METADATA != 'true'
         run: node tests/ci/issue-8299-machine-effects-prerequisites.test.mjs
 
       - name: Final-head admission unit contract
+        if: env.FAST_METADATA != 'true'
         run: |
           node tests/ci/final-head-admission-6570.test.mjs
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs

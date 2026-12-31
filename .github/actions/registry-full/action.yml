@@ -16,39 +16,6 @@ runs:
         cache: npm
     - shell: bash
       run: npm ci --no-audit --no-fund
-    # Registered tests include Phase 5 / MachineEffects native-oracle proofs
-    # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
-    # Git-object prerequisites, so these jobs need a full checkout too.
-    - name: Install the frozen native proof toolchain
-      shell: bash
-      run: |
-        set -euo pipefail
-        frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
-        frozen_present() {
-          local tool out
-          for tool in "${frozen_tools[@]}"; do
-            [[ -x "$tool" ]] || return 1
-          done
-          out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
-          grep -Eq 'clang version 18[.]' <<<"$out"
-        }
-        if frozen_present && command -v wasm-opt >/dev/null; then
-          echo "Frozen LLVM 18 toolchain already present; skipping apt."
-        else
-          sudo timeout 220s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-          sudo timeout 220s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 binaryen
-        fi
-        for tool in "${frozen_tools[@]}"; do
-          out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
-          grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
-          echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
-        done
-        {
-          echo "CLANG=/usr/bin/clang-18"
-          echo "CLANGXX=/usr/bin/clang++-18"
-          echo "LD_LLD=/usr/bin/ld.lld-18"
-          echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
-        } >> "$GITHUB_ENV"
     # REG-PR-FULL-WASM: a source PR can fix layout or ABI handling before
     # the generated train publishes it. Test that source in this checkout.
     # REG-CI-REUSE: use only this run's projection. The full suite still
@@ -94,6 +61,42 @@ runs:
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: node tools/ci/committed-engine.mjs
+    # Registered tests include Phase 5 / MachineEffects native-oracle proofs
+    # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
+    # Git-object prerequisites, so these jobs need a full checkout too.
+    - name: Install the frozen native proof toolchain
+      shell: bash
+      env:
+        # REG-PR-BINARYEN (#10281): only the fallback build invokes wasm-opt.
+        NEEDS_BUILD: ${{ inputs.rebuilt != 'true' && steps.main-wasm.outputs.ready != 'true' && steps.committed-wasm.outputs.ready != 'true' }}
+      run: |
+        set -euo pipefail
+        frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+        frozen_present() {
+          local tool out
+          for tool in "${frozen_tools[@]}"; do
+            [[ -x "$tool" ]] || return 1
+          done
+          out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+          grep -Eq 'clang version 18[.]' <<<"$out"
+        }
+        if frozen_present && { [[ "$NEEDS_BUILD" == false ]] || command -v wasm-opt >/dev/null; }; then
+          echo "Frozen LLVM 18 toolchain already present; skipping apt."
+        else
+          sudo timeout 220s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+          sudo timeout 220s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 binaryen
+        fi
+        for tool in "${frozen_tools[@]}"; do
+          out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+          grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+          echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+        done
+        {
+          echo "CLANG=/usr/bin/clang-18"
+          echo "CLANGXX=/usr/bin/clang++-18"
+          echo "LD_LLD=/usr/bin/ld.lld-18"
+          echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
+        } >> "$GITHUB_ENV"
     - name: Build current WASM for pr-full
       if: inputs.rebuilt != 'true' && steps.main-wasm.outputs.ready != 'true' && steps.committed-wasm.outputs.ready != 'true'
       shell: bash
