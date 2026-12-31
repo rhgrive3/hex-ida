@@ -900,8 +900,9 @@ export class V6Workbench {
             if (anyTypeUpdated) {
               this._emitTypeChanged({ addr: null, action: 'commit', updatedKeys: updatedTypeKeys, bulk: true });
               // REG-TYPE-PRIMARY-SAVE: imported signatures were lost on reload
-              // too. A failed write is reported by the note store itself.
-              void this.app?.workspace?.confirmEditSave?.()?.catch?.(() => recordFallback('v6-workbench-bridge:import-save'));
+              // too. When 0x21 fails and 0x22 is stored, the store clears its
+              // own error (#10292 review), so report the receipt from here.
+              void this._confirmImportedTypes();
             }
           }
         }
@@ -2243,6 +2244,16 @@ export class V6Workbench {
       deltaState: state.delta,
     });
     return this._mountPopover('export-interop', renderExportInteropModal, this.exportInteropController, options);
+  }
+
+  async _confirmImportedTypes() {
+    const app = this.app;
+    let receipt = null;
+    try { receipt = await app?.workspace?.confirmEditSave?.(); }
+    catch { recordFallback('v6-workbench-bridge:import-save'); receipt = 'failed'; }
+    if (receipt !== 'failed') return;
+    app._reportSaveError?.(app.notes?.lastSaveError
+      ?? Object.assign(new Error('Some imported types are not saved.'), { code: 'STORAGE_ERROR' }));
   }
 
   _applyNotesDelta(tx, direction) {

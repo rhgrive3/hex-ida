@@ -2011,6 +2011,25 @@ test('a workbench signature, its undo and an import reach the primary store',asy
     await notes.flush();
     assert.deepEqual(await stored(),[['0x10','int sig(void)'],['0x20','long imported(void)']]);
 
+    // #10292 review: the first of two imported rows fails, the second is
+    // stored and clears the store's own error. The import must still say so.
+    const importTwo=(one,two)=>wb.exportInteropController.applyImport(JSON.stringify({schema:'hex-ida-interop/v1',
+      functions:[{va:'0x21',name:'one',sig:one},{va:'0x22',name:'two',sig:two}],structs:[],globals:[]}));
+    const settled=()=>new Promise(r=>setTimeout(r,20));
+    const reported=[];
+    app._reportSaveError=error=>reported.push(error);
+    idb.putDelta=async(...args)=>{if(args[2]==='0x21')throw new Error('disk full');return put(...args);};
+    assert.equal(importTwo('int one(void)','int two(void)').ok,true);
+    await notes.flush();await settled();
+    assert.equal(notes.lastSaveError,null,'the second row cleared the error of the first');
+    assert.equal(reported.length,1);
+    assert.equal(reported[0].code,'STORAGE_ERROR');
+    idb.putDelta=put;
+    assert.equal(importTwo('int one(int)','int two(int)').ok,true);
+    await notes.flush();await settled();
+    assert.equal(reported.length,1,'a saved import reports nothing');
+    assert.deepEqual((await stored()).slice(-2),[['0x21','int one(int)'],['0x22','int two(int)']]);
+
     // A real failure stays a failure, and Apply again sends the same row.
     idb.putDelta=async()=>{throw new Error('disk full');};
     apply('0x30','void retried(void)');
