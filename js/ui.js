@@ -727,9 +727,9 @@ let dialogSerial = 0;
 /**
  * @param {string} title
  * @param {string} message
- * @param {{ confirmLabel?: string, cancelLabel?: string, onConfirm?: (() => void) | null, onCancel?: (() => void) | null, signal?: AbortSignal }} [opts]
+ * @param {{ confirmLabel?: string, cancelLabel?: string, focusCancel?: boolean, onConfirm?: (() => void) | null, onCancel?: (() => void) | null, signal?: AbortSignal }} [opts]
  */
-export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel, signal } = {}) {
+export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), focusCancel = false, onConfirm, onCancel, signal } = {}) {
   if (signal?.aborted) return;
   const dialogKey = JSON.stringify([title, message, confirmLabel, onConfirm ? cancelLabel : null, !!onCancel]);
   const existing = openDialogs.find((node) => node.isConnected !== false && node._dialogKey === dialogKey);
@@ -811,9 +811,8 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
       else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
     }
   };
-  if (onConfirm) {
-    actions.append(button(cancelLabel, null, cancel));
-  }
+  const cancelButton = onConfirm ? button(cancelLabel, null, cancel) : null;
+  if (cancelButton) actions.append(cancelButton);
   const ok = button(confirmLabel, null, confirm);
   actions.append(ok);
   d.append(actions);
@@ -824,7 +823,7 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   signal?.addEventListener('abort', cleanup, { once: true });
   backdrop.addEventListener('click', cancel);
   document.addEventListener('keydown', key, true);
-  requestAnimationFrame(() => { if (!closed) ok.focus({ preventScroll: true }); });
+  requestAnimationFrame(() => { if (!closed) (focusCancel && cancelButton ? cancelButton : ok).focus({ preventScroll: true }); });
   return d;
 }
 

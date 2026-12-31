@@ -270,24 +270,59 @@
   tab-size: 4;
   -webkit-overflow-scrolling: touch;
   counter-reset: hex-line;
+  --pseudo-gap: .48em;
 }
 .product-ui-ready .ui-reading-hint { line-height: 1.55; }
 .product-ui-ready .ui-pseudocode.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 .product-ui-ready .ui-pseudocode-line {
   display: block;
   position: relative;
-  padding-left: 3.4em;
+  --pseudo-gutter: 3.4em;
+  --indent-step: 4ch;
+  --shown-indent: var(--pseudo-indent, 0ch);
+  padding-left: var(--pseudo-gutter);
   padding-right: 6px;
   border-left: 2px solid transparent;
   border-radius: 2px;
   min-height: max(24px, 1.55em);
   line-height: max(24px, 1.55em);
 }
+/* REG-PSEUDO-CONTINUATION (pseudocode-first-view.browser.mjs): keep
+   wrapped arguments inside their statement, reserving room on narrow panes.
+   The first line retains its literal spaces and the gutter never moves. */
+.product-ui-ready .ui-pseudocode .ui-pseudocode-line.is-sig,
+.product-ui-ready .ui-pseudocode.wrap .ui-pseudocode-line:not(.prelude) {
+  --shown-indent: min(var(--pseudo-indent, 0ch), 12ch);
+  padding-left: calc(var(--pseudo-gutter) + var(--shown-indent) + 2ch);
+  text-indent: -2ch;
+}
+/* REG-LONG-LINE-NUMBER (large-function-view.browser.mjs): a zero-size
+   space with a 24px line box made each ordinary row 28px tall and moved
+   line 13546 offscreen after scrolling to the final chunk. */
+.product-ui-ready .ui-pseudocode.wrap .ui-code-indent,
+.product-ui-ready .ui-pseudocode-line.is-sig .ui-code-indent { font-size: 0; line-height: 0; }
+@media (max-width: 600px) {
+  .product-ui-ready .ui-pseudocode.wrap .ui-pseudocode-line:not(.prelude) {
+    --indent-step: 2ch;
+    --shown-indent: min(calc(var(--pseudo-indent, 0ch) / 2), 8ch);
+  }
+}
+.product-ui-ready .ui-pseudocode-line.is-group-start { margin-top: var(--pseudo-gap); }
+.product-ui-ready .ui-pseudocode-line.is-nested::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0 auto 0 calc(var(--pseudo-gutter) + var(--indent-step));
+  width: calc(var(--shown-indent) - var(--indent-step));
+  background: repeating-linear-gradient(to right, currentColor 0 1px, transparent 1px var(--indent-step));
+  opacity: .13;
+}
 .product-ui-ready .ui-pseudocode-line:not(.prelude) {
   counter-increment: hex-line;
 }
 .product-ui-ready .ui-pseudocode-line:not(.prelude)::before {
   content: counter(hex-line);
+  text-indent: 0;
   position: absolute;
   left: 0;
   width: 2.6em;
@@ -304,7 +339,7 @@
 .product-ui-ready .ui-pseudocode > .ui-code-chunk {
   display: block;
   content-visibility: auto;
-  contain-intrinsic-block-size: auto calc(var(--chunk-rows) * max(24px, 1.55em));
+  contain-intrinsic-block-size: auto calc(var(--chunk-rows) * max(24px, 1.55em) + var(--chunk-gaps, 0) * var(--pseudo-gap));
 }
 .product-ui-ready .ui-pseudocode:not(.wrap) > .ui-code-chunk { width: max-content; min-width: 100%; }
 .product-ui-ready .ui-pseudocode.many-lines .ui-pseudocode-line[data-display-line] { counter-increment: none; }
