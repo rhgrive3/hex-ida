@@ -3035,14 +3035,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const queryScope = createChildTaskScope(routeSignal);
 
   const showRows = (items, renderRow, emptyText, emptyAction = null) => {
+    // REG-INDEX-INPUT-TURN: read the density before replacing any rows.
+    // Reading computed style between the count and the list forces style
+    // calculation on a partially populated result.
+    const rowHeight = items?.length || pendingVirtualState ? indexRowHeight() : 0;
+    const output = document.createDocumentFragment();
     // The reader may keep scrolling the old page while Load more is pending.
     if (pendingVirtualState && virtual) {
       pendingVirtualState = virtual.getState();
       // Another row height (「表示」): stay at the same row.
-      pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * indexRowHeight() / virtual.rowHeight);
+      pendingVirtualState.scrollTop = Math.round(pendingVirtualState.scrollTop * rowHeight / virtual.rowHeight);
     }
     virtual?.dispose(); virtual = null;
-    content.replaceChildren();
     const page = items?.queryPage;
     let foot = null;
     let more = null;
@@ -3064,7 +3068,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
-      content.append(status);
+      output.append(status);
       if (continuation || page.offset > 0) {
         foot.root.append(indexPager({ page, size: pageSize, go: (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); } }));
       }
@@ -3103,7 +3107,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
               ? text(`一部の結果です（${scannedRegs}/${totalRegs} 領域を検索済み）。`, `Partial result (${scannedRegs}/${totalRegs} regions scanned).`)
               : text(`全領域を検索済み（${scannedRegs}/${totalRegs} 領域）。表示件数の上限により一部のみ表示しています。`, `Scanned all ${scannedRegs}/${totalRegs} regions; results capped by display limit.`))
             : '';
-          content.append(statusNotice(codes, {
+          output.append(statusNotice(codes, {
             lead,
             actionLabel: text('続きを調べる', 'Continue scanning'),
             onAction: canContinueStrings ? () => {
@@ -3113,7 +3117,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         } else {
           const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
             && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
-          content.append(statusNotice(codes, {
+          output.append(statusNotice(codes, {
             actionLabel: text('続きを調べる', 'Continue scanning'),
             onAction: canContinue ? () => {
               if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
@@ -3133,7 +3137,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             onClick: () => runInvestigation(app, q),
           })
         : emptyAction;
-      content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
+      output.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
+      content.replaceChildren(output);
       return;
     }
     // REG-INDEX-RESULT-COUNT (tests/ui/phone-status.browser.mjs): a class
@@ -3146,25 +3151,26 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
       note.setAttribute('role', 'status');
       if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
-      (foot ? foot.words : content).append(note);
+      (foot ? foot.words : output).append(note);
     }
-    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    virtual = new VirtualList({ items, rowHeight, dense: rowHeight < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     // Column titles sort the table of functions; the others have one order.
-    content.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}), virtual.root);
+    output.append(indexColumns(scope, scope === 'functions' ? { sort: sortMode, onSort: setSort } : {}), virtual.root);
     if (more) {
       // Continue scrolling without replacing the first page. Keep page jumps for
       // distant addresses and stop automatically growing very large queries.
       const list = virtual.root;
       if (queryOffset === 0 && items.length < 2000) {
         more.classList.add('is-auto'); // the list goes on by itself
-        content.append(more);
+        output.append(more);
         list.addEventListener('scroll', () => {
           if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
               list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
         }, { passive: true });
       } else foot.root.insertBefore(more, foot.words.nextSibling);
     }
-    if (foot) content.append(foot.root);
+    if (foot) output.append(foot.root);
+    content.replaceChildren(output);
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
     return foot?.words ?? null;
   };
@@ -3179,7 +3185,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
     void update();
-  }, 25);
+  }, 25, { eagerWholeInput: scope === 'functions' });
   if (scope === 'functions') search.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || indexSearch.composing || filterMode !== 'all') return;
     const submitted = search.value.trim();

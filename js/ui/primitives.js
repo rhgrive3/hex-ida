@@ -22,18 +22,33 @@ export function plainTextInput(input, { enterKeyHint = 'done' } = {}) {
 // REG-UI-IME: rebuilding a virtual list on each conversion candidate lost
 // the user's place (tests/ui/design-refresh.browser.mjs). Some keyboards
 // send a final input after compositionend, others send only compositionend.
-export function bindIndexSearch(field, run, delay) {
+export function bindIndexSearch(field, run, delay, { eagerWholeInput = false } = {}) {
   let timer;
   let composing = false;
-  const cancel = () => clearTimeout(timer);
-  const schedule = () => {
+  let revision = 0;
+  let previous = field.value;
+  const cancel = () => { clearTimeout(timer); revision++; };
+  const schedule = (whole = false) => {
     cancel();
-    timer = setTimeout(run, delay); // clock-ok: debounce typing in the index
+    previous = field.value;
+    // REG-INDEX-INPUT-TURN (tests/ui/index-view.test.mjs): re-entering
+    // setPosterImage paid the typing timer even with a warm index. Coalesce
+    // complete edits in this turn, still allowing Enter or disposal to cancel.
+    if (whole) {
+      const current = revision;
+      queueMicrotask(() => { if (revision === current) run(); });
+    } else {
+      timer = setTimeout(run, delay); // clock-ok: debounce typing in the index
+    }
   };
   field.addEventListener('compositionstart', () => { composing = true; cancel(); });
   field.addEventListener('compositionend', () => { composing = false; schedule(); });
   field.addEventListener('input', event => {
-    if (!composing && !event.isComposing) schedule();
+    if (composing || event.isComposing) return;
+    const value = field.value;
+    schedule(eagerWholeInput && value.length > 1 && (
+      !previous || previous === value || event.inputType === 'insertFromPaste' || event.inputType === 'insertFromDrop'
+    ));
   });
   return { cancel, get composing() { return composing; } };
 }
